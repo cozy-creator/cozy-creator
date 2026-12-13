@@ -28,7 +28,7 @@ use super::{
     Doc, Project, assets,
     crdt::Document,
     folder::{self, Folder, Lock},
-    format::{self, NODE_KIND, TEXT, canonical},
+    format::{self, ASSET_TYPE, NODE_KIND, TEXT, canonical},
     graph::{self, name_key},
     history,
     nodes::{self, Shown, View},
@@ -60,6 +60,7 @@ struct Wrote {
     name: String,
     rev: Option<String>,
     kind: Option<String>,
+    asset_type: Option<Option<String>>,
     description: Option<String>,
     text: Option<String>,
     /// Its tool block, by the tool as written; a null block takes the tool off.
@@ -74,7 +75,7 @@ struct Wrote {
 impl Wrote {
     /// Whether it says anything but its rev.
     fn says(&self) -> bool {
-        self.kind.is_some() || self.description.is_some() || self.text.is_some() || self.tool.is_some() || self.approved.is_some() || !self.files.is_empty()
+        self.kind.is_some() || self.asset_type.is_some() || self.description.is_some() || self.text.is_some() || self.tool.is_some() || self.approved.is_some() || !self.files.is_empty()
     }
 }
 
@@ -84,7 +85,7 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
         told.error(name, "a node is a mapping of its fields: kind, its tool's id, approved…");
         return None;
     };
-    let mut wrote = Wrote { name: name.to_owned(), rev: None, kind: None, description: None, text: None, tool: None, approved: None, files: vec![], takes: vec![] };
+    let mut wrote = Wrote { name: name.to_owned(), rev: None, kind: None, asset_type: None, description: None, text: None, tool: None, approved: None, files: vec![], takes: vec![] };
     let words = |key: &str, value: &Value, told: &mut Told| match value {
         Value::String(text) => Some(text.clone()),
         Value::Null => Some(String::new()),
@@ -100,6 +101,14 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
             "kind" => match value.as_str().filter(|kind| node::KINDS.contains(kind)) {
                 Some(kind) => wrote.kind = Some(kind.to_owned()),
                 None => told.error(path, format!("kind is image, video, audio, text or edit, not {value}")),
+            },
+            ASSET_TYPE => match value {
+                Value::Null => wrote.asset_type = Some(None),
+                value => match format::asset_type(Some(value)) {
+                    Ok(Some(kind)) => wrote.asset_type = Some(Some(kind.to_owned())),
+                    Ok(None) => wrote.asset_type = Some(None),
+                    Err(_) => told.error(path, format!("asset_type is character, prop, environment or null, not {value}")),
+                },
             },
             "description" => wrote.description = words(key, value, told),
             "text" => wrote.text = words(key, value, told),
@@ -227,11 +236,18 @@ impl Planning<'_> {
         if let Some(description) = wrote.description.as_ref().filter(|words| !words.trim().is_empty()) {
             fields.insert("description".to_owned(), json!(description));
         }
+        if let Some(Some(asset_type)) = &wrote.asset_type {
+            fields.insert(ASSET_TYPE.to_owned(), json!(asset_type));
+        }
         let approved = wrote.approved.flatten();
         if approved.is_some_and(|number| number as usize > wrote.files.len()) {
             self.told.error(format!("{name}.approved"), format!("a new node's takes are its files: it has {}", wrote.files.len()));
         }
-        let mut changed: Vec<String> = [("description", wrote.description.is_some()), (TEXT, wrote.text.is_some())].into_iter().filter(|(_, said)| *said).map(|(key, _)| key.to_owned()).collect();
+        let mut changed: Vec<String> = [
+            (ASSET_TYPE, wrote.asset_type.as_ref().is_some_and(Option::is_some)),
+            ("description", wrote.description.is_some()),
+            (TEXT, wrote.text.is_some()),
+        ].into_iter().filter(|(_, said)| *said).map(|(key, _)| key.to_owned()).collect();
         let (ask, element, kind) = match &wrote.tool {
             Some((id, None)) => {
                 self.told.error(format!("{name}.{id}"), "null takes a tool off; a new node has none");
@@ -338,6 +354,16 @@ impl Planning<'_> {
                 }
             }
         }
+        if let Some(mine) = &wrote.asset_type {
+            self.kept(&path(ASSET_TYPE), &json!(mine), &json!(was.asset_type), &json!(now.asset_type), &name, Some(ASSET_TYPE), rev);
+            if let Some(merged) = self.scalar(&path(ASSET_TYPE), &json!(mine), &json!(was.asset_type), &json!(now.asset_type), rev, &name, Some(ASSET_TYPE))
+                && merged != json!(now.asset_type)
+            {
+                ask.fields.insert(ASSET_TYPE.to_owned(), merged.clone());
+                self.change(&path(ASSET_TYPE), json!(now.asset_type), merged);
+                changed.push(ASSET_TYPE.to_owned());
+            }
+        }
         for (key, mine, was_words, now_words) in [
             ("description", &wrote.description, Some(&was.description), Some(&now.description)),
             (TEXT, &wrote.text, was.text.as_ref(), now.text.as_ref()),
@@ -427,6 +453,7 @@ impl Planning<'_> {
             Some(_) => false,
         };
         wrote.kind.as_ref().is_none_or(|kind| *kind == now.kind)
+            && wrote.asset_type.as_ref().is_none_or(|asset_type| *asset_type == now.asset_type)
             && words(&wrote.description, &now.description)
             && words(&wrote.text, now.text.as_deref().unwrap_or_default())
             && block
@@ -1115,6 +1142,10 @@ fn write(project: &Arc<Project>, folder: &Folder, name: &str, write: &Write, rea
             let first = files.first().ok_or_else(|| Error::new(Kind::Internal, "apply_file", format!("{name} has no file")))?;
             let description = ask.fields.get("description").and_then(Value::as_str);
             super::element(project, &project.id, name, None, description, copied(file(first)?), true, Default::default(), &Default::default()).map_err(|Refusal(why)| why)?;
+            if let Some(asset_type) = ask.fields.get(ASSET_TYPE) {
+                let fields = Map::from_iter([(ASSET_TYPE.to_owned(), asset_type.clone())]);
+                folder.edit(|written| written.set(name, &fields).map(drop))?;
+            }
             (files[1..].to_vec(), approved.map(Some))
         }
         (Write::New { files, approved, .. }, Ready::New(readied)) => {

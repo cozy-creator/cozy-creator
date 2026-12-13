@@ -1129,7 +1129,7 @@ pub(crate) fn files_in(value: &Value, folder: &Folder, lock: &Lock, clips: &Hash
 }
 
 /// The share of `picture`'s pixels that are fully transparent; none if it can't be read.
-fn transparent_share(ffmpeg: &Path, picture: &Path) -> f64 {
+pub(crate) fn transparent_share(ffmpeg: &Path, picture: &Path) -> f64 {
     let read = Media::new(ffmpeg)
         .args(["-v", "error", "-filter_threads", "1", "-threads", "1"])
         .input(picture)

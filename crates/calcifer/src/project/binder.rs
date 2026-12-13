@@ -32,6 +32,7 @@ pub(crate) struct Cut {
 }
 
 /// One box's call, as it's asked for.
+#[derive(Clone, Copy)]
 pub(crate) struct Call<'a> {
     /// Who asks: the box, or `cozy run`'s run.
     pub name: &'a str,
@@ -57,6 +58,16 @@ pub(crate) struct Call<'a> {
     pub pickup: Option<&'a Pickup>,
     /// A direct run's own named files, which its prompts' mentions read after the project's boxes.
     pub inline: &'a [Inline],
+    /// When true, `Binder::prompt` prefers a cached `"cleaned"` image file for non-`environment` image references.
+    pub prefer_cleaned: bool,
+}
+
+/// An image asset version referenced in a prompt field that is eligible for automatic `.cleaned` background removal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CleanCandidate {
+    pub asset_name: String,
+    pub version: u32,
+    pub sha256: String,
 }
 
 /// A file a direct run names in its own `references` (`[{name, image|video|audio}]`): `<name>` in its prompts sends it, as a
@@ -95,6 +106,7 @@ struct Named {
     metadata: Map<String, Value>,
     made_by: String,
     own: bool,
+    asset_type: Option<String>,
 }
 
 /// A box's description, as every reader gets it: descriptions are off for now (cl-900, tools §9). What's stored stays in project.db.
@@ -181,10 +193,107 @@ pub(crate) fn foreseen(call: &Call) -> Map<String, Value> {
     payload
 }
 
+/// Unique prompt-referenced image asset versions in `call` that do not yet have a `"cleaned"` file
+/// and are eligible for automatic BiRefNet background removal (skips `environment` assets, explicit
+/// `<name.part>` mentions, `<name:span>` cuts, and non-prompt slots such as `first_frame` / `last_frame`).
+pub(crate) fn cleanable_refs(call: &Call) -> Vec<CleanCandidate> {
+    let binder = Binder { call, bound: Bound::default(), nothing: vec![], unturned: vec![], foreseen: false };
+    let mut out = vec![];
+    let mut seen = BTreeSet::new();
+    for field in &call.callable.request.fields {
+        let Some(value) = call.fields.get(&field.name) else { continue };
+        binder.collect_cleanable(&field.ty, value, &mut seen, &mut out);
+    }
+    out
+}
+
 impl Binder<'_> {
     fn record_cut_slot(&mut self, ptr: &str, value: &str) {
         if value.starts_with(CUT) {
             self.bound.cut_slots.push(ptr.to_owned());
+        }
+    }
+
+    fn collect_cleanable(
+        &self,
+        ty: &Type,
+        value: &Value,
+        seen: &mut BTreeSet<(String, u32, String)>,
+        out: &mut Vec<CleanCandidate>,
+    ) {
+        if value.is_null() {
+            return;
+        }
+        match (ty.plain(), value) {
+            (Type::Prompt(kinds), Value::String(text)) => {
+                if !kinds.iter().any(|k| k == "image" || k == "file") {
+                    return;
+                }
+                for inner in mentions(text) {
+                    if self.tag(inner) {
+                        continue;
+                    }
+                    let Some(mention) = self.mention_of(inner) else { continue };
+                    if mention.part.is_some() || mention.span.is_some() {
+                        continue;
+                    }
+                    let Some(j) = self.box_of(&mention) else { continue };
+                    let asset = &self.call.doc.assets[j];
+                    if asset.text.is_some() || asset.asset_type.as_deref() == Some("environment") {
+                        continue;
+                    }
+                    let (files, number) = match mention.version {
+                        Some(number) => match self.call.doc.version_files(j, number, self.call.lock) {
+                            Some(files) => (files, Some(number)),
+                            None => continue,
+                        },
+                        None => match self.call.stand[j].files.as_ref().filter(|files| !files.is_empty()) {
+                            Some(files) => (files.clone(), self.call.stand[j].version()),
+                            None => match self.call.lock.asset(&asset.name).and_then(|held| held.versions.last()) {
+                                Some(newest) => (newest.files.clone(), Some(newest.number)),
+                                None => continue,
+                            },
+                        },
+                    };
+                    let Some(version) = number else { continue };
+                    let files: Files = files.into_iter().filter(|(_, sha256)| !self.call.gone.contains(sha256)).collect();
+                    if files.is_empty() || files.contains_key("cleaned") {
+                        continue;
+                    }
+                    let Some(main) = folder::main_of(&files).cloned() else { continue };
+                    let role = files.iter().find(|(_, sha256)| **sha256 == main).map(|(role, _)| role.as_str()).unwrap_or_default();
+                    let kind = MEDIA
+                        .iter()
+                        .copied()
+                        .find(|media| *media == role)
+                        .or_else(|| self.call.lock.files.get(&main).and_then(folder::File::media))
+                        .unwrap_or(role);
+                    if kind != "image" {
+                        continue;
+                    }
+                    let key = (name_key(&asset.name), version, main.clone());
+                    if seen.insert(key) {
+                        out.push(CleanCandidate {
+                            asset_name: asset.name.clone(),
+                            version,
+                            sha256: main,
+                        });
+                    }
+                }
+            }
+            (Type::List(item), Value::Array(rows)) => {
+                for row in rows {
+                    self.collect_cleanable(item, row, seen, out);
+                }
+            }
+            (Type::Struct(members), Value::Object(written)) => {
+                for (key, val) in written {
+                    if let Some(field) = members.fields.iter().find(|field| field.name == *key) {
+                        self.collect_cleanable(&field.ty, val, seen, out);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -390,7 +499,11 @@ impl Binder<'_> {
             }
             let Some(named) = self.named(&mention).flatten() else {
                 if self.foreseen && keys.insert(inner.to_owned()) {
-                    references.push(json!({"key": inner, "type": kind, "file": "", "description": OFF}));
+                    let mut reference = json!({"key": inner, "type": kind, "file": "", "description": OFF});
+                    if let Some(asset_type) = self.box_of(&mention).and_then(|j| self.call.doc.assets[j].asset_type.as_ref()) {
+                        reference["asset_type"] = json!(asset_type);
+                    }
+                    references.push(reference);
                 }
                 said.push(self.no_file(at, inner));
                 return Some(mention.name.to_owned());
@@ -409,8 +522,22 @@ impl Binder<'_> {
             }
             if keys.insert(named.key.clone()) {
                 let idx = references.len();
-                self.record_cut_slot(&format!("{ptr}/references/{idx}/file"), &named.file);
-                let mut reference = json!({"key": named.key, "type": named.kind, "file": named.file, "description": OFF});
+                let file = if self.call.prefer_cleaned
+                    && named.kind == "image"
+                    && mention.part.is_none()
+                    && mention.span.is_none()
+                    && named.asset_type.as_deref() != Some("environment")
+                    && let Some(cleaned) = named.files.get("cleaned").filter(|sha| !self.call.gone.contains(*sha))
+                {
+                    cleaned.as_str()
+                } else {
+                    named.file.as_str()
+                };
+                self.record_cut_slot(&format!("{ptr}/references/{idx}/file"), file);
+                let mut reference = json!({"key": named.key, "type": named.kind, "file": file, "description": OFF});
+                if let Some(asset_type) = &named.asset_type {
+                    reference["asset_type"] = json!(asset_type);
+                }
                 if !named.metadata.is_empty() {
                     reference["metadata"] = Value::Object(named.metadata.clone());
                 }
@@ -530,7 +657,8 @@ impl Binder<'_> {
         let version = number.and_then(|number| lock.asset(&asset.name)?.version(number));
         let made_by = version.and_then(|version| version.tool.clone()).unwrap_or_default();
         let metadata = version.map(|version| version.metadata_of(&file)).unwrap_or_default();
-        Some(Some(Named { key: mention.spelled(&asset.name), kind, file, files, metadata, made_by, own: Some(j) == self.call.own }))
+        let asset_type = asset.asset_type.clone();
+        Some(Some(Named { key: mention.spelled(&asset.name), kind, file, files, metadata, made_by, own: Some(j) == self.call.own, asset_type }))
     }
 
     /// The run's own reference `mention` names, whole: no version, part or range of it.
@@ -540,7 +668,7 @@ impl Binder<'_> {
         }
         let own = self.call.inline.iter().find(|inline| name_key(&inline.name) == name_key(mention.name))?;
         let files = Files::from([(own.kind.clone(), own.file.clone())]);
-        Some(Named { key: own.name.clone(), kind: own.kind.clone(), file: own.file.clone(), files, metadata: Map::new(), made_by: String::new(), own: false })
+        Some(Named { key: own.name.clone(), kind: own.kind.clone(), file: own.file.clone(), files, metadata: Map::new(), made_by: String::new(), own: false, asset_type: None })
     }
 
     /// Frames `from` to `to` of a video, to be cut: past its end, to its end.
@@ -661,8 +789,8 @@ impl Binder<'_> {
                     [file] if kind != "file" && file.media().is_some_and(|media| media != kind) => {
                         self.warn(format!("{}'s {at} takes {}, but {text} is {}, so Cozy left it empty.", self.call.name, a(kind), a(file.media().unwrap_or_default())));
                     }
-                    [file] => found.push(Named { key: String::new(), kind: file.media().unwrap_or(kind).to_owned(), file: file.sha256.clone(), files: Files::new(), metadata: Map::new(), made_by: String::new(), own: false }),
-                    _ => found.push(Named { key: String::new(), kind: kind.to_owned(), file: text.to_owned(), files: Files::new(), metadata: Map::new(), made_by: String::new(), own: false }),
+                    [file] => found.push(Named { key: String::new(), kind: file.media().unwrap_or(kind).to_owned(), file: file.sha256.clone(), files: Files::new(), metadata: Map::new(), made_by: String::new(), own: false, asset_type: None }),
+                    _ => found.push(Named { key: String::new(), kind: kind.to_owned(), file: text.to_owned(), files: Files::new(), metadata: Map::new(), made_by: String::new(), own: false, asset_type: None }),
                 }
                 continue;
             }
@@ -677,7 +805,7 @@ impl Binder<'_> {
                     continue;
                 }
                 match self.named(&mention).flatten() {
-                    None if self.foreseen => found.push(Named { key: inner.to_owned(), kind: held, file: String::new(), files: Files::new(), metadata: Map::new(), made_by: String::new(), own: false }),
+                    None if self.foreseen => found.push(Named { key: inner.to_owned(), kind: held, file: String::new(), files: Files::new(), metadata: Map::new(), made_by: String::new(), own: false, asset_type: None }),
                     None => self.warn(format!("{}'s {at}: <{inner}> has no file on this computer, so Cozy left it empty.", self.call.name)),
                     Some(named) if kind != "file" && named.kind != kind => {
                         let why = self.unusable(&[kind], &named.kind).unwrap_or_default();
@@ -1036,6 +1164,7 @@ mod tests {
             metadata: meta,
             made_by: String::new(),
             own: false,
+            asset_type: None,
         };
         (Binder { call, bound: Bound::default(), nothing: vec![], unturned: vec![], foreseen: false }, named)
     }
@@ -1084,6 +1213,7 @@ mod tests {
             gone: &gone,
             pickup: None,
             inline: &[],
+            prefer_cleaned: false,
         };
 
         // Start within EVEN * degrees / frames of 360° must wrap start to 0.0 -> frames 0..4, not 0..48.
@@ -1117,6 +1247,7 @@ mod tests {
             gone: &gone,
             pickup: None,
             inline: &[],
+            prefer_cleaned: false,
         };
 
         let (mut binder, named) = orbit_binder(&call, false);
@@ -1218,6 +1349,7 @@ mod tests {
             gone: &gone,
             pickup: None,
             inline: &[],
+            prefer_cleaned: false,
         };
         let mut bound = bind(&call).unwrap();
         assert_eq!(bound.cuts.len(), 1);
@@ -1228,5 +1360,188 @@ mod tests {
         assert_eq!(payload["prompt"]["references"][0]["file"], json!(digest));
         assert_eq!(payload["prompt"]["text"], json!("Keep literal cut:0 and reference <clip:0-24>"));
         assert_eq!(payload["caption"], json!("cut:0"));
+    }
+
+    #[test]
+    fn prefer_cleaned_substitutes_prompt_refs_only_for_eligible_assets_and_never_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let (hero_orig, hero_clean) = (sha('1'), sha('2'));
+        let (prop_orig, prop_clean) = (sha('3'), sha('4'));
+        let (env_orig, env_clean) = (sha('5'), sha('6'));
+        let (untagged_orig, untagged_clean) = (sha('7'), sha('8'));
+        let uncleaned_orig = sha('9');
+
+        let mut lock = Lock::default();
+        for (digest, ext) in [
+            (&hero_orig, "png"),
+            (&hero_clean, "webp"),
+            (&prop_orig, "png"),
+            (&prop_clean, "webp"),
+            (&env_orig, "png"),
+            (&env_clean, "webp"),
+            (&untagged_orig, "png"),
+            (&untagged_clean, "webp"),
+            (&uncleaned_orig, "png"),
+        ] {
+            lock.files.insert(
+                digest.clone(),
+                folder::File {
+                    sha256: digest.clone(),
+                    path: format!("files/{}.{ext}", digest.trim_start_matches("sha256:")),
+                    here: true,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut written = Written::default();
+        written.boxes.push(Boxed {
+            id: "hero-id".into(),
+            name: "hero".into(),
+            fields: vec![("node_kind".into(), json!("image")), ("asset_type".into(), json!("character"))],
+            at: None,
+        });
+        written.boxes.push(Boxed {
+            id: "sword-id".into(),
+            name: "sword".into(),
+            fields: vec![("node_kind".into(), json!("image")), ("asset_type".into(), json!("prop"))],
+            at: None,
+        });
+        written.boxes.push(Boxed {
+            id: "coast-id".into(),
+            name: "coast".into(),
+            fields: vec![("node_kind".into(), json!("image")), ("asset_type".into(), json!("environment"))],
+            at: None,
+        });
+        written.boxes.push(Boxed {
+            id: "misc-id".into(),
+            name: "misc".into(),
+            fields: vec![("node_kind".into(), json!("image"))],
+            at: None,
+        });
+        written.boxes.push(Boxed {
+            id: "raw-id".into(),
+            name: "raw".into(),
+            fields: vec![("node_kind".into(), json!("image")), ("asset_type".into(), json!("character"))],
+            at: None,
+        });
+
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let stand = vec![
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), hero_orig.clone()), ("cleaned".into(), hero_clean.clone())])),
+                inputs: None,
+                reads: vec![],
+            },
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), prop_orig.clone()), ("cleaned".into(), prop_clean.clone())])),
+                inputs: None,
+                reads: vec![],
+            },
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), env_orig.clone()), ("cleaned".into(), env_clean.clone())])),
+                inputs: None,
+                reads: vec![],
+            },
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), untagged_orig.clone()), ("cleaned".into(), untagged_clean.clone())])),
+                inputs: None,
+                reads: vec![],
+            },
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), uncleaned_orig.clone())])),
+                inputs: None,
+                reads: vec![],
+            },
+        ];
+
+        let callable: Callable = serde_json::from_value(json!({
+            "name": "generate",
+            "request": {
+                "fields": [
+                    {"name": "summary", "type": {"prompt": ["image"]}, "wire": "required"},
+                    {"name": "beats", "type": {"list": {"fields": [
+                        {"name": "description", "type": {"prompt": ["image"]}, "wire": "required"}
+                    ]}}, "wire": "optional"},
+                    {"name": "first_frame", "type": {"asset": "image"}, "wire": "optional"},
+                    {"name": "last_frame", "type": {"asset": "image"}, "wire": "optional"}
+                ]
+            }
+        }))
+        .unwrap();
+
+        let mut fields = Map::new();
+        fields.insert("summary".into(), json!("<hero> holds <sword> on <coast> beside <misc> and <hero.image>"));
+        fields.insert("beats".into(), json!([{"description": "<raw> runs past <coast> and <hero.image>"}]));
+        fields.insert("first_frame".into(), json!("<hero>"));
+        fields.insert("last_frame".into(), json!("<sword>"));
+
+        let gone = BTreeSet::new();
+        let call_cleaned = Call {
+            name: "shot",
+            tool: "minimax-h3/generate",
+            package: "_/minimax-h3",
+            title: "MiniMax H3",
+            callable: &callable,
+            fields: &fields,
+            reserved: &[],
+            doc: &doc,
+            own: None,
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            prefer_cleaned: true,
+        };
+
+        let bound = bind(&call_cleaned).unwrap();
+        let refs = bound.payload["summary"]["references"].as_array().unwrap();
+        let ref_of = |key: &str| refs.iter().find(|r| r["key"] == json!(key)).unwrap();
+
+        // character, prop, and untagged prompt mentions substitute `.cleaned`
+        assert_eq!(ref_of("hero")["file"], json!(hero_clean));
+        assert_eq!(ref_of("hero")["asset_type"], json!("character"));
+        assert_eq!(ref_of("sword")["file"], json!(prop_clean));
+        assert_eq!(ref_of("sword")["asset_type"], json!("prop"));
+        assert_eq!(ref_of("misc")["file"], json!(untagged_clean));
+        assert!(ref_of("misc").get("asset_type").is_none(), "untagged boxes must omit asset_type");
+
+        // environment and explicit `<hero.image>` keep original file
+        assert_eq!(ref_of("coast")["file"], json!(env_orig));
+        assert_eq!(ref_of("coast")["asset_type"], json!("environment"));
+        assert_eq!(ref_of("hero.image")["file"], json!(hero_orig));
+
+        // first_frame and last_frame slots ALWAYS keep original full frames
+        assert_eq!(bound.payload["first_frame"], json!(hero_orig));
+        assert_eq!(bound.payload["last_frame"], json!(prop_orig));
+
+        // cleanable_refs returns ONLY uncleaned non-environment prompt refs (not cached ones, not environment, not slots, not explicit parts)
+        let candidates = cleanable_refs(&call_cleaned);
+        assert_eq!(
+            candidates,
+            vec![CleanCandidate { asset_name: "raw".into(), version: 1, sha256: uncleaned_orig.clone() }]
+        );
+
+        // When `.cleaned` is in `gone`, binder falls back to original file
+        let gone_clean = BTreeSet::from([hero_clean.clone()]);
+        let call_gone = Call { gone: &gone_clean, ..call_cleaned };
+        let bound_gone = bind(&call_gone).unwrap();
+        let refs_gone = bound_gone.payload["summary"]["references"].as_array().unwrap();
+        assert_eq!(refs_gone.iter().find(|r| r["key"] == json!("hero")).unwrap()["file"], json!(hero_orig));
+
+        // When `prefer_cleaned: false`, original `"image"` is left untouched for all prompt refs
+        let call_plain = Call { prefer_cleaned: false, ..call_cleaned };
+        let bound_plain = bind(&call_plain).unwrap();
+        let refs_plain = bound_plain.payload["summary"]["references"].as_array().unwrap();
+        assert_eq!(refs_plain.iter().find(|r| r["key"] == json!("hero")).unwrap()["file"], json!(hero_orig));
+        assert_eq!(refs_plain.iter().find(|r| r["key"] == json!("sword")).unwrap()["file"], json!(prop_orig));
+        assert_eq!(refs_plain.iter().find(|r| r["key"] == json!("misc")).unwrap()["file"], json!(untagged_orig));
     }
 }

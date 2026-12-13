@@ -87,6 +87,7 @@ pub(super) struct NewReady {
 /// `asked` read as `create` reads it, its kind put in its fields.
 pub(super) async fn ready_new(api: &Arc<Api>, folder: &folder::Folder, asked: &mut NewAsset) -> Result<NewReady, Error> {
     let hint = format::node_kind(asked.fields.get(format::NODE_KIND))?.map(str::to_owned);
+    format::asset_type(asked.fields.get(format::ASSET_TYPE))?;
     if asked.kind.as_deref().is_some_and(|kind| !format::KINDS.contains(&kind) && kind != format::TEXT) {
         return Err(Error::new(Kind::Validation, "asset_kind", "A box's kind must be text, image, video or audio."));
     }
@@ -283,7 +284,7 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
                     let (fields, reserved, stand, title) = (doc.inputs_of(i), package.reserved(), &model.stand, package.title());
                     // A mention of nothing is said, as a render would refuse it, and the rest of the call stands.
                     let missing = doc.missing_inputs(i, &reserved, lock);
-                    let call = binder::Call { name: &asset.name, tool: &doc.target(i), package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &Default::default(), pickup: None, inline: &[] };
+                    let call = binder::Call { name: &asset.name, tool: &doc.target(i), package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &Default::default(), pickup: None, inline: &[], prefer_cleaned: super::prefers_cleaned_refs(&package.name, &function) };
                     let bound = binder::bind(&call)?;
                     let unused = bound.unused.iter().map(|unused| unused.line(&asset.name));
                     Ok::<_, Error>((bound.payload, missing.into_iter().chain(bound.warnings).chain(unused).collect::<Vec<String>>()))
@@ -374,6 +375,7 @@ pub(super) struct PatchReady {
 /// `asked` of box `name` read as `patch` reads it.
 pub(super) async fn ready_patch(api: &Arc<Api>, folder: &folder::Folder, name: &str, asked: &AssetPatch) -> Result<PatchReady, Error> {
     format::node_kind(asked.fields.get(format::NODE_KIND))?;
+    format::asset_type(asked.fields.get(format::ASSET_TYPE))?;
     let validated_tool = if ["models", "lora"].iter().any(|field| asked.fields.get(*field).is_some_and(|value| !value.is_null())) {
         let written = folder.written()?;
         let held = written.get(name).ok_or_else(|| own_lines(name))?;

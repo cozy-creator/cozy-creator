@@ -284,7 +284,7 @@ async fn typed_nodes_fixture() {
     let bound = super::super::binder::bind(&super::super::binder::Call {
         name: &original.name, tool: "fixture/image", package: "fixture", title: "Fixture", callable: &callable,
         fields: &authored, reserved: &[], doc: &doc, own: Some(source_at), lock: &lock,
-        stand: &doc.stand(&lock), gone: &BTreeSet::new(), pickup: None, inline: &[],
+        stand: &doc.stand(&lock), gone: &BTreeSet::new(), pickup: None, inline: &[], prefer_cleaned: false,
     }).unwrap();
     assert_eq!(authored.get("summary"), Some(&json!(source_prompt)));
     assert_eq!(bound.payload["summary"]["text"], json!(source_prompt));

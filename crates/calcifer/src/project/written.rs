@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     folder::prefix_of,
-    format::{NODE_KIND, SELECTED_VERSION, STARRED, TEXT, canonical, end_trimmed},
+    format::{ASSET_TYPE, NODE_KIND, SELECTED_VERSION, STARRED, TEXT, canonical, end_trimmed},
     graph::{mention, mention_moved, name_key},
 };
 
@@ -18,7 +18,7 @@ use super::{
 pub(super) const TOOL: &str = "tool";
 const SECTION: &str = "assets";
 /// What a box holds whatever its tool: the platform's words.
-const BOX: [&str; 9] = ["tool", "approved", "description", "models", "lora", "text", NODE_KIND, SELECTED_VERSION, STARRED];
+const BOX: [&str; 10] = ["tool", "approved", "description", "models", "lora", "text", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, STARRED];
 
 /// A project's boxes and what else it says, in order.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -133,6 +133,7 @@ impl Written {
     /// nothing after its last word, as everything reads it: the space a chip leaves to type on isn't words, and a `|` block can't hold it.
     pub(crate) fn set(&mut self, name: &str, fields: &Map<String, Value>) -> Result<Vec<String>, Error> {
         super::format::node_kind(fields.get(NODE_KIND))?;
+        super::format::asset_type(fields.get(ASSET_TYPE))?;
         super::format::selected_version(fields.get(SELECTED_VERSION))?;
         // An Edit's points count frames at its rate: a new rate moves them with it, whoever writes it (the page, PATCH, `cozy apply`).
         let held = self.get(name).filter(|_| fields.contains_key("fps"));
@@ -152,6 +153,11 @@ impl Written {
         let held = self.get_mut(name)?;
         for (field, mut value) in translated {
             if field == NODE_KIND && value.as_str() == Some("video_edit") { value = json!("video"); }
+            if field == ASSET_TYPE
+                && let Some(normalized) = super::format::asset_type(Some(&value))?
+            {
+                value = json!(normalized);
+            }
             end_trimmed(&mut value);
             if held.get(&field).map_or(value.is_null(), |now| canonical(now) == canonical(&value)) {
                 continue;
