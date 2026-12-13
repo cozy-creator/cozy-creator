@@ -156,23 +156,32 @@ test("canonicalToolId normalizes org, local, root namespace, and release suffixe
 })
 
 test("starterPromptFields populates verified starter templates for structured-template models only", () => {
-  // MiniMax H3 Shot
+  // MiniMax H3 Shot (official T2VA Case 1 from VIDEO_PROMPT_WRITING_GUIDE_base_en.md)
   const shot = starterPromptFields(h3ShotTool)
-  assert.equal(typeof shot.summary, "string")
-  assert.ok(shot.summary.length > 10)
+  assert.equal(shot.summary, undefined, "T2VA starter leaves summary empty per base guide §2.1")
   assert.ok(Array.isArray(shot.beats) && shot.beats.length === 1)
   assert.equal(shot.beats[0].duration, 15, "preserves schema beat duration default")
-  assert.ok(shot.beats[0].description.startsWith("[Shot 1] "))
-  assert.ok(shot.beats[0].description.includes("At 00:05.000,"))
-  assert.ok(shot.beats[0].description.includes("<d><English>"))
-  assert.equal(shot.soundscape, undefined, "does not override silent N/A default")
-  assert.equal(shot.music, undefined, "does not override silent N/A default")
+  assert.ok(shot.beats[0].description.startsWith("[Shot 1] Live-action, cinematic,"))
+  assert.ok(shot.beats[0].description.includes("pushes in with small amplitude at slow speed"))
+  assert.ok(shot.beats[0].description.includes("(S1)"))
+  assert.ok(shot.beats[0].description.includes("<d>[English] First batch of the morning.</d>"))
+  assert.equal(shot.beats[0].description.includes("<English>"), false, "must use [English], not <English>")
+  assert.ok(shot.beats[0].description.includes("[Shot 2] At 00:05.000, the camera cuts to"))
+  assert.equal(typeof shot.soundscape, "string")
+  assert.ok(shot.soundscape.includes("Wooden shutters"))
+  assert.equal(typeof shot.music, "string")
+  assert.ok(shot.music.includes("acoustic-guitar"))
 
-  // MiniMax H3 Edit
+  // MiniMax H3 Edit (official video-editing structure aligned with Cozy's plate-edit pipeline: no unbound <Video 1>)
   const edit = starterPromptFields(h3EditTool)
   assert.equal(typeof edit.summary, "string")
+  assert.ok(edit.summary.startsWith("[video editing] "))
+  assert.equal(edit.summary.includes("<Video 1>"), false, "plate travels via DiT guide_rows, not Qwen <Video 1>")
+  assert.equal(edit.summary.includes("audio reuse"), false, "no <Audio N> reference on blank edit box")
   assert.equal(edit.beats[0].duration, 15)
-  assert.ok(edit.beats[0].description.startsWith("[Shot 1] "))
+  assert.ok(edit.beats[0].description.startsWith("[Shot 1] Live-action, cinematic,"))
+  assert.equal(edit.beats[0].description.includes("<Video 1>"), false, "no dangling <Video 1> in beat starter")
+  assert.ok(edit.beats[0].description.includes("\nAt 00:05.000, "), "continuous change uses plain At MM:SS.mmm, without [Shot 2] cut")
 
   // Fibo 2.0 (valid structured JSON using canonical Bria keys)
   for (const id of ["fibo-2/image", "_/fibo-2/image@0.1.0"]) {
@@ -190,11 +199,12 @@ test("starterPromptFields populates verified starter templates for structured-te
   assert.equal(typeof hyParsed.perspective_view, "string")
   assert.equal(typeof hyParsed.visual_description_long, "string")
 
-  // MiniMax H3 Image (crisp starter prompt across root, org, and local prefixes)
+  // MiniMax H3 Image (official T2I guide structure: task/viewpoint/contact/light/no-text)
   for (const id of ["minimax-h3-image/generate", "_/minimax-h3-image/generate@0.1.0", "cozy/minimax-h3-image/generate", "local/minimax-h3-image/generate"]) {
     const h3Img = starterPromptFields(imagePromptTool(id, "MiniMax-H3-Image"))
     assert.equal(typeof h3Img.instructions, "string")
-    assert.ok(h3Img.instructions.length > 20)
+    assert.ok(h3Img.instructions.includes("naturalistic photograph"))
+    assert.ok(h3Img.instructions.includes("The image contains no text, letters, or numbers."))
   }
 
   // Plain natural-language models (including p-h3-image and SDXL) stay completely blank
@@ -212,15 +222,44 @@ test("starterPromptFields populates verified starter templates for structured-te
   ]) {
     assert.deepEqual(starterPromptFields(imagePromptTool(plainId)), {}, `${plainId} must stay blank`)
   }
+
+  // Mention-parser safety: no starter template may contain an unreserved `<name>` (including dotted/spanned
+  // forms like `<name.1>`, `<name.part>`, `<name:0-10>`, `<name:90deg>`) that Calcifer's `graph::mention`
+  // would flag as a missing project mention.
+  const h3Reserved = new Set(["d", "scenetrans", "cutoff"])
+  const collectStrings = (v) =>
+    typeof v === "string" ? [v] : Array.isArray(v) ? v.flatMap(collectStrings) : v && typeof v === "object" ? Object.values(v).flatMap(collectStrings) : []
+  for (const [label, fields, reserved] of [
+    ["minimax-h3/generate", shot, h3Reserved],
+    ["minimax-h3/edit", edit, h3Reserved],
+    ["minimax-h3-image/generate", starterPromptFields(imagePromptTool("minimax-h3-image/generate")), new Set()],
+    ["fibo-2/image", starterPromptFields(imagePromptTool("fibo-2/image")), new Set()],
+    ["hy-nomas/generate", starterPromptFields(hyNomasTool), new Set()],
+  ]) {
+    for (const s of collectStrings(fields)) {
+      for (const m of s.matchAll(/<([^<>\n]+)>/g)) {
+        const inner = m[1]
+        const nameMatch = inner.match(/^([\p{L}\p{N}_-]+)(?:[.:][^<>\s]*)?$/u)
+        if (nameMatch) {
+          assert.ok(reserved.has(nameMatch[1].toLowerCase()), `${label} starter contains unreserved Calcifer mention <${inner}>`)
+        }
+      }
+    }
+  }
 })
 
 test("promptPlaceholder returns multi-line template hints and preserves schema placeholders", () => {
-  assert.ok(promptPlaceholder("minimax-h3/generate", "summary")?.includes("Overall scene"))
+  assert.ok(promptPlaceholder("minimax-h3/generate", "summary")?.includes("[reference generation]"))
   assert.ok(promptPlaceholder("minimax-h3/generate", "beats.0.description")?.includes("[Shot 1]"))
-  assert.ok(promptPlaceholder("minimax-h3/generate", "beats.3.description")?.includes("<d><English>"))
-  assert.equal(promptPlaceholder("minimax-h3/generate", "soundscape", "N/A"), "N/A")
+  assert.ok(promptPlaceholder("minimax-h3/generate", "beats.3.description")?.includes("<d>[English]"))
+  assert.ok(promptPlaceholder("minimax-h3/generate", "soundscape", "N/A")?.includes("ambient sound"))
+  assert.ok(promptPlaceholder("minimax-h3/generate", "music", "N/A")?.includes("audience-only background music"))
+  const h3EditSummaryHint = promptPlaceholder("minimax-h3/edit", "summary")
+  assert.ok(h3EditSummaryHint?.includes("[video editing]") && !h3EditSummaryHint.includes("<Video 1>"))
+  const h3EditBeatHint = promptPlaceholder("minimax-h3/edit", "beats.0.description")
+  assert.ok(h3EditBeatHint?.includes("[Shot 1]") && h3EditBeatHint.includes("<d>[English]") && !h3EditBeatHint.includes("<Video 1>"))
   const h3ImgHint = promptPlaceholder("minimax-h3-image/generate", "instructions")
-  assert.ok(h3ImgHint?.includes("<name>") && h3ImgHint?.includes("<Subject 1>"))
+  assert.ok(h3ImgHint?.includes("<Subject 1>") && h3ImgHint.includes("The target image") && h3ImgHint.includes("quoted text"))
   assert.equal(h3ImgHint?.includes("subject_definitions:"), false, "minimax-h3-image must not suggest H3 video headers")
   assert.equal(promptPlaceholder("p-h3-image/generate", "instructions", null), undefined)
   assert.ok(promptPlaceholder("fibo-2/image", "instructions")?.includes('"short_description"'))
@@ -286,8 +325,10 @@ test("Placer.addTool pre-fills new blank template boxes without clobbering calle
     fields: { node_kind: "video" },
   }
   const blankStep = goingOn(blankVideo, blankVideo.fields, undefined, h3ShotTool)
-  assert.equal(typeof blankStep.fields.summary, "string")
-  assert.ok(blankStep.fields.beats[0].description.startsWith("[Shot 1] "))
+  assert.equal(blankStep.fields.summary, undefined, "T2VA starter keeps summary empty")
+  assert.ok(blankStep.fields.beats[0].description.startsWith("[Shot 1] Live-action, cinematic,"))
+  assert.equal(typeof blankStep.fields.soundscape, "string")
+  assert.equal(typeof blankStep.fields.music, "string")
 
   // 6. Swapping tools (`goingOn`) preserves user-written text in main prompt while filling empty secondary starter fields.
   const ltxTool = {
@@ -309,6 +350,8 @@ test("Placer.addTool pre-fills new blank template boxes without clobbering calle
   const swapStep = goingOn(authoredVideo, authoredVideo.fields, ltxTool, h3ShotTool)
   assert.equal(swapStep.row.fields.summary, "My custom dragon scene", "user prompt preserved on tool swap")
   assert.ok(swapStep.row.fields.beats[0].description.startsWith("[Shot 1] "), "empty beats populated on tool swap")
+  assert.equal(swapStep.row.fields.soundscape, undefined, "blank-only bakery soundscape must not leak into tool swaps")
+  assert.equal(swapStep.row.fields.music, undefined, "blank-only bakery music must not leak into tool swaps")
 
   // 7. Custom-duration or multi-beat empty beat arrays are NEVER clobbered by the 1-beat starter template.
   const customDurationVideo = {
@@ -366,5 +409,7 @@ test("CanvasStore.madeFrom applies starter templates to empty prompt fields with
   assert.equal(created.length, 1)
   assert.equal(created[0].fields.summary, "<hero>")
   assert.ok(created[0].fields.beats[0].description.startsWith("[Shot 1] "))
+  assert.equal(created[0].fields.soundscape, undefined, "blank-only bakery soundscape must not leak into madeFrom drops")
+  assert.equal(created[0].fields.music, undefined, "blank-only bakery music must not leak into madeFrom drops")
   store.retire()
 })

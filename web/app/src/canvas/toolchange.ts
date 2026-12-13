@@ -92,7 +92,7 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
   if (!asset.tool && !holdsPictures(asset)) {
     // Its words are the prompt.
     const words = wordsTo(fields, undefined, tool)
-    const starters = emptyStarterPromptFields(tool, { ...fields, ...initial, ...words })
+    const starters = emptyStarterPromptFields(tool, { ...fields, ...initial, ...words }, Object.keys(words).length === 0)
     const sentFields = { ...initial, ...starters, ...words, node_kind: tool.makes }
     back.fields = { ...back.fields, ...Object.fromEntries(Object.keys({ ...starters, ...words }).map((field) => [field, fields[field] ?? null])) }
     const shown = Object.fromEntries(Object.entries({ ...fields, ...sentFields }).filter(([, value]) => value !== null))

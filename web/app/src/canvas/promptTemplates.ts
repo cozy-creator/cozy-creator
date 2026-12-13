@@ -7,66 +7,95 @@ import type { Row } from "./text"
  * prompt templates. Plain natural-language models (SDXL, FLUX, Qwen-Image, P-H3-Image,
  * LTX-2.5, etc.) intentionally stay empty.
  *
- * Every syntax element here is verified against `crates/cozy-runtime/src/*_app.rs`,
- * `crates/models`, and `crates/api/builtins/*.json`, and avoids unreserved `<name>`
- * tokens that Calcifer would flag as missing project mentions.
+ * MiniMax-H3 templates follow the official guides verbatim:
+ * - T2VA / I2VA / FL2VA / L2VA: `MiniMaxAI/MiniMax-H3/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md`
+ * - Full-Reference & Video Editing: `MiniMaxAI/MiniMax-H3/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md`
+ * - Image T2I & Reference Editing: `MiniMax-AI/MiniMax-H3-Image/skills/h3-image-prompt-writing/references/{t2i-en.txt,edit-en.txt}`
+ *
+ * Every syntax element is also checked against Calcifer's mention parser (`crates/calcifer/src/project/graph.rs`
+ * and `crates/api/builtins/*.json` `reserved` tags) so starters never trigger spurious missing-mention warnings.
  */
 interface PromptTemplateSpec {
   /** Concise editable example pre-filled only when creating a brand-new blank box. */
   starter?: Record<string, string | Row[]>
+  /** Starter keys populated ONLY on a brand-new blank box (never injected into tool swaps, existing media, or `madeFrom` drops). */
+  blankOnly?: readonly string[]
   /** Multi-line placeholder shown when a prompt field is cleared; keyed by normalized place (`beats.description`). */
   placeholders: Record<string, string>
 }
 
 const PROMPT_TEMPLATES: Record<string, PromptTemplateSpec> = {
   "minimax-h3/generate": {
+    // Official T2VA Case 1 from `VIDEO_PROMPT_WRITING_GUIDE_base_en.md` (§2.1, §2.2, §4.1–4.7, §5):
+    // T2VA has no `summary` header and opens with `[Shot 1]` style + composition, natural camera
+    // motion (type + amplitude + speed), speaker `(S1)` + `<d>[Language] ...</d>`, `[Shot 2] At MM:SS.mmm,`,
+    // plus `soundscape` (`overall_soundscape`) and `music` (`non_diegetic_music`).
     starter: {
-      summary: "A sunlit harbor pier at golden hour, 35mm film, warm cinematic grade.",
       beats: [
         {
           description: [
-            "[Shot 1] Medium shot of a sailor coiling rope on the pier as the camera slowly pushes in.",
-            "At 00:05.000, she looks up and says, <d><English>The tide is turning.<d>",
+            "[Shot 1] Live-action, cinematic, a medium-wide shot frames a baker opening the shutters of a small street bakery before sunrise. The camera pushes in with small amplitude at slow speed as the middle-aged baker with a calm, slightly raspy voice (S1) places a fresh loaf on the wooden counter and says: <d>[English] First batch of the morning.</d>",
+            "[Shot 2] At 00:05.000, the camera cuts to a close-up of steam rising from the sliced bread while the baker's final words carry over from the previous shot.",
           ].join("\n"),
         },
       ],
+      soundscape:
+        "Wooden shutters scrape open over a quiet street as trays clink softly inside the bakery. The doorbell rings once, followed by light footsteps and the crisp sound of bread being sliced.",
+      music:
+        "A soft acoustic-guitar pattern at a moderate tempo, joined by sparse upright-bass notes and a gentle fade at the end.",
     },
+    blankOnly: ["soundscape", "music"],
     placeholders: {
-      summary: "Overall scene, style, and references shared across the shot (keep camera moves inside beats).",
+      summary:
+        "Optional (for multi-beat or full-reference shots): [reference generation] Summarize the target video and the role of each mentioned <asset>. Keep camera moves inside beats.",
       "beats.description": [
-        "[Shot 1] Describe camera, subject, and action.",
-        "At 00:05.000, timed beat or <d><English>spoken dialogue<d>",
+        "[Shot 1] Style, initial composition, subjects, action, and camera motion (e.g. pushes in with small amplitude at slow speed). Speaker (S1) says: <d>[English] verbatim dialogue.</d>",
+        "[Shot 2] At 00:05.000, the camera cuts to ... (use <scenetrans> across cuts, <cutoff> if truncated, \"quoted text\" for visible signs)",
       ].join("\n"),
+      soundscape:
+        "1–4 sentences of ambient sound, physical action sounds, and non-verbal human sounds across the video (no dialogue or music; leave blank for N/A).",
+      music:
+        "1–3 sentences of audience-only background music: instrumentation, tempo, rhythm, and dynamics (no abstract mood words; leave blank for N/A).",
     },
   },
   "minimax-h3/edit": {
+    // Official Video Editing structure from `VIDEO_PROMPT_WRITING_GUIDE_ref_en.md` (§3, §5) and
+    // Cozy's plate-edit pipeline (`plates.rs` / `minimax_h3_app.rs`, where the guide `plate` travels
+    // via DiT `guide_rows` rather than Qwen3-VL `<Video 1>`): avoid unbound `<Video 1>` labels,
+    // keep `[video editing]` truthful, and use plain `At MM:SS.mmm,` for continuous timed changes.
     starter: {
-      summary: "Transform the lighting to moody twilight rain while preserving the guide camera motion.",
+      summary:
+        "[video editing] Replace the daylight exterior with steady twilight rain and warm streetlamp reflections while preserving the subject's motion, framing, and camera movement.",
       beats: [
         {
           description: [
-            "[Shot 1] Rain streaks across the frame and wet reflections shimmer on the ground.",
-            "At 00:05.000, warm streetlamps flicker on in the background.",
+            "[Shot 1] Live-action, cinematic, cool twilight ambient light and steady falling rain replace the original daylight while preserving the subject's performance, framing, and camera movement. Raindrops streak across the frame and shimmer on the wet pavement as warm streetlamps reflect in the puddles.",
+            "At 00:05.000, wind blows mist through the lamp glow and wet surfaces darken as the rain intensifies.",
           ].join("\n"),
         },
       ],
     },
     placeholders: {
-      summary: "Overall edit goal across the plate (mention reference assets as <name>).",
+      summary:
+        "[video editing] Summarize what changes over the guide plate, what stays preserved, and any mentioned <asset> references.",
       "beats.description": [
-        "[Shot 1] Describe what changes in this beat over the guide plate.",
-        "At 00:05.000, timed change or <d><English>dialogue<d>",
+        "[Shot 1] Describe visual style, visible changes over the plate, preserved elements, and synchronized sound.",
+        "At 00:05.000, continuous timed change (or [Shot 2] At 00:05.000, the shot cuts to ...; speaker (S1) says: <d>[English] verbatim dialogue.</d>)",
       ].join("\n"),
     },
   },
   "minimax-h3-image/generate": {
+    // Official T2I structure from `MiniMax-AI/MiniMax-H3-Image/skills/h3-image-prompt-writing/references/t2i-en.txt`:
+    // Task/medium before style -> layout & viewpoint -> concrete physical state/contact -> visible light/materials -> explicit text or no-text statement.
     starter: {
       instructions:
-        "Editorial portrait in warm golden-hour window light, crisp 35mm film grain, shallow depth of field.",
+        "A naturalistic photograph of a woman potter seated at a pottery wheel in a sunlit workshop, viewed from her left side at hand level. A medium composition frames her profile, shoulders, forearms, hands, and the complete bowl centered on the wheel head. She leans slightly forward and looks down as her left hand supports the outer wall while the fingertips of her right hand shape the inner rim, wet slip catching fine concentric ridges in the clay. Soft sunlight enters from a side window, highlighting the moisture on the clay and casting gentle shadows beneath her wrists, while a worn wooden workbench and shelves recede out of focus behind her. Warm earth tones, natural skin texture, and subtle workshop wear. The image contains no text, letters, or numbers.",
     },
     placeholders: {
-      instructions:
-        "Describe the image, or mention canvas images with <name> (e.g. \"A warm portrait of <hero> in rain\"; with Prompt upsampling off, name subjects inline like <Subject 1>).",
+      instructions: [
+        "T2I: State what the image is, layout/viewpoint, subjects and physical action, then concrete materials, lighting, and exact \"quoted text\" (or \"The image contains no text, letters, or numbers.\").",
+        "Edit with <asset> references: Define each <Subject 1> from <asset>, start with \"The target image...\", state what is fully/partially preserved, then describe the changed details.",
+      ].join("\n"),
     },
   },
   "fibo-2/image": {
@@ -176,11 +205,20 @@ export function starterPromptFields(tool: Tool): Record<string, unknown> {
   return out
 }
 
-/** Starter prompt fields filtered to only those keys currently empty in `existing`. */
-export function emptyStarterPromptFields(tool: Tool, existing: Record<string, unknown>): Record<string, unknown> {
+/** Starter prompt fields filtered to only those keys currently empty in `existing`.
+ *  `blankOnly` keys (such as below-the-fold `soundscape`/`music` examples) are included only when
+ *  `includeBlankOnly` is true (brand-new blank boxes), never on tool swaps or `madeFrom` drops. */
+export function emptyStarterPromptFields(
+  tool: Tool,
+  existing: Record<string, unknown>,
+  includeBlankOnly = false,
+): Record<string, unknown> {
+  const spec = PROMPT_TEMPLATES[canonicalToolId(tool.id)]
+  const blankOnly = includeBlankOnly ? null : new Set(spec?.blankOnly ?? [])
   const starters = starterPromptFields(tool)
   const out: Record<string, unknown> = {}
   for (const [key, value] of Object.entries(starters)) {
+    if (blankOnly?.has(key)) continue
     const schemaField = tool.fields.find((field) => field.field === key)
     if (isEmptyPromptFieldValue(existing[key], schemaField)) out[key] = value
   }
