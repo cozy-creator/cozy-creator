@@ -1149,6 +1149,11 @@ pub(crate) fn run_qwen_image_2_real_gpu_pipeline<W: Write + Send>(
         }
     };
 
+    // Register the active engine while held out of `warm_cache` so `ensure_vram_for_llm_load` and
+    // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
+    let _incoming_engine_guard =
+        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
+
     let res = execute_qwen_image_2_with_pipeline(
         request_id,
         &mut warm.pipeline,

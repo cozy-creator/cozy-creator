@@ -1147,6 +1147,12 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
         warm.vae_bridge.set_encoder(encoder);
     }
 
+    // Register the active engine (including freshly built cold runners) while held out of
+    // `warm_cache` so `ensure_vram_for_llm_load` and `LlmClientCheckout::drop` account for its
+    // live VRAM across `cozy-llama` calls.
+    let _incoming_engine_guard = llm_cache
+        .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(warm.pipeline.engine())));
+
     let res = execute_minimax_h3_image_with_components(
         request_id,
         req,

@@ -2840,6 +2840,23 @@ pub struct SharedLlmClientCache {
     pub(crate) pre_llm_vram_host: Arc<Mutex<Option<Arc<dyn PreLlmVramHost>>>>,
 }
 
+/// RAII guard returned by [`SharedLlmClientCache::register_incoming_engine_scoped`] that removes
+/// the registered [`strassen::engine::Engine`] from `incoming_engines` on drop when this guard
+/// performed the insertion.
+pub struct IncomingEngineGuard {
+    cache: SharedLlmClientCache,
+    engine: Arc<strassen::engine::Engine>,
+    inserted: bool,
+}
+
+impl Drop for IncomingEngineGuard {
+    fn drop(&mut self) {
+        if self.inserted {
+            self.cache.unregister_incoming_engine(&self.engine);
+        }
+    }
+}
+
 impl Default for SharedLlmClientCache {
     fn default() -> Self {
         Self::new()
@@ -2913,7 +2930,9 @@ impl SharedLlmClientCache {
     /// Register an additional live incoming `Engine` (e.g. constructed lazily on a cold invoke
     /// after `relieve_vram_pressure_for_invoke` ran) so `LlmClientCheckout::drop` and
     /// `ensure_vram_for_llm_load` accurately account for its resident VMM + ephemeral VRAM.
-    pub fn register_incoming_engine(&self, engine: Arc<strassen::engine::Engine>) {
+    ///
+    /// Returns `true` if `engine` was newly inserted, or `false` if it was already registered.
+    pub fn register_incoming_engine(&self, engine: Arc<strassen::engine::Engine>) -> bool {
         let mut guard = self
             .incoming_engines
             .lock()
@@ -2930,7 +2949,52 @@ impl SharedLlmClientCache {
         });
         if !already_present {
             guard.push(Arc::downgrade(&engine));
+            return true;
         }
+        false
+    }
+
+    /// Unregister a previously registered incoming `Engine` by pointer identity and prune dead
+    /// weak handles.
+    pub fn unregister_incoming_engine(&self, engine: &Arc<strassen::engine::Engine>) {
+        let mut guard = self
+            .incoming_engines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|weak| {
+            let Some(existing) = weak.upgrade() else {
+                return false;
+            };
+            !Arc::ptr_eq(&existing, engine)
+        });
+    }
+
+    /// Register `engine` for the lifetime of the returned RAII [`IncomingEngineGuard`].
+    ///
+    /// If `engine` was newly inserted by this call, dropping the guard automatically unregisters
+    /// it; if an outer scope (such as `PostTeHeadroomGuard`) already registered it, that outer
+    /// scope retains cleanup ownership.
+    #[must_use = "keep the IncomingEngineGuard alive across cozy-llama calls"]
+    pub fn register_incoming_engine_scoped(
+        &self,
+        engine: Arc<strassen::engine::Engine>,
+    ) -> IncomingEngineGuard {
+        let inserted = self.register_incoming_engine(Arc::clone(&engine));
+        IncomingEngineGuard {
+            cache: self.clone(),
+            engine,
+            inserted,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn incoming_engine_count(&self) -> usize {
+        let mut guard = self
+            .incoming_engines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|weak| weak.upgrade().is_some());
+        guard.len()
     }
 
     /// Return `true` when the cached `cozy-llama` client currently holds a GPU-loaded text encoder
@@ -5648,17 +5712,6 @@ pub fn resolve_ideogram46_magic_prompt_caption(
             "Ideogram 4.6 Magic Prompt requires a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`)"
         )));
     }
-    let run_generate = |query: &LlmGenerateQuery| -> Result<String> {
-        match client_cache {
-            Some(slot) => slot.with_checked_out_for(&eff, |c| {
-                CozyLlamaClient::generate_caption_reusing(c, &eff, query)
-            }),
-            None => {
-                let mut client = CozyLlamaClient::connect(&eff)?;
-                client.generate_caption(query)
-            }
-        }
-    };
 
     if !ref_images.is_empty() {
         let mut ref_sizes = Vec::with_capacity(ref_images.len());
@@ -5682,21 +5735,49 @@ pub fn resolve_ideogram46_magic_prompt_caption(
             &ref_sizes,
         )?;
         let query = LlmGenerateQuery::ideogram46_magic_prompt(chat_prompt, llm_imgs, seed);
-        let raw_edit = run_generate(&query)?;
+        let raw_edit = match client_cache {
+            Some(slot) => slot.with_checked_out_for(&eff, |c| {
+                CozyLlamaClient::generate_caption_reusing(c, &eff, &query)
+            }),
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.generate_caption(&query)
+            }
+        }?;
         return ideogram_4_6::parse_magic_prompt_instruction_caption(&raw_edit);
     }
 
     let ar = ideogram_4_6::lowest_terms_aspect_ratio(width, height)?;
     let brief_prompt = ideogram_4_6::format_magic_prompt_t2i_chat(&systems.t2i_brief, &ar, prompt);
     let brief_query = LlmGenerateQuery::ideogram46_magic_prompt(brief_prompt, Vec::new(), seed);
-    let raw_brief = run_generate(&brief_query)?;
-    let brief = ideogram_4_6::parse_magic_prompt_brief(&raw_brief)?;
 
-    let caption_prompt =
-        ideogram_4_6::format_magic_prompt_t2i_chat(&systems.t2i_caption, &ar, &brief);
-    let caption_query = LlmGenerateQuery::ideogram46_magic_prompt(caption_prompt, Vec::new(), seed);
-    let raw_caption = run_generate(&caption_query)?;
-    ideogram_4_6::parse_magic_prompt_t2i_caption(&raw_caption)
+    // Keep a single `cozy-llama` client checkout across both T2I calls (`brief` -> `caption`) so
+    // the LoRA-baked Magic Prompt model is never unloaded and reloaded between step 1 and step 2
+    // under tight 24/32 GB GPU headroom.
+    let run_t2i = |run_call: &mut dyn FnMut(&LlmGenerateQuery) -> Result<String>| -> Result<String> {
+        let raw_brief = run_call(&brief_query)?;
+        let brief = ideogram_4_6::parse_magic_prompt_brief(&raw_brief)?;
+
+        let caption_prompt =
+            ideogram_4_6::format_magic_prompt_t2i_chat(&systems.t2i_caption, &ar, &brief);
+        let caption_query =
+            LlmGenerateQuery::ideogram46_magic_prompt(caption_prompt, Vec::new(), seed);
+        let raw_caption = run_call(&caption_query)?;
+        ideogram_4_6::parse_magic_prompt_t2i_caption(&raw_caption)
+    };
+
+    match client_cache {
+        Some(slot) => slot.with_checked_out_for(&eff, |c| {
+            let mut call =
+                |q: &LlmGenerateQuery| CozyLlamaClient::generate_caption_reusing(c, &eff, q);
+            run_t2i(&mut call)
+        }),
+        None => {
+            let mut client = CozyLlamaClient::connect(&eff)?;
+            let mut call = |q: &LlmGenerateQuery| client.generate_caption(q);
+            run_t2i(&mut call)
+        }
+    }
 }
 
 /// Resolve `anima` Qwen3-0.6B `FinalNorm` hidden states via `cozy-llama` or precomputed

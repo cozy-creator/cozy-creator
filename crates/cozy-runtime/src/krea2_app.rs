@@ -2037,6 +2037,11 @@ pub(crate) fn run_krea2_real_gpu_pipeline<W: Write + Send>(
     // (`arena_id` + scratch VA) so cached `StepGraph`s replay on Step 0 of warm requests!
     warm.denoise_ctx = warm.denoise_ctx.with_cancel(Arc::clone(&cancel_flag));
 
+    // Register the active engine while held out of `warm_cache` so `ensure_vram_for_llm_load` and
+    // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
+    let _incoming_engine_guard =
+        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
+
     let res = execute_krea2_with_ctx(
         request_id,
         Arc::clone(&warm.engine),
