@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
 
 use strassen::adapter::LoraSet;
 use strassen::model::{GenerateOutput, GenerateRequest, Pipeline, RunCallbacks, TaskKind};
@@ -1299,7 +1300,7 @@ impl HunyuanImage3Pipeline {
         steps: usize,
         guidance: f32,
         seed: u64,
-        mut on_step: impl FnMut(usize, usize),
+        mut on_step: impl FnMut(usize, usize, f64),
     ) -> Result<(Vec<u8>, usize, usize, RoutingStats)> {
         let (tokenizer, sp) = self.require_tokenizer()?;
         let (target_w, target_h) = self.resolution_group.get_target_size(size.0, size.1);
@@ -1399,6 +1400,7 @@ impl HunyuanImage3Pipeline {
 
         for step_idx in 0..scheduler.steps() {
             ctx.check_cancelled()?;
+            let step_t0 = Instant::now();
             ctx.scope(|s| {
                 let t_val = scheduler.timestep(step_idx);
                 let ts_batch = vec![t_val; cfg_factor];
@@ -1521,7 +1523,8 @@ impl HunyuanImage3Pipeline {
                 euler_step_in_place(s, &mut latents_f32, &v_pred, scheduler.dt(step_idx))?;
                 Ok(())
             })?;
-            on_step(step_idx, scheduler.steps());
+            let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+            on_step(step_idx, scheduler.steps(), step_ms);
         }
 
         // Drop KV cache, base_hidden, and RoPE tables, reset scratch arena, and reclaim streamed
@@ -1562,7 +1565,7 @@ impl HunyuanImage3Pipeline {
         ctx: &StepCtx,
         opts: &HunyuanGenerateOptions,
         mut on_token: impl FnMut(usize),
-        mut on_step: impl FnMut(usize, usize),
+        mut on_step: impl FnMut(usize, usize, f64),
     ) -> Result<HunyuanGenerateOutput> {
         let names: Vec<String> = opts.pictures.iter().map(|p| p.name.clone()).collect();
         let rendered_prompt = render_picture_mentions(&opts.prompt, &names);
@@ -1700,7 +1703,7 @@ impl Pipeline for HunyuanImage3Pipeline {
             &ctx,
             &opts,
             |_| {},
-            |step_idx, total| {
+            |step_idx, total, _step_ms| {
                 cb.on_progress(step_idx + 1, total, f64::from(scheduler.sigmas[step_idx]));
             },
         )?;

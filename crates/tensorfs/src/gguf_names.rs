@@ -251,7 +251,15 @@ mod tests {
     #[test]
     fn parses_all_supported_architectures() {
         for name in [
-            "llama", "qwen2", "qwen3", "qwen3moe", "mistral3", "qwen3vl", "qwen35", "gemma4",
+            "llama",
+            "qwen2",
+            "qwen3",
+            "qwen3moe",
+            "mistral3",
+            "qwen3vl",
+            "qwen35",
+            "qwen35moe",
+            "gemma4",
         ] {
             assert!(arch(name).is_some(), "missing gguf_names entry for `{name}`");
         }
@@ -424,5 +432,70 @@ mod tests {
         let bare = map_gguf_to_upstream("gemma4", "blk.5.layer_output_scale").expect("bare scale");
         assert_eq!(bare.upstream, "model.language_model.layers.5.layer_scalar");
         assert!(is_llama_cpp_only("gemma4", "blk.0.rope_freqs.weight"));
+    }
+
+    #[test]
+    fn maps_qwen35moe_hybrid_gated_deltanet_moe_and_vision() {
+        let cases = [
+            ("token_embd.weight", "model.language_model.embed_tokens.weight"),
+            ("output_norm.weight", "model.language_model.norm.weight"),
+            ("output.weight", "lm_head.weight"),
+            // Full attention layer
+            ("blk.3.attn_norm.weight", "model.language_model.layers.3.input_layernorm.weight"),
+            ("blk.3.post_attention_norm.weight", "model.language_model.layers.3.post_attention_layernorm.weight"),
+            ("blk.3.attn_q.weight", "model.language_model.layers.3.self_attn.q_proj.weight"),
+            ("blk.3.attn_q_norm.weight", "model.language_model.layers.3.self_attn.q_norm.weight"),
+            ("blk.3.attn_k.weight", "model.language_model.layers.3.self_attn.k_proj.weight"),
+            ("blk.3.attn_k_norm.weight", "model.language_model.layers.3.self_attn.k_norm.weight"),
+            ("blk.3.attn_v.weight", "model.language_model.layers.3.self_attn.v_proj.weight"),
+            ("blk.3.attn_output.weight", "model.language_model.layers.3.self_attn.o_proj.weight"),
+            // Gated DeltaNet (linear_attn) layer
+            ("blk.0.attn_qkv.weight", "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"),
+            ("blk.0.attn_gate.weight", "model.language_model.layers.0.linear_attn.in_proj_z.weight"),
+            ("blk.0.ssm_conv1d.weight", "model.language_model.layers.0.linear_attn.conv1d.weight"),
+            ("blk.0.ssm_dt.bias", "model.language_model.layers.0.linear_attn.dt_bias"),
+            ("blk.0.ssm_a", "model.language_model.layers.0.linear_attn.A_log"),
+            ("blk.0.ssm_beta.weight", "model.language_model.layers.0.linear_attn.in_proj_b.weight"),
+            ("blk.0.ssm_alpha.weight", "model.language_model.layers.0.linear_attn.in_proj_a.weight"),
+            ("blk.0.ssm_norm.weight", "model.language_model.layers.0.linear_attn.norm.weight"),
+            ("blk.0.ssm_out.weight", "model.language_model.layers.0.linear_attn.out_proj.weight"),
+            // MoE routed experts + shared expert
+            ("blk.0.ffn_gate_inp.weight", "model.language_model.layers.0.mlp.gate.weight"),
+            ("blk.0.ffn_gate_up_exps.weight", "model.language_model.layers.0.mlp.experts.gate_up_proj"),
+            ("blk.0.ffn_down_exps.weight", "model.language_model.layers.0.mlp.experts.down_proj"),
+            ("blk.0.ffn_gate_exps.weight", "model.language_model.layers.0.mlp.experts.gate_proj"),
+            ("blk.0.ffn_up_exps.weight", "model.language_model.layers.0.mlp.experts.up_proj"),
+            ("blk.0.ffn_gate_inp_shexp.weight", "model.language_model.layers.0.mlp.shared_expert_gate.weight"),
+            ("blk.0.ffn_gate_shexp.weight", "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight"),
+            ("blk.0.ffn_up_shexp.weight", "model.language_model.layers.0.mlp.shared_expert.up_proj.weight"),
+            ("blk.0.ffn_down_shexp.weight", "model.language_model.layers.0.mlp.shared_expert.down_proj.weight"),
+            // Vision
+            ("v.blk.1.attn_qkv.weight", "model.visual.blocks.1.attn.qkv.weight"),
+            ("mm.0.weight", "model.visual.merger.linear_fc1.weight"),
+            ("mm.2.weight", "model.visual.merger.linear_fc2.weight"),
+        ];
+        for (gguf, hf) in cases {
+            let fwd = map_gguf_to_upstream("qwen35moe", gguf).expect(gguf);
+            assert_eq!(fwd.upstream, hf);
+            assert_eq!(fwd.permute_kv, None);
+            let rev = map_upstream_to_gguf("qwen35moe", hf).expect(hf);
+            assert_eq!(rev.gguf_name, gguf);
+        }
+
+        // Suffixed `.weight` expert tensors also reverse-map cleanly without double-suffixing.
+        let suffixed = map_upstream_to_gguf(
+            "qwen35moe",
+            "model.language_model.layers.4.mlp.experts.gate_up_proj.weight",
+        )
+        .expect("suffixed gate_up_proj.weight");
+        assert_eq!(suffixed.gguf_name, "blk.4.ffn_gate_up_exps.weight");
+
+        // Unprefixed `language_model.*` keys also reverse-map.
+        let unprefixed = map_upstream_to_gguf(
+            "qwen35moe",
+            "language_model.layers.2.mlp.experts.down_proj",
+        )
+        .expect("unprefixed qwen35moe down_proj");
+        assert_eq!(unprefixed.gguf_name, "blk.2.ffn_down_exps.weight");
     }
 }

@@ -277,9 +277,11 @@ pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send>(
             max_new_tokens: extras.max_new_tokens,
         };
 
-        let progress_sink = std::cell::RefCell::new((&mut *writer, Option::<std::io::Error>::None));
-        let t_think = Instant::now();
-        let t_step = Instant::now();
+        let progress_sink = std::cell::RefCell::new((
+            &mut *writer,
+            Option::<std::io::Error>::None,
+            Instant::now(),
+        ));
         let max_toks = opts.max_new_tokens as u64;
         let step_base = u64::from(img_idx) * (steps as u64);
 
@@ -289,20 +291,22 @@ pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send>(
             |tok_idx| {
                 let mut sink = progress_sink.borrow_mut();
                 if sink.1.is_none() && tok_idx.is_multiple_of(16) {
+                    let think_ms = sink.2.elapsed().as_secs_f64() * 1000.0;
+                    sink.2 = Instant::now();
                     if let Err(e) = send_progress_frame(
                         sink.0,
                         request_id,
                         "thinking",
                         (tok_idx + 1) as u64,
                         max_toks,
-                        t_think.elapsed().as_secs_f64() * 1000.0,
+                        think_ms,
                         (tok_idx + 1) as u64,
                     ) {
                         sink.1 = Some(e);
                     }
                 }
             },
-            |step_idx, total| {
+            |step_idx, total, step_ms| {
                 let mut sink = progress_sink.borrow_mut();
                 if sink.1.is_none() {
                     if let Err(e) = send_progress_frame(
@@ -311,7 +315,7 @@ pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send>(
                         "generating image",
                         (step_idx + 1) as u64,
                         total as u64,
-                        t_step.elapsed().as_secs_f64() * 1000.0,
+                        step_ms,
                         step_base + (step_idx + 1) as u64,
                     ) {
                         sink.1 = Some(e);
@@ -870,6 +874,139 @@ mod tests {
         assert_ne!(
             hunyuan_image_3_adapter_keys(&[]),
             hunyuan_image_3_adapter_keys(&l1)
+        );
+    }
+
+    #[test]
+    fn hunyuan_image_3_progress_reports_per_step_delta_ms_not_cumulative() {
+        use hunyuan_image_3::HunyuanImage3Config;
+        use strassen::kernels::{QuantLane, SmArch};
+        use strassen::tokenizer::Tokenizer;
+        use strassen::v1::weights::WeightLoader;
+
+        let cfg = HunyuanImage3Config::tiny(true);
+        let engine = Engine::cpu(SmArch::Sm89);
+        let wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 17);
+        let rg = cfg.resolution_group();
+        let mut special: Vec<String> = [
+            "<pad>",
+            "<|startoftext|>",
+            "<|endoftext|>",
+            "<boi>",
+            "<eoi>",
+            "<img>",
+            "<cfg>",
+            "<timestep>",
+            "<timestep_r>",
+            "<guidance>",
+            "<joint_img_sep>",
+            "<answer>",
+            "</answer>",
+            "<think>",
+            "</think>",
+            "<recaption>",
+            "</recaption>",
+            "<img_size_64>",
+            "<img_size_256>",
+            "<img_size_1024>",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        for r in 0..rg.len() {
+            special.push(format!("<img_ratio_{r}>"));
+        }
+        let mut vocab = serde_json::Map::new();
+        for (i, tok) in special.iter().enumerate() {
+            vocab.insert(tok.clone(), serde_json::json!(i));
+        }
+        let mut next_id = special.len();
+        for tok in [" ", "\n", "a", "red", "fox"] {
+            if !vocab.contains_key(tok) {
+                vocab.insert(tok.to_owned(), serde_json::json!(next_id));
+                next_id += 1;
+            }
+        }
+        for c in 32u8..=126u8 {
+            let s = (c as char).to_string();
+            if !vocab.contains_key(&s) {
+                vocab.insert(s, serde_json::json!(next_id));
+                next_id += 1;
+            }
+        }
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": special.iter().enumerate().map(|(i, tok)| serde_json::json!({
+                "id": i, "content": tok, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true
+            })).collect::<Vec<_>>(),
+            "normalizer": null,
+            "pre_tokenizer": { "type": "Whitespace" },
+            "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "<pad>" }
+        });
+        let tok = Tokenizer::from_json_value(&tok_json).unwrap();
+        let mut pipeline = HunyuanImage3Pipeline::load(&wl, &cfg)
+            .unwrap()
+            .with_tokenizer(tok)
+            .unwrap()
+            .with_engine(Arc::clone(&engine));
+
+        let params = GenerationParams {
+            prompt: "a red fox".into(),
+            negative_prompt: String::new(),
+            width: 32,
+            height: 32,
+            steps: 3,
+            guidance_scale: 2.5,
+            seed: 42,
+            num_images: 1,
+            turbo: true,
+            aspect_ratio: None,
+        };
+        let extras = HunyuanImage3RequestExtras {
+            pictures: Vec::new(),
+            target_size: Some((32, 32)),
+            prompt_upsampling: false,
+            max_new_tokens: 4,
+            output_format: ImageFormat::Png,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut wire = Vec::<u8>::new();
+        let t0 = Instant::now();
+        let (imgs, _, cancelled, _) = execute_hunyuan_image_3_with_pipeline(
+            "req-hy3-step-ms",
+            engine,
+            &mut pipeline,
+            &params,
+            &extras,
+            cancel,
+            &mut wire,
+        )
+        .expect("execute_hunyuan_image_3_with_pipeline");
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(!cancelled);
+        assert_eq!(imgs.len(), 1);
+
+        let mut cursor = std::io::Cursor::new(&wire);
+        let mut frames = Vec::new();
+        while let Some(raw) = executor_api::read_frame(&mut cursor).expect("read progress frame") {
+            frames.push(
+                serde_json::from_slice::<executor_api::Frame>(&raw).expect("decode progress frame"),
+            );
+        }
+        let step_ms_vals: Vec<f64> = frames
+            .iter()
+            .filter(|f| f.stage == "generating image")
+            .map(|f| f.step_ms.expect("generating image frame has step_ms"))
+            .collect();
+        assert_eq!(step_ms_vals.len(), 3, "expected 3 denoise step frames: {frames:?}");
+        assert!(
+            step_ms_vals.iter().all(|&ms| ms.is_finite() && ms >= 0.0),
+            "step_ms values must be finite non-negative: {step_ms_vals:?}"
+        );
+        let sum_ms: f64 = step_ms_vals.iter().sum();
+        assert!(
+            sum_ms <= total_ms + 5.0,
+            "emitted generating-image step_ms must be per-step deltas (not cumulative): sum={sum_ms:.2}ms > total={total_ms:.2}ms ({step_ms_vals:?})"
         );
     }
 }

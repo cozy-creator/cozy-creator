@@ -713,7 +713,7 @@ fn tiny_end_to_end_distil_and_base_pipelines_with_think_pick_size_and_refs() {
         };
 
         let mut token_callbacks = 0usize;
-        let mut step_callbacks = 0usize;
+        let mut step_ms_samples = Vec::new();
         let opts = HunyuanGenerateOptions {
             prompt: "A red fox with <Cat> in snow".into(),
             pictures: vec![pic],
@@ -725,17 +725,30 @@ fn tiny_end_to_end_distil_and_base_pipelines_with_think_pick_size_and_refs() {
             prompt_upsampling: true,
             max_new_tokens: 4,
         };
+        let t_total = std::time::Instant::now();
         let out = pipeline
             .generate_image(
                 &ctx,
                 &opts,
                 |_| token_callbacks += 1,
-                |_, _| step_callbacks += 1,
+                |_, _, step_ms| step_ms_samples.push(step_ms),
             )
             .expect("end-to-end generate_image must succeed");
+        let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
         assert!(token_callbacks >= 1);
-        assert_eq!(step_callbacks, 2);
+        assert_eq!(step_ms_samples.len(), 2);
+        assert!(
+            step_ms_samples
+                .iter()
+                .all(|&ms| ms.is_finite() && ms >= 0.0),
+            "per-step ms must be finite non-negative: {step_ms_samples:?}"
+        );
+        let sum_step_ms: f64 = step_ms_samples.iter().sum();
+        assert!(
+            sum_step_ms <= total_ms + 5.0,
+            "per-step ms must be per-step deltas (not cumulative): sum={sum_step_ms:.2}ms > total={total_ms:.2}ms"
+        );
         assert!(out.cot.is_some());
         assert_eq!(out.rgb.len(), out.width * out.height * 3);
         assert!(out.width > 0 && out.height > 0);

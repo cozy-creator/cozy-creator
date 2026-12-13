@@ -650,10 +650,6 @@ impl Attention {
             } else {
                 (ctx.alloc([b, s_q, h_q, d], out.dtype())?, true)
             };
-            let q_va = cuda.resolve_va(q)?;
-            let k_va = cuda.resolve_va(k)?;
-            let v_va = cuda.resolve_va(v)?;
-            let out_va = cuda.resolve_va(&out_target)?;
             let mut bias_c = contiguous(ctx, bias)?;
             let bias_dims = [
                 i32::try_from(bb).map_err(|_| Error::Config("row_bias batch dim overflows i32".into()))?,
@@ -673,12 +669,14 @@ impl Attention {
                 dims: bias_dims,
                 is_f32: bias_is_f32,
             };
+            // Resolve VAs strictly after all scratch allocations (`contiguous` / `ctx.alloc`) so a
+            // raw scratch slab growth can never leave stale freed pointers.
             let mut executed = crate::cuda_ffi::try_cudnn_sdpa_bf16_ex(
                 cuda.device(),
-                q_va,
-                k_va,
-                v_va,
-                out_va,
+                cuda.resolve_va(q)?,
+                cuda.resolve_va(k)?,
+                cuda.resolve_va(v)?,
+                cuda.resolve_va(&out_target)?,
                 b as i32,
                 h_q as i32,
                 h_kv as i32,
@@ -707,12 +705,13 @@ impl Attention {
                     dims: bias_dims,
                     is_f32: false,
                 };
+                // Re-resolve VAs after `to_dtype` scratch allocation.
                 executed = crate::cuda_ffi::try_cudnn_sdpa_bf16_ex(
                     cuda.device(),
-                    q_va,
-                    k_va,
-                    v_va,
-                    out_va,
+                    cuda.resolve_va(q)?,
+                    cuda.resolve_va(k)?,
+                    cuda.resolve_va(v)?,
+                    cuda.resolve_va(&out_target)?,
                     b as i32,
                     h_q as i32,
                     h_kv as i32,
@@ -982,10 +981,10 @@ impl Attention {
                     cuda.compute_stream(),
                 )?;
             } else {
-                let out_va = cuda.resolve_va(&out_target)?;
-                let q_va = cuda.resolve_va(q)?;
-                let k_va = cuda.resolve_va(&k_mha)?;
-                let v_va = cuda.resolve_va(&v_mha)?;
+                // Never hold resolved device VAs across `ws_ctx.alloc` or any scratch allocation:
+                // if the backing raw scratch slab grows (`cuMemAlloc` + `cuMemFree`), previously
+                // resolved VAs become dangling GPU pointers (`Xid 31`). Resolve `(q, k, v, out)`
+                // strictly after all allocations inside each backend launch site.
                 let q_stride = q.strides()[1] as i64;
                 let k_stride = k_mha.strides()[1] as i64;
                 let v_stride = v_mha.strides()[1] as i64;
@@ -1008,10 +1007,10 @@ impl Attention {
                                 ctx.scope(|ws_ctx| {
                                     let ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
                                     cuda.ops().attn_int8_dense_bf16(
-                                        q_va,
-                                        k_va,
-                                        v_va,
-                                        out_va,
+                                        cuda.resolve_va(q)?,
+                                        cuda.resolve_va(&k_mha)?,
+                                        cuda.resolve_va(&v_mha)?,
+                                        cuda.resolve_va(&out_target)?,
                                         None,
                                         cuda.resolve_va(&ws)?,
                                         ws_bytes,
@@ -1063,10 +1062,10 @@ impl Attention {
                                     ctx.scope(|ws_ctx| {
                                         let ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
                                         cuda.ops().attn_sol_bf16(
-                                            q_va,
-                                            k_va,
-                                            v_va,
-                                            out_va,
+                                            cuda.resolve_va(q)?,
+                                            cuda.resolve_va(&k_mha)?,
+                                            cuda.resolve_va(&v_mha)?,
+                                            cuda.resolve_va(&out_target)?,
                                             None,
                                             cuda.resolve_va(&ws)?,
                                             ws_bytes,
@@ -1102,6 +1101,10 @@ impl Attention {
                                                 ) == SdpaBackend::Cudnn9Flash
                                             }
                                         };
+                                        let q_va = cuda.resolve_va(q)?;
+                                        let k_va = cuda.resolve_va(&k_mha)?;
+                                        let v_va = cuda.resolve_va(&v_mha)?;
+                                        let out_va = cuda.resolve_va(&out_target)?;
                                         if use_cudnn_pref {
                                             cuda.ops().cudnn_sdpa_bf16(
                                                 q_va,
@@ -1173,10 +1176,10 @@ impl Attention {
                                     let k_sum = ws_ctx.alloc([b * h_q * 128 * 8], DType::U8)?;
                                     cuda.ops().attn4_fwd(
                                         cuda.device(),
-                                        q_va,
-                                        k_va,
-                                        v_va,
-                                        out_va,
+                                        cuda.resolve_va(q)?,
+                                        cuda.resolve_va(&k_mha)?,
+                                        cuda.resolve_va(&v_mha)?,
+                                        cuda.resolve_va(&out_target)?,
                                         cuda.resolve_va(&q4)?,
                                         cuda.resolve_va(&k4)?,
                                         cuda.resolve_va(&v8)?,
@@ -1223,10 +1226,10 @@ impl Attention {
                                     ctx.scope(|ws_ctx| {
                                         let ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
                                         cuda.ops().attn_int8_dense_bf16(
-                                            q_va,
-                                            k_va,
-                                            v_va,
-                                            out_va,
+                                            cuda.resolve_va(q)?,
+                                            cuda.resolve_va(&k_mha)?,
+                                            cuda.resolve_va(&v_mha)?,
+                                            cuda.resolve_va(&out_target)?,
                                             None,
                                             cuda.resolve_va(&ws)?,
                                             ws_bytes,
@@ -1277,10 +1280,10 @@ impl Attention {
                                 ctx.scope(|ws_ctx| {
                                     let ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
                                     cuda.ops().attn_int8_dense_bf16(
-                                        q_va,
-                                        k_va,
-                                        v_va,
-                                        out_va,
+                                        cuda.resolve_va(q)?,
+                                        cuda.resolve_va(&k_mha)?,
+                                        cuda.resolve_va(&v_mha)?,
+                                        cuda.resolve_va(&out_target)?,
                                         None,
                                         cuda.resolve_va(&ws)?,
                                         ws_bytes,
@@ -1319,6 +1322,10 @@ impl Attention {
                                 == SdpaBackend::Cudnn9Flash
                         }
                     };
+                    let q_va = cuda.resolve_va(q)?;
+                    let k_va = cuda.resolve_va(&k_mha)?;
+                    let v_va = cuda.resolve_va(&v_mha)?;
+                    let out_va = cuda.resolve_va(&out_target)?;
                     if use_cudnn {
                         cuda.ops().cudnn_sdpa_bf16(
                             q_va,
@@ -2043,6 +2050,97 @@ mod gqa_tests {
         assert!(
             msg.contains("libstrassen_kernels_sm89.so") && msg.contains("strassen_attn_sol_bf16"),
             "explicit pin missing sidecar symbol must return actionable error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn forward_cuda_into_never_holds_resolved_va_across_scratch_allocations() {
+        let src = include_str!("attention.rs");
+        let start = src
+            .find("fn forward_cuda_into(")
+            .expect("forward_cuda_into must exist");
+        let end = src[start..]
+            .find("\nfn copy_tensor_into(")
+            .map(|rel| start + rel)
+            .expect("copy_tensor_into must follow forward_cuda_into");
+        let body = &src[start..end];
+
+        // 1. In the `row_bias` branch, no `resolve_va(q)` / `resolve_va(&out_target)` may occur
+        //    before `contiguous(ctx, bias)` or `ctx.alloc(bias_c.shape()` or before `to_dtype(ctx, &bias_c`.
+        let bias_start = body
+            .find("if let Some(bias) = spec.row_bias")
+            .expect("row_bias branch");
+        let ulysses_start = body[bias_start..]
+            .find("// Transparent 1x..8x Ulysses Sequence Parallelism")
+            .map(|rel| bias_start + rel)
+            .expect("ulysses branch");
+        let bias_branch = &body[bias_start..ulysses_start];
+        let bias_align_alloc = bias_branch
+            .find("ctx.alloc(bias_c.shape()")
+            .expect("row_bias alignment alloc");
+        assert!(
+            !bias_branch[..bias_align_alloc].contains("resolve_va(q)")
+                && !bias_branch[..bias_align_alloc].contains("resolve_va(&out_target)"),
+            "row_bias branch must not resolve Q/out VAs before bias contiguous/alignment allocs"
+        );
+        let bias_to_bf16 = bias_branch
+            .find("to_dtype(ctx, &bias_c, DType::Bf16)")
+            .expect("row_bias BF16 retry");
+        assert!(
+            bias_branch[bias_to_bf16..].contains("resolve_va(q)")
+                && bias_branch[bias_to_bf16..].contains("resolve_va(&out_target)"),
+            "row_bias BF16 retry must re-resolve Q/out VAs after to_dtype allocation"
+        );
+
+        // 2. In the non-causal `d <= 256` Cat-B/dense dispatch branch, NEVER resolve Q/K/V/out
+        //    before `match resolved_backend` (where `ws_ctx.alloc` can grow/reallocate the scratch slab).
+        let cat_b_start = body
+            .find("let mut dispatched_cat_b = false;")
+            .expect("cat-b dispatch section");
+        let d_gt_256 = body
+            .find("} else if d > 256 {")
+            .expect("d > 256 branch");
+        let before_cat_b = &body[d_gt_256..cat_b_start];
+        let else_after_256 = before_cat_b
+            .rfind("} else {")
+            .expect("else branch after d > 256");
+        let pre_match = &before_cat_b[else_after_256..];
+        assert!(
+            !pre_match.contains("resolve_va("),
+            "forward_cuda_into must not eagerly resolve Q/K/V/out VAs before Cat-B ws_ctx.alloc branches:\n{pre_match}"
+        );
+
+        // 3. Every `ctx.scope(|ws_ctx|` block that allocates workspace must resolve `q` and
+        //    `out_target` strictly after its last `ws_ctx.alloc(` inside that scope.
+        let mut cursor = cat_b_start;
+        let mut scope_count = 0usize;
+        while let Some(rel) = body[cursor..].find("ctx.scope(|ws_ctx| {") {
+            let s_idx = cursor + rel;
+            let s_end = body[s_idx..]
+                .find("})?;")
+                .map(|r| s_idx + r)
+                .expect("closing ws_ctx scope");
+            let scope_body = &body[s_idx..s_end];
+            let last_alloc = scope_body
+                .rfind("ws_ctx.alloc(")
+                .expect("ws_ctx scope must allocate workspace");
+            assert!(
+                !scope_body[..last_alloc].contains("resolve_va("),
+                "ws_ctx scope must not resolve any VA before its final ws_ctx.alloc:\n{scope_body}"
+            );
+            assert!(
+                scope_body[last_alloc..].contains("resolve_va(q)")
+                    && scope_body[last_alloc..].contains("resolve_va(&k_mha)")
+                    && scope_body[last_alloc..].contains("resolve_va(&v_mha)")
+                    && scope_body[last_alloc..].contains("resolve_va(&out_target)"),
+                "ws_ctx scope must resolve Q/K/V/out strictly after ws_ctx.alloc:\n{scope_body}"
+            );
+            scope_count += 1;
+            cursor = s_end + 4;
+        }
+        assert!(
+            scope_count >= 5,
+            "expected at least 5 ws_ctx.alloc scopes (Int8Dense, Sol, Attn4, Attn4 fallback, Sage3 fallback), found {scope_count}"
         );
     }
 }
