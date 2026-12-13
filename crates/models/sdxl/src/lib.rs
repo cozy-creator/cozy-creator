@@ -1360,6 +1360,83 @@ impl SdxlUnet {
         })
     }
 
+    /// Execute one SDXL UNet forward pass + CFG blend without applying an in-place BF16 Euler
+    /// update, writing the raw CFG-blended model prediction `[1, out_channels, h0, w0]` directly
+    /// into `state.latent_x` so callers can accumulate latents in FP32 with any scheduler
+    /// (`DpmSolverMultistepScheduler`, `euler_discrete_step_f32`, `Epsilon`, or `VPrediction`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict_cfg_noise(
+        &mut self,
+        ctx: &mut StepCtx,
+        state: &mut SdxlStepState,
+        graphs: Option<&mut StepGraph>,
+        timestep: f64,
+        sigma: f64,
+        guidance: f32,
+    ) -> strassen::Result<()> {
+        ctx.begin_step();
+        self.predict_cfg_noise_with_conditioning(
+            ctx, state, graphs, timestep, sigma, guidance, None, None,
+        )
+    }
+
+    /// Execute one SDXL UNet forward pass + CFG blend with optional [`ControlNetResiduals`] and/or
+    /// [`IpAdapterSteering`], writing the raw CFG-blended model prediction directly into
+    /// `state.latent_x` for lossless FP32 scheduler accumulation.
+    ///
+    /// Unlike [`Self::predict_cfg_noise`], this does not call `ctx.begin_step()` so caller-allocated
+    /// scratch-backed `residuals` and `ip_adapter.image_tokens` remain live throughout the step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict_cfg_noise_with_conditioning(
+        &mut self,
+        ctx: &mut StepCtx,
+        state: &mut SdxlStepState,
+        graphs: Option<&mut StepGraph>,
+        timestep: f64,
+        sigma: f64,
+        guidance: f32,
+        residuals: Option<&ControlNetResiduals>,
+        ip_adapter: Option<&IpAdapterSteering<'_>>,
+    ) -> strassen::Result<()> {
+        if self.config.in_channels != self.config.out_channels {
+            return Err(strassen::Error::Config(format!(
+                "SdxlUnet::predict_cfg_noise requires in_channels == out_channels (got in_channels={}, out_channels={}); \
+                 for 9-ch inpainting UNets assemble the 9-ch sample via build_inpaint_9ch_unet_input_tensor \
+                 and call forward_with_conditioning",
+                self.config.in_channels, self.config.out_channels
+            )));
+        }
+        self.run_unet_stages(
+            ctx,
+            state,
+            graphs,
+            None,
+            timestep,
+            Some(sigma),
+            residuals,
+            ip_adapter,
+        )?;
+
+        let c0 = self.config.block_out_channels[0] as usize;
+        let (b, h0, w0) = (state.batch, state.h0, state.w0);
+        let final_cur = SdxlStepState::view_flat_nhwc(&state.cur_b, b, h0, w0, c0)?;
+        self.pinned.with_pinned(ctx, |p| {
+            ctx.scope(|s| {
+                let noise_nhwc =
+                    p.conv_out.forward(s, &p.conv_norm_out.forward_silu(s, &final_cur)?)?;
+                let noise_out = noise_nhwc.to_layout(s, Layout::Nchw)?;
+                let pred = if b == 2 {
+                    let uncond = noise_out.narrow(0, 0, 1)?;
+                    let cond = noise_out.narrow(0, 1, 1)?;
+                    nn::cfg_blend(s, &uncond, &cond, guidance)?
+                } else {
+                    noise_out
+                };
+                nn::copy_into(s, &pred, &mut state.latent_x)
+            })
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_unet_stages(
         &mut self,
@@ -1442,9 +1519,12 @@ impl SdxlUnet {
                     p.conv_in.forward(s, &sample_nhwc)?
                 } else {
                     let sigma = sigma_for_latent.unwrap_or(0.0);
+                    let scale = scale_model_input_factor(sigma);
                     let mut scaled = s.alloc_like(&state.latent_x)?;
                     nn::copy_into(s, &state.latent_x, &mut scaled)?;
-                    nn::scale_in_place(s, &mut scaled, scale_model_input_factor(sigma))?;
+                    if (scale - 1.0).abs() > 1e-7 {
+                        nn::scale_in_place(s, &mut scaled, scale)?;
+                    }
                     let sample_in = if b == 2 {
                         Tensor::cat(s, &[&scaled, &scaled], 0)?.with_layout(Layout::Nchw)
                     } else {

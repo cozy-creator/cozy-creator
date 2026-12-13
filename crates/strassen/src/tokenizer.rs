@@ -751,9 +751,11 @@ impl Tokenizer {
         match &self.pre_tokenizer {
             PreTokenizerMode::ByteLevel { add_prefix_space } => {
                 if let Some(ref suffix) = self.end_of_word_suffix {
-                    // Real HF CLIP `tokenizer.json` pairs ByteLevel byte encoding with `</w>`
-                    // end-of-word suffixes on whitespace-separated words.
-                    for word in text.split_whitespace() {
+                    // OpenAI CLIP / HuggingFace `CLIPTokenizer` pre-tokenizes with the exact CLIP
+                    // pattern (`<|startoftext|>|<|endoftext|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+`),
+                    // byte-encodes each pre-token, and appends `</w>` to each individual pre-token
+                    // so punctuation, single digits, contractions, and words are never glued together.
+                    for word in pretokenize_clip(text) {
                         let encoded: String = word
                             .as_bytes()
                             .iter()
@@ -1406,6 +1408,115 @@ fn match_contraction(s: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// Case-insensitive English contraction matcher for OpenAI CLIP (`re.IGNORECASE`):
+/// `'s|'t|'re|'ve|'m|'ll|'d`.
+fn match_contraction_ci(s: &str) -> Option<usize> {
+    if !s.starts_with('\'') {
+        return None;
+    }
+    if let Some(p3) = s.get(..3)
+        && (p3.eq_ignore_ascii_case("'re")
+            || p3.eq_ignore_ascii_case("'ve")
+            || p3.eq_ignore_ascii_case("'ll"))
+    {
+        return Some(3);
+    }
+    if let Some(p2) = s.get(..2)
+        && (p2.eq_ignore_ascii_case("'s")
+            || p2.eq_ignore_ascii_case("'t")
+            || p2.eq_ignore_ascii_case("'m")
+            || p2.eq_ignore_ascii_case("'d"))
+    {
+        return Some(2);
+    }
+    None
+}
+
+/// Zero-regex OpenAI CLIP / HuggingFace `CLIPTokenizer` pre-tokenizer matching:
+/// `<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+`
+/// (case-insensitive, skipping whitespace runs — identical to `whitespace_clean(text)` + `pat.findall`).
+///
+/// Key differences from GPT-2:
+/// - Whitespace is discarded (never attached as leading `Ġ`); `</w>` marks word boundaries instead.
+/// - `[\p{N}]` matches a **single** numeric character (`"1980s"` -> `"1"`, `"9"`, `"8"`, `"0"`, `"s"`).
+/// - Punctuation/symbols (`_`, `,`, `.`, `-`, etc.) are separated into their own pre-tokens so
+///   `</w>` attaches to each word and each punctuation token independently.
+fn pretokenize_clip(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let len = text.len();
+
+    while i < len {
+        let rest = &text[i..];
+        let mut chars = rest.char_indices();
+        let Some((_, first)) = chars.next() else {
+            break;
+        };
+
+        if first.is_whitespace() {
+            i += first.len_utf8();
+            continue;
+        }
+
+        // 1. `<|startoftext|>` / `<|endoftext|>` (case-insensitive).
+        if first == '<' {
+            if let Some(prefix) = rest.get(..15)
+                && prefix.eq_ignore_ascii_case("<|startoftext|>")
+            {
+                out.push(prefix);
+                i += 15;
+                continue;
+            }
+            if let Some(prefix) = rest.get(..13)
+                && prefix.eq_ignore_ascii_case("<|endoftext|>")
+            {
+                out.push(prefix);
+                i += 13;
+                continue;
+            }
+        }
+
+        // 2. English contractions ('s, 't, 're, 've, 'm, 'll, 'd), case-insensitive.
+        if let Some(clen) = match_contraction_ci(rest) {
+            out.push(&text[i..i + clen]);
+            i += clen;
+            continue;
+        }
+
+        // 3. `[\p{L}]+` — contiguous run of Unicode letters.
+        if first.is_alphabetic() {
+            let mut end = first.len_utf8();
+            for (off, ch) in chars {
+                if ch.is_alphabetic() {
+                    end = off + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            out.push(&text[i..i + end]);
+            i += end;
+        } else if first.is_numeric() {
+            // 4. `[\p{N}]` — single Unicode digit/number char.
+            let end = first.len_utf8();
+            out.push(&text[i..i + end]);
+            i += end;
+        } else {
+            // 5. `[^\s\p{L}\p{N}]+` — contiguous run of non-whitespace, non-letter, non-number chars.
+            let mut end = first.len_utf8();
+            for (off, ch) in chars {
+                if !ch.is_whitespace() && !ch.is_alphabetic() && !ch.is_numeric() {
+                    end = off + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            out.push(&text[i..i + end]);
+            i += end;
+        }
+    }
+    out
 }
 
 fn split_whitespace_and_punct(text: &str) -> Vec<&str> {
@@ -2068,6 +2179,74 @@ mod tests {
             assert!(trunc.input_ids[1..76].iter().all(|&id| id == 6));
             assert!(trunc.attention_mask.iter().all(|&m| m == 1));
         }
+    }
+
+    #[test]
+    fn clip_pretokenizer_matches_openai_clip_regex_for_punct_digits_contractions_and_tags() {
+        assert_eq!(
+            pretokenize_clip("a cat, sitting on a mat."),
+            vec!["a", "cat", ",", "sitting", "on", "a", "mat", "."]
+        );
+        assert_eq!(
+            pretokenize_clip("cinematic photo of a woman, dramatic lighting, 8k, detailed."),
+            vec![
+                "cinematic", "photo", "of", "a", "woman", ",", "dramatic", "lighting", ",", "8",
+                "k", ",", "detailed", "."
+            ]
+        );
+        assert_eq!(
+            pretokenize_clip("don't stop, 1980s retro-futuristic portrait."),
+            vec![
+                "don", "'t", "stop", ",", "1", "9", "8", "0", "s", "retro", "-", "futuristic",
+                "portrait", "."
+            ]
+        );
+        assert_eq!(
+            pretokenize_clip("score_9, score_8_up, 1girl, solo, blue_eyes, looking_at_viewer."),
+            vec![
+                "score", "_", "9", ",", "score", "_", "8", "_", "up", ",", "1", "girl", ",",
+                "solo", ",", "blue", "_", "eyes", ",", "looking", "_", "at", "_", "viewer", "."
+            ]
+        );
+        // Greedy punctuation run matches Python `re.findall`: `foo...'t` -> `["foo", "...'", "t"]`.
+        assert_eq!(pretokenize_clip("foo...'t"), vec!["foo", "...'", "t"]);
+        // Mixed-case contractions and whitespace cleaning.
+        assert_eq!(
+            pretokenize_clip("  We'Re  \t\n  123a  "),
+            vec!["We", "'Re", "1", "2", "3", "a"]
+        );
+
+        // End-to-end ByteLevel + `</w>` encoding splits words and punctuation before appending `</w>`.
+        let clip_json = json!({
+            "version": "1.0",
+            "added_tokens": [
+                { "id": 49406, "content": "<|startoftext|>", "special": true },
+                { "id": 49407, "content": "<|endoftext|>", "special": true }
+            ],
+            "normalizer": { "type": "Lowercase" },
+            "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "use_regex": true },
+            "model": {
+                "type": "BPE",
+                "end_of_word_suffix": "</w>",
+                "unk_token": "<|endoftext|>",
+                "vocab": {
+                    "<|startoftext|>": 49406,
+                    "<|endoftext|>": 49407,
+                    "a</w>": 320,
+                    "c": 66, "a": 64, "t</w>": 339, "ca": 500, "cat</w>": 2368,
+                    ",</w>": 267,
+                    "m": 76, "ma": 501, "mat</w>": 9063,
+                    ".</w>": 269,
+                    "8</w>": 279, "k</w>": 330
+                },
+                "merges": ["c a", "ca t</w>", "m a", "ma t</w>"]
+            }
+        });
+        let tok = Tokenizer::from_json_str(&clip_json.to_string()).unwrap();
+        assert_eq!(
+            tok.encode("A Cat, mat. 8K"),
+            vec![320, 2368, 267, 9063, 269, 279, 330]
+        );
     }
 
     #[test]

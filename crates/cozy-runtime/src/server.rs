@@ -10928,22 +10928,29 @@ fn parse_generation_params(
         _ => return Err("request payload must be a JSON object".into()),
     };
 
-    let prompt = if let Some(v) = obj.get("prompt").filter(|v| !v.is_null()) {
+    let ep_upscale = entrypoint.to_ascii_lowercase().contains("upscale");
+    let mut prompt = if let Some(v) = obj.get("prompt").filter(|v| !v.is_null()) {
         crate::media_io::extract_prompt_value_text(v, "prompt")?
     } else if let Some(v) = obj.get("instructions").filter(|v| !v.is_null()) {
         crate::media_io::extract_prompt_value_text(v, "instructions")?
     } else {
         String::new()
     };
-    let negative_prompt = match obj.get("negative_prompt") {
+    let mut negative_prompt = match obj.get("negative_prompt") {
         None | Some(Value::Null) if family == ModelFamily::Anima => {
             anima::ANIMA_CARD_NEGATIVE.to_owned()
         }
         None | Some(Value::Null) => String::new(),
         Some(v) => crate::media_io::extract_prompt_value_text(v, "negative_prompt")?,
     };
-
-    let ep_upscale = entrypoint.to_ascii_lowercase().contains("upscale");
+    if family == ModelFamily::Sdxl && ep_upscale {
+        if prompt.trim().is_empty() {
+            prompt = crate::sdxl_app::SDXL_UPSCALE_PROMPT.to_owned();
+        }
+        if negative_prompt.trim().is_empty() {
+            negative_prompt = crate::sdxl_app::SDXL_UPSCALE_NEGATIVE.to_owned();
+        }
+    }
     let default_turbo = (entrypoint == "image"
         && matches!(
             family,
@@ -11148,7 +11155,7 @@ fn parse_generation_params(
         }
     } else {
         match family {
-            ModelFamily::Sdxl => sdxl::scheduler::SDXL_DEFAULT_STEPS,
+            ModelFamily::Sdxl => sdxl::scheduler::SDXL_DPMPP_DEFAULT_STEPS,
             ModelFamily::QwenImage2 => QwenImage2RequestExtras::default_steps(false),
             ModelFamily::Flux3Klein => Flux3KleinRequestExtras::default_steps(variant, false),
             ModelFamily::Krea2 => Krea2RequestExtras::default_steps(variant, false),
@@ -15286,14 +15293,23 @@ mod tests {
         let moss_up = parse_generation_params(&json!({}), "upscale", ModelFamily::MossImage, "moss-image").unwrap();
         assert_eq!((moss_up.width, moss_up.height), (2048, 2048));
 
-        // 6. SDXL: honors megapixels 1|2|4|8|16, upscale defaults to 8 MP, Euler default = 20 steps, CFG 7.0.
+        // 6. SDXL: honors megapixels 1|2|4|8|16, upscale defaults to 8 MP + production upscale
+        //    prompts, DPM++ 2M Karras default = 30 steps, CFG 7.0 across generate / image / upscale.
         let sdxl_gen = parse_generation_params(&json!({}), "generate", ModelFamily::Sdxl, "sdxl").unwrap();
-        assert_eq!(sdxl_gen.steps, 20);
+        assert_eq!(sdxl_gen.steps, 30);
         assert!((sdxl_gen.guidance_scale - 7.0).abs() < 1e-6);
         assert_eq!((sdxl_gen.width, sdxl_gen.height), (1024, 1024));
 
+        let sdxl_img = parse_generation_params(&json!({}), "image", ModelFamily::Sdxl, "sdxl").unwrap();
+        assert_eq!(sdxl_img.steps, 30);
+        assert!((sdxl_img.guidance_scale - 7.0).abs() < 1e-6);
+
         let sdxl_up = parse_generation_params(&json!({}), "upscale", ModelFamily::Sdxl, "sdxl").unwrap();
+        assert_eq!(sdxl_up.steps, 30);
+        assert!((sdxl_up.guidance_scale - 7.0).abs() < 1e-6);
         assert_eq!((sdxl_up.width, sdxl_up.height), (2880, 2880));
+        assert_eq!(sdxl_up.prompt, crate::sdxl_app::SDXL_UPSCALE_PROMPT);
+        assert_eq!(sdxl_up.negative_prompt, crate::sdxl_app::SDXL_UPSCALE_NEGATIVE);
 
         let sdxl_16mp = parse_generation_params(&json!({"megapixels": 16}), "generate", ModelFamily::Sdxl, "sdxl").unwrap();
         assert_eq!((sdxl_16mp.width, sdxl_16mp.height), (4096, 4096));

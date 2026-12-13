@@ -57,6 +57,11 @@ pub enum PredictionType {
     VPrediction,
 }
 
+/// Default SDXL `EulerDiscreteScheduler` `steps_offset` (`1`, matching `stabilityai/sdxl` `scheduler_config.json`).
+const fn default_sdxl_steps_offset() -> usize {
+    1
+}
+
 /// Complete configuration of the SDXL `EulerDiscreteScheduler`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SdxlSchedulerConfig {
@@ -66,6 +71,9 @@ pub struct SdxlSchedulerConfig {
     pub timestep_spacing: TimestepSpacing,
     pub sigma_schedule: SigmaSchedule,
     pub prediction_type: PredictionType,
+    /// Offset added to `Leading` discrete timesteps (`1` in Diffusers SDXL `scheduler_config.json`).
+    #[serde(default = "default_sdxl_steps_offset")]
+    pub steps_offset: usize,
 }
 
 impl Default for SdxlSchedulerConfig {
@@ -75,7 +83,7 @@ impl Default for SdxlSchedulerConfig {
 }
 
 impl SdxlSchedulerConfig {
-    /// Standard SDXL Base 1.0 `EulerDiscreteScheduler` (`leading` spacing, `epsilon` prediction).
+    /// Standard SDXL Base 1.0 `EulerDiscreteScheduler` (`leading` spacing, `steps_offset = 1`, `epsilon` prediction).
     pub fn sdxl_base() -> Self {
         Self {
             num_train_timesteps: SDXL_NUM_TRAIN_TIMESTEPS,
@@ -84,6 +92,7 @@ impl SdxlSchedulerConfig {
             timestep_spacing: TimestepSpacing::Leading,
             sigma_schedule: SigmaSchedule::Standard,
             prediction_type: PredictionType::Epsilon,
+            steps_offset: 1,
         }
     }
 
@@ -161,7 +170,7 @@ pub fn build_sdxl_schedule(cfg: &SdxlSchedulerConfig, steps: usize) -> SdxlSched
             let step_ratio = n / steps;
             (0..steps)
                 .rev()
-                .map(|i| (i * step_ratio) as f64)
+                .map(|i| ((i * step_ratio + cfg.steps_offset).min(n - 1)) as f64)
                 .collect()
         }
         TimestepSpacing::Trailing => {
@@ -218,9 +227,11 @@ pub fn build_sdxl_schedule(cfg: &SdxlSchedulerConfig, steps: usize) -> SdxlSched
     };
 
     let sigma_max = sigmas.iter().copied().fold(0.0_f64, f64::max);
+    // Exact Diffusers `EulerDiscreteScheduler.init_noise_sigma`:
+    // `linspace` / `trailing` start at `sigma_max`; `leading` starts at `sqrt(sigma_max^2 + 1)`.
     let init_noise_sigma = match cfg.timestep_spacing {
-        TimestepSpacing::Linspace | TimestepSpacing::Trailing => (sigma_max * sigma_max + 1.0).sqrt(),
-        TimestepSpacing::Leading => sigma_max,
+        TimestepSpacing::Leading => (sigma_max * sigma_max + 1.0).sqrt(),
+        TimestepSpacing::Linspace | TimestepSpacing::Trailing => sigma_max,
     };
     sigmas.push(0.0);
 
@@ -1249,5 +1260,73 @@ mod tests {
         let x1 = s1.step(&noise, 0, &clean);
         assert!(x1.iter().all(|v| v.is_finite()));
         assert_eq!(x1, s1.convert_model_output(&noise, 0, &clean));
+    }
+
+    #[test]
+    fn euler_discrete_schedule_matches_diffusers_steps_offset_and_init_noise_sigma() {
+        // SDXL base uses `leading` spacing with `steps_offset = 1`:
+        // 20 steps -> [951, 901, ..., 51, 1], `init_noise_sigma = sqrt(sigma_max^2 + 1)`.
+        let base_cfg = SdxlSchedulerConfig::sdxl_base();
+        assert_eq!(base_cfg.steps_offset, 1);
+        let lead = build_sdxl_schedule(&base_cfg, 20);
+        assert_eq!(lead.timesteps[0], 951.0);
+        assert_eq!(lead.timesteps[1], 901.0);
+        assert_eq!(*lead.timesteps.last().unwrap(), 1.0);
+        let lead_max = lead.sigmas[0];
+        let expected_lead_init = (lead_max * lead_max + 1.0).sqrt();
+        assert!(
+            (lead.init_noise_sigma - expected_lead_init).abs() < 1e-12,
+            "Leading init_noise_sigma={} != sqrt(sigma_max^2 + 1)={}",
+            lead.init_noise_sigma,
+            expected_lead_init
+        );
+
+        // `linspace` and `trailing` use `init_noise_sigma = sigma_max` (NOT sqrt(sigma_max^2 + 1)).
+        for spacing in [TimestepSpacing::Linspace, TimestepSpacing::Trailing] {
+            let sched = build_sdxl_schedule(
+                &SdxlSchedulerConfig {
+                    timestep_spacing: spacing,
+                    ..SdxlSchedulerConfig::sdxl_base()
+                },
+                20,
+            );
+            let smax = sched.sigmas[0];
+            assert!(
+                (sched.init_noise_sigma - smax).abs() < 1e-12,
+                "{spacing:?} init_noise_sigma={} != sigma_max={smax}",
+                sched.init_noise_sigma
+            );
+        }
+
+        // Exact FP32 Euler convergence for both Epsilon and VPrediction on an analytic trajectory.
+        let x0_true = [0.5_f32, -1.25, 0.75, 2.0];
+        let eps_true = [-0.4_f32, 0.8, 0.2, -0.6];
+        for pred in [PredictionType::Epsilon, PredictionType::VPrediction] {
+            let mut x: Vec<f32> = x0_true
+                .iter()
+                .zip(eps_true.iter())
+                .map(|(&x0, &e)| x0 + (lead.sigmas[0] as f32) * e)
+                .collect();
+            for w in lead.sigmas.windows(2) {
+                let s = w[0];
+                let s_next = w[1];
+                let inv_sqrt = 1.0 / (s * s + 1.0).sqrt();
+                let mo: Vec<f32> = x
+                    .iter()
+                    .zip(x0_true.iter())
+                    .map(|(&xi, &x0)| {
+                        let eps_est = (f64::from(xi) - f64::from(x0)) / s;
+                        match pred {
+                            PredictionType::Epsilon => eps_est as f32,
+                            PredictionType::VPrediction => {
+                                (inv_sqrt * (eps_est - s * f64::from(x0))) as f32
+                            }
+                        }
+                    })
+                    .collect();
+                euler_discrete_step_f32(&mut x, &mo, s, s_next, pred);
+            }
+            assert_slice_close(&x, &x0_true, 1e-4, &format!("euler_f32_{pred:?}"));
+        }
     }
 }
