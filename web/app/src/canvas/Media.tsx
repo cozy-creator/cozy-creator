@@ -1020,19 +1020,20 @@ function Glimpse({ glimpse, failed, open, playhead, controller }: { glimpse: Non
   useEffect(() => {
     const el = element.current
     if (!el) return
-    el.muted = !open
+    if (!open) el.muted = true
+    else if (!controller) el.muted = false
     if (open) el.pause()
     else void el.play().catch(() => {})
-  }, [open])
+  }, [open, controller])
   // In Focus it plays on the one transport and track a finished take has (cl-965; Paul, 11-12), not the browser's controls.
   const drawn = Boolean(src)
   useEffect(() => {
-    if (!controller || !drawn) return
+    if (!open || !controller || !drawn) return
     controller.attach(element.current)
     return () => {
       controller.attach(null)
     }
-  }, [controller, drawn])
+  }, [open, controller, drawn])
   const heard = (el: HTMLVideoElement) => {
     // While a newer revision loads, its element is paused at 0 s: it is where and as it was, and a take landing then plays on from there.
     const now = resume.current ?? { at: el.currentTime, playing: !el.paused }
@@ -1048,7 +1049,7 @@ function Glimpse({ glimpse, failed, open, playhead, controller }: { glimpse: Non
             src={src}
             className={open ? "canvas-control" : undefined}
             data-looked-at={open ? "" : undefined}
-            muted={!open}
+            muted={controller ? undefined : !open}
             loop={!open}
             autoPlay={!open}
             controls={open && !controller}

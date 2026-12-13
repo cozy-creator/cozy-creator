@@ -3,6 +3,7 @@
 import type { Client } from "../../api/client"
 import type { Playback } from "../../api/transport"
 import { signal } from "../../ui/signal"
+import { bindPlayerAudio } from "./audio"
 import { clipAt, isStill, type Layout, type Placed } from "./model"
 
 /** A pause or a scrub keeps its `<video>` and its file this long, for the next seek. */
@@ -39,6 +40,7 @@ export class Preview {
   private letting: ReturnType<typeof setTimeout> | undefined
   /** Whatever's waiting for a file's metadata stops waiting. */
   private gaveUp: (() => void) | null = null
+  private audioOff: (() => void) | null = null
 
   constructor(client: Client, projectId: string | null) {
     this.client = client
@@ -56,6 +58,8 @@ export class Preview {
     const video = document.createElement("video")
     video.preload = "auto"
     video.playsInline = true
+    this.audioOff?.()
+    this.audioOff = bindPlayerAudio(video)
     video.onseeked = () => this.seeked(video)
     video.onloadeddata = () => this.seeked(video)
     video.onplaying = () => this.seeked(video)
@@ -267,6 +271,8 @@ export class Preview {
     this.gaveUp?.()
     this.playback?.stop()
     this.playback = null
+    this.audioOff?.()
+    this.audioOff = null
     this.video?.remove()
     this.video = null
     this.loaded = null

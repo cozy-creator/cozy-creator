@@ -111,7 +111,7 @@
    wider than the picture, so its scrubber has room (cl-1080). */
 .focus-under:has(.tl-transport) {
   justify-content: stretch;
-  min-width: min(560px, 90vw);
+  min-width: min(700px, 90vw);
 }
 .tl-transport {
   flex: 1;
@@ -126,6 +126,7 @@
   background: color-mix(in srgb, var(--panel) 90%, transparent);
 }
 .tl-transport .tl-go,
+.tl-transport .tl-mute,
 .tl-transport .tl-full {
   display: inline-grid;
   place-items: center;
@@ -133,7 +134,11 @@
   min-height: 36px;
   padding: 0;
 }
+.tl-transport .tl-mute {
+  min-width: 36px;
+}
 .tl-transport .tl-go .icon,
+.tl-transport .tl-mute .icon,
 .tl-transport .tl-full .icon {
   width: 18px;
   height: 18px;
@@ -154,6 +159,83 @@
   height: 28px;
   margin: 0;
   accent-color: var(--ember);
+}
+.tl-audio {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.tl-vol {
+  width: 78px;
+  height: 28px;
+  margin: 0;
+  padding: 0;
+  appearance: none;
+  background: transparent;
+  accent-color: var(--ember);
+  cursor: pointer;
+}
+.tl-vol:focus-visible {
+  outline: 2px solid var(--ember);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.tl-vol::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(to right, var(--ember) 0 var(--vol, 100%), var(--line2) var(--vol, 100%) 100%);
+}
+.tl-vol::-webkit-slider-thumb {
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  margin-top: -4px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--ember);
+}
+.tl-vol::-moz-range-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--line2);
+}
+.tl-vol::-moz-range-progress {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--ember);
+}
+.tl-vol::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--ember);
+}
+@media (max-width: 720px) {
+  .tl-transport {
+    gap: 8px;
+    padding: 0 6px;
+  }
+  .tl-transport .tl-go,
+  .tl-transport .tl-full {
+    min-width: 38px;
+  }
+  .tl-transport .tl-mute {
+    min-width: 34px;
+  }
+  .tl-time {
+    font-size: 14px;
+  }
+  .tl-scrub {
+    min-width: 44px;
+  }
+  .tl-audio {
+    gap: 4px;
+  }
+  .tl-vol {
+    width: 56px;
+  }
 }
 
 /* The timeline: its tools, the time ruler, then one track of clips, each its frames over its sound. */
