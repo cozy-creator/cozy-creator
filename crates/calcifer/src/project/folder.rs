@@ -761,6 +761,11 @@ impl Lock {
         self.assets.get(&self.row_of(name))
     }
 
+    pub(crate) fn asset_existing_mut(&mut self, name: &str) -> Option<&mut Asset> {
+        let key = self.row_of(name);
+        self.assets.get_mut(&key)
+    }
+
     /// A version says file `sha256` is an orbit (xs-180): its poster is its front, frame 0 (cl-1131).
     pub(crate) fn turns(&self, sha256: &str) -> bool {
         let said = |version: &Version| version.files.iter().any(|(output, held)| held == sha256 && version.metadata.get(output).is_some_and(|said| said.contains_key("orbit")));

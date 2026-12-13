@@ -12,8 +12,10 @@ use super::tool::{EDIT, FieldType, Tool, ToolField};
 
 /// What a node is: the page's node types.
 pub const KINDS: [&str; 5] = ["image", "video", "audio", "text", "edit"];
+/// Semantic asset categories for reference handling.
+pub const ASSET_TYPES: [&str; 3] = ["character", "prop", "environment"];
 /// A node's own keys, in the file's order; the tool block goes after `text`.
-pub const KEYS: [&str; 6] = ["kind", "description", "text", "approved", "takes", "rev"];
+pub const KEYS: [&str; 7] = ["kind", "asset_type", "description", "text", "approved", "takes", "rev"];
 /// A tool block's LoRAs, beside its fields and model slots.
 pub const LORAS: &str = "loras";
 /// What a take can be.
@@ -207,6 +209,7 @@ pub fn schema(tools: &[Tool]) -> Value {
     let mut defs = Map::new();
     let mut properties = Map::from_iter([
         ("kind".to_owned(), json!({"enum": KINDS, "description": "What it is. Implied by its tool, or by a take's file, on create"})),
+        ("asset_type".to_owned(), json!({"enum": ["character", "prop", "environment", null], "description": "Semantic asset category for reference handling"})),
         ("description".to_owned(), json!({"type": "string", "description": "What it is, for whatever mentions it"})),
         ("text".to_owned(), json!({"type": "string", "description": "A text node's words: a mention of it reads them in place"})),
         ("approved".to_owned(), json!({"type": ["integer", "null"], "minimum": 1, "description": "The take it stands on"})),

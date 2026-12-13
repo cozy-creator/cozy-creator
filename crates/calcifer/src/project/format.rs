@@ -22,7 +22,7 @@ use super::{
 /// The name that cancels every asset's work.
 pub(crate) const ALL: &str = "all";
 /// What the platform reads of an asset. Any other key is an input.
-const PLATFORM: [&str; 8] = ["tool", "approved", "description", "models", "lora", NODE_KIND, SELECTED_VERSION, STARRED];
+const PLATFORM: [&str; 9] = ["tool", "approved", "description", "models", "lora", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, STARRED];
 /// What goes on a function's first call, beside its input.
 const MADE: [&str; 2] = ["models", "lora"];
 pub(super) const KINDS: [&str; 3] = ["image", "video", "audio"];
@@ -30,6 +30,8 @@ pub(super) const KINDS: [&str; 3] = ["image", "video", "audio"];
 pub(super) const TEXT: &str = "text";
 /// Persistent container identity; this is project metadata, never a tool input.
 pub(super) const NODE_KIND: &str = "node_kind";
+/// Semantic asset category (`character`, `prop`, `environment`); project metadata, never a tool input.
+pub(super) const ASSET_TYPE: &str = "asset_type";
 /// The exact current media version, independently of whether two versions contain identical bytes.
 pub(super) const SELECTED_VERSION: &str = "selected_version";
 /// A person's star on an asset, to find it again (cl-892): no input, so it's in no key.
@@ -41,6 +43,19 @@ pub(super) fn node_kind(value: Option<&Value>) -> Result<Option<&str>, Error> {
         Some(Value::String(kind)) if kind == "video_edit" => Ok(Some("video")),
         Some(Value::String(kind)) if matches!(kind.as_str(), "text" | "image" | "video" | "audio") => Ok(Some(kind)),
         _ => Err(invalid("node_kind", "node_kind must be text, image, video or audio.".into())),
+    }
+}
+
+pub(super) fn asset_type(value: Option<&Value>) -> Result<Option<&'static str>, Error> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(kind)) => match kind.trim().to_ascii_lowercase().as_str() {
+            "character" => Ok(Some("character")),
+            "prop" => Ok(Some("prop")),
+            "environment" => Ok(Some("environment")),
+            _ => Err(invalid(ASSET_TYPE, "asset_type must be character, prop or environment.".into())),
+        },
+        _ => Err(invalid(ASSET_TYPE, "asset_type must be character, prop or environment.".into())),
     }
 }
 
@@ -118,6 +133,8 @@ pub(crate) struct Asset {
     pub kind: String,
     /// Explicit container identity, preserved independently of its selected tool.
     pub node_kind: Option<String>,
+    /// Semantic asset category (`character`, `prop`, `environment`), when tagged.
+    pub asset_type: Option<String>,
     /// The exact version selected by navigation; `pin` retains compatibility with existing file pins.
     pub selected_version: Option<u32>,
     /// Whether anything said that.
@@ -271,6 +288,7 @@ impl Doc {
         let declared = top.get("assets").and_then(Value::as_object).unwrap_or(&empty);
         for body in declared.values().filter_map(Value::as_object) {
             node_kind(body.get(NODE_KIND))?;
+            asset_type(body.get(ASSET_TYPE))?;
         }
         // A name holds no `.` (decision 4): one written with one reads as its `_` form, said.
         let read_as = |name: &String| if name.contains('.') { name.replace('.', "_") } else { name.clone() };
@@ -328,6 +346,7 @@ impl Doc {
         let tool = (!target.is_empty()).then(|| plain_tool(&target, folder));
         let node_kind = if tool.as_deref() == Some(EDIT) { Some("video".to_owned()) }
             else { node_kind(body.get(NODE_KIND)).expect("node kind was validated").map(str::to_owned) };
+        let asset_type = asset_type(body.get(ASSET_TYPE)).expect("asset type was validated").map(str::to_owned);
         let selected_version = selected_version(body.get(SELECTED_VERSION)).ok().flatten();
         let mut pin = None;
         match body.get("approved") {
@@ -383,7 +402,7 @@ impl Doc {
         let hollow = body.is_empty() || tool.as_deref().is_none_or(|tool| made_here(tool) && kind_made_here(tool).is_none());
         self.index.insert(key, self.assets.len());
         let starred = body.get(STARRED).and_then(Value::as_bool).unwrap_or(false);
-        self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, selected_version, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, inlined: vec![], text, own, description, pin, starred, hollow, reads: vec![] });
+        self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, asset_type, selected_version, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, inlined: vec![], text, own, description, pin, starred, hollow, reads: vec![] });
     }
 
     /// Each mention of a text asset in what a tool is given replaced by its words, and theirs in turn. Only here: what's read, what's sent and
@@ -564,6 +583,7 @@ impl Doc {
         flat.extend(asset.made.iter().map(|(field, value)| (field.clone(), value.clone())));
         flat.extend(asset.text.iter().map(|text| (TEXT.to_owned(), json!(text))));
         if let Some(kind) = &asset.node_kind { flat.insert(NODE_KIND.to_owned(), json!(kind)); }
+        if let Some(asset_type) = &asset.asset_type { flat.insert(ASSET_TYPE.to_owned(), json!(asset_type)); }
         if !asset.description.is_empty() {
             flat.insert("description".to_owned(), json!(asset.description));
         }
@@ -1136,4 +1156,76 @@ pub(super) fn invalid(code: &str, message: String) -> Error {
 /// Whether `name` is one of a package's `tags`, in any case.
 fn is_tag(tags: &[String], name: &str) -> bool {
     tags.iter().any(|tag| name_key(tag) == name_key(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::written::{Boxed, Written};
+
+    #[test]
+    fn asset_type_validation_normalizes_valid_values_and_rejects_invalid() {
+        assert_eq!(asset_type(None).unwrap(), None);
+        assert_eq!(asset_type(Some(&Value::Null)).unwrap(), None);
+        assert_eq!(asset_type(Some(&json!("character"))).unwrap(), Some("character"));
+        assert_eq!(asset_type(Some(&json!("Character"))).unwrap(), Some("character"));
+        assert_eq!(asset_type(Some(&json!(" PROP "))).unwrap(), Some("prop"));
+        assert_eq!(asset_type(Some(&json!("ENVIRONMENT"))).unwrap(), Some("environment"));
+
+        for bad in [json!(""), json!("background"), json!("scene"), json!(123), json!(true)] {
+            let err = asset_type(Some(&bad)).unwrap_err();
+            assert_eq!(err.code, ASSET_TYPE, "expected validation error for {bad}");
+        }
+    }
+
+    #[test]
+    fn doc_persists_asset_type_as_platform_metadata_outside_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed {
+                    id: "hero-id".into(),
+                    name: "hero".into(),
+                    fields: vec![
+                        ("tool".into(), json!("qwen-image-2/image")),
+                        ("asset_type".into(), json!("Character")),
+                        ("instructions".into(), json!("A red fox")),
+                    ],
+                    at: None,
+                },
+                Boxed {
+                    id: "plain-id".into(),
+                    name: "plain".into(),
+                    fields: vec![
+                        ("tool".into(), json!("qwen-image-2/image")),
+                        ("instructions".into(), json!("Untagged box")),
+                    ],
+                    at: None,
+                },
+            ],
+        };
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &Lock::default()).unwrap();
+        let hero = doc.find("hero").unwrap();
+        assert_eq!(doc.assets[hero].asset_type.as_deref(), Some("character"));
+        assert!(!doc.inputs_of(hero).contains_key(ASSET_TYPE));
+        assert!(!doc.assets[hero].own.contains(ASSET_TYPE));
+        assert_eq!(doc.flat_fields(hero).get(ASSET_TYPE), Some(&json!("character")));
+
+        let plain = doc.find("plain").unwrap();
+        assert_eq!(doc.assets[plain].asset_type, None);
+        assert!(!doc.flat_fields(plain).contains_key(ASSET_TYPE));
+
+        let invalid_written = Written {
+            head: vec![],
+            boxes: vec![Boxed {
+                id: "bad-id".into(),
+                name: "bad".into(),
+                fields: vec![("asset_type".into(), json!("invalid_kind"))],
+                at: None,
+            }],
+        };
+        let err = Doc::of(&Folder::at(dir.path()), &invalid_written, &Lock::default()).err().unwrap();
+        assert_eq!(err.code, ASSET_TYPE);
+    }
 }

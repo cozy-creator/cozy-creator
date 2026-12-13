@@ -4223,12 +4223,35 @@ fn decode_and_resize_image(
 fn decode_image_source(src: &MediaSource) -> Result<(u32, u32, Vec<u8>)> {
     match src {
         MediaSource::InlineRgb { width, height, rgb } => Ok((*width, *height, rgb.clone())),
-        MediaSource::Path(path) => strassen_media::image::decode_image_file_rgb(path)
-            .map_err(|e| Error::Config(format!("failed to decode image {}: {e}", path.display()))),
+        MediaSource::Path(path) => {
+            let (w, h, rgba) = strassen_media::image::decode_image_file_rgba(path).map_err(|e| {
+                Error::Config(format!("failed to decode image {}: {e}", path.display()))
+            })?;
+            Ok((w, h, composite_rgba_over_white(&rgba)))
+        }
         _ => Err(Error::Config(
             "image reference must be an image file path or inline RGB buffer".into(),
         )),
     }
+}
+
+/// Convert packed RGBA8 to RGB8, alpha-compositing any pixel with `alpha < 255` onto pure
+/// white `[255, 255, 255]` (`out = (rgb * a + 255 * (255 - a) + 127) / 255`).
+/// Opaque pixels (`alpha == 255`) remain bit-identical.
+fn composite_rgba_over_white(rgba: &[u8]) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
+    for px in rgba.as_chunks::<4>().0 {
+        let a = u16::from(px[3]);
+        if a == 255 {
+            rgb.extend_from_slice(&px[..3]);
+        } else {
+            let inv = 255 - a;
+            rgb.push(((u16::from(px[0]) * a + 255 * inv + 127) / 255) as u8);
+            rgb.push(((u16::from(px[1]) * a + 255 * inv + 127) / 255) as u8);
+            rgb.push(((u16::from(px[2]) * a + 255 * inv + 127) / 255) as u8);
+        }
+    }
+    rgb
 }
 
 fn decode_video_source(
@@ -8975,5 +8998,37 @@ mod tests {
         assert!(!t2va_beats.effective_prompt.contains("retention_analysis:"));
         assert!(t2va_beats.effective_prompt.contains("audio: N/A"));
         assert!(t2va_beats.effective_prompt.contains("non_diegetic_music: N/A"));
+    }
+
+    #[test]
+    fn decode_image_source_composites_rgba_cutouts_over_white_preserving_opaque_pixels() {
+        // 2x2 RGBA cutout:
+        // (0,0): fully transparent black [0, 0, 0, 0]       -> [255, 255, 255]
+        // (1,0): opaque subject pixel   [17, 134, 241, 255] -> [17, 134, 241] (bit-identical)
+        // (0,1): semi-transparent red   [100, 0, 200, 128]  -> [(100*128+255*127+127)/255, (0+255*127+127)/255, (200*128+255*127+127)/255] = [177, 127, 227]
+        // (1,1): fully transparent dark [10, 20, 30, 0]     -> [255, 255, 255]
+        let rgba: Vec<u8> = vec![
+            0, 0, 0, 0,
+            17, 134, 241, 255,
+            100, 0, 200, 128,
+            10, 20, 30, 0,
+        ];
+        let expected_rgb: Vec<u8> = vec![
+            255, 255, 255,
+            17, 134, 241,
+            177, 127, 227,
+            255, 255, 255,
+        ];
+
+        assert_eq!(composite_rgba_over_white(&rgba), expected_rgb);
+
+        let dir = tempfile::tempdir().unwrap();
+        let png_path = dir.path().join("cutout.png");
+        let png_bytes = strassen_media::image::encode_png_rgba(&rgba, 2, 2).unwrap();
+        fs::write(&png_path, &png_bytes).unwrap();
+
+        let (w, h, decoded) = decode_image_source(&MediaSource::Path(png_path)).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(decoded, expected_rgb);
     }
 }

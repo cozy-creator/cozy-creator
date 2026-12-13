@@ -24,14 +24,14 @@ use serde_json::{Map, Value, json};
 
 use super::{
     folder::{self, Folder, Lock},
-    format::{self, NODE_KIND, SELECTED_VERSION, STARRED, TEXT},
+    format::{self, ASSET_TYPE, NODE_KIND, SELECTED_VERSION, STARRED, TEXT},
     graph::name_key,
     written::{Boxed, Written},
 };
 use crate::api::{Api, Refusal};
 
 /// What a box holds that is no field of its tool: the node's own keys say these.
-const OWN: [&str; 7] = ["tool", "approved", "description", "text", NODE_KIND, SELECTED_VERSION, STARRED];
+const OWN: [&str; 8] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, STARRED];
 
 /// A box as its node says it.
 #[derive(Clone, Debug)]
@@ -41,6 +41,8 @@ pub(super) struct View {
     pub id: String,
     /// The node's kind: an Edit's `edit`, else its file's.
     pub kind: String,
+    /// Semantic asset category (`character`, `prop`, `environment`), when tagged.
+    pub asset_type: Option<String>,
     /// Its tool as its box writes it.
     pub tool: Option<String>,
     pub description: String,
@@ -80,6 +82,7 @@ pub(super) fn view(boxed: &Boxed, lock: &Lock, folder: &Folder) -> View {
         name: boxed.name.clone(),
         id: boxed.id.clone(),
         kind: node::kind_of(media, plain.as_deref()).to_owned(),
+        asset_type: format::asset_type(held.get(ASSET_TYPE)).ok().flatten().map(str::to_owned),
         text: (media == TEXT && tool.is_none()).then(|| text(TEXT).unwrap_or_default()),
         tool,
         description: text("description").map(|words| words.trim().to_owned()).unwrap_or_default(),
@@ -153,6 +156,9 @@ fn shown(takes: &[Take], approved: Option<u32>, which: Shown) -> (Vec<&Take>, us
 pub(super) fn node(view: &View, tool: Option<&Tool>, takes: &[Take], which: Shown, rev: &str) -> (Value, usize) {
     let mut node = Map::new();
     node.insert("kind".to_owned(), json!(view.kind));
+    if let Some(asset_type) = &view.asset_type {
+        node.insert(ASSET_TYPE.to_owned(), json!(asset_type));
+    }
     node.insert("description".to_owned(), json!(view.description));
     if let Some(text) = &view.text {
         node.insert(TEXT.to_owned(), json!(text));
