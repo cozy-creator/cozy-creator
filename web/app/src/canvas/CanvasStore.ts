@@ -1059,8 +1059,16 @@ export class CanvasStore {
           chose(this, asset.name, view.asset?.chosen, asset.chosen, mine)
           Object.assign(change, { asset: asked(asset, over), landed: undefined })
           if (!asset.making?.length) change.run = undefined
-          const newest = asset.prefixes?.at(-1)?.number
-          if (newest && newest !== view.asset?.prefixes?.at(-1)?.number && view.asset) Object.assign(change, { slid: newest, glimpse: undefined })
+          const latest = asset.prefixes?.at(-1)
+          const prevLatest = view.asset?.prefixes?.at(-1)
+          const newest = latest?.number
+          if (latest && newest && newest !== prevLatest?.number && view.asset) {
+            change.slid = newest
+            // Keep the run's glimpse visible while its newly recorded version is still landing (`absent: true`).
+            if (!latest.main?.absent || (view.glimpse && latest.run != null && view.glimpse.number !== latest.run)) change.glimpse = undefined
+          } else if (view.glimpse && latest && !latest.main?.absent && (prevLatest?.main?.absent || latest.run === view.glimpse.number)) {
+            change.glimpse = undefined
+          }
           // A take seen being made landed: it's said, with View (cl-937), unless it's looked at as it lands. A file dropped on it or one undo brings back isn't.
           const made = asset.prefixes?.at(-1)
           const making = (held?: { id?: string; run?: number | null }) => Boolean(held && ((held.id && takingOf(view).some((take) => take.id === held.id)) || (held.run != null && view.asset?.making?.includes(held.run))))

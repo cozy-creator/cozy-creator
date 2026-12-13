@@ -406,6 +406,12 @@ impl ComputeMachine for RemoteMachine {
         rev: u64,
     ) -> BoxFuture<'a, Result<Output, MachineError>> {
         Box::pin(async move {
+            // Whole-file reads of small outputs (`range == (0, 0)`) and tiny probes (e.g. 1-byte
+            // existence checks) ride the already-warm HTTP/2 control connection when not retrying
+            // on a fresh lane, avoiding a cold bulk-lane TCP + TLS 1.3 handshake.
+            if !fresh && (range.1 <= range.0 || range.1 - range.0 <= 64) {
+                return self.machine.get_output(target, range, rev).await;
+            }
             let lane = self.lane(lane, fresh).ok_or_else(|| MachineError::Unreachable("no connection to the machine".into()))?;
             lane.get(target, range, rev).await
         })

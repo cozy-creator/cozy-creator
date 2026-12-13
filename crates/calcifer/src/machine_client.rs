@@ -417,6 +417,24 @@ impl Machine {
         Ok(answer.held)
     }
 
+    /// `range` (`[first, end)`; an empty one: all of it) of an output at revision `rev` (0: its
+    /// newest) over the already-warm HTTP/2 control connection. Used for small whole outputs and
+    /// tiny probes so they avoid a cold bulk-lane TCP + TLS handshake.
+    pub(crate) async fn get_output(
+        &self,
+        target: &OutputAt,
+        range: (u64, u64),
+        rev: u64,
+    ) -> Result<Output, Error> {
+        read_output(
+            self.request(Method::GET, path::OUTPUT, &[target.run.as_str(), &target.output]),
+            target,
+            range,
+            rev,
+        )
+        .await
+    }
+
     fn request(&self, method: Method, template: &str, args: &[&str]) -> RequestBuilder {
         self.private_headers(authorized(
             self.control.request(method, self.url(template, args)),
@@ -505,64 +523,78 @@ impl Bulk {
     pub(crate) async fn get(
         &self,
         target: &OutputAt,
-        (first, end): (u64, u64),
+        range: (u64, u64),
         rev: u64,
     ) -> Result<Output, Error> {
-        let mut request = self.request(Method::GET, path::OUTPUT, &[target.run.as_str(), &target.output]);
-        if target.index > 0 {
-            request = request.query(&[("index", target.index)]);
-        }
-        if !target.member.is_empty() {
-            request = request.query(&[("member", &target.member)]);
-        }
-        if end > first {
-            request = request.header(header::RANGE, format!("bytes={first}-{}", end - 1));
-        }
-        if rev > 0 {
-            request = request.header(header::IF_MATCH, format!("\"{rev}\""));
-        }
-        let response = send(request).await?;
-        let headers = response.headers();
-        let text = |name: header::HeaderName| {
-            headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or_default()
-                .to_owned()
-        };
-        let unexpected = |what: &str| Error::Answer(format!("an output read answered {what}"));
-        let rev = text(header::ETAG)
-            .trim_matches('"')
-            .parse()
-            .map_err(|_| unexpected("no revision"))?;
-        let media_type = text(header::CONTENT_TYPE);
-        let (range, length) = match response.status() {
-            StatusCode::PARTIAL_CONTENT => {
-                let spelled = text(header::CONTENT_RANGE);
-                content_range(&spelled)
-                    .ok_or_else(|| unexpected(&format!("Content-Range {spelled:?}")))?
-            }
-            _ => {
-                let length = response
-                    .content_length()
-                    .ok_or_else(|| unexpected("no length"))?;
-                ((0, length), length)
-            }
-        };
-        let body = response.bytes_stream().map_err(transport);
-        Ok(Output {
-            rev,
-            length,
+        read_output(
+            self.request(Method::GET, path::OUTPUT, &[target.run.as_str(), &target.output]),
+            target,
             range,
-            media_type,
-            body: Box::pin(body),
-        })
+            rev,
+        )
+        .await
     }
 
     fn request(&self, method: Method, template: &str, args: &[&str]) -> RequestBuilder {
         let url = self.machine.url(template, args);
         self.machine.private_headers(authorized(self.client.request(method, url), &self.machine.auth))
     }
+}
+
+async fn read_output(
+    mut request: RequestBuilder,
+    target: &OutputAt,
+    (first, end): (u64, u64),
+    rev: u64,
+) -> Result<Output, Error> {
+    if target.index > 0 {
+        request = request.query(&[("index", target.index)]);
+    }
+    if !target.member.is_empty() {
+        request = request.query(&[("member", &target.member)]);
+    }
+    if end > first {
+        request = request.header(header::RANGE, format!("bytes={first}-{}", end - 1));
+    }
+    if rev > 0 {
+        request = request.header(header::IF_MATCH, format!("\"{rev}\""));
+    }
+    let response = send(request).await?;
+    let headers = response.headers();
+    let text = |name: header::HeaderName| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let unexpected = |what: &str| Error::Answer(format!("an output read answered {what}"));
+    let rev = text(header::ETAG)
+        .trim_matches('"')
+        .parse()
+        .map_err(|_| unexpected("no revision"))?;
+    let media_type = text(header::CONTENT_TYPE);
+    let (range, length) = match response.status() {
+        StatusCode::PARTIAL_CONTENT => {
+            let spelled = text(header::CONTENT_RANGE);
+            content_range(&spelled)
+                .ok_or_else(|| unexpected(&format!("Content-Range {spelled:?}")))?
+        }
+        _ => {
+            let length = response
+                .content_length()
+                .ok_or_else(|| unexpected("no length"))?;
+            ((0, length), length)
+        }
+    };
+    let body = response.bytes_stream().map_err(transport);
+    Ok(Output {
+        rev,
+        length,
+        range,
+        media_type,
+        body: Box::pin(body),
+    })
 }
 
 /// `bytes first-last/length` as (`[first, end)`, length).

@@ -101,8 +101,9 @@ function pictureOf(view: ElementView): ScenePicture | undefined {
   if (shown && !shown.absent && ["image", "video", "audio"].includes(shown.field)) {
     return { sha256: shown.sha256, path: shown.path, kind: shown.field, alpha: shown.alpha ?? undefined, shape: shown.display_aspect ?? undefined }
   }
-  if (!shown && view.glimpse?.media === "image" && view.viewed === undefined) {
-    return { kind: "image", glimpse: view.glimpse }
+  const glimpse = view.glimpse
+  if (glimpse?.media === "image" && view.viewed === undefined && (!shown || (shown.absent && (shown.run === undefined || glimpse.number === shown.run)))) {
+    return { kind: "image", glimpse }
   }
   const first = view.asset?.timeline?.tracks[0]?.clips.find((clip) => clip.sha256 && !clip.missing)
   if (!shown && first?.sha256) return { sha256: first.sha256, kind: "video" }
@@ -195,7 +196,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   const continued = pickup && store.mentionOf(pickup.take.replace(/^<|>$/g, ""), name)
   const from = continued && continued.name !== store.resolveName(name) ? `from ${continued.name}` : ""
   let note = ""
-  if (shown?.absent && !arriving) note = shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"
+  if (shown?.absent && !arriving && !output) note = shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"
   else if (view.placing && !output) note = ({ waiting: "Waiting", reading: "Reading the file", sending: "Uploading the file", adding: "Adding the file" })[view.placing.stage]
   else if (!output && !words) note = asset?.timeline ? "Drag videos and images here" : kind === "audio" ? "Audio" : kind === "file" ? "A file" : makes(view) ? kind === "video" ? "Video" : kind === "image" ? "Image" : "" : ""
   const unused = (asset?.unused ?? []).filter((one) => one.at === at).map((one) => one.mention)

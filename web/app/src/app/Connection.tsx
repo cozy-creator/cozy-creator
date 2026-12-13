@@ -25,6 +25,7 @@ interface Owed {
   timer?: ReturnType<typeof setTimeout>
   read: number
   flying: boolean
+  urgent: boolean
   names: Set<string>
   gone: Set<string>
   head: boolean
@@ -33,7 +34,7 @@ interface Owed {
 }
 
 /** Stream events into the query cache. The stream invalidates, so nothing goes stale by itself. */
-class Bridge {
+export class Bridge {
   /** Calcifer came back as another version: the page reloads itself when it's safe to (`reloadWhenSafe`). */
   readonly newVersion = signal<string | null>(null)
   private queries: QueryClient
@@ -86,7 +87,7 @@ class Bridge {
   changed(id: string, change: { assets?: string[] | null; gone?: string[]; head?: boolean; cursor?: ProjectEventCursor | null }) {
     if (this.privateBlocked.has(id)) return
     let slot = this.owed.get(id)
-    if (!slot) this.owed.set(id, (slot = { read: 0, flying: false, names: new Set(), gone: new Set(), head: false, whole: false, wholeCursor: null }))
+    if (!slot) this.owed.set(id, (slot = { read: 0, flying: false, urgent: false, names: new Set(), gone: new Set(), head: false, whole: false, wholeCursor: null }))
     // What's said last of a box is what's read: changed, then gone, it's gone, and no read asks for it; gone, then back, it's read.
     let gone = this.gone.get(id)
     if (!gone) this.gone.set(id, (gone = new Set()))
@@ -140,17 +141,34 @@ class Bridge {
     for (const name of names) if (taken?.has(name)) taken.set(name, true)
   }
 
+  /** Whether any asset owed a refresh is currently `absent` (e.g. a newly rendered file finishing its landing). */
+  private hasLandingAsset(id: string, held: Owed): boolean {
+    const state = this.queries.getQueryData<Project>(["project", id])
+    if (!state?.assets?.length) return false
+    const relevant = held.whole ? state.assets : state.assets.filter((asset) => held.names.has(asset.name))
+    return relevant.some((asset) => asset.absent || asset.prefixes?.some((prefix) => prefix.main?.absent))
+  }
+
   private go(id: string, held: Owed) {
     if (this.privateBlocked.has(id)) return
-    if (held.flying || held.timer !== undefined) return
+    if (held.flying) return
+    const urgent = this.hasLandingAsset(id, held)
+    if (held.timer !== undefined) {
+      if (!urgent || held.urgent) return
+      clearTimeout(held.timer)
+      held.timer = undefined
+    }
+    held.urgent = urgent
+    const delay = urgent ? 0 : Math.max(0, held.read + READ_GAP_MS - performance.now())
     held.timer = setTimeout(async () => {
       held.timer = undefined
+      held.urgent = false
       held.flying = true
       held.read = performance.now()
       await this.read(id, held)
       held.flying = false
       if (held.whole || held.head || held.names.size || held.gone.size) this.go(id, held)
-    }, Math.max(0, held.read + READ_GAP_MS - performance.now()))
+    }, delay)
   }
 
   private async read(id: string, held: Owed) {

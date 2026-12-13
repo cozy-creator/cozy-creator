@@ -27,7 +27,7 @@ use tokio::{
         },
         watch,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tracing::warn;
 use serde::Deserialize;
@@ -169,8 +169,11 @@ pub(crate) fn tell(api: Arc<Api>) {
                 let _ = PROJECTS.said.send(event);
             }
             drop(took);
-            // As long again before the next: however big a project, telling of it doesn't keep a core busy.
-            tokio::time::sleep(began.elapsed()).await;
+            let has_more = !PROJECTS.owed.lock().expect("owed lock").is_empty();
+            if has_more {
+                // Pace back-to-back bursts so telling doesn't keep a core busy, without sleeping after quiet or isolated events.
+                tokio::time::sleep(began.elapsed().min(Duration::from_millis(25))).await;
+            }
         }
     });
 }

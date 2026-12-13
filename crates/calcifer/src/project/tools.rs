@@ -774,6 +774,15 @@ pub(crate) fn measured(ffmpeg: &Path, ffprobe: &Path, path: &Path, field: &str) 
         let duration_ms = (audio_seconds(ffprobe, path)? * 1000.0).round() as u64;
         return (duration_ms > 0).then(|| folder::File { duration_ms, audio_measured: true, ..Default::default() });
     }
+    if field != "video" && let Some((width, height, may_have_alpha)) = image_header_info(path) {
+        let alpha = if may_have_alpha { transparent_share(ffmpeg, path) } else { 0.0 };
+        return Some(folder::File {
+            width: u64::from(width),
+            height: u64::from(height),
+            alpha,
+            ..Default::default()
+        });
+    }
     let probe = probe(ffprobe, path, false).ok()?;
     let (width, height) = probe.size;
     Some(match field {
@@ -786,30 +795,52 @@ pub(crate) fn measured(ffmpeg: &Path, ffprobe: &Path, path: &Path, field: &str) 
     })
 }
 
-/// A PNG's, GIF's, WebP's or JPEG's size as it's drawn, read from its header: what ffprobe measures of it, a JPEG turned by its EXIF as
-/// `measured` turns it. None for any other, which waits for ffprobe: an AVIF's or HEIC's size needs its item boxes walked, and a video's
-/// what ffprobe says of its stream, not its container's track header.
-pub(crate) fn shape_of(path: &Path) -> Option<(u64, u64)> {
+/// A PNG's, GIF's, WebP's or JPEG's displayed size `(width, height)` and whether it may contain
+/// transparency (`may_have_alpha`), read directly from its header without spawning ffprobe/ffmpeg.
+/// A JPEG is oriented by its EXIF tag, matching `shape_of` and browser rendering.
+pub(crate) fn image_header_info(path: &Path) -> Option<(u32, u32, bool)> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
     let mut head = [0u8; 32];
-    let read = file.read(&mut head).ok()?;
+    let mut read = 0;
+    while read < head.len() {
+        match file.read(&mut head[read..]).ok()? {
+            0 => break,
+            n => read += n,
+        }
+    }
     let head = &head[..read];
-    let u16_le = |at: usize| head.get(at..at + 2).map(|b| u64::from(u16::from_le_bytes([b[0], b[1]])));
-    let u24_le = |at: usize| head.get(at..at + 3).map(|b| u64::from(b[0]) | u64::from(b[1]) << 8 | u64::from(b[2]) << 16);
-    let u32_be = |at: usize| head.get(at..at + 4).map(|b| u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])));
-    let shape = if head.starts_with(b"\x89PNG\r\n\x1a\n") && head.get(12..16) == Some(b"IHDR") {
-        (u32_be(16)?, u32_be(20)?)
+    let u16_le = |at: usize| head.get(at..at + 2).map(|b| u32::from(u16::from_le_bytes([b[0], b[1]])));
+    let u24_le = |at: usize| head.get(at..at + 3).map(|b| u32::from(b[0]) | u32::from(b[1]) << 8 | u32::from(b[2]) << 16);
+    let u32_be = |at: usize| head.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let (width, height, may_have_alpha) = if head.starts_with(b"\x89PNG\r\n\x1a\n") && head.get(12..16) == Some(b"IHDR") {
+        let ihdr_len = u32_be(8)?;
+        if ihdr_len < 13 {
+            return None;
+        }
+        let width = u32_be(16)?;
+        let height = u32_be(20)?;
+        let color_type = *head.get(25)?;
+        let may_have_alpha = match color_type {
+            // Grayscale (0) or RGB (2): opaque unless a `tRNS` chunk precedes `IDAT`.
+            0 | 2 => png_has_trns(&mut file, 8 + 12 + u64::from(ihdr_len)),
+            // Indexed (3), Gray+Alpha (4), RGBA (6), or unknown: conservatively allow alpha.
+            _ => true,
+        };
+        (width, height, may_have_alpha)
     } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
-        (u16_le(6)?, u16_le(8)?)
+        (u16_le(6)?, u16_le(8)?, true)
     } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
         match head.get(12..16)? {
-            b"VP8 " if head.get(23..26) == Some(&[0x9d, 0x01, 0x2a]) => (u16_le(26)? & 0x3fff, u16_le(28)? & 0x3fff),
+            b"VP8 " if head.get(23..26) == Some(&[0x9d, 0x01, 0x2a]) => (u16_le(26)? & 0x3fff, u16_le(28)? & 0x3fff, false),
             b"VP8L" if head.get(20) == Some(&0x2f) => {
-                let bits = u64::from(u32::from_le_bytes(head.get(21..25)?.try_into().ok()?));
-                ((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)
+                let bits = u32::from_le_bytes(head.get(21..25)?.try_into().ok()?);
+                ((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1, ((bits >> 28) & 1) != 0)
             }
-            b"VP8X" => (u24_le(24)? + 1, u24_le(27)? + 1),
+            b"VP8X" => {
+                let flags = *head.get(20)?;
+                (u24_le(24)? + 1, u24_le(27)? + 1, (flags & 0x10) != 0)
+            }
             _ => return None,
         }
     } else if head.starts_with(&[0xff, 0xd8]) {
@@ -832,18 +863,56 @@ pub(crate) fn shape_of(path: &Path) -> Option<(u64, u64)> {
             }
             file.read_exact(&mut marker[2..]).ok()?;
             let length = i64::from(u16::from_be_bytes([marker[2], marker[3]]));
+            if length < 2 {
+                return None;
+            }
             if (0xc0..=0xcf).contains(&marker[1]) && ![0xc4, 0xc8, 0xcc].contains(&marker[1]) {
                 let mut frame = [0u8; 5];
                 file.read_exact(&mut frame).ok()?;
-                let (height, width) = (u64::from(u16::from_be_bytes([frame[1], frame[2]])), u64::from(u16::from_be_bytes([frame[3], frame[4]])));
-                break if orientation(path) >= 5 { (height, width) } else { (width, height) };
+                let (height, width) = (u32::from(u16::from_be_bytes([frame[1], frame[2]])), u32::from(u16::from_be_bytes([frame[3], frame[4]])));
+                let (width, height) = if orientation(path) >= 5 { (height, width) } else { (width, height) };
+                break (width, height, false);
             }
             file.seek(SeekFrom::Current(length - 2)).ok()?;
         }
     } else {
         return None;
     };
-    (shape.0 > 0 && shape.1 > 0).then_some(shape)
+    (width > 0 && height > 0).then_some((width, height, may_have_alpha))
+}
+
+/// Scans PNG chunks starting at `offset` (right after `IHDR`) for a `tRNS` chunk before `IDAT`.
+/// Returns `true` conservatively if the stream ends early or exceeds the chunk budget.
+fn png_has_trns(file: &mut std::fs::File, offset: u64) -> bool {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    if file.seek(SeekFrom::Start(offset)).is_err() {
+        return true;
+    }
+    let mut header = [0u8; 8];
+    for _ in 0..256 {
+        if file.read_exact(&mut header).is_err() {
+            return true;
+        }
+        let chunk_len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        match &header[4..8] {
+            b"tRNS" => return true,
+            b"IDAT" | b"IEND" => return false,
+            _ => {
+                if file.seek(SeekFrom::Current(i64::from(chunk_len) + 4)).is_err() {
+                    return true;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// A PNG's, GIF's, WebP's or JPEG's size as it's drawn, read from its header: what ffprobe measures of it, a JPEG turned by its EXIF as
+/// `measured` turns it. None for any other, which waits for ffprobe: an AVIF's or HEIC's size needs its item boxes walked, and a video's
+/// what ffprobe says of its stream, not its container's track header.
+pub(crate) fn shape_of(path: &Path) -> Option<(u64, u64)> {
+    let (width, height, _) = image_header_info(path)?;
+    Some((u64::from(width), u64::from(height)))
 }
 
 /// A JPEG's EXIF orientation, 1 to 8, which every browser draws it by: 1 for one that says none, or anything else. FFmpeg draws and
@@ -984,6 +1053,9 @@ fn video_aspect(stream: &Value) -> Option<f64> {
 
 /// Whether the picture at `path` has an alpha channel, or a palette that may.
 pub(crate) fn has_alpha(ffprobe: &Path, path: &Path) -> bool {
+    if let Some((_, _, may_have_alpha)) = image_header_info(path) {
+        return may_have_alpha;
+    }
     let args = ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=pix_fmt", "-of", "csv=p=0"];
     let Ok(done) = Media::new(ffprobe).args(args).input(path).output() else { return false };
     let format = String::from_utf8_lossy(&done.stdout);
@@ -1207,4 +1279,175 @@ pub(crate) fn shares_bytes(path: &Path) -> bool {
 #[cfg(not(unix))]
 pub(crate) fn shares_bytes(_: &Path) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_bytes(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn png_chunk(chunk_type: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + data.len());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&[0u8; 4]); // CRC placeholder (not validated by header inspector)
+        out
+    }
+
+    fn make_png(width: u32, height: u32, color_type: u8, extra_chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
+        bytes.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        for (chunk_type, data) in extra_chunks {
+            bytes.extend_from_slice(&png_chunk(chunk_type, data));
+        }
+        bytes.extend_from_slice(&png_chunk(b"IDAT", &[0u8; 4]));
+        bytes.extend_from_slice(&png_chunk(b"IEND", &[]));
+        bytes
+    }
+
+    fn make_jpeg(width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = vec![0xff, 0xd8];
+        // APP0 JFIF stub
+        bytes.extend_from_slice(&[0xff, 0xe0, 0x00, 0x06, b'J', b'F', b'I', b'F']);
+        // SOF0 segment: length=11, precision=8, height, width, components=3
+        bytes.extend_from_slice(&[0xff, 0xc0, 0x00, 0x0b, 0x08]);
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&[0x03, 0x01, 0x11, 0x00]);
+        bytes.extend_from_slice(&[0xff, 0xd9]);
+        bytes
+    }
+
+    fn make_webp_vp8(width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(32);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&24u32.to_le_bytes());
+        bytes.extend_from_slice(b"WEBP");
+        bytes.extend_from_slice(b"VP8 ");
+        bytes.extend_from_slice(&12u32.to_le_bytes());
+        bytes.extend_from_slice(&[0x00, 0x00, 0x00]); // 3-byte frame tag
+        bytes.extend_from_slice(&[0x9d, 0x01, 0x2a]); // VP8 start code
+        bytes.extend_from_slice(&width.to_le_bytes());
+        bytes.extend_from_slice(&height.to_le_bytes());
+        bytes
+    }
+
+    fn make_webp_vp8l(width: u32, height: u32, alpha_is_used: bool) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(28);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&20u32.to_le_bytes());
+        bytes.extend_from_slice(b"WEBP");
+        bytes.extend_from_slice(b"VP8L");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.push(0x2f);
+        let bits = ((width - 1) & 0x3fff)
+            | (((height - 1) & 0x3fff) << 14)
+            | (u32::from(alpha_is_used) << 28);
+        bytes.extend_from_slice(&bits.to_le_bytes());
+        bytes
+    }
+
+    fn make_webp_vp8x(width: u32, height: u32, flags: u8) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(30);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&22u32.to_le_bytes());
+        bytes.extend_from_slice(b"WEBP");
+        bytes.extend_from_slice(b"VP8X");
+        bytes.extend_from_slice(&10u32.to_le_bytes());
+        bytes.push(flags);
+        bytes.extend_from_slice(&[0u8; 3]); // reserved
+        let w = width - 1;
+        let h = height - 1;
+        bytes.extend_from_slice(&[w as u8, (w >> 8) as u8, (w >> 16) as u8]);
+        bytes.extend_from_slice(&[h as u8, (h >> 8) as u8, (h >> 16) as u8]);
+        bytes
+    }
+
+    #[test]
+    fn image_header_info_jpeg_png_webp_gif_and_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let jpg = write_bytes(dir.path(), "photo.jpg", &make_jpeg(1920, 1080));
+        assert_eq!(image_header_info(&jpg), Some((1920, 1080, false)));
+        assert_eq!(shape_of(&jpg), Some((1920, 1080)));
+
+        let rgb_png = write_bytes(dir.path(), "rgb.png", &make_png(1024, 768, 2, &[(b"sRGB", &[0])]));
+        assert_eq!(image_header_info(&rgb_png), Some((1024, 768, false)));
+
+        let gray_png = write_bytes(dir.path(), "gray.png", &make_png(512, 512, 0, &[]));
+        assert_eq!(image_header_info(&gray_png), Some((512, 512, false)));
+
+        let rgba_png = write_bytes(dir.path(), "rgba.png", &make_png(800, 600, 6, &[]));
+        assert_eq!(image_header_info(&rgba_png), Some((800, 600, true)));
+
+        let gray_alpha_png = write_bytes(dir.path(), "ga.png", &make_png(320, 240, 4, &[]));
+        assert_eq!(image_header_info(&gray_alpha_png), Some((320, 240, true)));
+
+        let indexed_png = write_bytes(dir.path(), "pal.png", &make_png(256, 128, 3, &[]));
+        assert_eq!(image_header_info(&indexed_png), Some((256, 128, true)));
+
+        let trns_png = write_bytes(dir.path(), "trns.png", &make_png(640, 480, 2, &[(b"tRNS", &[0, 0, 0, 0, 0, 0])]));
+        assert_eq!(image_header_info(&trns_png), Some((640, 480, true)));
+
+        let vp8 = write_bytes(dir.path(), "lossy.webp", &make_webp_vp8(1280, 720));
+        assert_eq!(image_header_info(&vp8), Some((1280, 720, false)));
+
+        let vp8l_opaque = write_bytes(dir.path(), "lossless_opaque.webp", &make_webp_vp8l(1024, 1024, false));
+        assert_eq!(image_header_info(&vp8l_opaque), Some((1024, 1024, false)));
+
+        let vp8l_alpha = write_bytes(dir.path(), "lossless_alpha.webp", &make_webp_vp8l(1024, 1024, true));
+        assert_eq!(image_header_info(&vp8l_alpha), Some((1024, 1024, true)));
+
+        let vp8x_opaque = write_bytes(dir.path(), "ext_opaque.webp", &make_webp_vp8x(2048, 1536, 0x00));
+        assert_eq!(image_header_info(&vp8x_opaque), Some((2048, 1536, false)));
+
+        let vp8x_alpha = write_bytes(dir.path(), "ext_alpha.webp", &make_webp_vp8x(2048, 1536, 0x10));
+        assert_eq!(image_header_info(&vp8x_alpha), Some((2048, 1536, true)));
+
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&400u16.to_le_bytes());
+        gif.extend_from_slice(&300u16.to_le_bytes());
+        let gif_path = write_bytes(dir.path(), "anim.gif", &gif);
+        assert_eq!(image_header_info(&gif_path), Some((400, 300, true)));
+
+        // Truncated / corrupt headers return None cleanly.
+        let truncated_png = write_bytes(dir.path(), "trunc.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR");
+        assert_eq!(image_header_info(&truncated_png), None);
+
+        let bad_jpeg = write_bytes(dir.path(), "bad.jpg", &[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x01]);
+        assert_eq!(image_header_info(&bad_jpeg), None);
+
+        let truncated_webp = write_bytes(dir.path(), "trunc.webp", b"RIFF\x0c\x00\x00\x00WEBPVP8X");
+        assert_eq!(image_header_info(&truncated_webp), None);
+
+        let unknown = write_bytes(dir.path(), "text.bin", b"not an image at all");
+        assert_eq!(image_header_info(&unknown), None);
+    }
+
+    #[test]
+    fn opaque_image_skips_ffprobe_and_ffmpeg_subprocesses() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = write_bytes(dir.path(), "opaque.png", &make_png(1536, 1024, 2, &[]));
+        let missing = dir.path().join("does-not-exist-binary");
+
+        let facts = measured(&missing, &missing, &png, "image").expect("measured from header alone");
+        assert_eq!(facts.width, 1536);
+        assert_eq!(facts.height, 1024);
+        assert_eq!(facts.duration_ms, 0);
+        assert_eq!(facts.alpha, 0.0);
+        assert!(!has_alpha(&missing, &png));
+
+        let rgba = write_bytes(dir.path(), "alpha.png", &make_png(512, 512, 6, &[]));
+        assert!(has_alpha(&missing, &rgba));
+    }
 }
