@@ -14,6 +14,7 @@ use crate::metrics::similarity::PairwiseDiversityReport;
 use crate::metrics::ssim::{CopyPasteReport, ImageSignalStats};
 use crate::metrics::video::VideoQualityMetrics;
 use crate::metrics::vlm_judge::VieScore;
+use crate::protocols::{DpgItemResult, GenEvalItemResult, OcrItemResult};
 use crate::{EvalError, Result};
 
 /// Schema version for evaluation reports and protocols.
@@ -39,9 +40,13 @@ pub struct EvalProtocol {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub vlm_judge: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vlm_preset: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub face_id_backend: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub clip_backend: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pickscore_backend: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metric_impls: BTreeMap<String, String>,
 }
@@ -72,8 +77,10 @@ impl EvalProtocol {
             timestamp_utc: Timestamp::now().to_string(),
             same_pod: true,
             vlm_judge: "disabled".to_owned(),
+            vlm_preset: String::new(),
             face_id_backend: "disabled".to_owned(),
             clip_backend: "disabled".to_owned(),
+            pickscore_backend: String::new(),
             metric_impls: BTreeMap::new(),
         }
     }
@@ -172,6 +179,14 @@ pub struct ItemEvalScore {
     pub clip_i_sim: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_t_sim: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpg: Option<DpgItemResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr: Option<OcrItemResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geneval: Option<GenEvalItemResult>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_metrics: BTreeMap<String, f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -296,6 +311,8 @@ pub struct TrackAggregate {
     pub clip_i_sim: Option<MetricStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_t_sim: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick_score: Option<MetricStats>,
     pub ssim_luma: Option<MetricStats>,
     pub psnr_db: Option<MetricStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -344,6 +361,8 @@ pub struct ModelAggregate {
     pub clip_i_sim: Option<MetricStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_t_sim: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick_score: Option<MetricStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion_energy: Option<MetricStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -447,6 +466,9 @@ pub fn aggregate_report(
                 clip_t_sim: MetricStats::from_values(
                     &ok_items.iter().filter_map(|r| r.clip_t_sim).collect::<Vec<_>>(),
                 ),
+                pick_score: MetricStats::from_values(
+                    &ok_items.iter().filter_map(|r| r.pick_score).collect::<Vec<_>>(),
+                ),
                 motion_energy: MetricStats::from_values(
                     &ok_items
                         .iter()
@@ -546,6 +568,9 @@ fn aggregate_slice(track: EvalTrack, slice: &[&ItemEvalScore]) -> TrackAggregate
         ),
         clip_t_sim: MetricStats::from_values(
             &ok_items.iter().filter_map(|r| r.clip_t_sim).collect::<Vec<_>>(),
+        ),
+        pick_score: MetricStats::from_values(
+            &ok_items.iter().filter_map(|r| r.pick_score).collect::<Vec<_>>(),
         ),
         ssim_luma: MetricStats::from_values(
             &ok_items
@@ -1077,6 +1102,8 @@ pub struct ModelComparison {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_t_sim: Option<MetricDelta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick_score: Option<MetricDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face_id_consistency: Option<MetricDelta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion_energy: Option<MetricDelta>,
@@ -1151,6 +1178,21 @@ pub fn compare_reports(
             baseline.protocol.vlm_judge, candidate.protocol.vlm_judge
         ));
     }
+    if baseline.protocol.vlm_preset != candidate.protocol.vlm_preset {
+        let base_preset = if baseline.protocol.vlm_preset.is_empty() {
+            "unset"
+        } else {
+            baseline.protocol.vlm_preset.as_str()
+        };
+        let cand_preset = if candidate.protocol.vlm_preset.is_empty() {
+            "unset"
+        } else {
+            candidate.protocol.vlm_preset.as_str()
+        };
+        warnings.push(format!(
+            "VLM rubric preset drift: baseline={base_preset} vs candidate={cand_preset}"
+        ));
+    }
     if baseline.protocol.face_id_backend != candidate.protocol.face_id_backend {
         warnings.push(format!(
             "FaceID backend drift: baseline={} vs candidate={}",
@@ -1170,6 +1212,21 @@ pub fn compare_reports(
     if base_clip_backend != cand_clip_backend {
         warnings.push(format!(
             "CLIP backend drift: baseline={base_clip_backend} vs candidate={cand_clip_backend}"
+        ));
+    }
+    let base_pick_backend = if baseline.protocol.pickscore_backend.is_empty() {
+        "disabled"
+    } else {
+        baseline.protocol.pickscore_backend.as_str()
+    };
+    let cand_pick_backend = if candidate.protocol.pickscore_backend.is_empty() {
+        "disabled"
+    } else {
+        candidate.protocol.pickscore_backend.as_str()
+    };
+    if base_pick_backend != cand_pick_backend {
+        warnings.push(format!(
+            "PickScore backend drift: baseline={base_pick_backend} vs candidate={cand_pick_backend}"
         ));
     }
     if baseline.protocol.metric_impls != candidate.protocol.metric_impls {
@@ -1230,6 +1287,10 @@ pub fn compare_reports(
             _ => None,
         };
         let clip_t_sim = match (&base.clip_t_sim, &cand.clip_t_sim) {
+            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
+            _ => None,
+        };
+        let pick_score = match (&base.pick_score, &cand.pick_score) {
             (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
             _ => None,
         };
@@ -1399,6 +1460,7 @@ pub fn compare_reports(
             face_id,
             clip_i_sim,
             clip_t_sim,
+            pick_score,
             face_id_consistency,
             motion_energy,
             temporal_ssim,

@@ -91,6 +91,10 @@ fn cli_bare_filenames_lora_forwarding_and_multi_model_label_refusal() {
         image_text_sim: None,
         clip_i_sim: None,
         clip_t_sim: None,
+        pick_score: None,
+        dpg: None,
+        ocr: None,
+        geneval: None,
         extra_metrics: Default::default(),
         failure_flags: Vec::new(),
     };
@@ -272,6 +276,10 @@ fn cli_list_models_null_control_and_video_dry_run_smoke() {
         image_text_sim: None,
         clip_i_sim: None,
         clip_t_sim: None,
+        pick_score: None,
+        dpg: None,
+        ocr: None,
+        geneval: None,
         extra_metrics: Default::default(),
         failure_flags: Vec::new(),
     };
@@ -615,4 +623,211 @@ fn cli_score_vlm_ipc_snapshot_flags_validation_and_roundtrip() {
     assert_eq!(vlm["sc"], json!(9.0));
     assert_eq!(vlm["pq"], json!(8.0));
     assert_eq!(vlm["rationale"], json!("cli ipc ok"));
+}
+
+#[test]
+fn cli_v2_arena_and_score_help_flags_and_path_traversal_rejection() {
+    let bin = env!("CARGO_BIN_EXE_cozy-eval");
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. `cozy-eval arena --help` advertises v2 arena flags and default qwen3.6/ask
+    let arena_help = Command::new(bin)
+        .current_dir(dir.path())
+        .args(["arena", "--help"])
+        .output()
+        .expect("run cozy-eval arena --help");
+    assert!(
+        arena_help.status.success(),
+        "arena --help failed: {}",
+        String::from_utf8_lossy(&arena_help.stderr)
+    );
+    let arena_out = String::from_utf8_lossy(&arena_help.stdout);
+    for flag in [
+        "--models",
+        "--results-dir",
+        "--out-dir",
+        "--vlm-preset",
+        "--vlm-target",
+        "--vlm-snapshot",
+        "--no-swap",
+        "--strips",
+        "qwen3.6/ask",
+    ] {
+        assert!(
+            arena_out.contains(flag),
+            "expected `{flag}` in `cozy-eval arena --help`:\n{arena_out}"
+        );
+    }
+
+    // 2. `cozy-eval score --help` advertises --protocol, --vlm-preset, --pickscore-model, qwen3.6/ask
+    let score_help = Command::new(bin)
+        .current_dir(dir.path())
+        .args(["score", "--help"])
+        .output()
+        .expect("run cozy-eval score --help");
+    assert!(
+        score_help.status.success(),
+        "score --help failed: {}",
+        String::from_utf8_lossy(&score_help.stderr)
+    );
+    let score_out = String::from_utf8_lossy(&score_help.stdout);
+    for flag in [
+        "--protocol",
+        "--vlm-preset",
+        "--pickscore-model",
+        "--pickscore-tokenizer",
+        "qwen3.6/ask",
+    ] {
+        assert!(
+            score_out.contains(flag),
+            "expected `{flag}` in `cozy-eval score --help`:\n{score_out}"
+        );
+    }
+
+    // 3. `cozy-eval arena` rejects path traversal in `--models`
+    let bad_arena = Command::new(bin)
+        .current_dir(dir.path())
+        .args([
+            "arena",
+            "--models",
+            "../escape,good_model",
+            "--vlm-url",
+            "http://127.0.0.1:9/v1",
+        ])
+        .output()
+        .expect("run cozy-eval arena bad model");
+    assert!(!bad_arena.status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_arena_ipc_swap_debiasing_end_to_end() {
+    use std::io::BufReader;
+    use std::os::unix::net::UnixListener;
+    use std::thread;
+
+    use executor_api::{Command as ExecCmd, read_frame, write_frame};
+    use serde_json::json;
+
+    let bin = env!("CARGO_BIN_EXE_cozy-eval");
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut mini_suite = cozy_eval::default_benchmark_suite();
+    mini_suite.items.truncate(1);
+    let item_id = mini_suite.items[0].id.clone();
+    let manifest_path = dir.path().join("arena_suite.json");
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&mini_suite).unwrap(),
+    )
+    .unwrap();
+
+    for (model, shade) in [("ckpt_a", 60u8), ("ckpt_b", 200u8)] {
+        let p = dir
+            .path()
+            .join(format!("results/{model}/t2i/{item_id}.png"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let rgb = vec![shade; 32 * 32 * 3];
+        let png = strassen_media::encode_png_rgb(&rgb, 32, 32).unwrap();
+        std::fs::write(&p, png).unwrap();
+    }
+
+    let sock_path = dir.path().join("mock_arena_vlm.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind mock arena socket");
+    let server = thread::spawn(move || {
+        // Position-swap de-biasing sends 2 requests: forward `(A, B)` -> winner 1, swapped `(B, A)` -> winner 2
+        let replies = [
+            r#"{"winner": 1, "rationale": "Image 1 better"}"#,
+            r#"{"winner": 2, "rationale": "Image 2 better"}"#,
+        ];
+        for reply in replies {
+            let (mut stream, _) = listener.accept().expect("accept arena client");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let recv_cmd = |r: &mut BufReader<_>| -> ExecCmd {
+                let raw = read_frame(r).unwrap().expect("command frame");
+                ExecCmd::decode(&raw).expect("decode command")
+            };
+            assert!(matches!(recv_cmd(&mut reader), ExecCmd::Hello));
+            write_frame(&mut stream, &json!({"reply": "hello", "ok": true})).unwrap();
+            assert!(matches!(recv_cmd(&mut reader), ExecCmd::Start(_)));
+            write_frame(&mut stream, &json!({"reply": "start", "ok": true})).unwrap();
+            let ExecCmd::PrepareRequest(pr) = recv_cmd(&mut reader) else {
+                panic!("expected PrepareRequest");
+            };
+            let prompt_str = pr.payload.0["prompt"].as_str().unwrap_or("");
+            assert!(!prompt_str.contains("ckpt_a"), "blind arena leaked ckpt_a");
+            assert!(!prompt_str.contains("ckpt_b"), "blind arena leaked ckpt_b");
+            write_frame(
+                &mut stream,
+                &json!({"reply": "prepare_request", "ok": true, "request_id": pr.request_id}),
+            )
+            .unwrap();
+            let ExecCmd::Invoke(inv) = recv_cmd(&mut reader) else {
+                panic!("expected Invoke");
+            };
+            write_frame(
+                &mut stream,
+                &json!({
+                    "event": "progress",
+                    "request_id": inv.request_id,
+                    "kind": "text",
+                    "text": {"output": "text", "index": 0, "delta": reply}
+                }),
+            )
+            .unwrap();
+            write_frame(
+                &mut stream,
+                &json!({
+                    "reply": "invoke",
+                    "ok": true,
+                    "request_id": inv.request_id,
+                    "quiescent": true,
+                    "outcome": {"terminal": "succeeded"}
+                }),
+            )
+            .unwrap();
+        }
+    });
+
+    let out = Command::new(bin)
+        .current_dir(dir.path())
+        .args([
+            "arena",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--tracks",
+            "t2i",
+            "--models",
+            "ckpt_a,ckpt_b",
+            "--results-dir",
+            "results",
+            "--out-dir",
+            "arena_out",
+            "--vlm-socket",
+            sock_path.to_str().unwrap(),
+            "--vlm-devices",
+            "cpu",
+            "--vlm-preset",
+            "unified-reward",
+            "--strips",
+        ])
+        .output()
+        .expect("run cozy-eval arena");
+    assert!(
+        out.status.success(),
+        "cozy-eval arena failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    server.join().unwrap();
+
+    let arena_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("arena_out/arena.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(arena_json["swap_debiasing"], json!(true));
+    assert_eq!(arena_json["total_matches"], json!(1));
+    assert_eq!(arena_json["position_bias_ties"], json!(0));
+    assert_eq!(arena_json["ratings"][0]["model"], json!("ckpt_a"));
+    assert!(dir.path().join("arena_out/arena.md").is_file());
+    assert_eq!(arena_json["strips"].as_array().unwrap().len(), 1);
 }

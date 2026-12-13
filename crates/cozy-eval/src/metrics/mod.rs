@@ -9,6 +9,7 @@
 
 pub mod clip;
 pub mod face_id;
+pub mod reward;
 pub mod similarity;
 pub mod ssim;
 pub mod video;

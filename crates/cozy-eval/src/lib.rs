@@ -16,8 +16,10 @@
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 
+pub mod arena;
 pub mod manifest;
 pub mod metrics;
+pub mod protocols;
 pub mod report;
 pub mod runner;
 pub mod sheet;
@@ -86,23 +88,36 @@ pub enum EvalError {
 /// Convenience result alias for `cozy-eval`.
 pub type Result<T> = std::result::Result<T, EvalError>;
 
+pub use arena::{
+    ARENA_ELO_ANCHOR, ArenaConfig, ArenaMatchRecord, ArenaModelRating, ArenaOutcome, ArenaReport,
+    PairwiseStats, build_arena_report, compute_bradley_terry_elo, render_arena_markdown,
+    render_blind_comparison_strip, resolve_single_outcome, resolve_swapped_outcome, run_arena,
+    save_arena_report,
+};
 pub use manifest::{
-    BenchmarkSuite, ChangeKind, DpgQuestion, EvalItem, EvalLane, EvalTrack, ModelModality,
-    ModelSpec, PromptStyle, ReferenceAsset, ReferenceStyle, default_benchmark_suite,
-    default_full_benchmark_suite, default_model_catalog, default_video_benchmark_suite,
-    primary_image_model_names, primary_model_names, primary_video_model_names, resolve_hub_dataset,
-    resolve_hub_dataset_with, verify_file_sha256, verify_suite_references,
+    BenchmarkSuite, ChangeKind, DpgQuestion, EvalItem, EvalLane, EvalTrack, GenEvalConstraint,
+    ModelModality, ModelSpec, PromptStyle, ReferenceAsset, ReferenceStyle,
+    default_benchmark_suite, default_full_benchmark_suite, default_model_catalog,
+    default_video_benchmark_suite, primary_image_model_names, primary_model_names,
+    primary_video_model_names, resolve_hub_dataset, resolve_hub_dataset_with, verify_file_sha256,
+    verify_suite_references,
 };
 pub use metrics::clip::{
     CLIP_BOS_TOKEN_ID, CLIP_EOS_TOKEN_ID, CLIP_IMAGE_MEAN, CLIP_IMAGE_STD,
     CLIP_LAYER_NORM_EPS, CLIP_MAX_SEQUENCE_LENGTH, ClipActivation, ClipTextConfig, ClipTokenizer,
-    ClipVisionConfig, MAX_CLIP_SAFETENSORS_BYTES, NativeClipScorer, argmax_token_pos,
-    clip_cosine_similarity, clip_shortest_edge_resize_hw, l2_normalize_f64,
-    preprocess_clip_image_rgb_u8,
+    ClipVisionConfig, DEFAULT_PICKSCORE_LOGIT_SCALE, MAX_CLIP_SAFETENSORS_BYTES, NativeClipScorer,
+    argmax_token_pos, clip_cosine_similarity, clip_shortest_edge_resize_hw, compute_pick_score,
+    l2_normalize_f64, preprocess_clip_image_rgb_u8,
 };
 pub use metrics::face_id::{
     FaceIdScore, FaceIdScorer, FaceIdStatus, MatchedFacePair, NativeFaceIdScorer,
     PreAlignedArcFaceEmbedder, discover_face_id_weights, select_primary_face,
+};
+pub use metrics::reward::{
+    ClipImageRewardScorer, ClipTextRewardScorer, CompositeRewardScorer, DpgRewardScorer,
+    FaceIdRewardScorer, GenEvalRewardScorer, MediaOutput, OcrRewardScorer, PickScoreRewardScorer,
+    RewardScorer, ScoreBreakdown, VerbatimCopyPenaltyScorer, VideoQualityRewardScorer,
+    VlmRewardScorer,
 };
 pub use metrics::similarity::{
     ColorHistogramScorer, DistributionScorer, ImageTextScorer, PairwiseDiversityReport,
@@ -123,15 +138,32 @@ pub use metrics::video::{
 };
 pub use metrics::vlm_judge::{
     CozyLlamaJudge, CozyLlamaTransport, CozyRunPromptInput, DEFAULT_COZY_VLM_BATCH_SIZE,
-    DEFAULT_COZY_VLM_TARGET, DEFAULT_VLM_MAX_SIDE, DEFAULT_VLM_MAX_TOKENS,
-    MAX_COZY_RUN_BATCH_SIZE, VieScore, VieScoreJudge, VlmBackend, VlmBatchItem, VlmBatchMedia,
-    VlmImage, VlmJudgeBackend, VlmRequest, build_cozy_run_ask_payload,
-    build_cozy_run_vlm_command, build_viescore_prompt, format_ipc_vlm_chat_prompt,
-    parse_cozy_run_texts, parse_viescore_response, strip_think_blocks, validate_vlm_machine,
-    validate_vlm_target,
+    DEFAULT_COZY_VLM_TARGET, DEFAULT_VLM_MAX_SIDE, DEFAULT_VLM_MAX_TOKENS, HpsV3Score,
+    MAX_COZY_RUN_BATCH_SIZE, PairwiseChoice, PairwiseVerdict, ScoredWithComponents,
+    UnifiedRewardScore, VieScore,
+    VieScoreJudge, VlmBackend, VlmBatchItem, VlmBatchMedia, VlmImage, VlmJudgeBackend, VlmRequest,
+    VlmRubricPreset, build_cozy_run_ask_payload, build_cozy_run_vlm_command, build_hpsv3_prompt,
+    build_pairwise_prompt, build_rubric_prompt, build_unified_reward_prompt,
+    build_viescore_prompt, format_ipc_vlm_chat_prompt, parse_cozy_run_texts, parse_hpsv3_response,
+    parse_pairwise_verdict, parse_rubric_response, parse_rubric_response_with_components,
+    parse_unified_reward_response, parse_viescore_response, strip_think_blocks,
+    validate_vlm_machine, validate_vlm_target,
 };
 pub use metrics::{
     Metric, MetricCostClass, MetricInput, MetricOutput, MetricRegistry, MetricScope, MetricSpec,
+};
+pub use protocols::{
+    DpgItemResult, DpgNodeResult, DpgProtocolSummary, EvalProtocolMode, GEditCategoryScore,
+    GEditProtocolSummary, GEDIT_OFFICIAL_CATEGORIES, GenEvalCategoryStats, GenEvalConstraintResult,
+    GenEvalItemResult, GenEvalProtocolSummary, MAX_OCR_CHARS, MAX_OCR_WORDS, OcrItemResult,
+    OcrProtocolSummary, OcrTargetScore, ProtocolReports, VBench2ProtocolSummary, aggregate_dpg_protocol, aggregate_gedit_protocol,
+    aggregate_geneval_protocol, aggregate_ocr_protocol, aggregate_vbench2_protocol,
+    build_dpg_vqa_prompt, build_geneval_prompt, build_ocr_prompt, compute_protocol_reports,
+    effective_expected_text, evaluate_dpg_dependency_graph, evaluate_geneval_results,
+    extract_quoted_text, grade_dpg_item, grade_geneval_item, grade_ocr_item, levenshtein_distance,
+    normalize_ocr_text, normalized_levenshtein_similarity, parse_dpg_vqa_response,
+    parse_geneval_response, parse_ocr_response, parse_protocol_modes, resolve_dpg_questions,
+    score_ocr_targets,
 };
 pub use report::{
     EvalReport, load_json_report, render_comparison_markdown, render_markdown_scorecard,

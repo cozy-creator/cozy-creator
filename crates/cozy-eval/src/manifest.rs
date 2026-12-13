@@ -295,12 +295,92 @@ pub struct ReferenceAsset {
     pub height: Option<u32>,
 }
 
-/// Structured DPG-Bench / checklist proposition verified by the VLM judge.
+/// Structured DPG-Bench VQA dependency-graph proposition verified by the VLM judge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DpgQuestion {
+    /// Stable node identifier inside the DPG-Bench VQA dependency graph (e.g. `"q1"`).
+    /// When empty in legacy manifests, graders assign a deterministic positional ID (`"q1"`, ...).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     pub question: String,
+    /// Optional parent node IDs; under the official DPG-Bench rule, if any parent answers `No`,
+    /// all descendant nodes automatically score `0.0`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parent_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected: Option<String>,
+}
+
+/// Structured GenEval object/count/color/position/attribute constraint verified by the VLM judge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GenEvalConstraint {
+    /// Presence of a single named object class.
+    SingleObject { object: String },
+    /// Co-occurrence of two distinct named object classes.
+    TwoObject { object_a: String, object_b: String },
+    /// Exact count of a named object class.
+    Counting { object: String, count: usize },
+    /// Object bound to a specific color.
+    Colors { object: String, color: String },
+    /// Spatial relation between `object_a` and `object_b` (e.g. `"left of"`, `"above"`, `"on"`).
+    Position {
+        object_a: String,
+        object_b: String,
+        relation: String,
+    },
+    /// Dual color-attribute binding across two objects (`color_a object_a` and `color_b object_b`).
+    ColorAttr {
+        object_a: String,
+        color_a: String,
+        object_b: String,
+        color_b: String,
+    },
+}
+
+impl GenEvalConstraint {
+    /// Canonical official GenEval category slug.
+    pub fn category_name(&self) -> &'static str {
+        match self {
+            Self::SingleObject { .. } => "single_object",
+            Self::TwoObject { .. } => "two_object",
+            Self::Counting { .. } => "counting",
+            Self::Colors { .. } => "colors",
+            Self::Position { .. } => "position",
+            Self::ColorAttr { .. } => "color_attr",
+        }
+    }
+
+    /// Clear human/VLM-readable statement of the constraint to verify.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::SingleObject { object } => format!("The image clearly contains a `{object}`."),
+            Self::TwoObject { object_a, object_b } => {
+                format!("The image clearly contains both `{object_a}` and `{object_b}`.")
+            }
+            Self::Counting { object, count } => {
+                format!("The image contains exactly {count} `{object}`(s).")
+            }
+            Self::Colors { object, color } => {
+                format!("The image contains a `{object}` whose color is `{color}`.")
+            }
+            Self::Position {
+                object_a,
+                object_b,
+                relation,
+            } => {
+                format!("`{object_a}` is positioned `{relation}` `{object_b}`.")
+            }
+            Self::ColorAttr {
+                object_a,
+                color_a,
+                object_b,
+                color_b,
+            } => format!(
+                "`{object_a}` has color `{color_a}` AND `{object_b}` has color `{color_b}` without color bleed."
+            ),
+        }
+    }
 }
 
 /// Single curated evaluation item inside a [`BenchmarkSuite`].
@@ -357,6 +437,15 @@ pub struct EvalItem {
     /// Optional DPG-Bench VQA checklist propositions for Track 1 VLM grading.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dpg_questions: Vec<DpgQuestion>,
+    /// Optional flat VQA question list (parsed as root DPG-Bench nodes when `dpg_questions` is empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vqa_questions: Vec<String>,
+    /// Optional expected verbatim text strings for OCR exact-text verification.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_text: Vec<String>,
+    /// Optional structured GenEval constraints for strict-AND constraint grading.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub geneval_constraints: Vec<GenEvalConstraint>,
     /// Upstream dataset repository name (e.g. `"shi-labs/DPG-Bench"`).
     #[serde(default, alias = "source_repo")]
     pub source_dataset: String,
@@ -1171,6 +1260,9 @@ fn make_t2i(
         diagnostic_priority: false,
         expected_checks: checks.iter().map(|s| (*s).to_owned()).collect(),
         dpg_questions: Vec::new(),
+        vqa_questions: Vec::new(),
+        expected_text: Vec::new(),
+        geneval_constraints: Vec::new(),
         source_dataset: source_dataset.to_owned(),
         source_id: source_id.to_owned(),
     }
@@ -1217,6 +1309,9 @@ fn make_paired(
         diagnostic_priority,
         expected_checks: checks.iter().map(|s| (*s).to_owned()).collect(),
         dpg_questions: Vec::new(),
+        vqa_questions: Vec::new(),
+        expected_text: Vec::new(),
+        geneval_constraints: Vec::new(),
         source_dataset: source_dataset.to_owned(),
         source_id: source_id.to_owned(),
     }
@@ -1705,6 +1800,9 @@ fn make_video(
         diagnostic_priority: false,
         expected_checks: checks.iter().map(|s| (*s).to_owned()).collect(),
         dpg_questions: Vec::new(),
+        vqa_questions: Vec::new(),
+        expected_text: Vec::new(),
+        geneval_constraints: Vec::new(),
         source_dataset: "cozy/video-benchmark-v1".to_owned(),
         source_id: id.to_owned(),
     }

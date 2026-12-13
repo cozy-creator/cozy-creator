@@ -59,6 +59,10 @@ pub const CLIP_LAYER_NORM_EPS: f32 = 1e-5;
 /// checkpoints while rejecting runaway allocations).
 pub const MAX_CLIP_SAFETENSORS_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
+/// Default exponential logit scale (`exp(logit_scale)`) used by official `yuvalkirstain/PickScore_v1`
+/// (CLIP-ViT-H/14 trained with CLIP's clamped `max=100.0` temperature scale).
+pub const DEFAULT_PICKSCORE_LOGIT_SCALE: f64 = 100.0;
+
 /// Default Strassen scratch buffer size per forward step (128 MiB).
 const DEFAULT_CLIP_SCRATCH_BYTES: usize = 128 * 1024 * 1024;
 
@@ -118,6 +122,26 @@ pub fn clip_cosine_similarity(a: &[f64], b: &[f64]) -> Result<f64> {
     }
     let clamped = dot.clamp(-1.0, 1.0);
     Ok((clamped * 10_000.0).round() / 10_000.0)
+}
+
+/// Compute official `PickScore_v1` scalar (`logit_scale_exp * cosine_similarity`), matching
+/// `yuvalkirstain/PickScore_v1` (`model.logit_scale.exp() * (text_emb @ image_emb.T)`).
+pub fn compute_pick_score(cosine_similarity: f64, logit_scale_exp: f64) -> Result<f64> {
+    if !cosine_similarity.is_finite() {
+        return Err(EvalError::Metric(
+            "PickScore cosine similarity must be finite".into(),
+        ));
+    }
+    if !logit_scale_exp.is_finite() || logit_scale_exp <= 0.0 {
+        return Err(EvalError::Metric(format!(
+            "PickScore logit_scale must be finite and positive, got {logit_scale_exp}"
+        )));
+    }
+    let raw = logit_scale_exp * cosine_similarity.clamp(-1.0, 1.0);
+    if !raw.is_finite() {
+        return Err(EvalError::Metric("PickScore produced non-finite value".into()));
+    }
+    Ok((raw * 10_000.0).round() / 10_000.0)
 }
 
 // ============================================================================
@@ -1685,6 +1709,7 @@ pub struct NativeClipScorer {
     label: String,
     vision: ClipVisionTower,
     text: Option<ClipTextTower>,
+    logit_scale_exp: f64,
     engine: Arc<Engine>,
     scratch_bytes: usize,
 }
@@ -1736,6 +1761,7 @@ impl NativeClipScorer {
             label,
             vision,
             text,
+            logit_scale_exp: DEFAULT_PICKSCORE_LOGIT_SCALE,
             engine,
             scratch_bytes: DEFAULT_CLIP_SCRATCH_BYTES,
         })
@@ -1762,9 +1788,11 @@ impl NativeClipScorer {
 
         let mut raw_vision =
             parse_safetensors_file_with_limit(vision_path, None, MAX_CLIP_SAFETENSORS_BYTES)?;
+        let vision_config_json = load_sibling_config_json(vision_path);
+        let checkpoint_logit_scale =
+            extract_logit_scale_exp(&raw_vision, vision_config_json.as_ref());
         convert_float_tensors_to_bf16(&mut raw_vision);
 
-        let vision_config_json = load_sibling_config_json(vision_path);
         // Move-partition tensors without cloning weight buffers.
         let (vision_map, embedded_text_map) = partition_clip_vision_and_text_keys(raw_vision);
         let vision_cfg =
@@ -1829,7 +1857,47 @@ impl NativeClipScorer {
             .as_ref()
             .map(|(wl, cfg, dt, tok)| (wl, cfg.clone(), *dt, tok.clone()));
 
-        Self::from_strassen_weights(&vision_wl, vision_cfg, vision_dtype, text_ref, engine)
+        let mut scorer =
+            Self::from_strassen_weights(&vision_wl, vision_cfg, vision_dtype, text_ref, engine)?;
+        if let Some(ls) = checkpoint_logit_scale {
+            scorer.logit_scale_exp = ls;
+        }
+        Ok(scorer)
+    }
+
+    /// Load a `PickScore_v1` (CLIP-ViT-H/14) checkpoint `.safetensors` and tokenizer on `engine`.
+    ///
+    /// Reads the checkpoint's `logit_scale` tensor when present (falling back to
+    /// [`DEFAULT_PICKSCORE_LOGIT_SCALE`] = `100.0`) and labels the backend as
+    /// `strassen:pickscore(...)`.
+    pub fn from_pickscore_files(
+        model_path: &Path,
+        tokenizer_path: &Path,
+        engine: Arc<Engine>,
+    ) -> Result<Self> {
+        let mut scorer =
+            Self::from_safetensors_files(model_path, None, Some(tokenizer_path), engine)?;
+        scorer.label = format!(
+            "strassen:pickscore(vit-p{}-h{})",
+            scorer.vision.config.patch_size, scorer.vision.config.hidden_size
+        );
+        Ok(scorer)
+    }
+
+    /// Override the exponential logit scale (`exp(logit_scale)`) used by [`Self::pick_score`].
+    pub fn with_logit_scale(mut self, logit_scale_exp: f64) -> Result<Self> {
+        if !logit_scale_exp.is_finite() || logit_scale_exp <= 0.0 {
+            return Err(EvalError::Config(format!(
+                "logit_scale_exp must be finite and positive, got {logit_scale_exp}"
+            )));
+        }
+        self.logit_scale_exp = logit_scale_exp;
+        Ok(self)
+    }
+
+    /// Effective exponential logit scale (`exp(logit_scale)`) used by [`Self::pick_score`].
+    pub fn logit_scale(&self) -> f64 {
+        self.logit_scale_exp
     }
 
     /// Override scratch workspace size (bytes) allocated per Strassen forward pass.
@@ -1915,6 +1983,19 @@ impl NativeClipScorer {
         let emb_img = self.encode_image_projected(out_rgb)?;
         clip_cosine_similarity(&emb_txt, &emb_img)
     }
+
+    /// Compute **PickScore** (`logit_scale.exp() * cosine(text_emb, image_emb)`), matching
+    /// official `yuvalkirstain/PickScore_v1`.
+    pub fn pick_score(&self, prompt: &str, rgb: &RgbImage) -> Result<f64> {
+        let emb_txt = self.encode_text_projected(prompt)?;
+        let emb_img = self.encode_image_projected(rgb)?;
+        let dot: f64 = emb_txt
+            .iter()
+            .zip(emb_img.iter())
+            .map(|(&x, &y)| x * y)
+            .sum();
+        compute_pick_score(dot, self.logit_scale_exp)
+    }
 }
 
 impl SubjectSimilarityScorer for NativeClipScorer {
@@ -1945,6 +2026,45 @@ fn load_sibling_config_json(weights_path: &Path) -> Option<Value> {
     }
     let raw = fs::read_to_string(cfg_path).ok()?;
     serde_json::from_str(&raw).ok()
+}
+
+/// Extract scalar `exp(logit_scale)` from a safetensors tensor map (falling back to HuggingFace
+/// `config.json` `logit_scale_init_value` when absent).
+fn extract_logit_scale_exp(raw: &TensorMap, config_json: Option<&Value>) -> Option<f64> {
+    if let Some((bytes, _shape, dtype)) = raw.get("logit_scale") {
+        let log_scale = match *dtype {
+            DType::F32 if bytes.len() >= 4 => {
+                Some(f64::from(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])))
+            }
+            DType::Bf16 if bytes.len() >= 2 => {
+                let bits = u16::from_le_bytes([bytes[0], bytes[1]]);
+                Some(f64::from(f32::from_bits(u32::from(bits) << 16)))
+            }
+            DType::Fp16 if bytes.len() >= 2 => {
+                let bits = u16::from_le_bytes([bytes[0], bytes[1]]);
+                Some(f64::from(f16_bits_to_f32(bits)))
+            }
+            _ => None,
+        };
+        if let Some(ls) = log_scale
+            && ls.is_finite()
+        {
+            let exp_val = ls.exp();
+            if exp_val.is_finite() && exp_val > 0.0 {
+                return Some(exp_val.min(1000.0));
+            }
+        }
+    }
+    if let Some(root) = config_json
+        && let Some(init) = root.get("logit_scale_init_value").and_then(Value::as_f64)
+        && init.is_finite()
+    {
+        let exp_val = init.exp();
+        if exp_val.is_finite() && exp_val > 0.0 {
+            return Some(exp_val.min(1000.0));
+        }
+    }
+    None
 }
 
 fn partition_clip_vision_and_text_keys(raw: TensorMap) -> (TensorMap, TensorMap) {
