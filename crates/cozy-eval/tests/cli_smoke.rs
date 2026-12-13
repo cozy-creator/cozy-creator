@@ -1039,12 +1039,16 @@ fn cli_distribution_fid_and_score_dinov2_weights_roundtrip() {
     make_png(&real_dir.join("r0.png"), 30, 60, 180, 4);
     make_png(&real_dir.join("r1.png"), 50, 90, 200, 6);
     make_png(&real_dir.join("r2.png"), 70, 110, 220, 3);
+    // Hidden subdirectory inside real_dir must be skipped (e.g. .cache, .git, .thumbnails).
+    let hidden_subdir = real_dir.join(".cache");
+    std::fs::create_dir_all(&hidden_subdir).unwrap();
+    make_png(&hidden_subdir.join("ignored.png"), 255, 0, 255, 2);
 
     make_png(&gen_dir.join("g0.png"), 200, 30, 40, 2);
     make_png(&gen_dir.join("g1.png"), 220, 80, 20, 5);
     make_png(&gen_dir.join("g2.png"), 180, 150, 10, 8);
 
-    // Validation errors: neither weight flag, both weight flags
+    // Validation errors: neither weight flag, both weight flags, invalid KID subset flags
     let no_weights = Command::new(bin)
         .current_dir(dir.path())
         .args(["distribution", "--real-dir", "real", "--gen-dir", "gen"])
@@ -1068,6 +1072,40 @@ fn cli_distribution_fid_and_score_dinov2_weights_roundtrip() {
         .output()
         .expect("run distribution with both weights");
     assert!(!both_weights.status.success());
+
+    let bad_subsets = Command::new(bin)
+        .current_dir(dir.path())
+        .args([
+            "distribution",
+            "--real-dir",
+            "real",
+            "--gen-dir",
+            "gen",
+            "--dinov2-weights",
+            weights_path.to_str().unwrap(),
+            "--num-subsets",
+            "0",
+        ])
+        .output()
+        .expect("run distribution with num_subsets=0");
+    assert!(!bad_subsets.status.success());
+
+    let bad_subset_size = Command::new(bin)
+        .current_dir(dir.path())
+        .args([
+            "distribution",
+            "--real-dir",
+            "real",
+            "--gen-dir",
+            "gen",
+            "--dinov2-weights",
+            weights_path.to_str().unwrap(),
+            "--subset-size",
+            "1",
+        ])
+        .output()
+        .expect("run distribution with subset_size=1");
+    assert!(!bad_subset_size.status.success());
 
     // 3. End-to-end `cozy-eval distribution` (identical dirs -> FID ~0; distinct dirs -> FID > 0)
     let out_same = dir.path().join("dist_same.json");

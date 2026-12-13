@@ -343,13 +343,26 @@ fn tridiagonal_ql(
     }
     e[n - 1] = 0.0;
 
+    let mat_norm = d
+        .iter()
+        .chain(e.iter())
+        .map(|v| v.abs())
+        .fold(0.0_f64, f64::max);
+    if mat_norm == 0.0 {
+        return Ok(());
+    }
+    let abs_deflate = (f64::EPSILON * 1e-2) * mat_norm;
+
     for l in 0..n {
         let mut iter = 0usize;
         loop {
             let mut m = l;
             while m + 1 < n {
                 let dd = d[m].abs() + d[m + 1].abs();
-                if e[m].abs() <= f64::EPSILON * dd || e[m].abs() <= f64::MIN_POSITIVE {
+                if e[m].abs() <= f64::EPSILON * dd
+                    || e[m].abs() <= abs_deflate
+                    || e[m].abs() <= f64::MIN_POSITIVE
+                {
                     break;
                 }
                 m += 1;
@@ -563,8 +576,8 @@ pub fn frechet_distance_from_stats(
     // 1. Symmetric eigendecomposition of Sigma_r = Q_r diag(lambda_r) Q_r^T.
     let (evals_r, qt_r) = symmetric_eigendecomposition(&sym_r, dim)?;
     let max_eig_r = evals_r.iter().copied().fold(0.0_f64, f64::max);
-    let neg_clamp_tol = 1e-7 * max_eig_r.max(1.0);
-    let neg_err_tol = 1e-5 * max_eig_r.max(1.0);
+    let neg_err_tol = (1e-5 * max_eig_r).max(1e-10);
+    let pos_zero_tol = 1e-12 * max_eig_r;
 
     let mut active_indices = Vec::with_capacity(dim);
     let mut sqrt_lams = Vec::with_capacity(dim);
@@ -577,14 +590,9 @@ pub fn frechet_distance_from_stats(
                 "real covariance is not positive semi-definite (min eigenvalue={ev})"
             )));
         }
-        let clamped = if ev < 0.0 && ev >= -neg_clamp_tol {
-            0.0
-        } else {
-            ev.max(0.0)
-        };
-        if clamped > 0.0 {
+        if ev > pos_zero_tol {
             active_indices.push(idx);
-            sqrt_lams.push(clamped.sqrt());
+            sqrt_lams.push(ev.sqrt());
         }
     }
 
@@ -621,7 +629,7 @@ pub fn frechet_distance_from_stats(
 
         let evals_m = symmetric_eigenvalues(&m_mat, r)?;
         let max_eig_m = evals_m.iter().copied().fold(0.0_f64, f64::max);
-        let m_neg_err = 1e-5 * max_eig_m.max(1.0);
+        let m_neg_err = (1e-5 * max_eig_m).max(1e-10);
         let mut sum_sqrt = 0.0_f64;
         for &ev in &evals_m {
             if !ev.is_finite() {
@@ -901,13 +909,14 @@ impl Dinov2DistributionScorer {
         reference_set: &[&RgbImage],
         candidate_set: &[&RgbImage],
     ) -> Result<DistributionReport> {
+        let ctx = self.dinov2.new_step_ctx()?;
         let mut real_feats = Vec::with_capacity(reference_set.len());
         for &img in reference_set {
-            real_feats.push(self.dinov2.extract_features(img)?);
+            real_feats.push(self.dinov2.extract_features_with_ctx(&ctx, img)?);
         }
         let mut gen_feats = Vec::with_capacity(candidate_set.len());
         for &img in candidate_set {
-            gen_feats.push(self.dinov2.extract_features(img)?);
+            gen_feats.push(self.dinov2.extract_features_with_ctx(&ctx, img)?);
         }
         DistributionReport::from_features_f32(
             self.dinov2.backend_label(),

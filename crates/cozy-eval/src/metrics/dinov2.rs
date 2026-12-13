@@ -176,11 +176,12 @@ fn cubic_weight_pytorch(x: f64) -> f64 {
     }
 }
 
-/// Build separable 1D antialiased bicubic weights (`align_corners=False`, unclamped) for resizing
-/// `src_len -> dst_len` (matching PyTorch `F.interpolate(..., mode="bicubic", antialias=True)`).
+/// Build separable 1D bicubic weights (`align_corners=False`, `antialias=False`, unclamped) for
+/// resizing `src_len -> dst_len` (matching HuggingFace `Dinov2Embeddings` / PyTorch
+/// `F.interpolate(..., mode="bicubic", align_corners=False)` with 4-tap Keys kernel `a = -0.75`).
 fn build_unclamped_bicubic_taps(src_len: usize, dst_len: usize) -> Vec<Vec<(usize, f64)>> {
     let scale = (src_len as f64) / (dst_len as f64);
-    let support_scale = scale.max(1.0);
+    let support_scale = 1.0_f64;
     let radius = 2.0 * support_scale;
     let inv_scale = 1.0 / support_scale;
 
@@ -218,8 +219,9 @@ fn build_unclamped_bicubic_taps(src_len: usize, dst_len: usize) -> Vec<Vec<(usiz
 ///
 /// - Token `0` (CLS position embedding) is preserved verbatim.
 /// - Patch tokens `1..1 + src_grid^2` are reshaped to `[src_grid, src_grid, hidden_size]` and
-///   resized to `[dst_grid, dst_grid, hidden_size]` via unclamped separable 2D antialiased bicubic
-///   interpolation (exact identity when `src_grid == dst_grid`).
+///   resized to `[dst_grid, dst_grid, hidden_size]` via unclamped separable 2D bicubic
+///   interpolation (`align_corners=False`, `antialias=False`, matching HuggingFace
+///   `Dinov2Embeddings`; exact identity when `src_grid == dst_grid`).
 pub fn interpolate_dinov2_pos_embeddings(
     src_pos: &[f32],
     src_grid: usize,
@@ -621,7 +623,21 @@ impl Dinov2Config {
         let mut found_patch = false;
         let mut found_pos = false;
         let mut found_mlp = false;
+        let mut inferred_hidden: Option<usize> = None;
         let mut max_layer: Option<usize> = None;
+
+        let check_hidden = |slot: &mut Option<usize>, h: usize, key: &str| -> Result<()> {
+            if let Some(prev) = *slot {
+                if prev != h {
+                    return Err(EvalError::Config(format!(
+                        "DINOv2 hidden_size mismatch on `{key}`: got {h}, previously inferred {prev}"
+                    )));
+                }
+            } else {
+                *slot = Some(h);
+            }
+            Ok(())
+        };
 
         cfg.patch_bias = map.contains_key("embeddings.patch_embeddings.projection.bias");
         cfg.qkv_bias = map.contains_key("encoder.layer.0.attention.attention.query.bias");
@@ -636,6 +652,7 @@ impl Dinov2Config {
                             "DINOv2 patch projection must be square, got {kh}x{kw}"
                         )));
                     }
+                    check_hidden(&mut inferred_hidden, h, key)?;
                     cfg.hidden_size = h;
                     cfg.num_channels = ch;
                     cfg.patch_size = kh;
@@ -655,15 +672,18 @@ impl Dinov2Config {
                             "DINOv2 position_embeddings patch count {patches} is not a perfect square"
                         )));
                     }
+                    check_hidden(&mut inferred_hidden, h, key)?;
                     cfg.pos_grid_size = grid;
                     cfg.hidden_size = h;
                     found_pos = true;
                 }
-                ("embeddings.register_tokens", &[1, r, _h])
-                | ("embeddings.register_tokens", &[r, _h]) => {
+                ("embeddings.register_tokens", &[1, r, h])
+                | ("embeddings.register_tokens", &[r, h]) => {
+                    check_hidden(&mut inferred_hidden, h, key)?;
                     cfg.num_register_tokens = r;
                 }
                 ("encoder.layer.0.mlp.fc1.weight", &[inter, h]) => {
+                    check_hidden(&mut inferred_hidden, h, key)?;
                     cfg.intermediate_size = inter;
                     cfg.hidden_size = h;
                     cfg.use_swiglu_ffn = false;
@@ -675,6 +695,7 @@ impl Dinov2Config {
                             "DINOv2 SwiGLU weights_in out dim must be positive and even, got {two_inter}"
                         )));
                     }
+                    check_hidden(&mut inferred_hidden, h, key)?;
                     cfg.intermediate_size = two_inter / 2;
                     cfg.hidden_size = h;
                     cfg.use_swiglu_ffn = true;
@@ -714,7 +735,10 @@ impl Dinov2Config {
         cfg.num_hidden_layers = last_layer + 1;
         cfg.num_attention_heads = infer_dinov2_heads(cfg.hidden_size);
 
-        let native_size = cfg.pos_grid_size * cfg.patch_size;
+        let native_size = cfg
+            .pos_grid_size
+            .checked_mul(cfg.patch_size)
+            .ok_or_else(|| EvalError::Config("DINOv2 native image size overflow".into()))?;
         let eval_size = match eval_image_size_override {
             Some(sz) => sz,
             None if native_size == 518 && cfg.patch_size == 14 => DEFAULT_DINOV2_IMAGE_SIZE,
@@ -1112,6 +1136,11 @@ impl NativeDinov2Scorer {
         dtype: DType,
         engine: Arc<Engine>,
     ) -> Result<Self> {
+        if engine.is_cuda() && dtype != DType::Bf16 {
+            return Err(EvalError::Config(format!(
+                "CUDA DINOv2 execution requires BF16 weights, got {dtype}"
+            )));
+        }
         let vision = Dinov2VisionTower::load(cfg, dtype, wl)?;
         let reg_suffix = if vision.config.num_register_tokens > 0 {
             format!("-reg{}", vision.config.num_register_tokens)
@@ -1205,9 +1234,17 @@ impl NativeDinov2Scorer {
         &self.label
     }
 
+    /// Allocate a reusable Strassen [`StepCtx`] sized for this DINOv2 encoder so batch / video
+    /// callers can amortize scratch buffer allocation across frames via [`Self::extract_features_with_ctx`].
+    pub fn new_step_ctx(&self) -> Result<StepCtx> {
+        StepCtx::with_engine(self.engine.clone(), self.scratch_bytes)
+            .map_err(|e| EvalError::Metric(format!("DINOv2 StepCtx init failed: {e}")))
+    }
+
     /// Extract the raw unnormalized post-`layernorm` CLS feature vector (`[hidden_size]`),
-    /// suitable for DINOv2-FID and DINOv2-KID population drift computation.
-    pub fn extract_features(&self, rgb: &RgbImage) -> Result<Vec<f32>> {
+    /// reusing a caller-owned [`StepCtx`] across multiple images (`ctx.begin_step()` resets scratch
+    /// between calls).
+    pub fn extract_features_with_ctx(&self, ctx: &StepCtx, rgb: &RgbImage) -> Result<Vec<f32>> {
         rgb.validate()?;
         let pre = preprocess_dinov2_image_rgb_u8(
             &rgb.data,
@@ -1216,9 +1253,15 @@ impl NativeDinov2Scorer {
             self.vision.config.resize_shortest_edge,
             self.vision.config.image_size,
         )?;
-        let ctx = StepCtx::with_engine(self.engine.clone(), self.scratch_bytes)
-            .map_err(|e| EvalError::Metric(format!("DINOv2 StepCtx init failed: {e}")))?;
-        self.vision.encode_preprocessed(&ctx, &pre)
+        let _ = ctx.begin_step();
+        self.vision.encode_preprocessed(ctx, &pre)
+    }
+
+    /// Extract the raw unnormalized post-`layernorm` CLS feature vector (`[hidden_size]`),
+    /// suitable for DINOv2-FID and DINOv2-KID population drift computation.
+    pub fn extract_features(&self, rgb: &RgbImage) -> Result<Vec<f32>> {
+        let ctx = self.new_step_ctx()?;
+        self.extract_features_with_ctx(&ctx, rgb)
     }
 
     /// Extract the L2-normalized unit-sphere CLS embedding vector (`[hidden_size]`).
@@ -1232,13 +1275,14 @@ impl NativeDinov2Scorer {
     /// Compute **DINOv2-I**: L2-normalized CLS cosine similarity in `[-1.0, 1.0]` between
     /// `reference` and `output` (rounded to 4 decimal places).
     pub fn dinov2_i(&self, reference: &RgbImage, output: &RgbImage) -> Result<f64> {
+        let ctx = self.new_step_ctx()?;
         let emb_ref: Vec<f64> = self
-            .extract_features(reference)?
+            .extract_features_with_ctx(&ctx, reference)?
             .into_iter()
             .map(f64::from)
             .collect();
         let emb_out: Vec<f64> = self
-            .extract_features(output)?
+            .extract_features_with_ctx(&ctx, output)?
             .into_iter()
             .map(f64::from)
             .collect();
@@ -1262,32 +1306,40 @@ impl NativeDinov2Scorer {
             frames[0].validate()?;
             return Ok(1.0);
         }
+        let ctx = self.new_step_ctx()?;
         let mut embs: Vec<Vec<f64>> = Vec::with_capacity(frames.len());
         for frame in frames {
-            let raw = self.extract_features(frame)?;
+            let raw = self.extract_features_with_ctx(&ctx, frame)?;
             let raw_f64: Vec<f64> = raw.into_iter().map(f64::from).collect();
             embs.push(l2_normalize_f64(&raw_f64)?);
         }
-        let transitions = embs.len() - 1;
-        let mut sum = 0.0_f64;
-        for t in 1..embs.len() {
-            let dot_first: f64 = embs[0]
-                .iter()
-                .zip(embs[t].iter())
-                .map(|(&a, &b)| a * b)
-                .sum::<f64>()
-                .clamp(-1.0, 1.0);
-            let dot_prev: f64 = embs[t - 1]
-                .iter()
-                .zip(embs[t].iter())
-                .map(|(&a, &b)| a * b)
-                .sum::<f64>()
-                .clamp(-1.0, 1.0);
-            sum += 0.5 * (dot_first + dot_prev);
-        }
-        let mean = (sum / (transitions as f64)).clamp(-1.0, 1.0);
-        Ok((mean * 10_000.0).round() / 10_000.0)
+        Ok(dinov2_video_consistency_from_unit_embs(&embs))
     }
+}
+
+fn dinov2_video_consistency_from_unit_embs(embs: &[Vec<f64>]) -> f64 {
+    if embs.len() <= 1 {
+        return 1.0;
+    }
+    let transitions = embs.len() - 1;
+    let mut sum = 0.0_f64;
+    for t in 1..embs.len() {
+        let dot_first: f64 = embs[0]
+            .iter()
+            .zip(embs[t].iter())
+            .map(|(&a, &b)| a * b)
+            .sum::<f64>()
+            .clamp(-1.0, 1.0);
+        let dot_prev: f64 = embs[t - 1]
+            .iter()
+            .zip(embs[t].iter())
+            .map(|(&a, &b)| a * b)
+            .sum::<f64>()
+            .clamp(-1.0, 1.0);
+        sum += 0.5 * (dot_first + dot_prev);
+    }
+    let mean = (sum / (transitions as f64)).clamp(-1.0, 1.0);
+    (mean * 10_000.0).round() / 10_000.0
 }
 
 impl SubjectSimilarityScorer for NativeDinov2Scorer {
@@ -1351,24 +1403,46 @@ impl RewardScorer for NativeDinov2Scorer {
                 };
                 let mut comps = BTreeMap::new();
                 let mut parts = Vec::new();
-                if let Some(ref_img) = reference
-                    && let Some(first) = owned_frames.first()
-                {
-                    let dinov2_i = self.dinov2_i(ref_img, first)?;
-                    comps.insert("dinov2_i".to_owned(), dinov2_i);
-                    parts.push(((dinov2_i.clamp(-1.0, 1.0) + 1.0) * 0.5).clamp(0.0, 1.0));
-                }
-                if owned_frames.len() >= 2 {
-                    let cons = self.dinov2_video_consistency(&owned_frames)?;
-                    comps.insert("dinov2_video_consistency".to_owned(), cons);
-                    parts.push(((cons.clamp(-1.0, 1.0) + 1.0) * 0.5).clamp(0.0, 1.0));
-                }
-                if parts.is_empty() {
+                if reference.is_none() && owned_frames.len() < 2 {
                     return ScoreBreakdown::checked(
                         0.0,
                         comps,
-                        Some("insufficient frames or reference for DINOv2 video scoring".to_owned()),
+                        Some(
+                            "insufficient frames or reference for DINOv2 video scoring".to_owned(),
+                        ),
                     );
+                }
+                let ctx = self.new_step_ctx()?;
+                let encode_frames = if owned_frames.len() >= 2 {
+                    owned_frames.as_slice()
+                } else {
+                    &owned_frames[..1]
+                };
+                let mut frame_embs: Vec<Vec<f64>> = Vec::with_capacity(encode_frames.len());
+                for frame in encode_frames {
+                    let raw: Vec<f64> = self
+                        .extract_features_with_ctx(&ctx, frame)?
+                        .into_iter()
+                        .map(f64::from)
+                        .collect();
+                    frame_embs.push(l2_normalize_f64(&raw)?);
+                }
+                if let Some(ref_img) = reference
+                    && let Some(first_emb) = frame_embs.first()
+                {
+                    let ref_raw: Vec<f64> = self
+                        .extract_features_with_ctx(&ctx, ref_img)?
+                        .into_iter()
+                        .map(f64::from)
+                        .collect();
+                    let dinov2_i = clip_cosine_similarity(&ref_raw, first_emb)?;
+                    comps.insert("dinov2_i".to_owned(), dinov2_i);
+                    parts.push(((dinov2_i.clamp(-1.0, 1.0) + 1.0) * 0.5).clamp(0.0, 1.0));
+                }
+                if frame_embs.len() >= 2 {
+                    let cons = dinov2_video_consistency_from_unit_embs(&frame_embs);
+                    comps.insert("dinov2_video_consistency".to_owned(), cons);
+                    parts.push(((cons.clamp(-1.0, 1.0) + 1.0) * 0.5).clamp(0.0, 1.0));
                 }
                 let scalar = parts.iter().sum::<f64>() / (parts.len() as f64);
                 ScoreBreakdown::checked(scalar, comps, None)
@@ -1420,6 +1494,11 @@ fn normalize_dinov2_keys(raw: TensorMap) -> Result<TensorMap> {
             _ => {}
         }
 
+        if out.contains_key(&key) {
+            return Err(EvalError::Config(format!(
+                "DINOv2 safetensors normalized key collision for `{key}` (from `{raw_key}`)"
+            )));
+        }
         out.insert(key, (bytes, shape, dtype));
     }
     Ok(out)

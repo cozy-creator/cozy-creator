@@ -5376,6 +5376,44 @@ fn native_strassen_dinov2_safetensors_standard_registers_swiglu_and_interp_round
     let cmp_md = render_comparison_markdown(&cmp);
     assert!(cmp_md.contains("DINOv2-I Δ"), "{cmp_md}");
     assert!(cmp_md.contains("DINOv2 Cons. Δ"), "{cmp_md}");
+
+    // 6. Key collision & hidden_size mismatch rejection
+    let dup_path = tmp.path().join("dinov2_collision.safetensors");
+    write_synthetic_safetensors(
+        &dup_path,
+        &[
+            ("embeddings.cls_token", vec![1, 1, 16], vec![0.0; 16]),
+            ("dinov2.embeddings.cls_token", vec![1, 1, 16], vec![0.0; 16]),
+        ],
+    );
+    let dup_err = NativeDinov2Scorer::from_safetensors_file(&dup_path, engine.clone())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        dup_err.contains("collision"),
+        "expected key collision error, got: {dup_err}"
+    );
+
+    let mismatch_path = tmp.path().join("dinov2_hidden_mismatch.safetensors");
+    write_synthetic_safetensors(
+        &mismatch_path,
+        &[
+            (
+                "embeddings.patch_embeddings.projection.weight",
+                vec![16, 3, 4, 4],
+                vec![0.1; 16 * 3 * 4 * 4],
+            ),
+            ("embeddings.position_embeddings", vec![1, 17, 32], vec![0.1; 17 * 32]),
+            ("encoder.layer.0.mlp.fc1.weight", vec![32, 16], vec![0.1; 32 * 16]),
+        ],
+    );
+    let mismatch_err = NativeDinov2Scorer::from_safetensors_file(&mismatch_path, engine)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        mismatch_err.contains("hidden_size mismatch"),
+        "expected hidden_size mismatch error, got: {mismatch_err}"
+    );
 }
 
 #[test]
@@ -5562,6 +5600,29 @@ fn frechet_distance_and_kid_mathematical_ground_truth_and_edge_cases() {
     assert!(
         (got_128 - exact_128).abs() < 1e-6,
         "D=128 SPD FID mismatch: got={got_128}, exact={exact_128}"
+    );
+
+    // 7b. Rank-deficient N << D (N = 16, D = 256 -> >= 241 exact zero eigenvalues):
+    //     must converge quickly without QL stall and yield exact identical (~0) & shifted (||delta||^2) FID.
+    let mut low_rank_real = Vec::with_capacity(16);
+    for _ in 0..16 {
+        low_rank_real.push((0..256).map(|_| next_f()).collect::<Vec<f64>>());
+    }
+    let fid_lr_ident = frechet_distance(&low_rank_real, &low_rank_real).unwrap();
+    assert!(
+        fid_lr_ident.abs() < 1e-7,
+        "rank-deficient N=16, D=256 identical FID={fid_lr_ident}"
+    );
+    let lr_delta: Vec<f64> = (0..256).map(|i| 0.05 * ((i % 7) as f64 - 3.0)).collect();
+    let lr_delta_sq: f64 = lr_delta.iter().map(|d| d * d).sum();
+    let low_rank_shifted: Vec<Vec<f64>> = low_rank_real
+        .iter()
+        .map(|row| row.iter().zip(lr_delta.iter()).map(|(&x, &d)| x + d).collect())
+        .collect();
+    let fid_lr_shift = frechet_distance(&low_rank_real, &low_rank_shifted).unwrap();
+    assert!(
+        (fid_lr_shift - lr_delta_sq).abs() < 1e-6,
+        "rank-deficient N=16, D=256 shifted FID={fid_lr_shift} != ||delta||^2={lr_delta_sq}"
     );
 
     // 8. Unbiased Polynomial-Kernel KID: identical -> ~0, shifted -> positive, deterministic

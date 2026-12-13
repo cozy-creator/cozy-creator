@@ -737,7 +737,13 @@ fn collect_sorted_image_paths(dir: &Path) -> Result<Vec<PathBuf>> {
                 continue;
             }
             if meta.is_dir() {
-                stack.push(p);
+                let is_hidden = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with('.'));
+                if !is_hidden {
+                    stack.push(p);
+                }
             } else if meta.is_file() && is_supported_image_path(&p) {
                 images.push(p);
             }
@@ -1972,6 +1978,16 @@ fn run_cli() -> Result<ExitCode> {
                     "distribution requires either --dinov2-weights or --clip-weights".into(),
                 ));
             }
+            if num_subsets == 0 {
+                return Err(EvalError::Config(
+                    "--num-subsets must be >= 1".into(),
+                ));
+            }
+            if subset_size < 2 {
+                return Err(EvalError::Config(format!(
+                    "--subset-size must be >= 2, got {subset_size}"
+                )));
+            }
 
             let real_paths = collect_sorted_image_paths(&real_dir)?;
             let gen_paths = collect_sorted_image_paths(&gen_dir)?;
@@ -1998,15 +2014,16 @@ fn run_cli() -> Result<ExitCode> {
             let engine = default_strassen_engine();
             let report = if let Some(ref weights) = dinov2_weights {
                 let scorer = NativeDinov2Scorer::from_safetensors_file(weights, engine)?;
+                let ctx = scorer.new_step_ctx()?;
                 let mut real_feats = Vec::with_capacity(real_paths.len());
                 for p in &real_paths {
                     let img = load_rgb(p)?;
-                    real_feats.push(scorer.extract_features(&img)?);
+                    real_feats.push(scorer.extract_features_with_ctx(&ctx, &img)?);
                 }
                 let mut gen_feats = Vec::with_capacity(gen_paths.len());
                 for p in &gen_paths {
                     let img = load_rgb(p)?;
-                    gen_feats.push(scorer.extract_features(&img)?);
+                    gen_feats.push(scorer.extract_features_with_ctx(&ctx, &img)?);
                 }
                 DistributionReport::from_features_f32(
                     scorer.backend_label(),
