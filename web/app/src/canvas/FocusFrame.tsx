@@ -2,13 +2,14 @@ import { createContext, type PointerEvent, type ReactNode, useCallback, useConte
 import { isControl } from "../ui/press"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore } from "./context"
+import { clampSizeToRoom, type FocusResizeStage } from "./focusResizeMath"
 import { canFull, enterFull, fullElement, fullNow, FullScreenContext, justLeft, leaveFull, typing } from "./FullScreen"
 
 type Camera = { scale: number; x: number; y: number }
-type Resize = { width: number; height: number; from: { width: number; height: number; camera: Camera } }
-interface FocusResize {
-  start(): void
-  move(pixelWidth: number, pixelHeight: number): void
+export type { FocusResizeStage }
+export interface FocusResize {
+  start(): FocusResizeStage | null
+  move(displayWidth: number, displayHeight: number): void
   end(): void
 }
 const ResizeContext = createContext<FocusResize | null>(null)
@@ -26,6 +27,8 @@ export const useFocusLayer = () => useContext(LayerContext)
 const UNDER = 44
 /** Full screen, the transport goes once the pointer has rested this long, and comes back as it moves (cl-1080). */
 const REST_MS = 2500
+/** Brief glide onto the committed snapped aspect ratio after a corner drag ends (never active during drag or window resize). */
+const SETTLE_MS = 140
 /** The most a picture or a video zooms: 8× its fit, or to 8 screen pixels to each of its own where that's more, so one of any size can be
  *  looked at pixel by pixel (cl-1184). */
 const MOST = 8
@@ -43,13 +46,19 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
   const element = useRef<HTMLDivElement>(null)
   const [room, setRoom] = useState({ width: 0, height: 0 })
   const [camera, setCamera] = useState<Camera>({ scale: 1, x: 0, y: 0 })
-  const [resize, setResize] = useState<Resize | null>(null)
-  const resizing = useRef<Resize["from"] | null>(null)
+  const [resizing, setResizing] = useState(false)
+  const [settling, setSettling] = useState(false)
+  const [resizeRev, setResizeRev] = useState(0)
+  const resizingRef = useRef(false)
+  const unmountedRef = useRef(false)
+  const liveSize = useRef<{ width: number; height: number } | null>(null)
+  const settleTimer = useRef<number | null>(null)
   const cameraNow = useRef(camera)
   cameraNow.current = camera
   const dragging = useRef<{ id: number; x: number; y: number; from: Camera } | null>(null)
   const moved = useRef(false)
   const frame = useRef<HTMLDivElement>(null)
+  const underEl = useRef<HTMLDivElement>(null)
   const [overlay, setOverlay] = useState<HTMLDivElement | null>(null)
   const player = plays && canFull()
   const showing = useSignal(fullElement)
@@ -74,13 +83,10 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
   const roomHeight = Math.max(0, room.height - (under && !full ? UNDER : 0))
   const fitWidth = fitted && room.width && roomHeight ? Math.min(room.width, roomHeight * aspect) : room.width
   const fitHeight = fitted && fitWidth ? fitWidth / aspect : room.height
-  const width = resize?.width ?? fitWidth
-  const height = resize?.height ?? fitHeight
-  const shown = resize ? {
-    scale: resize.from.camera.scale,
-    x: resize.from.camera.x + (width - resize.from.width) * resize.from.camera.scale / 2,
-    y: resize.from.camera.y + (height - resize.from.height) * resize.from.camera.scale / 2,
-  } : camera
+  const activeSize = resizing ? liveSize.current : null
+  const width = activeSize?.width ?? fitWidth
+  const height = activeSize?.height ?? fitHeight
+  const shown = resizing ? { scale: 1, x: 0, y: 0 } : camera
   // Its own width as it's drawn: a file whose measured sides lie the other way from its shape (turned by its EXIF) is drawn turned.
   const own = pixels ? ((pixels.width >= pixels.height) === (aspect >= 1) ? pixels.width : pixels.height) : 0
   const density = (window.devicePixelRatio || 1) * (window.visualViewport?.scale ?? 1)
@@ -88,8 +94,8 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
   // Screen pixels to each of its own now. Zoomed in past one each, they're drawn as they are; fitted, smoothed, however small its file.
   const across = own && width ? (width * shown.scale * density) / own : 0
   const pixelated = shown.scale > 1 && across > 1.001
-  const geometry = useRef({ width, height, room, most })
-  geometry.current = { width, height, room, most }
+  const geometry = useRef({ width, height, room, roomHeight, most, hasUnder: Boolean(under), full })
+  geometry.current = { width, height, room, roomHeight, most, hasUnder: Boolean(under), full }
   const bound = useCallback((next: Camera): Camera => {
     const g = geometry.current
     const x = Math.max(0, (g.width * next.scale - g.room.width) / 2)
@@ -97,7 +103,7 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
     return { scale: next.scale, x: Math.max(-x, Math.min(x, next.x)), y: Math.max(-y, Math.min(y, next.y)) }
   }, [])
   const zoom = useCallback((value: number, relative = false, point = { x: 0, y: 0 }) => {
-    if (resizing.current) return
+    if (resizingRef.current) return
     setCamera((was) => {
       const scale = Math.max(1, Math.min(geometry.current.most, relative ? was.scale * value : value))
       return bound({ scale, x: point.x - (point.x - was.x) * scale / was.scale, y: point.y - (point.y - was.y) * scale / was.scale })
@@ -105,21 +111,102 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
   }, [bound])
   const reset = useCallback(() => setCamera({ scale: 1, x: 0, y: 0 }), [])
   const layer = useMemo<FocusLayer>(() => ({ overlay, scale: () => cameraNow.current.scale }), [overlay])
-  const startResize = useCallback(() => {
-    const { width, height } = geometry.current
-    const from = { width, height, camera: cameraNow.current }
-    resizing.current = from
-    setResize({ width, height, from })
-  }, [])
-  const moveResize = useCallback((pixelWidth: number, pixelHeight: number) => {
-    const from = resizing.current
-    if (from) setResize({ width: pixelWidth / from.camera.scale, height: pixelHeight / from.camera.scale, from })
+  const startResize = useCallback((): FocusResizeStage | null => {
+    if (unmountedRef.current) return null
+    const viewerEl = element.current
+    const frameEl = frame.current
+    if (!viewerEl || !frameEl) return null
+    if (settleTimer.current !== null) {
+      window.clearTimeout(settleTimer.current)
+      settleTimer.current = null
+    }
+    setSettling(false)
+    const viewerRect = viewerEl.getBoundingClientRect()
+    const frameRect = frameEl.getBoundingClientRect()
+    const reserveUnder = geometry.current.hasUnder && !geometry.current.full
+    const maxWidth = viewerEl.clientWidth || viewerRect.width
+    const maxHeight = Math.max(0, (viewerEl.clientHeight || viewerRect.height) - (reserveUnder ? UNDER : 0))
+    const underHeight = reserveUnder ? (underEl.current?.getBoundingClientRect().height || UNDER) : 0
+    const centerX = viewerRect.left + viewerRect.width / 2
+    const centerY = viewerRect.top + (viewerRect.height - underHeight) / 2
+    const wasZoomed = cameraNow.current.scale > 1 || cameraNow.current.x !== 0 || cameraNow.current.y !== 0
+    liveSize.current = { width: frameRect.width, height: frameRect.height }
+    resizingRef.current = true
+    cameraNow.current = { scale: 1, x: 0, y: 0 }
+    reset()
+    setResizing(true)
+    return {
+      centerX,
+      centerY,
+      maxWidth,
+      maxHeight,
+      wasZoomed,
+      frameRect: {
+        left: frameRect.left,
+        top: frameRect.top,
+        right: frameRect.right,
+        bottom: frameRect.bottom,
+        width: frameRect.width,
+        height: frameRect.height,
+      },
+    }
+  }, [reset])
+  const moveResize = useCallback((displayWidth: number, displayHeight: number) => {
+    if (!resizingRef.current || unmountedRef.current) return
+    const g = geometry.current
+    const reserveUnder = g.hasUnder && !g.full
+    const maxWidth = g.room.width || element.current?.clientWidth || 0
+    const maxHeight = g.roomHeight || Math.max(0, (element.current?.clientHeight || 0) - (reserveUnder ? UNDER : 0))
+    if (maxWidth <= 0 || maxHeight <= 0) return
+    const clamped = clampSizeToRoom(displayWidth, displayHeight, maxWidth, maxHeight)
+    if (clamped.width <= 0 || clamped.height <= 0) return
+    liveSize.current = clamped
+    if (frame.current) {
+      frame.current.style.width = `${clamped.width}px`
+      frame.current.style.height = `${clamped.height}px`
+    }
+    if (underEl.current && !g.full) {
+      underEl.current.style.width = `${clamped.width}px`
+    }
   }, [])
   const endResize = useCallback(() => {
-    resizing.current = null
-    setResize(null)
+    if (!resizingRef.current) return
+    resizingRef.current = false
+    liveSize.current = null
+    if (unmountedRef.current) return
+    setResizing(false)
+    setResizeRev((n) => n + 1)
     reset()
+    setSettling(true)
+    if (settleTimer.current !== null) window.clearTimeout(settleTimer.current)
+    settleTimer.current = window.setTimeout(() => {
+      settleTimer.current = null
+      if (!unmountedRef.current) setSettling(false)
+    }, SETTLE_MS)
   }, [reset])
+  const resizeApi = useMemo<FocusResize>(() => ({ start: startResize, move: moveResize, end: endResize }), [startResize, moveResize, endResize])
+  useEffect(() => {
+    unmountedRef.current = false
+    return () => {
+      unmountedRef.current = true
+      resizingRef.current = false
+      liveSize.current = null
+      if (settleTimer.current !== null) {
+        window.clearTimeout(settleTimer.current)
+        settleTimer.current = null
+      }
+    }
+  }, [])
+  useLayoutEffect(() => {
+    if (resizingRef.current) return
+    if (frame.current) {
+      frame.current.style.width = width ? `${width}px` : "100%"
+      frame.current.style.height = height ? `${height}px` : "100%"
+    }
+    if (underEl.current && !full) {
+      underEl.current.style.width = width ? `${width}px` : "100%"
+    }
+  }, [resizing, resizeRev, width, height, full])
   useLayoutEffect(() => {
     if (!element.current) return
     const held = element.current
@@ -130,7 +217,7 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
     return () => observer.disconnect()
   }, [])
   useLayoutEffect(() => {
-    if (!resizing.current) setCamera((was) => { const next = bound(was); return was.x === next.x && was.y === next.y && was.scale === next.scale ? was : next })
+    if (!resizingRef.current) setCamera((was) => { const next = bound(was); return was.x === next.x && was.y === next.y && was.scale === next.scale ? was : next })
   }, [width, height, room.width, room.height, bound])
   useLayoutEffect(() => {
     const by = (direction: number) => { if (zoomable) zoom(direction > 0 ? 1.25 : 0.8, true) }
@@ -208,10 +295,10 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
    *  middle button. */
   const pans = (event: { button: number; shiftKey: boolean; target: EventTarget }) => {
     const target = event.target as Element
-    if (resizing.current || !zoomable || cameraNow.current.scale <= 1 || isControl(target) || !target.closest(".focus-image-transform")) return false
+    if (resizingRef.current || !zoomable || cameraNow.current.scale <= 1 || isControl(target) || !target.closest(".focus-image-transform")) return false
     return event.button === 1 || (event.button === 0 && (event.shiftKey || !target.closest(".orbit")))
   }
-  return <ResizeContext.Provider value={{ start: startResize, move: moveResize, end: endResize }}><LayerContext.Provider value={layer}><FullScreenContext.Provider value={player ? screen : null}><div ref={element} className="focus-viewer" data-zoomed={shown.scale > 1 || undefined} data-resizing={Boolean(resize) || undefined} data-full={full || undefined} data-resting={(full && resting) || undefined} onDoubleClick={(event) => {
+  return <ResizeContext.Provider value={resizeApi}><LayerContext.Provider value={layer}><FullScreenContext.Provider value={player ? screen : null}><div ref={element} className="focus-viewer" data-zoomed={shown.scale > 1 || undefined} data-resizing={resizing || undefined} data-settling={(!resizing && settling) || undefined} data-full={full || undefined} data-resting={(full && resting) || undefined} onDoubleClick={(event) => {
     if (isControl(event.target)) return
     // Zoomed, a double-click goes back to the fit; at the fit, a player's toggles full screen.
     if (zoomable && cameraNow.current.scale > 1) {
@@ -252,7 +339,7 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
           <button type="button" className="tb" aria-label="Zoom in image" disabled={camera.scale >= most} onClick={() => zoom(1.25, true)}>+</button>
         </div>}
       </div>
-      {under && <div className="focus-under canvas-control" style={full ? undefined : { width: width || "100%" }}>{under}</div>}
+      {under && <div ref={underEl} className="focus-under canvas-control" style={full ? undefined : { width: width || "100%" }}>{under}</div>}
     </div>
   </div></FullScreenContext.Provider></LayerContext.Provider></ResizeContext.Provider>
 }
