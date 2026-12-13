@@ -64,8 +64,9 @@ pub const MOSS_MAX_STEPS: usize = 200;
 pub const MOSS_DEFAULT_GUIDANCE: f32 = 3.0;
 /// Default CFG guidance scale for MOSS-Image-Edit (`4.0`).
 pub const MOSS_EDIT_DEFAULT_GUIDANCE: f32 = 4.0;
-/// Default target area in binary megapixels (`1024²`) when MOSS-Image-Edit dimensions are omitted.
-pub const MOSS_EDIT_DEFAULT_MEGAPIXELS: f64 = 1.0;
+/// Default target area in binary megapixels (`1024²`) when MOSS-Image dimensions are omitted
+/// (owner decision 2026-12-13: `2.0` MP, within MOSS-Image's optimal 1–2 MP range).
+pub const MOSS_EDIT_DEFAULT_MEGAPIXELS: f64 = 2.0;
 /// Maximum longest-edge dimension (pixels) for MOSS-Image-Edit reference preprocessing.
 pub const MOSS_REFERENCE_EDGE: u32 = 512;
 /// Maximum number of reference conditioning images packed into `MossRefKvCache` (MOSS-Image-Edit).
@@ -182,7 +183,7 @@ pub fn rewrite_moss_prompt_mentions(prompt: &str, keys: &[String]) -> String {
     out
 }
 
-/// Fit the first reference image's aspect ratio `(ref0_w, ref0_h)` to `megapixels` (default `1.0`,
+/// Fit the first reference image's aspect ratio `(ref0_w, ref0_h)` to `megapixels` (default `2.0`,
 /// binary megapixel = `1024²`) snapped onto MOSS-Image's `16`-pixel patch grid (`64..=4096`).
 pub fn resolve_moss_edit_dimensions(
     ref0_w: u32,

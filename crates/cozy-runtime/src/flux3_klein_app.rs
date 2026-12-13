@@ -179,9 +179,7 @@ pub fn resolve_flux3_klein_canvas_dimensions(
     if total_media_count == 1 && !extras.upscale && extras.megapixels.is_none() {
         Ok(flux3_klein_reference_canvas(ref_w, ref_h).1)
     } else {
-        let target_mp = extras
-            .megapixels
-            .unwrap_or(if extras.upscale { 4.0 } else { 1.0 });
+        let target_mp = extras.megapixels.unwrap_or(4.0);
         resolve_flux3_klein_size(ref_w, ref_h, target_mp)
     }
 }
@@ -941,7 +939,22 @@ mod tests {
         assert_eq!(up_h % 32, 0);
         assert!(u64::from(up_w) * u64::from(up_h) >= 3_500_000);
 
-        // 3. Explicit `width`/`height` or `aspect_ratio` overrides reference sizing.
+        // 3. Multi-reference edit with omitted `megapixels` defaults to 4 MP preserving ref0 aspect.
+        let multi = Flux3KleinRequestExtras::from_payload(
+            &json!({"references": ["img0.png", "img1.png"]}),
+            "generate_turbo",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(!multi.explicit_dimensions);
+        assert_eq!(multi.megapixels, None);
+        assert_eq!(
+            resolve_flux3_klein_canvas_dimensions(2048, 2048, &multi, Some((1280, 720)), 2)
+                .unwrap(),
+            (2720, 1536)
+        );
+
+        // 4. Explicit `width`/`height` or `aspect_ratio` overrides reference sizing.
         let explicit = Flux3KleinRequestExtras::from_payload(
             &json!({"references": ["img0.png"], "aspect_ratio": "1:1"}),
             "generate_turbo",
@@ -950,9 +963,9 @@ mod tests {
         .unwrap();
         assert!(explicit.explicit_dimensions);
         assert_eq!(
-            resolve_flux3_klein_canvas_dimensions(1024, 1024, &explicit, Some((1280, 720)), 1)
+            resolve_flux3_klein_canvas_dimensions(2048, 2048, &explicit, Some((1280, 720)), 1)
                 .unwrap(),
-            (1024, 1024)
+            (2048, 2048)
         );
     }
 }

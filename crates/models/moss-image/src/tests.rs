@@ -1826,9 +1826,14 @@ fn rewrite_moss_prompt_mentions_matches_python_said_parity() {
 
 #[test]
 fn resolve_moss_edit_dimensions_preserves_aspect_on_16px_grid() {
-    assert_eq!(resolve_moss_edit_dimensions(1024, 1024, None).unwrap(), (1024, 1024));
-    assert_eq!(resolve_moss_edit_dimensions(1920, 1080, None).unwrap(), (1360, 768));
-    assert_eq!(resolve_moss_edit_dimensions(768, 1024, None).unwrap(), (880, 1184));
+    // Owner decision (2026-12-13): MOSS-Image defaults to 2.0 MP.
+    assert_eq!(resolve_moss_edit_dimensions(1024, 1024, None).unwrap(), (1456, 1456));
+    assert_eq!(resolve_moss_edit_dimensions(1920, 1080, None).unwrap(), (1936, 1088));
+    assert_eq!(resolve_moss_edit_dimensions(768, 1024, None).unwrap(), (1248, 1680));
+    // Explicit 1.0 MP override still preserves aspect cleanly on 16px grid.
+    assert_eq!(resolve_moss_edit_dimensions(1024, 1024, Some(1.0)).unwrap(), (1024, 1024));
+    assert_eq!(resolve_moss_edit_dimensions(1920, 1080, Some(1.0)).unwrap(), (1360, 768));
+    assert_eq!(resolve_moss_edit_dimensions(768, 1024, Some(1.0)).unwrap(), (880, 1184));
     let (w2, h2) = resolve_moss_edit_dimensions(1024, 1024, Some(2.0)).unwrap();
     assert_eq!((w2, h2), (1456, 1456));
     assert!(w2 % 16 == 0 && h2 % 16 == 0);
