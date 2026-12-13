@@ -51,7 +51,6 @@ export function Transport({ playback, frames, fps }: { playback: Playback; frame
           className="tb tl-mute"
           aria-label={effectiveMuted ? "Unmute" : "Mute"}
           title={effectiveMuted ? "Unmute (M)" : "Mute (M)"}
-          aria-pressed={effectiveMuted}
           onClick={togglePlayerMute}
         >
           <Icon name={volumeIcon} />

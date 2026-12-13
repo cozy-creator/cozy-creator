@@ -111,7 +111,7 @@
    wider than the picture, so its scrubber has room (cl-1080). */
 .focus-under:has(.tl-transport) {
   justify-content: stretch;
-  min-width: min(560px, 90vw);
+  min-width: min(700px, 90vw);
 }
 .tl-transport {
   flex: 1;
@@ -211,6 +211,31 @@
   border: 0;
   border-radius: 50%;
   background: var(--ember);
+}
+@media (max-width: 720px) {
+  .tl-transport {
+    gap: 8px;
+    padding: 0 6px;
+  }
+  .tl-transport .tl-go,
+  .tl-transport .tl-full {
+    min-width: 38px;
+  }
+  .tl-transport .tl-mute {
+    min-width: 34px;
+  }
+  .tl-time {
+    font-size: 14px;
+  }
+  .tl-scrub {
+    min-width: 44px;
+  }
+  .tl-audio {
+    gap: 4px;
+  }
+  .tl-vol {
+    width: 56px;
+  }
 }
 
 /* The timeline: its tools, the time ruler, then one track of clips, each its frames over its sound. */
