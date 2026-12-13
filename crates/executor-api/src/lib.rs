@@ -125,11 +125,15 @@ pub enum Command {
     /// band, without a reply. Sent only to an executor whose hello says `prewarms`. An empty
     /// `construction` cancels any in-flight background prewarm.
     Prewarm(Box<Prewarm>),
+    /// Open an additional concurrent `executor-api` lane connection on a node-wide multi-lane
+    /// `cozy-runtime` daemon (`cozy-creator#4346`, Phase 3). Sent only to an executor whose
+    /// `Hello` advertises `multi_lane > 0`.
+    OpenLane(OpenLane),
 }
 
 impl Command {
     /// Every `cmd` Engine sends.
-    pub const NAMES: [&'static str; 11] = [
+    pub const NAMES: [&'static str; 12] = [
         "hello",
         "start",
         "load",
@@ -141,6 +145,7 @@ impl Command {
         "preview",
         "release",
         "prewarm",
+        "open_lane",
     ];
 
     /// One command from its wire bytes. An unknown member is ignored and a missing one takes its
@@ -163,6 +168,7 @@ impl Command {
             "preview" => Command::Preview(one(fields)?),
             "release" => Command::Release(one(fields)?),
             "prewarm" => Command::Prewarm(Box::new(one(fields)?)),
+            "open_lane" => Command::OpenLane(one(fields)?),
             other => return Err(format!("unknown command `{other}`")),
         })
     }
@@ -181,6 +187,7 @@ impl Command {
             Self::Preview(_) => "preview",
             Self::Release(_) => "release",
             Self::Prewarm(_) => "prewarm",
+            Self::OpenLane(_) => "open_lane",
         }
     }
 }
@@ -417,6 +424,10 @@ pub struct Invoke {
     /// machine's model store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<PathBuf>,
+    /// Optional explicit GPU ordinals targeted by this invoke inside a multi-lane node-wide
+    /// `cozy-runtime` daemon (e.g. `[0]`, `[1]`, `[0, 1]`). Empty falls back to `Start.devices`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_devices: Vec<i32>,
 }
 
 /// Warm a loaded construction at `level`; with a `payload`, also prepare its entrypoint's program.
@@ -454,6 +465,22 @@ pub struct Fork {
     pub root: PathBuf,
     /// The child's whole environment, as the machine seals a spawned executor's.
     pub environment: BTreeMap<String, String>,
+}
+
+/// Open an additional concurrent `executor-api` lane stream on a node-wide `cozy-runtime` daemon
+/// (`cozy-creator#4346`, Phase 3). The daemon connects back to `socket` on a dedicated lane worker
+/// thread sharing the daemon's `GpuMemoryAuthority`, `GpuLaneScheduler`, and global host-RAM pool.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenLane {
+    /// Listening IPC endpoint bound by Engine for this lane.
+    pub socket: PathBuf,
+    /// Optional human-readable lane identifier (e.g. `"gpu-0"`, `"gang-0-1"`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub lane_id: String,
+    /// Optional target GPU devices for this lane (e.g. `"0"`, `"1"`, `"0,1"`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub devices: String,
 }
 
 /// A checkpoint whose header lives only in Engine's memory (an adapter view composed by
@@ -611,6 +638,11 @@ pub struct Hello {
     /// It takes out-of-band `prewarm` hints (#4301): 1; 0 otherwise.
     #[serde(skip_serializing_if = "is_zero")]
     pub prewarms: u32,
+    /// Node-wide multi-lane daemon capability (`cozy-creator#4346`, Phase 3): `1` when this
+    /// `cozy-runtime` owns GPUs `0..N-1` with in-process multi-lane worker dispatch and Ulysses
+    /// gang scheduling (`Command::OpenLane`); `0` on older single-GPU binaries.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub multi_lane: u32,
 }
 
 /// One preview of a call's latents (`author.preview`): the step it shows, and its picture.
@@ -1313,6 +1345,7 @@ mod tests {
                 previews: 1,
                 releases: 1,
                 prewarms: 1,
+                multi_lane: 1,
             },
             ..Frame::default()
         };
@@ -1489,6 +1522,56 @@ mod tests {
                 object: "deadbeef".into(),
             })
         );
+    }
+
+    #[test]
+    fn open_lane_multi_lane_hello_and_target_devices_roundtrip_and_compat() {
+        let cmd = Command::OpenLane(OpenLane {
+            socket: PathBuf::from("/tmp/lane-1.sock"),
+            lane_id: "gpu-1".into(),
+            devices: "1".into(),
+        });
+        assert_eq!(cmd.name(), "open_lane");
+        assert!(Command::NAMES.contains(&"open_lane"));
+        let wire = serde_json::to_vec(&cmd).expect("encode open_lane");
+        let decoded = Command::decode(&wire).expect("decode open_lane");
+        assert!(matches!(
+            decoded,
+            Command::OpenLane(OpenLane { socket, lane_id, devices })
+                if socket == PathBuf::from("/tmp/lane-1.sock")
+                    && lane_id == "gpu-1"
+                    && devices == "1"
+        ));
+
+        // Legacy Hello without `multi_lane` decodes cleanly with `multi_lane == 0`.
+        let legacy_hello: Frame = serde_json::from_slice(
+            br#"{"reply":"hello","ok":true,"pid":77,"previews":1,"releases":1,"prewarms":1}"#,
+        )
+        .expect("decode legacy hello");
+        assert_eq!(legacy_hello.hello.multi_lane, 0);
+        // Zero `multi_lane` is omitted on the wire for clean backward compatibility.
+        let legacy_json = serde_json::to_value(&legacy_hello).expect("serialize legacy hello");
+        assert!(legacy_json.get("multi_lane").is_none());
+
+        // Invoke without `target_devices` decodes cleanly with empty `target_devices`.
+        let legacy_invoke = Command::decode(
+            br#"{"cmd":"invoke","request_id":"r1","construction":"c1","entrypoint":"run","spool":"/tmp/s"}"#,
+        )
+        .expect("decode legacy invoke");
+        match legacy_invoke {
+            Command::Invoke(inv) => assert!(inv.target_devices.is_empty()),
+            other => panic!("expected Invoke, got {other:?}"),
+        }
+
+        // Invoke with `target_devices: [0, 1]` round-trips cleanly.
+        let gang_invoke = Command::decode(
+            br#"{"cmd":"invoke","request_id":"r2","construction":"c2","entrypoint":"run","spool":"/tmp/s","target_devices":[0,1]}"#,
+        )
+        .expect("decode gang invoke");
+        match gang_invoke {
+            Command::Invoke(inv) => assert_eq!(inv.target_devices, vec![0, 1]),
+            other => panic!("expected Invoke, got {other:?}"),
+        }
     }
 }
 

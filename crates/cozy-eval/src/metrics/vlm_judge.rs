@@ -693,6 +693,7 @@ impl CozyLlamaJudge {
                 display_limit: Vec::new(),
                 scratch: None,
                 store: None,
+                target_devices: Vec::new(),
             })),
         )
         .map_err(|e| EvalError::Judge(format!("ipc write Invoke failed: {e}")))?;

@@ -43,6 +43,19 @@ struct Cli {
     )]
     socket: Option<PathBuf>,
 
+    /// Run `--socket` in multi-lane node-wide daemon mode (`cozy-creator#4346`, Phase 3),
+    /// accepting concurrent `executor-api` lane connections inside one process owning all GPUs.
+    #[arg(long = "daemon")]
+    daemon: bool,
+
+    /// Optional comma-separated GPU devices owned by the node daemon (e.g. `cuda:0,cuda:1`).
+    #[arg(long = "devices", value_name = "DEVICES")]
+    devices: Option<String>,
+
+    /// Explicit legacy single-lane compatibility mode (disables advertising `Hello::multi_lane`).
+    #[arg(long = "legacy-single-lane", hide = true)]
+    legacy_single_lane: bool,
+
     /// Optional executor working root directory (for Engine spawn parity).
     #[arg(long = "root", value_name = "DIR")]
     root: Option<PathBuf>,
@@ -264,6 +277,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
             llm_client,
             wasm_module: cli.wasm,
             wasm_sha256: cli.wasm_sha256,
+            disable_multi_lane: cli.legacy_single_lane,
             ..ServerConfig::default()
         };
         return cozy_runtime::server::serve_connect(&endpoint, cfg);
@@ -283,8 +297,24 @@ fn run(cli: Cli) -> strassen::Result<()> {
             llm_client,
             wasm_module: cli.wasm,
             wasm_sha256: cli.wasm_sha256,
+            disable_multi_lane: cli.legacy_single_lane,
             ..ServerConfig::default()
         };
+        if cli.daemon {
+            let gpu_ids: Vec<i32> = cli
+                .devices
+                .as_deref()
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .filter_map(|tok| tok.strip_prefix("cuda:").unwrap_or(tok).parse::<i32>().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let daemon = cozy_runtime::node_daemon::NodeDaemon::new(cfg, &gpu_ids);
+            return daemon.serve_listen(&socket);
+        }
         return cozy_runtime::server::serve_listen(&socket, cfg);
     }
 

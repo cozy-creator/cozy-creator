@@ -594,6 +594,7 @@ fn wasm_ipc_full_e2e_with_progress_logs_outputs_and_child_call() {
             display_limit: vec![],
             scratch: None,
             store: None,
+            target_devices: Vec::new(),
         })),
     )
     .unwrap();
@@ -742,6 +743,7 @@ fn wasm_ipc_cancel_preempts_infinite_loop_via_epoch() {
             display_limit: vec![],
             scratch: None,
             store: None,
+            target_devices: Vec::new(),
         })),
     )
     .unwrap();

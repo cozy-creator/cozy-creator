@@ -1449,6 +1449,14 @@ impl ExecutorServer {
                 Ok(None)
             }
             Command::Preview(_) | Command::Prewarm(_) => Ok(None),
+            Command::OpenLane(_) => Ok(Some(json!({
+                "reply": "open_lane",
+                "ok": false,
+                "code": "capability_unavailable",
+                "detail": "cozy-llama runs as a per-GPU sidecar and does not host multi-lane daemon streams",
+                "terminal": "refused",
+                "origin": "runtime",
+            }))),
             Command::Fork(_) => Ok(Some(json!({
                 "reply": "fork",
                 "ok": false,

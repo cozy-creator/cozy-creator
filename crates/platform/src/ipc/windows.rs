@@ -361,7 +361,7 @@ impl LocalListener {
     /// A dialer, or `None` once `process` has ended first: woken by the kernel, never a timer.
     pub fn accept_unless(&self, process: &Exact) -> Result<Option<LocalStream>> {
         loop {
-            match self.connect_one(Some(process.as_handle())) {
+            match self.connect_one(Some(process.as_handle()), INFINITE) {
                 // A client connected and closed before ConnectNamedPipe. Discard that
                 // instance; the next accept still observes the child's process handle.
                 Err(Error::Os { source, .. })
@@ -371,7 +371,32 @@ impl LocalListener {
         }
     }
 
-    fn connect_one(&self, unless: Option<BorrowedHandle<'_>>) -> Result<Option<LocalStream>> {
+    /// Like [`Self::accept_unless`], bounded by `timeout` so a peer that fails to dial cannot
+    /// wedge the caller indefinitely. Returns `Err` (`TimedOut`) on expiry.
+    pub fn accept_unless_timeout(
+        &self,
+        process: &Exact,
+        timeout: std::time::Duration,
+    ) -> Result<Option<LocalStream>> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let remaining_ms = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis()
+                .min(u32::MAX as u128 - 1) as u32;
+            match self.connect_one(Some(process.as_handle()), remaining_ms) {
+                Err(Error::Os { source, .. })
+                    if source.raw_os_error() == Some(ERROR_NO_DATA as i32) => {}
+                result => return result,
+            }
+        }
+    }
+
+    fn connect_one(
+        &self,
+        unless: Option<BorrowedHandle<'_>>,
+        timeout_ms: u32,
+    ) -> Result<Option<LocalStream>> {
         let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let pipe = match next.take() {
             Some(pipe) => pipe,
@@ -393,22 +418,27 @@ impl LocalListener {
                     }
                     // SAFETY: live handles and their count.
                     let woke = unsafe {
-                        WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE)
+                        WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, timeout_ms)
                     };
                     if woke != WAIT_OBJECT_0 {
-                        // The process ended first (or the wait failed): stop the pending connect
-                        // and wait for it to stop, so the OVERLAPPED is never written later.
+                        // The process ended first (or the wait timed out / failed): stop the
+                        // pending connect and wait for it to stop, so OVERLAPPED is never written.
                         // SAFETY: the operation started above on this pipe.
                         unsafe { CancelIoEx(raw(&pipe), &overlapped) };
                         let mut n = 0u32;
                         // SAFETY: as above; waits for the cancellation to land.
                         unsafe { GetOverlappedResult(raw(&pipe), &overlapped, &mut n, 1) };
                         *next = Some(pipe);
-                        return match woke == WAIT_OBJECT_0 + 1 {
-                            true => Ok(None),
-                            false => {
-                                Err(Error::os("wait for a dialer")(io::Error::last_os_error()))
-                            }
+                        const WAIT_TIMEOUT_VAL: u32 = 258;
+                        return match woke {
+                            x if x == WAIT_OBJECT_0 + 1 => Ok(None),
+                            WAIT_TIMEOUT_VAL => Err(Error::os("wait for a dialer")(
+                                io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "timed out waiting for lane dialer",
+                                ),
+                            )),
+                            _ => Err(Error::os("wait for a dialer")(io::Error::last_os_error())),
                         };
                     }
                     let mut n = 0u32;

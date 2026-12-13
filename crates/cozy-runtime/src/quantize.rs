@@ -1072,6 +1072,7 @@ mod tests {
                     display_limit: vec![],
                     scratch: None,
                     store: Some(store_dir.clone()),
+                    target_devices: Vec::new(),
                 })),
             )
             .unwrap();
