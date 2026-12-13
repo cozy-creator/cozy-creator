@@ -1858,30 +1858,34 @@ mod tests {
         .unwrap();
 
         let gone = BTreeSet::new();
-        let make_call = |fields: &Map<String, Value>| Call {
-            name: "shot",
-            tool: "minimax-h3/generate",
-            package: "_/minimax-h3",
-            title: "MiniMax H3",
-            callable: &callable,
-            fields,
-            reserved: &[],
-            doc: &doc,
-            own: None,
-            lock: &lock,
-            stand: &stand,
-            gone: &gone,
-            pickup: None,
-            inline: &[],
-            prefer_cleaned: true,
-        };
+        macro_rules! make_call {
+            ($fields:expr) => {
+                Call {
+                    name: "shot",
+                    tool: "minimax-h3/generate",
+                    package: "_/minimax-h3",
+                    title: "MiniMax H3",
+                    callable: &callable,
+                    fields: $fields,
+                    reserved: &[],
+                    doc: &doc,
+                    own: None,
+                    lock: &lock,
+                    stand: &stand,
+                    gone: &gone,
+                    pickup: None,
+                    inline: &[],
+                    prefer_cleaned: true,
+                }
+            };
+        }
 
         // 1. Single `<edit:hero>` + plain `<sword>`: wire text is bare `<hero>`, edit keeps original file & role `"edit"`, plain gets `.cleaned` & role `"reference"`
         let fields_single: Map<String, Value> = serde_json::from_value(json!({
             "summary": "Repaint <edit:hero> holding <sword>"
         }))
         .unwrap();
-        let bound = bind(&make_call(&fields_single)).unwrap();
+        let bound = bind(&make_call!(&fields_single)).unwrap();
         assert_eq!(bound.payload["summary"]["text"], json!("Repaint <hero> holding <sword>"));
         let refs = bound.payload["summary"]["references"].as_array().unwrap();
         assert_eq!(refs.len(), 2);
@@ -1897,7 +1901,7 @@ mod tests {
             "summary": "Reference <hero> then modify <edit:hero> in place"
         }))
         .unwrap();
-        let bound_mixed = bind(&make_call(&fields_mixed)).unwrap();
+        let bound_mixed = bind(&make_call!(&fields_mixed)).unwrap();
         assert_eq!(bound_mixed.payload["summary"]["text"], json!("Reference <hero> then modify <hero> in place"));
         let refs_mixed = bound_mixed.payload["summary"]["references"].as_array().unwrap();
         assert_eq!(refs_mixed.len(), 1);
@@ -1911,7 +1915,7 @@ mod tests {
             "beats": [{"description": "Keep editing <EDIT:hero> with <sword>"}]
         }))
         .unwrap();
-        let bound_dup = bind(&make_call(&fields_dup)).unwrap();
+        let bound_dup = bind(&make_call!(&fields_dup)).unwrap();
         assert_eq!(bound_dup.payload["beats"][0]["description"]["references"][0]["role"], json!("edit"));
         assert_eq!(bound_dup.payload["beats"][0]["description"]["references"][0]["file"], json!(hero_orig));
 
@@ -1921,7 +1925,7 @@ mod tests {
             "beats": [{"description": "And also <edit:sword>"}]
         }))
         .unwrap();
-        let err_two = bind(&make_call(&fields_two)).unwrap_err();
+        let err_two = bind(&make_call!(&fields_two)).unwrap_err();
         assert_eq!(err_two.kind, Kind::Validation);
         assert_eq!(err_two.code, "multiple_edit_targets");
 
@@ -1930,7 +1934,7 @@ mod tests {
             "summary": "Broken <edit:> mention"
         }))
         .unwrap();
-        let err_malformed = bind(&make_call(&fields_malformed)).unwrap_err();
+        let err_malformed = bind(&make_call!(&fields_malformed)).unwrap_err();
         assert_eq!(err_malformed.kind, Kind::Validation);
         assert_eq!(err_malformed.code, "malformed_edit_mention");
 
@@ -1939,7 +1943,7 @@ mod tests {
             "summary": "Try editing <edit:style>"
         }))
         .unwrap();
-        let err_text = bind(&make_call(&fields_text)).unwrap_err();
+        let err_text = bind(&make_call!(&fields_text)).unwrap_err();
         assert_eq!(err_text.kind, Kind::Validation);
         assert_eq!(err_text.code, "edit_text_unsupported");
 
@@ -1950,7 +1954,7 @@ mod tests {
             "beats": [{"description": "Edit <edit:raw> closely"}]
         }))
         .unwrap();
-        let candidates = cleanable_refs(&make_call(&fields_clean));
+        let candidates = cleanable_refs(&make_call!(&fields_clean));
         assert_eq!(
             candidates,
             vec![CleanCandidate { asset_name: "other_raw".into(), version: 1, sha256: other_raw_orig }]
@@ -1962,7 +1966,7 @@ mod tests {
             "beats": [{"description": "Edit <edit:unmade> closely"}]
         }))
         .unwrap();
-        let payload_foreseen = foreseen(&make_call(&fields_foreseen));
+        let payload_foreseen = foreseen(&make_call!(&fields_foreseen));
         let refs_foreseen_sum = payload_foreseen["summary"]["references"].as_array().unwrap();
         assert_eq!(refs_foreseen_sum[0]["key"], json!("unmade"));
         assert_eq!(refs_foreseen_sum[0]["role"], json!("edit"));
@@ -1979,7 +1983,7 @@ mod tests {
             "beats": [{"description": "Modify <edit:hero> in place"}]
         }))
         .unwrap();
-        let bound_cross = bind(&make_call(&fields_cross)).unwrap();
+        let bound_cross = bind(&make_call!(&fields_cross)).unwrap();
         let sum_refs = bound_cross.payload["summary"]["references"].as_array().unwrap();
         assert_eq!(sum_refs[0]["key"], json!("hero"));
         assert_eq!(sum_refs[0]["role"], json!("edit"));
