@@ -702,6 +702,48 @@ mod tests {
     }
 
     #[test]
+    fn qwen_image_2_and_ideogram_4_6_builtins_omit_retired_preserve_toggles() {
+        // Owner decision (2026-12-13): hard-cut raw `keep_unchanged` (qwen-image-2) and `snapback`
+        // (ideogram-4-6) toggles in favor of `<edit:name>` automatic smart pixel preservation.
+        for (pkg, eps, retired_key) in [
+            ("qwen-image-2", &["generate", "generate_turbo", "image"][..], "keep_unchanged"),
+            ("ideogram-4-6", &["generate", "image"][..], "snapback"),
+        ] {
+            let builtin = find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}"));
+            let parsed: serde_json::Value =
+                serde_json::from_str(builtin.interface_json).expect("valid builtin json");
+            let entrypoints = parsed["entrypoints"].as_array().expect("entrypoints array");
+            for ep_name in eps {
+                let ep = entrypoints
+                    .iter()
+                    .find(|e| e["name"] == *ep_name)
+                    .unwrap_or_else(|| panic!("{pkg} missing entrypoint {ep_name}"));
+                let default_key = format!("request/{retired_key}");
+                assert!(
+                    ep["invocable"]["defaults"].get(&default_key).is_none(),
+                    "{pkg}/{ep_name} must not expose retired default `{default_key}`"
+                );
+                assert!(
+                    !ep["invocable"]["parameters"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p == retired_key),
+                    "{pkg}/{ep_name} must not expose retired parameter `{retired_key}`"
+                );
+                assert!(
+                    !ep["request"]["fields"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|f| f["name"] == retired_key),
+                    "{pkg}/{ep_name} must not expose retired field `{retired_key}`"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn legacy_python_packages_are_not_builtins() {
         for legacy in [
             // Both `hidream-o1` (#4320) and `hunyuan-image-3` (#4323) are now built-in Strassen packages.

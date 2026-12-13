@@ -21,7 +21,7 @@ pub use keep::{
     KEEP_GLOBAL_SHIFT, KEEP_GROW_FRACTION, KEEP_MAX_UPSCALE, KEEP_MEASURE_SIDE, KEEP_MIN_STILL,
     KEEP_RATIO_TOLERANCE, KEEP_STILL_DELTA_E, KEEP_TRANSPARENT_THRESHOLD, KeepUnchangedConfig,
     Kept, SourceImage, is_transparent, keep_unchanged, keep_unchanged_and_postprocess,
-    keep_unchanged_with_config,
+    keep_unchanged_with_config, preserve_unchanged_rgb8,
 };
 pub use pdd::{
     BoundPddOutputHeads, FunAccPddOverlay, PddOutputHeads, PeftLoraConfig, QWEN2_FUN_ACC_DEFAULT_REF,

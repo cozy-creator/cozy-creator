@@ -160,6 +160,42 @@ pub(crate) fn unused(call: &Call) -> Vec<Unused> {
     binder.bound.unused
 }
 
+/// Rule 2 & Owner decision (2026-12-13): retired per-model pixel-preservation toggle keys that
+/// must fail loudly on direct `cozy run` / YAML edits instead of being silently ignored.
+pub(crate) fn retired_option_reason(package_or_tool: &str, field: &str) -> Option<String> {
+    let trimmed = package_or_tool.trim();
+    let without_version = trimmed.split('@').next().unwrap_or(trimmed);
+    let without_scope = without_version
+        .strip_prefix("_/")
+        .or_else(|| without_version.strip_prefix("local/"))
+        .unwrap_or(without_version);
+    let pkg = without_scope.split('/').next().unwrap_or(without_scope);
+    if matches!(
+        pkg.to_ascii_lowercase().as_str(),
+        "qwen-image-2" | "qwen_image_2" | "qwen-image-2-turbo" | "qwen_image_2_turbo"
+    ) && field == "keep_unchanged"
+    {
+        return Some(
+            "`keep_unchanged` on qwen-image-2 has been retired (Owner decision 2026-12-13): \
+             use `<edit:name>` in the prompt for in-place editing with automatic smart pixel \
+             preservation, or plain `<name>` for reference-only images."
+                .to_owned(),
+        );
+    }
+    if matches!(
+        pkg.to_ascii_lowercase().as_str(),
+        "ideogram-4-6" | "ideogram-4.6" | "ideogram_4_6"
+    ) && matches!(field, "snapback" | "diff_snapback")
+    {
+        return Some(format!(
+            "`{field}` on ideogram-4-6 has been retired (Owner decision 2026-12-13): \
+             use `<edit:name>` in the prompt for in-place editing with automatic smart pixel \
+             preservation, or plain `<name>` for reference-only images."
+        ));
+    }
+    None
+}
+
 /// `call` bound. Err: nothing sensible can be sent, said free before any machine is involved.
 pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
     let mut binder = Binder::new(call, false);
@@ -170,6 +206,14 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
         binder.warn(format!("{}: {} can't pick up from a take, so it renders the whole thing.", call.name, call.tool));
     }
     for written in call.fields.keys().filter(|written| !PLATFORM.contains(&written.as_str()) && declared.fields.iter().all(|field| field.name != **written)) {
+        if let Some(reason) = retired_option_reason(call.package, written) {
+            if call.own.is_none() {
+                return Err(Error::new(Kind::Usage, "option_retired", format!("{}: {reason}", call.name))
+                    .remedy("Remove the retired option and use `<edit:name>` in the prompt to edit an image in place, or `<name>` for reference-only images."));
+            }
+            binder.warn(format!("{}: {reason} (ignored stale persisted setting on saved box).", call.name));
+            continue;
+        }
         binder.warn(format!("{}: {} has no input {written}, so Cozy ignored it.", call.name, call.tool));
     }
     if !binder.malformed_edits.is_empty() {
@@ -2114,5 +2158,105 @@ mod tests {
         let refs_foreseen = payload_foreseen["summary"]["references"].as_array().unwrap();
         assert_eq!(refs_foreseen[0]["key"], json!("future"));
         assert_eq!(refs_foreseen[0]["description"], json!("A glowing brass lantern."));
+    }
+
+    #[test]
+    fn retired_preserve_toggles_refuse_direct_runs_and_warn_on_saved_boxes() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = Lock::default();
+        let mut written = Written::default();
+        written.boxes.push(Boxed {
+            id: "shot-id".into(),
+            name: "shot".into(),
+            fields: vec![("node_kind".into(), json!("image"))],
+            at: None,
+        });
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let stand = doc.stand(&lock);
+        let gone = BTreeSet::new();
+
+        let qwen_callable: Callable = serde_json::from_value(json!({
+            "name": "generate",
+            "request": {
+                "fields": [
+                    {"name": "prompt", "type": {"prompt": ["image"]}, "wire": "optional"}
+                ]
+            }
+        }))
+        .unwrap();
+        let ideo_callable: Callable = serde_json::from_value(json!({
+            "name": "generate",
+            "request": {
+                "fields": [
+                    {"name": "prompt", "type": {"prompt": ["image"]}, "wire": "optional"}
+                ]
+            }
+        }))
+        .unwrap();
+
+        // 1. Direct `cozy run` (`own: None`) refuses `keep_unchanged` on `qwen-image-2` loudly!
+        let qwen_fields: Map<String, Value> =
+            serde_json::from_value(json!({"prompt": "a cat", "keep_unchanged": false})).unwrap();
+        let direct_qwen = Call {
+            name: "qwen-image-2/generate",
+            tool: "qwen-image-2/generate",
+            package: "_/qwen-image-2",
+            title: "Qwen Image 2.1",
+            callable: &qwen_callable,
+            fields: &qwen_fields,
+            reserved: &[],
+            doc: &doc,
+            own: None,
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            prefer_cleaned: true,
+        };
+        let err_qwen = bind(&direct_qwen).unwrap_err();
+        assert_eq!(err_qwen.kind, Kind::Usage);
+        assert_eq!(err_qwen.code, "option_retired");
+        assert!(err_qwen.message.contains("keep_unchanged"));
+
+        // 2. Direct `cozy run` (`own: None`) refuses `snapback` and `diff_snapback` on `ideogram-4-6`!
+        for retired in ["snapback", "diff_snapback"] {
+            let ideo_fields: Map<String, Value> =
+                serde_json::from_value(json!({"prompt": "a dog", retired: true})).unwrap();
+            let direct_ideo = Call {
+                name: "ideogram-4-6/generate",
+                tool: "ideogram-4-6/generate",
+                package: "_/ideogram-4-6",
+                title: "Ideogram 4.6",
+                callable: &ideo_callable,
+                fields: &ideo_fields,
+                reserved: &[],
+                doc: &doc,
+                own: None,
+                lock: &lock,
+                stand: &stand,
+                gone: &gone,
+                pickup: None,
+                inline: &[],
+                prefer_cleaned: false,
+            };
+            let err_ideo = bind(&direct_ideo).unwrap_err();
+            assert_eq!(err_ideo.kind, Kind::Usage);
+            assert_eq!(err_ideo.code, "option_retired");
+            assert!(err_ideo.message.contains(retired));
+        }
+
+        // 3. Existing saved box (`own: Some(0)`) drops stale `keep_unchanged` with a migration warning!
+        let saved_box = Call { own: Some(0), ..direct_qwen };
+        let bound_saved = bind(&saved_box).unwrap();
+        assert!(!bound_saved.payload.contains_key("keep_unchanged"));
+        assert!(
+            bound_saved
+                .warnings
+                .iter()
+                .any(|w| w.contains("keep_unchanged") && w.contains("retired")),
+            "expected migration warning, got {:?}",
+            bound_saved.warnings
+        );
     }
 }
