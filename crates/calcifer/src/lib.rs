@@ -1336,7 +1336,10 @@ impl Calcifer {
             // to keep the run's progress; once the edit ends, its driver looks again.
             let canceling = Canceling::new(self, id);
             self.stop_at_machine(id);
-            if store.cancel_in_act(id.as_str(), move |events| canceling.calcifer.publish(&canceling.id, events)) {
+            if store.cancel_in_act(id.as_str(), move |events| {
+                canceling.calcifer.publish(&canceling.id, events);
+                canceling.calcifer.wake(&canceling.id);
+            }) {
                 return Ok(None);
             }
         }

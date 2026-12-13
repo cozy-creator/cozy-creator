@@ -2994,8 +2994,9 @@ pub mod live {
 
     use std::ffi::{c_char, c_void, CStr, CString};
     use std::io;
+    use std::marker::PhantomData;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Instant;
 
@@ -3020,6 +3021,54 @@ pub mod live {
     };
 
     type CaptureSlot = Mutex<Option<HiddenStateCaptureState>>;
+    type AbortSlot = AtomicPtr<AtomicBool>;
+
+    /// RAII guard that points `LlamaEngine`'s `abort_callback_data` slot at the active request's
+    /// `AtomicBool` for the duration of `generate()` / `extract_hidden_states()`, clearing it back
+    /// to null unconditionally on return or unwind.
+    struct AbortSlotGuard<'a> {
+        slot: Arc<AbortSlot>,
+        _marker: PhantomData<&'a AtomicBool>,
+    }
+
+    impl<'a> AbortSlotGuard<'a> {
+        fn arm(slot: Option<&Arc<AbortSlot>>, cancel: Option<&'a AtomicBool>) -> Option<Self> {
+            let slot = Arc::clone(slot?);
+            let ptr = cancel.map_or(std::ptr::null_mut(), |flag| {
+                (flag as *const AtomicBool).cast_mut()
+            });
+            slot.store(ptr, Ordering::Release);
+            Some(Self {
+                slot,
+                _marker: PhantomData,
+            })
+        }
+    }
+
+    impl Drop for AbortSlotGuard<'_> {
+        fn drop(&mut self) {
+            self.slot.store(std::ptr::null_mut(), Ordering::Release);
+        }
+    }
+
+    /// Lock-free `ggml_abort_callback` trampoline installed once on `LlamaEngine`'s
+    /// `llama_context` so `llama_decode` / `mtmd_helper_eval_chunks` aborts mid-graph as soon as
+    /// the active request's cancellation `AtomicBool` flips `true`.
+    unsafe extern "C" fn llama_abort_callback(data: *mut c_void) -> bool {
+        if data.is_null() {
+            return false;
+        }
+        // SAFETY: `data` is `Arc::as_ptr(&abort_slot)` from `LlamaEngine`, which stays live until
+        // strictly after `llama_free(self.ctx)` in `Drop`. Any non-null `AtomicBool` pointer
+        // stored in the slot is pinned by `AbortSlotGuard` until after the FFI eval call returns.
+        let slot = unsafe { &*data.cast::<AbortSlot>() };
+        let flag = slot.load(Ordering::Acquire);
+        if flag.is_null() {
+            return false;
+        }
+        // SAFETY: Non-null `flag` points to the caller's live `AtomicBool` for this call.
+        unsafe { (*flag).load(Ordering::Acquire) }
+    }
 
     /// RAII guard that arms a [`CaptureSlot`] and guarantees disarming even on early error or panic.
     struct CaptureSlotGuard {
@@ -3260,6 +3309,9 @@ pub mod live {
         // `llama_context_params::cb_eval_user_data` (avoids `Box`/`Unique` aliasing UB on move).
         // Dropped strictly AFTER `llama_free(self.ctx)`.
         capture_slot: Option<Arc<CaptureSlot>>,
+        // Arc-backed lock-free abort flag pointer slot passed to
+        // `llama_context_params::abort_callback_data`. Dropped strictly AFTER `llama_free(self.ctx)`.
+        abort_slot: Option<Arc<AbortSlot>>,
         n_ctx: u32,
         n_batch: u32,
         n_ubatch: u32,
@@ -3295,6 +3347,7 @@ pub mod live {
                     self.ctx = std::ptr::null_mut();
                 }
                 self.capture_slot = None;
+                self.abort_slot = None;
                 if !self.model.is_null() {
                     ffi::llama_model_free(self.model);
                     self.model = std::ptr::null_mut();
@@ -3935,10 +3988,14 @@ pub mod live {
 
             let capture_slot = Arc::new(Mutex::new(None));
             let capture_ptr = Arc::as_ptr(&capture_slot) as *mut c_void;
+            let abort_slot = Arc::new(AtomicPtr::new(std::ptr::null_mut()));
+            let abort_ptr = Arc::as_ptr(&abort_slot) as *mut c_void;
 
             let mut cparams = build_context_params(config);
             cparams.cb_eval = Some(hidden_state_eval_callback);
             cparams.cb_eval_user_data = capture_ptr;
+            cparams.abort_callback = Some(llama_abort_callback);
+            cparams.abort_callback_data = abort_ptr;
 
             let t_ctx = Instant::now();
             // SAFETY: `model` is valid, `cparams` came from `llama_context_default_params()`, and
@@ -3999,6 +4056,7 @@ pub mod live {
                 loaded_mmproj_path: None,
                 pending_mmproj_path: None,
                 capture_slot: Some(capture_slot),
+                abort_slot: Some(abort_slot),
                 n_ctx,
                 n_batch,
                 n_ubatch,
@@ -4089,6 +4147,11 @@ pub mod live {
                 .as_ref()
                 .map(|slot| Arc::as_ptr(slot) as *mut c_void)
                 .unwrap_or(std::ptr::null_mut());
+            let abort_ptr = self
+                .abort_slot
+                .as_ref()
+                .map(|slot| Arc::as_ptr(slot) as *mut c_void)
+                .unwrap_or(std::ptr::null_mut());
 
             // Free old context BEFORE allocating the grown context so old KV cache VRAM is
             // returned first (preventing a 2× KV allocation spike on tight 24 GB GPUs).
@@ -4122,6 +4185,10 @@ pub mod live {
                 if !capture_ptr.is_null() {
                     params.cb_eval = Some(hidden_state_eval_callback);
                     params.cb_eval_user_data = capture_ptr;
+                }
+                if !abort_ptr.is_null() {
+                    params.abort_callback = Some(llama_abort_callback);
+                    params.abort_callback_data = abort_ptr;
                 }
                 params
             };
@@ -4481,6 +4548,19 @@ pub mod live {
             F: FnMut(&str) -> io::Result<()>,
         {
             let t_start = Instant::now();
+            if is_cancelled(cancel) {
+                return Ok(GenerationOutput {
+                    text: String::new(),
+                    tokens: Vec::new(),
+                    stats: GenerationStats {
+                        total_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                        finish_reason: "cancelled".into(),
+                        memory_breakdown: self.memory_breakdown(),
+                        ..GenerationStats::default()
+                    },
+                });
+            }
+            let _abort_guard = AbortSlotGuard::arm(self.abort_slot.as_ref(), cancel);
 
             // Optional multimodal prefill (`libmtmd`) when images/video frames are supplied.
             // Tokenize first so we know exact prompt length + `max_tokens` and can auto-grow
@@ -4527,12 +4607,25 @@ pub mod live {
                             n_ctx: self.n_ctx,
                         });
                     }
+                    if is_cancelled(cancel) {
+                        return Ok(GenerationOutput {
+                            text: String::new(),
+                            tokens: Vec::new(),
+                            stats: GenerationStats {
+                                prompt_tokens: n_tokens as u32,
+                                total_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                                finish_reason: "cancelled".into(),
+                                memory_breakdown: self.memory_breakdown(),
+                                ..GenerationStats::default()
+                            },
+                        });
+                    }
                     let mtmd = self
                         .mtmd
                         .as_mut()
                         .expect("mtmd presence verified immediately above");
                     // SAFETY: `self.ctx` belongs to the same `self.model` that owns `mtmd`.
-                    unsafe {
+                    if let Err(e) = unsafe {
                         mtmd.inner_mut().eval_chunks(
                             self.ctx,
                             &chunks,
@@ -4541,8 +4634,22 @@ pub mod live {
                             (self.n_batch as i32).max(1),
                             true,
                         )
+                    } {
+                        if is_cancelled(cancel) {
+                            return Ok(GenerationOutput {
+                                text: String::new(),
+                                tokens: Vec::new(),
+                                stats: GenerationStats {
+                                    prompt_tokens: n_tokens as u32,
+                                    total_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                                    finish_reason: "cancelled".into(),
+                                    memory_breakdown: self.memory_breakdown(),
+                                    ..GenerationStats::default()
+                                },
+                            });
+                        }
+                        return Err(EngineError::Vision(crate::vision::VisionError::Mtmd(e)));
                     }
-                    .map_err(|e| EngineError::Vision(crate::vision::VisionError::Mtmd(e)))?;
                     n_tokens
                 } else {
                     let add_special = plan.as_ref().is_none_or(|p| p.add_special_tokens);
@@ -4725,6 +4832,10 @@ pub mod live {
                     ffi::llama_decode(self.ctx, batch)
                 };
                 if rc != 0 {
+                    if is_cancelled(cancel) {
+                        finish_reason = "cancelled";
+                        break;
+                    }
                     return Err(EngineError::DecodeFailed {
                         code: rc,
                         phase: "decode",
@@ -4863,6 +4974,9 @@ pub mod live {
                     }
                 };
                 if rc != 0 {
+                    if is_cancelled(cancel) {
+                        return Ok(true);
+                    }
                     // `GGML_STATUS_ABORTED` (`rc == 2`) is expected ONLY when single-batch
                     // early-exit fired cleanly on the final chunk.
                     let clean_early_exit = rc == 2
@@ -4899,6 +5013,12 @@ pub mod live {
             cancel: Option<&AtomicBool>,
         ) -> Result<HiddenStateOutput, EngineError> {
             let t_start = Instant::now();
+            if is_cancelled(cancel) {
+                return Err(EngineError::HiddenState(
+                    "hidden-state extraction cancelled".into(),
+                ));
+            }
+            let _abort_guard = AbortSlotGuard::arm(self.abort_slot.as_ref(), cancel);
             spec.validate()?;
 
             // Validate requested layer targets against the loaded model depth when known.
@@ -5053,12 +5173,17 @@ pub mod live {
                                 n_ctx: self.n_ctx,
                             });
                         }
+                        if is_cancelled(cancel) {
+                            return Err(EngineError::HiddenState(
+                                "hidden-state extraction cancelled".into(),
+                            ));
+                        }
                         let mtmd = self
                             .mtmd
                             .as_mut()
                             .expect("mtmd presence verified during tokenization");
                         // SAFETY: `self.ctx` belongs to the same `self.model` that owns `mtmd`.
-                        unsafe {
+                        if let Err(e) = unsafe {
                             mtmd.inner_mut().eval_chunks(
                                 self.ctx,
                                 &chunks,
@@ -5067,8 +5192,14 @@ pub mod live {
                                 (self.n_batch as i32).max(1),
                                 true,
                             )
+                        } {
+                            if is_cancelled(cancel) {
+                                return Err(EngineError::HiddenState(
+                                    "hidden-state extraction cancelled".into(),
+                                ));
+                            }
+                            return Err(EngineError::Vision(crate::vision::VisionError::Mtmd(e)));
                         }
-                        .map_err(|e| EngineError::Vision(crate::vision::VisionError::Mtmd(e)))?;
                         (total_tokens, total_tokens, token_tags, None, imask, true)
                     }
                     PreparedHsInput::Text { raw_tokens } => {

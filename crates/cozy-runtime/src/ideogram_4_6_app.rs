@@ -455,7 +455,8 @@ pub(crate) fn magic_prompt_llm_config(
 }
 
 /// Optionally expand `params.prompt` via `magic_prompt_lora` (`extras.magic_prompt == true`).
-/// Gracefully warns and falls back to `None` (prompt as written) on expansion failure.
+/// Gracefully warns and falls back to `Ok(None)` (prompt as written) on non-cancellation failures,
+/// while propagating `Err(Error::Cancelled)` immediately.
 fn maybe_expand_ideogram46_prompt(
     params: &GenerationParams,
     extras: &Ideogram46RequestExtras,
@@ -463,14 +464,16 @@ fn maybe_expand_ideogram46_prompt(
     llm_cfg: &LlmClientConfig,
     magic_prompt_slot: Option<&Ideogram46MagicPromptSlot>,
     llm_cache: Option<&SharedLlmClientCache>,
-) -> Option<String> {
+) -> Result<Option<String>> {
     if !extras.magic_prompt
         || params.prompt.trim().is_empty()
         || extras.hidden_states_path.is_some()
     {
-        return None;
+        return Ok(None);
     }
-    let slot = magic_prompt_slot?;
+    let Some(slot) = magic_prompt_slot else {
+        return Ok(None);
+    };
     let mp_cfg = magic_prompt_llm_config(llm_cfg, slot);
     let ref_slices: Vec<(u32, u32, &[u8])> = ref_images
         .iter()
@@ -486,12 +489,13 @@ fn maybe_expand_ideogram46_prompt(
         &slot.systems,
         params.seed,
     ) {
-        Ok(expanded) => Some(expanded),
+        Ok(expanded) => Ok(Some(expanded)),
+        Err(Error::Cancelled) => Err(Error::Cancelled),
         Err(err) => {
             tracing::warn!(
                 "ideogram-4-6 magic prompt failed ({err}); rendering prompt as written"
             );
-            None
+            Ok(None)
         }
     }
 }
@@ -559,12 +563,12 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send>(
         llm_cfg,
         magic_prompt_slot,
         llm_cache,
-    );
+    )?;
     let effective_prompt = rewritten_prompt
         .as_deref()
         .unwrap_or(params.prompt.as_str());
 
-    if cancel_flag.load(Ordering::Relaxed) {
+    if cancel_flag.load(Ordering::Acquire) {
         return Ok((None, rewritten_prompt, true));
     }
 
@@ -580,7 +584,7 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send>(
         llm_dim,
     )?;
 
-    if cancel_flag.load(Ordering::Relaxed) {
+    if cancel_flag.load(Ordering::Acquire) {
         return Ok((None, rewritten_prompt, true));
     }
 
@@ -608,12 +612,15 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send>(
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok((Vec::new(), rewritten_prompt, true, 0));
+    }
+
     let PreparedIdeogram46Inputs {
         ref_images,
         mask_gray,
         hs,
     } = prepared;
-
     // 3. Encode reference images through shared Flux2Vae into 4x4 `(ph, pw, C=32)` tokens.
     if !ref_images.is_empty() {
         let _ = send_stage_frame(writer, request_id, "encoding reference images");
@@ -1257,6 +1264,7 @@ mod tests {
             Some(&slot),
             Some(&llm_cache),
         )
+        .unwrap()
         .expect("T2I expansion must succeed");
         assert_eq!(
             expanded_t2i,
@@ -1284,6 +1292,7 @@ mod tests {
             Some(&slot),
             Some(&llm_cache),
         )
+        .unwrap()
         .expect("Edit expansion must succeed");
         assert_eq!(
             expanded_edit,
@@ -1304,6 +1313,7 @@ mod tests {
                 Some(&slot),
                 Some(&llm_cache),
             )
+            .unwrap()
             .is_none()
         );
 
@@ -1317,6 +1327,7 @@ mod tests {
                 Some(&slot),
                 Some(&llm_cache),
             )
+            .unwrap()
             .is_none()
         );
 

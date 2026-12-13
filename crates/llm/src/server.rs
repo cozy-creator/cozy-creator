@@ -6,7 +6,7 @@
 //! for text/multimodal generation (`generate`/`chat`) and intermediate hidden-state extraction
 //! (`encode_hidden_states`).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -1446,6 +1446,9 @@ impl ExecutorServer {
 
         let (tx, rx) = mpsc::channel::<ReaderMsg>();
         let cancel_reg = self.cancel_registry();
+        let owned_requests: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let reader_owned = Arc::clone(&owned_requests);
+        let reader_cancel_reg = Arc::clone(&cancel_reg);
         let reader_demux = Arc::clone(&demux);
         let reader_handle = std::thread::Builder::new()
             .name("cozy-llama-ipc-reader".into())
@@ -1453,6 +1456,7 @@ impl ExecutorServer {
                 loop {
                     match read_frame(&mut reader) {
                         Ok(None) => {
+                            cancel_owned_requests(&reader_cancel_reg, &reader_owned);
                             reader_demux.close();
                             let _ = tx.send(ReaderMsg::Eof);
                             break;
@@ -1467,13 +1471,19 @@ impl ExecutorServer {
                             }
                             match Command::decode(&raw) {
                                 Ok(Command::Cancel(cancel)) => {
-                                    mark_cancelled(&cancel_reg, &cancel.request_id);
+                                    mark_cancelled(&reader_cancel_reg, &cancel.request_id);
                                     if tx.send(ReaderMsg::Command(Command::Cancel(cancel))).is_err()
                                     {
                                         break;
                                     }
                                 }
                                 Ok(cmd) => {
+                                    if let Command::Invoke(ref invoke) = cmd {
+                                        reader_owned
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .insert(invoke.request_id.clone());
+                                    }
                                     if tx.send(ReaderMsg::Command(cmd)).is_err() {
                                         break;
                                     }
@@ -1486,31 +1496,43 @@ impl ExecutorServer {
                             }
                         }
                         Err(err) => {
+                            cancel_owned_requests(&reader_cancel_reg, &reader_owned);
                             reader_demux.close();
                             let _ = tx.send(ReaderMsg::IoError(err));
                             break;
                         }
                     }
                 }
+                cancel_owned_requests(&reader_cancel_reg, &reader_owned);
                 reader_demux.close();
             })?;
 
         let mut result = Ok(());
         while let Ok(msg) = rx.recv() {
             match msg {
-                ReaderMsg::Command(cmd) => match self.handle(cmd, &mut shared_writer) {
-                    Ok(Some(reply)) => {
-                        if let Err(err) = write_frame(&mut shared_writer, &reply) {
+                ReaderMsg::Command(cmd) => {
+                    let invoke_id = match &cmd {
+                        Command::Invoke(inv) => Some(inv.request_id.clone()),
+                        _ => None,
+                    };
+                    let handle_res = self.handle(cmd, &mut shared_writer);
+                    if let Some(req_id) = invoke_id {
+                        finish_owned_request(&cancel_reg, &owned_requests, &req_id);
+                    }
+                    match handle_res {
+                        Ok(Some(reply)) => {
+                            if let Err(err) = write_frame(&mut shared_writer, &reply) {
+                                result = Err(err);
+                                break;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
                             result = Err(err);
                             break;
                         }
                     }
-                    Ok(None) => {}
-                    Err(err) => {
-                        result = Err(err);
-                        break;
-                    }
-                },
+                }
                 ReaderMsg::InvalidCommand(err) => {
                     if let Err(io_err) =
                         write_frame(&mut shared_writer, &invalid_command_reply(err))
@@ -1531,6 +1553,7 @@ impl ExecutorServer {
         if result.is_ok() {
             let _ = reader_handle.join();
         }
+        clear_owned_requests(&cancel_reg, &owned_requests);
         result
     }
 
@@ -1634,6 +1657,10 @@ impl ExecutorServer {
                 }
             })?;
 
+        let cancel_reg = server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel_registry();
         let active_clients = Arc::new(AtomicUsize::new(0));
         let mut client_seq: u64 = 0;
         let mut idle_since: Option<Instant> = Some(Instant::now());
@@ -1675,11 +1702,12 @@ impl ExecutorServer {
                     client_seq = client_seq.wrapping_add(1);
                     active_clients.fetch_add(1, Ordering::AcqRel);
                     let srv = Arc::clone(&server);
+                    let client_cancel_reg = Arc::clone(&cancel_reg);
                     let active_cnt = Arc::clone(&active_clients);
                     match std::thread::Builder::new()
                         .name(format!("cozy-llama-client-{client_seq}"))
                         .spawn(move || {
-                            let _ = serve_shared_client_ipc(srv, stream);
+                            let _ = serve_shared_client_ipc(srv, client_cancel_reg, stream);
                             active_cnt.fetch_sub(1, Ordering::AcqRel);
                         }) {
                         Ok(handle) => workers.push(handle),
@@ -3013,12 +3041,22 @@ impl ExecutorServer {
                             send_text_delta(writer, &request_id, "text", 0, delta)
                         })
                     };
+                    let was_cancelled = cancel_flag.load(Ordering::Acquire);
                     clear_cancel_flag(&self.canceled, &invoke.request_id);
 
                     let output = match gen_result {
                         Ok(out) => out,
                         Err(crate::engine::EngineError::StreamIo(io_err)) => return Err(io_err),
                         Err(err) => {
+                            if was_cancelled || cancel_flag.load(Ordering::Acquire) {
+                                return Ok(invoke_failure(
+                                    &invoke.request_id,
+                                    "canceled",
+                                    "request",
+                                    "canceled",
+                                    "generation canceled",
+                                ));
+                            }
                             return Ok(invoke_failure(
                                 &invoke.request_id,
                                 "failed",
@@ -3054,10 +3092,20 @@ impl ExecutorServer {
                     let alloc_at_start = self.allocator.snapshot().live_bytes;
                     let res = hook(&hs_req, &cancel_flag);
                     self.test_hidden_state_hook = Some(hook);
+                    let was_cancelled = cancel_flag.load(Ordering::Acquire);
                     clear_cancel_flag(&self.canceled, &invoke.request_id);
                     let output = match res {
                         Ok(out) => out,
                         Err(err) => {
+                            if was_cancelled || cancel_flag.load(Ordering::Acquire) {
+                                return Ok(invoke_failure(
+                                    &invoke.request_id,
+                                    "canceled",
+                                    "request",
+                                    "canceled",
+                                    "hidden-state extraction canceled",
+                                ));
+                            }
                             return Ok(invoke_failure(
                                 &invoke.request_id,
                                 "failed",
@@ -3108,11 +3156,21 @@ impl ExecutorServer {
                             Some(&cancel_flag),
                         )
                     };
+                    let was_cancelled = cancel_flag.load(Ordering::Acquire);
                     clear_cancel_flag(&self.canceled, &invoke.request_id);
 
                     let output = match hs_result {
                         Ok(out) => out,
                         Err(err) => {
+                            if was_cancelled || cancel_flag.load(Ordering::Acquire) {
+                                return Ok(invoke_failure(
+                                    &invoke.request_id,
+                                    "canceled",
+                                    "request",
+                                    "canceled",
+                                    "hidden-state extraction canceled",
+                                ));
+                            }
                             return Ok(invoke_failure(
                                 &invoke.request_id,
                                 "failed",
@@ -3711,10 +3769,12 @@ impl Drop for ExecutorServer {
 }
 
 /// Serve one client connection against a shared `Arc<Mutex<ExecutorServer>>` with a dedicated
-/// reader thread so `Command::Cancel` interrupts an active `Invoke` lock-free and
-/// `Request::ModelNeed` routes through the active client connection.
+/// reader thread so `Command::Cancel` and client-disconnect EOF interrupt an active `Invoke`
+/// lock-free (without locking `server` at connection startup) and `Request::ModelNeed` routes
+/// through the active client connection.
 fn serve_shared_client_ipc(
     server: Arc<Mutex<ExecutorServer>>,
+    cancel_reg: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     stream: LocalStream,
 ) -> io::Result<()> {
     enum ReaderMsg {
@@ -3733,10 +3793,9 @@ fn serve_shared_client_ipc(
         Arc::clone(&demux),
     ));
 
-    let cancel_reg = server
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .cancel_registry();
+    let owned_requests: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let reader_owned = Arc::clone(&owned_requests);
+    let reader_cancel_reg = Arc::clone(&cancel_reg);
     let (tx, rx) = mpsc::channel::<ReaderMsg>();
     let reader_demux = Arc::clone(&demux);
     let reader_handle = std::thread::Builder::new()
@@ -3745,6 +3804,7 @@ fn serve_shared_client_ipc(
             loop {
                 match read_frame(&mut reader) {
                     Ok(None) => {
+                        cancel_owned_requests(&reader_cancel_reg, &reader_owned);
                         reader_demux.close();
                         let _ = tx.send(ReaderMsg::Eof);
                         break;
@@ -3759,12 +3819,18 @@ fn serve_shared_client_ipc(
                         }
                         match Command::decode(&raw) {
                             Ok(Command::Cancel(cancel)) => {
-                                mark_cancelled(&cancel_reg, &cancel.request_id);
+                                mark_cancelled(&reader_cancel_reg, &cancel.request_id);
                                 if tx.send(ReaderMsg::Command(Command::Cancel(cancel))).is_err() {
                                     break;
                                 }
                             }
                             Ok(cmd) => {
+                                if let Command::Invoke(ref invoke) = cmd {
+                                    reader_owned
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(invoke.request_id.clone());
+                                }
                                 if tx.send(ReaderMsg::Command(cmd)).is_err() {
                                     break;
                                 }
@@ -3777,12 +3843,14 @@ fn serve_shared_client_ipc(
                         }
                     }
                     Err(err) => {
+                        cancel_owned_requests(&reader_cancel_reg, &reader_owned);
                         reader_demux.close();
                         let _ = tx.send(ReaderMsg::IoError(err));
                         break;
                     }
                 }
             }
+            cancel_owned_requests(&reader_cancel_reg, &reader_owned);
             reader_demux.close();
         })?;
 
@@ -3790,11 +3858,18 @@ fn serve_shared_client_ipc(
     while let Ok(msg) = rx.recv() {
         match msg {
             ReaderMsg::Command(cmd) => {
+                let invoke_id = match &cmd {
+                    Command::Invoke(inv) => Some(inv.request_id.clone()),
+                    _ => None,
+                };
                 let reply_res = {
                     let mut guard = server.lock().unwrap_or_else(|e| e.into_inner());
                     let _fetcher_guard = guard.active_fetcher.scoped(Arc::clone(&ipc_fetcher));
                     guard.handle(cmd, &mut shared_writer)
                 };
+                if let Some(req_id) = invoke_id {
+                    finish_owned_request(&cancel_reg, &owned_requests, &req_id);
+                }
                 match reply_res {
                     Ok(Some(reply)) => {
                         if let Err(err) = write_frame(&mut shared_writer, &reply) {
@@ -3824,13 +3899,13 @@ fn serve_shared_client_ipc(
     }
     demux.close();
     drop(rx);
-    if result.is_err() {
-        if let Some(handle) = shutdown_handle {
-            let _ = handle.shutdown(std::net::Shutdown::Both);
-        }
-    } else {
-        let _ = reader_handle.join();
+    if result.is_err()
+        && let Some(handle) = shutdown_handle
+    {
+        let _ = handle.shutdown(std::net::Shutdown::Both);
     }
+    let _ = reader_handle.join();
+    clear_owned_requests(&cancel_reg, &owned_requests);
     result
 }
 
@@ -3942,6 +4017,52 @@ fn clear_and_mark_cancelled(registry: &Mutex<HashMap<String, Arc<AtomicBool>>>, 
     let mut map = registry.lock().expect("cancel registry lock poisoned");
     if let Some(flag) = map.remove(request_id) {
         flag.store(true, Ordering::Release);
+    }
+}
+
+fn cancel_owned_requests(
+    registry: &Mutex<HashMap<String, Arc<AtomicBool>>>,
+    owned_requests: &Mutex<HashSet<String>>,
+) {
+    // Lock order is strictly `owned_requests` -> `registry` (matching `finish_owned_request`
+    // and `clear_owned_requests`) so a disconnect racing with request completion can never
+    // re-insert a stale cancelled entry after `finish_owned_request` removes it.
+    let owned = owned_requests.lock().unwrap_or_else(|e| e.into_inner());
+    if owned.is_empty() {
+        return;
+    }
+    let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+    for id in owned.iter() {
+        map.entry(id.clone())
+            .and_modify(|flag| flag.store(true, Ordering::Release))
+            .or_insert_with(|| Arc::new(AtomicBool::new(true)));
+    }
+}
+
+fn finish_owned_request(
+    registry: &Mutex<HashMap<String, Arc<AtomicBool>>>,
+    owned_requests: &Mutex<HashSet<String>>,
+    request_id: &str,
+) {
+    let mut owned = owned_requests.lock().unwrap_or_else(|e| e.into_inner());
+    owned.remove(request_id);
+    let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+    map.remove(request_id);
+}
+
+fn clear_owned_requests(
+    registry: &Mutex<HashMap<String, Arc<AtomicBool>>>,
+    owned_requests: &Mutex<HashSet<String>>,
+) {
+    let mut owned = owned_requests.lock().unwrap_or_else(|e| e.into_inner());
+    if owned.is_empty() {
+        return;
+    }
+    let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+    for id in owned.drain() {
+        if let Some(flag) = map.remove(&id) {
+            flag.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -7464,5 +7585,265 @@ mod tests {
 
         let written_path = spool.join(doc["artifact"]["filename"].as_str().unwrap());
         assert_eq!(fs::read(written_path).unwrap(), expected_bytes);
+    }
+
+    #[test]
+    fn serve_shared_client_ipc_eof_cancels_active_invoke_and_encode_hs_returns_canceled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        let snap = write_minimal_q8_checkpoint(&store, 0x55);
+
+        let endpoint = dir.path().join("shared-cancel-llama.ipc");
+        let listener = LocalListener::bind(&endpoint).expect("bind listener");
+
+        let hook_started = Arc::new(AtomicBool::new(false));
+        let hook_saw_cancel = Arc::new(AtomicBool::new(false));
+
+        let mut srv = ExecutorServer::with_default_allocator(dir.path().to_path_buf());
+        {
+            let started = Arc::clone(&hook_started);
+            let saw_cancel = Arc::clone(&hook_saw_cancel);
+            srv.test_hidden_state_hook = Some(Box::new(move |_hs_req, cancel| {
+                started.store(true, Ordering::Release);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if cancel.load(Ordering::Acquire) {
+                    saw_cancel.store(true, Ordering::Release);
+                    return Err(crate::engine::EngineError::HiddenState(
+                        "hidden-state extraction cancelled".into(),
+                    ));
+                }
+                Err(crate::engine::EngineError::HiddenState(
+                    "timed out waiting for cancel".into(),
+                ))
+            }));
+        }
+
+        let shared = Arc::new(Mutex::new(srv));
+        let stop = Arc::new(AtomicBool::new(false));
+        let srv_thread = {
+            let shared = Arc::clone(&shared);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                ExecutorServer::serve_listen_multi(
+                    shared,
+                    listener,
+                    Some(Duration::from_secs(5)),
+                    stop,
+                )
+            })
+        };
+
+        let send_recv = |stream: &mut LocalStream, cmd: &Command| -> Value {
+            write_frame(&mut *stream, cmd).expect("write frame");
+            let raw = read_frame(&mut *stream).expect("read").expect("frame");
+            serde_json::from_slice(&raw).expect("json")
+        };
+
+        let make_start = || {
+            Command::Start(Start {
+                devices: String::new(),
+                application: "cozy-llm".into(),
+                package_interface: PathBuf::new(),
+                sequence_parallel_degree: 1,
+                import_only: false,
+                call_interfaces: vec![],
+                constructions: vec![],
+                memo: None,
+                gpu_memory_limit: None,
+                shared: false,
+                display_limit: vec![],
+                display_pace: None,
+                dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
+            })
+        };
+
+        // 1. Client 1 starts an `encode_hidden_states` Invoke and then drops its IPC stream (EOF)
+        //    without sending `Command::Cancel`. Verify EOF immediately flips `cancel_reg` and
+        //    releases `server.lock()` for Client 2.
+        {
+            let mut c1 = connect_local_stream(&endpoint).expect("connect c1");
+            assert_eq!(send_recv(&mut c1, &Command::Hello)["ok"], true);
+            assert_eq!(send_recv(&mut c1, &make_start())["ok"], true);
+            let load = send_recv(
+                &mut c1,
+                &Command::Load(Box::new(Load {
+                    construction: "c-cancel".into(),
+                    tensorfs: None,
+                    actor: String::new(),
+                    devices: String::new(),
+                    sequence_parallel_degree: 1,
+                    models: vec![executor_api::Binding {
+                        store: dir.path().to_string_lossy().into_owned(),
+                        snapshot: snap.clone(),
+                        components: vec!["text_encoder".into()],
+                        ..executor_api::Binding::default()
+                    }],
+                    attention_pin: String::new(),
+                })),
+            );
+            assert_eq!(load["ok"], true);
+
+            let prep = send_recv(
+                &mut c1,
+                &Command::PrepareRequest(PrepareRequest {
+                    request_id: "req-eof-hs".into(),
+                    construction: "c-cancel".into(),
+                    entrypoint: "encode_hidden_states".into(),
+                    payload: executor_api::Json(json!({
+                        "prompt": "hello",
+                        "layers": [0],
+                        "dtype": "bf16"
+                    })),
+                    attention_kernel: String::new(),
+                    bits: 0,
+                    input_metadata: BTreeMap::new(),
+                }),
+            );
+            assert_eq!(prep["ok"], true);
+
+            let spool1 = dir.path().join("spool1");
+            fs::create_dir_all(&spool1).unwrap();
+            write_frame(
+                &mut c1,
+                &Command::Invoke(Box::new(Invoke {
+                    tensorfs: None,
+                    max_output_bytes: 0,
+                    request_id: "req-eof-hs".into(),
+                    construction: "c-cancel".into(),
+                    entrypoint: "encode_hidden_states".into(),
+                    spool: spool1,
+                    deadline_s: None,
+                    attention_kernel: String::new(),
+                    attention_capture: String::new(),
+                    bits: 0,
+                    inputs: BTreeMap::new(),
+                    trees: BTreeMap::new(),
+                    sources: BTreeMap::new(),
+                    unbound: BTreeMap::new(),
+                    weights: BTreeMap::new(),
+                    destination: String::new(),
+                    actor: String::new(),
+                    operation: String::new(),
+                    family: String::new(),
+                    display_limit: vec![],
+                    scratch: None,
+                    store: None,
+                    target_devices: vec![],
+                })),
+            )
+            .expect("send invoke");
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !hook_started.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(hook_started.load(Ordering::Acquire), "hook must start");
+
+            // Abruptly disconnect Client 1 -> reader EOF must cancel `req-eof-hs` immediately.
+            let _ = c1.shutdown(std::net::Shutdown::Both);
+            drop(c1);
+
+            let cancel_deadline = Instant::now() + Duration::from_secs(2);
+            while !hook_saw_cancel.load(Ordering::Acquire) && Instant::now() < cancel_deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                hook_saw_cancel.load(Ordering::Acquire),
+                "EOF on serve_shared_client_ipc must immediately flip active cancel_reg"
+            );
+        }
+
+        // 2. Client 2 connects immediately (proving `server.lock()` was released), runs
+        //    `encode_hidden_states`, sends `Command::Cancel`, and verifies `terminal == "canceled"`.
+        {
+            hook_started.store(false, Ordering::Release);
+            hook_saw_cancel.store(false, Ordering::Release);
+
+            let mut c2 = connect_local_stream(&endpoint).expect("connect c2");
+            assert_eq!(send_recv(&mut c2, &Command::Hello)["ok"], true);
+            let prep = send_recv(
+                &mut c2,
+                &Command::PrepareRequest(PrepareRequest {
+                    request_id: "req-coop-hs".into(),
+                    construction: "c-cancel".into(),
+                    entrypoint: "encode_hidden_states".into(),
+                    payload: executor_api::Json(json!({
+                        "prompt": "hello",
+                        "layers": [0],
+                        "dtype": "bf16"
+                    })),
+                    attention_kernel: String::new(),
+                    bits: 0,
+                    input_metadata: BTreeMap::new(),
+                }),
+            );
+            assert_eq!(prep["ok"], true);
+
+            let spool2 = dir.path().join("spool2");
+            fs::create_dir_all(&spool2).unwrap();
+            write_frame(
+                &mut c2,
+                &Command::Invoke(Box::new(Invoke {
+                    tensorfs: None,
+                    max_output_bytes: 0,
+                    request_id: "req-coop-hs".into(),
+                    construction: "c-cancel".into(),
+                    entrypoint: "encode_hidden_states".into(),
+                    spool: spool2,
+                    deadline_s: None,
+                    attention_kernel: String::new(),
+                    attention_capture: String::new(),
+                    bits: 0,
+                    inputs: BTreeMap::new(),
+                    trees: BTreeMap::new(),
+                    sources: BTreeMap::new(),
+                    unbound: BTreeMap::new(),
+                    weights: BTreeMap::new(),
+                    destination: String::new(),
+                    actor: String::new(),
+                    operation: String::new(),
+                    family: String::new(),
+                    display_limit: vec![],
+                    scratch: None,
+                    store: None,
+                    target_devices: vec![],
+                })),
+            )
+            .expect("send invoke 2");
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !hook_started.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(hook_started.load(Ordering::Acquire), "hook 2 must start");
+
+            write_frame(
+                &mut c2,
+                &Command::Cancel(executor_api::Cancel {
+                    request_id: "req-coop-hs".into(),
+                }),
+            )
+            .expect("send Cancel");
+
+            let raw = read_frame(&mut c2).expect("read reply").expect("frame");
+            let reply: Value = serde_json::from_slice(&raw).expect("json");
+            assert_eq!(reply["reply"], "invoke");
+            assert_eq!(
+                reply["outcome"]["terminal"], "canceled",
+                "EncodeHiddenStates cancellation must return terminal=canceled, got: {reply}"
+            );
+            assert_eq!(
+                reply["outcome"]["code"], "canceled",
+                "EncodeHiddenStates cancellation must return code=canceled, got: {reply}"
+            );
+        }
+
+        stop.store(true, Ordering::Release);
+        let _ = srv_thread.join();
     }
 }
