@@ -4670,11 +4670,30 @@ impl ExecutorSession {
             }
         }
         if family == ModelFamily::Sdxl {
+            let resolved_hd = crate::sdxl_app::resolve_sdxl_hidiffusion(
+                params.width,
+                params.height,
+                params.steps,
+                params.guidance_scale,
+                &params.negative_prompt,
+                &sdxl_extras,
+            );
             features.insert(
                 "output_format".into(),
                 Value::from(sdxl_extras.output_format.as_str()),
             );
-            features.insert("scheduler".into(), Value::from(sdxl_extras.scheduler.as_str()));
+            features.insert("hidiffusion".into(), Value::from(resolved_hd.applied));
+            features.insert(
+                "scheduler".into(),
+                Value::from(resolved_hd.scheduler.as_str()),
+            );
+            if resolved_hd.applied {
+                features.insert("steps".into(), Value::from(resolved_hd.steps));
+                features.insert(
+                    "guidance_scale".into(),
+                    Value::from(resolved_hd.guidance_scale),
+                );
+            }
             if sdxl_extras.init_image.is_some() {
                 features.insert("img2img".into(), Value::from(true));
                 features.insert("strength".into(), Value::from(sdxl_extras.strength));
@@ -11073,18 +11092,14 @@ fn parse_generation_params(
         };
         crate::ideogram_4_6_app::resolve_ideogram_4_6_size(rw, rh, target_mp)?
     } else if family == ModelFamily::Sdxl {
-        if let Some(mp) = explicit_megapixels.or_else(|| ep_upscale.then_some(8.0)) {
-            let (rw, rh) = match aspect_ratio.as_deref() {
-                Some(ar) => resolve_aspect_ratio(ar)?,
-                None => (1, 1),
-            };
-            crate::sdxl_app::resolve_sdxl_size(rw, rh, mp)?
-        } else {
-            match aspect_ratio.as_deref() {
-                Some(ar) => resolve_aspect_ratio(ar)?,
-                None => (1024, 1024),
-            }
-        }
+        // Owner decision (2026-12-13): default SDXL (`generate`/`image`) to 4 MP (`2048×2048` at
+        // 1:1 via auto-HiDiffusion > 1.5 MP) while keeping `upscale` at 8 MP.
+        let target_mp = explicit_megapixels.unwrap_or(if ep_upscale { 8.0 } else { 4.0 });
+        let (rw, rh) = match aspect_ratio.as_deref() {
+            Some(ar) => resolve_aspect_ratio(ar)?,
+            None => (1, 1),
+        };
+        crate::sdxl_app::resolve_sdxl_size(rw, rh, target_mp)?
     } else {
         match aspect_ratio.as_deref() {
             Some(ar) => resolve_aspect_ratio(ar)?,
@@ -12963,6 +12978,7 @@ mod tests {
                 payload: Json(json!({
                     "prompt": "alpine sunrise over misty peaks",
                     "aspect_ratio": "16:9",
+                    "megapixels": 1,
                     "steps": 3,
                     "guidance_scale": 7.5,
                     "seed": 1234
@@ -15488,16 +15504,30 @@ mod tests {
         .unwrap();
         assert_eq!((id46_1mp.width, id46_1mp.height), (1024, 1024));
 
-        // 7. SDXL: honors megapixels 1|2|4|8|16, upscale defaults to 8 MP + production upscale
-        //    prompts, DPM++ 2M Karras default = 30 steps, CFG 7.0 across generate / image / upscale.
+        // 7. SDXL: honors megapixels 1|2|4|8|16, defaults generate/image to 4 MP (2048×2048 at
+        //    1:1 and 2688×1536 at 16:9 via Owner decision 2026-12-13 auto-HiDiffusion), upscale
+        //    defaults to 8 MP + production upscale prompts, 30 steps default across generate / image / upscale.
         let sdxl_gen = parse_generation_params(&json!({}), "generate", ModelFamily::Sdxl, "sdxl").unwrap();
         assert_eq!(sdxl_gen.steps, 30);
         assert!((sdxl_gen.guidance_scale - 7.0).abs() < 1e-6);
-        assert_eq!((sdxl_gen.width, sdxl_gen.height), (1024, 1024));
+        assert_eq!((sdxl_gen.width, sdxl_gen.height), (2048, 2048));
+
+        let sdxl_16_9 = parse_generation_params(
+            &json!({"aspect_ratio": "16:9"}),
+            "generate",
+            ModelFamily::Sdxl,
+            "sdxl",
+        )
+        .unwrap();
+        assert_eq!((sdxl_16_9.width, sdxl_16_9.height), (2688, 1536));
 
         let sdxl_img = parse_generation_params(&json!({}), "image", ModelFamily::Sdxl, "sdxl").unwrap();
         assert_eq!(sdxl_img.steps, 30);
         assert!((sdxl_img.guidance_scale - 7.0).abs() < 1e-6);
+        assert_eq!((sdxl_img.width, sdxl_img.height), (2048, 2048));
+
+        let sdxl_1mp = parse_generation_params(&json!({"megapixels": 1}), "generate", ModelFamily::Sdxl, "sdxl").unwrap();
+        assert_eq!((sdxl_1mp.width, sdxl_1mp.height), (1024, 1024));
 
         let sdxl_up = parse_generation_params(&json!({}), "upscale", ModelFamily::Sdxl, "sdxl").unwrap();
         assert_eq!(sdxl_up.steps, 30);

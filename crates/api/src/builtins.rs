@@ -617,7 +617,7 @@ mod tests {
         };
 
         // Owner decisions (2026-12-13): 4 MP default for Qwen-Image 2.1, FLUX.2, FLUX.3 Klein,
-        // Krea 2, Ideogram 4.6, and P-H3-Image (`generate` null -> 4 MP, `upscale` stays 8 MP);
+        // Krea 2, Ideogram 4.6, SDXL, and P-H3-Image (`generate` null -> 4 MP, `upscale` stays 8 MP);
         // 2 MP default for MOSS-Image (`upscale` stays 4 MP).
         check_default("qwen-image-2", "generate", serde_json::json!(4));
         check_default("qwen-image-2", "generate_turbo", serde_json::json!(4));
@@ -640,6 +640,65 @@ mod tests {
 
         check_default("p-h3-image", "generate", serde_json::Value::Null);
         check_default("p-h3-image", "upscale", serde_json::json!(8));
+    }
+
+    #[test]
+    fn sdxl_builtin_defaults_image_to_4mp_keeps_upscale_at_8mp_and_exposes_hidiffusion() {
+        let builtin = find("sdxl").expect("sdxl builtin");
+        let parsed: serde_json::Value =
+            serde_json::from_str(builtin.interface_json).expect("valid sdxl.json");
+        let entrypoints = parsed["entrypoints"]
+            .as_array()
+            .expect("entrypoints array");
+
+        let generate = entrypoints
+            .iter()
+            .find(|e| e["name"] == "generate")
+            .expect("sdxl/generate entrypoint");
+        assert_eq!(generate["invocable"]["defaults"]["request/hidiffusion"], serde_json::Value::Null);
+        assert!(
+            generate["invocable"]["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p == "hidiffusion"),
+            "sdxl/generate missing hidiffusion parameter"
+        );
+        let hi_field = generate["request"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "hidiffusion")
+            .expect("sdxl/generate missing hidiffusion field");
+        assert_eq!(hi_field["default"], serde_json::Value::Null);
+        assert_eq!(hi_field["type"], serde_json::json!({ "union": ["bool", "null"] }));
+        assert_eq!(hi_field["wire"], "optional");
+
+        let image = entrypoints
+            .iter()
+            .find(|e| e["name"] == "image")
+            .expect("sdxl/image entrypoint");
+        assert_eq!(image["invocable"]["defaults"]["request/megapixels"], 4);
+        let img_mp = image["request"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "megapixels")
+            .expect("sdxl/image missing megapixels field");
+        assert_eq!(img_mp["default"], 4);
+
+        let upscale = entrypoints
+            .iter()
+            .find(|e| e["name"] == "upscale")
+            .expect("sdxl/upscale entrypoint");
+        assert_eq!(upscale["invocable"]["defaults"]["request/megapixels"], 8);
+        let up_mp = upscale["request"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "megapixels")
+            .expect("sdxl/upscale missing megapixels field");
+        assert_eq!(up_mp["default"], 8);
     }
 
     #[test]

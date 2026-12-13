@@ -3,26 +3,19 @@
 //!
 //! **Owner decision (2026-12-07):** Zero-Python Rust Strassen (`xs-235`); trimmed SDXL final
 //! parity (`xs-238` — inpaint feathered mask/composite, WebP, quant lanes, and loud refusal of
-//! retired HiDiffusion/FaceID settings).
+//! retired FaceID / FaceLoRA settings).
+//!
+//! **Owner decision (2026-12-13):** Restore pure-Rust HiDiffusion (RAU-Net + MSW-MSA + DDIM
+//! `eta = 1.0`) in zero-Python Rust SDXL, superseding the 2026-12-07 HiDiffusion retirement while
+//! keeping FaceID / FaceLoRA retired.
 
 use serde_json::{Map, Value};
 use strassen::v1::adapter::QuantPolicy;
 
 use crate::{Result, SdxlError};
 
-/// Owner decision stamp cited in every retired-key refusal message.
+/// Owner decision stamp cited in every retired FaceID/FaceLoRA refusal message.
 pub const SDXL_OWNER_DECISION_TAG: &str = "Owner decision (2026-12-07)";
-
-/// Retired HiDiffusion request/config keys that MUST fail loudly with [`SdxlError::Config`]
-/// rather than being silently ignored (even when supplied as `false` or `null`).
-pub const SDXL_RETIRED_HIDIFFUSION_KEYS: &[&str] = &[
-    "hidiffusion",
-    "hi_diffusion",
-    "use_hidiffusion",
-    "enable_hidiffusion",
-    "apply_hidiffusion",
-    "hidiffusion_applied",
-];
 
 /// Retired FaceID / FaceLoRA request/config keys that MUST fail loudly with [`SdxlError::Config`]
 /// rather than being silently ignored (even when supplied as `false` or `null`).
@@ -47,12 +40,6 @@ fn normalize_option_key(raw: &str) -> String {
 /// retired SDXL keys.
 fn check_single_option_key(raw_key: &str, path: &str) -> Result<()> {
     let norm = normalize_option_key(raw_key);
-    if SDXL_RETIRED_HIDIFFUSION_KEYS.contains(&norm.as_str()) {
-        return Err(SdxlError::Config(format!(
-            "retired SDXL option {path:?} is not supported ({SDXL_OWNER_DECISION_TAG}: \
-             HiDiffusion was retired from zero-Python Rust SDXL; remove {raw_key:?} from the request/config)"
-        )));
-    }
     if SDXL_RETIRED_FACEID_KEYS.contains(&norm.as_str()) {
         return Err(SdxlError::Config(format!(
             "retired SDXL option {path:?} is not supported ({SDXL_OWNER_DECISION_TAG}: \
@@ -92,12 +79,14 @@ fn validate_json_value(value: &Value, prefix: &str) -> Result<()> {
     }
 }
 
-/// Validate a JSON request/config value for retired SDXL options (`hidiffusion`, `hi_diffusion`,
-/// `use_hidiffusion`, `faceid`, `ip_adapter_faceid`, `face_lora`, and normalized aliases).
+/// Validate a JSON request/config value for retired SDXL options (`faceid`, `ip_adapter_faceid`,
+/// `face_lora`, and normalized aliases).
 ///
 /// Inspects objects and nested objects/arrays recursively and fails loudly with
 /// [`SdxlError::Config`] citing `Owner decision (2026-12-07)` whenever any retired key is present,
 /// regardless of its value (`true`, `false`, `null`, etc.).
+///
+/// Note: `hidiffusion` is an active supported option (Owner decision 2026-12-13) and is accepted.
 pub fn validate_sdxl_request_options(options: &Value) -> Result<()> {
     validate_json_value(options, "")
 }
@@ -157,16 +146,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retired_hidiffusion_and_faceid_keys_fail_loudly_even_when_false_or_null() {
+    fn retired_faceid_keys_fail_loudly_even_when_false_or_null() {
         let required_retired = [
-            "hidiffusion",
-            "hi_diffusion",
-            "use_hidiffusion",
-            "enable_hidiffusion",
-            "apply_hidiffusion",
-            "hidiffusion_applied",
-            "hi-diffusion",
-            "HiDiffusion",
             "faceid",
             "face_id",
             "use_faceid",
@@ -204,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_retired_keys_fail_loudly_with_path() {
+    fn nested_retired_faceid_keys_fail_loudly_with_path() {
         let req = json!({
             "width": 1024,
             "height": 1024,
@@ -219,26 +200,20 @@ mod tests {
         assert!(matches!(err, SdxlError::Config(_)));
         assert!(msg.contains("options.adapters[0].ip_adapter_faceid"));
         assert!(msg.contains(SDXL_OWNER_DECISION_TAG));
-
-        let nested_hi = json!({
-            "sdxl": { "use_hidiffusion": false }
-        });
-        let err_hi = validate_sdxl_request_options(&nested_hi).unwrap_err();
-        assert!(err_hi.to_string().contains("sdxl.use_hidiffusion"));
-        assert!(err_hi.to_string().contains(SDXL_OWNER_DECISION_TAG));
     }
 
     #[test]
-    fn valid_and_innocent_keys_are_accepted() {
-        // Explicit negative tests ensuring innocent keys containing substrings like "face" or
-        // "diffusion" are NOT falsely rejected.
+    fn valid_hidiffusion_and_innocent_keys_are_accepted() {
+        // Owner decision (2026-12-13): `hidiffusion` is restored and accepted;
+        // innocent keys containing substrings like "face" or "diffusion" are NOT falsely rejected.
         let req = json!({
             "prompt": "a portrait of a smiling face in warm diffusion lighting",
             "negative_prompt": "blurry",
-            "width": 1024,
-            "height": 1024,
+            "width": 2048,
+            "height": 2048,
             "steps": 30,
-            "guidance": 7.0,
+            "guidance": 7.5,
+            "hidiffusion": true,
             "strength": 0.9,
             "mask_blur": 8.0,
             "padding_mask_crop": 32,
@@ -251,8 +226,11 @@ mod tests {
             "control": [{ "kind": "inpaint", "strength": 1.0 }]
         });
         validate_sdxl_request_options(&req).unwrap();
+        validate_sdxl_request_options(&json!({ "hidiffusion": false })).unwrap();
+        validate_sdxl_request_options(&json!({ "hidiffusion": null })).unwrap();
         validate_sdxl_option_keys([
             "prompt",
+            "hidiffusion",
             "surface_detail",
             "interface_id",
             "diffusion_steps",

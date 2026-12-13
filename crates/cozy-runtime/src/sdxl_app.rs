@@ -29,11 +29,17 @@ use sdxl::controlnet::{
     ControlNetCondition, ControlNetResiduals, ControlNetUnionConfig, ControlNetUnionModel,
     preprocess_control_inpaint_rgba_u8, preprocess_control_rgb_u8,
 };
+use sdxl::hidiffusion::{
+    SDXL_HIDIFFUSION_DEFAULT_GUIDANCE, SDXL_HIDIFFUSION_DEFAULT_STEPS,
+    SDXL_HIDIFFUSION_NATIVE_PIXELS, SDXL_HIDIFFUSION_NEGATIVE,
+};
+#[cfg(any(feature = "cuda", feature = "metal"))]
+use sdxl::hidiffusion::{HiDiffusionConfig, HiDiffusionStep};
 use sdxl::inpaint::composite_inpaint_rgb_u8;
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::inpaint::{
-    PreparedInpaintMasks, SdxlInpaintConfig, inpaint_blend_dpmpp_step_f32,
-    inpaint_blend_euler_step_f32, prepare_inpaint_masks,
+    PreparedInpaintMasks, SdxlInpaintConfig, blend_inpaint_latents_f32,
+    inpaint_blend_dpmpp_step_f32, inpaint_blend_euler_step_f32, prepare_inpaint_masks,
 };
 use sdxl::ip_adapter::{looks_like_clip_vision_vit_h, reject_unsupported_ip_adapter_component};
 #[cfg(any(feature = "cuda", feature = "metal", test))]
@@ -52,8 +58,8 @@ use sdxl::scheduler::{
 };
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::scheduler::{
-    DpmSolverMultistepConfig, SdxlSchedulerConfig, build_sdxl_schedule, euler_discrete_step_f32,
-    scale_model_input_factor,
+    DdimScheduler, DdimSchedulerConfig, DpmSolverMultistepConfig, SdxlSchedulerConfig,
+    build_sdxl_schedule, euler_discrete_step_f32, scale_model_input_factor,
 };
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::vae::VaeConfig;
@@ -326,6 +332,8 @@ pub enum SdxlSchedulerKind {
     /// matches production `packages/origin/rc/0.28.0:sdxl/sdxl/__init__.py:312,612`).
     #[default]
     Dpmpp2mKarras,
+    /// Diffusers `DDIMScheduler` (30 steps default; used with `eta = 1.0` when HiDiffusion is active).
+    Ddim,
     /// `EulerDiscreteScheduler` (linear sigma schedule, 20 steps default).
     Euler,
     /// `EulerDiscreteScheduler` with Karras sigmas.
@@ -338,10 +346,11 @@ impl SdxlSchedulerKind {
             "" | "dpmpp_2m_karras" | "dpm++" | "dpmpp" | "dpm_solver_multistep" => {
                 Ok(Self::Dpmpp2mKarras)
             }
+            "ddim" | "ddim_scheduler" => Ok(Self::Ddim),
             "euler" | "euler_discrete" => Ok(Self::Euler),
             "euler_karras" => Ok(Self::EulerKarras),
             other => Err(format!(
-                "unsupported SDXL scheduler {other:?} (expected `dpmpp_2m_karras`, `euler`, or `euler_karras`)"
+                "unsupported SDXL scheduler {other:?} (expected `dpmpp_2m_karras`, `ddim`, `euler`, or `euler_karras`)"
             )),
         }
     }
@@ -349,6 +358,7 @@ impl SdxlSchedulerKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Dpmpp2mKarras => "dpmpp_2m_karras",
+            Self::Ddim => "ddim",
             Self::Euler => "euler",
             Self::EulerKarras => "euler_karras",
         }
@@ -357,6 +367,7 @@ impl SdxlSchedulerKind {
     pub const fn default_steps(self) -> usize {
         match self {
             Self::Dpmpp2mKarras => SDXL_DPMPP_DEFAULT_STEPS,
+            Self::Ddim => SDXL_HIDIFFUSION_DEFAULT_STEPS,
             Self::Euler | Self::EulerKarras => sdxl::scheduler::SDXL_DEFAULT_STEPS,
         }
     }
@@ -370,8 +381,9 @@ pub struct SdxlControlInput {
     pub strength: f32,
 }
 
-/// SDXL-specific request extensions (`scheduler`, img2img `init_image` + `strength`/`denoise`,
-/// IP-Adapter Plus `reference_images` + `reference_strength`, and ControlNet Union `controls`).
+/// SDXL-specific request extensions (`scheduler`, `hidiffusion`, img2img `init_image` +
+/// `strength`/`denoise`, IP-Adapter Plus `reference_images` + `reference_strength`, and
+/// ControlNet Union `controls`).
 #[derive(Debug, Clone)]
 pub struct SdxlRequestExtras {
     pub scheduler: SdxlSchedulerKind,
@@ -383,11 +395,21 @@ pub struct SdxlRequestExtras {
     pub reference_strength: f32,
     pub controls: Vec<SdxlControlInput>,
     pub upscale: bool,
-    /// Optional target output area in binary megapixels (`1024²`), defaulting to `8.0` on `upscale`.
+    /// Optional target output area in binary megapixels (`1024²`), defaulting to `4.0` on
+    /// `generate`/`image` and `8.0` on `upscale`.
     pub megapixels: Option<f64>,
     /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
     pub explicit_dimensions: bool,
     pub output_format: ImageFormat,
+    /// Explicit HiDiffusion override (`Some(true)` force-enable, `Some(false)` force-disable,
+    /// `None` auto-enable when output area exceeds `1.5 MP` on non-upscale, non-ControlNet runs).
+    pub hidiffusion: Option<bool>,
+    /// Whether the caller explicitly specified `scheduler`.
+    pub explicit_scheduler: bool,
+    /// Whether the caller explicitly specified `guidance` or `guidance_scale`.
+    pub explicit_guidance: bool,
+    /// Whether the caller explicitly specified `steps` or `num_inference_steps`.
+    pub explicit_steps: bool,
 }
 
 impl Default for SdxlRequestExtras {
@@ -405,13 +427,90 @@ impl Default for SdxlRequestExtras {
             megapixels: None,
             explicit_dimensions: true,
             output_format: ImageFormat::Webp,
+            hidiffusion: None,
+            explicit_scheduler: false,
+            explicit_guidance: false,
+            explicit_steps: false,
         }
+    }
+}
+
+/// Effective HiDiffusion runtime settings resolved for a single SDXL request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedSdxlHiDiffusion {
+    pub applied: bool,
+    pub scheduler: SdxlSchedulerKind,
+    pub steps: usize,
+    pub guidance_scale: f32,
+    pub negative_prompt: String,
+}
+
+/// Resolve whether HiDiffusion (RAU-Net + MSW-MSA + DDIM `eta = 1.0`) applies to an SDXL request
+/// and compute the effective scheduler, step count, guidance scale, and negative prompt.
+///
+/// Auto-enables when `!extras.upscale && !has_active_controls` and
+/// `extras.hidiffusion.unwrap_or(width * height > SDXL_HIDIFFUSION_NATIVE_PIXELS)`.
+pub fn resolve_sdxl_hidiffusion(
+    width: u32,
+    height: u32,
+    base_steps: usize,
+    base_guidance: f32,
+    base_negative_prompt: &str,
+    extras: &SdxlRequestExtras,
+) -> ResolvedSdxlHiDiffusion {
+    let has_active_controls = extras.controls.iter().any(|c| c.strength > 0.0);
+    let pixels = u64::from(width) * u64::from(height);
+    let applied = !extras.upscale
+        && !has_active_controls
+        && extras
+            .hidiffusion
+            .unwrap_or(pixels > SDXL_HIDIFFUSION_NATIVE_PIXELS);
+    if !applied {
+        return ResolvedSdxlHiDiffusion {
+            applied: false,
+            scheduler: extras.scheduler,
+            steps: base_steps,
+            guidance_scale: base_guidance,
+            negative_prompt: base_negative_prompt.to_owned(),
+        };
+    }
+    let scheduler = if extras.explicit_scheduler {
+        extras.scheduler
+    } else {
+        SdxlSchedulerKind::Ddim
+    };
+    let steps = if extras.explicit_steps {
+        base_steps
+    } else {
+        SDXL_HIDIFFUSION_DEFAULT_STEPS
+    };
+    let guidance_scale = if extras.explicit_guidance {
+        base_guidance
+    } else {
+        SDXL_HIDIFFUSION_DEFAULT_GUIDANCE
+    };
+    let negative_prompt = if base_negative_prompt.trim().is_empty() {
+        SDXL_HIDIFFUSION_NEGATIVE.to_owned()
+    } else {
+        format!(
+            "{}, {}",
+            base_negative_prompt.trim(),
+            SDXL_HIDIFFUSION_NEGATIVE
+        )
+    };
+    ResolvedSdxlHiDiffusion {
+        applied: true,
+        scheduler,
+        steps,
+        guidance_scale,
+        negative_prompt,
     }
 }
 
 /// Preserve the input image's (or active control map's) aspect ratio on `generate`, `image`, and
 /// `upscale` when `width`, `height`, and `aspect_ratio` were omitted
-/// (matching `packages/origin/rc/0.28.0:sdxl/sdxl/__init__.py:772-775`).
+/// (matching `packages/origin/rc/0.28.0:sdxl/sdxl/__init__.py:772-775`, with Owner decision
+/// 2026-12-13 defaulting `generate`/`image` to `4.0 MP` and keeping `upscale` at `8.0 MP`).
 pub fn resolve_sdxl_input_dimensions(
     params_w: u32,
     params_h: u32,
@@ -421,7 +520,7 @@ pub fn resolve_sdxl_input_dimensions(
     if !extras.explicit_dimensions
         && let Some((sw, sh)) = src_dims
     {
-        let default_mp = if extras.upscale { 8.0 } else { 1.0 };
+        let default_mp = if extras.upscale { 8.0 } else { 4.0 };
         return resolve_sdxl_size(sw, sh, extras.megapixels.unwrap_or(default_mp));
     }
     Ok((params_w, params_h))
@@ -454,7 +553,8 @@ impl SdxlRequestExtras {
         entrypoint: &str,
         inputs_map: &BTreeMap<String, PathBuf>,
     ) -> std::result::Result<Self, String> {
-        // Owner decision (2026-12-07) & Rule 2: fail loudly on retired `hidiffusion` / `face_adapter` keys.
+        // Owner decision (2026-12-07 & 2026-12-13) & Rule 2: fail loudly on retired FaceID /
+        // FaceLoRA keys while accepting `hidiffusion`.
         sdxl::options::validate_sdxl_request_options(payload).map_err(|e| e.to_string())?;
         let ep_upscale = entrypoint.to_ascii_lowercase().contains("upscale");
         let Some(obj) = payload.as_object() else {
@@ -475,10 +575,29 @@ impl SdxlRequestExtras {
                 .get("upscale")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+        let explicit_scheduler = obj
+            .get("scheduler")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
         let scheduler = match obj.get("scheduler").and_then(Value::as_str) {
             Some(s) => SdxlSchedulerKind::parse(s)?,
             None => SdxlSchedulerKind::Dpmpp2mKarras,
         };
+        let hidiffusion = match obj.get("hidiffusion") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_bool()
+                    .ok_or_else(|| "SDXL `hidiffusion` must be a boolean or null".to_owned())?,
+            ),
+        };
+        let explicit_guidance = obj
+            .get("guidance")
+            .or_else(|| obj.get("guidance_scale"))
+            .is_some_and(|v| !v.is_null());
+        let explicit_steps = obj
+            .get("num_inference_steps")
+            .or_else(|| obj.get("steps"))
+            .is_some_and(|v| !v.is_null());
         let default_strength = if upscale {
             SDXL_DEFAULT_UPSCALE_DENOISE
         } else {
@@ -658,6 +777,10 @@ impl SdxlRequestExtras {
             megapixels,
             explicit_dimensions,
             output_format,
+            hidiffusion,
+            explicit_scheduler,
+            explicit_guidance,
+            explicit_steps,
         })
     }
 
@@ -1639,6 +1762,8 @@ fn run_sdxl_denoise_loop<W: Write>(
     graph: &mut strassen::v1::graph::StepGraph,
     params: &GenerationParams,
     extras: &SdxlRequestExtras,
+    effective_scheduler: SdxlSchedulerKind,
+    hidiffusion_applied: bool,
     prediction_type: PredictionType,
     img2img_clean_latent: Option<&[f32]>,
     ip_steering: Option<&IpAdapterSteering<'_>>,
@@ -1666,7 +1791,144 @@ fn run_sdxl_denoise_loop<W: Write>(
         let img_seed = params.seed.wrapping_add(u64::from(img_idx));
         let noise_f32 = deterministic_gaussian_f32(img_seed, 4 * h0 * w0);
 
-        match extras.scheduler {
+        match effective_scheduler {
+            SdxlSchedulerKind::Ddim => {
+                let mut sched = DdimScheduler::new(DdimSchedulerConfig {
+                    prediction_type,
+                    ..DdimSchedulerConfig::sdxl_ddim()
+                });
+                sched.set_timesteps(params.steps);
+                let (mut latent_f32, start_step) = if let Some(clean) = img2img_clean_latent {
+                    let s = sched.img2img_start_step(extras.strength);
+                    (sched.add_noise(clean, &noise_f32, s), s)
+                } else {
+                    (noise_f32.clone(), 0usize)
+                };
+                let n_steps = sched.timesteps().len();
+                let eta = if hidiffusion_applied { 1.0 } else { 0.0 };
+                let total_steps =
+                    n_steps.saturating_sub(start_step) as u64 * u64::from(num_images);
+
+                for step_idx in start_step..n_steps {
+                    if cancel_flag.load(Ordering::Acquire) {
+                        return Ok(SdxlDenoiseBatch {
+                            latents: Vec::new(),
+                            cancelled: true,
+                            global_step,
+                        });
+                    }
+                    let step_t0 = Instant::now();
+                    ctx.upload_f32_as_bf16_into(&mut state.latent_x, &latent_f32)?;
+                    let t_val = sched.timesteps()[step_idx] as f64;
+                    let hd_step = hidiffusion_applied.then_some(HiDiffusionStep {
+                        config: HiDiffusionConfig::default(),
+                        step_idx,
+                        total_steps: n_steps,
+                        seed: img_seed,
+                    });
+                    if has_conditioning || hd_step.is_some() {
+                        ctx.begin_step();
+                        let residuals: Option<ControlNetResiduals> = match controlnet.as_mut() {
+                            Some((cn, conds)) if !conds.is_empty() => {
+                                let sample =
+                                    build_controlnet_sample(ctx, &state.latent_x, state.batch, 0.0)?;
+                                Some(cn.forward(
+                                    ctx,
+                                    &sample,
+                                    t_val,
+                                    &state.prompt_embeds,
+                                    &state.add_emb_in,
+                                    conds,
+                                )?)
+                            }
+                            _ => None,
+                        };
+                        unet.predict_cfg_noise_with_hidiffusion(
+                            ctx,
+                            state,
+                            None,
+                            t_val,
+                            0.0,
+                            params.guidance_scale,
+                            residuals.as_ref(),
+                            ip_steering,
+                            hd_step,
+                        )?;
+                    } else {
+                        unet.predict_cfg_noise(
+                            ctx,
+                            state,
+                            Some(graph),
+                            t_val,
+                            0.0,
+                            params.guidance_scale,
+                        )?;
+                    }
+                    engine.sync_compute()?;
+                    let pred_f32 = ctx.to_host_f32(&state.latent_x)?;
+                    let var_noise = if eta > 0.0 {
+                        let step_seed = img_seed
+                            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                            .wrapping_add(
+                                (step_idx as u64)
+                                    .wrapping_add(1)
+                                    .wrapping_mul(0xbf58_476d_1ce4_e5b9),
+                            );
+                        Some(deterministic_gaussian_f32(step_seed, 4 * h0 * w0))
+                    } else {
+                        None
+                    };
+                    sched.step_in_place(
+                        &mut latent_f32,
+                        &pred_f32,
+                        step_idx,
+                        eta,
+                        var_noise.as_deref(),
+                    );
+
+                    if let Some(inp) = inpaint {
+                        if step_idx + 1 < n_steps {
+                            let noised =
+                                sched.add_noise(&inp.clean_latent_f32, &noise_f32, step_idx + 1);
+                            blend_inpaint_latents_f32(
+                                &mut latent_f32,
+                                &noised,
+                                &inp.masks.latent_mask,
+                                4,
+                                h0,
+                                w0,
+                            )
+                            .map_err(|e| Error::Config(e.to_string()))?;
+                        } else {
+                            blend_inpaint_latents_f32(
+                                &mut latent_f32,
+                                &inp.clean_latent_f32,
+                                &inp.masks.latent_mask,
+                                4,
+                                h0,
+                                w0,
+                            )
+                            .map_err(|e| Error::Config(e.to_string()))?;
+                        }
+                    }
+
+                    if let Some((used, _)) = engine.mem_info() {
+                        *peak_vram_bytes = (*peak_vram_bytes).max(used);
+                    }
+                    global_step += 1;
+                    let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+                    send_progress_frame(
+                        writer,
+                        request_id,
+                        "denoising",
+                        global_step,
+                        total_steps.max(1),
+                        step_ms,
+                        global_step,
+                    )?;
+                }
+                denoised_latents.push((img_seed, latent_f32));
+            }
             SdxlSchedulerKind::Dpmpp2mKarras => {
                 let mut sched = DpmSolverMultistepScheduler::new(DpmSolverMultistepConfig {
                     prediction_type,
@@ -1695,10 +1957,16 @@ fn run_sdxl_denoise_loop<W: Write>(
                     let step_t0 = Instant::now();
                     ctx.upload_f32_as_bf16_into(&mut state.latent_x, &latent_f32)?;
                     let t_val = sched.timesteps()[step_idx];
+                    let hd_step = hidiffusion_applied.then_some(HiDiffusionStep {
+                        config: HiDiffusionConfig::default(),
+                        step_idx,
+                        total_steps: n_steps,
+                        seed: img_seed,
+                    });
                     // `sigma = 0.0` sets `scale_model_input_factor(0.0) == 1.0` (exact DPM++ VP-SDE
                     // identity) and `predict_cfg_noise` writes raw CFG-blended model prediction
                     // directly into `state.latent_x` for lossless FP32 scheduler accumulation.
-                    if has_conditioning {
+                    if has_conditioning || hd_step.is_some() {
                         ctx.begin_step();
                         let residuals: Option<ControlNetResiduals> = match controlnet.as_mut() {
                             Some((cn, conds)) if !conds.is_empty() => {
@@ -1715,11 +1983,9 @@ fn run_sdxl_denoise_loop<W: Write>(
                             }
                             _ => None,
                         };
-                        // Never share the cross-request warm `StepGraph` when IP-Adapter Plus or
-                        // ControlNet conditioning is active: `ip_tokens_persistent` / control
-                        // residual tensors are allocated per request and freed at request end, so
-                        // replaying a cached `CUgraphExec` across requests would read freed VAs.
-                        unet.predict_cfg_noise_with_conditioning(
+                        // Never share the cross-request warm `StepGraph` when IP-Adapter Plus,
+                        // ControlNet conditioning, or HiDiffusion is active.
+                        unet.predict_cfg_noise_with_hidiffusion(
                             ctx,
                             state,
                             None,
@@ -1728,6 +1994,7 @@ fn run_sdxl_denoise_loop<W: Write>(
                             params.guidance_scale,
                             residuals.as_ref(),
                             ip_steering,
+                            hd_step,
                         )?;
                     } else {
                         unet.predict_cfg_noise(
@@ -1779,7 +2046,7 @@ fn run_sdxl_denoise_loop<W: Write>(
                 denoised_latents.push((img_seed, latent_f32));
             }
             SdxlSchedulerKind::Euler | SdxlSchedulerKind::EulerKarras => {
-                let mut scfg = if extras.scheduler == SdxlSchedulerKind::EulerKarras {
+                let mut scfg = if effective_scheduler == SdxlSchedulerKind::EulerKarras {
                     SdxlSchedulerConfig::sdxl_karras()
                 } else {
                     SdxlSchedulerConfig::sdxl_base()
@@ -1822,7 +2089,13 @@ fn run_sdxl_denoise_loop<W: Write>(
                     let scaled_f32: Vec<f32> =
                         latent_f32.iter().map(|&v| v * input_scale).collect();
                     ctx.upload_f32_as_bf16_into(&mut state.latent_x, &scaled_f32)?;
-                    if has_conditioning {
+                    let hd_step = hidiffusion_applied.then_some(HiDiffusionStep {
+                        config: HiDiffusionConfig::default(),
+                        step_idx,
+                        total_steps: n_steps,
+                        seed: img_seed,
+                    });
+                    if has_conditioning || hd_step.is_some() {
                         ctx.begin_step();
                         let residuals: Option<ControlNetResiduals> = match controlnet.as_mut() {
                             Some((cn, conds)) if !conds.is_empty() => {
@@ -1840,10 +2113,9 @@ fn run_sdxl_denoise_loop<W: Write>(
                             }
                             _ => None,
                         };
-                        // Never share the cross-request warm `StepGraph` when IP-Adapter Plus or
-                        // ControlNet conditioning is active (per-request persistent buffers are
-                        // freed on return and must not be baked into a cached `CUgraphExec`).
-                        unet.predict_cfg_noise_with_conditioning(
+                        // Never share the cross-request warm `StepGraph` when IP-Adapter Plus,
+                        // ControlNet conditioning, or HiDiffusion is active.
+                        unet.predict_cfg_noise_with_hidiffusion(
                             ctx,
                             state,
                             None,
@@ -1852,6 +2124,7 @@ fn run_sdxl_denoise_loop<W: Write>(
                             params.guidance_scale,
                             residuals.as_ref(),
                             ip_steering,
+                            hd_step,
                         )?;
                     } else {
                         unet.predict_cfg_noise(
@@ -2025,9 +2298,35 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
             effective_params.height = eff_h;
         }
     }
+    let (effective_prompt, base_negative_prompt) = resolve_sdxl_effective_prompts(
+        &effective_params.prompt,
+        &effective_params.negative_prompt,
+        extras,
+    );
+    let resolved_hd = resolve_sdxl_hidiffusion(
+        effective_params.width,
+        effective_params.height,
+        effective_params.steps,
+        effective_params.guidance_scale,
+        &base_negative_prompt,
+        extras,
+    );
+    effective_params.steps = resolved_hd.steps;
+    effective_params.guidance_scale = resolved_hd.guidance_scale;
+    let effective_negative_prompt = resolved_hd.negative_prompt;
+    let effective_scheduler = resolved_hd.scheduler;
+    let hidiffusion_applied = resolved_hd.applied;
+    if hidiffusion_applied {
+        tracing::info!(
+            width = effective_params.width,
+            height = effective_params.height,
+            scheduler = effective_scheduler.as_str(),
+            steps = effective_params.steps,
+            guidance_scale = effective_params.guidance_scale,
+            "SDXL HiDiffusion enabled (RAU-Net + MSW-MSA)"
+        );
+    }
     let params = &effective_params;
-    let (effective_prompt, effective_negative_prompt) =
-        resolve_sdxl_effective_prompts(&params.prompt, &params.negative_prompt, extras);
 
     let mut peak_vram_bytes = 0u64;
     let h0 = (params.height / SDXL_LATENT_SCALE) as usize;
@@ -2406,6 +2705,8 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                 &mut step_cache.graph,
                 params,
                 extras,
+                effective_scheduler,
+                hidiffusion_applied,
                 warm.prediction_type,
                 img2img_clean_latent.as_deref(),
                 ip_steering.as_ref(),
@@ -2737,6 +3038,8 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
         &mut graph,
         params,
         extras,
+        effective_scheduler,
+        hidiffusion_applied,
         prediction_type,
         img2img_clean_latent.as_deref(),
         ip_steering.as_ref(),
@@ -3402,14 +3705,44 @@ mod tests {
         .unwrap();
         assert_eq!(euler_ex.scheduler, SdxlSchedulerKind::Euler);
         assert_eq!(euler_ex.scheduler.default_steps(), 20);
+        assert!(euler_ex.explicit_scheduler);
 
-        // 2. Retired `hidiffusion` / `face_adapter` keys MUST fail loudly via `validate_sdxl_request_options`.
-        let err_hi = SdxlRequestExtras::from_payload(
+        let ddim_ex = SdxlRequestExtras::from_payload(
+            &json!({"prompt": "alpine lake", "scheduler": "ddim"}),
+            &empty,
+        )
+        .unwrap();
+        assert_eq!(ddim_ex.scheduler, SdxlSchedulerKind::Ddim);
+        assert_eq!(ddim_ex.scheduler.default_steps(), 30);
+        assert!(ddim_ex.explicit_scheduler);
+
+        // 2. Owner decision (2026-12-13): `hidiffusion` is accepted (bool | null) and rejects
+        //    non-boolean values; retired FaceID / FaceLoRA keys MUST still fail loudly!
+        let hi_false = SdxlRequestExtras::from_payload(
             &json!({"prompt": "alpine lake", "hidiffusion": false}),
             &empty,
         )
-        .unwrap_err();
-        assert!(err_hi.contains("hidiffusion") && err_hi.contains("Owner decision (2026-12-07)"));
+        .unwrap();
+        assert_eq!(hi_false.hidiffusion, Some(false));
+        let hi_true = SdxlRequestExtras::from_payload(
+            &json!({"prompt": "alpine lake", "hidiffusion": true}),
+            &empty,
+        )
+        .unwrap();
+        assert_eq!(hi_true.hidiffusion, Some(true));
+        let hi_null = SdxlRequestExtras::from_payload(
+            &json!({"prompt": "alpine lake", "hidiffusion": null}),
+            &empty,
+        )
+        .unwrap();
+        assert_eq!(hi_null.hidiffusion, None);
+        assert!(
+            SdxlRequestExtras::from_payload(
+                &json!({"prompt": "alpine lake", "hidiffusion": "yes"}),
+                &empty,
+            )
+            .is_err()
+        );
 
         let err_face = SdxlRequestExtras::from_payload(
             &json!({"prompt": "alpine lake", "face_adapter": true}),
@@ -3417,6 +3750,48 @@ mod tests {
         )
         .unwrap_err();
         assert!(err_face.contains("face_adapter") && err_face.contains("Owner decision (2026-12-07)"));
+
+        // 2b. HiDiffusion auto-enable & override resolution:
+        //     - Auto-enables > 1.5 MP (e.g. 4 MP default 2048×2048): DDIM, 30 steps, CFG 7.5, negative appended.
+        //     - Auto-disables <= 1.5 MP (1024×1024), on `upscale`, and when active ControlNet controls exist.
+        //     - Explicit `scheduler` / `steps` / `guidance` / `hidiffusion: false` are honored.
+        let hd_4mp = resolve_sdxl_hidiffusion(2048, 2048, 30, 7.0, "", &default_ex);
+        assert!(hd_4mp.applied);
+        assert_eq!(hd_4mp.scheduler, SdxlSchedulerKind::Ddim);
+        assert_eq!(hd_4mp.steps, 30);
+        assert!((hd_4mp.guidance_scale - 7.5).abs() < 1e-6);
+        assert_eq!(hd_4mp.negative_prompt, SDXL_HIDIFFUSION_NEGATIVE);
+
+        let hd_4mp_neg = resolve_sdxl_hidiffusion(2048, 2048, 30, 7.0, "watermark", &default_ex);
+        assert_eq!(
+            hd_4mp_neg.negative_prompt,
+            format!("watermark, {SDXL_HIDIFFUSION_NEGATIVE}")
+        );
+
+        let hd_1mp = resolve_sdxl_hidiffusion(1024, 1024, 30, 7.0, "", &default_ex);
+        assert!(!hd_1mp.applied);
+        assert_eq!(hd_1mp.scheduler, SdxlSchedulerKind::Dpmpp2mKarras);
+        assert!((hd_1mp.guidance_scale - 7.0).abs() < 1e-6);
+        assert_eq!(hd_1mp.negative_prompt, "");
+
+        let hd_forced_off = resolve_sdxl_hidiffusion(2048, 2048, 30, 7.0, "", &hi_false);
+        assert!(!hd_forced_off.applied);
+        assert_eq!(hd_forced_off.scheduler, SdxlSchedulerKind::Dpmpp2mKarras);
+
+        let hd_forced_on_1mp = resolve_sdxl_hidiffusion(1024, 1024, 30, 7.0, "", &hi_true);
+        assert!(hd_forced_on_1mp.applied);
+        assert_eq!(hd_forced_on_1mp.scheduler, SdxlSchedulerKind::Ddim);
+
+        let explicit_overrides = SdxlRequestExtras::from_payload(
+            &json!({"prompt": "lake", "scheduler": "euler", "steps": 25, "guidance": 5.5}),
+            &empty,
+        )
+        .unwrap();
+        let hd_custom = resolve_sdxl_hidiffusion(2048, 2048, 25, 5.5, "", &explicit_overrides);
+        assert!(hd_custom.applied);
+        assert_eq!(hd_custom.scheduler, SdxlSchedulerKind::Euler);
+        assert_eq!(hd_custom.steps, 25);
+        assert!((hd_custom.guidance_scale - 5.5).abs() < 1e-6);
 
         // 3. Megapixel sizing supports 1, 2, 4, 8, 16 MP on 64 px grid, and `generate`/`image`/`upscale`
         //    all preserve non-square input aspect ratio when `aspect_ratio`/`width`/`height` are omitted.
@@ -3426,7 +3801,8 @@ mod tests {
         assert_eq!(resolve_sdxl_size(1, 1, 8.0).unwrap(), (2880, 2880));
         assert_eq!(resolve_sdxl_size(1, 1, 16.0).unwrap(), (4096, 4096));
 
-        // Img2img on `generate` / `image` without explicit `aspect_ratio` preserves 16:9 & 3:4 at 1 MP!
+        // Img2img on `generate` / `image` without explicit `aspect_ratio` preserves 16:9 & 3:4 at
+        // 4 MP default (Owner decision 2026-12-13) and respects explicit `megapixels: 1`!
         for ep in ["generate", "image"] {
             let i2i_ex = SdxlRequestExtras::from_payload_with_entrypoint(
                 &json!({"prompt": "oil painting", "image": "/tmp/wide.png"}),
@@ -3437,16 +3813,28 @@ mod tests {
             assert!(!i2i_ex.upscale);
             assert!(!i2i_ex.explicit_dimensions);
             let (w16, h16) =
-                resolve_sdxl_input_dimensions(1024, 1024, &i2i_ex, Some((1280, 720))).unwrap();
-            assert_eq!((w16, h16), (1344, 768), "{ep} 16:9 img2img must preserve landscape");
+                resolve_sdxl_input_dimensions(2048, 2048, &i2i_ex, Some((1280, 720))).unwrap();
+            assert_eq!((w16, h16), (2752, 1536), "{ep} 16:9 img2img must preserve landscape at 4 MP");
             let (w34, h34) =
-                resolve_sdxl_input_dimensions(1024, 1024, &i2i_ex, Some((600, 800))).unwrap();
+                resolve_sdxl_input_dimensions(2048, 2048, &i2i_ex, Some((600, 800))).unwrap();
             assert!(h34 > w34, "{ep} 3:4 img2img must preserve portrait, got {w34}x{h34}");
             assert_eq!(w34 % 64, 0);
             assert_eq!(h34 % 64, 0);
+
+            let i2i_1mp = SdxlRequestExtras::from_payload_with_entrypoint(
+                &json!({"prompt": "oil painting", "image": "/tmp/wide.png", "megapixels": 1}),
+                ep,
+                &empty,
+            )
+            .unwrap();
+            assert_eq!(
+                resolve_sdxl_input_dimensions(1024, 1024, &i2i_1mp, Some((1280, 720))).unwrap(),
+                (1344, 768)
+            );
         }
 
-        // Active `control[0].image` without explicit `aspect_ratio` also preserves aspect ratio!
+        // Active `control[0].image` without explicit `aspect_ratio` preserves aspect ratio at 4 MP
+        // AND disables HiDiffusion!
         let ctrl_ex = SdxlRequestExtras::from_payload_with_entrypoint(
             &json!({
                 "prompt": "cyberpunk street",
@@ -3458,9 +3846,10 @@ mod tests {
         .unwrap();
         assert!(!ctrl_ex.explicit_dimensions);
         assert_eq!(
-            resolve_sdxl_input_dimensions(1024, 1024, &ctrl_ex, Some((1280, 720))).unwrap(),
-            (1344, 768)
+            resolve_sdxl_input_dimensions(2048, 2048, &ctrl_ex, Some((1280, 720))).unwrap(),
+            (2752, 1536)
         );
+        assert!(!resolve_sdxl_hidiffusion(2752, 1536, 30, 7.0, "", &ctrl_ex).applied);
 
         let up_ex = SdxlRequestExtras::from_payload_with_entrypoint(
             &json!({"image": "/tmp/wide.png"}),
@@ -3470,6 +3859,7 @@ mod tests {
         .unwrap();
         assert!(up_ex.upscale);
         assert_eq!(up_ex.megapixels, Some(8.0));
+        assert!(!resolve_sdxl_hidiffusion(2880, 2880, 30, 7.0, "", &up_ex).applied);
         let (up_w16, up_h16) =
             resolve_sdxl_upscale_dimensions(2880, 2880, &up_ex, Some((1280, 720))).unwrap();
         assert!(up_w16 > up_h16, "16:9 sdxl upscale must stay landscape, got {up_w16}x{up_h16}");
