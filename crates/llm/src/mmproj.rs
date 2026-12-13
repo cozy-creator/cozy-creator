@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use serde_json::Value as Json;
@@ -2406,6 +2406,51 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Maximum number of vision tensors encoded in parallel per batch in [`write_mmproj_atomic`].
+const MMPROJ_PARALLEL_BATCH_MAX_TENSORS: usize = 32;
+/// Maximum combined encoded output byte budget per parallel batch (256 MiB) to bound peak RAM.
+const MMPROJ_PARALLEL_BATCH_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+fn write_encoded_mmproj_tensor(
+    writer: &mut BufWriter<File>,
+    spec: &MmprojTensorSpec,
+    encoded_bytes: &[u8],
+    pad_zeros: &[u8; GGUF_DEFAULT_ALIGNMENT as usize],
+    written_data: &mut u64,
+) -> Result<()> {
+    if *written_data != spec.data_offset {
+        return Err(MmprojError::Io(format!(
+            "internal alignment drift before `{}`: wrote {}, expected {}",
+            spec.gguf_name, *written_data, spec.data_offset
+        )));
+    }
+    if encoded_bytes.len() as u64 != spec.nbytes {
+        return Err(MmprojError::Metadata(format!(
+            "encoded `{}` byte length {} does not match planned {}",
+            spec.gguf_name,
+            encoded_bytes.len(),
+            spec.nbytes
+        )));
+    }
+
+    writer
+        .write_all(encoded_bytes)
+        .map_err(|e| MmprojError::Io(format!("write tensor `{}`: {e}", spec.gguf_name)))?;
+    *written_data = written_data
+        .checked_add(spec.nbytes)
+        .ok_or_else(|| MmprojError::Io("written byte counter overflow".into()))?;
+
+    let aligned_end = written_data.next_multiple_of(GGUF_DEFAULT_ALIGNMENT);
+    let pad_len = (aligned_end - *written_data) as usize;
+    if pad_len > 0 {
+        writer
+            .write_all(&pad_zeros[..pad_len])
+            .map_err(|e| MmprojError::Io(format!("write alignment padding: {e}")))?;
+        *written_data = aligned_end;
+    }
+    Ok(())
+}
+
 fn write_mmproj_atomic(
     ck: &Checkpoint,
     plan: &MmprojPlan,
@@ -2413,6 +2458,30 @@ fn write_mmproj_atomic(
     header_bytes: &[u8],
     dest: &Path,
     expected_total_len: u64,
+) -> Result<MmprojSynthesisResult> {
+    let max_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(16);
+    write_mmproj_atomic_with_threads(
+        ck,
+        plan,
+        lora,
+        header_bytes,
+        dest,
+        expected_total_len,
+        max_threads,
+    )
+}
+
+fn write_mmproj_atomic_with_threads(
+    ck: &Checkpoint,
+    plan: &MmprojPlan,
+    lora: Option<&crate::lora::LoraOverlay>,
+    header_bytes: &[u8],
+    dest: &Path,
+    expected_total_len: u64,
+    max_threads: usize,
 ) -> Result<MmprojSynthesisResult> {
     let parent = dest.parent().ok_or_else(|| {
         MmprojError::Io(format!("mmproj destination has no parent dir: {}", dest.display()))
@@ -2450,39 +2519,101 @@ fn write_mmproj_atomic(
     let mut written_data = 0u64;
     let mut staging_bytes: Vec<u8> = Vec::new();
     let pad_zeros = [0u8; GGUF_DEFAULT_ALIGNMENT as usize];
+    let mut cursor = 0usize;
 
-    for spec in &plan.tensors {
-        if written_data != spec.data_offset {
-            return Err(MmprojError::Io(format!(
-                "internal alignment drift before `{}`: wrote {written_data}, expected {}",
-                spec.gguf_name, spec.data_offset
-            )));
+    while cursor < plan.tensors.len() {
+        let mut batch_end = cursor + 1;
+        let mut batch_bytes = plan.tensors[cursor].nbytes;
+        if max_threads > 1 {
+            while batch_end < plan.tensors.len()
+                && (batch_end - cursor) < MMPROJ_PARALLEL_BATCH_MAX_TENSORS
+            {
+                let next_bytes = plan.tensors[batch_end].nbytes;
+                if batch_bytes.saturating_add(next_bytes) > MMPROJ_PARALLEL_BATCH_MAX_BYTES {
+                    break;
+                }
+                batch_bytes = batch_bytes.saturating_add(next_bytes);
+                batch_end += 1;
+            }
         }
+        let batch = &plan.tensors[cursor..batch_end];
+        cursor = batch_end;
 
-        encode_tensor_into(ck, &plan.component_name, spec, lora, &mut staging_bytes)?;
-        if staging_bytes.len() as u64 != spec.nbytes {
-            return Err(MmprojError::Metadata(format!(
-                "encoded `{}` byte length {} does not match planned {}",
-                spec.gguf_name,
-                staging_bytes.len(),
-                spec.nbytes
-            )));
-        }
+        if batch.len() == 1 || max_threads <= 1 {
+            for spec in batch {
+                encode_tensor_into(
+                    ck,
+                    &plan.component_name,
+                    spec,
+                    lora,
+                    max_threads > 1,
+                    &mut staging_bytes,
+                )?;
+                write_encoded_mmproj_tensor(
+                    &mut writer,
+                    spec,
+                    &staging_bytes,
+                    &pad_zeros,
+                    &mut written_data,
+                )?;
+            }
+        } else {
+            let workers = max_threads.min(batch.len());
+            let next_idx = AtomicUsize::new(0);
+            let component_name = plan.component_name.as_str();
+            let mut per_worker: Vec<Vec<(usize, Result<Vec<u8>>)>> =
+                (0..workers).map(|_| Vec::new()).collect();
 
-        writer
-            .write_all(&staging_bytes)
-            .map_err(|e| MmprojError::Io(format!("write tensor `{}`: {e}", spec.gguf_name)))?;
-        written_data = written_data
-            .checked_add(spec.nbytes)
-            .ok_or_else(|| MmprojError::Io("written byte counter overflow".into()))?;
+            std::thread::scope(|scope| {
+                for out_vec in &mut per_worker {
+                    let next_ref = &next_idx;
+                    scope.spawn(move || {
+                        loop {
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= batch.len() {
+                                break;
+                            }
+                            let spec = &batch[idx];
+                            let cap = usize::try_from(spec.nbytes).unwrap_or(0);
+                            let mut buf = Vec::with_capacity(cap);
+                            let res = encode_tensor_into(
+                                ck,
+                                component_name,
+                                spec,
+                                lora,
+                                false,
+                                &mut buf,
+                            )
+                            .map(|()| buf);
+                            out_vec.push((idx, res));
+                        }
+                    });
+                }
+            });
 
-        let aligned_end = written_data.next_multiple_of(GGUF_DEFAULT_ALIGNMENT);
-        let pad_len = (aligned_end - written_data) as usize;
-        if pad_len > 0 {
-            writer
-                .write_all(&pad_zeros[..pad_len])
-                .map_err(|e| MmprojError::Io(format!("write alignment padding: {e}")))?;
-            written_data = aligned_end;
+            let mut ordered: Vec<Option<Result<Vec<u8>>>> =
+                (0..batch.len()).map(|_| None).collect();
+            for worker_results in per_worker {
+                for (idx, res) in worker_results {
+                    ordered[idx] = Some(res);
+                }
+            }
+
+            for (spec, slot) in batch.iter().zip(ordered.into_iter()) {
+                let encoded = slot.ok_or_else(|| {
+                    MmprojError::Io(format!(
+                        "internal error: missing encoded batch result for `{}`",
+                        spec.gguf_name
+                    ))
+                })??;
+                write_encoded_mmproj_tensor(
+                    &mut writer,
+                    spec,
+                    &encoded,
+                    &pad_zeros,
+                    &mut written_data,
+                )?;
+            }
         }
     }
 
@@ -2583,6 +2714,7 @@ fn encode_tensor_into(
     component_name: &str,
     spec: &MmprojTensorSpec,
     lora: Option<&crate::lora::LoraOverlay>,
+    allow_lora_parallel: bool,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let tensor = ck.tensor(component_name, &spec.source_key)?;
@@ -2660,7 +2792,12 @@ fn encode_tensor_into(
     apply_optional_scale(ck, component_name, spec, &tensor.shape, &mut floats)?;
     if let Some(overlay) = lora {
         overlay
-            .apply_delta_f32(&spec.source_key, &tensor.shape, &mut floats)
+            .apply_delta_f32_with_parallelism(
+                &spec.source_key,
+                &tensor.shape,
+                &mut floats,
+                allow_lora_parallel,
+            )
             .map_err(|e| {
                 MmprojError::Metadata(format!(
                     "bake vision LoRA `{}` -> `{}`: {e}",
@@ -4366,6 +4503,122 @@ mod tests {
         assert!(
             err.to_string().contains("out of bounds"),
             "unexpected oob error: {err}"
+        );
+    }
+
+    #[test]
+    fn parallel_mmproj_synthesis_with_lora_is_byte_identical_to_sequential() {
+        // 4 vision blocks + 2 deepstack mergers => > 32 tensors (spans multiple parallel batches).
+        let (_dir, ck) =
+            make_qwen3vl_fixture("Qwen3VLForConditionalGeneration", 4, &[1, 3], false);
+        let plan = build_mmproj_plan(&ck, Some("text_encoder")).expect("plan");
+        assert!(
+            plan.tensors.len() > MMPROJ_PARALLEL_BATCH_MAX_TENSORS,
+            "fixture must exceed one parallel batch (got {} tensors)",
+            plan.tensors.len()
+        );
+
+        let lora_dir = tempfile::tempdir().unwrap();
+        let lora_store = Store::open(lora_dir.path()).unwrap();
+        let mut lcb = ChunkBuilder::new();
+        for blk in 0..4 {
+            let a_qkv: Vec<f32> = (0..(2 * 4)).map(|i| ((i + blk) as f32) * 0.125).collect();
+            let b_qkv: Vec<f32> = (0..(12 * 2)).map(|i| ((i + blk * 3) as f32) * 0.0625).collect();
+            lcb.push_f32(
+                &format!("base_model.model.model.visual.blocks.{blk}.attn.qkv.lora_A.weight"),
+                vec![2, 4],
+                &a_qkv,
+            );
+            lcb.push_f32(
+                &format!("base_model.model.model.visual.blocks.{blk}.attn.qkv.lora_B.weight"),
+                vec![12, 2],
+                &b_qkv,
+            );
+            let a_proj: Vec<f32> = (0..(2 * 4)).map(|i| -((i + blk) as f32) * 0.05).collect();
+            let b_proj: Vec<f32> = (0..(4 * 2)).map(|i| ((i + blk) as f32) * 0.1).collect();
+            lcb.push_f32(
+                &format!("base_model.model.model.visual.blocks.{blk}.attn.proj.lora_A.weight"),
+                vec![2, 4],
+                &a_proj,
+            );
+            lcb.push_f32(
+                &format!("base_model.model.model.visual.blocks.{blk}.attn.proj.lora_B.weight"),
+                vec![4, 2],
+                &b_proj,
+            );
+        }
+        let lora_chunk = lora_store.put_bytes(&lcb.buf).unwrap();
+        let mut lcfg = Config::new();
+        lcfg.insert("peft_type".into(), serde_json::json!("LORA"));
+        lcfg.insert("r".into(), serde_json::json!(2));
+        lcfg.insert("lora_alpha".into(), serde_json::json!(1.0));
+        let lora_header = Header::new(
+            vec![lora_chunk],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::default(),
+                config: lcfg,
+                tensors: lcb.tensors,
+                assets: BTreeMap::new(),
+                config_file: Some("adapter_config.json".into()),
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let lora_ref = lora_store
+            .put_bytes(&lora_header.to_cbor().unwrap())
+            .unwrap();
+        let lora_ck = lora_store.checkpoint(&lora_ref).unwrap();
+        let overlay = crate::lora::LoraOverlay::from_checkpoints(vec![(lora_ck, None)]).unwrap();
+
+        let header_bytes = encode_mmproj_header(&plan).expect("header");
+        let expected_total_len = (header_bytes.len() as u64) + plan.total_data_bytes;
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let seq_dest = out_dir.path().join("seq.gguf");
+        let par_dest = out_dir.path().join("par.gguf");
+
+        write_mmproj_atomic_with_threads(
+            &ck,
+            &plan,
+            Some(&overlay),
+            &header_bytes,
+            &seq_dest,
+            expected_total_len,
+            1,
+        )
+        .expect("sequential write");
+        write_mmproj_atomic_with_threads(
+            &ck,
+            &plan,
+            Some(&overlay),
+            &header_bytes,
+            &par_dest,
+            expected_total_len,
+            8,
+        )
+        .expect("parallel write");
+
+        let seq_bytes = fs::read(&seq_dest).unwrap();
+        let par_bytes = fs::read(&par_dest).unwrap();
+        assert_eq!(
+            par_bytes, seq_bytes,
+            "parallel batched mmproj synthesis must produce byte-for-byte identical .gguf output"
+        );
+
+        let cache_root = tempfile::tempdir().unwrap();
+        let cached = ensure_cached_mmproj_with_lora(
+            &ck,
+            Some("text_encoder"),
+            Some(&overlay),
+            cache_root.path(),
+        )
+        .expect("cached synthesis");
+        let cached_bytes = fs::read(&cached.path).unwrap();
+        assert_eq!(
+            cached_bytes, seq_bytes,
+            "ensure_cached_mmproj_with_lora must match sequential synthesis byte-for-byte"
         );
     }
 }

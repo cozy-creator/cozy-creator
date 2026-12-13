@@ -155,13 +155,17 @@ fn resize_bicubic_rgb8(image: &RgbImage, dst_w: usize, dst_h: usize) -> Result<R
     if image.width == dst_w && image.height == dst_h {
         return Ok(image.clone());
     }
-    let src_f32: Vec<f32> = image.data.iter().map(|&b| f32::from(b)).collect();
+    let src_f32: Vec<f32> = image
+        .data
+        .iter()
+        .map(|&b| f32::from(b) * (1.0 / 255.0))
+        .collect();
     let dst_f32 =
         resize_bicubic_interleaved_f32(&src_f32, image.width, image.height, dst_w, dst_h, 3)
             .map_err(|e| Error::Media(format!("bicubic resize: {e}")))?;
     let data: Vec<u8> = dst_f32
         .into_iter()
-        .map(|v| v.clamp(0.0, 255.0).round_ties_even() as u8)
+        .map(|v| (v * 255.0).clamp(0.0, 255.0).round_ties_even() as u8)
         .collect();
     RgbImage::new(dst_w, dst_h, data).map_err(|e| Error::Media(e.to_string()))
 }

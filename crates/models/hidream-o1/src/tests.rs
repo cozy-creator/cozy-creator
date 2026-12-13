@@ -350,8 +350,8 @@ fn layout_sizing_boxes_and_mrope_index_match_upstream() {
     assert_eq!(laid.references.len(), 7); // 6 framed refs + 1 layout canvas
     let canvas = laid.references.last().unwrap();
     assert!(
-        canvas.data.iter().any(|&b| b > 0),
-        "layout canvas must contain drawn colored boxes"
+        canvas.data.iter().any(|&b| b > 150),
+        "layout canvas must contain bright drawn colored boxes (not clamped near-black)"
     );
     assert!(canvas_box([0.5, 0.5, 0.5, 0.5], 256, 256).is_none());
 
@@ -532,4 +532,30 @@ fn tiny_synthetic_end_to_end_t2i_edit_and_layout_boxes_cpu() {
 
     // Suppress unused BTreeSet warning if not used elsewhere
     let _: BTreeSet<usize> = BTreeSet::new();
+}
+
+#[test]
+fn area_resize_preserves_bright_constant_rgb_values() {
+    // Regression test for bicubic resize normalization: `resize_bicubic_interleaved_f32` expects
+    // `[0.0, 1.0]` normalized floats and clamps output to `[0.0, 1.0]`; passing unnormalized
+    // `0..=255` floats collapsed every bright pixel to `RGB(1, 1, 1)`.
+    let expected = [200u8, 120u8, 40u8];
+    let mut data = Vec::with_capacity(64 * 64 * 3);
+    for _ in 0..(64 * 64) {
+        data.extend_from_slice(&expected);
+    }
+    let src = RgbImage::new(64, 64, data).unwrap();
+    let resized = crate::area_resize(&src, 128.0, 32).unwrap();
+    assert_eq!((resized.width, resized.height), (128, 128));
+    for (px_idx, px) in resized.data.chunks_exact(3).enumerate() {
+        for c in 0..3 {
+            let diff = i16::from(px[c]) - i16::from(expected[c]);
+            assert!(
+                diff.abs() <= 1,
+                "pixel {px_idx} channel {c} drifted: got {}, expected {} (±1)",
+                px[c],
+                expected[c]
+            );
+        }
+    }
 }

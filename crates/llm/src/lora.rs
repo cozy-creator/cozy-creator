@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use serde_json::Value;
-use tensorfs::format::{Component, Dtype};
+use tensorfs::format::{Body, Component, Dtype};
 use tensorfs::sha256::{Sha256, hex as sha256_hex};
 use tensorfs::store::{Checkpoint, component_weights_fingerprint};
 
@@ -475,20 +475,102 @@ impl LoraOverlay {
         h.update(self.weights_fingerprint.as_bytes());
         sha256_hex(&h.finish())
     }
+}
 
-    /// Bake all matching LoRA deltas into row-major FP32 `weights` of shape `[out_dim, in_dim]`.
+/// Preloaded FP32 LoRA factor pairs `(B [rows, rank], A [rank, cols], rank, scale)` for a
+/// single base weight matrix, ready to be applied across either the full matrix or arbitrary
+/// row strips without re-reading or re-decoding LoRA tensors.
+#[derive(Clone, Debug)]
+pub(crate) struct LoadedLoraFactors {
+    rows: usize,
+    cols: usize,
+    entries: Vec<LoadedLoraFactor>,
+}
+
+#[derive(Clone, Debug)]
+struct LoadedLoraFactor {
+    b: Vec<f32>,
+    a: Vec<f32>,
+    rank: usize,
+    scale: f32,
+}
+
+impl LoadedLoraFactors {
+    /// Bake all loaded LoRA factor pairs into row strip `row_start .. row_start + strip_rows` of
+    /// row-major FP32 `w_strip` (`len == strip_rows * cols`).
+    pub(crate) fn apply_row_range(
+        &self,
+        row_start: usize,
+        strip_rows: usize,
+        w_strip: &mut [f32],
+        allow_parallel: bool,
+    ) {
+        debug_assert!(row_start.saturating_add(strip_rows) <= self.rows);
+        debug_assert_eq!(w_strip.len(), strip_rows.saturating_mul(self.cols));
+        if strip_rows == 0 || self.cols == 0 {
+            return;
+        }
+        for factor in &self.entries {
+            let b_start = row_start * factor.rank;
+            let b_end = (row_start + strip_rows) * factor.rank;
+            add_scaled_low_rank_f32(
+                w_strip,
+                &factor.b[b_start..b_end],
+                &factor.a,
+                strip_rows,
+                self.cols,
+                factor.rank,
+                factor.scale,
+                allow_parallel,
+            );
+        }
+    }
+}
+
+/// Read `(lora_A, lora_B)` raw bytes in a single batched `read_targets_host` call when both are
+/// plain `Body::Data` tensors, falling back to individual `ck.read` calls for encoded factors.
+fn read_lora_pair_raw(
+    ck: &Checkpoint,
+    comp_name: &str,
+    a_key: &str,
+    a_tensor: &tensorfs::format::Tensor,
+    b_key: &str,
+    b_tensor: &tensorfs::format::Tensor,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    if let (Body::Data(a_loc), Body::Data(b_loc)) = (&a_tensor.body, &b_tensor.body)
+        && let (Ok(a_len), Ok(b_len)) = (usize::try_from(a_loc.length), usize::try_from(b_loc.length))
+    {
+        let mut a_raw = vec![0u8; a_len];
+        let mut b_raw = vec![0u8; b_len];
+        ck.read_targets_host(&mut [
+            (a_loc, a_raw.as_mut_slice()),
+            (b_loc, b_raw.as_mut_slice()),
+        ])
+        .map_err(|e| wrap_lora_store_err(ck, comp_name, a_key, e))?;
+        return Ok((a_raw, b_raw));
+    }
+
+    let a_raw = ck
+        .read(comp_name, a_key)
+        .map_err(|e| wrap_lora_store_err(ck, comp_name, a_key, e))?;
+    let b_raw = ck
+        .read(comp_name, b_key)
+        .map_err(|e| wrap_lora_store_err(ck, comp_name, b_key, e))?;
+    Ok((a_raw, b_raw))
+}
+
+impl LoraOverlay {
+    /// Validate shapes and preload all matching FP32 `(lora_A, lora_B)` pairs for `source_key`.
     ///
-    /// Returns `Ok(true)` if at least one LoRA delta was applied, or `Ok(false)` if `source_key`
-    /// is not adapted by this overlay.
-    pub fn apply_delta_f32(
+    /// Returns `Ok(None)` when `source_key` is not adapted by this overlay.
+    pub(crate) fn load_factors_for_tensor(
         &self,
         source_key: &str,
         base_shape: &[u64],
-        weights: &mut [f32],
-    ) -> Result<bool> {
+    ) -> Result<Option<LoadedLoraFactors>> {
         let norm = normalize_lora_module_key(source_key);
         let Some(entries) = self.modules.get(&norm) else {
-            return Ok(false);
+            return Ok(None);
         };
         if base_shape.len() != 2 {
             return Err(LoraError::ShapeMismatch {
@@ -503,16 +585,11 @@ impl LoraOverlay {
         let cols = usize::try_from(base_shape[1]).map_err(|_| {
             LoraError::Metadata(format!("base cols overflow for `{source_key}`"))
         })?;
-        let expected_elems = rows.checked_mul(cols).ok_or_else(|| {
+        let _ = rows.checked_mul(cols).ok_or_else(|| {
             LoraError::Metadata(format!("base numel overflow for `{source_key}`"))
         })?;
-        if weights.len() != expected_elems {
-            return Err(LoraError::Metadata(format!(
-                "base buffer length {} != expected {expected_elems} for `{source_key}`",
-                weights.len()
-            )));
-        }
 
+        let mut loaded = Vec::with_capacity(entries.len());
         for entry in entries {
             if entry.out_dim != rows || entry.in_dim != cols {
                 return Err(LoraError::ShapeMismatch {
@@ -537,12 +614,8 @@ impl LoraOverlay {
                     entry.b_key
                 ))
             })?;
-            let a_raw = ck
-                .read(comp_name, &entry.a_key)
-                .map_err(|e| wrap_lora_store_err(ck, comp_name, &entry.a_key, e))?;
-            let b_raw = ck
-                .read(comp_name, &entry.b_key)
-                .map_err(|e| wrap_lora_store_err(ck, comp_name, &entry.b_key, e))?;
+            let (a_raw, b_raw) =
+                read_lora_pair_raw(ck, comp_name, &entry.a_key, a_tensor, &entry.b_key, b_tensor)?;
             let a_f32 = decode_f32_bytes(&a_tensor.dtype, &a_raw, &entry.a_key)?;
             let b_f32 = decode_f32_bytes(&b_tensor.dtype, &b_raw, &entry.b_key)?;
             let expected_a = entry.rank.checked_mul(cols).ok_or_else(|| {
@@ -568,23 +641,243 @@ impl LoraOverlay {
                 )));
             }
 
-            add_scaled_low_rank_f32(
-                weights,
-                &b_f32,
-                &a_f32,
-                rows,
-                cols,
-                entry.rank,
-                entry.scale,
-            );
+            loaded.push(LoadedLoraFactor {
+                b: b_f32,
+                a: a_f32,
+                rank: entry.rank,
+                scale: entry.scale,
+            });
         }
 
+        Ok(Some(LoadedLoraFactors {
+            rows,
+            cols,
+            entries: loaded,
+        }))
+    }
+
+    /// Bake all matching LoRA deltas into row-major FP32 `weights` of shape `[out_dim, in_dim]`,
+    /// optionally spawning worker threads across row blocks when `allow_parallel` is `true`.
+    pub(crate) fn apply_delta_f32_with_parallelism(
+        &self,
+        source_key: &str,
+        base_shape: &[u64],
+        weights: &mut [f32],
+        allow_parallel: bool,
+    ) -> Result<bool> {
+        let Some(factors) = self.load_factors_for_tensor(source_key, base_shape)? else {
+            return Ok(false);
+        };
+        let expected_elems = factors.rows.checked_mul(factors.cols).ok_or_else(|| {
+            LoraError::Metadata(format!("base numel overflow for `{source_key}`"))
+        })?;
+        if weights.len() != expected_elems {
+            return Err(LoraError::Metadata(format!(
+                "base buffer length {} != expected {expected_elems} for `{source_key}`",
+                weights.len()
+            )));
+        }
+        factors.apply_row_range(0, factors.rows, weights, allow_parallel);
         Ok(true)
     }
 }
 
+impl LoraOverlay {
+    /// Bake all matching LoRA deltas into row-major FP32 `weights` of shape `[out_dim, in_dim]`.
+    ///
+    /// Returns `Ok(true)` if at least one LoRA delta was applied, or `Ok(false)` if `source_key`
+    /// is not adapted by this overlay.
+    pub fn apply_delta_f32(
+        &self,
+        source_key: &str,
+        base_shape: &[u64],
+        weights: &mut [f32],
+    ) -> Result<bool> {
+        self.apply_delta_f32_with_parallelism(source_key, base_shape, weights, true)
+    }
+}
+
+const LORA_TILE_MR: usize = 4;
+const LORA_TILE_KC: usize = 32;
+const LORA_TILE_NC: usize = 128;
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn microkernel_4x128(
+    w0: &mut [f32; LORA_TILE_NC],
+    w1: &mut [f32; LORA_TILE_NC],
+    w2: &mut [f32; LORA_TILE_NC],
+    w3: &mut [f32; LORA_TILE_NC],
+    b0: &[f32],
+    b1: &[f32],
+    b2: &[f32],
+    b3: &[f32],
+    a_block: &[[f32; LORA_TILE_NC]],
+    scale: f32,
+) {
+    let mut acc0 = *w0;
+    let mut acc1 = *w1;
+    let mut acc2 = *w2;
+    let mut acc3 = *w3;
+    for (((&bv0, &bv1), (&bv2, &bv3)), a_row) in b0
+        .iter()
+        .zip(b1.iter())
+        .zip(b2.iter().zip(b3.iter()))
+        .zip(a_block.iter())
+    {
+        let s0 = scale * bv0;
+        let s1 = scale * bv1;
+        let s2 = scale * bv2;
+        let s3 = scale * bv3;
+        if s0 == 0.0 && s1 == 0.0 && s2 == 0.0 && s3 == 0.0 {
+            continue;
+        }
+        for i in 0..LORA_TILE_NC {
+            let av = a_row[i];
+            acc0[i] += s0 * av;
+            acc1[i] += s1 * av;
+            acc2[i] += s2 * av;
+            acc3[i] += s3 * av;
+        }
+    }
+    *w0 = acc0;
+    *w1 = acc1;
+    *w2 = acc2;
+    *w3 = acc3;
+}
+
+#[inline]
+fn microkernel_1x128(
+    w0: &mut [f32; LORA_TILE_NC],
+    b0: &[f32],
+    a_block: &[[f32; LORA_TILE_NC]],
+    scale: f32,
+) {
+    let mut acc0 = *w0;
+    for (&bv0, a_row) in b0.iter().zip(a_block.iter()) {
+        let s0 = scale * bv0;
+        if s0 == 0.0 {
+            continue;
+        }
+        for i in 0..LORA_TILE_NC {
+            acc0[i] += s0 * a_row[i];
+        }
+    }
+    *w0 = acc0;
+}
+
+/// Apply `W_chunk += scale * (B_chunk @ A)` for a contiguous row slice of `W` (`chunk_rows × cols`)
+/// and `B` (`chunk_rows × rank`) using L1/L2 cache blocking (`KC=32`, `NC=128`) and 4-row register
+/// tiling (`MR=4`) with zero heap allocations.
+fn add_scaled_low_rank_chunk_f32(
+    w_chunk: &mut [f32],
+    b_chunk: &[f32],
+    a: &[f32],
+    cols: usize,
+    rank: usize,
+    scale: f32,
+) {
+    if w_chunk.is_empty() || cols == 0 || rank == 0 || scale == 0.0 {
+        return;
+    }
+
+    // Stack-allocated L1-resident contiguous tile of `A[k0..k1, c0..c1]` (16 KiB).
+    // Packing once per `(k0, c0)` block eliminates power-of-2 L1 set conflicts (e.g. `cols=4096`)
+    // and gives LLVM fixed-width `[f32; 128]` loops with zero inner bounds checks.
+    let mut a_tile = [[0.0f32; LORA_TILE_NC]; LORA_TILE_KC];
+
+    for k0 in (0..rank).step_by(LORA_TILE_KC) {
+        let k1 = (k0 + LORA_TILE_KC).min(rank);
+        let k_len = k1 - k0;
+
+        for c0 in (0..cols).step_by(LORA_TILE_NC) {
+            let c1 = (c0 + LORA_TILE_NC).min(cols);
+            let c_len = c1 - c0;
+
+            for kk in 0..k_len {
+                let src_row = &a[(k0 + kk) * cols + c0..(k0 + kk) * cols + c1];
+                let dst_row = &mut a_tile[kk];
+                dst_row[..c_len].copy_from_slice(src_row);
+                if c_len < LORA_TILE_NC {
+                    dst_row[c_len..].fill(0.0);
+                }
+            }
+            let a_block = &a_tile[..k_len];
+
+            let mut w_groups = w_chunk.chunks_exact_mut(LORA_TILE_MR * cols);
+            let mut b_groups = b_chunk.chunks_exact(LORA_TILE_MR * rank);
+
+            if c_len == LORA_TILE_NC {
+                for (w_grp, b_grp) in (&mut w_groups).zip(&mut b_groups) {
+                    let (r0, rest) = w_grp.split_at_mut(cols);
+                    let (r1, rest) = rest.split_at_mut(cols);
+                    let (r2, r3) = rest.split_at_mut(cols);
+                    let b0 = &b_grp[k0..k1];
+                    let b1 = &b_grp[rank + k0..rank + k1];
+                    let b2 = &b_grp[2 * rank + k0..2 * rank + k1];
+                    let b3 = &b_grp[3 * rank + k0..3 * rank + k1];
+
+                    let w0: &mut [f32; LORA_TILE_NC] = (&mut r0[c0..c1]).try_into().unwrap();
+                    let w1: &mut [f32; LORA_TILE_NC] = (&mut r1[c0..c1]).try_into().unwrap();
+                    let w2: &mut [f32; LORA_TILE_NC] = (&mut r2[c0..c1]).try_into().unwrap();
+                    let w3: &mut [f32; LORA_TILE_NC] = (&mut r3[c0..c1]).try_into().unwrap();
+                    microkernel_4x128(w0, w1, w2, w3, b0, b1, b2, b3, a_block, scale);
+                }
+
+                for (w_row, b_row) in w_groups
+                    .into_remainder()
+                    .chunks_exact_mut(cols)
+                    .zip(b_groups.remainder().chunks_exact(rank))
+                {
+                    let w0: &mut [f32; LORA_TILE_NC] = (&mut w_row[c0..c1]).try_into().unwrap();
+                    microkernel_1x128(w0, &b_row[k0..k1], a_block, scale);
+                }
+            } else {
+                for (w_grp, b_grp) in (&mut w_groups).zip(&mut b_groups) {
+                    let (r0, rest) = w_grp.split_at_mut(cols);
+                    let (r1, rest) = rest.split_at_mut(cols);
+                    let (r2, r3) = rest.split_at_mut(cols);
+                    let b0 = &b_grp[k0..k1];
+                    let b1 = &b_grp[rank + k0..rank + k1];
+                    let b2 = &b_grp[2 * rank + k0..2 * rank + k1];
+                    let b3 = &b_grp[3 * rank + k0..3 * rank + k1];
+
+                    let mut acc0 = [0.0f32; LORA_TILE_NC];
+                    let mut acc1 = [0.0f32; LORA_TILE_NC];
+                    let mut acc2 = [0.0f32; LORA_TILE_NC];
+                    let mut acc3 = [0.0f32; LORA_TILE_NC];
+                    acc0[..c_len].copy_from_slice(&r0[c0..c1]);
+                    acc1[..c_len].copy_from_slice(&r1[c0..c1]);
+                    acc2[..c_len].copy_from_slice(&r2[c0..c1]);
+                    acc3[..c_len].copy_from_slice(&r3[c0..c1]);
+                    microkernel_4x128(
+                        &mut acc0, &mut acc1, &mut acc2, &mut acc3, b0, b1, b2, b3, a_block, scale,
+                    );
+                    r0[c0..c1].copy_from_slice(&acc0[..c_len]);
+                    r1[c0..c1].copy_from_slice(&acc1[..c_len]);
+                    r2[c0..c1].copy_from_slice(&acc2[..c_len]);
+                    r3[c0..c1].copy_from_slice(&acc3[..c_len]);
+                }
+
+                for (w_row, b_row) in w_groups
+                    .into_remainder()
+                    .chunks_exact_mut(cols)
+                    .zip(b_groups.remainder().chunks_exact(rank))
+                {
+                    let mut acc0 = [0.0f32; LORA_TILE_NC];
+                    acc0[..c_len].copy_from_slice(&w_row[c0..c1]);
+                    microkernel_1x128(&mut acc0, &b_row[k0..k1], a_block, scale);
+                    w_row[c0..c1].copy_from_slice(&acc0[..c_len]);
+                }
+            }
+        }
+    }
+}
+
 /// Compute `W += scale * (B @ A)` where `W` is `[rows, cols]`, `B` is `[rows, rank]`,
-/// and `A` is `[rank, cols]`, parallelized across output rows.
+/// and `A` is `[rank, cols]`, using L1/L2 cache blocking + 4-row register tiling and optional
+/// multi-threading across row blocks (`allow_parallel = false` for strip callers).
+#[allow(clippy::too_many_arguments)]
 fn add_scaled_low_rank_f32(
     w: &mut [f32],
     b: &[f32],
@@ -593,39 +886,26 @@ fn add_scaled_low_rank_f32(
     cols: usize,
     rank: usize,
     scale: f32,
+    allow_parallel: bool,
 ) {
-    let flops = rows
-        .saturating_mul(cols)
-        .saturating_mul(rank);
+    if rows == 0 || cols == 0 || rank == 0 || scale == 0.0 {
+        return;
+    }
+    let flops = rows.saturating_mul(cols).saturating_mul(rank);
     let max_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
         .min(32);
-    let threads = if flops >= 2_000_000 {
+    let threads = if allow_parallel && flops >= 2_000_000 {
         max_threads.min(rows).max(1)
     } else {
         1
     };
 
-    let apply_chunk = |w_chunk: &mut [f32], b_chunk: &[f32]| {
-        for (w_row, b_row) in w_chunk.chunks_exact_mut(cols).zip(b_chunk.chunks_exact(rank)) {
-            for (j, &b_val) in b_row.iter().enumerate() {
-                let s_b = scale * b_val;
-                if s_b == 0.0 {
-                    continue;
-                }
-                let a_row = &a[j * cols..(j + 1) * cols];
-                for (dst, &a_val) in w_row.iter_mut().zip(a_row.iter()) {
-                    *dst += s_b * a_val;
-                }
-            }
-        }
-    };
-
     if threads <= 1 {
-        apply_chunk(w, b);
+        add_scaled_low_rank_chunk_f32(w, b, a, cols, rank, scale);
     } else {
-        let rows_per_thread = rows.div_ceil(threads);
+        let rows_per_thread = rows.div_ceil(threads).next_multiple_of(LORA_TILE_MR);
         std::thread::scope(|s| {
             let mut w_rem = w;
             let mut b_rem = b;
@@ -635,7 +915,7 @@ fn add_scaled_low_rank_f32(
                 let (b_head, b_tail) = b_rem.split_at(take_rows * rank);
                 w_rem = w_tail;
                 b_rem = b_tail;
-                s.spawn(move || apply_chunk(w_head, b_head));
+                s.spawn(move || add_scaled_low_rank_chunk_f32(w_head, b_head, a, cols, rank, scale));
             }
         });
     }
@@ -852,5 +1132,79 @@ mod tests {
             LoraOverlay::from_checkpoints(vec![(ck_zero, None)]),
             Err(LoraError::Metadata(_))
         ));
+    }
+
+    #[test]
+    fn blocked_add_scaled_low_rank_matches_naive_across_shapes_and_parallelism() {
+        fn naive_add_scaled_low_rank(
+            w: &mut [f32],
+            b: &[f32],
+            a: &[f32],
+            rows: usize,
+            cols: usize,
+            rank: usize,
+            scale: f32,
+        ) {
+            for r in 0..rows {
+                for k in 0..rank {
+                    let s_b = scale * b[r * rank + k];
+                    for c in 0..cols {
+                        w[r * cols + c] += s_b * a[k * cols + c];
+                    }
+                }
+            }
+        }
+
+        // Deterministic pseudo-random generator (LCG) with mixed signs & zeros.
+        let fill_vals = |n: usize, seed: u64| -> Vec<f32> {
+            let mut s = seed;
+            (0..n)
+                .map(|i| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    if i % 19 == 0 {
+                        0.0
+                    } else {
+                        let bits = ((s >> 33) as i32) as f32 / (i32::MAX as f32);
+                        bits * 0.5
+                    }
+                })
+                .collect()
+        };
+
+        let cases = [
+            // Non-multiple of MR=4, KC=32, NC=128 (prompt requirement)
+            (13usize, 263usize, 37usize, 0.25f32),
+            // Large multi-threaded power-of-two case (exercises L1 set conflict packing + threads)
+            (256, 1024, 64, 0.125),
+            // Small tail shapes (< MR, < NC, < KC)
+            (1, 3, 1, 1.5),
+            (3, 129, 33, -0.75),
+            (5, 128, 32, 0.5),
+        ];
+
+        for &(rows, cols, rank, scale) in &cases {
+            let base = fill_vals(rows * cols, 0x1234_5678 + (rows as u64) * 31);
+            let b = fill_vals(rows * rank, 0x9abc_def0 + (rank as u64) * 17);
+            let a = fill_vals(rank * cols, 0xfedc_ba98 + (cols as u64) * 13);
+
+            let mut expected = base.clone();
+            naive_add_scaled_low_rank(&mut expected, &b, &a, rows, cols, rank, scale);
+
+            for allow_parallel in [false, true] {
+                let mut got = base.clone();
+                add_scaled_low_rank_f32(&mut got, &b, &a, rows, cols, rank, scale, allow_parallel);
+                let mut max_diff = 0.0f32;
+                for (&g, &e) in got.iter().zip(expected.iter()) {
+                    let diff = (g - e).abs();
+                    if diff > max_diff {
+                        max_diff = diff;
+                    }
+                }
+                assert!(
+                    max_diff <= 1e-5,
+                    "shape=({rows},{cols},r={rank}) allow_parallel={allow_parallel}: max_diff={max_diff} > 1e-5"
+                );
+            }
+        }
     }
 }
