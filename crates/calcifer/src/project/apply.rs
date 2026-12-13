@@ -196,6 +196,8 @@ struct Planning<'a> {
     kept: Vec<Said>,
     /// What reads the presets of the tool whose block is being checked (`values::reads_of`).
     reads: values::Reads,
+    /// Name of the node currently being checked in `checked_block`, so `<edit:self.N>` resolves to `<edit:node.N>`.
+    node_name: String,
     /// First canonical `<edit:...>` target seen across the current node's prompt fields (`(canonical_key, written)`).
     edit_target: Option<(String, String)>,
 }
@@ -552,6 +554,7 @@ impl Planning<'_> {
         let tags = self.lock.reserved.get(&format::plain_tool(id, self.folder)).cloned().unwrap_or_default();
         let slots = node::model_slots(tool);
         self.reads = values::reads_of(id);
+        self.node_name = name.to_owned();
         self.edit_target = None;
         let mut checked = Map::new();
         for (key, value) in block {
@@ -690,7 +693,12 @@ impl Planning<'_> {
     fn mention(&mut self, path: &str, mention: &str, tags: &[String], prompt: bool) {
         let Some(read) = graph::mention(mention) else { return };
         if read.edit && prompt {
-            let canonical = read.spelled(&name_key(read.name));
+            let resolved = if name_key(read.name) == graph::SELF && read.version.is_some() && !self.node_name.is_empty() {
+                name_key(&self.node_name)
+            } else {
+                name_key(read.name)
+            };
+            let canonical = read.spelled(&resolved);
             match &self.edit_target {
                 None => self.edit_target = Some((canonical, mention.to_owned())),
                 Some((first_key, first_written)) if *first_key != canonical => {
@@ -1084,7 +1092,7 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
         }
     }
     let names = written.boxes.iter().map(|held| name_key(&held.name)).chain(asked.nodes.keys().map(|name| name_key(name))).collect();
-    let mut planning = Planning { folder, lock: &lock, written: &written, document: &document, tools: &tools, bases: &bases, names, fields: &fields, force: asked.force_conflicts, told, changes: vec![], conflicts: vec![], kept: vec![], reads: values::reads_of(""), edit_target: None };
+    let mut planning = Planning { folder, lock: &lock, written: &written, document: &document, tools: &tools, bases: &bases, names, fields: &fields, force: asked.force_conflicts, told, changes: vec![], conflicts: vec![], kept: vec![], reads: values::reads_of(""), node_name: String::new(), edit_target: None };
     let planned: Vec<Planned> = wrote.iter().filter_map(|wrote| planning.plan(wrote)).collect();
     let Planning { told, changes, conflicts, kept: stood, .. } = planning;
     let mut answer = Applied {
@@ -1286,6 +1294,7 @@ mod tests {
                 conflicts: vec![],
                 kept: vec![],
                 reads: values::reads_of(""),
+                node_name: String::new(),
                 edit_target: None,
             };
             let checked = planning.checked_block("shot", "test/tool", &tool, &block);
@@ -1301,6 +1310,15 @@ mod tests {
         assert!(ok.is_some());
         assert!(told.errors.is_empty());
         assert!(told.warnings.is_empty());
+
+        // 1b. `<edit:self.1>` and `<edit:shot.1>` on node `shot` resolve to the same canonical edit target
+        let (ok_self, told_self) = run(serde_json::from_value(json!({
+            "summary": "Relight <edit:self.1>",
+            "instructions": "Keep <edit:shot.1> crisp"
+        }))
+        .unwrap());
+        assert!(ok_self.is_some());
+        assert!(told_self.errors.is_empty());
 
         // 2. Two distinct `<edit:...>` targets across prompt fields of one node are rejected
         let (bad, told) = run(serde_json::from_value(json!({

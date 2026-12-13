@@ -441,8 +441,9 @@ export function MentionText({
       return put(closedName, range)
     }
     const open = before.match(/<([^<>\s]*)$/)
+    const editKey = (mention: string) => nameKey(stripEditPrefix(normalizeAngleMention(mention)))
     const existingEdit = mentionsIn(box.current ? read(box.current) : value).find(isEditMention) ?? store.editTargetOf(asset)
-    const existingEditKey = existingEdit ? nameKey(baseOf(existingEdit)) : null
+    const existingEditKey = existingEdit ? editKey(existingEdit) : null
     const options = open
       ? store
           .namesLike(open[1], asset)
@@ -452,7 +453,7 @@ export function MentionText({
             if (!isEditMention(name)) return true
             if (field?.type !== "prompt") return false
             if (kind !== "image" && kind !== "video") return false
-            return !existingEditKey || nameKey(baseOf(name)) === existingEditKey
+            return !existingEditKey || editKey(name) === existingEditKey
           })
           .slice(0, 8)
       : []
@@ -673,7 +674,13 @@ function MentionThumb({ name, asset, unused, pictures, onRange }: { name: string
 
 /** The pictures a text mentions, small, under it, and each video's frames with its in and out. */
 function MentionThumbs({ text, besides, unused, pictures, onRange }: { text: string; besides: string; unused: Unused[]; pictures: boolean; onRange(old: string, now: string): void }) {
-  const mentioned = mentionsIn(text).filter((name) => name !== besides)
+  const seen = new Map<string, string>()
+  for (const name of mentionsIn(text)) {
+    if (name === besides) continue
+    const key = nameKey(stripEditPrefix(name))
+    if (!seen.has(key) || isEditMention(name)) seen.set(key, name)
+  }
+  const mentioned = [...seen.values()]
   if (!mentioned.length) return null
   return (
     <div className="mention-thumbs">

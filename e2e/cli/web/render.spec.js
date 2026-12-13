@@ -648,7 +648,7 @@ test('a picture on its way has the shape it will be in its takes column', async 
     const before = (await project.asset(name))?.versions ?? 0;
     await region.getByRole('button', { name: 'Render', exact: true }).click();
     await expect.poll(async () => (await project.asset(name))?.versions, { message: `${name}'s take`, timeout: 120_000 }).toBe(before + 1);
-    if (edit) expect.soft((await project.asset(name))?.fields?.instructions, 'an edit of its take 1').toContain('<self.1>');
+    if (edit) expect.soft((await project.asset(name))?.fields?.instructions, 'an edit of its take 1').toContain('<edit:self.1>');
     const looks = await page.evaluate(() => window.__tiles);
     expect.soft(looks.length > 0 && looks.every(({ width, height }) => Math.abs(width - height * 16 / 9) <= 1), `${name}'s tile on its way is 16:9: ${JSON.stringify(looks)}`).toBe(true);
     await back(page);

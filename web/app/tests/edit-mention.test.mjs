@@ -172,7 +172,14 @@ test("toolchange.ts goingOn uses `<edit:self.N>` for prompt fields and `<self.N>
   const slotStep = toolchange.goingOn(photo, photo.fields, undefined, slotTool, 1)
   assert.equal(slotStep.row.fields.image, "<self.1>")
 
-  // Existing `<self.1>` in prompt words is not duplicated by `<edit:self.1>`
+  // Existing `<self.1>` or `<edit:self.1>` in prompt words is not duplicated
   const alreadySelf = toolchange.goingOn(photo, { node_kind: "image", instructions: "<self.1> keep crisp" }, undefined, promptTool, 1)
   assert.equal(alreadySelf.row.fields.instructions, "<self.1> keep crisp")
+
+  const alreadyEditSelf = toolchange.goingOn(photo, { node_kind: "image", instructions: "<edit:self.1> keep crisp" }, undefined, promptTool, 1)
+  assert.equal(alreadyEditSelf.row.fields.instructions, "<edit:self.1> keep crisp")
+
+  // Existing `<edit:hero>` in retained prompt words inserts plain `<self.1>` so we never create two edit targets
+  const hasOtherEdit = toolchange.goingOn(photo, { node_kind: "image", instructions: "relight <edit:hero>" }, undefined, promptTool, 1)
+  assert.equal(hasOtherEdit.row.fields.instructions, "<self.1> relight <edit:hero>")
 })

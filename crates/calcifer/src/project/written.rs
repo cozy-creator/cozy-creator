@@ -193,12 +193,18 @@ impl Written {
             (false, None) => moved(fields, to),
             (false, Some(number)) if !said && !held.contains_key(TOOL) => {
                 let plain = format!("<self.{number}>");
-                let own = format!("<edit:self.{number}>");
+                let edit = format!("<edit:self.{number}>");
+                let has_edit = held.values().any(|value| {
+                    super::graph::mentions_in(value)
+                        .iter()
+                        .any(|inner| mention(inner).is_some_and(|read| read.edit))
+                });
+                let own = if has_edit { plain.clone() } else { edit.clone() };
                 match start {
                     Some(Start::Slot(field)) if !held.contains_key(&field) => drop(fields.insert(field, json!(plain))),
                     Some(Start::Prompt(field)) => {
                         let existing = held.get(&field).and_then(Value::as_str);
-                        if existing.is_none_or(|words| !words.contains(&own) && !words.contains(&plain)) {
+                        if existing.is_none_or(|words| !words.contains(&edit) && !words.contains(&plain)) {
                             let next = existing.filter(|words| !words.is_empty()).map_or_else(|| own.clone(), |words| format!("{own} {words}"));
                             fields.insert(field, json!(next));
                         }
@@ -274,7 +280,10 @@ impl Written {
         let at = self.find(from).ok_or_else(|| unknown(from))?;
         // `<from.2>` is a version of it, unless something from before names couldn't end so goes by that.
         let held = self.names();
-        let renamed = |name: &str| mention_moved(name, from, to).filter(|_| name_key(name) == name_key(from) || !held.contains(&name_key(name)));
+        let renamed = |name: &str| {
+            let (_, stripped) = super::graph::strip_edit(name);
+            mention_moved(name, from, to).filter(|_| name_key(stripped) == name_key(from) || !held.contains(&name_key(stripped)))
+        };
         for (_, value) in self.boxes.iter_mut().flat_map(|held| held.fields.iter_mut()).chain(self.head.iter_mut()) {
             mentions_renamed(value, &renamed);
         }
@@ -377,6 +386,12 @@ mod tests {
                     fields: vec![(NODE_KIND.into(), json!("image")), ("instructions".into(), json!("<edit:self.1> keep lighting"))],
                     at: None,
                 },
+                Boxed {
+                    id: "e".into(),
+                    name: "photo_has_other_edit".into(),
+                    fields: vec![(NODE_KIND.into(), json!("image")), ("instructions".into(), json!("relight <edit:hero>"))],
+                    at: None,
+                },
             ],
         };
 
@@ -396,6 +411,10 @@ mod tests {
         written.with_tool("photo_already_edit", "qwen-image-2/image", Some(1), Some(Start::Prompt("instructions".into())), &Words::default(), &mut kept_edit).unwrap();
         assert!(!kept_edit.contains_key("instructions"));
 
+        let mut other_edit = Map::new();
+        written.with_tool("photo_has_other_edit", "qwen-image-2/image", Some(1), Some(Start::Prompt("instructions".into())), &Words::default(), &mut other_edit).unwrap();
+        assert_eq!(other_edit.get("instructions"), Some(&json!("<self.1> relight <edit:hero>")));
+
         let mut slot_fields = Map::new();
         written.with_tool("photo", "upscaler/upscale", Some(1), Some(Start::Slot("image".into())), &Words::default(), &mut slot_fields).unwrap();
         assert_eq!(slot_fields.get("image"), Some(&json!("<self.1>")));
@@ -407,15 +426,19 @@ mod tests {
             head: vec![],
             boxes: vec![
                 Boxed { id: "a".into(), name: "hero".into(), fields: vec![], at: None },
+                Boxed { id: "d".into(), name: "hero.2".into(), fields: vec![], at: None },
                 Boxed {
                     id: "b".into(),
                     name: "shot".into(),
-                    fields: vec![("instructions".into(), json!("Edit <edit:hero.2:0-24> with <hero>"))],
+                    fields: vec![("instructions".into(), json!("Edit <edit:hero.3:0-24> with <hero> and legacy <edit:hero.2>"))],
                     at: None,
                 },
             ],
         };
         written.renamed("hero", "protagonist").unwrap();
-        assert_eq!(written.get("shot").unwrap().get("instructions"), Some(&json!("Edit <edit:protagonist.2:0-24> with <protagonist>")));
+        assert_eq!(
+            written.get("shot").unwrap().get("instructions"),
+            Some(&json!("Edit <edit:protagonist.3:0-24> with <protagonist> and legacy <edit:hero.2>"))
+        );
     }
 }

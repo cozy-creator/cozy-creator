@@ -695,8 +695,9 @@ export class CanvasStore {
       // The box by its exact name first, as Calcifer reads it: `<kyogre.primordial>` is that box, not a take of `kyogre`.
       const read = this.mentionOf(mention, view.name)
       const of = read ? this.views.get(read.name) : undefined
-      if (!of?.asset || of.asset.kind !== "image" || view.asset?.unused?.some((one) => one.mention === mention) || seen.has(mention)) return []
-      seen.add(mention)
+      const seenKey = nameKey(stripEditPrefix(mention))
+      if (!of?.asset || of.asset.kind !== "image" || view.asset?.unused?.some((one) => one.mention === mention) || seen.has(seenKey)) return []
+      seen.add(seenKey)
       const file = read?.number !== undefined ? of.asset.prefixes?.find((held) => held.number === read.number)?.main : selectedOf(of)
       if (file && !file.absent && file.field === "image") return [{ mention, sha256: file.sha256, shape: file.width && file.height ? file.width / file.height : undefined }]
       // Nothing of it yet: its frame, at the shape it will be, and whether it's being made.
@@ -727,11 +728,22 @@ export class CanvasStore {
     const said = this.valueOf(name, field)
     const words = typeof said === "string" ? said : ""
     const number = shownOf(view)?.number
-    const hasEdit = mentionsIn(words).some(isEditMention)
     const hasSelf = /<(?:edit:)?self\.\d+>/i.test(words)
-    const self = slot || (!hasSelf && hasEdit) ? `<${SELF}.${number}>` : `<edit:${SELF}.${number}>`
-    const next = slot ? (!words.trim() || /^\s*<self\.\d+>\s*$/i.test(words) || lead ? self : words)
-      : /^\s*(<(?:edit:)?self\.\d+>\s*)?$/i.test(words) ? `${self} ` : hasSelf ? words.replace(/<(?:edit:)?self\.\d+>/i, self) : lead ? `${self} ${words}` : words
+    const freshSelf = slot || this.editTargetOf(name) != null ? `<${SELF}.${number}>` : `<edit:${SELF}.${number}>`
+    const replaced = words.replace(/<((?:edit:)?)self\.\d+>/gi, (_, prefix: string) => `<${prefix ? "edit:" : ""}${SELF}.${number}>`)
+    const next = slot
+      ? !words.trim() || /^\s*<self\.\d+>\s*$/i.test(words) || lead
+        ? `<${SELF}.${number}>`
+        : words
+      : !words.trim()
+        ? `${freshSelf} `
+        : /^\s*<(?:edit:)?self\.\d+>\s*$/i.test(words)
+          ? `${replaced.trim()} `
+          : hasSelf
+            ? replaced
+            : lead
+              ? `${freshSelf} ${words}`
+              : words
     if (number !== undefined && next !== words) this.setDraft(name, field, next)
     this.focusing = name
     this.patch(name, { hereWords: true })

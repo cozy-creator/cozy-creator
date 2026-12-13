@@ -137,8 +137,8 @@ test('create-tools', { tag: '@engines' }, async ({ page, project, api, cli }) =>
     await leave(page);
     let photo;
     await expect.poll(async () => JSON.stringify({ fields: (photo = await project.asset(PHOTO)).fields, unused: photo.unused ?? [] }),
-      { message: `Cozy says ${wordsId} doesn't support the image its words start from` }).toMatch(/"mention":"self\.\d+"/);
-    const self = photo.unused.find((one) => /^self\.\d+$/.test(one.mention));
+      { message: `Cozy says ${wordsId} doesn't support the image its words start from` }).toMatch(/"mention":"edit:self\.\d+"/);
+    const self = photo.unused.find((one) => /^edit:self\.\d+$/.test(one.mention));
     // Paul, 11-16 (cl-1084): "does not support this reference".
     expect.soft(self.why, 'said in plain words').toBe(`${wordsTool.package_title} doesn't support reference images`);
     region = await writing();
@@ -175,11 +175,11 @@ test('create-tools', { tag: '@engines' }, async ({ page, project, api, cli }) =>
       expect(tool && reads(tool.fields), `${tool?.id}: a tool that reads a picture`).toBe(true);
       await carry(page, reading, await onIt());
       await expect.poll(async () => (await project.asset(PHOTO)).tool, { message: `${tool.id}, a tool that reads a picture, goes on it` }).toBe(tool.id);
-      await expect.configure({ soft: true }).poll(async () => JSON.stringify((await project.asset(PHOTO)).fields?.instructions ?? null), { message: `${tool.id}: its prompt starts from the picture` }).toMatch(/<self\.\d+>/);
+      await expect.configure({ soft: true }).poll(async () => JSON.stringify((await project.asset(PHOTO)).fields?.instructions ?? null), { message: `${tool.id}: its prompt starts from the picture` }).toMatch(/<edit:self\.\d+>/);
       await expect.configure({ soft: true }).poll(async () => (await project.asset(PHOTO)).unused ?? [], { message: `${tool.id}: nothing it can't use` }).toEqual([]);
       expect.soft((await project.assets()).length, `${tool.id}: and makes no box`).toBe(count);
       region = await writing();
-      await expect.soft(region.locator('.in-frame .chip[data-mention^="self."]').first(), `${tool.id}: the picture, used`).not.toHaveClass(/\bunsupported\b/);
+      await expect.soft(region.locator('.in-frame .chip[data-mention^="edit:self."]').first(), `${tool.id}: the picture, used`).not.toHaveClass(/\bunsupported\b/);
       await expect.soft(region.locator('.in-frame .unsupported-note'), `${tool.id}: with nothing to say`).toHaveCount(0);
       await expect.soft(region.locator('.in-frame .backdrop'), `${tool.id}: the picture its reference, behind its words`).toHaveCount(1);
       const offers = await offered(region);

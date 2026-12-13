@@ -127,6 +127,10 @@ struct Binder<'a> {
     extra_edits: Vec<String>,
     /// `<edit:...>` mentions targeting text assets (unsupported).
     text_edits: Vec<String>,
+    /// Canonical keys of `<edit:...>` targets seen across all prompt fields in this call.
+    edited_keys: BTreeSet<String>,
+    /// `(asset_name_key, version)` pairs targeted by `<edit:...>` across all prompt fields in this call.
+    edited_versions: BTreeSet<(String, u32)>,
     /// Bound before it's sent (`foreseen`): a mention of a box with no file yet goes as its kind, with no file.
     foreseen: bool,
 }
@@ -142,6 +146,8 @@ impl<'a> Binder<'a> {
             edit_target: None,
             extra_edits: vec![],
             text_edits: vec![],
+            edited_keys: BTreeSet::new(),
+            edited_versions: BTreeSet::new(),
             foreseen,
         }
     }
@@ -158,6 +164,7 @@ pub(crate) fn unused(call: &Call) -> Vec<Unused> {
 /// `call` bound. Err: nothing sensible can be sent, said free before any machine is involved.
 pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
     let mut binder = Binder::new(call, false);
+    binder.scan_edited();
     binder.fields()?;
     let declared = &call.callable.request;
     if call.pickup.is_some() && !declared.fields.iter().any(|field| matches!(field.ty.plain(), Type::Pickup(_))) {
@@ -234,6 +241,7 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
 /// machine is told what to fetch ahead of it (a guess, an upcoming job) and its quote counts what it will wait for.
 pub(crate) fn foreseen(call: &Call) -> Map<String, Value> {
     let mut binder = Binder::new(call, true);
+    binder.scan_edited();
     let _ = binder.fields();
     let mut payload = std::mem::take(&mut binder.bound.payload);
     binder.rows(&call.callable.request, &mut payload, call.name);
@@ -244,17 +252,13 @@ pub(crate) fn foreseen(call: &Call) -> Map<String, Value> {
 /// and are eligible for automatic BiRefNet background removal (skips `<edit:...>` targets, `environment`
 /// assets, explicit `<name.part>` mentions, `<name:span>` cuts, and non-prompt slots such as `first_frame` / `last_frame`).
 pub(crate) fn cleanable_refs(call: &Call) -> Vec<CleanCandidate> {
-    let binder = Binder::new(call, false);
-    let mut edited = BTreeSet::new();
-    for field in &call.callable.request.fields {
-        let Some(value) = call.fields.get(&field.name) else { continue };
-        binder.collect_edited(&field.ty, value, &mut edited);
-    }
+    let mut binder = Binder::new(call, false);
+    binder.scan_edited();
     let mut out = vec![];
     let mut seen = BTreeSet::new();
     for field in &call.callable.request.fields {
         let Some(value) = call.fields.get(&field.name) else { continue };
-        binder.collect_cleanable(&field.ty, value, &edited, &mut seen, &mut out);
+        binder.collect_cleanable(&field.ty, value, &mut seen, &mut out);
     }
     out
 }
@@ -281,7 +285,17 @@ impl Binder<'_> {
         Some((files, number?))
     }
 
-    fn collect_edited(&self, ty: &Type, value: &Value, edited: &mut BTreeSet<(String, u32)>) {
+    fn scan_edited(&mut self) {
+        let (mut keys, mut versions) = (BTreeSet::new(), BTreeSet::new());
+        for field in &self.call.callable.request.fields {
+            let Some(value) = self.call.fields.get(&field.name) else { continue };
+            self.collect_edited(&field.ty, value, &mut keys, &mut versions);
+        }
+        self.edited_keys = keys;
+        self.edited_versions = versions;
+    }
+
+    fn collect_edited(&self, ty: &Type, value: &Value, edited_keys: &mut BTreeSet<String>, edited_versions: &mut BTreeSet<(String, u32)>) {
         if value.is_null() {
             return;
         }
@@ -292,25 +306,27 @@ impl Binder<'_> {
                         continue;
                     }
                     let Some(mention) = self.mention_of(inner) else { continue };
-                    if !mention.edit {
+                    if !mention.edit || self.text_box(&mention) {
                         continue;
                     }
-                    let Some(j) = self.box_of(&mention) else { continue };
-                    let asset = &self.call.doc.assets[j];
-                    if let Some((_, version)) = self.resolve_version(j, &mention) {
-                        edited.insert((name_key(&asset.name), version));
+                    edited_keys.insert(self.canonical_edit_key(&mention));
+                    if mention.span.is_none()
+                        && let Some(j) = self.box_of(&mention)
+                        && let Some((_, version)) = self.resolve_version(j, &mention)
+                    {
+                        edited_versions.insert((name_key(&self.call.doc.assets[j].name), version));
                     }
                 }
             }
             (Type::List(item), Value::Array(rows)) => {
                 for row in rows {
-                    self.collect_edited(item, row, edited);
+                    self.collect_edited(item, row, edited_keys, edited_versions);
                 }
             }
             (Type::Struct(members), Value::Object(written)) => {
                 for (key, val) in written {
                     if let Some(field) = members.fields.iter().find(|field| field.name == *key) {
-                        self.collect_edited(&field.ty, val, edited);
+                        self.collect_edited(&field.ty, val, edited_keys, edited_versions);
                     }
                 }
             }
@@ -318,11 +334,21 @@ impl Binder<'_> {
         }
     }
 
+    fn is_edited_mention(&self, mention: &graph::Mention) -> bool {
+        if mention.edit || self.edited_keys.contains(&self.canonical_edit_key(mention)) {
+            return true;
+        }
+        mention.span.is_none()
+            && self.box_of(mention).is_some_and(|j| {
+                self.resolve_version(j, mention)
+                    .is_some_and(|(_, version)| self.edited_versions.contains(&(name_key(&self.call.doc.assets[j].name), version)))
+            })
+    }
+
     fn collect_cleanable(
         &self,
         ty: &Type,
         value: &Value,
-        edited: &BTreeSet<(String, u32)>,
         seen: &mut BTreeSet<(String, u32, String)>,
         out: &mut Vec<CleanCandidate>,
     ) {
@@ -348,7 +374,7 @@ impl Binder<'_> {
                         continue;
                     }
                     let Some((files, version)) = self.resolve_version(j, &mention) else { continue };
-                    if edited.contains(&(name_key(&asset.name), version)) {
+                    if self.edited_versions.contains(&(name_key(&asset.name), version)) {
                         continue;
                     }
                     let files: Files = files.into_iter().filter(|(_, sha256)| !self.call.gone.contains(sha256)).collect();
@@ -378,13 +404,13 @@ impl Binder<'_> {
             }
             (Type::List(item), Value::Array(rows)) => {
                 for row in rows {
-                    self.collect_cleanable(item, row, edited, seen, out);
+                    self.collect_cleanable(item, row, seen, out);
                 }
             }
             (Type::Struct(members), Value::Object(written)) => {
                 for (key, val) in written {
                     if let Some(field) = members.fields.iter().find(|field| field.name == *key) {
-                        self.collect_cleanable(&field.ty, val, edited, seen, out);
+                        self.collect_cleanable(&field.ty, val, seen, out);
                     }
                 }
             }
@@ -627,7 +653,8 @@ impl Binder<'_> {
                     _ => {}
                 }
             }
-            let role = if mention.edit { "edit" } else { "reference" };
+            let is_edited = self.is_edited_mention(&mention);
+            let role = if is_edited { "edit" } else { "reference" };
             let Some(named) = self.named(&mention).flatten() else {
                 if self.foreseen {
                     let foreseen_key = self
@@ -636,7 +663,7 @@ impl Binder<'_> {
                         .unwrap_or_else(|| mention.spelled(mention.name));
                     match keys.get(&foreseen_key).copied() {
                         Some(idx) => {
-                            if mention.edit {
+                            if is_edited {
                                 references[idx]["role"] = json!("edit");
                             }
                         }
@@ -680,7 +707,7 @@ impl Binder<'_> {
             }
             match keys.get(&named.key).copied() {
                 Some(idx) => {
-                    if mention.edit {
+                    if is_edited {
                         references[idx]["role"] = json!("edit");
                         references[idx]["file"] = json!(named.file);
                     }
@@ -689,7 +716,7 @@ impl Binder<'_> {
                     let idx = references.len();
                     keys.insert(named.key.clone(), idx);
                     let file = if self.call.prefer_cleaned
-                        && !mention.edit
+                        && !is_edited
                         && named.kind == "image"
                         && mention.part.is_none()
                         && mention.span.is_none()
@@ -1929,16 +1956,40 @@ mod tests {
             vec![CleanCandidate { asset_name: "other_raw".into(), version: 1, sha256: other_raw_orig }]
         );
 
-        // 8. `foreseen` mode emits bare canonical key and `"role": "edit"` for unmade edit targets
+        // 8. `foreseen` mode emits bare canonical key and `"role": "edit"` for unmade edit targets (including cross-field)
         let fields_foreseen: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "Edit <edit:unmade> with <sword>"
+            "summary": "Show <unmade> with <sword>",
+            "beats": [{"description": "Edit <edit:unmade> closely"}]
         }))
         .unwrap();
         let payload_foreseen = foreseen(&make_call(&fields_foreseen));
-        let refs_foreseen = payload_foreseen["summary"]["references"].as_array().unwrap();
-        assert_eq!(refs_foreseen[0]["key"], json!("unmade"));
-        assert_eq!(refs_foreseen[0]["role"], json!("edit"));
-        assert_eq!(refs_foreseen[1]["key"], json!("sword"));
-        assert_eq!(refs_foreseen[1]["role"], json!("reference"));
+        let refs_foreseen_sum = payload_foreseen["summary"]["references"].as_array().unwrap();
+        assert_eq!(refs_foreseen_sum[0]["key"], json!("unmade"));
+        assert_eq!(refs_foreseen_sum[0]["role"], json!("edit"));
+        assert_eq!(refs_foreseen_sum[1]["key"], json!("sword"));
+        assert_eq!(refs_foreseen_sum[1]["role"], json!("reference"));
+        let refs_foreseen_beat = payload_foreseen["beats"][0]["description"]["references"].as_array().unwrap();
+        assert_eq!(refs_foreseen_beat[0]["key"], json!("unmade"));
+        assert_eq!(refs_foreseen_beat[0]["role"], json!("edit"));
+
+        // 9. Cross-field mixed `<hero>` in field 1 + `<edit:hero>` in field 2: BOTH fields receive intact `hero_orig` and `"role": "edit"`,
+        //    while non-edited `<sword>` still receives `.cleaned` and `"role": "reference"`
+        let fields_cross: Map<String, Value> = serde_json::from_value(json!({
+            "summary": "Show <hero> holding <sword>",
+            "beats": [{"description": "Modify <edit:hero> in place"}]
+        }))
+        .unwrap();
+        let bound_cross = bind(&make_call(&fields_cross)).unwrap();
+        let sum_refs = bound_cross.payload["summary"]["references"].as_array().unwrap();
+        assert_eq!(sum_refs[0]["key"], json!("hero"));
+        assert_eq!(sum_refs[0]["role"], json!("edit"));
+        assert_eq!(sum_refs[0]["file"], json!(hero_orig));
+        assert_eq!(sum_refs[1]["key"], json!("sword"));
+        assert_eq!(sum_refs[1]["role"], json!("reference"));
+        assert_eq!(sum_refs[1]["file"], json!(prop_clean));
+        let beat_refs = bound_cross.payload["beats"][0]["description"]["references"].as_array().unwrap();
+        assert_eq!(beat_refs[0]["key"], json!("hero"));
+        assert_eq!(beat_refs[0]["role"], json!("edit"));
+        assert_eq!(beat_refs[0]["file"], json!(hero_orig));
     }
 }
