@@ -5264,6 +5264,32 @@ impl ExecutorSession {
             .iter()
             .map(|(_, _, bytes)| *bytes)
             .fold(0u64, u64::saturating_add);
+        let mut exclude_owners: Vec<&str> = Vec::new();
+        if let Some(ex) = exclude {
+            exclude_owners.push(ex);
+            if let Some(loaded) = self.constructions.get(ex) {
+                exclude_owners.push(loaded.primary_checkpoint.id().sha256.as_str());
+                for opt_ck in [
+                    &loaded.vae_checkpoint,
+                    &loaded.audio_vae_checkpoint,
+                    &loaded.pdd8_checkpoint,
+                    &loaded.regenerate_lora_checkpoint,
+                    &loaded.connectors_checkpoint,
+                    &loaded.text_connector_checkpoint,
+                    &loaded.flash_vsr_checkpoint,
+                    &loaded.latent_upsampler_checkpoint,
+                    &loaded.vocoder_checkpoint,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    exclude_owners.push(opt_ck.id().sha256.as_str());
+                }
+                for slot in loaded.slots.values() {
+                    exclude_owners.push(slot.checkpoint.id().sha256.as_str());
+                }
+            }
+        }
         if retained > budget || budget == 0 {
             let dropped_prewarms = self.prewarm.clear_retained_except(exclude);
             if dropped_prewarms > 0 {
@@ -5272,6 +5298,40 @@ impl ExecutorSession {
                     retained_mib = retained / (1024 * 1024),
                     budget_mib = budget / (1024 * 1024),
                     "dropped speculative background prewarm slabs to relieve host-RAM pressure"
+                );
+            }
+            let target_pinned_trim = if budget == 0 {
+                usize::MAX
+            } else {
+                usize::try_from(retained.saturating_sub(budget)).unwrap_or(usize::MAX)
+            };
+            let freed_pinned = strassen::weights::evict_pinned_host_slabs_to_fit_excluding_any(
+                target_pinned_trim,
+                &exclude_owners,
+            );
+            if freed_pinned > 0 {
+                // Account for released pinned host-RAM slabs when budget > 0 so freeing pinned
+                // weight copies actually preserves warm runners (keeping DirectChunkSource +
+                // captured StepGraphs intact) whenever the trim brings `retained <= budget`.
+                if budget > 0 {
+                    retained = retained.saturating_sub(freed_pinned as u64);
+                }
+                tracing::info!(
+                    freed_pinned_mib = freed_pinned / (1024 * 1024),
+                    retained_mib = retained / (1024 * 1024),
+                    budget_mib = budget / (1024 * 1024),
+                    "evicted LRU demoted pinned host-RAM slabs before evicting warm runners"
+                );
+            }
+        } else {
+            let freed_pinned =
+                strassen::weights::trim_pinned_host_slabs_to_safety_floor_excluding_any(
+                    &exclude_owners,
+                );
+            if freed_pinned > 0 {
+                tracing::info!(
+                    freed_pinned_mib = freed_pinned / (1024 * 1024),
+                    "trimmed LRU demoted pinned host-RAM slabs to preserve 6 GiB host safety floor"
                 );
             }
         }
@@ -17654,6 +17714,130 @@ mod tests {
                 .unwrap()
                 .retained
                 .contains_key("incoming")
+        );
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    #[test]
+    fn enforce_host_ram_budget_subtracts_freed_pinned_and_preserves_warm_runners() {
+        use crate::warm_cache::WarmRunnerKey;
+
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("flux2-pinned-trim.cozytensors");
+        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+
+        let load_cmd = |name: &str| {
+            Command::Load(Box::new(Load {
+                construction: name.into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    model_class: "Flux2Transformer2DModel".into(),
+                    snapshot: header_path.to_string_lossy().into_owned(),
+                    ..Default::default()
+                }],
+                attention_pin: String::new(),
+            }))
+        };
+
+        let mut probe = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        });
+        assert!(probe.handle_command(sample_start_command()).unwrap().ok);
+        assert!(probe.handle_command(load_cmd("incoming")).unwrap().ok);
+        let one_size = probe
+            .constructions
+            .get("incoming")
+            .unwrap()
+            .estimated_host_ram_bytes()
+            .max(1);
+
+        // Budget fits 1 model; both `incoming` and `sibling` are in HostRam (`retained == 2 * one_size`).
+        let mut session = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            host_ram_budget_bytes: Some(one_size),
+            ..ServerConfig::default()
+        });
+        assert!(session.handle_command(sample_start_command()).unwrap().ok);
+        assert!(session.handle_command(load_cmd("incoming")).unwrap().ok);
+        assert!(session.handle_command(load_cmd("sibling")).unwrap().ok);
+
+        let key = WarmRunnerKey::new(
+            ModelFamily::Flux2,
+            0,
+            24 * 1024 * 1024 * 1024,
+            "prim-sha",
+            "vae-sha",
+            strassen::adapter::QuantPolicy::auto(),
+        );
+        for name in ["incoming", "sibling"] {
+            let loaded = session.constructions.get(name).unwrap();
+            loaded.warm_runner.insert(key.clone(), ());
+            loaded.demote_warm_runner_to_ram(false);
+        }
+
+        // Register two pinned slabs in the global registry:
+        // - `incoming`'s checkpoint-SHA-tagged slab (MUST stay protected!)
+        // - a sibling checkpoint's slab sized `one_size` (evicting it brings
+        //   `retained - freed_pinned <= budget`, preserving BOTH warm runners!)
+        let incoming_sha = session
+            .constructions
+            .get("incoming")
+            .unwrap()
+            .primary_checkpoint
+            .id()
+            .sha256
+            .clone();
+        let slab_bytes = usize::try_from(one_size).unwrap();
+        let local_budget = strassen::weights::GlobalPinnedHostBudget::with_limit(slab_bytes * 4);
+        let slot_incoming = Arc::new(strassen::weights::EvictablePinnedSlot::new(
+            strassen::weights::direct_pinned_owner_tag(&incoming_sha, "transformer", "denoise"),
+            slab_bytes,
+        ));
+        let slot_other = Arc::new(strassen::weights::EvictablePinnedSlot::new(
+            strassen::weights::direct_pinned_owner_tag(
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                "transformer",
+                "denoise",
+            ),
+            slab_bytes,
+        ));
+        strassen::weights::global_pinned_slab_registry().register(
+            Arc::downgrade(&slot_incoming)
+                as std::sync::Weak<dyn strassen::weights::EvictablePinnedEntry>,
+        );
+        strassen::weights::global_pinned_slab_registry().register(
+            Arc::downgrade(&slot_other)
+                as std::sync::Weak<dyn strassen::weights::EvictablePinnedEntry>,
+        );
+        slot_incoming.set(Arc::new(local_budget.try_reserve(slab_bytes).unwrap()));
+        slot_other.set(Arc::new(local_budget.try_reserve(slab_bytes).unwrap()));
+
+        let evicted = session.enforce_host_ram_budget_excluding(Some("incoming"));
+        assert_eq!(
+            evicted, 0,
+            "evicting pinned slab must bring retained <= budget without evicting warm runners"
+        );
+        assert!(
+            slot_incoming.is_present(),
+            "incoming construction's checkpoint-SHA-tagged pinned slab must remain protected"
+        );
+        assert!(
+            !slot_other.is_present(),
+            "non-excluded pinned slab must be evicted first to relieve host-RAM pressure"
+        );
+        assert_eq!(
+            session
+                .constructions
+                .get("sibling")
+                .unwrap()
+                .warm_runner
+                .residency(),
+            Some(WarmResidency::HostRam),
+            "sibling warm runner must be preserved once pinned slab trim satisfies budget"
         );
     }
 

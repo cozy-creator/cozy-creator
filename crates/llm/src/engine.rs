@@ -3116,8 +3116,31 @@ pub mod live {
             plan: &GgufMetadataPlan,
             config: &EngineConfig,
             allocator: Option<Arc<AllocatorBridge>>,
+            cache_writer: Option<&mut crate::gguf_cache::GgufWriteThroughSession>,
+            lora: Option<&crate::lora::LoraOverlay>,
+        ) -> Result<Self, EngineError> {
+            Self::load_from_checkpoint_with_cache_lora_and_pinned(
+                checkpoint,
+                plan,
+                config,
+                allocator,
+                cache_writer,
+                lora,
+                None,
+            )
+        }
+
+        /// Load a model directly from a TensorFS `cozytensors` checkpoint with optional PEFT
+        /// [`crate::lora::LoraOverlay`] baking, write-through GGUF disk caching, and in-flight
+        /// capture into a [`loader::PinnedModelWeightsBuilder`] for zero-copy warm reloads.
+        pub fn load_from_checkpoint_with_cache_lora_and_pinned(
+            checkpoint: &Checkpoint,
+            plan: &GgufMetadataPlan,
+            config: &EngineConfig,
+            allocator: Option<Arc<AllocatorBridge>>,
             mut cache_writer: Option<&mut crate::gguf_cache::GgufWriteThroughSession>,
             lora: Option<&crate::lora::LoraOverlay>,
+            mut pinned_builder: Option<&mut loader::PinnedModelWeightsBuilder>,
         ) -> Result<Self, EngineError> {
             init_backend();
 
@@ -3146,11 +3169,12 @@ pub mod live {
 
                 let t_model = Instant::now();
                 let gguf = loader::live::build_gguf_context(plan)?;
-                let mut fill_ctx = loader::live::FillContext::new_with_cache_and_lora(
+                let mut fill_ctx = loader::live::FillContext::new_with_cache_lora_and_pinned(
                     checkpoint,
                     plan,
                     cache_writer.as_deref_mut(),
                     lora,
+                    pinned_builder.as_deref_mut(),
                 );
                 let mparams = build_model_params(&attempt_cfg);
 
@@ -3268,6 +3292,163 @@ pub mod live {
 
             Err(last_err.unwrap_or_else(|| {
                 EngineError::ModelLoad("llama_model_init_from_user returned null".into())
+            }))
+        }
+
+        /// Warm-reload a model directly from a page-locked [`loader::PinnedModelWeights`] host-RAM
+        /// cache via `llama_model_init_from_user` + [`loader::live::fill_tensor_data_pinned`]
+        /// (zero disk I/O, zero `mmap` page faults, zero `Vec<u8>` bounce, zero transcoding) with
+        /// the exact same VRAM-aware [`GpuLayerBudget`] + OOM step-down retry loop.
+        pub fn load_from_pinned_weights(
+            plan: &GgufMetadataPlan,
+            pinned_weights: &loader::PinnedModelWeights,
+            config: &EngineConfig,
+            allocator: Option<Arc<AllocatorBridge>>,
+        ) -> Result<Self, EngineError> {
+            init_backend();
+
+            let initial_avail_vram =
+                super::initial_available_vram_bytes(allocator.as_deref(), config.main_gpu);
+            let budget = GpuLayerBudget::from_plan(plan, config, initial_avail_vram);
+
+            if config.n_gpu_layers < 0 && budget.planned_ngl >= 0 {
+                tracing::info!(
+                    device = config.main_gpu,
+                    total_weight_mib = plan.total_weight_bytes() / (1024 * 1024),
+                    avail_vram_mib = initial_avail_vram.unwrap_or(0) / (1024 * 1024),
+                    mmproj_mib = budget.mmproj_vram_bytes / (1024 * 1024),
+                    n_layers = budget.n_layers,
+                    planned_n_gpu_layers = budget.planned_ngl,
+                    "budgeted partial GPU layer offload for pinned-RAM model exceeding GPU VRAM"
+                );
+            }
+
+            let mut attempt_ngl = budget.planned_ngl;
+            let mut last_err: Option<EngineError> = None;
+
+            for attempt in 0..MAX_GPU_LOAD_ATTEMPTS {
+                let mut attempt_cfg = config.clone();
+                attempt_cfg.n_gpu_layers = attempt_ngl;
+
+                let t_model = Instant::now();
+                let gguf = loader::live::build_gguf_context(plan)?;
+                let mut fill_ctx = loader::live::PinnedFillContext::new(pinned_weights);
+                let mparams = build_model_params(&attempt_cfg);
+
+                // SAFETY: `gguf.gguf` is a valid in-memory `gguf_context`,
+                // `fill_tensor_data_pinned` is an unwind-safe C-ABI callback, and `fill_ctx`
+                // (borrowing immutable `pinned_weights`) outlives `llama_model_init_from_user`.
+                let model = unsafe {
+                    ffi::llama_model_init_from_user(
+                        gguf.gguf,
+                        Some(loader::live::fill_tensor_data_pinned),
+                        (&mut fill_ctx as *mut loader::live::PinnedFillContext<'_>).cast::<c_void>(),
+                        mparams,
+                    )
+                };
+
+                drop(gguf);
+                let model_load_ms = t_model.elapsed().as_secs_f64() * 1000.0;
+
+                if let Some(fill_err) = fill_ctx.error() {
+                    if !model.is_null() {
+                        // SAFETY: Free partially initialized model before surfacing tensor fill error.
+                        unsafe {
+                            ffi::llama_model_free(model);
+                        }
+                    }
+                    return Err(EngineError::ModelLoad(format!(
+                        "pinned tensor fill failed: {fill_err}"
+                    )));
+                }
+
+                if model.is_null() {
+                    let err = EngineError::ModelLoad(
+                        "llama_model_init_from_user (pinned) returned null".into(),
+                    );
+                    if !budget.allow_retry {
+                        return Err(err);
+                    }
+                    if let Some(ref alloc) = allocator {
+                        let _ = alloc.reclaim_idle(config.main_gpu);
+                    }
+                    let free_vram = allocator
+                        .as_ref()
+                        .and_then(|a| a.device_vram_room(config.main_gpu))
+                        .map(|(free, _)| free);
+                    let Some(next_ngl) =
+                        budget.resolve_retry_ngl(attempt, attempt_ngl, plan, config, free_vram)
+                    else {
+                        return Err(err);
+                    };
+                    tracing::warn!(
+                        attempt,
+                        attempted_n_gpu_layers = attempt_ngl,
+                        retry_n_gpu_layers = next_ngl,
+                        total_weight_mib = plan.total_weight_bytes() / (1024 * 1024),
+                        "llama_model_init_from_user (pinned) returned null; retrying with lower n_gpu_layers"
+                    );
+                    attempt_ngl = next_ngl;
+                    last_err = Some(err);
+                    continue;
+                }
+
+                let filled_bytes = fill_ctx.filled_bytes();
+                let load_gbps = if model_load_ms > 0.0 {
+                    (filled_bytes as f64) / (model_load_ms / 1000.0) / 1e9
+                } else {
+                    0.0
+                };
+                let timings = LoadTimings {
+                    metadata_plan_ms: 0.0,
+                    disk_to_host_ms: Some(0.0),
+                    host_to_device_ms: Some(fill_ctx.host_to_device_ms()),
+                    model_load_ms,
+                    context_init_ms: 0.0,
+                    weight_bytes_loaded: filled_bytes,
+                    load_gbps,
+                };
+                match Self::finish_init(
+                    model,
+                    filled_bytes,
+                    timings,
+                    &attempt_cfg,
+                    allocator.clone(),
+                ) {
+                    Ok(engine) => return Ok(engine),
+                    Err(err @ EngineError::ContextInit(_)) if budget.allow_retry => {
+                        if let Some(ref alloc) = allocator {
+                            let _ = alloc.reclaim_idle(config.main_gpu);
+                        }
+                        let free_vram = allocator
+                            .as_ref()
+                            .and_then(|a| a.device_vram_room(config.main_gpu))
+                            .map(|(free, _)| free);
+                        let Some(next_ngl) = budget.resolve_retry_ngl(
+                            attempt,
+                            attempt_ngl,
+                            plan,
+                            config,
+                            free_vram,
+                        ) else {
+                            return Err(err);
+                        };
+                        tracing::warn!(
+                            attempt,
+                            attempted_n_gpu_layers = attempt_ngl,
+                            retry_n_gpu_layers = next_ngl,
+                            error = %err,
+                            "llama_init_from_model (pinned) failed on tight GPU; retrying with lower n_gpu_layers"
+                        );
+                        attempt_ngl = next_ngl;
+                        last_err = Some(err);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+
+            Err(last_err.unwrap_or_else(|| {
+                EngineError::ModelLoad("llama_model_init_from_user (pinned) returned null".into())
             }))
         }
 

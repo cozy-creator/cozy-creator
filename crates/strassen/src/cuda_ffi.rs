@@ -182,6 +182,7 @@ type FnCuDeviceGetAttribute =
 type FnCuDevicePrimaryCtxRetain = unsafe extern "system" fn(*mut CuContext, CuDevice) -> CuResult;
 type FnCuDevicePrimaryCtxRelease = unsafe extern "system" fn(CuDevice) -> CuResult;
 type FnCuCtxSetCurrent = unsafe extern "system" fn(CuContext) -> CuResult;
+type FnCuCtxGetCurrent = unsafe extern "system" fn(*mut CuContext) -> CuResult;
 type FnCuCtxPushCurrent = unsafe extern "system" fn(CuContext) -> CuResult;
 type FnCuCtxPopCurrent = unsafe extern "system" fn(*mut CuContext) -> CuResult;
 type FnCuMemAlloc = unsafe extern "system" fn(*mut CuDevicePtr, usize) -> CuResult;
@@ -285,6 +286,7 @@ pub struct CudaDriver {
     cu_device_primary_ctx_retain: FnCuDevicePrimaryCtxRetain,
     cu_device_primary_ctx_release: FnCuDevicePrimaryCtxRelease,
     cu_ctx_set_current: FnCuCtxSetCurrent,
+    cu_ctx_get_current: Option<FnCuCtxGetCurrent>,
     cu_ctx_push_current: FnCuCtxPushCurrent,
     cu_ctx_pop_current: FnCuCtxPopCurrent,
     cu_ctx_get_device: Option<FnCuCtxGetDevice>,
@@ -420,6 +422,7 @@ impl CudaDriver {
                 FnCuDevicePrimaryCtxRelease
             ),
             cu_ctx_set_current: sym!(b"cuCtxSetCurrent\0", FnCuCtxSetCurrent),
+            cu_ctx_get_current: opt_sym!(b"cuCtxGetCurrent\0", FnCuCtxGetCurrent),
             cu_ctx_push_current: sym!(b"cuCtxPushCurrent_v2\0", FnCuCtxPushCurrent),
             cu_ctx_pop_current: sym!(b"cuCtxPopCurrent_v2\0", FnCuCtxPopCurrent),
             // SAFETY: Optional CUDA Driver API symbol with exact documented signature.
@@ -621,6 +624,62 @@ impl CudaDriver {
         } else {
             None
         }
+    }
+
+    fn current_context(&self) -> Option<CuContext> {
+        let f = self.cu_ctx_get_current?;
+        let mut ctx: CuContext = std::ptr::null_mut();
+        // SAFETY: `ctx` is a valid local out-pointer for `cuCtxGetCurrent`.
+        if unsafe { f(&mut ctx) } == 0 && !ctx.is_null() {
+            Some(ctx)
+        } else {
+            None
+        }
+    }
+
+    /// Free a `cuMemHostAlloc` pointer on ANY host thread (even threads with no current CUDA
+    /// context, such as Tokio RPC / `varena-ahead-*` / `RetainedAsyncFill` retirement threads).
+    ///
+    /// Ensures a valid CUDA context is current before calling `cuMemFreeHost`, retaining and
+    /// balancing the owning device's primary context when needed so `cuMemFreeHost` never fails
+    /// with `CUDA_ERROR_INVALID_CONTEXT` (201) and leaks pinned host RAM.
+    unsafe fn mem_free_host_ensuring_ctx(
+        &self,
+        ptr: *mut c_void,
+        owner_device: Option<CuDevice>,
+        fallback_ctx: CuContext,
+    ) -> Result<()> {
+        if ptr.is_null() {
+            return Ok(());
+        }
+        if self.current_context().is_some() {
+            // SAFETY: A valid CUDA context is already current on this thread and caller owns `ptr`.
+            return unsafe { self.mem_free_host(ptr) };
+        }
+        if let Some(dev) = owner_device
+            && let Ok(retained) = self.device_primary_ctx_retain(dev)
+        {
+            // SAFETY: `retained` is a freshly retained primary context for `dev`.
+            let free_res = if let Ok(_push_guard) = unsafe { self.ctx_push_current(retained) } {
+                // SAFETY: Primary context is current on this thread and caller owns `ptr`.
+                unsafe { self.mem_free_host(ptr) }
+            } else {
+                Err(Error::Kernel(
+                    "failed to push retained primary CUDA context for cuMemFreeHost".into(),
+                ))
+            };
+            // SAFETY: Balances `device_primary_ctx_retain(dev)` above after `_push_guard` popped.
+            let _ = unsafe { self.device_primary_ctx_release(dev) };
+            return free_res;
+        }
+        if !fallback_ctx.is_null() {
+            // SAFETY: Best-effort fallback to the context captured when `ptr` was allocated.
+            let _push_guard = unsafe { self.ctx_push_current(fallback_ctx) }.ok();
+            // SAFETY: Caller owns `ptr`.
+            return unsafe { self.mem_free_host(ptr) };
+        }
+        // SAFETY: Last-resort attempt if neither device nor context metadata was available.
+        unsafe { self.mem_free_host(ptr) }
     }
 
     /// Trim the per-device CUDA Graph memory pool (`cuDeviceGraphMemTrim`, CUDA 11.4+),
@@ -1805,11 +1864,14 @@ pub struct PinnedHostBuf {
     driver: Arc<CudaDriver>,
     ptr: *mut u8,
     bytes: usize,
+    owner_device: Option<CuDevice>,
+    owner_context: CuContext,
     budget_reservation: Option<crate::weights::PinnedHostReservation>,
 }
 
 // SAFETY: Page-locked host memory allocated with `CU_MEMHOSTALLOC_PORTABLE` is safely accessible
-// from any host thread and any CUDA stream.
+// from any host thread and any CUDA stream. `owner_context` is an opaque driver handle only used
+// via balanced `cuCtxPushCurrent_v2`/`cuCtxPopCurrent_v2` fallback if `Drop` runs off-thread.
 unsafe impl Send for PinnedHostBuf {}
 // SAFETY: Shared immutable access (`as_slice` / `as_ptr`) is thread-safe; mutation requires `&mut self`.
 unsafe impl Sync for PinnedHostBuf {}
@@ -1820,6 +1882,8 @@ impl PinnedHostBuf {
         bytes: usize,
         budget_reservation: Option<crate::weights::PinnedHostReservation>,
     ) -> Result<Self> {
+        let owner_device = driver.current_device();
+        let owner_context = driver.current_context().unwrap_or(std::ptr::null_mut());
         let raw = driver.mem_host_alloc(bytes, CU_MEMHOSTALLOC_PORTABLE)?;
         let ptr = raw.cast::<u8>();
         if bytes > 0 {
@@ -1833,6 +1897,8 @@ impl PinnedHostBuf {
             driver,
             ptr,
             bytes,
+            owner_device,
+            owner_context,
             budget_reservation,
         })
     }
@@ -1848,10 +1914,12 @@ impl PinnedHostBuf {
         Self::alloc(driver, bytes)
     }
 
-    /// Atomically reserve `bytes` from `budget` and allocate page-locked host memory.
+    /// Atomically reserve `bytes` from `budget` (while verifying live `varena::ledger::host::admission`
+    /// preserves the 6 GiB host-RAM safety floor) and allocate zero-initialized page-locked host memory.
     ///
-    /// Returns `Ok(None)` without calling `cuMemHostAlloc` when `budget` is exhausted so callers
-    /// can fall back cleanly to pageable host RAM; on driver allocation error, the reservation is
+    /// Returns `Ok(None)` without calling `cuMemHostAlloc` when `budget` is exhausted or host-RAM
+    /// headroom is below the safety floor (or when `cuMemHostAlloc` fails under memory pressure) so
+    /// callers can degrade cleanly to pageable/direct streaming; on failure, any reservation is
     /// credited back immediately. On `Drop`, `cuMemFreeHost` frees the buffer and credits exact
     /// `bytes` back to `budget`.
     pub fn try_alloc_zeroed_budgeted(
@@ -1859,10 +1927,20 @@ impl PinnedHostBuf {
         bytes: usize,
         budget: &Arc<crate::weights::GlobalPinnedHostBudget>,
     ) -> Result<Option<Self>> {
-        let Some(reservation) = budget.try_reserve(bytes) else {
+        let Some(reservation) = budget.try_reserve_live(bytes) else {
             return Ok(None);
         };
-        Self::alloc_inner(driver, bytes, Some(reservation)).map(Some)
+        match Self::alloc_inner(driver, bytes, Some(reservation)) {
+            Ok(buf) => Ok(Some(buf)),
+            Err(err) => {
+                tracing::debug!(
+                    bytes,
+                    error = %err,
+                    "cuMemHostAlloc declined; falling back to non-pinned host backing"
+                );
+                Ok(None)
+            }
+        }
     }
 
     #[inline]
@@ -1903,14 +1981,223 @@ impl PinnedHostBuf {
 
 impl Drop for PinnedHostBuf {
     fn drop(&mut self) {
+        let mut freed_ok = true;
         if !self.ptr.is_null() {
-            // SAFETY: `self.ptr` was allocated by `cuMemHostAlloc` and is owned exclusively by `self`.
-            let _ = unsafe { self.driver.mem_free_host(self.ptr.cast()) };
+            // SAFETY: `self.ptr` was allocated by `cuMemHostAlloc` and is owned exclusively by
+            // `self`. `mem_free_host_ensuring_ctx` guarantees a current CUDA context even if `Drop`
+            // runs on an arbitrary Tokio/worker thread.
+            if let Err(err) = unsafe {
+                self.driver.mem_free_host_ensuring_ctx(
+                    self.ptr.cast(),
+                    self.owner_device,
+                    self.owner_context,
+                )
+            } {
+                freed_ok = false;
+                tracing::error!(
+                    bytes = self.bytes,
+                    device = ?self.owner_device,
+                    error = %err,
+                    "cuMemFreeHost failed in PinnedHostBuf::drop; retaining budget charge to avoid accounting underflow"
+                );
+            }
             self.ptr = std::ptr::null_mut();
         }
-        // Release the budget reservation strictly AFTER `cuMemFreeHost` so kernel pinned RAM
-        // is already returned before another loader can claim the credited bytes.
-        self.budget_reservation = None;
+        // Release the budget reservation strictly AFTER `cuMemFreeHost` succeeds so kernel pinned
+        // RAM is actually returned before another loader can claim the credited bytes. If
+        // `cuMemFreeHost` failed, keep the leaked bytes charged in `GlobalPinnedHostBudget`.
+        if freed_ok {
+            self.budget_reservation = None;
+        } else if let Some(res) = self.budget_reservation.take() {
+            std::mem::forget(res);
+        }
+    }
+}
+
+/// Private RAII owner for an uninitialized `cuMemHostAlloc` allocation whose bytes are being
+/// populated in-flight by `cuMemcpyDtoHAsync_v2` inside [`PinnedDtoHBatch`].
+///
+/// Never exposes `&[u8]`/`&mut [u8]`; converted into a fully initialized [`PinnedHostBuf`] ONLY
+/// after `cuStreamSynchronize` confirms the full `bytes`-byte D2H copy completed.
+struct RawUninitPinnedHostBuf {
+    driver: Arc<CudaDriver>,
+    ptr: *mut u8,
+    bytes: usize,
+    owner_device: Option<CuDevice>,
+    owner_context: CuContext,
+    budget_reservation: Option<crate::weights::PinnedHostReservation>,
+}
+
+impl RawUninitPinnedHostBuf {
+    /// Convert into an initialized [`PinnedHostBuf`] after the caller has synchronized a full-buffer
+    /// DMA write into `[0..self.bytes)`.
+    unsafe fn assume_initialized(mut self) -> PinnedHostBuf {
+        let ptr = self.ptr;
+        self.ptr = std::ptr::null_mut();
+        let bytes = self.bytes;
+        let driver = Arc::clone(&self.driver);
+        let owner_device = self.owner_device;
+        let owner_context = self.owner_context;
+        let budget_reservation = self.budget_reservation.take();
+        PinnedHostBuf {
+            driver,
+            ptr,
+            bytes,
+            owner_device,
+            owner_context,
+            budget_reservation,
+        }
+    }
+}
+
+impl Drop for RawUninitPinnedHostBuf {
+    fn drop(&mut self) {
+        let mut freed_ok = true;
+        if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` was allocated by `cuMemHostAlloc` and `PinnedDtoHBatch::drop`
+            // guarantees the owning stream is synchronized before any pending item drops.
+            if let Err(err) = unsafe {
+                self.driver.mem_free_host_ensuring_ctx(
+                    self.ptr.cast(),
+                    self.owner_device,
+                    self.owner_context,
+                )
+            } {
+                freed_ok = false;
+                tracing::error!(
+                    bytes = self.bytes,
+                    device = ?self.owner_device,
+                    error = %err,
+                    "cuMemFreeHost failed in RawUninitPinnedHostBuf::drop; retaining budget charge"
+                );
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+        if freed_ok {
+            self.budget_reservation = None;
+        } else if let Some(res) = self.budget_reservation.take() {
+            std::mem::forget(res);
+        }
+    }
+}
+
+/// Safe crate-internal batched D2H transfer helper into budgeted page-locked [`PinnedHostBuf`]s on
+/// a single `StreamHandle`, used by `Engine::reclaim_own_vmm_weights` to capture resident GPU VMM
+/// weight regions into pinned host RAM before `varena::reclaim_regions` with ONE
+/// `cuStreamSynchronize` across the batch and ZERO `unsafe` in callers.
+///
+/// Guarantees `cuStreamSynchronize` runs BEFORE any destination buffer or residency pin `G` is
+/// dropped (even on error or unwind), and never exposes uninitialized bytes.
+pub(crate) struct PinnedDtoHBatch<G> {
+    driver: Arc<CudaDriver>,
+    stream: StreamHandle,
+    items: Vec<(RawUninitPinnedHostBuf, G)>,
+    in_flight: bool,
+}
+
+impl<G> PinnedDtoHBatch<G> {
+    pub(crate) fn new(driver: Arc<CudaDriver>, stream: StreamHandle) -> Self {
+        Self {
+            driver,
+            stream,
+            items: Vec::new(),
+            in_flight: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Reserve `bytes` from `budget` (checking live host-RAM admission safety floor), allocate
+    /// page-locked host memory (`cuMemHostAlloc`), and enqueue `cuMemcpyDtoHAsync_v2` from
+    /// `src_device` onto `self.stream`.
+    ///
+    /// Returns `Ok(true)` if enqueued, `Ok(false)` if budget/host-RAM admission or `cuMemHostAlloc`
+    /// declined (calling `drop(guard)` cleanly with zero error), or `Err` on CUDA copy failure.
+    pub(crate) fn alloc_and_enqueue_budgeted(
+        &mut self,
+        src_device: CuDevicePtr,
+        bytes: usize,
+        budget: &Arc<crate::weights::GlobalPinnedHostBudget>,
+        guard: G,
+    ) -> Result<bool> {
+        if bytes == 0 || src_device == 0 || self.stream.raw().is_null() {
+            return Ok(false);
+        }
+        let Some(reservation) = budget.try_reserve_live(bytes) else {
+            return Ok(false);
+        };
+        let owner_device = self.driver.current_device();
+        let owner_context = self
+            .driver
+            .current_context()
+            .unwrap_or(std::ptr::null_mut());
+        let raw_ptr = match self.driver.mem_host_alloc(bytes, CU_MEMHOSTALLOC_PORTABLE) {
+            Ok(ptr) => ptr.cast::<u8>(),
+            Err(err) => {
+                tracing::debug!(
+                    bytes,
+                    error = %err,
+                    "cuMemHostAlloc declined during D2H pinned capture; skipping"
+                );
+                return Ok(false);
+            }
+        };
+        let raw = RawUninitPinnedHostBuf {
+            driver: Arc::clone(&self.driver),
+            ptr: raw_ptr,
+            bytes,
+            owner_device,
+            owner_context,
+            budget_reservation: Some(reservation),
+        };
+        // Pre-reserve Vec capacity BEFORE enqueueing async DMA so `self.items.push` cannot
+        // allocate or unwind while a GPU transfer into `raw.ptr` is in flight.
+        self.items.reserve(1);
+        // SAFETY: `raw.ptr` is a live `bytes`-byte portable pinned host buffer, `src_device` is
+        // pinned resident in GPU memory by `guard`, and `self.stream` is a live CUDA stream on the
+        // current context. On success `self.items` retains both `raw` and `guard` until
+        // `synchronize_stream` completes in `finish()` or `Drop`.
+        unsafe {
+            self.driver
+                .memcpy_dtoh_async(raw.ptr.cast(), src_device, bytes, self.stream.raw())?;
+        }
+        self.in_flight = true;
+        self.items.push((raw, guard));
+        Ok(true)
+    }
+
+    /// Synchronize `self.stream` ONCE across all queued D2H copies and return the fully
+    /// initialized `(PinnedHostBuf, guard)` pairs.
+    pub(crate) fn finish(mut self) -> Result<Vec<(PinnedHostBuf, G)>> {
+        if self.items.is_empty() {
+            self.in_flight = false;
+            return Ok(Vec::new());
+        }
+        let sync_res = self.driver.synchronize_stream(self.stream);
+        self.in_flight = false;
+        sync_res?;
+        let items = std::mem::take(&mut self.items);
+        let mut out = Vec::with_capacity(items.len());
+        for (raw, guard) in items {
+            // SAFETY: `synchronize_stream` succeeded, so `cuMemcpyDtoHAsync_v2` has written all
+            // `raw.bytes` bytes into `raw.ptr`.
+            let buf = unsafe { raw.assume_initialized() };
+            out.push((buf, guard));
+        }
+        Ok(out)
+    }
+}
+
+impl<G> Drop for PinnedDtoHBatch<G> {
+    fn drop(&mut self) {
+        if self.in_flight {
+            let _ = self.driver.synchronize_stream(self.stream);
+            self.in_flight = false;
+        }
+        // `self.items` drops after this block with `self.stream` guaranteed quiescent.
     }
 }
 
@@ -8340,6 +8627,7 @@ pub mod varena_bridge {
         explicit_staging: bool,
         async_enabled: AtomicBool,
         ahead_enabled: AtomicBool,
+        streaming_hint: AtomicBool,
         h2d_bytes_moved: AtomicU64,
     }
 
@@ -8413,6 +8701,7 @@ pub mod varena_bridge {
                 explicit_staging,
                 async_enabled: AtomicBool::new(false),
                 ahead_enabled: AtomicBool::new(false),
+                streaming_hint: AtomicBool::new(false),
                 h2d_bytes_moved: AtomicU64::new(0),
             })
         }
@@ -8439,6 +8728,34 @@ pub mod varena_bridge {
 
         pub fn is_ahead_enabled(&self) -> bool {
             self.ahead_enabled.load(Ordering::Acquire)
+        }
+
+        /// Signal whether blocks attached to this upload context are streaming (`!= FullResident`),
+        /// allowing `DirectChunkSource` to promote blocks into budgeted pinned host RAM on first
+        /// streaming fill rather than waiting for a second refill.
+        pub fn set_streaming_hint(&self, streaming: bool) {
+            self.streaming_hint.store(streaming, Ordering::Release);
+        }
+
+        pub fn is_streaming_hint(&self) -> bool {
+            self.streaming_hint.load(Ordering::Acquire)
+        }
+
+        /// Fallibly allocate a zero-initialized page-locked [`PinnedHostBuf`] bounded by
+        /// `global_pinned_host_budget()` and the live host-RAM admission safety floor.
+        ///
+        /// Pushes this upload context's retained primary CUDA context so `cuMemHostAlloc` succeeds
+        /// even when invoked from a `varena-ahead-*` background prefetch worker thread.
+        pub fn try_alloc_pinned_host_budgeted(&self, bytes: usize) -> Option<PinnedHostBuf> {
+            // SAFETY: `self.context` is a retained primary CUDA context valid for `self`'s lifetime.
+            let _ctx = unsafe { self.driver.ctx_push_current(self.context) }.ok()?;
+            PinnedHostBuf::try_alloc_zeroed_budgeted(
+                Arc::clone(&self.driver),
+                bytes,
+                crate::weights::global_pinned_host_budget(),
+            )
+            .ok()
+            .flatten()
         }
 
         /// Total H2D bytes transferred through this upload context.

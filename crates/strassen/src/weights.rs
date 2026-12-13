@@ -6,8 +6,8 @@
 //! into 256-byte-aligned `varena` `Region` layouts for zero-copy streaming into stable VAs.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use serde::{Deserialize, Serialize};
 use tensorfs::format::{Body, Dtype, Header, Location, Tensor};
@@ -23,8 +23,26 @@ pub use crate::kernels::QuantLane;
 /// `varena_client::Gpu::region_parts` and CUDA TMA/vectorized load alignment).
 pub const VARENA_PART_ALIGN: u64 = 256;
 
-/// Upper ceiling for the process-wide default pinned host-RAM budget (`min(20% host RAM, 16 GiB)`).
-pub const MAX_DEFAULT_PINNED_HOST_BUDGET_BYTES: usize = 16 * 1024 * 1024 * 1024;
+/// Upper ceiling for the process-wide default pinned host-RAM budget on large (`> 64 GiB`) hosts
+/// (`min(45% of host budget, 96 GiB)`).
+pub const MAX_DEFAULT_PINNED_HOST_BUDGET_LARGE_BYTES: usize = 96 * 1024 * 1024 * 1024;
+
+/// Conservative upper ceiling for the process-wide default pinned host-RAM budget on `<= 64 GiB`
+/// hosts (`min(35% of host budget, 20 GiB)`).
+pub const MAX_DEFAULT_PINNED_HOST_BUDGET_SMALL_BYTES: usize = 20 * 1024 * 1024 * 1024;
+
+/// Host-RAM threshold separating conservative (`<= 64 GiB`) and large (`> 64 GiB`) pinned-budget
+/// tiers.
+pub const LARGE_HOST_RAM_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+/// Upper ceiling for the process-wide default pinned host-RAM budget (`96 GiB`).
+pub const MAX_DEFAULT_PINNED_HOST_BUDGET_BYTES: usize =
+    MAX_DEFAULT_PINNED_HOST_BUDGET_LARGE_BYTES;
+
+/// Minimum live `varena::ledger::host::admission` headroom (`6 GiB`) kept free after EVERY
+/// `cuMemHostAlloc` so `cozy-runtime` + `cozy-llama` (separate OS processes) never OOM-kill a
+/// 64 GiB host.
+pub const PINNED_HOST_SAFETY_FLOOR_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 
 /// Conservative fallback cap when total host RAM cannot be queried from the OS.
 const FALLBACK_DEFAULT_PINNED_HOST_BUDGET_BYTES: usize = 12 * 1024 * 1024 * 1024;
@@ -116,6 +134,55 @@ impl GlobalPinnedHostBudget {
             bytes,
         })
     }
+
+    /// Atomically reserve `bytes` from this budget ONLY if BOTH `used + bytes <= limit` AND
+    /// `admission_bytes` (from `varena::ledger::host::admission`) leaves at least
+    /// [`PINNED_HOST_SAFETY_FLOOR_BYTES`] (`6 GiB`) free after pinning `bytes`.
+    pub fn try_reserve_admitted(
+        self: &Arc<Self>,
+        bytes: usize,
+        admission_bytes: i64,
+    ) -> Option<PinnedHostReservation> {
+        if !host_admission_allows_pin(admission_bytes, bytes) {
+            return None;
+        }
+        self.try_reserve(bytes)
+    }
+
+    /// Atomically reserve `bytes` from this budget ONLY if BOTH `used + bytes <= limit` AND live
+    /// `varena::ledger::host::admission(&varena::ledger::host::budget()) >= bytes + 6 GiB`.
+    pub fn try_reserve_live(self: &Arc<Self>, bytes: usize) -> Option<PinnedHostReservation> {
+        let now = varena::ledger::host::budget();
+        let admission = varena::ledger::host::admission(&now);
+        self.try_reserve_admitted(bytes, admission)
+    }
+}
+
+/// Pure check whether `admission_bytes` (from `varena::ledger::host::admission`) safely permits
+/// pinning `bytes` while preserving [`PINNED_HOST_SAFETY_FLOOR_BYTES`] (`6 GiB`) of live host
+/// headroom.
+#[inline]
+pub fn host_admission_allows_pin(admission_bytes: i64, bytes: usize) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    if admission_bytes == i64::MAX {
+        return true;
+    }
+    if admission_bytes <= 0 {
+        return false;
+    }
+    let needed = (bytes as u64).saturating_add(PINNED_HOST_SAFETY_FLOOR_BYTES);
+    (admission_bytes as u64) >= needed
+}
+
+/// Query live `varena::ledger::host::admission(&varena::ledger::host::budget())` and return `true`
+/// iff pinning `bytes` preserves at least [`PINNED_HOST_SAFETY_FLOOR_BYTES`] (`6 GiB`) free.
+#[inline]
+pub fn live_host_admission_allows_pin(bytes: usize) -> bool {
+    let now = varena::ledger::host::budget();
+    let admission = varena::ledger::host::admission(&now);
+    host_admission_allows_pin(admission, bytes)
 }
 
 /// Parse `MemTotal:` in KiB from `/proc/meminfo`-formatted text and return total host RAM in bytes.
@@ -131,6 +198,12 @@ fn parse_proc_meminfo_total_bytes(meminfo: &str) -> Option<u64> {
 }
 
 fn detect_host_ram_bytes() -> Option<u64> {
+    let host_budget = varena::ledger::host::budget();
+    if host_budget.total > 0
+        && let Ok(total) = u64::try_from(host_budget.total)
+    {
+        return Some(total);
+    }
     #[cfg(target_os = "linux")]
     {
         let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -145,7 +218,10 @@ fn detect_host_ram_bytes() -> Option<u64> {
 /// Compute the process-wide pinned host-RAM cap:
 /// 1. If `env_override_mib` (`COZY_PINNED_HOST_BUDGET_MIB`) parses as a non-negative integer MiB,
 ///    use `mib * 1 MiB` (including `0` to disable pinned weight caching).
-/// 2. Otherwise, if `host_ram_bytes` is known, use `min(20% of host RAM, 16 GiB)`.
+/// 2. Otherwise, if `host_ram_bytes` (`varena::ledger::host::budget().total`, fallback `/proc/meminfo`)
+///    is known:
+///    - On `> 64 GiB` hosts: `min(45% of total, 96 GiB)`.
+///    - On `<= 64 GiB` hosts: conservative `min(35% of total, 20 GiB)`.
 /// 3. Otherwise, fall back conservatively to `12 GiB`.
 pub fn compute_default_pinned_host_budget_bytes(
     host_ram_bytes: Option<u64>,
@@ -158,10 +234,15 @@ pub fn compute_default_pinned_host_budget_bytes(
         return usize::try_from(bytes).unwrap_or(usize::MAX);
     }
     match host_ram_bytes {
+        Some(total) if total > LARGE_HOST_RAM_THRESHOLD_BYTES => {
+            let pct45 = (u128::from(total) * 45) / 100;
+            let capped = pct45.min(MAX_DEFAULT_PINNED_HOST_BUDGET_LARGE_BYTES as u128);
+            usize::try_from(capped).unwrap_or(MAX_DEFAULT_PINNED_HOST_BUDGET_LARGE_BYTES)
+        }
         Some(total) => {
-            let twenty_pct = total / 5;
-            let capped = twenty_pct.min(MAX_DEFAULT_PINNED_HOST_BUDGET_BYTES as u64);
-            usize::try_from(capped).unwrap_or(MAX_DEFAULT_PINNED_HOST_BUDGET_BYTES)
+            let pct35 = (u128::from(total) * 35) / 100;
+            let capped = pct35.min(MAX_DEFAULT_PINNED_HOST_BUDGET_SMALL_BYTES as u128);
+            usize::try_from(capped).unwrap_or(MAX_DEFAULT_PINNED_HOST_BUDGET_SMALL_BYTES)
         }
         None => FALLBACK_DEFAULT_PINNED_HOST_BUDGET_BYTES,
     }
@@ -180,6 +261,341 @@ pub fn global_pinned_host_budget() -> &'static Arc<GlobalPinnedHostBudget> {
         );
         GlobalPinnedHostBudget::with_limit(limit)
     })
+}
+
+/// Promotion policy for `DirectChunkSource`:
+/// - Cold load (`prev_fills == 0`) on `FullResident` (`streaming_hint == false`): returns `false`
+///   so fully resident models on large GPUs pin **0 bytes**.
+/// - Refill (`prev_fills >= 1`) after VMM eviction/demotion OR active streaming
+///   (`streaming_hint == true`): returns `true` so subsequent refills run at full pinned PCIe DMA
+///   speed (`Fill::into_async`, zero `pread`, zero `stream_synchronize`).
+#[inline]
+pub fn should_promote_direct_fill(prev_fills: u64, streaming_hint: bool) -> bool {
+    prev_fills >= 1 || streaming_hint
+}
+
+static PINNED_SLAB_LRU_CLOCK: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_pinned_lru_gen() -> u64 {
+    PINNED_SLAB_LRU_CLOCK.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Type-erased evictable pinned host-RAM slot tracked by [`PinnedSlabRegistry`].
+///
+/// Evicting a slot drops its pinned payload (crediting [`GlobalPinnedHostBudget`] back) while
+/// preserving the owning `DirectChunkSource` so subsequent fills degrade cleanly to chunk reads
+/// with zero run failure.
+pub trait EvictablePinnedEntry: Send + Sync {
+    /// Pinned bytes currently held by this slot (`0` when unpopulated or evicted).
+    fn pinned_bytes(&self) -> usize;
+    /// Monotonic LRU touch generation (smaller = older = evicted first).
+    fn last_used_gen(&self) -> u64;
+    /// Owner/set identifier (e.g. model set name) used to prevent self-eviction thrashing and
+    /// honor `exclude_owner` during host-RAM trimming.
+    fn owner_tag(&self) -> &str;
+    /// Drop any pinned payload held by this slot and return exact bytes released.
+    fn evict_pinned(&self) -> usize;
+}
+
+/// Evictable pinned host-RAM backing slot with atomic LRU generation tracking.
+///
+/// Generic over payload type `T` so CUDA `PinnedHostBuf` slabs and CPU unit tests exercise the
+/// exact same lock-free read / LRU touch / safe-eviction state machine.
+pub struct EvictablePinnedSlot<T> {
+    owner: String,
+    byte_len: usize,
+    last_used: AtomicU64,
+    payload: RwLock<Option<T>>,
+}
+
+/// Build the per-checkpoint, per-component owner tag attached to a `DirectChunkSource`'s
+/// evictable pinned host-RAM slot (`"{checkpoint_sha256}:{component}:{set_name}"`).
+///
+/// Distinct from `varena`'s region `set_name` (`"denoise"` / `"pinned"`) so sibling models using
+/// the same `set_name` can evict each other's stale pinned slabs while still preventing Belady
+/// self-eviction within a single model's block sweep and matching checkpoint-SHA exclusions in
+/// `cozy-runtime::enforce_host_ram_budget_excluding`.
+pub fn direct_pinned_owner_tag(checkpoint_sha256: &str, component: &str, set_name: &str) -> String {
+    format!("{checkpoint_sha256}:{component}:{set_name}")
+}
+
+/// Payload stored inside an [`EvictablePinnedSlot`] that reports the exact byte count actually
+/// released when its handle is dropped (returning `0` when another `Arc` clone — such as a
+/// deduplicated `HostSlab` or an in-flight `RetainedAsyncFill` — still keeps the underlying
+/// pinned memory alive).
+pub trait PinnedBackingPayload: Clone + Send + Sync {
+    /// Drop `self` and return exact bytes actually freed (never phantom bytes for shared slabs).
+    fn drop_and_measure_freed(self, expected_bytes: usize) -> usize;
+}
+
+impl PinnedBackingPayload for Arc<PinnedHostReservation> {
+    fn drop_and_measure_freed(self, _expected_bytes: usize) -> usize {
+        match Arc::try_unwrap(self) {
+            Ok(res) => {
+                let bytes = res.bytes();
+                drop(res);
+                bytes
+            }
+            Err(shared) => {
+                drop(shared);
+                0
+            }
+        }
+    }
+}
+
+impl<T: PinnedBackingPayload> EvictablePinnedSlot<T> {
+    pub fn new(owner: String, byte_len: usize) -> Self {
+        Self {
+            owner,
+            byte_len,
+            last_used: AtomicU64::new(0),
+            payload: RwLock::new(None),
+        }
+    }
+
+    #[inline]
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    /// Check whether a pinned payload is currently cached.
+    pub fn is_present(&self) -> bool {
+        self.payload
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// Return a cloned handle to the cached pinned payload and bump its LRU touch generation.
+    pub fn get_and_touch(&self) -> Option<T> {
+        let guard = self.payload.read().unwrap_or_else(|e| e.into_inner());
+        let val = guard.as_ref().cloned()?;
+        self.last_used.store(next_pinned_lru_gen(), Ordering::Release);
+        Some(val)
+    }
+
+    /// Store `value` in this slot and bump its LRU touch generation, dropping any replaced
+    /// payload strictly outside the `RwLock` so `cuMemFreeHost` never runs under the lock.
+    pub fn set(&self, value: T) {
+        let old = {
+            let mut guard = self.payload.write().unwrap_or_else(|e| e.into_inner());
+            let prev = guard.replace(value);
+            self.last_used.store(next_pinned_lru_gen(), Ordering::Release);
+            prev
+        };
+        drop(old);
+    }
+}
+
+impl<T: PinnedBackingPayload> EvictablePinnedEntry for EvictablePinnedSlot<T> {
+    fn pinned_bytes(&self) -> usize {
+        if self.is_present() {
+            self.byte_len
+        } else {
+            0
+        }
+    }
+
+    fn last_used_gen(&self) -> u64 {
+        self.last_used.load(Ordering::Acquire)
+    }
+
+    fn owner_tag(&self) -> &str {
+        &self.owner
+    }
+
+    fn evict_pinned(&self) -> usize {
+        let prev = {
+            let mut guard = self.payload.write().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        if let Some(payload) = prev {
+            self.last_used.store(0, Ordering::Release);
+            payload.drop_and_measure_freed(self.byte_len)
+        } else {
+            0
+        }
+    }
+}
+
+/// Global LRU registry of evictable pinned host-RAM weight slabs attached to `DirectChunkSource`s.
+#[derive(Default)]
+pub struct PinnedSlabRegistry {
+    entries: Mutex<Vec<Weak<dyn EvictablePinnedEntry>>>,
+}
+
+impl PinnedSlabRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a weak reference to an evictable pinned slot (pruning dead weak references).
+    pub fn register(&self, entry: Weak<dyn EvictablePinnedEntry>) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.len() >= 64 {
+            entries.retain(|w| w.strong_count() > 0);
+        }
+        entries.push(entry);
+    }
+
+    fn live_entries(&self) -> Vec<Arc<dyn EvictablePinnedEntry>> {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = Vec::with_capacity(entries.len());
+        entries.retain(|w| {
+            if let Some(strong) = w.upgrade() {
+                live.push(strong);
+                true
+            } else {
+                false
+            }
+        });
+        live
+    }
+
+    /// Total bytes currently pinned across all live registered evictable slots.
+    pub fn total_pinned_bytes(&self) -> usize {
+        self.live_entries()
+            .into_iter()
+            .map(|e| e.pinned_bytes())
+            .fold(0usize, usize::saturating_add)
+    }
+
+    /// Evict least-recently-used pinned slabs until at least `target_free_bytes` are actually freed
+    /// (or no eligible pinned slabs remain), skipping any slot whose owner matches any entry in
+    /// `exclude_owners`.
+    pub fn evict_to_fit_excluding_any(
+        &self,
+        target_free_bytes: usize,
+        exclude_owners: &[&str],
+    ) -> usize {
+        if target_free_bytes == 0 {
+            return 0;
+        }
+        let mut candidates: Vec<(u64, Arc<dyn EvictablePinnedEntry>)> = self
+            .live_entries()
+            .into_iter()
+            .filter(|e| {
+                e.pinned_bytes() > 0
+                    && !exclude_owners
+                        .iter()
+                        .any(|ex| owner_matches_exclude(e.owner_tag(), ex))
+            })
+            .map(|e| (e.last_used_gen(), e))
+            .collect();
+        candidates.sort_by_key(|(gen_num, _)| *gen_num);
+
+        let mut freed = 0usize;
+        for (_, entry) in candidates {
+            if freed >= target_free_bytes {
+                break;
+            }
+            freed = freed.saturating_add(entry.evict_pinned());
+        }
+        freed
+    }
+
+    /// Evict least-recently-used pinned slabs until at least `target_free_bytes` are actually freed
+    /// (or no eligible pinned slabs remain), skipping any slot whose owner matches `exclude_owner`.
+    pub fn evict_to_fit(&self, target_free_bytes: usize, exclude_owner: Option<&str>) -> usize {
+        match exclude_owner {
+            Some(ex) => self.evict_to_fit_excluding_any(target_free_bytes, &[ex]),
+            None => self.evict_to_fit_excluding_any(target_free_bytes, &[]),
+        }
+    }
+
+    /// Evict ALL eligible pinned slabs (skipping `exclude_owner` when provided).
+    pub fn evict_all(&self, exclude_owner: Option<&str>) -> usize {
+        self.evict_to_fit(usize::MAX, exclude_owner)
+    }
+}
+
+#[inline]
+fn owner_matches_exclude(owner_tag: &str, exclude: &str) -> bool {
+    if exclude.is_empty() {
+        return false;
+    }
+    if owner_tag == exclude {
+        return true;
+    }
+    if let Some(rest) = owner_tag.strip_prefix(exclude) {
+        return matches!(rest.as_bytes().first(), Some(b':' | b'/' | b'.'));
+    }
+    false
+}
+
+static GLOBAL_PINNED_SLAB_REGISTRY: OnceLock<PinnedSlabRegistry> = OnceLock::new();
+
+/// Process-wide singleton registry of evictable pinned host-RAM slabs attached to
+/// `DirectChunkSource`s.
+pub fn global_pinned_slab_registry() -> &'static PinnedSlabRegistry {
+    GLOBAL_PINNED_SLAB_REGISTRY.get_or_init(PinnedSlabRegistry::new)
+}
+
+/// Evict least-recently-used demoted/streamed pinned host-RAM slabs until at least
+/// `target_free_bytes` have been released back to the OS and [`GlobalPinnedHostBudget`].
+pub fn evict_pinned_host_slabs_to_fit(target_free_bytes: usize) -> usize {
+    global_pinned_slab_registry().evict_to_fit(target_free_bytes, None)
+}
+
+/// Same as [`evict_pinned_host_slabs_to_fit`], while protecting slabs belonging to `exclude_owner`.
+pub fn evict_pinned_host_slabs_to_fit_excluding(
+    target_free_bytes: usize,
+    exclude_owner: Option<&str>,
+) -> usize {
+    global_pinned_slab_registry().evict_to_fit(target_free_bytes, exclude_owner)
+}
+
+/// Same as [`evict_pinned_host_slabs_to_fit`], while protecting slabs matching any owner prefix
+/// in `exclude_owners` (e.g. all checkpoint SHAs belonging to an incoming construction).
+pub fn evict_pinned_host_slabs_to_fit_excluding_any(
+    target_free_bytes: usize,
+    exclude_owners: &[&str],
+) -> usize {
+    global_pinned_slab_registry().evict_to_fit_excluding_any(target_free_bytes, exclude_owners)
+}
+
+/// Evict ALL demoted/streamed pinned host-RAM slabs globally, degrading cleanly to
+/// `DirectChunkSource` chunk streaming.
+pub fn evict_all_demoted_pinned_slabs() -> usize {
+    global_pinned_slab_registry().evict_all(None)
+}
+
+/// Current total bytes held in evictable demoted/streamed pinned host-RAM slabs.
+pub fn demoted_pinned_host_slab_bytes() -> usize {
+    global_pinned_slab_registry().total_pinned_bytes()
+}
+
+/// Trim least-recently-used demoted/streamed pinned host-RAM slabs whenever live
+/// `varena::ledger::host::admission` falls below [`PINNED_HOST_SAFETY_FLOOR_BYTES`] (`6 GiB`),
+/// protecting slabs owned by `exclude_owner`. Returns exact bytes released.
+pub fn trim_pinned_host_slabs_to_safety_floor_excluding(exclude_owner: Option<&str>) -> usize {
+    match exclude_owner {
+        Some(ex) => trim_pinned_host_slabs_to_safety_floor_excluding_any(&[ex]),
+        None => trim_pinned_host_slabs_to_safety_floor_excluding_any(&[]),
+    }
+}
+
+/// Same as [`trim_pinned_host_slabs_to_safety_floor_excluding`], while protecting slabs matching
+/// any owner prefix in `exclude_owners`.
+pub fn trim_pinned_host_slabs_to_safety_floor_excluding_any(exclude_owners: &[&str]) -> usize {
+    let now = varena::ledger::host::budget();
+    let avail = varena::ledger::host::admission(&now);
+    if avail == i64::MAX {
+        return 0;
+    }
+    let floor = PINNED_HOST_SAFETY_FLOOR_BYTES as i64;
+    if avail >= floor {
+        return 0;
+    }
+    let shortfall = usize::try_from(floor.saturating_sub(avail.max(0))).unwrap_or(usize::MAX);
+    global_pinned_slab_registry().evict_to_fit_excluding_any(shortfall, exclude_owners)
 }
 
 /// Detect the quantization lane from a `tensorfs::format::Tensor`.
@@ -1525,15 +1941,17 @@ pub mod varena_bind {
     //! Live `varena::Region` & standalone `DeviceBuf` weight binding for `--features cuda`.
 
     use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, OnceLock, Weak};
 
     use tensorfs::store::Checkpoint;
     use varena::chunk_slab::{ChunkSha256, HostChunkPool, HostSlab, SlabPoolStats};
 
     use super::{
-        BlockRegionLayout, BoundTensor, DirectChunkPlan, QuantLane, ResolvedModelWeights,
-        compute_region_content_sha256, global_host_bytes_pool,
+        BlockRegionLayout, BoundTensor, DirectChunkPlan, EvictablePinnedEntry,
+        EvictablePinnedSlot, PinnedBackingPayload, QuantLane, ResolvedModelWeights,
+        compute_region_content_sha256, direct_pinned_owner_tag, global_host_bytes_pool,
+        global_pinned_slab_registry,
     };
     use crate::cuda_ffi::varena_bridge::{
         VarenaUploadContext, map_varena_err, release_pin_fenced, use_region_on,
@@ -1676,18 +2094,158 @@ pub mod varena_bind {
         })
     }
 
+    /// Cached page-locked host backing attached dynamically to a [`DirectChunkSource`] on
+    /// refill, streaming, or pre-reclaim D2H capture.
+    #[derive(Clone)]
+    enum CachedPinnedBacking {
+        Shared(Arc<HostSlab<PackedHostRegion>>),
+        Owned(Arc<PinnedHostBuf>),
+    }
+
+    impl CachedPinnedBacking {
+        fn pinned_buf(&self) -> Arc<PinnedHostBuf> {
+            match self {
+                Self::Shared(slab) => match slab.data() {
+                    PackedHostRegion::Pinned(buf) => Arc::clone(buf),
+                    _ => unreachable!("CachedPinnedBacking::Shared only stores Pinned slabs"),
+                },
+                Self::Owned(buf) => Arc::clone(buf),
+            }
+        }
+    }
+
+    impl PinnedBackingPayload for CachedPinnedBacking {
+        fn drop_and_measure_freed(self, expected_bytes: usize) -> usize {
+            match self {
+                Self::Owned(buf) => match Arc::try_unwrap(buf) {
+                    Ok(owned) => {
+                        let len = owned.len();
+                        drop(owned);
+                        len
+                    }
+                    Err(shared) => {
+                        // In-flight `RetainedAsyncFill` still holds a clone; 0 bytes freed right now.
+                        drop(shared);
+                        0
+                    }
+                },
+                Self::Shared(slab) => match Arc::try_unwrap(slab) {
+                    Ok(owned_slab) => {
+                        // Only count bytes freed if the inner `Arc<PinnedHostBuf>` has no other
+                        // strong refs (e.g. an in-flight `RetainedAsyncFill`).
+                        let sole_pinned_owner = matches!(
+                            owned_slab.data(),
+                            PackedHostRegion::Pinned(buf) if Arc::strong_count(buf) == 1
+                        );
+                        drop(owned_slab);
+                        if sole_pinned_owner { expected_bytes } else { 0 }
+                    }
+                    Err(shared_slab) => {
+                        // Another `DirectChunkSource` still shares this deduplicated `HostSlab`.
+                        drop(shared_slab);
+                        0
+                    }
+                },
+            }
+        }
+    }
+
+    fn wrap_pinned_in_pool(
+        sha: Option<ChunkSha256>,
+        buf: PinnedHostBuf,
+    ) -> CachedPinnedBacking {
+        let alloc_len = buf.len();
+        if let Some(sha) = sha {
+            if let Some(existing) = global_cuda_host_chunk_pool().get(&sha, alloc_len)
+                && matches!(existing.data(), PackedHostRegion::Pinned(_))
+            {
+                return CachedPinnedBacking::Shared(existing);
+            }
+            let buf_arc = Arc::new(buf);
+            let candidate = Arc::clone(&buf_arc);
+            if let Ok(acq) = global_cuda_host_chunk_pool().get_or_try_insert(sha, alloc_len, || {
+                Ok::<PackedHostRegion, ()>(PackedHostRegion::Pinned(candidate))
+            }) && matches!(acq.slab.data(), PackedHostRegion::Pinned(_))
+            {
+                return CachedPinnedBacking::Shared(acq.slab);
+            }
+            return CachedPinnedBacking::Owned(buf_arc);
+        }
+        CachedPinnedBacking::Owned(Arc::new(buf))
+    }
+
+    /// Shared handle between [`BoundBlockRegion`] and [`DirectChunkSource`] allowing both
+    /// Trigger 1 (refill/streaming promotion) and Trigger 2 (`reclaim_own_vmm_weights` batched
+    /// D2H capture) to attach, reuse, and LRU-evict pinned host-RAM backing safely.
+    struct DirectPinnedCaptureHandle {
+        owner_tag: String,
+        content_sha: Option<ChunkSha256>,
+        alloc_len: usize,
+        suppress_fill: AtomicBool,
+        pinned_cache: Arc<EvictablePinnedSlot<CachedPinnedBacking>>,
+    }
+
+    impl DirectPinnedCaptureHandle {
+        fn new(owner_tag: String, content_sha: Option<ChunkSha256>, alloc_len: usize) -> Arc<Self> {
+            let pinned_cache = Arc::new(EvictablePinnedSlot::new(owner_tag.clone(), alloc_len));
+            global_pinned_slab_registry()
+                .register(Arc::downgrade(&pinned_cache) as Weak<dyn EvictablePinnedEntry>);
+            Arc::new(Self {
+                owner_tag,
+                content_sha,
+                alloc_len,
+                suppress_fill: AtomicBool::new(false),
+                pinned_cache,
+            })
+        }
+
+        fn has_pinned(&self) -> bool {
+            self.pinned_cache.is_present()
+        }
+
+        fn try_attach_existing_pool_pinned(&self) -> Option<CachedPinnedBacking> {
+            let sha = self.content_sha?;
+            let existing = global_cuda_host_chunk_pool().get(&sha, self.alloc_len)?;
+            if matches!(existing.data(), PackedHostRegion::Pinned(_)) {
+                let cached = CachedPinnedBacking::Shared(existing);
+                self.pinned_cache.set(cached.clone());
+                return Some(cached);
+            }
+            None
+        }
+
+        fn attach_pinned_buf(&self, buf: PinnedHostBuf) -> CachedPinnedBacking {
+            let cached = wrap_pinned_in_pool(self.content_sha, buf);
+            self.pinned_cache.set(cached.clone());
+            cached
+        }
+    }
+
+    struct SuppressFillGuard<'a> {
+        flag: &'a AtomicBool,
+    }
+
+    impl Drop for SuppressFillGuard<'_> {
+        fn drop(&mut self) {
+            self.flag.store(false, Ordering::Release);
+        }
+    }
+
     /// Zero-duplicate-copy direct chunk-file streaming backing for transform-free blocks.
     ///
     /// Retains the `Checkpoint` (holding its TensorFS retention lease so GC never reclaims the
     /// chunks) and streams directly from the OS page cache / on-disk chunk files through
-    /// `VarenaUploadContext`'s bounded pinned staging buffer into GPU VRAM on every `varena::Fill`.
-    /// Preserves `Map(Level::Ram)` residency semantics via OS page cache without duplicating the
-    /// full model in user-space host RAM.
+    /// `VarenaUploadContext`'s bounded pinned staging buffer on cold `FullResident` load, while
+    /// dynamically promoting to an evictable budgeted `PinnedHostBuf` on refill, active streaming,
+    /// or pre-reclaim D2H capture for ~45–55 GB/s `Fill::into_async` refills. Evicting the pinned
+    /// slot under host-RAM pressure degrades cleanly back to `DirectChunkSource` with zero failure.
     struct DirectChunkSource {
         checkpoint: Checkpoint,
         component: String,
         region_name: String,
         plan: DirectChunkPlan,
+        fill_count: AtomicU64,
+        capture: Arc<DirectPinnedCaptureHandle>,
     }
 
     /// Backing storage for [`CheckpointRegionSource`]: direct zero-copy chunk streaming when
@@ -1720,6 +2278,7 @@ pub mod varena_bind {
         tensor_part_offsets: BTreeMap<(String, String), u64>,
         tensor_lanes: BTreeMap<String, QuantLane>,
         backing: RegionBacking,
+        direct_pinned_capture: Option<Arc<DirectPinnedCaptureHandle>>,
     }
 
     impl BoundBlockRegion {
@@ -1751,22 +2310,29 @@ pub mod varena_bind {
 
             // Fast path: when this region requires zero structural transform (no dequant, dtype
             // cast, or conv transpose), stream directly from TensorFS's on-disk chunk files via
-            // `VarenaUploadContext`'s bounded pinned staging buffer — avoiding a duplicate
-            // full-model host-RAM copy and preserving the process-wide pinned host budget, while
-            // still passing `content_sha` to `varena` for cross-model physical VRAM slab dedup!
-            let (host_backing, disk_bytes_read) =
+            // `VarenaUploadContext`'s bounded pinned staging buffer on cold FullResident load —
+            // pinning 0 bytes until refill, streaming, or pre-reclaim D2H capture promotes it into
+            // an evictable budgeted `PinnedHostBuf`!
+            let (host_backing, disk_bytes_read, direct_pinned_capture) =
                 if let Some(plan) =
                     DirectChunkPlan::try_from_layout(checkpoint.header(), &layout, alloc_len)?
                 {
                     plan.validate_chunks_present(checkpoint, component, &layout.name)?;
+                    let owner_tag =
+                        direct_pinned_owner_tag(&checkpoint.id().sha256, component, set_name);
+                    let capture =
+                        DirectPinnedCaptureHandle::new(owner_tag, content_sha, alloc_len);
                     (
                         RegionHostBacking::Direct(DirectChunkSource {
                             checkpoint: checkpoint.clone(),
                             component: component.to_owned(),
                             region_name: layout.name.clone(),
                             plan,
+                            fill_count: AtomicU64::new(0),
+                            capture: Arc::clone(&capture),
                         }),
                         0u64,
+                        Some(capture),
                     )
                 } else {
                     // Fallback: pre-read & transform the region ONCE into contiguous host memory,
@@ -1780,7 +2346,7 @@ pub mod varena_bind {
                         content_sha,
                         true,
                     )?;
-                    (RegionHostBacking::Packed(host_region), bytes_read)
+                    (RegionHostBacking::Packed(host_region), bytes_read, None)
                 };
 
             let source = Arc::new(CheckpointRegionSource {
@@ -1799,6 +2365,7 @@ pub mod varena_bind {
                     tensor_part_offsets,
                     tensor_lanes,
                     backing: RegionBacking::Varena(region),
+                    direct_pinned_capture,
                 },
                 disk_bytes_read,
             ))
@@ -1841,6 +2408,7 @@ pub mod varena_bind {
                 tensor_part_offsets,
                 tensor_lanes,
                 backing: RegionBacking::Varena(region),
+                direct_pinned_capture: None,
             })
         }
 
@@ -1884,6 +2452,7 @@ pub mod varena_bind {
                     tensor_part_offsets,
                     tensor_lanes,
                     backing: RegionBacking::Standalone(buf),
+                    direct_pinned_capture: None,
                 },
                 disk_bytes_read,
                 host_slice.len() as u64,
@@ -1932,6 +2501,7 @@ pub mod varena_bind {
                     tensor_part_offsets,
                     tensor_lanes,
                     backing: RegionBacking::Standalone(buf),
+                    direct_pinned_capture: None,
                 },
                 h2d_bytes,
             ))
@@ -1981,6 +2551,7 @@ pub mod varena_bind {
                 tensor_part_offsets,
                 tensor_lanes,
                 backing: RegionBacking::Varena(region),
+                direct_pinned_capture: None,
             })
         }
 
@@ -2021,6 +2592,7 @@ pub mod varena_bind {
                     tensor_part_offsets,
                     tensor_lanes,
                     backing: RegionBacking::Standalone(buf),
+                    direct_pinned_capture: None,
                 },
                 host_slice.len() as u64,
             ))
@@ -2108,6 +2680,61 @@ pub mod varena_bind {
         /// Whether this region is backed by `varena` VMM.
         pub fn is_varena(&self) -> bool {
             matches!(self.backing, RegionBacking::Varena(_))
+        }
+
+        /// Return `Some(alloc_len)` if this region is currently resident in VRAM (`holds_contents()`)
+        /// AND backed by a `DirectChunkSource` that does not yet hold a cached pinned host slab
+        /// (eligible for Trigger 2 batched D2H capture in `Engine::reclaim_own_vmm_weights`).
+        pub fn needs_pinned_host_capture(&self) -> Option<usize> {
+            let handle = self.direct_pinned_capture.as_ref()?;
+            if handle.has_pinned() {
+                return None;
+            }
+            if !self.holds_contents() {
+                return None;
+            }
+            Some(handle.alloc_len)
+        }
+
+        /// Owner tag (`"{checkpoint_sha256}:{component}:{set_name}"`) used to protect this
+        /// model's own pinned slabs during cross-model LRU trim while allowing sibling models
+        /// with the same `varena` `set_name` (`"denoise"`) to evict each other's stale slabs.
+        pub fn pinned_owner_tag(&self) -> Option<&str> {
+            self.direct_pinned_capture
+                .as_ref()
+                .map(|h| h.owner_tag.as_str())
+        }
+
+        /// Zero-copy attach an already-pinned slab with the same `content_sha` from the global
+        /// CUDA host chunk pool, returning `true` on dedup hit (avoiding D2H + allocation).
+        pub fn try_attach_existing_pool_pinned(&self) -> bool {
+            self.direct_pinned_capture
+                .as_ref()
+                .and_then(|h| h.try_attach_existing_pool_pinned())
+                .is_some()
+        }
+
+        /// Pin this region for D2H capture on `copy_stream` ONLY if it is currently resident in
+        /// VRAM (`is_resident() == Ok(true)`), suppressing any raced disk-read fill.
+        pub fn begin_d2h_capture_pin(&self, copy_stream: StreamHandle) -> Option<ActiveRegionPin> {
+            let handle = self.direct_pinned_capture.as_ref()?;
+            let region = self.varena_region()?;
+            if !region.is_resident().unwrap_or(false) {
+                return None;
+            }
+            handle.suppress_fill.store(true, Ordering::Release);
+            let _guard = SuppressFillGuard {
+                flag: &handle.suppress_fill,
+            };
+            self.acquire_pin(copy_stream).ok()
+        }
+
+        /// Attach a freshly D2H-captured [`PinnedHostBuf`] to this region's `DirectChunkSource`
+        /// (deduplicated through `global_cuda_host_chunk_pool` when `content_sha` is available).
+        pub fn attach_captured_pinned_buf(&self, buf: PinnedHostBuf) {
+            if let Some(ref handle) = self.direct_pinned_capture {
+                let _ = handle.attach_pinned_buf(buf);
+            }
         }
     }
 
@@ -2497,9 +3124,70 @@ pub mod varena_bind {
                     }
                 },
                 RegionHostBacking::Direct(direct) => {
+                    if direct.capture.suppress_fill.load(Ordering::Acquire) {
+                        return Err(varena::Error::Invalid(
+                            "skipping fill during D2H pinned capture",
+                        ));
+                    }
+                    // Fast path: already promoted or D2H-captured into pinned host RAM — serve
+                    // directly via full-speed `Fill::into_async` DMA (zero pread, zero sync!).
+                    if let Some(cached) = direct.capture.pinned_cache.get_and_touch() {
+                        return self
+                            .upload
+                            .fill_from_pinned(fill, cached.pinned_buf(), consumer);
+                    }
+
+                    let prev_fills = direct.fill_count.fetch_add(1, Ordering::AcqRel);
+                    let alloc_len = direct.plan.region_len;
+
+                    // Trigger 1 (Refill / Streaming Promotion): cold load on FullResident pins
+                    // 0 bytes; refill (`prev_fills >= 1`) or active streaming (`is_streaming_hint`)
+                    // promotes once into a budgeted, host-admitted `PinnedHostBuf` and serves THIS
+                    // and every subsequent refill via `fill_from_pinned`!
+                    if super::should_promote_direct_fill(
+                        prev_fills,
+                        self.upload.is_streaming_hint(),
+                    ) {
+                        if let Some(cached) = direct.capture.try_attach_existing_pool_pinned() {
+                            return self
+                                .upload
+                                .fill_from_pinned(fill, cached.pinned_buf(), consumer);
+                        }
+                        let mut pinned_opt = self.upload.try_alloc_pinned_host_budgeted(alloc_len);
+                        if pinned_opt.is_none()
+                            && super::evict_pinned_host_slabs_to_fit_excluding(
+                                alloc_len,
+                                Some(direct.capture.owner_tag.as_str()),
+                            ) > 0
+                        {
+                            pinned_opt = self.upload.try_alloc_pinned_host_budgeted(alloc_len);
+                        }
+                        if let Some(mut pinned) = pinned_opt {
+                            let mut open_files: BTreeMap<usize, std::fs::File> = BTreeMap::new();
+                            if let Err(err) = direct.plan.fill_window(
+                                &direct.checkpoint,
+                                &direct.component,
+                                &direct.region_name,
+                                &mut open_files,
+                                0,
+                                pinned.as_mut_slice(),
+                            ) {
+                                return Err(varena::Error::Source {
+                                    status: -1,
+                                    detail: err.to_string(),
+                                    bytes: alloc_len as u64,
+                                });
+                            }
+                            let cached = direct.capture.attach_pinned_buf(pinned);
+                            return self
+                                .upload
+                                .fill_from_pinned(fill, cached.pinned_buf(), consumer);
+                        }
+                    }
+
                     let mut open_files: BTreeMap<usize, std::fs::File> = BTreeMap::new();
                     self.upload
-                        .fill_from_windowed_reader(fill, direct.plan.region_len, |window_start, dst| {
+                        .fill_from_windowed_reader(fill, alloc_len, |window_start, dst| {
                             direct
                                 .plan
                                 .fill_window(
@@ -4921,22 +5609,34 @@ mod tests {
     }
 
     #[test]
-    fn default_pinned_host_budget_respects_20pct_cap_16gib_ceiling_and_env_override() {
+    fn default_pinned_host_budget_respects_tier_caps_and_env_override() {
         let gib = 1024u64 * 1024 * 1024;
-        // 32 GiB host -> 20% = 6.4 GiB (< 16 GiB cap)
+        // <= 64 GiB hosts: conservative min(35% of total, 20 GiB)
+        // 32 GiB host -> 35% = 11.2 GiB (< 20 GiB cap)
         assert_eq!(
             compute_default_pinned_host_budget_bytes(Some(32 * gib), None),
-            ((32 * gib) / 5) as usize
+            ((32 * gib as u128 * 35) / 100) as usize
         );
-        // 64 GiB host -> 20% = 12.8 GiB (< 16 GiB cap)
+        // 64 GiB host -> 35% = 22.4 GiB -> clamped to 20 GiB conservative cap
         assert_eq!(
             compute_default_pinned_host_budget_bytes(Some(64 * gib), None),
-            ((64 * gib) / 5) as usize
+            MAX_DEFAULT_PINNED_HOST_BUDGET_SMALL_BYTES
         );
-        // 128 GiB host -> 20% = 25.6 GiB -> clamped to 16 GiB ceiling
+        // > 64 GiB hosts: min(45% of total, 96 GiB)
+        // 128 GiB host -> 45% = 57.6 GiB (< 96 GiB cap)
         assert_eq!(
             compute_default_pinned_host_budget_bytes(Some(128 * gib), None),
-            MAX_DEFAULT_PINNED_HOST_BUDGET_BYTES
+            ((128 * gib as u128 * 45) / 100) as usize
+        );
+        // 256 GiB host -> 45% = 115.2 GiB -> clamped to 96 GiB ceiling
+        assert_eq!(
+            compute_default_pinned_host_budget_bytes(Some(256 * gib), None),
+            MAX_DEFAULT_PINNED_HOST_BUDGET_LARGE_BYTES
+        );
+        // Unknown host RAM -> conservative 12 GiB fallback
+        assert_eq!(
+            compute_default_pinned_host_budget_bytes(None, None),
+            FALLBACK_DEFAULT_PINNED_HOST_BUDGET_BYTES
         );
         // Explicit `COZY_PINNED_HOST_BUDGET_MIB` override (including 0 to disable pinned caching)
         assert_eq!(
@@ -4947,10 +5647,10 @@ mod tests {
             compute_default_pinned_host_budget_bytes(Some(128 * gib), Some("0")),
             0
         );
-        // Unparseable env string falls back to 20%/16GiB formula
+        // Unparseable env string falls back to tiered formula
         assert_eq!(
             compute_default_pinned_host_budget_bytes(Some(32 * gib), Some("not-a-number")),
-            ((32 * gib) / 5) as usize
+            ((32 * gib as u128 * 35) / 100) as usize
         );
         // Linux `/proc/meminfo` parser sanity
         let sample = "MemTotal:       65536000 kB\nMemFree:        123456 kB\n";
@@ -4958,6 +5658,195 @@ mod tests {
             parse_proc_meminfo_total_bytes(sample),
             Some(65_536_000u64 * 1024)
         );
+    }
+
+    #[test]
+    fn host_admission_safety_floor_refuses_pin_within_6gib_margin() {
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024usize * 1024;
+        let budget = GlobalPinnedHostBudget::with_limit(20 * gib as usize);
+
+        // Exactly bytes + 6 GiB -> allowed!
+        let exact = (512 * mib as u64 + PINNED_HOST_SAFETY_FLOOR_BYTES) as i64;
+        assert!(host_admission_allows_pin(exact, 512 * mib));
+        let res = budget
+            .try_reserve_admitted(512 * mib, exact)
+            .expect("exact 6 GiB floor must be admitted");
+        assert_eq!(budget.used_bytes(), 512 * mib);
+        drop(res);
+        assert_eq!(budget.used_bytes(), 0);
+
+        // 1 byte below bytes + 6 GiB -> refused without mutating budget!
+        assert!(!host_admission_allows_pin(exact - 1, 512 * mib));
+        assert!(budget.try_reserve_admitted(512 * mib, exact - 1).is_none());
+        assert_eq!(budget.used_bytes(), 0);
+
+        // Negative or zero admission -> refused!
+        assert!(!host_admission_allows_pin(0, 4096));
+        assert!(!host_admission_allows_pin(-1024, 4096));
+        assert!(budget.try_reserve_admitted(4096, -1).is_none());
+
+        // Unreadable / unbounded (`i64::MAX`) -> allowed (bounded by GlobalPinnedHostBudget)!
+        assert!(host_admission_allows_pin(i64::MAX, 512 * mib));
+    }
+
+    #[test]
+    fn direct_fill_promotion_skips_cold_full_resident_and_promotes_refill_or_streaming() {
+        // Cold load (fill 0) on FullResident pins 0 bytes.
+        assert!(!should_promote_direct_fill(0, false));
+        // Second+ fill (refill after eviction/demotion) always promotes.
+        assert!(should_promote_direct_fill(1, false));
+        assert!(should_promote_direct_fill(5, false));
+        // Active streaming (`!= FullResident`) promotes on first fill.
+        assert!(should_promote_direct_fill(0, true));
+        assert!(should_promote_direct_fill(1, true));
+    }
+
+    #[test]
+    fn pinned_slab_registry_evicts_lru_back_to_direct_and_credits_budget() {
+        let mib = 1024usize * 1024;
+        let budget = GlobalPinnedHostBudget::with_limit(20 * mib);
+        let reg = PinnedSlabRegistry::new();
+
+        // Simulate 3 DirectChunkSource pinned slots holding RAII budget reservations.
+        let slot_a = Arc::new(EvictablePinnedSlot::<Arc<PinnedHostReservation>>::new(
+            "model_a:dit".into(),
+            4 * mib,
+        ));
+        let slot_b = Arc::new(EvictablePinnedSlot::<Arc<PinnedHostReservation>>::new(
+            "model_b:dit".into(),
+            6 * mib,
+        ));
+        let slot_c = Arc::new(EvictablePinnedSlot::<Arc<PinnedHostReservation>>::new(
+            "model_c:dit".into(),
+            5 * mib,
+        ));
+        reg.register(Arc::downgrade(&slot_a) as Weak<dyn EvictablePinnedEntry>);
+        reg.register(Arc::downgrade(&slot_b) as Weak<dyn EvictablePinnedEntry>);
+        reg.register(Arc::downgrade(&slot_c) as Weak<dyn EvictablePinnedEntry>);
+
+        slot_a.set(Arc::new(budget.try_reserve(4 * mib).unwrap()));
+        slot_b.set(Arc::new(budget.try_reserve(6 * mib).unwrap()));
+        slot_c.set(Arc::new(budget.try_reserve(5 * mib).unwrap()));
+        assert_eq!(reg.total_pinned_bytes(), 15 * mib);
+        assert_eq!(budget.used_bytes(), 15 * mib);
+
+        // Touch `slot_a` so LRU order becomes: `slot_b` (oldest) -> `slot_c` -> `slot_a` (newest).
+        assert!(slot_a.get_and_touch().is_some());
+
+        // Evict at least 5 MiB while protecting `model_b`: skips `slot_b`, evicts `slot_c` (5 MiB)!
+        let freed = reg.evict_to_fit(5 * mib, Some("model_b"));
+        assert_eq!(freed, 5 * mib);
+        assert!(!slot_c.is_present(), "slot_c must be evicted cleanly back to DirectChunkSource");
+        assert!(slot_b.is_present(), "excluded model_b must remain pinned");
+        assert!(slot_a.is_present(), "recently touched model_a must remain pinned");
+        assert_eq!(budget.used_bytes(), 10 * mib);
+
+        // Evict at least 1 MiB without exclusion: evicts `slot_b` (oldest remaining, 6 MiB).
+        let freed2 = reg.evict_to_fit(mib, None);
+        assert_eq!(freed2, 6 * mib);
+        assert!(!slot_b.is_present());
+        assert!(slot_a.is_present());
+        assert_eq!(budget.used_bytes(), 4 * mib);
+
+        // Evict all remaining drops `slot_a` and credits budget back to 0.
+        let freed3 = reg.evict_all(None);
+        assert_eq!(freed3, 4 * mib);
+        assert!(!slot_a.is_present());
+        assert_eq!(reg.total_pinned_bytes(), 0);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn distinct_per_model_owner_tag_allows_model_b_to_evict_model_a_denoise_slabs() {
+        let mib = 1024usize * 1024;
+        let budget = GlobalPinnedHostBudget::with_limit(20 * mib);
+        let reg = PinnedSlabRegistry::new();
+
+        // Both models use identical varena set_name `"denoise"` and component `"transformer"`,
+        // differentiated by checkpoint SHA via `direct_pinned_owner_tag`.
+        let owner_a = direct_pinned_owner_tag("aaaa1111", "transformer", "denoise");
+        let owner_b = direct_pinned_owner_tag("bbbb2222", "transformer", "denoise");
+
+        let slot_a = Arc::new(EvictablePinnedSlot::<Arc<PinnedHostReservation>>::new(
+            owner_a.clone(),
+            6 * mib,
+        ));
+        let slot_b = Arc::new(EvictablePinnedSlot::<Arc<PinnedHostReservation>>::new(
+            owner_b.clone(),
+            6 * mib,
+        ));
+        reg.register(Arc::downgrade(&slot_a) as Weak<dyn EvictablePinnedEntry>);
+        reg.register(Arc::downgrade(&slot_b) as Weak<dyn EvictablePinnedEntry>);
+
+        slot_a.set(Arc::new(budget.try_reserve(6 * mib).unwrap()));
+        slot_b.set(Arc::new(budget.try_reserve(6 * mib).unwrap()));
+
+        // Model B excludes its own `owner_b` -> Model A's `"denoise"` slab IS evicted cleanly,
+        // while Model B's own `"denoise"` slab stays protected!
+        let freed = reg.evict_to_fit(6 * mib, Some(&owner_b));
+        assert_eq!(freed, 6 * mib);
+        assert!(!slot_a.is_present(), "Model A denoise slab must be evicted by Model B");
+        assert!(slot_b.is_present(), "Model B own denoise slab must remain protected");
+
+        // Checkpoint-SHA prefix exclusion (`"bbbb2222"`, as used by `cozy-runtime`) protects
+        // Model B's `"{sha}:transformer:denoise"` slabs while allowing other checkpoints to evict.
+        assert_eq!(reg.evict_to_fit_excluding_any(6 * mib, &["bbbb2222"]), 0);
+        assert!(slot_b.is_present());
+        assert_eq!(reg.evict_to_fit_excluding_any(6 * mib, &["cccc3333"]), 6 * mib);
+        assert!(!slot_b.is_present());
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn shared_arc_slab_eviction_reports_zero_freed_until_final_reference_drops() {
+        let mib = 1024usize * 1024;
+        let budget = GlobalPinnedHostBudget::with_limit(20 * mib);
+        let reg = PinnedSlabRegistry::new();
+
+        // Shared deduplicated slab (or in-flight `RetainedAsyncFill`) referenced by two slots.
+        let shared_res = Arc::new(budget.try_reserve(5 * mib).unwrap());
+        let unique_res = Arc::new(budget.try_reserve(4 * mib).unwrap());
+
+        let slot_shared_1 = Arc::new(EvictablePinnedSlot::<Arc<PinnedHostReservation>>::new(
+            "ckpt_1:dit:denoise".into(),
+            5 * mib,
+        ));
+        let slot_shared_2 = Arc::new(EvictablePinnedSlot::<Arc<PinnedHostReservation>>::new(
+            "ckpt_2:dit:denoise".into(),
+            5 * mib,
+        ));
+        let slot_unique = Arc::new(EvictablePinnedSlot::<Arc<PinnedHostReservation>>::new(
+            "ckpt_3:dit:denoise".into(),
+            4 * mib,
+        ));
+        reg.register(Arc::downgrade(&slot_shared_1) as Weak<dyn EvictablePinnedEntry>);
+        reg.register(Arc::downgrade(&slot_shared_2) as Weak<dyn EvictablePinnedEntry>);
+        reg.register(Arc::downgrade(&slot_unique) as Weak<dyn EvictablePinnedEntry>);
+
+        slot_shared_1.set(Arc::clone(&shared_res));
+        slot_shared_2.set(Arc::clone(&shared_res));
+        slot_unique.set(unique_res);
+        // Drop local extra clone so strong_count == 2 (shared across slot_shared_1 & slot_shared_2).
+        drop(shared_res);
+        assert_eq!(budget.used_bytes(), 9 * mib);
+
+        // Request 4 MiB freed while protecting `ckpt_2`:
+        // 1. `slot_shared_1` is oldest, gets cleared, but `slot_shared_2` still holds the Arc ->
+        //    reports **0** freed bytes (no phantom credit!), so evictor continues!
+        // 2. `slot_unique` is evicted next and actually frees 4 MiB -> loop stops with exact 4 MiB!
+        let freed = reg.evict_to_fit(4 * mib, Some("ckpt_2"));
+        assert_eq!(freed, 4 * mib);
+        assert!(!slot_shared_1.is_present());
+        assert!(slot_shared_2.is_present());
+        assert!(!slot_unique.is_present());
+        assert_eq!(budget.used_bytes(), 5 * mib);
+
+        // Now evicting `slot_shared_2` drops the FINAL reference and reports exact 5 MiB freed!
+        let freed2 = reg.evict_to_fit(5 * mib, None);
+        assert_eq!(freed2, 5 * mib);
+        assert!(!slot_shared_2.is_present());
+        assert_eq!(budget.used_bytes(), 0);
     }
 
     #[test]

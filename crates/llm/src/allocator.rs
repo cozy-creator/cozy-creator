@@ -883,6 +883,653 @@ impl DeviceBackend for VarenaBackend {
     }
 }
 
+// --------------------------------------------------------------------------- pinned host-RAM cache backing
+
+/// Minimum live host-RAM admission headroom (`6 GiB`) kept free after EVERY `cuMemHostAlloc`
+/// so `cozy-runtime` + `cozy-llama` (separate OS processes) never OOM-kill a 64 GiB host.
+pub const LLM_PINNED_HOST_SAFETY_FLOOR_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+
+/// Environment variable overriding `cozy-llama`'s pinned host-RAM weight cache budget in MiB
+/// (e.g. `4096` or `0` to disable pinned caching).
+pub const LLM_PINNED_HOST_BUDGET_ENV: &str = "COZY_LLM_PINNED_HOST_BUDGET_MIB";
+
+/// Host-RAM threshold separating conservative (`<= 64 GiB`) and large (`> 64 GiB`) LLM pinned
+/// host-cache tiers.
+pub const LLM_LARGE_HOST_RAM_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+/// Maximum default pinned host-RAM weight cache ceiling on large (`> 64 GiB`) hosts (`48 GiB`).
+pub const MAX_LLM_PINNED_HOST_BUDGET_LARGE_BYTES: usize = 48 * 1024 * 1024 * 1024;
+
+/// Conservative maximum default pinned host-RAM weight cache ceiling on `<= 64 GiB` hosts (`20 GiB`).
+pub const MAX_LLM_PINNED_HOST_BUDGET_SMALL_BYTES: usize = 20 * 1024 * 1024 * 1024;
+
+/// Conservative fallback cap when total host RAM cannot be queried from the OS (`12 GiB`).
+const FALLBACK_LLM_PINNED_HOST_BUDGET_BYTES: usize = 12 * 1024 * 1024 * 1024;
+
+/// Query `(host_budget_total_bytes, live_admission_bytes)` using `platform::contain::host_memory`
+/// with the exact same reserve/headroom rules as `varena::ledger::host::{budget, admission}`.
+///
+/// Returns `(None, i64::MAX)` when host memory figures are unreadable.
+pub fn host_ram_budget_and_admission() -> (Option<u64>, i64) {
+    const GIB: u64 = 1 << 30;
+    const LEAST_HEADROOM: i64 = 512 << 20;
+
+    let memory = platform::contain::host_memory::read();
+    if memory.available < 0 || memory.bound <= 0 {
+        return (None, i64::MAX);
+    }
+    let in_play = u64::try_from(memory.available.saturating_add(memory.active)).unwrap_or(0);
+    let (swap_total, swap_free) = platform::contain::host_memory::swap();
+    let reserve_u64 = (in_play / 4)
+        .clamp(4 * GIB, 16 * GIB)
+        .saturating_add((swap_total / 4).saturating_sub(swap_free));
+    let reserve = i64::try_from(reserve_u64).unwrap_or(i64::MAX);
+    let held = (memory.bound - memory.available - memory.active).max(0);
+    let computer = platform::contain::host_memory::computer()
+        .and_then(|c| i64::try_from(c).ok())
+        .unwrap_or(memory.bound);
+    let (total, headroom) = if memory.bound < computer {
+        (memory.bound, (memory.bound / 16).max(LEAST_HEADROOM))
+    } else {
+        (computer.saturating_sub(reserve), 0)
+    };
+    if total <= 0 {
+        return (None, i64::MAX);
+    }
+    let admission = total.saturating_sub(held).saturating_sub(headroom);
+    (u64::try_from(total).ok(), admission)
+}
+
+/// Pure check whether live host-RAM `admission_bytes` permits pinning `bytes` while preserving at
+/// least [`LLM_PINNED_HOST_SAFETY_FLOOR_BYTES`] (`6 GiB`) of remaining headroom.
+#[inline]
+pub fn host_admission_allows_pin(admission_bytes: i64, bytes: usize) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    if admission_bytes == i64::MAX {
+        return true;
+    }
+    if admission_bytes <= 0 {
+        return false;
+    }
+    let needed = (bytes as u64).saturating_add(LLM_PINNED_HOST_SAFETY_FLOOR_BYTES);
+    (admission_bytes as u64) >= needed
+}
+
+/// Query live host-RAM admission and return `true` iff pinning `bytes` preserves at least
+/// [`LLM_PINNED_HOST_SAFETY_FLOOR_BYTES`] (`6 GiB`) of free headroom.
+#[inline]
+pub fn live_host_admission_allows_pin(bytes: usize) -> bool {
+    let (_, admission) = host_ram_budget_and_admission();
+    host_admission_allows_pin(admission, bytes)
+}
+
+/// Compute the default pinned host-RAM weight cache budget for `cozy-llama`:
+/// 1. If `env_override_mib` (`COZY_LLM_PINNED_HOST_BUDGET_MIB`) parses as a non-negative integer
+///    MiB, use `mib * 1 MiB` (including `0` to disable pinned weight caching).
+/// 2. Otherwise, if `host_ram_bytes` is known:
+///    - On `> 64 GiB` hosts: `min(35% of total, 48 GiB)`.
+///    - On `<= 64 GiB` hosts: conservative `min(35% of total, 20 GiB)`.
+/// 3. Otherwise, fall back conservatively to `12 GiB`.
+pub fn compute_default_llm_pinned_host_budget_bytes(
+    host_ram_bytes: Option<u64>,
+    env_override_mib: Option<&str>,
+) -> usize {
+    if let Some(raw) = env_override_mib
+        && let Ok(mib) = raw.trim().parse::<u64>()
+    {
+        let bytes = mib.saturating_mul(1024 * 1024);
+        return usize::try_from(bytes).unwrap_or(usize::MAX);
+    }
+    match host_ram_bytes {
+        Some(total) if total > LLM_LARGE_HOST_RAM_THRESHOLD_BYTES => {
+            let pct35 = (u128::from(total) * 35) / 100;
+            let capped = pct35.min(MAX_LLM_PINNED_HOST_BUDGET_LARGE_BYTES as u128);
+            usize::try_from(capped).unwrap_or(MAX_LLM_PINNED_HOST_BUDGET_LARGE_BYTES)
+        }
+        Some(total) => {
+            let pct35 = (u128::from(total) * 35) / 100;
+            let capped = pct35.min(MAX_LLM_PINNED_HOST_BUDGET_SMALL_BYTES as u128);
+            usize::try_from(capped).unwrap_or(MAX_LLM_PINNED_HOST_BUDGET_SMALL_BYTES)
+        }
+        None => FALLBACK_LLM_PINNED_HOST_BUDGET_BYTES,
+    }
+}
+
+/// Compute `cozy-llama`'s pinned host-RAM cache budget from live host memory and
+/// `COZY_LLM_PINNED_HOST_BUDGET_MIB`.
+pub fn default_llm_pinned_host_budget_bytes() -> usize {
+    let env_val = std::env::var(LLM_PINNED_HOST_BUDGET_ENV).ok();
+    let (host_total, _) = host_ram_budget_and_admission();
+    compute_default_llm_pinned_host_budget_bytes(host_total, env_val.as_deref())
+}
+
+#[cfg(feature = "cuda")]
+mod cuda_host_alloc {
+    use std::collections::HashMap;
+    use std::ffi::{c_int, c_uint, c_void};
+    use std::sync::{Mutex, OnceLock};
+
+    /// `CU_MEMHOSTALLOC_PORTABLE`: portable page-locked host memory accessible across all CUDA
+    /// contexts and streams.
+    const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x1;
+
+    type FnCuInit = unsafe extern "system" fn(c_uint) -> c_int;
+    type FnCuDeviceGet = unsafe extern "system" fn(*mut c_int, c_int) -> c_int;
+    type FnCuPrimaryCtxRetain = unsafe extern "system" fn(*mut *mut c_void, c_int) -> c_int;
+    type FnCuCtxGetCurrent = unsafe extern "system" fn(*mut *mut c_void) -> c_int;
+    type FnCuCtxPushCurrent = unsafe extern "system" fn(*mut c_void) -> c_int;
+    type FnCuCtxPopCurrent = unsafe extern "system" fn(*mut *mut c_void) -> c_int;
+    type FnCuMemHostAlloc = unsafe extern "system" fn(*mut *mut c_void, usize, c_uint) -> c_int;
+    type FnCuMemFreeHost = unsafe extern "system" fn(*mut c_void) -> c_int;
+
+    struct CudaHostAllocApi {
+        device_get: FnCuDeviceGet,
+        primary_ctx_retain: FnCuPrimaryCtxRetain,
+        ctx_get_current: FnCuCtxGetCurrent,
+        ctx_push_current: FnCuCtxPushCurrent,
+        ctx_pop_current: FnCuCtxPopCurrent,
+        mem_host_alloc: FnCuMemHostAlloc,
+        mem_free_host: FnCuMemFreeHost,
+        retained_ctx: Mutex<HashMap<i32, usize>>,
+    }
+
+    static API: OnceLock<Option<CudaHostAllocApi>> = OnceLock::new();
+
+    fn api() -> Option<&'static CudaHostAllocApi> {
+        API.get_or_init(|| {
+            let lib_name = if cfg!(windows) {
+                "nvcuda.dll"
+            } else {
+                "libcuda.so.1"
+            };
+            // SAFETY: Load the vendor CUDA driver library once; leaked below so CUDA exit handlers
+            // remain valid for the process lifetime (matching `varena/src/cuda.rs`).
+            let lib = unsafe { libloading::Library::new(lib_name) }.ok()?;
+            macro_rules! sym {
+                ($name:literal, $ty:ty) => {{
+                    // SAFETY: Each symbol name and signature matches NVIDIA's CUDA Driver API.
+                    *unsafe { lib.get::<$ty>(concat!($name, "\0").as_bytes()) }.ok()?
+                }};
+            }
+            let cu_init = sym!("cuInit", FnCuInit);
+            let loaded = CudaHostAllocApi {
+                device_get: sym!("cuDeviceGet", FnCuDeviceGet),
+                primary_ctx_retain: sym!("cuDevicePrimaryCtxRetain", FnCuPrimaryCtxRetain),
+                ctx_get_current: sym!("cuCtxGetCurrent", FnCuCtxGetCurrent),
+                ctx_push_current: sym!("cuCtxPushCurrent_v2", FnCuCtxPushCurrent),
+                ctx_pop_current: sym!("cuCtxPopCurrent_v2", FnCuCtxPopCurrent),
+                mem_host_alloc: sym!("cuMemHostAlloc", FnCuMemHostAlloc),
+                mem_free_host: sym!("cuMemFreeHost", FnCuMemFreeHost),
+                retained_ctx: Mutex::new(HashMap::new()),
+            };
+            // CUDA registers process exit handlers; unloading the driver library after init is unsafe.
+            std::mem::forget(lib);
+            // SAFETY: `cuInit(0)` initializes the CUDA driver once per process.
+            if unsafe { cu_init(0) } != 0 {
+                return None;
+            }
+            Some(loaded)
+        })
+        .as_ref()
+    }
+
+    impl CudaHostAllocApi {
+        fn ensure_retained_ctx(&self, device: i32) -> Option<*mut c_void> {
+            let mut guard = self.retained_ctx.lock().ok()?;
+            if let Some(&ctx) = guard.get(&device)
+                && ctx != 0
+            {
+                return Some(ctx as *mut c_void);
+            }
+            let mut cu_dev: c_int = 0;
+            // SAFETY: Valid local out-pointer for `cuDeviceGet`.
+            if unsafe { (self.device_get)(&mut cu_dev, device) } != 0 {
+                return None;
+            }
+            let mut ctx: *mut c_void = std::ptr::null_mut();
+            // SAFETY: Retaining each device's primary context at most once for the process
+            // lifetime ensures `cuMemHostAlloc` / `cuMemFreeHost` always have a valid CUDA context
+            // on any thread without leaking repeated retain counts across multi-GPU devices.
+            if unsafe { (self.primary_ctx_retain)(&mut ctx, cu_dev) } != 0 || ctx.is_null() {
+                return None;
+            }
+            guard.insert(device, ctx as usize);
+            Some(ctx)
+        }
+    }
+
+    pub(super) fn try_alloc_pinned(bytes: usize, device: i32) -> Option<*mut u8> {
+        let api = api()?;
+        let mut current: *mut c_void = std::ptr::null_mut();
+        // SAFETY: Valid local out-pointer for `cuCtxGetCurrent`.
+        let has_ctx = unsafe { (api.ctx_get_current)(&mut current) } == 0 && !current.is_null();
+        let mut pushed = false;
+        if !has_ctx {
+            let ctx = api.ensure_retained_ctx(device)?;
+            // SAFETY: `ctx` is a live retained primary context for `device`.
+            if unsafe { (api.ctx_push_current)(ctx) } != 0 {
+                return None;
+            }
+            pushed = true;
+        }
+
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: A valid CUDA context is current on this thread and `ptr` is a valid out-pointer.
+        let status = unsafe { (api.mem_host_alloc)(&mut ptr, bytes, CU_MEMHOSTALLOC_PORTABLE) };
+
+        if pushed {
+            let mut popped: *mut c_void = std::ptr::null_mut();
+            // SAFETY: Balances the `cuCtxPushCurrent_v2` call above on this thread.
+            let _ = unsafe { (api.ctx_pop_current)(&mut popped) };
+        }
+
+        if status != 0 || ptr.is_null() {
+            return None;
+        }
+        Some(ptr.cast::<u8>())
+    }
+
+    /// Free a `cuMemHostAlloc` allocation on ANY thread by ensuring a valid CUDA context is
+    /// current before invoking `cuMemFreeHost` (avoiding `CUDA_ERROR_INVALID_CONTEXT` = 201 leaks
+    /// when `Drop` runs on non-CUDA RPC, eviction, or shutdown threads).
+    pub(super) unsafe fn free_pinned(ptr: *mut u8, device: i32) {
+        if ptr.is_null() {
+            return;
+        }
+        let Some(api) = api() else {
+            tracing::error!(
+                device,
+                "CUDA driver API unavailable during cuMemFreeHost; pinned host memory leaked"
+            );
+            return;
+        };
+        let mut current: *mut c_void = std::ptr::null_mut();
+        // SAFETY: Valid local out-pointer for `cuCtxGetCurrent`.
+        let has_ctx = unsafe { (api.ctx_get_current)(&mut current) } == 0 && !current.is_null();
+        let mut pushed = false;
+        if !has_ctx {
+            if let Some(ctx) = api.ensure_retained_ctx(device) {
+                // SAFETY: `ctx` is a live retained primary context for `device`.
+                if unsafe { (api.ctx_push_current)(ctx) } == 0 {
+                    pushed = true;
+                }
+            }
+        }
+
+        // SAFETY: Caller transfers exclusive ownership of `ptr` allocated by `cuMemHostAlloc`,
+        // and a valid CUDA context has been ensured on this thread when available.
+        let status = unsafe { (api.mem_free_host)(ptr.cast()) };
+
+        if pushed {
+            let mut popped: *mut c_void = std::ptr::null_mut();
+            // SAFETY: Balances the `cuCtxPushCurrent_v2` call above on this thread.
+            let _ = unsafe { (api.ctx_pop_current)(&mut popped) };
+        }
+
+        if status != 0 {
+            tracing::error!(
+                device,
+                status,
+                "cuMemFreeHost failed; pinned host memory may be leaked"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn parallel_zero_pinned_bytes(ptr: *mut u8, bytes: usize) {
+    const PARALLEL_MIN_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_WORKERS: usize = 8;
+    if bytes == 0 {
+        return;
+    }
+    let workers = if bytes >= PARALLEL_MIN_BYTES {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(MAX_WORKERS)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        // SAFETY: Caller guarantees `ptr` owns `bytes` writable bytes.
+        unsafe {
+            std::ptr::write_bytes(ptr, 0, bytes);
+        }
+        return;
+    }
+    let base = ptr as usize;
+    let chunk = bytes.div_ceil(workers);
+    std::thread::scope(|s| {
+        let mut offset = 0usize;
+        while offset < bytes {
+            let take = (bytes - offset).min(chunk);
+            let piece_addr = base + offset;
+            offset += take;
+            s.spawn(move || {
+                // SAFETY: Each spawned task zeroes a disjoint `[piece_addr..piece_addr + take)`
+                // range inside the uniquely owned `[ptr..ptr + bytes)` allocation.
+                unsafe {
+                    std::ptr::write_bytes(piece_addr as *mut u8, 0, take);
+                }
+            });
+        }
+    });
+}
+
+#[cfg(all(feature = "cuda", unix))]
+fn parallel_pread_exact_uninit(
+    file: &std::fs::File,
+    start_offset: u64,
+    dst: &mut [std::mem::MaybeUninit<u8>],
+) -> std::io::Result<()> {
+    const PARALLEL_MIN_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_WORKERS: usize = 8;
+
+    let read_exact_range = |mut off: u64, mut rem: &mut [std::mem::MaybeUninit<u8>]| -> std::io::Result<()> {
+        while !rem.is_empty() {
+            match rustix::io::pread(file, &mut *rem, off) {
+                Ok((init, _)) => {
+                    let n = init.len();
+                    if n == 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "unexpected EOF reading cached GGUF directly into pinned host RAM",
+                        ));
+                    }
+                    off = off.saturating_add(n as u64);
+                    rem = &mut rem[n..];
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(err) => return Err(std::io::Error::from(err)),
+            }
+        }
+        Ok(())
+    };
+
+    let workers = if dst.len() >= PARALLEL_MIN_BYTES {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(MAX_WORKERS)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        return read_exact_range(start_offset, dst);
+    }
+    let chunk_len = dst.len().div_ceil(workers);
+    let first_err: Option<std::io::Error> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        let mut rem = dst;
+        let mut cur_off = start_offset;
+        while !rem.is_empty() {
+            let take = rem.len().min(chunk_len);
+            let (piece, tail) = rem.split_at_mut(take);
+            let piece_off = cur_off;
+            cur_off = cur_off.saturating_add(take as u64);
+            rem = tail;
+            handles.push(s.spawn(move || read_exact_range(piece_off, piece)));
+        }
+        let mut err = None;
+        for h in handles {
+            match h.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if err.is_none() {
+                        err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    if err.is_none() {
+                        err = Some(std::io::Error::other(
+                            "parallel pinned cached-GGUF pread thread panicked",
+                        ));
+                    }
+                }
+            }
+        }
+        err
+    });
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
+enum PinnedHostBacking {
+    Empty,
+    #[cfg(feature = "cuda")]
+    Cuda {
+        ptr: *mut u8,
+        len: usize,
+        device: i32,
+    },
+    #[cfg(test)]
+    TestHeap(Box<[u8]>),
+}
+
+/// Fallible page-locked (pinned) CUDA host-RAM buffer (`cuMemHostAlloc` with
+/// `CU_MEMHOSTALLOC_PORTABLE`, freed on `Drop` via `cuMemFreeHost` with guaranteed current CUDA
+/// context) for zero-copy, full-PCIe-bandwidth `ggml_backend_tensor_set` reloads of LLM text
+/// encoders after `Map(Level::Ram)`.
+///
+/// Always checks live host-RAM admission (`>= bytes + 6 GiB`) before pinning and returns `None`
+/// on non-CUDA builds, driver error, or `CUDA_ERROR_OUT_OF_MEMORY` so callers degrade seamlessly.
+pub struct PinnedHostBuf {
+    backing: PinnedHostBacking,
+}
+
+// SAFETY: Portable CUDA pinned host memory (`CU_MEMHOSTALLOC_PORTABLE`) and empty/test heap
+// buffers are safe to send across threads and share immutably across reader threads.
+unsafe impl Send for PinnedHostBuf {}
+// SAFETY: Shared immutable access (`as_ptr`/`as_slice`) is thread-safe; mutation requires `&mut self`.
+unsafe impl Sync for PinnedHostBuf {}
+
+impl PinnedHostBuf {
+    /// Fallibly allocate `bytes` of zero-initialized portable CUDA pinned host RAM on device 0,
+    /// returning `None` if live host admission falls below `bytes + 6 GiB`, CUDA is unavailable,
+    /// or `cuMemHostAlloc` fails.
+    pub fn try_alloc(bytes: usize) -> Option<Self> {
+        Self::try_alloc_for_device(bytes, 0)
+    }
+
+    /// Fallibly allocate `bytes` of zero-initialized portable CUDA pinned host RAM using `device`
+    /// if no CUDA context is current on the calling thread.
+    pub fn try_alloc_for_device(bytes: usize, device: i32) -> Option<Self> {
+        if bytes == 0 {
+            return Some(Self {
+                backing: PinnedHostBacking::Empty,
+            });
+        }
+        if !live_host_admission_allows_pin(bytes) {
+            return None;
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let ptr = cuda_host_alloc::try_alloc_pinned(bytes, device)?;
+            parallel_zero_pinned_bytes(ptr, bytes);
+            Some(Self {
+                backing: PinnedHostBacking::Cuda {
+                    ptr,
+                    len: bytes,
+                    device,
+                },
+            })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = device;
+            None
+        }
+    }
+
+    /// Fallibly allocate `bytes` of portable CUDA pinned host RAM and populate 100% of it directly
+    /// from `file` at `[start_offset .. start_offset + bytes)` WITHOUT an intermediate 24 GiB
+    /// zero-initialization pass before overwriting every byte.
+    ///
+    /// Returns `Ok(None)` when live host admission falls below `bytes + 6 GiB`, CUDA is
+    /// unavailable, or `cuMemHostAlloc` fails; on I/O error or unwind, frees the pinned allocation
+    /// cleanly without ever exposing uninitialized memory.
+    pub fn try_alloc_from_file_range_for_device(
+        file: &std::fs::File,
+        start_offset: u64,
+        bytes: usize,
+        device: i32,
+    ) -> std::io::Result<Option<Self>> {
+        if bytes == 0 {
+            return Ok(Some(Self {
+                backing: PinnedHostBacking::Empty,
+            }));
+        }
+        if !live_host_admission_allows_pin(bytes) {
+            return Ok(None);
+        }
+        #[cfg(all(feature = "cuda", unix))]
+        {
+            struct UninitPinnedGuard {
+                ptr: *mut u8,
+                device: i32,
+            }
+            impl Drop for UninitPinnedGuard {
+                fn drop(&mut self) {
+                    if !self.ptr.is_null() {
+                        // SAFETY: `self.ptr` was allocated by `cuMemHostAlloc` and is freed here
+                        // on error or unwind before constructing a `PinnedHostBuf`.
+                        unsafe {
+                            cuda_host_alloc::free_pinned(self.ptr, self.device);
+                        }
+                        self.ptr = std::ptr::null_mut();
+                    }
+                }
+            }
+
+            let Some(ptr) = cuda_host_alloc::try_alloc_pinned(bytes, device) else {
+                return Ok(None);
+            };
+            let mut guard = UninitPinnedGuard { ptr, device };
+            // SAFETY: `ptr` owns `bytes` writable bytes allocated by `cuMemHostAlloc`; wrapping
+            // as `&mut [MaybeUninit<u8>]` never assumes prior initialization.
+            let uninit_slice = unsafe {
+                std::slice::from_raw_parts_mut(ptr.cast::<std::mem::MaybeUninit<u8>>(), bytes)
+            };
+            parallel_pread_exact_uninit(file, start_offset, uninit_slice)?;
+            let ready_ptr = guard.ptr;
+            guard.ptr = std::ptr::null_mut();
+            Ok(Some(Self {
+                backing: PinnedHostBacking::Cuda {
+                    ptr: ready_ptr,
+                    len: bytes,
+                    device,
+                },
+            }))
+        }
+        #[cfg(all(feature = "cuda", not(unix)))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let Some(mut buf) = Self::try_alloc_for_device(bytes, device) else {
+                return Ok(None);
+            };
+            let mut f = file.try_clone()?;
+            f.seek(SeekFrom::Start(start_offset))?;
+            f.read_exact(buf.as_mut_slice())?;
+            Ok(Some(buf))
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (file, start_offset, device);
+            Ok(None)
+        }
+    }
+
+    /// Test-only heap-backed constructor exercising exact admission & cache semantics without CUDA.
+    #[cfg(test)]
+    pub fn try_alloc_for_test(bytes: usize, admission_bytes: i64) -> Option<Self> {
+        if !host_admission_allows_pin(admission_bytes, bytes) {
+            return None;
+        }
+        if bytes == 0 {
+            return Some(Self {
+                backing: PinnedHostBacking::Empty,
+            });
+        }
+        Some(Self {
+            backing: PinnedHostBacking::TestHeap(vec![0u8; bytes].into_boxed_slice()),
+        })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match &self.backing {
+            PinnedHostBacking::Empty => 0,
+            #[cfg(feature = "cuda")]
+            PinnedHostBacking::Cuda { len, .. } => *len,
+            #[cfg(test)]
+            PinnedHostBacking::TestHeap(b) => b.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        match &self.backing {
+            PinnedHostBacking::Empty => std::ptr::NonNull::dangling().as_ptr(),
+            #[cfg(feature = "cuda")]
+            PinnedHostBacking::Cuda { ptr, .. } => *ptr,
+            #[cfg(test)]
+            PinnedHostBacking::TestHeap(b) => b.as_ptr(),
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match &self.backing {
+            PinnedHostBacking::Empty => &[],
+            #[cfg(feature = "cuda")]
+            PinnedHostBacking::Cuda { ptr, len, .. } => {
+                // SAFETY: `ptr` owns `len` initialized bytes for the lifetime of `&self`.
+                unsafe { std::slice::from_raw_parts(*ptr, *len) }
+            }
+            #[cfg(test)]
+            PinnedHostBacking::TestHeap(b) => b,
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        match &mut self.backing {
+            PinnedHostBacking::Empty => &mut [],
+            #[cfg(feature = "cuda")]
+            PinnedHostBacking::Cuda { ptr, len, .. } => {
+                // SAFETY: `ptr` owns `len` initialized bytes uniquely borrowed by `&mut self`.
+                unsafe { std::slice::from_raw_parts_mut(*ptr, *len) }
+            }
+            #[cfg(test)]
+            PinnedHostBacking::TestHeap(b) => b,
+        }
+    }
+}
+
+impl Drop for PinnedHostBuf {
+    fn drop(&mut self) {
+        #[cfg(feature = "cuda")]
+        if let PinnedHostBacking::Cuda { ptr, device, .. } = &mut self.backing
+            && !ptr.is_null()
+        {
+            // SAFETY: `*ptr` was allocated by `cuMemHostAlloc` and is owned exclusively by `self`.
+            // `free_pinned` guarantees a current CUDA context even if `Drop` runs off-thread.
+            unsafe {
+                cuda_host_alloc::free_pinned(*ptr, *device);
+            }
+            *ptr = std::ptr::null_mut();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1150,5 +1797,49 @@ mod tests {
             .expect("current bridge uninstall succeeds");
         assert!(second_unregistered);
         assert_eq!(Arc::strong_count(&second), 1);
+    }
+
+    #[test]
+    fn llm_pinned_host_budget_sizing_and_safety_floor() {
+        let gib = 1024u64 * 1024 * 1024;
+        // <= 64 GiB hosts: conservative min(35% of total, 20 GiB)
+        assert_eq!(
+            compute_default_llm_pinned_host_budget_bytes(Some(32 * gib), None),
+            ((32 * gib as u128 * 35) / 100) as usize
+        );
+        assert_eq!(
+            compute_default_llm_pinned_host_budget_bytes(Some(64 * gib), None),
+            MAX_LLM_PINNED_HOST_BUDGET_SMALL_BYTES
+        );
+        // > 64 GiB hosts: min(35% of total, 48 GiB)
+        assert_eq!(
+            compute_default_llm_pinned_host_budget_bytes(Some(128 * gib), None),
+            ((128 * gib as u128 * 35) / 100) as usize
+        );
+        assert_eq!(
+            compute_default_llm_pinned_host_budget_bytes(Some(256 * gib), None),
+            MAX_LLM_PINNED_HOST_BUDGET_LARGE_BYTES
+        );
+        // Env override (including 0 to disable)
+        assert_eq!(
+            compute_default_llm_pinned_host_budget_bytes(Some(128 * gib), Some("4096")),
+            4096 * 1024 * 1024
+        );
+        assert_eq!(
+            compute_default_llm_pinned_host_budget_bytes(Some(128 * gib), Some("0")),
+            0
+        );
+        // 6 GiB safety floor check
+        let exact = (1024 * 1024 + LLM_PINNED_HOST_SAFETY_FLOOR_BYTES) as i64;
+        assert!(host_admission_allows_pin(exact, 1024 * 1024));
+        assert!(!host_admission_allows_pin(exact - 1, 1024 * 1024));
+        assert!(PinnedHostBuf::try_alloc_for_test(4096, exact - 1).is_some());
+        assert!(
+            PinnedHostBuf::try_alloc_for_test(
+                1024 * 1024,
+                (LLM_PINNED_HOST_SAFETY_FLOOR_BYTES as i64) + 512 * 1024
+            )
+            .is_none()
+        );
     }
 }

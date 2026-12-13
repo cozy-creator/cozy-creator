@@ -28,7 +28,11 @@ use serde_json::{json, Value};
 use tensorfs::sha256::hex_digest;
 use tensorfs::store::{component_weights_fingerprint, Checkpoint, ObjectFetcher, Store};
 
-use crate::allocator::{AccountingBackend, AllocError, AllocatorBridge};
+use crate::allocator::{
+    default_llm_pinned_host_budget_bytes, host_admission_allows_pin, host_ram_budget_and_admission,
+    AccountingBackend, AllocError, AllocatorBridge, PinnedHostBuf,
+    LLM_PINNED_HOST_SAFETY_FLOOR_BYTES,
+};
 #[cfg(feature = "cuda")]
 use crate::allocator::VarenaBackend;
 #[cfg(any(feature = "llama", test))]
@@ -51,7 +55,10 @@ use crate::ffi::MemoryBreakdown;
 use crate::gguf_cache::{
     gguf_cache_key, lookup_cached_gguf, GgufCacheConfig, GgufWriteThroughSession,
 };
-use crate::loader::{open_checkpoint_by_id, GgufMetadataPlan, LoadPlanOptions};
+use crate::loader::{
+    open_checkpoint_by_id, GgufMetadataPlan, LoadPlanOptions, PinnedModelWeights,
+    PinnedModelWeightsBuilder,
+};
 use crate::lora::LoraOverlay;
 use crate::mmproj::{checkpoint_has_vision_encoder, ensure_cached_mmproj_with_lora};
 use crate::model_need::{AnswerDemux, IpcObjectFetcher, SharedWriter, SwappableObjectFetcher};
@@ -698,6 +705,258 @@ struct ResidentWeightSlot {
     engine: Arc<Mutex<LlamaEngine>>,
 }
 
+/// Bounded LRU cache of GGUF-ready model payloads held in page-locked (`cuMemHostAlloc`) host
+/// RAM across `Map(Level::Ram)` GPU VRAM unloads.
+///
+/// Keyed by `weights_fingerprint`, capped at `min(35% of host::budget().total, 48 GiB)` on
+/// `> 64 GiB` hosts (`<= 20 GiB` on `<= 64 GiB` hosts, overridable via
+/// `COZY_LLM_PINNED_HOST_BUDGET_MIB`), and strictly gated by the 6 GiB live host-RAM admission
+/// safety floor before every allocation.
+pub struct PinnedGgufHostCache {
+    budget_bytes: usize,
+    used_bytes: usize,
+    entries: HashMap<String, Arc<PinnedModelWeights>>,
+    /// Front = least recently used, back = most recently used.
+    lru: VecDeque<String>,
+    #[cfg(test)]
+    admission_override: Option<i64>,
+}
+
+impl PinnedGgufHostCache {
+    /// Construct using live host RAM and `COZY_LLM_PINNED_HOST_BUDGET_MIB`.
+    pub fn new_default() -> Self {
+        Self::with_budget(default_llm_pinned_host_budget_bytes())
+    }
+
+    /// Construct with an explicit byte budget (`0` cleanly disables pinned host caching).
+    pub fn with_budget(budget_bytes: usize) -> Self {
+        Self {
+            budget_bytes,
+            used_bytes: 0,
+            entries: HashMap::new(),
+            lru: VecDeque::new(),
+            #[cfg(test)]
+            admission_override: None,
+        }
+    }
+
+    /// Override live host-RAM admission in unit tests so tests are deterministic even inside
+    /// memory-capped cgroups (e.g. `agent-run --mem 10G`).
+    #[cfg(test)]
+    pub fn set_admission_override(&mut self, admission_bytes: Option<i64>) {
+        self.admission_override = admission_bytes;
+    }
+
+    fn current_host_admission(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(ov) = self.admission_override {
+            return ov;
+        }
+        host_ram_budget_and_admission().1
+    }
+
+    #[inline]
+    pub fn budget_bytes(&self) -> usize {
+        self.budget_bytes
+    }
+
+    #[inline]
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains(&self, weights_fp: &str) -> bool {
+        self.entries.contains_key(weights_fp)
+    }
+
+    /// Snapshot of cached `weights_fingerprint` keys in LRU order (oldest first).
+    pub fn lru_keys(&self) -> Vec<String> {
+        self.lru.iter().cloned().collect()
+    }
+
+    /// Look up `weights_fp`, touching its LRU recency on hit.
+    pub fn get(&mut self, weights_fp: &str) -> Option<Arc<PinnedModelWeights>> {
+        let entry = self.entries.get(weights_fp).cloned()?;
+        if let Some(pos) = self.lru.iter().position(|k| k == weights_fp) {
+            self.lru.remove(pos);
+        }
+        self.lru.push_back(weights_fp.to_owned());
+        Some(entry)
+    }
+
+    /// Remove `weights_fp` from the cache, returning its Arc if present and crediting `used_bytes`.
+    pub fn remove(&mut self, weights_fp: &str) -> Option<Arc<PinnedModelWeights>> {
+        let removed = self.entries.remove(weights_fp)?;
+        self.used_bytes = self.used_bytes.saturating_sub(removed.byte_len());
+        if let Some(pos) = self.lru.iter().position(|k| k == weights_fp) {
+            self.lru.remove(pos);
+        }
+        Some(removed)
+    }
+
+    /// Drop every cached pinned weight buffer immediately.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+        self.used_bytes = 0;
+    }
+
+    /// Evict the single least-recently-used entry, returning `(weights_fp, freed_bytes)`.
+    pub fn evict_lru_one(&mut self) -> Option<(String, usize)> {
+        while let Some(victim_fp) = self.lru.pop_front() {
+            if let Some(removed) = self.entries.remove(&victim_fp) {
+                let bytes = removed.byte_len();
+                self.used_bytes = self.used_bytes.saturating_sub(bytes);
+                drop(removed);
+                return Some((victim_fp, bytes));
+            }
+        }
+        None
+    }
+
+    fn evict_to_fit_budget(&mut self, needed_bytes: usize) {
+        while self.used_bytes.saturating_add(needed_bytes) > self.budget_bytes {
+            let Some((victim_fp, freed)) = self.evict_lru_one() else {
+                break;
+            };
+            tracing::info!(
+                weights_fingerprint = %victim_fp,
+                freed_mib = freed / (1024 * 1024),
+                budget_mib = self.budget_bytes / (1024 * 1024),
+                "evicted LRU pinned host-RAM LLM weight cache entry to stay within budget"
+            );
+        }
+    }
+
+    /// Pure deterministic trim helper: if `admission_bytes` is below the 6 GiB safety floor,
+    /// evicts LRU entries until freed bytes cover the shortfall (or cache is empty).
+    pub fn trim_to_admission_floor(&mut self, admission_bytes: i64) -> usize {
+        if admission_bytes == i64::MAX {
+            return 0;
+        }
+        let floor = LLM_PINNED_HOST_SAFETY_FLOOR_BYTES as i64;
+        if admission_bytes >= floor {
+            return 0;
+        }
+        let shortfall = usize::try_from(floor.saturating_sub(admission_bytes.max(0)))
+            .unwrap_or(usize::MAX);
+        let mut freed = 0usize;
+        while freed < shortfall {
+            let Some((victim_fp, bytes)) = self.evict_lru_one() else {
+                break;
+            };
+            freed = freed.saturating_add(bytes);
+            tracing::info!(
+                weights_fingerprint = %victim_fp,
+                freed_mib = bytes / (1024 * 1024),
+                "trimmed LRU pinned host-RAM LLM weight cache entry to preserve 6 GiB safety floor"
+            );
+        }
+        freed
+    }
+
+    /// Re-check live host-RAM admission and evict LRU entries while headroom is below the 6 GiB
+    /// host safety floor. Returns total pinned bytes freed.
+    pub fn trim_to_host_safety_floor(&mut self) -> usize {
+        let mut freed = 0usize;
+        loop {
+            let avail = self.current_host_admission();
+            if avail == i64::MAX || avail >= LLM_PINNED_HOST_SAFETY_FLOOR_BYTES as i64 {
+                break;
+            }
+            let Some((victim_fp, bytes)) = self.evict_lru_one() else {
+                break;
+            };
+            freed = freed.saturating_add(bytes);
+            tracing::info!(
+                weights_fingerprint = %victim_fp,
+                freed_mib = bytes / (1024 * 1024),
+                avail_mib = avail.max(0) / (1024 * 1024),
+                "trimmed LRU pinned host-RAM LLM weight cache entry under host-RAM pressure"
+            );
+        }
+        freed
+    }
+
+    fn make_room_for_entry(&mut self, needed_bytes: usize) -> bool {
+        if needed_bytes == 0 || needed_bytes > self.budget_bytes {
+            return false;
+        }
+        self.evict_to_fit_budget(needed_bytes);
+        while !host_admission_allows_pin(self.current_host_admission(), needed_bytes) {
+            if self.evict_lru_one().is_none() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Evict older LRU entries as needed, verify budget + live host-RAM safety floor
+    /// (`admission >= needed_bytes + 6 GiB`), and allocate a fallible [`PinnedHostBuf`].
+    pub fn try_alloc_for_entry(&mut self, needed_bytes: usize, device: i32) -> Option<PinnedHostBuf> {
+        if !self.make_room_for_entry(needed_bytes) {
+            return None;
+        }
+        PinnedHostBuf::try_alloc_for_device(needed_bytes, device)
+    }
+
+    /// Evict older LRU entries as needed, verify budget + live host-RAM safety floor, and read a
+    /// disk-cached `.gguf` data section directly into a newly allocated [`PinnedHostBuf`] without
+    /// a redundant multi-GiB zero-initialization pass.
+    pub fn try_load_cached_gguf_file(
+        &mut self,
+        path: &Path,
+        plan: &GgufMetadataPlan,
+        layout: &crate::loader::GgufFileLayout,
+        device: i32,
+    ) -> io::Result<Option<PinnedModelWeights>> {
+        let Ok(data_len) = usize::try_from(layout.total_data_bytes) else {
+            return Ok(None);
+        };
+        if !self.make_room_for_entry(data_len) {
+            return Ok(None);
+        }
+        PinnedModelWeights::load_cached_gguf_file_direct(path, plan, layout, device)
+    }
+
+    /// Prepare an in-flight [`PinnedModelWeightsBuilder`] for `plan` if budget, live host
+    /// admission, and `cuMemHostAlloc` all allow.
+    pub fn try_prepare_builder(
+        &mut self,
+        plan: &GgufMetadataPlan,
+        device: i32,
+    ) -> Option<PinnedModelWeightsBuilder> {
+        let needed = PinnedModelWeightsBuilder::packed_byte_len(plan)?;
+        let buf = self.try_alloc_for_entry(needed, device)?;
+        PinnedModelWeightsBuilder::new(plan, buf)
+    }
+
+    /// Insert a populated [`PinnedModelWeights`] under `weights_fp`, evicting LRU entries first
+    /// if needed to respect `budget_bytes`. Returns `false` if `weights` exceeds `budget_bytes`.
+    pub fn insert(&mut self, weights_fp: String, weights: Arc<PinnedModelWeights>) -> bool {
+        let bytes = weights.byte_len();
+        if bytes == 0 || bytes > self.budget_bytes {
+            return false;
+        }
+        let _ = self.remove(&weights_fp);
+        self.evict_to_fit_budget(bytes);
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        self.entries.insert(weights_fp.clone(), weights);
+        self.lru.push_back(weights_fp);
+        true
+    }
+}
+
 /// Loaded construction held in memory across requests until `Release` or process exit.
 pub struct LoadedConstruction {
     pub snapshot: String,
@@ -755,6 +1014,12 @@ pub struct ExecutorServer {
     resident_weights: HashMap<String, ResidentWeightSlot>,
     /// LRU order of resident weight fingerprints (front = least recently used, back = most recently used).
     weight_lru_order: VecDeque<String>,
+    /// Bounded LRU cache of GGUF-ready model weights held in page-locked host RAM across
+    /// `Map(Level::Ram)` GPU VRAM unloads for fast pinned PCIe warm reloads.
+    pinned_host_cache: PinnedGgufHostCache,
+    /// Last known `weights_fingerprint` for each construction name (retained across `Map(Level::Ram)`
+    /// so a subsequent `Command::Release` drops the construction's pinned host cache entry cleanly).
+    construction_fingerprints: HashMap<String, String>,
     /// Optional cap on simultaneously resident unique GPU weight sets in VRAM (`Some(1)` in shared
     /// multi-client daemon mode so switching distinct text encoders cleanly evicts the previous LLM
     /// before loading the next, while checkpoints sharing identical weights reuse the resident slot).
@@ -796,6 +1061,8 @@ impl ExecutorServer {
             lru_order: VecDeque::new(),
             resident_weights: HashMap::new(),
             weight_lru_order: VecDeque::new(),
+            pinned_host_cache: PinnedGgufHostCache::new_default(),
+            construction_fingerprints: HashMap::new(),
             max_loaded_constructions: None,
             prepared: HashMap::new(),
             canceled: Arc::new(Mutex::new(HashMap::new())),
@@ -811,6 +1078,23 @@ impl ExecutorServer {
     pub fn with_gguf_cache_config(mut self, config: GgufCacheConfig) -> Self {
         self.gguf_cache_config = config;
         self
+    }
+
+    /// Override the pinned host-RAM weight cache budget (e.g. `0` to disable, or small cap in tests).
+    pub fn with_pinned_host_cache_budget(mut self, budget_bytes: usize) -> Self {
+        self.pinned_host_cache = PinnedGgufHostCache::with_budget(budget_bytes);
+        self
+    }
+
+    /// Inspect the server's pinned host-RAM weight cache.
+    pub fn pinned_host_cache(&self) -> &PinnedGgufHostCache {
+        &self.pinned_host_cache
+    }
+
+    /// Mutable access to the server's pinned host-RAM weight cache (useful in unit tests).
+    #[cfg(test)]
+    pub fn pinned_host_cache_mut(&mut self) -> &mut PinnedGgufHostCache {
+        &mut self.pinned_host_cache
     }
 
     pub fn with_default_allocator(root: PathBuf) -> Self {
@@ -970,8 +1254,11 @@ impl ExecutorServer {
     /// Explicitly release all loaded models/contexts (strict order: context -> model), verify
     /// `active_allocations == 0`, and uninstall the `varena` allocator from `ggml-cuda`.
     pub fn shutdown(&mut self) -> Result<(), AllocError> {
-        // 1. Free every loaded `LlamaEngine` (each `Drop` frees context before model).
+        // 1. Free every loaded `LlamaEngine` (each `Drop` frees context before model) and release
+        //    all page-locked host weight caches cleanly.
         self.unload_all_constructions();
+        self.pinned_host_cache.clear();
+        self.construction_fingerprints.clear();
 
         // 2. Verify zero live allocations and uninstall from `ggml-cuda`.
         #[cfg(all(feature = "cuda", feature = "llama"))]
@@ -1839,6 +2126,8 @@ impl ExecutorServer {
             {
                 self.prune_unreferenced_weight(&old_fp);
             }
+            self.construction_fingerprints
+                .insert(construction_name.clone(), weights_fingerprint.clone());
             self.touch_lru(&construction_name);
 
             let reuse_ms = t_reuse.elapsed().as_secs_f64() * 1000.0;
@@ -1999,6 +2288,7 @@ impl ExecutorServer {
         // TensorFS checkpoints (`fp8.*`, `int8.*`, `int8.convrot`, etc.) so warm reloads after
         // VRAM eviction bypass repeated CPU decode + Hadamard + Q8_0 transcoding.
         let mut gguf_cache_hit = false;
+        let mut pinned_host_cache_hit = false;
         let mut gguf_cache_write_ms: Option<f64> = None;
         let cache_ctx = if self.gguf_cache_config.enabled
             && (plan.has_transcoded_tensors() || lora_overlay.is_some())
@@ -2030,38 +2320,139 @@ impl ExecutorServer {
         let engine = {
             let mut loaded_engine: Option<LlamaEngine> = None;
 
-            if let Some(cached_path) = cached_gguf_path {
-                match LlamaEngine::load_from_gguf_file_with_plan(
-                    &cached_path,
+            // 1. Fastest warm-reload path: pinned host-RAM weight cache hit (retained across
+            //    `Map(Level::Ram)` GPU VRAM unloads) — zero disk I/O, zero mmap page faults,
+            //    zero Vec bounce, zero transcoding!
+            if let Some(pinned_weights) = self.pinned_host_cache.get(&weights_fingerprint) {
+                match LlamaEngine::load_from_pinned_weights(
                     &plan,
+                    &pinned_weights,
                     &load_config,
                     Some(self.allocator.clone()),
                 ) {
                     Ok(mut eng) => {
                         eng.set_metadata_plan_ms(metadata_plan_ms);
-                        gguf_cache_hit = true;
+                        pinned_host_cache_hit = true;
                         tracing::info!(
-                            path = %cached_path.display(),
                             model = %model_label,
+                            weights_fingerprint = %weights_fingerprint,
+                            pinned_mib = pinned_weights.byte_len() / (1024 * 1024),
                             model_load_ms = eng.load_timings().model_load_ms,
+                            h2d_ms = ?eng.load_timings().host_to_device_ms,
                             mmproj = ?load_config.mmproj_path,
-                            "loaded LLM weights from disk-cached GGUF (mmap)"
+                            "warm-reloaded LLM weights directly from pinned host-RAM cache"
                         );
                         loaded_engine = Some(eng);
                     }
                     Err(err) => {
-                        if let Some(reply) = handle_cached_gguf_load_error(
-                            &cached_path,
-                            &model_label,
-                            comp_label,
-                            err,
-                        ) {
-                            return reply;
+                        tracing::warn!(
+                            model = %model_label,
+                            weights_fingerprint = %weights_fingerprint,
+                            error = %err,
+                            "pinned host-RAM cache load failed; evicting stale entry and falling back"
+                        );
+                        let _ = self.pinned_host_cache.remove(&weights_fingerprint);
+                    }
+                }
+            }
+
+            // 2. Disk-cached GGUF hit: populate `PinnedGgufHostCache` directly from the aligned
+            //    data section when budget & live host admission allow (so BOTH this load and every
+            //    subsequent warm reload after `Map(Level::Ram)` stream from pinned RAM!), degrading
+            //    seamlessly to `LlamaLoadMode::Mmap` when uncached or host-RAM constrained.
+            if loaded_engine.is_none()
+                && let Some(cached_path) = cached_gguf_path
+            {
+                if let Some((_, layout)) = cache_ctx.as_ref() {
+                    match self.pinned_host_cache.try_load_cached_gguf_file(
+                        &cached_path,
+                        &plan,
+                        layout,
+                        load_config.main_gpu,
+                    ) {
+                        Ok(Some(pinned_weights)) => {
+                            let pinned_arc = Arc::new(pinned_weights);
+                            match LlamaEngine::load_from_pinned_weights(
+                                &plan,
+                                &pinned_arc,
+                                &load_config,
+                                Some(self.allocator.clone()),
+                            ) {
+                                Ok(mut eng) => {
+                                    let _ = self.pinned_host_cache.insert(
+                                        weights_fingerprint.clone(),
+                                        Arc::clone(&pinned_arc),
+                                    );
+                                    eng.set_metadata_plan_ms(metadata_plan_ms);
+                                    gguf_cache_hit = true;
+                                    tracing::info!(
+                                        path = %cached_path.display(),
+                                        model = %model_label,
+                                        pinned_mib = pinned_arc.byte_len() / (1024 * 1024),
+                                        model_load_ms = eng.load_timings().model_load_ms,
+                                        mmproj = ?load_config.mmproj_path,
+                                        "loaded LLM weights from disk-cached GGUF into pinned host-RAM cache"
+                                    );
+                                    loaded_engine = Some(eng);
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        path = %cached_path.display(),
+                                        model = %model_label,
+                                        error = %err,
+                                        "pinned load from disk-cached GGUF failed; falling back to mmap"
+                                    );
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                path = %cached_path.display(),
+                                model = %model_label,
+                                error = %err,
+                                "failed reading disk-cached GGUF into pinned host RAM; falling back to mmap"
+                            );
+                        }
+                    }
+                }
+
+                if loaded_engine.is_none() {
+                    match LlamaEngine::load_from_gguf_file_with_plan(
+                        &cached_path,
+                        &plan,
+                        &load_config,
+                        Some(self.allocator.clone()),
+                    ) {
+                        Ok(mut eng) => {
+                            eng.set_metadata_plan_ms(metadata_plan_ms);
+                            gguf_cache_hit = true;
+                            tracing::info!(
+                                path = %cached_path.display(),
+                                model = %model_label,
+                                model_load_ms = eng.load_timings().model_load_ms,
+                                mmproj = ?load_config.mmproj_path,
+                                "loaded LLM weights from disk-cached GGUF (mmap)"
+                            );
+                            loaded_engine = Some(eng);
+                        }
+                        Err(err) => {
+                            if let Some(reply) = handle_cached_gguf_load_error(
+                                &cached_path,
+                                &model_label,
+                                comp_label,
+                                err,
+                            ) {
+                                return reply;
+                            }
                         }
                     }
                 }
             }
 
+            // 3. Cold TensorFS load: populate a `PinnedModelWeightsBuilder` in-flight during
+            //    `fill_tensor_data` when budget & host admission allow so the very first warm
+            //    reload after `Map(Level::Ram)` hits 100% pinned RAM with zero extra copy.
             if let Some(eng) = loaded_engine {
                 eng
             } else {
@@ -2074,13 +2465,17 @@ impl ExecutorServer {
                         &self.gguf_cache_config,
                     )
                 });
-                match LlamaEngine::load_from_checkpoint_with_cache_and_lora(
+                let mut pinned_builder = self
+                    .pinned_host_cache
+                    .try_prepare_builder(&plan, load_config.main_gpu);
+                match LlamaEngine::load_from_checkpoint_with_cache_lora_and_pinned(
                     &checkpoint,
                     &plan,
                     &load_config,
                     Some(self.allocator.clone()),
                     cache_session.as_mut(),
                     lora_overlay.as_ref(),
+                    pinned_builder.as_mut(),
                 ) {
                     Ok(mut eng) => {
                         if let Some(session) = cache_session
@@ -2091,6 +2486,22 @@ impl ExecutorServer {
                             )
                         {
                             gguf_cache_write_ms = Some(res.cache_write_ms as f64);
+                        }
+                        if let Some(builder) = pinned_builder
+                            && let Some(weights) = builder.finish()
+                        {
+                            let cached_mib = weights.byte_len() / (1024 * 1024);
+                            if self
+                                .pinned_host_cache
+                                .insert(weights_fingerprint.clone(), Arc::new(weights))
+                            {
+                                tracing::info!(
+                                    model = %model_label,
+                                    weights_fingerprint = %weights_fingerprint,
+                                    pinned_mib = cached_mib,
+                                    "cached cold-loaded LLM weights in pinned host RAM for fast warm reload"
+                                );
+                            }
                         }
                         eng.set_metadata_plan_ms(metadata_plan_ms);
                         eng
@@ -2111,7 +2522,9 @@ impl ExecutorServer {
         #[cfg(not(feature = "llama"))]
         {
             let _ = &load_config;
-            if cached_gguf_path.is_some() {
+            if self.pinned_host_cache.get(&weights_fingerprint).is_some() {
+                pinned_host_cache_hit = true;
+            } else if cached_gguf_path.is_some() {
                 gguf_cache_hit = true;
             } else if let Some((key, layout)) = cache_ctx.as_ref()
                 && let Some(session) = GgufWriteThroughSession::begin(
@@ -2219,6 +2632,8 @@ impl ExecutorServer {
                 engine: shared_engine,
             },
         );
+        self.construction_fingerprints
+            .insert(construction_name.clone(), weights_fingerprint.clone());
         self.touch_lru(&construction_name);
 
         json!({
@@ -2227,6 +2642,7 @@ impl ExecutorServer {
             "reused": false,
             "weights_reused": false,
             "gguf_cache_hit": gguf_cache_hit,
+            "pinned_host_cache_hit": pinned_host_cache_hit,
             "weights_fingerprint": weights_fingerprint,
             "facts": facts,
             "memory": self.memory_snapshot(None),
@@ -2349,6 +2765,10 @@ impl ExecutorServer {
                     "origin": "runtime",
                 });
             };
+            // Retain `self.pinned_host_cache` across `Map(Level::Ram)` (freeing 100% of GPU VRAM
+            // while keeping pinned host-RAM weights ready for fast warm reload), trimming only if
+            // live host admission has dropped below the 6 GiB host-RAM safety floor.
+            let _ = self.pinned_host_cache.trim_to_host_safety_floor();
             return json!({
                 "reply": "map",
                 "ok": true,
@@ -2384,10 +2804,28 @@ impl ExecutorServer {
             || release.constructions.iter().any(|id| id == "*")
         {
             self.unload_all_constructions();
+            self.pinned_host_cache.clear();
+            self.construction_fingerprints.clear();
             return;
         }
         for id in release.constructions {
+            let fp = self
+                .constructions
+                .get(&id)
+                .map(|c| c.weights_fingerprint.clone())
+                .or_else(|| self.construction_fingerprints.get(&id).cloned());
             self.unload_construction(&id);
+            self.construction_fingerprints.remove(&id);
+            if let Some(fp) = fp {
+                let still_referenced = self
+                    .constructions
+                    .values()
+                    .any(|c| c.weights_fingerprint == fp)
+                    || self.construction_fingerprints.values().any(|f| f == &fp);
+                if !still_referenced {
+                    let _ = self.pinned_host_cache.remove(&fp);
+                }
+            }
         }
     }
 
@@ -6215,5 +6653,263 @@ mod tests {
         assert!(captured[3]
             .prompt
             .contains("<ref1>: <__media__>\nLook at <ref1>"));
+    }
+
+    #[test]
+    fn pinned_gguf_host_cache_insert_hit_lru_evict_floor_trim_and_zero_budget() {
+        let gib = 1024i64 * 1024 * 1024;
+        let roomy_admission = 32 * gib;
+
+        let make_weights = |bytes: usize, tag: u8| -> Arc<PinnedModelWeights> {
+            let mut buf = PinnedHostBuf::try_alloc_for_test(bytes, roomy_admission)
+                .expect("test pinned alloc");
+            buf.as_mut_slice().fill(tag);
+            let mut tensors = HashMap::new();
+            tensors.insert("blk.0.attn_q.weight".into(), (0, bytes));
+            Arc::new(PinnedModelWeights::from_parts(buf, tensors))
+        };
+
+        // 1. Budget = 0 cleanly refuses all inserts and allocates nothing.
+        let mut disabled = PinnedGgufHostCache::with_budget(0);
+        assert!(!disabled.insert("fp_a".into(), make_weights(64, 1)));
+        assert!(disabled.is_empty());
+        assert_eq!(disabled.used_bytes(), 0);
+        assert!(disabled.try_alloc_for_entry(64, 0).is_none());
+
+        // 2. Bounded LRU eviction honors recency touches (`get` promotes to MRU).
+        let mut cache = PinnedGgufHostCache::with_budget(1024);
+        assert!(cache.insert("fp_a".into(), make_weights(400, 0xAA)));
+        assert!(cache.insert("fp_b".into(), make_weights(400, 0xBB)));
+        assert_eq!(cache.used_bytes(), 800);
+        assert_eq!(cache.lru_keys(), vec!["fp_a", "fp_b"]);
+
+        // Touch `fp_a` -> LRU order becomes `["fp_b", "fp_a"]`.
+        let hit_a = cache.get("fp_a").expect("fp_a hit");
+        assert_eq!(hit_a.tensor_slice("blk.0.attn_q.weight").unwrap()[0], 0xAA);
+        assert_eq!(cache.lru_keys(), vec!["fp_b", "fp_a"]);
+
+        // Insert `fp_c` (400 B): `800 + 400 > 1024`, so oldest (`fp_b`) is evicted!
+        assert!(cache.insert("fp_c".into(), make_weights(400, 0xCC)));
+        assert!(!cache.contains("fp_b"), "oldest LRU entry fp_b must be evicted");
+        assert!(cache.contains("fp_a"), "touched fp_a must stay cached");
+        assert!(cache.contains("fp_c"));
+        assert_eq!(cache.used_bytes(), 800);
+        assert_eq!(cache.lru_keys(), vec!["fp_a", "fp_c"]);
+
+        // Entry larger than total budget is rejected without evicting existing entries.
+        assert!(!cache.insert("fp_huge".into(), make_weights(2048, 0xFF)));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.used_bytes(), 800);
+
+        // 3. `trim_to_admission_floor` preserves entries when >= 6 GiB, trims LRU when below.
+        assert_eq!(
+            cache.trim_to_admission_floor(LLM_PINNED_HOST_SAFETY_FLOOR_BYTES as i64),
+            0
+        );
+        assert_eq!(cache.len(), 2);
+
+        let below_floor = (LLM_PINNED_HOST_SAFETY_FLOOR_BYTES as i64) - 200;
+        let freed = cache.trim_to_admission_floor(below_floor);
+        assert_eq!(freed, 400);
+        assert!(!cache.contains("fp_a"), "oldest fp_a evicted first under host pressure");
+        assert!(cache.contains("fp_c"), "newest fp_c retained once shortfall covered");
+        assert_eq!(cache.used_bytes(), 400);
+
+        // 4. Explicit `remove` and `clear` release remaining entries cleanly.
+        assert!(cache.remove("fp_c").is_some());
+        assert!(cache.is_empty());
+        assert_eq!(cache.used_bytes(), 0);
+    }
+
+    #[cfg(not(feature = "llama"))]
+    #[test]
+    fn map_level_ram_retains_pinned_host_cache_while_unloading_engine_and_release_drops_it() {
+        use executor_api::Binding;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        let snap_a = write_minimal_q8_checkpoint(&store, 0x11);
+
+        let mut server = ExecutorServer::with_default_allocator(dir.path().to_path_buf())
+            .with_pinned_host_cache_budget(16 * 1024 * 1024);
+
+        let make_load = |construction: &str, snap: &str| {
+            Command::Load(Box::new(Load {
+                construction: construction.into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: String::new(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    store: dir.path().to_string_lossy().into_owned(),
+                    snapshot: snap.into(),
+                    components: vec!["text_encoder".into()],
+                    ..Binding::default()
+                }],
+                attention_pin: String::new(),
+            }))
+        };
+
+        // 1. Cold Load: construction + resident weight loaded.
+        let mut sink = Vec::new();
+        let rep1 = server
+            .handle(make_load("te-flux2", &snap_a), &mut sink)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rep1["ok"], true, "cold load failed: {rep1}");
+        assert_eq!(rep1["pinned_host_cache_hit"], false);
+        assert_eq!(server.loaded_construction_count(), 1);
+        assert_eq!(server.resident_weight_count(), 1);
+        let fp = rep1["weights_fingerprint"].as_str().unwrap().to_owned();
+
+        // Populate pinned host cache entry (simulating CUDA cold-load capture into PinnedHostBuf)
+        // on a roomy host (32 GiB live admission > 6 GiB safety floor).
+        let roomy = 32i64 * 1024 * 1024 * 1024;
+        server
+            .pinned_host_cache_mut()
+            .set_admission_override(Some(roomy));
+        let mut buf = PinnedHostBuf::try_alloc_for_test(64, roomy).expect("test pinned buf");
+        buf.as_mut_slice()[..34].fill(0x11);
+        let mut tensors = HashMap::new();
+        tensors.insert("blk.0.attn_q.weight".into(), (0, 34));
+        assert!(
+            server
+                .pinned_host_cache_mut()
+                .insert(fp.clone(), Arc::new(PinnedModelWeights::from_parts(buf, tensors)))
+        );
+        assert!(server.pinned_host_cache().contains(&fp));
+
+        // 2. `Map(Level::Ram)` unloads GPU engine + resident weights (freeing 100% VRAM), while
+        //    RETAINING the pinned host-RAM cache entry!
+        let map_rep = server
+            .handle(
+                Command::Map(Map {
+                    request_id: "map-ram-1".into(),
+                    construction: "te-flux2".into(),
+                    level: Level::Ram,
+                    ..Map::default()
+                }),
+                &mut sink,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(map_rep["ok"], true);
+        assert_eq!(map_rep["unloaded"], 1);
+        assert_eq!(server.loaded_construction_count(), 0);
+        assert_eq!(server.resident_weight_count(), 0);
+        assert!(
+            server.pinned_host_cache().contains(&fp),
+            "Map(Level::Ram) must retain pinned host-RAM cache for fast warm reload"
+        );
+
+        // 3. Subsequent `Load` hits `PinnedGgufHostCache` (`pinned_host_cache_hit == true`)!
+        let rep2 = server
+            .handle(make_load("te-flux2", &snap_a), &mut sink)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rep2["ok"], true);
+        assert_eq!(rep2["pinned_host_cache_hit"], true);
+        assert_eq!(server.loaded_construction_count(), 1);
+
+        // 4. `Map(Level::Ram)` again, followed by `Command::Release(["te-flux2"])`, MUST drop the
+        //    retained pinned host-RAM cache entry even though the construction was already demoted!
+        let _ = server
+            .handle(
+                Command::Map(Map {
+                    request_id: "map-ram-2".into(),
+                    construction: "te-flux2".into(),
+                    level: Level::Ram,
+                    ..Map::default()
+                }),
+                &mut sink,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(server.pinned_host_cache().contains(&fp));
+
+        let _ = server
+            .handle(
+                Command::Release(Release {
+                    constructions: vec!["te-flux2".into()],
+                }),
+                &mut sink,
+            )
+            .unwrap();
+        assert!(
+            !server.pinned_host_cache().contains(&fp),
+            "Command::Release must drop the pinned host-RAM cache entry"
+        );
+        assert_eq!(server.pinned_host_cache().used_bytes(), 0);
+
+        // 5. If host admission drops below the 6 GiB safety floor during `Map(Level::Ram)`, the
+        //    pinned host cache entry MUST be trimmed automatically to protect the host from OOM!
+        let rep3 = server
+            .handle(make_load("te-flux2", &snap_a), &mut sink)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rep3["ok"], true);
+        let mut buf2 = PinnedHostBuf::try_alloc_for_test(64, roomy).expect("test pinned buf 2");
+        buf2.as_mut_slice()[..34].fill(0x11);
+        let mut tensors2 = HashMap::new();
+        tensors2.insert("blk.0.attn_q.weight".into(), (0, 34));
+        assert!(
+            server
+                .pinned_host_cache_mut()
+                .insert(fp.clone(), Arc::new(PinnedModelWeights::from_parts(buf2, tensors2)))
+        );
+        server
+            .pinned_host_cache_mut()
+            .set_admission_override(Some(2 * 1024 * 1024 * 1024)); // 2 GiB < 6 GiB floor
+        let _ = server
+            .handle(
+                Command::Map(Map {
+                    request_id: "map-ram-tight".into(),
+                    construction: "te-flux2".into(),
+                    level: Level::Ram,
+                    ..Map::default()
+                }),
+                &mut sink,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            !server.pinned_host_cache().contains(&fp),
+            "Map(Level::Ram) must trim pinned host cache when host admission drops below 6 GiB floor"
+        );
+    }
+
+    #[cfg(not(feature = "llama"))]
+    #[test]
+    fn pinned_host_cache_zero_budget_degrades_seamlessly_on_load() {
+        use executor_api::Binding;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        let snap = write_minimal_q8_checkpoint(&store, 0x22);
+
+        let mut server = ExecutorServer::with_default_allocator(dir.path().to_path_buf())
+            .with_pinned_host_cache_budget(0);
+        let mut sink = Vec::new();
+        let rep = server
+            .handle(
+                Command::Load(Box::new(Load {
+                    construction: "te-zero".into(),
+                    tensorfs: None,
+                    actor: String::new(),
+                    devices: String::new(),
+                    sequence_parallel_degree: 1,
+                    models: vec![Binding {
+                        store: dir.path().to_string_lossy().into_owned(),
+                        snapshot: snap,
+                        components: vec!["text_encoder".into()],
+                        ..Binding::default()
+                    }],
+                    attention_pin: String::new(),
+                })),
+                &mut sink,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(rep["ok"], true);
+        assert_eq!(rep["pinned_host_cache_hit"], false);
+        assert!(server.pinned_host_cache().is_empty());
     }
 }
