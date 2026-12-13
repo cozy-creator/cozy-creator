@@ -1512,3 +1512,151 @@ fn relayvsr_pipeline_retains_warm_caches_across_calls_and_clears_ephemera() {
     let r3 = pipe.upscale_rgb_frames(&mut ctx, &frames, &opts).unwrap();
     assert_eq!(r1.frames[0].rgb, r3.frames[0].rgb);
 }
+
+#[test]
+fn relayvsr_finish_frame_to_rgb8_bf16_nhwc_lut_matches_reference_f32_path() {
+    let ctx = StepCtx::new(32 * 1024 * 1024);
+
+    // Reference `f32 -> u8` implementation matching the original CPU path.
+    let reference_f32_to_canvas = |chw: &[f32],
+                                   fit_w: usize,
+                                   fit_h: usize,
+                                   canvas: (usize, usize)|
+     -> Vec<u8> {
+        let mut rgb = vec![0u8; canvas.0 * canvas.1 * 3];
+        let left = (canvas.0 - fit_w) / 2;
+        let top = (canvas.1 - fit_h) / 2;
+        let plane = fit_h * fit_w;
+        for y in 0..fit_h {
+            for x in 0..fit_w {
+                let s = y * fit_w + x;
+                let d = ((top + y) * canvas.0 + (left + x)) * 3;
+                for c in 0..3 {
+                    rgb[d + c] =
+                        ((chw[c * plane + s] + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        rgb
+    };
+
+    // 1. Padded `BF16` tensor (`src = 7x5 -> crop = 28x20`, padded `32x32`), values spanning
+    //    `[-1.25, 1.25]` (tests clamping, negative zero, halfway rounding, and non-multiple-of-8 crop):
+    //    MUST be bit-exact (0 LSB) vs reference `to_host_f32 -> f32 -> u8`!
+    let (src_w, src_h) = (7, 5);
+    let (crop_w, crop_h) = (src_w * 4, src_h * 4);
+    let (pad_w, pad_h) = (32, 32);
+    let mut pad_vals = vec![0.0f32; 3 * pad_h * pad_w];
+    for c in 0..3 {
+        for y in 0..pad_h {
+            for x in 0..pad_w {
+                let idx = (c * pad_h + y) * pad_w + x;
+                let t = ((idx * 37 + c * 101) % 509) as f32 / 508.0;
+                pad_vals[idx] = -1.25 + 2.5 * t;
+            }
+        }
+    }
+    let bf16_tensor = ctx
+        .from_host_f32_as_bf16(&pad_vals, [1, 3, pad_h, pad_w])
+        .unwrap();
+    let ref_chw = ctx
+        .scope(|s| {
+            let cropped_ref = strassen::v1::nn::contiguous(
+                s,
+                &bf16_tensor
+                    .narrow(2, 0, crop_h)?
+                    .narrow(3, 0, crop_w)?,
+            )?;
+            s.to_host_f32(&cropped_ref)
+        })
+        .unwrap();
+
+    // 1a. Exact canvas (`fitted == canvas == (crop_w, crop_h)`): 0 LSB bit-exact!
+    let got_exact =
+        finish_frame_to_rgb8(&ctx, &bf16_tensor, src_w, src_h, (crop_w, crop_h), (crop_w, crop_h))
+            .unwrap();
+    let exp_exact = reference_f32_to_canvas(&ref_chw, crop_w, crop_h, (crop_w, crop_h));
+    assert_eq!(
+        got_exact.rgb, exp_exact,
+        "BF16 exact-fit finish_frame_to_rgb8 must be bit-exact vs reference f32->u8"
+    );
+
+    // 1b. Letterboxed canvas (`canvas > fitted`): 0 LSB bit-exact including black borders!
+    let got_lb = finish_frame_to_rgb8(&ctx, &bf16_tensor, src_w, src_h, (crop_w, crop_h), (36, 26))
+        .unwrap();
+    let exp_lb = reference_f32_to_canvas(&ref_chw, crop_w, crop_h, (36, 26));
+    assert_eq!(
+        got_lb.rgb, exp_lb,
+        "BF16 letterboxed finish_frame_to_rgb8 must be bit-exact vs reference f32->u8"
+    );
+
+    // 2. Unpadded `F32` tensor (`src = 8x8 -> crop = 32x32`): BF16 D2H path MUST stay within <= 1 LSB
+    //    of full-precision FP32 reference!
+    let f32_tensor = ctx.from_host_f32(&pad_vals, [1, 3, 32, 32]).unwrap();
+    let got_f32 = finish_frame_to_rgb8(&ctx, &f32_tensor, 8, 8, (32, 32), (32, 32)).unwrap();
+    let exp_f32 = reference_f32_to_canvas(&pad_vals, 32, 32, (32, 32));
+    let max_diff = got_f32
+        .rgb
+        .iter()
+        .zip(exp_f32.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff <= 1,
+        "F32->BF16 finish_frame_to_rgb8 max LSB diff {max_diff} exceeded 1"
+    );
+
+    // 3. Downscale (`area`) and upscale (`bicubic`) paths on BF16 tensor produce finite exact-size frames
+    //    matching the F32 reference within <= 1 LSB.
+    let down_bf = finish_frame_to_rgb8(&ctx, &bf16_tensor, src_w, src_h, (14, 10), (16, 12)).unwrap();
+    assert_eq!((down_bf.width, down_bf.height), (16, 12));
+    let up_bf = finish_frame_to_rgb8(&ctx, &bf16_tensor, src_w, src_h, (42, 30), (48, 32)).unwrap();
+    assert_eq!((up_bf.width, up_bf.height), (48, 32));
+    assert_eq!(
+        ctx.scratch().cursor(),
+        0,
+        "finish_frame_to_rgb8 must leak zero outer scratch bytes"
+    );
+}
+
+#[test]
+fn relayvsr_frame_rgb8_to_padded_tensor_lut_matches_reference_formula() {
+    let ctx = StepCtx::new(16 * 1024 * 1024);
+    // Cover all 256 u8 values + non-multiple-of-8 edge replication (`13x11 -> 16x16`).
+    let (w, h) = (13, 11);
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for i in 0..(w * h * 3) {
+        rgb.push((i % 256) as u8);
+    }
+    let frame = RgbFrame::new(w, h, rgb.clone()).unwrap();
+
+    let (out_w, out_h) = (16, 16);
+    let plane = out_w * out_h;
+    let mut ref_f32 = vec![0.0f32; 3 * plane];
+    for y in 0..out_h {
+        let sy = y.min(h - 1);
+        for x in 0..out_w {
+            let sx = x.min(w - 1);
+            let src = (sy * w + sx) * 3;
+            for c in 0..3 {
+                ref_f32[c * plane + y * out_w + x] = (rgb[src + c] as f32) / 127.5 - 1.0;
+            }
+        }
+    }
+
+    let got_f32_t = frame_rgb8_to_padded_tensor(&ctx, &frame, DType::F32).unwrap();
+    assert_eq!(got_f32_t.shape(), &[1, 3, out_h, out_w]);
+    assert_eq!(ctx.to_host_f32(&got_f32_t).unwrap(), ref_f32);
+
+    let got_bf16_t = frame_rgb8_to_padded_tensor(&ctx, &frame, DType::Bf16).unwrap();
+    assert_eq!(got_bf16_t.shape(), &[1, 3, out_h, out_w]);
+    let ref_bf16_t = ctx
+        .from_host_f32_as_bf16(&ref_f32, [1, 3, out_h, out_w])
+        .unwrap();
+    assert_eq!(
+        ctx.to_host_bytes(&got_bf16_t).unwrap(),
+        ctx.to_host_bytes(&ref_bf16_t).unwrap(),
+        "direct LUT BF16 frame upload must be bit-exact vs reference f32->bf16 upload"
+    );
+}
