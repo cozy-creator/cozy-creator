@@ -581,6 +581,68 @@ mod tests {
     }
 
     #[test]
+    fn builtin_image_models_expose_owner_approved_default_megapixels() {
+        let check_default = |pkg: &str, ep_name: &str, expected: serde_json::Value| {
+            let builtin = find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}"));
+            let parsed: serde_json::Value =
+                serde_json::from_str(builtin.interface_json).expect("valid builtin json");
+            let ep = parsed["entrypoints"]
+                .as_array()
+                .expect("entrypoints array")
+                .iter()
+                .find(|e| e["name"] == ep_name)
+                .unwrap_or_else(|| panic!("{pkg} missing entrypoint {ep_name}"));
+            assert_eq!(
+                ep["invocable"]["defaults"]["request/megapixels"], expected,
+                "{pkg}/{ep_name} invocable default megapixels mismatch"
+            );
+            let field = ep["request"]["fields"]
+                .as_array()
+                .expect("request fields")
+                .iter()
+                .find(|f| f["name"] == "megapixels")
+                .unwrap_or_else(|| panic!("{pkg}/{ep_name} missing megapixels field"));
+            assert_eq!(
+                field["default"], expected,
+                "{pkg}/{ep_name} field default megapixels mismatch"
+            );
+            assert!(
+                ep["invocable"]["parameters"]
+                    .as_array()
+                    .expect("parameters array")
+                    .iter()
+                    .any(|p| p == "megapixels"),
+                "{pkg}/{ep_name} missing megapixels parameter"
+            );
+        };
+
+        // Owner decisions (2026-12-13): 4 MP default for Qwen-Image 2.1, FLUX.2, FLUX.3 Klein,
+        // Krea 2, Ideogram 4.6, and P-H3-Image (`generate` null -> 4 MP, `upscale` stays 8 MP);
+        // 2 MP default for MOSS-Image (`upscale` stays 4 MP).
+        check_default("qwen-image-2", "generate", serde_json::json!(4));
+        check_default("qwen-image-2", "generate_turbo", serde_json::json!(4));
+        check_default("qwen-image-2", "image", serde_json::json!(4));
+        check_default("qwen-image-2", "upscale", serde_json::json!(4));
+
+        check_default("flux-2", "image", serde_json::json!(4));
+        check_default("flux-2", "upscale", serde_json::json!(4));
+
+        check_default("flux.3-klein", "image", serde_json::json!(4));
+        check_default("flux.3-klein", "upscale", serde_json::json!(4));
+
+        check_default("krea-2", "image", serde_json::json!(4));
+
+        check_default("ideogram-4-6", "generate", serde_json::Value::Null);
+        check_default("ideogram-4-6", "image", serde_json::json!(4));
+
+        check_default("moss-image", "image", serde_json::json!(2));
+        check_default("moss-image", "upscale", serde_json::json!(4));
+
+        check_default("p-h3-image", "generate", serde_json::Value::Null);
+        check_default("p-h3-image", "upscale", serde_json::json!(8));
+    }
+
+    #[test]
     fn legacy_python_packages_are_not_builtins() {
         for legacy in [
             // Both `hidream-o1` (#4320) and `hunyuan-image-3` (#4323) are now built-in Strassen packages.

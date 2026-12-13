@@ -22,13 +22,13 @@ use std::time::Instant;
 
 use minimax_h3::p_h3_image::{
     PH3_IMAGE_AUDIO_LATENTS, PH3_IMAGE_DEFAULT_MEGAPIXELS, PH3_IMAGE_DEFAULT_UPSCALE_DENOISE,
-    PH3_IMAGE_GRID, PH3_IMAGE_MAX_PICTURES, PH3_IMAGE_MAX_SIDE, PH3_IMAGE_MIN_SIDE,
-    PH3_IMAGE_PATCH_SIZE, PH3_IMAGE_PICTURE_MAX_PIXELS, PH3_IMAGE_PICTURE_MIN_PIXELS,
-    PH3_IMAGE_SHIFT, PH3_IMAGE_STEPS, PH3_IMAGE_UPSCALE_PROMPT, PH3_IMAGE_VISION_PIXELS,
-    PH3ImageConfig, PH3ImageVaeBridge, TextConnector, build_ph3_image_packed_layout,
-    draw_ph3_image_rng, pack_ph3_image_latents, ph3_image_sigmas_f32, ph3_image_step_timesteps,
-    ph3_image_timesteps, ph3_upscale_first_step, size_at_area, size_in_range,
-    unpatchify_h3_image_rows_tensor,
+    PH3_IMAGE_DEFAULT_UPSCALE_MEGAPIXELS, PH3_IMAGE_GRID, PH3_IMAGE_MAX_PICTURES,
+    PH3_IMAGE_MAX_SIDE, PH3_IMAGE_MIN_SIDE, PH3_IMAGE_PATCH_SIZE, PH3_IMAGE_PICTURE_MAX_PIXELS,
+    PH3_IMAGE_PICTURE_MIN_PIXELS, PH3_IMAGE_SHIFT, PH3_IMAGE_STEPS, PH3_IMAGE_UPSCALE_PROMPT,
+    PH3_IMAGE_VISION_PIXELS, PH3ImageConfig, PH3ImageVaeBridge, TextConnector,
+    build_ph3_image_packed_layout, draw_ph3_image_rng, pack_ph3_image_latents,
+    ph3_image_sigmas_f32, ph3_image_step_timesteps, ph3_image_timesteps, ph3_upscale_first_step,
+    size_at_area, size_in_range, unpatchify_h3_image_rows_tensor,
 };
 use minimax_h3::ref2va::{DeterministicNormalRng, Ref2VaPackedPlan};
 use minimax_h3::runner::MinimaxH3Pipeline;
@@ -194,7 +194,13 @@ impl PH3ImageRequest {
         };
 
         let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
-            None => PH3_IMAGE_DEFAULT_MEGAPIXELS,
+            None => {
+                if upscale {
+                    PH3_IMAGE_DEFAULT_UPSCALE_MEGAPIXELS
+                } else {
+                    PH3_IMAGE_DEFAULT_MEGAPIXELS
+                }
+            }
             Some(v) => {
                 let mp = v
                     .as_f64()
@@ -1220,7 +1226,40 @@ mod tests {
 
     #[test]
     fn ph3_image_request_validation_cozy_llama_text_connector_and_cpu_pipeline() {
-        // 1. Validate official 8 MP aspect snapping, upscale defaults, and > 8 picture refusal.
+        // 1. Validate default 4 MP generation (owner decision 2026-12-13), 8 MP upscale default,
+        //    explicit 8 MP aspect snapping, and > 8 picture refusal.
+        let req_default_sq = PH3ImageRequest::from_payload(
+            &json!({"prompt": "cobalt glass teapot"}),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(req_default_sq.megapixels, 4.0);
+        assert_eq!((req_default_sq.width, req_default_sq.height), (2048, 2048));
+        assert!(!req_default_sq.upscale);
+
+        let req_default_16_9 = PH3ImageRequest::from_payload(
+            &json!({"prompt": "cobalt glass teapot", "aspect_ratio": "16:9"}),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(req_default_16_9.megapixels, 4.0);
+        assert_eq!(
+            (req_default_16_9.width, req_default_16_9.height),
+            (2720, 1536)
+        );
+
+        let req_up_default = PH3ImageRequest::from_payload(
+            &json!({"image": {"data_uri": "data:image/png;base64,AA=="}}),
+            "upscale",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(req_up_default.upscale);
+        assert_eq!(req_up_default.megapixels, 8.0);
+        assert_eq!((req_up_default.width, req_up_default.height), (2912, 2912));
+
         let req_8mp = PH3ImageRequest::from_payload(
             &json!({"prompt": "cobalt glass teapot", "aspect_ratio": "16:9", "megapixels": 8.0}),
             "generate",

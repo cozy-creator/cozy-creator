@@ -76,9 +76,9 @@ const KREA2_VLM_EDIT_MAX_SIDE: u32 = 768;
 const KREA2_VLM_CONTROL_MAX_SIDE: u32 = 384;
 /// Default img2img denoise strength when `image` is supplied without explicit `denoise`.
 pub const KREA2_DEFAULT_IMG2IMG_DENOISE: f64 = 0.7;
-/// Default output megapixels for Krea 2 Raw (`packages/krea-2/krea_2/__init__.py:30`).
-pub const KREA2_RAW_DEFAULT_MEGAPIXELS: f64 = 1.0;
-/// Default output megapixels for Krea 2 Turbo (`packages/krea-2/krea_2/__init__.py:30`: 2048² = 4 MP).
+/// Default output megapixels for Krea 2 Raw (owner decision 2026-12-13: 2048² = 4 MP).
+pub const KREA2_RAW_DEFAULT_MEGAPIXELS: f64 = 4.0;
+/// Default output megapixels for Krea 2 Turbo (2048² = 4 MP).
 pub const KREA2_TURBO_DEFAULT_MEGAPIXELS: f64 = 4.0;
 
 /// Fit an aspect ratio `(aspect_w, aspect_h)` to `target_megapixels` (in `1024²` binary MiP units)
@@ -2781,9 +2781,16 @@ mod tests {
 
     #[test]
     fn krea2_megapixels_size_resolution_matches_python_sizes() {
-        assert_eq!(resolve_krea2_size(1, 1, KREA2_RAW_DEFAULT_MEGAPIXELS).unwrap(), (1024, 1024));
+        assert_eq!(resolve_krea2_size(1, 1, 1.0).unwrap(), (1024, 1024));
         assert_eq!(resolve_krea2_size(1, 1, 2.0).unwrap(), (1456, 1456));
-        assert_eq!(resolve_krea2_size(1, 1, KREA2_TURBO_DEFAULT_MEGAPIXELS).unwrap(), (2048, 2048));
+        assert_eq!(
+            resolve_krea2_size(1, 1, KREA2_RAW_DEFAULT_MEGAPIXELS).unwrap(),
+            (2048, 2048)
+        );
+        assert_eq!(
+            resolve_krea2_size(1, 1, KREA2_TURBO_DEFAULT_MEGAPIXELS).unwrap(),
+            (2048, 2048)
+        );
         let (w16, h16) = resolve_krea2_size(16, 9, 4.0).unwrap();
         assert!(w16 > h16);
         assert_eq!(w16 % krea_2::KREA2_PIXEL_STRIDE, 0);

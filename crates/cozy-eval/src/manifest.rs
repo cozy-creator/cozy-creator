@@ -1009,8 +1009,7 @@ pub fn default_model_catalog() -> Vec<ModelSpec> {
         .to_owned();
 
     let mut ideogram = ModelSpec::standard("ideogram-4-6", "ideogram-4-6/generate");
-    ideogram.supports_megapixels = false;
-    ideogram.notes = "Ideogram 4.6 dev 12-step CFG-free with Snapback; no megapixels".to_owned();
+    ideogram.notes = "Ideogram 4.6 dev 12-step CFG-free with Snapback".to_owned();
 
     let mut anima = ModelSpec::standard("anima", "anima/generate");
     anima.edit_use_img2img = true;

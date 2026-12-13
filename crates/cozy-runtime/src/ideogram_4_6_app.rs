@@ -59,6 +59,65 @@ use strassen::v1::weights::WeightLoader;
 #[cfg(feature = "cuda")]
 use strassen_components::vae::autoencoder_kl::VaeConfig;
 
+/// Default output area in binary megapixels (`1024²`) for Ideogram 4.6
+/// (owner decision 2026-12-13: `2048x2048 = 4 MP`).
+pub const IDEOGRAM46_DEFAULT_MEGAPIXELS: f64 = 4.0;
+
+/// Fit an aspect ratio `(aspect_w, aspect_h)` to `target_megapixels` (in `1024²` binary MiP units)
+/// on Ideogram 4.6's 16-pixel stride (`IDEOGRAM46_PIXEL_STRIDE`), within `256..=8192` px sides,
+/// `<= 16 MiP` (`IDEOGRAM46_MAX_IMAGE_PIXELS`), and `<= 6:1` aspect ratio
+/// (`IDEOGRAM46_MAX_ASPECT_RATIO`).
+pub fn resolve_ideogram_4_6_size(
+    aspect_w: u32,
+    aspect_h: u32,
+    target_megapixels: f64,
+) -> std::result::Result<(u32, u32), String> {
+    const MIN_SIDE: u32 = ideogram_4_6::IDEOGRAM46_MIN_IMAGE_SIDE;
+    const MAX_SIDE: u32 = ideogram_4_6::IDEOGRAM46_MAX_IMAGE_SIDE;
+    const GRID: u32 = ideogram_4_6::IDEOGRAM46_PIXEL_STRIDE;
+    const MIN_PIXELS: u64 = (MIN_SIDE as u64) * (MIN_SIDE as u64);
+    const MAX_PIXELS: u64 = ideogram_4_6::IDEOGRAM46_MAX_IMAGE_PIXELS;
+    const MAX_RATIO: f64 = ideogram_4_6::IDEOGRAM46_MAX_ASPECT_RATIO;
+
+    if aspect_w == 0 || aspect_h == 0 {
+        return Err(format!(
+            "Ideogram 4.6 aspect dimensions must be non-zero, got {aspect_w}x{aspect_h}"
+        ));
+    }
+    if !target_megapixels.is_finite() || target_megapixels <= 0.0 {
+        return Err(format!(
+            "Ideogram 4.6 `megapixels` ({target_megapixels}) must be finite and positive"
+        ));
+    }
+    let ratio = (f64::from(aspect_w) / f64::from(aspect_h)).clamp(1.0 / MAX_RATIO, MAX_RATIO);
+    let area = (target_megapixels * (1u64 << 20) as f64).clamp(MIN_PIXELS as f64, MAX_PIXELS as f64);
+    let snap = |v: f64| -> u32 {
+        let clamped = v.clamp(f64::from(MIN_SIDE), f64::from(MAX_SIDE));
+        (((clamped / f64::from(GRID)).round() as u32) * GRID).clamp(MIN_SIDE, MAX_SIDE)
+    };
+    let mut w = snap((area * ratio).sqrt());
+    let mut h = snap((area / ratio).sqrt());
+    while u64::from(w) * u64::from(h) > MAX_PIXELS {
+        if w >= h && w > MIN_SIDE {
+            w -= GRID;
+        } else if h > MIN_SIDE {
+            h -= GRID;
+        } else {
+            break;
+        }
+    }
+    while f64::from(w.max(h)) > MAX_RATIO * f64::from(w.min(h)) {
+        if w > h && w > MIN_SIDE {
+            w -= GRID;
+        } else if h > w && h > MIN_SIDE {
+            h -= GRID;
+        } else {
+            break;
+        }
+    }
+    Ok((w, h))
+}
+
 /// Ideogram 4.6 dev request extensions parsed alongside [`GenerationParams`].
 #[derive(Debug, Clone)]
 pub struct Ideogram46RequestExtras {
@@ -1726,5 +1785,31 @@ mod tests {
 
         // Dropping both guards removes all registered engines without leaking stale entries.
         assert_eq!(cache.incoming_engine_count(), 0);
+    }
+
+    #[test]
+    fn ideogram46_megapixels_size_resolution_respects_grid_and_bounds() {
+        assert_eq!(
+            resolve_ideogram_4_6_size(1, 1, IDEOGRAM46_DEFAULT_MEGAPIXELS).unwrap(),
+            (2048, 2048)
+        );
+        assert_eq!(resolve_ideogram_4_6_size(1, 1, 2.0).unwrap(), (1456, 1456));
+        assert_eq!(resolve_ideogram_4_6_size(1, 1, 1.0).unwrap(), (1024, 1024));
+        assert_eq!(resolve_ideogram_4_6_size(16, 9, 4.0).unwrap(), (2736, 1536));
+        assert_eq!(resolve_ideogram_4_6_size(6, 1, 4.0).unwrap(), (4992, 832));
+        assert_eq!(resolve_ideogram_4_6_size(1, 1, 16.0).unwrap(), (4096, 4096));
+
+        for (aw, ah) in [(1, 1), (16, 9), (9, 16), (6, 1), (1, 6), (20, 1)] {
+            for mp in [0.25, 1.0, 2.0, 4.0, 16.0, 32.0] {
+                let (w, h) = resolve_ideogram_4_6_size(aw, ah, mp).unwrap();
+                assert_eq!(w % IDEOGRAM46_PIXEL_STRIDE, 0);
+                assert_eq!(h % IDEOGRAM46_PIXEL_STRIDE, 0);
+                ideogram_4_6::check_image_size("output", w, h).unwrap();
+            }
+        }
+        assert!(resolve_ideogram_4_6_size(0, 1, 4.0).is_err());
+        assert!(resolve_ideogram_4_6_size(1, 0, 4.0).is_err());
+        assert!(resolve_ideogram_4_6_size(1, 1, 0.0).is_err());
+        assert!(resolve_ideogram_4_6_size(1, 1, f64::NAN).is_err());
     }
 }

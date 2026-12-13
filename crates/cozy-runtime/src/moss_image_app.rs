@@ -96,7 +96,7 @@ pub struct MossImageRequestExtras {
     pub negative_hidden_states_path: Option<PathBuf>,
     pub profile: InferenceProfile,
     pub attention_backend: Option<AttentionBackend>,
-    /// Optional target output area in binary megapixels (`1024²`, default `1.0`) used when edit
+    /// Optional target output area in binary megapixels (`1024²`, default `2.0`) used when edit
     /// output dimensions are omitted.
     pub megapixels: Option<f64>,
     /// Whether the request explicitly provided `steps` / `num_inference_steps`.
@@ -369,7 +369,7 @@ impl MossImageRequestExtras {
     }
 
     /// Fit the first reference image's aspect ratio `(ref0_w, ref0_h)` to `megapixels` (default
-    /// `1.0` binary megapixel = `1024²`) snapped onto MOSS-Image's `16`-pixel patch grid.
+    /// `2.0` binary megapixels = `2 * 1024²`) snapped onto MOSS-Image's `16`-pixel patch grid.
     pub fn resolve_edit_dimensions(
         ref0_w: u32,
         ref0_h: u32,
@@ -1357,6 +1357,10 @@ mod tests {
         assert_eq!(extras.resolved_default_guidance(), 4.0);
         assert_eq!(
             MossImageRequestExtras::resolve_edit_dimensions(1920, 1080, None).unwrap(),
+            (1936, 1088)
+        );
+        assert_eq!(
+            MossImageRequestExtras::resolve_edit_dimensions(1920, 1080, Some(1.0)).unwrap(),
             (1360, 768)
         );
         let keys: Vec<String> = extras.references.iter().map(|(k, _)| k.clone()).collect();

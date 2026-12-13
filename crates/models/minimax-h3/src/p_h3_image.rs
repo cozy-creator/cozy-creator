@@ -4,8 +4,8 @@
 //!
 //! Exact Rust port of `packages/p-h3-image/p_h3_image/{__init__,model,transformer}.py` and
 //! Diffusers `modular_pipelines/p_h3_image`:
-//! - Canvas rules: `GRID = 32`, side `[256..=8192]`, megapixels `[1.0..=16.0]` (default `8.0`),
-//!   aspect ratio `[1/4..=4/1]`, up to `MAX_PICTURES = 8` reference images.
+//! - Canvas rules: `GRID = 32`, side `[256..=8192]`, megapixels `[1.0..=16.0]` (default `4.0`,
+//!   `upscale` default `8.0`), aspect ratio `[1/4..=4/1]`, up to `MAX_PICTURES = 8` reference images.
 //! - Fixed 8-step sigma schedule (`SHIFT = 12.0`, no CFG):
 //!   `[1.0, 0.984753, 0.967905, 0.951688, 0.925372, 0.881923, 0.810083, 0.528718, 0.0]`.
 //! - `upscale(denoise = 0.85)`: skips steps with `sigma > denoise`, noises Picture 1's encoded
@@ -63,10 +63,12 @@ pub const PH3_IMAGE_GRID: u32 = H3_CANVAS_MULTIPLE;
 /// Supported per-side canvas bounds (`[256..=8192]` px).
 pub const PH3_IMAGE_MIN_SIDE: u32 = 256;
 pub const PH3_IMAGE_MAX_SIDE: u32 = 8192;
-/// Supported canvas area bounds in binary megapixels (`[1.0..=16.0]` MP, default `8.0` MP).
+/// Supported canvas area bounds in binary megapixels (`[1.0..=16.0]` MP; default `4.0` MP for
+/// generation per owner decision 2026-12-13, `8.0` MP for `upscale`).
 pub const PH3_IMAGE_MIN_MEGAPIXELS: f64 = 1.0;
 pub const PH3_IMAGE_MAX_MEGAPIXELS: f64 = 16.0;
-pub const PH3_IMAGE_DEFAULT_MEGAPIXELS: f64 = 8.0;
+pub const PH3_IMAGE_DEFAULT_MEGAPIXELS: f64 = 4.0;
+pub const PH3_IMAGE_DEFAULT_UPSCALE_MEGAPIXELS: f64 = 8.0;
 /// Supported canvas aspect ratio bounds (`[1/4..=4/1]`).
 pub const PH3_IMAGE_MIN_ASPECT: f64 = 0.25;
 pub const PH3_IMAGE_MAX_ASPECT: f64 = 4.0;
@@ -1526,6 +1528,16 @@ mod tests {
         assert_eq!(cfg.vae_decoder.mode, H3DecoderMode::PH3Image3d);
         assert!((PH3_IMAGE_FRAME_POSITION - (2.0 * (0.5 / 7.0) - 1.0)).abs() < 1e-12);
 
+        // Owner decision (2026-12-13): default P-H3-Image generation is 4 MP (upscale stays 8 MP).
+        assert_eq!(cfg.default_megapixels, 4.0);
+        assert_eq!(
+            cfg.snap_canvas(1.0, 1.0, PH3_IMAGE_DEFAULT_MEGAPIXELS).unwrap(),
+            (2048, 2048)
+        );
+        assert_eq!(
+            cfg.snap_canvas(16.0, 9.0, PH3_IMAGE_DEFAULT_MEGAPIXELS).unwrap(),
+            (2720, 1536)
+        );
         // Official 8 MP presets from `p_h3_image/__init__.py`: 1:1 -> 2912x2912, 16:9 -> 3872x2176.
         assert_eq!(cfg.snap_canvas(1.0, 1.0, 8.0).unwrap(), (2912, 2912));
         assert_eq!(cfg.snap_canvas(16.0, 9.0, 8.0).unwrap(), (3872, 2176));
