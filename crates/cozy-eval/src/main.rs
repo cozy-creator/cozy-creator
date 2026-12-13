@@ -193,9 +193,18 @@ enum Commands {
         /// Isolated scratch Cozy project directory for `--vlm-machine` (defaults to `<temp_dir>/cozy_eval_vlm_proj`).
         #[arg(long)]
         project_dir: Option<PathBuf>,
-        /// Native `cozy-llama` IPC socket path for VIEScore VLM judging (e.g. Qwen2.5-VL-7B).
+        /// Native `cozy-llama` IPC socket path for VIEScore VLM judging (e.g. Qwen3.5-9B / Qwen2.5-VL-7B).
         #[arg(long)]
         vlm_socket: Option<PathBuf>,
+        /// Checkpoint snapshot path or TensorFS digest (`sha256:...`) loaded onto `--vlm-socket` (`cozy-llama` IPC).
+        #[arg(long, value_name = "PATH_OR_DIGEST")]
+        vlm_snapshot: Option<PathBuf>,
+        /// Optional TensorFS store directory (e.g. `/var/lib/tensorfs`) used with `--vlm-snapshot`.
+        #[arg(long, value_name = "PATH")]
+        vlm_store: Option<PathBuf>,
+        /// Optional checkpoint component name (e.g. `model`) used with `--vlm-snapshot`.
+        #[arg(long, value_name = "NAME")]
+        vlm_component: Option<String>,
         /// Device spec passed to `cozy-llama` IPC (`cuda:0` or `cpu`).
         #[arg(long, default_value = "cuda:0")]
         vlm_devices: String,
@@ -773,6 +782,9 @@ fn run_cli() -> Result<ExitCode> {
             cozy_bin,
             project_dir,
             vlm_socket,
+            vlm_snapshot,
+            vlm_store,
+            vlm_component,
             vlm_devices,
             vlm_url,
             vlm_model,
@@ -797,6 +809,25 @@ fn run_cli() -> Result<ExitCode> {
             if vlm_backend_count > 1 {
                 return Err(EvalError::Config(
                     "specify at most one of --vlm-machine, --vlm-socket, or --vlm-url".into(),
+                ));
+            }
+            if vlm_socket.is_none()
+                && (vlm_snapshot.is_some() || vlm_store.is_some() || vlm_component.is_some())
+            {
+                return Err(EvalError::Config(
+                    "--vlm-snapshot, --vlm-store, and --vlm-component require --vlm-socket".into(),
+                ));
+            }
+            if vlm_snapshot.is_none() && (vlm_store.is_some() || vlm_component.is_some()) {
+                return Err(EvalError::Config(
+                    "--vlm-store and --vlm-component require --vlm-snapshot".into(),
+                ));
+            }
+            if let Some(ref snap) = vlm_snapshot
+                && snap.as_os_str().to_string_lossy().trim().is_empty()
+            {
+                return Err(EvalError::Config(
+                    "--vlm-snapshot must not be empty".into(),
                 ));
             }
             let tracks_csv = tracks
@@ -842,7 +873,12 @@ fn run_cli() -> Result<ExitCode> {
                         .with_batch_size(clamped_vlm_batch);
                 Some(VieScoreJudge::new(backend))
             } else if let Some(sock) = vlm_socket {
-                Some(VieScoreJudge::new(CozyLlamaJudge::from_ipc(sock, vlm_devices)))
+                let backend = CozyLlamaJudge::from_ipc(sock, vlm_devices).with_ipc_model(
+                    vlm_snapshot,
+                    vlm_store,
+                    vlm_component,
+                );
+                Some(VieScoreJudge::new(backend))
             } else if let Some(url) = vlm_url {
                 let key = vlm_api_key.or_else(|| std::env::var("COZY_EVAL_VLM_API_KEY").ok());
                 Some(VieScoreJudge::new(CozyLlamaJudge::from_openai_http(
