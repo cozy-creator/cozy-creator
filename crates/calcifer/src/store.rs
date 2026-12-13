@@ -2457,12 +2457,12 @@ impl Store {
         })
     }
 
-    /// `machine`'s move to the open RC yet to end, if one is.
+    /// `machine`'s move to the open RC (bootstrap or idle) yet to end, if one is.
     pub(crate) fn moving(&self, machine: &str) -> Result<Option<RunRow>> {
         self.read(|db| {
             let id = db.query_row(
-                "SELECT id FROM runs WHERE machine = ?1 AND kind = 'update' AND state <> 'settled' AND idempotency_key LIKE ?2 ORDER BY number LIMIT 1",
-                params![machine, format!("{}%", crate::rc::MOVE)],
+                "SELECT id FROM runs WHERE machine = ?1 AND kind = 'update' AND state <> 'settled' AND (idempotency_key LIKE ?2 OR idempotency_key LIKE ?3) ORDER BY number LIMIT 1",
+                params![machine, format!("{}%", crate::rc::MOVE), format!("{}%", crate::rc::BOOT_MOVE)],
                 |r| r.get::<_, String>(0),
             );
             id.optional()?.map_or(Ok(None), |id| run_in(db, &id))

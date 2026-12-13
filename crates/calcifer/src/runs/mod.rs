@@ -426,11 +426,21 @@ enum Prepared {
     Cozy(api::calcifer::Run, Note),
 }
 
-/// What a client following `run` before its ask goes again is told, when it is its machine's update to this cozy's minor.
-async fn updating(_api: &Arc<Api>, run: &api::calcifer::Run, _project: bool) -> Option<Note> {
+/// What a client following `run` before its ask goes again is told, when it is its machine's update to this cozy's minor or the open RC.
+async fn updating(api: &Arc<Api>, run: &api::calcifer::Run, _project: bool) -> Option<Note> {
     let machine = run.machine.as_deref().filter(|_| run.kind == RunKind::Update)?;
-    let own = crate::update::this_release();
-    Some(Note { level: NoteLevel::Info, message: format!("Updating {machine} to cozy {own} first.") })
+    let key = api.calcifer.store().key(run.id.as_str()).ok().flatten();
+    let message = match key.as_deref() {
+        Some(key) if key.starts_with(crate::rc::BOOT_MOVE) || key.starts_with(crate::rc::MOVE) => {
+            if run.target.is_empty() {
+                format!("Updating {machine} to the open RC {} first.", crate::rc::open())
+            } else {
+                format!("Updating {machine} to {} first.", run.target)
+            }
+        }
+        _ => format!("Updating {machine} to cozy {} first.", crate::update::this_release()),
+    };
+    Some(Note { level: NoteLevel::Info, message })
 }
 
 /// What a prepared ask is for.

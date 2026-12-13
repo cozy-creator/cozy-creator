@@ -106,7 +106,8 @@ impl Machines {
 
     /// What work for `name` waits for first (cl-1069): work goes to a machine of any version. One on
     /// an older minor that this computer may move (`local`, or a rental it ordered, not held by hand,
-    /// with no work going) moves up to this release first, once per boot.
+    /// with no work going) moves up to this release first, once per boot. A dev home's rental that
+    /// booted on a non-RC Engine (`!on_rc`) moves onto the open RC before admitting its first job.
     pub(crate) async fn current(self: &Arc<Self>, name: &str) -> Result<Option<Run>, Error> {
         if self.booting_for_rc(name) {
             return Err(Error::new(Kind::Unavailable, "machine_booting", format!("waiting for {name} to start")));
@@ -120,6 +121,9 @@ impl Machines {
         };
         let own = this_release();
         let held = self.held_by_hand(name).is_some();
+        if !held && self.follows(name).is_some() && !crate::rc::on_rc(&frame.version) {
+            return Ok(self.bootstrap_rc(name, &frame).await);
+        }
         if same_minor(&frame.version, own) || rc_version() {
             return Ok(self.rc_moving(name));
         }
