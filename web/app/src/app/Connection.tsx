@@ -25,6 +25,7 @@ interface Owed {
   timer?: ReturnType<typeof setTimeout>
   read: number
   flying: boolean
+  urgent: boolean
   names: Set<string>
   gone: Set<string>
   head: boolean
@@ -52,6 +53,8 @@ class Bridge {
    *  page says they're back, or the stream says one changed after Calcifer answered its taking off: another writer's add, which always shows.
    *  Before that answer, a change it says may be of before the page took it off, and a read would find it gone. By name: whether it's answered. */
   private taken = new Map<string, Map<string, boolean>>()
+  /** Absent newest-version tokens that already used their one-shot `READ_GAP_MS` bypass, by project id. */
+  private fastRead = new Map<string, Set<string>>()
 
   allowProject(id: string) { this.privateBlocked.delete(id); this.client.allowProject(id) }
 
@@ -65,6 +68,7 @@ class Bridge {
     this.revs.delete(id)
     this.gone.delete(id)
     this.taken.delete(id)
+    this.fastRead.delete(id)
     for (const [number, run] of this.runs) if (run.project_id === id) this.runs.delete(number)
   }
 
@@ -86,7 +90,7 @@ class Bridge {
   changed(id: string, change: { assets?: string[] | null; gone?: string[]; head?: boolean; cursor?: ProjectEventCursor | null }) {
     if (this.privateBlocked.has(id)) return
     let slot = this.owed.get(id)
-    if (!slot) this.owed.set(id, (slot = { read: 0, flying: false, names: new Set(), gone: new Set(), head: false, whole: false, wholeCursor: null }))
+    if (!slot) this.owed.set(id, (slot = { read: 0, flying: false, urgent: false, names: new Set(), gone: new Set(), head: false, whole: false, wholeCursor: null }))
     // What's said last of a box is what's read: changed, then gone, it's gone, and no read asks for it; gone, then back, it's read.
     let gone = this.gone.get(id)
     if (!gone) this.gone.set(id, (gone = new Set()))
@@ -140,17 +144,56 @@ class Bridge {
     for (const name of names) if (taken?.has(name)) taken.set(name, true)
   }
 
+  /** Tokens for targeted assets whose newest version is currently `absent` and has not yet used its one-shot fast refresh. */
+  private landingAssetTokens(id: string, held: Owed): string[] {
+    if (held.whole || !held.names.size) return []
+    const state = this.queries.getQueryData<Project>(["project", id])
+    if (!state?.assets?.length) return []
+    const seen = this.fastRead.get(id)
+    const tokens: string[] = []
+    for (const asset of state.assets) {
+      if (!held.names.has(asset.name)) continue
+      const latest = asset.prefixes?.at(-1)
+      const newestAbsent = latest ? Boolean(latest.main?.absent) : Boolean(asset.absent)
+      if (!newestAbsent) continue
+      const token = latest ? `${asset.name}\0v${latest.number}:${latest.main?.sha256 ?? ""}` : `${asset.name}\0${asset.sha256 ?? ""}`
+      if (!seen?.has(token)) tokens.push(token)
+    }
+    return tokens
+  }
+
   private go(id: string, held: Owed) {
     if (this.privateBlocked.has(id)) return
-    if (held.flying || held.timer !== undefined) return
+    if (held.flying) return
+    const baseDelay = held.read > 0 ? Math.max(0, held.read + READ_GAP_MS - performance.now()) : 0
+    const urgentTokens = baseDelay > 0 ? this.landingAssetTokens(id, held) : []
+    const urgent = urgentTokens.length > 0
+    if (held.timer !== undefined) {
+      if (!urgent || held.urgent) return
+      clearTimeout(held.timer)
+      held.timer = undefined
+    }
+    if (urgent) {
+      let seen = this.fastRead.get(id)
+      if (!seen) this.fastRead.set(id, (seen = new Set()))
+      for (const token of urgentTokens) seen.add(token)
+      while (seen.size > 512) {
+        const oldest = seen.values().next().value
+        if (oldest === undefined) break
+        seen.delete(oldest)
+      }
+    }
+    held.urgent = urgent
+    const delay = urgent ? 0 : baseDelay
     held.timer = setTimeout(async () => {
       held.timer = undefined
+      held.urgent = false
       held.flying = true
       held.read = performance.now()
       await this.read(id, held)
       held.flying = false
       if (held.whole || held.head || held.names.size || held.gone.size) this.go(id, held)
-    }, Math.max(0, held.read + READ_GAP_MS - performance.now()))
+    }, delay)
   }
 
   private async read(id: string, held: Owed) {

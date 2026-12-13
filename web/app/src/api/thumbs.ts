@@ -8,6 +8,30 @@ import type { HeldMedia, Transport } from "./transport"
  */
 const waiting = new Map<string, Set<() => void>>()
 const keyOf = (project: string, sha256: string) => `${project} ${sha256.replace(/^sha256:/, "").toLowerCase()}`
+/** Window during which a `thumb` (or vault/resync) event that arrived while a `202` was in flight triggers an immediate retry. */
+const RECENT_THUMB_MS = 5000
+const RECENT_THUMB_LIMIT = 512
+let thumbEpoch = 0
+const recentThumbs = new Map<string, { epoch: number; at: number }>()
+const recentProjects = new Map<string, { epoch: number; at: number }>()
+let recentGlobal: { epoch: number; at: number } | undefined
+
+function pruneRecent(now: number) {
+  for (const [key, entry] of recentThumbs) {
+    if (now - entry.at > RECENT_THUMB_MS) recentThumbs.delete(key)
+  }
+  while (recentThumbs.size > RECENT_THUMB_LIMIT) {
+    const oldest = recentThumbs.keys().next().value
+    if (oldest === undefined) break
+    recentThumbs.delete(oldest)
+  }
+}
+
+function heardSince(thumbKey: string, project: string, sinceEpoch: number, now: number): boolean {
+  const fresh = (entry: { epoch: number; at: number } | undefined) =>
+    entry !== undefined && entry.epoch > sinceEpoch && now - entry.at <= RECENT_THUMB_MS
+  return fresh(recentThumbs.get(thumbKey)) || fresh(recentProjects.get(project)) || fresh(recentGlobal)
+}
 
 /** Consecutive real failures before a thumbnail is unavailable; accepted pending work does not spend this budget. */
 export const THUMB_TRIES = 6
@@ -40,7 +64,7 @@ export function whenThumb(project: string, sha256: string, ms: number | undefine
 }
 
 /** The wait before try `n` (from 1) of a thumbnail that wasn't there: the event ends it sooner. */
-export const thumbWait = (n: number) => 1000 * 2 ** Math.min(n, 5)
+export const thumbWait = (n: number) => 200 * 2 ** Math.min(Math.max(0, n - 1), 5)
 
 /** Files that failed `THUMB_TRIES` times, by what was asked: none is asked for again until Calcifer next draws its file (`thumb`), its
  *  project is locked or unlocked, or the stream starts over. */
@@ -70,12 +94,22 @@ export interface Asking {
  */
 export function asking(project: string, sha256: string, path: string, ask: () => void, gone?: () => void): Asking {
   const key = `${project} ${path}`
-  let stopped = false, waits = 0, errors = 0
+  const thumbKey = keyOf(project, sha256)
+  let stopped = false, waits = 0, errors = 0, askedEpoch = thumbEpoch
   let waiting: (() => void) | undefined
   // Asked again once every wait that event ended has run, so a failure it clears is gone by then.
   const later = (ms: number | undefined) => {
     waiting?.()
     waiting = whenThumb(project, sha256, ms, () => queueMicrotask(again))
+  }
+  const soon = () => {
+    waiting?.()
+    let canceled = false
+    waiting = () => { canceled = true }
+    queueMicrotask(() => {
+      if (canceled) return
+      again()
+    })
   }
   // One already given up on, by this asker or another, is said to be so, and asked again only on its file's next event.
   const again = () => {
@@ -85,12 +119,17 @@ export function asking(project: string, sha256: string, path: string, ask: () =>
       gone?.()
       return later(undefined)
     }
+    askedEpoch = thumbEpoch
     ask()
   }
   return {
     pending() {
       if (stopped) return
-      waits = Math.min(5, waits + 1)
+      if (heardSince(thumbKey, project, askedEpoch, Date.now())) {
+        waits = 0
+        return soon()
+      }
+      waits = Math.min(6, waits + 1)
       later(thumbWait(waits))
     },
     failed() {
@@ -164,9 +203,20 @@ export function heldPreview(transport: Pick<Transport, "fetch" | "media">, proje
 /** What the stream says: a thumbnail made; a project locked or unlocked, so anything of it may read differently; or, starting over, that
  *  anything may have been. */
 export function heardThumb(event: StreamEvent) {
-  if (event.type === "thumb") release(keyOf(event.project, event.sha256))
-  else if (event.type === "project.vault") for (const key of [...waiting.keys()].filter((key) => key.startsWith(`${event.id} `))) release(key)
-  else if (event.type === "hello" || event.type === "resync") for (const key of [...waiting.keys()]) release(key)
+  const now = Date.now()
+  if (event.type === "thumb") {
+    const key = keyOf(event.project, event.sha256)
+    recentThumbs.delete(key)
+    recentThumbs.set(key, { epoch: ++thumbEpoch, at: now })
+    if (recentThumbs.size > RECENT_THUMB_LIMIT) pruneRecent(now)
+    release(key)
+  } else if (event.type === "project.vault") {
+    recentProjects.set(event.id, { epoch: ++thumbEpoch, at: now })
+    for (const key of [...waiting.keys()].filter((key) => key.startsWith(`${event.id} `))) release(key)
+  } else if (event.type === "hello" || event.type === "resync") {
+    recentGlobal = { epoch: ++thumbEpoch, at: now }
+    for (const key of [...waiting.keys()]) release(key)
+  }
 }
 
 function release(key: string) {

@@ -191,8 +191,8 @@ fn pending() -> Response {
     pending
 }
 
-/// A file that just landed at `source` (`<project>/files/<hex>.<ext>`), measured as a `field`: what the canvas draws of it is made soon,
-/// after what pages wait on. `front`: an orbit's.
+/// A file that just landed at `source` (`<project>/files/<hex>.<ext>`), measured as a `field`: newly landed images jump to the front of
+/// the queue ahead of background backlog; videos follow after what pages wait on. `front`: an orbit's.
 pub(super) fn landed(source: PathBuf, sha256: &str, field: &str, seconds: f64, front: bool) {
     let source = super::vault::logical(&source);
     let Some(root) = source.parent().and_then(FsPath::parent).map(FsPath::to_owned) else { return };
@@ -205,7 +205,7 @@ pub(super) fn landed(source: PathBuf, sha256: &str, field: &str, seconds: f64, f
     let sha256 = format!("sha256:{}", folder::hex_of(sha256).to_ascii_lowercase());
     let picture = Drawing { root, source, sha256, private, field, seconds, width: PICTURE, frames: 0, preview: false, wave: false, front: front && field == "video" };
     let preview = (field == "video").then(|| Drawing { width: 0, preview: true, ..picture.clone() });
-    ask(picture, false);
+    ask(picture, field == "image");
     if let Some(preview) = preview {
         ask(preview, false);
     }

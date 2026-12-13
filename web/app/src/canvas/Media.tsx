@@ -876,7 +876,12 @@ export function Media({ view, name, cardWidth, restWidth = cardWidth, children }
 
   const slid = view.slid !== undefined && view.slid === shown?.number
   const blank = !preview && !shown && !firstClip
-  const glimpsed = Boolean(glimpse && !shown && view.viewed === undefined && (making || asset?.failure))
+  const glimpsed = Boolean(
+    glimpse &&
+    view.viewed === undefined &&
+    ((!shown && (making || asset?.failure)) ||
+      (shown?.absent && arriving !== undefined && shown.run !== undefined && glimpse.number === shown.run)),
+  )
   // The take its glimpse was playing as, opened, landing: its player plays on from there.
   const playhead = useRef<Playhead | null>(null)
   const playsOn = open && !glimpsed && source && "path" in source && here?.run !== undefined && playhead.current?.run === here.run ? playhead.current.at : undefined
@@ -923,7 +928,7 @@ export function Media({ view, name, cardWidth, restWidth = cardWidth, children }
           <Icon name={glyph} />
         </span>
       )}
-      {glimpsed && glimpse && <Glimpse glimpse={glimpse} failed={!making} open={Boolean(view.here)} playhead={playhead} controller={focused && glimpse.media === "video" ? store.playbackOf(name, FPS) : undefined} />}
+      {glimpsed && glimpse && <Glimpse glimpse={glimpse} failed={Boolean(asset?.failure) && !making && arriving === undefined} open={Boolean(view.here)} playhead={playhead} controller={focused && glimpse.media === "video" ? store.playbackOf(name, FPS) : undefined} />}
       {full && <div className="media-making" />}
       {madeFrom && <MadeFrom view={view} name={name} run={run} cardWidth={cardWidth} />}
       {makingMedia && <Making view={view} name={name} run={run} cardWidth={cardWidth} />}

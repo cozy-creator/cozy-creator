@@ -930,12 +930,17 @@ export class CanvasStore {
     this.followAll()
   }
 
+  /** Whether a completed run still has outputs actively downloading to this computer (excludes remote `stays` outputs). */
+  private hasArrivingOutput(run?: Run): boolean {
+    return Boolean(run?.status === "completed" && run.output.some((item) => !item.stays && !item.checkpoint && !item.url))
+  }
+
   /** What a run says of the asset it's making: the lowest going, when there are several. */
   applyRun(run: Run) {
     if (this.retired) return
     if (!this.projectId || run.project_id !== this.projectId) return
     this.runs.set(run.number, run)
-    const owner = this.owners.get(run.number) ?? [...this.views].find(([, view]) => watched(view)?.run === run.number)?.[0]
+    const owner = this.owners.get(run.number) ?? [...this.views].find(([, view]) => watched(view)?.run === run.number || view.glimpse?.number === run.number || view.run?.number === run.number)?.[0]
     if (!owner) return
     const viewed = this.get(owner)
     // A take looked at that failed or is canceled is gone: the frame goes back to what it showed (cl-1070).
@@ -943,6 +948,18 @@ export class CanvasStore {
     // The run its frame is on: the take looked at (cl-945), else the first going. Another's progress is its own tile's.
     const making = this.get(owner)?.asset?.making ?? []
     const view = this.get(owner)
+    // Once a run leaves `making`, keep its glimpse only while its absent version is actively arriving;
+    // when completed with no owed outputs (e.g. a `stays` remote output), clear it so Stage never stays rendering.
+    if (!making.length && view?.glimpse?.number === run.number) {
+      if (run.status === "completed" && !this.hasArrivingOutput(run) && shownOf(view)?.absent) {
+        this.patch(owner, { run: undefined, glimpse: undefined })
+      } else if (this.hasArrivingOutput(run)) {
+        const shown = [...(run.output ?? [])].reverse().find((item) => Boolean(item.url) && /^(image|video)\//.test(item.media_type))
+        const glimpse = shown && { run: run.id, number: run.number, output: shown.name, index: shown.index, rev: shown.rev, media: shown.media_type.split("/")[0], label: shown.label, sha256: shown.sha256 ?? undefined }
+        this.patch(owner, glimpse && JSON.stringify(glimpse) !== JSON.stringify(view.glimpse) ? { run, glimpse } : { run })
+      }
+      return
+    }
     if (run.number !== ((view && watched(view)?.run) ?? Math.min(...making))) return
     // Only what's here: an output of a run on another machine, or a revision that hasn't landed, has nothing yet to show. A preview published
     // as it goes is a revision that landed while its output is still in progress.
@@ -1058,9 +1075,19 @@ export class CanvasStore {
           const mine = Boolean(view.writing) || view.pending === NOT_YET || (asset.etag != null && (asset.etag === view.known || Boolean(this.own.get(asset.name)?.has(asset.etag))))
           chose(this, asset.name, view.asset?.chosen, asset.chosen, mine)
           Object.assign(change, { asset: asked(asset, over), landed: undefined })
-          if (!asset.making?.length) change.run = undefined
-          const newest = asset.prefixes?.at(-1)?.number
-          if (newest && newest !== view.asset?.prefixes?.at(-1)?.number && view.asset) Object.assign(change, { slid: newest, glimpse: undefined })
+          const latest = asset.prefixes?.at(-1)
+          const prevLatest = view.asset?.prefixes?.at(-1)
+          const newest = latest?.number
+          const latestRun = latest?.run != null ? this.runs.get(latest.run) ?? (view.run?.number === latest.run ? view.run : undefined) : undefined
+          const latestArriving = Boolean(latest?.main?.absent && this.hasArrivingOutput(latestRun))
+          if (!asset.making?.length) change.run = latestArriving ? latestRun : undefined
+          if (latest && newest && newest !== prevLatest?.number && view.asset) {
+            change.slid = newest
+            // Keep the run's glimpse only while its own newly recorded version is actively arriving (`absent: true`).
+            if (!latestArriving || (view.glimpse && latest.run !== view.glimpse.number)) change.glimpse = undefined
+          } else if (view.glimpse && latest && latest.run === view.glimpse.number && (!latest.main?.absent || !latestArriving)) {
+            change.glimpse = undefined
+          }
           // A take seen being made landed: it's said, with View (cl-937), unless it's looked at as it lands. A file dropped on it or one undo brings back isn't.
           const made = asset.prefixes?.at(-1)
           const making = (held?: { id?: string; run?: number | null }) => Boolean(held && ((held.id && takingOf(view).some((take) => take.id === held.id)) || (held.run != null && view.asset?.making?.includes(held.run))))

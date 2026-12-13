@@ -16,7 +16,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -56,6 +56,13 @@ use crate::{
 /// cuts parts: a lane that finishes early takes the next from the queue, so no lane trails alone.
 const RANGE: u64 = 8 << 20;
 const RANGES_PER_LANE: usize = 4;
+/// Outputs at or below this size are fetched in one shot over the already-warm HTTP/2 control
+/// connection (typical 1K–4K images) instead of spinning up cold bulk-lane TLS handshakes.
+const SMALL_OUTPUT_BYTES: u64 = 8 << 20;
+/// Incoming network chunks are coalesced up to this size before taking a write gate and flushing.
+const WRITE_BUFFER_BYTES: usize = 256 << 10;
+/// Maximum time buffered bytes wait before flushing on slow links so progress stays live.
+const WRITE_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 /// How many whole reads of one revision may fail its digest before it is given up.
 const WRONG_READS: u32 = 3;
 /// An output landing this long after its run ended is said (`calcifer.diagnostics`).
@@ -1274,7 +1281,11 @@ async fn fetch(
     moved: &Arc<AtomicU64>,
     gate: &Option<crate::project::RunOwner>,
 ) -> Result<(), Failure> {
-    let ranges = lanes::parts(held, length, RANGES_PER_LANE * LANES, RANGE);
+    let ranges = if length <= SMALL_OUTPUT_BYTES {
+        v1::missing(held, length)
+    } else {
+        lanes::parts(held, length, RANGES_PER_LANE * LANES, RANGE)
+    };
     let read = lanes::transfer(ranges, LANES, |leg| {
         let link = link.clone();
         let (target, part, moved, gate) = (target.clone(), part.to_owned(), moved.clone(), gate.clone());
@@ -1377,7 +1388,12 @@ async fn read_range(
         file_write_ms: 0.0,
         chunks: 0,
     };
-    let response = link.read_output(lane, fresh, &target, (first, end), rev).await;
+    let asked = if !fresh && first == 0 && end == length && length <= SMALL_OUTPUT_BYTES {
+        (0, 0)
+    } else {
+        (first, end)
+    };
+    let response = link.read_output(lane, fresh, &target, asked, rev).await;
     timing.headers_ms = Some(timing.began.elapsed().as_secs_f64() * 1000.0);
     let mut output = response.map_err(refused)?;
     timing.phase = "validate_headers";
@@ -1411,6 +1427,8 @@ async fn read_range(
         .map_err(unwritable)?;
     timing.file_ready_ms = Some(timing.began.elapsed().as_secs_f64() * 1000.0);
     let mut done = first;
+    let mut buffered = Vec::with_capacity(usize::try_from(end - first).unwrap_or(WRITE_BUFFER_BYTES).min(WRITE_BUFFER_BYTES));
+    let mut last_flush = Instant::now();
     while done < end {
         timing.phase = "read_body";
         let body_began = Instant::now();
@@ -1424,20 +1442,33 @@ async fn read_range(
         timing
             .first_body_ms
             .get_or_insert_with(|| timing.began.elapsed().as_secs_f64() * 1000.0);
-        let data = &data[..data.len().min((end - done) as usize)];
+        let remaining = usize::try_from(end - done - buffered.len() as u64).unwrap_or(usize::MAX);
+        let data = &data[..data.len().min(remaining)];
+        buffered.extend_from_slice(data);
+        timing.chunks += 1;
+        let reached_end = done + buffered.len() as u64 >= end;
+        if buffered.is_empty()
+            || (buffered.len() < WRITE_BUFFER_BYTES
+                && !reached_end
+                && last_flush.elapsed() < WRITE_FLUSH_INTERVAL)
+        {
+            continue;
+        }
         timing.phase = "write_file";
         let write_began = Instant::now();
         let batch = batch(gate).await.map_err(Ranged::Again)?;
-        file.write_all(data).await.map_err(unwritable)?;
+        file.write_all(&buffered).await.map_err(unwritable)?;
         timing.phase = "flush_file";
         file.flush().await.map_err(unwritable)?;
         drop(batch);
         timing.file_write_ms += write_began.elapsed().as_secs_f64() * 1000.0;
-        timing.chunks += 1;
-        done += data.len() as u64;
+        let wrote = buffered.len() as u64;
+        buffered.clear();
+        last_flush = Instant::now();
+        done += wrote;
         at.store(done, Ordering::Relaxed);
         // Only bytes in place count, each once: a range asked again starts where these stopped.
-        moved.fetch_add(data.len() as u64, Ordering::Relaxed);
+        moved.fetch_add(wrote, Ordering::Relaxed);
     }
     timing.phase = "complete";
     Ok(())
