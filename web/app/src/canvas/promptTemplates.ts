@@ -18,6 +18,8 @@ import type { Row } from "./text"
 interface PromptTemplateSpec {
   /** Concise editable example pre-filled only when creating a brand-new blank box. */
   starter?: Record<string, string | Row[]>
+  /** Starter keys populated ONLY on a brand-new blank box (never injected into tool swaps, existing media, or `madeFrom` drops). */
+  blankOnly?: readonly string[]
   /** Multi-line placeholder shown when a prompt field is cleared; keyed by normalized place (`beats.description`). */
   placeholders: Record<string, string>
 }
@@ -42,6 +44,7 @@ const PROMPT_TEMPLATES: Record<string, PromptTemplateSpec> = {
       music:
         "A soft acoustic-guitar pattern at a moderate tempo, joined by sparse upright-bass notes and a gentle fade at the end.",
     },
+    blankOnly: ["soundscape", "music"],
     placeholders: {
       summary:
         "Optional (for multi-beat or full-reference shots): [reference generation] Summarize the target video and the role of each mentioned <asset>. Keep camera moves inside beats.",
@@ -56,27 +59,28 @@ const PROMPT_TEMPLATES: Record<string, PromptTemplateSpec> = {
     },
   },
   "minimax-h3/edit": {
-    // Official Full-Reference Video Editing structure from `VIDEO_PROMPT_WRITING_GUIDE_ref_en.md` (§3, §5):
-    // `summary` opens with `[video editing + ...]` + `The target video is an edited version of <Video 1>.`;
-    // `beats` establishes target style + `[Shot N]` changes/preservation over `<Video 1>`.
+    // Official Video Editing structure from `VIDEO_PROMPT_WRITING_GUIDE_ref_en.md` (§3, §5) and
+    // Cozy's plate-edit pipeline (`plates.rs` / `minimax_h3_app.rs`, where the guide `plate` travels
+    // via DiT `guide_rows` rather than Qwen3-VL `<Video 1>`): avoid unbound `<Video 1>` labels,
+    // keep `[video editing]` truthful, and use plain `At MM:SS.mmm,` for continuous timed changes.
     starter: {
       summary:
-        "[video editing + audio reuse] The target video is an edited version of <Video 1>. Replace the daylight exterior with steady twilight rain and warm streetlamp reflections while preserving the subject's motion, framing, and camera movement.",
+        "[video editing] Replace the daylight exterior with steady twilight rain and warm streetlamp reflections while preserving the subject's motion, framing, and camera movement.",
       beats: [
         {
           description: [
-            "[Shot 1] Live-action, cinematic, following the composition, subject performance, and camera movement of <Video 1>, cool twilight ambient light and falling rain replace the original daylight. Raindrops streak across the frame and shimmer on the wet pavement while warm streetlamps reflect in the puddles.",
-            "[Shot 2] At 00:05.000, the shot continues with <Video 1>'s framing as wind blows mist through the lamp glow and wet surfaces darken.",
+            "[Shot 1] Live-action, cinematic, cool twilight ambient light and steady falling rain replace the original daylight while preserving the subject's performance, framing, and camera movement. Raindrops streak across the frame and shimmer on the wet pavement as warm streetlamps reflect in the puddles.",
+            "At 00:05.000, wind blows mist through the lamp glow and wet surfaces darken as the rain intensifies.",
           ].join("\n"),
         },
       ],
     },
     placeholders: {
       summary:
-        "[video editing] The target video is an edited version of <Video 1>. Summarize what changes, what is preserved, and any mentioned <asset> references.",
+        "[video editing] Summarize what changes over the guide plate, what stays preserved, and any mentioned <asset> references.",
       "beats.description": [
-        "[Shot 1] Describe visual style, visible changes over <Video 1>, preserved elements, and synchronized sound.",
-        "[Shot 2] At 00:05.000, the shot cuts to ... (assign speakers (S1) with <d>[English] verbatim dialogue.</d>)",
+        "[Shot 1] Describe visual style, visible changes over the plate, preserved elements, and synchronized sound.",
+        "At 00:05.000, continuous timed change (or [Shot 2] At 00:05.000, the shot cuts to ...; speaker (S1) says: <d>[English] verbatim dialogue.</d>)",
       ].join("\n"),
     },
   },
@@ -90,7 +94,7 @@ const PROMPT_TEMPLATES: Record<string, PromptTemplateSpec> = {
     placeholders: {
       instructions: [
         "T2I: State what the image is, layout/viewpoint, subjects and physical action, then concrete materials, lighting, and exact \"quoted text\" (or \"The image contains no text, letters, or numbers.\").",
-        "Edit with <asset> references: Define what comes from each <asset>, start with \"The target image...\", state what is fully/partially preserved, then describe the changed details.",
+        "Edit with <asset> references: Define each <Subject 1> from <asset>, start with \"The target image...\", state what is fully/partially preserved, then describe the changed details.",
       ].join("\n"),
     },
   },
@@ -201,11 +205,20 @@ export function starterPromptFields(tool: Tool): Record<string, unknown> {
   return out
 }
 
-/** Starter prompt fields filtered to only those keys currently empty in `existing`. */
-export function emptyStarterPromptFields(tool: Tool, existing: Record<string, unknown>): Record<string, unknown> {
+/** Starter prompt fields filtered to only those keys currently empty in `existing`.
+ *  `blankOnly` keys (such as below-the-fold `soundscape`/`music` examples) are included only when
+ *  `includeBlankOnly` is true (brand-new blank boxes), never on tool swaps or `madeFrom` drops. */
+export function emptyStarterPromptFields(
+  tool: Tool,
+  existing: Record<string, unknown>,
+  includeBlankOnly = false,
+): Record<string, unknown> {
+  const spec = PROMPT_TEMPLATES[canonicalToolId(tool.id)]
+  const blankOnly = includeBlankOnly ? null : new Set(spec?.blankOnly ?? [])
   const starters = starterPromptFields(tool)
   const out: Record<string, unknown> = {}
   for (const [key, value] of Object.entries(starters)) {
+    if (blankOnly?.has(key)) continue
     const schemaField = tool.fields.find((field) => field.field === key)
     if (isEmptyPromptFieldValue(existing[key], schemaField)) out[key] = value
   }
