@@ -165,6 +165,26 @@
   position: relative;
   flex: none;
 }
+.focus-viewer[data-resizing] {
+  user-select: none;
+  cursor: nwse-resize;
+}
+.focus-viewer[data-resizing] .focus-frame,
+.focus-viewer[data-resizing] .focus-under {
+  transition: none;
+}
+.focus-viewer[data-settling] .focus-frame {
+  transition: width 120ms cubic-bezier(0.22, 1, 0.36, 1), height 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.focus-viewer[data-settling] .focus-under {
+  transition: width 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .focus-viewer[data-settling] .focus-frame,
+  .focus-viewer[data-settling] .focus-under {
+    transition: none;
+  }
+}
 .focus-image-transform {
   position: relative;
   width: 100%;
@@ -401,9 +421,16 @@ body:has(.focus-viewport) .zoom {
   align-items: center;
   gap: 6px;
   padding: 4px 8px;
+  border: 1px solid transparent;
   border-radius: 6px;
   background: color-mix(in srgb, var(--panel) 88%, transparent);
   pointer-events: auto;
+}
+.focus-viewer[data-resizing] .media > .ratio-rest {
+  border-color: var(--ember);
+  background: color-mix(in srgb, var(--ember) 22%, #000b);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ember) 30%, transparent);
+  color: #fff;
 }
 .focus-card .ratio-clear {
   width: 26px;

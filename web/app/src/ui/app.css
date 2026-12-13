@@ -1480,7 +1480,8 @@ video.preview.on {
   opacity: 0.9;
   transition: transform 80ms ease-out;
 }
-.corner:hover::after {
+.corner:hover::after,
+.focus-viewer[data-resizing] .corner::after {
   border-color: var(--ember);
   opacity: 1;
   transform: translate(1px, 1px);
@@ -1498,6 +1499,10 @@ video.preview.on {
 }
 .card.here .media {
   user-select: text;
+}
+.card.here .focus-viewer[data-resizing] .media {
+  user-select: none;
+  cursor: nwse-resize;
 }
 /* What it can do on its picture. */
 .card.here .play .icon,
