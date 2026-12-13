@@ -38,6 +38,8 @@ pub(crate) const DEFAULT_QWEN4_CHECKPOINT: &str = "openuncensored/qwen4-35b-a3b-
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Maximum error response body bytes captured from a failing HTTP VLM backend.
 const MAX_ERROR_BODY: usize = 4096;
+/// Maximum buffered length of a single SSE line from an upstream VLM stream (1 MiB).
+const MAX_SSE_LINE_BYTES: usize = 1 << 20;
 
 /// An image attached to a multimodal VLM user turn.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +63,16 @@ impl VlmImage {
             mime_type,
             base64,
             file_sha256,
+        }
+    }
+
+    /// Creates a digest-only image reference for `CalciferRun` backends without reading or
+    /// base64-encoding file bytes from disk.
+    pub(crate) fn from_sha256(file_sha256: String) -> Self {
+        Self {
+            mime_type: String::new(),
+            base64: String::new(),
+            file_sha256: Some(file_sha256),
         }
     }
 
@@ -176,32 +188,36 @@ impl VlmBackend {
         let vlm_key = env_non_empty("COZY_VLM_API_KEY");
         let vlm_model = env_non_empty("COZY_VLM_MODEL");
         let llama_url = env_non_empty("COZY_LLAMA_URL");
+        let llama_key = env_non_empty("COZY_LLAMA_API_KEY");
         Self::resolve_from_vars(
             vlm_base.as_deref(),
             vlm_key.as_deref(),
             vlm_model.as_deref(),
             llama_url.as_deref(),
+            llama_key.as_deref(),
         )
     }
 
     /// Pure helper for env-var resolution (kept pure so tests never mutate process environment).
+    /// `COZY_VLM_API_KEY` is attached ONLY to `COZY_VLM_BASE_URL`, never leaked to `COZY_LLAMA_URL`.
     pub(crate) fn resolve_from_vars(
         vlm_base_url: Option<&str>,
         vlm_api_key: Option<&str>,
         vlm_model: Option<&str>,
         llama_url: Option<&str>,
+        llama_api_key: Option<&str>,
     ) -> Option<Self> {
         let model = vlm_model
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_VLM_MODEL)
             .to_owned();
-        let api_key = vlm_api_key
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
 
         if let Some(base_url) = vlm_base_url.map(str::trim).filter(|s| !s.is_empty()) {
+            let api_key = vlm_api_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             return Some(Self::OpenAi {
                 base_url: base_url.to_owned(),
                 api_key,
@@ -209,6 +225,10 @@ impl VlmBackend {
             });
         }
         if let Some(base_url) = llama_url.map(str::trim).filter(|s| !s.is_empty()) {
+            let api_key = llama_api_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             return Some(Self::OpenAi {
                 base_url: base_url.to_owned(),
                 api_key,
@@ -477,13 +497,20 @@ pub(crate) struct SseParser {
 impl SseParser {
     /// Pushes raw HTTP bytes and returns all parsed SSE events from complete lines.
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, Error> {
-        self.buf.extend_from_slice(bytes);
         let mut events = Vec::new();
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let mut line_bytes: Vec<u8> = self.buf.drain(..=pos).collect();
-            if line_bytes.ends_with(b"\n") {
-                line_bytes.pop();
+        let mut rest = bytes;
+        while let Some(pos) = rest.iter().position(|&b| b == b'\n') {
+            let segment = &rest[..pos];
+            if self.buf.len().saturating_add(segment.len()) > MAX_SSE_LINE_BYTES {
+                self.buf.clear();
+                return Err(Error::new(
+                    Kind::Unavailable,
+                    "vlm_stream_line_too_long",
+                    "VLM stream line exceeded the 1 MiB limit.",
+                ));
             }
+            self.buf.extend_from_slice(segment);
+            let mut line_bytes = std::mem::take(&mut self.buf);
             if line_bytes.ends_with(b"\r") {
                 line_bytes.pop();
             }
@@ -491,7 +518,17 @@ impl SseParser {
             if let Some(event) = parse_sse_line(&line)? {
                 events.push(event);
             }
+            rest = &rest[pos + 1..];
         }
+        if self.buf.len().saturating_add(rest.len()) > MAX_SSE_LINE_BYTES {
+            self.buf.clear();
+            return Err(Error::new(
+                Kind::Unavailable,
+                "vlm_stream_line_too_long",
+                "VLM stream line exceeded the 1 MiB limit.",
+            ));
+        }
+        self.buf.extend_from_slice(rest);
         Ok(events)
     }
 
@@ -699,7 +736,13 @@ async fn send_openai_request(
     let send_fut = builder.send();
     let response = tokio::select! {
         res = send_fut => res.map_err(|e| {
-            Error::new(Kind::Unavailable, "vlm_request_failed", format!("Failed to reach VLM endpoint {url}: {e}"))
+            let safe = e.without_url();
+            tracing::warn!(error = %safe, "VLM HTTP request failed");
+            Error::new(
+                Kind::Unavailable,
+                "vlm_request_failed",
+                format!("Failed to reach configured VLM endpoint: {safe}"),
+            )
         })?,
         () = wait_canceled(cancel.as_mut()) => {
             return Err(Error::new(Kind::Conflict, "canceled", "VLM request was canceled."));
@@ -962,6 +1005,16 @@ async fn stream_calcifer_run(
     getrandom::fill(&mut nonce).expect("OS provides randomness");
     let key = format!("vlm-{}", hex::encode(nonce));
     let submitted = crate::runs::request(api, &key, ask).await?;
+    if submitted.preparing {
+        return Err(Error::new(
+            Kind::Unavailable,
+            "vlm_preparing",
+            format!(
+                "Machine {machine} is still installing or preparing the VLM runtime. Retry once it finishes."
+            ),
+        )
+        .remedy("Wait for machine preparation to complete and retry."));
+    }
 
     let mut pending = VecDeque::new();
     let mut stripper = ThinkStripper::default();
@@ -1158,6 +1211,7 @@ mod tests {
             Some("sk-secret"),
             Some("custom-model"),
             Some("http://127.0.0.1:8080"),
+            Some("llama-key"),
         );
         match byok {
             Some(VlmBackend::OpenAi {
@@ -1172,8 +1226,14 @@ mod tests {
             other => panic!("expected OpenAi BYOK backend, got {other:?}"),
         }
 
-        let llama =
-            VlmBackend::resolve_from_vars(Some("   "), None, None, Some("http://127.0.0.1:8080"));
+        // `COZY_VLM_API_KEY` must NEVER leak onto the `COZY_LLAMA_URL` fallback branch.
+        let llama = VlmBackend::resolve_from_vars(
+            Some("   "),
+            Some("sk-byok-secret-must-not-leak"),
+            None,
+            Some("http://127.0.0.1:8080"),
+            None,
+        );
         match llama {
             Some(VlmBackend::OpenAi {
                 base_url,
@@ -1187,7 +1247,30 @@ mod tests {
             other => panic!("expected OpenAi llama backend, got {other:?}"),
         }
 
-        assert!(VlmBackend::resolve_from_vars(None, None, None, None).is_none());
+        let llama_with_own_key = VlmBackend::resolve_from_vars(
+            None,
+            Some("sk-byok-secret"),
+            None,
+            Some("http://127.0.0.1:8080"),
+            Some("sk-llama-local"),
+        );
+        match llama_with_own_key {
+            Some(VlmBackend::OpenAi { api_key, .. }) => {
+                assert_eq!(api_key.as_deref(), Some("sk-llama-local"));
+            }
+            other => panic!("expected OpenAi llama backend with own key, got {other:?}"),
+        }
+
+        assert!(VlmBackend::resolve_from_vars(None, None, None, None, None).is_none());
+    }
+
+    #[test]
+    fn sse_parser_rejects_oversized_lines() {
+        let mut parser = SseParser::default();
+        let oversized = vec![b'a'; MAX_SSE_LINE_BYTES + 1];
+        let err = parser.push(&oversized).unwrap_err();
+        assert_eq!(err.kind, Kind::Unavailable);
+        assert_eq!(err.code, "vlm_stream_line_too_long");
     }
 
     #[test]

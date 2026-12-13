@@ -121,7 +121,9 @@ pub(super) async fn answered(State(api): State<Arc<Api>>, mut request: Request, 
         if let Some(project)=project {
             let store=match api.projects.store(&api,&project.id).await {Ok(store)=>store,Err(error)=>return Refusal(error).into_response()};
             let root=store.execution_scope().1;
-            activity=Some(if parts.uri.path().ends_with("/runs/submit") { api.projects.track_submit(&api,root) } else { api.projects.track_request(&api,root) });
+            let path = parts.uri.path();
+            let async_wait = path.ends_with("/runs/submit") || path.ends_with("/rewrite") || path.ends_with("/caption");
+            activity = Some(if async_wait { api.projects.track_submit(&api, root) } else { api.projects.track_request(&api, root) });
         }
         request=Request::from_parts(parts,body);
     }

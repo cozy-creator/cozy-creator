@@ -2026,7 +2026,7 @@ mod tests {
                     ..Default::default()
                 },
             );
-            lock.asset_mut(name, "image").versions.push(Version {
+            lock.asset_mut(name, "image").versions.push(folder::Version {
                 number: 1,
                 files: Files::from([("image".to_owned(), sha.clone())]),
                 ..Default::default()

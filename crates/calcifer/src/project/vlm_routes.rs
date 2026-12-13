@@ -13,6 +13,7 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Path, State, rejection::BytesRejection},
+    http::StatusCode,
     response::{
         IntoResponse as _, Response,
         sse::{self, KeepAlive, Sse},
@@ -21,8 +22,9 @@ use axum::{
 use futures_util::{StreamExt as _, stream};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio::sync::watch;
 
-use super::{Doc, folder, format, graph, thumbs};
+use super::{Doc, folder, format, graph, thumbs, vault};
 use crate::{
     api::{Api, Refusal, parse},
     rewrite::{self, RewriteMention, RewriteMode, RewriteRequest},
@@ -33,8 +35,46 @@ use crate::{
 const MAX_REWRITE_IMAGES: usize = 4;
 /// Maximum raw image file size read into memory for VLM vision input (10 MiB).
 const MAX_VLM_IMAGE_BYTES: u64 = 10 << 20;
+/// Maximum draft prompt length accepted by `POST /v1/projects/{id}/rewrite` (64 KiB, matching `qwen4.json`).
+const MAX_REWRITE_PROMPT_BYTES: usize = 65_536;
 /// Maximum tokens requested for a single 1–2 sentence asset caption.
 const CAPTION_MAX_TOKENS: u32 = 160;
+
+/// Returns a cancellation signal that fires on Calcifer shutdown OR when an encrypted project's
+/// vault locks while a long-running VLM call is in flight.
+fn project_cancel_signal(api: &Api, root: &FsPath) -> watch::Receiver<bool> {
+    let mut stop = api.stop_signal();
+    if !vault::encrypted(root) {
+        return stop;
+    }
+    let already = *stop.borrow() || vault::require_path(root).is_err();
+    let (tx, rx) = watch::channel(already);
+    if already {
+        return rx;
+    }
+    let root = root.to_owned();
+    let mut revoked = vault::subscribe_revoked();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = tx.closed() => break,
+                res = stop.wait_for(|stopped| *stopped) => {
+                    if res.is_ok() {
+                        let _ = tx.send(true);
+                    }
+                    break;
+                }
+                res = revoked.changed() => {
+                    if res.is_err() || vault::require_path(&root).is_err() {
+                        let _ = tx.send(true);
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    rx
+}
 
 fn default_true() -> bool {
     true
@@ -184,11 +224,12 @@ fn collect_rewrite_context(
             continue;
         };
         let role = if parsed.edit { "edit" } else { "reference" };
+        // Include name, version, part, AND span so e.g. `<clip:0-48>` and `<clip:48-96>` stay distinct.
         let dedup = (
             parsed.edit,
-            graph::name_key(parsed.name),
-            parsed.version,
-            parsed.part.map(str::to_owned),
+            parsed
+                .spelled(&graph::name_key(parsed.name))
+                .to_ascii_lowercase(),
         );
         if !seen_keys.insert(dedup) {
             continue;
@@ -258,8 +299,18 @@ pub(super) async fn rewrite_prompt(
             "Write a draft prompt before asking Cozy to rewrite it.",
         )));
     }
+    if asked.prompt.len() > MAX_REWRITE_PROMPT_BYTES {
+        return Err(Refusal(Error::new(
+            Kind::Validation,
+            "rewrite_prompt_too_long",
+            format!(
+                "Draft prompt exceeds the {MAX_REWRITE_PROMPT_BYTES}-byte limit for live rewriting."
+            ),
+        )));
+    }
 
     let project = api.projects.get(&api, &id)?;
+    let backend = VlmBackend::resolve(Some((&api, &project.id))).map_err(Refusal)?;
     let doc = Doc::load(&project.folder).map_err(Refusal)?;
     let lock = project.folder.lock().map_err(Refusal)?;
     let stand = doc.stand(&lock);
@@ -309,6 +360,12 @@ pub(super) async fn rewrite_prompt(
 
     let images = if image_targets.is_empty() {
         Vec::new()
+    } else if matches!(backend, VlmBackend::CalciferRun { .. }) {
+        // Calcifer machine runs reference project CAS digests directly — no disk read or base64 needed.
+        image_targets
+            .into_iter()
+            .map(|(sha, _)| VlmImage::from_sha256(sha))
+            .collect()
     } else {
         tokio::task::spawn_blocking(move || {
             let mut loaded = Vec::with_capacity(image_targets.len());
@@ -343,7 +400,6 @@ pub(super) async fn rewrite_prompt(
         aspect_ratio,
     };
     let (system, user, profile) = rewrite::build_messages(&rewrite_req);
-    let backend = VlmBackend::resolve(Some((&api, &project.id))).map_err(Refusal)?;
 
     let chat_req = ChatRequest {
         system,
@@ -352,7 +408,7 @@ pub(super) async fn rewrite_prompt(
         max_tokens: profile.max_tokens,
         temperature: profile.temperature,
         timeout: vlm::DEFAULT_TIMEOUT,
-        cancel: Some(api.stop_signal()),
+        cancel: Some(project_cancel_signal(&api, &project.root)),
     };
     let vlm_stream = vlm::stream_chat(&backend, chat_req)
         .await
@@ -443,6 +499,7 @@ pub(super) async fn caption_asset(
     };
 
     let project = api.projects.get(&api, &id)?;
+    let backend = VlmBackend::resolve(Some((&api, &project.id))).map_err(Refusal)?;
     let doc = Doc::load(&project.folder).map_err(Refusal)?;
     let lock = project.folder.lock().map_err(Refusal)?;
     let stand = doc.stand(&lock);
@@ -475,42 +532,46 @@ pub(super) async fn caption_asset(
         ))
     })?;
 
-    let bytes = tokio::task::spawn_blocking(move || std::fs::read(&image_path))
-        .await
-        .map_err(|e| {
-            Refusal(Error::new(
-                Kind::Internal,
-                "caption_read_task",
-                e.to_string(),
-            ))
-        })?
-        .map_err(|e| {
-            Refusal(Error::new(
-                Kind::Unavailable,
-                "caption_image_unreadable",
-                format!("Cozy couldn't read {canonical_name}'s image file: {e}"),
-            ))
-        })?;
-    if bytes.is_empty() || (bytes.len() as u64) > MAX_VLM_IMAGE_BYTES {
-        return Err(Refusal(Error::new(
-            Kind::Validation,
-            "caption_image_invalid",
-            format!(
-                "{canonical_name}'s image file is empty or exceeds the {MAX_VLM_IMAGE_BYTES}-byte VLM limit."
-            ),
-        )));
-    }
+    let image = if matches!(backend, VlmBackend::CalciferRun { .. }) {
+        VlmImage::from_sha256(sha)
+    } else {
+        let bytes = tokio::task::spawn_blocking(move || std::fs::read(&image_path))
+            .await
+            .map_err(|e| {
+                Refusal(Error::new(
+                    Kind::Internal,
+                    "caption_read_task",
+                    e.to_string(),
+                ))
+            })?
+            .map_err(|e| {
+                Refusal(Error::new(
+                    Kind::Unavailable,
+                    "caption_image_unreadable",
+                    format!("Cozy couldn't read {canonical_name}'s image file: {e}"),
+                ))
+            })?;
+        if bytes.is_empty() || (bytes.len() as u64) > MAX_VLM_IMAGE_BYTES {
+            return Err(Refusal(Error::new(
+                Kind::Validation,
+                "caption_image_invalid",
+                format!(
+                    "{canonical_name}'s image file is empty or exceeds the {MAX_VLM_IMAGE_BYTES}-byte VLM limit."
+                ),
+            )));
+        }
+        VlmImage::from_bytes(&bytes, Some(sha))
+    };
 
-    let backend = VlmBackend::resolve(Some((&api, &project.id))).map_err(Refusal)?;
     let (system, user) = rewrite::caption_prompts(&canonical_name, asset_type.as_deref());
     let chat_req = ChatRequest {
         system,
         user,
-        images: vec![VlmImage::from_bytes(&bytes, Some(sha))],
+        images: vec![image],
         max_tokens: CAPTION_MAX_TOKENS,
         temperature: 0.25,
         timeout: vlm::DEFAULT_TIMEOUT,
-        cancel: Some(api.stop_signal()),
+        cancel: Some(project_cancel_signal(&api, &project.root)),
     };
 
     let raw_caption = vlm::complete_chat(&backend, chat_req)
@@ -525,9 +586,11 @@ pub(super) async fn caption_asset(
         )));
     }
 
+    let payload = json!({ "description": description });
     if !asked.dry_run {
-        let desc_for_write = description.clone();
-        let name_for_write = canonical_name.clone();
+        let desc_for_write = description;
+        let name_for_write = canonical_name;
+        let answered = payload.clone();
         project
             .folder
             .act(|| {
@@ -538,12 +601,14 @@ pub(super) async fn caption_asset(
                             &Map::from_iter([("description".to_owned(), json!(desc_for_write))]),
                         )
                         .map(drop)
-                })
+                })?;
+                super::keyed::answering(StatusCode::OK, &answered);
+                Ok(())
             })
             .map_err(Refusal)?;
     }
 
-    Ok(Json(json!({ "description": description })))
+    Ok(Json(payload))
 }
 
 #[cfg(test)]
@@ -675,5 +740,18 @@ mod tests {
         );
         assert_eq!(images_ref[0].0, hero_clean_sha);
         assert_eq!(images_ref[1].0, coast_sha);
+
+        // Distinct spans on the same asset are kept as separate entries in referenced project assets.
+        let (span_mentions, _) = collect_rewrite_context(
+            &folder,
+            &doc,
+            &lock,
+            &stand,
+            "Cut from <clip:0-48> into <clip:48-96> and repeat <clip:0-48>",
+            false,
+        );
+        assert_eq!(span_mentions.len(), 2);
+        assert_eq!(span_mentions[0].key, "clip:0-48");
+        assert_eq!(span_mentions[1].key, "clip:48-96");
     }
 }

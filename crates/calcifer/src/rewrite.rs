@@ -66,7 +66,7 @@ pub(crate) struct RewriteRequest {
 }
 
 /// A declarative tool/checkpoint prompt engineering profile.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PromptProfile {
     /// Stable profile identifier returned to callers in the `done` SSE event.
     pub(crate) id: &'static str,
@@ -452,11 +452,13 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
     system.push_str(profile.rules);
 
     // MiniMax-H3 Ref2VA 6-section vs T2VA template (owner decision 2026-12-13).
+    // Never append the pure T2VA template when in video-editing mode (`minimax-h3/edit` / `retake`).
     if pkg == "minimax-h3" {
-        system.push_str("\n\n");
         if has_refs {
+            system.push_str("\n\n");
             system.push_str(MINIMAX_H3_REF_TEMPLATE);
-        } else {
+        } else if !profile.edit_mode {
+            system.push_str("\n\n");
             system.push_str(MINIMAX_H3_T2VA_TEMPLATE);
         }
     }
@@ -765,6 +767,19 @@ mod tests {
         assert!(sys_t2va.contains("overall_soundscape:"));
         assert!(sys_t2va.contains("non_diegetic_music:"));
         assert!(!sys_t2va.contains("retention_analysis:"));
+
+        // `minimax-h3/edit` with no `<asset>` mentions stays in video-editing mode (never pure T2VA).
+        let edit_no_refs = RewriteRequest {
+            tool: "minimax-h3/edit".into(),
+            mentions: vec![],
+            prompt: "Replace the rainy sky with warm golden sunset clouds".into(),
+            ..ref_req
+        };
+        let (sys_edit, _user_edit, prof_edit) = build_messages(&edit_no_refs);
+        assert_eq!(prof_edit.id, "minimax-h3-edit");
+        assert!(prof_edit.edit_mode);
+        assert!(!sys_edit.contains("pure T2VA"));
+        assert!(!sys_edit.contains("retention_analysis:"));
     }
 
     #[test]
