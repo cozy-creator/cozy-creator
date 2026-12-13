@@ -2667,24 +2667,63 @@ pub(crate) struct PreLlmReliefStats {
     pub tiers_executed: u8,
 }
 
+/// Minimum live free VRAM (including soon-to-be-released old LLM VRAM) required to run partial
+/// GPU offload without forcing unpinned incoming-DiT VMM eviction on low-RAM hosts (`4 GiB`).
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+pub(crate) const MIN_PARTIAL_OFFLOAD_FREE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Decide whether Tier 3 (`demote_incoming_vmm`) should evict the active invoke's own warm VMM
+/// weight pages prior to a `cozy-llama` load.
+///
+/// On low-RAM pods (e.g. 30 GiB RAM RTX 5090), evicting `14.1 GiB` of unpinned incoming DiT
+/// weights gives ~0 s TE speedup when `>= 16 GiB` VRAM is already free for partial offload while
+/// forcing `+14.25 s` of slow TensorFS/disk refills across denoise steps. Tier 3 runs ONLY when:
+/// - there are no *unpinned* resident incoming VMM weight pages to lose
+///   (`unpinned_incoming_vmm_bytes == 0`, including when all resident pages ALREADY have pinned
+///   host-RAM backing on Invoke #2+!), OR
+/// - the host has sufficient live pinned host-RAM admission for the unpinned delta + global pinned
+///   budget capacity to back the evicted pages via `#4384`'s fast D2H pinned capture
+///   (`pinned_backing_available == true`), OR
+/// - effective free VRAM after Tier 1/2 is critically too low even for partial offload
+///   (`effective_free_bytes < max(MIN_PARTIAL_OFFLOAD_FREE_BYTES, needed_llm_bytes / 4)`).
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+#[inline]
+pub(crate) fn should_demote_incoming_vmm_for_llm(
+    effective_free_bytes: u64,
+    needed_llm_bytes: u64,
+    unpinned_incoming_vmm_bytes: u64,
+    pinned_backing_available: bool,
+) -> bool {
+    if unpinned_incoming_vmm_bytes == 0 || pinned_backing_available {
+        return true;
+    }
+    let critical_floor = MIN_PARTIAL_OFFLOAD_FREE_BYTES.max(needed_llm_bytes / 4);
+    effective_free_bytes < critical_floor
+}
+
 /// Execute the ordered 4-tier pre-LLM VRAM relief ladder when live free VRAM (plus any VRAM
 /// `cozy-llama` is guaranteed to release when replacing a different loaded construction) is below
 /// `needed_llm_bytes`:
 /// 1. Trim incoming ephemera + registered ephemeral pools (`0` weight demotion).
 /// 2. Demote idle sibling GPU models to host RAM in LRU order (stopping early once sufficient).
 /// 3. Demote incoming construction's own VMM weight pages to host RAM (`reclaim_own_vmm_weights`,
-///    preserving exact VA reservations, host-RAM backing, and captured CUDA graphs).
-/// 4. Device-wide idle `varena` slab sweep (`reclaim_idle`) if free VRAM is still short.
+///    preserving exact VA reservations, host-RAM backing, and captured CUDA graphs) — gated by
+///    `allow_incoming_vmm_eviction(effective_free_after_tier2)` so low-RAM pods never evict
+///    unpinned incoming DiT weights when partial offload already has healthy VRAM headroom.
+/// 4. Device-wide idle `varena` slab sweep (`reclaim_idle`) if free VRAM is still short (also
+///    skipped when Tier 3 is gated off, because `varena::reclaim_idle` sweeps idle unpinned
+///    weight regions as well).
 ///
 /// Stops immediately at the first tier where `live_free + will_release_llm_bytes >= needed_llm_bytes`.
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn relieve_vram_for_llm_load_with(
+pub(crate) fn relieve_vram_for_llm_load_gated(
     needed_llm_bytes: u64,
     will_release_llm_bytes: u64,
     query_free: impl Fn() -> Option<u64>,
     mut trim_ephemera: impl FnMut() -> u64,
     mut demote_idle_siblings: impl FnMut(&dyn Fn() -> bool) -> usize,
+    allow_incoming_vmm_eviction: impl FnOnce(u64) -> bool,
     mut demote_incoming_vmm: impl FnMut() -> u64,
     mut reclaim_device_idle: impl FnMut() -> u64,
 ) -> PreLlmReliefStats {
@@ -2714,11 +2753,20 @@ pub(crate) fn relieve_vram_for_llm_load_with(
     stats.tiers_executed = 2;
     let should_stop = || query_free().is_some_and(has_enough);
     stats.siblings_demoted = demote_idle_siblings(&should_stop);
-    if let Some(f) = query_free() {
+    let free_after_t2 = if let Some(f) = query_free() {
         stats.free_after_bytes = f;
         if has_enough(f) {
             return stats;
         }
+        f
+    } else {
+        stats.free_after_bytes
+    };
+
+    // Gate Tier 3 (and Tier 4 device-wide idle weight sweep) when evicting unpinned incoming DiT
+    // weights would force slow disk refills without helping partial-offload TE latency.
+    if !allow_incoming_vmm_eviction(free_after_t2.saturating_add(will_release_llm_bytes)) {
+        return stats;
     }
 
     // Tier 3: Incoming construction's own VMM weight pages -> Host RAM (stable VAs kept intact).
@@ -2738,6 +2786,29 @@ pub(crate) fn relieve_vram_for_llm_load_with(
         stats.free_after_bytes = f;
     }
     stats
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn relieve_vram_for_llm_load_with(
+    needed_llm_bytes: u64,
+    will_release_llm_bytes: u64,
+    query_free: impl Fn() -> Option<u64>,
+    trim_ephemera: impl FnMut() -> u64,
+    demote_idle_siblings: impl FnMut(&dyn Fn() -> bool) -> usize,
+    demote_incoming_vmm: impl FnMut() -> u64,
+    reclaim_device_idle: impl FnMut() -> u64,
+) -> PreLlmReliefStats {
+    relieve_vram_for_llm_load_gated(
+        needed_llm_bytes,
+        will_release_llm_bytes,
+        query_free,
+        trim_ephemera,
+        demote_idle_siblings,
+        |_| true,
+        demote_incoming_vmm,
+        reclaim_device_idle,
+    )
 }
 
 #[derive(Clone)]
@@ -3367,7 +3438,20 @@ impl SharedLlmClientCache {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
 
-        let stats = relieve_vram_for_llm_load_with(
+        let total_incoming_vmm_bytes: u64 = incoming_engines
+            .iter()
+            .fold(0u64, |acc, eng| acc.saturating_add(eng.vmm_weight_vram_bytes()));
+        let unpinned_incoming_vmm_bytes: u64 = incoming_engines.iter().fold(0u64, |acc, eng| {
+            acc.saturating_add(eng.unpinned_vmm_weight_vram_bytes())
+        });
+        let pinned_backing_available = unpinned_incoming_vmm_bytes == 0
+            || (usize::try_from(unpinned_incoming_vmm_bytes)
+                .is_ok_and(strassen::weights::live_host_admission_allows_pin)
+                && usize::try_from(total_incoming_vmm_bytes).is_ok_and(|total| {
+                    strassen::weights::global_pinned_host_budget().limit_bytes() >= total
+                }));
+
+        let stats = relieve_vram_for_llm_load_gated(
             needed_llm_bytes,
             will_release_llm_bytes,
             &query_free,
@@ -3390,6 +3474,26 @@ impl SharedLlmClientCache {
             |should_stop| match vram_host {
                 Some(ref host) => host.demote_idle_siblings_until(dev, should_stop),
                 None => 0,
+            },
+            |effective_free| {
+                let allow = should_demote_incoming_vmm_for_llm(
+                    effective_free,
+                    needed_llm_bytes,
+                    unpinned_incoming_vmm_bytes,
+                    pinned_backing_available,
+                );
+                if !allow {
+                    tracing::info!(
+                        device = dev,
+                        construction = %config.construction,
+                        effective_free_mib = effective_free >> 20,
+                        needed_llm_mib = needed_llm_bytes >> 20,
+                        total_incoming_vmm_mib = total_incoming_vmm_bytes >> 20,
+                        unpinned_incoming_vmm_mib = unpinned_incoming_vmm_bytes >> 20,
+                        "skipping Tier-3 unpinned incoming-DiT eviction on low-RAM host (partial-offload headroom sufficient)"
+                    );
+                }
+                allow
             },
             || {
                 let mut freed = 0u64;
@@ -10055,6 +10159,127 @@ pub(crate) mod tests {
             || panic!("must be no-op"),
         );
         assert_eq!(stats_switch.tiers_executed, 0);
+    }
+
+    #[test]
+    fn tier3_incoming_vmm_eviction_skips_unpinned_low_ram_pod_but_preserves_h100_fix() {
+        let mib = 1024u64 * 1024;
+        let gib = 1024 * mib;
+
+        // 1. Low-RAM 30 GiB RTX 5090 pod (`teito`):
+        //    `free_before = 16.4 GiB`, `incoming_vmm = 14.1 GiB`, `needed_llm = 29 GiB` (or 56 GiB),
+        //    host CANNOT pin 14.1 GiB (`pinned_backing_available == false`).
+        //    Must skip Tier 3 & Tier 4 so the incoming DiT stays resident (avoiding +14.25 s disk refill).
+        let free_5090 = 16 * gib + 410 * mib;
+        let incoming_5090 = 14 * gib + 102 * mib;
+        let needed_5090 = 29 * gib;
+        assert!(!should_demote_incoming_vmm_for_llm(
+            free_5090,
+            needed_5090,
+            incoming_5090,
+            false
+        ));
+        assert!(!should_demote_incoming_vmm_for_llm(
+            free_5090,
+            56 * gib,
+            incoming_5090,
+            false
+        ));
+        let stats_low_ram = relieve_vram_for_llm_load_gated(
+            needed_5090,
+            0,
+            || Some(free_5090),
+            || 0,
+            |_| 0,
+            |eff| should_demote_incoming_vmm_for_llm(eff, needed_5090, incoming_5090, false),
+            || panic!("Tier 3 must NOT evict unpinned incoming DiT on low-RAM 30 GiB 5090 pod"),
+            || panic!("Tier 4 reclaim_idle must NOT sweep incoming DiT when Tier 3 is gated off"),
+        );
+        assert_eq!(stats_low_ram.tiers_executed, 2);
+        assert_eq!(stats_low_ram.incoming_vmm_freed_bytes, 0);
+        assert_eq!(stats_low_ram.device_idle_freed_bytes, 0);
+
+        // 2. High-RAM 128+ GiB H100 80 GB pod (`sheik`):
+        //    `free_before = 18.9 GiB`, `needed_llm = 56 GiB`, `incoming_vmm = 47 GiB`,
+        //    host CAN pin incoming VMM (`pinned_backing_available == true`).
+        //    Must STILL execute Tier 3 eviction (preserving #4376's 9.75× H100 fix!).
+        let free_h100 = AtomicU64::new(18 * gib + 922 * mib);
+        let needed_h100 = 56 * gib;
+        let incoming_h100 = 47 * gib;
+        assert!(should_demote_incoming_vmm_for_llm(
+            free_h100.load(Ordering::Acquire),
+            needed_h100,
+            incoming_h100,
+            true
+        ));
+        let stats_h100 = relieve_vram_for_llm_load_gated(
+            needed_h100,
+            0,
+            || Some(free_h100.load(Ordering::Acquire)),
+            || 0,
+            |_| 0,
+            |eff| should_demote_incoming_vmm_for_llm(eff, needed_h100, incoming_h100, true),
+            || {
+                free_h100.fetch_add(incoming_h100, Ordering::AcqRel);
+                incoming_h100
+            },
+            || panic!("Tier 4 must not run once Tier 3 satisfied H100 headroom"),
+        );
+        assert_eq!(stats_h100.tiers_executed, 3);
+        assert_eq!(stats_h100.incoming_vmm_freed_bytes, incoming_h100);
+        assert!(stats_h100.free_after_bytes >= needed_h100);
+
+        // 3. Critically low free VRAM even on a low-RAM pod (`2.5 GiB < max(4 GiB, 29/4 = 7.25 GiB)`):
+        //    Must STILL execute Tier 3 so `cozy-llama` can run partial offload without OOM!
+        let free_crit = AtomicU64::new(2 * gib + 512 * mib);
+        assert!(should_demote_incoming_vmm_for_llm(
+            free_crit.load(Ordering::Acquire),
+            needed_5090,
+            incoming_5090,
+            false
+        ));
+        let stats_crit = relieve_vram_for_llm_load_gated(
+            needed_5090,
+            0,
+            || Some(free_crit.load(Ordering::Acquire)),
+            || 0,
+            |_| 0,
+            |eff| should_demote_incoming_vmm_for_llm(eff, needed_5090, incoming_5090, false),
+            || {
+                free_crit.fetch_add(incoming_5090, Ordering::AcqRel);
+                incoming_5090
+            },
+            || 0,
+        );
+        assert!(stats_crit.tiers_executed >= 3);
+        assert_eq!(stats_crit.incoming_vmm_freed_bytes, incoming_5090);
+
+        // 4. Already-pinned incoming DiT on Invoke #2+ (`unpinned_incoming_vmm_bytes == 0`, e.g.
+        //    H100 Invoke #2 where 47 GiB DiT ALREADY has pinned host backing so live free host RAM
+        //    is smaller than a second 47 GiB allocation): MUST ALWAYS execute Tier 3!
+        let free_h100_inv2 = AtomicU64::new(18 * gib + 922 * mib);
+        assert!(should_demote_incoming_vmm_for_llm(
+            free_h100_inv2.load(Ordering::Acquire),
+            needed_h100,
+            0,
+            false
+        ));
+        let stats_inv2 = relieve_vram_for_llm_load_gated(
+            needed_h100,
+            0,
+            || Some(free_h100_inv2.load(Ordering::Acquire)),
+            || 0,
+            |_| 0,
+            |eff| should_demote_incoming_vmm_for_llm(eff, needed_h100, 0, false),
+            || {
+                free_h100_inv2.fetch_add(incoming_h100, Ordering::AcqRel);
+                incoming_h100
+            },
+            || panic!("Tier 4 must not run once already-pinned Tier 3 satisfied headroom"),
+        );
+        assert_eq!(stats_inv2.tiers_executed, 3);
+        assert_eq!(stats_inv2.incoming_vmm_freed_bytes, incoming_h100);
+        assert!(stats_inv2.free_after_bytes >= needed_h100);
     }
 
     #[test]

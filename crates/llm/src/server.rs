@@ -704,6 +704,7 @@ fn compute_llm_weights_fingerprint(checkpoint: &Checkpoint, component: Option<&s
 struct ResidentWeightSlot {
     weight_bytes: u64,
     mmproj_path: Option<PathBuf>,
+    mmproj_attached: Arc<AtomicBool>,
     #[cfg(feature = "llama")]
     engine: Arc<Mutex<LlamaEngine>>,
 }
@@ -980,6 +981,9 @@ pub struct LoadedConstruction {
     /// Trusted `mmproj` GGUF path (explicit CLI `--mmproj` or auto-synthesized under
     /// `<root>/mmproj-cache/` from the checkpoint's vision encoder).
     pub mmproj_path: Option<PathBuf>,
+    /// Tracks whether `mmproj_path` has been lazily attached (`mtmd_context` initialized) on
+    /// demand for a multimodal invoke carrying visual inputs (`false` on text-only T2I loads).
+    pub mmproj_attached: Arc<AtomicBool>,
     #[cfg(feature = "llama")]
     pub engine: Arc<Mutex<LlamaEngine>>,
 }
@@ -2095,6 +2099,7 @@ impl ExecutorServer {
             let t_reuse = Instant::now();
             let weight_bytes = slot.weight_bytes;
             let resolved_mmproj = slot.mmproj_path.clone();
+            let mmproj_attached = Arc::clone(&slot.mmproj_attached);
             #[cfg(feature = "llama")]
             let shared_engine = Arc::clone(&slot.engine);
 
@@ -2135,6 +2140,7 @@ impl ExecutorServer {
                     tokenizer_assets,
                     weight_bytes,
                     mmproj_path: resolved_mmproj,
+                    mmproj_attached,
                     #[cfg(feature = "llama")]
                     engine: shared_engine,
                 },
@@ -2314,6 +2320,10 @@ impl ExecutorServer {
         };
 
         let mut load_config = self.engine_config.clone();
+        // Defer `mmproj` (`mtmd_context`) initialization until an `Invoke` actually carries visual
+        // inputs (images/videos), keeping text-only T2I loads free of `mmproj` VRAM reservation
+        // (`mmproj_vram_bytes = 0`) and ViT warmup latency.
+        load_config.defer_mmproj = true;
         if load_config.mmproj_path.is_none()
             && let Some(auto_mmproj) = &resolved_mmproj
         {
@@ -2642,6 +2652,7 @@ impl ExecutorServer {
         };
 
         let construction_name = load.construction;
+        let mmproj_attached = Arc::new(AtomicBool::new(false));
         #[cfg(feature = "llama")]
         let shared_engine = Arc::new(Mutex::new(engine));
         self.resident_weights.insert(
@@ -2649,6 +2660,7 @@ impl ExecutorServer {
             ResidentWeightSlot {
                 weight_bytes,
                 mmproj_path: resolved_mmproj.clone(),
+                mmproj_attached: Arc::clone(&mmproj_attached),
                 #[cfg(feature = "llama")]
                 engine: Arc::clone(&shared_engine),
             },
@@ -2671,6 +2683,7 @@ impl ExecutorServer {
                 tokenizer_assets,
                 weight_bytes,
                 mmproj_path: resolved_mmproj,
+                mmproj_attached,
                 #[cfg(feature = "llama")]
                 engine: shared_engine,
             },
@@ -2872,6 +2885,37 @@ impl ExecutorServer {
         }
     }
 
+    /// Lazily attach the construction's deferred `mmproj` vision projector (`mtmd_context`) on
+    /// the first `Invoke` that carries actual visual inputs (images/videos).
+    ///
+    /// Text-only requests never call this, keeping `mmproj` unloaded on T2I loads (0 mmproj VRAM
+    /// reservation, 0 ViT warmup latency).
+    fn ensure_construction_mmproj_attached(&self, construction: &str) -> Result<(), String> {
+        let Some(loaded) = self.constructions.get(construction) else {
+            return Err(format!("construction `{construction}` is not loaded"));
+        };
+        if loaded.mmproj_attached.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Some(mmproj_path) = loaded.mmproj_path.as_deref() else {
+            return Ok(());
+        };
+        #[cfg(feature = "llama")]
+        {
+            let mut engine = loaded.engine.lock().unwrap_or_else(|e| e.into_inner());
+            engine
+                .load_mmproj(mmproj_path)
+                .map_err(|err| format!("lazy mmproj attach failed: {err}"))?;
+        }
+        #[cfg(not(feature = "llama"))]
+        {
+            crate::vision::MtmdVisionContext::validate_mmproj_path(mmproj_path)
+                .map_err(|err| format!("lazy mmproj validation failed: {err}"))?;
+        }
+        loaded.mmproj_attached.store(true, Ordering::Release);
+        Ok(())
+    }
+
     fn on_invoke<W: Write>(&mut self, invoke: Invoke, writer: &mut W) -> io::Result<Value> {
         let Some((prepared_construction, req)) = self.prepared.remove(&invoke.request_id) else {
             return Ok(invoke_failure(
@@ -2906,6 +2950,22 @@ impl ExecutorServer {
 
         match req {
             PreparedRequest::Generate(gen_req) => {
+                if gen_req
+                    .multimodal
+                    .as_ref()
+                    .is_some_and(|m| m.raw_visual_count() > 0)
+                    && let Err(err) = self.ensure_construction_mmproj_attached(&invoke.construction)
+                {
+                    clear_cancel_flag(&self.canceled, &invoke.request_id);
+                    return Ok(invoke_failure(
+                        &invoke.request_id,
+                        "failed",
+                        "runtime",
+                        "mmproj_attach_failed",
+                        err,
+                    ));
+                }
+
                 #[cfg(test)]
                 if let Some(mut hook) = self.test_invoke_hook.take() {
                     let alloc_at_start = self.allocator.snapshot().live_bytes;
@@ -2970,6 +3030,22 @@ impl ExecutorServer {
                 }
             }
             PreparedRequest::EncodeHiddenStates(hs_req) => {
+                if hs_req
+                    .multimodal
+                    .as_ref()
+                    .is_some_and(|m| m.raw_visual_count() > 0)
+                    && let Err(err) = self.ensure_construction_mmproj_attached(&invoke.construction)
+                {
+                    clear_cancel_flag(&self.canceled, &invoke.request_id);
+                    return Ok(invoke_failure(
+                        &invoke.request_id,
+                        "failed",
+                        "runtime",
+                        "mmproj_attach_failed",
+                        err,
+                    ));
+                }
+
                 #[cfg(test)]
                 if let Some(mut hook) = self.test_hidden_state_hook.take() {
                     let alloc_at_start = self.allocator.snapshot().live_bytes;
@@ -3085,6 +3161,22 @@ impl ExecutorServer {
                         ));
                     }
                 };
+
+                if turn_requests.iter().any(|g| {
+                    g.multimodal
+                        .as_ref()
+                        .is_some_and(|m| m.raw_visual_count() > 0)
+                }) && let Err(err) = self.ensure_construction_mmproj_attached(&invoke.construction)
+                {
+                    clear_cancel_flag(&self.canceled, &invoke.request_id);
+                    return Ok(invoke_failure(
+                        &invoke.request_id,
+                        "failed",
+                        "runtime",
+                        "mmproj_attach_failed",
+                        err,
+                    ));
+                }
 
                 #[cfg(test)]
                 if let Some(mut hook) = self.test_invoke_hook.take() {
@@ -6998,6 +7090,280 @@ mod tests {
                 .expect("ok")
                 .is_none(),
             "try_load_cached_gguf_file must also skip PLE models"
+        );
+    }
+
+    #[cfg(not(feature = "llama"))]
+    #[test]
+    fn lazy_mmproj_skips_text_only_load_and_attaches_on_multimodal_invoke() {
+        use std::collections::BTreeMap;
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Tensor};
+        use tensorfs::store::Store;
+
+        use crate::engine::{GenerationStats, HiddenStateCaptureState, HiddenStateStats};
+        use crate::vision::TOKEN_TAG_TEXT;
+
+        let root_dir = tempfile::tempdir().expect("root tempdir");
+        let store_dir = tempfile::tempdir().expect("store tempdir");
+        let store = Store::open(store_dir.path()).expect("open store");
+
+        let mut buf = Vec::new();
+        let mut tensors = Vec::new();
+        let mut push_f32 = |key: &str, shape: Vec<u64>, vals: &[f32]| {
+            let aligned = buf.len().next_multiple_of(4096);
+            buf.resize(aligned, 0);
+            let offset = buf.len() as u64;
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            tensors.push(Tensor {
+                key: key.to_owned(),
+                dtype: Dtype::F32,
+                shape,
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset,
+                    length: (vals.len() * 4) as u64,
+                }),
+            });
+        };
+
+        push_f32("model.language_model.embed_tokens.weight", vec![8, 6], &[0.1; 48]);
+        push_f32("model.visual.patch_embed.proj.weight", vec![4, 3, 2, 2, 2], &[0.5; 96]);
+        push_f32("model.visual.patch_embed.proj.bias", vec![4], &[0.0; 4]);
+        push_f32("model.visual.pos_embed.weight", vec![16, 4], &[0.25; 64]);
+        push_f32("model.visual.merger.norm.weight", vec![4], &[1.0; 4]);
+        push_f32("model.visual.merger.norm.bias", vec![4], &[0.0; 4]);
+        push_f32("model.visual.merger.linear_fc1.weight", vec![16, 16], &[0.25; 256]);
+        push_f32("model.visual.merger.linear_fc1.bias", vec![16], &[0.0; 16]);
+        push_f32("model.visual.merger.linear_fc2.weight", vec![6, 16], &[0.25; 96]);
+        push_f32("model.visual.merger.linear_fc2.bias", vec![6], &[0.0; 6]);
+
+        let chunk_ref = store.put_bytes(&buf).expect("put chunk");
+        let mut gguf_kv = serde_json::Map::new();
+        gguf_kv.insert(
+            "general.architecture".into(),
+            json!({"type": "STRING", "value": "qwen3vl"}),
+        );
+        let mut config = Config::new();
+        config.insert("gguf".into(), Value::Object(gguf_kv));
+        config.insert(
+            "architectures".into(),
+            json!(["Qwen3VLForConditionalGeneration"]),
+        );
+        config.insert(
+            "vision_config".into(),
+            json!({
+                "depth": 1,
+                "hidden_size": 4,
+                "intermediate_size": 8,
+                "num_heads": 2,
+                "out_hidden_size": 6,
+                "patch_size": 2,
+                "spatial_merge_size": 2,
+                "num_position_embeddings": 16,
+            }),
+        );
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "text_encoder".into(),
+                class: ClassRef::new("cozy", "0", "ggml"),
+                config,
+                tensors,
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .expect("header");
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+
+        let mut server = ExecutorServer::with_default_allocator(root_dir.path().to_path_buf());
+        server.test_invoke_hook = Some(Box::new(|_req, _cancel, _emit| {
+            Ok(GenerationOutput {
+                text: "ok".into(),
+                tokens: Vec::new(),
+                stats: GenerationStats {
+                    prompt_tokens: 4,
+                    generated_tokens: 1,
+                    decode_steps: 1,
+                    prefill_ms: 1.0,
+                    decode_ms: 1.0,
+                    ttft_ms: 1.0,
+                    total_ms: 2.0,
+                    prompt_tok_per_s: 4000.0,
+                    decode_tok_per_s: 1000.0,
+                    finish_reason: "stop".into(),
+                    memory_breakdown: None,
+                },
+            })
+        }));
+        server.test_hidden_state_hook = Some(Box::new(|hs_req, _cancel| {
+            let mut cap = HiddenStateCaptureState::new(&hs_req.spec.targets)?;
+            let tags = vec![TOKEN_TAG_TEXT; 4];
+            let hidden_dim = 4usize;
+            for name in cap.target_names().to_vec() {
+                let vals = vec![0.5f32; tags.len() * hidden_dim];
+                cap.record_f32_rows(&name, hidden_dim, tags.len(), &vals)?;
+            }
+            cap.assemble(
+                hs_req.spec.dtype,
+                hs_req.spec.concat_layers,
+                tags,
+                HiddenStateStats {
+                    prompt_tokens: 4,
+                    vision_tokens: 0,
+                    text_tokens: 4,
+                    encode_ms: 1.0,
+                    memory_breakdown: None,
+                },
+            )
+        }));
+        let mut sink = Vec::new();
+
+        // 1. Load vision-capable checkpoint: mmproj path is resolved & cached, but NOT eagerly attached!
+        let load_cmd = Command::decode(
+            &serde_json::to_vec(&json!({
+                "cmd": "load",
+                "construction": "c-lazy-mmproj",
+                "models": [{
+                    "name": "text_encoder",
+                    "store": store_dir.path().to_string_lossy(),
+                    "snapshot": format!("sha256:{}", header_ref.sha256),
+                    "components": ["text_encoder"],
+                }],
+            }))
+            .unwrap(),
+        )
+        .expect("decode load");
+        let load_reply = server.handle(load_cmd, &mut sink).unwrap().unwrap();
+        assert_eq!(load_reply["ok"], true, "load reply: {load_reply}");
+        assert!(server.constructions["c-lazy-mmproj"].mmproj_path.is_some());
+        assert!(
+            !server.constructions["c-lazy-mmproj"]
+                .mmproj_attached
+                .load(Ordering::Acquire),
+            "Load must defer mmproj attachment until a multimodal invoke carries visual inputs"
+        );
+
+        // 2. Text-only T2I hidden-state extraction (even with qwen3vl_mode = "qwen_image_2"): mmproj stays detached!
+        let prep_t2i = Command::decode(
+            &serde_json::to_vec(&json!({
+                "cmd": "prepare_request",
+                "construction": "c-lazy-mmproj",
+                "request_id": "req-text-t2i",
+                "entrypoint": "encode_hidden_states",
+                "payload": {
+                    "mode": "encode_hidden_states",
+                    "prompt": "a red panda in snow",
+                    "qwen3vl_mode": "qwen_image_2",
+                    "layers": [0]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let rep_prep_t2i = server.handle(prep_t2i, &mut sink).unwrap().unwrap();
+        assert_eq!(rep_prep_t2i["ok"], true, "prep_t2i: {rep_prep_t2i}");
+        let spool_dir = root_dir.path().join("spool");
+        fs::create_dir_all(&spool_dir).expect("spool dir");
+
+        let inv_t2i = Command::decode(
+            &serde_json::to_vec(&json!({
+                "cmd": "invoke",
+                "construction": "c-lazy-mmproj",
+                "request_id": "req-text-t2i",
+                "entrypoint": "encode_hidden_states",
+                "spool": spool_dir.to_string_lossy(),
+                "payload": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let rep_t2i = server.handle(inv_t2i, &mut sink).unwrap().unwrap();
+        assert_eq!(rep_t2i["outcome"]["terminal"], "succeeded", "t2i reply: {rep_t2i}");
+        assert!(
+            !server.constructions["c-lazy-mmproj"]
+                .mmproj_attached
+                .load(Ordering::Acquire),
+            "text-only T2I hidden-state invoke must NOT load mmproj"
+        );
+
+        // 3. Text-only generate invoke: mmproj STILL stays detached!
+        let prep_gen = Command::decode(
+            &serde_json::to_vec(&json!({
+                "cmd": "prepare_request",
+                "construction": "c-lazy-mmproj",
+                "request_id": "req-text-gen",
+                "entrypoint": "generate",
+                "payload": {
+                    "prompt": "expand this prompt",
+                    "max_tokens": 8
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(server.handle(prep_gen, &mut sink).unwrap().unwrap()["ok"], true);
+        let inv_gen = Command::decode(
+            &serde_json::to_vec(&json!({
+                "cmd": "invoke",
+                "construction": "c-lazy-mmproj",
+                "request_id": "req-text-gen",
+                "entrypoint": "generate",
+                "spool": spool_dir.to_string_lossy(),
+                "payload": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let rep_gen = server.handle(inv_gen, &mut sink).unwrap().unwrap();
+        assert_eq!(rep_gen["outcome"]["terminal"], "succeeded", "gen reply: {rep_gen}");
+        assert!(
+            !server.constructions["c-lazy-mmproj"]
+                .mmproj_attached
+                .load(Ordering::Acquire),
+            "text-only generate invoke must NOT load mmproj"
+        );
+
+        // 4. Multimodal invoke carrying a real image triggers lazy mmproj attachment!
+        let prep_mm = Command::decode(
+            &serde_json::to_vec(&json!({
+                "cmd": "prepare_request",
+                "construction": "c-lazy-mmproj",
+                "request_id": "req-mm-image",
+                "entrypoint": "generate",
+                "payload": {
+                    "prompt": "describe this image",
+                    "max_tokens": 8,
+                    "images": [{"width": 2, "height": 2, "rgb_base64": "AAAAAAAAAAAAAAAA"}]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(server.handle(prep_mm, &mut sink).unwrap().unwrap()["ok"], true);
+        let inv_mm = Command::decode(
+            &serde_json::to_vec(&json!({
+                "cmd": "invoke",
+                "construction": "c-lazy-mmproj",
+                "request_id": "req-mm-image",
+                "entrypoint": "generate",
+                "spool": spool_dir.to_string_lossy(),
+                "payload": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let rep_mm = server.handle(inv_mm, &mut sink).unwrap().unwrap();
+        assert_eq!(rep_mm["outcome"]["terminal"], "succeeded", "mm reply: {rep_mm}");
+        assert!(
+            server.constructions["c-lazy-mmproj"]
+                .mmproj_attached
+                .load(Ordering::Acquire),
+            "multimodal invoke carrying images must lazily attach mmproj"
         );
     }
 }

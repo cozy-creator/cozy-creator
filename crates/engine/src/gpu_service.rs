@@ -6037,7 +6037,10 @@ fn session_exit_births(session: &Session) -> Vec<Birth> {
 fn defer_completion(
     engine: &Arc<Engine>, id: &str, session: &Session, outcome: Outcome,
 ) -> io::Result<()> {
-    engine.defer_completion(id, outcome, session_exit_births(session))
+    // Always name the exact registered executor birth (plus followers) so `journal.defer_completion`
+    // holds custody cleanly until `returned_managed` clears `pending.processes` and `keep_idle`
+    // preserves the warm lane session, or `settle` filters live shared node-daemon births on error.
+    engine.defer_completion(id, outcome, executor_births(&session.executor.birth, &session.followers))
 }
 
 /// A request's shape key: its normalized features (PrepareRequest's axes, in name order) as
@@ -6232,10 +6235,21 @@ fn settle(pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io:
         return Ok(());
     }
     if let Some(pending) = record.pending_completion {
-        if pending.exited()? {
+        // A still-living shared node daemon does not exit on a single-lane error: filter live
+        // node-daemon births before checking `ended()` so a held lane outcome finishes verbatim
+        // instead of hanging forever watching the shared daemon PID.
+        let non_daemon: Vec<Birth> = pending
+            .processes
+            .into_iter()
+            .filter(|b| !pool.is_live_node_daemon(b))
+            .collect();
+        let all_exited = non_daemon
+            .iter()
+            .try_fold(true, |acc, b| Ok::<bool, io::Error>(acc && b.ended()?))?;
+        if all_exited {
             engine.finish(id, pending.outcome)?;
         } else {
-            for birth in pending.processes {
+            for birth in non_daemon {
                 engine.watch_process(birth)?;
             }
         }
@@ -8098,6 +8112,199 @@ if __name__ == "__main__":
             "idle node daemon must be terminated during hot-swap retirement"
         );
 
+        pool.stop().expect("stop pool cleanly");
+    }
+
+    #[test]
+    fn defer_completion_finishes_cleanly_on_live_shared_node_daemon_without_masking_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mock_bin = write_mock_cozy_runtime(dir.path(), "mock-cozy-runtime-defer", 1);
+        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+        let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
+            .expect("gpu config");
+        let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
+        let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
+        let held = make_held_strassen_gen(dir.path(), mock_bin.clone());
+        let plan_1gpu = make_strassen_plan(&held, &mock_bin, 1);
+
+        // Open a lane on a live shared node daemon (`session_exit_births(&lane0)` is empty!).
+        let lane0 = pool
+            .new_session(&engine, &held, &plan_1gpu, 0, |_, _| Ok(()))
+            .expect("open lane 0");
+        assert!(
+            session_exit_births(&lane0).is_empty(),
+            "live lane_attached session on shared node daemon must report empty exit births"
+        );
+
+        let inv = crate::journal::Invocation {
+            package: "test/pkg".into(),
+            generation: "gen-1".into(),
+            module: "m".into(),
+            entrypoint: "image".into(),
+            input: serde_json::json!({}),
+            local_private: None,
+            attention_kernel: String::new(),
+            attention_capture: String::new(),
+            gpus: 0,
+            lane: String::new(),
+            inputs: Vec::new(),
+            degree: 1,
+            widths: vec![1],
+            prepares: false,
+            background: false,
+            parent: String::new(),
+            root: String::new(),
+            family: String::new(),
+        };
+        let accepted = engine
+            .accept_runs(
+                "actor-1",
+                vec![crate::journal::Accepting {
+                    id: "run-media-failed",
+                    digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                    invocation: inv,
+                    objects: &[],
+                    spec: &[],
+                }],
+                true,
+            )
+            .expect("accept run");
+        let (record, _) = accepted.into_iter().next().unwrap().expect("accepted record");
+        let id = record.id;
+        engine
+            .with_journal(|j| {
+                assert!(j.claim(&id, 1)?);
+                j.register_process(&id, lane0.executor.birth.clone())?;
+                j.running(&id, None)?;
+                Ok(())
+            })
+            .expect("transition run to Running");
+
+        // 1. Happy lane-return lifecycle on a live shared node daemon:
+        //    `defer_completion` holds the outcome under the exact executor birth so `returned_managed`
+        //    succeeds (allowing `keep_idle` to preserve the warm lane!) and `finish_pending` publishes
+        //    the verbatim `media_failed` error without `executor_invalidated` masking.
+        defer_completion(
+            &engine,
+            &id,
+            &lane0,
+            Outcome::Failed(Failure::executor(
+                "failed",
+                "runtime",
+                "media_failed",
+                "corrupt reference image",
+            )),
+        )
+        .expect("defer_completion must hold outcome with exact executor birth on live node daemon");
+
+        let held_rec = engine.get(&id).expect("held record");
+        assert_eq!(held_rec.state, crate::journal::State::Running);
+        assert!(
+            held_rec.pending_completion.is_some(),
+            "defer_completion must keep run active with pending_completion until returned_managed"
+        );
+
+        engine
+            .returned_managed(&id, &lane0.executor.birth)
+            .expect("returned_managed must succeed so Pool::run_on preserves warm lane via keep_idle");
+        let after_return = engine.get(&id).expect("after_return record");
+        assert!(after_return.process.is_none());
+        assert!(
+            after_return
+                .pending_completion
+                .as_ref()
+                .is_some_and(|p| p.processes.is_empty()),
+            "returned_managed must clear pending_completion.processes"
+        );
+
+        engine
+            .finish_pending(&id)
+            .expect("finish_pending must publish verbatim held outcome");
+
+        let finished = engine.get(&id).expect("finished record");
+        assert_eq!(finished.state, crate::journal::State::Failed);
+        assert!(finished.pending_completion.is_none());
+        let failure_encoded = finished.failure.as_deref().expect("failure recorded");
+        assert!(
+            failure_encoded.contains("media_failed")
+                && failure_encoded.contains("corrupt reference image"),
+            "verbatim executor error must be preserved without executor_invalidated masking, got: {failure_encoded}"
+        );
+        assert!(
+            !failure_encoded.contains("executor_invalidated"),
+            "must not mask media_failed into executor_invalidated"
+        );
+
+        // 2. Post-defer error fallback (`settle()`): if cleanup errors before `returned_managed`,
+        //    `settle` must filter the still-living shared node daemon birth and finish verbatim
+        //    instead of hanging forever waiting for the shared daemon to exit.
+        let inv2 = crate::journal::Invocation {
+            package: "test/pkg".into(),
+            generation: "gen-1".into(),
+            module: "m".into(),
+            entrypoint: "image".into(),
+            input: serde_json::json!({}),
+            local_private: None,
+            attention_kernel: String::new(),
+            attention_capture: String::new(),
+            gpus: 0,
+            lane: String::new(),
+            inputs: Vec::new(),
+            degree: 1,
+            widths: vec![1],
+            prepares: false,
+            background: false,
+            parent: String::new(),
+            root: String::new(),
+            family: String::new(),
+        };
+        let accepted2 = engine
+            .accept_runs(
+                "actor-1",
+                vec![crate::journal::Accepting {
+                    id: "run-media-failed-settle",
+                    digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                    invocation: inv2,
+                    objects: &[],
+                    spec: &[],
+                }],
+                true,
+            )
+            .expect("accept run 2");
+        let (record2, _) = accepted2.into_iter().next().unwrap().expect("accepted record 2");
+        let id2 = record2.id;
+        engine
+            .with_journal(|j| {
+                assert!(j.claim(&id2, 1)?);
+                j.register_process(&id2, lane0.executor.birth.clone())?;
+                j.running(&id2, None)?;
+                Ok(())
+            })
+            .expect("transition run 2 to Running");
+        defer_completion(
+            &engine,
+            &id2,
+            &lane0,
+            Outcome::Failed(Failure::executor(
+                "failed",
+                "runtime",
+                "media_failed",
+                "settle path error",
+            )),
+        )
+        .expect("defer_completion run 2");
+        settle(&pool, &engine, &id2, &io::Error::other("post-response cleanup failed"))
+            .expect("settle must finish held outcome when only live node daemon birth remains");
+        let settled = engine.get(&id2).expect("settled record");
+        assert_eq!(settled.state, crate::journal::State::Failed);
+        assert!(settled.pending_completion.is_none());
+        let settled_failure = settled.failure.as_deref().expect("settled failure");
+        assert!(
+            settled_failure.contains("media_failed") && settled_failure.contains("settle path error"),
+            "settle must preserve verbatim error, got: {settled_failure}"
+        );
+
+        drop(lane0);
         pool.stop().expect("stop pool cleanly");
     }
 }

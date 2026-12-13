@@ -481,6 +481,27 @@ pub fn decode_flux2_latent_with_check_finite_rgb(
     encode_png_rgb(&rgb_u8, width, height).map_err(|e| Error::Kernel(e.to_string()))
 }
 
+/// Minimum usable GPU VRAM required to keep the `FLUX.2` `AutoencoderKLFlux2` decoder co-resident
+/// alongside the warm `Flux2GpuRunner` (`20 GiB`).
+///
+/// Every RTX 4090 (24 GB nominal) exposes ~23,058 MiB usable VRAM, which comfortably fits a
+/// `DoubleBuffered` FLUX.2 Dev DiT alongside the 335 MB VAE decoder (falling back to targeted VMM
+/// weight reclaim before decode only if live free VRAM drops below [`FLUX2_VAE_DECODE_MIN_FREE_BYTES`]).
+pub(crate) const FLUX2_CORESIDENT_VAE_MIN_VRAM: u64 = 20 * 1024 * 1024 * 1024;
+
+/// Minimum live free VRAM required before decoding with `AutoencoderKLFlux2` alongside a warm
+/// `Flux2GpuRunner` (`2 GiB`); below this after ephemeral trim, DiT VMM weight pages are reclaimed
+/// via `reclaim_own_vmm_weights()` while preserving pinned host slabs, LoRAs, and `StepGraph`s.
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+pub(crate) const FLUX2_VAE_DECODE_MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Returns `true` when `vram_budget_bytes` can keep `AutoencoderKLFlux2` co-resident with the
+/// warm `Flux2GpuRunner` (e.g. RTX 4090 ~23,058 MiB usable >= 20 GiB).
+#[inline]
+pub(crate) fn flux2_allows_coresident_vae(vram_budget_bytes: u64) -> bool {
+    vram_budget_bytes >= FLUX2_CORESIDENT_VAE_MIN_VRAM
+}
+
 /// Live CUDA GPU execution for `ModelFamily::Flux2` wired to real `cozy-llama` hidden states +
 /// `AutoencoderKLFlux2` (`sdxl::vae`) + `check_finite_rgb` integrity check!
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -509,8 +530,6 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     use flux_2::runner::{AttnBackend, BenchWeightLane, Flux2BenchConfig, Flux2BenchVariant};
     use sdxl::vae::gpu::AutoencoderKlGpuDecoder;
     use strassen::engine::Engine;
-
-    const FLUX2_CORESIDENT_VAE_MIN_VRAM: u64 = 24 * 1024 * 1024 * 1024;
 
     let vae_source_ck: Arc<Checkpoint> = if let Some(vck) = vae_checkpoint {
         vck
@@ -543,7 +562,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         "flux-2-klein-9b" => Flux2BenchVariant::Klein9B,
         _ => Flux2BenchVariant::Dev,
     };
-    let coresident_vae = vram_budget_bytes >= FLUX2_CORESIDENT_VAE_MIN_VRAM;
+    let coresident_vae = flux2_allows_coresident_vae(vram_budget_bytes);
 
     let make_bench_cfg = |img_seed: u64| Flux2BenchConfig {
         variant: bench_variant,
@@ -894,8 +913,10 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             }
 
             // Phase 3: Lazily initialize & reuse co-resident `AutoencoderKlGpuDecoder`.
-            // On tight consumer GPUs (<= 40 GiB, e.g. 56-block FLUX.2 Dev on RTX 5090), release
-            // DiT ephemeral scratch & idle varena pages before VAE init/decode so VAE never OOMs.
+            // On tight consumer GPUs (<= 40 GiB, e.g. 56-block FLUX.2 Dev on RTX 4090 / 5090),
+            // release DiT ephemeral scratch & idle varena pages before VAE init/decode, and
+            // reclaim DiT VMM weight pages if live free VRAM is still below `FLUX2_VAE_DECODE_MIN_FREE_BYTES`
+            // (preserving pinned host slabs, Turbo LoRA, and captured `StepGraph`s).
             let free_before_vae = warm
                 .runner
                 .engine()
@@ -905,6 +926,16 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             if free_before_vae < 4 * 1024 * 1024 * 1024 {
                 warm.runner.engine().release_ephemeral_buffers();
                 crate::server::reclaim_gpu_idle(device);
+                let free_after_ephemera = warm
+                    .runner
+                    .engine()
+                    .mem_info()
+                    .map(|(used, total)| total.saturating_sub(used))
+                    .unwrap_or(u64::MAX);
+                if free_after_ephemera < FLUX2_VAE_DECODE_MIN_FREE_BYTES {
+                    warm.runner.engine().reclaim_own_vmm_weights();
+                    crate::server::reclaim_gpu_idle(device);
+                }
             }
             if warm.vae_engine.is_none() {
                 warm.vae_engine = Some(crate::server::build_gpu_engine(
@@ -967,18 +998,46 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         return run_res;
     }
 
-    // Constrained-VRAM fallback (< 24 GiB): drop any cached runner and serialize VAE encode ->
-    // DiT denoise -> drop DiT -> VAE decode so DiT and VAE never overlap in VRAM.
-    if let Some(ev_dev) = warm_cache.clear() {
+    // Constrained-VRAM fallback (< 20 GiB): preserve `WarmFlux2Runner` in `warm_cache` (never
+    // `drop(runner)`!), and reclaim ONLY its VMM weight pages via `reclaim_own_vmm_weights()`
+    // before running the temporary VAE encoder/decoder so all 56 pinned host slabs, Turbo LoRA,
+    // and captured `StepGraph`s survive across invokes while DiT and VAE never overlap in VRAM.
+    // Decode user reference images BEFORE taking/evicting `warm_cache` so a malformed input image
+    // never drops a healthy cached runner.
+    let decoded_refs: Vec<(u32, u32, Vec<u8>)> = if !extras.references.is_empty() {
+        let mut decoded = Vec::with_capacity(extras.references.len());
+        for src in &extras.references {
+            decoded.push(src.decode_rgb()?);
+        }
+        decoded
+    } else {
+        Vec::new()
+    };
+
+    let warm_key = build_flux2_warm_key(
+        device,
+        vram_budget_bytes,
+        variant_name,
+        &primary_checkpoint.id().sha256,
+        &vae_warm_tag,
+        params.width,
+        params.height,
+        txt_tokens as usize,
+        params.turbo,
+        lora_slots,
+        QuantPolicy::auto(),
+    );
+    let (mut cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
+    if let Some(ev_dev) = evicted_device {
         crate::server::reclaim_gpu_idle(ev_dev);
     }
 
     let (encoded_refs, start_latent_bf16): (Option<flux_2::EncodedReferences>, Option<Vec<u8>>) =
-        if !extras.references.is_empty() {
-            let mut decoded_refs: Vec<(u32, u32, Vec<u8>)> =
-                Vec::with_capacity(extras.references.len());
-            for src in &extras.references {
-                decoded_refs.push(src.decode_rgb()?);
+        if !decoded_refs.is_empty() {
+            if let Some(WarmRunner::Flux2(runner)) = cached.as_mut() {
+                runner.runner.engine().release_ephemeral_buffers();
+                runner.runner.engine().reclaim_own_vmm_weights();
+                crate::server::reclaim_gpu_idle(device);
             }
             let vae_enc_engine =
                 crate::server::build_gpu_engine(device, sidecar_path, None, false)?;
@@ -1001,36 +1060,71 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             (None, None)
         };
 
-    let mut runner = build_flux2_runner()?;
-    let (denoised_latents, actual_per_img_steps, cancelled) = run_denoise_batch(
-        &mut runner,
-        encoded_refs.as_ref(),
-        start_latent_bf16.as_deref(),
-        &mut peak_vram_bytes,
-        writer,
-    )?;
-    drop(runner);
-    crate::server::reclaim_gpu_idle(device);
-    if cancelled || cancel_flag.load(Ordering::Acquire) {
-        return Ok((Vec::new(), true, peak_vram_bytes));
-    }
+    let mut warm = match cached {
+        Some(WarmRunner::Flux2(mut runner)) => {
+            if runner.active_adapters != requested_adapters {
+                let t_swap = Instant::now();
+                let lora_set = load_flux2_lora_set(lora_slots)?;
+                runner.runner.set_loras(lora_set);
+                runner.active_adapters = requested_adapters.clone();
+                tracing::info!(
+                    lora_slots = lora_slots.len(),
+                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                    "FLUX.2 hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+                );
+            }
+            *runner
+        }
+        _ => WarmFlux2Runner {
+            runner: build_flux2_runner()?,
+            active_adapters: requested_adapters.clone(),
+            vae_engine: None,
+            vae_decoder: None,
+            shared_vae: None,
+        },
+    };
 
-    let vae_engine = crate::server::build_gpu_engine(device, sidecar_path, None, false)?;
-    let vae_decoder = AutoencoderKlGpuDecoder::from_checkpoint(vae_engine, vae_source_ck)
-        .map_err(|e| Error::Config(format!("FLUX.2 VAE init: {e}")))?;
-    let (images, dec_cancelled) = decode_batch(
-        &vae_decoder,
-        denoised_latents,
-        actual_per_img_steps,
-        VaeTileConfig::for_vram(vae_decoder.vram_budget_bytes()),
-        &mut peak_vram_bytes,
-        writer,
-    )?;
-    let _ = VaeConfig::flux2();
-    if dec_cancelled {
-        return Ok((Vec::new(), true, peak_vram_bytes));
+    let run_res = (|| -> Result<(Vec<GeneratedImage>, bool, u64)> {
+        let (denoised_latents, actual_per_img_steps, cancelled) = run_denoise_batch(
+            &mut warm.runner,
+            encoded_refs.as_ref(),
+            start_latent_bf16.as_deref(),
+            &mut peak_vram_bytes,
+            writer,
+        )?;
+        // Evict DiT VMM weight pages to pinned host RAM without dropping `warm.runner`,
+        // preserving all 56 pinned host slabs, Turbo LoRA, and captured `StepGraph`s.
+        warm.runner.engine().release_ephemeral_buffers();
+        warm.runner.engine().reclaim_own_vmm_weights();
+        crate::server::reclaim_gpu_idle(device);
+        if cancelled || cancel_flag.load(Ordering::Acquire) {
+            return Ok((Vec::new(), true, peak_vram_bytes));
+        }
+
+        let vae_engine = crate::server::build_gpu_engine(device, sidecar_path, None, false)?;
+        let vae_decoder = AutoencoderKlGpuDecoder::from_checkpoint(vae_engine, vae_source_ck)
+            .map_err(|e| Error::Config(format!("FLUX.2 VAE init: {e}")))?;
+        let (images, dec_cancelled) = decode_batch(
+            &vae_decoder,
+            denoised_latents,
+            actual_per_img_steps,
+            VaeTileConfig::for_vram(vae_decoder.vram_budget_bytes()),
+            &mut peak_vram_bytes,
+            writer,
+        )?;
+        drop(vae_decoder);
+        crate::server::reclaim_gpu_idle(device);
+        let _ = VaeConfig::flux2();
+        if dec_cancelled {
+            return Ok((Vec::new(), true, peak_vram_bytes));
+        }
+        Ok((images, false, peak_vram_bytes))
+    })();
+
+    if run_res.is_ok() {
+        warm_cache.insert(warm_key, WarmRunner::Flux2(Box::new(warm)));
     }
-    Ok((images, false, peak_vram_bytes))
+    run_res
 }
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -1416,6 +1510,57 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn flux2_rtx_4090_usable_vram_enables_coresident_vae_and_preserves_warm_key() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let rtx_4090_usable = 23_058 * MIB;
+        let rtx_4090_total = 24_082 * MIB;
+
+        // Every RTX 4090 reports ~23,058 MiB usable (< 24 GiB = 24,576 MiB); lowering the
+        // threshold to 20 GiB ensures 4090 takes the co-resident warm-runner path instead of
+        // dropping all 56 pinned host slabs, Turbo LoRA, and StepGraphs on every invoke.
+        assert_eq!(FLUX2_CORESIDENT_VAE_MIN_VRAM, 20 * GIB);
+        assert!(
+            flux2_allows_coresident_vae(rtx_4090_usable),
+            "23,058 MiB RTX 4090 usable VRAM must select coresident_vae == true"
+        );
+        assert!(flux2_allows_coresident_vae(rtx_4090_total));
+        assert!(flux2_allows_coresident_vae(20 * GIB));
+        assert!(!flux2_allows_coresident_vae(20 * GIB - 1));
+        assert!(!flux2_allows_coresident_vae(16 * GIB));
+
+        // Warm cache key stays identical across invokes at 23,058 MiB usable VRAM so the warm
+        // runner is preserved in `ConstructionWarmCache`.
+        let k1 = build_flux2_warm_key(
+            0,
+            rtx_4090_usable,
+            "flux-2-dev",
+            "deadbeef",
+            "vae-fp",
+            1024,
+            1024,
+            512,
+            true,
+            &[],
+            QuantPolicy::auto(),
+        );
+        let k2 = build_flux2_warm_key(
+            0,
+            rtx_4090_usable,
+            "flux-2-dev",
+            "deadbeef",
+            "vae-fp",
+            1024,
+            1024,
+            512,
+            true,
+            &[],
+            QuantPolicy::auto(),
+        );
+        assert_eq!(k1, k2);
     }
 
     fn encode_base64_for_test(input: &[u8]) -> String {

@@ -40,6 +40,11 @@ pub struct EngineConfig {
     /// Optional `mmproj` GGUF projector path for `libmtmd` multimodal vision conditioning.
     #[serde(default)]
     pub mmproj_path: Option<PathBuf>,
+    /// When `true`, defer loading `mmproj_path` (`mtmd_context` + ViT VRAM reservation) until an
+    /// inference request actually carries visual inputs (images/videos), keeping text-only loads
+    /// free of `mmproj` VRAM overhead and warmup latency.
+    #[serde(default)]
+    pub defer_mmproj: bool,
     /// Optional 1-based transformer layer cap applied at model load time (prunes trailing
     /// `blk.{i}.*` weights with `i >= max_layer` so they are never loaded or evaluated).
     #[serde(default)]
@@ -61,6 +66,7 @@ impl Default for EngineConfig {
             n_threads: 0,
             flash_attn: LlamaFlashAttnType::Auto,
             mmproj_path: None,
+            defer_mmproj: false,
             max_layer: None,
             skip_lm_head: false,
         }
@@ -186,6 +192,30 @@ pub fn estimate_kv_cache_bytes(plan: &crate::loader::GgufMetadataPlan, n_ctx: u3
         .saturating_mul(2);
     // Add 128 MiB minimum floor for recurrent/state/attention metadata buffers.
     raw.max(128 * 1024 * 1024)
+}
+
+/// Extra GPU VRAM headroom (`1 GiB`) required above `estimate_mmproj_vram_bytes` before lazily
+/// attaching `mmproj` on GPU, ensuring deferred multimodal init never drains a tightly packed GPU
+/// below `~1 GiB` and OOMs `eval_chunks` / `ensure_n_ctx`.
+pub const MMPROJ_GPU_SAFETY_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Decide whether `load_mmproj` should attempt GPU initialization given `use_gpu`, estimated
+/// `mmproj_vram_bytes`, and live available VRAM (`free.min(cap)` from `AllocatorBridge`).
+#[inline]
+pub fn should_init_mmproj_on_gpu(
+    use_gpu: bool,
+    mmproj_vram_bytes: u64,
+    available_vram_bytes: Option<u64>,
+) -> bool {
+    if !use_gpu {
+        return false;
+    }
+    match available_vram_bytes {
+        Some(avail) => {
+            avail >= mmproj_vram_bytes.saturating_add(MMPROJ_GPU_SAFETY_HEADROOM_BYTES)
+        }
+        None => true,
+    }
 }
 
 /// Estimate VRAM footprint reserved for an optional `libmtmd` vision projector (`mmproj` GGUF).
@@ -386,6 +416,22 @@ pub fn initial_available_vram_bytes(
         .map(|(free, cap)| free.min(cap))
 }
 
+/// Returns `true` when `llama_model_params::no_host` should be enabled to skip `llama.cpp`'s
+/// `cudaMallocHost` page-pinning on CPU-offloaded tensors.
+///
+/// Enabled for:
+/// - Qwen4 / Gemma4 CPU-resident PLE tables (`place_ple_on_cpu == true`), AND
+/// - Warm reloads from `PinnedModelWeights` (`from_pinned_weights == true`), whose weights are
+///   already staged in our own page-locked host cache (avoiding `5.5–6.0 s` of NVIDIA driver
+///   `cudaMallocHost` page-pinning on every partial-offload warm reload).
+#[inline]
+pub fn should_disable_llama_host_pinning(
+    place_ple_on_cpu: bool,
+    from_pinned_weights: bool,
+) -> bool {
+    place_ple_on_cpu || from_pinned_weights
+}
+
 /// Shared VRAM-aware `n_gpu_layers` budget and OOM step-down schedule used identically by
 /// `LlamaEngine::load_from_checkpoint_with_cache` and `LlamaEngine::load_from_gguf_file_with_plan`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -404,7 +450,11 @@ impl GpuLayerBudget {
         config: &EngineConfig,
         initial_avail_vram: Option<u64>,
     ) -> Self {
-        let mmproj_vram_bytes = estimate_mmproj_vram_bytes(config.mmproj_path.as_deref());
+        let mmproj_vram_bytes = if config.defer_mmproj {
+            0
+        } else {
+            estimate_mmproj_vram_bytes(config.mmproj_path.as_deref())
+        };
         let ple_cpu_bytes = ple_cpu_resident_bytes(plan);
         let place_ple_on_cpu =
             should_place_ple_on_cpu(plan, config, initial_avail_vram, mmproj_vram_bytes);
@@ -3137,6 +3187,7 @@ pub mod live {
         vocab: *const ffi::LlamaVocab,
         mtmd: Option<MtmdVisionContext>,
         loaded_mmproj_path: Option<PathBuf>,
+        pending_mmproj_path: Option<PathBuf>,
         // Arc-backed slot whose stable pointer (`Arc::as_ptr`) is passed to
         // `llama_context_params::cb_eval_user_data` (avoids `Box`/`Unique` aliasing UB on move).
         // Dropped strictly AFTER `llama_free(self.ctx)`.
@@ -3302,7 +3353,7 @@ pub mod live {
                     pinned_builder.as_deref_mut(),
                 );
                 let owned_mparams =
-                    OwnedModelParams::new(&attempt_cfg, budget.place_ple_on_cpu, false);
+                    OwnedModelParams::new(&attempt_cfg, budget.place_ple_on_cpu, false, false);
                 let mparams = owned_mparams.as_raw();
 
                 // SAFETY: `gguf.gguf` is a valid in-memory `gguf_context`, `fill_tensor_data` is an
@@ -3463,7 +3514,7 @@ pub mod live {
                 let gguf = loader::live::build_gguf_context(plan)?;
                 let mut fill_ctx = loader::live::PinnedFillContext::new(pinned_weights);
                 let owned_mparams =
-                    OwnedModelParams::new(&attempt_cfg, budget.place_ple_on_cpu, false);
+                    OwnedModelParams::new(&attempt_cfg, budget.place_ple_on_cpu, false, true);
                 let mparams = owned_mparams.as_raw();
 
                 // SAFETY: `gguf.gguf` is a valid in-memory `gguf_context`,
@@ -3628,7 +3679,7 @@ pub mod live {
                 attempt_cfg.n_gpu_layers = attempt_ngl;
 
                 let owned_mparams =
-                    OwnedModelParams::new(&attempt_cfg, budget.place_ple_on_cpu, true);
+                    OwnedModelParams::new(&attempt_cfg, budget.place_ple_on_cpu, true, false);
                 let mparams = owned_mparams.as_raw();
                 let t_model = Instant::now();
 
@@ -3751,7 +3802,7 @@ pub mod live {
             let cpath = CString::new(path_str).map_err(|_| {
                 EngineError::ModelLoad(format!("GGUF path contains NUL: {path_str}"))
             })?;
-            let owned_mparams = OwnedModelParams::new(config, false, true);
+            let owned_mparams = OwnedModelParams::new(config, false, true, false);
             let mparams = owned_mparams.as_raw();
             let t_model = Instant::now();
 
@@ -3852,6 +3903,7 @@ pub mod live {
                 vocab,
                 mtmd: None,
                 loaded_mmproj_path: None,
+                pending_mmproj_path: None,
                 capture_slot: Some(capture_slot),
                 n_ctx,
                 n_batch,
@@ -3871,7 +3923,11 @@ pub mod live {
             };
 
             if let Some(mmproj) = &config.mmproj_path {
-                engine.load_mmproj(mmproj)?;
+                if config.defer_mmproj {
+                    engine.pending_mmproj_path = Some(mmproj.clone());
+                } else {
+                    engine.load_mmproj(mmproj)?;
+                }
             }
 
             Ok(engine)
@@ -4038,6 +4094,21 @@ pub mod live {
             )))
         }
 
+        /// Lazily attach any deferred `mmproj` projector configured with `defer_mmproj = true`.
+        pub fn ensure_mmproj_loaded(&mut self) -> Result<(), EngineError> {
+            if self.mtmd.is_some() {
+                return Ok(());
+            }
+            if let Some(path) = self.pending_mmproj_path.clone() {
+                tracing::info!(
+                    path = %path.display(),
+                    "lazily attaching deferred mmproj vision projector for multimodal request"
+                );
+                self.load_mmproj(&path)?;
+            }
+            Ok(())
+        }
+
         /// Load (or reload) a trusted `libmtmd` vision projector (`mmproj` GGUF) bound to this model.
         ///
         /// Caches the canonical path to skip redundant reloads, and initializes the replacement
@@ -4050,19 +4121,37 @@ pub mod live {
             {
                 return Ok(());
             }
+            if let Some(ref alloc) = self._allocator {
+                let _ = alloc.reclaim_idle(self.device);
+            }
+            let avail_vram = self
+                ._allocator
+                .as_ref()
+                .and_then(|alloc| alloc.device_vram_room(self.device))
+                .map(|(free, cap)| free.min(cap));
+            let mmproj_vram = super::estimate_mmproj_vram_bytes(Some(&canonical));
+            let try_gpu = super::should_init_mmproj_on_gpu(self.use_gpu, mmproj_vram, avail_vram);
+            if self.use_gpu && !try_gpu {
+                tracing::info!(
+                    path = %canonical.display(),
+                    avail_vram_mib = avail_vram.unwrap_or(0) / (1024 * 1024),
+                    needed_mib = mmproj_vram.saturating_add(super::MMPROJ_GPU_SAFETY_HEADROOM_BYTES) / (1024 * 1024),
+                    "skipping mmproj GPU init due to tight live VRAM; initializing vision projector directly on CPU"
+                );
+            }
             // SAFETY: `self.model` is valid and `self.mtmd` is always dropped before `self.model`.
             let owned = match unsafe {
                 ffi::mtmd_bridge::OwnedMtmdContext::init_from_file(
                     &canonical,
                     self.model,
-                    self.use_gpu,
+                    try_gpu,
                     self.n_threads,
                     self.flash_attn,
                     Some(DEFAULT_MEDIA_MARKER),
                 )
             } {
                 Ok(ctx) => ctx,
-                Err(gpu_err) if self.use_gpu && ffi::mtmd_bridge::is_linked() => {
+                Err(gpu_err) if try_gpu && ffi::mtmd_bridge::is_linked() => {
                     tracing::warn!(
                         path = %canonical.display(),
                         error = %gpu_err,
@@ -4092,6 +4181,7 @@ pub mod live {
             // Swap only after the new projector initializes cleanly.
             self.mtmd = Some(MtmdVisionContext::from_owned(owned));
             self.loaded_mmproj_path = Some(canonical);
+            self.pending_mmproj_path = None;
             Ok(())
         }
 
@@ -4313,6 +4403,7 @@ pub mod live {
                     mm.build_prompt_and_bitmaps(&req.prompt, &default_marker)?;
 
                 if !bitmaps.is_empty() {
+                    self.ensure_mmproj_loaded()?;
                     let add_special = plan.as_ref().is_none_or(|p| p.add_special_tokens);
                     let parse_special = plan.as_ref().is_none_or(|p| p.parse_special);
                     let chunks = {
@@ -4770,6 +4861,7 @@ pub mod live {
                                     .into(),
                             ));
                         }
+                        self.ensure_mmproj_loaded()?;
                         let vision_start_id = self.single_special_token(VISION_START_TOKEN);
                         let vision_end_id = self.single_special_token(VISION_END_TOKEN);
                         let image_pad_id = spec
@@ -5062,13 +5154,18 @@ pub mod live {
 
     /// Owns `llama_model_params` alongside any `tensor_buft_overrides` array so pointers passed to
     /// `llama_model_init_from_user` / `llama_model_load_from_file` stay valid for the entire load.
-    struct OwnedModelParams {
+    pub(super) struct OwnedModelParams {
         params: ffi::LlamaModelParams,
         overrides: Vec<ffi::LlamaModelTensorBuftOverride>,
     }
 
     impl OwnedModelParams {
-        fn new(config: &EngineConfig, place_ple_on_cpu: bool, is_mmap_file: bool) -> Self {
+        pub(super) fn new(
+            config: &EngineConfig,
+            place_ple_on_cpu: bool,
+            is_mmap_file: bool,
+            from_pinned_weights: bool,
+        ) -> Self {
             // SAFETY: Always initialize from `llama_model_default_params()` to preserve ABI defaults.
             let mut params = unsafe { ffi::llama_model_default_params() };
             params.n_gpu_layers = config.n_gpu_layers;
@@ -5076,6 +5173,9 @@ pub mod live {
             params.main_gpu = config.main_gpu;
             if is_mmap_file {
                 params.load_mode = ffi::LlamaLoadMode::Mmap.to_raw();
+            }
+            if super::should_disable_llama_host_pinning(place_ple_on_cpu, from_pinned_weights) {
+                params.no_host = true;
             }
 
             let mut overrides = Vec::new();
@@ -5088,7 +5188,6 @@ pub mod live {
                 } else {
                     ffi::LlamaLazyMode::Off.to_raw()
                 };
-                params.no_host = true;
                 // SAFETY: `ggml_backend_cpu_buffer_type()` returns the global static CPU buffer type.
                 let cpu_buft = unsafe { ffi::ggml_backend_cpu_buffer_type() };
                 overrides.push(ffi::LlamaModelTensorBuftOverride {
@@ -5104,7 +5203,7 @@ pub mod live {
             Self { params, overrides }
         }
 
-        fn as_raw(&self) -> ffi::LlamaModelParams {
+        pub(super) fn as_raw(&self) -> ffi::LlamaModelParams {
             let mut params = self.params;
             params.tensor_buft_overrides = if self.overrides.is_empty() {
                 std::ptr::null()
@@ -6875,5 +6974,107 @@ mod tests {
         let plan_qwen3 = synthetic_layer_plan("qwen3", 32, 280 * mib, 768 * mib, 8, 128);
         assert_eq!(ple_cpu_resident_bytes(&plan_qwen3), 0);
         assert!(!should_place_ple_on_cpu(&plan_qwen3, &cfg, Some(23 * gib), 0));
+    }
+
+    #[test]
+    fn pinned_weight_reload_sets_no_host_while_preserving_ple_policy() {
+        // Warm reload from `PinnedModelWeights` MUST enable `no_host = true` even when PLE CPU
+        // placement is off, skipping `cudaMallocHost` page-pinning on CPU-offloaded layers.
+        assert!(should_disable_llama_host_pinning(false, true));
+        // Qwen4 PLE CPU placement still enables `no_host = true` on non-pinned loads.
+        assert!(should_disable_llama_host_pinning(true, false));
+        assert!(should_disable_llama_host_pinning(true, true));
+        // Regular non-PLE cold/mmap loads keep default `no_host = false`.
+        assert!(!should_disable_llama_host_pinning(false, false));
+
+        #[cfg(feature = "llama")]
+        {
+            let cfg = EngineConfig::default();
+            let pinned_params = live::OwnedModelParams::new(&cfg, false, false, true);
+            assert!(
+                pinned_params.as_raw().no_host,
+                "load_from_pinned_weights must set params.no_host = true"
+            );
+            assert!(
+                pinned_params.as_raw().tensor_buft_overrides.is_null(),
+                "non-PLE pinned load must not attach PLE CPU overrides"
+            );
+
+            let ple_params = live::OwnedModelParams::new(&cfg, true, false, false);
+            assert!(ple_params.as_raw().no_host);
+            assert!(!ple_params.as_raw().tensor_buft_overrides.is_null());
+
+            let cold_params = live::OwnedModelParams::new(&cfg, false, false, false);
+            assert!(!cold_params.as_raw().no_host);
+        }
+    }
+
+    #[test]
+    fn deferred_mmproj_zeroes_vram_budget_lifting_4090_and_5090_gpu_layers() {
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+        // 50-layer Qwen3-VL-32B style plan (~25.5 GiB weights) + 1.14 GiB mmproj (~1.55 GiB VRAM).
+        let plan_50 = synthetic_layer_plan("qwen3vl", 50, 490 * mib, 1536 * mib, 8, 128);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mmproj_path = dir.path().join("qwen3vl_mmproj.gguf");
+        let mmproj_file = fs::File::create(&mmproj_path).expect("create mmproj");
+        mmproj_file.set_len(1168 * mib).expect("set len");
+
+        let cfg_eager = EngineConfig {
+            n_gpu_layers: -1,
+            n_ctx: 4096,
+            mmproj_path: Some(mmproj_path.clone()),
+            defer_mmproj: false,
+            ..Default::default()
+        };
+        let cfg_deferred = EngineConfig {
+            defer_mmproj: true,
+            ..cfg_eager.clone()
+        };
+
+        // RTX 4090 (~23 GiB usable): deferring mmproj zeroes mmproj_vram_bytes and lifts GPU layers.
+        let eager_4090 = GpuLayerBudget::from_plan(&plan_50, &cfg_eager, Some(23 * gib));
+        let deferred_4090 = GpuLayerBudget::from_plan(&plan_50, &cfg_deferred, Some(23 * gib));
+        assert!(eager_4090.mmproj_vram_bytes > 1400 * mib);
+        assert_eq!(deferred_4090.mmproj_vram_bytes, 0);
+        assert!(
+            deferred_4090.planned_ngl > eager_4090.planned_ngl,
+            "deferring mmproj on 4090 must lift offloaded GPU layers ({} vs {})",
+            deferred_4090.planned_ngl,
+            eager_4090.planned_ngl
+        );
+
+        // RTX 5090 (28.5 GiB free): eager mmproj spills to partial offload while deferred fits all 50/50 (-1).
+        let eager_5090 = GpuLayerBudget::from_plan(&plan_50, &cfg_eager, Some(28 * gib + 512 * mib));
+        let deferred_5090 =
+            GpuLayerBudget::from_plan(&plan_50, &cfg_deferred, Some(28 * gib + 512 * mib));
+        assert!(
+            eager_5090.planned_ngl >= 0,
+            "eager mmproj should exceed 28.5 GiB headroom and trigger partial offload"
+        );
+        assert_eq!(
+            deferred_5090.planned_ngl, -1,
+            "deferred mmproj must fit all 50/50 layers on 32 GB RTX 5090"
+        );
+    }
+
+    #[test]
+    fn mmproj_gpu_headroom_check_routes_tight_vram_directly_to_cpu() {
+        let mib = 1024u64 * 1024;
+        let gib = 1024 * mib;
+        let mmproj_vram = 1588 * mib; // ~1.55 GiB (1.14 GiB file * 1.25 + 128 MiB)
+        let needed_with_safety = mmproj_vram + MMPROJ_GPU_SAFETY_HEADROOM_BYTES; // ~2.55 GiB
+
+        // CPU engine always uses CPU.
+        assert!(!should_init_mmproj_on_gpu(false, mmproj_vram, Some(24 * gib)));
+        // Unknown VRAM falls back to trying GPU (preserving retry fallback).
+        assert!(should_init_mmproj_on_gpu(true, mmproj_vram, None));
+        // Tight VRAM after deferred text-only load (e.g. 1.8 GiB free < 2.55 GiB): route directly to CPU!
+        assert!(!should_init_mmproj_on_gpu(true, mmproj_vram, Some(1800 * mib)));
+        assert!(!should_init_mmproj_on_gpu(true, mmproj_vram, Some(needed_with_safety - 1)));
+        // Healthy VRAM headroom (>= mmproj + 1 GiB): initialize on GPU!
+        assert!(should_init_mmproj_on_gpu(true, mmproj_vram, Some(needed_with_safety)));
+        assert!(should_init_mmproj_on_gpu(true, mmproj_vram, Some(5 * gib)));
     }
 }
