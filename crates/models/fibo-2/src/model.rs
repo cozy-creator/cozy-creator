@@ -223,28 +223,39 @@ impl Fibo2TimestepEmbedder {
 }
 
 /// SwiGLU feed-forward block (`w2(silu(w1(x)) * w3(x))`, no bias).
+///
+/// Stacks `[w3; w1]` (`[up | gate]` order, `gate_first = false`) via load-time row concatenation
+/// so a single fused GEMM + native `CozyInt8Prologue::ACT_SWIGLU` executes with zero intermediate
+/// SwiGLU buffer on quantized lanes.
 #[derive(Debug, Clone)]
 pub struct Fibo2FeedForward {
-    pub w1: Linear,
+    /// Load-time row-concatenated `[w3; w1]` (`[up | gate]`, `[2 * hidden_dim, dim]`).
+    pub w3_w1: Linear,
     pub w2: Linear,
-    pub w3: Linear,
 }
 
 impl Fibo2FeedForward {
     fn load(loader: &WeightLoader, dim: usize, hidden_dim: usize) -> Result<Self> {
         Ok(Self {
-            w1: loader.linear("w1", dim, hidden_dim)?,
+            w3_w1: loader.linear_concat_rows(&[("w3", hidden_dim), ("w1", hidden_dim)], dim)?,
             w2: loader.linear("w2", hidden_dim, dim)?,
-            w3: loader.linear("w3", dim, hidden_dim)?,
         })
     }
 
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let prep = Linear::prepare_int8_input(ctx, x, &[&self.w1, &self.w3])?;
-        let x1 = self.w1.forward_prepared(ctx, &prep)?;
-        let x3 = self.w3.forward_prepared(ctx, &prep)?;
-        self.w2.forward_swiglu_split(ctx, &x1, &x3)
+        let up_gate = self.w3_w1.forward(ctx, x)?;
+        self.w2.forward_with_swiglu_prologue(ctx, &up_gate, false)
     }
+}
+
+/// Fused QKV (self-attention) or separate-Q + fused-KV (cross-attention) linear projections.
+#[derive(Debug, Clone)]
+pub enum Fibo2AttentionProj {
+    /// Self-attention with load-time row-concatenated `[to_q; to_k; to_v]` (`[3 * inner, dim]`).
+    FusedQkv { to_qkv: Linear },
+    /// Cross-attention with separate `to_q` (`[inner, query_dim]`) and load-time row-concatenated
+    /// `[to_k; to_v]` (`[2 * inner, kv_dim]`).
+    CrossSeparateQ { to_q: Linear, to_kv: Linear },
 }
 
 /// Multi-head self-attention or cross-attention with per-head Q/K RMSNorm and optional 3D RoPE.
@@ -252,16 +263,37 @@ impl Fibo2FeedForward {
 pub struct Fibo2Attention {
     pub heads: usize,
     pub head_dim: usize,
-    pub to_q: Linear,
-    pub to_k: Linear,
-    pub to_v: Linear,
+    pub proj: Fibo2AttentionProj,
     pub to_out: Linear,
     pub norm_q: RMSNorm,
     pub norm_k: RMSNorm,
 }
 
 impl Fibo2Attention {
-    fn load(
+    fn load_self(
+        loader: &WeightLoader,
+        query_dim: usize,
+        heads: usize,
+        head_dim: usize,
+        eps: f32,
+    ) -> Result<Self> {
+        let inner = heads * head_dim;
+        Ok(Self {
+            heads,
+            head_dim,
+            proj: Fibo2AttentionProj::FusedQkv {
+                to_qkv: loader.linear_concat_rows(
+                    &[("to_q", inner), ("to_k", inner), ("to_v", inner)],
+                    query_dim,
+                )?,
+            },
+            to_out: loader.pp("to_out").linear("0", inner, query_dim)?,
+            norm_q: loader.rms_norm("norm_q", head_dim, eps)?,
+            norm_k: loader.rms_norm("norm_k", head_dim, eps)?,
+        })
+    }
+
+    fn load_cross(
         loader: &WeightLoader,
         query_dim: usize,
         heads: usize,
@@ -273,9 +305,10 @@ impl Fibo2Attention {
         Ok(Self {
             heads,
             head_dim,
-            to_q: loader.linear("to_q", query_dim, inner)?,
-            to_k: loader.linear("to_k", kv_dim, inner)?,
-            to_v: loader.linear("to_v", kv_dim, inner)?,
+            proj: Fibo2AttentionProj::CrossSeparateQ {
+                to_q: loader.linear("to_q", query_dim, inner)?,
+                to_kv: loader.linear_concat_rows(&[("to_k", inner), ("to_v", inner)], kv_dim)?,
+            },
             to_out: loader.pp("to_out").linear("0", inner, query_dim)?,
             norm_q: loader.rms_norm("norm_q", head_dim, eps)?,
             norm_k: loader.rms_norm("norm_k", head_dim, eps)?,
@@ -297,33 +330,36 @@ impl Fibo2Attention {
         let kv_src = encoder_hidden.unwrap_or(hidden);
         let sk = kv_src.dim(1)?;
 
-        let (mut q, mut k, v) = if encoder_hidden.is_none() {
-            let prep =
-                Linear::prepare_int8_input(ctx, hidden, &[&self.to_q, &self.to_k, &self.to_v])?;
-            (
-                self.to_q
-                    .forward_prepared(ctx, &prep)?
-                    .view([b, sq, self.heads, self.head_dim])?,
-                self.to_k
-                    .forward_prepared(ctx, &prep)?
-                    .view([b, sk, self.heads, self.head_dim])?,
-                self.to_v
-                    .forward_prepared(ctx, &prep)?
-                    .view([b, sk, self.heads, self.head_dim])?,
-            )
-        } else {
-            let prep_kv = Linear::prepare_int8_input(ctx, kv_src, &[&self.to_k, &self.to_v])?;
-            (
-                self.to_q
+        let (mut q, mut k, v) = match (&self.proj, encoder_hidden) {
+            (Fibo2AttentionProj::FusedQkv { to_qkv }, None) => {
+                let qkv = to_qkv
                     .forward(ctx, hidden)?
-                    .view([b, sq, self.heads, self.head_dim])?,
-                self.to_k
-                    .forward_prepared(ctx, &prep_kv)?
-                    .view([b, sk, self.heads, self.head_dim])?,
-                self.to_v
-                    .forward_prepared(ctx, &prep_kv)?
-                    .view([b, sk, self.heads, self.head_dim])?,
-            )
+                    .view([b, sq, 3, self.heads, self.head_dim])?;
+                (
+                    qkv.narrow(2, 0, 1)?.squeeze(2)?,
+                    qkv.narrow(2, 1, 1)?.squeeze(2)?,
+                    qkv.narrow(2, 2, 1)?.squeeze(2)?,
+                )
+            }
+            (Fibo2AttentionProj::CrossSeparateQ { to_q, to_kv }, _) => {
+                let q_t = to_q
+                    .forward(ctx, hidden)?
+                    .view([b, sq, self.heads, self.head_dim])?;
+                let kv = to_kv
+                    .forward(ctx, kv_src)?
+                    .view([b, sk, 2, self.heads, self.head_dim])?;
+                (
+                    q_t,
+                    kv.narrow(2, 0, 1)?.squeeze(2)?,
+                    kv.narrow(2, 1, 1)?.squeeze(2)?,
+                )
+            }
+            (Fibo2AttentionProj::FusedQkv { .. }, Some(_)) => {
+                return Err(Error::Config(
+                    "Fibo2Attention::FusedQkv cannot be invoked with external encoder_hidden"
+                        .into(),
+                ));
+            }
         };
 
         if let Some(table) = rope {
@@ -361,7 +397,7 @@ impl Fibo2PerceiverLayer {
         let hd = cfg.head_dim();
         Ok(Self {
             cross_attn_norm: loader.rms_norm("cross_attn_norm", d, cfg.norm_eps)?,
-            cross_attention: Fibo2Attention::load(
+            cross_attention: Fibo2Attention::load_cross(
                 &loader.pp("cross_attention"),
                 d,
                 cfg.n_heads,
@@ -370,12 +406,11 @@ impl Fibo2PerceiverLayer {
                 cfg.norm_eps,
             )?,
             self_attn_norm: loader.rms_norm("self_attn_norm", d, cfg.norm_eps)?,
-            self_attention: Fibo2Attention::load(
+            self_attention: Fibo2Attention::load_self(
                 &loader.pp("self_attention"),
                 d,
                 cfg.n_heads,
                 hd,
-                d,
                 cfg.norm_eps,
             )?,
             ffn_norm: loader.rms_norm("ffn_norm", d, cfg.norm_eps)?,
@@ -495,7 +530,7 @@ impl Fibo2CrossInjection {
         let hd = cfg.head_dim();
         Ok(Self {
             cross_attn_norm1: loader.rms_norm("cross_attn_norm1", d, cfg.norm_eps)?,
-            cross_attention: Fibo2Attention::load(
+            cross_attention: Fibo2Attention::load_cross(
                 &loader.pp("cross_attention"),
                 d,
                 cfg.n_heads,
@@ -545,9 +580,8 @@ fn rms_norm_modulated_slices(
                 for bi in 0..b {
                     let xb = x.narrow(0, bi, 1)?;
                     let sb = scale_noisy.narrow(0, bi, 1)?;
-                    let nb = norm.forward_adaln(ctx, &xb, zero_shift, &sb)?;
                     let mut ob = out.narrow(0, bi, 1)?;
-                    nn::copy_into(ctx, &nb, &mut ob)?;
+                    norm.forward_adaln_into(ctx, &xb, zero_shift, &sb, &mut ob)?;
                 }
                 Ok(out)
             }
@@ -570,23 +604,20 @@ fn rms_norm_modulated_slices(
                 let mut off = 0usize;
                 if prefix_clean > 0 {
                     let seg = xb.slice(0, off..off + prefix_clean)?;
-                    let m = norm.forward_adaln(ctx, &seg, zero_shift, &sc)?;
                     let mut dst = ob.slice(0, off..off + prefix_clean)?;
-                    nn::copy_into(ctx, &m, &mut dst)?;
+                    norm.forward_adaln_into(ctx, &seg, zero_shift, &sc, &mut dst)?;
                     off += prefix_clean;
                 }
                 if noisy_len > 0 {
                     let seg = xb.slice(0, off..off + noisy_len)?;
-                    let m = norm.forward_adaln(ctx, &seg, zero_shift, &sn)?;
                     let mut dst = ob.slice(0, off..off + noisy_len)?;
-                    nn::copy_into(ctx, &m, &mut dst)?;
+                    norm.forward_adaln_into(ctx, &seg, zero_shift, &sn, &mut dst)?;
                     off += noisy_len;
                 }
                 if suffix_clean > 0 {
                     let seg = xb.slice(0, off..off + suffix_clean)?;
-                    let m = norm.forward_adaln(ctx, &seg, zero_shift, &sc)?;
                     let mut dst = ob.slice(0, off..off + suffix_clean)?;
-                    nn::copy_into(ctx, &m, &mut dst)?;
+                    norm.forward_adaln_into(ctx, &seg, zero_shift, &sc, &mut dst)?;
                 }
             }
             Ok(out)
@@ -682,7 +713,25 @@ fn gate_residual_tanh_slices(
 }
 
 /// Split a `[B, 4*D]` modulation tensor into four contiguous `[B, D]` chunks.
+///
+/// When `B == 1` and `mod_t` is contiguous, each `narrow(1, i * D, D)` view is already
+/// contiguous (`strides = [4*D, 1]` with leading `dim == 1`), skipping all 4 D2D copies.
 fn split_4_mod(ctx: &StepCtx, mod_t: &Tensor) -> Result<[Tensor; 4]> {
+    if mod_t.ndim() == 2 && mod_t.dim(0)? == 1 && mod_t.is_contiguous() {
+        let d4 = mod_t.dim(1)?;
+        if !d4.is_multiple_of(4) {
+            return Err(Error::Config(format!(
+                "expected 4*D AdaLN modulation width, got {d4}"
+            )));
+        }
+        let d = d4 / 4;
+        return Ok([
+            mod_t.narrow(1, 0, d)?,
+            mod_t.narrow(1, d, d)?,
+            mod_t.narrow(1, 2 * d, d)?,
+            mod_t.narrow(1, 3 * d, d)?,
+        ]);
+    }
     let chunks = mod_t.chunk(4, -1)?;
     if chunks.len() != 4 {
         return Err(Error::Config(format!(
@@ -721,7 +770,7 @@ impl Fibo2TransformerBlock {
                 .linear_bias_no_quant("0", cfg.adaln_embed_dim, 4 * d)?;
         let attention_norm1 = loader.rms_norm("attention_norm1", d, cfg.norm_eps)?;
         let attention =
-            Fibo2Attention::load(&loader.pp("attention"), d, cfg.n_heads, hd, d, cfg.norm_eps)?;
+            Fibo2Attention::load_self(&loader.pp("attention"), d, cfg.n_heads, hd, cfg.norm_eps)?;
         let attention_norm2 = loader.rms_norm("attention_norm2", d, cfg.norm_eps)?;
         let cross_injection = if has_injection {
             Some(Fibo2CrossInjection::load(loader, cfg)?)
@@ -898,9 +947,9 @@ impl Fibo2FinalLayer {
             for bi in 0..b {
                 let xb = x_image.narrow(0, bi, 1)?;
                 let sb = scale.narrow(0, bi, 1)?;
-                let nb = self.norm_final.forward_adaln_opt(ctx, &xb, None, &sb)?;
                 let mut ob = out.narrow(0, bi, 1)?;
-                nn::copy_into(ctx, &nb, &mut ob)?;
+                self.norm_final
+                    .forward_adaln_opt_into(ctx, &xb, None, &sb, &mut ob)?;
             }
             out
         };

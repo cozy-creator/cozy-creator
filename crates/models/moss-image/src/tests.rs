@@ -706,9 +706,13 @@ fn ref_kv_cache_at_t0_matches_fresh_joint_attention_across_steps() {
             ctx.scope(|s| {
                 // Ref branch at t = 0
                 let nr = block.norm1.forward_adaln(s, &h_ref, &m0[0], &m0[1])?;
-                let mut qr = block.proj_q.forward(s, &nr)?.view([1, ref_tokens, h, hd])?;
-                let mut kr = block.proj_k.forward(s, &nr)?.view([1, ref_tokens, h, hd])?;
-                let vr = block.proj_v.forward(s, &nr)?.view([1, ref_tokens, h, hd])?;
+                let qkvr = block
+                    .proj_qkv
+                    .forward(s, &nr)?
+                    .view([1, ref_tokens, 3, h, hd])?;
+                let mut qr = qkvr.narrow(2, 0, 1)?.squeeze(2)?;
+                let mut kr = qkvr.narrow(2, 1, 1)?.squeeze(2)?;
+                let vr = qkvr.narrow(2, 2, 1)?.squeeze(2)?;
                 rope_ref.apply_qk_in_place(
                     s,
                     &mut qr,
@@ -731,9 +735,13 @@ fn ref_kv_cache_at_t0_matches_fresh_joint_attention_across_steps() {
 
                 // Active branch at t attending jointly over `[k_ref, k_act]` and `[v_ref, v_act]`
                 let na = block.norm1.forward_adaln(s, &h_act, &mt[0], &mt[1])?;
-                let mut qa = block.proj_q.forward(s, &na)?.view([1, s_act, h, hd])?;
-                let mut ka = block.proj_k.forward(s, &na)?.view([1, s_act, h, hd])?;
-                let va = block.proj_v.forward(s, &na)?.view([1, s_act, h, hd])?;
+                let qkva = block
+                    .proj_qkv
+                    .forward(s, &na)?
+                    .view([1, s_act, 3, h, hd])?;
+                let mut qa = qkva.narrow(2, 0, 1)?.squeeze(2)?;
+                let mut ka = qkva.narrow(2, 1, 1)?.squeeze(2)?;
+                let va = qkva.narrow(2, 2, 1)?.squeeze(2)?;
                 rope_active.apply_qk_in_place(
                     s,
                     &mut qa,
@@ -2217,19 +2225,19 @@ fn chinoll_moss_image_edit_model_component_loads_matches_all_dit_projections_and
     for block_idx in 0..dit.blocks.len() {
         let block = dit.blocks.get(block_idx).unwrap();
         for lin in [
-            &block.proj_q,
-            &block.proj_k,
-            &block.proj_v,
+            &block.proj_qkv,
             &block.proj_o,
             &block.ffn_up_gate,
             &block.ffn_down,
         ] {
-            let delta = adapter.get(lin.name()).unwrap_or_else(|| {
-                panic!("missing LoRA delta for MossDiTBlock linear {:?}", lin.name())
-            });
-            assert_eq!(delta.in_features, lin.in_features);
-            assert_eq!(delta.out_features, lin.out_features);
-            matched += 1;
+            for (target_name, target_out) in lin.lora_targets() {
+                let delta = adapter.get(target_name).unwrap_or_else(|| {
+                    panic!("missing LoRA delta for MossDiTBlock linear {target_name:?}")
+                });
+                assert_eq!(delta.in_features, lin.in_features);
+                assert_eq!(delta.out_features, target_out);
+                matched += 1;
+            }
         }
     }
     assert_eq!(matched, cfg.num_layers * 6);
@@ -2347,6 +2355,16 @@ fn moss_dit_block_forward_cfg_batched_shared_qkv_matches_single_stream_forward()
         let ref_cond = ctx.to_host_f32(&h_cond).unwrap();
         let ref_uncond = ctx.to_host_f32(&h_uncond).unwrap();
 
+        let packed_cos = nn::cat(&ctx, &[rope_cond.cos(), rope_uncond.cos()], 0).unwrap();
+        let packed_sin = nn::cat(&ctx, &[rope_cond.sin(), rope_uncond.sin()], 0).unwrap();
+        let rope_cfg_packed = strassen::nn::RopeTable::from_cos_sin(
+            packed_cos,
+            packed_sin,
+            rope_cond.rotary_dim(),
+            rope_cond.layout(),
+        )
+        .unwrap();
+
         let mut packed_bytes = Vec::with_capacity(cond_bytes.len() + uncond_bytes.len());
         packed_bytes.extend_from_slice(&cond_bytes);
         packed_bytes.extend_from_slice(&uncond_bytes);
@@ -2362,6 +2380,7 @@ fn moss_dit_block_forward_cfg_batched_shared_qkv_matches_single_stream_forward()
                 &modulation,
                 &rope_cond,
                 &rope_uncond,
+                Some(&rope_cfg_packed),
                 same_seq_and_rope,
                 None,
                 0,
@@ -2387,4 +2406,170 @@ fn moss_dit_block_forward_cfg_batched_shared_qkv_matches_single_stream_forward()
             "forward_cfg_batched (same_seq={same_seq_and_rope}) diverged from single-stream forward: max_diff_c={max_diff_c}, max_diff_u={max_diff_u}"
         );
     }
+}
+
+#[test]
+fn moss_fused_qkv_rope_cfg_packed_and_lora_match_unfused_reference_and_manifest() {
+    use strassen::v1::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+
+    // 1. Canonical 463-tensor MOSS-Image manifest count and key bijection preserved.
+    let full_loader = WeightLoader::manifest();
+    let full = MOSSImageTransformer::load(MossImageConfig::production(), &full_loader).unwrap();
+    assert_eq!(
+        full.manifest.weights.len(),
+        463,
+        "fused MOSS-Image loader must preserve exact 463-tensor manifest count"
+    );
+    assert!(
+        full.manifest
+            .weights
+            .iter()
+            .all(|w| !w.key.contains("__concat__")),
+        "manifest must never expose synthetic concat keys"
+    );
+
+    // 2. Verify fused `proj_qkv` + precomputed `MossStepState::rope_cfg_packed` (s_cond != s_uncond)
+    //    with active runtime LoRAs on `layers.0.proj.{q,k,v}` matches an explicit unfused reference!
+    let cfg = tiny_config(vec![]);
+    let d = cfg.dim;
+    let (h, hd) = (cfg.num_heads, cfg.head_dim);
+    let engine = Engine::cpu(SmArch::Sm120);
+    let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 307);
+    let dit = MOSSImageTransformer::load(cfg.clone(), &loader).unwrap();
+    let block = dit.blocks.get(0).unwrap();
+
+    // Load unfused separate `proj.q` / `proj.k` / `proj.v` with identical synthetic seed & prefix!
+    let ref_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 307);
+    let p0 = ref_loader.pp("layers.0.proj");
+    let ref_q = p0.linear("q", d, d).unwrap();
+    let ref_k = p0.linear("k", d, d).unwrap();
+    let ref_v = p0.linear("v", d, d).unwrap();
+
+    let mk_delta = |target: &str, seed_off: usize| {
+        LoraLayerDelta::new(
+            target,
+            d,
+            d,
+            2,
+            4.0,
+            (0..(2 * d))
+                .map(|i| (((i + seed_off) % 11) as f32 - 5.0) * 0.03)
+                .collect(),
+            (0..(d * 2))
+                .map(|i| (((i + seed_off * 3) % 9) as f32 - 4.0) * 0.04)
+                .collect(),
+            None,
+            LoraFormat::StandardLora,
+        )
+        .unwrap()
+    };
+    let adapter = LoraAdapter::from_layers(
+        "moss_qkv_edit_lora",
+        LoraFormat::StandardLora,
+        1.0,
+        vec![
+            mk_delta("layers.0.proj.q", 1),
+            mk_delta("layers.0.proj.k", 2),
+            mk_delta("layers.0.proj.v", 3),
+        ],
+    );
+    let loras = Arc::new(LoraSet::empty().with_adapter(adapter));
+
+    let ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024)
+        .unwrap()
+        .with_loras(loras);
+    ctx.begin_step();
+
+    // Unequal CFG prompt lengths: img=4, cond_txt=5 (s_cond=9) vs uncond_txt=2 (s_uncond=6).
+    let (img_tokens, cond_txt, uncond_txt) = (4usize, 5usize, 2usize);
+    let (s_cond, s_uncond) = (img_tokens + cond_txt, img_tokens + uncond_txt);
+    let pos_cond = moss_joint_positions(2, 2, cond_txt);
+    let pos_uncond = moss_joint_positions(2, 2, uncond_txt);
+    let rope_cond = build_moss_rope_table(&ctx, &cfg, &pos_cond).unwrap();
+    let rope_uncond = build_moss_rope_table(&ctx, &cfg, &pos_uncond).unwrap();
+
+    let state = MossStepState::allocate(
+        &ctx,
+        &cfg,
+        img_tokens,
+        cond_txt,
+        rope_cond.clone(),
+        Some(uncond_txt),
+        Some(rope_uncond.clone()),
+    )
+    .unwrap();
+    assert!(state.has_cfg());
+    let rope_cfg_packed = state.rope_cfg_packed.as_ref().expect("rope_cfg_packed");
+    assert_eq!(rope_cfg_packed.seq_len(), s_cond + s_uncond);
+
+    let mod_bytes = deterministic_bf16_vec(401, 6 * d, 0.15);
+    let modulation = ctx.from_host_bf16(&mod_bytes, [1, 6 * d]).unwrap();
+    let cond_bytes = deterministic_bf16_vec(402, s_cond * d, 0.25);
+    let uncond_bytes = deterministic_bf16_vec(403, s_uncond * d, 0.25);
+
+    let mut packed_bytes = Vec::with_capacity(cond_bytes.len() + uncond_bytes.len());
+    packed_bytes.extend_from_slice(&cond_bytes);
+    packed_bytes.extend_from_slice(&uncond_bytes);
+    let mut joint_fused = ctx
+        .from_host_bf16(&packed_bytes, [s_cond + s_uncond, d])
+        .unwrap();
+    block
+        .forward_cfg_batched(
+            &ctx,
+            &mut joint_fused,
+            s_cond,
+            s_uncond,
+            &modulation,
+            &rope_cond,
+            &rope_uncond,
+            Some(rope_cfg_packed),
+            false,
+            None,
+            0,
+            0,
+            4,
+        )
+        .unwrap();
+
+    // Unfused reference over separate cond and uncond branches using separate proj.{q,k,v} + LoRA!
+    let m = modulation.chunk(6, 1).unwrap();
+    let run_unfused_branch = |bytes: &[u8], seq: usize, rope: &strassen::nn::RopeTable| -> Vec<f32> {
+        let mut hidden = ctx.from_host_bf16(bytes, [seq, d]).unwrap();
+        let norm_a = block.norm1.forward_adaln(&ctx, &hidden, &m[0], &m[1]).unwrap();
+        let mut q = ref_q.forward(&ctx, &norm_a).unwrap().view([1, seq, h, hd]).unwrap();
+        let mut k = ref_k.forward(&ctx, &norm_a).unwrap().view([1, seq, h, hd]).unwrap();
+        let v = ref_v.forward(&ctx, &norm_a).unwrap().view([1, seq, h, hd]).unwrap();
+        rope.apply_qk_in_place(&ctx, &mut q, &mut k, Some(&block.q_norm), Some(&block.k_norm))
+            .unwrap();
+        let attn_out = block
+            .attn
+            .forward(&ctx, &q, &k, &v, AttnSpec::new().with_total_steps(4))
+            .unwrap()
+            .view([seq, d])
+            .unwrap();
+        let o = block.proj_o.forward(&ctx, &attn_out).unwrap();
+        nn::gate_residual_in_place(&ctx, &mut hidden, &o, Some(&m[2])).unwrap();
+        let norm_f = block.norm2.forward_adaln(&ctx, &hidden, &m[3], &m[4]).unwrap();
+        let ug = block.ffn_up_gate.forward(&ctx, &norm_f).unwrap();
+        let mlp = block
+            .ffn_down
+            .forward_with_prologue(&ctx, &ug, LinearPrologue::SiTU)
+            .unwrap();
+        nn::gate_residual_in_place(&ctx, &mut hidden, &mlp, Some(&m[5])).unwrap();
+        ctx.to_host_f32(&hidden).unwrap()
+    };
+
+    let ref_cond = run_unfused_branch(&cond_bytes, s_cond, &rope_cond);
+    let ref_uncond = run_unfused_branch(&uncond_bytes, s_uncond, &rope_uncond);
+    let got_all = ctx.to_host_f32(&joint_fused).unwrap();
+    let (got_cond, got_uncond) = got_all.split_at(s_cond * d);
+
+    assert_eq!(
+        ref_cond, got_cond,
+        "fused MOSS cond branch with rope_cfg_packed + LoRA must match unfused reference bit-for-bit"
+    );
+    assert_eq!(
+        ref_uncond, got_uncond,
+        "fused MOSS uncond branch with rope_cfg_packed + LoRA must match unfused reference bit-for-bit"
+    );
 }

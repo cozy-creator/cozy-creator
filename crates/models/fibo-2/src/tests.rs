@@ -781,16 +781,23 @@ fn fibo2_ffn_swiglu_split_prologue_matches_unfused_exact() {
     let model = BriaFibo2Transformer2DModel::load(&cfg, &loader).unwrap();
     let ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
 
+    // Load separate unfused w1 / w3 / w2 with the exact same synthetic seed & prefix!
+    let ref_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 61);
+    let ff_pp = ref_loader.pp("layers.0.feed_forward");
+    let w1_ref = ff_pp.linear("w1", cfg.dim, cfg.ffn_hidden_dim).unwrap();
+    let w3_ref = ff_pp.linear("w3", cfg.dim, cfg.ffn_hidden_dim).unwrap();
+    let w2_ref = ff_pp.linear("w2", cfg.ffn_hidden_dim, cfg.dim).unwrap();
+
     let x_bytes = make_bf16_pattern(4 * cfg.dim, 0.3);
     let x = ctx.from_host_bf16(&x_bytes, [1, 4, cfg.dim]).unwrap();
 
     let ff = &model.layers.get(0).unwrap().feed_forward;
     let fused = ff.forward(&ctx, &x).unwrap().to_host_f32(&ctx).unwrap();
 
-    let gate = ff.w1.forward(&ctx, &x).unwrap();
-    let up = ff.w3.forward(&ctx, &x).unwrap();
+    let gate = w1_ref.forward(&ctx, &x).unwrap();
+    let up = w3_ref.forward(&ctx, &x).unwrap();
     let act = strassen::v1::nn::swiglu_split(&ctx, &gate, &up).unwrap();
-    let unfused = ff.w2.forward(&ctx, &act).unwrap().to_host_f32(&ctx).unwrap();
+    let unfused = w2_ref.forward(&ctx, &act).unwrap().to_host_f32(&ctx).unwrap();
 
     assert_eq!(fused, unfused);
 }
@@ -883,4 +890,199 @@ fn fibo2_pipeline_warm_lru_caches_alternating_prompts_and_noise_gate_branches() 
 
     pipe.clear_graph_cache();
     assert_eq!(pipe.cached_graph_count(), 0);
+}
+
+#[test]
+fn fibo2_fused_qkv_kv_swiglu_and_split_slices_adaln_into_match_unfused_and_manifest() {
+    use crate::model::{TokenModLayout, build_fibo2_joint_rope};
+    use strassen::v1::nn::{self, Attention, AttnSpec, GateMode};
+
+    // 1. Full 783-tensor canonical dev manifest bijection is preserved under fused QKV + [W_3; W_1].
+    let full_loader = WeightLoader::manifest();
+    let _full = BriaFibo2Transformer2DModel::load(&Fibo2Config::dev(), &full_loader).unwrap();
+    let full_manifest = full_loader.finish_manifest();
+    assert_eq!(
+        full_manifest.weights.len(),
+        FIBO2_EXPECTED_TRANSFORMER_TENSORS,
+        "fused Fibo-2 loader must preserve exact 783-tensor manifest count"
+    );
+    assert!(
+        full_manifest
+            .weights
+            .iter()
+            .all(|w| !w.key.contains("__concat__")),
+        "manifest must never expose synthetic concat keys"
+    );
+
+    // 2. Verify fused self-attn QKV, fused cross-attn KV, fused [W_3; W_1] ACT_SWIGLU, and
+    //    SplitSlices forward_adaln_into match an explicit unfused reference bit-for-bit on CPU.
+    let cfg = tiny_fibo2_config();
+    let engine = Engine::cpu(SmArch::Sm120);
+    let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 137);
+    let model = BriaFibo2Transformer2DModel::load(&cfg, &loader).unwrap();
+    let ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();
+    ctx.begin_step();
+
+    // Load unfused reference weights for `layers.1` (which has sparse cross_injection in tiny_fibo2_config!).
+    let ref_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 137);
+    let l1 = ref_loader.pp("layers.1");
+    let d = cfg.dim;
+    let hd = cfg.head_dim();
+    let h = cfg.n_heads;
+    let ref_adaln = l1
+        .pp("adaLN_modulation")
+        .linear_bias_no_quant("0", cfg.adaln_embed_dim, 4 * d)
+        .unwrap();
+    let ref_an1 = l1.rms_norm("attention_norm1", d, cfg.norm_eps).unwrap();
+    let ref_q = l1.pp("attention").linear("to_q", d, d).unwrap();
+    let ref_k = l1.pp("attention").linear("to_k", d, d).unwrap();
+    let ref_v = l1.pp("attention").linear("to_v", d, d).unwrap();
+    let ref_out = l1.pp("attention.to_out").linear("0", d, d).unwrap();
+    let ref_nq = l1.pp("attention").rms_norm("norm_q", hd, cfg.norm_eps).unwrap();
+    let ref_nk = l1.pp("attention").rms_norm("norm_k", hd, cfg.norm_eps).unwrap();
+    let ref_an2 = l1.rms_norm("attention_norm2", d, cfg.norm_eps).unwrap();
+    let ref_cn1 = l1.rms_norm("cross_attn_norm1", d, cfg.norm_eps).unwrap();
+    let ref_cq = l1.pp("cross_attention").linear("to_q", d, d).unwrap();
+    let ref_ck = l1.pp("cross_attention").linear("to_k", cfg.cap_feat_dim, d).unwrap();
+    let ref_cv = l1.pp("cross_attention").linear("to_v", cfg.cap_feat_dim, d).unwrap();
+    let ref_co = l1.pp("cross_attention.to_out").linear("0", d, d).unwrap();
+    let ref_cnq = l1
+        .pp("cross_attention")
+        .rms_norm("norm_q", hd, cfg.norm_eps)
+        .unwrap();
+    let ref_cnk = l1
+        .pp("cross_attention")
+        .rms_norm("norm_k", hd, cfg.norm_eps)
+        .unwrap();
+    let ref_cn2 = l1.rms_norm("cross_attn_norm2", d, cfg.norm_eps).unwrap();
+    let ref_cgate = l1.tensor("cross_attn_gate", [1]).unwrap();
+    let ref_fn1 = l1.rms_norm("ffn_norm1", d, cfg.norm_eps).unwrap();
+    let ref_w1 = l1
+        .pp("feed_forward")
+        .linear("w1", d, cfg.ffn_hidden_dim)
+        .unwrap();
+    let ref_w3 = l1
+        .pp("feed_forward")
+        .linear("w3", d, cfg.ffn_hidden_dim)
+        .unwrap();
+    let ref_w2 = l1
+        .pp("feed_forward")
+        .linear("w2", cfg.ffn_hidden_dim, d)
+        .unwrap();
+    let ref_fn2 = l1.rms_norm("ffn_norm2", d, cfg.norm_eps).unwrap();
+
+    // Sequence layout: 4 gist (clean) + 4 image (noisy) + 2 context (clean) = 10 tokens.
+    let seq = 10;
+    let x_bytes = make_bf16_pattern(seq * d, 0.2);
+    let adaln_n_bytes = make_bf16_pattern(cfg.adaln_embed_dim, 0.7);
+    let adaln_c_bytes = make_bf16_pattern(cfg.adaln_embed_dim, 1.3);
+    let bundle_bytes = make_bf16_pattern(5 * cfg.cap_feat_dim, 2.1);
+
+    let mut x_fused = ctx.from_host_bf16(&x_bytes, [1, seq, d]).unwrap();
+    let x_ref = ctx.from_host_bf16(&x_bytes, [1, seq, d]).unwrap();
+    let adaln_n = ctx
+        .from_host_bf16(&adaln_n_bytes, [1, cfg.adaln_embed_dim])
+        .unwrap();
+    let adaln_c = ctx
+        .from_host_bf16(&adaln_c_bytes, [1, cfg.adaln_embed_dim])
+        .unwrap();
+    let bundle = ctx
+        .from_host_bf16(&bundle_bytes, [1, 5, cfg.cap_feat_dim])
+        .unwrap();
+    let zero_shift = ctx.from_host_f32_as_bf16(&vec![0.0_f32; d], [1, d]).unwrap();
+    let rope = build_fibo2_joint_rope(&ctx, &cfg, 4, 2, 2, &[(1, 2)]).unwrap();
+    let layout = TokenModLayout::SplitSlices {
+        prefix_clean: 4,
+        noisy_len: 4,
+        suffix_clean: 2,
+    };
+
+    let blk = model.layers.get(1).unwrap();
+    blk.forward_in_place(
+        &ctx,
+        &mut x_fused,
+        &rope,
+        &zero_shift,
+        layout,
+        &adaln_n,
+        Some(&adaln_c),
+        Some(&bundle),
+        3,
+        0,
+        4,
+    )
+    .unwrap();
+
+    // Unfused reference block forward
+    let mn = ref_adaln.forward(&ctx, &adaln_n).unwrap().chunk(4, -1).unwrap();
+    let mc = ref_adaln.forward(&ctx, &adaln_c).unwrap().chunk(4, -1).unwrap();
+    let run_split_norm = |norm: &nn::RMSNorm, x: &strassen::v1::tensor::Tensor, sn: &strassen::v1::tensor::Tensor, sc: &strassen::v1::tensor::Tensor| {
+        let x2 = x.view([seq, d]).unwrap();
+        let a = norm.forward_adaln(&ctx, &x2.slice(0, 0..4).unwrap(), &zero_shift, sc).unwrap();
+        let b = norm.forward_adaln(&ctx, &x2.slice(0, 4..8).unwrap(), &zero_shift, sn).unwrap();
+        let c = norm.forward_adaln(&ctx, &x2.slice(0, 8..10).unwrap(), &zero_shift, sc).unwrap();
+        nn::cat(&ctx, &[&a, &b, &c], 0).unwrap().view([1, seq, d]).unwrap()
+    };
+    let attn_in = run_split_norm(&ref_an1, &x_ref, &mn[0], &mc[0]);
+    let mut q = ref_q.forward(&ctx, &attn_in).unwrap().view([1, seq, h, hd]).unwrap();
+    let mut k = ref_k.forward(&ctx, &attn_in).unwrap().view([1, seq, h, hd]).unwrap();
+    let v = ref_v.forward(&ctx, &attn_in).unwrap().view([1, seq, h, hd]).unwrap();
+    rope.apply_qk_in_place(&ctx, &mut q, &mut k, Some(&ref_nq), Some(&ref_nk))
+        .unwrap();
+    let ao = Attention::new(h, hd)
+        .forward(&ctx, &q, &k, &v, AttnSpec::new().with_layer(3).with_total_steps(4))
+        .unwrap()
+        .view([1, seq, d])
+        .unwrap();
+    let ap = ref_an2.forward(&ctx, &ref_out.forward(&ctx, &ao).unwrap()).unwrap();
+    for (range, gate) in [(0..4, &mc[1]), (4..8, &mn[1]), (8..10, &mc[1])] {
+        let mut xs = x_ref.view([seq, d]).unwrap().slice(0, range.clone()).unwrap();
+        let ys = ap.view([seq, d]).unwrap().slice(0, range).unwrap();
+        nn::gate_residual_in_place_with_mode(&ctx, &mut xs, &ys, Some(gate), GateMode::Tanh)
+            .unwrap();
+    }
+    let cn1 = ref_cn1.forward(&ctx, &x_ref).unwrap();
+    let cq = ref_cnq
+        .forward(&ctx, &ref_cq.forward(&ctx, &cn1).unwrap().view([1, seq, h, hd]).unwrap())
+        .unwrap();
+    let ck = ref_cnk
+        .forward(&ctx, &ref_ck.forward(&ctx, &bundle).unwrap().view([1, 5, h, hd]).unwrap())
+        .unwrap();
+    let cv = ref_cv.forward(&ctx, &bundle).unwrap().view([1, 5, h, hd]).unwrap();
+    let cao = Attention::new(h, hd)
+        .forward(&ctx, &cq, &ck, &cv, AttnSpec::new().with_layer(3).with_total_steps(4))
+        .unwrap()
+        .view([1, seq, d])
+        .unwrap();
+    let cn2 = ref_cn2.forward(&ctx, &ref_co.forward(&ctx, &cao).unwrap()).unwrap();
+    let mut xf = x_ref.view([seq * d, 1]).unwrap();
+    let yf = cn2.view([seq * d, 1]).unwrap();
+    nn::gate_residual_in_place_with_mode(
+        &ctx,
+        &mut xf,
+        &yf,
+        Some(ref_cgate.as_tensor()),
+        GateMode::Tanh,
+    )
+    .unwrap();
+    let ffn_in = run_split_norm(&ref_fn1, &x_ref, &mn[2], &mc[2]);
+    let act = nn::swiglu_split(
+        &ctx,
+        &ref_w1.forward(&ctx, &ffn_in).unwrap(),
+        &ref_w3.forward(&ctx, &ffn_in).unwrap(),
+    )
+    .unwrap();
+    let fp = ref_fn2.forward(&ctx, &ref_w2.forward(&ctx, &act).unwrap()).unwrap();
+    for (range, gate) in [(0..4, &mc[3]), (4..8, &mn[3]), (8..10, &mc[3])] {
+        let mut xs = x_ref.view([seq, d]).unwrap().slice(0, range.clone()).unwrap();
+        let ys = fp.view([seq, d]).unwrap().slice(0, range).unwrap();
+        nn::gate_residual_in_place_with_mode(&ctx, &mut xs, &ys, Some(gate), GateMode::Tanh)
+            .unwrap();
+    }
+
+    assert_eq!(
+        x_fused.to_host_f32(&ctx).unwrap(),
+        x_ref.to_host_f32(&ctx).unwrap(),
+        "fused Fibo-2 block (QKV + cross KV + [W_3; W_1] + SplitSlices forward_adaln_into) must match unfused reference bit-for-bit"
+    );
 }
