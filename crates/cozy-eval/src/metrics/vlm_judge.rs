@@ -209,6 +209,27 @@ pub fn build_viescore_prompt(item: &EvalItem) -> String {
     }
 }
 
+/// Format a VLM rubric prompt into Qwen3.5 / Qwen-VL ChatML with 1:1 `<__media__>` image markers
+/// inside the user turn and an empty `<think>\n\n</think>\n\n` block (`enable_thinking=False`) so
+/// reasoning-capable models such as `Qwen3.5-9B` emit the VIEScore JSON directly instead of
+/// exhausting `max_tokens` inside `<think>`.
+///
+/// Leaves prompts that already contain `<|im_start|>` untouched.
+pub fn format_ipc_vlm_chat_prompt(prompt: &str, image_count: usize) -> String {
+    const MEDIA_MARKER: &str = "<__media__>";
+    if prompt.contains("<|im_start|>") {
+        return prompt.to_owned();
+    }
+    let mut media_prefix = String::with_capacity(image_count * MEDIA_MARKER.len());
+    for _ in 0..image_count {
+        media_prefix.push_str(MEDIA_MARKER);
+    }
+    let clean_prompt = prompt.replace(MEDIA_MARKER, "");
+    format!(
+        "<|im_start|>user\n{media_prefix}{clean_prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    )
+}
+
 /// Remove `<think>...</think>` reasoning blocks (case-insensitive, including any unclosed trailing
 /// `<think>` section) before JSON extraction.
 pub fn strip_think_blocks(raw: &str) -> String {
@@ -992,7 +1013,7 @@ impl CozyLlamaJudge {
         }
     }
 
-    /// Connect to a running `cozy-llama` IPC socket (`Qwen2.5-VL-7B` or any `libmtmd` VLM).
+    /// Connect to a running `cozy-llama` IPC socket (`Qwen3.5-9B`, `Qwen2.5-VL-7B`, or any `libmtmd` VLM).
     pub fn from_ipc(endpoint: impl Into<PathBuf>, devices: impl Into<String>) -> Self {
         let endpoint = endpoint.into();
         let label = format!("cozy-llama-ipc:{}", endpoint.display());
@@ -1005,11 +1026,35 @@ impl CozyLlamaJudge {
                 model_snapshot: None,
                 model_store: None,
                 model_component: None,
-                timeout_secs: 120,
+                timeout_secs: 300,
             },
             batch_size: 1,
-            timeout_secs: 120,
+            timeout_secs: 300,
         }
+    }
+
+    /// Attach an optional checkpoint snapshot, TensorFS store directory, and component name to
+    /// load onto `VlmBackend::ExecutorIpc` via `Command::Load` before inference.
+    pub fn with_ipc_model(
+        mut self,
+        model_snapshot: Option<PathBuf>,
+        model_store: Option<PathBuf>,
+        model_component: Option<String>,
+    ) -> Self {
+        if let VlmBackend::ExecutorIpc {
+            model_snapshot: ref mut snap,
+            model_store: ref mut store,
+            model_component: ref mut comp,
+            ..
+        } = self.transport
+        {
+            *snap = model_snapshot;
+            *store = model_store;
+            *comp = model_component
+                .map(|c| c.trim().to_owned())
+                .filter(|c| !c.is_empty());
+        }
+        self
     }
 
     /// Connect to an OpenAI-compatible multimodal HTTP endpoint (`POST <base_url>/chat/completions`).
@@ -1057,7 +1102,15 @@ impl CozyLlamaJudge {
 
     /// Set the per-invocation wall-clock timeout in seconds.
     pub fn with_timeout_secs(mut self, timeout_secs: u64) -> Self {
-        self.timeout_secs = timeout_secs.max(1);
+        let secs = timeout_secs.max(1);
+        self.timeout_secs = secs;
+        match &mut self.transport {
+            VlmBackend::ExecutorIpc { timeout_secs, .. }
+            | VlmBackend::OpenAiHttp { timeout_secs, .. } => {
+                *timeout_secs = secs;
+            }
+            VlmBackend::CozyRun { .. } => {}
+        }
         self
     }
 
@@ -1317,14 +1370,18 @@ impl CozyLlamaJudge {
             })
             .collect();
 
-        let payload_json = json!({
-            "mode": "generate",
-            "prompt": req.prompt,
-            "max_tokens": req.max_tokens,
-            "temperature": req.temperature,
-            "seed": req.seed,
-            "images": images_json,
-        });
+        let chat_prompt = format_ipc_vlm_chat_prompt(&req.prompt, req.images.len());
+        let mut payload_obj = serde_json::Map::new();
+        payload_obj.insert("mode".into(), json!("generate"));
+        payload_obj.insert("prompt".into(), json!(chat_prompt));
+        payload_obj.insert("max_tokens".into(), json!(req.max_tokens));
+        payload_obj.insert("temperature".into(), json!(req.temperature));
+        payload_obj.insert("seed".into(), json!(req.seed));
+        payload_obj.insert("stop".into(), json!(["<|im_end|>", "<|endoftext|>"]));
+        if !images_json.is_empty() {
+            payload_obj.insert("images".into(), Value::Array(images_json));
+        }
+        let payload_json = Value::Object(payload_obj);
 
         write_frame(
             &mut writer,
@@ -1384,12 +1441,39 @@ impl CozyLlamaJudge {
                 accumulated.push_str(&tf.delta);
             }
             if frame.event.is_none() && !frame.ok {
+                let code = if !frame.code.is_empty() {
+                    frame.code.as_str()
+                } else {
+                    frame
+                        .outcome
+                        .as_ref()
+                        .map(|o| o.code.as_str())
+                        .unwrap_or("")
+                };
+                let detail = if !frame.detail.is_empty() {
+                    frame.detail.as_str()
+                } else {
+                    frame
+                        .outcome
+                        .as_ref()
+                        .map(|o| o.message.as_str())
+                        .unwrap_or("")
+                };
                 return Err(EvalError::Judge(format!(
-                    "cozy-llama IPC invoke failed (reply=`{}`, code=`{}`): {}",
-                    frame.reply, frame.code, frame.detail
+                    "cozy-llama IPC invoke failed (reply=`{}`, code=`{code}`): {detail}",
+                    frame.reply
                 )));
             }
             if frame.reply == "invoke" {
+                if let Some(ref outcome) = frame.outcome
+                    && !outcome.terminal.is_empty()
+                    && outcome.terminal != "succeeded"
+                {
+                    return Err(EvalError::Judge(format!(
+                        "cozy-llama IPC invoke terminated with `{}` (code=`{}`): {}",
+                        outcome.terminal, outcome.code, outcome.message
+                    )));
+                }
                 if !accumulated.is_empty() {
                     return Ok(accumulated);
                 }

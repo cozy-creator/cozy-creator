@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use face_detailer::{DetectedFace, FaceDetector, YuNetConfig};
@@ -42,7 +42,8 @@ use crate::metrics::vlm_judge::{
     CozyLlamaJudge, CozyRunPromptInput, MAX_COZY_RUN_BATCH_SIZE, VieScore, VieScoreJudge,
     VlmBackend, VlmBatchItem, VlmBatchMedia, VlmJudgeBackend, VlmRequest,
     build_cozy_run_ask_payload, build_cozy_run_vlm_command, build_viescore_prompt,
-    parse_cozy_run_texts, parse_viescore_response, read_reply, strip_think_blocks,
+    format_ipc_vlm_chat_prompt, parse_cozy_run_texts, parse_viescore_response, read_reply,
+    strip_think_blocks,
     validate_vlm_machine, validate_vlm_target,
 };
 use crate::metrics::{MetricInput, MetricRegistry};
@@ -781,7 +782,21 @@ fn cozy_llama_ipc_judge_speaks_executor_api_multimodal_protocol() {
         };
         assert_eq!(pr.entrypoint, "generate");
         assert_eq!(pr.payload.0["temperature"], json!(0.0));
+        assert_eq!(pr.payload.0["seed"], json!(0));
         assert_eq!(pr.payload.0["images"].as_array().unwrap().len(), 2);
+        let prompt_str = pr.payload.0["prompt"].as_str().unwrap();
+        assert!(
+            prompt_str.starts_with("<|im_start|>user\n<__media__><__media__>"),
+            "expected ChatML user turn with 2 <__media__> markers, got: {prompt_str}"
+        );
+        assert!(
+            prompt_str.ends_with("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+            "expected ChatML non-thinking assistant suffix, got: {prompt_str}"
+        );
+        assert_eq!(
+            pr.payload.0["stop"],
+            json!(["<|im_end|>", "<|endoftext|>"])
+        );
         write_frame(
             &mut stream,
             &Frame {
@@ -833,6 +848,183 @@ fn cozy_llama_ipc_judge_speaks_executor_api_multimodal_protocol() {
     assert_eq!(score.sc, 8.0);
     assert_eq!(score.pq, 9.0);
     assert_eq!(score.rationale, "IPC ok");
+}
+
+#[cfg(unix)]
+#[test]
+fn vlm_judge_ipc_loads_snapshot_accepts_reused_and_reads_result_document() {
+    use std::io::BufReader;
+    use std::os::unix::net::UnixListener;
+    use std::thread;
+
+    use executor_api::{Command, Frame, RESULT_DOCUMENT, read_frame, write_frame};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("mock_llama_snapshot.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind mock cozy-llama IPC listener");
+
+    let expected_snapshot = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let expected_store = "/var/lib/tensorfs";
+    let expected_component = "model";
+
+    let server = thread::spawn(move || {
+        // Serve 2 sequential connections:
+        // 1) Load returns `reused: false` and invokes via `<spool>/result.canonical` (no deltas).
+        // 2) Load returns `reused: true, weights_reused: true` and fails invoke via `outcome`.
+        for attempt in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+
+            let recv_cmd = |r: &mut BufReader<_>| -> Command {
+                let raw = read_frame(r).unwrap().expect("command frame");
+                Command::decode(&raw).expect("decode command")
+            };
+
+            assert!(matches!(recv_cmd(&mut reader), Command::Hello));
+            write_frame(
+                &mut stream,
+                &json!({"reply": "hello", "ok": true}),
+            )
+            .unwrap();
+
+            assert!(matches!(recv_cmd(&mut reader), Command::Start(_)));
+            write_frame(
+                &mut stream,
+                &json!({"reply": "start", "ok": true}),
+            )
+            .unwrap();
+
+            let Command::Load(load) = recv_cmd(&mut reader) else {
+                panic!("expected Load on attempt {attempt}");
+            };
+            assert_eq!(load.construction, "default");
+            assert_eq!(load.devices, "cuda:0");
+            assert_eq!(load.models.len(), 1);
+            assert_eq!(load.models[0].model_class, "CozyLlama");
+            assert_eq!(load.models[0].snapshot, expected_snapshot);
+            assert_eq!(load.models[0].store, expected_store);
+            assert_eq!(load.models[0].components, vec![expected_component.to_owned()]);
+            write_frame(
+                &mut stream,
+                &json!({
+                    "reply": "load",
+                    "ok": true,
+                    "reused": attempt == 1,
+                    "weights_reused": attempt == 1,
+                    "weights_fingerprint": "sha256:deadbeef",
+                }),
+            )
+            .unwrap();
+
+            let Command::PrepareRequest(pr) = recv_cmd(&mut reader) else {
+                panic!("expected PrepareRequest on attempt {attempt}");
+            };
+            assert_eq!(pr.entrypoint, "generate");
+            assert_eq!(pr.payload.0["mode"], json!("generate"));
+            assert_eq!(pr.payload.0["images"].as_array().unwrap().len(), 1);
+            assert_eq!(pr.payload.0["images"][0]["id"], json!("output"));
+            assert_eq!(pr.payload.0["images"][0]["width"], json!(32));
+            assert_eq!(pr.payload.0["images"][0]["height"], json!(32));
+            assert!(
+                pr.payload.0["prompt"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("<|im_start|>user\n<__media__>")
+            );
+            write_frame(
+                &mut stream,
+                &Frame {
+                    reply: "prepare_request".into(),
+                    ok: true,
+                    request_id: pr.request_id,
+                    ..Frame::default()
+                },
+            )
+            .unwrap();
+
+            let Command::Invoke(inv) = recv_cmd(&mut reader) else {
+                panic!("expected Invoke on attempt {attempt}");
+            };
+            if attempt == 0 {
+                // Write canonical result document without emitting text deltas.
+                std::fs::write(
+                    inv.spool.join(RESULT_DOCUMENT),
+                    serde_json::to_vec(&json!({
+                        "text": r#"{"SC": 9.5, "PQ": 8.5, "copy_paste_detected": false, "rationale": "from result.canonical"}"#,
+                        "finish_reason": "stop",
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                write_frame(
+                    &mut stream,
+                    &json!({
+                        "reply": "invoke",
+                        "ok": true,
+                        "request_id": inv.request_id,
+                        "quiescent": true,
+                        "outcome": { "terminal": "succeeded" },
+                    }),
+                )
+                .unwrap();
+            } else {
+                // Simulate exact `crates/llm/src/server.rs::invoke_failure` envelope.
+                write_frame(
+                    &mut stream,
+                    &json!({
+                        "reply": "invoke",
+                        "ok": false,
+                        "request_id": inv.request_id,
+                        "quiescent": true,
+                        "outcome": {
+                            "terminal": "failed",
+                            "origin": "runtime",
+                            "code": "llama_generate_failed",
+                            "message": "context limit exceeded",
+                        },
+                    }),
+                )
+                .unwrap();
+            }
+        }
+    });
+
+    let judge = VieScoreJudge::new(CozyLlamaJudge::from_ipc(&sock_path, "cuda:0").with_ipc_model(
+        Some(PathBuf::from(expected_snapshot)),
+        Some(PathBuf::from(expected_store)),
+        Some(expected_component.to_owned()),
+    ));
+    let t2i_item = &default_benchmark_suite().items[0];
+    let img = gradient_image(32, 32, 3);
+
+    // Attempt 1: Load (`reused: false`) + `result.canonical` fallback succeeds.
+    let score = judge.judge_item(t2i_item, &img, None).unwrap();
+    assert_eq!(score.sc, 9.5);
+    assert_eq!(score.pq, 8.5);
+    assert_eq!(score.rationale, "from result.canonical");
+
+    // Attempt 2: Load (`reused: true`) succeeds, and invoke `outcome` error details surface cleanly.
+    let err = judge.judge_item(t2i_item, &img, None).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("llama_generate_failed") && msg.contains("context limit exceeded"),
+        "expected outcome code & message in error, got: {msg}"
+    );
+
+    server.join().unwrap();
+}
+
+#[test]
+fn format_ipc_vlm_chat_prompt_wraps_plain_and_preserves_preformatted() {
+    let wrapped = format_ipc_vlm_chat_prompt("Score this <__media__> image", 2);
+    assert_eq!(
+        wrapped,
+        "<|im_start|>user\n<__media__><__media__>Score this  image<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    );
+    assert_eq!(wrapped.matches("<__media__>").count(), 2);
+
+    let custom = "<|im_start|>user\n<__media__>custom<|im_end|>\n<|im_start|>assistant\n";
+    assert_eq!(format_ipc_vlm_chat_prompt(custom, 1), custom);
 }
 
 // ============================================================================

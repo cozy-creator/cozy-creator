@@ -411,3 +411,208 @@ fn cli_list_models_null_control_and_video_dry_run_smoke() {
         assert_eq!(vsr_report["gate"]["verdict"], "PASS");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_score_vlm_ipc_snapshot_flags_validation_and_roundtrip() {
+    use std::io::BufReader;
+    use std::os::unix::net::UnixListener;
+    use std::thread;
+
+    use executor_api::{Command as ExecCmd, read_frame, write_frame};
+    use serde_json::json;
+
+    let bin = env!("CARGO_BIN_EXE_cozy-eval");
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. --vlm-snapshot without --vlm-socket must be refused cleanly.
+    let no_sock = Command::new(bin)
+        .current_dir(dir.path())
+        .args([
+            "score",
+            "--vlm-snapshot",
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--no-sheets",
+        ])
+        .output()
+        .expect("run cozy-eval score --vlm-snapshot without socket");
+    assert!(!no_sock.status.success());
+    let stderr = String::from_utf8_lossy(&no_sock.stderr);
+    assert!(
+        stderr.contains("--vlm-socket"),
+        "expected --vlm-socket refusal, got: {stderr}"
+    );
+
+    // 2. --vlm-store / --vlm-component without --vlm-snapshot must be refused cleanly.
+    let sock_path = dir.path().join("mock_cli_vlm.sock");
+    let no_snap = Command::new(bin)
+        .current_dir(dir.path())
+        .args([
+            "score",
+            "--vlm-socket",
+            sock_path.to_str().unwrap(),
+            "--vlm-store",
+            "/var/lib/tensorfs",
+            "--vlm-component",
+            "model",
+            "--no-sheets",
+        ])
+        .output()
+        .expect("run cozy-eval score --vlm-store without snapshot");
+    assert!(!no_snap.status.success());
+    let stderr2 = String::from_utf8_lossy(&no_snap.stderr);
+    assert!(
+        stderr2.contains("--vlm-snapshot"),
+        "expected --vlm-snapshot refusal, got: {stderr2}"
+    );
+
+    // 3. Full end-to-end `cozy-eval score` with `--vlm-socket`, `--vlm-snapshot`, `--vlm-store`,
+    //    and `--vlm-component` against a mock `cozy-llama` IPC listener.
+    let mut mini_suite = cozy_eval::default_benchmark_suite();
+    mini_suite.items.truncate(1);
+    let item_id = mini_suite.items[0].id.clone();
+    let manifest_path = dir.path().join("mini_suite.json");
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&mini_suite).unwrap(),
+    )
+    .unwrap();
+
+    let img_path = dir
+        .path()
+        .join(format!("results/qwen-image-2/t2i/{item_id}.png"));
+    std::fs::create_dir_all(img_path.parent().unwrap()).unwrap();
+    let rgb = vec![120u8; 32 * 32 * 3];
+    let png = strassen_media::encode_png_rgb(&rgb, 32, 32).unwrap();
+    std::fs::write(&img_path, png).unwrap();
+
+    let expected_snapshot = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    let expected_store = "/var/lib/tensorfs";
+    let expected_component = "model";
+
+    let listener = UnixListener::bind(&sock_path).expect("bind mock IPC socket");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept CLI client");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+
+        let recv_cmd = |r: &mut BufReader<_>| -> ExecCmd {
+            let raw = read_frame(r).unwrap().expect("command frame");
+            ExecCmd::decode(&raw).expect("decode command")
+        };
+
+        assert!(matches!(recv_cmd(&mut reader), ExecCmd::Hello));
+        write_frame(&mut stream, &json!({"reply": "hello", "ok": true})).unwrap();
+
+        assert!(matches!(recv_cmd(&mut reader), ExecCmd::Start(_)));
+        write_frame(&mut stream, &json!({"reply": "start", "ok": true})).unwrap();
+
+        let ExecCmd::Load(load) = recv_cmd(&mut reader) else {
+            panic!("expected Load");
+        };
+        assert_eq!(load.devices, "cpu");
+        assert_eq!(load.models.len(), 1);
+        assert_eq!(load.models[0].snapshot, expected_snapshot);
+        assert_eq!(load.models[0].store, expected_store);
+        assert_eq!(
+            load.models[0].components,
+            vec![expected_component.to_owned()]
+        );
+        write_frame(
+            &mut stream,
+            &json!({
+                "reply": "load",
+                "ok": true,
+                "reused": true,
+                "weights_reused": true,
+            }),
+        )
+        .unwrap();
+
+        let ExecCmd::PrepareRequest(pr) = recv_cmd(&mut reader) else {
+            panic!("expected PrepareRequest");
+        };
+        assert_eq!(pr.entrypoint, "generate");
+        assert_eq!(pr.payload.0["images"].as_array().unwrap().len(), 1);
+        write_frame(
+            &mut stream,
+            &json!({
+                "reply": "prepare_request",
+                "ok": true,
+                "request_id": pr.request_id,
+            }),
+        )
+        .unwrap();
+
+        let ExecCmd::Invoke(inv) = recv_cmd(&mut reader) else {
+            panic!("expected Invoke");
+        };
+        write_frame(
+            &mut stream,
+            &json!({
+                "event": "progress",
+                "request_id": inv.request_id,
+                "kind": "text",
+                "text": {
+                    "output": "text",
+                    "index": 0,
+                    "delta": r#"{"SC": 9.0, "PQ": 8.0, "copy_paste_detected": false, "rationale": "cli ipc ok"}"#,
+                }
+            }),
+        )
+        .unwrap();
+        write_frame(
+            &mut stream,
+            &json!({
+                "reply": "invoke",
+                "ok": true,
+                "request_id": inv.request_id,
+                "quiescent": true,
+                "outcome": { "terminal": "succeeded" },
+            }),
+        )
+        .unwrap();
+    });
+
+    let score_out = Command::new(bin)
+        .current_dir(dir.path())
+        .args([
+            "score",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--tracks",
+            "t2i",
+            "--models",
+            "qwen-image-2",
+            "--results-dir",
+            "results",
+            "--out-dir",
+            "out_ipc",
+            "--vlm-socket",
+            sock_path.to_str().unwrap(),
+            "--vlm-snapshot",
+            expected_snapshot,
+            "--vlm-store",
+            expected_store,
+            "--vlm-component",
+            expected_component,
+            "--vlm-devices",
+            "cpu",
+            "--no-sheets",
+        ])
+        .output()
+        .expect("run cozy-eval score with --vlm-snapshot");
+    assert!(
+        score_out.status.success(),
+        "score with --vlm-snapshot failed: {}",
+        String::from_utf8_lossy(&score_out.stderr)
+    );
+    server.join().unwrap();
+    let report: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("out_ipc/scores.json")).unwrap(),
+    )
+    .unwrap();
+    let vlm = &report["items"][0]["vlm"];
+    assert_eq!(vlm["sc"], json!(9.0));
+    assert_eq!(vlm["pq"], json!(8.0));
+    assert_eq!(vlm["rationale"], json!("cli ipc ok"));
+}

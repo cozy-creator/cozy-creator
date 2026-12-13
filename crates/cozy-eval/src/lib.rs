@@ -126,8 +126,9 @@ pub use metrics::vlm_judge::{
     DEFAULT_COZY_VLM_TARGET, DEFAULT_VLM_MAX_SIDE, DEFAULT_VLM_MAX_TOKENS,
     MAX_COZY_RUN_BATCH_SIZE, VieScore, VieScoreJudge, VlmBackend, VlmBatchItem, VlmBatchMedia,
     VlmImage, VlmJudgeBackend, VlmRequest, build_cozy_run_ask_payload,
-    build_cozy_run_vlm_command, build_viescore_prompt, parse_cozy_run_texts,
-    parse_viescore_response, strip_think_blocks, validate_vlm_machine, validate_vlm_target,
+    build_cozy_run_vlm_command, build_viescore_prompt, format_ipc_vlm_chat_prompt,
+    parse_cozy_run_texts, parse_viescore_response, strip_think_blocks, validate_vlm_machine,
+    validate_vlm_target,
 };
 pub use metrics::{
     Metric, MetricCostClass, MetricInput, MetricOutput, MetricRegistry, MetricScope, MetricSpec,
