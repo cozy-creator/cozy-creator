@@ -55,6 +55,11 @@ use crate::loader::{open_checkpoint_by_id, GgufMetadataPlan, LoadPlanOptions};
 use crate::lora::LoraOverlay;
 use crate::mmproj::{checkpoint_has_vision_encoder, ensure_cached_mmproj_with_lora};
 use crate::model_need::{AnswerDemux, IpcObjectFetcher, SharedWriter, SwappableObjectFetcher};
+use crate::qwen_vlm_app::{
+    is_qwen_vlm_entrypoint, parse_seed as parse_qwen_seed, QwenVlmRequest,
+};
+#[cfg(any(feature = "llama", test))]
+use crate::qwen_vlm_app::{QwenVlmResponseKind, ThinkStreamFilter};
 use crate::vision::MultimodalPayload;
 
 pub use executor_api::{MAX_FRAME, SEALED_ENV_NAMES, read_frame, write_frame};
@@ -95,18 +100,30 @@ pub struct HiddenStateRequest {
     pub multimodal: Option<MultimodalPayload>,
 }
 
-/// Prepared request variants accepted by `ExecutorServer` (`generate`/`chat` vs
-/// `encode_hidden_states`).
+/// Prepared request variants accepted by `ExecutorServer` (`generate`/`chat`,
+/// `encode_hidden_states`, or Qwen VLM `ask`/`caption`/`write`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PreparedRequest {
     Generate(GenerationRequest),
     EncodeHiddenStates(HiddenStateRequest),
+    QwenVlm(QwenVlmRequest),
 }
 
 impl PreparedRequest {
-    /// Parse a `PrepareRequest` payload & entrypoint into either text/multimodal generation or
-    /// intermediate hidden-state extraction.
+    /// Parse a `PrepareRequest` payload & entrypoint into text/multimodal generation,
+    /// intermediate hidden-state extraction, or Qwen VLM `ask`/`caption`/`write`.
     pub fn from_prepare(entrypoint: &str, payload: &Value) -> Result<Self, String> {
+        Self::from_prepare_with_app("", entrypoint, payload)
+    }
+
+    /// Application-aware variant of [`Self::from_prepare`] used by [`ExecutorServer::on_prepare`]
+    /// so `qwen3:app`'s `TextBox` `caption` and `qwen3_5:app`/`qwen3_6:app`'s `AskRequest` `caption`
+    /// resolve their exact result contracts.
+    pub fn from_prepare_with_app(
+        application: &str,
+        entrypoint: &str,
+        payload: &Value,
+    ) -> Result<Self, String> {
         let obj = payload
             .as_object()
             .ok_or_else(|| "invoke payload must be a JSON object".to_owned())?;
@@ -118,12 +135,18 @@ impl PreparedRequest {
             Some("generate") | Some("chat") => {
                 Ok(Self::Generate(GenerationRequest::from_payload(payload)?))
             }
+            Some(ep @ ("ask" | "caption" | "write")) => Ok(Self::QwenVlm(
+                QwenVlmRequest::from_payload(application, ep, payload)?,
+            )),
             Some(other) => Err(format!(
-                "unsupported mode `{other}` (expected `generate`, `chat`, or `encode_hidden_states`)"
+                "unsupported mode `{other}` (expected `generate`, `chat`, `encode_hidden_states`, `ask`, `caption`, or `write`)"
             )),
             None if entrypoint == "encode_hidden_states" => {
                 Ok(Self::EncodeHiddenStates(HiddenStateRequest::from_payload(payload)?))
             }
+            None if is_qwen_vlm_entrypoint(entrypoint) => Ok(Self::QwenVlm(
+                QwenVlmRequest::from_payload(application, entrypoint, payload)?,
+            )),
             None => Ok(Self::Generate(GenerationRequest::from_payload(payload)?)),
         }
     }
@@ -461,13 +484,7 @@ impl GenerationRequest {
                 Some(p)
             }
         };
-        let seed = match obj.get("seed") {
-            None | Some(Value::Null) => 0,
-            Some(v) => v
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| "seed must be an unsigned 32-bit integer".to_owned())?,
-        };
+        let seed = parse_qwen_seed(obj)?;
         let stop = match obj.get("stop") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::String(s)) => vec![s.clone()],
@@ -686,6 +703,8 @@ pub struct LoadedConstruction {
     pub snapshot: String,
     pub lora_snapshots: Vec<String>,
     pub weights_fingerprint: String,
+    pub application: String,
+    pub store_root: PathBuf,
     pub checkpoint: Checkpoint,
     pub plan: GgufMetadataPlan,
     pub tokenizer_assets: TokenizerAssets,
@@ -726,6 +745,7 @@ pub struct ExecutorServer {
     #[cfg(all(feature = "cuda", feature = "llama"))]
     installed_cuda_device: Option<i32>,
     devices: String,
+    application: String,
     shared: bool,
     constructions: HashMap<String, LoadedConstruction>,
     /// LRU order of loaded construction keys (front = least recently used, back = most recently used).
@@ -770,6 +790,7 @@ impl ExecutorServer {
             #[cfg(all(feature = "cuda", feature = "llama"))]
             installed_cuda_device: None,
             devices: String::new(),
+            application: String::new(),
             shared: false,
             constructions: HashMap::new(),
             lru_order: VecDeque::new(),
@@ -1572,6 +1593,9 @@ impl ExecutorServer {
         }
 
         self.devices = next_devices;
+        if !start.application.is_empty() {
+            self.application = start.application;
+        }
         if self.devices.is_empty() {
             self.engine_config.n_gpu_layers = 0;
         } else {
@@ -1787,12 +1811,19 @@ impl ExecutorServer {
             let tokenizer_assets =
                 TokenizerAssets::from_checkpoint(&binding.snapshot, &checkpoint, component);
             let construction_name = load.construction;
+            let construction_app = if !binding.application.is_empty() {
+                binding.application.clone()
+            } else {
+                self.application.clone()
+            };
             let prev_fp = self.constructions.insert(
                 construction_name.clone(),
                 LoadedConstruction {
                     snapshot: binding.snapshot.clone(),
                     lora_snapshots: incoming_lora_snapshots.clone(),
                     weights_fingerprint: weights_fingerprint.clone(),
+                    application: construction_app,
+                    store_root: store_path.clone(),
                     checkpoint,
                     plan,
                     tokenizer_assets,
@@ -2166,12 +2197,19 @@ impl ExecutorServer {
                 engine: Arc::clone(&shared_engine),
             },
         );
+        let construction_app = if !binding.application.is_empty() {
+            binding.application.clone()
+        } else {
+            self.application.clone()
+        };
         self.constructions.insert(
             construction_name.clone(),
             LoadedConstruction {
                 snapshot: binding.snapshot.clone(),
                 lora_snapshots: incoming_lora_snapshots,
                 weights_fingerprint: weights_fingerprint.clone(),
+                application: construction_app,
+                store_root: store_path,
                 checkpoint,
                 plan,
                 tokenizer_assets,
@@ -2196,7 +2234,17 @@ impl ExecutorServer {
     }
 
     fn on_prepare(&mut self, req: PrepareRequest) -> Value {
-        match PreparedRequest::from_prepare(&req.entrypoint, &req.payload.0) {
+        let construction_app = self
+            .constructions
+            .get(&req.construction)
+            .map(|c| c.application.as_str())
+            .filter(|a| !a.is_empty())
+            .unwrap_or(self.application.as_str());
+        match PreparedRequest::from_prepare_with_app(
+            construction_app,
+            &req.entrypoint,
+            &req.payload.0,
+        ) {
             Ok(parsed) => {
                 let features = match &parsed {
                     PreparedRequest::Generate(gen_req) => {
@@ -2241,6 +2289,26 @@ impl ExecutorServer {
                             "format": hs_req.spec.format.as_str(),
                             "visual_inputs": visual_count,
                         })
+                    }
+                    PreparedRequest::QwenVlm(vlm_req) => {
+                        let mut feat = json!({
+                            "mode": vlm_req.entrypoint,
+                            "prompts": vlm_req.turns.len(),
+                            "max_tokens": vlm_req.max_tokens,
+                            "temperature": vlm_req.temperature,
+                            "top_p": vlm_req.top_p,
+                            "thinking": vlm_req.thinking,
+                            "visual_inputs": vlm_req.total_visual_inputs(),
+                        });
+                        if let Some(map) = feat.as_object_mut() {
+                            if let Some(k) = vlm_req.top_k {
+                                map.insert("top_k".into(), json!(k));
+                            }
+                            if let Some(p) = vlm_req.presence_penalty {
+                                map.insert("presence_penalty".into(), json!(p));
+                            }
+                        }
+                        feat
                     }
                 };
                 self.prepared
@@ -2498,6 +2566,214 @@ impl ExecutorServer {
                     self.finish_hidden_state_reply(&invoke, alloc_at_start, &hs_req.spec, &output)
                 }
             }
+            PreparedRequest::QwenVlm(vlm_req) => {
+                let store_root = invoke
+                    .store
+                    .as_deref()
+                    .or_else(|| {
+                        self.constructions
+                            .get(&invoke.construction)
+                            .map(|c| c.store_root.as_path())
+                    })
+                    .or(Some(self.root.as_path()));
+                let turn_requests = match vlm_req.materialize_turns(
+                    &invoke.inputs,
+                    store_root,
+                    invoke.scratch.as_deref(),
+                    Some(&cancel_flag),
+                ) {
+                    Ok(reqs) => reqs,
+                    Err(detail) => {
+                        let was_cancelled = cancel_flag.load(Ordering::Acquire);
+                        clear_cancel_flag(&self.canceled, &invoke.request_id);
+                        if was_cancelled {
+                            return Ok(invoke_failure(
+                                &invoke.request_id,
+                                "canceled",
+                                "request",
+                                "canceled",
+                                detail,
+                            ));
+                        }
+                        return Ok(invoke_failure(
+                            &invoke.request_id,
+                            "refused",
+                            "request",
+                            "invalid_request",
+                            detail,
+                        ));
+                    }
+                };
+
+                #[cfg(test)]
+                if let Some(mut hook) = self.test_invoke_hook.take() {
+                    let alloc_at_start = self.allocator.snapshot().live_bytes;
+                    let request_id = invoke.request_id.clone();
+                    let mut outputs = Vec::with_capacity(turn_requests.len());
+                    let mut hook_err: Option<io::Error> = None;
+                    for (turn_idx, gen_req) in turn_requests.iter().enumerate() {
+                        if cancel_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let (delta_field, delta_index) = match vlm_req.response_kind {
+                            QwenVlmResponseKind::AskTexts => ("texts", (turn_idx + 1) as u32),
+                            QwenVlmResponseKind::SingleText => ("text", 0u32),
+                        };
+                        let mut filter = ThinkStreamFilter::new(vlm_req.thinking);
+                        let hook_res = {
+                            let mut emit = |delta: &str| {
+                                let out_chunk = filter.push(delta);
+                                if out_chunk.is_empty() {
+                                    Ok(())
+                                } else {
+                                    send_text_delta(
+                                        writer,
+                                        &request_id,
+                                        delta_field,
+                                        delta_index,
+                                        &out_chunk,
+                                    )
+                                }
+                            };
+                            hook(gen_req, &cancel_flag, &mut emit)
+                        };
+                        match hook_res {
+                            Ok(out) => {
+                                let tail = filter.finish();
+                                if !tail.is_empty()
+                                    && let Err(err) = send_text_delta(
+                                        writer,
+                                        &request_id,
+                                        delta_field,
+                                        delta_index,
+                                        &tail,
+                                    )
+                                {
+                                    hook_err = Some(err);
+                                    break;
+                                }
+                                let cancelled = out.stats.finish_reason == "cancelled";
+                                outputs.push(out);
+                                if cancelled {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                hook_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    self.test_invoke_hook = Some(hook);
+                    clear_cancel_flag(&self.canceled, &invoke.request_id);
+                    if let Some(err) = hook_err {
+                        return Err(err);
+                    }
+                    return self.finish_qwen_vlm_reply(
+                        &invoke,
+                        alloc_at_start,
+                        &vlm_req,
+                        &outputs,
+                    );
+                }
+
+                #[cfg(not(feature = "llama"))]
+                {
+                    let _ = (turn_requests, writer, cancel_flag);
+                    clear_cancel_flag(&self.canceled, &invoke.request_id);
+                    Ok(invoke_failure(
+                        &invoke.request_id,
+                        "failed",
+                        "runtime",
+                        "llama_backend_unavailable",
+                        "cozy-llama binary was compiled without `--features llama`",
+                    ))
+                }
+
+                #[cfg(feature = "llama")]
+                {
+                    let alloc_at_start = self.allocator.snapshot().live_bytes;
+                    let request_id = invoke.request_id.clone();
+                    let engine_handle = Arc::clone(
+                        &self
+                            .constructions
+                            .get(&invoke.construction)
+                            .expect("construction presence verified above")
+                            .engine,
+                    );
+                    let mut outputs = Vec::with_capacity(turn_requests.len());
+                    let mut gen_failure: Option<EngineError> = None;
+                    {
+                        let mut engine = engine_handle.lock().unwrap_or_else(|e| e.into_inner());
+                        for (turn_idx, gen_req) in turn_requests.iter().enumerate() {
+                            if cancel_flag.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let (delta_field, delta_index) = match vlm_req.response_kind {
+                                QwenVlmResponseKind::AskTexts => ("texts", (turn_idx + 1) as u32),
+                                QwenVlmResponseKind::SingleText => ("text", 0u32),
+                            };
+                            let mut filter = ThinkStreamFilter::new(vlm_req.thinking);
+                            let gen_res = engine.generate(gen_req, Some(&cancel_flag), |delta| {
+                                let out_chunk = filter.push(delta);
+                                if out_chunk.is_empty() {
+                                    Ok(())
+                                } else {
+                                    send_text_delta(
+                                        writer,
+                                        &request_id,
+                                        delta_field,
+                                        delta_index,
+                                        &out_chunk,
+                                    )
+                                }
+                            });
+                            match gen_res {
+                                Ok(out) => {
+                                    let tail = filter.finish();
+                                    if !tail.is_empty()
+                                        && let Err(io_err) = send_text_delta(
+                                            writer,
+                                            &request_id,
+                                            delta_field,
+                                            delta_index,
+                                            &tail,
+                                        )
+                                    {
+                                        gen_failure = Some(EngineError::StreamIo(io_err));
+                                        break;
+                                    }
+                                    let cancelled = out.stats.finish_reason == "cancelled";
+                                    outputs.push(out);
+                                    if cancelled {
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    gen_failure = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    clear_cancel_flag(&self.canceled, &invoke.request_id);
+
+                    if let Some(err) = gen_failure {
+                        return match err {
+                            crate::engine::EngineError::StreamIo(io_err) => Err(io_err),
+                            other => Ok(invoke_failure(
+                                &invoke.request_id,
+                                "failed",
+                                "runtime",
+                                "llama_generate_failed",
+                                other.to_string(),
+                            )),
+                        };
+                    }
+
+                    self.finish_qwen_vlm_reply(&invoke, alloc_at_start, &vlm_req, &outputs)
+                }
+            }
         }
     }
 
@@ -2702,6 +2978,124 @@ impl ExecutorServer {
         };
 
         let outcome = if output.stats.finish_reason == "cancelled" {
+            json!({
+                "terminal": "canceled",
+                "origin": "request",
+                "code": "canceled",
+                "message": "request canceled",
+            })
+        } else {
+            json!({
+                "terminal": "succeeded",
+            })
+        };
+
+        Ok(json!({
+            "reply": "invoke",
+            "ok": true,
+            "request_id": invoke.request_id,
+            "quiescent": true,
+            "outcome": outcome,
+            "result_ref": {
+                "digest": digest,
+                "length": length,
+            },
+            "metrics": metrics,
+            "memory": memory,
+        }))
+    }
+
+    #[cfg(any(feature = "llama", test))]
+    fn finish_qwen_vlm_reply(
+        &self,
+        invoke: &Invoke,
+        alloc_at_start: u64,
+        vlm_req: &QwenVlmRequest,
+        outputs: &[GenerationOutput],
+    ) -> io::Result<Value> {
+        let mut texts: Vec<String> = outputs
+            .iter()
+            .map(|o| vlm_req.postprocess_output(&o.text))
+            .collect();
+        let cancelled = outputs.len() < vlm_req.turns.len()
+            || outputs
+                .iter()
+                .any(|o| o.stats.finish_reason == "cancelled");
+        let prompt_tokens: u32 = outputs.iter().map(|o| o.stats.prompt_tokens).sum();
+        let generated_tokens: u32 = outputs.iter().map(|o| o.stats.generated_tokens).sum();
+        let prefill_ms: f64 = outputs.iter().map(|o| o.stats.prefill_ms).sum();
+        let decode_ms: f64 = outputs.iter().map(|o| o.stats.decode_ms).sum();
+        let total_ms: f64 = outputs.iter().map(|o| o.stats.total_ms).sum();
+        let ttft_ms = outputs.first().map_or(0.0, |o| o.stats.ttft_ms);
+        let finish_reason = if cancelled {
+            "cancelled".to_owned()
+        } else {
+            outputs
+                .last()
+                .map(|o| o.stats.finish_reason.clone())
+                .unwrap_or_else(|| "stop".to_owned())
+        };
+        let prompt_tok_per_s = if prefill_ms > 0.0 {
+            prompt_tokens as f64 / (prefill_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let decode_tok_per_s = if decode_ms > 0.0 {
+            generated_tokens as f64 / (decode_ms / 1000.0)
+        } else {
+            0.0
+        };
+
+        let mut doc = match vlm_req.response_kind {
+            QwenVlmResponseKind::AskTexts => json!({
+                "texts": texts,
+            }),
+            QwenVlmResponseKind::SingleText => json!({
+                "text": texts.drain(..).next().unwrap_or_default(),
+            }),
+        };
+        if let Some(map) = doc.as_object_mut() {
+            map.insert("finish_reason".into(), json!(finish_reason));
+            map.insert(
+                "usage".into(),
+                json!({
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": generated_tokens,
+                    "total_tokens": prompt_tokens + generated_tokens,
+                }),
+            );
+            map.insert(
+                "timing".into(),
+                json!({
+                    "ttft_ms": ttft_ms,
+                    "prefill_ms": prefill_ms,
+                    "decode_ms": decode_ms,
+                    "total_ms": total_ms,
+                    "prompt_tok_per_s": prompt_tok_per_s,
+                    "decode_tok_per_s": decode_tok_per_s,
+                }),
+            );
+        }
+        let (digest, length) = write_result_document(&invoke.spool, &doc)?;
+
+        let snap = self.allocator.snapshot();
+        let last_breakdown = outputs
+            .iter()
+            .rev()
+            .find_map(|o| o.stats.memory_breakdown.as_ref());
+        let memory = self.memory_snapshot(last_breakdown);
+
+        let metrics = Metrics {
+            handler_ms: Some(total_ms),
+            peak_vram_bytes: Some(snap.peak_bytes as i64),
+            allocated_at_start_bytes: Some(alloc_at_start as i64),
+            working_peak_vram_bytes: Some(snap.peak_bytes as i64),
+            rss_at_end_bytes: peak_host_rss_bytes().map(|b| b as i64),
+            gpu_count: Some(u32::from(self.engine_config.n_gpu_layers != 0)),
+            ..Metrics::default()
+        };
+
+        let outcome = if cancelled {
             json!({
                 "terminal": "canceled",
                 "origin": "request",
@@ -5510,5 +5904,316 @@ mod tests {
 
         drop(client);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn qwen_vlm_ipc_ask_batched_caption_and_write_roundtrip() {
+        use crate::engine::GenerationStats;
+        use tensorfs::format::decode::ggml::Type as GgmlType;
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Encoding, Header, Part, Tensor,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        let chunk = vec![0x5Au8; 4096];
+        let chunk_ref = store.put_bytes(&chunk).expect("put chunk");
+        let q8_0 = GgmlType::by_name("q8_0").expect("q8_0");
+        let mut gguf_kv = serde_json::Map::new();
+        gguf_kv.insert(
+            "general.architecture".into(),
+            json!({"type": "STRING", "value": "qwen35"}),
+        );
+        let mut config = Config::new();
+        config.insert("gguf".into(), Value::Object(gguf_kv));
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("cozy", "0", "ggml"),
+                config,
+                tensors: vec![Tensor {
+                    key: "blk.0.attn_q.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![1, 32],
+                    body: Body::Encoded {
+                        encoding: Encoding {
+                            scheme: "ggml.q8_0".into(),
+                            params: BTreeMap::from([("block_size".into(), q8_0.block.into())]),
+                        },
+                        parts: vec![Part {
+                            role: "blocks".into(),
+                            dtype: Dtype::U8,
+                            shape: vec![1, 1, 34],
+                            chunk: 0,
+                            offset: 0,
+                            length: 34,
+                        }],
+                    },
+                }],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .expect("header");
+        let header_ref = store
+            .put_bytes(&header.to_cbor().expect("cbor"))
+            .expect("put header");
+
+        // Write two synthetic PPM images staged as `Invoke.inputs`.
+        let make_ppm = |w: u32, h: u32, fill: u8| -> Vec<u8> {
+            let mut b = format!("P6\n{w} {h}\n255\n").into_bytes();
+            b.extend(std::iter::repeat_n(fill, (w * h * 3) as usize));
+            b
+        };
+        let img1 = dir.path().join("staged_img1.ppm");
+        let img2 = dir.path().join("staged_img2.ppm");
+        fs::write(&img1, make_ppm(4, 2, 11)).unwrap();
+        fs::write(&img2, make_ppm(2, 4, 22)).unwrap();
+        let sha1 = format!("sha256:{}", "1".repeat(64));
+        let sha2 = format!("sha256:{}", "2".repeat(64));
+
+        let seen_requests = Arc::new(Mutex::new(Vec::<GenerationRequest>::new()));
+        let seen_for_hook = Arc::clone(&seen_requests);
+
+        let (mut client, server_stream) = platform::ipc::pair().expect("ipc pair");
+        let root = dir.path().to_path_buf();
+        let server_thread = std::thread::spawn(move || {
+            let mut server = ExecutorServer::with_default_allocator(root);
+            let mut call_n = 0usize;
+            server.test_invoke_hook = Some(Box::new(move |req, _cancel, on_delta| {
+                seen_for_hook.lock().unwrap().push(req.clone());
+                call_n += 1;
+                let imgs = req
+                    .multimodal
+                    .as_ref()
+                    .map_or(0, MultimodalPayload::raw_visual_count);
+                let reply = if req.prompt.ends_with("<think>\n") {
+                    let thought = "hidden reasoning</think>\n\n";
+                    let answer = format!("answer-{call_n}-imgs={imgs}");
+                    on_delta(thought)?;
+                    on_delta(&answer)?;
+                    format!("{thought}{answer}")
+                } else {
+                    let answer = format!("answer-{call_n}-imgs={imgs}");
+                    on_delta(&answer)?;
+                    answer
+                };
+                Ok(GenerationOutput {
+                    text: reply,
+                    tokens: vec![1, 2],
+                    stats: GenerationStats {
+                        prompt_tokens: 10,
+                        generated_tokens: 2,
+                        decode_steps: 1,
+                        ttft_ms: 1.0,
+                        prefill_ms: 1.0,
+                        decode_ms: 2.0,
+                        total_ms: 3.0,
+                        prompt_tok_per_s: 10_000.0,
+                        decode_tok_per_s: 1_000.0,
+                        finish_reason: "stop".into(),
+                        memory_breakdown: None,
+                    },
+                })
+            }));
+            server.serve_ipc(server_stream).expect("serve_ipc");
+            server.shutdown().expect("shutdown");
+        });
+
+        let read_json = |s: &mut LocalStream| -> Value {
+            let raw = read_frame(s).expect("read frame").expect("non-eof");
+            serde_json::from_slice(&raw).expect("valid json")
+        };
+        let drain_invoke = |s: &mut LocalStream| -> (Vec<(String, u32, String)>, Value) {
+            let mut deltas = Vec::new();
+            loop {
+                let v = read_json(s);
+                if v.get("event").and_then(Value::as_str) == Some("progress") {
+                    let output = v["text"]["output"].as_str().unwrap_or_default().to_owned();
+                    let index = v["text"]["index"].as_u64().unwrap_or(0) as u32;
+                    let delta = v["text"]["delta"].as_str().unwrap_or_default().to_owned();
+                    deltas.push((output, index, delta));
+                } else {
+                    return (deltas, v);
+                }
+            }
+        };
+
+        write_frame(&mut client, &json!({"cmd": "hello"})).unwrap();
+        assert_eq!(read_json(&mut client)["ok"], true);
+        write_frame(
+            &mut client,
+            &json!({"cmd": "start", "devices": "", "application": "qwen3_5:app"}),
+        )
+        .unwrap();
+        assert_eq!(read_json(&mut client)["ok"], true);
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "load",
+                "construction": "c-qwen35",
+                "devices": "",
+                "models": [{
+                    "application": "qwen3_5:app",
+                    "store": dir.path().to_string_lossy(),
+                    "snapshot": header_ref.id(),
+                    "components": ["model"],
+                }],
+            }),
+        )
+        .unwrap();
+        assert_eq!(read_json(&mut client)["ok"], true);
+
+        // 1. Batched `ask` with `prompts[]` + `"sha256:..."` images -> 1-based `"texts"` deltas!
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "prepare_request",
+                "request_id": "req-ask-batch",
+                "construction": "c-qwen35",
+                "entrypoint": "ask",
+                "payload": {
+                    "prompts": [
+                        {"text": "First question", "images": [sha1]},
+                        {"text": "Second question", "images": [sha2]}
+                    ],
+                    "thinking": false
+                }
+            }),
+        )
+        .unwrap();
+        let prep1 = read_json(&mut client);
+        assert_eq!(prep1["ok"], true, "prepare batched ask failed: {prep1}");
+        assert_eq!(prep1["features"]["prompts"], 2);
+
+        let spool1 = dir.path().join("spool-ask-batch");
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "invoke",
+                "request_id": "req-ask-batch",
+                "construction": "c-qwen35",
+                "entrypoint": "ask",
+                "spool": spool1,
+                "inputs": {
+                    "prompts.0.images.0": {"local": img1, "media_type": "image/x-portable-pixmap", "digest": sha1, "length": 0, "order": 0},
+                    "prompts.1.images.0": {"local": img2, "media_type": "image/x-portable-pixmap", "digest": sha2, "length": 0, "order": 1}
+                }
+            }),
+        )
+        .unwrap();
+        let (deltas1, inv1) = drain_invoke(&mut client);
+        assert_eq!(inv1["ok"], true, "invoke batched ask failed: {inv1}");
+        assert_eq!(
+            deltas1,
+            vec![
+                ("texts".to_owned(), 1, "answer-1-imgs=1".to_owned()),
+                ("texts".to_owned(), 2, "answer-2-imgs=1".to_owned()),
+            ],
+            "AskTexts streaming deltas MUST use field=\"texts\" with 1-based list indices"
+        );
+        let doc1: Value =
+            serde_json::from_slice(&fs::read(spool1.join(RESULT_DOCUMENT)).unwrap()).unwrap();
+        assert_eq!(doc1["texts"], json!(["answer-1-imgs=1", "answer-2-imgs=1"]));
+
+        // 2. `caption` with empty prompt + `"sha256:..."` image -> `{"texts": [...]}`.
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "prepare_request",
+                "request_id": "req-caption",
+                "construction": "c-qwen35",
+                "entrypoint": "caption",
+                "payload": {"images": [sha1]}
+            }),
+        )
+        .unwrap();
+        assert_eq!(read_json(&mut client)["ok"], true);
+        let spool2 = dir.path().join("spool-caption");
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "invoke",
+                "request_id": "req-caption",
+                "construction": "c-qwen35",
+                "entrypoint": "caption",
+                "spool": spool2,
+                "inputs": {
+                    "images.0": {"local": img1, "media_type": "image/x-portable-pixmap", "digest": sha1, "length": 0, "order": 0}
+                }
+            }),
+        )
+        .unwrap();
+        let (deltas2, inv2) = drain_invoke(&mut client);
+        assert_eq!(inv2["ok"], true, "invoke caption failed: {inv2}");
+        assert_eq!(
+            deltas2,
+            vec![("texts".to_owned(), 1, "answer-3-imgs=1".to_owned())]
+        );
+        let doc2: Value =
+            serde_json::from_slice(&fs::read(spool2.join(RESULT_DOCUMENT)).unwrap()).unwrap();
+        assert_eq!(doc2["texts"], json!(["answer-3-imgs=1"]));
+
+        // 3. `write` with `instructions` + `references` + `thinking: true` -> `{"text": "..."}`
+        //    with `"text"` index 0 and `<think>...</think>` suppressed in streamed deltas!
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "prepare_request",
+                "request_id": "req-write",
+                "construction": "c-qwen35",
+                "entrypoint": "write",
+                "payload": {
+                    "instructions": "Look at <ref1> and write a tagline.",
+                    "references": [{"name": "ref1", "image": sha1}],
+                    "thinking": true
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(read_json(&mut client)["ok"], true);
+        let spool3 = dir.path().join("spool-write");
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "invoke",
+                "request_id": "req-write",
+                "construction": "c-qwen35",
+                "entrypoint": "write",
+                "spool": spool3,
+                "inputs": {
+                    "references.0.file": {"local": img1, "media_type": "image/x-portable-pixmap", "digest": sha1, "length": 0, "order": 0}
+                }
+            }),
+        )
+        .unwrap();
+        let (deltas3, inv3) = drain_invoke(&mut client);
+        assert_eq!(inv3["ok"], true, "invoke write failed: {inv3}");
+        assert_eq!(
+            deltas3,
+            vec![("text".to_owned(), 0, "answer-4-imgs=1".to_owned())],
+            "thinking=true must suppress <think>...</think> reasoning from streamed deltas"
+        );
+        let doc3: Value =
+            serde_json::from_slice(&fs::read(spool3.join(RESULT_DOCUMENT)).unwrap()).unwrap();
+        assert_eq!(doc3["text"], json!("answer-4-imgs=1"));
+
+        drop(client);
+        server_thread.join().unwrap();
+
+        let captured = seen_requests.lock().unwrap();
+        assert_eq!(captured.len(), 4);
+        assert!(captured[0]
+            .prompt
+            .ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+        assert!(captured[2]
+            .prompt
+            .contains(crate::qwen_vlm_app::DEFAULT_CAPTION_PROMPT));
+        assert!(captured[3]
+            .prompt
+            .contains("<ref1>: <__media__>\nLook at <ref1>"));
     }
 }

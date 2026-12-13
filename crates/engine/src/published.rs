@@ -2098,24 +2098,16 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
         .filter_map(|e| Some((api::interface::name(e)?.to_owned(), e.clone())))
         .collect();
 
-    let pkg_short = package
-        .rsplit('/')
-        .next()
-        .unwrap_or(package)
-        .to_ascii_lowercase()
-        .replace('_', "-");
-    let same_package = |call_pkg: &str, call_fn: &str| -> bool {
-        if call_pkg.is_empty() || call_pkg == package {
-            return true;
-        }
-        let call_short = call_pkg
-            .rsplit('/')
+    let normalize_pkg_short = |raw: &str| -> String {
+        raw.rsplit('/')
             .next()
-            .unwrap_or(call_pkg)
+            .unwrap_or(raw)
             .to_ascii_lowercase()
-            .replace('_', "-");
-        !pkg_short.is_empty() && call_short == pkg_short && by_name.contains_key(call_fn)
+            .replace('_', "-")
     };
+    let pkg_short = normalize_pkg_short(package);
+    let mut external_packages: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+    let is_orbit_pkg = pkg_short == "orbit";
 
     let callee_priority = |parent_name: &str, callee_fn: &str| -> u8 {
         let p = parent_name.to_ascii_lowercase();
@@ -2189,55 +2181,101 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
             continue;
         }
 
-        // Collect same-package GPU callees transitively from `calls` (cycle-safe via `visited`).
-        // Direct calls preserve their CEL `needs` rule (which references the parent's request
-        // schema); statically disabled direct calls (`needs: "false"`) are skipped.
+        // Collect GPU callees transitively from `calls` (same-package AND cross-package built-in
+        // callees like `orbit` -> `minimax-h3::render_shot` -> `ref2va_segment`, cycle-safe via
+        // `visited`). Direct calls preserve their CEL `needs` rule (which references the parent's
+        // request schema); statically disabled direct calls (`needs: "false"`) are skipped.
         let mut collected: Vec<(String, Vec<Value>, Option<String>)> = Vec::new();
-        let mut visited: HashSet<String> = HashSet::from([parent_name.clone()]);
-        let mut queue: std::collections::VecDeque<(Value, bool)> = std::collections::VecDeque::new();
-        queue.push_back((entry.clone(), true));
+        let mut visited: HashSet<(String, String)> =
+            HashSet::from([(pkg_short.clone(), parent_name.clone())]);
+        let mut queue: std::collections::VecDeque<(String, Value, bool)> =
+            std::collections::VecDeque::new();
+        queue.push_back((pkg_short.clone(), entry.clone(), true));
 
-        while let Some((cur, is_direct)) = queue.pop_front() {
+        let is_orbit_parent = is_orbit_pkg || parent_name.eq_ignore_ascii_case("orbit");
+
+        while let Some((cur_pkg_short, cur, is_direct)) = queue.pop_front() {
             let Some(calls) = cur.get("calls").and_then(Value::as_array) else {
                 continue;
             };
             for call in calls {
-                if call.get("accelerator").and_then(Value::as_bool) == Some(false) {
-                    continue;
-                }
                 let call_pkg = call.get("package").and_then(Value::as_str).unwrap_or_default();
                 let call_fn = call.get("function").and_then(Value::as_str).unwrap_or_default();
-                if call_fn.is_empty() || !same_package(call_pkg, call_fn) {
+                if call_fn.is_empty() {
                     continue;
                 }
-                let raw_needs = if is_direct {
-                    call.get("needs").and_then(Value::as_str).map(str::trim)
+                // `orbit` always renders under `matlowai/orb360@0.1.1` on MiniMax-H3's
+                // reference-conditioned `ref2va_segment` (`transformer_ref` + `ref2va_turbo`);
+                // skip `fl2va_segment` so `orbit/orbit` never pulls an unused 21 GB `transformer`.
+                if is_orbit_parent && call_fn == "fl2va_segment" {
+                    continue;
+                }
+                let target_pkg_short = if call_pkg.is_empty() {
+                    cur_pkg_short.clone()
+                } else {
+                    normalize_pkg_short(call_pkg)
+                };
+                let is_root_pkg = target_pkg_short == pkg_short;
+                let callee_entry: Option<Value> = if is_root_pkg {
+                    by_name.get(call_fn).cloned()
+                } else {
+                    if !external_packages.contains_key(&target_pkg_short) {
+                        if let Some(builtin) = api::builtins::find(call_pkg) {
+                            let iface = builtin.interface_value();
+                            let map: BTreeMap<String, Value> = iface
+                                .get("entrypoints")
+                                .and_then(Value::as_array)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|e| Some((api::interface::name(e)?.to_owned(), e.clone())))
+                                .collect();
+                            external_packages.insert(target_pkg_short.clone(), map);
+                        } else {
+                            external_packages.insert(target_pkg_short.clone(), BTreeMap::new());
+                        }
+                    }
+                    external_packages
+                        .get(&target_pkg_short)
+                        .and_then(|m| m.get(call_fn))
+                        .cloned()
+                };
+                if !is_root_pkg && callee_entry.is_none() {
+                    continue;
+                }
+                let declared_needs = call.get("needs").and_then(Value::as_str).map(str::trim);
+                if declared_needs == Some("false") {
+                    continue;
+                }
+                let raw_needs = if is_direct && is_root_pkg {
+                    declared_needs
                 } else {
                     None
                 };
-                if raw_needs == Some("false") {
-                    continue;
-                }
                 let call_needs = raw_needs
                     .filter(|rule| !rule.is_empty() && *rule != "true")
                     .map(str::to_owned);
-                if !visited.insert(call_fn.to_owned()) {
+                if !visited.insert((target_pkg_short.clone(), call_fn.to_owned())) {
                     continue;
                 }
-                let callee_entry = by_name.get(call_fn);
-                if let Some(ce) = callee_entry {
-                    if api::interface::cpu(ce) {
-                        if ce
-                            .get("calls")
-                            .and_then(Value::as_array)
-                            .is_some_and(|c| !c.is_empty())
-                        {
-                            queue.push_back((ce.clone(), false));
+                let callee_has_calls = callee_entry.as_ref().is_some_and(|ce| {
+                    ce.get("calls")
+                        .and_then(Value::as_array)
+                        .is_some_and(|c| !c.is_empty())
+                });
+                let call_is_cpu =
+                    call.get("accelerator").and_then(Value::as_bool) == Some(false);
+                if call_is_cpu || callee_entry.as_ref().is_some_and(api::interface::cpu) {
+                    // Traverse intermediate CPU orchestrators that themselves call GPU tasks
+                    // (e.g. `orbit` -> `minimax-h3::render_shot` -> `ref2va_segment`).
+                    if callee_has_calls {
+                        if let Some(ce) = callee_entry {
+                            queue.push_back((target_pkg_short, ce, false));
                         }
-                        continue;
                     }
+                    continue;
                 }
                 let entry_models = callee_entry
+                    .as_ref()
                     .map(|ce| api::interface::models(ce).to_vec())
                     .unwrap_or_default();
                 let call_models = call
@@ -2252,13 +2290,9 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
                 };
                 if !slots.is_empty() {
                     collected.push((call_fn.to_owned(), slots, call_needs));
-                } else if let Some(ce) = callee_entry {
-                    if ce
-                        .get("calls")
-                        .and_then(Value::as_array)
-                        .is_some_and(|c| !c.is_empty())
-                    {
-                        queue.push_back((ce.clone(), false));
+                } else if callee_has_calls {
+                    if let Some(ce) = callee_entry {
+                        queue.push_back((target_pkg_short, ce, false));
                     }
                 }
             }
@@ -3098,10 +3132,9 @@ fn installation_supports_multi_gpu_group(service: &Service, installation: &Insta
 }
 
 /// Installation alias for a native Rust executor (`cozy-runtime` / `cozy-llm`) at `(origin, package, release)`.
-/// Versioned as `native-v4:` so pre-fix cached native installations (`native:`, `native-v2:`, and
-/// `native-v3:` where conditionally gated secondary callee component subsets like `transformer_ref`
-/// / `ref2va_turbo` were dropped on promotion) are invalidated for both pinned and unpinned
-/// requests.
+/// Versioned as `native-v5:` so pre-fix cached native installations (`native:`..=`native-v4:`,
+/// including pre-fix `_/orbit` generations lacking cross-package `minimax-h3` base checkpoint
+/// bindings) are invalidated for both pinned and unpinned requests.
 fn native_release_alias_for(
     origin: &str,
     package: &str,
@@ -3110,12 +3143,12 @@ fn native_release_alias_for(
 ) -> String {
     let key = match native.wasm_module() {
         Some((_, sha)) => format!(
-            "{origin}\0{package}\0{release}\0native-v4:{}:{}:wasm:{sha}",
+            "{origin}\0{package}\0{release}\0native-v5:{}:{}:wasm:{sha}",
             native.kind_str(),
             native.binary().display()
         ),
         None => format!(
-            "{origin}\0{package}\0{release}\0native-v4:{}:{}",
+            "{origin}\0{package}\0{release}\0native-v5:{}:{}",
             native.kind_str(),
             native.binary().display()
         ),
@@ -3125,7 +3158,7 @@ fn native_release_alias_for(
 
 /// Pick the newest cached installation for an unpinned request (`request.release.is_empty()`),
 /// filtering out installations whose executor differs OR whose native alias does not match the
-/// current `native-v4:` schema (invalidating stale pre-fix `native:` / `native-v2:` / `native-v3:`
+/// current `native-v5:` schema (invalidating stale pre-fix `native:`..=`native-v4:`
 /// installations).
 fn select_unpinned_installation<'a>(
     held: &'a [Installation],
@@ -3251,7 +3284,7 @@ mod tests {
             Some(&native),
             &catalog,
         )
-        .expect("current native-v4: installation must match unpinned lookup");
+        .expect("current native-v5: installation must match unpinned lookup");
         assert_eq!(picked.alias, current_alias);
         assert_eq!(picked.generation, gen_v4);
     }
@@ -3647,6 +3680,228 @@ mod tests {
             slot_choice(edit_slot, &bare_model).unwrap().model,
             "org/different-edit",
             "unrelated slot with different default must keep its own default"
+        );
+    }
+
+    #[test]
+    fn promoted_orbit_binds_minimax_h3_ref2va_base_checkpoint_and_orb360_lora() {
+        use crate::gpu_service::{Plan, PlanSlot, PlanSource, constructed};
+
+        let orbit_builtin =
+            api::builtins::find_by_application("orbit:app").expect("orbit builtin present");
+        let promoted =
+            promote_native_parent_entrypoint_models("_/orbit", &orbit_builtin.interface_value());
+
+        // Every promoted CEL `needs` rule must validate cleanly against `orbit`'s request schema.
+        let faults = needs::faults(&promoted);
+        assert!(
+            faults.is_empty(),
+            "promoted orbit interface has invalid needs rules: {faults:?}"
+        );
+
+        let orbit_ep = api::interface::entrypoint(&promoted, "orbit").expect("orbit entrypoint");
+        assert!(
+            !api::interface::cpu(orbit_ep),
+            "orbit must be promoted from accelerator:false to a GPU entrypoint"
+        );
+
+        let slots = api::interface::models(orbit_ep);
+        let lora_slot = slots
+            .iter()
+            .find(|s| s["path"] == "orbit.models.lora")
+            .expect("orbit.models.lora must be preserved");
+        assert_eq!(lora_slot["default"], "matlowai/orb360@0.1.1");
+        assert_eq!(lora_slot["weights"], true);
+        assert!(!constructed(lora_slot));
+
+        let base_slot = slots
+            .iter()
+            .find(|s| s["path"] == "orbit.models.base_model")
+            .expect("orbit must promote minimax-h3 base_model checkpoint slot");
+        assert_eq!(base_slot["default"], "minimaxai/minimax-h3@1.0.0-rc.8");
+        assert!(constructed(base_slot));
+        let base_comps: Vec<&str> = base_slot["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(base_comps.contains(&"transformer_ref"), "got {base_comps:?}");
+        assert!(base_comps.contains(&"vae"), "got {base_comps:?}");
+        assert!(base_comps.contains(&"audio_vae"), "got {base_comps:?}");
+        assert!(
+            !base_comps.contains(&"transformer"),
+            "orbit must not pull unused 21 GB fl2va transformer: {base_comps:?}"
+        );
+
+        let te_slot = slots
+            .iter()
+            .find(|s| s["path"] == "orbit.models.text_encoder")
+            .expect("orbit must promote minimax-h3 text_encoder slot");
+        assert!(constructed(te_slot));
+        assert!(
+            te_slot["default"]
+                .as_str()
+                .is_some_and(|d| d.contains("qwen3-vl"))
+        );
+
+        let turbo_slot = slots
+            .iter()
+            .find(|s| s["path"] == "orbit.models.turbo_lora")
+            .expect("orbit must promote minimax-h3 turbo_lora slot");
+        assert!(constructed(turbo_slot));
+        let turbo_comps: Vec<&str> = turbo_slot["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(turbo_comps, vec!["ref2va_turbo"]);
+
+        // Construct a real `Plan` mirroring Engine's `Command::Load` construction: `plan.slots`
+        // (sent in `Load.models`) MUST be non-empty (binding base H3 + TE + turbo LoRA) and
+        // `plan.sources` + `plan.needs` MUST include `matlowai/orb360@0.1.1`.
+        let h3_sha = "11".repeat(32);
+        let te_sha = "22".repeat(32);
+        let turbo_sha = "33".repeat(32);
+        let orb360_sha = "44".repeat(32);
+
+        let plan_slots: Vec<PlanSlot> = slots
+            .iter()
+            .filter(|s| constructed(s))
+            .map(|slot| {
+                let path = slot["path"].as_str().unwrap().to_owned();
+                let param = path.rsplit('.').next().unwrap().to_owned();
+                let default = slot["default"].as_str().unwrap_or_default();
+                let snapshot = if default.contains("qwen3-vl") {
+                    te_sha.clone()
+                } else if default.contains("turbo-lora") {
+                    turbo_sha.clone()
+                } else {
+                    h3_sha.clone()
+                };
+                let components: Vec<String> = slot["components"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                PlanSlot {
+                    binding: executor_api::Binding {
+                        application: "orbit:app".into(),
+                        model_binding_path: path,
+                        model_parameter_name: param,
+                        components,
+                        snapshot,
+                        ..Default::default()
+                    },
+                    lane: "bf16".into(),
+                    precision: "bf16".into(),
+                    selected_encoded_bytes: 1024,
+                    on_demand: slot["on_demand"].as_bool() == Some(true),
+                    placeable: vec![],
+                    adapted: None,
+                    view: None,
+                }
+            })
+            .collect();
+        assert_eq!(
+            plan_slots.len(),
+            3,
+            "orbit Load command must bind base_model, text_encoder, and turbo_lora"
+        );
+        assert!(
+            plan_slots
+                .iter()
+                .all(|s| !s.binding.snapshot.is_empty()),
+            "every Load binding must carry a checkpoint snapshot"
+        );
+
+        let plan = Plan {
+            id: "plan-orbit-test".into(),
+            construction: "gpu-orbit-test".into(),
+            executor: "env-orbit-test".into(),
+            executor_binary: None,
+            installation: "inst-orbit".into(),
+            generation: "gen-orbit".into(),
+            entrypoint: "orbit".into(),
+            slots: plan_slots,
+            sources: vec![PlanSource {
+                parameter: "lora".into(),
+                model: "matlowai/orb360".into(),
+                release: "0.1.1".into(),
+                lane: "bf16".into(),
+                precision: "bf16".into(),
+                manifest: orb360_sha.clone(),
+                length: 1024,
+                components: vec![],
+            }],
+            unbound: BTreeMap::new(),
+            degree: 1,
+        };
+
+        let orbit_req = json!({
+            "instructions": {
+                "text": "Spin slowly around <hero>",
+                "references": [{ "id": "hero", "type": "image" }]
+            }
+        });
+        let answers = needs::answers(orbit_ep, &orbit_req);
+        let wants = needs::wants(&promoted, &[], "orbit", &answers);
+        let needed = plan.needs(&wants);
+        let has_manifest = |sha: &str| needed.needed.iter().any(|(m, _)| m == sha);
+        assert!(has_manifest(&h3_sha), "orbit must need minimax-h3 base checkpoint");
+        assert!(has_manifest(&te_sha), "orbit must need qwen3-vl text encoder");
+        assert!(has_manifest(&turbo_sha), "orbit must need ref2va turbo lora");
+        assert!(has_manifest(&orb360_sha), "orbit must need matlowai/orb360 lora");
+
+        // Transitive statically disabled `needs: "false"` call MUST be skipped (P2-2).
+        let transitive_disabled = json!({
+            "format": "cozy.package.interface/1",
+            "application": "demo:app",
+            "entrypoints": [
+                {
+                    "name": "outer",
+                    "accelerator": false,
+                    "models": [],
+                    "calls": [
+                        { "package": "_/demo", "function": "middle", "accelerator": false }
+                    ]
+                },
+                {
+                    "name": "middle",
+                    "accelerator": false,
+                    "internal": true,
+                    "models": [],
+                    "calls": [
+                        { "package": "_/demo", "function": "disabled_gpu", "needs": "false" },
+                        { "package": "_/demo", "function": "enabled_gpu", "needs": "true" }
+                    ]
+                },
+                {
+                    "name": "disabled_gpu",
+                    "internal": true,
+                    "models": [
+                        { "path": "disabled_gpu.models.unused", "class": "Model", "default": "org/unused@1.0.0", "components": ["model"] }
+                    ]
+                },
+                {
+                    "name": "enabled_gpu",
+                    "internal": true,
+                    "models": [
+                        { "path": "enabled_gpu.models.active", "class": "Model", "default": "org/active@1.0.0", "components": ["model"] }
+                    ]
+                }
+            ]
+        });
+        let promoted_tr = promote_native_parent_entrypoint_models("_/demo", &transitive_disabled);
+        let outer_slots = api::interface::models(
+            api::interface::entrypoint(&promoted_tr, "outer").unwrap(),
+        );
+        assert!(outer_slots.iter().any(|s| s["path"] == "outer.models.active"));
+        assert!(
+            !outer_slots.iter().any(|s| s["path"] == "outer.models.unused"),
+            "transitive needs:\"false\" slot must be skipped: {outer_slots:?}"
         );
     }
 }

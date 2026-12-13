@@ -39,5 +39,6 @@ pub mod loader;
 pub mod lora;
 pub mod mmproj;
 mod model_need;
+pub mod qwen_vlm_app;
 pub mod server;
 pub mod vision;

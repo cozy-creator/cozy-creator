@@ -104,17 +104,27 @@ impl OrbitRequest {
             .as_object()
             .ok_or_else(|| "orbit request payload must be a JSON object".to_owned())?;
 
-        let subject_val = obj
+        let extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+
+        let (subject, default_mention) = if let Some(subject_val) = obj
             .get("subject")
             .or_else(|| obj.get("image"))
             .or_else(|| obj.get("first_frame"))
             .or_else(|| obj.get("reference"))
             .filter(|v| !v.is_null())
-            .ok_or_else(|| {
-                "orbit requires a subject image (`subject`, `image`, `first_frame`, or `reference`)"
-                    .to_owned()
-            })?;
-        let subject = ImageInputSource::from_json(subject_val, inputs_map, "subject")?;
+        {
+            (
+                ImageInputSource::from_json(subject_val, inputs_map, "subject")?,
+                None,
+            )
+        } else if let Some((ref_key, ref_src)) = extracted.image_references.into_iter().next() {
+            (ref_src, Some(ref_key))
+        } else {
+            return Err(
+                "orbit requires a subject image (`subject`, `image`, `first_frame`, `reference`, or `instructions.references`)"
+                    .to_owned(),
+            );
+        };
 
         let subject_mention = obj
             .get("subject_mention")
@@ -122,16 +132,17 @@ impl OrbitRequest {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("subject")
-            .to_owned();
+            .map(str::to_owned)
+            .or_else(|| {
+                default_mention
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "subject".to_owned());
 
-        let instructions = if let Some(v) = obj.get("instructions").filter(|v| !v.is_null()) {
-            crate::media_io::extract_prompt_value_text(v, "instructions")?
-        } else if let Some(v) = obj.get("prompt").filter(|v| !v.is_null()) {
-            crate::media_io::extract_prompt_value_text(v, "prompt")?
-        } else {
-            String::new()
-        };
+        let instructions = extracted.text;
 
         let loop_mode = match obj.get("loop_mode").and_then(Value::as_str) {
             None | Some("") | Some("pinned") => OrbitLoopMode::Pinned,
@@ -336,6 +347,74 @@ pub fn build_orbit_h3_request(
 
     MinimaxH3Request::from_payload(&Value::Object(payload), "generate", &BTreeMap::new())
         .map_err(Error::Config)
+}
+
+/// Serialize an `orb360` LoRA TensorFS checkpoint (e.g. `matlowai/orb360@0.1.1` delivered via
+/// `Invoke.sources["lora"]`) into standard safetensors bytes so MiniMax-H3's adapter loader
+/// applies it cleanly on `transformer_ref`.
+pub fn extract_orb360_lora_safetensors(
+    checkpoint: &tensorfs::store::Checkpoint,
+) -> Result<Vec<u8>> {
+    const PREFERRED_COMPONENTS: &[&str] = &[
+        "lora",
+        "orb360",
+        "adapter",
+        "transformer_ref",
+        "transformer",
+        "model",
+    ];
+    let comp = PREFERRED_COMPONENTS
+        .iter()
+        .find_map(|name| {
+            checkpoint
+                .component(name)
+                .ok()
+                .filter(|c| !c.tensors.is_empty())
+        })
+        .or_else(|| {
+            checkpoint
+                .components()
+                .iter()
+                .find(|c| !c.tensors.is_empty())
+        })
+        .ok_or_else(|| {
+            Error::Weights("orb360 LoRA checkpoint contains no tensor components".into())
+        })?;
+
+    let mut header = BTreeMap::<String, Value>::new();
+    let mut payload = Vec::new();
+    let mut cursor = 0usize;
+    for tensor in &comp.tensors {
+        if header.contains_key(&tensor.key) {
+            return Err(Error::Weights(format!(
+                "duplicate tensor key `{}` in orb360 LoRA component `{}`",
+                tensor.key, comp.name
+            )));
+        }
+        let raw = checkpoint
+            .read(&comp.name, &tensor.key)
+            .map_err(|e| Error::Weights(format!("read orb360 {}.{}: {e}", comp.name, tensor.key)))?;
+        let start = cursor;
+        cursor = cursor
+            .checked_add(raw.len())
+            .ok_or_else(|| Error::Weights("orb360 LoRA safetensors payload overflow".into()))?;
+        header.insert(
+            tensor.key.clone(),
+            json!({
+                "dtype": tensor.dtype.name(),
+                "shape": tensor.shape,
+                "data_offsets": [start, cursor],
+            }),
+        );
+        payload.extend_from_slice(&raw);
+    }
+
+    let header_bytes = serde_json::to_vec(&header)?;
+    let mut out = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+    out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&payload);
+    Ok(out)
 }
 
 fn mux_silent_orbit_mp4(
@@ -688,5 +767,145 @@ mod tests {
 
         // Missing subject must be refused loudly.
         assert!(OrbitRequest::from_payload(&json!({}), "orbit", &BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn orbit_accepts_calcifer_instructions_references_and_extracts_orb360_lora_checkpoint() {
+        let white_rgb = vec![245u8; 16 * 16 * 3];
+        let payload = json!({
+            "instructions": {
+                "text": "Smooth studio turn around <hero>",
+                "references": [{
+                    "key": "hero",
+                    "type": "image",
+                    "file": {
+                        "width": 16,
+                        "height": 16,
+                        "rgb_base64": encode_base64(&white_rgb),
+                    }
+                }]
+            },
+            "seed": 77
+        });
+        let req = OrbitRequest::from_payload(&payload, "orbit", &BTreeMap::new()).unwrap();
+        assert_eq!(req.subject_mention, "hero");
+        assert_eq!(req.instructions, "Smooth studio turn around <hero>");
+        let ((sw, sh, _), plan) = prepare_orbit_plan(&req).unwrap();
+        assert_eq!((sw, sh), (16, 16));
+        assert!(plan.caption.contains("ORB360_CW."));
+
+        // Extract synthetic TensorFS `orb360` LoRA checkpoint into valid safetensors bytes.
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::open(dir.path()).unwrap();
+        let raw_a = vec![0u8; 8 * 4]; // [4, 2] f32
+        let ref_a = store.put_bytes(&raw_a).unwrap();
+        let header = tensorfs::format::Header::new(
+            vec![ref_a],
+            None,
+            vec![tensorfs::format::Component {
+                name: "lora".into(),
+                class: tensorfs::format::ClassRef::new("cozy", "0", "lora"),
+                config: tensorfs::format::Config::new(),
+                tensors: vec![tensorfs::format::Tensor {
+                    key: "orb360.blocks.0.attn.to_q.lora_A.weight".into(),
+                    dtype: tensorfs::format::Dtype::F32,
+                    shape: vec![4, 2],
+                    body: tensorfs::format::Body::Data(tensorfs::format::Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: raw_a.len() as u64,
+                    }),
+                }],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&header_ref).unwrap();
+
+        let st_bytes = extract_orb360_lora_safetensors(&ck).unwrap();
+        let header_len = u64::from_le_bytes(st_bytes[..8].try_into().unwrap()) as usize;
+        let st_header: Value = serde_json::from_slice(&st_bytes[8..8 + header_len]).unwrap();
+        assert_eq!(
+            st_header["orb360.blocks.0.attn.to_q.lora_A.weight"]["shape"],
+            json!([4, 2])
+        );
+        assert_eq!(st_bytes.len(), 8 + header_len + raw_a.len());
+
+        // Map-shaped `references` with `"image"` and array-shaped with `"id"` (P2-3).
+        let map_payload = json!({
+            "instructions": {
+                "text": "Turn around <bust>",
+                "references": {
+                    "bust": {
+                        "type": "image",
+                        "image": {
+                            "width": 16,
+                            "height": 16,
+                            "rgb_base64": encode_base64(&white_rgb),
+                        }
+                    }
+                }
+            }
+        });
+        let map_req = OrbitRequest::from_payload(&map_payload, "orbit", &BTreeMap::new()).unwrap();
+        assert_eq!(map_req.subject_mention, "bust");
+
+        let id_payload = json!({
+            "instructions": {
+                "text": "Turn around <vase>",
+                "references": [{
+                    "id": "vase",
+                    "type": "image",
+                    "file": {
+                        "width": 16,
+                        "height": 16,
+                        "rgb_base64": encode_base64(&white_rgb),
+                    }
+                }]
+            }
+        });
+        let id_req = OrbitRequest::from_payload(&id_payload, "orbit", &BTreeMap::new()).unwrap();
+        assert_eq!(id_req.subject_mention, "vase");
+
+        // Duplicate tensor key in orb360 checkpoint is rejected loudly at header construction (P2-3).
+        let dup_ref = store.put_bytes(&raw_a).unwrap();
+        let dup_hdr = tensorfs::format::Header::new(
+            vec![dup_ref],
+            None,
+            vec![tensorfs::format::Component {
+                name: "lora".into(),
+                class: tensorfs::format::ClassRef::new("cozy", "0", "lora"),
+                config: tensorfs::format::Config::new(),
+                tensors: vec![
+                    tensorfs::format::Tensor {
+                        key: "orb360.dup.weight".into(),
+                        dtype: tensorfs::format::Dtype::F32,
+                        shape: vec![4, 2],
+                        body: tensorfs::format::Body::Data(tensorfs::format::Location {
+                            chunk: 0,
+                            offset: 0,
+                            length: raw_a.len() as u64,
+                        }),
+                    },
+                    tensorfs::format::Tensor {
+                        key: "orb360.dup.weight".into(),
+                        dtype: tensorfs::format::Dtype::F32,
+                        shape: vec![4, 2],
+                        body: tensorfs::format::Body::Data(tensorfs::format::Location {
+                            chunk: 0,
+                            offset: 0,
+                            length: raw_a.len() as u64,
+                        }),
+                    },
+                ],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        );
+        assert!(dup_hdr.is_err());
     }
 }

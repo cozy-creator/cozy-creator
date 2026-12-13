@@ -8466,6 +8466,69 @@ fn run_orbit_gpu_dispatch<W: Write + Send>(
     )))
 }
 
+/// Materialize the `orbit.models.lora` (`matlowai/orb360@0.1.1`) `weights: true` checkpoint
+/// delivered in `Invoke.sources` (or in `loaded.slots`) into a temporary `.safetensors` file
+/// inside `work_dir` when `req.orb360_lora_path` is not explicitly set.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn resolve_orbit_orb360_lora_path(
+    loaded: &LoadedConstruction,
+    invoke: &executor_api::Invoke,
+    work_dir: &Path,
+) -> std::result::Result<Option<PathBuf>, InvokeError> {
+    let source_slots =
+        open_invoke_source_checkpoints(invoke, &loaded.slots, loaded.store_root.as_deref())
+            .map_err(map_strassen_invoke_err)?;
+    let lora_ck = source_slots
+        .iter()
+        .find(|(k, _)| matches!(slot_leaf_name(k), "lora" | "orb360" | "orb360_lora"))
+        .map(|(_, ck)| Arc::clone(ck))
+        .or_else(|| {
+            loaded
+                .slots
+                .iter()
+                .find(|(k, _)| {
+                    !is_slot_unbound(invoke, k)
+                        && matches!(slot_leaf_name(k), "lora" | "orb360" | "orb360_lora")
+                })
+                .map(|(_, s)| Arc::clone(&s.checkpoint))
+        });
+    let Some(ck) = lora_ck else {
+        return Ok(None);
+    };
+    let bytes = crate::orbit_app::extract_orb360_lora_safetensors(&ck)
+        .map_err(map_strassen_invoke_err)?;
+    let out_path = work_dir.join("orb360_lora.safetensors");
+    fs::write(&out_path, &bytes).map_err(|e| {
+        map_strassen_invoke_err(Error::Io(io::Error::other(format!(
+            "failed to write extracted orb360 LoRA safetensors {}: {e}",
+            out_path.display()
+        ))))
+    })?;
+    Ok(Some(out_path))
+}
+
+/// Resolve and require the `matlowai/orb360` LoRA path for live GPU orbit execution: uses an
+/// explicit `req.orb360_lora_path` if set, otherwise extracts `Invoke.sources["lora"]` (or
+/// `loaded.slots["lora"]`) into `work_dir/orb360_lora.safetensors`, and explicitly refuses when
+/// no `orb360` LoRA is bound so Orbit never silently renders a non-orbit video.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn require_orbit_orb360_lora_path(
+    loaded: &LoadedConstruction,
+    invoke: &executor_api::Invoke,
+    req: &OrbitRequest,
+    work_dir: &Path,
+) -> std::result::Result<PathBuf, InvokeError> {
+    if let Some(ref explicit) = req.orb360_lora_path {
+        return Ok(explicit.clone());
+    }
+    resolve_orbit_orb360_lora_path(loaded, invoke, work_dir)?.ok_or_else(|| {
+        map_strassen_invoke_err(Error::Config(
+            "orbit GPU execution requires a bound `matlowai/orb360` LoRA (`Invoke.sources[\"lora\"]`, `loaded.slots[\"lora\"]`, or `orb360_lora`); refusing to silently render a non-orbit video"
+                .into(),
+        ))
+    })
+}
+
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn run_orbit_gpu_dispatch<W: Write + Send>(
@@ -8493,9 +8556,12 @@ fn run_orbit_gpu_dispatch<W: Write + Send>(
     )?;
     let checkpoints =
         select_minimax_h3_checkpoints(loaded, invoke, minimax_h3::MinimaxH3Variant::Ref2va);
+    let mut effective_req = req.clone();
+    effective_req.orb360_lora_path =
+        Some(require_orbit_orb360_lora_path(loaded, invoke, req, work_dir)?);
     crate::orbit_app::run_orbit_real_gpu_pipeline(
         &invoke.request_id,
-        req,
+        &effective_req,
         &checkpoints,
         Some(&loaded.warm_runner),
         device_ordinal,
@@ -18246,5 +18312,151 @@ mod tests {
             expected,
             "generate.models.vae must still be counted in estimated_gpu_weight_bytes alongside prepare.models.vae"
         );
+    }
+
+    #[test]
+    fn require_orbit_orb360_lora_path_refuses_when_unbound_and_extracts_from_invoke_sources() {
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Tensor};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let flux2_rf = store.put_bytes(&build_synthetic_flux2_header_cbor()).unwrap();
+        let base_ck = Arc::new(store.checkpoint_by_digest(&flux2_rf.sha256).unwrap());
+        let model = resolve_model(base_ck.header()).unwrap();
+
+        let loaded = LoadedConstruction {
+            application: "orbit:app".into(),
+            package_interface: None,
+            model,
+            dit_plan: None,
+            primary_checkpoint: base_ck,
+            vae_checkpoint: None,
+            vae_explicit: false,
+            audio_vae_checkpoint: None,
+            pdd8_checkpoint: None,
+            regenerate_lora_checkpoint: None,
+            connectors_checkpoint: None,
+            text_connector_checkpoint: None,
+            flash_vsr_checkpoint: None,
+            latent_upsampler_checkpoint: None,
+            vocoder_checkpoint: None,
+            text_encoder_binding: None,
+            text_encoder_weights_fingerprint: None,
+            upsampler_binding: None,
+            edit_upsampler_binding: None,
+            expander_binding: None,
+            magic_prompt_lora_binding: None,
+            tokenizer: None,
+            tokenizer_2: None,
+            slots: BTreeMap::new(),
+            store_root: Some(dir.path().to_path_buf()),
+            warm_level: None,
+            warm_runner: Arc::new(ConstructionWarmCache::new()),
+        };
+
+        let white_rgb = vec![240u8; 8 * 8 * 3];
+        let req = OrbitRequest::from_payload(
+            &json!({
+                "subject": {
+                    "width": 8,
+                    "height": 8,
+                    "rgb_base64": crate::llm_client::encode_base64(&white_rgb),
+                }
+            }),
+            "orbit",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+        let make_invoke = |sources: BTreeMap<String, String>| executor_api::Invoke {
+            tensorfs: None,
+            max_output_bytes: 0,
+            request_id: "req-orbit-lora-test".into(),
+            construction: "c-orbit".into(),
+            entrypoint: "orbit".into(),
+            spool: dir.path().to_path_buf(),
+            deadline_s: None,
+            attention_kernel: String::new(),
+            attention_capture: String::new(),
+            bits: 0,
+            inputs: BTreeMap::new(),
+            trees: BTreeMap::new(),
+            sources,
+            unbound: BTreeMap::new(),
+            weights: BTreeMap::new(),
+            destination: String::new(),
+            actor: String::new(),
+            operation: String::new(),
+            family: String::new(),
+            display_limit: Vec::new(),
+            scratch: None,
+            store: Some(dir.path().to_path_buf()),
+            target_devices: Vec::new(),
+        };
+
+        // 1. Missing `orb360` LoRA MUST fail loudly (P1-3).
+        let work_dir = dir.path().join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+        let err = match require_orbit_orb360_lora_path(
+            &loaded,
+            &make_invoke(BTreeMap::new()),
+            &req,
+            &work_dir,
+        ) {
+            Ok(p) => panic!("expected explicit refusal when orb360 LoRA is missing, got {p:?}"),
+            Err(InvokeError::ExecutionFailed(msg)) => msg,
+            Err(InvokeError::Categorized { message, .. }) => message,
+            Err(InvokeError::CudaUnavailable(msg)) => msg,
+            Err(InvokeError::Io(e)) => e.to_string(),
+        };
+        assert!(
+            err.contains("orb360"),
+            "missing orb360 LoRA must refuse explicitly, got: {err}"
+        );
+
+        // 2. Bound `Invoke.sources["lora"]` extracts safetensors into `work_dir`.
+        let raw_a = vec![0u8; 4 * 2 * 4];
+        let ref_a = store.put_bytes(&raw_a).unwrap();
+        let lora_hdr = Header::new(
+            vec![ref_a],
+            None,
+            vec![Component {
+                name: "lora".into(),
+                class: ClassRef::new("cozy", "0", "lora"),
+                config: Config::new(),
+                tensors: vec![Tensor {
+                    key: "orb360.blocks.0.attn.to_q.lora_A.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![4, 2],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: raw_a.len() as u64,
+                    }),
+                }],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let lora_ref = store.put_bytes(&lora_hdr.to_cbor().unwrap()).unwrap();
+        let mut sources = BTreeMap::new();
+        sources.insert("lora".into(), format!("sha256:{}", lora_ref.sha256));
+        let extracted =
+            match require_orbit_orb360_lora_path(&loaded, &make_invoke(sources), &req, &work_dir) {
+                Ok(p) => p,
+                Err(InvokeError::ExecutionFailed(msg)) => {
+                    panic!("bound orb360 lora failed: {msg}")
+                }
+                Err(InvokeError::Categorized { code, message }) => {
+                    panic!("bound orb360 lora failed ({code}): {message}")
+                }
+                Err(InvokeError::CudaUnavailable(msg)) => {
+                    panic!("bound orb360 lora failed: {msg}")
+                }
+                Err(InvokeError::Io(e)) => panic!("bound orb360 lora io error: {e}"),
+            };
+        assert!(extracted.is_file());
     }
 }

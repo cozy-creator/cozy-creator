@@ -240,11 +240,15 @@ pub fn extract_prompt_and_references(
                     }
                     let key = item_obj
                         .get("key")
+                        .or_else(|| item_obj.get("name"))
+                        .or_else(|| item_obj.get("id"))
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                         .unwrap_or_else(|| format!("image_{}", i + 1));
-                    let source = if let Some(file_val) =
-                        item_obj.get("file").filter(|v| !v.is_null())
+                    let source = if let Some(file_val) = item_obj
+                        .get("file")
+                        .or_else(|| item_obj.get("image"))
+                        .filter(|v| !v.is_null())
                     {
                         ImageInputSource::from_json(file_val, inputs_map, &placeholder_key)?
                     } else if has_image_locator(item_obj) {
@@ -269,7 +273,11 @@ pub fn extract_prompt_and_references(
                         {
                             continue;
                         }
-                        if let Some(file_val) = item_obj.get("file").filter(|v| !v.is_null()) {
+                        if let Some(file_val) = item_obj
+                            .get("file")
+                            .or_else(|| item_obj.get("image"))
+                            .filter(|v| !v.is_null())
+                        {
                             ImageInputSource::from_json(file_val, inputs_map, &placeholder_key)?
                         } else if has_image_locator(item_obj) {
                             ImageInputSource::from_json(item, inputs_map, &placeholder_key)?
