@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use strassen_components::vae::autoencoder_kl::{DecodedFlux2Image, Flux2Vae, VaeTileConfig};
 use strassen::scheduler::f32_to_bf16_bits;
-use strassen::v1::adapter::LoraSet;
+use strassen::v1::adapter::{AttentionPolicy, LoraSet};
 use strassen::v1::ctx::StepCtx;
 use strassen::v1::engine::Engine;
 use strassen::v1::graph::{GraphStats, StepGraph};
@@ -185,6 +185,7 @@ struct Fibo2CachedGeometry {
     neg_gist_tokens: usize,
     do_cfg: bool,
     ctx_grids: Vec<(usize, usize)>,
+    attn_policy: AttentionPolicy,
     lora_count: usize,
     lora_fingerprint: usize,
 }
@@ -268,6 +269,7 @@ pub struct Fibo2Pipeline {
     vae: Option<Arc<Flux2Vae>>,
     vae_engine: Option<Arc<Engine>>,
     tile_config: VaeTileConfig,
+    attn_policy: AttentionPolicy,
     loras: Option<Arc<LoraSet>>,
     graphs_enabled: bool,
     last_graph_stats: GraphStats,
@@ -287,6 +289,7 @@ impl Fibo2Pipeline {
             vae: None,
             vae_engine: None,
             tile_config,
+            attn_policy: AttentionPolicy::auto(),
             loras: None,
             graphs_enabled: true,
             last_graph_stats: GraphStats::default(),
@@ -318,6 +321,26 @@ impl Fibo2Pipeline {
     pub fn with_tile_config(mut self, tile_config: VaeTileConfig) -> Self {
         self.tile_config = tile_config;
         self
+    }
+
+    /// Attach an [`AttentionPolicy`] (defaults to lossless [`AttentionPolicy::auto()`], i.e.
+    /// `InferenceProfile::Quality` -> cuDNN 9 BF16 FlashAttention).
+    pub fn with_attn_policy(mut self, attn_policy: AttentionPolicy) -> Self {
+        self.set_attn_policy(attn_policy);
+        self
+    }
+
+    /// Update the active [`AttentionPolicy`] on a warm [`Fibo2Pipeline`], clearing cached
+    /// `StepGraph`s only when the policy actually changes.
+    pub fn set_attn_policy(&mut self, attn_policy: AttentionPolicy) {
+        if self.attn_policy != attn_policy {
+            self.clear_graph_cache();
+            self.attn_policy = attn_policy;
+        }
+    }
+
+    pub fn attn_policy(&self) -> &AttentionPolicy {
+        &self.attn_policy
     }
 
     pub fn with_loras(mut self, loras: Arc<LoraSet>) -> Self {
@@ -633,7 +656,8 @@ impl Fibo2Pipeline {
 
         // Ensure the reusable StepCtx exists (keeping the same scratch arena across warm calls!).
         if self.step_ctx.is_none() {
-            let mut c = StepCtx::with_engine(Arc::clone(&self.engine), 256 * 1024 * 1024)?;
+            let mut c = StepCtx::with_engine(Arc::clone(&self.engine), 256 * 1024 * 1024)?
+                .with_attn_policy(self.attn_policy.clone());
             if let Some(ref loras) = self.loras {
                 c = c.with_loras(Arc::clone(loras));
             }
@@ -707,6 +731,7 @@ impl Fibo2Pipeline {
             neg_gist_tokens,
             do_cfg,
             ctx_grids: ctx_grids.clone(),
+            attn_policy: self.attn_policy.clone(),
             lora_count,
             lora_fingerprint: lora_fp,
         };
@@ -790,6 +815,7 @@ impl Fibo2Pipeline {
                         neg_gist_tokens,
                         do_cfg,
                         ctx_grids: ctx_grids.clone(),
+                        attn_policy: self.attn_policy.clone(),
                         lora_count,
                         lora_fingerprint: lora_fp,
                     };

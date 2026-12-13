@@ -417,17 +417,21 @@ impl MossPinnedModules {
 
 /// One MOSS-Image single-stream DiT block (`layers.{i}`, 10 tensors; 42 blocks = 420 tensors).
 ///
-/// Attention uses modulated RMSNorm + load-time row-concatenated `proj_qkv` (`[q; k; v]`) +
-/// fused per-head QK-RMSNorm + split-half 4D RoPE + `proj_o`; FFN uses modulated RMSNorm + packed
-/// `ffn_up_gate` (`[up | gate]`, `up` FIRST, `gate` SECOND) + `LinearPrologue::SiTU` into `ffn_down`.
+/// Attention uses modulated RMSNorm + separate `q/k/v` sharing one [`Linear::prepare_int8_input`]
+/// quantization/ConvRot pass (keeping `N = 3072` in Banded L2-swizzle, producing 100% contiguous
+/// Q/K/V for cuDNN 9 SDPA & `KvCacheOp::StaticPrefix`, and avoiding 3× padded LoRA cache entries
+/// on `edit_lora`) + fused per-head QK-RMSNorm + split-half 4D RoPE + `proj_o`; FFN uses modulated
+/// RMSNorm + packed `ffn_up_gate` (`[up | gate]`, `up` FIRST, `gate` SECOND) +
+/// `LinearPrologue::SiTU` into `ffn_down`.
 #[derive(Debug)]
 pub struct MossDiTBlock {
     pub norm1: RMSNorm,
     pub norm2: RMSNorm,
     pub q_norm: RMSNorm,
     pub k_norm: RMSNorm,
-    /// Load-time row-concatenated `[proj.q; proj.k; proj.v]` (`[3 * dim, dim]`).
-    pub proj_qkv: Linear,
+    pub proj_q: Linear,
+    pub proj_k: Linear,
+    pub proj_v: Linear,
     pub proj_o: Linear,
     pub ffn_up_gate: Linear,
     pub ffn_down: Linear,
@@ -446,7 +450,9 @@ impl MossDiTBlock {
             norm2: w.rms_norm("norm2", d, cfg.eps)?,
             q_norm: w.rms_norm("q_norm", hd, cfg.eps)?,
             k_norm: w.rms_norm("k_norm", hd, cfg.eps)?,
-            proj_qkv: p.linear_concat_rows(&[("q", d), ("k", d), ("v", d)], d)?,
+            proj_q: p.linear("q", d, d)?,
+            proj_k: p.linear("k", d, d)?,
+            proj_v: p.linear("v", d, d)?,
             proj_o: p.linear("o", d, d)?,
             ffn_up_gate: p.linear("ffn_up_gate", d, 2 * ff)?,
             ffn_down: p.linear("ffn_down", ff, d)?,
@@ -475,17 +481,27 @@ impl MossDiTBlock {
         let (h, hd) = (self.attn.heads, self.attn.head_dim);
         let m = modulation.chunk(6, 1)?;
 
-        // Attention sub-block: AdaLN-RMSNorm -> fused QKV -> QK-RMSNorm + SplitHalf 4D RoPE -> SDPA -> O + gate residual
+        // Attention sub-block: AdaLN-RMSNorm -> shared-prep Q/K/V -> QK-RMSNorm + SplitHalf 4D RoPE -> SDPA -> O + gate residual
         ctx.scope(|s| {
             let attn_out = s.scoped_out([seq, d], hidden.dtype(), |in_s, out| {
                 let norm_a = self.norm1.forward_adaln(in_s, hidden, &m[0], &m[1])?;
-                let qkv = self
-                    .proj_qkv
-                    .forward(in_s, &norm_a)?
-                    .view([1, seq, 3, h, hd])?;
-                let mut q = qkv.narrow(2, 0, 1)?.squeeze(2)?;
-                let mut k = qkv.narrow(2, 1, 1)?.squeeze(2)?;
-                let v = qkv.narrow(2, 2, 1)?.squeeze(2)?;
+                let prep_qkv = Linear::prepare_int8_input(
+                    in_s,
+                    &norm_a,
+                    &[&self.proj_q, &self.proj_k, &self.proj_v],
+                )?;
+                let mut q = self
+                    .proj_q
+                    .forward_prepared(in_s, &prep_qkv)?
+                    .view([1, seq, h, hd])?;
+                let mut k = self
+                    .proj_k
+                    .forward_prepared(in_s, &prep_qkv)?
+                    .view([1, seq, h, hd])?;
+                let v = self
+                    .proj_v
+                    .forward_prepared(in_s, &prep_qkv)?
+                    .view([1, seq, h, hd])?;
                 rope.apply_qk_in_place(
                     in_s,
                     &mut q,
@@ -500,8 +516,8 @@ impl MossDiTBlock {
                 if let Some(op) = kv_cache {
                     spec = spec.with_kv_cache(op);
                 }
-                let a = self.attn.forward(in_s, &q, &k, &v, spec)?.view([seq, d])?;
-                nn::copy_into(in_s, &a, out)
+                let mut out_4d = out.view([1, seq, h, hd])?;
+                self.attn.forward_into(in_s, &q, &k, &v, spec, &mut out_4d)
             })?;
             let o = self.proj_o.forward(s, &attn_out)?;
             nn::gate_residual_in_place(s, hidden, &o, Some(&m[2]))
@@ -519,14 +535,15 @@ impl MossDiTBlock {
     }
 
     /// Execute one non-skipped CFG DiT block in-place over packed `[s_cond + s_uncond, dim]`
-    /// (`[cond_tokens; uncond_tokens]`) using a single fused `[q; k; v]` GEMM (`M = s_cond + s_uncond`),
-    /// norms, SiTU FFN, and gated residuals:
+    /// (`[cond_tokens; uncond_tokens]`) using batched `M = s_cond + s_uncond` Q/K/V/O GEMMs
+    /// (sharing one [`Linear::prepare_int8_input`] pass across `proj_q`/`proj_k`/`proj_v` so
+    /// `N = 3072` stays in Banded L2-swizzle and Q/K/V remain 100% contiguous!), norms, SiTU FFN,
+    /// and gated residuals:
     /// - When `same_seq_and_rope && s_cond == s_uncond`: runs `B = 2` batched QK-RMSNorm + 4D RoPE
-    ///   + FlashAttention directly on zero-copy strided QKV views.
+    ///   + FlashAttention directly on contiguous Q/K/V views.
     /// - Otherwise (`s_cond != s_uncond`): runs ONE single `rope_cfg_packed.apply_qk_in_place`
-    ///   over `[1, s_cond + s_uncond, h, hd]` directly on strided `q_packed`/`k_packed`, then
-    ///   two zero-copy `B = 1` SDPA calls so `AttentionBackend::SolInt8` stays active with
-    ///   zero padding error.
+    ///   over contiguous `[1, s_cond + s_uncond, h, hd]` `q_packed`/`k_packed`, then two zero-copy
+    ///   contiguous `B = 1` SDPA calls (keeping `SolInt8` active with zero padding error).
     #[allow(clippy::too_many_arguments)]
     pub fn forward_cfg_batched(
         &self,
@@ -549,17 +566,23 @@ impl MossDiTBlock {
         let (h, hd) = (self.attn.heads, self.attn.head_dim);
         let m = modulation.chunk(6, 1)?;
 
-        // 1. Batched attention sub-block (`M = s_cond + s_uncond` fused QKV + O).
+        // 1. Batched attention sub-block (`M = s_cond + s_uncond` shared-prep Q/K/V + O).
         ctx.scope(|s| {
             let attn_out = s.scoped_out([total_seq, d], joint_packed.dtype(), |in_s, out| {
                 let norm_a = self.norm1.forward_adaln(in_s, joint_packed, &m[0], &m[1])?;
-                let qkv_all = self.proj_qkv.forward(in_s, &norm_a)?;
+                let prep_qkv = Linear::prepare_int8_input(
+                    in_s,
+                    &norm_a,
+                    &[&self.proj_q, &self.proj_k, &self.proj_v],
+                )?;
+                let q_all = self.proj_q.forward_prepared(in_s, &prep_qkv)?;
+                let k_all = self.proj_k.forward_prepared(in_s, &prep_qkv)?;
+                let v_all = self.proj_v.forward_prepared(in_s, &prep_qkv)?;
 
                 if same_seq_and_rope && s_cond == s_uncond {
-                    let qkv_5d = qkv_all.view([2, s_cond, 3, h, hd])?;
-                    let mut q = qkv_5d.narrow(2, 0, 1)?.squeeze(2)?;
-                    let mut k = qkv_5d.narrow(2, 1, 1)?.squeeze(2)?;
-                    let v = qkv_5d.narrow(2, 2, 1)?.squeeze(2)?;
+                    let mut q = q_all.view([2, s_cond, h, hd])?;
+                    let mut k = k_all.view([2, s_cond, h, hd])?;
+                    let v = v_all.view([2, s_cond, h, hd])?;
                     rope_cond.apply_qk_in_place(
                         in_s,
                         &mut q,
@@ -587,12 +610,11 @@ impl MossDiTBlock {
                     let mut out_4d = out.view([2, s_cond, h, hd])?;
                     self.attn.forward_into(in_s, &q, &k, &v, spec, &mut out_4d)
                 } else {
-                    // Single fused QKV GEMM + single packed QK-RMSNorm+RoPE over `[1, s_cond + s_uncond, h, hd]`
-                    // + two zero-copy `B = 1` SDPA calls (keeping `SolInt8` active, zero padding error!).
-                    let qkv_packed = qkv_all.view([1, total_seq, 3, h, hd])?;
-                    let mut q_packed = qkv_packed.narrow(2, 0, 1)?.squeeze(2)?;
-                    let mut k_packed = qkv_packed.narrow(2, 1, 1)?.squeeze(2)?;
-                    let v_packed = qkv_packed.narrow(2, 2, 1)?.squeeze(2)?;
+                    // Single packed QK-RMSNorm+RoPE launch over contiguous `[1, s_cond + s_uncond, h, hd]`
+                    // + two zero-copy contiguous `B = 1` SDPA calls (keeping `SolInt8` active, zero padding error!).
+                    let mut q_packed = q_all.view([1, total_seq, h, hd])?;
+                    let mut k_packed = k_all.view([1, total_seq, h, hd])?;
+                    let v_packed = v_all.view([1, total_seq, h, hd])?;
 
                     if let Some(rope_packed) = rope_cfg_packed {
                         rope_packed.apply_qk_in_place(

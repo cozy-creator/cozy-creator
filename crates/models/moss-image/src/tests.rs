@@ -706,13 +706,9 @@ fn ref_kv_cache_at_t0_matches_fresh_joint_attention_across_steps() {
             ctx.scope(|s| {
                 // Ref branch at t = 0
                 let nr = block.norm1.forward_adaln(s, &h_ref, &m0[0], &m0[1])?;
-                let qkvr = block
-                    .proj_qkv
-                    .forward(s, &nr)?
-                    .view([1, ref_tokens, 3, h, hd])?;
-                let mut qr = qkvr.narrow(2, 0, 1)?.squeeze(2)?;
-                let mut kr = qkvr.narrow(2, 1, 1)?.squeeze(2)?;
-                let vr = qkvr.narrow(2, 2, 1)?.squeeze(2)?;
+                let mut qr = block.proj_q.forward(s, &nr)?.view([1, ref_tokens, h, hd])?;
+                let mut kr = block.proj_k.forward(s, &nr)?.view([1, ref_tokens, h, hd])?;
+                let vr = block.proj_v.forward(s, &nr)?.view([1, ref_tokens, h, hd])?;
                 rope_ref.apply_qk_in_place(
                     s,
                     &mut qr,
@@ -735,13 +731,9 @@ fn ref_kv_cache_at_t0_matches_fresh_joint_attention_across_steps() {
 
                 // Active branch at t attending jointly over `[k_ref, k_act]` and `[v_ref, v_act]`
                 let na = block.norm1.forward_adaln(s, &h_act, &mt[0], &mt[1])?;
-                let qkva = block
-                    .proj_qkv
-                    .forward(s, &na)?
-                    .view([1, s_act, 3, h, hd])?;
-                let mut qa = qkva.narrow(2, 0, 1)?.squeeze(2)?;
-                let mut ka = qkva.narrow(2, 1, 1)?.squeeze(2)?;
-                let va = qkva.narrow(2, 2, 1)?.squeeze(2)?;
+                let mut qa = block.proj_q.forward(s, &na)?.view([1, s_act, h, hd])?;
+                let mut ka = block.proj_k.forward(s, &na)?.view([1, s_act, h, hd])?;
+                let va = block.proj_v.forward(s, &na)?.view([1, s_act, h, hd])?;
                 rope_active.apply_qk_in_place(
                     s,
                     &mut qa,
@@ -2225,7 +2217,9 @@ fn chinoll_moss_image_edit_model_component_loads_matches_all_dit_projections_and
     for block_idx in 0..dit.blocks.len() {
         let block = dit.blocks.get(block_idx).unwrap();
         for lin in [
-            &block.proj_qkv,
+            &block.proj_q,
+            &block.proj_k,
+            &block.proj_v,
             &block.proj_o,
             &block.ffn_up_gate,
             &block.ffn_down,
@@ -2409,16 +2403,17 @@ fn moss_dit_block_forward_cfg_batched_shared_qkv_matches_single_stream_forward()
 }
 
 #[test]
-fn moss_fused_qkv_rope_cfg_packed_and_lora_match_unfused_reference_and_manifest() {
+fn moss_prepared_qkv_rope_cfg_packed_and_lora_match_unfused_reference_and_manifest() {
     use strassen::v1::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
 
-    // 1. Canonical 463-tensor MOSS-Image manifest count and key bijection preserved.
+    // 1. Canonical 463-tensor MOSS-Image manifest count and key bijection preserved with separate
+    //    Banded-swizzle `proj_q`/`proj_k`/`proj_v` (`N = 3072`).
     let full_loader = WeightLoader::manifest();
     let full = MOSSImageTransformer::load(MossImageConfig::production(), &full_loader).unwrap();
     assert_eq!(
         full.manifest.weights.len(),
         463,
-        "fused MOSS-Image loader must preserve exact 463-tensor manifest count"
+        "MOSS-Image loader must preserve exact 463-tensor manifest count"
     );
     assert!(
         full.manifest
@@ -2427,9 +2422,14 @@ fn moss_fused_qkv_rope_cfg_packed_and_lora_match_unfused_reference_and_manifest(
             .all(|w| !w.key.contains("__concat__")),
         "manifest must never expose synthetic concat keys"
     );
+    let full_blk0 = full.blocks.get(0).unwrap();
+    assert_eq!(full_blk0.proj_q.out_features, 3072);
+    assert_eq!(full_blk0.proj_k.out_features, 3072);
+    assert_eq!(full_blk0.proj_v.out_features, 3072);
+    assert_eq!(full_blk0.ffn_up_gate.out_features, 16384);
 
-    // 2. Verify fused `proj_qkv` + precomputed `MossStepState::rope_cfg_packed` (s_cond != s_uncond)
-    //    with active runtime LoRAs on `layers.0.proj.{q,k,v}` matches an explicit unfused reference!
+    // 2. Verify shared-prep `proj_q`/`proj_k`/`proj_v` + precomputed `MossStepState::rope_cfg_packed`
+    //    (s_cond != s_uncond) with active runtime LoRAs on `layers.0.proj.{q,k,v}` matches reference!
     let cfg = tiny_config(vec![]);
     let d = cfg.dim;
     let (h, hd) = (cfg.num_heads, cfg.head_dim);

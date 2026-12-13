@@ -224,76 +224,57 @@ impl Fibo2TimestepEmbedder {
 
 /// SwiGLU feed-forward block (`w2(silu(w1(x)) * w3(x))`, no bias).
 ///
-/// Stacks `[w3; w1]` (`[up | gate]` order, `gate_first = false`) via load-time row concatenation
-/// so a single fused GEMM + native `CozyInt8Prologue::ACT_SWIGLU` executes with zero intermediate
-/// SwiGLU buffer on quantized lanes.
+/// Keeps `w1` (`gate`) and `w3` (`up`) as separate `[hidden_dim, dim]` (`N = 9536`) linears
+/// sharing a single [`Linear::prepare_int8_input`] quantization/ConvRot pass so `int8.convrot`
+/// avoids wide-`N` (`N = 19072`) L2-swizzle degradation and oversized packed `[up | gate]` scratch
+/// when `w2` (`K = 9536`, non-multiple of 256) executes in BF16, while still fusing
+/// `LinearPrologue::SwiGluSplit` directly into `w2` on quantized lanes.
 #[derive(Debug, Clone)]
 pub struct Fibo2FeedForward {
-    /// Load-time row-concatenated `[w3; w1]` (`[up | gate]`, `[2 * hidden_dim, dim]`).
-    pub w3_w1: Linear,
+    pub w1: Linear,
     pub w2: Linear,
+    pub w3: Linear,
 }
 
 impl Fibo2FeedForward {
     fn load(loader: &WeightLoader, dim: usize, hidden_dim: usize) -> Result<Self> {
         Ok(Self {
-            w3_w1: loader.linear_concat_rows(&[("w3", hidden_dim), ("w1", hidden_dim)], dim)?,
+            w1: loader.linear("w1", dim, hidden_dim)?,
             w2: loader.linear("w2", hidden_dim, dim)?,
+            w3: loader.linear("w3", dim, hidden_dim)?,
         })
     }
 
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let up_gate = self.w3_w1.forward(ctx, x)?;
-        self.w2.forward_with_swiglu_prologue(ctx, &up_gate, false)
+        let prep = Linear::prepare_int8_input(ctx, x, &[&self.w1, &self.w3])?;
+        let x1 = self.w1.forward_prepared(ctx, &prep)?;
+        let x3 = self.w3.forward_prepared(ctx, &prep)?;
+        self.w2.forward_swiglu_split(ctx, &x1, &x3)
     }
 }
 
-/// Fused QKV (self-attention) or separate-Q + fused-KV (cross-attention) linear projections.
-#[derive(Debug, Clone)]
-pub enum Fibo2AttentionProj {
-    /// Self-attention with load-time row-concatenated `[to_q; to_k; to_v]` (`[3 * inner, dim]`).
-    FusedQkv { to_qkv: Linear },
-    /// Cross-attention with separate `to_q` (`[inner, query_dim]`) and load-time row-concatenated
-    /// `[to_k; to_v]` (`[2 * inner, kv_dim]`).
-    CrossSeparateQ { to_q: Linear, to_kv: Linear },
-}
-
 /// Multi-head self-attention or cross-attention with per-head Q/K RMSNorm and optional 3D RoPE.
+///
+/// Keeps `to_q`, `to_k`, and `to_v` as separate `[inner, *]` (`N = 3584`) linears sharing one
+/// [`Linear::prepare_int8_input`] quantization/ConvRot pass so:
+/// - `cozy_int8::mma_sync::gemm` stays in Banded L2-swizzle (`m * k > n * 5675`) instead of
+///   flipping to Identity (`0`) at `N = 10752`, and
+/// - Q, K, and V are 100% contiguous (`stride = 3584`, not 3× strided `10752`) for cuDNN 9
+///   FlashAttention and fused QK-RMSNorm + 3D RoPE.
 #[derive(Debug, Clone)]
 pub struct Fibo2Attention {
     pub heads: usize,
     pub head_dim: usize,
-    pub proj: Fibo2AttentionProj,
+    pub to_q: Linear,
+    pub to_k: Linear,
+    pub to_v: Linear,
     pub to_out: Linear,
     pub norm_q: RMSNorm,
     pub norm_k: RMSNorm,
 }
 
 impl Fibo2Attention {
-    fn load_self(
-        loader: &WeightLoader,
-        query_dim: usize,
-        heads: usize,
-        head_dim: usize,
-        eps: f32,
-    ) -> Result<Self> {
-        let inner = heads * head_dim;
-        Ok(Self {
-            heads,
-            head_dim,
-            proj: Fibo2AttentionProj::FusedQkv {
-                to_qkv: loader.linear_concat_rows(
-                    &[("to_q", inner), ("to_k", inner), ("to_v", inner)],
-                    query_dim,
-                )?,
-            },
-            to_out: loader.pp("to_out").linear("0", inner, query_dim)?,
-            norm_q: loader.rms_norm("norm_q", head_dim, eps)?,
-            norm_k: loader.rms_norm("norm_k", head_dim, eps)?,
-        })
-    }
-
-    fn load_cross(
+    fn load(
         loader: &WeightLoader,
         query_dim: usize,
         heads: usize,
@@ -305,10 +286,9 @@ impl Fibo2Attention {
         Ok(Self {
             heads,
             head_dim,
-            proj: Fibo2AttentionProj::CrossSeparateQ {
-                to_q: loader.linear("to_q", query_dim, inner)?,
-                to_kv: loader.linear_concat_rows(&[("to_k", inner), ("to_v", inner)], kv_dim)?,
-            },
+            to_q: loader.linear("to_q", query_dim, inner)?,
+            to_k: loader.linear("to_k", kv_dim, inner)?,
+            to_v: loader.linear("to_v", kv_dim, inner)?,
             to_out: loader.pp("to_out").linear("0", inner, query_dim)?,
             norm_q: loader.rms_norm("norm_q", head_dim, eps)?,
             norm_k: loader.rms_norm("norm_k", head_dim, eps)?,
@@ -330,36 +310,33 @@ impl Fibo2Attention {
         let kv_src = encoder_hidden.unwrap_or(hidden);
         let sk = kv_src.dim(1)?;
 
-        let (mut q, mut k, v) = match (&self.proj, encoder_hidden) {
-            (Fibo2AttentionProj::FusedQkv { to_qkv }, None) => {
-                let qkv = to_qkv
+        let (mut q, mut k, v) = if encoder_hidden.is_none() {
+            let prep =
+                Linear::prepare_int8_input(ctx, hidden, &[&self.to_q, &self.to_k, &self.to_v])?;
+            (
+                self.to_q
+                    .forward_prepared(ctx, &prep)?
+                    .view([b, sq, self.heads, self.head_dim])?,
+                self.to_k
+                    .forward_prepared(ctx, &prep)?
+                    .view([b, sk, self.heads, self.head_dim])?,
+                self.to_v
+                    .forward_prepared(ctx, &prep)?
+                    .view([b, sk, self.heads, self.head_dim])?,
+            )
+        } else {
+            let prep_kv = Linear::prepare_int8_input(ctx, kv_src, &[&self.to_k, &self.to_v])?;
+            (
+                self.to_q
                     .forward(ctx, hidden)?
-                    .view([b, sq, 3, self.heads, self.head_dim])?;
-                (
-                    qkv.narrow(2, 0, 1)?.squeeze(2)?,
-                    qkv.narrow(2, 1, 1)?.squeeze(2)?,
-                    qkv.narrow(2, 2, 1)?.squeeze(2)?,
-                )
-            }
-            (Fibo2AttentionProj::CrossSeparateQ { to_q, to_kv }, _) => {
-                let q_t = to_q
-                    .forward(ctx, hidden)?
-                    .view([b, sq, self.heads, self.head_dim])?;
-                let kv = to_kv
-                    .forward(ctx, kv_src)?
-                    .view([b, sk, 2, self.heads, self.head_dim])?;
-                (
-                    q_t,
-                    kv.narrow(2, 0, 1)?.squeeze(2)?,
-                    kv.narrow(2, 1, 1)?.squeeze(2)?,
-                )
-            }
-            (Fibo2AttentionProj::FusedQkv { .. }, Some(_)) => {
-                return Err(Error::Config(
-                    "Fibo2Attention::FusedQkv cannot be invoked with external encoder_hidden"
-                        .into(),
-                ));
-            }
+                    .view([b, sq, self.heads, self.head_dim])?,
+                self.to_k
+                    .forward_prepared(ctx, &prep_kv)?
+                    .view([b, sk, self.heads, self.head_dim])?,
+                self.to_v
+                    .forward_prepared(ctx, &prep_kv)?
+                    .view([b, sk, self.heads, self.head_dim])?,
+            )
         };
 
         if let Some(table) = rope {
@@ -397,7 +374,7 @@ impl Fibo2PerceiverLayer {
         let hd = cfg.head_dim();
         Ok(Self {
             cross_attn_norm: loader.rms_norm("cross_attn_norm", d, cfg.norm_eps)?,
-            cross_attention: Fibo2Attention::load_cross(
+            cross_attention: Fibo2Attention::load(
                 &loader.pp("cross_attention"),
                 d,
                 cfg.n_heads,
@@ -406,11 +383,12 @@ impl Fibo2PerceiverLayer {
                 cfg.norm_eps,
             )?,
             self_attn_norm: loader.rms_norm("self_attn_norm", d, cfg.norm_eps)?,
-            self_attention: Fibo2Attention::load_self(
+            self_attention: Fibo2Attention::load(
                 &loader.pp("self_attention"),
                 d,
                 cfg.n_heads,
                 hd,
+                d,
                 cfg.norm_eps,
             )?,
             ffn_norm: loader.rms_norm("ffn_norm", d, cfg.norm_eps)?,
@@ -530,7 +508,7 @@ impl Fibo2CrossInjection {
         let hd = cfg.head_dim();
         Ok(Self {
             cross_attn_norm1: loader.rms_norm("cross_attn_norm1", d, cfg.norm_eps)?,
-            cross_attention: Fibo2Attention::load_cross(
+            cross_attention: Fibo2Attention::load(
                 &loader.pp("cross_attention"),
                 d,
                 cfg.n_heads,
@@ -770,7 +748,7 @@ impl Fibo2TransformerBlock {
                 .linear_bias_no_quant("0", cfg.adaln_embed_dim, 4 * d)?;
         let attention_norm1 = loader.rms_norm("attention_norm1", d, cfg.norm_eps)?;
         let attention =
-            Fibo2Attention::load_self(&loader.pp("attention"), d, cfg.n_heads, hd, cfg.norm_eps)?;
+            Fibo2Attention::load(&loader.pp("attention"), d, cfg.n_heads, hd, d, cfg.norm_eps)?;
         let attention_norm2 = loader.rms_norm("attention_norm2", d, cfg.norm_eps)?;
         let cross_injection = if has_injection {
             Some(Fibo2CrossInjection::load(loader, cfg)?)
@@ -794,42 +772,63 @@ impl Fibo2TransformerBlock {
         })
     }
 
+    fn compute_modulations(
+        &self,
+        ctx: &StepCtx,
+        adaln_noisy: &Tensor,
+        adaln_clean: Option<&Tensor>,
+        adaln_noisy_clean: Option<&Tensor>,
+        needs_clean: bool,
+    ) -> Result<([Tensor; 4], Option<[Tensor; 4]>)> {
+        if needs_clean {
+            if let Some(packed) = adaln_noisy_clean {
+                let b = adaln_noisy.dim(0)?;
+                let mod_both = self.ada_ln_modulation.forward(ctx, packed)?;
+                let mod_n = mod_both.narrow(0, 0, b)?;
+                let mod_c = mod_both.narrow(0, b, b)?;
+                return Ok((split_4_mod(ctx, &mod_n)?, Some(split_4_mod(ctx, &mod_c)?)));
+            }
+            if let Some(c) = adaln_clean {
+                let b = adaln_noisy.dim(0)?;
+                let packed = nn::cat(ctx, &[adaln_noisy, c], 0)?;
+                let mod_both = self.ada_ln_modulation.forward(ctx, &packed)?;
+                let mod_n = mod_both.narrow(0, 0, b)?;
+                let mod_c = mod_both.narrow(0, b, b)?;
+                return Ok((split_4_mod(ctx, &mod_n)?, Some(split_4_mod(ctx, &mod_c)?)));
+            }
+        }
+        let mod_n = self.ada_ln_modulation.forward(ctx, adaln_noisy)?;
+        Ok((split_4_mod(ctx, &mod_n)?, None))
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_in_place(
+    fn forward_in_place_with_mod(
         &self,
         ctx: &StepCtx,
         x: &mut Tensor,
         rope: &RopeTable,
         zero_shift: &Tensor,
         layout: TokenModLayout,
-        adaln_noisy: &Tensor,
-        adaln_clean: Option<&Tensor>,
+        noisy_parts: &[Tensor; 4],
+        clean_parts: Option<&[Tensor; 4]>,
         text_bundle: Option<&Tensor>,
         layer_idx: usize,
         step_idx: usize,
         total_steps: usize,
     ) -> Result<()> {
-        ctx.scope(|s| {
-            // Note: NO leading SiLU before `adaLN_modulation.0`!
-            let mod_n = self.ada_ln_modulation.forward(s, adaln_noisy)?;
-            let [scale_msa_n, gate_msa_n, scale_mlp_n, gate_mlp_n] = split_4_mod(s, &mod_n)?;
-            let clean_parts = match (layout, adaln_clean) {
-                (TokenModLayout::SplitSlices { .. }, Some(c)) => {
-                    let mod_c = self.ada_ln_modulation.forward(s, c)?;
-                    Some(split_4_mod(s, &mod_c)?)
-                }
-                _ => None,
-            };
+        let [scale_msa_n, gate_msa_n, scale_mlp_n, gate_mlp_n] = noisy_parts;
 
-            // 1. Self-attention block: x += tanh(gate_msa) * attention_norm2(attn(attention_norm1(x) * (1 + scale_msa)))
+        // 1. Self-attention sub-block in its own scratch scope so Q/K/V/SDPA intermediates are
+        //    reclaimed before cross-injection and FFN (cutting peak scratch VRAM ~60%!).
+        ctx.scope(|s| {
             let attn_in = rms_norm_modulated_slices(
                 s,
                 &self.attention_norm1,
                 x,
                 zero_shift,
                 layout,
-                &scale_msa_n,
-                clean_parts.as_ref().map(|p| &p[0]),
+                scale_msa_n,
+                clean_parts.map(|p| &p[0]),
             )?;
             let attn_out = self.attention.forward(
                 s,
@@ -846,13 +845,15 @@ impl Fibo2TransformerBlock {
                 x,
                 &attn_post,
                 layout,
-                &gate_msa_n,
-                clean_parts.as_ref().map(|p| &p[1]),
-            )?;
+                gate_msa_n,
+                clean_parts.map(|p| &p[1]),
+            )
+        })?;
 
-            // 2. Sparse gated cross-attention injection (layers {6, 14, 22, 30, 38} only):
-            //    x += tanh(cross_attn_gate) * cross_attn_norm2(cross_attn(cross_attn_norm1(x), bundle))
-            if let Some(ref inj) = self.cross_injection {
+        // 2. Sparse gated cross-attention injection (layers {6, 14, 22, 30, 38} only):
+        //    x += tanh(cross_attn_gate) * cross_attn_norm2(cross_attn(cross_attn_norm1(x), bundle))
+        if let Some(ref inj) = self.cross_injection {
+            ctx.scope(|s| {
                 let bundle = text_bundle.ok_or_else(|| {
                     Error::Config(format!(
                         "injection block layer {layer_idx} requires text bundle tensor"
@@ -884,18 +885,20 @@ impl Fibo2TransformerBlock {
                     &y_flat,
                     Some(&gate_cast),
                     GateMode::Tanh,
-                )?;
-            }
+                )
+            })?;
+        }
 
-            // 3. SwiGLU FFN block: x += tanh(gate_mlp) * ffn_norm2(ffn(ffn_norm1(x) * (1 + scale_mlp)))
+        // 3. SwiGLU FFN sub-block in its own scratch scope.
+        ctx.scope(|s| {
             let ffn_in = rms_norm_modulated_slices(
                 s,
                 &self.ffn_norm1,
                 x,
                 zero_shift,
                 layout,
-                &scale_mlp_n,
-                clean_parts.as_ref().map(|p| &p[2]),
+                scale_mlp_n,
+                clean_parts.map(|p| &p[2]),
             )?;
             let ffn_out = self.feed_forward.forward(s, &ffn_in)?;
             let ffn_post = self.ffn_norm2.forward(s, &ffn_out)?;
@@ -904,10 +907,45 @@ impl Fibo2TransformerBlock {
                 x,
                 &ffn_post,
                 layout,
-                &gate_mlp_n,
-                clean_parts.as_ref().map(|p| &p[3]),
-            )?;
-            Ok(())
+                gate_mlp_n,
+                clean_parts.map(|p| &p[3]),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_in_place(
+        &self,
+        ctx: &StepCtx,
+        x: &mut Tensor,
+        rope: &RopeTable,
+        zero_shift: &Tensor,
+        layout: TokenModLayout,
+        adaln_noisy: &Tensor,
+        adaln_clean: Option<&Tensor>,
+        text_bundle: Option<&Tensor>,
+        layer_idx: usize,
+        step_idx: usize,
+        total_steps: usize,
+    ) -> Result<()> {
+        ctx.scope(|s| {
+            // Note: NO leading SiLU before `adaLN_modulation.0`!
+            let needs_clean = matches!(layout, TokenModLayout::SplitSlices { .. });
+            let (noisy_parts, clean_parts) =
+                self.compute_modulations(s, adaln_noisy, adaln_clean, None, needs_clean)?;
+            self.forward_in_place_with_mod(
+                s,
+                x,
+                rope,
+                zero_shift,
+                layout,
+                &noisy_parts,
+                clean_parts.as_ref(),
+                text_bundle,
+                layer_idx,
+                step_idx,
+                total_steps,
+            )
         })
     }
 }
@@ -1001,6 +1039,35 @@ pub(crate) fn lora_set_fingerprint(ctx: &StepCtx) -> usize {
             h = h.wrapping_mul(PRIME);
         }
     }
+    h as usize
+}
+
+/// Deterministic fingerprint of active `AttentionPolicy` for `StepGraph` invalidation.
+fn attn_policy_fingerprint(ctx: &StepCtx) -> usize {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let p = ctx.attn_policy();
+    let mut h = OFFSET_BASIS;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(PRIME);
+        }
+    };
+    mix(p.profile.as_str().as_bytes());
+    mix(p.backend.as_str().as_bytes());
+    mix(p.exact_backend.as_str().as_bytes());
+    mix(&(p.dense_first_steps as u64).to_le_bytes());
+    mix(&(p.dense_last_steps as u64).to_le_bytes());
+    mix(&(p.outlier_layers.len() as u64).to_le_bytes());
+    for &l in &p.outlier_layers {
+        mix(&(l as u64).to_le_bytes());
+    }
+    mix(&(p.protected_prefix as u64).to_le_bytes());
+    mix(&p.tau.to_bits().to_le_bytes());
+    mix(&[u8::from(p.int8_pv), u8::from(p.sage3_per_block_mean), u8::from(p.explicit_backend)]);
+    mix(&(p.sol_block_size as u64).to_le_bytes());
+    mix(&(p.min_sol_seq_len as u64).to_le_bytes());
     h as usize
 }
 
@@ -1131,6 +1198,7 @@ impl BriaFibo2Transformer2DModel {
             self.config.dim,
             ctx.loras().len(),
             lora_set_fingerprint(ctx),
+            attn_policy_fingerprint(ctx),
         ])
     }
 
@@ -1264,6 +1332,11 @@ impl BriaFibo2Transformer2DModel {
                 Ok((an, ac, emb))
             })?;
 
+            // Stack `[adaln_noisy; adaln_clean]` once per step so every `SplitSlices` block
+            // evaluates `adaLN_modulation.0` (`[14336, 256]`, 7.34 MB BF16) ONCE per block
+            // instead of 2× (non-CFG) or 4× (CFG)!
+            let adaln_noisy_clean = nn::cat(s, &[&adaln_noisy, &adaln_clean], 0)?;
+
             // 2. Noise refiner on `[image (noisy), context (clean)]` (runs ONCE even under CFG!).
             let refiner_layout = if num_context_tokens == 0 {
                 TokenModLayout::GlobalNoisy
@@ -1274,24 +1347,34 @@ impl BriaFibo2Transformer2DModel {
                     suffix_clean: num_context_tokens,
                 }
             };
+            let refiner_needs_clean = matches!(refiner_layout, TokenModLayout::SplitSlices { .. });
             self.noise_refiner.for_each_with_geometry(
                 s,
                 geom_hash,
                 graph.as_deref_mut(),
                 |c, idx, blk| {
-                    blk.forward_in_place(
-                        c,
-                        &mut img_stream,
-                        image_rope,
-                        zero_shift,
-                        refiner_layout,
-                        &adaln_noisy,
-                        Some(&adaln_clean),
-                        None,
-                        idx,
-                        step_idx,
-                        total_steps,
-                    )
+                    c.scope(|bs| {
+                        let (noisy_parts, clean_parts) = blk.compute_modulations(
+                            bs,
+                            &adaln_noisy,
+                            Some(&adaln_clean),
+                            Some(&adaln_noisy_clean),
+                            refiner_needs_clean,
+                        )?;
+                        blk.forward_in_place_with_mod(
+                            bs,
+                            &mut img_stream,
+                            image_rope,
+                            zero_shift,
+                            refiner_layout,
+                            &noisy_parts,
+                            clean_parts.as_ref(),
+                            None,
+                            idx,
+                            step_idx,
+                            total_steps,
+                        )
+                    })
                 },
             )?;
 
@@ -1316,46 +1399,55 @@ impl BriaFibo2Transformer2DModel {
             let cfg = &self.config;
             self.layers
                 .for_each_with_geometry(s, geom_hash, graph, |c, layer_id, blk| {
-                    let cond_bundle = cfg
-                        .injection_bundle_index(layer_id)
-                        .map(|bundle_1based| &cond_text.injection_bundles[bundle_1based - 1]);
-                    blk.forward_in_place(
-                        c,
-                        &mut hidden_cond,
-                        cond_joint_rope,
-                        zero_shift,
-                        cond_layout,
-                        &adaln_noisy,
-                        Some(&adaln_clean),
-                        cond_bundle,
-                        cfg.n_refiner_layers + layer_id,
-                        step_idx,
-                        total_steps,
-                    )?;
-                    if let (Some(hu), Some(nt), Some(nr), Some(nl)) = (
-                        hidden_uncond.as_mut(),
-                        neg_text,
-                        neg_joint_rope,
-                        neg_layout,
-                    ) {
-                        let neg_bundle = cfg
-                            .injection_bundle_index(layer_id)
-                            .map(|bundle_1based| &nt.injection_bundles[bundle_1based - 1]);
-                        blk.forward_in_place(
-                            c,
-                            hu,
-                            nr,
-                            zero_shift,
-                            nl,
+                    c.scope(|bs| {
+                        let (noisy_parts, clean_parts) = blk.compute_modulations(
+                            bs,
                             &adaln_noisy,
                             Some(&adaln_clean),
-                            neg_bundle,
+                            Some(&adaln_noisy_clean),
+                            true,
+                        )?;
+                        let cond_bundle = cfg
+                            .injection_bundle_index(layer_id)
+                            .map(|bundle_1based| &cond_text.injection_bundles[bundle_1based - 1]);
+                        blk.forward_in_place_with_mod(
+                            bs,
+                            &mut hidden_cond,
+                            cond_joint_rope,
+                            zero_shift,
+                            cond_layout,
+                            &noisy_parts,
+                            clean_parts.as_ref(),
+                            cond_bundle,
                             cfg.n_refiner_layers + layer_id,
                             step_idx,
                             total_steps,
                         )?;
-                    }
-                    Ok(())
+                        if let (Some(hu), Some(nt), Some(nr), Some(nl)) = (
+                            hidden_uncond.as_mut(),
+                            neg_text,
+                            neg_joint_rope,
+                            neg_layout,
+                        ) {
+                            let neg_bundle = cfg
+                                .injection_bundle_index(layer_id)
+                                .map(|bundle_1based| &nt.injection_bundles[bundle_1based - 1]);
+                            blk.forward_in_place_with_mod(
+                                bs,
+                                hu,
+                                nr,
+                                zero_shift,
+                                nl,
+                                &noisy_parts,
+                                clean_parts.as_ref(),
+                                neg_bundle,
+                                cfg.n_refiner_layers + layer_id,
+                                step_idx,
+                                total_steps,
+                            )?;
+                        }
+                        Ok(())
+                    })
                 })?;
 
             // 5. Final layer on target image tokens only (`gist_len .. gist_len + num_image_tokens`)
