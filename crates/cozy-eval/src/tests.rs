@@ -194,7 +194,15 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
         .expect("hidream-o1 in catalog");
     assert!(hidream.primary);
     assert_eq!(hidream.target, "hidream-o1/generate");
-    assert_eq!(hidream.reference_style, ReferenceStyle::Pictures);
+    assert_eq!(hidream.reference_style, ReferenceStyle::InlineReferences);
+
+    let hidream_turbo = catalog
+        .iter()
+        .find(|m| m.name == "hidream-o1-turbo")
+        .expect("hidream-o1-turbo in catalog");
+    assert!(!hidream_turbo.primary);
+    assert_eq!(hidream_turbo.target, "hidream-o1/generate_turbo");
+    assert_eq!(hidream_turbo.reference_style, ReferenceStyle::InlineReferences);
 
     let hunyuan3 = catalog
         .iter()
@@ -1873,8 +1881,12 @@ fn catalog_matches_api_builtin_schemas_for_all_image_and_video_models() {
             }
 
             for key in obj.keys() {
-                if key == "references" && has_prompt_type {
+                if key == "references"
+                    && (has_prompt_type || spec.target.starts_with("hidream-o1/"))
+                {
                     // Calcifer binds top-level `references` into `Type::Prompt` fields.
+                    // Hub `hidream-o1` uses `prompt: prompt` (inline `<ref1>` via `references`),
+                    // while the vendored builtin snapshot may lag on `str` + `pictures`.
                     continue;
                 }
                 assert!(
@@ -1890,8 +1902,14 @@ fn catalog_matches_api_builtin_schemas_for_all_image_and_video_models() {
     // Spot-check specific schemas: hidream-o1, hunyuan-image-3, minimax-h3, relayvsr, orbit
     let hidream = catalog.iter().find(|m| m.name == "hidream-o1").unwrap();
     let p_hidream = build_request_payload(hidream, ref_img_item, tmp.path(), 42, Some(1.0)).unwrap();
-    assert!(p_hidream["pictures"].is_array());
-    assert!(p_hidream.get("references").is_none());
+    assert!(p_hidream["references"].is_array());
+    assert!(p_hidream.get("pictures").is_none());
+
+    let hidream_turbo = catalog.iter().find(|m| m.name == "hidream-o1-turbo").unwrap();
+    let p_hidream_turbo =
+        build_request_payload(hidream_turbo, ref_img_item, tmp.path(), 42, Some(1.0)).unwrap();
+    assert!(p_hidream_turbo["references"].is_array());
+    assert!(p_hidream_turbo.get("pictures").is_none());
 
     let hunyuan3 = catalog.iter().find(|m| m.name == "hunyuan-image-3").unwrap();
     let p_hy3 = build_request_payload(hunyuan3, ref_img_item, tmp.path(), 42, Some(2.0)).unwrap();

@@ -8,10 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use strassen::kernels::SmArch;
 use strassen::v1::engine::Engine;
+#[cfg(feature = "cuda")]
+use strassen::v1::engine::EngineConfig;
 use strassen_media::{RgbImage, decode_image_file_rgb};
 
 use cozy_eval::manifest::{
@@ -428,10 +431,27 @@ fn default_tracks_for_suite(suite_selector: Option<&str>) -> &'static str {
     }
 }
 
+fn default_strassen_engine() -> Arc<Engine> {
+    #[cfg(feature = "cuda")]
+    {
+        let cfg = EngineConfig::new().with_device(0).with_vmm_streaming(false);
+        match Engine::cuda(cfg) {
+            Ok(engine) => return engine,
+            Err(err) => {
+                eprintln!(
+                    "warning: failed to initialize CUDA Strassen engine on device 0 ({err}); falling back to CPU"
+                );
+            }
+        }
+    }
+    Engine::cpu(SmArch::Sm89)
+}
+
 fn load_optional_face_id_scorer(
     yunet_model: Option<&Path>,
     arcface_model: Option<&Path>,
     face_id_dir: Option<&Path>,
+    shared_engine: &mut Option<Arc<Engine>>,
 ) -> Result<Option<NativeFaceIdScorer>> {
     let (yunet_path, arcface_path) = match (yunet_model, arcface_model, face_id_dir) {
         (None, None, None) => return Ok(None),
@@ -454,7 +474,9 @@ fn load_optional_face_id_scorer(
             ));
         }
     };
-    let engine = Engine::cpu(SmArch::Sm89);
+    let engine = shared_engine
+        .get_or_insert_with(default_strassen_engine)
+        .clone();
     let scorer = NativeFaceIdScorer::from_safetensors_files(&yunet_path, &arcface_path, engine)?;
     Ok(Some(scorer))
 }
@@ -463,6 +485,7 @@ fn load_optional_clip_scorer(
     clip_vision_model: Option<&Path>,
     clip_text_model: Option<&Path>,
     clip_tokenizer: Option<&Path>,
+    shared_engine: &mut Option<Arc<Engine>>,
 ) -> Result<Option<NativeClipScorer>> {
     match (clip_vision_model, clip_text_model, clip_tokenizer) {
         (None, None, None) => Ok(None),
@@ -470,7 +493,9 @@ fn load_optional_clip_scorer(
             "--clip-text-model and --clip-tokenizer require --clip-vision-model".into(),
         )),
         (Some(vision_path), text_opt, tok_opt) => {
-            let engine = Engine::cpu(SmArch::Sm89);
+            let engine = shared_engine
+                .get_or_insert_with(default_strassen_engine)
+                .clone();
             let scorer = NativeClipScorer::from_safetensors_files(
                 vision_path,
                 text_opt,
@@ -835,15 +860,18 @@ fn run_cli() -> Result<ExitCode> {
                 1
             };
 
+            let mut strassen_engine = None;
             let face_scorer = load_optional_face_id_scorer(
                 yunet_model.as_deref(),
                 arcface_model.as_deref(),
                 face_id_dir.as_deref(),
+                &mut strassen_engine,
             )?;
             let clip_scorer = load_optional_clip_scorer(
                 clip_vision_model.as_deref(),
                 clip_text_model.as_deref(),
                 clip_tokenizer.as_deref(),
+                &mut strassen_engine,
             )?;
 
             let null_ctrl_report: Option<NullControlReport> = match null_control {

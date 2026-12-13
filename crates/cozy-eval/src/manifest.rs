@@ -136,7 +136,7 @@ pub enum ReferenceStyle {
     /// Calcifer inline `references: [{ name: "ref1", image: "<path>" }]` bound to `<ref1>` in prompts.
     #[default]
     InlineReferences,
-    /// Explicit `pictures: [{ name: "ref1", image: "<path>" }]` list (`hidream-o1`, `hunyuan-image-3`).
+    /// Explicit `pictures: [{ name: "ref1", image: "<path>" }]` list (`hunyuan-image-3`).
     Pictures,
     /// Video I2V `first_frame: "<path>"` (and inline `references` when `<ref1>` is referenced in a `Prompt` field).
     FirstFrame,
@@ -930,17 +930,15 @@ pub fn default_model_catalog() -> Vec<ModelSpec> {
         .to_owned();
 
     let mut hidream = ModelSpec::standard("hidream-o1", "hidream-o1/generate");
-    hidream.reference_style = ReferenceStyle::Pictures;
     hidream.notes =
-        "HiDream-O1-Image 50-step UniPC CFG 5.0; uses `pictures` list for ref/edit inputs"
-            .to_owned();
+        "HiDream-O1-Image 50-step UniPC CFG 5.0; inline `<ref1>` via `references`".to_owned();
 
     // Image variant & 80 GB class aliases (primary = false)
     let mut hidream_turbo = ModelSpec::standard("hidream-o1-turbo", "hidream-o1/generate_turbo");
     hidream_turbo.primary = false;
-    hidream_turbo.reference_style = ReferenceStyle::Pictures;
-    hidream_turbo.notes = "HiDream-O1-Image-Dev 28-step distilled CFG-free; uses `pictures`"
-        .to_owned();
+    hidream_turbo.notes =
+        "HiDream-O1-Image-Dev 28-step distilled CFG-free; inline `<ref1>` via `references`"
+            .to_owned();
 
     let mut hunyuan3 = ModelSpec::standard("hunyuan-image-3", "hunyuan-image-3/generate_turbo");
     hunyuan3.primary = false;
