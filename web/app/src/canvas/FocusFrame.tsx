@@ -10,7 +10,7 @@ export type { FocusResizeStage }
 export interface FocusResize {
   start(): FocusResizeStage | null
   move(displayWidth: number, displayHeight: number): void
-  end(): void
+  end(settle?: boolean): void
 }
 const ResizeContext = createContext<FocusResize | null>(null)
 export const useFocusResize = () => useContext(ResizeContext)
@@ -169,7 +169,7 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
       underEl.current.style.width = `${clamped.width}px`
     }
   }, [])
-  const endResize = useCallback(() => {
+  const endResize = useCallback((settle = true) => {
     if (!resizingRef.current) return
     resizingRef.current = false
     liveSize.current = null
@@ -177,8 +177,15 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
     setResizing(false)
     setResizeRev((n) => n + 1)
     reset()
+    if (settleTimer.current !== null) {
+      window.clearTimeout(settleTimer.current)
+      settleTimer.current = null
+    }
+    if (!settle) {
+      setSettling(false)
+      return
+    }
     setSettling(true)
-    if (settleTimer.current !== null) window.clearTimeout(settleTimer.current)
     settleTimer.current = window.setTimeout(() => {
       settleTimer.current = null
       if (!unmountedRef.current) setSettling(false)

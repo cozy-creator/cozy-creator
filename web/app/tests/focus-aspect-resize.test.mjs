@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import fs from "node:fs"
-import { createRequire } from "node:module"
+import { createRequire, stripTypeScriptTypes } from "node:module"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
@@ -9,7 +9,12 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 const testsDir = path.dirname(fileURLToPath(import.meta.url))
 const appDir = path.dirname(testsDir)
 const require = createRequire(path.join(appDir, "package.json"))
-const ts = require("typescript")
+let ts = null
+try {
+  ts = require("typescript")
+} catch {
+  // Node 24 built-in stripTypeScriptTypes fallback when node_modules is absent.
+}
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cozy-web-focus-aspect-resize-"))
 test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
@@ -22,13 +27,15 @@ function compileTs(filename) {
   const target = path.join(tmpDir, rel.replace(/\.tsx?$/, ".mjs"))
   compiled.set(filename, target)
   const source = fs.readFileSync(filename, "utf8")
-  let { outputText } = ts.transpileModule(source, {
-    compilerOptions: {
-      target: ts.ScriptTarget.ES2022,
-      module: ts.ModuleKind.ESNext,
-      jsx: ts.JsxEmit.ReactJSX,
-    },
-  })
+  let outputText = ts
+    ? ts.transpileModule(source, {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.ESNext,
+          jsx: ts.JsxEmit.ReactJSX,
+        },
+      }).outputText
+    : stripTypeScriptTypes(source, { mode: "transform" })
   outputText = outputText.replace(/\bfrom\s+(["'])([^"']+)\1/g, (whole, quote, specifier) => {
     if (specifier.endsWith(".css")) return whole
     let resolved
@@ -119,23 +126,62 @@ test("computeCenterFitResize clamps ratio to [minRatio, maxRatio] and minimum ex
   const stage = { centerX: 500, centerY: 300, maxWidth: 1000, maxHeight: 600 }
   const bounds = { minRatio: 9 / 16, maxRatio: 16 / 9 }
 
-  // Extreme wide drag clamps ratio to 16:9.
+  // Extreme wide drag clamps ratio to 16:9 and fits tightly to the stage (zero shrink-and-pop).
   const ultraWide = computeCenterFitResize(stage, { clientX: 3000, clientY: 350 }, { x: 0, y: 0 }, bounds)
   approx(ultraWide.ratio, 16 / 9, 1e-6, "clamped max ratio")
   approx(ultraWide.width / ultraWide.height, 16 / 9, 1e-6, "displayed ratio matches clamped max")
-  assert.ok(ultraWide.width <= stage.maxWidth && ultraWide.height <= stage.maxHeight)
+  approx(ultraWide.width, 1000, 1e-6, "clamped wide fills maxWidth")
+  approx(ultraWide.height, 1000 / (16 / 9), 1e-6, "clamped wide height matches Focus fit")
 
-  // Extreme tall drag clamps ratio to 9:16.
+  // Extreme tall drag clamps ratio to 9:16 and fits tightly to the stage.
   const ultraTall = computeCenterFitResize(stage, { clientX: 540, clientY: 2000 }, { x: 0, y: 0 }, bounds)
   approx(ultraTall.ratio, 9 / 16, 1e-6, "clamped min ratio")
   approx(ultraTall.width / ultraTall.height, 9 / 16, 1e-6, "displayed ratio matches clamped min")
-  assert.ok(ultraTall.width <= stage.maxWidth && ultraTall.height <= stage.maxHeight)
+  approx(ultraTall.width, 600 * (9 / 16), 1e-6, "clamped tall width matches Focus fit")
+  approx(ultraTall.height, 600, 1e-6, "clamped tall fills maxHeight")
 
-  // Dragging up-left past viewer center clamps both extents to minExtent=96 (1:1).
+  // Dragging up-left past viewer center clamps both extents to minExtent=96 (1:1) and stays full-room fitted.
   const pastCenter = computeCenterFitResize(stage, { clientX: 100, clientY: 50 }, { x: 0, y: 0 }, bounds)
-  approx(pastCenter.width, 96, 1e-6, "min extent width")
-  approx(pastCenter.height, 96, 1e-6, "min extent height")
   approx(pastCenter.ratio, 1, 1e-6, "past-center ratio")
+  approx(pastCenter.width, 600, 1e-6, "past-center width stays room-fitted")
+  approx(pastCenter.height, 600, 1e-6, "past-center height stays room-fitted")
+})
+
+test("computeCenterFitResize fits diagonal up-right, inward, and ratio-clamped drags tightly to the room with zero shrink-and-pop", async () => {
+  const { computeCenterFitResize, fitRatioToRoom } = await loadTs("canvas/focusResizeMath.ts")
+  const stage = { centerX: 500, centerY: 300, maxWidth: 1000, maxHeight: 600 }
+  const bounds = { minRatio: 9 / 16, maxRatio: 16 / 9 }
+
+  // Diagonal up-right drag on 1:1 to reach 16:9 (rawW=920, rawH=300 -> clamped 16:9):
+  // Must fill 1000x562.5 (exact Focus fit) instead of shrinking to 533x300 and popping on release.
+  const diagWide = computeCenterFitResize(stage, { clientX: 960, clientY: 450 }, { x: 0, y: 0 }, bounds)
+  approx(diagWide.ratio, 16 / 9, 1e-6, "diagWide clamped ratio")
+  approx(diagWide.width, 1000, 1e-6, "diagWide width matches Focus room fit")
+  approx(diagWide.height, 562.5, 1e-6, "diagWide height matches Focus room fit")
+
+  // Intermediate diagonal up-right drag (rawW=720, rawH=440 -> ratio=18/11): touches maxHeight cleanly.
+  const diagMid = computeCenterFitResize(stage, { clientX: 860, clientY: 520 }, { x: 0, y: 0 }, bounds)
+  approx(diagMid.ratio, 720 / 440, 1e-6, "diagMid ratio")
+  approx(diagMid.width, 600 * (720 / 440), 1e-6, "diagMid width fills room")
+  approx(diagMid.height, 600, 1e-6, "diagMid height fills room")
+
+  // Inward 1:1 drag toward center (rawW=300, rawH=300): stays full 600x600 with zero shrink.
+  const inwardSquare = computeCenterFitResize(stage, { clientX: 650, clientY: 450 }, { x: 0, y: 0 }, bounds)
+  approx(inwardSquare.ratio, 1, 1e-6, "inwardSquare ratio")
+  approx(inwardSquare.width, 600, 1e-6, "inwardSquare width")
+  approx(inwardSquare.height, 600, 1e-6, "inwardSquare height")
+
+  // Inward portrait drag (rawW=180, rawH=320 -> 9:16): fills 337.5x600 cleanly.
+  const inwardTall = computeCenterFitResize(stage, { clientX: 590, clientY: 460 }, { x: 0, y: 0 }, bounds)
+  approx(inwardTall.ratio, 9 / 16, 1e-6, "inwardTall ratio")
+  approx(inwardTall.width, 337.5, 1e-6, "inwardTall width matches Focus room fit")
+  approx(inwardTall.height, 600, 1e-6, "inwardTall height matches Focus room fit")
+
+  // fitRatioToRoom guards zero/non-finite inputs defensively.
+  assert.deepEqual(fitRatioToRoom(0, 1000, 600), { width: 0, height: 0 })
+  assert.deepEqual(fitRatioToRoom(Number.NaN, 1000, 600), { width: 0, height: 0 })
+  assert.deepEqual(fitRatioToRoom(16 / 9, 0, 600), { width: 0, height: 0 })
+  assert.deepEqual(fitRatioToRoom(16 / 9, 1000, -1), { width: 0, height: 0 })
 })
 
 test("computeCenterFitResize + shapeNear matches discrete tool ratios monotonically across drag sweep", async () => {
@@ -154,7 +200,11 @@ test("computeCenterFitResize + shapeNear matches discrete tool ratios monotonica
     const t = step / 20
     const res = computeCenterFitResize(stage, { clientX: 800 + 160 * t, clientY: 600 - 88 * t }, grabOffset, bounds)
     assert.ok(res.ratio >= prevRatio - 1e-9, `monotonic wide sweep at step ${step}`)
-    assert.ok(res.width <= stage.maxWidth && res.height <= stage.maxHeight, `unclipped at step ${step}`)
+    assert.ok(res.width <= stage.maxWidth + 1e-9 && res.height <= stage.maxHeight + 1e-9, `unclipped at step ${step}`)
+    assert.ok(
+      Math.abs(res.width - stage.maxWidth) < 1e-6 || Math.abs(res.height - stage.maxHeight) < 1e-6,
+      `full-stage fit (no mid-drag shrink) at step ${step}`,
+    )
     prevRatio = res.ratio
     finalShape = shapeNear(control, res.ratio)
   }
@@ -196,18 +246,24 @@ test("computeCenterFitResize normalizes inverted ratio bounds and invalid minExt
   // Inverted [minRatio, maxRatio] = [2, 0.5] should normalize to [0.5, 2].
   const wide = computeCenterFitResize(stage, { clientX: 2000, clientY: 350 }, { x: 0, y: 0 }, { minRatio: 2, maxRatio: 0.5 })
   approx(wide.ratio, 2, 1e-6, "inverted bounds clamp wide to 2")
+  approx(wide.width, 1000, 1e-6, "inverted bounds wide width")
+  approx(wide.height, 500, 1e-6, "inverted bounds wide height")
   const tall = computeCenterFitResize(stage, { clientX: 520, clientY: 2000 }, { x: 0, y: 0 }, { minRatio: 2, maxRatio: 0.5 })
   approx(tall.ratio, 0.5, 1e-6, "inverted bounds clamp tall to 0.5")
+  approx(tall.width, 300, 1e-6, "inverted bounds tall width")
+  approx(tall.height, 600, 1e-6, "inverted bounds tall height")
 
-  // Zero, negative, or NaN minExtent falls back to DEFAULT_MIN_EXTENT (96).
+  // Zero, negative, or non-finite minExtent falls back to DEFAULT_MIN_EXTENT (96):
+  // clientX=596 -> rawW=192, clientY=50 (above center) -> rawH clamped to DEFAULT_MIN_EXTENT (96) -> ratio=2.
   for (const badExtent of [0, -20, Number.NaN, Number.POSITIVE_INFINITY]) {
-    const res = computeCenterFitResize(stage, { clientX: 100, clientY: 50 }, { x: 0, y: 0 }, { minRatio: 0.5, maxRatio: 2, minExtent: badExtent })
-    approx(res.width, DEFAULT_MIN_EXTENT, 1e-6, `minExtent=${badExtent} width`)
-    approx(res.height, DEFAULT_MIN_EXTENT, 1e-6, `minExtent=${badExtent} height`)
+    const res = computeCenterFitResize(stage, { clientX: 500 + DEFAULT_MIN_EXTENT, clientY: 50 }, { x: 0, y: 0 }, { minRatio: 0.5, maxRatio: 4, minExtent: badExtent })
+    approx(res.ratio, 2, 1e-6, `minExtent=${badExtent} ratio`)
+    approx(res.width, 1000, 1e-6, `minExtent=${badExtent} width`)
+    approx(res.height, 500, 1e-6, `minExtent=${badExtent} height`)
   }
 })
 
-test("FocusFrame and Card Corner stay decoupled and guard unmount, same-batch end, capture, zoom offset, and click jitter", () => {
+test("FocusFrame and Card Corner stay decoupled and guard unmount, same-batch end, capture, zoom offset, handle visibility, and click jitter", () => {
   const focusFrameSrc = fs.readFileSync(path.join(appDir, "src/canvas/FocusFrame.tsx"), "utf8")
   const cardSrc = fs.readFileSync(path.join(appDir, "src/canvas/Card.tsx"), "utf8")
 
@@ -218,11 +274,17 @@ test("FocusFrame and Card Corner stay decoupled and guard unmount, same-batch en
   assert.ok(focusFrameSrc.includes("unmountedRef"), "FocusFrame guards resize callbacks after unmount")
   assert.ok(focusFrameSrc.includes("resizeRev"), "FocusFrame bumps resizeRev so same-batch start/move/end resyncs DOM")
   assert.ok(focusFrameSrc.includes("wasZoomed"), "FocusFrame reports wasZoomed from startResize")
+  assert.ok(focusFrameSrc.includes("end(settle?: boolean): void"), "FocusResize.end accepts optional settle flag")
+  assert.ok(focusFrameSrc.includes("if (!settle)"), "endResize skips 140ms settling transition when settle=false")
 
   assert.equal(cardSrc.includes("flushSync"), false, "Card Corner no longer uses flushSync")
   assert.equal(cardSrc.includes("store.drawShape"), false, "Card Corner no longer mutates board shape via store.drawShape")
   assert.ok(cardSrc.includes('className="corner canvas-control"'), "Corner preserves .corner.canvas-control")
   assert.ok(cardSrc.includes("data-output-aspect="), "Corner preserves [data-output-aspect]")
+  assert.ok(cardSrc.includes("const resizable = Boolean(control && ratios.length !== 1)"), "Corner hides dead handle when tool lacks shape field or has 1 fixed ratio")
+  assert.ok(cardSrc.includes("{resizable && ("), "Corner conditionally renders .corner only when resizable")
   assert.ok(cardSrc.includes("Math.hypot(event.clientX - active.start.x, event.clientY - active.start.y) < 2"), "Corner ignores sub-2px click jitter")
+  assert.equal(cardSrc.includes("const stage = focusResize.start()"), false, "Corner defers focusResize.start() until >= 2px drag threshold")
+  assert.ok(cardSrc.includes("focusResizeRef.current?.end(false)"), "Corner cancels/unmounts without triggering 140ms settling transition")
   assert.ok(cardSrc.includes("stage.wasZoomed"), "Corner avoids zoomed phantom grabOffset")
 })
