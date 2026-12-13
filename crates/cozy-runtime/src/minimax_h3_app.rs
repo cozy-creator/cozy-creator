@@ -359,17 +359,11 @@ impl MinimaxH3Request {
         }
 
         let soundscape_txt = match obj.get("soundscape") {
-            Some(v) if !v.is_null() => {
-                collect_prompt_refs(v, "soundscape")?;
-                extract_text_field(v)
-            }
+            Some(v) if !v.is_null() => extract_text_field(v),
             _ => String::new(),
         };
         let music_txt = match obj.get("music") {
-            Some(v) if !v.is_null() => {
-                collect_prompt_refs(v, "music")?;
-                extract_text_field(v)
-            }
+            Some(v) if !v.is_null() => extract_text_field(v),
             _ => String::new(),
         };
 
@@ -441,14 +435,25 @@ impl MinimaxH3Request {
             } else {
                 let mut sections = Vec::new();
                 if !summary_txt.is_empty() {
-                    if starts_with_story_section_header(&summary_txt) {
+                    if h3_story::starts_with_section_header(&summary_txt) {
                         sections.push(summary_txt.trim().to_owned());
                     } else {
                         sections.push(format!("summary:\n{summary_txt}"));
                     }
                 }
                 if !beat_lines.is_empty() {
-                    sections.push(format!("detailed_description:\n{}", beat_lines.join("\n")));
+                    let beats_joined = beat_lines.join("\n");
+                    if let Some(first) = sections.first_mut()
+                        && let Some(merged) = h3_story::append_to_explicit_section(
+                            first,
+                            "detailed_description",
+                            &beats_joined,
+                        )
+                    {
+                        *first = merged;
+                    } else {
+                        sections.push(format!("detailed_description:\n{beats_joined}"));
+                    }
                 }
                 sections.join("\n\n")
             };
@@ -467,6 +472,14 @@ impl MinimaxH3Request {
                 }
                 prompt = body;
             }
+        }
+        // Collect `soundscape` and `music` refs AFTER `prompt`/`summary`/`beats` so primary visual
+        // references in `summary`/`beats` always claim `<Picture 1>`, `<Picture 2>`, ... first.
+        if let Some(v) = obj.get("soundscape").filter(|v| !v.is_null()) {
+            collect_prompt_refs(v, "soundscape")?;
+        }
+        if let Some(v) = obj.get("music").filter(|v| !v.is_null()) {
+            collect_prompt_refs(v, "music")?;
         }
         drop(collect_prompt_refs);
 
@@ -3586,40 +3599,9 @@ struct ParsedStoryRef {
     always_include: bool,
 }
 
-/// Returns `true` when the first non-whitespace line of `text` begins with a recognized
-/// MiniMax-H3 canonical section header (`subject_definitions:`, `summary:`, `retention_analysis:`,
-/// `detailed_description:`, `overall_soundscape:`, or `non_diegetic_music:`, case-insensitive
-/// with space/underscore/hyphen normalization matching `minimax_h3::story::parse_sections`).
-fn starts_with_story_section_header(text: &str) -> bool {
-    let Some(first_line) = text.trim_start().lines().next() else {
-        return false;
-    };
-    let Some((head, _)) = first_line.split_once(':') else {
-        return false;
-    };
-    let trimmed = head.trim_matches([' ', '\t']);
-    if trimmed.is_empty() || trimmed.starts_with(['_', '-']) || trimmed.ends_with(['_', '-']) {
-        return false;
-    }
-    let mut norm = String::with_capacity(trimmed.len());
-    let mut prev_sep = false;
-    for ch in trimmed.chars() {
-        if matches!(ch, ' ' | '_' | '-') {
-            if !prev_sep {
-                norm.push('_');
-                prev_sep = true;
-            }
-        } else {
-            norm.push(ch.to_ascii_lowercase());
-            prev_sep = false;
-        }
-    }
-    h3_story::STORY_SECTIONS.contains(&norm.as_str())
-}
-
 fn inject_plate_trigger_preserving_sections(prompt: &str, mode: PlateMode) -> String {
     let trimmed = prompt.trim();
-    if starts_with_story_section_header(trimmed) {
+    if h3_story::starts_with_section_header(trimmed) {
         let injected = inject_plate_trigger(trimmed, mode);
         if injected == trimmed {
             trimmed.to_owned()
@@ -9303,22 +9285,127 @@ mod tests {
                 .contains("Summary:\n[reference generation] <Theo> stands on the pier.")
         );
 
-        // 3. Helper rejects non-header lines (timestamps, bullets) and matches case/separator variants.
-        assert!(starts_with_story_section_header(
+        // 3. Shared `story::starts_with_section_header` rejects non-header lines and matches
+        //    case/separator variants.
+        assert!(h3_story::starts_with_section_header(
             "subject_definitions:\nfoo"
         ));
-        assert!(starts_with_story_section_header(
+        assert!(h3_story::starts_with_section_header(
             "  Subject Definitions:\nfoo"
         ));
-        assert!(starts_with_story_section_header("Retention-Analysis:\nfoo"));
-        assert!(starts_with_story_section_header("SUMMARY: inline"));
-        assert!(!starts_with_story_section_header(
+        assert!(h3_story::starts_with_section_header(
+            "Retention-Analysis:\nfoo"
+        ));
+        assert!(h3_story::starts_with_section_header("SUMMARY: inline"));
+        assert!(!h3_story::starts_with_section_header(
             "[reference generation] foo"
         ));
-        assert!(!starts_with_story_section_header("At 00:05.000, foo"));
-        assert!(!starts_with_story_section_header(
+        assert!(!h3_story::starts_with_section_header("At 00:05.000, foo"));
+        assert!(!h3_story::starts_with_section_header(
             "- summary: bulleted line"
         ));
+
+        // 4. Embedded references in `summary`/`beats` are collected BEFORE `soundscape`/`music`
+        //    so primary visual references in `summary` always claim `<Picture 1>` first.
+        let mut order_inputs = BTreeMap::new();
+        order_inputs.insert(
+            "summary.references.0.file".to_owned(),
+            PathBuf::from("/spool/theo.png"),
+        );
+        order_inputs.insert(
+            "soundscape.references.0.file".to_owned(),
+            PathBuf::from("/spool/bell.png"),
+        );
+        let order_req = MinimaxH3Request::from_payload(
+            &json!({
+                "summary": {
+                    "text": "subject_definitions:\n<Theo> is the character shown in <Picture 1>.\nsummary:\n[reference generation] <Theo> listens to <Bell>.",
+                    "references": [
+                        { "key": "Theo", "type": "image", "file": "sha256:1111111111111111111111111111111111111111111111111111111111111111" }
+                    ]
+                },
+                "beats": [
+                    { "duration": 5, "description": { "text": "[Shot 1] <Theo> turns toward the harbor." } }
+                ],
+                "soundscape": {
+                    "text": "Brass chime from <Bell>.",
+                    "references": [
+                        { "key": "Bell", "type": "image", "file": "sha256:2222222222222222222222222222222222222222222222222222222222222222" }
+                    ]
+                }
+            }),
+            "generate",
+            &order_inputs,
+        )
+        .unwrap();
+        assert!(order_req.warnings.is_empty());
+        assert_eq!(order_req.references.len(), 2);
+        assert_eq!(
+            order_req.references[0].source,
+            MediaSource::Path(PathBuf::from("/spool/theo.png")),
+            "summary reference must precede soundscape reference"
+        );
+        assert_eq!(
+            order_req.references[1].source,
+            MediaSource::Path(PathBuf::from("/spool/bell.png"))
+        );
+        assert!(
+            order_req
+                .effective_prompt
+                .contains("<Theo> is the character shown in <Picture 1>.")
+        );
+        assert!(
+            order_req
+                .effective_prompt
+                .contains("<Bell> is the character shown in <Picture 2>.")
+        );
+
+        // 5. Pasting a full prompt containing `detailed_description:` into `summary` while `beats`
+        //    also has text merges into the existing `detailed_description:` without duplicating
+        //    the header.
+        let pasted_full = MinimaxH3Request::from_payload(
+            &json!({
+                "summary": {
+                    "text": "subject_definitions:\n<Theo> is the character shown in <Picture 1>.\nsummary:\n[reference generation] <Theo> walks the pier.\nretention_analysis:\n<Theo>: fully_preserved - keep his coat.\ndetailed_description:\n[Shot 1] <Theo> steps onto the dock.\noverall_soundscape:\nWaves against pilings."
+                },
+                "beats": [
+                    { "duration": 5, "description": { "text": "[Shot 2] At 00:03.000, <Theo> looks up." } }
+                ],
+                "references": [
+                    { "name": "Theo", "asset_type": "character", "image": "/tmp/theo.png" }
+                ]
+            }),
+            "generate",
+            &empty,
+        )
+        .unwrap();
+        assert!(pasted_full.warnings.is_empty());
+        assert_eq!(
+            pasted_full
+                .effective_prompt
+                .matches("detailed_description:")
+                .count(),
+            1,
+            "must not emit duplicate detailed_description: header:\n{}",
+            pasted_full.effective_prompt
+        );
+        let dd_pos = pasted_full
+            .effective_prompt
+            .find("detailed_description:")
+            .unwrap();
+        let shot2_pos = pasted_full
+            .effective_prompt
+            .find("[Shot 2] At 00:03.000, <Theo> looks up.")
+            .unwrap();
+        let sound_pos = pasted_full
+            .effective_prompt
+            .find("overall_soundscape:")
+            .unwrap();
+        assert!(
+            dd_pos < shot2_pos && shot2_pos < sound_pos,
+            "merged beat line must stay inside detailed_description before overall_soundscape:\n{}",
+            pasted_full.effective_prompt
+        );
     }
 
     #[test]

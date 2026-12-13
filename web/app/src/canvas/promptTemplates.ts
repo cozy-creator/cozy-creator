@@ -90,7 +90,7 @@ const PROMPT_TEMPLATES: Record<string, PromptTemplateSpec> = {
         "subject_definitions:",
         "<asset> is the character shown in <Picture 1>.",
         "summary:",
-        "[video editing] Summarize what changes over the guide plate, what stays preserved, and how each <asset> is used.",
+        "[video editing + reference generation] Summarize what changes over the guide plate, what stays preserved, and how each <asset> is used (or [video editing] for plate-only edits with no image refs).",
         "retention_analysis:",
         "<asset>: fully_preserved - keep the subject's identity and look while following the guide plate's motion and framing.",
         "(Optional: omit subject_definitions/retention_analysis to let Cozy auto-fill them from <asset> mentions.)",
