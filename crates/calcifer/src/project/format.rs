@@ -496,7 +496,7 @@ impl Doc {
                 match self.mentioned(i, &mention) {
                     None => {
                         let line = Warning::of(&asset.name, no_bare_self(&mention));
-                        if name_key(&mention) == SELF && !said.contains(&line) {
+                        if graph::mention(&mention).is_some_and(|read| name_key(read.name) == SELF) && !said.contains(&line) {
                             said.push(line);
                         }
                         unread.push((i, mention));
@@ -549,7 +549,8 @@ impl Doc {
 
     /// What `mention` in asset `i`'s text names: a box, and a version of it.
     fn mentioned(&self, i: usize, mention: &str) -> Option<(usize, Option<u32>)> {
-        if let Some(j) = self.dotted_box(mention) {
+        let (_, stripped) = graph::strip_edit(mention);
+        if let Some(j) = self.dotted_box(stripped) {
             return Some((j, None));
         }
         let read = graph::mention(mention)?;
@@ -605,7 +606,13 @@ impl Doc {
         }
         said.sort();
         said.dedup();
-        let at = |key: &str| said.iter().filter(|(mention, _)| name_key(mention) == key).map(|(_, place)| place.clone()).collect();
+        let norm = |mention: &str| graph::mention(mention).map_or_else(|| name_key(mention), |read| name_key(&read.spelled(read.name)));
+        let at = |key: &str| {
+            let mut places: Vec<String> = said.iter().filter(|(mention, _)| norm(mention) == key).map(|(_, place)| place.clone()).collect();
+            places.sort();
+            places.dedup();
+            places
+        };
         let tool = self.tool(i).is_some();
         let sent = |read: &Reading| {
             let held = now.iter().find(|held| held.asset == read.asset && held.number == read.number)?;
@@ -614,7 +621,7 @@ impl Doc {
             Some(digest(&sends)[..READ_PART].to_owned())
         };
         let read = |read: &Reading| {
-            let key = name_key(if read.number.is_some() { &read.said } else { &self.assets[read.asset].name });
+            let key = if read.number.is_some() { norm(&read.said) } else { name_key(&self.assets[read.asset].name) };
             Read { name: self.assets[read.asset].name.clone(), version: read.number, at: at(&key), key: sent(read) }
         };
         let words = asset.inlined.iter().map(|&j| {
@@ -653,15 +660,20 @@ impl Doc {
     }
 
     fn no_longer(&self, name: &str, tags: &[String], lock: &Lock) -> String {
-        if name_key(name) == SELF {
+        let read = graph::mention(name);
+        if read.is_some_and(|read| name_key(read.name) == SELF) || name_key(name) == SELF {
             return no_bare_self(name);
         }
-        let named = graph::mention(name).map_or(name, |read| read.name);
+        let named = read.map_or(name, |read| read.name);
         // A box deleted is named as deleted until Undo brings it back (cl-919): no other box stands in for it.
         if lock.was_deleted(named, super::now_ms()) {
             return format!("<{name}> was deleted");
         }
-        match self.near(named, tags).map(|close| format!("{close}{}", &name[named.len()..])) {
+        let close = self.near(named, tags).map(|close| match read {
+            Some(read) => format!("{}{close}{}", read.written_prefix(), read.suffix(name)),
+            None => format!("{close}{}", &name[named.len()..]),
+        });
+        match close {
             Some(close) => format!("<{name}> is no longer in the project (did you mean <{close}>?)"),
             None => format!("<{name}> is no longer in the project"),
         }
@@ -888,19 +900,23 @@ impl Doc {
                 if is_tag(&tags, inner) {
                     return None;
                 }
-                let (named, rest) = match (self.mentioned(i, inner), self.dotted_box(inner)) {
-                    (Some((j, _)), Some(_)) => (Ok(j), ""),
-                    (Some((j, _)), None) => (Ok(j), &inner[graph::mention(inner)?.name.len()..]),
+                let (edit, stripped) = graph::strip_edit(inner);
+                let (named, prefix, rest) = match (self.mentioned(i, inner), self.dotted_box(stripped)) {
+                    (Some((j, _)), Some(_)) => (Ok(j), if edit { "edit:" } else { "" }, ""),
+                    (Some((j, _)), None) => {
+                        let read = graph::mention(inner)?;
+                        (Ok(j), read.written_prefix(), read.suffix(inner))
+                    }
                     (None, _) => {
                         let read = graph::mention(inner)?;
-                        (Err(name_key(read.name)), &inner[read.name.len()..])
+                        (Err(name_key(read.name)), read.written_prefix(), read.suffix(inner))
                     }
                 };
                 let k = order.iter().position(|held| *held == named).unwrap_or_else(|| {
                     order.push(named);
                     order.len() - 1
                 });
-                Some(format!("<#{k}{rest}>"))
+                Some(format!("<{prefix}#{k}{rest}>"))
             });
         };
         each_text(value, &mut walk);
@@ -1038,7 +1054,8 @@ pub(crate) fn new_name(name: &str) -> Result<(), Error> {
 }
 
 fn no_bare_self(said: &str) -> String {
-    format!("<{said}> would read its own newest version, which changes with every render. Write <self.1> to name the version to start from.")
+    let prefix = if graph::strip_edit(said).0 { "edit:" } else { "" };
+    format!("<{said}> would read its own newest version, which changes with every render. Write <{prefix}self.1> to name the version to start from.")
 }
 
 /// The sha256 a box's `approved` names, as its Doc reads it: none where it names none, or none that reads.
@@ -1277,5 +1294,88 @@ mod tests {
 
         assert_eq!(stand_before[shot].inputs, stand_after[shot].inputs);
         assert_eq!(reads_before, reads_after);
+    }
+
+    #[test]
+    fn edit_mention_separates_memo_keys_and_preserves_reads_and_typo_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig = format!("sha256:{}", "a".repeat(64));
+        let mut lock = Lock::default();
+        lock.asset_mut("studio", "image").versions.push(Version {
+            number: 1,
+            files: Files::from([("image".to_owned(), orig.clone())]),
+            ..Default::default()
+        });
+
+        let make_doc = |box_name: &str, prompt: &str| {
+            let written = Written {
+                head: vec![],
+                boxes: vec![
+                    Boxed { id: "s-id".into(), name: box_name.into(), fields: vec![("node_kind".into(), json!("image"))], at: None },
+                    Boxed {
+                        id: "e-id".into(),
+                        name: "relight".into(),
+                        fields: vec![("tool".into(), json!("qwen-image-2/image")), ("instructions".into(), json!(prompt))],
+                        at: None,
+                    },
+                ],
+            };
+            Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap()
+        };
+
+        let doc_plain = make_doc("studio", "<studio> warm sunlight");
+        let doc_edit = make_doc("studio", "<edit:studio> warm sunlight");
+        let doc_upper = make_doc("studio", "<EDIT:studio> warm sunlight");
+
+        let stand_plain = doc_plain.stand(&lock);
+        let stand_edit = doc_edit.stand(&lock);
+        let stand_upper = doc_upper.stand(&lock);
+        let r_plain = doc_plain.find("relight").unwrap();
+        let r_edit = doc_edit.find("relight").unwrap();
+        let r_upper = doc_upper.find("relight").unwrap();
+
+        // `<studio>` vs `<edit:studio>` MUST produce distinct memo keys (`<#0>` vs `<edit:#0>`)
+        assert_ne!(stand_plain[r_plain].inputs, stand_edit[r_edit].inputs);
+        // Case-insensitive `<EDIT:studio>` normalizes to the same `<edit:#0>` memo key
+        assert_eq!(stand_edit[r_edit].inputs, stand_upper[r_upper].inputs);
+
+        // Renaming `studio` -> `stage` preserves the memo key for `<edit:stage>`
+        let mut lock_renamed = Lock::default();
+        lock_renamed.asset_mut("stage", "image").versions.push(Version {
+            number: 1,
+            files: Files::from([("image".to_owned(), orig)]),
+            ..Default::default()
+        });
+        let doc_renamed = Doc::of(
+            &Folder::at(dir.path()),
+            &Written {
+                head: vec![],
+                boxes: vec![
+                    Boxed { id: "s-id".into(), name: "stage".into(), fields: vec![("node_kind".into(), json!("image"))], at: None },
+                    Boxed {
+                        id: "e-id".into(),
+                        name: "relight".into(),
+                        fields: vec![("tool".into(), json!("qwen-image-2/image")), ("instructions".into(), json!("<edit:stage> warm sunlight"))],
+                        at: None,
+                    },
+                ],
+            },
+            &lock_renamed,
+        )
+        .unwrap();
+        let stand_renamed = doc_renamed.stand(&lock_renamed);
+        assert_eq!(stand_edit[r_edit].inputs, stand_renamed[doc_renamed.find("relight").unwrap()].inputs);
+
+        // `reads_of` includes `instructions` when referencing `<edit:studio>`
+        let reads = doc_edit.reads_of(r_edit, &stand_edit[r_edit].reads);
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].name, "studio");
+        assert_eq!(reads[0].at, vec!["instructions".to_owned()]);
+
+        // Typo suggestion and bare `<edit:self>` preserve `edit:`
+        assert!(doc_edit.not_there("edit:studo", &[], &lock).contains("did you mean <edit:studio>?"));
+        assert!(doc_edit.not_there("edit:studo.1", &[], &lock).contains("did you mean <edit:studio.1>?"));
+        let self_doc = make_doc("studio", "<edit:self> warm sunlight");
+        assert!(self_doc.warnings.iter().any(|w| w.message.contains("<edit:self>") && w.message.contains("<edit:self.1>")));
     }
 }

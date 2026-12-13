@@ -192,12 +192,16 @@ impl Written {
             (false, _) if !media => moved(fields, to),
             (false, None) => moved(fields, to),
             (false, Some(number)) if !said && !held.contains_key(TOOL) => {
-                let own = format!("<self.{number}>");
+                let plain = format!("<self.{number}>");
+                let own = format!("<edit:self.{number}>");
                 match start {
-                    Some(Start::Slot(field)) if !held.contains_key(&field) => drop(fields.insert(field, json!(own))),
+                    Some(Start::Slot(field)) if !held.contains_key(&field) => drop(fields.insert(field, json!(plain))),
                     Some(Start::Prompt(field)) => {
-                        let words = held.get(&field).and_then(Value::as_str).filter(|words| !words.contains(&own));
-                        fields.insert(field, json!(words.map_or_else(|| own.clone(), |words| format!("{own} {words}"))));
+                        let existing = held.get(&field).and_then(Value::as_str);
+                        if existing.is_none_or(|words| !words.contains(&own) && !words.contains(&plain)) {
+                            let next = existing.filter(|words| !words.is_empty()).map_or_else(|| own.clone(), |words| format!("{own} {words}"));
+                            fields.insert(field, json!(next));
+                        }
                     }
                     _ => {}
                 }
@@ -343,4 +347,75 @@ pub(super) fn text_renamed(text: &str, renamed: &dyn Fn(&str) -> Option<String>)
     }
     said.push_str(rest);
     said
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_tool_inserts_edit_self_for_prompt_and_plain_self_for_slot() {
+        let written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed { id: "a".into(), name: "photo".into(), fields: vec![(NODE_KIND.into(), json!("image"))], at: None },
+                Boxed {
+                    id: "b".into(),
+                    name: "photo_with_words".into(),
+                    fields: vec![(NODE_KIND.into(), json!("image")), ("instructions".into(), json!("make it sunset"))],
+                    at: None,
+                },
+                Boxed {
+                    id: "c".into(),
+                    name: "photo_already_self".into(),
+                    fields: vec![(NODE_KIND.into(), json!("image")), ("instructions".into(), json!("<self.1> keep lighting"))],
+                    at: None,
+                },
+                Boxed {
+                    id: "d".into(),
+                    name: "photo_already_edit".into(),
+                    fields: vec![(NODE_KIND.into(), json!("image")), ("instructions".into(), json!("<edit:self.1> keep lighting"))],
+                    at: None,
+                },
+            ],
+        };
+
+        let mut prompt_fields = Map::new();
+        written.with_tool("photo", "qwen-image-2/image", Some(1), Some(Start::Prompt("instructions".into())), &Words::default(), &mut prompt_fields).unwrap();
+        assert_eq!(prompt_fields.get("instructions"), Some(&json!("<edit:self.1>")));
+
+        let mut prepended = Map::new();
+        written.with_tool("photo_with_words", "qwen-image-2/image", Some(2), Some(Start::Prompt("instructions".into())), &Words::default(), &mut prepended).unwrap();
+        assert_eq!(prepended.get("instructions"), Some(&json!("<edit:self.2> make it sunset")));
+
+        let mut kept_plain = Map::new();
+        written.with_tool("photo_already_self", "qwen-image-2/image", Some(1), Some(Start::Prompt("instructions".into())), &Words::default(), &mut kept_plain).unwrap();
+        assert!(!kept_plain.contains_key("instructions"));
+
+        let mut kept_edit = Map::new();
+        written.with_tool("photo_already_edit", "qwen-image-2/image", Some(1), Some(Start::Prompt("instructions".into())), &Words::default(), &mut kept_edit).unwrap();
+        assert!(!kept_edit.contains_key("instructions"));
+
+        let mut slot_fields = Map::new();
+        written.with_tool("photo", "upscaler/upscale", Some(1), Some(Start::Slot("image".into())), &Words::default(), &mut slot_fields).unwrap();
+        assert_eq!(slot_fields.get("image"), Some(&json!("<self.1>")));
+    }
+
+    #[test]
+    fn renamed_preserves_edit_prefix_and_selectors() {
+        let mut written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed { id: "a".into(), name: "hero".into(), fields: vec![], at: None },
+                Boxed {
+                    id: "b".into(),
+                    name: "shot".into(),
+                    fields: vec![("instructions".into(), json!("Edit <edit:hero.2:0-24> with <hero>"))],
+                    at: None,
+                },
+            ],
+        };
+        written.renamed("hero", "protagonist").unwrap();
+        assert_eq!(written.get("shot").unwrap().get("instructions"), Some(&json!("Edit <edit:protagonist.2:0-24> with <protagonist>")));
+    }
 }

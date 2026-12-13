@@ -204,7 +204,11 @@ pub(super) async fn copy(
             pairs.push((from, name, copy.at));
         }
         let copies: BTreeMap<String, String> = pairs.iter().map(|(from, name, _)| (name_key(from), name.clone())).collect();
-        let renamed = |inner: &str| mention(inner).and_then(|read| Some(format!("{}{}", copies.get(&name_key(read.name))?, &inner[read.name.len()..])));
+        let renamed = |inner: &str| {
+            mention(inner).and_then(|read| {
+                Some(format!("{}{}{}", read.written_prefix(), copies.get(&name_key(read.name))?, read.suffix(inner)))
+            })
+        };
         let rows: BTreeMap<String, Option<api::calcifer::project::Card>> = pairs.iter().filter_map(|(_, name, at)| Some((name.clone(), Some((*at)?)))).collect();
         if !rows.is_empty() {
             canvas::set(folder, &id, rows)?;

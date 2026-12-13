@@ -1,6 +1,7 @@
 import { Container, Graphics, Rectangle, Sprite, Texture, TilingSprite } from "pixi.js"
 import type { Box } from "../graph"
 import { BODY, FAR, HEAD, nameTopOf, SMALL, SUB_ROW, TITLE, TRASH_TOP, UNDER, UNTOOL, hexOf } from "../shown"
+import { isEditMention } from "../ranges"
 import { chipWords, withMentions } from "../text"
 import { pictureBox, type Presentation, type SceneNode, type ScenePicture } from "./presentation"
 import type { LatentHandle, Media, MediaHandle, MediaSource, VideoHandle } from "./Media"
@@ -310,9 +311,9 @@ export class CardView {
     const over = show.picture || show.references.length
     const lines = Math.max(1, Math.floor(Math.min(body.h - 16, over ? BODY * 1.35 * 4 : Infinity) / (BODY * 1.35)))
     if (show.picture || show.references.length) this.ink.roundRect(body.x + 6, y0 - 6, body.w - 12, lines * BODY * 1.35 + 12, 5).fill({ color: colors.card, alpha: 0.86 })
-    const runs: { text: string; chip: boolean; struck: boolean; x: number; row: number }[] = []
+    const runs: { text: string; chip: boolean; edit: boolean; struck: boolean; x: number; row: number }[] = []
     let row = 0, cursor = 0, cut = false
-    const place = (text: string, chip: boolean, struck: boolean) => {
+    const place = (text: string, chip: boolean, struck: boolean, edit = false) => {
       if (cut) return
       const size = chip ? SMALL : BODY
       let w = width(text, size, chip, chip) + (chip ? 10 : 0)
@@ -320,11 +321,11 @@ export class CardView {
       if (row >= lines) { cut = true; return }
       if (!text) return
       if (w > room) { text = ellipsis(text, room - (chip ? 10 : 0), size, chip, chip); w = room }
-      runs.push({ text, chip, struck, x: cursor, row })
+      runs.push({ text, chip, edit, struck, x: cursor, row })
       cursor += w
     }
     for (const part of withMentions(show.words)) {
-      if (part.mention) { const mention = part.text.slice(1, -1); place(chipWords(mention), true, show.struck?.includes(mention) ?? false); continue }
+      if (part.mention) { const mention = part.text.slice(1, -1); place(chipWords(mention), true, show.struck?.includes(mention) ?? false, isEditMention(mention)); continue }
       for (const piece of part.text.split(/(\n)/)) {
         if (piece === "\n") { row++; cursor = 0; if (row >= lines) cut = true; continue }
         for (const word of piece.split(/(?<=\s)/)) place(word, false, false)
@@ -344,8 +345,10 @@ export class CardView {
       if (!run.chip) { if (pending && pending.row === run.row) pending.text += run.text; else { flush(); pending = { text: run.text, x: run.x, row: run.row } } continue }
       flush()
       const box = { x: x0 + run.x, y: y0 + run.row * BODY * 1.35 + 1, w: width(run.text, SMALL, true, true) + 10, h: SMALL * 1.3 }
-      const color = run.struck ? colors.failed : colors.ember2
-      this.ink.roundRect(box.x, box.y, box.w, box.h, 4).fill({ color: run.struck ? colors.failed : colors.ember, alpha: 0.14 })
+      const color = run.struck ? colors.failed : run.edit ? colors.running : colors.ember2
+      const bg = run.struck ? colors.failed : run.edit ? colors.select : colors.ember
+      const pill = this.ink.roundRect(box.x, box.y, box.w, box.h, 4).fill({ color: bg, alpha: run.edit && !run.struck ? 0.18 : 0.14 })
+      if (run.edit && !run.struck) pill.stroke({ width: 1, color: colors.select, alpha: 0.45 })
       const key = `words-chip-${index++}`
       used.add(key)
       this.label(key, run.text, box.x + 5, box.y + 1, box.w - 10, { size: SMALL, color, mono: true, bold: true }, env)

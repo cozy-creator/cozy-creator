@@ -17,6 +17,7 @@ import { fieldsOf } from "./controls"
 import { Icon, type IconName } from "../ui/Icon"
 import { tabShown, useSignal } from "../ui/signal"
 import { aspectOf, faceOf, hexOf, makes, makingRun, sentPictures, type Shown, shownOf, valueIn, valuesOf, watched } from "./shown"
+import { isEditMention } from "./ranges"
 import { chipWords, lineOf, mentionsIn, withMentions } from "./text"
 import { isSelf } from "./versions"
 import { streamedWords } from "./streamed"
@@ -641,7 +642,8 @@ function Said({ words, view, name }: { words: string; view: ElementView; name: s
   const chipOf = (mention: string) => {
     const gone = view.asset?.missing?.includes(mention) || (store.mentionOf(mention, name)?.gone ?? isSelf(mention))
     const unused = gone ? undefined : view.asset?.unused?.find((one) => one.mention === mention)?.why
-    return { className: `chip ${gone ? "missing" : unused ? UNSUPPORTED : ""}`, title: unused }
+    const edit = isEditMention(mention) ? " edit" : ""
+    return { className: `chip${edit} ${gone ? "missing" : unused ? UNSUPPORTED : ""}`.trim(), title: unused }
   }
   return (
     <p className="words">
@@ -819,7 +821,11 @@ function Making({ view, name, run, cardWidth }: { view: ElementView; name: strin
       )}
       {words?.trim() && (
         <p className="making-words">
-          {withMentions(words).map((part, i) => (part.mention ? <span key={i} className="chip">{chipWords(part.text.slice(1, -1))}</span> : part.text))}
+          {withMentions(words).map((part, i) => {
+            if (!part.mention) return part.text
+            const mention = part.text.slice(1, -1)
+            return <span key={i} className={isEditMention(mention) ? "chip edit" : "chip"}>{chipWords(mention)}</span>
+          })}
         </p>
       )}
     </div>

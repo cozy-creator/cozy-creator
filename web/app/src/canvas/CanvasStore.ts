@@ -39,7 +39,7 @@ import { carriedFile } from "./carry"
 import { Field, fit, fitGroup, type Give, GLIDE_MS, pushAside } from "./clear"
 import { type Box, homesFor, readsOf, warningsOf } from "./graph"
 import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls"
-import { angleOf, baseOf, FPS, framesIn, pickupAt } from "./ranges"
+import { angleOf, baseOf, editPrefixOf, FPS, framesIn, isEditMention, pickupAt, stripEditPrefix } from "./ranges"
 import { orbitOf } from "./Orbit"
 import { asName, freeName, nameKey } from "./names"
 import { bodyBox, bodyWidth, canvasBox, faceOf, heightFor, hexOf, madeHere, makes, NARROWEST, paints, ratioOf, reshapes, selectedOf, sentShape, type Shown, shownOf, toolName, newTakeId, type Taking, takingOf, underOf, valueIn, valuesOf, watched, widthFor } from "./shown"
@@ -675,7 +675,9 @@ export class CanvasStore {
       }
       return { ratio: heldTo(control, ratioOf(control.default) ?? 16 / 9) }
     }
-    for (const mention of this.mentionsOf(view)) {
+    const mentions = this.mentionsOf(view)
+    const ordered = [...mentions.filter(isEditMention), ...mentions.filter((mention) => !isEditMention(mention))]
+    for (const mention of ordered) {
       if (asset.unused?.some((one) => one.mention === mention)) continue
       const ratio = shapeOf(mention, [kind])
       if (ratio) return { ratio: heldTo(control, ratio), from: `<${mention}>` }
@@ -725,9 +727,11 @@ export class CanvasStore {
     const said = this.valueOf(name, field)
     const words = typeof said === "string" ? said : ""
     const number = shownOf(view)?.number
-    const self = `<${SELF}.${number}>`
+    const hasEdit = mentionsIn(words).some(isEditMention)
+    const hasSelf = /<(?:edit:)?self\.\d+>/i.test(words)
+    const self = slot || (!hasSelf && hasEdit) ? `<${SELF}.${number}>` : `<edit:${SELF}.${number}>`
     const next = slot ? (!words.trim() || /^\s*<self\.\d+>\s*$/i.test(words) || lead ? self : words)
-      : /^\s*(<self\.\d+>\s*)?$/i.test(words) ? `${self} ` : /<self\.\d+>/i.test(words) ? words.replace(/<self\.\d+>/i, self) : lead ? `${self} ${words}` : words
+      : /^\s*(<(?:edit:)?self\.\d+>\s*)?$/i.test(words) ? `${self} ` : hasSelf ? words.replace(/<(?:edit:)?self\.\d+>/i, self) : lead ? `${self} ${words}` : words
     if (number !== undefined && next !== words) this.setDraft(name, field, next)
     this.focusing = name
     this.patch(name, { hereWords: true })
@@ -736,6 +740,13 @@ export class CanvasStore {
   /** What a box's fields mention, in order. */
   private mentionsOf(view: ElementView): string[] {
     return view.asset?.tool ? fieldsOf(view.asset, this.tools.get()).flatMap((field) => textsIn(valueIn(view, field.field))).flatMap(mentionsIn) : []
+  }
+
+  /** First `<edit:...>` mention already present in `name`'s fields, or null. */
+  editTargetOf(name: string): string | null {
+    const view = this.get(name)
+    if (!view) return null
+    return this.mentionsOf(view).find(isEditMention) ?? null
   }
 
   /** The field a tool's next take is written in: its main text. */
@@ -1491,7 +1502,7 @@ export class CanvasStore {
     const { field } = this.selfOf(asset)
     const words = this.valueOf(name, field)
     if (typeof words !== "string") return
-    const next = words.replace(/<(self)\.\d+>/i, (_, self) => `<${self}.${number}>`)
+    const next = words.replace(/<(edit:)?(self)\.\d+>/i, (_, prefix, self) => `<${prefix ? "edit:" : ""}${self}.${number}>`)
     if (next !== words) this.setDraft(name, field, next)
   }
 
@@ -1512,7 +1523,7 @@ export class CanvasStore {
       const { field } = this.selfOf(asset)
       const words = this.valueOf(key, field)
       if (typeof words === "string") {
-        const next = words.replace(/<(self)\.\d+>/i, (_, self) => `<${self}.${number}>`)
+        const next = words.replace(/<(edit:)?(self)\.\d+>/i, (_, prefix, self) => `<${prefix ? "edit:" : ""}${self}.${number}>`)
         if (next !== words) this.setDraft(key, field, next)
       }
     }
@@ -1887,7 +1898,7 @@ export class CanvasStore {
     }
     const renamed = (value: unknown, reader: string): unknown =>
       typeof value === "string"
-        ? value.replace(/<([^<>\s]+)>/g, (whole, mention: string) => (named(mention, reader) ? `<${to}>` : whole))
+        ? value.replace(/<([^<>\s]+)>/g, (whole, mention: string) => (named(mention, reader) ? `<${editPrefixOf(mention)}${to}>` : whole))
         : Array.isArray(value)
           ? value.map((item) => renamed(item, reader))
           : value && typeof value === "object"
@@ -2673,32 +2684,59 @@ export class CanvasStore {
   }
 
   private mentionable(typed: string, besides: string): string[] {
-    const angle = /^(.+):([^:]*)$/.exec(typed)
+    const editMode = isEditMention(typed)
+    const query = editMode ? stripEditPrefix(typed) : typed
+    const prefix = editMode ? "edit:" : ""
+    const isTextAsset = (name: string) => this.kindOf(name, besides) === "text"
+
+    const angle = /^(.+):([^:]*)$/.exec(query)
     if (angle) {
       const base = angle[1]
       const file = this.fileOf(base, besides)
       const orbit = file?.field === "video" ? orbitOf(file) : null
       if (orbit) {
-        const prefix = angle[2].replace(/°/g, "deg").toLowerCase()
+        const suffixPrefix = angle[2].replace(/°/g, "deg").toLowerCase()
         const angles: number[] = []
         for (let deg = 0; deg < orbit.degrees; deg += 45) angles.push(deg)
         if (!orbit.loops) angles.push(orbit.degrees)
         return angles
           .map((deg) => `${deg}deg`)
-          .filter((suffix) => suffix.startsWith(prefix))
-          .map((suffix) => `${base}:${suffix}`)
+          .filter((suffix) => suffix.startsWith(suffixPrefix))
+          .map((suffix) => `${prefix}${base}:${suffix}`)
       }
     }
-    const version = /^(.+)\.(\d*)$/.exec(typed)
+    const version = /^(.+)\.(\d*)$/.exec(query)
     if (version) {
       const of = isSelf(version[1]) ? besides : this.nameOf(version[1])
+      if (editMode && of && this.get(of)?.asset?.kind === "text") return []
       const numbers = numbersOf(this.get(of ?? "")?.asset).filter((number) => String(number).startsWith(version[2]))
       // A box whose own name has the dot goes first, as an exact name wins.
-      return [...this.boxesLike(nameKey(typed), besides), ...numbers.reverse().map((number) => `${version[1]}.${number}`)]
+      const boxes = this.boxesLike(nameKey(query), besides).filter((name) => !editMode || !isTextAsset(name))
+      return [...boxes.map((name) => `${prefix}${name}`), ...numbers.reverse().map((number) => `${prefix}${version[1]}.${number}`)]
     }
-    const key = nameKey(typed)
-    const own = key && SELF.startsWith(key) ? numbersOf(this.get(besides)?.asset).slice(-1).map((number) => `${SELF}.${number}`) : []
-    return [...this.boxesLike(key, besides), ...own]
+    const key = nameKey(query)
+    const selfAsset = this.get(besides)?.asset
+    const selfVersions = numbersOf(selfAsset)
+    const canEditSelf = selfAsset?.kind !== "text"
+    if (editMode) {
+      const boxes = this.boxesLike(key, besides).filter((name) => !isTextAsset(name))
+      const own = canEditSelf && (!key || SELF.startsWith(key)) ? selfVersions.slice(-1).map((number) => `edit:${SELF}.${number}`) : []
+      return [...boxes.map((name) => `edit:${name}`), ...own]
+    }
+    const boxes = this.boxesLike(key, besides)
+    const own = key && SELF.startsWith(key) ? selfVersions.slice(-1).map((number) => `${SELF}.${number}`) : []
+    const plain = [...boxes, ...own]
+    const editTargets =
+      query && "edit:".startsWith(query.toLowerCase())
+        ? [
+            ...this.boxesLike("", besides).filter((name) => !isTextAsset(name)).map((name) => `edit:${name}`),
+            ...(canEditSelf ? selfVersions.slice(-1).map((number) => `edit:${SELF}.${number}`) : []),
+          ]
+        : [
+            ...boxes.filter((name) => !isTextAsset(name)).map((name) => `edit:${name}`),
+            ...(canEditSelf && own.length ? own.map((name) => `edit:${name}`) : []),
+          ]
+    return [...plain, ...editTargets]
   }
 
   private boxesLike(key: string, besides: string): string[] {

@@ -55,6 +55,33 @@ fn rename_updates_saved_and_pending_authoring_references() {
     }
 }
 
+#[test]
+fn copy_and_rename_preserve_edit_mention_prefix_and_suffix() {
+    let mut written = Written {
+        head: vec![],
+        boxes: vec![
+            Boxed { id: "a".into(), name: "hero".into(), fields: vec![], at: None },
+            Boxed {
+                id: "b".into(),
+                name: "shot".into(),
+                fields: vec![("instructions".into(), json!("Relight <edit:hero.2:0-24> using <hero>"))],
+                at: None,
+            },
+        ],
+    };
+    let copies: BTreeMap<String, String> = BTreeMap::from([("hero".into(), "hero_2".into()), ("shot".into(), "shot_2".into())]);
+    let renamed = |inner: &str| {
+        mention(inner).and_then(|read| {
+            Some(format!("{}{}{}", read.written_prefix(), copies.get(&name_key(read.name))?, read.suffix(inner)))
+        })
+    };
+    written.copied("shot", "shot_2", &renamed).unwrap();
+    assert_eq!(
+        written.get("shot_2").unwrap().get("instructions"),
+        Some(&json!("Relight <edit:hero_2.2:0-24> using <hero_2>"))
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn typed_nodes_fixture() {
     let Some(root) = std::env::var_os("COZY_TYPED_NODE_ROOT").map(std::path::PathBuf::from) else { return };
