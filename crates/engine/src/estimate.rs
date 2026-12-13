@@ -97,7 +97,7 @@ fn installed(service: &Service, installation: &Installation, entrypoint: &str, g
     let Ok(generation) = service.catalog.record(&installation.generation) else { return (None, String::new()) };
     let interface: Option<serde_json::Value> = serde_json::from_slice(&installation.interface).ok();
     let entry = interface.as_ref().and_then(|interface| api::interface::entrypoint(interface, entrypoint));
-    let widths = entry.zip(service.pool()).map(|(entry, pool)| pool.widths(entry, &generation, gpus));
+    let widths = entry.zip(service.pool()).map(|(entry, pool)| pool.widths_cached(entry, &generation, gpus));
     (widths, generation.package)
 }
 
