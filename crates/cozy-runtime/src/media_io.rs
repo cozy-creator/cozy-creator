@@ -149,6 +149,8 @@ pub struct ExtractedPrompt {
     pub text: String,
     pub field_prefix: String,
     pub image_references: Vec<(String, ImageInputSource)>,
+    /// Optional per-reference text descriptions (`reference.description`), keyed by reference key.
+    pub reference_descriptions: BTreeMap<String, String>,
 }
 
 /// Extract text from a single prompt-like JSON value: accepts `null` (empty), a plain string, or
@@ -193,11 +195,13 @@ pub fn extract_prompt_and_references(
             text: String::new(),
             field_prefix: "prompt".to_owned(),
             image_references: Vec::new(),
+            reference_descriptions: BTreeMap::new(),
         });
     };
 
     let text = extract_prompt_value_text(val, field_prefix)?;
     let mut image_references = Vec::new();
+    let mut reference_descriptions = BTreeMap::new();
 
     let has_image_locator = |m: &serde_json::Map<String, Value>| -> bool {
         [
@@ -245,6 +249,9 @@ pub fn extract_prompt_and_references(
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                         .unwrap_or_else(|| format!("image_{}", i + 1));
+                    if let Some(desc) = item_obj.get("description").and_then(Value::as_str) {
+                        reference_descriptions.insert(key.clone(), desc.to_owned());
+                    }
                     let source = if let Some(file_val) = item_obj
                         .get("file")
                         .or_else(|| item_obj.get("image"))
@@ -272,6 +279,9 @@ pub fn extract_prompt_and_references(
                             && !ty.eq_ignore_ascii_case("image")
                         {
                             continue;
+                        }
+                        if let Some(desc) = item_obj.get("description").and_then(Value::as_str) {
+                            reference_descriptions.insert(key.clone(), desc.to_owned());
                         }
                         if let Some(file_val) = item_obj
                             .get("file")
@@ -304,6 +314,7 @@ pub fn extract_prompt_and_references(
         text,
         field_prefix: field_prefix.to_owned(),
         image_references,
+        reference_descriptions,
     })
 }
 

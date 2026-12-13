@@ -2138,4 +2138,78 @@ mod tests {
         assert_eq!(te2.deltas_for("text_projection").len(), 1);
         assert!(te2.deltas_for("down_blocks.1.attentions.0.proj_in").is_empty());
     }
+
+    #[test]
+    fn clip_bpe_tokenizer_matches_transformers_golden_ids_for_punct_digits_contractions_and_tags() {
+        let assets_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../e2e/cpu/tiny/assets/sdxl");
+        let vocab_bytes = std::fs::read(assets_dir.join("clip_vocab.json"))
+            .expect("real OpenAI CLIP vocab fixture must exist");
+        let merges_bytes = std::fs::read(assets_dir.join("clip_merges.txt"))
+            .expect("real OpenAI CLIP merges fixture must exist");
+
+        let pair = SdxlClipTokenizerPair::from_vocab_and_merges(
+            &vocab_bytes,
+            &merges_bytes,
+            &vocab_bytes,
+            &merges_bytes,
+        )
+        .unwrap();
+
+        let cases: &[(&str, &[u32])] = &[
+            (
+                "a cat, sitting on a mat.",
+                &[320, 2368, 267, 4919, 525, 320, 9063, 269],
+            ),
+            (
+                "cinematic photo of a woman, dramatic lighting, 8k, detailed.",
+                &[
+                    25602, 1125, 539, 320, 2308, 267, 11240, 5799, 267, 279, 330, 267, 12609, 269,
+                ],
+            ),
+            (
+                "don't stop, 1980s retro-futuristic portrait.",
+                &[
+                    847, 713, 1691, 267, 272, 280, 279, 271, 338, 7755, 268, 30987, 5352, 269,
+                ],
+            ),
+            (
+                "score_9, score_8_up, 1girl, solo, blue_eyes, looking_at_viewer.",
+                &[
+                    4431, 318, 280, 267, 4431, 318, 279, 318, 705, 267, 272, 1611, 267, 5797, 267,
+                    1746, 318, 3095, 267, 1312, 318, 536, 318, 15061, 269,
+                ],
+            ),
+        ];
+
+        for &(prompt, expected_body) in cases {
+            let enc = pair.encode(prompt);
+            assert_eq!(enc.input_ids_1.len(), CLIP_MAX_SEQUENCE_LENGTH);
+            assert_eq!(enc.input_ids_2.len(), CLIP_MAX_SEQUENCE_LENGTH);
+            assert_eq!(enc.input_ids_1[0], CLIP_BOS_TOKEN_ID, "prompt={prompt:?}");
+            assert_eq!(enc.input_ids_2[0], CLIP_BOS_TOKEN_ID, "prompt={prompt:?}");
+            let body_end = 1 + expected_body.len();
+            assert_eq!(
+                &enc.input_ids_1[1..body_end],
+                expected_body,
+                "CLIP-1 body IDs mismatch for {prompt:?}"
+            );
+            assert_eq!(
+                &enc.input_ids_2[1..body_end],
+                expected_body,
+                "CLIP-2 body IDs mismatch for {prompt:?}"
+            );
+            assert_eq!(enc.input_ids_1[body_end], CLIP_EOS_TOKEN_ID);
+            assert_eq!(enc.input_ids_2[body_end], CLIP_EOS_TOKEN_ID);
+            assert_eq!(enc.eos_pos_2, body_end);
+            assert!(enc.input_ids_1[body_end + 1..].iter().all(|&id| id == CLIP_1_PAD_TOKEN_ID));
+            assert!(enc.input_ids_2[body_end + 1..].iter().all(|&id| id == CLIP_2_PAD_TOKEN_ID));
+        }
+
+        // Case-insensitivity & whitespace cleaning match `whitespace_clean(text).lower()`.
+        let noisy = pair.encode("  A  Cat,   SITTING\ton\na MAT.  ");
+        let clean = pair.encode("a cat, sitting on a mat.");
+        assert_eq!(noisy.input_ids_1, clean.input_ids_1);
+        assert_eq!(noisy.input_ids_2, clean.input_ids_2);
+    }
 }
