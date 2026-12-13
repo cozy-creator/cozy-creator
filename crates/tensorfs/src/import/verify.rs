@@ -36,7 +36,7 @@ pub(crate) struct Input<'a> {
     pub set: &'a SourceSet,
     pub tables: &'a [Table],
     pub recognized: &'a Recognized,
-    pub planned: &'a [Planned],
+    pub planned: &'a mut [Planned],
     pub layout: &'a Layout,
     /// Each output component's source group.
     pub sources: &'a BTreeMap<String, &'a Group>,
@@ -48,20 +48,30 @@ pub(crate) struct Input<'a> {
     pub pinned: &'a [String],
 }
 
-pub(crate) fn check(input: &Input) -> Result<Checked> {
-    let mut by: BTreeMap<&str, Vec<&Planned>> = BTreeMap::new();
-    for p in input.planned {
-        by.entry(p.component.as_str()).or_default().push(p);
+pub(crate) fn check(input: &mut Input) -> Result<Checked> {
+    let mut by: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, p) in input.planned.iter().enumerate() {
+        by.entry(p.component.clone()).or_default().push(i);
     }
     let config = |c: &str| input.layout.components.iter().find(|f| f.name == c).map(|f| &f.config);
-    let (loras, bases): (Vec<_>, Vec<_>) = by.iter().partition(|(c, t)| is_lora(t, config(c)));
+    let mut loras: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut bases: Vec<(String, Vec<usize>)> = Vec::new();
+    for (c, idxs) in by {
+        let tensors: Vec<&Planned> = idxs.iter().map(|&i| &input.planned[i]).collect();
+        if is_lora(&tensors, config(&c)) {
+            loras.push((c, idxs));
+        } else {
+            bases.push((c, idxs));
+        }
+    }
     let mut out = Checked::default();
     if !input.gguf && !bases.is_empty() {
-        base(input, &bases.iter().map(|(c, t)| (**c, t.as_slice())).collect::<Vec<_>>(), &mut out)?;
+        base(input, &bases, &mut out)?;
     }
-    for (component, tensors) in &loras {
-        if let Some(adapter) = lora(input, component, tensors, &mut out.notes)? {
-            out.adapters.insert(component.to_string(), adapter);
+    for (component, idxs) in &loras {
+        let tensors: Vec<&Planned> = idxs.iter().map(|&i| &input.planned[i]).collect();
+        if let Some(adapter) = lora(input, component, &tensors, &mut out.notes)? {
+            out.adapters.insert(component.clone(), adapter);
         }
     }
     if let Some(asked) = input.trained_on.filter(|_| out.adapters.is_empty()) {
@@ -73,7 +83,7 @@ pub(crate) fn check(input: &Input) -> Result<Checked> {
     Ok(out)
 }
 
-fn table_names<'a>(input: &'a Input, lora: bool) -> Vec<&'a str> {
+fn table_names<'a>(input: &Input<'a>, lora: bool) -> Vec<&'a str> {
     (input.recognized.tables.iter())
         .map(|t| &input.tables[*t])
         .filter(|t| t.lora.is_some() == lora)
@@ -81,14 +91,18 @@ fn table_names<'a>(input: &'a Input, lora: bool) -> Vec<&'a str> {
         .collect()
 }
 
-fn base(input: &Input, bases: &[(&str, &[&Planned])], out: &mut Checked) -> Result<()> {
+fn base(input: &mut Input, bases: &[(String, Vec<usize>)], out: &mut Checked) -> Result<()> {
     let tables = table_names(input, false);
     let by_table = tables.iter().find_map(|t| family::of_table(t));
     let classes = (input.layout.pipeline.iter().map(|p| p.class.name.as_str()))
         .chain(input.layout.components.iter().map(|c| c.class.name.as_str()));
+    let planned = &*input.planned;
     let form = |fam: &Family| {
         let stored: Vec<Stored> = (bases.iter().filter(|(c, _)| fam.def(c).is_some()))
-            .map(|(c, t)| Stored { name: c, keys: t.iter().map(|p| (p.key.as_str(), p.shape.as_slice())).collect() })
+            .map(|(c, idxs)| Stored {
+                name: c.as_str(),
+                keys: idxs.iter().map(|&i| (planned[i].key.as_str(), planned[i].shape.as_slice())).collect(),
+            })
             .collect();
         !stored.is_empty() && fam.form_of(&stored).is_ok()
     };
@@ -128,7 +142,10 @@ fn base(input: &Input, bases: &[(&str, &[&Planned])], out: &mut Checked) -> Resu
         return Ok(());
     }
     let stored: Vec<Stored> = (mine.iter())
-        .map(|(c, t)| Stored { name: c, keys: t.iter().map(|p| (p.key.as_str(), p.shape.as_slice())).collect() })
+        .map(|(c, idxs)| Stored {
+            name: c.as_str(),
+            keys: idxs.iter().map(|&i| (planned[i].key.as_str(), planned[i].shape.as_slice())).collect(),
+        })
         .collect();
     let form = match fam.form_of(&stored) {
         Ok(form) => form,
@@ -138,15 +155,20 @@ fn base(input: &Input, bases: &[(&str, &[&Planned])], out: &mut Checked) -> Resu
         }
     };
     let mut components = BTreeMap::new();
-    for (name, tensors) in &mine {
-        match probe_component(input.set, fam, name, tensors)? {
+    let mut rewritten: Vec<(usize, Planned)> = Vec::new();
+    for (name, idxs) in &mine {
+        let tensors: Vec<&Planned> = idxs.iter().map(|&i| &planned[i]).collect();
+        match probe_component(input.set, fam, name, &tensors)? {
             Probed::Unprobed => {
                 let pinned: Vec<&str> = input.pinned.iter().map(String::as_str).collect();
-                components.insert(name.to_string(), fam.pinned_variant(name, &pinned).to_owned());
+                components.insert(name.clone(), fam.pinned_variant(name, &pinned).to_owned());
             }
-            Probed::Matched { variant, line } => {
-                out.notes.push(line);
-                components.insert(name.to_string(), variant);
+            Probed::Matched { variant, notes, resolved } => {
+                out.notes.extend(notes);
+                components.insert(name.clone(), variant);
+                for (pos, replacement) in resolved {
+                    rewritten.push((idxs[pos], replacement));
+                }
             }
             Probed::Unread(why) => {
                 out.notes.push(format!("no family: {why}"));
@@ -158,8 +180,11 @@ fn base(input: &Input, bases: &[(&str, &[&Planned])], out: &mut Checked) -> Resu
             }
         }
     }
+    for (idx, replacement) in rewritten {
+        input.planned[idx] = replacement;
+    }
     if !foreign.is_empty() {
-        let names: Vec<&str> = foreign.iter().map(|(c, _)| *c).collect();
+        let names: Vec<&str> = foreign.iter().map(|(c, _)| c.as_str()).collect();
         out.notes.push(format!("no family: {} {} not {}'s", names.join(", "), if names.len() == 1 { "is" } else { "are" }, fam.name));
         return Ok(());
     }
@@ -168,13 +193,38 @@ fn base(input: &Input, bases: &[(&str, &[&Planned])], out: &mut Checked) -> Resu
     Ok(())
 }
 
+#[derive(Debug)]
 enum Probed {
     /// The family probes none of the component's tensors.
     Unprobed,
-    Matched { variant: String, line: String },
+    Matched {
+        variant: String,
+        notes: Vec<String>,
+        /// Positions in `tensors` whose planned reading was resolved against the layout probe
+        /// (e.g. a square `[n, n]` tensor already stored in canonical orientation, skipping its
+        /// `permute: [1, 0]`).
+        resolved: Vec<(usize, Planned)>,
+    },
     /// Its probed tensors could not be read (an encoding this build cannot decode).
     Unread(String),
     Mismatch(String),
+}
+
+fn tensor_sketches(
+    set: &SourceSet,
+    probe: &probe::Probe,
+    p: &Planned,
+    blocks: &[u64],
+) -> Result<Option<Vec<Vec<f64>>>> {
+    let cols: u64 = p.shape[1..].iter().product();
+    let mut sketches = Vec::with_capacity(blocks.len());
+    for &b in blocks {
+        let Some(rows) = block(set, p, b * probe.rows, probe.rows)? else {
+            return Ok(None);
+        };
+        sketches.push(probe.sketch(&rows, cols as usize));
+    }
+    Ok(Some(sketches))
 }
 
 /// Which variant of its family component `name`'s probed tensors match, by the worst block of
@@ -194,20 +244,48 @@ fn probe_component(set: &SourceSet, fam: &Family, name: &str, tensors: &[&Planne
     // Each variant's worst block over every probed tensor (cosine, key, block), and its mean
     // distance over them.
     let mut seen: BTreeMap<String, ((f64, String, u64), f64)> = BTreeMap::new();
+    let mut notes: Vec<String> = Vec::new();
+    let mut resolved: Vec<(usize, Planned)> = Vec::new();
     let mut probed = 0;
     for t in probe.of(root) {
-        let Some(p) = tensors.iter().find(|p| p.key == t.key) else { continue };
-        let cols: u64 = p.shape[1..].iter().product();
-        let mut sketches = Vec::new();
-        for b in &t.blocks {
-            let rows = match block(set, p, b * probe.rows, probe.rows)? {
-                Some(rows) => rows,
-                None => return Ok(Probed::Unread(format!("{name}/{}: a {} tensor this build cannot read", p.key, scheme(p)))),
-            };
-            sketches.push(probe.sketch(&rows, cols as usize));
+        let Some((pos, &p)) = tensors.iter().enumerate().find(|(_, p)| p.key == t.key) else { continue };
+        let Some(sketches) = tensor_sketches(set, probe, p, &t.blocks)? else {
+            return Ok(Probed::Unread(format!("{name}/{}: a {} tensor this build cannot read", p.key, scheme(p))));
+        };
+        let mut matched: Vec<probe::Agreement> =
+            probe::agreements(probe, t, &sketches).into_iter().filter(|a| variants.contains(&a.variant.as_str())).collect();
+        let best_planned = matched.iter().map(|a| a.worst).fold(f64::NEG_INFINITY, f64::max);
+        // A converter's `permute: [1, 0]` on a square `[n, n]` tensor (such as SDXL single-file
+        // `text_projection`) cannot be told from an already-canonical `[out, in]` export by shape
+        // alone. When the transposed orientation fails the probe, check the un-transposed
+        // orientation against the same reference sketches and adopt it only if it passes.
+        if !matched.is_empty() && best_planned < probe.min_cosine {
+            if let Some(alt) = p.untransposed() {
+                let mut alt_ranges = Vec::new();
+                for b in &t.blocks {
+                    alt_ranges.extend(block_ranges(&alt, b * probe.rows, probe.rows));
+                }
+                set.read_ranges(&alt_ranges)?;
+                if let Some(alt_sketches) = tensor_sketches(set, probe, &alt, &t.blocks)? {
+                    let alt_matched: Vec<probe::Agreement> = probe::agreements(probe, t, &alt_sketches)
+                        .into_iter()
+                        .filter(|a| variants.contains(&a.variant.as_str()))
+                        .collect();
+                    let best_alt = alt_matched.iter().map(|a| a.worst).fold(f64::NEG_INFINITY, f64::max);
+                    if best_alt >= probe.min_cosine {
+                        notes.push(format!(
+                            "{name}/{}: already in canonical orientation (layout probe cosine {best_alt:.3} un-transposed vs \
+                             {best_planned:.3} transposed); skipping transpose",
+                            p.key
+                        ));
+                        resolved.push((pos, alt));
+                        matched = alt_matched;
+                    }
+                }
+            }
         }
         probed += 1;
-        for a in probe::agreements(probe, t, &sketches).into_iter().filter(|a| variants.contains(&a.variant.as_str())) {
+        for a in matched {
             let entry = seen.entry(a.variant.clone()).or_insert(((f64::INFINITY, String::new(), 0), 0.0));
             if a.worst < entry.0 .0 {
                 entry.0 = (a.worst, t.key.clone(), a.worst_block);
@@ -238,7 +316,8 @@ fn probe_component(set: &SourceSet, fam: &Family, name: &str, tensors: &[&Planne
         if distinct { variant.as_str() } else { "no one variant" },
         shown.join("; ")
     );
-    Ok(Probed::Matched { variant, line })
+    notes.insert(0, line);
+    Ok(Probed::Matched { variant, notes, resolved })
 }
 
 fn scheme(p: &Planned) -> String {
@@ -273,11 +352,25 @@ fn block(set: &SourceSet, p: &Planned, first: u64, count: u64) -> Result<Option<
     Ok(values(&p.dtype, &decoded[first as usize * row..(first + count) as usize * row]))
 }
 
+/// Runs shorter than this (e.g. a transposed 2D weight's 2-byte runs) are fetched as one
+/// contiguous source tensor span and gathered in memory, matching `TensorReader`.
+const SHORT_RUN: u64 = 4096;
+
+fn is_short_run(read: &Reading) -> bool {
+    read.runs.count() > 1 && read.runs.run * read.unit < SHORT_RUN
+}
+
 /// The ranges [`block`] reads of `p`: `(file, start, len)`.
 fn block_ranges(p: &Planned, first: u64, count: u64) -> Vec<(usize, u64, u64)> {
     let cols: u64 = p.shape[1..].iter().product();
-    let whole = |r: &Reading| ranges(r, r.unit, 1, 0, r.runs.count() * r.runs.run);
+    let whole = |r: &Reading| match (r.inline.is_some(), &r.derive) {
+        (true, _) => vec![],
+        (false, Some(d)) => std::iter::once((r.start, r.len)).chain(d.with.iter().copied()).collect(),
+        (false, None) if is_short_run(r) => vec![(r.start, r.len)],
+        (false, None) => ranges(r, r.unit, 1, 0, r.runs.count() * r.runs.run),
+    };
     let plain = |r: &Reading| match (r.inline.is_some() || r.derive.is_some(), r.source.bits()) {
+        (false, Some(bits)) if bits.is_multiple_of(8) && is_short_run(r) => vec![(r.start, r.len)],
         (false, Some(bits)) if bits.is_multiple_of(8) => ranges(r, bits / 8, cols, first, count),
         _ => vec![],
     };
@@ -312,9 +405,38 @@ fn ranges(read: &Reading, elem: u64, cols: u64, first: u64, count: u64) -> Vec<(
 
 /// The source bytes of output rows `first..first + count` of a plain reading.
 fn rows(set: &SourceSet, read: &Reading, elem: u64, cols: u64, first: u64, count: u64) -> Result<Vec<u8>> {
+    if is_short_run(read) {
+        let buf = set.read_at(read.file, read.start, read.len)?;
+        return gather(read, &buf, elem, cols, first, count);
+    }
     let mut out = Vec::new();
     for (start, len) in ranges(read, elem, cols, first, count) {
         out.extend(set.read_at(read.file, start, len)?);
+    }
+    Ok(out)
+}
+
+/// Gathers output rows `first..first + count` from a whole source tensor buffer `buf`
+/// (`read.start..read.start + read.len`).
+fn gather(read: &Reading, buf: &[u8], elem: u64, cols: u64, first: u64, count: u64) -> Result<Vec<u8>> {
+    let per = elem / read.unit;
+    let (from, to) = (first * cols * per, (first + count) * cols * per);
+    let run = read.runs.run;
+    let mut out = Vec::with_capacity(((to - from) * read.unit) as usize);
+    let mut at = from;
+    while at < to {
+        let k = at / run;
+        let end = to.min((k + 1) * run);
+        let start = ((read.runs.offset(k) + at - k * run) * read.unit) as usize;
+        let len = ((end - at) * read.unit) as usize;
+        let Some(slice) = buf.get(start..start + len) else {
+            return refuse(
+                Code::CARRIER_TRUNCATED,
+                format!("source tensor buffer ({} bytes) is shorter than {start}+{len}", buf.len()),
+            );
+        };
+        out.extend_from_slice(slice);
+        at = end;
     }
     Ok(out)
 }
@@ -396,4 +518,384 @@ fn lora(input: &Input, component: &str, tensors: &[&Planned], notes: &mut Vec<St
             .map(|(component, from)| TrainedOnRecord { component, from }),
     };
     Ok(Some(Adapter { family: fam.name.clone(), component: base, trained_on }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use base64::Engine as _;
+
+    use super::*;
+    use crate::family::Def;
+    use crate::import::engine::{f32_to_f16, layout as plan_layout, Ops, PlannedPart, TensorReader};
+    use crate::import::remote::{At, Member, Provider};
+
+    fn synthetic_matrix(seed: u64, count: usize) -> Vec<f64> {
+        (0..count as u64)
+            .map(|i| {
+                let h = probe::splitmix64(seed.wrapping_add(i));
+                // Quantized to 1/256 so every value is exact in F16.
+                ((h >> 55) as i64 - 256) as f64 / 256.0
+            })
+            .collect()
+    }
+
+    fn transpose_sq(mat: &[f64], n: usize) -> Vec<f64> {
+        let mut out = vec![0.0; n * n];
+        for r in 0..n {
+            for c in 0..n {
+                out[r * n + c] = mat[c * n + r];
+            }
+        }
+        out
+    }
+
+    fn to_f16_bytes(vals: &[f64]) -> Vec<u8> {
+        vals.iter()
+            .flat_map(|&v| f32_to_f16((v as f32).to_bits()).to_le_bytes())
+            .collect()
+    }
+
+    fn to_f32_bytes(vals: &[f64]) -> Vec<u8> {
+        vals.iter().flat_map(|&v| (v as f32).to_le_bytes()).collect()
+    }
+
+    fn encode_sketches(probe: &probe::Probe, mat: &[f64], cols: usize, blocks: &[u64]) -> String {
+        let mut bytes = Vec::new();
+        for &b in blocks {
+            let start = (b * probe.rows) as usize * cols;
+            let end = start + probe.rows as usize * cols;
+            let sk = probe.sketch(&mat[start..end], cols);
+            for v in sk {
+                bytes.extend_from_slice(&f32_to_f16((v as f32).to_bits()).to_le_bytes());
+            }
+        }
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    fn make_family(key: &str, shape: Vec<u64>, ref_mat: &[f64], blocks: Vec<u64>, min_cosine: f64) -> Family {
+        let mut probe = probe::Probe {
+            seed: 137,
+            rows: 128,
+            dims: 32,
+            min_cosine,
+            distinct: 3.0,
+            tensors: vec![],
+        };
+        let sketch = encode_sketches(&probe, ref_mat, shape[1] as usize, &blocks);
+        probe.tensors.push(probe::Tensor {
+            component: "text_encoder_2".into(),
+            key: key.into(),
+            blocks,
+            sketch: BTreeMap::from([("text_encoder_2".into(), sketch)]),
+        });
+        Family {
+            name: "sdxl-fixture".into(),
+            reference: "hf://example/sdxl@0000000000000000000000000000000000000000".into(),
+            sources: vec![],
+            classes: vec![],
+            components: BTreeMap::from([(
+                "text_encoder_2".into(),
+                Def {
+                    same_as: None,
+                    class: None,
+                    keys: vec![(key.into(), shape)],
+                    optional: vec![],
+                    sites: vec![],
+                    reference: None,
+                },
+            )]),
+            forms: BTreeMap::new(),
+            probe: Some(probe),
+            trained_on: vec![],
+        }
+    }
+
+    fn write_source_set(bytes: &[u8]) -> (tempfile::NamedTempFile, SourceSet) {
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(bytes).unwrap();
+        let mut set = SourceSet::default();
+        set.files.push(tmp.path().to_path_buf());
+        set.remote.push(None);
+        (tmp, set)
+    }
+
+    fn make_planned(
+        key: &str,
+        shape: &[u64],
+        source: Dtype,
+        cast: Option<Dtype>,
+        ops: &Ops,
+        start: u64,
+        len: u64,
+    ) -> Planned {
+        let (out_shape, runs) = plan_layout(key, shape, ops).unwrap();
+        let unit = source.bits().unwrap() / 8;
+        let out_dtype = cast.clone().unwrap_or_else(|| source.clone());
+        let read = Reading {
+            file: 0,
+            start,
+            len,
+            unit,
+            runs,
+            source,
+            cast,
+            inline: None,
+            derive: None,
+        };
+        Planned {
+            component: "text_encoder_2".into(),
+            key: key.into(),
+            dtype: out_dtype.clone(),
+            shape: out_shape.clone(),
+            encoding: None,
+            parts: vec![PlannedPart {
+                role: String::new(),
+                dtype: out_dtype,
+                shape: out_shape,
+                read,
+            }],
+        }
+    }
+
+    #[test]
+    fn probe_component_accepts_heavy_finetune_and_rejects_wrong_layout() {
+        let sdxl_min_cosine = family::named("sdxl").unwrap().probe.as_ref().unwrap().min_cosine;
+        assert!((sdxl_min_cosine - 0.7).abs() < 1e-12);
+
+        let key = "text_model.encoder.layers.0.self_attn.k_proj.weight";
+        let (rows, cols) = (256usize, 64usize);
+        let w = synthetic_matrix(1000, rows * cols);
+        let noise = synthetic_matrix(500_000, rows * cols);
+        let fam = make_family(key, vec![rows as u64, cols as u64], &w, vec![0, 1], sdxl_min_cosine);
+
+        // Heavy CLIP-G fine-tune (alpha=0.68 -> worst block cosine ~0.77, below 0.90 but above 0.70).
+        let finetune: Vec<f64> = w.iter().zip(&noise).map(|(a, b)| a + 0.68 * b).collect();
+        let ft_bytes = to_f16_bytes(&finetune);
+        let (_tmp, set) = write_source_set(&ft_bytes);
+        let p = make_planned(key, &[rows as u64, cols as u64], Dtype::F16, None, &Ops::default(), 0, ft_bytes.len() as u64);
+        match probe_component(&set, &fam, "text_encoder_2", &[&p]).unwrap() {
+            Probed::Matched { variant, resolved, .. } => {
+                assert_eq!(variant, "text_encoder_2");
+                assert!(resolved.is_empty());
+            }
+            other => panic!("expected heavy fine-tune to pass probe, got {other:?}"),
+        }
+
+        // Severely drifted weights (~0.30-0.42), swapped row blocks (~-0.19), and independent weights (~-0.14) all fail.
+        let drifted: Vec<f64> = w.iter().zip(&noise).map(|(a, b)| a + 2.0 * b).collect();
+        let swapped: Vec<f64> = w[128 * cols..].iter().chain(&w[..128 * cols]).copied().collect();
+        for (label, bad) in [("drifted", drifted), ("swapped", swapped), ("independent", noise)] {
+            let bad_bytes = to_f16_bytes(&bad);
+            let (_tmp, set) = write_source_set(&bad_bytes);
+            let p = make_planned(key, &[rows as u64, cols as u64], Dtype::F16, None, &Ops::default(), 0, bad_bytes.len() as u64);
+            match probe_component(&set, &fam, "text_encoder_2", &[&p]).unwrap() {
+                Probed::Mismatch(_) => {}
+                other => panic!("{label} must fail layout probe, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn probe_resolves_untransposed_square_text_projection_and_refuses_garbage() {
+        let sdxl_min_cosine = family::named("sdxl").unwrap().probe.as_ref().unwrap().min_cosine;
+        let key = "text_projection.weight";
+        let n = 256usize;
+        let canonical = synthetic_matrix(2000, n * n);
+        let openclip_transposed = transpose_sq(&canonical, n);
+        let garbage = synthetic_matrix(900_000, n * n);
+        let fam = make_family(key, vec![n as u64, n as u64], &canonical, vec![0, 1], sdxl_min_cosine);
+        let transpose_ops = Ops { permute: Some(vec![1, 0]), ..Ops::default() };
+        let canonical_f16 = to_f16_bytes(&canonical);
+
+        // Case 1: OpenCLIP single-file stores W^T; planned permute: [1, 0] matches directly and stays transposed.
+        let src_t = to_f16_bytes(&openclip_transposed);
+        let (tmp, set) = write_source_set(&src_t);
+        let p = make_planned(key, &[n as u64, n as u64], Dtype::F16, None, &transpose_ops, 0, src_t.len() as u64);
+        match probe_component(&set, &fam, "text_encoder_2", &[&p]).unwrap() {
+            Probed::Matched { variant, resolved, .. } => {
+                assert_eq!(variant, "text_encoder_2");
+                assert!(resolved.is_empty(), "OpenCLIP-transposed tensor must keep permute: [1, 0]");
+            }
+            other => panic!("expected OpenCLIP-transposed text_projection to match, got {other:?}"),
+        }
+        let mut streamed = Vec::new();
+        let f = File::open(tmp.path()).unwrap();
+        TensorReader::new(&f, &p.parts[0].read, key.into()).unwrap().read_to_end(&mut streamed).unwrap();
+        assert_eq!(streamed, canonical_f16);
+
+        // Case 2a: HF/Diffusers re-saved single-file stores W already in [out, in] F16; probe detects canonical
+        // orientation and rewrites Planned to skip transpose.
+        let (tmp, set) = write_source_set(&canonical_f16);
+        let p = make_planned(key, &[n as u64, n as u64], Dtype::F16, None, &transpose_ops, 0, canonical_f16.len() as u64);
+        let rewritten = match probe_component(&set, &fam, "text_encoder_2", &[&p]).unwrap() {
+            Probed::Matched { variant, notes, mut resolved } => {
+                assert_eq!(variant, "text_encoder_2");
+                assert!(notes.iter().any(|l| l.contains("skipping transpose")), "notes: {notes:?}");
+                assert_eq!(resolved.len(), 1);
+                let (pos, alt) = resolved.pop().unwrap();
+                assert_eq!(pos, 0);
+                alt
+            }
+            other => panic!("expected un-transposed F16 text_projection to resolve, got {other:?}"),
+        };
+        assert!(!rewritten.is_square_transpose());
+        let mut streamed = Vec::new();
+        let f = File::open(tmp.path()).unwrap();
+        TensorReader::new(&f, &rewritten.parts[0].read, key.into()).unwrap().read_to_end(&mut streamed).unwrap();
+        assert_eq!(streamed, canonical_f16);
+
+        // Case 2b: Same un-transposed W stored as F32 with sdxl.single_file's cast: F16.
+        let canonical_f32 = to_f32_bytes(&canonical);
+        let (tmp, set) = write_source_set(&canonical_f32);
+        let p = make_planned(
+            key,
+            &[n as u64, n as u64],
+            Dtype::F32,
+            Some(Dtype::F16),
+            &transpose_ops,
+            0,
+            canonical_f32.len() as u64,
+        );
+        let rewritten = match probe_component(&set, &fam, "text_encoder_2", &[&p]).unwrap() {
+            Probed::Matched { mut resolved, .. } => {
+                assert_eq!(resolved.len(), 1);
+                resolved.pop().unwrap().1
+            }
+            other => panic!("expected un-transposed F32->F16 text_projection to resolve, got {other:?}"),
+        };
+        assert_eq!(rewritten.dtype, Dtype::F16);
+        assert_eq!(rewritten.parts[0].read.cast, Some(Dtype::F16));
+        let mut streamed = Vec::new();
+        let f = File::open(tmp.path()).unwrap();
+        TensorReader::new(&f, &rewritten.parts[0].read, key.into()).unwrap().read_to_end(&mut streamed).unwrap();
+        assert_eq!(streamed, canonical_f16);
+
+        // Case 3: Genuinely unrelated / garbage matrix fails loudly in BOTH orientations.
+        let garbage_f16 = to_f16_bytes(&garbage);
+        let (_tmp, set) = write_source_set(&garbage_f16);
+        let p = make_planned(key, &[n as u64, n as u64], Dtype::F16, None, &transpose_ops, 0, garbage_f16.len() as u64);
+        match probe_component(&set, &fam, "text_encoder_2", &[&p]).unwrap() {
+            Probed::Mismatch(_) => {}
+            other => panic!("garbage text_projection must be refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_refuses_sdxl_single_file_garbage_with_layout_mismatch() {
+        let tables = crate::import::engine::tables();
+        let sdxl_table_idx = tables.iter().position(|t| t.name == "sdxl.single_file").unwrap();
+        let sdxl = family::named("sdxl").unwrap();
+
+        let zeros = vec![0u8; 1280 * 1280 * 2];
+        let (_tmp, set) = write_source_set(&zeros);
+        let identity_ops = Ops::default();
+        let transpose_ops = Ops { permute: Some(vec![1, 0]), ..Ops::default() };
+
+        let mut planned: Vec<Planned> = sdxl.components["text_encoder_2"]
+            .keys
+            .iter()
+            .map(|(k, shape)| {
+                let ops = if k == "text_projection.weight" { &transpose_ops } else { &identity_ops };
+                let bytes = shape.iter().product::<u64>() * 2;
+                make_planned(k, shape, Dtype::F16, None, ops, 0, bytes)
+            })
+            .collect();
+
+        let recognized = Recognized {
+            tables: vec![sdxl_table_idx],
+            ..Recognized::default()
+        };
+        let layout = Layout::default();
+        let sources = BTreeMap::new();
+        let err = check(&mut Input {
+            set: &set,
+            tables,
+            recognized: &recognized,
+            planned: &mut planned,
+            layout: &layout,
+            sources: &sources,
+            gguf: false,
+            trained_on: None,
+            pinned: &[],
+        })
+        .unwrap_err();
+        assert_eq!(err.code, Code::LAYOUT_MISMATCH);
+
+        let proj = planned.iter().find(|p| p.key == "text_projection.weight").unwrap();
+        assert!(proj.is_square_transpose(), "failed check must not mutate planned tensors");
+    }
+
+    #[test]
+    fn probing_1280x1280_permuted_tensor_issues_single_range_read() {
+        let base = 246_705_512u64;
+        let n = 1280u64;
+        let tensor_bytes = n * n * 2;
+        let ops = Ops { permute: Some(vec![1, 0]), ..Ops::default() };
+        let p = make_planned("text_projection.weight", &[n, n], Dtype::F16, None, &ops, base, tensor_bytes);
+
+        let header_only = tempfile::NamedTempFile::new().unwrap();
+        let mut set = SourceSet::default();
+        set.files.push(header_only.path().to_path_buf());
+        set.remote.push(Some(Member {
+            path: "CyberRealisticPony_V18.0_F16.safetensors".into(),
+            at: At::Remote {
+                url: "https://example.test/CyberRealisticPony_V18.0_F16.safetensors".into(),
+                provider: Provider::Hf,
+            },
+            length: Some(base + tensor_bytes),
+            sha256: None,
+        }));
+
+        // Collect probe ranges across all 8 SDXL text_projection blocks.
+        let sdxl_blocks = [0u64, 1, 3, 4, 5, 6, 8, 9];
+        let mut ranges = Vec::new();
+        for b in sdxl_blocks {
+            ranges.extend(block_ranges(&p, b * 128, 128));
+        }
+        assert_eq!(ranges.len(), sdxl_blocks.len());
+
+        let fetches = AtomicUsize::new(0);
+        set.read_ranges_with(&ranges, |_member, start, end| {
+            fetches.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(start, base);
+            assert_eq!(end, base + tensor_bytes);
+            // Encode (row + 2*col) mod 256 as exact small F16 integers so transposed vs row-major differ clearly.
+            let mut buf = Vec::with_capacity((end - start) as usize);
+            for r in 0..n {
+                for c in 0..n {
+                    let val = ((r + 2 * c) % 256) as f32;
+                    buf.extend_from_slice(&f32_to_f16(val.to_bits()).to_le_bytes());
+                }
+            }
+            Ok(buf)
+        })
+        .unwrap();
+        assert_eq!(fetches.load(Ordering::Relaxed), 1, "probing [1280, 1280] permute:[1,0] must issue 1 range read");
+
+        // Transposed block 0 reads row 0 of W^T: W[c, 0] = (c % 256).
+        let transposed_rows = block(&set, &p, 0, 128).unwrap().unwrap();
+        assert_eq!(transposed_rows.len(), 128 * n as usize);
+        assert_eq!(transposed_rows[0], 0.0);
+        assert_eq!(transposed_rows[1], 1.0);
+        assert_eq!(transposed_rows[n as usize], 2.0);
+
+        // Un-transposed fallback block 0 hits the same coalesced cache (0 extra remote fetches)
+        // and reads row 0 of W: W[0, c] = (2*c % 256).
+        let alt = p.untransposed().unwrap();
+        let alt_ranges = block_ranges(&alt, 0, 128);
+        set.read_ranges_with(&alt_ranges, |_, _, _| {
+            fetches.fetch_add(1, Ordering::Relaxed);
+            Ok(Vec::new())
+        })
+        .unwrap();
+        assert_eq!(fetches.load(Ordering::Relaxed), 1);
+        let row_major_rows = block(&set, &alt, 0, 128).unwrap().unwrap();
+        assert_eq!(row_major_rows[0], 0.0);
+        assert_eq!(row_major_rows[1], 2.0);
+        assert_eq!(row_major_rows[n as usize], 1.0);
+    }
 }
