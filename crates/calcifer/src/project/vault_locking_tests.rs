@@ -73,15 +73,16 @@ fn open_test_vault(api: &Arc<Api>, base: &FsPath, name: &str, passphrase: &str) 
         mounted: Arc::new(AtomicBool::new(true)),
         busy_unmount: Arc::new(AtomicBool::new(false)),
         forced_end: Arc::new(AtomicBool::new(false)),
+        detached: Arc::new(AtomicBool::new(false)),
     };
     ROOTS.lock().unwrap().insert(view.clone(), root.clone());
     TRUSTED_KEYS.lock().unwrap().insert(root.clone(), created.keybag.clone());
     KEY_ROOTS.lock().unwrap().insert(id.clone(), root.clone());
     let now = super::super::now_ms();
     let session = Session {
-        identity: MountIdentity(Arc::new(())),
+        identity: MountIdentity::fresh(),
         mount: SessionMount::Test(mount.clone()),
-        secret: created.secret,
+        secret: Some(created.secret),
         keybag: created.keybag,
         idle: DEFAULT_IDLE,
         maximum: 0,
@@ -91,6 +92,11 @@ fn open_test_vault(api: &Arc<Api>, base: &FsPath, name: &str, passphrase: &str) 
         closing: false,
         readable: Arc::new(AtomicBool::new(true)),
         runtime,
+        record_path: None,
+        socket_path: None,
+        ctl_token: None,
+        supervisor_birth: None,
+        last_touch: None,
         _folder: None,
     };
     SESSIONS.lock().unwrap().insert(root.clone(), Arc::new(Mutex::new(session)));
@@ -142,110 +148,96 @@ fn insert_active_here_run(api: &Arc<Api>, vault: &TestVault) -> (crate::RunId, u
     (run_id, row.number, driving)
 }
 
+// Owner decision (2026-12-13): #4398 — live vault mounts are owned by detached supervisors
+// and stay mounted across Calcifer restarts/shutdowns instead of closing on `POST /v1/down`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn down_refuses_busy_vault_without_marking_closing() {
+async fn down_succeeds_while_vault_is_busy_and_leaves_mount_detached() {
     let _serial = VAULT_TEST_SERIAL.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let api = make_api(temp.path());
     let vault = open_test_vault(&api, temp.path(), "busy-single", "secret-passphrase-1");
     let (_run_id, _num, _driving) = insert_active_here_run(&api, &vault);
 
-    let err = api.down().await.expect_err("down must refuse while a run is active");
-    assert_eq!(err.kind, Kind::Conflict);
-    assert_eq!(err.code, "project_busy");
-    assert!(!err.message.contains("it locks once that's done"), "abortable down must not lie that it will lock: {}", err.message);
-
-    // Session must remain cleanly unlocked with no closing/holding/lock_next pollution.
+    api.down().await.expect("down must succeed without closing detached vaults while a run is active");
+    assert!(api.is_stopping().await);
     assert_eq!(status(&vault.root).state, "unlocked");
-    assert!(view(&vault.root).is_ok());
-    assert!(readable_token(&vault.root).is_some_and(|t| t.load(Ordering::Acquire)));
+    assert!(vault.mount.mounted.load(Ordering::Acquire));
     assert!(!HOLDING.lock().unwrap().contains_key(&vault.root));
     assert!(!LOCK_NEXT.lock().unwrap().contains_key(&vault.root));
-    assert!(!api.is_stopping().await, "abortable down must re-open admission on refusal");
+
+    // Shutdown detaches Calcifer from the live mount without unmounting or killing it.
+    detach_all();
+    assert!(vault.mount.detached.load(Ordering::Acquire));
+    assert!(vault.mount.mounted.load(Ordering::Acquire));
+    assert!(!vault.mount.forced_end.load(Ordering::Acquire));
+    assert!(held(&vault.root).is_none());
 }
 
+// Owner decision (2026-12-13): #4398 — `POST /v1/down` detaches all unlocked vaults without
+// locking or unmounting any of them, whether idle or busy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn down_preflight_is_all_or_nothing_across_multiple_vaults() {
+async fn down_detaches_multiple_vaults_without_unmounting_any() {
     let _serial = VAULT_TEST_SERIAL.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let api = make_api(temp.path());
-    // "a-idle" sorts before "b-busy" in BTreeMap SESSIONS.
     let idle_vault = open_test_vault(&api, temp.path(), "a-idle", "secret-passphrase-a");
     let busy_vault = open_test_vault(&api, temp.path(), "b-busy", "secret-passphrase-b");
     let (_run_id, _num, _driving) = insert_active_here_run(&api, &busy_vault);
 
-    let err = api.down().await.expect_err("down must refuse if any vault is busy");
-    assert_eq!(err.kind, Kind::Conflict);
-    assert_eq!(err.code, "project_busy");
+    api.down().await.expect("down must succeed across multiple unlocked vaults");
+    assert!(held(&idle_vault.root).is_some());
+    assert!(held(&busy_vault.root).is_some());
 
-    // Neither the earlier idle vault nor the busy vault may be closed or marked closing.
-    assert!(held(&idle_vault.root).is_some(), "earlier idle vault must not have been closed");
-    assert!(held(&busy_vault.root).is_some(), "busy vault must still be open");
-    assert_eq!(status(&idle_vault.root).state, "unlocked");
-    assert_eq!(status(&busy_vault.root).state, "unlocked");
-    assert!(view(&idle_vault.root).is_ok());
-    assert!(view(&busy_vault.root).is_ok());
-    assert!(!HOLDING.lock().unwrap().contains_key(&idle_vault.root));
-    assert!(!HOLDING.lock().unwrap().contains_key(&busy_vault.root));
+    detach_all();
+    assert!(idle_vault.mount.detached.load(Ordering::Acquire));
+    assert!(idle_vault.mount.mounted.load(Ordering::Acquire));
+    assert!(busy_vault.mount.detached.load(Ordering::Acquire));
+    assert!(busy_vault.mount.mounted.load(Ordering::Acquire));
+    assert!(held(&idle_vault.root).is_none());
+    assert!(held(&busy_vault.root).is_none());
 }
 
+// Owner decision (2026-12-13): #4398 — external file handles never block `POST /v1/down`
+// because Calcifer detaches rather than unmounting on shutdown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn down_abortable_restores_session_on_late_unmount_busy() {
+async fn down_succeeds_when_external_reader_holds_mount_busy() {
     let _serial = VAULT_TEST_SERIAL.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let api = make_api(temp.path());
     let vault = open_test_vault(&api, temp.path(), "late-busy", "secret-passphrase-late");
-    let old_readable = readable_token(&vault.root).unwrap();
-    // Preflight sees no active runs/uploads/tools, then try_unmount() fails late with Busy.
     vault.mount.busy_unmount.store(true, Ordering::Release);
 
-    let err = api.down().await.expect_err("down must fail when try_unmount reports Busy");
-    assert_eq!(err.kind, Kind::Conflict);
-    assert_eq!(err.code, "project_busy");
-
-    // Still-mounted session must be restored to unlocked (not stranded in "locking"), with a fresh readable token.
+    api.down().await.expect("down must succeed without unmounting when an external reader holds the mount");
     assert_eq!(status(&vault.root).state, "unlocked");
-    assert!(view(&vault.root).is_ok(), "restored vault must be readable again");
-    assert!(!old_readable.load(Ordering::Acquire), "old revoked token stays revoked");
-    let new_readable = readable_token(&vault.root).expect("restored session has a fresh readable token");
-    assert!(new_readable.load(Ordering::Acquire));
-    assert!(!Arc::ptr_eq(&old_readable, &new_readable));
+    assert!(vault.mount.mounted.load(Ordering::Acquire));
     assert!(!HOLDING.lock().unwrap().contains_key(&vault.root));
     assert!(!LOCK_NEXT.lock().unwrap().contains_key(&vault.root));
-    assert!(!api.is_stopping().await);
 
-    // Once the external file handle clears, down succeeds cleanly.
-    vault.mount.busy_unmount.store(false, Ordering::Release);
-    api.down().await.expect("down should succeed after external busy handle closes");
-    assert!(held(&vault.root).is_none());
-    assert_eq!(status(&vault.root).state, "locked");
+    detach_all();
+    assert!(vault.mount.detached.load(Ordering::Acquire));
+    assert!(vault.mount.mounted.load(Ordering::Acquire));
 }
 
+// Owner decision (2026-12-13): #4398 — `SIGTERM` (`api.shutdown()`) does not lock or block on
+// busy mounts; Calcifer exits cleanly while the detached supervisor keeps serving the mount.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shutdown_commit_still_marks_closing_for_sigterm() {
+async fn shutdown_sigterm_succeeds_without_locking_busy_mount() {
     let _serial = VAULT_TEST_SERIAL.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let api = make_api(temp.path());
     let vault = open_test_vault(&api, temp.path(), "sigterm-commit", "secret-passphrase-term");
     vault.mount.busy_unmount.store(true, Ordering::Release);
 
-    let err = api.shutdown().await.expect_err("shutdown fails while mount is busy");
-    assert_eq!(err.kind, Kind::Conflict);
-    assert_eq!(err.code, "project_busy");
+    api.shutdown().await.expect("SIGTERM shutdown must succeed immediately without locking vaults");
+    assert!(api.is_stopping().await);
+    assert_eq!(status(&vault.root).state, "unlocked");
+    assert!(!held(&vault.root).unwrap().lock().unwrap().closing);
 
-    // Commit-mode shutdown (SIGTERM) MUST mark closing and keep admission closed so shutdown_after_signal can await CLOSED.
-    assert_eq!(status(&vault.root).state, "locking");
-    assert!(held(&vault.root).unwrap().lock().unwrap().closing);
-    assert!(api.is_stopping().await, "shutdown must keep admission closed");
-
-    let mut closed = std::pin::pin!(CLOSED.notified());
-    closed.as_mut().enable();
-    vault.mount.busy_unmount.store(false, Ordering::Release);
-    api.shutdown().await.expect("second shutdown succeeds once mount frees");
-    tokio::time::timeout(Duration::from_secs(2), closed).await.expect("CLOSED must be notified when session closes");
-    assert!(held(&vault.root).is_none());
-    assert_eq!(status(&vault.root).state, "locked");
+    detach_all();
+    assert!(vault.mount.detached.load(Ordering::Acquire));
+    assert!(vault.mount.mounted.load(Ordering::Acquire));
+    assert!(!vault.mount.forced_end.load(Ordering::Acquire));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -448,4 +440,259 @@ async fn unlock_preempts_lock_lapsed_while_gate_reader_held() {
     assert!(view(&vault.root).is_ok());
     assert!(!HOLDING.lock().unwrap().contains_key(&vault.root));
     assert!(!LOCK_NEXT.lock().unwrap().contains_key(&vault.root));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mount_record_has_zero_keys_and_adopted_session_requires_reauth_for_key_mutations() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "adopted-reauth", "super-secret-passphrase-xyz");
+    let before_identity = mount_identity(&vault.root).unwrap();
+
+    // Capture the plaintext secret bytes, persist a MountRecord, and verify ZERO secret material
+    // or passphrase reaches disk.
+    let secret_str: String = {
+        let session = held(&vault.root).unwrap();
+        let mut session = session.lock().unwrap();
+        let leaked_check = session
+            .secret
+            .as_ref()
+            .unwrap()
+            .with_bytes(|b| String::from_utf8(b.to_vec()).unwrap());
+        let mounts_dir = api.machines.hubs.home().vault_mounts();
+        fs::create_dir_all(&mounts_dir).unwrap();
+        let record_path = mounts_dir.join(format!("{}.json", session.identity.nonce()));
+        session.record_path = Some(record_path.clone());
+        session.socket_path = Some(mounts_dir.join(format!("{}.sock", session.identity.nonce())));
+        session.ctl_token = Some(Zeroizing::new("a".repeat(64)));
+        session.supervisor_birth = Some(platform::process::Birth::own().unwrap());
+        persist_mount_record(&vault.root, &session, true).unwrap();
+        let raw_json = fs::read_to_string(&record_path).unwrap();
+        assert!(!raw_json.contains(&leaked_check), "MountRecord must NEVER contain plaintext secret bytes");
+        assert!(!raw_json.contains("super-secret-passphrase-xyz"), "MountRecord must NEVER contain passphrase");
+        // Simulate adoption after Calcifer restart: secret is None while mount remains live.
+        session.secret = None;
+        leaked_check
+    };
+    assert_eq!(secret_str.len(), 43);
+
+    // Adopted session stays readable and knows its project_id from keybag.
+    assert_eq!(status(&vault.root).state, "unlocked");
+    assert!(view(&vault.root).is_ok());
+    assert_eq!(project_id(&vault.root).as_deref(), Some(vault.id.as_str()));
+
+    // Key-mutating operations must fail with `vault_reauth_required` and suggest `cozy vault unlock`.
+    for action in ["passphrase", "recovery", "decrypt", "rotate"] {
+        let mut ask = VaultAsk {
+            action: action.into(),
+            passphrase: Some("new-passphrase-123".into()),
+            recovery_secret: None,
+            idle_timeout_s: None,
+            max_duration_s: None,
+        };
+        let err = tokio::task::block_in_place(|| operate(&api, &vault.root, &mut ask, &mut Progress::quiet()))
+            .err()
+            .unwrap_or_else(|| panic!("{action} must require reauth on adopted session"));
+        assert_eq!(err.code, "vault_reauth_required", "action {action} returned wrong code: {}", err.code);
+        assert!(err.next.iter().any(|n| n.contains("cozy vault unlock")));
+    }
+
+    // Reauthenticating in-place via `unlock` preserves MountIdentity and re-enables key operations.
+    let mut unlock_ask = VaultAsk {
+        action: "unlock".into(),
+        passphrase: Some(vault.passphrase.clone()),
+        recovery_secret: None,
+        idle_timeout_s: Some(DEFAULT_IDLE),
+        max_duration_s: None,
+    };
+    let unlocked = tokio::task::block_in_place(|| operate(&api, &vault.root, &mut unlock_ask, &mut Progress::quiet()))
+        .expect("in-place unlock must reauthenticate adopted session");
+    assert_eq!(unlocked.vault.state, "unlocked");
+    assert_eq!(mount_identity(&vault.root).unwrap(), before_identity);
+
+    let mut recovery_ask = VaultAsk {
+        action: "recovery".into(),
+        passphrase: None,
+        recovery_secret: None,
+        idle_timeout_s: None,
+        max_duration_s: None,
+    };
+    let rotated_recovery = tokio::task::block_in_place(|| operate(&api, &vault.root, &mut recovery_ask, &mut Progress::quiet()))
+        .expect("recovery replacement must succeed after in-place reauth");
+    assert!(rotated_recovery.recovery_secret.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retire_orphaned_views_skips_live_supervisor_lock_and_retires_dead_ones() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let root = platform::durable::canonical(temp.path()).unwrap().join("orphan-lock-proj");
+    fs::create_dir_all(&root).unwrap();
+
+    let live_rt = project_runtime(&root).unwrap();
+    let dead_rt = project_runtime(&root).unwrap();
+    fs::create_dir_all(live_rt.join("view")).unwrap();
+    fs::create_dir_all(dead_rt.join("view")).unwrap();
+
+    // Hold supervisor.lock exclusively in live_rt (simulating a live detached supervisor).
+    let live_lock = platform::lock::LockFile::new(live_rt.join("supervisor.lock"));
+    let _held = live_lock.try_lock(platform::lock::Kind::Exclusive).unwrap().unwrap();
+    // Create an unlocked stale supervisor.lock in dead_rt (simulating a dead supervisor).
+    fs::write(dead_rt.join("supervisor.lock"), b"").unwrap();
+
+    retire_orphaned_views(&root).unwrap();
+    assert!(live_rt.exists(), "runtime held by live supervisor.lock must NOT be retired");
+    assert!(!dead_rt.exists(), "orphaned runtime with unheld lock must be retired");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn isolated_homes_do_not_adopt_each_other_and_unadopted_vault_scrubs_state_db() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let base_a = temp.path().join("home-a");
+    let base_b = temp.path().join("home-b");
+    fs::create_dir_all(&base_a).unwrap();
+    fs::create_dir_all(&base_b).unwrap();
+    let api_a = make_api(&base_a);
+    let api_b = make_api(&base_b);
+
+    // Create an encrypted project registered in home A's state.db with a dead MountRecord.
+    let proj_root = platform::durable::canonical(temp.path()).unwrap().join("scrub-proj");
+    fs::create_dir_all(proj_root.join(BACKING)).unwrap();
+    let id = format!("scrub-id-{}", fresh());
+    let created = Keybag::create(&id, SecretString::from("pass-scrub-1".to_owned())).unwrap();
+    created.keybag.save(&proj_root.join(KEYBAG_FILE)).unwrap();
+    api_a.calcifer.store().project_opened(&id, "scrub", &proj_root, None, None).unwrap();
+
+    let mounts_a = api_a.machines.hubs.home().vault_mounts();
+    fs::create_dir_all(&mounts_a).unwrap();
+    let nonce = fresh();
+    let record_a = mounts_a.join(format!("{nonce}.json"));
+    let sock_a = mounts_a.join(format!("{nonce}.sock"));
+    fs::write(&sock_a, b"").unwrap();
+    let dead_rec = MountRecord {
+        version: MOUNT_RECORD_VERSION,
+        mount_nonce: nonce,
+        project_id: id.clone(),
+        key_id: created.keybag.info().key_id,
+        generation: created.keybag.info().generation,
+        root: proj_root.clone(),
+        view: if cfg!(windows) { PathBuf::from("Z:\\") } else { proj_root.join(RUNTIME_DIR).join("dead").join("view") },
+        runtime: proj_root.join(RUNTIME_DIR).join("dead"),
+        socket_path: sock_a.clone(),
+        ctl_token: Zeroizing::new("b".repeat(64)),
+        supervisor_birth: platform::process::Birth {
+            pid: u32::MAX / 2,
+            boot_id: String::new(),
+            start_ticks: 1,
+        },
+        idle_timeout_s: 600,
+        max_duration_s: 0,
+        began_ms: 1000,
+        active_ms: 1000,
+        idle_deadline_ms: Some(601_000),
+        hard_deadline_ms: None,
+    };
+    fs::write(&record_a, serde_json::to_vec(&dead_rec).unwrap()).unwrap();
+
+    // Home B running adopt_live must never touch Home A's vault-mounts files.
+    adopt_live(&api_b);
+    assert!(record_a.exists(), "isolated home B must never reap home A's mount record");
+    assert!(sock_a.exists(), "isolated home B must never reap home A's socket");
+
+    // Home A running adopt_live reaps the dead record/socket and scrubs the un-adopted project
+    // back to an opaque `locked-*` row in home A's state.db (cl-984).
+    adopt_live(&api_a);
+    assert!(!record_a.exists(), "dead mount record must be reaped");
+    assert!(!sock_a.exists(), "dead mount socket must be reaped");
+    let known_a = api_a.calcifer.store().known_projects().unwrap();
+    assert_eq!(known_a.len(), 1);
+    assert!(
+        known_a[0].id.starts_with("locked-"),
+        "un-adopted encrypted project must be scrubbed to locked-* in state.db, got {}",
+        known_a[0].id
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adopt_live_never_reaps_live_supervisor_or_out_of_bounds_socket_and_detach_skips_closing() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+
+    // 1. Live supervisor whose adoption fails (no provider / no listening socket) must NOT have
+    //    its record or socket reaped!
+    let proj_root = platform::durable::canonical(temp.path()).unwrap().join("live-sup-proj");
+    fs::create_dir_all(proj_root.join(BACKING)).unwrap();
+    let id = format!("live-id-{}", fresh());
+    let created = Keybag::create(&id, SecretString::from("pass-live-1".to_owned())).unwrap();
+    created.keybag.save(&proj_root.join(KEYBAG_FILE)).unwrap();
+
+    let mounts_dir = api.machines.hubs.home().vault_mounts();
+    fs::create_dir_all(&mounts_dir).unwrap();
+    let live_nonce = fresh();
+    let live_rec_path = mounts_dir.join(format!("{live_nonce}.json"));
+    let live_sock_path = mounts_dir.join(format!("{live_nonce}.sock"));
+    fs::write(&live_sock_path, b"").unwrap();
+    let live_rt = proj_root.join(RUNTIME_DIR).join("live");
+    let live_rec = MountRecord {
+        version: MOUNT_RECORD_VERSION,
+        mount_nonce: live_nonce,
+        project_id: id.clone(),
+        key_id: created.keybag.info().key_id.clone(),
+        generation: created.keybag.info().generation,
+        root: proj_root.clone(),
+        view: if cfg!(windows) { PathBuf::from("Z:\\") } else { live_rt.join("view") },
+        runtime: live_rt,
+        socket_path: live_sock_path.clone(),
+        ctl_token: Zeroizing::new("c".repeat(64)),
+        // Use our own running process's birth to simulate a live supervisor process.
+        supervisor_birth: platform::process::Birth::own().unwrap(),
+        idle_timeout_s: 600,
+        max_duration_s: 0,
+        began_ms: 1000,
+        active_ms: 1000,
+        idle_deadline_ms: Some(601_000),
+        hard_deadline_ms: None,
+    };
+    fs::write(&live_rec_path, serde_json::to_vec(&live_rec).unwrap()).unwrap();
+
+    // 2. Tampered dead record pointing `socket_path` at an arbitrary file outside `vault-mounts`:
+    //    adopt_live must reap the dead record WITHOUT unlinking the victim file.
+    let victim = temp.path().join("do-not-delete.sock");
+    fs::write(&victim, b"precious").unwrap();
+    let bad_nonce = fresh();
+    let bad_rec_path = mounts_dir.join(format!("{bad_nonce}.json"));
+    let bad_rec = MountRecord {
+        mount_nonce: bad_nonce,
+        socket_path: victim.clone(),
+        supervisor_birth: platform::process::Birth {
+            pid: u32::MAX / 2,
+            boot_id: String::new(),
+            start_ticks: 1,
+        },
+        ..live_rec
+    };
+    fs::write(&bad_rec_path, serde_json::to_vec(&bad_rec).unwrap()).unwrap();
+
+    adopt_live(&api);
+    assert!(live_rec_path.exists(), "adopt_live must NEVER reap a live supervisor's record");
+    assert!(live_sock_path.exists(), "adopt_live must NEVER reap a live supervisor's socket");
+    assert!(!bad_rec_path.exists(), "dead tampered record should be reaped");
+    assert!(victim.exists(), "adopt_live must NEVER unlink a socket_path outside vault-mounts");
+
+    // 3. detach_all skips sessions already marked closing, and SessionMount::Detached::try_unmount errors.
+    let vault = open_test_vault(&api, temp.path(), "closing-skip", "pass-closing-1");
+    {
+        let s = held(&vault.root).unwrap();
+        s.lock().unwrap().closing = true;
+    }
+    detach_all();
+    assert!(held(&vault.root).is_some(), "detach_all must skip a session already closing");
+    assert!(!vault.mount.detached.load(Ordering::Acquire));
+
+    let mut detached_mount = SessionMount::Detached(PathBuf::from("/tmp/detached"));
+    assert!(detached_mount.try_unmount().is_err(), "SessionMount::Detached::try_unmount must refuse");
+    assert!(detached_mount.end().is_err(), "SessionMount::Detached::end must refuse");
 }

@@ -494,6 +494,48 @@ pub fn spawn(mut command: Command) -> Result<Tree> {
     })
 }
 
+/// Starts `command` detached from the caller's session/console/job while preserving its configured
+/// stdio pipes (e.g. for secret/token handoff and readiness acknowledgment).
+pub fn spawn_detached_piped(command: &mut Command) -> Result<Child> {
+    tree::spawn_detached_piped(command).map_err(Error::os("spawn detached"))
+}
+
+/// Blocks OS session-exit signals (`SIGTERM`, `SIGHUP`, `SIGINT` on Unix; no-op on Windows) so a
+/// detached supervisor can catch them deterministically on a dedicated [`wait_session_exit`]
+/// thread. Must be called before spawning any threads.
+pub fn block_session_signals() -> Result<()> {
+    tree::block_session_signals().map_err(Error::os("block session signals"))
+}
+
+/// Guard returned by [`wait_session_exit`]. Dropping it signals the OS (on Windows, inside the
+/// `SetConsoleCtrlHandler` callback) that teardown has finished so the OS does not kill the
+/// supervisor mid-unmount.
+pub struct SessionExitGuard(#[allow(dead_code)] tree::SessionExitGuard);
+
+/// Blocks until the OS signals session termination (`SIGTERM`/`SIGHUP`/`SIGINT` on Unix;
+/// `CTRL_LOGOFF_EVENT`/`CTRL_SHUTDOWN_EVENT` on Windows) and returns a [`SessionExitGuard`] that
+/// should be dropped only after teardown completes.
+pub fn wait_session_exit() -> Result<SessionExitGuard> {
+    tree::wait_session_exit()
+        .map(SessionExitGuard)
+        .map_err(Error::os("wait for session exit"))
+}
+
+/// Resets the child's signal mask to empty before `exec` (Unix) so children spawned by a process
+/// that called [`block_session_signals`] still receive signals normally. No-op on Windows.
+pub fn reset_child_signals(command: &mut Command) {
+    #[cfg(unix)]
+    unix::reset_child_signals(command);
+    #[cfg(windows)]
+    let _ = command;
+}
+
+/// The calling process's effective user ID (Unix).
+#[cfg(unix)]
+pub fn effective_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
 /// A process that outlives its spawner: its own session (Unix); no console, out of the spawner's
 /// job when allowed (Windows). It reads null and appends stdout and stderr to `log` (null without
 /// one), and inherits nothing else: a caller reading the spawner's output to its end, as

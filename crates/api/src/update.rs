@@ -140,11 +140,19 @@ pub fn major(version: &str) -> u64 {
 /// Keeps the binary being replaced beside it as `.cozy-previous`, a machine's rollback when the new one never serves.
 fn keep_previous(binary: &Path) -> io::Result<()> {
     let previous = binary.with_file_name(".cozy-previous");
-    match std::fs::remove_file(&previous) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
+    #[cfg(windows)]
+    {
+        // A detached vault supervisor may still run from the previous image: move aside rather than removing.
+        platform::durable::replace_program(&previous, binary)
     }
-    std::fs::hard_link(binary, &previous).or_else(|_| std::fs::copy(binary, &previous).map(drop))
+    #[cfg(not(windows))]
+    {
+        match std::fs::remove_file(&previous) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        std::fs::hard_link(binary, &previous).or_else(|_| std::fs::copy(binary, &previous).map(drop))
+    }
 }
 
 /// Writes the archive's `cozy` beside `binary` (a file there can run, and the swap stays on one disk).

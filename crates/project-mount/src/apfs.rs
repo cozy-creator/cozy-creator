@@ -117,6 +117,8 @@ fn run(
     secret: Option<&[u8]>,
     budget: Duration,
 ) -> Result<Vec<u8>> {
+    // Ensure hdiutil helpers spawned from a detached supervisor never inherit a blocked signal mask.
+    platform::process::reset_child_signals(&mut command);
     let mut child = command
         .stdin(if secret.is_some() {
             Stdio::piped()
@@ -293,6 +295,12 @@ impl Lease {
         })
     }
 
+    /// Disarms this lease so dropping it leaves the detached APFS attachment alive (Calcifer
+    /// shutdown/restart while the detached supervisor owns the image).
+    pub(super) fn disarm(&mut self) {
+        self.attached = false;
+    }
+
     pub(super) fn finish(&mut self) -> Result<bool> {
         if !self.attached {
             return Ok(true);
@@ -433,4 +441,134 @@ pub(super) fn serve(request: Request) -> Result<()> {
         }
         return Ok(());
     }
+}
+
+pub(super) struct DetachedRequest {
+    pub(super) provider: Provider,
+    pub(super) backing: PathBuf,
+    pub(super) view: PathBuf,
+    pub(super) secret: Zeroizing<Vec<u8>>,
+    pub(super) parent: platform::process::Exact,
+    pub(super) guard: ViewGuard,
+    pub(super) read_only: bool,
+    pub(super) listener: platform::ipc::LocalListener,
+    pub(super) token_digest: [u8; 32],
+    pub(super) idle_timeout_s: u64,
+    pub(super) idle_deadline_ms: Option<i64>,
+    pub(super) hard_deadline_ms: Option<i64>,
+    pub(super) socket_path: PathBuf,
+    pub(super) record_path: PathBuf,
+}
+
+struct ApfsBackend {
+    lease: Lease,
+    provider: Provider,
+    view: PathBuf,
+}
+
+impl super::detached::DetachedBackend for ApfsBackend {
+    fn is_mounted(&mut self) -> Result<bool> {
+        self.lease.is_current()
+    }
+
+    fn try_unmount(&mut self) -> Result<()> {
+        if self.provider.is_mounted(&self.view)? {
+            unmount(&self.provider, &self.view, CONTROL_ACK)?;
+        }
+        while !self.lease.finish()? {
+            thread::sleep(Duration::from_secs(1));
+        }
+        Ok(())
+    }
+
+    fn force_teardown(&mut self) {
+        while !matches!(self.lease.finish(), Ok(true)) {
+            thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    fn check_exited(&mut self) -> Result<bool> {
+        Ok(!self.provider.is_mounted(&self.view)?)
+    }
+}
+
+pub(super) fn serve_detached(request: DetachedRequest) -> Result<()> {
+    let DetachedRequest {
+        provider,
+        backing,
+        view,
+        secret,
+        parent,
+        guard,
+        read_only,
+        listener,
+        token_digest,
+        idle_timeout_s,
+        idle_deadline_ms,
+        hard_deadline_ms,
+        socket_path,
+        record_path,
+    } = request;
+    let image = validate(&backing)?;
+    encrypted(&provider, &image)?;
+    if current_device(&provider, &image)?.is_some() {
+        return Err(Error::Invalid(
+            "the encrypted image is already attached; close that attachment before unlocking it here",
+        ));
+    }
+    let mut lease = Lease {
+        provider: provider.clone(),
+        image: image.clone(),
+        device: None,
+        view: view.clone(),
+        volume: None,
+        attached: true,
+    };
+    let mut command = provider.command("attach");
+    command
+        .args(["-stdinpass", "-nobrowse", "-noautoopen", "-mountpoint"])
+        .arg(&view)
+        .arg("-plist");
+    if read_only {
+        command.arg("-readonly");
+    }
+    command.arg(&image);
+    run(
+        &provider,
+        command,
+        "attach encrypted image",
+        Some(&secret[..43]),
+        STARTUP,
+    )?;
+    drop(secret);
+    let device = current_device(&provider, &image)?.ok_or(Error::Invalid(
+        "the native image attached without an owned device identity",
+    ))?;
+    lease.device = Some(device);
+    lease.volume = Some(macos_source(&view)?.ok_or(Error::Invalid(
+        "the native image has no mounted volume identity",
+    ))?);
+    guard.seal()?;
+    acknowledge()?;
+    let mut backend = ApfsBackend {
+        lease,
+        provider,
+        view,
+    };
+    super::detached::run_detached_loop(
+        super::detached::DetachedLoopConfig {
+            listener,
+            token_digest,
+            parent,
+            child_pid: None,
+            idle_timeout_s,
+            idle_deadline_ms,
+            hard_deadline_ms,
+            guard,
+            socket_path,
+            record_path,
+            watch_os_exit: true,
+        },
+        &mut backend,
+    )
 }

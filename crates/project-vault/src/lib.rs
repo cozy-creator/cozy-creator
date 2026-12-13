@@ -329,6 +329,10 @@ impl Keybag {
         })
     }
 
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+
     pub fn info(&self) -> KeybagInfo {
         KeybagInfo {
             format_version: self.format_version,
@@ -816,6 +820,39 @@ impl SessionTimer {
         }
     }
 
+    /// Restores a viewing timer from persisted wall-clock timestamps after adoption of a detached
+    /// mount supervisor. Marks `expired` if the wall clock moved backwards before `opened_wall` or
+    /// `activity_wall`, or if either configured limit has already elapsed.
+    pub fn restore(policy: SessionPolicy, opened_wall: SystemTime, activity_wall: SystemTime) -> Self {
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let (opened_elapsed, activity_elapsed, backwards) = match (
+            wall.duration_since(opened_wall),
+            wall.duration_since(activity_wall),
+        ) {
+            (Ok(opened), Ok(activity)) => (opened, activity, false),
+            _ => (Duration::ZERO, Duration::ZERO, true),
+        };
+        let opened = now.checked_sub(opened_elapsed).unwrap_or(now);
+        let activity = now.checked_sub(activity_elapsed).unwrap_or(now);
+        let already_expired = backwards
+            || policy
+                .idle_seconds
+                .is_some_and(|seconds| activity_elapsed >= Duration::from_secs(seconds))
+            || policy
+                .maximum_seconds
+                .is_some_and(|seconds| opened_elapsed >= Duration::from_secs(seconds));
+        Self {
+            policy,
+            opened,
+            opened_wall,
+            activity,
+            activity_wall,
+            expired: AtomicBool::new(already_expired),
+            held: Hold::Nothing,
+        }
+    }
+
     /// Work going (`working`: a run its machine began, a render) holds the session open: neither its idle limit nor its
     /// maximum ends it meanwhile, a suspend included. Work that hasn't begun holds only the idle limit. The idle clock starts
     /// again when the last of it ends, and a maximum reached meanwhile ends it then. A backwards clock jump still ends it.
@@ -908,5 +945,56 @@ impl SessionTimer {
     /// What holds the session open.
     pub fn held(&self) -> Hold {
         self.held
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    #[test]
+    fn restore_preserves_unexpired_session_and_marks_elapsed_or_backwards_clock_expired() {
+        let now = SystemTime::now();
+        let active = SessionTimer::restore(
+            SessionPolicy {
+                idle_seconds: Some(600),
+                maximum_seconds: Some(1200),
+            },
+            now - Duration::from_secs(10),
+            now - Duration::from_secs(5),
+        );
+        assert!(!active.expired());
+        assert!(active.deadline().is_some());
+
+        let idle_elapsed = SessionTimer::restore(
+            SessionPolicy {
+                idle_seconds: Some(10),
+                maximum_seconds: None,
+            },
+            now - Duration::from_secs(60),
+            now - Duration::from_secs(20),
+        );
+        assert!(idle_elapsed.expired());
+
+        let hard_elapsed = SessionTimer::restore(
+            SessionPolicy {
+                idle_seconds: Some(600),
+                maximum_seconds: Some(30),
+            },
+            now - Duration::from_secs(45),
+            now - Duration::from_secs(1),
+        );
+        assert!(hard_elapsed.expired());
+
+        let future = now + Duration::from_secs(60);
+        let backwards = SessionTimer::restore(
+            SessionPolicy {
+                idle_seconds: Some(600),
+                maximum_seconds: None,
+            },
+            future,
+            future,
+        );
+        assert!(backwards.expired(), "backwards wall-clock jump must expire immediately");
     }
 }

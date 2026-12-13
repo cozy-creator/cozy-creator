@@ -26,7 +26,7 @@ impl LocalListener {
             .map_err(Error::io("listen", path))
     }
 
-    pub(crate) fn accept(&self) -> Result<LocalStream> {
+    pub fn accept(&self) -> Result<LocalStream> {
         Ok(self.0.accept().map_err(Error::os("accept"))?.0)
     }
 
@@ -94,6 +94,11 @@ impl AsFd for LocalListener {
     fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         self.0.as_fd()
     }
+}
+
+/// Connects to a Unix socket listening at `path`.
+pub fn connect(path: &Path) -> Result<LocalStream> {
+    UnixStream::connect(path).map_err(Error::io("connect", path))
 }
 
 /// Two connected ends.

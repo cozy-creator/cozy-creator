@@ -867,6 +867,9 @@ foreach ($rule in $allowed) {
         return inspected
 
     def supervised_shutdown(self, view: Path, media: Path) -> Path:
+        # Owner decision (2026-12-13): #4398 — live vault mounts are owned by detached
+        # login-session-scoped supervisors and survive Calcifer shutdown/SIGTERM even while
+        # an external reader holds open file descriptors in the mounted view.
         if os.name != 'posix':
             return view
         import selectors
@@ -889,46 +892,28 @@ foreach ($rule in $allowed) {
                 ready.register(reader.stdout, selectors.EVENT_READ)
                 assert ready.select(timeout=10), 'owned native reader did not become ready'
                 assert reader.stdout.readline() == b'ready\n'
-            try:
-                self.request('POST', '/v1/down', body={}, holder=holder)
-            except RuntimeError as error:
-                assert 'project_busy' in str(error)
-            else:
-                raise AssertionError('manual down ignored a live native reader and working directory')
-            route = self.project_route() + '/vault'
-            try:
-                activity = self.request('POST', route, body={'action': 'activity'}, holder=holder)
-            except RuntimeError as error:
-                # Global admission is open; the mount's pending close may still own ACCESS.
-                prefix = f'POST {route} refused (409): '
-                detail = str(error)
-                if not detail.startswith(prefix):
-                    raise
-                refused: Payload = json.loads(detail[len(prefix):])
-                if refused.get('error', {}).get('code') != 'project_busy':
-                    raise
-            else:
-                assert self.commands[-1].get('http_status') == 200
-                assert activity['vault']['state'] == 'locking'
-            self.cell('manual_down_busy_preserves_normal_admission')
-            # Main-only TERM is systemd KillMode=mixed's normal signal. Its owned
-            # provider must stay alive while this real external reader holds it.
+            # Main-only TERM stops Calcifer cleanly without blocking on or killing the detached
+            # vault supervisor; the native reader keeps its open fd and media remains readable.
             os.kill(pid, signal.SIGTERM)
             deadline = time.monotonic() + 30
-            admission_closed = False
-            while time.monotonic() < deadline:
+            while True:
                 try:
-                    self.request('POST', self.project_route() + '/vault', body={'action': 'activity'}, holder=holder)
-                except RuntimeError as error:
-                    if 'calcifer_stopping' not in str(error) or '(503)' not in str(error):
-                        raise
-                    admission_closed = True
+                    os.kill(pid, 0)
+                except ProcessLookupError:
                     break
+                if time.monotonic() >= deadline:
+                    raise AssertionError('Calcifer did not exit cleanly on SIGTERM while detached vault stayed mounted')
                 time.sleep(0.05)
-            assert admission_closed, 'SIGTERM did not retain its shutdown admission intent after Busy'
-            os.kill(pid, 0)
+            assert log.read_text(errors='replace').count(stopped) > stopped_before, 'Calcifer exited without saying it stopped'
             assert self.digest(media) == digest
-            self.cell('sigterm_waits_for_the_real_owned_mount_without_killing_its_provider')
+            self.cell('sigterm_detaches_while_keeping_real_owned_mount_alive')
+            # Restarting Calcifer adopts the live detached supervisor at the exact same view.
+            adopted = self.status()
+            assert adopted['state'] == 'unlocked'
+            adopted_view = self.view(adopted)
+            assert adopted_view == view
+            assert self.digest(adopted_view / media.relative_to(view)) == digest
+            self.cell('restarted_calcifer_adopts_live_mount_with_unchanged_media')
         finally:
             if reader.stdin is not None:
                 try:
@@ -943,22 +928,7 @@ foreach ($rule in $allowed) {
                 reader.terminate()
                 reader.wait(timeout=10)
         assert reader.returncode == 0, 'owned native reader did not exit normally'
-        deadline = time.monotonic() + 30
-        while True:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                break
-            if time.monotonic() >= deadline:
-                raise AssertionError('Calcifer did not exit after its native reader released the view')
-            time.sleep(0.05)
-        assert log.read_text(errors='replace').count(stopped) > stopped_before, 'Calcifer exited without saying it stopped'
-        self.assert_inaccessible(view, media)
-        assert self.status()['state'] == 'locked'
-        reopened = self.view(self.vault('unlock', '--recovery-file', self.recovery('recovery1'), '--idle', 0))
-        assert self.digest(reopened / media.relative_to(view)) == digest
-        self.cell('sigterm_drains_then_exits_gracefully_and_reopens_unchanged_media')
-        return reopened
+        return view
 
     def source_policy(self, password: Path) -> None:
         directory = self.out / 'source-removal'
@@ -1345,10 +1315,17 @@ foreach ($rule in $allowed) {
         view = self.view(self.vault('unlock', '--recovery-file', self.recovery('recovery3'), '--idle', 0))
         assert state == self.graph()
         old_file = self.find_media(view, sources[0])
-        # The normal graceful shutdown must close the still-unlocked project.
+        # Owner decision (2026-12-13): #4398 — normal graceful shutdown detaches from the
+        # still-unlocked project so it survives Calcifer restarts; restarting adopts it as unlocked,
+        # and explicit `cozy vault lock` then seals it before the disk-byte canary scan.
         self.shutdown()
-        self.assert_inaccessible(view, old_file)
-        self.cell('normal_shutdown_closes_an_unlocked_project')
+        assert old_file.is_file()
+        adopted = self.status()
+        assert adopted['state'] == 'unlocked' and self.view(adopted) == view
+        self.cell('normal_shutdown_preserves_and_readopts_an_unlocked_project')
+        self.vault('lock', allow_locking=True)
+        self.assert_locked(view, old_file)
+        self.shutdown()
         # All retained global databases/logs are now flushed before the disk-byte scan.
         self.redact('')
         self.receipt['global_files_scanned'] = self.scan(self.home, credentials=True)

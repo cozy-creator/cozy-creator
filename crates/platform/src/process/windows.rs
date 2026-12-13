@@ -31,9 +31,10 @@ use windows_sys::Win32::{
             SetInformationJobObject, TerminateJobObject,
         },
         Threading::{
-            CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CreateProcessW,
-            DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-            GetExitCodeProcess, GetProcessIoCounters, GetProcessTimes, INFINITE, IO_COUNTERS, InitializeProcThreadAttributeList,
+            CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+            CREATE_SUSPENDED, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
+            EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, GetProcessIoCounters,
+            GetProcessTimes, INFINITE, IO_COUNTERS, InitializeProcThreadAttributeList,
             OpenProcess, OpenThread, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
             PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
             ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, THREAD_SUSPEND_RESUME,
@@ -261,6 +262,99 @@ impl Detached {
         signaled(&self.process, None)?;
         self.try_wait()?.ok_or_else(|| io::Error::other("the process has not exited"))
     }
+}
+
+/// [`super::spawn_detached_piped`] on Windows: no console window, own process group, and
+/// breakaway from the spawner's job when permitted, preserving caller-configured stdio pipes.
+pub(super) fn spawn_detached_piped(command: &mut Command) -> io::Result<Child> {
+    let base = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+    command.creation_flags(base | CREATE_BREAKAWAY_FROM_JOB);
+    match command.spawn() {
+        Ok(child) => Ok(child),
+        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+            command.creation_flags(base);
+            command.spawn()
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn block_session_signals() -> io::Result<()> {
+    Ok(())
+}
+
+struct SessionExitState {
+    signaled: bool,
+    done: bool,
+}
+
+static SESSION_EXIT: std::sync::OnceLock<(
+    std::sync::Mutex<SessionExitState>,
+    std::sync::Condvar,
+)> = std::sync::OnceLock::new();
+
+pub(super) struct SessionExitGuard;
+
+impl Drop for SessionExitGuard {
+    fn drop(&mut self) {
+        if let Some((lock, cv)) = SESSION_EXIT.get() {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.done = true;
+            cv.notify_all();
+        }
+    }
+}
+
+pub(super) fn wait_session_exit() -> io::Result<SessionExitGuard> {
+    use windows_sys::Win32::System::Console::{
+        CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, SetConsoleCtrlHandler,
+    };
+
+    let gate = SESSION_EXIT.get_or_init(|| {
+        (
+            std::sync::Mutex::new(SessionExitState {
+                signaled: false,
+                done: false,
+            }),
+            std::sync::Condvar::new(),
+        )
+    });
+
+    unsafe extern "system" fn handler(ctrl_type: u32) -> i32 {
+        if ctrl_type == CTRL_LOGOFF_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT {
+            if let Some((lock, cv)) = SESSION_EXIT.get() {
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.signaled = true;
+                cv.notify_all();
+                // Keep the control handler alive up to 4 s while the supervisor unmounts, seals
+                // its view guard, and removes its socket/record so csrss.exe doesn't kill us early.
+                let deadline = std::time::Instant::now() + Duration::from_secs(4);
+                while !state.done {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let (next, _) = cv
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = next;
+                }
+            }
+            return 1;
+        }
+        0
+    }
+
+    // SAFETY: `handler` is a static `PHANDLER_ROUTINE` callback registered with Windows.
+    if unsafe { SetConsoleCtrlHandler(Some(handler), 1) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let (lock, cv) = gate;
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !state.signaled {
+        state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+    Ok(SessionExitGuard)
 }
 
 /// std's spawn hands a child every inheritable handle this process holds, a pipe its caller reads

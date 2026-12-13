@@ -22,14 +22,18 @@ use std::{
     thread,
     time::Duration,
 };
-use zeroize::Zeroizing;
+pub use zeroize::Zeroizing;
 
 #[cfg(target_os = "macos")]
 mod apfs;
+mod detached;
+
+pub use detached::{AdoptedMount, SessionControl, SupervisorStatus, control_socket_path};
 
 pub const PROVIDER_VERSION: &str = "2.0.0";
 const APFS_MARKER: &str = ".cozy-apfs-v1";
 const ROLE: &str = "__cozy_vault_provider";
+pub const ROLE_DETACHED: &str = detached::ROLE_DETACHED;
 const READY: &[u8; 17] = b"COZY_VAULT_READY\n";
 const ARCHIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/securefs.zip"));
 const LICENSE: &str = include_str!("../helper/LICENSE.securefs.md");
@@ -536,56 +540,89 @@ impl Provider {
         }
         let guard = ViewGuard::prepare(view)?;
         let parent = platform::process::Birth::own()?;
-        // This very build, which an update can't take away (cl-981): `current_exe()` then names `<path> (deleted)`.
-        let mut command = clean_command(&platform::exe::running()?);
-        // The supervisor's securefs inherits its PATH, and with it any `fusermount` link.
-        #[cfg(target_os = "linux")]
-        if let Some(path) = &self.path {
-            command.env("PATH", path);
-        }
-        command
-            .arg(ROLE)
-            .arg(&self.executable)
-            .arg(backing)
-            .arg(view)
-            .arg(parent.pid.to_string())
-            .arg(parent.start_ticks.to_string())
-            .arg(&parent.boot_id)
-            .arg(
-                options
-                    .idle_timeout
-                    .map_or(0, |duration| duration.as_secs())
-                    .to_string(),
-            )
-            .arg(if options.read_only { "1" } else { "0" });
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // launchd kills a finished job's remaining process group. This owned guardian
-            // must survive that cleanup long enough to close its exact mount/image.
-            command.process_group(0);
-            if let Some(launch) = platform::exe::launch() {
-                command.arg0(&launch.path);
+        let (mut child, input, control) = if let Some(session) = options.session {
+            detached::validate_ctl_token(&session.ctl_token)?;
+            let mut child = self.spawn_detached_supervisor(backing, view, &parent, &session, options.read_only)?;
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or(Error::Invalid("provider stdin is unavailable"))?;
+            let sent = write_secret(&mut stdin, secret, 1).and_then(|()| {
+                stdin
+                    .write_all(session.ctl_token.as_bytes())
+                    .and_then(|()| stdin.write_all(b"\n"))
+                    .and_then(|()| stdin.flush())
+                    .map_err(io_error("send supervisor control token"))
+            });
+            drop(stdin);
+            if let Err(error) = sent {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
             }
-        }
-        // Its stderr is read only if it fails before the view is acknowledged: then it says why (its own error, and securefs's
-        // words before the mount, which name no project file). After, it stays unread.
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(io_error("start encrypted filesystem supervisor"))?;
-        let mut input = child
-            .stdin
-            .take()
-            .ok_or(Error::Invalid("provider stdin is unavailable"))?;
-        if let Err(error) = write_secret(&mut input, secret, 1) {
-            drop(input);
-            let _ = child.wait();
-            return Err(error);
-        }
-        let owner = platform::process::Birth::of(child.id())
+            (
+                child,
+                None,
+                Some(detached::DetachedControl {
+                    socket_path: session.socket_path,
+                    record_path: session.record_path,
+                    ctl_token: session.ctl_token,
+                }),
+            )
+        } else {
+            // This very build, which an update can't take away (cl-981): `current_exe()` then names `<path> (deleted)`.
+            let mut command = clean_command(&platform::exe::running()?);
+            // The supervisor's securefs inherits its PATH, and with it any `fusermount` link.
+            #[cfg(target_os = "linux")]
+            if let Some(path) = &self.path {
+                command.env("PATH", path);
+            }
+            command
+                .arg(ROLE)
+                .arg(&self.executable)
+                .arg(backing)
+                .arg(view)
+                .arg(parent.pid.to_string())
+                .arg(parent.start_ticks.to_string())
+                .arg(&parent.boot_id)
+                .arg(
+                    options
+                        .idle_timeout
+                        .map_or(0, |duration| duration.as_secs())
+                        .to_string(),
+                )
+                .arg(if options.read_only { "1" } else { "0" });
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                // launchd kills a finished job's remaining process group. This owned guardian
+                // must survive that cleanup long enough to close its exact mount/image.
+                command.process_group(0);
+                if let Some(launch) = platform::exe::launch() {
+                    command.arg0(&launch.path);
+                }
+            }
+            // Its stderr is read only if it fails before the view is acknowledged: then it says why (its own error, and securefs's
+            // words before the mount, which name no project file). After, it stays unread.
+            let mut child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(io_error("start encrypted filesystem supervisor"))?;
+            let mut input = child
+                .stdin
+                .take()
+                .ok_or(Error::Invalid("provider stdin is unavailable"))?;
+            if let Err(error) = write_secret(&mut input, secret, 1) {
+                drop(input);
+                let _ = child.wait();
+                return Err(error);
+            }
+            (child, Some(input), None)
+        };
+        let supervisor_pid = child.id();
+        let owner = platform::process::Birth::of(supervisor_pid)
             .and_then(|birth| platform::process::Exact::open(&birth));
         let owner = match owner {
             Ok(Some(owner)) => owner,
@@ -605,21 +642,23 @@ impl Provider {
         let mut mounted = Mounted {
             provider: self.clone(),
             view: view.to_path_buf(),
-            child,
-            input: Some(input),
-            guard,
+            child: Some(child),
+            input,
+            guard: Some(guard),
             owner,
             #[cfg(not(target_os = "macos"))]
             identity: None,
             helpers: Vec::new(),
+            control,
+            detached: false,
             retired: false,
             #[cfg(target_os = "macos")]
             native_lease: None,
         };
         let mut output = mounted
             .child
-            .stdout
-            .take()
+            .as_mut()
+            .and_then(|c| c.stdout.take())
             .ok_or(Error::Invalid("provider readiness pipe is unavailable"))?;
         let (ready, readiness) = mpsc::channel();
         thread::spawn(move || {
@@ -632,17 +671,24 @@ impl Provider {
             Ok(Ok(true)) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 #[cfg(all(debug_assertions, target_os = "macos"))]
-                debug_readiness(view, mounted.child.id());
+                debug_readiness(view, mounted.provider_pid());
                 return Err(Error::NotReady);
             }
             Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if mounted.owner.wait_for(CONTROL_ACK)?
                     && let Some(status) = mounted
                         .child
-                        .try_wait()
+                        .as_mut()
+                        .and_then(|c| c.try_wait().transpose())
+                        .transpose()
                         .map_err(io_error("read filesystem supervisor status"))?
                 {
-                    let said = mounted.child.stderr.take().map(|stderr| said_within(stderr, CONTROL_ACK)).unwrap_or_default();
+                    let said = mounted
+                        .child
+                        .as_mut()
+                        .and_then(|c| c.stderr.take())
+                        .map(|stderr| said_within(stderr, CONTROL_ACK))
+                        .unwrap_or_default();
                     return Err(self.failure_said("mount", status, &said));
                 }
                 return Err(Error::Invalid(
@@ -652,7 +698,9 @@ impl Provider {
         }
         {
             if self.is_mounted(view)? {
-                mounted.guard.seal()?;
+                if let Some(guard) = &mounted.guard {
+                    guard.seal()?;
+                }
                 #[cfg(target_os = "macos")]
                 if self.native {
                     mounted.native_lease = Some(apfs::Lease::capture(self, backing, view)?);
@@ -660,28 +708,7 @@ impl Provider {
                 #[cfg(not(target_os = "macos"))]
                 {
                     mounted.identity = self.identity(view)?;
-                    for process in platform::process::tree(mounted.child.id()) {
-                        if process.birth().pid == mounted.child.id() {
-                            continue;
-                        }
-                        // The provider is the supervisor's own child. Read at its acknowledgment, the tree can
-                        // still hold the fusermount that mounted the view, exiting: its exit is no unmount.
-                        #[cfg(not(windows))]
-                        if platform::process::parent_of(process.birth().pid).ok() != Some(mounted.child.id()) {
-                            continue;
-                        }
-                        #[cfg(windows)]
-                        if process
-                            .executable()
-                            .ok()
-                            .and_then(|path| fs::canonicalize(path).ok())
-                            .as_ref()
-                            != Some(&self.executable)
-                        {
-                            continue;
-                        }
-                        mounted.helpers.push(process);
-                    }
+                    mounted.helpers = self.discover_helpers(supervisor_pid);
                     if mounted.identity.is_none() || mounted.helpers.is_empty() {
                         return Err(Error::Invalid(
                             "the mounted filesystem has no verified provider identity",
@@ -692,6 +719,179 @@ impl Provider {
             }
             Err(Error::NotReady)
         }
+    }
+
+    fn spawn_detached_supervisor(
+        &self,
+        backing: &Path,
+        view: &Path,
+        parent: &platform::process::Birth,
+        session: &SessionControl,
+        read_only: bool,
+    ) -> Result<Child> {
+        let boot_id = if parent.boot_id.is_empty() {
+            "-"
+        } else {
+            &parent.boot_id
+        };
+        let args: Vec<OsString> = vec![
+            OsString::from(ROLE_DETACHED),
+            self.executable.as_os_str().to_owned(),
+            backing.as_os_str().to_owned(),
+            view.as_os_str().to_owned(),
+            session.runtime.as_os_str().to_owned(),
+            session.socket_path.as_os_str().to_owned(),
+            session.record_path.as_os_str().to_owned(),
+            OsString::from(parent.pid.to_string()),
+            OsString::from(parent.start_ticks.to_string()),
+            OsString::from(boot_id),
+            OsString::from(session.idle_timeout_s.to_string()),
+            OsString::from(detached::fmt_opt_ms(session.idle_deadline_ms)),
+            OsString::from(detached::fmt_opt_ms(session.hard_deadline_ms)),
+            OsString::from(if read_only { "1" } else { "0" }),
+        ];
+
+        #[cfg(target_os = "linux")]
+        if session.systemd_scope
+            && let Some(real_exe) = systemd_exe_path()
+            && let Some(systemd_run) = find_in_path("systemd-run")
+        {
+            let mut command = clean_command(&systemd_run);
+            if let Some(path) = &self.path {
+                command.env("PATH", path);
+            }
+            // Preserve user-session bus variables ONLY for the outer `systemd-run` wrapper.
+            for var in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+                if let Some(val) = std::env::var_os(var) {
+                    command.env(var, val);
+                }
+            }
+            command
+                .args([
+                    "--user",
+                    "--scope",
+                    "--quiet",
+                    "--collect",
+                    "--description=Cozy encrypted vault",
+                    "--",
+                ])
+                .arg(&real_exe)
+                .args(&args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            match platform::process::spawn_detached_piped(&mut command) {
+                Ok(child) => return Ok(child),
+                Err(platform::Error::Os { source, .. })
+                    if source.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(Error::Platform(error)),
+            }
+        }
+
+        let mut command = clean_command(&platform::exe::running()?);
+        #[cfg(target_os = "linux")]
+        if let Some(path) = &self.path {
+            command.env("PATH", path);
+        }
+        command
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        if let Some(launch) = platform::exe::launch() {
+            use std::os::unix::process::CommandExt;
+            command.arg0(&launch.path);
+        }
+        platform::process::spawn_detached_piped(&mut command).map_err(Error::Platform)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn discover_helpers(&self, supervisor_pid: u32) -> Vec<platform::process::Exact> {
+        let mut helpers = Vec::new();
+        for process in platform::process::tree(supervisor_pid) {
+            if process.birth().pid == supervisor_pid {
+                continue;
+            }
+            // The provider is the supervisor's own child. Read at its acknowledgment, the tree can
+            // still hold the fusermount that mounted the view, exiting: its exit is no unmount.
+            #[cfg(not(windows))]
+            if platform::process::parent_of(process.birth().pid).ok() != Some(supervisor_pid) {
+                continue;
+            }
+            #[cfg(windows)]
+            if !process
+                .executable()
+                .ok()
+                .and_then(|path| fs::canonicalize(path).ok())
+                .is_some_and(|path| matches_provider_executable(&path, &self.executable))
+            {
+                continue;
+            }
+            helpers.push(process);
+        }
+        helpers
+    }
+
+    /// Adopts a still-running detached mount supervisor from a previous Calcifer process.
+    /// Verifies the supervisor's exact process birth, authenticates over its control socket via
+    /// `ATTACH`, and confirms the live kernel mount identity before returning a [`Mounted`] handle.
+    pub fn adopt(&self, adopted: AdoptedMount) -> Result<(Mounted, SupervisorStatus)> {
+        detached::validate_ctl_token(&adopted.ctl_token)?;
+        let owner = platform::process::Exact::open(&adopted.supervisor_birth)?.ok_or(
+            Error::Invalid("the detached filesystem supervisor has already exited"),
+        )?;
+        let control = detached::DetachedControl {
+            socket_path: adopted.socket_path,
+            record_path: adopted.record_path,
+            ctl_token: adopted.ctl_token,
+        };
+        let own = platform::process::Birth::own()?;
+        let status = control.attach(&own)?;
+        if !status.mounted || status.supervisor_pid != adopted.supervisor_birth.pid {
+            return Err(Error::Invalid(
+                "the detached filesystem supervisor reported an invalid or unmounted state",
+            ));
+        }
+        if !self.is_mounted(&adopted.view)? {
+            return Err(Error::NotReady);
+        }
+        #[cfg(target_os = "macos")]
+        let native_lease = if self.native {
+            Some(apfs::Lease::capture(self, &adopted.backing, &adopted.view)?)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (identity, helpers) = {
+            let identity = self.identity(&adopted.view)?;
+            let helpers = self.discover_helpers(adopted.supervisor_birth.pid);
+            if identity.is_none() || helpers.is_empty() {
+                return Err(Error::Invalid(
+                    "the adopted filesystem has no verified provider identity",
+                ));
+            }
+            (identity, helpers)
+        };
+        #[cfg(target_os = "macos")]
+        let helpers = Vec::new();
+        let mounted = Mounted {
+            provider: self.clone(),
+            view: adopted.view,
+            child: None,
+            input: None,
+            guard: None,
+            owner,
+            #[cfg(not(target_os = "macos"))]
+            identity,
+            helpers,
+            control: Some(control),
+            detached: false,
+            retired: false,
+            #[cfg(target_os = "macos")]
+            native_lease,
+        };
+        Ok((mounted, status))
     }
 
     pub fn is_mounted(&self, view: &Path) -> Result<bool> {
@@ -812,25 +1012,31 @@ impl Provider {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct MountOptions {
     /// Normally None: Calcifer owns viewing-session expiration.
     pub idle_timeout: Option<Duration>,
     pub read_only: bool,
+    /// When `Some`, spawns a login-session-scoped detached supervisor (`ROLE_DETACHED`) that
+    /// survives Calcifer restarts and self-enforces deadlines. When `None`, stays parent-bound.
+    pub session: Option<SessionControl>,
 }
 
 /// A live owned provider. Keep this value after a Busy result; manual locking must not forcibly
-/// discard open writes. Dropping it is shutdown/abort: EOF tells the supervisor to stop serving.
+/// discard open writes. Dropping it without [`Self::detach`] is shutdown/abort: EOF or `END`
+/// tells the supervisor to stop serving.
 pub struct Mounted {
     provider: Provider,
     view: PathBuf,
-    child: Child,
+    child: Option<Child>,
     input: Option<ChildStdin>,
-    guard: ViewGuard,
+    guard: Option<ViewGuard>,
     owner: platform::process::Exact,
     #[cfg(not(target_os = "macos"))]
     identity: Option<String>,
     helpers: Vec<platform::process::Exact>,
+    control: Option<detached::DetachedControl>,
+    detached: bool,
     retired: bool,
     #[cfg(target_os = "macos")]
     native_lease: Option<apfs::Lease>,
@@ -841,13 +1047,21 @@ impl Mounted {
         &self.view
     }
     pub fn provider_pid(&self) -> u32 {
-        self.child.id()
+        self.owner.birth().pid
+    }
+    /// Exact process birth of the mount supervisor (for persisting detached mount records).
+    pub fn supervisor_birth(&self) -> &platform::process::Birth {
+        self.owner.birth()
     }
     /// Where its view's directory is now, wherever its folder moved (Linux, macOS): None where that can't be known.
     pub fn view_now(&self) -> Option<PathBuf> {
         #[cfg(unix)]
-        return platform::durable::path_now(&self.guard.directory);
-        #[cfg(not(unix))]
+        if let Some(guard) = &self.guard {
+            return platform::durable::path_now(&guard.directory);
+        }
+        #[cfg(target_os = "linux")]
+        return self.identity.as_deref().and_then(linux_mounted_at);
+        #[cfg(not(target_os = "linux"))]
         None
     }
     /// The supervisor, whose exit is the mount's end: a lock, its provider dying, an unmount from outside.
@@ -858,10 +1072,53 @@ impl Mounted {
     pub fn ender(&self) -> Result<Ender> {
         Ok(Ender {
             owner: self.owner.try_clone()?,
-            supervisor: self.child.id(),
+            supervisor: self.owner.birth().pid,
             helpers: self.helpers.iter().map(platform::process::Exact::try_clone).collect::<std::result::Result<_, _>>()?,
             view: self.view.clone(),
         })
+    }
+    /// Detaches this controller handle from a live detached supervisor without unmounting, killing
+    /// the provider, or removing its mount record. Used when Calcifer restarts or shuts down.
+    pub fn detach(mut self) {
+        self.detached = true;
+        self.retired = true;
+        #[cfg(target_os = "macos")]
+        if let Some(lease) = &mut self.native_lease {
+            lease.disarm();
+        }
+    }
+    /// Syncs viewing-session deadlines and active-work hold state to a detached supervisor.
+    /// No-op for parent-bound mounts.
+    pub fn touch(
+        &self,
+        idle_deadline_ms: Option<i64>,
+        hard_deadline_ms: Option<i64>,
+        held: u8,
+    ) -> Result<()> {
+        match &self.control {
+            Some(control) => control.touch(idle_deadline_ms, hard_deadline_ms, held),
+            None => Ok(()),
+        }
+    }
+    /// Updates policy/deadlines in a detached supervisor after in-place reauthorization (`unlock`).
+    /// No-op for parent-bound mounts.
+    pub fn reauth(
+        &self,
+        idle_timeout_s: u64,
+        idle_deadline_ms: Option<i64>,
+        hard_deadline_ms: Option<i64>,
+    ) -> Result<()> {
+        match &self.control {
+            Some(control) => control.reauth(idle_timeout_s, idle_deadline_ms, hard_deadline_ms),
+            None => Ok(()),
+        }
+    }
+    /// Queries a detached supervisor's live status (`None` for parent-bound mounts).
+    pub fn status(&self) -> Result<Option<SupervisorStatus>> {
+        match &self.control {
+            Some(control) => control.status().map(Some),
+            None => Ok(None),
+        }
     }
     pub fn is_mounted(&self) -> Result<bool> {
         if self.retired { return Ok(false); }
@@ -895,10 +1152,11 @@ impl Mounted {
     pub fn reconcile(&mut self) -> Result<()> {
         if self.retired { return Ok(()); }
         if self.owner.wait_for(Duration::ZERO)? {
-            let _ = self
-                .child
-                .try_wait()
-                .map_err(io_error("reap filesystem supervisor"))?;
+            if let Some(child) = &mut self.child {
+                let _ = child
+                    .try_wait()
+                    .map_err(io_error("reap filesystem supervisor"))?;
+            }
             self.input.take();
             for helper in &self.helpers {
                 if !helper.wait_for(Duration::ZERO)? {
@@ -920,7 +1178,9 @@ impl Mounted {
                     return Err(Error::StillRunning);
                 }
             }
-            self.guard.seal()?;
+            if let Some(guard) = &self.guard {
+                guard.seal()?;
+            }
             self.retired = true;
         }
         Ok(())
@@ -934,10 +1194,9 @@ impl Mounted {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.reconcile()?;
-        if self.is_mounted()? {
-            self.provider.unmount(&self.view)?;
+        if self.retired {
+            return Ok(());
         }
-        self.input.take();
         #[cfg(target_os = "macos")]
         let acknowledgement = if self.provider.native {
             apfs::SHUTDOWN_ACK
@@ -946,14 +1205,37 @@ impl Mounted {
         };
         #[cfg(not(target_os = "macos"))]
         let acknowledgement = CONTROL_ACK;
+        if let Some(control) = &self.control {
+            let lock_timeout = acknowledgement
+                .saturating_mul(2)
+                .saturating_add(Duration::from_secs(3));
+            match control.lock(&self.view, lock_timeout) {
+                Ok(()) => {}
+                Err(Error::Busy(view)) => return Err(Error::Busy(view)),
+                Err(error) => {
+                    if !self.owner.wait_for(Duration::ZERO)? {
+                        return Err(error);
+                    }
+                }
+            }
+        } else {
+            if self.is_mounted()? {
+                self.provider.unmount(&self.view)?;
+            }
+            self.input.take();
+        }
         if !self.owner.wait_for(acknowledgement)? {
             return Err(Error::StillRunning);
         }
-        self.child
-            .try_wait()
-            .map_err(io_error("wait for filesystem shutdown"))?;
+        if let Some(child) = &mut self.child {
+            child
+                .try_wait()
+                .map_err(io_error("wait for filesystem shutdown"))?;
+        }
         self.reconcile()?;
-        self.guard.seal()?;
+        if let Some(guard) = &self.guard {
+            guard.seal()?;
+        }
         Ok(())
     }
 
@@ -969,15 +1251,33 @@ impl Mounted {
         if self.retired {
             return Ok(());
         }
-        self.input.take();
-        if !self.owner.wait_for(CONTROL_ACK)? {
-            return Err(Error::StillRunning);
+        if let Some(control) = &self.control {
+            let _ = control.end(CONTROL_ACK + Duration::from_secs(2));
+        } else {
+            self.input.take();
         }
-        self.child
-            .try_wait()
-            .map_err(io_error("wait for filesystem shutdown"))?;
+        if !self.owner.wait_for(CONTROL_ACK)? {
+            if self.control.is_some() {
+                for process in platform::process::tree(self.owner.birth().pid) {
+                    let _ = process.kill();
+                }
+                let _ = self.owner.kill();
+                if !self.owner.wait_for(Duration::from_secs(2))? {
+                    return Err(Error::StillRunning);
+                }
+            } else {
+                return Err(Error::StillRunning);
+            }
+        }
+        if let Some(child) = &mut self.child {
+            child
+                .try_wait()
+                .map_err(io_error("wait for filesystem shutdown"))?;
+        }
         self.reconcile()?;
-        self.guard.seal()?;
+        if let Some(guard) = &self.guard {
+            guard.seal()?;
+        }
         Ok(())
     }
 }
@@ -988,18 +1288,23 @@ const LET_GO: Duration = Duration::from_secs(10);
 
 impl Drop for Mounted {
     fn drop(&mut self) {
-        if self.retired { return; }
+        if self.detached || self.retired { return; }
+        if let Some(control) = &self.control {
+            let _ = control.end(detached::RPC_TIMEOUT);
+        }
         self.input.take();
         // A failed startup cannot return while its delayed helper could still expose a view.
-        // EOF makes the supervisor stop its owned provider before this process releases it; one that doesn't within `LET_GO` is
+        // EOF or `END` makes the supervisor stop its owned provider before this process releases it; one that doesn't within `LET_GO` is
         // ended with its tree, never waited on without end.
         if !self.owner.wait_for(LET_GO).unwrap_or(false) {
-            for process in platform::process::tree(self.child.id()) {
+            for process in platform::process::tree(self.owner.birth().pid) {
                 let _ = process.kill();
             }
             let _ = self.owner.kill();
         }
-        let _ = self.child.wait();
+        if let Some(child) = &mut self.child {
+            let _ = child.wait();
+        }
         if self.reconcile().is_err() {
             for helper in &self.helpers {
                 if !helper.wait_for(LET_GO).unwrap_or(false) {
@@ -1012,7 +1317,13 @@ impl Drop for Mounted {
                 thread::sleep(Duration::from_millis(100));
             }
         }
-        let _ = self.guard.seal();
+        if let Some(guard) = &self.guard {
+            let _ = guard.seal();
+        }
+        if let Some(control) = &self.control {
+            let _ = fs::remove_file(&control.socket_path);
+            let _ = fs::remove_file(&control.record_path);
+        }
         // A view whose folder moved (cl-1124: dragged to the Trash) is unmounted nowhere it was: detached where it is now.
         #[cfg(target_os = "linux")]
         if let Some(at) = self.identity.as_deref().and_then(linux_mounted_at) {
@@ -1128,10 +1439,13 @@ pub fn view_path(runtime: &Path) -> Result<PathBuf> {
 /// role never starts a daemon, reads project account credentials or logs its stdin secret.
 pub fn run_supervisor() -> Option<i32> {
     let arguments: Vec<OsString> = std::env::args_os().collect();
-    if arguments.get(1).is_none_or(|argument| argument != ROLE) {
-        return None;
-    }
-    Some(match supervise(&arguments[2..]) {
+    let role = arguments.get(1)?.to_str()?;
+    let outcome = match role {
+        ROLE => supervise(&arguments[2..]),
+        ROLE_DETACHED => detached::supervise_detached(&arguments[2..]),
+        _ => return None,
+    };
+    Some(match outcome {
         Ok(()) => 0,
         // Its stderr is read by the mount that started it, and only when it fails: securefs's words, then the cause on one line.
         // Written, never `eprintln!`: once its mount has returned no one reads this pipe, and a closed one must not panic.
@@ -1790,6 +2104,21 @@ impl ViewGuard {
     }
 }
 
+#[cfg(test)]
+impl ViewGuard {
+    pub(crate) fn for_test(view: &Path) -> Result<Self> {
+        #[cfg(windows)]
+        {
+            let _ = view;
+            Ok(Self {})
+        }
+        #[cfg(not(windows))]
+        {
+            Self::prepare(view)
+        }
+    }
+}
+
 impl Drop for ViewGuard {
     fn drop(&mut self) {
         let _ = self.seal();
@@ -1828,13 +2157,77 @@ fn install(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
             .map_err(io_error("persist bundled filesystem provider"))?;
         drop(file);
         #[cfg(windows)]
-        if path.exists() {
-            fs::remove_file(path).map_err(io_error("replace bundled filesystem provider"))?;
+        {
+            platform::durable::replace_program(path, &temporary)
+                .map_err(io_error("install bundled filesystem provider"))?;
+            let _ = fs::remove_file(&temporary);
+            Ok(())
         }
-        fs::rename(&temporary, path).map_err(io_error("install bundled filesystem provider"))
+        #[cfg(not(windows))]
+        {
+            fs::rename(&temporary, path).map_err(io_error("install bundled filesystem provider"))
+        }
     })();
     if result.is_err() {
         let _ = fs::remove_file(temporary);
     }
     result
+}
+
+#[cfg(windows)]
+fn matches_provider_executable(actual: &Path, expected: &Path) -> bool {
+    if actual == expected {
+        return true;
+    }
+    let (Some(actual_dir), Some(expected_dir)) = (actual.parent(), expected.parent()) else {
+        return false;
+    };
+    if actual_dir != expected_dir {
+        return false;
+    }
+    let Some(expected_name) = expected.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(actual_name) = actual.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    // Accept `.securefs.exe.<pid>.<n>.old` (and legacy `.securefs.exe.old`) left by
+    // `platform::durable::replace_program` when `cozy update` replaced a running binary.
+    let legacy = format!(".{expected_name}.old");
+    let prefix = format!(".{expected_name}.");
+    actual_name.eq_ignore_ascii_case(&legacy)
+        || (actual_name.len() > prefix.len() + 4
+            && actual_name[..prefix.len()].eq_ignore_ascii_case(&prefix)
+            && actual_name[actual_name.len() - 4..].eq_ignore_ascii_case(".old"))
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_exe_path() -> Option<PathBuf> {
+    if let Some(launch) = platform::exe::launch() {
+        if !launch.swapped() && launch.path.is_file() {
+            return Some(launch.path.clone());
+        }
+        return None;
+    }
+    let target = fs::read_link("/proc/self/exe").ok()?;
+    if target.to_string_lossy().ends_with(" (deleted)") || !target.is_file() {
+        return None;
+    }
+    Some(target)
+}
+
+#[cfg(target_os = "linux")]
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).filter(|d| d.is_absolute()).collect())
+        .unwrap_or_default();
+    for fallback in ["/usr/bin", "/bin"] {
+        let dir = PathBuf::from(fallback);
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs.into_iter()
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
 }

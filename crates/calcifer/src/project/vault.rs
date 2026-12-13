@@ -2,7 +2,7 @@
 use std::{collections::{BTreeMap, BTreeSet, HashMap}, fs, io::Read as _, marker::PhantomData, path::{Path as FsPath, PathBuf}, sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, Weak, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant, SystemTime}};
 use axum::{body::Bytes, extract::{Path, State, rejection::BytesRejection}, http::{HeaderValue, header}, response::{IntoResponse, Response}};
 use api::{calcifer::project::{VaultAsk, VaultChanged, VaultStatus}, error::{Error, Kind}};
-use project_mount::{MountOptions, Mounted, Provider};
+use project_mount::{AdoptedMount, MountOptions, Mounted, Provider, SessionControl, Zeroizing};
 use project_vault::{Credential, Hold, Keybag, ProjectSecret, SecretString, SessionPolicy, SessionTimer, KEYBAG_FILE};
 use sha2::{Digest as _, Sha256};
 use crate::api::{Api, Refusal, parse};
@@ -24,14 +24,32 @@ const TRANSITION_VERIFY: &str = ".vault-transition.verify.json";
 const DEFAULT_IDLE: u64 = api::calcifer::project::DEFAULT_VAULT_IDLE_SECONDS;
 type Held = Arc<Mutex<Session>>;
 
-/// In-memory identity of one physical mount. It survives reauthorization of that mount,
-/// but a new unlock can never inherit caches from an older mount at the same OS path.
-#[derive(Clone)]
-pub(crate) struct MountIdentity(Arc<()>);
-impl PartialEq for MountIdentity { fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) } }
-impl Eq for MountIdentity {}
-impl std::hash::Hash for MountIdentity {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) { std::hash::Hash::hash(&Arc::as_ptr(&self.0), state); }
+/// Identity of one physical mount, backed by its 128-bit `mount_nonce`. It survives
+/// reauthorization and Calcifer restarts (adoption of the same live mount), while a new unlock
+/// mints a fresh nonce so caches can never alias an older mount at the same OS path.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct MountIdentity(Arc<str>);
+impl MountIdentity {
+    fn from_nonce(nonce: &str) -> Self { Self(Arc::from(nonce)) }
+    fn fresh() -> Self { Self(Arc::from(fresh())) }
+    fn nonce(&self) -> &str { &self.0 }
+}
+
+/// Whether this Calcifer runs under a user service manager (`systemd --user`) and should place
+/// detached vault supervisors into transient user scopes so unit restarts never kill them.
+static SYSTEMD_SCOPE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_systemd_scope(enabled: bool) {
+    SYSTEMD_SCOPE.store(enabled, Ordering::Relaxed);
+}
+
+/// Set once Calcifer begins shutting down so the background vault clock and any in-flight
+/// `lock_lapsed` task yield cleanly instead of racing with `detach_all()`.
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn begin_shutdown() {
+    SHUTTING_DOWN.store(true, Ordering::Release);
+    wake_clock();
 }
 static SESSIONS: LazyLock<Mutex<BTreeMap<PathBuf, Held>>> = LazyLock::new(Mutex::default);
 static ROOTS: LazyLock<Mutex<BTreeMap<PathBuf, PathBuf>>> = LazyLock::new(Mutex::default);
@@ -117,6 +135,7 @@ fn off_the_workers<T>(f: impl FnOnce() -> T) -> T {
 
 enum SessionMount {
     Live(Mounted),
+    Detached(PathBuf),
     #[cfg(test)]
     Test(TestMount),
 }
@@ -128,12 +147,14 @@ struct TestMount {
     mounted: Arc<AtomicBool>,
     busy_unmount: Arc<AtomicBool>,
     forced_end: Arc<AtomicBool>,
+    detached: Arc<AtomicBool>,
 }
 
 impl SessionMount {
     fn view(&self) -> &FsPath {
         match self {
             Self::Live(mount) => mount.view(),
+            Self::Detached(view) => view,
             #[cfg(test)]
             Self::Test(mount) => &mount.view,
         }
@@ -142,6 +163,7 @@ impl SessionMount {
     fn view_now(&self) -> Option<PathBuf> {
         match self {
             Self::Live(mount) => mount.view_now(),
+            Self::Detached(view) => Some(view.clone()),
             #[cfg(test)]
             Self::Test(mount) => Some(mount.view.clone()),
         }
@@ -150,6 +172,7 @@ impl SessionMount {
     fn is_mounted(&self) -> project_mount::Result<bool> {
         match self {
             Self::Live(mount) => mount.is_mounted(),
+            Self::Detached(_) => Ok(false),
             #[cfg(test)]
             Self::Test(mount) => Ok(mount.mounted.load(Ordering::Acquire)),
         }
@@ -158,6 +181,7 @@ impl SessionMount {
     fn reconcile(&mut self) -> project_mount::Result<()> {
         match self {
             Self::Live(mount) => mount.reconcile(),
+            Self::Detached(_) => Ok(()),
             #[cfg(test)]
             Self::Test(_) => Ok(()),
         }
@@ -166,6 +190,7 @@ impl SessionMount {
     fn try_unmount(&mut self) -> project_mount::Result<()> {
         match self {
             Self::Live(mount) => mount.try_unmount(),
+            Self::Detached(_) => Err(project_mount::Error::Invalid("cannot unmount a detached vault handle")),
             #[cfg(test)]
             Self::Test(mount) => {
                 if mount.busy_unmount.load(Ordering::Acquire) {
@@ -180,6 +205,7 @@ impl SessionMount {
     fn end(&mut self) -> project_mount::Result<()> {
         match self {
             Self::Live(mount) => mount.end(),
+            Self::Detached(_) => Err(project_mount::Error::Invalid("cannot end a detached vault handle")),
             #[cfg(test)]
             Self::Test(mount) => {
                 mount.forced_end.store(true, Ordering::Release);
@@ -188,12 +214,94 @@ impl SessionMount {
             }
         }
     }
+
+    fn detach(&mut self) {
+        let view = self.view().to_path_buf();
+        match std::mem::replace(self, Self::Detached(view)) {
+            Self::Live(mount) => mount.detach(),
+            Self::Detached(_) => {}
+            #[cfg(test)]
+            Self::Test(mount) => {
+                mount.detached.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn touch(
+        &self,
+        idle_deadline_ms: Option<i64>,
+        hard_deadline_ms: Option<i64>,
+        held: u8,
+    ) -> project_mount::Result<()> {
+        match self {
+            Self::Live(mount) => mount.touch(idle_deadline_ms, hard_deadline_ms, held),
+            Self::Detached(_) => Ok(()),
+            #[cfg(test)]
+            Self::Test(_) => Ok(()),
+        }
+    }
+
+    fn reauth(
+        &self,
+        idle_timeout_s: u64,
+        idle_deadline_ms: Option<i64>,
+        hard_deadline_ms: Option<i64>,
+    ) -> project_mount::Result<()> {
+        match self {
+            Self::Live(mount) => mount.reauth(idle_timeout_s, idle_deadline_ms, hard_deadline_ms),
+            Self::Detached(_) => Ok(()),
+            #[cfg(test)]
+            Self::Test(_) => Ok(()),
+        }
+    }
+}
+
+/// On-disk record of a live detached vault mount (`<home>/calcifer/vault-mounts/<mount_nonce>.json`).
+/// Deliberately contains ZERO plaintext key material, passphrases, or recovery secrets.
+const MOUNT_RECORD_VERSION: u32 = 1;
+
+mod zeroizing_string {
+    use project_mount::Zeroizing;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(val: &Zeroizing<String>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(val.as_str())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Zeroizing<String>, D::Error> {
+        String::deserialize(d).map(Zeroizing::new)
+    }
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct MountRecord {
+    version: u32,
+    mount_nonce: String,
+    project_id: String,
+    key_id: String,
+    generation: u64,
+    root: PathBuf,
+    view: PathBuf,
+    runtime: PathBuf,
+    socket_path: PathBuf,
+    #[serde(with = "zeroizing_string")]
+    ctl_token: Zeroizing<String>,
+    supervisor_birth: platform::process::Birth,
+    idle_timeout_s: u64,
+    max_duration_s: u64,
+    began_ms: i64,
+    active_ms: i64,
+    idle_deadline_ms: Option<i64>,
+    hard_deadline_ms: Option<i64>,
 }
 
 struct Session {
     identity: MountIdentity,
     mount: SessionMount,
-    secret: ProjectSecret,
+    /// Unlocked plaintext project secret, held in memory only (never persisted to disk).
+    /// `None` after Calcifer restarts and adopts an already-mounted detached supervisor until
+    /// the user reauthenticates in-place via `cozy vault unlock`.
+    secret: Option<ProjectSecret>,
     keybag: Keybag,
     idle: u64,
     maximum: u64,
@@ -203,8 +311,102 @@ struct Session {
     closing: bool,
     readable: Arc<AtomicBool>,
     runtime: PathBuf,
+    record_path: Option<PathBuf>,
+    socket_path: Option<PathBuf>,
+    ctl_token: Option<Zeroizing<String>>,
+    supervisor_birth: Option<platform::process::Birth>,
+    last_touch: Option<(Instant, u8, Option<i64>, Option<i64>)>,
     /// Its folder watched while it's unlocked (cl-1124): its keybag leaving, or the folder moving, wakes the clock, which ends it.
     _folder: Option<platform::watch::Watcher>,
+}
+
+fn reauth_required() -> Error {
+    Error::new(
+        Kind::Credential,
+        "vault_reauth_required",
+        "re-enter your passphrase or recovery secret to change vault keys or storage after a controller restart",
+    )
+    .next("cozy vault unlock")
+}
+
+fn hold_code(hold: Hold) -> u8 {
+    match hold {
+        Hold::Nothing => 0,
+        Hold::Waiting => 1,
+        Hold::Working => 2,
+    }
+}
+
+fn session_deadlines(session: &Session) -> (Option<i64>, Option<i64>) {
+    let idle_dl = (session.idle > 0).then(|| session.active_ms.saturating_add(milliseconds(session.idle)));
+    let hard_dl = (session.maximum > 0).then(|| session.began_ms.saturating_add(milliseconds(session.maximum)));
+    (idle_dl, hard_dl)
+}
+
+fn ms_to_system_time(ms: i64) -> SystemTime {
+    if ms <= 0 {
+        SystemTime::UNIX_EPOCH
+    } else {
+        SystemTime::UNIX_EPOCH + Duration::from_millis(ms as u64)
+    }
+}
+
+fn mount_record_for(root: &FsPath, session: &Session) -> Option<MountRecord> {
+    let socket_path = session.socket_path.clone()?;
+    let ctl_token = session.ctl_token.clone()?;
+    let supervisor_birth = session.supervisor_birth.clone()?;
+    let (idle_deadline_ms, hard_deadline_ms) = session_deadlines(session);
+    let info = session.keybag.info();
+    Some(MountRecord {
+        version: MOUNT_RECORD_VERSION,
+        mount_nonce: session.identity.nonce().to_owned(),
+        project_id: info.project_id,
+        key_id: info.key_id,
+        generation: info.generation,
+        root: root.to_owned(),
+        view: session.mount.view().to_owned(),
+        runtime: session.runtime.clone(),
+        socket_path,
+        ctl_token,
+        supervisor_birth,
+        idle_timeout_s: session.idle,
+        max_duration_s: session.maximum,
+        began_ms: session.began_ms,
+        active_ms: session.active_ms,
+        idle_deadline_ms,
+        hard_deadline_ms,
+    })
+}
+
+fn persist_mount_record(root: &FsPath, session: &Session, durable: bool) -> Result<(), Error> {
+    let (Some(path), Some(record)) = (&session.record_path, mount_record_for(root, session)) else {
+        return Ok(());
+    };
+    let bytes = Zeroizing::new(serde_json::to_vec(&record).map_err(|e| error("vault_record", e))?);
+    if durable {
+        platform::durable::replace(path, &bytes, 0o600).map_err(provider)
+    } else {
+        platform::durable::swap(path, &bytes, 0o600).map_err(provider)
+    }
+}
+
+fn sync_supervisor(root: &FsPath, session: &mut Session, force: bool) {
+    if session.closing {
+        return;
+    }
+    let held = hold_code(session.timer.held());
+    let (idle_dl, hard_dl) = session_deadlines(session);
+    if !force
+        && let Some((at, prev_held, prev_idle, prev_hard)) = session.last_touch
+        && prev_held == held
+        && prev_hard == hard_dl
+        && (prev_idle == idle_dl || at.elapsed() < Duration::from_secs(5))
+    {
+        return;
+    }
+    let _ = session.mount.touch(idle_dl, hard_dl, held);
+    session.last_touch = Some((Instant::now(), held, idle_dl, hard_dl));
+    let _ = persist_mount_record(root, session, false);
 }
 
 fn error(code: &'static str, why: impl std::fmt::Display) -> Error { Error::new(Kind::Unavailable, code, why.to_string()) }
@@ -288,7 +490,7 @@ pub(crate) fn locked_now(root: &FsPath) -> bool { encrypted(root) && held(root).
 /// The canonical id is available without opening the project's content database.
 pub(super) fn project_id(root: &FsPath) -> Option<String> {
     if let Some(session) = held(root) {
-        return Some(session.lock().expect("vault session").secret.project_id().to_owned());
+        return Some(session.lock().expect("vault session").keybag.project_id().to_owned());
     }
     Keybag::load(&root.join(KEYBAG_FILE)).ok().map(|keybag| keybag.info().project_id)
 }
@@ -1116,6 +1318,13 @@ pub(crate) fn retire_owed_view(folder: &FsPath, view: &FsPath) -> Result<(), Err
 }
 
 fn retire_runtime(runtime: &FsPath) -> Result<(), Error> {
+    for lock_file in ["supervisor.lock", "supervisor.lock.holder"] {
+        match fs::remove_file(runtime.join(lock_file)) {
+            Ok(()) => {}
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => {}
+            Err(why) => return Err(io(why)),
+        }
+    }
     #[cfg(not(windows))]
     match fs::remove_dir(runtime.join("view")) {
         Ok(()) => {},
@@ -1129,9 +1338,9 @@ fn retire_runtime(runtime: &FsPath) -> Result<(), Error> {
     }
 }
 
-/// A project with no session holds no key or live view: a dead Calcifer's mount supervisor
-/// unmounted and ended its provider when that exact process ended (`project_mount::supervise`).
-/// Detach any view that outlived it and retire its runtime folder.
+/// A project with no session holds no key or live view unless a detached mount supervisor still
+/// owns it exclusively (`supervisor.lock`). Skip live detached supervisors; detach and retire any
+/// genuinely orphaned views left behind by dead providers.
 fn retire_orphaned_views(root: &FsPath) -> Result<(), Error> {
     let base = root.join(RUNTIME_DIR);
     match fs::symlink_metadata(&base) {
@@ -1149,6 +1358,19 @@ fn retire_orphaned_views(root: &FsPath) -> Result<(), Error> {
         if !entry.file_type().map_err(io)?.is_dir() { continue; }
         // An owed view stays sealed until its machine's clean-up is paid (cl-1064), which retires it.
         if entry.path().join(OWED_MARK).exists() { continue; }
+        // A live detached supervisor holds `supervisor.lock` exclusively: never touch it!
+        let lock_path = entry.path().join("supervisor.lock");
+        if lock_path.exists() {
+            let lock = platform::lock::LockFile::new(&lock_path);
+            match lock.try_lock(platform::lock::Kind::Exclusive) {
+                Ok(None) => continue,
+                Ok(Some(held_lock)) => {
+                    drop(held_lock);
+                    let _ = fs::remove_file(&lock_path);
+                }
+                Err(_) => continue,
+            }
+        }
         project_mount::detach_stale(&project_mount::view_path(&entry.path()).map_err(provider)?);
         retire_runtime(&entry.path())?;
     }
@@ -1199,9 +1421,34 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &
     let runtime = project_runtime(root)?;
     let view = project_mount::view_path(&runtime).map_err(provider)?;
     let engine = Provider::discover(&api.machines.hubs.home().tools()).map_err(unusable)?;
+    let mounts_dir = api.machines.hubs.home().vault_mounts();
+    platform::durable::private_dir(&mounts_dir).map_err(provider)?;
+    let identity = MountIdentity::fresh();
+    let mount_nonce = identity.nonce().to_owned();
+    let ctl_token = Zeroizing::new(format!("{}{}", fresh(), fresh()));
+    let socket_path = project_mount::control_socket_path(&mounts_dir, &mount_nonce).map_err(provider)?;
+    let record_path = mounts_dir.join(format!("{mount_nonce}.json"));
+    let began_ms = super::now_ms();
+    let active_ms = began_ms;
+    let idle = ask.idle_timeout_s.unwrap_or(DEFAULT_IDLE);
+    let maximum = ask.max_duration_s.unwrap_or(0);
+    let idle_deadline_ms = (idle > 0).then(|| active_ms.saturating_add(milliseconds(idle)));
+    let hard_deadline_ms = (maximum > 0).then(|| began_ms.saturating_add(milliseconds(maximum)));
+    let session_control = SessionControl {
+        mount_nonce,
+        runtime: runtime.clone(),
+        socket_path: socket_path.clone(),
+        record_path: record_path.clone(),
+        ctl_token: ctl_token.clone(),
+        idle_timeout_s: idle,
+        idle_deadline_ms,
+        hard_deadline_ms,
+        systemd_scope: SYSTEMD_SCOPE.load(Ordering::Relaxed),
+    };
     let took = crate::took::Took::new("vault mount");
-    let mounted = secret.with_bytes(|bytes| engine.mount(&root.join(BACKING), &view, bytes, MountOptions { idle_timeout: None, read_only: false })).map_err(mounting)?;
+    let mounted = secret.with_bytes(|bytes| engine.mount(&root.join(BACKING), &view, bytes, MountOptions { idle_timeout: None, read_only: false, session: Some(session_control) })).map_err(mounting)?;
     drop(took);
+    let supervisor_birth = mounted.supervisor_birth().clone();
     let canonical_view = platform::durable::canonical(mounted.view()).map_err(provider)?;
     match mounted.ender() {
         Ok(ender) => { ENDERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(root.to_owned(), ender); }
@@ -1212,8 +1459,6 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &
     crate::private_io::descriptor_for_mounted(&canonical_view, &keybag.info().project_id, keybag.info().generation)?;
     TRUSTED_KEYS.lock().expect("trusted vault recipients").insert(root.to_owned(), keybag.clone());
     KEY_ROOTS.lock().expect("vault project roots").insert(keybag.info().project_id.clone(), root.to_owned());
-    let idle = ask.idle_timeout_s.unwrap_or(DEFAULT_IDLE);
-    let maximum = ask.max_duration_s.unwrap_or(0);
     // A removal or a move of its folder is a delete (cl-1124): seen at once, not at the clock's next deadline.
     // Windows needs none: a removal there ends the view with its backing, and a move is refused while it serves.
     let folder = (!cfg!(windows)).then(|| platform::watch::Watcher::new("vault-folder", &[(root, platform::watch::Writes::None)], stir)
@@ -1221,7 +1466,27 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &
         .ok()).flatten();
     // Its supervisor's exit is its mount's end: a lock, its provider dying, an unmount from outside.
     let supervisor = mounted.supervisor();
-    let session = Session { identity: MountIdentity(Arc::new(())), mount: SessionMount::Live(mounted), secret, keybag, idle, maximum, timer: timer(idle, maximum), active_ms: super::now_ms(), began_ms: super::now_ms(), closing: false, readable: Arc::new(AtomicBool::new(true)), runtime, _folder: folder };
+    let session = Session {
+        identity,
+        mount: SessionMount::Live(mounted),
+        secret: Some(secret),
+        keybag,
+        idle,
+        maximum,
+        timer: timer(idle, maximum),
+        active_ms,
+        began_ms,
+        closing: false,
+        readable: Arc::new(AtomicBool::new(true)),
+        runtime,
+        record_path: Some(record_path),
+        socket_path: Some(socket_path),
+        ctl_token: Some(ctl_token),
+        supervisor_birth: Some(supervisor_birth),
+        last_touch: Some((Instant::now(), 0, idle_deadline_ms, hard_deadline_ms)),
+        _folder: folder,
+    };
+    persist_mount_record(root, &session, true)?;
     SESSIONS.lock().expect("vault sessions").insert(root.to_owned(), Arc::new(Mutex::new(session)));
     forget_said(root);
     match supervisor {
@@ -1235,6 +1500,334 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &
     }
     stir();
     Ok(())
+}
+
+/// Whether `socket_path` is a safe `.sock` path under either this home's `mounts_dir` or the
+/// user's private `/tmp/cozy-vault-<euid>` fallback directory (so a tampered record can never
+/// unlink an arbitrary file).
+fn safe_socket_path(mounts_dir: &FsPath, socket_path: &FsPath) -> bool {
+    if socket_path.extension().and_then(|e| e.to_str()) != Some("sock") {
+        return false;
+    }
+    let Some(name) = socket_path.file_name() else {
+        return false;
+    };
+    if FsPath::new(name).components().count() != 1 {
+        return false;
+    }
+    let Some(parent) = socket_path.parent() else {
+        return false;
+    };
+    let matches_mounts = parent == mounts_dir
+        || platform::durable::canonical(parent)
+            .ok()
+            .zip(platform::durable::canonical(mounts_dir).ok())
+            .is_some_and(|(a, b)| a == b);
+    if matches_mounts {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let fallback = PathBuf::from(format!("/tmp/cozy-vault-{}", platform::process::effective_uid()));
+        if parent == fallback {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates that `record.runtime` is a clean direct child of `<record.root>/.vault-runtime` and
+/// that `record.view` matches its expected mount point.
+fn valid_record_paths(record: &MountRecord) -> bool {
+    let expected_base = record.root.join(RUNTIME_DIR);
+    let clean_runtime = record.runtime.parent().is_some_and(|p| p == expected_base)
+        && record
+            .runtime
+            .file_name()
+            .is_some_and(|name| {
+                let mut comps = FsPath::new(name).components();
+                matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+            });
+    if !clean_runtime {
+        return false;
+    }
+    #[cfg(not(windows))]
+    {
+        record.view == record.runtime.join("view")
+    }
+    #[cfg(windows)]
+    {
+        let text = record.view.as_os_str().to_string_lossy();
+        let bytes = text.as_bytes();
+        bytes.len() == 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/')
+    }
+}
+
+/// Adopts live detached vault supervisors from `<home>/calcifer/vault-mounts/*.json` at startup
+/// (before Calcifer publishes readiness), reaps dead records/sockets, and performs `cl-984` index
+/// scrubbing for any encrypted project in `state.db` that was NOT adopted.
+pub(crate) fn adopt_live(api: &Arc<Api>) {
+    let mounts_dir = api.machines.hubs.home().vault_mounts();
+    let mut adopted_roots = BTreeSet::new();
+    let mut live_nonces = BTreeSet::new();
+    if let Ok(entries) = fs::read_dir(&mounts_dir) {
+        let mut record_paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        record_paths.sort();
+        for record_path in record_paths {
+            let raw = match fs::read(&record_path) {
+                Ok(bytes) => Zeroizing::new(bytes),
+                Err(_) => {
+                    let _ = fs::remove_file(&record_path);
+                    continue;
+                }
+            };
+            let Some(record) = serde_json::from_slice::<MountRecord>(&raw).ok() else {
+                drop(raw);
+                let _ = fs::remove_file(&record_path);
+                continue;
+            };
+            drop(raw);
+            if record.version != MOUNT_RECORD_VERSION
+                || record.mount_nonce.is_empty()
+                || record.mount_nonce.len() > 64
+                || !record.mount_nonce.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                let _ = fs::remove_file(&record_path);
+                continue;
+            }
+            let reap_if_dead = |record: &MountRecord, record_path: &FsPath, live_nonces: &mut BTreeSet<String>| {
+                // NEVER reap a record or socket while its supervisor process is still alive!
+                if matches!(platform::process::Exact::open(&record.supervisor_birth), Ok(Some(_))) {
+                    live_nonces.insert(record.mount_nonce.clone());
+                    return;
+                }
+                let _ = fs::remove_file(record_path);
+                if safe_socket_path(&mounts_dir, &record.socket_path) {
+                    let _ = fs::remove_file(&record.socket_path);
+                }
+                if valid_record_paths(record) && held(&record.root).is_none() {
+                    let _ = retire_orphaned_views(&record.root);
+                }
+            };
+            if !valid_record_paths(&record) || !safe_socket_path(&mounts_dir, &record.socket_path) {
+                reap_if_dead(&record, &record_path, &mut live_nonces);
+                continue;
+            }
+            let Ok(keybag) = Keybag::load(&record.root.join(KEYBAG_FILE)) else {
+                reap_if_dead(&record, &record_path, &mut live_nonces);
+                continue;
+            };
+            let info = keybag.info();
+            if info.project_id != record.project_id
+                || info.key_id != record.key_id
+                || info.generation != record.generation
+            {
+                reap_if_dead(&record, &record_path, &mut live_nonces);
+                continue;
+            }
+            if adopted_roots.contains(&record.root) || held(&record.root).is_some() {
+                reap_if_dead(&record, &record_path, &mut live_nonces);
+                continue;
+            }
+            // Check process liveness BEFORE discovering the mount provider so dead mount records
+            // are always reaped promptly even if the provider binary is missing or uninstalled.
+            if matches!(platform::process::Exact::open(&record.supervisor_birth), Ok(None)) {
+                reap_if_dead(&record, &record_path, &mut live_nonces);
+                continue;
+            }
+            let Ok(engine) = Provider::discover(&api.machines.hubs.home().tools()) else {
+                tracing::warn!("{}: cannot discover mount provider to adopt live vault", record.root.display());
+                live_nonces.insert(record.mount_nonce.clone());
+                continue;
+            };
+            let adopted = AdoptedMount {
+                backing: record.root.join(BACKING),
+                view: record.view.clone(),
+                runtime: record.runtime.clone(),
+                socket_path: record.socket_path.clone(),
+                record_path: record_path.clone(),
+                ctl_token: record.ctl_token.clone(),
+                supervisor_birth: record.supervisor_birth.clone(),
+            };
+            let (mounted, sup_status) = match engine.adopt(adopted) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    if matches!(platform::process::Exact::open(&record.supervisor_birth), Ok(Some(_))) {
+                        tracing::warn!("{}: detached vault supervisor is alive but adoption failed ({error}); preserving mount record", record.root.display());
+                        live_nonces.insert(record.mount_nonce.clone());
+                    } else {
+                        reap_if_dead(&record, &record_path, &mut live_nonces);
+                    }
+                    continue;
+                }
+            };
+            let Ok(canonical_view) = platform::durable::canonical(mounted.view()) else {
+                mounted.detach();
+                live_nonces.insert(record.mount_nonce.clone());
+                continue;
+            };
+            let effective_active_ms = if record.idle_timeout_s > 0
+                && let Some(idle_dl) = sup_status.idle_deadline_ms
+            {
+                idle_dl
+                    .saturating_sub(milliseconds(record.idle_timeout_s))
+                    .max(record.active_ms)
+            } else {
+                record.active_ms
+            };
+            let restored_timer = SessionTimer::restore(
+                SessionPolicy {
+                    idle_seconds: (record.idle_timeout_s > 0).then_some(record.idle_timeout_s),
+                    maximum_seconds: (record.max_duration_s > 0).then_some(record.max_duration_s),
+                },
+                ms_to_system_time(record.began_ms),
+                ms_to_system_time(effective_active_ms),
+            );
+            if let Ok(ender) = mounted.ender() {
+                ENDERS
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(record.root.clone(), ender);
+            }
+            ROOTS
+                .lock()
+                .expect("vault roots")
+                .insert(mounted.view().to_owned(), record.root.clone());
+            ROOTS
+                .lock()
+                .expect("vault roots")
+                .insert(canonical_view, record.root.clone());
+            TRUSTED_KEYS
+                .lock()
+                .expect("trusted vault recipients")
+                .insert(record.root.clone(), keybag.clone());
+            KEY_ROOTS
+                .lock()
+                .expect("vault project roots")
+                .insert(record.project_id.clone(), record.root.clone());
+            let folder = (!cfg!(windows))
+                .then(|| {
+                    platform::watch::Watcher::new(
+                        "vault-folder",
+                        &[(record.root.as_path(), platform::watch::Writes::None)],
+                        stir,
+                    )
+                    .ok()
+                })
+                .flatten();
+            let supervisor = mounted.supervisor();
+            let session = Session {
+                identity: MountIdentity::from_nonce(&record.mount_nonce),
+                mount: SessionMount::Live(mounted),
+                secret: None,
+                keybag,
+                idle: record.idle_timeout_s,
+                maximum: record.max_duration_s,
+                timer: restored_timer,
+                active_ms: effective_active_ms,
+                began_ms: record.began_ms,
+                closing: false,
+                readable: Arc::new(AtomicBool::new(true)),
+                runtime: record.runtime.clone(),
+                record_path: Some(record_path),
+                socket_path: Some(record.socket_path.clone()),
+                ctl_token: Some(record.ctl_token.clone()),
+                supervisor_birth: Some(record.supervisor_birth.clone()),
+                last_touch: Some((
+                    Instant::now(),
+                    sup_status.held,
+                    sup_status.idle_deadline_ms,
+                    sup_status.hard_deadline_ms,
+                )),
+                _folder: folder,
+            };
+            SESSIONS
+                .lock()
+                .expect("vault sessions")
+                .insert(record.root.clone(), Arc::new(Mutex::new(session)));
+            forget_said(&record.root);
+            // Rehydrate private_io::SCOPES after SESSIONS is populated so work_view resolves.
+            if let Err(e) = crate::private_io::of_output(&super::landing(&record.root)) {
+                tracing::warn!("{}: adopted vault execution scope not rehydrated: {}", record.root.display(), e.code);
+            }
+            if let Ok(supervisor) = supervisor {
+                let _ = std::thread::Builder::new().name("vault-mount".into()).spawn(move || {
+                    let _ = supervisor.wait();
+                    stir();
+                });
+            }
+            adopted_roots.insert(record.root);
+            live_nonces.insert(record.mount_nonce);
+        }
+        // Reap orphan `.sock` files inside this home's vault-mounts directory.
+        if let Ok(entries) = fs::read_dir(&mounts_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "sock") {
+                    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+                    if !live_nonces.contains(stem) {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+    }
+    // Startup `cl-984` index scrub: any encrypted project in `state.db` that is NOT currently
+    // adopted (e.g. its detached supervisor timed out while Calcifer was down, or the machine
+    // rebooted) must have its id/code/keys scrubbed back to an opaque `locked-*` row.
+    if let Ok(known) = api.calcifer.store().known_projects() {
+        for project in known {
+            if project.id.starts_with("locked-") || adopted_roots.contains(&project.path) {
+                continue;
+            }
+            if project.path.join(KEYBAG_FILE).is_file() {
+                let _ = api.calcifer.store().project_locked(&project.id, &project.path);
+                let _ = retire_orphaned_views(&project.path);
+            }
+        }
+    }
+    if !adopted_roots.is_empty() {
+        stir();
+    }
+}
+
+/// Detaches this Calcifer process from every live vault supervisor during shutdown/restart without
+/// locking, unmounting, canceling runs, or killing any detached supervisor. Serializes per session
+/// under `operating(&root)`, skips any session already closing under an explicit lock, syncs
+/// latest deadlines, and persists updated `MountRecord`s so the next Calcifer adopts them cleanly.
+pub(crate) fn detach_all() {
+    let roots: Vec<PathBuf> = SESSIONS.lock().expect("vault sessions").keys().cloned().collect();
+    for root in roots {
+        let _operation = operating(&root);
+        let closing = held(&root).is_some_and(|session| session.lock().expect("vault session").closing);
+        if closing {
+            continue;
+        }
+        let Some(session) = SESSIONS.lock().expect("vault sessions").remove(&root) else {
+            continue;
+        };
+        ENDERS.lock().unwrap_or_else(PoisonError::into_inner).remove(&root);
+        ROOTS.lock().expect("vault roots").retain(|_, logical| logical != &root);
+        HOLDING.lock().expect("vault holders").remove(&root);
+        LOCK_NEXT.lock().expect("lock next").remove(&root);
+        TRUSTED_KEYS.lock().expect("trusted vault recipients").remove(&root);
+        ASKED.lock().expect("vault asks").remove(&root);
+        OWED_SAID.lock().expect("owed said").remove(&root);
+        INDEX_SAID.lock().expect("index said").remove(&root);
+        let mut session = session.lock().expect("vault session");
+        let id = session.keybag.project_id().to_owned();
+        KEY_ROOTS.lock().expect("vault project roots").remove(&id);
+        sync_supervisor(&root, &mut session, true);
+        session.mount.detach();
+        forget_said(&root);
+    }
 }
 
 fn forget(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -> Result<(), Error> {
@@ -1318,7 +1911,7 @@ fn mark_closing(session: &mut Session) {
     session.closing = true;
     revoke(&session.readable);
     if changed {
-        crate::events::project_vault(session.secret.project_id(), "locking");
+        crate::events::project_vault(session.keybag.project_id(), "locking");
         stir();
     }
 }
@@ -1329,32 +1922,16 @@ fn save_first(root: &FsPath, within: Duration) -> usize {
     tokio::runtime::Handle::current().block_on(crate::events::save_first(&[id], within))
 }
 
-/// Whether a vault close commits to locking (`SIGTERM` / explicit lock / deadline lock / conversion)
-/// or is abortable (`POST /v1/down`, `cozy update` / `cozy restart`), where a busy vault must refuse
-/// cleanly without stranding any session in `"locking"`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CloseMode {
-    Abortable,
-    Commit,
-}
-
-/// A run still writing into the project, as a deadline's or a stop's lock waits on it (cl-1060). It names no run and no project:
+/// A run still writing into the project, as a deadline's or an explicit lock waits on it (cl-1060). It names no run and no project:
 /// this refusal is logged, outside the project.
-fn saving(api: &Arc<Api>, root: &FsPath, mode: CloseMode) -> Option<Error> {
+fn saving(api: &Arc<Api>, root: &FsPath) -> Option<Error> {
     let id = project_id(root).or_else(|| {
         let projects = api.projects.now_open();
         projects.iter().find(|project| project.root == root).map(|project| project.id.clone())
     })?;
     api.calcifer.writing_into(&id)?;
-    match mode {
-        CloseMode::Commit => {
-            holds(root, RUNS);
-            Some(Error::new(Kind::Conflict, "project_busy", "a run is still writing into the project; it locks once that's done"))
-        }
-        CloseMode::Abortable => {
-            Some(Error::new(Kind::Conflict, "project_busy", "a run is still writing into the project; retry after it finishes"))
-        }
-    }
+    holds(root, RUNS);
+    Some(Error::new(Kind::Conflict, "project_busy", "a run is still writing into the project; it locks once that's done"))
 }
 
 /// Before a lock closes the machine's side of the project (cl-1060), which forgets what the machine still holds for it: every
@@ -1520,50 +2097,18 @@ fn unsaid(root: &FsPath) {
 }
 
 fn close(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -> Result<(), Error> {
-    close_with_mode(api, root, transition, CloseMode::Commit)
-}
-
-fn close_with_mode(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition, mode: CloseMode) -> Result<(), Error> {
     // Under the project's turn and before anything is revoked: a run that still writes into it (one `drain_saves` didn't see
     // start) holds it (cl-1060).
-    if let Some(error) = saving(api, root, mode) { return Err(error); }
-    let was_closing = held(root).is_some_and(|session| session.lock().expect("vault session").closing);
+    if let Some(error) = saving(api, root) { return Err(error); }
     if let Some(session) = held(root) {
         let mut session = session.lock().expect("vault session");
         mark_closing(&mut session);
     }
-    if mode == CloseMode::Commit {
-        vault_operation::revoke(root);
-    }
-    let result = close_marked(api, root, transition, mode);
-    if result.is_err() && mode == CloseMode::Abortable && !was_closing {
-        restore_session_after_abort(root);
-    }
-    result
+    vault_operation::revoke(root);
+    close_marked(api, root, transition)
 }
 
-fn restore_session_after_abort(root: &FsPath) {
-    let Some(session) = held(root) else { return };
-    let restored = {
-        let mut session = session.lock().expect("vault session");
-        if expired(&session) || !session.mount.is_mounted().unwrap_or(false) {
-            None
-        } else {
-            session.closing = false;
-            session.readable = Arc::new(AtomicBool::new(true));
-            Some(session.secret.project_id().to_owned())
-        }
-    };
-    if let Some(id) = restored {
-        HOLDING.lock().expect("vault holders").remove(root);
-        LOCK_NEXT.lock().expect("lock next").remove(root);
-        forget_said(root);
-        crate::events::project_vault(&id, "unlocked");
-        stir();
-    }
-}
-
-fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition, mode: CloseMode) -> Result<(), Error> {
+fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -> Result<(), Error> {
     // A lock never waits on a machine that doesn't answer (cl-1064): the project's runs on local settle here as the lock ends them,
     // and what local ran in its view is owed a clean-up for when it answers.
     let unanswered = settle_unanswered(api, root, Some(transition))?;
@@ -1609,10 +2154,14 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition, m
             }
         }
         if matches!(sealed, crate::private_io::Sealed::Closed) { retire_runtime(&session.runtime)?; }
-        drop(session);
-        if mode == CloseMode::Abortable {
-            vault_operation::revoke(root);
+        if let Some(record_path) = &session.record_path {
+            let _ = fs::remove_file(record_path);
         }
+        if let Some(socket_path) = &session.socket_path {
+            let _ = fs::remove_file(socket_path);
+        }
+        drop(session);
+        ENDERS.lock().unwrap_or_else(PoisonError::into_inner).remove(root);
         SESSIONS.lock().expect("vault sessions").remove(root);
         LOCK_NEXT.lock().expect("lock next").remove(root);
         HOLDING.lock().expect("vault holders").remove(root);
@@ -1690,8 +2239,14 @@ fn end_if_gone(api: &Arc<Api>, root: &FsPath) -> bool {
         return false;
     }
     let Some(session) = SESSIONS.lock().expect("vault sessions").remove(root) else { return false };
+    ENDERS.lock().unwrap_or_else(PoisonError::into_inner).remove(root);
     tracing::warn!("{}: its folder is gone, so its encrypted view ended", root.display());
-    let id = session.lock().expect("vault session").secret.project_id().to_owned();
+    let id = {
+        let session = session.lock().expect("vault session");
+        if let Some(record_path) = &session.record_path { let _ = fs::remove_file(record_path); }
+        if let Some(socket_path) = &session.socket_path { let _ = fs::remove_file(socket_path); }
+        session.keybag.project_id().to_owned()
+    };
     for project in api.projects.now_open().iter().filter(|project| project.root == root) {
         api.projects.open.lock().expect("projects lock").remove(&project.id);
         crate::events::project_closed(&project.id);
@@ -1728,22 +2283,14 @@ fn end_if_gone(api: &Arc<Api>, root: &FsPath) -> bool {
     true
 }
 
-/// Each view mounted here, by its project, to be ended past a stop's deadline whoever holds its session. One whose mount ended is
-/// left as it is.
+/// Each view mounted here, by its project, to be ended by a forced deadline close whoever holds
+/// its session. One whose mount ended is left as it is.
 static ENDERS: LazyLock<Mutex<BTreeMap<PathBuf, project_mount::Ender>>> = LazyLock::new(Mutex::default);
 
-/// A stop past its deadline (`serve::stop_deadline`): every view this Calcifer mounted ended now, its provider killed by its handle and
-/// its view unmounted, so none outlives it mounted or with its key held.
-pub(crate) fn end_all_now() {
-    let enders = std::mem::take(&mut *ENDERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-    for ender in enders.into_values() {
-        ender.end();
-    }
-}
-
-/// `root`'s view ended now, for this project alone, as a stop past its deadline ends every view (`end_all_now`): what a deadline
-/// lock does past `LOCK_FORCE`, so a security lock never stays open past its bound. Its tools and runs end, its provider is killed
-/// by its handle and its view unmounted, its session closes, and it's said once, at `error!`, with what still held it.
+/// `root`'s view ended now, for this project alone: what a deadline lock does past `LOCK_FORCE`,
+/// so a security lock never stays open past its bound. Its tools and runs end, its provider is
+/// killed by its handle and its view unmounted, its session closes, and it's said once, at
+/// `error!`, with what still held it.
 fn force_close(api: &Arc<Api>, root: &FsPath, held_by: &str) {
     tracing::error!("{}: its deadline lock had to force it closed after {} s; still holding it: {held_by}", root.display(), LOCK_FORCE.as_secs());
     if let Some(session) = held(root) { mark_closing(&mut session.lock().expect("vault session")); }
@@ -1765,11 +2312,16 @@ fn force_close(api: &Arc<Api>, root: &FsPath, held_by: &str) {
     }
     if let Some(ender) = ENDERS.lock().unwrap_or_else(PoisonError::into_inner).remove(root) { ender.end(); }
     let _ = crate::runs::files::release_private(root);
-    if let Some(id) = project_id(root).or_else(|| session.as_ref().map(|session| session.lock().expect("vault session").secret.project_id().to_owned())) {
+    if let Some(id) = project_id(root).or_else(|| session.as_ref().map(|session| session.lock().expect("vault session").keybag.project_id().to_owned())) {
         api.calcifer.retire_project(&id);
     }
     // Its provider gone, the session lets go of its mount at once; its runtime folder goes once nothing of it is owed.
-    let runtime = session.as_ref().map(|session| session.lock().expect("vault session").runtime.clone());
+    let runtime = session.as_ref().map(|session| {
+        let session = session.lock().expect("vault session");
+        if let Some(record_path) = &session.record_path { let _ = fs::remove_file(record_path); }
+        if let Some(socket_path) = &session.socket_path { let _ = fs::remove_file(socket_path); }
+        session.runtime.clone()
+    });
     drop(session);
     if let Some(runtime) = runtime.filter(|_| matches!(sealed, crate::private_io::Sealed::Closed)) { let _ = retire_runtime(&runtime); }
     LOCK_NEXT.lock().expect("lock next").remove(root);
@@ -1786,75 +2338,6 @@ fn force_close(api: &Arc<Api>, root: &FsPath, held_by: &str) {
 
 /// How long a forced close asks the machine to seal the project before it lets go of it, owed.
 const FORCE_ASK: Duration = Duration::from_secs(5);
-
-/// All-or-nothing preflight check for an abortable stop (`POST /v1/down`, `cozy update` / `cozy restart`):
-/// refuses before marking any session closing or closing any earlier vault.
-fn preflight_abortable_close(api: &Arc<Api>, root: &FsPath) -> Result<(), Error> {
-    let missing = |name: &str| fs::symlink_metadata(root.join(name)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-    if missing(KEYBAG_FILE) && missing(BACKING) {
-        return Ok(());
-    }
-    if let Some(id) = project_id(root) && api.calcifer.writing_into(&id).is_some() {
-        return Err(Error::new(Kind::Conflict, "project_busy", "a run is still writing into the project; retry after it finishes"));
-    }
-    if uploads_going(root) {
-        return Err(Error::new(Kind::Conflict, "project_busy", "an upload into the project is still going; retry after it finishes"));
-    }
-    if crate::local_code::private_process_active(root) {
-        return Err(Error::new(Kind::Conflict, "project_busy", "a project tool is still running; retry after it finishes"));
-    }
-    let mounted = !encrypted(root) || held(root).is_some_and(|session| session.lock().expect("vault session").mount.is_mounted().unwrap_or(false));
-    for project in api.projects.now_open().iter().filter(|project| project.root == root) {
-        if api.calcifer.writing_into(&project.id).is_some() {
-            return Err(Error::new(Kind::Conflict, "project_busy", "a run is still writing into the project; retry after it finishes"));
-        }
-        if project.walking.try_lock().map_or(true, |walking| *walking)
-            || project.moving.try_lock().is_err()
-            || project.cutting.try_lock().is_err()
-        {
-            return Err(Error::new(Kind::Conflict, "project_busy", "The project is rendering, cutting or transferring files.").remedy("Wait for project work to finish, then retry."));
-        }
-        if mounted {
-            let inspection = inspection(root)?;
-            let store = api.projects.inspection_store(api, &project.id, &inspection)?;
-            if !store.unsettled().map_err(|_| error("project_journal", "the project journal could not be checked"))?.is_empty()
-                || !store.unsettled_here().map_err(|_| error("project_journal", "the project journal could not be checked"))?.is_empty()
-                || !store.exports_owed().map_err(|_| error("project_journal", "the project journal could not be checked"))?.is_empty()
-            {
-                return Err(Error::new(Kind::Conflict, "project_busy", "a run is still writing into the project; retry after it finishes"));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Every open vault closed, as a stop (`cozy restart`, an update, a service manager) closes them: each waits its turn on its project up to `until`.
-/// When `commit` is false (`POST /v1/down`), runs an all-or-nothing preflight across every open vault first and restores any still-mounted session
-/// if a late close step fails before unmount, so a refused stop never strands a vault in `"locking"`.
-pub(crate) fn close_all(api: &Arc<Api>, until: Instant, commit: bool) -> Result<(), Error> {
-    let mode = if commit { CloseMode::Commit } else { CloseMode::Abortable };
-    let roots: Vec<_> = SESSIONS.lock().expect("vault sessions").keys().cloned().collect();
-    if mode == CloseMode::Abortable {
-        for root in &roots {
-            preflight_abortable_close(api, root)?;
-        }
-    }
-    for root in roots {
-        let _operation = operating(&root);
-        if end_if_gone(api, &root) { continue; }
-        if mode == CloseMode::Commit
-            && let Some(session) = held(&root)
-        {
-            mark_closing(&mut session.lock().expect("vault session"));
-        }
-        drain_saves(api, &root, false, || {})?;
-        let transition = transition(api, &root, Closing::Closes, until)?;
-        close_with_mode(api, &root, &transition, mode)?;
-        // No answer carries what this close says (logged as it was said): never the project's next one.
-        unsaid(&root);
-    }
-    Ok(())
-}
 
 /// The vault clock: each open vault's idle and maximum clocks and its mount, looked at on its next deadline or a stir, never each
 /// second. With no vault open it waits for one.
@@ -1947,6 +2430,7 @@ static LOCKING: LazyLock<Mutex<BTreeSet<PathBuf>>> = LazyLock::new(Mutex::defaul
 /// One open vault's clocks and mount: when to look at it again (none: on a stir alone). Past its deadline, its lock begins as a task of
 /// its own (`lock_lapsed`), as one slow close must not delay another vault's deadline; the clock never waits on it.
 fn look(api: &Arc<Api>, runtime: &tokio::runtime::Handle, root: PathBuf) -> Option<SystemTime> {
+    if SHUTTING_DOWN.load(Ordering::Acquire) { return None; }
     let again = || Some(SystemTime::now() + AGAIN);
     // Its lock is going on a task of its own, which wakes the clock as it ends.
     if LOCKING.lock().expect("vault locks").contains(&root) { return None; }
@@ -1960,10 +2444,15 @@ fn look(api: &Arc<Api>, runtime: &tokio::runtime::Handle, root: PathBuf) -> Opti
         if session.mount.reconcile().is_err() { mark_closing(&mut session); }
         // Work going holds it open, its maximum included: the clocks go on when the last of it ends. Only an explicit lock ends
         // it (owner 11-11: "runs count as activity"). A run its machine hasn't begun holds the idle clock alone (cl-1082).
-        session.timer.hold(work.map_or(Hold::Nothing, |work| work.held));
+        let prev_held = session.timer.held();
+        let next_held = work.map_or(Hold::Nothing, |work| work.held);
+        session.timer.hold(next_held);
         if let Some(work) = work.filter(|_| !session.closing) {
             session.active_ms = super::now_ms();
             if session.idle > 0 { say(&root, "held", || format!("its idle clock is held by {}", work.why)); }
+        }
+        if !session.closing {
+            sync_supervisor(&root, &mut session, prev_held != next_held);
         }
         (lapsed(&session), session.timer.deadline(), session.timer.held_past_limit(), session.timer.held_until())
     });
@@ -2010,7 +2499,10 @@ fn look(api: &Arc<Api>, runtime: &tokio::runtime::Handle, root: PathBuf) -> Opti
 /// Its pages aren't asked to send what they typed: a lapsed view takes no write. `unanswered`: its runs on a local that doesn't answer
 /// held it past its limit (cl-1064), a deadline lock too.
 fn lock_lapsed(api: &Arc<Api>, root: &FsPath, unanswered: bool) {
-    let still_needs = || held(root).is_some_and(|session| lapsed(&session.lock().expect("vault session")));
+    let still_needs = || {
+        !SHUTTING_DOWN.load(Ordering::Acquire)
+            && held(root).is_some_and(|session| lapsed(&session.lock().expect("vault session")))
+    };
     // An explicit operation going finishes first: a lock ends the session itself.
     {
         let _operation = operating(root);
@@ -2142,6 +2634,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
             let mut session = session.lock().expect("vault session");
             if !session.closing && !expired(&session) && session.timer.activity() {
                 session.active_ms = super::now_ms();
+                sync_supervisor(root, &mut session, false);
                 say(root, "activity op", || "its idle clock restarts on a page's activity".into());
             }
         }
@@ -2269,7 +2762,7 @@ pub(super) fn create_new(api: &Api, root: &FsPath, id: &str, name: &str, written
         let view = project_mount::view_path(&runtime).map_err(provider)?;
         let took = crate::took::Took::new("vault mount");
         let mut target = created.secret.with_bytes(|bytes| engine.mount(&root.join(BACKING), &view, bytes,
-            MountOptions { idle_timeout: None, read_only: false })).map_err(mounting)?;
+            MountOptions { idle_timeout: None, read_only: false, session: None })).map_err(mounting)?;
         drop(took);
         let took = crate::took::Took::new("vault project database");
         let initialized = super::new_database(target.view(), id, name, written);
@@ -2300,8 +2793,13 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
         return Err(Error::new(Kind::Usage, "project_plain", "this project is not encrypted"));
     }
     // Each needs its unlocked view. Locked, the index holds nothing of it to look up (cl-984): it is refused as locked first.
-    if matches!(ask.action.as_str(), "decrypt" | "rotate" | "passphrase" | "recovery") && held(root).is_none() {
-        return Err(locked(root));
+    if matches!(ask.action.as_str(), "decrypt" | "rotate" | "passphrase" | "recovery") {
+        let Some(session) = held(root) else {
+            return Err(locked(root));
+        };
+        if session.lock().expect("vault session").secret.is_none() {
+            return Err(reauth_required());
+        }
     }
     // Once an operation: a decrypt's retry finds its view revoked, which opens no project to admit a receipt into.
     if !progress.prepared && matches!(ask.action.as_str(), "encrypt" | "decrypt" | "rotate" | "passphrase" | "recovery") {
@@ -2336,7 +2834,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
                 let mut session = session.lock().expect("vault session");
                 if session.mount.is_mounted().map_err(provider)? {
                     if session.keybag.info().key_id != keybag.info().key_id { return Err(error("vault_key", "the active keybag was replaced; close this mount before recovery")); }
-                    session.secret = secret;
+                    session.secret = Some(secret);
                     session.keybag = keybag;
                     session.closing = false;
                     revoke(&session.readable);
@@ -2344,6 +2842,10 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
                     session.began_ms = super::now_ms(); session.active_ms = session.began_ms;
                     session.idle = ask.idle_timeout_s.unwrap_or(DEFAULT_IDLE); session.maximum = ask.max_duration_s.unwrap_or(0);
                     session.timer = timer(session.idle, session.maximum);
+                    let (idle_dl, hard_dl) = session_deadlines(&session);
+                    let _ = session.mount.reauth(session.idle, idle_dl, hard_dl);
+                    session.last_touch = Some((Instant::now(), 0, idle_dl, hard_dl));
+                    let _ = persist_mount_record(root, &session, false);
                     drop(session);
                     LOCK_NEXT.lock().expect("lock next").remove(root);
                     HOLDING.lock().expect("vault holders").remove(root);
@@ -2351,7 +2853,10 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
                     stir();
                 } else {
                     session.mount.try_unmount().map_err(provider)?;
+                    if let Some(record_path) = &session.record_path { let _ = fs::remove_file(record_path); }
+                    if let Some(socket_path) = &session.socket_path { let _ = fs::remove_file(socket_path); }
                     drop(session);
+                    ENDERS.lock().unwrap_or_else(PoisonError::into_inner).remove(root);
                     SESSIONS.lock().expect("vault sessions").remove(root);
                     LOCK_NEXT.lock().expect("lock next").remove(root);
                     HOLDING.lock().expect("vault holders").remove(root);
@@ -2373,7 +2878,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             progress.admit_receipt(&store)?;
             if receipt_path(root).is_file() { finish_conversion(root)?; }
             let _ = fs::remove_file(root.join(JOURNAL_CLEANUP_FILE));
-            if let Some(session) = held(root) { crate::events::project_vault(session.lock().expect("vault session").secret.project_id(), "unlocked"); }
+            if let Some(session) = held(root) { crate::events::project_vault(session.lock().expect("vault session").keybag.project_id(), "unlocked"); }
             progress.finish_receipt(&store, "completed")?;
         }
         "lock" => {
@@ -2385,12 +2890,16 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             let session = held(root).ok_or_else(|| locked(root))?;
             let mut session = session.lock().expect("vault session");
             if session.closing || expired(&session) { return Err(locked(root)); }
+            let secret = session.secret.as_ref().ok_or_else(reauth_required)?;
             let mut keybag = session.keybag.clone();
-            if ask.action == "passphrase" { keybag.change_passphrase(&session.secret, new_passphrase(ask)?).map_err(key)?; }
-            else { recovery_secret = Some(keybag.replace_recovery(&session.secret).map_err(key)?.expose().to_owned()); }
+            if ask.action == "passphrase" { keybag.change_passphrase(secret, new_passphrase(ask)?).map_err(key)?; }
+            else { recovery_secret = Some(keybag.replace_recovery(secret).map_err(key)?.expose().to_owned()); }
             keybag.save(&root.join(KEYBAG_FILE)).map_err(key)?;
             session.keybag = keybag;
-            if session.timer.activity() { session.active_ms = super::now_ms(); }
+            if session.timer.activity() {
+                session.active_ms = super::now_ms();
+                sync_supervisor(root, &mut session, false);
+            }
         }
         "decrypt" => decrypt(api, root, progress, transition)?,
         "rotate" => {
@@ -3019,7 +3528,7 @@ fn decrypt(api: &Arc<Api>, root: &FsPath, progress: &mut Progress, transition: &
     let session = held(root).ok_or_else(|| locked(root))?;
     let (secret, info) = {
         let session = session.lock().expect("vault session");
-        (session.secret.duplicate(), session.keybag.info())
+        (session.secret.as_ref().ok_or_else(reauth_required)?.duplicate(), session.keybag.info())
     };
     if super::kept_identity(&published).as_ref().is_none_or(|(id, _)| id != &info.project_id) {
         return Err(error("vault_identity", "the unlocked project does not match its keybag"));
@@ -3054,7 +3563,7 @@ fn decrypt(api: &Arc<Api>, root: &FsPath, progress: &mut Progress, transition: &
         let source_view = project_mount::view_path(&runtime).map_err(provider)?;
         progress.phase("mounting");
         let mut source = secret.with_bytes(|bytes| engine.mount(&root.join(BACKING), &source_view, bytes,
-            MountOptions { idle_timeout: None, read_only: !cfg!(windows) })).map_err(mounting)?;
+            MountOptions { idle_timeout: None, read_only: !cfg!(windows), session: None })).map_err(mounting)?;
         progress.phase("validating");
         progress.begin_inventory();
         walk_tree(source.view(), None, FsPath::new(""), true, !cfg!(windows), progress)?;
@@ -3112,7 +3621,10 @@ fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret,
     no_nested(api, root)?;
     progress.phase("validating");
     let managed = managed_tree(&source)?;
-    let old_secret = held(root).map(|session| session.lock().expect("vault session").secret.duplicate());
+    let old_secret = match held(root) {
+        Some(session) => Some(session.lock().expect("vault session").secret.as_ref().ok_or_else(reauth_required)?.duplicate()),
+        None => None,
+    };
     if old_secret.is_none() && plain_generation_for_encrypt(root, &keybag.info().project_id)? != keybag.info().generation {
         return Err(error("vault_key", "the plaintext execution generation changed before encryption"));
     }
@@ -3160,7 +3672,7 @@ fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret,
         close(api, root, transition)?;
         let runtime = project_runtime(root)?;
         let view = project_mount::view_path(&runtime).map_err(provider)?;
-        let mounted = old.with_bytes(|bytes| engine.mount(&root.join(BACKING), &view, bytes, MountOptions { idle_timeout: None, read_only: !cfg!(windows) })).map_err(mounting)?;
+        let mounted = old.with_bytes(|bytes| engine.mount(&root.join(BACKING), &view, bytes, MountOptions { idle_timeout: None, read_only: !cfg!(windows), session: None })).map_err(mounting)?;
         let path = mounted.view().to_owned();
         source_mount = Some(mounted);
         source_runtime = Some(runtime);
@@ -3169,7 +3681,7 @@ fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret,
     let runtime = project_runtime(&staged)?;
     let view = project_mount::view_path(&runtime).map_err(provider)?;
     progress.phase("mounting");
-    let mut target = secret.with_bytes(|bytes| engine.mount(&staged.join(BACKING), &view, bytes, MountOptions { idle_timeout: None, read_only: false })).map_err(mounting)?;
+    let mut target = secret.with_bytes(|bytes| engine.mount(&staged.join(BACKING), &view, bytes, MountOptions { idle_timeout: None, read_only: false, session: None })).map_err(mounting)?;
     progress.phase("copying");
     walk_tree(&source, Some(target.view()), FsPath::new(""), managed, source_mount.is_some() && !cfg!(windows), progress)?;
     progress.phase("verifying");
@@ -3423,7 +3935,7 @@ pub(crate) fn open_payload(context: &str, value: &[u8]) -> Result<Option<Vec<u8>
     let root = current_root(&reference);
     let view = if let Some(session) = held(&root) {
         let mut session = session.lock().expect("vault session");
-        if session.secret.project_id() != reference.project_id { return Err(error("vault_journal", "private journal project mismatch")); }
+        if session.keybag.project_id() != reference.project_id { return Err(error("vault_journal", "private journal project mismatch")); }
         session.mount.reconcile().map_err(provider)?;
         if !session.mount.is_mounted().map_err(provider)? { return Err(locked(&root)); }
         session.mount.view().to_owned()
@@ -3470,6 +3982,7 @@ pub(super) async fn privacy(
             let mut session = session.lock().expect("vault session");
             if !session.closing && !expired(&session) && session.timer.activity() {
                 session.active_ms = super::now_ms();
+                sync_supervisor(&root, &mut session, false);
                 // The method alone: a request's path names its project, which a locked project leaves nowhere (cl-1031).
                 say(&root, "activity", || format!("its idle clock restarts on a {} request", request.method()));
             }

@@ -69,6 +69,8 @@ pub struct LocalStream {
     closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// How long a read waits before it answers `TimedOut`; 0: for ever.
     read_timeout_ms: std::sync::atomic::AtomicU32,
+    /// How long a write waits before it answers `TimedOut`; 0: for ever.
+    write_timeout_ms: std::sync::atomic::AtomicU32,
     /// The process on the other end, opened once ([`LocalStream::peer_process`]), and whether
     /// it was opened for duplication; shared by clones.
     peer: std::sync::Arc<std::sync::OnceLock<(OwnedHandle, bool)>>,
@@ -99,6 +101,7 @@ impl LocalStream {
             nonblocking: std::sync::atomic::AtomicBool::new(false),
             closed,
             read_timeout_ms: std::sync::atomic::AtomicU32::new(0),
+            write_timeout_ms: std::sync::atomic::AtomicU32::new(0),
             peer,
         })
     }
@@ -154,6 +157,24 @@ impl LocalStream {
             Some(dur) => dur.as_millis().clamp(1, (INFINITE - 1) as u128) as u32,
         };
         self.read_timeout_ms
+            .store(ms, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Sets the write timeout for this stream (`None` waits indefinitely; `Some(Duration::ZERO)`
+    /// returns `InvalidInput`, matching `UnixStream::set_write_timeout`).
+    pub fn set_write_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        let ms = match timeout {
+            None => 0,
+            Some(dur) if dur.is_zero() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cannot set a 0 duration timeout",
+                ));
+            }
+            Some(dur) => dur.as_millis().clamp(1, (INFINITE - 1) as u128) as u32,
+        };
+        self.write_timeout_ms
             .store(ms, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
@@ -280,10 +301,18 @@ impl LocalStream {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         let len = buf.len().min(u32::MAX as usize) as u32;
+        let waits = match self
+            .write_timeout_ms
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            _ if self.nonblocking() => Some(0),
+            0 => None,
+            ms => Some(ms),
+        };
         transfer(
             &self.pipe,
             &self.writing,
-            self.nonblocking().then_some(0),
+            waits,
             |overlapped| {
                 // SAFETY: as in read_into, with a readable buffer.
                 unsafe {
@@ -374,6 +403,20 @@ impl LocalListener {
             security,
             next: Mutex::new(Some(first)),
         })
+    }
+
+    /// Waits for the next dialer, retrying when a client connects and drops before
+    /// `ConnectNamedPipe`.
+    pub fn accept(&self) -> Result<LocalStream> {
+        loop {
+            match self.connect_one(None, INFINITE) {
+                Err(Error::Os { source, .. })
+                    if source.raw_os_error() == Some(ERROR_NO_DATA as i32) => {}
+                Ok(Some(stream)) => return Ok(stream),
+                Ok(None) => unreachable!("connect_one without a process handle never returns None"),
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// A dialer, or `None` once `process` has ended first: woken by the kernel, never a timer.
@@ -474,6 +517,34 @@ impl LocalListener {
         Ok(Some(
             LocalStream::new(pipe, Side::Server).map_err(Error::os("accept"))?,
         ))
+    }
+}
+
+/// Connects to a named pipe at `path`, retrying `ERROR_PIPE_BUSY` with a bounded wait.
+pub fn connect(path: &Path) -> Result<LocalStream> {
+    let name = pipe_name(&path.to_string_lossy());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
+    loop {
+        match dial_once(&name) {
+            Ok(pipe) => return LocalStream::new(pipe, Side::Client).map_err(Error::io("connect", path)),
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                let remaining = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis()
+                    .min(2000) as u32;
+                if remaining == 0 {
+                    return Err(Error::io("connect", path)(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for busy named pipe",
+                    )));
+                }
+                // SAFETY: a NUL-terminated pipe name.
+                if unsafe { WaitNamedPipeW(name.as_ptr(), remaining) } == 0 {
+                    return Err(Error::io("connect", path)(io::Error::last_os_error()));
+                }
+            }
+            Err(error) => return Err(Error::io("connect", path)(error)),
+        }
     }
 }
 
