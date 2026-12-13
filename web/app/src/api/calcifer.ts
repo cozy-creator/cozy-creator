@@ -2786,18 +2786,13 @@ provider?: string | null, datacenter?: string | null, nfs_drive?: boolean, };
 export type RentalPriceEstimate = { hours: number, download_gb: number, gpu_usd_micros: number, disk_usd_micros: number, download_usd_micros: number, total_usd_micros: number, };
 
 /**
- * A Python interpreter a product offers, as the Hub lists it: its version and ABI.
- */
-export type RentalPythonInterpreter = { version: string, abi: string, };
-
-/**
  * One product (a GPU card, or the CPU machine) with the widths buyable now.
  */
 export type RentalSku = { name: string, accelerator_model: string, base_worker_profile: string,
 /**
  * major.minor; empty for the CPU product.
  */
-compute_capability: string, cpu_arch?: string | null, memory_class?: string | null, vram_gb: number, python_provisionable_minors: Array<string>, python_interpreters: Array<RentalPythonInterpreter>,
+compute_capability: string, cpu_arch?: string | null, memory_class?: string | null, vram_gb: number,
 /**
  * The GPU counts buyable now, ascending.
  */

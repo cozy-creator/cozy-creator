@@ -20,6 +20,7 @@ default = []
 cuda = ["strassen/cuda", "face-detailer/cuda", "face-swap/cuda"]
 
 [dependencies]
+api = { workspace = true, features = ["hub"] }
 base64.workspace = true
 clap.workspace = true
 executor-api.workspace = true

@@ -89,7 +89,7 @@ pub type Result<T> = std::result::Result<T, EvalError>;
 pub use manifest::{
     BenchmarkSuite, ChangeKind, DpgQuestion, EvalItem, EvalLane, EvalTrack, ModelSpec,
     ReferenceAsset, default_benchmark_suite, default_model_catalog, primary_model_names,
-    verify_file_sha256,
+    resolve_hub_dataset, resolve_hub_dataset_with, verify_file_sha256, verify_suite_references,
 };
 pub use metrics::face_id::{
     FaceIdScore, FaceIdScorer, FaceIdStatus, MatchedFacePair, NativeFaceIdScorer,

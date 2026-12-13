@@ -24,7 +24,7 @@ echo "hub-routes: $(wc -l <<<"$called") routes \`api::hub\` calls, all in api/op
 # `api::hub`'s rental types read only fields the document's schema of the same name has (`Type=Schema` where the names
 # differ): a field the Hub never sends decodes as its default, silently. A struct-level rename or a flatten fails, unread.
 held='RentalRequest RentalFallback RentalDevelopment RentalQuote RentalPriceEstimate RentalSku RentalSkuWidth
-  RentalPythonInterpreter RentalListing Rental RentalFailure RentalBoot ReplannedBoot=RentalReplannedBoot
+  RentalListing Rental RentalFailure RentalBoot ReplannedBoot=RentalReplannedBoot
   RentalPull=RentalImagePull'
 # Sent by the Hub but missing from its document (rentalcatalog.Product.Warnings); refused once the document has it.
 undocumented='RentalQuote.warnings'

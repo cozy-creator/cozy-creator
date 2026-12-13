@@ -72,7 +72,7 @@ impl Default for Access {
 
 impl Access {
     /// Provider credentials as the environment holds them for each provider's host.
-    pub(crate) fn from_env() -> Access {
+    pub fn from_env() -> Access {
         let access = Access::default();
         let bearer = |base: &str| {
             crate::fetch::token::env_token(base).map_or_else(String::new, |t| format!("bearer {t}"))
@@ -85,10 +85,16 @@ impl Access {
     }
 }
 
-/// A parsed source: a Hugging Face repo path, a Civitai version, a plain URL or a local path.
+/// A parsed source: a Hugging Face repo or dataset path, a Civitai version, a plain URL or a local path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Spec {
     Hf {
+        org: String,
+        repo: String,
+        revision: String,
+        path: String,
+    },
+    HfDataset {
         org: String,
         repo: String,
         revision: String,
@@ -135,10 +141,51 @@ fn hex40(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Parses `hf://`, `civitai://`, a URL or a local path into a `Spec`.
+/// Splits `<revision_head>` + optional `<tail>` so Hugging Face refs with slashes
+/// (`refs/convert/parquet`, `refs/pr/1`, `refs/heads/main`) stay intact as the revision while any
+/// remaining segments become the repo-relative path.
+fn split_hf_revision_and_path(rev_head: &str, tail: &str) -> Result<(String, String)> {
+    if rev_head == "refs" {
+        let mut rest = tail.split('/').filter(|s| !s.is_empty());
+        let (Some(kind), Some(name)) = (rest.next(), rest.next()) else {
+            return not(format!("incomplete Hugging Face ref revision `refs/{tail}`"));
+        };
+        let path = rest.collect::<Vec<_>>().join("/");
+        return Ok((format!("refs/{kind}/{name}"), path));
+    }
+    Ok((rev_head.to_string(), tail.trim_matches('/').to_string()))
+}
+
+/// Parses `hf://`, `hf://datasets/`, `civitai://`, a URL or a local path into a `Spec`.
 pub fn parse(raw: &str) -> Result<Spec> {
     let raw = raw.trim();
     if let Some(rest) = raw.strip_prefix("hf://") {
+        if let Some(ds_rest) = rest.strip_prefix("datasets/") {
+            let mut parts = ds_rest.splitn(3, '/');
+            let (Some(org), Some(named)) = (parts.next(), parts.next()) else {
+                return not(format!("{raw}: hf://datasets/<org>/<repo>[@<revision>][/<path>]"));
+            };
+            let tail = parts.next().unwrap_or("");
+            let (repo, revision, path) = match named.split_once('@') {
+                Some((repo, rev_head)) => {
+                    if rev_head.is_empty() {
+                        return not(format!("{raw}: hf://datasets/<org>/<repo>[@<revision>][/<path>]"));
+                    }
+                    let (revision, path) = split_hf_revision_and_path(rev_head, tail)?;
+                    (repo, revision, path)
+                }
+                None => (named, "main".to_string(), tail.trim_matches('/').to_string()),
+            };
+            if org.is_empty() || repo.is_empty() || revision.is_empty() {
+                return not(format!("{raw}: hf://datasets/<org>/<repo>[@<revision>][/<path>]"));
+            }
+            return Ok(Spec::HfDataset {
+                org: org.into(),
+                repo: repo.into(),
+                revision,
+                path,
+            });
+        }
         let mut parts = rest.splitn(3, '/');
         let (Some(org), Some(named)) = (parts.next(), parts.next()) else {
             return not(format!("{raw}: hf://<org>/<repo>[@<revision>][/<path>]"));
@@ -177,13 +224,40 @@ pub fn parse(raw: &str) -> Result<Spec> {
         return Ok(Spec::Local(PathBuf::from(raw)));
     };
     let (host, rest) = rest.split_once('/').unwrap_or((rest, ""));
-    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let (without_frag, _) = rest.split_once('#').unwrap_or((rest, ""));
+    let (path, query) = without_frag.split_once('?').unwrap_or((without_frag, ""));
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     match host.to_ascii_lowercase().as_str() {
         "huggingface.co" | "hf.co" => match parts.as_slice() {
-            [org, repo] => parse(&format!("hf://{org}/{repo}")),
-            [org, repo, "tree" | "blob" | "resolve", revision, path @ ..] => {
-                parse(&format!("hf://{org}/{repo}@{revision}/{}", path.join("/")))
+            ["datasets", org, repo] => Ok(Spec::HfDataset {
+                org: (*org).into(),
+                repo: (*repo).into(),
+                revision: "main".into(),
+                path: String::new(),
+            }),
+            ["datasets", org, repo, "tree" | "blob" | "resolve", rev_head, tail @ ..] => {
+                let (revision, path) = split_hf_revision_and_path(rev_head, &tail.join("/"))?;
+                Ok(Spec::HfDataset {
+                    org: (*org).into(),
+                    repo: (*repo).into(),
+                    revision,
+                    path,
+                })
+            }
+            [org, repo] => Ok(Spec::Hf {
+                org: (*org).into(),
+                repo: (*repo).into(),
+                revision: "main".into(),
+                path: String::new(),
+            }),
+            [org, repo, "tree" | "blob" | "resolve", rev_head, tail @ ..] => {
+                let (revision, path) = split_hf_revision_and_path(rev_head, &tail.join("/"))?;
+                Ok(Spec::Hf {
+                    org: (*org).into(),
+                    repo: (*repo).into(),
+                    revision,
+                    path,
+                })
             }
             _ => not(format!(
                 "{}: a Hugging Face URL names a repository, a tree or a file",
@@ -544,6 +618,94 @@ fn list_in(spec: &Spec, access: &Scope<'_>) -> Result<Listing> {
                 exact,
                 members,
                 trigger,
+            })
+        }
+        Spec::HfDataset {
+            org,
+            repo,
+            revision,
+            path,
+        } => {
+            let base = access.base(Provider::Hf);
+            let url = format!(
+                "{base}/api/datasets/{}/{}/revision/{}",
+                url_segment(org),
+                url_segment(repo),
+                url_segment(revision)
+            );
+            let commit = if hex40(revision) {
+                revision.to_ascii_lowercase()
+            } else {
+                let (r, _): (Revision, _) = access.get_json(Provider::Hf, &url)?;
+                if !hex40(&r.sha) {
+                    return refuse(
+                        Code::MISSING_FIELD,
+                        format!("hf://datasets/{org}/{repo}@{revision} names no commit"),
+                    );
+                }
+                r.sha
+            };
+            let mut page = Some(format!(
+                "{base}/api/datasets/{}/{}/tree/{commit}?recursive=true",
+                url_segment(org),
+                url_segment(repo)
+            ));
+            let mut members = Vec::new();
+            while let Some(url) = page {
+                let (rows, next): (Vec<TreeRow>, _) = access.get_json(Provider::Hf, &url)?;
+                for row in rows.into_iter().filter(|r| r.kind == "file") {
+                    if let Some(lfs) = &row.lfs {
+                        if lfs.oid.bytes().all(|b| b == b'*') {
+                            return refuse(
+                                Code::CREDENTIAL_REQUIRED,
+                                format!("{}: gated: accept its terms on Hugging Face, and supply a token (HF_TOKEN, or `huggingface_token` in cozy's config, on the computer that sent it)", row.path),
+                            );
+                        }
+                    }
+                    members.push(Member {
+                        at: At::Remote {
+                            url: format!(
+                                "{base}/datasets/{}/{}/resolve/{commit}/{}",
+                                url_segment(org),
+                                url_segment(repo),
+                                url_path(&row.path)
+                            ),
+                            provider: Provider::Hf,
+                        },
+                        length: row.lfs.as_ref().map(|l| l.size).or(row.size),
+                        sha256: row.lfs.map(|l| l.oid),
+                        path: row.path,
+                    });
+                }
+                page = next;
+            }
+            let exact = !path.is_empty() && members.iter().any(|m| &m.path == path);
+            if exact {
+                members.retain(|m| &m.path == path);
+            } else if !path.is_empty() {
+                let prefix = format!("{path}/");
+                members.retain(|m| m.path.starts_with(&prefix));
+            }
+            if members.is_empty() {
+                return refuse(
+                    Code::MISSING_TENSOR,
+                    format!("hf://datasets/{org}/{repo}@{commit}/{path} holds no file"),
+                );
+            }
+            let pinned = format!(
+                "hf://datasets/{org}/{repo}@{commit}{}",
+                if path.is_empty() {
+                    String::new()
+                } else {
+                    format!("/{path}")
+                }
+            );
+            Ok(Listing {
+                pinned,
+                root: path.clone(),
+                exact,
+                members,
+                trigger: vec![],
             })
         }
         Spec::Civitai { version, file } => {
@@ -1032,6 +1194,102 @@ fn prefix(path: &Path, upto: u64, verify: bool, access: &Scope<'_>, landed: &mut
     }
 }
 
+/// Downloads `m` into `dest` while streaming SHA-256 computation over every byte.
+///
+/// Always returns `(sha256_hex, length_bytes)`. If `m.length` or `m.sha256` is known, verifies
+/// them strictly and removes `dest` on hash mismatch. For local members, streams `src` to compute
+/// its digest without copying.
+pub fn download_verified(
+    m: &Member,
+    dest: &Path,
+    access: &Access,
+    landed: &mut (dyn FnMut(u64) + Send),
+) -> Result<(String, u64)> {
+    let scope = Scope::new(access, None);
+    scope.check()?;
+    let (url, provider) = match &m.at {
+        At::Local(src) => {
+            use std::io::Read as _;
+            let io = |e| crate::err::classify_io(format!("read {}", src.display()), e);
+            let mut file = File::open(src).map_err(io)?;
+            let mut hash = crate::sha256::Sha256::new();
+            let mut buf = vec![0u8; 1 << 20];
+            let mut total = 0u64;
+            loop {
+                scope.check()?;
+                match file.read(&mut buf).map_err(io)? {
+                    0 => break,
+                    n => {
+                        hash.update(&buf[..n]);
+                        total += n as u64;
+                        landed(total);
+                    }
+                }
+            }
+            let got = crate::sha256::hex(&hash.finish());
+            if let Some(want) = &m.sha256 {
+                if &got != want {
+                    return refuse(
+                        Code::OBJECT_CORRUPT,
+                        format!("{}: sha256 {got}, expected {want}", m.path),
+                    );
+                }
+            }
+            return Ok((got, total));
+        }
+        At::Remote { url, provider } => (url, *provider),
+    };
+    use std::io::Seek as _;
+    let io = |e| crate::err::classify_io(format!("write {}", dest.display()), e);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(io)?;
+    }
+    let mut out = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(dest)
+        .map_err(io)?;
+    let mut hash = crate::sha256::Sha256::new();
+    let mut end = 0u64;
+    let mut paced = platform::durable::Paced::default();
+    scope.get(provider, url, None, &mut |at, frame| {
+        if at != end {
+            // Rewind file length AND cursor so an HTTP retry never leaves a sparse NUL hole.
+            out.set_len(at).map_err(io)?;
+            out.seek(std::io::SeekFrom::Start(at)).map_err(io)?;
+            hash = prefix(dest, at, true, &scope, landed)?;
+        }
+        out.write_all(frame).map_err(io)?;
+        paced.wrote(&out, at, frame.len() as u64);
+        hash.update(frame);
+        end = at + frame.len() as u64;
+        landed(end);
+        Ok(())
+    })?;
+    out.sync_all().map_err(io)?;
+    scope.check()?;
+    let len = std::fs::metadata(dest).map_err(io)?.len();
+    if m.length.is_some_and(|l| l != len) {
+        let _ = std::fs::remove_file(dest);
+        return refuse(
+            Code::LENGTH_MISMATCH,
+            format!("{}: {len} bytes, the provider states {:?}", m.path, m.length),
+        );
+    }
+    let got = crate::sha256::hex(&hash.finish());
+    if let Some(want) = &m.sha256 {
+        if &got != want {
+            let _ = std::fs::remove_file(dest);
+            return refuse(
+                Code::OBJECT_CORRUPT,
+                format!("{}: sha256 {got}, the provider states {want}", m.path),
+            );
+        }
+    }
+    Ok((got, len))
+}
+
 /// Bytes `from..to` of a remote member.
 pub(crate) fn read_range(m: &Member, from: u64, to: u64, access: &Access) -> Result<Vec<u8>> {
     let At::Remote { url, provider } = &m.at else {
@@ -1061,6 +1319,17 @@ fn url_path(path: &str) -> String {
     path.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// A single URL path segment (also percent-encoding `/` as `%2F` for revisions such as `refs/convert/parquet`).
+fn url_segment(segment: &str) -> String {
+    segment
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
             _ => format!("%{b:02X}"),
         })
         .collect()
@@ -1098,6 +1367,369 @@ mod selection_tests {
             assert_eq!(selected.len(), 5);
             assert!(!selected.iter().any(|m| m.path == "unrelated.safetensors"));
         }
+    }
+
+    #[test]
+    fn hf_dataset_spec_parsing_and_model_parsing_compatibility() {
+        // Model specs remain unchanged.
+        assert_eq!(
+            parse("hf://black-forest-labs/FLUX.1-dev").unwrap(),
+            Spec::Hf {
+                org: "black-forest-labs".into(),
+                repo: "FLUX.1-dev".into(),
+                revision: "main".into(),
+                path: "".into(),
+            }
+        );
+        assert_eq!(
+            parse("https://huggingface.co/black-forest-labs/FLUX.1-dev/tree/v1/vae").unwrap(),
+            Spec::Hf {
+                org: "black-forest-labs".into(),
+                repo: "FLUX.1-dev".into(),
+                revision: "v1".into(),
+                path: "vae".into(),
+            }
+        );
+
+        // Dataset hf:// specs.
+        assert_eq!(
+            parse("hf://datasets/cozy-creator/eval-bench").unwrap(),
+            Spec::HfDataset {
+                org: "cozy-creator".into(),
+                repo: "eval-bench".into(),
+                revision: "main".into(),
+                path: "".into(),
+            }
+        );
+        assert_eq!(
+            parse("hf://datasets/cozy-creator/eval-bench@v2.0/train/0001.png").unwrap(),
+            Spec::HfDataset {
+                org: "cozy-creator".into(),
+                repo: "eval-bench".into(),
+                revision: "v2.0".into(),
+                path: "train/0001.png".into(),
+            }
+        );
+        assert_eq!(
+            parse("hf://datasets/cozy-creator/eval-bench/images/").unwrap(),
+            Spec::HfDataset {
+                org: "cozy-creator".into(),
+                repo: "eval-bench".into(),
+                revision: "main".into(),
+                path: "images".into(),
+            }
+        );
+
+        // Dataset https://huggingface.co & hf.co specs.
+        assert_eq!(
+            parse("https://huggingface.co/datasets/shi-labs/DPG-Bench").unwrap(),
+            Spec::HfDataset {
+                org: "shi-labs".into(),
+                repo: "DPG-Bench".into(),
+                revision: "main".into(),
+                path: "".into(),
+            }
+        );
+        assert_eq!(
+            parse("https://huggingface.co/datasets/shi-labs/DPG-Bench/tree/main/prompts").unwrap(),
+            Spec::HfDataset {
+                org: "shi-labs".into(),
+                repo: "DPG-Bench".into(),
+                revision: "main".into(),
+                path: "prompts".into(),
+            }
+        );
+        assert_eq!(
+            parse("https://huggingface.co/datasets/shi-labs/DPG-Bench/blob/abc123/prompts/01.txt").unwrap(),
+            Spec::HfDataset {
+                org: "shi-labs".into(),
+                repo: "DPG-Bench".into(),
+                revision: "abc123".into(),
+                path: "prompts/01.txt".into(),
+            }
+        );
+        assert_eq!(
+            parse("https://hf.co/datasets/shi-labs/DPG-Bench/resolve/v1/manifest.json").unwrap(),
+            Spec::HfDataset {
+                org: "shi-labs".into(),
+                repo: "DPG-Bench".into(),
+                revision: "v1".into(),
+                path: "manifest.json".into(),
+            }
+        );
+
+        // Malformed dataset specs are refused.
+        assert!(parse("hf://datasets/only-org").is_err());
+        assert!(parse("hf://datasets//repo").is_err());
+        assert!(parse("hf://datasets/org/@main").is_err());
+        assert!(parse("hf://datasets/org/repo@").is_err());
+
+        // Regression (#4): org named `datasets` on huggingface.co parses as model Spec::Hf directly.
+        assert_eq!(
+            parse("https://huggingface.co/datasets/my-model").unwrap(),
+            Spec::Hf {
+                org: "datasets".into(),
+                repo: "my-model".into(),
+                revision: "main".into(),
+                path: "".into(),
+            }
+        );
+        assert_eq!(
+            parse("https://huggingface.co/datasets/my-model/tree/main/weights.safetensors").unwrap(),
+            Spec::Hf {
+                org: "datasets".into(),
+                repo: "my-model".into(),
+                revision: "main".into(),
+                path: "weights.safetensors".into(),
+            }
+        );
+
+        // Regression (#4): slash revisions (refs/convert/parquet, refs/pr/1) & URL fragments (#...).
+        assert_eq!(
+            parse("hf://datasets/acme/bench@refs/convert/parquet/default/train.parquet").unwrap(),
+            Spec::HfDataset {
+                org: "acme".into(),
+                repo: "bench".into(),
+                revision: "refs/convert/parquet".into(),
+                path: "default/train.parquet".into(),
+            }
+        );
+        assert_eq!(
+            parse("https://huggingface.co/datasets/acme/bench/tree/refs/pr/1/images#section").unwrap(),
+            Spec::HfDataset {
+                org: "acme".into(),
+                repo: "bench".into(),
+                revision: "refs/pr/1".into(),
+                path: "images".into(),
+            }
+        );
+        assert_eq!(
+            parse("https://huggingface.co/datasets/acme/bench#dataset-card").unwrap(),
+            Spec::HfDataset {
+                org: "acme".into(),
+                repo: "bench".into(),
+                revision: "main".into(),
+                path: "".into(),
+            }
+        );
+        assert_eq!(
+            parse("https://huggingface.co/datasets/acme/bench/blob/main/manifest.json?download=true#L1").unwrap(),
+            Spec::HfDataset {
+                org: "acme".into(),
+                repo: "bench".into(),
+                revision: "main".into(),
+                path: "manifest.json".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn hf_dataset_list_pagination_redirect_auth_stripping_and_sha_verify() {
+        use std::io::{BufRead as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let commit = "a".repeat(40);
+        let file1_bytes = b"hello dataset image bytes";
+        let file1_sha = crate::sha256::hex(&crate::sha256::digest(file1_bytes));
+        let file2_bytes = b"{\"suite_name\":\"demo\"}";
+        let file2_sha = crate::sha256::hex(&crate::sha256::digest(file2_bytes));
+
+        let hf_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hf_addr = hf_listener.local_addr().unwrap();
+        let cdn_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cdn_addr = cdn_listener.local_addr().unwrap();
+        let hf_origin = format!("http://{hf_addr}");
+        let cdn_origin = format!("http://{cdn_addr}");
+
+        // Register both mock origins as local for this test process.
+        crate::fetch::declare_local([hf_origin.as_str(), cdn_origin.as_str()]).unwrap();
+
+        let hf_auth_seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let cdn_auth_seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let hf_auth_seen_srv = Arc::clone(&hf_auth_seen);
+        let cdn_auth_seen_srv = Arc::clone(&cdn_auth_seen);
+
+        let commit_srv = commit.clone();
+        let file1_sha_srv = file1_sha.clone();
+        let hf_origin_srv = hf_origin.clone();
+        let cdn_origin_srv = cdn_origin.clone();
+
+        // Mock HF origin: serves revision (including slash-encoded refs%2Fconvert%2Fparquet),
+        // 2-page tree listing, resolve redirect to CDN, and a mid-stream truncated response that
+        // forces an HTTP retry (exercising #2 seek-after-set_len).
+        let hf_server = std::thread::spawn(move || {
+            let mut retry_served_partial = false;
+            for _ in 0..9 {
+                let (mut stream, _) = hf_listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut auth = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("authorization") {
+                            auth = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                hf_auth_seen_srv.lock().unwrap().push(auth);
+                let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                if path == "/api/datasets/acme/bench/revision/main"
+                    || path == "/api/datasets/acme/bench/revision/refs%2Fconvert%2Fparquet"
+                {
+                    let body = format!(r#"{{"sha":"{commit_srv}"}}"#);
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                } else if path == format!("/api/datasets/acme/bench/tree/{commit_srv}?recursive=true") {
+                    let body = format!(
+                        r#"[{{"type":"file","path":"images/0001.png","size":{},"lfs":{{"oid":"{file1_sha_srv}","size":{}}}}}]"#,
+                        file1_bytes.len(),
+                        file1_bytes.len()
+                    );
+                    let next = format!("{hf_origin_srv}/api/datasets/acme/bench/tree/{commit_srv}?recursive=true&cursor=2");
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nLink: <{next}>; rel=\"next\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                } else if path == format!("/api/datasets/acme/bench/tree/{commit_srv}?recursive=true&cursor=2") {
+                    let body = format!(
+                        r#"[{{"type":"file","path":"manifest.json","size":{}}}]"#,
+                        file2_bytes.len()
+                    );
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                } else if path == format!("/datasets/acme/bench/resolve/{commit_srv}/images/0001.png") {
+                    write!(
+                        stream,
+                        "HTTP/1.1 302 Found\r\nLocation: {cdn_origin_srv}/lfs/0001.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                } else if path == format!("/datasets/acme/bench/resolve/{commit_srv}/manifest.json") {
+                    if !retry_served_partial {
+                        // First attempt sends truncated body (missing remaining bytes) -> triggers retry from offset 0!
+                        retry_served_partial = true;
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            file2_bytes.len()
+                        )
+                        .unwrap();
+                        stream.write_all(&file2_bytes[..5]).unwrap();
+                    } else {
+                        // Second attempt sends full body from byte 0 (no Range resume), verifying no NUL hole!
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            file2_bytes.len()
+                        )
+                        .unwrap();
+                        stream.write_all(file2_bytes).unwrap();
+                    }
+                } else {
+                    panic!("unexpected HF request path: {path}");
+                }
+            }
+        });
+
+        // Mock CDN origin: serves redirected LFS blob and records whether Authorization leaked.
+        let cdn_server = std::thread::spawn(move || {
+            let (mut stream, _) = cdn_listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let mut auth = None;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("authorization") {
+                        auth = Some(v.trim().to_string());
+                    }
+                }
+            }
+            cdn_auth_seen_srv.lock().unwrap().push(auth);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                file1_bytes.len()
+            )
+            .unwrap();
+            stream.write_all(file1_bytes).unwrap();
+        });
+
+        let access = Access {
+            huggingface: hf_origin,
+            huggingface_token: "bearer hf_secret_token".into(),
+            ..Default::default()
+        };
+        let spec = parse("hf://datasets/acme/bench").unwrap();
+        let listing = list(&spec, &access).unwrap();
+        assert_eq!(listing.pinned, format!("hf://datasets/acme/bench@{commit}"));
+        assert_eq!(listing.members.len(), 2);
+        assert_eq!(listing.members[0].path, "images/0001.png");
+        assert_eq!(listing.members[0].sha256.as_deref(), Some(file1_sha.as_str()));
+        assert_eq!(listing.members[1].path, "manifest.json");
+        assert_eq!(listing.members[1].sha256, None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (got_sha1, got_len1) = download_verified(
+            &listing.members[0],
+            &dir.path().join("0001.png"),
+            &access,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(got_sha1, file1_sha);
+        assert_eq!(got_len1, file1_bytes.len() as u64);
+
+        let manifest_dest = dir.path().join("manifest.json");
+        let (got_sha2, got_len2) = download_verified(
+            &listing.members[1],
+            &manifest_dest,
+            &access,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(got_sha2, file2_sha);
+        assert_eq!(got_len2, file2_bytes.len() as u64);
+        // Verify exact on-disk bytes after mid-stream retry (no sparse NUL holes).
+        assert_eq!(std::fs::read(&manifest_dest).unwrap(), file2_bytes);
+
+        // Regression (#3 & #4): single-file spec with slash-containing revision (`refs/convert/parquet`)
+        // encodes `%2F` on the revision endpoint and retains ONLY the exact matching file.
+        let single_spec = parse("hf://datasets/acme/bench@refs/convert/parquet/manifest.json").unwrap();
+        let single_listing = list(&single_spec, &access).unwrap();
+        assert!(single_listing.exact);
+        assert_eq!(single_listing.members.len(), 1);
+        assert_eq!(single_listing.members[0].path, "manifest.json");
+
+        hf_server.join().unwrap();
+        cdn_server.join().unwrap();
+
+        // HF origin received the bearer token on every request.
+        let hf_seen = hf_auth_seen.lock().unwrap();
+        assert_eq!(hf_seen.len(), 9);
+        assert!(hf_seen.iter().all(|h| h.as_deref() == Some("Bearer hf_secret_token")));
+        // Redirected CDN origin NEVER received the HF bearer token.
+        let cdn_seen = cdn_auth_seen.lock().unwrap();
+        assert_eq!(cdn_seen.as_slice(), &[None]);
     }
 }
 

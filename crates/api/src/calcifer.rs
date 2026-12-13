@@ -2425,22 +2425,9 @@ pub struct RentalSku {
     pub memory_class: Option<String>,
     #[serde(default)]
     pub vram_gb: i64,
-    #[serde(default, deserialize_with = "null_is_empty")]
-    pub python_provisionable_minors: Vec<String>,
-    #[serde(default, deserialize_with = "null_is_empty")]
-    pub python_interpreters: Vec<RentalPythonInterpreter>,
     /// The GPU counts buyable now, ascending.
     #[serde(default, deserialize_with = "null_is_empty")]
     pub widths: Vec<RentalSkuWidth>,
-}
-
-/// A Python interpreter a product offers, as the Hub lists it: its version and ABI.
-#[derive(Debug, Default, Deserialize, Serialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[serde(default)]
-pub struct RentalPythonInterpreter {
-    pub version: String,
-    pub abi: String,
 }
 
 /// One GPU count of a product and its one price an hour, the machine with its disk and traffic.

@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -527,6 +527,146 @@ pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<String> {
         )));
     }
     Ok(actual)
+}
+
+/// Verify every reference path and `ReferenceAsset.sha256` declared in `suite` against the
+/// materialized files under `datasets_dir`.
+///
+/// Always rejects absolute paths, `..` traversals, backslashes, and unsafe segments on EVERY item
+/// (regardless of whether `sha256` is `Some` or `None`) so untrusted dataset manifests cannot
+/// trigger arbitrary local file reads. When `sha256` is present, also verifies exact file presence
+/// and digest match.
+pub fn verify_suite_references(suite: &BenchmarkSuite, datasets_dir: &Path) -> Result<usize> {
+    verify_suite_references_inner(suite, datasets_dir, false)
+}
+
+fn verify_suite_references_inner(
+    suite: &BenchmarkSuite,
+    datasets_dir: &Path,
+    allow_absolute_paths: bool,
+) -> Result<usize> {
+    let mut verified = 0usize;
+    for item in &suite.items {
+        // Validate every declared path field (`reference.path` and legacy `input_image`) even when
+        // `sha256` is `None`.
+        for raw_path in [
+            item.reference.as_ref().and_then(|r| r.path.as_deref()),
+            item.input_image.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if allow_absolute_paths && Path::new(raw_path).is_absolute() {
+                continue;
+            }
+            api::hub::datasets::validate_dataset_path(raw_path).map_err(|e| {
+                EvalError::Manifest(format!("item `{}` has unsafe reference path: {e}", item.id))
+            })?;
+        }
+
+        let Some(expected_sha) = item.reference_sha256() else {
+            continue;
+        };
+        let Some(rel_path) = item.reference_path() else {
+            return Err(EvalError::Manifest(format!(
+                "item `{}` declares reference.sha256 without a reference path",
+                item.id
+            )));
+        };
+        let full_path = if allow_absolute_paths && Path::new(rel_path).is_absolute() {
+            PathBuf::from(rel_path)
+        } else {
+            let mut joined = datasets_dir.to_path_buf();
+            for seg in rel_path.split('/') {
+                joined.push(seg);
+            }
+            joined
+        };
+        if !full_path.is_file() {
+            return Err(EvalError::Manifest(format!(
+                "item `{}` reference asset missing at {}",
+                item.id,
+                full_path.display()
+            )));
+        }
+        verify_file_sha256(&full_path, expected_sha)?;
+        verified += 1;
+    }
+    Ok(verified)
+}
+
+/// Pulls and materializes a TensorHub dataset (`<org>/<name>[@<release|sha256:...>]`) into
+/// `<cache>/datasets/<org>/<name>/<snapshot>`, loads `manifest.json` (or `manifest_override` if
+/// supplied, falling back to `default_benchmark_suite()`), and verifies all reference paths and
+/// `ReferenceAsset.sha256` digests against the materialized files.
+pub async fn resolve_hub_dataset_with(
+    client: &api::hub::Client,
+    cas: &api::hub::datasets::LocalDatasetCas,
+    spec: &str,
+    manifest_override: Option<&Path>,
+) -> Result<(BenchmarkSuite, PathBuf, api::hub::datasets::PullResult)> {
+    let dataset_ref = api::hub::datasets::DatasetRef::parse(spec).map_err(|e| {
+        EvalError::Config(format!("invalid --dataset `{spec}`: {e}"))
+    })?;
+    let pulled = api::hub::datasets::pull_dataset(
+        client,
+        cas,
+        &dataset_ref,
+        None,
+        &api::hub::datasets::PullOptions::default(),
+    )
+    .await
+    .map_err(|e| EvalError::Manifest(format!("failed to pull dataset `{spec}`: {e}")))?;
+
+    let mat_dir = pulled.materialized_dir.clone();
+    let (suite, allow_absolute_paths) = match manifest_override {
+        Some(path) => (BenchmarkSuite::load_from_path(path)?, true),
+        None => {
+            let bundled = mat_dir.join("manifest.json");
+            if bundled.is_file() {
+                (BenchmarkSuite::load_from_path(&bundled)?, false)
+            } else {
+                (default_benchmark_suite(), false)
+            }
+        }
+    };
+    verify_suite_references_inner(&suite, &mat_dir, allow_absolute_paths)?;
+    Ok((suite, mat_dir, pulled))
+}
+
+/// Synchronous CLI entrypoint wrapping [`resolve_hub_dataset_with`] using Cozy's loaded Hub
+/// configuration, credentials (anonymous fallback for public datasets), and default local CAS.
+pub fn resolve_hub_dataset(
+    spec: &str,
+    manifest_override: Option<&Path>,
+) -> Result<(BenchmarkSuite, PathBuf, api::hub::datasets::PullResult)> {
+    let loaded = api::config::load()
+        .map_err(|e| EvalError::Config(format!("failed to load cozy config: {e}")))?;
+    loaded
+        .config
+        .declare_local()
+        .map_err(|e| EvalError::Config(format!("failed to declare local origins: {e}")))?;
+    let hub = &loaded.config.hub_url;
+    let http = api::hub::http(None)
+        .map_err(|e| EvalError::Config(format!("failed to initialize Hub HTTP client: {e}")))?;
+    let bulk_http = api::hub::bulk_http(None)
+        .map_err(|e| EvalError::Config(format!("failed to initialize Hub bulk HTTP client: {e}")))?;
+    let client = match api::hub::Client::signed_in(hub, &loaded.home, http.clone(), || {
+        loaded.config.login(hub)
+    }) {
+        Ok(signed) => signed,
+        Err(_) => api::hub::Client::connect(hub, http, api::hub::Credential::Anonymous),
+    }
+    .with_bulk_http(bulk_http);
+    let cas = api::hub::datasets::LocalDatasetCas::default_cache();
+    let rt = tokio::runtime::Runtime::new()
+        .map_err(|e| EvalError::Config(format!("failed to create async runtime: {e}")))?;
+    rt.block_on(resolve_hub_dataset_with(
+        &client,
+        &cas,
+        spec,
+        manifest_override,
+    ))
 }
 
 /// Canonical catalog of all 11 primary Cozy image models plus fast/base variant aliases.
