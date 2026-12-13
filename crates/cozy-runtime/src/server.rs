@@ -829,9 +829,9 @@ impl LlmSidecarVramDonor {
             .and_then(LlmMemorySnapshot::authoritative_vram_bytes)
     }
 
-    fn holdings_with_probe(&self, probe: impl Fn(u32) -> Option<u64>) -> (u64, u64) {
+    fn active_or_shared_pid(&self) -> (u32, bool) {
         let active_pid = self.child_pid.load(Ordering::Acquire);
-        let (pid, detached_shared) = if active_pid != 0 {
+        if active_pid != 0 {
             (active_pid, false)
         } else {
             let shared_pid = self
@@ -841,11 +841,49 @@ impl LlmSidecarVramDonor {
                 .as_ref()
                 .map_or(0, |(_, pid)| *pid);
             (shared_pid, shared_pid != 0)
-        };
+        }
+    }
+
+    fn should_short_circuit_reclaim_with_probe(
+        &self,
+        wanted_bytes: u64,
+        probe: impl Fn(u32) -> Option<u64>,
+    ) -> bool {
+        if wanted_bytes == 0 || self.in_flight.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        if self.rpc_vram_bytes() == Some(0) {
+            let (pid, _) = self.active_or_shared_pid();
+            if pid != 0 {
+                // Only short-circuit when NVML confirms `None` (container PID namespace) or
+                // `<= SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES` (1.5 GiB warm CUDA context). If a sibling
+                // process reloaded > 1.5 GiB into the shared daemon, fall through to reclaim!
+                return probe(pid)
+                    .is_none_or(|bytes| bytes <= crate::llm_client::SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn holdings_with_probe(&self, probe: impl Fn(u32) -> Option<u64>) -> (u64, u64) {
+        let (pid, detached_shared) = self.active_or_shared_pid();
         if pid == 0 {
             return (0, 0);
         }
-        let held = match probe(pid) {
+        let rpc_zero = self.rpc_vram_bytes() == Some(0);
+        let probed = probe(pid);
+        // When our cached RPC snapshot already reports 0 live model VRAM (after `Map(Level::Ram)`),
+        // short-circuit to `(0, 0)` ONLY if NVML also shows `None` or `<= 1.5 GiB` warm CUDA
+        // context residual; if a sibling process reloaded > 1.5 GiB into the shared daemon,
+        // surface NVML's live bytes so varena can reclaim it!
+        if rpc_zero
+            && probed
+                .is_none_or(|bytes| bytes <= crate::llm_client::SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES)
+        {
+            return (0, 0);
+        }
+        let held = match probed {
             Some(bytes) => bytes,
             None if detached_shared => {
                 // On Unix, check if the detached shared daemon socket is gone (exited on idle
@@ -887,7 +925,9 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
     }
 
     fn reclaim(&self, wanted_bytes: u64) -> u64 {
-        if wanted_bytes == 0 || self.in_flight.load(Ordering::Acquire) > 0 {
+        if self.should_short_circuit_reclaim_with_probe(wanted_bytes, |pid| {
+            varena::nvml_process_used_bytes(self.device, pid)
+        }) {
             return 0;
         }
         let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -1068,15 +1108,28 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
         let pid = client.daemon_pid().unwrap_or(0);
         let is_shared = client.is_shared_daemon();
         let endpoint_opt = client.endpoint_path().map(Path::to_path_buf);
-        let before_rpc = client
-            .last_memory_snapshot()
-            .and_then(LlmMemorySnapshot::authoritative_vram_bytes)
-            .or_else(|| self.rpc_vram_bytes());
         let before_nvml = if pid != 0 {
             varena::nvml_process_used_bytes(self.device, pid)
         } else {
             None
         };
+        let mut before_rpc = client
+            .last_memory_snapshot()
+            .and_then(LlmMemorySnapshot::authoritative_vram_bytes)
+            .or_else(|| self.rpc_vram_bytes());
+        if before_rpc == Some(0) {
+            if before_nvml.is_none_or(|b| b <= SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES) {
+                let mut restore = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                if self.in_flight.load(Ordering::Acquire) == 0 && restore.is_none() {
+                    self.child_pid.store(pid, Ordering::Release);
+                    *restore = Some(client);
+                }
+                return 0;
+            }
+            // A sibling process reloaded > 1.5 GiB into the shared daemon since our cached snapshot;
+            // discard the stale 0 B RPC baseline so `freed` accounts from NVML / free-VRAM delta.
+            before_rpc = None;
+        }
         let free_before = varena::device_free_bytes(self.device);
         let before_bytes = if let Some(rpc_b) = before_rpc {
             rpc_b
@@ -18760,5 +18813,62 @@ mod tests {
                 Err(InvokeError::Io(e)) => panic!("bound orb360 lora io error: {e}"),
             };
         assert!(extracted.is_file());
+    }
+
+    #[test]
+    fn llm_sidecar_vram_donor_short_circuits_holdings_and_reclaim_at_zero_rpc_vram() {
+        use crate::llm_client::LlmMemorySnapshot;
+
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+
+        let cache = SharedLlmClientCache::new();
+        cache.child_pid.store(4242, Ordering::Release);
+        let donor = make_llm_vram_donor(&cache, 0);
+
+        // 1. Unknown RPC snapshot (None): falls through to NVML probe and allows reclaim.
+        assert_eq!(donor.holdings_with_probe(|_| Some(300 * MIB)), (300 * MIB, 300 * MIB));
+        assert!(!donor.should_short_circuit_reclaim_with_probe(GIB, |_| Some(300 * MIB)));
+
+        // 2. Authoritative RPC snapshot reports 0 live VRAM (after Map(Level::Ram)):
+        //    When NVML confirms None or <= 1.5 GiB residual (warm ~300 MiB CUDA context),
+        //    MUST short-circuit BOTH `holdings_with_probe` and `reclaim` (0 wasted IPCs!).
+        donor.record_rpc_snapshot(Some(LlmMemorySnapshot {
+            vram_live_bytes: Some(0),
+            loaded_constructions: 0,
+            resident_weight_bytes: 0,
+            ..LlmMemorySnapshot::default()
+        }));
+        assert_eq!(donor.rpc_vram_bytes(), Some(0));
+        assert_eq!(donor.holdings_with_probe(|_| Some(300 * MIB)), (0, 0));
+        assert_eq!(donor.holdings_with_probe(|_| None), (0, 0));
+        assert!(
+            donor.should_short_circuit_reclaim_with_probe(4 * GIB, |_| Some(300 * MIB)),
+            "reclaim must short-circuit when rpc_vram_bytes == Some(0) and NVML <= 1.5 GiB"
+        );
+        assert!(
+            donor.should_short_circuit_reclaim_with_probe(4 * GIB, |_| None),
+            "reclaim must short-circuit when rpc_vram_bytes == Some(0) and NVML is unavailable"
+        );
+
+        // 3. Cross-process sibling reload: cached RPC snapshot is still Some(0), but NVML shows
+        //    16 GiB (> 1.5 GiB SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES) loaded by a sibling process!
+        //    MUST NOT short-circuit — must expose holdings and fall through to reclaim!
+        assert_eq!(donor.holdings_with_probe(|_| Some(16 * GIB)), (16 * GIB, 16 * GIB));
+        assert!(
+            !donor.should_short_circuit_reclaim_with_probe(4 * GIB, |_| Some(16 * GIB)),
+            "reclaim must fall through when NVML detects > 1.5 GiB cross-process sibling reload"
+        );
+
+        // 4. Once weights reload onto GPU locally, authoritative RPC snapshot is > 0 -> donor resumes normally.
+        donor.record_rpc_snapshot(Some(LlmMemorySnapshot {
+            vram_live_bytes: Some(12 * GIB),
+            loaded_constructions: 1,
+            resident_weight_bytes: 12 * GIB,
+            ..LlmMemorySnapshot::default()
+        }));
+        assert_eq!(donor.rpc_vram_bytes(), Some(12 * GIB));
+        assert_eq!(donor.holdings_with_probe(|_| Some(12 * GIB)), (12 * GIB, 12 * GIB));
+        assert!(!donor.should_short_circuit_reclaim_with_probe(4 * GIB, |_| Some(12 * GIB)));
     }
 }

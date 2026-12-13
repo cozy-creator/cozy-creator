@@ -1739,6 +1739,30 @@ impl Engine {
         0
     }
 
+    /// Resident VMM weight bytes on this engine that do NOT yet have a cached pinned host slab
+    /// (i.e. bytes requiring new pinned host-RAM allocation during D2H capture on
+    /// [`Self::reclaim_own_vmm_weights`]). Returns `0` when all resident regions already hold
+    /// pinned host backing (e.g. Invoke #2+ after D2H capture) or on CPU / Metal.
+    pub fn unpinned_vmm_weight_vram_bytes(&self) -> u64 {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            let map = cuda
+                .weight_regions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            return map
+                .values()
+                .map(|bound| match bound.varena_region() {
+                    Some(region) if region.is_resident().unwrap_or(false) => {
+                        bound.needs_pinned_host_capture().unwrap_or(0) as u64
+                    }
+                    _ => 0,
+                })
+                .fold(0u64, u64::saturating_add);
+        }
+        0
+    }
+
     /// Release ephemeral GPU scratch buffers via [`Self::release_ephemeral_buffers`] and return
     /// the exact ephemeral bytes freed.
     pub fn release_ephemeral_buffers_reporting(&self) -> u64 {

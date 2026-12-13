@@ -766,6 +766,16 @@ pub(crate) fn build_fibo2_warm_key(
     )
 }
 
+/// Release ephemeral GPU scratch buffers and demote resident VMM weight pages to host RAM for a
+/// warm Fibo-2 runner (used by Tier-2 idle sibling eviction and `Map(Level::Ram)`), while
+/// preserving the pipeline's captured `StepGraph` cache across stable-VA VMM demotions (no
+/// `clear_graph_cache()`).
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+pub(crate) fn release_fibo2_gpu_ephemera(engine: &strassen::engine::Engine) -> usize {
+    engine.release_ephemeral_buffers();
+    engine.reclaim_own_vmm_weights()
+}
+
 /// Resident GPU runner for `ModelFamily::Fibo2` cached across warm invokes on `LoadedConstruction`.
 ///
 /// Field declaration order is safety-critical: `pipeline` (which owns the cached `StepGraph`,
@@ -780,9 +790,7 @@ pub(crate) struct WarmFibo2Runner {
 #[cfg(feature = "cuda")]
 impl WarmFibo2Runner {
     pub(crate) fn release_gpu_ephemera(&mut self) {
-        self.pipeline.clear_graph_cache();
-        self.engine.release_ephemeral_buffers();
-        self.engine.reclaim_own_vmm_weights();
+        let _ = release_fibo2_gpu_ephemera(&self.engine);
     }
 
     pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
@@ -1362,5 +1370,47 @@ mod tests {
             "upsampler_llm_config must not inherit text_encoder weights_fingerprint"
         );
         assert_eq!(up_cfg.construction, "fibo2-upsampler");
+    }
+
+    #[test]
+    fn fibo2_tier1_release_gpu_ephemera_clears_scratch_without_evicting_graph_cache() {
+        let engine = Engine::cpu(SmArch::Sm90);
+        let dit_cfg = Fibo2Config {
+            variant: Fibo2Variant::Custom,
+            in_channels: 4,
+            patch_size: 2,
+            dim: 32,
+            n_layers: 6,
+            n_refiner_layers: 2,
+            n_heads: 2,
+            norm_eps: 1e-5,
+            cap_feat_dim: 24,
+            ffn_hidden_dim: 64,
+            adaln_embed_dim: 16,
+            timestep_mid_dim: 32,
+            injection_layer_ids: vec![1, 2, 3, 4, 5],
+            perceiver_num_layers: 2,
+            min_num_gist_tokens: 4,
+            max_num_gist_tokens: 8,
+            gist_step: 2,
+            gist_min_text_len: 4,
+            gist_max_text_len: 16,
+            rope_theta: 256.0,
+            t_scale: 1000.0,
+            axes_dims: [4, 6, 6],
+            axes_lens: [64, 32, 32],
+        };
+        let dit_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 7);
+        let transformer = BriaFibo2Transformer2DModel::load(&dit_cfg, &dit_loader).unwrap();
+        let pipe = Fibo2Pipeline::new(Arc::clone(&engine), transformer);
+
+        // Demoting a warm Fibo-2 runner on Tier-2 sibling eviction / Map(Level::Ram) releases
+        // engine scratch buffers and reclaims VMM weight pages while keeping the pipeline's
+        // stable-VA StepGraph cache intact (no `clear_graph_cache()`).
+        let before_graphs = pipe.cached_graph_count();
+        let reclaimed = release_fibo2_gpu_ephemera(&engine);
+        assert_eq!(reclaimed, 0, "CPU engine has 0 VMM weight bytes to reclaim");
+        assert_eq!(engine.ephemeral_vram_bytes(), 0);
+        assert_eq!(pipe.cached_graph_count(), before_graphs);
     }
 }

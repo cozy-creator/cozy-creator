@@ -219,24 +219,80 @@ impl HiDreamO1RequestExtras {
             }
         }
 
-        // 2. Fallback: structured `prompt.references` or `images` / `references` / `image`.
+        // 2. Fallback: structured `prompt.references` (array OR map shaped, matching `media_io.rs`)
+        // or `images` / `references` / `image`.
         if pictures.is_empty()
             && let Some(p_obj) = obj.get("prompt").and_then(Value::as_object)
             && let Some(refs_val) = p_obj.get("references").filter(|v| !v.is_null())
         {
+            let has_image_locator = |m: &serde_json::Map<String, Value>| -> bool {
+                [
+                    "path",
+                    "asset_ref",
+                    "sha256",
+                    "digest",
+                    "rgb_base64",
+                    "rgba_base64",
+                    "base64",
+                    "image_base64",
+                    "data_uri",
+                    "url",
+                ]
+                .iter()
+                .any(|k| m.get(*k).is_some_and(|v| !v.is_null()))
+            };
+
+            let resolve_ref_source = |item: &Value,
+                                      item_obj: &serde_json::Map<String, Value>,
+                                      file_placeholder: &str,
+                                      image_placeholder: &str|
+             -> std::result::Result<ImageInputSource, String> {
+                if let Some(file_val) = item_obj.get("file").filter(|v| !v.is_null()) {
+                    ImageInputSource::from_json(file_val, inputs_map, file_placeholder)
+                } else if let Some(img_val) = item_obj.get("image").filter(|v| !v.is_null()) {
+                    ImageInputSource::from_json(img_val, inputs_map, image_placeholder)
+                } else if let Some(mapped) = inputs_map.get(file_placeholder) {
+                    Ok(ImageInputSource::Path(mapped.clone()))
+                } else if let Some(mapped) = inputs_map.get(image_placeholder) {
+                    Ok(ImageInputSource::Path(mapped.clone()))
+                } else if has_image_locator(item_obj) {
+                    ImageInputSource::from_json(item, inputs_map, file_placeholder)
+                } else {
+                    Ok(ImageInputSource::Path(PathBuf::from(file_placeholder)))
+                }
+            };
+
             if let Some(arr) = refs_val.as_array() {
                 for (i, item) in arr.iter().enumerate() {
+                    let file_placeholder = format!("prompt.references.{i}.file");
+                    let image_placeholder = format!("prompt.references.{i}.image");
+                    if let Some(s) = item.as_str() {
+                        if !s.trim().is_empty() {
+                            let source = ImageInputSource::from_json(
+                                item,
+                                inputs_map,
+                                &file_placeholder,
+                            )?;
+                            pictures.push(HiDreamO1PictureInput {
+                                source,
+                                name: String::new(),
+                                box_norm: None,
+                            });
+                        }
+                        continue;
+                    }
                     let Some(item_obj) = item.as_object() else {
                         continue;
                     };
                     if let Some(ty) = item_obj.get("type").and_then(Value::as_str)
-                        && ty != "image"
+                        && !ty.eq_ignore_ascii_case("image")
                     {
                         continue;
                     }
                     let name = item_obj
                         .get("key")
                         .or_else(|| item_obj.get("name"))
+                        .or_else(|| item_obj.get("id"))
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned();
@@ -244,21 +300,68 @@ impl HiDreamO1RequestExtras {
                         Some(bv) => parse_box_norm(bv, &format!("prompt.references.{i}.box"))?,
                         None => None,
                     };
-                    let placeholder_key = format!("prompt.references.{i}.file");
-                    let source = if let Some(file_val) =
-                        item_obj.get("file").filter(|v| !v.is_null())
-                    {
-                        ImageInputSource::from_json(file_val, inputs_map, &placeholder_key)?
-                    } else if let Some(mapped) = inputs_map.get(&placeholder_key) {
-                        ImageInputSource::Path(mapped.clone())
-                    } else {
-                        ImageInputSource::Path(PathBuf::from(placeholder_key))
-                    };
+                    let source = resolve_ref_source(
+                        item,
+                        item_obj,
+                        &file_placeholder,
+                        &image_placeholder,
+                    )?;
                     pictures.push(HiDreamO1PictureInput {
                         source,
                         name,
                         box_norm,
                     });
+                }
+            } else if let Some(refs_obj) = refs_val.as_object() {
+                let mut keys: Vec<&String> = refs_obj.keys().collect();
+                keys.sort();
+                for key in keys {
+                    let item = &refs_obj[key];
+                    if item.is_null() {
+                        continue;
+                    }
+                    let file_placeholder = format!("prompt.references.{key}.file");
+                    let image_placeholder = format!("prompt.references.{key}.image");
+                    if let Some(item_obj) = item.as_object() {
+                        if let Some(ty) = item_obj.get("type").and_then(Value::as_str)
+                            && !ty.eq_ignore_ascii_case("image")
+                        {
+                            continue;
+                        }
+                        let name = item_obj
+                            .get("key")
+                            .or_else(|| item_obj.get("name"))
+                            .or_else(|| item_obj.get("id"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(key.as_str())
+                            .to_owned();
+                        let box_norm = match item_obj.get("box") {
+                            Some(bv) => {
+                                parse_box_norm(bv, &format!("prompt.references.{key}.box"))?
+                            }
+                            None => None,
+                        };
+                        let source = resolve_ref_source(
+                            item,
+                            item_obj,
+                            &file_placeholder,
+                            &image_placeholder,
+                        )?;
+                        pictures.push(HiDreamO1PictureInput {
+                            source,
+                            name,
+                            box_norm,
+                        });
+                    } else {
+                        let source =
+                            ImageInputSource::from_json(item, inputs_map, &file_placeholder)?;
+                        pictures.push(HiDreamO1PictureInput {
+                            source,
+                            name: key.clone(),
+                            box_norm: None,
+                        });
+                    }
                 }
             }
         }
@@ -364,6 +467,19 @@ impl HiDreamO1RequestExtras {
     pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
         for pic in &mut self.pictures {
             pic.source.resolve_inputs(inputs_map);
+            // Two-phase `PrepareRequest` -> `Invoke` fallback: when `from_payload` recorded the
+            // default `prompt.references.<key>.file` placeholder with an empty `inputs_map`, also
+            // resolve `prompt.references.<key>.image` if the caller staged the input under `.image`.
+            if let ImageInputSource::Path(ref p) = pic.source
+                && let Some(raw) = p.to_str()
+                && let Some(prefix) = raw.strip_suffix(".file")
+                && prefix.starts_with("prompt.references.")
+            {
+                let alt_key = format!("{prefix}.image");
+                if let Some(mapped) = inputs_map.get(&alt_key) {
+                    pic.source = ImageInputSource::Path(mapped.clone());
+                }
+            }
         }
     }
 
@@ -777,5 +893,95 @@ mod tests {
         assert_eq!(imgs.len(), 1);
         assert_eq!((imgs[0].width, imgs[0].height), (16, 16));
         assert!(imgs[0].png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn prompt_references_supports_map_shaped_and_array_shaped_inputs() {
+        // 1. Map-shaped `prompt.references` (sorted deterministically by key, supporting both
+        //    `file` and `image`, `key`/`name`/`id`, `box`, `inputs_map` resolution, and skipping non-image).
+        let mut inputs = BTreeMap::new();
+        inputs.insert(
+            "prompt.references.subject.file".to_owned(),
+            PathBuf::from("/spool/subject.png"),
+        );
+        inputs.insert(
+            "prompt.references.bg.image".to_owned(),
+            PathBuf::from("/spool/bg.png"),
+        );
+        let map_payload = json!({
+            "prompt": {
+                "text": "place <subject> in <bg> with <prop>",
+                "references": {
+                    "subject": {"type": "image", "box": [0.1, 0.1, 0.5, 0.5]},
+                    "bg": {"type": "IMAGE", "id": "Backdrop"},
+                    "prop": {"name": "Lantern", "image": {"path": "/tmp/lantern.png"}},
+                    "audio_clip": {"type": "audio", "file": "/tmp/sound.wav"}
+                }
+            }
+        });
+        let extras =
+            HiDreamO1RequestExtras::from_payload(&map_payload, "edit", &inputs).unwrap();
+        // Deterministic key order: "bg", "prop", "subject" ("audio_clip" skipped).
+        assert_eq!(extras.pictures.len(), 3);
+        assert_eq!(extras.pictures[0].name, "Backdrop");
+        assert_eq!(
+            extras.pictures[0].source,
+            ImageInputSource::Path(PathBuf::from("/spool/bg.png"))
+        );
+        assert_eq!(extras.pictures[1].name, "Lantern");
+        assert_eq!(
+            extras.pictures[1].source,
+            ImageInputSource::Path(PathBuf::from("/tmp/lantern.png"))
+        );
+        assert_eq!(extras.pictures[2].name, "subject");
+        assert_eq!(
+            extras.pictures[2].source,
+            ImageInputSource::Path(PathBuf::from("/spool/subject.png"))
+        );
+        assert_eq!(extras.pictures[2].box_norm, Some([0.1, 0.1, 0.5, 0.5]));
+
+        // 2. Array-shaped `prompt.references` also accepts `id` and `image` alongside `key`/`file`.
+        let mut arr_inputs = BTreeMap::new();
+        arr_inputs.insert(
+            "prompt.references.0.file".to_owned(),
+            PathBuf::from("/spool/ref0.png"),
+        );
+        let arr_payload = json!({
+            "prompt": {
+                "text": "edit <Hero> and <Cape>",
+                "references": [
+                    {"id": "Hero", "type": "image"},
+                    {"key": "Cape", "image": {"path": "/tmp/cape.png"}}
+                ]
+            }
+        });
+        let arr_extras =
+            HiDreamO1RequestExtras::from_payload(&arr_payload, "ref", &arr_inputs).unwrap();
+        assert_eq!(arr_extras.pictures.len(), 2);
+        assert_eq!(arr_extras.pictures[0].name, "Hero");
+        assert_eq!(
+            arr_extras.pictures[0].source,
+            ImageInputSource::Path(PathBuf::from("/spool/ref0.png"))
+        );
+        assert_eq!(arr_extras.pictures[1].name, "Cape");
+        assert_eq!(
+            arr_extras.pictures[1].source,
+            ImageInputSource::Path(PathBuf::from("/tmp/cape.png"))
+        );
+
+        // 3. Two-phase PrepareRequest (empty inputs_map) -> Invoke (`resolve_inputs`) resolves
+        //    both `prompt.references.<key>.file` AND `prompt.references.<key>.image` placeholders!
+        let mut two_phase =
+            HiDreamO1RequestExtras::from_payload(&map_payload, "edit", &BTreeMap::new()).unwrap();
+        assert_eq!(two_phase.pictures.len(), 3);
+        two_phase.resolve_inputs(&inputs);
+        assert_eq!(
+            two_phase.pictures[0].source,
+            ImageInputSource::Path(PathBuf::from("/spool/bg.png"))
+        );
+        assert_eq!(
+            two_phase.pictures[2].source,
+            ImageInputSource::Path(PathBuf::from("/spool/subject.png"))
+        );
     }
 }
