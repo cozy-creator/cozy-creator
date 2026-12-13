@@ -5,7 +5,8 @@
 //! `#![forbid(unsafe_code)]`, zero Python / PyTorch / ONNX):
 //!
 //! - **CLIP-I** ([`NativeClipScorer::clip_image_similarity`]): L2-normalized cosine similarity
-//!   between CLIP vision pooled embeddings (`post_layernorm(CLS)`) of a reference image and a
+//!   between CLIP vision projected embeddings (`visual_projection(post_layernorm(CLS))`, falling
+//!   back to `post_layernorm(CLS)` when `visual_projection` is absent) of a reference image and a
 //!   generated output image.
 //! - **CLIP-T** ([`NativeClipScorer::clip_text_similarity`]): L2-normalized cosine similarity
 //!   between L2-normalized CLIP text projected embeddings (`text_projection(EOS)`) and CLIP vision
@@ -500,12 +501,19 @@ impl ClipVisionConfig {
 
     /// Infer [`ClipVisionConfig`] from a normalized safetensors tensor map (keys prefixed with
     /// `vision_model.` and optional `visual_projection.weight`) plus optional HuggingFace `config.json`.
+    ///
+    /// Tensor shapes observed in the `.safetensors` file are authoritative and are never
+    /// overwritten by `config.json`; `config.json` only supplies non-shape hyperparameters
+    /// (`num_attention_heads`, `layer_norm_eps`, `hidden_act`) or fallback dimensions not present
+    /// in the tensor header.
     pub fn infer_from_tensors(map: &TensorMap, config_json: Option<&Value>) -> Result<Self> {
         let mut cfg = Self::openai_vit_l_14();
         cfg.with_projection = false;
         let mut max_layer: Option<usize> = None;
         let mut pos_tokens: Option<usize> = None;
         let mut found_patch = false;
+        let mut found_fc1 = false;
+        let mut inferred_image_size = false;
 
         for (key, (_bytes, shape, _dtype)) in map {
             match (key.as_str(), shape.as_slice()) {
@@ -522,6 +530,7 @@ impl ClipVisionConfig {
                 ("vision_model.encoder.layers.0.mlp.fc1.weight", &[inter, h]) => {
                     cfg.intermediate_size = inter;
                     cfg.hidden_size = h;
+                    found_fc1 = true;
                 }
                 ("visual_projection.weight", &[proj, _]) => {
                     cfg.projection_dim = proj;
@@ -555,6 +564,7 @@ impl ClipVisionConfig {
             let grid = (patches as f64).sqrt().round() as usize;
             if grid * grid == patches {
                 cfg.image_size = grid * cfg.patch_size;
+                inferred_image_size = true;
             }
         }
         if !cfg.with_projection {
@@ -572,37 +582,31 @@ impl ClipVisionConfig {
         if let Some(root) = config_json {
             let vjson = root.get("vision_config").unwrap_or(root);
             let get_usize = |k: &str| vjson.get(k).and_then(Value::as_u64).map(|v| v as usize);
-            if let Some(v) = get_usize("image_size") {
-                cfg.image_size = v;
-            }
-            if let Some(v) = get_usize("patch_size") {
-                cfg.patch_size = v;
-            }
-            if let Some(v) = get_usize("num_channels") {
-                cfg.num_channels = v;
-            }
-            if let Some(v) = get_usize("hidden_size") {
-                cfg.hidden_size = v;
-            }
-            if let Some(v) = get_usize("intermediate_size") {
-                cfg.intermediate_size = v;
-            }
-            if let Some(v) = get_usize("num_hidden_layers") {
-                cfg.num_hidden_layers = v;
-            }
+            // Non-shape hyperparameters from config.json
             if let Some(v) = get_usize("num_attention_heads") {
                 cfg.num_attention_heads = v;
-            }
-            if let Some(v) = get_usize("projection_dim")
-                && cfg.with_projection
-            {
-                cfg.projection_dim = v;
             }
             if let Some(v) = vjson.get("layer_norm_eps").and_then(Value::as_f64) {
                 cfg.layer_norm_eps = v as f32;
             }
             if let Some(act) = vjson.get("hidden_act").and_then(Value::as_str) {
                 cfg.activation = parse_clip_activation(act)?;
+            }
+            // Fallback dimensions ONLY when not already inferred from actual tensor shapes
+            if !inferred_image_size
+                && let Some(v) = get_usize("image_size")
+            {
+                cfg.image_size = v;
+            }
+            if !found_fc1
+                && let Some(v) = get_usize("intermediate_size")
+            {
+                cfg.intermediate_size = v;
+            }
+            if max_layer.is_none()
+                && let Some(v) = get_usize("num_hidden_layers")
+            {
+                cfg.num_hidden_layers = v;
             }
         }
 
@@ -725,11 +729,18 @@ impl ClipTextConfig {
     }
 
     /// Infer [`ClipTextConfig`] from a normalized safetensors tensor map plus optional `config.json`.
+    ///
+    /// Tensor shapes observed in the `.safetensors` file are authoritative and are never
+    /// overwritten by `config.json`; `config.json` only supplies non-shape hyperparameters
+    /// (`num_attention_heads`, `layer_norm_eps`, `eos_token_id`, `hidden_act`) or fallback
+    /// dimensions not present in the tensor header.
     pub fn infer_from_tensors(map: &TensorMap, config_json: Option<&Value>) -> Result<Self> {
         let mut cfg = Self::openai_vit_l_14();
         cfg.with_projection = false;
         let mut max_layer: Option<usize> = None;
         let mut found_tok = false;
+        let mut found_pos = false;
+        let mut found_fc1 = false;
 
         for (key, (_bytes, shape, _dtype)) in map {
             match (key.as_str(), shape.as_slice()) {
@@ -741,10 +752,12 @@ impl ClipTextConfig {
                 ("text_model.embeddings.position_embedding.weight", &[p, h]) => {
                     cfg.max_position_embeddings = p;
                     cfg.hidden_size = h;
+                    found_pos = true;
                 }
                 ("text_model.encoder.layers.0.mlp.fc1.weight", &[inter, h]) => {
                     cfg.intermediate_size = inter;
                     cfg.hidden_size = h;
+                    found_fc1 = true;
                 }
                 ("text_projection.weight", &[proj, _]) => {
                     cfg.projection_dim = proj;
@@ -784,28 +797,9 @@ impl ClipTextConfig {
         if let Some(root) = config_json {
             let tjson = root.get("text_config").unwrap_or(root);
             let get_usize = |k: &str| tjson.get(k).and_then(Value::as_u64).map(|v| v as usize);
-            if let Some(v) = get_usize("vocab_size") {
-                cfg.vocab_size = v;
-            }
-            if let Some(v) = get_usize("max_position_embeddings") {
-                cfg.max_position_embeddings = v;
-            }
-            if let Some(v) = get_usize("hidden_size") {
-                cfg.hidden_size = v;
-            }
-            if let Some(v) = get_usize("intermediate_size") {
-                cfg.intermediate_size = v;
-            }
-            if let Some(v) = get_usize("num_hidden_layers") {
-                cfg.num_hidden_layers = v;
-            }
+            // Non-shape hyperparameters from config.json
             if let Some(v) = get_usize("num_attention_heads") {
                 cfg.num_attention_heads = v;
-            }
-            if let Some(v) = get_usize("projection_dim")
-                && cfg.with_projection
-            {
-                cfg.projection_dim = v;
             }
             if let Some(v) = tjson.get("layer_norm_eps").and_then(Value::as_f64) {
                 cfg.layer_norm_eps = v as f32;
@@ -815,6 +809,22 @@ impl ClipTextConfig {
             }
             if let Some(act) = tjson.get("hidden_act").and_then(Value::as_str) {
                 cfg.activation = parse_clip_activation(act)?;
+            }
+            // Fallback dimensions ONLY when not already inferred from actual tensor shapes
+            if !found_pos
+                && let Some(v) = get_usize("max_position_embeddings")
+            {
+                cfg.max_position_embeddings = v;
+            }
+            if !found_fc1
+                && let Some(v) = get_usize("intermediate_size")
+            {
+                cfg.intermediate_size = v;
+            }
+            if max_layer.is_none()
+                && let Some(v) = get_usize("num_hidden_layers")
+            {
+                cfg.num_hidden_layers = v;
             }
         }
 
@@ -1623,20 +1633,20 @@ impl ClipTextTower {
             .inner
             .with_pinned(ctx, |enc| {
                 let mut cur = ctx.alloc([seq_len, hidden], self.dtype)?;
-                // Gather token + position embeddings on host (fast for <=77 tokens) or device.
-                let tok_vals = ctx.to_host_f32(enc.token_embedding.as_tensor())?;
-                let pos_vals = ctx.to_host_f32(enc.position_embedding.as_tensor())?;
-                let mut combined = Vec::with_capacity(seq_len * hidden);
-                for (pos, &id) in input_ids.iter().enumerate() {
-                    let tok_row = &tok_vals[(id as usize) * hidden..(id as usize + 1) * hidden];
-                    let pos_row = &pos_vals[pos * hidden..(pos + 1) * hidden];
-                    for d in 0..hidden {
-                        combined.push(tok_row[d] + pos_row[d]);
+                // Gather only the `seq_len` (<= 77) active token rows instead of converting the
+                // entire `[vocab_size, hidden]` embedding table on every prompt.
+                ctx.scope(|s| {
+                    let tok_table = enc.token_embedding.as_tensor();
+                    let mut rows = Vec::with_capacity(seq_len);
+                    for &id in input_ids {
+                        rows.push(tok_table.narrow(0, id as usize, 1)?);
                     }
-                }
-                let emb_shape = DimVec::from_slice(&[seq_len, hidden])?;
-                let emb_host = f32_slice_to_host_tensor(&combined, emb_shape, self.dtype)?;
-                nn::copy_into(ctx, &emb_host, &mut cur)?;
+                    let row_refs: Vec<&Tensor> = rows.iter().collect();
+                    let mut embedded = Tensor::cat(s, &row_refs, 0)?;
+                    let pos_slice = enc.position_embedding.as_tensor().narrow(0, 0, seq_len)?;
+                    nn::add_in_place(s, &mut embedded, &pos_slice)?;
+                    nn::copy_into(s, &embedded, &mut cur)
+                })?;
 
                 for layer in &enc.layers {
                     layer.forward_in_place(ctx, &mut cur)?;
@@ -1666,7 +1676,8 @@ impl ClipTextTower {
 /// Pure-Rust Strassen CLIP-I and CLIP-T similarity scorer.
 ///
 /// - [`NativeClipScorer::clip_image_similarity`]: L2-normalized cosine similarity of CLIP vision
-///   pooled embeddings (**CLIP-I**).
+///   projected embeddings (`visual_projection(post_layernorm(CLS))`, falling back to
+///   `post_layernorm(CLS)` when `visual_projection` is absent) (**CLIP-I**).
 /// - [`NativeClipScorer::clip_text_similarity`]: L2-normalized cosine similarity of CLIP text and
 ///   vision projected embeddings (**CLIP-T**).
 #[derive(Debug)]
@@ -1754,7 +1765,8 @@ impl NativeClipScorer {
         convert_float_tensors_to_bf16(&mut raw_vision);
 
         let vision_config_json = load_sibling_config_json(vision_path);
-        let vision_map = normalize_clip_vision_keys(&raw_vision);
+        // Move-partition tensors without cloning weight buffers.
+        let (vision_map, embedded_text_map) = partition_clip_vision_and_text_keys(raw_vision);
         let vision_cfg =
             ClipVisionConfig::infer_from_tensors(&vision_map, vision_config_json.as_ref())?;
         let vision_dtype = vision_map
@@ -1766,11 +1778,12 @@ impl NativeClipScorer {
 
         let text_loaded = match (text_path, tokenizer_path) {
             (Some(tp), Some(tok_p)) => {
+                drop(embedded_text_map);
                 let mut raw_text =
                     parse_safetensors_file_with_limit(tp, None, MAX_CLIP_SAFETENSORS_BYTES)?;
                 convert_float_tensors_to_bf16(&mut raw_text);
                 let text_config_json = load_sibling_config_json(tp);
-                let text_map = normalize_clip_text_keys(&raw_text);
+                let text_map = into_clip_text_keys(raw_text);
                 let text_cfg =
                     ClipTextConfig::infer_from_tensors(&text_map, text_config_json.as_ref())?;
                 let text_dtype = text_map
@@ -1785,25 +1798,27 @@ impl NativeClipScorer {
                 Some((text_wl, text_cfg, text_dtype, tokenizer))
             }
             (None, Some(tok_p)) => {
-                // Combined CLIPModel safetensors: look for `text_model.*` inside `vision_path`.
-                let text_map = normalize_clip_text_keys(&raw_vision);
-                if !text_map.contains_key("text_model.embeddings.token_embedding.weight") {
+                // Combined CLIPModel safetensors: consume moved `text_model.*` tensors directly.
+                if !embedded_text_map.contains_key("text_model.embeddings.token_embedding.weight") {
                     return Err(EvalError::Config(format!(
                         "--clip-tokenizer was provided without --clip-text-model, and `{}` does not contain `text_model.*` weights",
                         vision_path.display()
                     )));
                 }
-                let text_cfg =
-                    ClipTextConfig::infer_from_tensors(&text_map, vision_config_json.as_ref())?;
-                let text_dtype = text_map
+                let text_cfg = ClipTextConfig::infer_from_tensors(
+                    &embedded_text_map,
+                    vision_config_json.as_ref(),
+                )?;
+                let text_dtype = embedded_text_map
                     .get("text_model.embeddings.token_embedding.weight")
                     .map(|(_, _, dt)| *dt)
                     .unwrap_or(DType::Bf16);
                 let tokenizer = ClipTokenizer::from_path(tok_p, text_cfg.max_position_embeddings)?;
-                let text_wl = WeightLoader::from_host_bytes_on_engine(engine.clone(), text_map)
-                    .map_err(|e| {
-                        EvalError::Metric(format!("failed to load CLIP text weights: {e}"))
-                    })?;
+                let text_wl =
+                    WeightLoader::from_host_bytes_on_engine(engine.clone(), embedded_text_map)
+                        .map_err(|e| {
+                            EvalError::Metric(format!("failed to load CLIP text weights: {e}"))
+                        })?;
                 Some((text_wl, text_cfg, text_dtype, tokenizer))
             }
             (None, None) => None,
@@ -1884,11 +1899,12 @@ impl NativeClipScorer {
         l2_normalize_f64(&raw)
     }
 
-    /// Compute **CLIP-I**: L2-normalized cosine similarity of CLIP vision pooled embeddings
-    /// between `ref_rgb` and `out_rgb`.
+    /// Compute **CLIP-I**: L2-normalized cosine similarity of CLIP vision projected embeddings
+    /// (`visual_projection(post_layernorm(CLS))`, falling back to `post_layernorm(CLS)` when
+    /// `visual_projection` is absent) between `ref_rgb` and `out_rgb`.
     pub fn clip_image_similarity(&self, ref_rgb: &RgbImage, out_rgb: &RgbImage) -> Result<f64> {
-        let emb_ref = self.encode_image_pooled(ref_rgb)?;
-        let emb_out = self.encode_image_pooled(out_rgb)?;
+        let emb_ref = self.encode_image_projected(ref_rgb)?;
+        let emb_out = self.encode_image_projected(out_rgb)?;
         clip_cosine_similarity(&emb_ref, &emb_out)
     }
 
@@ -1931,35 +1947,46 @@ fn load_sibling_config_json(weights_path: &Path) -> Option<Value> {
     serde_json::from_str(&raw).ok()
 }
 
-fn normalize_clip_vision_keys(raw: &TensorMap) -> TensorMap {
-    let mut out = BTreeMap::new();
+fn partition_clip_vision_and_text_keys(raw: TensorMap) -> (TensorMap, TensorMap) {
+    let has_vision_patch = raw.contains_key("vision_model.embeddings.patch_embedding.weight")
+        || raw.contains_key("embeddings.patch_embedding.weight");
+    let mut vision = BTreeMap::new();
+    let mut text = BTreeMap::new();
     for (k, v) in raw {
         if k.starts_with("vision_model.") || k == "visual_projection.weight" {
-            out.insert(k.clone(), v.clone());
+            vision.insert(k, v);
+        } else if k.starts_with("text_model.") || k == "text_projection.weight" {
+            text.insert(k, v);
+        } else if k.starts_with("embeddings.token_embedding.")
+            || k.starts_with("embeddings.position_embedding.") && !has_vision_patch
+            || k.starts_with("final_layer_norm.")
+            || (k.starts_with("encoder.") && !has_vision_patch)
+        {
+            text.insert(format!("text_model.{k}"), v);
         } else if k.starts_with("embeddings.")
             || k.starts_with("encoder.")
             || k.starts_with("pre_layrnorm.")
             || k.starts_with("post_layernorm.")
         {
-            out.insert(format!("vision_model.{k}"), v.clone());
+            vision.insert(format!("vision_model.{k}"), v);
         }
     }
-    out
+    (vision, text)
 }
 
-fn normalize_clip_text_keys(raw: &TensorMap) -> TensorMap {
+fn into_clip_text_keys(raw: TensorMap) -> TensorMap {
+    let has_vision_patch = raw.contains_key("vision_model.embeddings.patch_embedding.weight")
+        || raw.contains_key("embeddings.patch_embedding.weight");
     let mut out = BTreeMap::new();
     for (k, v) in raw {
         if k.starts_with("text_model.") || k == "text_projection.weight" {
-            out.insert(k.clone(), v.clone());
+            out.insert(k, v);
         } else if k.starts_with("embeddings.token_embedding.")
             || k.starts_with("embeddings.position_embedding.")
             || k.starts_with("final_layer_norm.")
-            || (k.starts_with("encoder.")
-                && !raw.contains_key("vision_model.embeddings.patch_embedding.weight")
-                && !raw.contains_key("embeddings.patch_embedding.weight"))
+            || (k.starts_with("encoder.") && !has_vision_patch)
         {
-            out.insert(format!("text_model.{k}"), v.clone());
+            out.insert(format!("text_model.{k}"), v);
         }
     }
     out

@@ -43,6 +43,7 @@ use crate::metrics::vlm_judge::{
     VlmBackend, VlmBatchItem, VlmBatchMedia, VlmJudgeBackend, VlmRequest,
     build_cozy_run_ask_payload, build_cozy_run_vlm_command, build_viescore_prompt,
     parse_cozy_run_texts, parse_viescore_response, read_reply, strip_think_blocks,
+    validate_vlm_machine, validate_vlm_target,
 };
 use crate::metrics::{MetricInput, MetricRegistry};
 use crate::report::{
@@ -3173,4 +3174,243 @@ fn native_strassen_clip_end_to_end_safetensors_clip_i_and_clip_t_and_scorecard()
     assert!(md.contains("CLIP-I"), "expected CLIP-I column in scorecard:\n{md}");
     assert!(md.contains("CLIP-T"), "expected CLIP-T column in scorecard:\n{md}");
     assert!(md.contains("**CLIP:** `strassen:clip-i+t"), "expected CLIP backend header:\n{md}");
+
+    // Verify CLIP-I matches projected image embeddings
+    let proj_a = scorer.encode_image_projected(&img_grad).unwrap();
+    let proj_b = scorer.encode_image_projected(&img_checker).unwrap();
+    let expected_proj_sim = clip_cosine_similarity(&proj_a, &proj_b).unwrap();
+    assert_eq!(diff_sim, expected_proj_sim);
+}
+
+#[test]
+fn cozy_run_vlm_ignores_run_log_text_and_fails_on_run_failed() {
+    // Regression test [P0]: `run.log` carries top-level `"text"`, which MUST NOT be treated as a
+    // single-item result when `expected_count == 1` and the run subsequently fails.
+    let ndjson = concat!(
+        "{\"type\":\"run.created\",\"sequence_number\":1,\"run\":{\"status\":\"queued\"}}\n",
+        "{\"type\":\"run.log\",\"sequence_number\":2,\"at_ms\":1000,\"level\":\"info\",\"text\":\"loading qwen3.5 weights\"}\n",
+        "{\"type\":\"run.failed\",\"sequence_number\":3,\"run\":{\"status\":\"failed\",\"reason\":{\"code\":\"oom\",\"message\":\"worker ran out of VRAM\"}}}\n",
+    );
+    let err = parse_cozy_run_texts(ndjson, 1).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("worker ran out of VRAM"),
+        "expected failure reason, got: {msg}"
+    );
+    assert!(
+        !msg.contains("loading qwen3.5 weights"),
+        "must not leak run.log text as result: {msg}"
+    );
+
+    // Even if only `run.log` appeared without `run.completed`, it must return Err.
+    let log_only = "{\"type\":\"run.log\",\"sequence_number\":1,\"at_ms\":1,\"level\":\"info\",\"text\":\"still running\"}\n";
+    assert!(parse_cozy_run_texts(log_only, 1).is_err());
+
+    // A `run.completed` followed by `run.failed` must still fail loudly.
+    let completed_then_failed = concat!(
+        "{\"type\":\"run.completed\",\"sequence_number\":1,\"run\":{\"status\":\"completed\",\"result\":{\"texts\":[\"{\\\"SC\\\":9,\\\"PQ\\\":9}\"]}}}\n",
+        "{\"type\":\"run.failed\",\"sequence_number\":2,\"run\":{\"status\":\"failed\",\"reason\":{\"code\":\"export\",\"message\":\"post-run failure\"}}}\n",
+    );
+    let err2 = parse_cozy_run_texts(completed_then_failed, 1).unwrap_err();
+    assert!(err2.to_string().contains("post-run failure"));
+}
+
+#[test]
+fn vlm_target_and_machine_validation_rejects_flags_empty_and_whitespace() {
+    assert!(validate_vlm_target("qwen3.5/ask").is_ok());
+    assert!(validate_vlm_target("qwen3/ask").is_ok());
+    assert!(validate_vlm_target("qwen3.6/ask").is_ok());
+    assert!(validate_vlm_machine("kakeru").is_ok());
+    assert!(validate_vlm_machine("local").is_ok());
+
+    for bad in ["", "   ", "-x", "--on=evil", "qwen3.5/ask --extra", "kakeru\nfoo", "a\tb", "bad\x00x"] {
+        assert!(validate_vlm_target(bad).is_err(), "target `{bad:?}` should be rejected");
+        assert!(validate_vlm_machine(bad).is_err(), "machine `{bad:?}` should be rejected");
+    }
+
+    // Complete refuses empty/flag-like machine before spawning anything
+    let tmp = tempfile::tempdir().unwrap();
+    let bad_judge = CozyLlamaJudge::from_cozy_run("cozy", "--evil", "qwen3.5/ask", tmp.path().join("proj"));
+    let req = VlmRequest {
+        prompt: "score".to_owned(),
+        images: vec![],
+        videos: vec![],
+        max_tokens: 128,
+        temperature: 0.0,
+        seed: 0,
+    };
+    assert!(bad_judge.complete(&req).is_err());
+}
+
+#[test]
+fn judge_batch_results_isolates_per_item_parse_failures_with_item_context() {
+    struct BatchScriptedBackend(Vec<String>);
+    impl VlmJudgeBackend for BatchScriptedBackend {
+        fn name(&self) -> &str {
+            "mock-batch"
+        }
+        fn complete(&self, _req: &VlmRequest) -> crate::Result<String> {
+            Ok(self.0[0].clone())
+        }
+        fn complete_batch(&self, _reqs: &[VlmRequest]) -> crate::Result<Vec<String>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let judge = VieScoreJudge::new(BatchScriptedBackend(vec![
+        r#"{"SC": 9.0, "PQ": 8.0, "rationale": "ok 0"}"#.to_owned(),
+        "NOT VALID JSON AT ALL".to_owned(),
+        r#"{"SC": 7.5, "PQ": 8.5, "reasoning": "ok 2"}"#.to_owned(),
+    ]));
+    let suite = default_benchmark_suite();
+    let img = gradient_image(16, 16, 0);
+    let batch = vec![
+        VlmBatchItem { item: &suite.items[0], media: VlmBatchMedia::Image(&img), reference: None },
+        VlmBatchItem { item: &suite.items[1], media: VlmBatchMedia::Image(&img), reference: None },
+        VlmBatchItem { item: &suite.items[2], media: VlmBatchMedia::Image(&img), reference: None },
+    ];
+
+    let results = judge.judge_batch_results(&batch).unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0].as_ref().unwrap().sc, 9.0);
+    let err_msg = results[1].as_ref().unwrap_err().to_string();
+    assert!(err_msg.contains("batch[1]"), "expected batch index in error: {err_msg}");
+    assert!(
+        err_msg.contains(&suite.items[1].id),
+        "expected item id `{}` in error: {err_msg}",
+        suite.items[1].id
+    );
+    assert_eq!(results[2].as_ref().unwrap().sc, 7.5);
+    assert_eq!(results[2].as_ref().unwrap().rationale, "ok 2");
+}
+
+#[test]
+fn clip_tensor_shapes_are_authoritative_over_conflicting_sibling_config_json() {
+    use strassen::v1::tensor::{DType, DimVec};
+
+    let mut vision_map = BTreeMap::new();
+    let dummy = |dims: &[usize]| {
+        let shape = DimVec::from_slice(dims).unwrap();
+        let bytes = vec![0u8; shape.byte_len(DType::Bf16).unwrap()];
+        (bytes, shape, DType::Bf16)
+    };
+    vision_map.insert(
+        "vision_model.embeddings.patch_embedding.weight".to_owned(),
+        dummy(&[1024, 3, 14, 14]),
+    );
+    vision_map.insert(
+        "vision_model.embeddings.position_embedding.weight".to_owned(),
+        dummy(&[257, 1024]),
+    );
+    vision_map.insert(
+        "vision_model.encoder.layers.0.mlp.fc1.weight".to_owned(),
+        dummy(&[4096, 1024]),
+    );
+    vision_map.insert(
+        "vision_model.encoder.layers.23.mlp.fc1.weight".to_owned(),
+        dummy(&[4096, 1024]),
+    );
+    vision_map.insert(
+        "visual_projection.weight".to_owned(),
+        dummy(&[768, 1024]),
+    );
+
+    // Conflicting sibling config.json claims projection_dim=512, hidden_size=512, patch_size=32,
+    // image_size=336, num_hidden_layers=12 — ALL must be ignored in favor of actual tensor shapes,
+    // while non-shape hyperparams (`num_attention_heads`, `hidden_act`, `layer_norm_eps`) apply.
+    let conflicting_cfg = json!({
+        "vision_config": {
+            "projection_dim": 512,
+            "hidden_size": 512,
+            "intermediate_size": 2048,
+            "patch_size": 32,
+            "image_size": 336,
+            "num_hidden_layers": 12,
+            "num_attention_heads": 16,
+            "layer_norm_eps": 1e-6,
+            "hidden_act": "gelu"
+        }
+    });
+    let vcfg = ClipVisionConfig::infer_from_tensors(&vision_map, Some(&conflicting_cfg)).unwrap();
+    assert_eq!(vcfg.projection_dim, 768);
+    assert_eq!(vcfg.hidden_size, 1024);
+    assert_eq!(vcfg.intermediate_size, 4096);
+    assert_eq!(vcfg.patch_size, 14);
+    assert_eq!(vcfg.image_size, 224);
+    assert_eq!(vcfg.num_hidden_layers, 24);
+    assert_eq!(vcfg.num_attention_heads, 16);
+    assert_eq!(vcfg.activation, ClipActivation::GeluErf);
+    assert!((vcfg.layer_norm_eps - 1e-6).abs() < 1e-12);
+}
+
+#[test]
+fn compare_reports_tracks_clip_backend_drift_deltas_and_video_clip_columns() {
+    let make_report = |clip_backend: &str, clip_i: f64, clip_t: f64| {
+        let mut row = ItemEvalScore {
+            model: "ltx-2.5".to_owned(),
+            track: EvalTrack::VideoGeneration,
+            item_id: "vid_clip_01".to_owned(),
+            category: "i2v".to_owned(),
+            is_human: false,
+            expect_scene_change: false,
+            status: "ok".to_owned(),
+            elapsed_s: Some(10.0),
+            output_image: None,
+            output_video: Some("out.mp4".to_owned()),
+            input_image: Some("ref.png".to_owned()),
+            signal: None,
+            video: None,
+            copy_paste: None,
+            face_id: None,
+            vlm: Some(VieScore {
+                sc: 8.5,
+                pq: 8.5,
+                overall: 8.5,
+                copy_paste_detected: false,
+                rationale: "good".to_owned(),
+                raw_response: String::new(),
+            }),
+            subject_sim: Some(0.80),
+            image_text_sim: Some(clip_t),
+            clip_i_sim: Some(clip_i),
+            clip_t_sim: Some(clip_t),
+            extra_metrics: BTreeMap::new(),
+            failure_flags: Vec::new(),
+        };
+        row.compute_failure_flags(&GateThresholds::default());
+        let mut proto = EvalProtocol::new(
+            "video-clip",
+            EvalLane::QualityBenchmark,
+            vec![ChangeKind::NewWeights],
+            42,
+        );
+        proto.clip_backend = clip_backend.to_owned();
+        let models = vec!["ltx-2.5".to_owned()];
+        let agg = aggregate_report(&[row.clone()], &models, &BTreeMap::new());
+        let gate = evaluate_gate(&proto, &agg, &GateThresholds::default(), None).unwrap();
+        EvalReport::build(proto, models, vec![EvalTrack::VideoGeneration], agg, gate, vec![row])
+            .unwrap()
+    };
+
+    let base = make_report("strassen:clip-i+t(vit-p14-h1024)", 0.85, 0.32);
+    let cand = make_report("strassen:clip-i+t(vit-p32-h768)", 0.88, 0.35);
+
+    // VideoGeneration scorecard includes CLIP-I & CLIP-T columns
+    let sc_md = render_markdown_scorecard(&base);
+    assert!(sc_md.contains("| Model | Pass | SC | PQ | O | CLIP-I | CLIP-T | Motion |"), "missing video CLIP columns:\n{sc_md}");
+
+    // Comparison warns on CLIP backend drift and reports CLIP-I / CLIP-T deltas
+    let cmp = compare_reports(&base, &cand, &ComparisonConfig::default()).unwrap();
+    assert!(
+        cmp.warnings.iter().any(|w| w.contains("CLIP backend drift")),
+        "expected CLIP backend drift warning, got: {:?}",
+        cmp.warnings
+    );
+    let m = &cmp.models[0];
+    assert_eq!(m.clip_i_sim.as_ref().unwrap().delta, 0.03);
+    assert_eq!(m.clip_t_sim.as_ref().unwrap().delta, 0.03);
+
+    let cmp_md = render_comparison_markdown(&cmp);
+    assert!(cmp_md.contains("CLIP-I Δ"), "missing CLIP-I Δ column:\n{cmp_md}");
+    assert!(cmp_md.contains("CLIP-T Δ"), "missing CLIP-T Δ column:\n{cmp_md}");
 }

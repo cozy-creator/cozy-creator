@@ -1073,6 +1073,10 @@ pub struct ModelComparison {
     pub vlm_pq: Option<MetricDelta>,
     pub face_id: Option<MetricDelta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_i_sim: Option<MetricDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_t_sim: Option<MetricDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face_id_consistency: Option<MetricDelta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion_energy: Option<MetricDelta>,
@@ -1153,6 +1157,21 @@ pub fn compare_reports(
             baseline.protocol.face_id_backend, candidate.protocol.face_id_backend
         ));
     }
+    let base_clip_backend = if baseline.protocol.clip_backend.is_empty() {
+        "disabled"
+    } else {
+        baseline.protocol.clip_backend.as_str()
+    };
+    let cand_clip_backend = if candidate.protocol.clip_backend.is_empty() {
+        "disabled"
+    } else {
+        candidate.protocol.clip_backend.as_str()
+    };
+    if base_clip_backend != cand_clip_backend {
+        warnings.push(format!(
+            "CLIP backend drift: baseline={base_clip_backend} vs candidate={cand_clip_backend}"
+        ));
+    }
     if baseline.protocol.metric_impls != candidate.protocol.metric_impls {
         warnings.push(format!(
             "metric implementation version drift: baseline={:?} vs candidate={:?}",
@@ -1203,6 +1222,14 @@ pub fn compare_reports(
             _ => None,
         };
         let face_id = match (&base.face_id, &cand.face_id) {
+            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
+            _ => None,
+        };
+        let clip_i_sim = match (&base.clip_i_sim, &cand.clip_i_sim) {
+            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
+            _ => None,
+        };
+        let clip_t_sim = match (&base.clip_t_sim, &cand.clip_t_sim) {
             (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
             _ => None,
         };
@@ -1370,6 +1397,8 @@ pub fn compare_reports(
             vlm_sc,
             vlm_pq,
             face_id,
+            clip_i_sim,
+            clip_t_sim,
             face_id_consistency,
             motion_energy,
             temporal_ssim,

@@ -33,7 +33,7 @@ use cozy_eval::metrics::video::{
 };
 use cozy_eval::metrics::vlm_judge::{
     CozyLlamaJudge, DEFAULT_COZY_VLM_BATCH_SIZE, DEFAULT_COZY_VLM_TARGET, MAX_COZY_RUN_BATCH_SIZE,
-    VieScoreJudge, VlmBatchItem, VlmBatchMedia,
+    VieScoreJudge, VlmBatchItem, VlmBatchMedia, validate_vlm_machine, validate_vlm_target,
 };
 use cozy_eval::metrics::MetricRegistry;
 use cozy_eval::report::{
@@ -516,10 +516,21 @@ fn flush_vlm_batch(
             reference: job.reference.as_ref(),
         })
         .collect();
-    let scores = judge.judge_batch(&batch_items)?;
-    for (job, score) in pending.drain(..).zip(scores) {
-        rows[job.row_idx].vlm = Some(score);
-        rows[job.row_idx].compute_failure_flags(thresholds);
+    let outcomes = judge.judge_batch_results(&batch_items)?;
+    for (job, outcome) in pending.drain(..).zip(outcomes) {
+        match outcome {
+            Ok(score) => {
+                rows[job.row_idx].vlm = Some(score);
+                rows[job.row_idx].compute_failure_flags(thresholds);
+            }
+            Err(err) => {
+                let row = &rows[job.row_idx];
+                eprintln!(
+                    "warning: skipping VLM score for `{}/{}/{}`: {err}",
+                    row.model, row.track, row.item_id
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -797,6 +808,8 @@ fn run_cli() -> Result<ExitCode> {
 
             let clamped_vlm_batch = vlm_batch_size.clamp(1, MAX_COZY_RUN_BATCH_SIZE);
             let vlm_judge = if let Some(vlm_mach) = vlm_machine {
+                validate_vlm_machine(&vlm_mach)?;
+                validate_vlm_target(&vlm_target)?;
                 let proj_dir = project_dir
                     .unwrap_or_else(|| std::env::temp_dir().join("cozy_eval_vlm_proj"));
                 let backend =

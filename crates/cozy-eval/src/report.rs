@@ -318,33 +318,71 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                 }
             }
         } else if track == EvalTrack::VideoGeneration {
-            lines.push("| Model | Pass | SC | PQ | O | Motion | T-SSIM | Flicker | Frozen | Blank | Subj Cons. | FaceID | FaceID Cons. | Audio RMS (dBFS) | Peak (dBFS) | Clip | Silence | AV Δ (s) | Avg Time (s) |".to_owned());
-            lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+            let track_has_clip = report
+                .aggregates
+                .values()
+                .filter_map(|a| a.tracks.get(&track))
+                .any(|t| t.clip_i_sim.is_some() || t.clip_t_sim.is_some());
+            if track_has_clip {
+                lines.push("| Model | Pass | SC | PQ | O | CLIP-I | CLIP-T | Motion | T-SSIM | Flicker | Frozen | Blank | Subj Cons. | FaceID | FaceID Cons. | Audio RMS (dBFS) | Peak (dBFS) | Clip | Silence | AV Δ (s) | Avg Time (s) |".to_owned());
+                lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+            } else {
+                lines.push("| Model | Pass | SC | PQ | O | Motion | T-SSIM | Flicker | Frozen | Blank | Subj Cons. | FaceID | FaceID Cons. | Audio RMS (dBFS) | Peak (dBFS) | Clip | Silence | AV Δ (s) | Avg Time (s) |".to_owned());
+                lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+            }
             for m in &models_sorted {
                 if let Some(t) = report.aggregates[*m].tracks.get(&track) {
-                    lines.push(format!(
-                        "| `{}` | {}/{} | {} | {} | **{}** | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
-                        md_cell(m),
-                        t.passed,
-                        t.total,
-                        fmt_stat(&t.vlm_sc, 2),
-                        fmt_stat(&t.vlm_pq, 2),
-                        fmt_stat(&t.vlm_overall, 2),
-                        fmt_stat(&t.motion_energy, 3),
-                        fmt_stat(&t.temporal_ssim, 3),
-                        fmt_stat(&t.temporal_flicker, 4),
-                        fmt_stat(&t.frozen_frame_ratio, 3),
-                        fmt_stat(&t.blank_frame_ratio, 3),
-                        fmt_stat(&t.video_subject_consistency, 3),
-                        fmt_stat(&t.face_id, 3),
-                        fmt_stat(&t.face_id_consistency, 3),
-                        fmt_stat(&t.audio_rms_dbfs, 1),
-                        fmt_stat(&t.audio_peak_dbfs, 1),
-                        fmt_stat(&t.audio_clipping_ratio, 3),
-                        fmt_stat(&t.audio_silence_ratio, 3),
-                        fmt_stat(&t.av_duration_delta_s, 3),
-                        fmt_stat(&t.elapsed_s, 1),
-                    ));
+                    if track_has_clip {
+                        lines.push(format!(
+                            "| `{}` | {}/{} | {} | {} | **{}** | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                            md_cell(m),
+                            t.passed,
+                            t.total,
+                            fmt_stat(&t.vlm_sc, 2),
+                            fmt_stat(&t.vlm_pq, 2),
+                            fmt_stat(&t.vlm_overall, 2),
+                            fmt_stat(&t.clip_i_sim, 3),
+                            fmt_stat(&t.clip_t_sim, 3),
+                            fmt_stat(&t.motion_energy, 3),
+                            fmt_stat(&t.temporal_ssim, 3),
+                            fmt_stat(&t.temporal_flicker, 4),
+                            fmt_stat(&t.frozen_frame_ratio, 3),
+                            fmt_stat(&t.blank_frame_ratio, 3),
+                            fmt_stat(&t.video_subject_consistency, 3),
+                            fmt_stat(&t.face_id, 3),
+                            fmt_stat(&t.face_id_consistency, 3),
+                            fmt_stat(&t.audio_rms_dbfs, 1),
+                            fmt_stat(&t.audio_peak_dbfs, 1),
+                            fmt_stat(&t.audio_clipping_ratio, 3),
+                            fmt_stat(&t.audio_silence_ratio, 3),
+                            fmt_stat(&t.av_duration_delta_s, 3),
+                            fmt_stat(&t.elapsed_s, 1),
+                        ));
+                    } else {
+                        lines.push(format!(
+                            "| `{}` | {}/{} | {} | {} | **{}** | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                            md_cell(m),
+                            t.passed,
+                            t.total,
+                            fmt_stat(&t.vlm_sc, 2),
+                            fmt_stat(&t.vlm_pq, 2),
+                            fmt_stat(&t.vlm_overall, 2),
+                            fmt_stat(&t.motion_energy, 3),
+                            fmt_stat(&t.temporal_ssim, 3),
+                            fmt_stat(&t.temporal_flicker, 4),
+                            fmt_stat(&t.frozen_frame_ratio, 3),
+                            fmt_stat(&t.blank_frame_ratio, 3),
+                            fmt_stat(&t.video_subject_consistency, 3),
+                            fmt_stat(&t.face_id, 3),
+                            fmt_stat(&t.face_id_consistency, 3),
+                            fmt_stat(&t.audio_rms_dbfs, 1),
+                            fmt_stat(&t.audio_peak_dbfs, 1),
+                            fmt_stat(&t.audio_clipping_ratio, 3),
+                            fmt_stat(&t.audio_silence_ratio, 3),
+                            fmt_stat(&t.av_duration_delta_s, 3),
+                            fmt_stat(&t.elapsed_s, 1),
+                        ));
+                    }
                 }
             }
         } else {
@@ -451,6 +489,10 @@ pub fn render_comparison_markdown(cmp: &ComparisonReport) -> String {
             || m.audio_rms_dbfs.is_some()
             || m.face_id_consistency.is_some()
     });
+    let has_clip_deltas = cmp
+        .models
+        .iter()
+        .any(|m| m.clip_i_sim.is_some() || m.clip_t_sim.is_some());
 
     let mut lines = vec![
         "# Cozy Evaluation Regression Comparison".to_owned(),
@@ -464,8 +506,16 @@ pub fn render_comparison_markdown(cmp: &ComparisonReport) -> String {
     ];
 
     if has_video_deltas {
-        lines.push("| Model | Pass Rate Δ | VIEScore O Δ | SC Δ | PQ Δ | FaceID Δ | FaceID Cons. Δ | Motion Δ | T-SSIM Δ | Flicker Δ | Audio RMS Δ | Copy-Paste (Base -> Cand) |".to_owned());
-        lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+        if has_clip_deltas {
+            lines.push("| Model | Pass Rate Δ | VIEScore O Δ | SC Δ | PQ Δ | FaceID Δ | CLIP-I Δ | CLIP-T Δ | FaceID Cons. Δ | Motion Δ | T-SSIM Δ | Flicker Δ | Audio RMS Δ | Copy-Paste (Base -> Cand) |".to_owned());
+            lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+        } else {
+            lines.push("| Model | Pass Rate Δ | VIEScore O Δ | SC Δ | PQ Δ | FaceID Δ | FaceID Cons. Δ | Motion Δ | T-SSIM Δ | Flicker Δ | Audio RMS Δ | Copy-Paste (Base -> Cand) |".to_owned());
+            lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+        }
+    } else if has_clip_deltas {
+        lines.push("| Model | Pass Rate Δ | VIEScore O Δ | SC Δ | PQ Δ | FaceID Δ | CLIP-I Δ | CLIP-T Δ | Copy-Paste (Base -> Cand) |".to_owned());
+        lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
     } else {
         lines.push("| Model | Pass Rate Δ | VIEScore O Δ | SC Δ | PQ Δ | FaceID Δ | Copy-Paste (Base -> Cand) |".to_owned());
         lines.push("|---|---:|---:|---:|---:|---:|---:|".to_owned());
@@ -481,8 +531,50 @@ pub fn render_comparison_markdown(cmp: &ComparisonReport) -> String {
             })
         };
         if has_video_deltas {
+            if has_clip_deltas {
+                lines.push(format!(
+                    "| `{}` | {:.2} -> {:.2} ({:+.2}) | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} -> {} |",
+                    md_cell(&m.model),
+                    m.pass_rate.baseline,
+                    m.pass_rate.candidate,
+                    m.pass_rate.delta,
+                    fmt_d(&m.vlm_overall, 2),
+                    fmt_d(&m.vlm_sc, 2),
+                    fmt_d(&m.vlm_pq, 2),
+                    fmt_d(&m.face_id, 3),
+                    fmt_d(&m.clip_i_sim, 3),
+                    fmt_d(&m.clip_t_sim, 3),
+                    fmt_d(&m.face_id_consistency, 3),
+                    fmt_d(&m.motion_energy, 3),
+                    fmt_d(&m.temporal_ssim, 3),
+                    fmt_d(&m.temporal_flicker, 4),
+                    fmt_d(&m.audio_rms_dbfs, 1),
+                    m.baseline_copy_paste,
+                    m.candidate_copy_paste,
+                ));
+            } else {
+                lines.push(format!(
+                    "| `{}` | {:.2} -> {:.2} ({:+.2}) | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} -> {} |",
+                    md_cell(&m.model),
+                    m.pass_rate.baseline,
+                    m.pass_rate.candidate,
+                    m.pass_rate.delta,
+                    fmt_d(&m.vlm_overall, 2),
+                    fmt_d(&m.vlm_sc, 2),
+                    fmt_d(&m.vlm_pq, 2),
+                    fmt_d(&m.face_id, 3),
+                    fmt_d(&m.face_id_consistency, 3),
+                    fmt_d(&m.motion_energy, 3),
+                    fmt_d(&m.temporal_ssim, 3),
+                    fmt_d(&m.temporal_flicker, 4),
+                    fmt_d(&m.audio_rms_dbfs, 1),
+                    m.baseline_copy_paste,
+                    m.candidate_copy_paste,
+                ));
+            }
+        } else if has_clip_deltas {
             lines.push(format!(
-                "| `{}` | {:.2} -> {:.2} ({:+.2}) | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} -> {} |",
+                "| `{}` | {:.2} -> {:.2} ({:+.2}) | {} | {} | {} | {} | {} | {} | {} -> {} |",
                 md_cell(&m.model),
                 m.pass_rate.baseline,
                 m.pass_rate.candidate,
@@ -491,11 +583,8 @@ pub fn render_comparison_markdown(cmp: &ComparisonReport) -> String {
                 fmt_d(&m.vlm_sc, 2),
                 fmt_d(&m.vlm_pq, 2),
                 fmt_d(&m.face_id, 3),
-                fmt_d(&m.face_id_consistency, 3),
-                fmt_d(&m.motion_energy, 3),
-                fmt_d(&m.temporal_ssim, 3),
-                fmt_d(&m.temporal_flicker, 4),
-                fmt_d(&m.audio_rms_dbfs, 1),
+                fmt_d(&m.clip_i_sim, 3),
+                fmt_d(&m.clip_t_sim, 3),
                 m.baseline_copy_paste,
                 m.candidate_copy_paste,
             ));

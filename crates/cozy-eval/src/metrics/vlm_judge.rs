@@ -627,8 +627,10 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
     }
 
     /// Judge a batch of multimodal items in one or more batched backend invocations (chunking up
-    /// to 16 prompts per `cozy run qwen3.5/ask` call when backed by [`VlmBackend::CozyRun`]).
-    pub fn judge_batch(&self, batch: &[VlmBatchItem<'_>]) -> Result<Vec<VieScore>> {
+    /// to 16 prompts per `cozy run qwen3.5/ask` call when backed by [`VlmBackend::CozyRun`]),
+    /// returning per-item [`Result<VieScore>`] so a single malformed JSON response never aborts
+    /// the rest of a batch.
+    pub fn judge_batch_results(&self, batch: &[VlmBatchItem<'_>]) -> Result<Vec<Result<VieScore>>> {
         if batch.is_empty() {
             return Ok(Vec::new());
         }
@@ -645,9 +647,25 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
                 batch.len()
             )));
         }
-        raw_responses
+        Ok(batch
             .iter()
-            .map(|raw| parse_viescore_response(raw))
+            .enumerate()
+            .zip(raw_responses.iter())
+            .map(|((idx, entry), raw)| {
+                parse_viescore_response(raw).map_err(|err| {
+                    EvalError::Judge(format!(
+                        "VLM parse failed for batch[{idx}] item `{}`: {err}",
+                        entry.item.id
+                    ))
+                })
+            })
+            .collect())
+    }
+
+    /// Judge a batch of multimodal items, failing if any item in the batch fails to parse.
+    pub fn judge_batch(&self, batch: &[VlmBatchItem<'_>]) -> Result<Vec<VieScore>> {
+        self.judge_batch_results(batch)?
+            .into_iter()
             .collect()
     }
 }
@@ -728,6 +746,37 @@ pub fn build_cozy_run_ask_payload(
     }))
 }
 
+/// Validate a CLI token such as `--vlm-target` or `--vlm-machine`, rejecting empty strings,
+/// leading `-` (CLI flag injection), and any whitespace or control characters.
+fn validate_cozy_cli_arg(flag: &str, value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        return Err(EvalError::Config(format!(
+            "{flag} must not be empty or whitespace"
+        )));
+    }
+    if value.starts_with('-') {
+        return Err(EvalError::Config(format!(
+            "{flag} `{value}` must not start with `-`"
+        )));
+    }
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(EvalError::Config(format!(
+            "{flag} `{value}` must not contain whitespace or control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate `--vlm-target` (e.g. `qwen3.5/ask`, `qwen3/ask`, `qwen3.6/ask`).
+pub fn validate_vlm_target(target: &str) -> Result<()> {
+    validate_cozy_cli_arg("--vlm-target", target)
+}
+
+/// Validate `--vlm-machine` (e.g. `kakeru`, `local`).
+pub fn validate_vlm_machine(machine: &str) -> Result<()> {
+    validate_cozy_cli_arg("--vlm-machine", machine)
+}
+
 /// Build the exact `cozy run <target> --input <req.json> --json -y [--on <machine>]` argv vector.
 pub fn build_cozy_run_vlm_command(
     cozy_bin: &str,
@@ -759,16 +808,49 @@ pub fn parse_cozy_run_texts(stdout: &str, expected_count: usize) -> Result<Vec<S
 
     let extract_from_value =
         |val: &Value, texts_out: &mut Option<Vec<String>>, err_out: &mut Option<String>| {
-            let ev_type = val.get("type").and_then(Value::as_str);
-            if matches!(ev_type, Some("run.failed" | "run.canceled")) {
-                let msg = val
-                    .pointer("/run/reason/message")
-                    .and_then(Value::as_str)
-                    .or_else(|| val.pointer("/run/reason/code").and_then(Value::as_str))
-                    .unwrap_or("cozy run failed");
+            if let Some(ev_type) = val.get("type").and_then(Value::as_str) {
+                // Calcifer NDJSON `Event` envelope: ONLY inspect terminal lifecycle events.
+                // Never read top-level `text` (which belongs to `run.log` events!).
+                match ev_type {
+                    "run.failed" | "run.canceled" => {
+                        *texts_out = None;
+                        let msg = val
+                            .pointer("/run/reason/message")
+                            .and_then(Value::as_str)
+                            .or_else(|| val.pointer("/run/reason/code").and_then(Value::as_str))
+                            .unwrap_or("cozy run failed");
+                        *err_out = Some(msg.to_owned());
+                    }
+                    "run.completed" => {
+                        if let Some(items) =
+                            val.pointer("/run/result/texts").and_then(Value::as_array)
+                        {
+                            let strs: Option<Vec<String>> = items
+                                .iter()
+                                .map(|v| v.as_str().map(str::to_owned))
+                                .collect();
+                            if let Some(list) = strs {
+                                *texts_out = Some(list);
+                                return;
+                            }
+                        }
+                        if expected_count == 1
+                            && let Some(single) =
+                                val.pointer("/run/result/text").and_then(Value::as_str)
+                        {
+                            *texts_out = Some(vec![single.to_owned()]);
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+
+            // Standalone JSON record / result object / CLI refusal envelope (no `type` tag).
+            if let Some(msg) = val.pointer("/error/message").and_then(Value::as_str) {
+                *texts_out = None;
                 *err_out = Some(msg.to_owned());
-            } else if let Some(msg) = val.pointer("/error/message").and_then(Value::as_str) {
-                *err_out = Some(msg.to_owned());
+                return;
             }
 
             let arr = val
@@ -809,9 +891,14 @@ pub fn parse_cozy_run_texts(stdout: &str, expected_count: usize) -> Result<Vec<S
     }
 
     if parsed_texts.is_none()
+        && failure_reason.is_none()
         && let Ok(val) = serde_json::from_str::<Value>(stdout.trim())
     {
         extract_from_value(&val, &mut parsed_texts, &mut failure_reason);
+    }
+
+    if let Some(reason) = failure_reason {
+        return Err(EvalError::Judge(format!("cozy run VLM failed: {reason}")));
     }
 
     if let Some(texts) = parsed_texts {
@@ -822,10 +909,6 @@ pub fn parse_cozy_run_texts(stdout: &str, expected_count: usize) -> Result<Vec<S
             )));
         }
         return Ok(texts);
-    }
-
-    if let Some(reason) = failure_reason {
-        return Err(EvalError::Judge(format!("cozy run VLM failed: {reason}")));
     }
 
     Err(EvalError::Judge(format!(
@@ -1002,6 +1085,9 @@ impl CozyLlamaJudge {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
+
+        validate_vlm_target(target)?;
+        validate_vlm_machine(machine)?;
 
         let cozy_bin_str = cozy_bin.to_string_lossy();
         // Enforce protected project path guard (`FORBIDDEN_PROJECT_SUBSTRINGS`) and initialize
