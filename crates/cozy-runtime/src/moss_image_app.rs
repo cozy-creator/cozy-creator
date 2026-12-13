@@ -53,6 +53,34 @@ use strassen::engine::EngineConfig;
 #[cfg(feature = "cuda")]
 use strassen::v1::weights::WeightLoader;
 
+/// Canonical MOSS-Image upscale prompt (`packages/moss-image/moss_image/__init__.py:334`).
+pub const MOSS_UPSCALE_PROMPT: &str = "a high quality, highly detailed, sharp picture";
+/// Default denoise strength for MOSS-Image `upscale` (`crates/api/builtins/moss-image.json`).
+pub const MOSS_DEFAULT_UPSCALE_DENOISE: f64 = 0.4;
+/// Default strength for MOSS-Image `image_to_image` (`crates/api/builtins/moss-image.json`).
+pub const MOSS_DEFAULT_I2I_STRENGTH: f64 = 0.75;
+
+/// Resolve effective MOSS-Image prompt text: substitutes [`MOSS_UPSCALE_PROMPT`] when invoked as
+/// `upscale` with an empty prompt.
+pub fn resolve_moss_effective_prompt(prompt: &str, extras: &MossImageRequestExtras) -> String {
+    if extras.upscale && prompt.trim().is_empty() {
+        MOSS_UPSCALE_PROMPT.to_owned()
+    } else {
+        prompt.to_owned()
+    }
+}
+
+/// Fit an aspect ratio `(aspect_w, aspect_h)` to `target_megapixels` (in `1024²` binary MiP units)
+/// on MOSS-Image's `16`-pixel patch grid (`resolve_moss_edit_dimensions`).
+pub fn resolve_moss_size(
+    aspect_w: u32,
+    aspect_h: u32,
+    target_megapixels: f64,
+) -> std::result::Result<(u32, u32), String> {
+    resolve_moss_edit_dimensions(aspect_w, aspect_h, Some(target_megapixels))
+        .map_err(|e| e.to_string())
+}
+
 /// MOSS-Image request extensions parsed alongside [`GenerationParams`].
 #[derive(Debug, Clone)]
 pub struct MossImageRequestExtras {
@@ -107,15 +135,26 @@ impl MossImageRequestExtras {
         entrypoint: &str,
         inputs_map: &BTreeMap<String, PathBuf>,
     ) -> std::result::Result<Self, String> {
-        let upscale = entrypoint.to_ascii_lowercase().contains("upscale")
+        let ep_lower = entrypoint.to_ascii_lowercase();
+        let is_i2i = ep_lower == "image_to_image" || ep_lower == "img2img";
+        let upscale = ep_lower.contains("upscale")
             || payload
                 .as_object()
                 .and_then(|o| o.get("upscale"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+        let default_denoise = if upscale {
+            MOSS_DEFAULT_UPSCALE_DENOISE
+        } else if is_i2i {
+            MOSS_DEFAULT_I2I_STRENGTH
+        } else {
+            1.0
+        };
         let Some(obj) = payload.as_object() else {
             return Ok(Self {
                 upscale,
+                denoise: default_denoise,
+                megapixels: upscale.then_some(4.0),
                 explicit_steps: false,
                 explicit_guidance: false,
                 explicit_dimensions: false,
@@ -183,7 +222,7 @@ impl MossImageRequestExtras {
             .or_else(|| obj.get("strength"))
             .filter(|v| !v.is_null())
         {
-            None => 1.0,
+            None => default_denoise,
             Some(v) => {
                 let d = v
                     .as_f64()
@@ -218,7 +257,7 @@ impl MossImageRequestExtras {
             .map(PathBuf::from);
 
         let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
-            None => None,
+            None => upscale.then_some(4.0),
             Some(v) => {
                 let mp = v
                     .as_f64()
@@ -547,8 +586,10 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
     let mut ref_media: Vec<ReferenceMedia> = Vec::with_capacity(
         extras.references.len() + usize::from(extras.init_image.is_some()),
     );
+    let mut init_dims: Option<(u32, u32)> = None;
     if let Some(ref init_src) = extras.init_image {
         let (w, h, rgb) = init_src.decode_rgb()?;
+        init_dims = Some((w, h));
         let mut media = ReferenceMedia::image(ReferenceRole::StartFrame, rgb, w, h);
         media.weight = extras.denoise as f32;
         ref_media.push(media);
@@ -563,11 +604,26 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
     }
 
     let is_edit = extras.is_edit();
-    let (effective_width, effective_height) = if is_edit && !extras.explicit_dimensions {
-        let (ref0_w, ref0_h) = first_ref_dims.ok_or_else(|| {
-            Error::Config("MOSS-Image edit mode requires at least one reference image".into())
-        })?;
-        MossImageRequestExtras::resolve_edit_dimensions(ref0_w, ref0_h, extras.megapixels)?
+    let (effective_width, effective_height) = if !extras.explicit_dimensions {
+        if is_edit {
+            let (ref0_w, ref0_h) = first_ref_dims.ok_or_else(|| {
+                Error::Config("MOSS-Image edit mode requires at least one reference image".into())
+            })?;
+            MossImageRequestExtras::resolve_edit_dimensions(ref0_w, ref0_h, extras.megapixels)?
+        } else if let Some((iw, ih)) = init_dims {
+            let target_mp = extras.megapixels.or_else(|| {
+                if extras.upscale {
+                    Some(4.0)
+                } else {
+                    Some((f64::from(iw) * f64::from(ih) / 1_048_576.0).clamp(0.25, 4.0))
+                }
+            });
+            MossImageRequestExtras::resolve_edit_dimensions(iw, ih, target_mp)?
+        } else if let Some(mp) = extras.megapixels {
+            MossImageRequestExtras::resolve_edit_dimensions(params.width, params.height, Some(mp))?
+        } else {
+            (params.width, params.height)
+        }
     } else {
         (params.width, params.height)
     };
@@ -582,18 +638,20 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
         params.guidance_scale
     };
 
-    // 2. Rewrite `<key>` mention tags in edit mode (and ignore layout `regions`), or compile
-    //    structured layout JSON in text-to-image mode.
+    // 2. Rewrite `<key>` mention tags in edit mode (and ignore layout `regions`), substitute
+    //    `MOSS_UPSCALE_PROMPT` when `upscale` has an empty prompt, or compile structured layout
+    //    JSON in text-to-image mode.
+    let base_prompt = resolve_moss_effective_prompt(&params.prompt, extras);
     let compiled_prompt = if is_edit {
         let ref_keys: Vec<String> = extras
             .references
             .iter()
             .map(|(k, _)| k.clone())
             .collect();
-        rewrite_moss_prompt_mentions(&params.prompt, &ref_keys)
+        rewrite_moss_prompt_mentions(&base_prompt, &ref_keys)
     } else {
         compile_layout_prompt(
-            &params.prompt,
+            &base_prompt,
             &extras.regions,
             effective_width,
             effective_height,
@@ -1449,5 +1507,47 @@ mod tests {
             ),
             "image 1  image 2 create a character sheet"
         );
+    }
+
+    #[test]
+    fn moss_image_upscale_i2i_denoise_megapixels_and_prompt_parity() {
+        let empty = BTreeMap::new();
+
+        // 1. `upscale` entrypoint defaults `denoise = 0.4`, `megapixels = 4.0`, and `MOSS_UPSCALE_PROMPT`.
+        let up = MossImageRequestExtras::from_payload(
+            &json!({"image": {"data_uri": "data:image/png;base64,AA=="}}),
+            "upscale",
+            &empty,
+        )
+        .unwrap();
+        assert!(up.upscale);
+        assert!((up.denoise - MOSS_DEFAULT_UPSCALE_DENOISE).abs() < 1e-9);
+        assert_eq!(up.megapixels, Some(4.0));
+        assert_eq!(resolve_moss_effective_prompt("", &up), MOSS_UPSCALE_PROMPT);
+        assert_eq!(resolve_moss_effective_prompt("custom detail", &up), "custom detail");
+
+        // 2. `image_to_image` entrypoint defaults `denoise/strength = 0.75` and preserves `megapixels`.
+        let i2i = MossImageRequestExtras::from_payload(
+            &json!({"image": {"data_uri": "data:image/png;base64,AA=="}, "megapixels": 2}),
+            "image_to_image",
+            &empty,
+        )
+        .unwrap();
+        assert!(!i2i.upscale);
+        assert!((i2i.denoise - MOSS_DEFAULT_I2I_STRENGTH).abs() < 1e-9);
+        assert_eq!(i2i.megapixels, Some(2.0));
+
+        // 3. Standard T2I keeps `denoise = 1.0` and honors `megapixels`.
+        let t2i = MossImageRequestExtras::from_payload(
+            &json!({"prompt": "ceramic vase", "megapixels": 2}),
+            "generate",
+            &empty,
+        )
+        .unwrap();
+        assert!(!t2i.upscale);
+        assert!((t2i.denoise - 1.0).abs() < 1e-9);
+        assert_eq!(t2i.megapixels, Some(2.0));
+        assert_eq!(resolve_moss_size(1, 1, 2.0).unwrap(), (1456, 1456));
+        assert_eq!(resolve_moss_size(1, 1, 4.0).unwrap(), (2048, 2048));
     }
 }

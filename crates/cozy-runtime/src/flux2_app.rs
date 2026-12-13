@@ -102,13 +102,50 @@ pub fn default_flux2_guidance(variant_name: &str, turbo: bool) -> f32 {
 /// FLUX.2 request extensions parsed alongside [`crate::server::GenerationParams`]
 /// (multi-reference edit images `image`/`images`/`references`, preserved `reference_keys` for
 /// `<key>` -> `image N` mention rewriting, `upscale`/`denoise`, and optional precomputed hidden states).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Flux2RequestExtras {
     pub references: Vec<ImageInputSource>,
     pub reference_keys: Vec<String>,
     pub denoise: Option<f64>,
     pub upscale: bool,
     pub hidden_states_path: Option<PathBuf>,
+    /// Optional target output area in binary megapixels (`1024²`), defaulting to `4.0` on `upscale`.
+    pub megapixels: Option<f64>,
+    /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
+    pub explicit_dimensions: bool,
+}
+
+impl Default for Flux2RequestExtras {
+    fn default() -> Self {
+        Self {
+            references: Vec::new(),
+            reference_keys: Vec::new(),
+            denoise: None,
+            upscale: false,
+            hidden_states_path: None,
+            megapixels: None,
+            explicit_dimensions: true,
+        }
+    }
+}
+
+/// Preserve the input image's aspect ratio at the requested/default megapixels (`4.0` MP) on
+/// `flux-2/upscale` when `width`, `height`, and `aspect_ratio` were omitted.
+pub fn resolve_flux2_upscale_dimensions(
+    params_w: u32,
+    params_h: u32,
+    extras: &Flux2RequestExtras,
+    src_dims: Option<(u32, u32)>,
+) -> std::result::Result<(u32, u32), String> {
+    if extras.upscale
+        && !extras.explicit_dimensions
+        && let Some((sw, sh)) = src_dims
+    {
+        let (w, h, _warns) = flux_2::fit_canvas_size(sw, sh, extras.megapixels.unwrap_or(4.0))
+            .map_err(|e| e.to_string())?;
+        return Ok((w, h));
+    }
+    Ok((params_w, params_h))
 }
 
 /// Resolve the effective FLUX.2 prompt text:
@@ -151,6 +188,8 @@ impl Flux2RequestExtras {
             return Ok(Self {
                 denoise: ep_upscale.then_some(flux_2::FLUX2_UPSCALE_DEFAULT_DENOISE),
                 upscale: ep_upscale,
+                megapixels: ep_upscale.then_some(4.0),
+                explicit_dimensions: false,
                 ..Self::default()
             });
         };
@@ -243,6 +282,26 @@ impl Flux2RequestExtras {
                 references.len()
             ));
         }
+        let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
+            None => upscale.then_some(4.0),
+            Some(v) => {
+                let mp = v
+                    .as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                    .ok_or_else(|| "`megapixels` must be a positive number".to_owned())?;
+                if !mp.is_finite() || mp <= 0.0 {
+                    return Err(format!("`megapixels` ({mp}) must be finite and positive"));
+                }
+                Some(mp)
+            }
+        };
+        let explicit_dimensions = obj.get("width").is_some_and(|v| !v.is_null())
+            || obj.get("height").is_some_and(|v| !v.is_null())
+            || obj
+                .get("aspect_ratio")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+
         let hidden_states_path = parse_flux2_precomputed_path(payload);
         Ok(Self {
             references,
@@ -250,6 +309,8 @@ impl Flux2RequestExtras {
             denoise,
             upscale,
             hidden_states_path,
+            megapixels,
+            explicit_dimensions,
         })
     }
 
@@ -271,10 +332,10 @@ pub(crate) struct Flux2LoraSlot {
 
 /// Extract active FLUX.2 PEFT LoRA checkpoint slot(s) from bound `Load.models` slots.
 ///
-/// Detects any non-primary checkpoint whose `"transformer"` component holds PEFT LoRA factors
-/// (`*.lora_A.weight` / `*.lora_B.weight`). Slots whose name contains `"turbo"` (e.g.
-/// `"turbo_lora"`) are armed only when `turbo == true` on FLUX.2 `[dev]` (skipped when
-/// `turbo == false` or on `[klein]`).
+/// Detects any non-primary checkpoint whose `"transformer"` or `"model"` component holds PEFT LoRA
+/// factors (`*.lora_A.weight` / `*.lora_B.weight`, matching `packages/flux-2/flux_2/turbo.py:22`).
+/// Slots whose name contains `"turbo"` (e.g. `"turbo_lora"`) are armed only when `turbo == true` on
+/// FLUX.2 `[dev]` (skipped when `turbo == false` or on `[klein]`).
 pub(crate) fn extract_flux2_lora_slots<'a>(
     variant_name: &str,
     turbo: bool,
@@ -291,10 +352,11 @@ pub(crate) fn extract_flux2_lora_slots<'a>(
         {
             continue;
         }
-        let Some(tf) = ck.header().component("transformer") else {
-            continue;
-        };
-        let has_lora_tensors = tf.tensors.iter().any(|t| parse_lora_key(&t.key).is_some());
+        let has_lora_tensors = ["transformer", "model"].into_iter().any(|comp_name| {
+            ck.header()
+                .component(comp_name)
+                .is_some_and(|c| c.tensors.iter().any(|t| parse_lora_key(&t.key).is_some()))
+        });
         if !has_lora_tensors {
             continue;
         }
@@ -553,6 +615,22 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         llm_cache,
         precomputed_override,
     )?;
+
+    let mut decoded_refs: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(extras.references.len());
+    for src in &extras.references {
+        decoded_refs.push(src.decode_rgb()?);
+    }
+    let mut effective_params = params.clone();
+    let (eff_w, eff_h) = resolve_flux2_upscale_dimensions(
+        params.width,
+        params.height,
+        extras,
+        decoded_refs.first().map(|(w, h, _)| (*w, *h)),
+    )
+    .map_err(Error::Config)?;
+    effective_params.width = eff_w;
+    effective_params.height = eff_h;
+    let params = &effective_params;
 
     let mut peak_vram_bytes = 0u64;
     let num_images = params.num_images.max(1);
@@ -849,12 +927,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         let run_res = (|| -> Result<(Vec<GeneratedImage>, bool, u64)> {
             // Phase 0b (flux2_edit): Reuse weight-hash-keyed shared `Flux2Vae` across
             // `flux-2`, `fibo-2`, and `flux-3-klein` (0s VAE reload when weights match).
-            let (encoded_refs, start_latent_bf16) = if !extras.references.is_empty() {
-                let mut decoded_refs: Vec<(u32, u32, Vec<u8>)> =
-                    Vec::with_capacity(extras.references.len());
-                for src in &extras.references {
-                    decoded_refs.push(src.decode_rgb()?);
-                }
+            let (encoded_refs, start_latent_bf16) = if !decoded_refs.is_empty() {
                 if warm.shared_vae.is_none() {
                     let (entry, cache_hit) = shared_flux2_vae.get_or_try_insert_with(
                         vae_key.clone(),
@@ -1510,6 +1583,132 @@ mod tests {
             )
             .is_err()
         );
+
+        // 4. `flux-2/upscale` preserves non-square input aspect ratio (16:9 and 3:4) at 4 MP
+        //    when `width`/`height`/`aspect_ratio` are omitted.
+        let (up_w16, up_h16) =
+            resolve_flux2_upscale_dimensions(2048, 2048, &up_extras, Some((1280, 720))).unwrap();
+        assert!(up_w16 > up_h16, "16:9 upscale must stay landscape, got {up_w16}x{up_h16}");
+        assert_eq!(up_w16 % flux_2::FLUX2_PATCH_PX, 0);
+        assert_eq!(up_h16 % flux_2::FLUX2_PATCH_PX, 0);
+        assert!(u64::from(up_w16) * u64::from(up_h16) >= 3_800_000);
+
+        let (up_w34, up_h34) =
+            resolve_flux2_upscale_dimensions(2048, 2048, &up_extras, Some((600, 800))).unwrap();
+        assert!(up_h34 > up_w34, "3:4 upscale must stay portrait, got {up_w34}x{up_h34}");
+        assert_eq!(up_w34 % flux_2::FLUX2_PATCH_PX, 0);
+        assert_eq!(up_h34 % flux_2::FLUX2_PATCH_PX, 0);
+
+        let up_explicit = Flux2RequestExtras::from_payload_with_entrypoint(
+            &json!({"image": {"file": "in0"}, "aspect_ratio": "1:1"}),
+            "upscale",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_flux2_upscale_dimensions(2048, 2048, &up_explicit, Some((1280, 720))).unwrap(),
+            (2048, 2048)
+        );
+    }
+
+    #[test]
+    fn extract_and_load_flux2_turbo_lora_from_model_component() {
+        use strassen_components::fixture::f32_to_bf16_bytes;
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype as TfDtype, Header, Location, Metadata,
+            Tensor as TfTensor,
+        };
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let (d, r) = (8usize, 2usize);
+        let mut chunk = Vec::new();
+        let mut push_bf16 = |vals: &[f32]| -> (u64, u64) {
+            let rem = chunk.len() % 4096;
+            if rem != 0 {
+                chunk.resize(chunk.len() + (4096 - rem), 0);
+            }
+            let off = chunk.len() as u64;
+            let raw = f32_to_bf16_bytes(vals);
+            chunk.extend_from_slice(&raw);
+            (off, raw.len() as u64)
+        };
+        let (base_off, base_len) = push_bf16(&vec![0.1_f32; d * d]);
+        let (a_off, a_len) = push_bf16(&vec![0.25_f32; r * d]);
+        let (b_off, b_len) = push_bf16(&vec![-0.5_f32; d * r]);
+        let obj = store.put_bytes(&chunk).unwrap();
+
+        let make_ck = |comp: Component| -> Arc<Checkpoint> {
+            let hdr = Header::new(vec![obj.clone()], None, vec![comp], Metadata::new()).unwrap();
+            let rf = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint_by_digest(&rf.sha256).unwrap())
+        };
+
+        let primary_ck = make_ck(Component {
+            name: "transformer".into(),
+            class: ClassRef::new("flux2.dit", "1", "Flux2Transformer2DModel"),
+            config: Config::default(),
+            tensors: vec![TfTensor {
+                key: "single_transformer_blocks.0.proj_mlp.weight".into(),
+                dtype: TfDtype::BF16,
+                shape: vec![d as u64, d as u64],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: base_off,
+                    length: base_len,
+                }),
+            }],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        });
+
+        // Legacy Python `packages/flux-2/flux_2/turbo.py:22` stores Turbo LoRA under `"model"`.
+        let mut cfg = Config::new();
+        cfg.insert("lora_alpha".into(), serde_json::json!(4.0));
+        let turbo_model_ck = make_ck(Component {
+            name: "model".into(),
+            class: ClassRef::new("flux2.lora", "1", "Flux2TurboLoRA"),
+            config: cfg,
+            tensors: vec![
+                TfTensor {
+                    key: "transformer.single_transformer_blocks.0.proj_mlp.lora_A.weight".into(),
+                    dtype: TfDtype::BF16,
+                    shape: vec![r as u64, d as u64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: a_off,
+                        length: a_len,
+                    }),
+                },
+                TfTensor {
+                    key: "transformer.single_transformer_blocks.0.proj_mlp.lora_B.weight".into(),
+                    dtype: TfDtype::BF16,
+                    shape: vec![d as u64, r as u64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: b_off,
+                        length: b_len,
+                    }),
+                },
+            ],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        });
+
+        let slots = [
+            ("image.models.model", &primary_ck),
+            ("image.models.turbo_lora", &turbo_model_ck),
+        ];
+        let active = extract_flux2_lora_slots("flux-2-dev", true, &primary_ck, slots);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].slot_name, "image.models.turbo_lora");
+
+        let lora_set = load_flux2_lora_set(&active)
+            .unwrap()
+            .expect("model-component turbo_lora must load into LoraSet");
+        assert_eq!(lora_set.len(), 1);
     }
 
     #[test]

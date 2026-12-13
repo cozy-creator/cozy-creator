@@ -106,8 +106,9 @@ use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
 /// Default video duration in seconds when omitted from the request payload.
 pub const H3_DEFAULT_DURATION_S: u32 = 5;
-/// Default full denoising steps for MiniMax-H3.
-pub const H3_DEFAULT_FULL_STEPS: usize = 50;
+/// Default full denoising steps for MiniMax-H3 (Owner decision 2026-12-13: matches
+/// `packages/minimax-h3/minimax_h3/official.py:415-419`).
+pub const H3_DEFAULT_FULL_STEPS: usize = 30;
 /// Default PDD-8 Turbo denoising steps for MiniMax-H3.
 pub const H3_DEFAULT_TURBO_STEPS: usize = 8;
 
@@ -338,7 +339,7 @@ impl MinimaxH3Request {
                         })
                         .and_then(|n| u32::try_from(n).ok())
                         .filter(|&d| d > 0)
-                        .unwrap_or(5);
+                        .unwrap_or(15);
                     if let Some(desc) = bmap.get("description") {
                         collect_prompt_refs(desc, &format!("beats.{bidx}.description"))?;
                         let txt = extract_text_field(desc);
@@ -395,32 +396,102 @@ impl MinimaxH3Request {
         }
 
         // Plate / video-edit mode (`character_swap | head_swap | style_transfer | vfx_edit | motion_transfer`).
-        let plate_raw = obj
-            .get("plate")
+        // Supports BOTH the official `minimax-h3.json` `edit` schema (`edit`: mode string defaulting
+        // to `vfx_edit` on `entrypoint == "edit"`, `plate`: guide video asset) AND backwards-compatible
+        // legacy payloads (`plate` / `edit_mode`: mode string + `guide_video` / `plate_video` / `source_video`).
+        let is_edit_entrypoint = entrypoint.eq_ignore_ascii_case("edit")
+            || entrypoint.to_ascii_lowercase().starts_with("edit_");
+        let explicit_edit_raw = obj
+            .get("edit")
             .or_else(|| obj.get("edit_mode"))
             .filter(|v| !v.is_null());
-        let plate = match plate_raw {
-            None => None,
-            Some(Value::String(s)) if s.trim().is_empty() => None,
-            Some(Value::String(s)) => {
-                Some(PlateMode::parse(s).map_err(|e| format!("invalid plate/edit_mode: {e}"))?)
-            }
-            Some(_) => return Err("`plate`/`edit_mode` must be a string".into()),
-        };
-
-        let guide_video = obj
+        let plate_raw = obj.get("plate").filter(|v| !v.is_null());
+        let explicit_guide_raw = obj
             .get("guide_video")
             .or_else(|| obj.get("plate_video"))
             .or_else(|| obj.get("source_video"))
-            .filter(|v| !v.is_null())
-            .map(|v| parse_media_source(v, MediaKindHint::Video, inputs_map))
-            .transpose()?;
+            .filter(|v| !v.is_null());
+
+        let (plate, guide_video) = if let Some(edit_val) = explicit_edit_raw {
+            let mode = match edit_val {
+                Value::String(s) if s.trim().is_empty() => {
+                    if is_edit_entrypoint {
+                        Some(PlateMode::VfxEdit)
+                    } else {
+                        None
+                    }
+                }
+                Value::String(s) => {
+                    Some(PlateMode::parse(s).map_err(|e| format!("invalid edit/edit_mode: {e}"))?)
+                }
+                _ => return Err("`edit`/`edit_mode` must be a string".into()),
+            };
+            let guide = match explicit_guide_raw.or(plate_raw) {
+                Some(v) => Some(parse_media_source(v, MediaKindHint::Video, inputs_map)?),
+                None => inputs_map.get("plate").map(|p| MediaSource::Path(p.clone())),
+            };
+            (mode, guide)
+        } else if let Some(p_val) = plate_raw {
+            let legacy_mode = match p_val {
+                Value::String(s) if s.trim().is_empty() => Some(None),
+                Value::String(s)
+                    if (!is_edit_entrypoint
+                        || explicit_guide_raw.is_some()
+                        || (!inputs_map.contains_key("plate") && !inputs_map.contains_key(s))) =>
+                {
+                    PlateMode::parse(s).ok().map(Some)
+                }
+                _ => None,
+            };
+            if let Some(mode) = legacy_mode {
+                let guide = explicit_guide_raw
+                    .map(|v| parse_media_source(v, MediaKindHint::Video, inputs_map))
+                    .transpose()?;
+                (mode, guide)
+            } else if is_edit_entrypoint || p_val.is_object() {
+                let guide = match explicit_guide_raw {
+                    Some(v) => Some(parse_media_source(v, MediaKindHint::Video, inputs_map)?),
+                    None => Some(parse_media_source(p_val, MediaKindHint::Video, inputs_map)?),
+                };
+                let mode = if is_edit_entrypoint {
+                    Some(PlateMode::VfxEdit)
+                } else {
+                    None
+                };
+                (mode, guide)
+            } else {
+                return Err(match p_val {
+                    Value::String(s) => format!(
+                        "invalid plate/edit_mode: {}",
+                        PlateMode::parse(s).unwrap_err()
+                    ),
+                    _ => "`plate`/`edit_mode` must be a string".into(),
+                });
+            }
+        } else {
+            let guide = explicit_guide_raw
+                .map(|v| parse_media_source(v, MediaKindHint::Video, inputs_map))
+                .transpose()?
+                .or_else(|| {
+                    if is_edit_entrypoint {
+                        inputs_map.get("plate").map(|p| MediaSource::Path(p.clone()))
+                    } else {
+                        None
+                    }
+                });
+            let mode = if is_edit_entrypoint && guide.is_some() {
+                Some(PlateMode::VfxEdit)
+            } else {
+                None
+            };
+            (mode, guide)
+        };
 
         if let Some(mode) = plate
             && guide_video.is_none()
         {
             return Err(format!(
-                "plate edit mode {:?} requires `guide_video` / `plate_video` / `source_video`",
+                "plate edit mode {:?} requires `plate` / `guide_video` / `plate_video` / `source_video`",
                 mode.spec().mode
             ));
         }
@@ -514,12 +585,50 @@ impl MinimaxH3Request {
             .map(|v| parse_continuation_request(v, inputs_map))
             .transpose()?;
 
-        // Retake (`[start_s, end_s]` or object).
-        let retake = obj
-            .get("retake")
-            .filter(|v| !v.is_null())
-            .map(|v| parse_retake_request(v, guide_video.as_ref(), inputs_map))
-            .transpose()?;
+        // Retake (`[start_s, end_s]`, nested object, or top-level `video` + `start_s` + `end_s`
+        // matching `minimax-h3.json` `retake` entrypoint).
+        let retake = if let Some(retake_val) = obj.get("retake").filter(|v| !v.is_null()) {
+            Some(parse_retake_request(retake_val, guide_video.as_ref(), inputs_map)?)
+        } else if entrypoint.eq_ignore_ascii_case("retake") {
+            let start_s = obj
+                .get("start_s")
+                .or_else(|| obj.get("start"))
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "minimax-h3/retake requires numeric `start_s`".to_owned())?;
+            let end_s = obj
+                .get("end_s")
+                .or_else(|| obj.get("end"))
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "minimax-h3/retake requires numeric `end_s`".to_owned())?;
+            validate_retake_bounds(start_s, end_s)?;
+            let source_video = obj
+                .get("video")
+                .or_else(|| obj.get("source_video"))
+                .filter(|v| !v.is_null())
+                .map(|v| parse_media_source(v, MediaKindHint::Video, inputs_map))
+                .transpose()?
+                .or_else(|| guide_video.clone())
+                .or_else(|| {
+                    inputs_map
+                        .get("video.file")
+                        .or_else(|| inputs_map.get("video"))
+                        .map(|p| MediaSource::Path(p.clone()))
+                });
+            let suffix_context = obj
+                .get("suffix_av_context")
+                .or_else(|| obj.get("suffix"))
+                .filter(|v| !v.is_null())
+                .map(|v| parse_media_source(v, MediaKindHint::Binary, inputs_map))
+                .transpose()?;
+            Some(RetakeRequest {
+                start_s,
+                end_s,
+                source_video,
+                suffix_context,
+            })
+        } else {
+            None
+        };
 
         // Canvas resolution: default 1344x768 (16:9 on 32px grid).
         let aspect_ratio = match obj.get("aspect_ratio") {
@@ -590,18 +699,26 @@ impl MinimaxH3Request {
             (dur, aligned)
         };
 
-        let turbo = entrypoint.contains("turbo")
-            || obj.get("turbo").and_then(Value::as_bool).unwrap_or(false);
+        // Owner decision (2026-12-13): match `packages/minimax-h3/h3.py:2035` and `minimax-h3.json`:
+        // `turbo` defaults to `true` when omitted or null, explicit `steps` switches to the full
+        // model (`turbo = false`) unless the entrypoint explicitly forces turbo (`*turbo*`), and
+        // non-turbo defaults to 30 steps (`H3_DEFAULT_FULL_STEPS`).
+        let explicit_steps = obj
+            .get("num_inference_steps")
+            .or_else(|| obj.get("steps"))
+            .filter(|v| !v.is_null());
+        let requested_turbo = obj.get("turbo").and_then(Value::as_bool).unwrap_or(true);
+        let turbo = if entrypoint.contains("turbo") {
+            true
+        } else {
+            requested_turbo && explicit_steps.is_none()
+        };
         let default_steps = if turbo {
             H3_DEFAULT_TURBO_STEPS
         } else {
             H3_DEFAULT_FULL_STEPS
         };
-        let steps = match obj
-            .get("num_inference_steps")
-            .or_else(|| obj.get("steps"))
-            .filter(|v| !v.is_null())
-        {
+        let steps = match explicit_steps {
             None => default_steps,
             Some(v) => {
                 let s = v
@@ -646,6 +763,7 @@ impl MinimaxH3Request {
             .unwrap_or(true);
         let successor_carry_frames = obj
             .get("carry_frames")
+            .or_else(|| obj.get("carried_frames"))
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok())
             .unwrap_or(22);
@@ -2721,6 +2839,27 @@ pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
 }
 
 /// Live CUDA GPU execution entrypoint for `ModelFamily::MinimaxH3` (and `orbit`) with unified
+/// Guard invoked at the MiniMax-H3 GPU execution boundary: when `req.turbo == true`, at least one
+/// PDD-8 overlay source (`pdd8_overlay_path`, `pdd8_overlay_bytes`, or `pdd8_checkpoint`) MUST be
+/// bound so we never silently run the 8-step PDD-8 schedule on the un-distilled base model.
+pub(crate) fn ensure_h3_turbo_overlay_present(
+    req: &MinimaxH3Request,
+    has_overlay_bytes: bool,
+    has_pdd8_checkpoint: bool,
+) -> Result<()> {
+    if req.turbo
+        && req.pdd8_overlay_path.is_none()
+        && !has_overlay_bytes
+        && !has_pdd8_checkpoint
+    {
+        return Err(Error::Config(
+            "minimax-h3 turbo mode (default) requires a bound turbo_lora / PDD-8 overlay; bind turbo_lora or pass turbo=false"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// [`ConstructionWarmCache`] residency reuse.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
@@ -2810,6 +2949,12 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
         dist_tag,
         quant_policy.clone(),
     );
+
+    ensure_h3_turbo_overlay_present(
+        req,
+        checkpoints.pdd8_overlay_bytes.is_some(),
+        checkpoints.pdd8_checkpoint.is_some(),
+    )?;
 
     let build_runtime_h3_adapters = |cfg: &MinimaxH3Config| -> Result<BuiltH3Adapters> {
         let (extracted_pdd8_bytes, extracted_adaln_layout) = if req.turbo
@@ -3421,6 +3566,7 @@ fn parse_continuation_request(
     };
     let carry_frames = obj
         .get("carry_frames")
+        .or_else(|| obj.get("carried_frames"))
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or(22);
@@ -5708,7 +5854,9 @@ mod tests {
     fn parse_minimax_h3_request_all_modes_and_audio_only_refusal() {
         let empty_inputs = BTreeMap::new();
 
-        // 1. T2VA default canvas (1344x768, 5s -> 124 aligned frames, 50 steps).
+        // 1. T2VA default canvas (1344x768, 5s -> 124 aligned frames).
+        // Owner decision (2026-12-13): omitted `turbo` defaults to `true` (8 steps); explicit
+        // `turbo: false` selects the 30-step full schedule (`H3_DEFAULT_FULL_STEPS`).
         let t2va = MinimaxH3Request::from_payload(
             &json!({ "prompt": "a quiet mountain lake at dusk" }),
             "generate",
@@ -5717,10 +5865,19 @@ mod tests {
         .unwrap();
         assert_eq!((t2va.width, t2va.height), (1344, 768));
         assert_eq!(t2va.num_frames, frames_for_duration(5).unwrap());
-        assert_eq!(t2va.steps, 50);
-        assert!(!t2va.turbo);
+        assert_eq!(t2va.steps, 8);
+        assert!(t2va.turbo);
         assert_eq!(t2va.qwen3vl_mode(), Qwen3VlMode::T2va);
         assert_eq!(t2va.target_trunk(), MinimaxH3Variant::Fl2va);
+
+        let t2va_full = MinimaxH3Request::from_payload(
+            &json!({ "prompt": "a quiet mountain lake at dusk", "turbo": false }),
+            "generate",
+            &empty_inputs,
+        )
+        .unwrap();
+        assert!(!t2va_full.turbo);
+        assert_eq!(t2va_full.steps, 30);
 
         // 2. Ref2VA (image + video + audio refs).
         let ref2va = MinimaxH3Request::from_payload(
@@ -7638,17 +7795,31 @@ mod tests {
     fn opt_in_profile_and_attention_backend_request_parsing_and_loud_refusals() {
         let inputs = BTreeMap::new();
 
-        // 1. Owner decision (2026-12-11): default MiniMax-H3 request uses `InferenceProfile::Fast`
-        //    (4+4 Hybrid Sol on Turbo, 10+20 on Regular, 1+rest on Regenerate-2K).
+        // 1. Owner decision (2026-12-11) + Owner decision (2026-12-13): default MiniMax-H3
+        //    `generate` request uses `turbo = true` + `InferenceProfile::Fast` (4+4 Hybrid Sol on
+        //    Turbo, 10+20 on Regular when `turbo = false`, 1+rest on Regenerate-2K).
         let default_req =
             MinimaxH3Request::from_payload(&json!({"prompt": "cinematic neon"}), "generate", &inputs)
                 .unwrap();
+        assert!(default_req.turbo);
         assert_eq!(default_req.profile, InferenceProfile::Fast);
         assert_eq!(default_req.attention_backend, None);
         let default_pol_4090 = default_req.resolve_attention_policy(SmArch::Sm89).unwrap();
         assert_eq!(default_pol_4090.backend, AttentionBackend::SolInt8);
-        assert_eq!(default_pol_4090.dense_first_steps, 10);
+        assert_eq!(default_pol_4090.dense_first_steps, 4);
         assert_eq!(default_pol_4090.min_sol_seq_len, 0);
+
+        let regular_req = MinimaxH3Request::from_payload(
+            &json!({"prompt": "cinematic neon", "turbo": false}),
+            "generate",
+            &inputs,
+        )
+        .unwrap();
+        assert!(!regular_req.turbo);
+        let regular_pol_4090 = regular_req.resolve_attention_policy(SmArch::Sm89).unwrap();
+        assert_eq!(regular_pol_4090.backend, AttentionBackend::SolInt8);
+        assert_eq!(regular_pol_4090.dense_first_steps, 10);
+        assert_eq!(regular_pol_4090.min_sol_seq_len, 0);
         let default_turbo_req = MinimaxH3Request::from_payload(
             &json!({"prompt": "cinematic neon"}),
             "generate_turbo",
@@ -7915,5 +8086,174 @@ mod tests {
         .unwrap();
         assert!(req_prefixed.prompt.contains("[Shot 1] Medium shot of a sailor coiling rope."));
         assert!(!req_prefixed.prompt.contains("[Shot 1] [Shot 1]"));
+    }
+
+    #[test]
+    fn minimax_h3_legacy_python_parity_defaults_edit_retake_and_carried_frames() {
+        let empty = BTreeMap::new();
+
+        // 1. Omitted or null `turbo` defaults to `true` (8 steps); explicit `turbo: false` -> 30 steps.
+        let omitted = MinimaxH3Request::from_payload(
+            &json!({ "prompt": "misty cedar ridge" }),
+            "generate",
+            &empty,
+        )
+        .unwrap();
+        assert!(omitted.turbo);
+        assert_eq!(omitted.steps, 8);
+
+        let null_turbo = MinimaxH3Request::from_payload(
+            &json!({ "prompt": "misty cedar ridge", "turbo": null }),
+            "generate",
+            &empty,
+        )
+        .unwrap();
+        assert!(null_turbo.turbo);
+        assert_eq!(null_turbo.steps, 8);
+
+        let explicit_false = MinimaxH3Request::from_payload(
+            &json!({ "prompt": "misty cedar ridge", "turbo": false }),
+            "generate",
+            &empty,
+        )
+        .unwrap();
+        assert!(!explicit_false.turbo);
+        assert_eq!(explicit_false.steps, 30);
+
+        // 2. Explicit `steps` disables turbo (`packages/minimax-h3/h3.py:2035`), even if `turbo: true`
+        //    is also passed on `generate`.
+        let explicit_steps = MinimaxH3Request::from_payload(
+            &json!({ "prompt": "misty cedar ridge", "steps": 40 }),
+            "generate",
+            &empty,
+        )
+        .unwrap();
+        assert!(!explicit_steps.turbo);
+        assert_eq!(explicit_steps.steps, 40);
+
+        let turbo_with_steps = MinimaxH3Request::from_payload(
+            &json!({ "prompt": "misty cedar ridge", "turbo": true, "steps": 50 }),
+            "generate",
+            &empty,
+        )
+        .unwrap();
+        assert!(!turbo_with_steps.turbo);
+        assert_eq!(turbo_with_steps.steps, 50);
+
+        // Segment entrypoints honor explicit `turbo: false` and `turbo: true`.
+        let seg_false = MinimaxH3Request::from_payload(
+            &json!({ "prompt": "segment", "turbo": false }),
+            "fl2va_segment",
+            &empty,
+        )
+        .unwrap();
+        assert!(!seg_false.turbo);
+        assert_eq!(seg_false.steps, 30);
+
+        let seg_true = MinimaxH3Request::from_payload(
+            &json!({ "prompt": "segment", "turbo": true, "steps": null }),
+            "ref2va_segment",
+            &empty,
+        )
+        .unwrap();
+        assert!(seg_true.turbo);
+        assert_eq!(seg_true.steps, 8);
+
+        // 3. `edit` schema form: `plate` is the guide video asset, `edit` defaults to `vfx_edit`.
+        let edit_default = MinimaxH3Request::from_payload(
+            &json!({
+                "plate": "/tmp/source_plate.mp4",
+                "beats": [{ "description": { "text": "add golden snow" } }]
+            }),
+            "edit",
+            &empty,
+        )
+        .unwrap();
+        assert_eq!(edit_default.plate, Some(PlateMode::VfxEdit));
+        assert_eq!(
+            edit_default.guide_video,
+            Some(MediaSource::Path(PathBuf::from("/tmp/source_plate.mp4")))
+        );
+        assert!(edit_default.effective_prompt.contains("vfx_edit:"));
+        assert!(edit_default.turbo);
+        assert_eq!(edit_default.steps, 8);
+        assert_eq!(edit_default.duration_s, 15);
+
+        let edit_char_swap = MinimaxH3Request::from_payload(
+            &json!({
+                "plate": { "file": "/tmp/plate_obj.mp4" },
+                "edit": "character_swap",
+                "beats": [{ "duration": 6, "description": { "text": "swap hero" } }]
+            }),
+            "edit",
+            &empty,
+        )
+        .unwrap();
+        assert_eq!(edit_char_swap.plate, Some(PlateMode::CharacterSwap));
+        assert_eq!(
+            edit_char_swap.guide_video,
+            Some(MediaSource::Path(PathBuf::from("/tmp/plate_obj.mp4")))
+        );
+        assert_eq!(edit_char_swap.duration_s, 6);
+
+        // Empty `edit: ""` on `entrypoint == "edit"` defaults to `vfx_edit`.
+        let edit_empty_mode = MinimaxH3Request::from_payload(
+            &json!({
+                "plate": "/tmp/plate_obj.mp4",
+                "edit": "",
+                "beats": [{ "duration": 5, "description": { "text": "fog rolls in" } }]
+            }),
+            "edit",
+            &empty,
+        )
+        .unwrap();
+        assert_eq!(edit_empty_mode.plate, Some(PlateMode::VfxEdit));
+        assert_eq!(
+            edit_empty_mode.guide_video,
+            Some(MediaSource::Path(PathBuf::from("/tmp/plate_obj.mp4")))
+        );
+
+        // GPU boundary guard: turbo == true without any bound PDD-8 overlay MUST fail loudly!
+        let err_no_pdd8 = ensure_h3_turbo_overlay_present(&omitted, false, false).unwrap_err();
+        assert!(
+            err_no_pdd8.to_string().contains("turbo_lora")
+                && err_no_pdd8.to_string().contains("turbo=false"),
+            "unexpected turbo overlay error: {err_no_pdd8}"
+        );
+        // With a bound overlay checkpoint/bytes or `turbo == false`, the guard succeeds cleanly.
+        assert!(ensure_h3_turbo_overlay_present(&omitted, true, false).is_ok());
+        assert!(ensure_h3_turbo_overlay_present(&omitted, false, true).is_ok());
+        assert!(ensure_h3_turbo_overlay_present(&explicit_false, false, false).is_ok());
+
+        // 4. `carried_frames` alias alongside `carry_frames`.
+        let carried = MinimaxH3Request::from_payload(
+            &json!({ "prompt": "carry test", "carried_frames": 39 }),
+            "generate",
+            &empty,
+        )
+        .unwrap();
+        assert_eq!(carried.successor_carry_frames, 39);
+
+        // 5. Top-level `retake` fields (`video`, `start_s`, `end_s`) matching `minimax-h3.json`.
+        let top_retake = MinimaxH3Request::from_payload(
+            &json!({
+                "video": { "file": "/tmp/take.mp4", "latents": null, "own": false },
+                "start_s": 2.0,
+                "end_s": 4.5,
+                "prompt": { "text": "rain starts falling", "references": [] }
+            }),
+            "retake",
+            &empty,
+        )
+        .unwrap();
+        let ret = top_retake.retake.as_ref().expect("top-level retake parsed");
+        assert_eq!(ret.start_s, 2.0);
+        assert_eq!(ret.end_s, 4.5);
+        assert_eq!(
+            ret.source_video,
+            Some(MediaSource::Path(PathBuf::from("/tmp/take.mp4")))
+        );
+        assert!(top_retake.turbo);
+        assert_eq!(top_retake.steps, 8);
     }
 }

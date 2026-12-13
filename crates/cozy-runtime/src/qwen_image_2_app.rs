@@ -55,6 +55,53 @@ use strassen::engine::{Engine, EngineConfig};
 #[cfg(feature = "cuda")]
 use strassen::v1::weights::WeightLoader;
 
+/// Maximum number of reference images supported by Qwen-Image 2.1
+/// (`packages/qwen-image-2/qwen_image_2/__init__.py:56`).
+pub const QWEN2_MAX_REFERENCES: usize = 10;
+
+/// Fit an aspect ratio `(aspect_w, aspect_h)` to `target_megapixels` (in `1024²` binary MiP units)
+/// on Qwen-Image 2.1's `QWEN2_SIZE_MULTIPLE` (32 px) grid within `64..=4096` px sides and `<= 4 MiP`.
+pub fn resolve_qwen_image_2_size(
+    aspect_w: u32,
+    aspect_h: u32,
+    target_megapixels: f64,
+) -> std::result::Result<(u32, u32), String> {
+    const MIN_SIDE: u32 = 64;
+    const MAX_SIDE: u32 = 4096;
+    const GRID: u32 = QWEN2_SIZE_MULTIPLE;
+    const MIN_PIXELS: u64 = (MIN_SIDE as u64) * (MIN_SIDE as u64);
+    const MAX_PIXELS: u64 = 4 * 1024 * 1024;
+
+    if aspect_w == 0 || aspect_h == 0 {
+        return Err(format!(
+            "Qwen-Image 2.1 aspect dimensions must be non-zero, got {aspect_w}x{aspect_h}"
+        ));
+    }
+    if !target_megapixels.is_finite() || target_megapixels <= 0.0 {
+        return Err(format!(
+            "Qwen-Image 2.1 `megapixels` ({target_megapixels}) must be finite and positive"
+        ));
+    }
+    let area = (target_megapixels * (1u64 << 20) as f64).clamp(MIN_PIXELS as f64, MAX_PIXELS as f64);
+    let ratio = f64::from(aspect_w) / f64::from(aspect_h);
+    let snap = |v: f64| -> u32 {
+        let clamped = v.clamp(f64::from(MIN_SIDE), f64::from(MAX_SIDE));
+        (((clamped / f64::from(GRID)).round() as u32) * GRID).clamp(MIN_SIDE, MAX_SIDE)
+    };
+    let mut w = snap((area * ratio).sqrt());
+    let mut h = snap((area / ratio).sqrt());
+    while u64::from(w) * u64::from(h) > MAX_PIXELS {
+        if w >= h && w > MIN_SIDE {
+            w -= GRID;
+        } else if h > MIN_SIDE {
+            h -= GRID;
+        } else {
+            break;
+        }
+    }
+    Ok((w, h))
+}
+
 /// Qwen-Image 2.1 request extensions parsed alongside [`GenerationParams`].
 #[derive(Debug, Clone)]
 pub struct QwenImage2RequestExtras {
@@ -68,6 +115,12 @@ pub struct QwenImage2RequestExtras {
     pub hidden_states_path: Option<PathBuf>,
     pub profile: InferenceProfile,
     pub attention_backend: Option<AttentionBackend>,
+    /// Whether this request targets the `upscale` entrypoint.
+    pub upscale: bool,
+    /// Optional target output area in binary megapixels (`1024²`), defaulting to `4.0` on `upscale`.
+    pub megapixels: Option<f64>,
+    /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
+    pub explicit_dimensions: bool,
 }
 
 impl Default for QwenImage2RequestExtras {
@@ -83,8 +136,28 @@ impl Default for QwenImage2RequestExtras {
             hidden_states_path: None,
             profile: InferenceProfile::Quality,
             attention_backend: None,
+            upscale: false,
+            megapixels: None,
+            explicit_dimensions: true,
         }
     }
+}
+
+/// Preserve the input image's aspect ratio at the requested/default megapixels (`4.0` MP) on
+/// `qwen-image-2/upscale` when `width`, `height`, and `aspect_ratio` were omitted.
+pub fn resolve_qwen_image_2_upscale_dimensions(
+    params_w: u32,
+    params_h: u32,
+    extras: &QwenImage2RequestExtras,
+    src_dims: Option<(u32, u32)>,
+) -> std::result::Result<(u32, u32), String> {
+    if extras.upscale
+        && !extras.explicit_dimensions
+        && let Some((sw, sh)) = src_dims
+    {
+        return resolve_qwen_image_2_size(sw, sh, extras.megapixels.unwrap_or(4.0));
+    }
+    Ok((params_w, params_h))
 }
 
 /// Rewrite `<key>` prompt mentions matching `packages/qwen-image-2/qwen_image_2/__init__.py::label`
@@ -139,9 +212,31 @@ impl QwenImage2RequestExtras {
         payload: &Value,
         inputs_map: &BTreeMap<String, PathBuf>,
     ) -> std::result::Result<Self, String> {
+        Self::from_payload_with_entrypoint(payload, "", inputs_map)
+    }
+
+    /// Parse Qwen-Image 2.1 extensions honoring the invoked entrypoint (`upscale` routes `image`
+    /// into `reference_images` so Turbo + Restore LoRA edits from pure noise matching
+    /// `crates/api/builtins/qwen-image-2.json`).
+    pub fn from_payload_with_entrypoint(
+        payload: &Value,
+        entrypoint: &str,
+        inputs_map: &BTreeMap<String, PathBuf>,
+    ) -> std::result::Result<Self, String> {
+        let ep_upscale = entrypoint.to_ascii_lowercase().contains("upscale");
         let Some(obj) = payload.as_object() else {
-            return Ok(Self::default());
+            return Ok(Self {
+                upscale: ep_upscale,
+                megapixels: ep_upscale.then_some(4.0),
+                explicit_dimensions: false,
+                ..Self::default()
+            });
         };
+        let upscale = ep_upscale
+            || obj
+                .get("upscale")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
         let mut reference_images = Vec::new();
         let mut reference_keys = Vec::new();
         if let Some(arr_val) = obj
@@ -153,9 +248,9 @@ impl QwenImage2RequestExtras {
             let arr = arr_val
                 .as_array()
                 .ok_or_else(|| "`reference_images` must be a JSON array".to_owned())?;
-            if arr.len() > 8 {
+            if arr.len() > QWEN2_MAX_REFERENCES {
                 return Err(format!(
-                    "Qwen-Image 2.1 supports at most 8 reference images (got {})",
+                    "Qwen-Image 2.1 supports at most {QWEN2_MAX_REFERENCES} reference images (got {})",
                     arr.len()
                 ));
             }
@@ -180,9 +275,9 @@ impl QwenImage2RequestExtras {
         }
         if reference_images.is_empty() {
             let extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
-            if extracted.image_references.len() > 8 {
+            if extracted.image_references.len() > QWEN2_MAX_REFERENCES {
                 return Err(format!(
-                    "Qwen-Image 2.1 supports at most 8 reference images (got {})",
+                    "Qwen-Image 2.1 supports at most {QWEN2_MAX_REFERENCES} reference images (got {})",
                     extracted.image_references.len()
                 ));
             }
@@ -192,12 +287,32 @@ impl QwenImage2RequestExtras {
             }
         }
 
-        let init_image = obj
-            .get("init_image")
-            .or_else(|| obj.get("image"))
-            .filter(|v| !v.is_null())
-            .map(|v| ImageInputSource::from_json(v, inputs_map, "init_image"))
-            .transpose()?;
+        // On `entrypoint == "upscale"`, `image` is the primary restoration reference (edited from
+        // pure noise under `turbo_lora` + `restore_lora` per `builtins/qwen-image-2.json`), NOT an
+        // img2img `init_image` at `strength = 0.75`.
+        let init_image = if ep_upscale {
+            if let Some(img_val) = obj.get("image").filter(|v| !v.is_null()) {
+                let src = ImageInputSource::from_json(img_val, inputs_map, "image")?;
+                reference_images.insert(0, src);
+                reference_keys.insert(0, String::new());
+                if reference_images.len() > QWEN2_MAX_REFERENCES {
+                    return Err(format!(
+                        "Qwen-Image 2.1 supports at most {QWEN2_MAX_REFERENCES} reference images (got {})",
+                        reference_images.len()
+                    ));
+                }
+            }
+            obj.get("init_image")
+                .filter(|v| !v.is_null())
+                .map(|v| ImageInputSource::from_json(v, inputs_map, "init_image"))
+                .transpose()?
+        } else {
+            obj.get("init_image")
+                .or_else(|| obj.get("image"))
+                .filter(|v| !v.is_null())
+                .map(|v| ImageInputSource::from_json(v, inputs_map, "init_image"))
+                .transpose()?
+        };
 
         let strength = match obj.get("strength").filter(|v| !v.is_null()) {
             None => 0.75,
@@ -215,7 +330,7 @@ impl QwenImage2RequestExtras {
         let keep_unchanged = obj
             .get("keep_unchanged")
             .and_then(Value::as_bool)
-            .unwrap_or(!reference_images.is_empty());
+            .unwrap_or(!ep_upscale && !reference_images.is_empty());
 
         let drop_idx = match obj.get("drop_idx").filter(|v| !v.is_null()) {
             None => 0usize,
@@ -236,6 +351,26 @@ impl QwenImage2RequestExtras {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
 
+        let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
+            None => upscale.then_some(4.0),
+            Some(v) => {
+                let mp = v
+                    .as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                    .ok_or_else(|| "`megapixels` must be a positive number".to_owned())?;
+                if !mp.is_finite() || mp <= 0.0 {
+                    return Err(format!("`megapixels` ({mp}) must be finite and positive"));
+                }
+                Some(mp)
+            }
+        };
+        let explicit_dimensions = obj.get("width").is_some_and(|v| !v.is_null())
+            || obj.get("height").is_some_and(|v| !v.is_null())
+            || obj
+                .get("aspect_ratio")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+
         let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
 
         Ok(Self {
@@ -249,6 +384,9 @@ impl QwenImage2RequestExtras {
             hidden_states_path,
             profile,
             attention_backend,
+            upscale,
+            megapixels,
+            explicit_dimensions,
         })
     }
 
@@ -485,20 +623,18 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
         .map(|v| v.config.spatial_scale_factor())
         .unwrap_or(QWEN2_VAE_SCALE_FACTOR);
     let align = vae_scale.max(QWEN2_SIZE_MULTIPLE.min(vae_scale * 2));
-    if !params.width.is_multiple_of(align) || !params.height.is_multiple_of(align) {
-        return Err(Error::Config(format!(
-            "Qwen-Image 2.1 dimensions ({}x{}) must be multiples of {align}",
-            params.width, params.height
-        )));
-    }
-
-    // 1. Decode optional reference images (snapped to Diffusers 1024x1024 area / 32-aligned dims)
-    //    and img2img init canvas (resized to output canvas dimensions if needed).
+    // 1. Decode optional reference images (snapped to Diffusers 1024x1024 area / 32-aligned dims),
+    //    re-fit output canvas to preserve the input image's aspect ratio on `upscale` when
+    //    `width`/`height`/`aspect_ratio` were omitted, then decode any img2img init canvas.
     let mut ref_sources: Vec<SourceImage> = Vec::with_capacity(extras.reference_images.len());
     let mut ref_rgb_for_llm: Vec<(u32, u32, Vec<u8>)> =
         Vec::with_capacity(extras.reference_images.len());
+    let mut first_ref_raw_dims: Option<(u32, u32)> = None;
     for src in &extras.reference_images {
         let (w, h, rgba) = src.decode_rgba()?;
+        if first_ref_raw_dims.is_none() {
+            first_ref_raw_dims = Some((w, h));
+        }
         let (target_w, target_h) = calculate_qwen2_reference_dimensions(w, h)?;
         let (resized_rgba, resized_rgb) = resize_rgba8_and_rgb8(&rgba, w, h, target_w, target_h)?;
         ref_rgb_for_llm.push((target_w, target_h, resized_rgb));
@@ -506,6 +642,24 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
             SourceImage::rgba8(target_w as usize, target_h as usize, resized_rgba)
                 .map_err(|e| Error::Config(e.to_string()))?,
         );
+    }
+
+    let mut effective_params = params.clone();
+    let (eff_w, eff_h) = resolve_qwen_image_2_upscale_dimensions(
+        params.width,
+        params.height,
+        extras,
+        first_ref_raw_dims,
+    )
+    .map_err(Error::Config)?;
+    effective_params.width = eff_w;
+    effective_params.height = eff_h;
+    let params = &effective_params;
+    if !params.width.is_multiple_of(align) || !params.height.is_multiple_of(align) {
+        return Err(Error::Config(format!(
+            "Qwen-Image 2.1 dimensions ({}x{}) must be multiples of {align}",
+            params.width, params.height
+        )));
     }
 
     let init_source = match extras.init_image {
@@ -1776,6 +1930,84 @@ mod tests {
         assert_eq!(
             rewrite_qwen_image_2_prompt_mentions("put <image2> on <beach>", &multi.reference_keys),
             "put <image1> on <image2>"
+        );
+    }
+
+    #[test]
+    fn qwen_image_2_upscale_routes_image_to_references_and_allows_10_references() {
+        let mut inputs = BTreeMap::new();
+        inputs.insert("in0".into(), PathBuf::from("/tmp/src.png"));
+        inputs.insert("in1".into(), PathBuf::from("/tmp/detail.png"));
+
+        // 1. `upscale` routes `image` to `reference_images[0]` (leaving `init_image == None`)
+        //    and keeps prompt references right after it.
+        let up = QwenImage2RequestExtras::from_payload_with_entrypoint(
+            &serde_json::json!({
+                "image": {"file": "in0"},
+                "prompt": {
+                    "text": "sharpen eyes from <ref1>",
+                    "references": [{"key": "ref1", "type": "image", "input": "in1"}]
+                }
+            }),
+            "upscale",
+            &inputs,
+        )
+        .unwrap();
+        assert!(
+            up.init_image.is_none(),
+            "qwen-image-2/upscale must edit from pure noise, not img2img init_image"
+        );
+        assert_eq!(up.reference_images.len(), 2);
+        assert!(!up.keep_unchanged);
+
+        // 2. Up to 10 reference images are accepted (matching `packages/qwen-image-2/__init__.py:56`);
+        //    11 are rejected loudly.
+        let ten: Vec<Value> = (0..10).map(|i| serde_json::json!(format!("img-{i}.png"))).collect();
+        let ok_ten = QwenImage2RequestExtras::from_payload(
+            &serde_json::json!({"reference_images": ten}),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(ok_ten.reference_images.len(), 10);
+
+        let eleven: Vec<Value> = (0..11).map(|i| serde_json::json!(format!("img-{i}.png"))).collect();
+        assert!(
+            QwenImage2RequestExtras::from_payload(
+                &serde_json::json!({"reference_images": eleven}),
+                &BTreeMap::new(),
+            )
+            .is_err()
+        );
+
+        // 3. Megapixel sizing snaps to 32 px grid cleanly (1/2/4 MP) and preserves non-square
+        //    input aspect ratio on `upscale` (16:9 and 3:4) when dimensions are omitted.
+        assert_eq!(resolve_qwen_image_2_size(1, 1, 1.0).unwrap(), (1024, 1024));
+        assert_eq!(resolve_qwen_image_2_size(1, 1, 2.0).unwrap(), (1440, 1440));
+        assert_eq!(resolve_qwen_image_2_size(1, 1, 4.0).unwrap(), (2048, 2048));
+
+        let (up_w16, up_h16) =
+            resolve_qwen_image_2_upscale_dimensions(2048, 2048, &up, Some((1280, 720))).unwrap();
+        assert!(up_w16 > up_h16, "16:9 upscale must stay landscape, got {up_w16}x{up_h16}");
+        assert_eq!(up_w16 % QWEN2_SIZE_MULTIPLE, 0);
+        assert_eq!(up_h16 % QWEN2_SIZE_MULTIPLE, 0);
+        assert!(u64::from(up_w16) * u64::from(up_h16) >= 3_800_000);
+
+        let (up_w34, up_h34) =
+            resolve_qwen_image_2_upscale_dimensions(2048, 2048, &up, Some((600, 800))).unwrap();
+        assert!(up_h34 > up_w34, "3:4 upscale must stay portrait, got {up_w34}x{up_h34}");
+        assert_eq!(up_w34 % QWEN2_SIZE_MULTIPLE, 0);
+        assert_eq!(up_h34 % QWEN2_SIZE_MULTIPLE, 0);
+
+        let up_explicit = QwenImage2RequestExtras::from_payload_with_entrypoint(
+            &serde_json::json!({"image": {"file": "in0"}, "aspect_ratio": "1:1"}),
+            "upscale",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_qwen_image_2_upscale_dimensions(2048, 2048, &up_explicit, Some((1280, 720)))
+                .unwrap(),
+            (2048, 2048)
         );
     }
 }

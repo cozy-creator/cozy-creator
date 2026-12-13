@@ -4369,7 +4369,11 @@ impl ExecutorSession {
             SdxlRequestExtras::default()
         };
         let qwen_image_2_extras = if family == ModelFamily::QwenImage2 {
-            match QwenImage2RequestExtras::from_payload(&prep.payload.0, &BTreeMap::new()) {
+            match QwenImage2RequestExtras::from_payload_with_entrypoint(
+                &prep.payload.0,
+                &prep.entrypoint,
+                &BTreeMap::new(),
+            ) {
                 Ok(ex) => ex,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
             }
@@ -10778,21 +10782,48 @@ fn parse_generation_params(
         Some(v) => crate::media_io::extract_prompt_value_text(v, "negative_prompt")?,
     };
 
+    let ep_upscale = entrypoint.to_ascii_lowercase().contains("upscale");
+    let default_turbo = (entrypoint == "image"
+        && matches!(
+            family,
+            ModelFamily::Fibo2
+                | ModelFamily::Krea2
+                | ModelFamily::Flux3Klein
+                | ModelFamily::QwenImage2
+                | ModelFamily::Flux2
+                | ModelFamily::HunyuanImage3
+        ))
+        || (ep_upscale
+            && matches!(
+                family,
+                ModelFamily::Flux2 | ModelFamily::QwenImage2 | ModelFamily::Flux3Klein
+            ));
+    let explicit_turbo = obj.get("turbo").and_then(Value::as_bool);
+    let explicit_turbo_false = explicit_turbo == Some(false);
+    let turbo = entrypoint.contains("turbo") || explicit_turbo.unwrap_or(default_turbo);
+
     let aspect_ratio = match obj.get("aspect_ratio") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
         Some(Value::String(_)) => None,
         Some(_) => return Err("`aspect_ratio` must be a string like \"16:9\"".into()),
     };
-    let (ar_w, ar_h) = if family == ModelFamily::Fibo2
-        && let Some(mp_val) = obj.get("megapixels").filter(|v| !v.is_null())
-    {
-        let mp = mp_val
-            .as_f64()
-            .ok_or_else(|| "`megapixels` must be a positive number".to_owned())?;
-        if !mp.is_finite() || mp <= 0.0 {
-            return Err("`megapixels` must be finite and positive".into());
+    let explicit_megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let mp = v
+                .as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                .ok_or_else(|| "`megapixels` must be a positive number".to_owned())?;
+            if !mp.is_finite() || mp <= 0.0 {
+                return Err("`megapixels` must be finite and positive".into());
+            }
+            Some(mp)
         }
+    };
+    let (ar_w, ar_h) = if family == ModelFamily::Fibo2
+        && let Some(mp) = explicit_megapixels
+    {
         let aspect = match aspect_ratio.as_deref() {
             Some(ar) => {
                 let (w, h) = resolve_aspect_ratio(ar)?;
@@ -10803,17 +10834,89 @@ fn parse_generation_params(
         let area = (mp * 1_048_576.0).round() as u32;
         fibo_2::BriaFibo2ImageProcessor::default().get_image_size(aspect, area)
     } else if family == ModelFamily::Anima {
-        let mp = obj.get("megapixels").and_then(|v| {
-            v.as_f64()
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
-        });
-        crate::anima_app::resolve_anima_size(aspect_ratio.as_deref(), mp)?
+        crate::anima_app::resolve_anima_size(aspect_ratio.as_deref(), explicit_megapixels)?
     } else if family == ModelFamily::HiDreamO1 {
-        let mp = obj.get("megapixels").and_then(|v| {
-            v.as_f64()
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
-        });
-        crate::hidream_o1_app::resolve_hidream_o1_size(aspect_ratio.as_deref(), mp)?
+        crate::hidream_o1_app::resolve_hidream_o1_size(
+            aspect_ratio.as_deref(),
+            explicit_megapixels,
+        )?
+    } else if family == ModelFamily::Flux2 {
+        if let Some(mp) = explicit_megapixels.or_else(|| ep_upscale.then_some(4.0)) {
+            let (rw, rh) = match aspect_ratio.as_deref() {
+                Some(ar) => resolve_aspect_ratio(ar)?,
+                None => (1, 1),
+            };
+            let (w, h, _warns) =
+                flux_2::fit_canvas_size(rw, rh, mp).map_err(|e| e.to_string())?;
+            (w, h)
+        } else {
+            match aspect_ratio.as_deref() {
+                Some(ar) => resolve_aspect_ratio(ar)?,
+                None => (1024, 1024),
+            }
+        }
+    } else if family == ModelFamily::Flux3Klein {
+        if let Some(mp) = explicit_megapixels.or_else(|| ep_upscale.then_some(4.0)) {
+            let (rw, rh) = match aspect_ratio.as_deref() {
+                Some(ar) => resolve_aspect_ratio(ar)?,
+                None => (1, 1),
+            };
+            crate::flux3_klein_app::resolve_flux3_klein_size(rw, rh, mp)?
+        } else {
+            match aspect_ratio.as_deref() {
+                Some(ar) => resolve_aspect_ratio(ar)?,
+                None => (1024, 1024),
+            }
+        }
+    } else if family == ModelFamily::QwenImage2 {
+        let target_mp = explicit_megapixels.unwrap_or(if ep_upscale { 4.0 } else { 2.0 });
+        let (rw, rh) = match aspect_ratio.as_deref() {
+            Some(ar) => resolve_aspect_ratio(ar)?,
+            None => (1, 1),
+        };
+        crate::qwen_image_2_app::resolve_qwen_image_2_size(rw, rh, target_mp)?
+    } else if family == ModelFamily::Krea2 {
+        let is_krea_turbo = turbo || variant.contains("turbo");
+        if let Some(mp) = explicit_megapixels
+            .or_else(|| is_krea_turbo.then_some(crate::krea2_app::KREA2_TURBO_DEFAULT_MEGAPIXELS))
+        {
+            let (rw, rh) = match aspect_ratio.as_deref() {
+                Some(ar) => resolve_aspect_ratio(ar)?,
+                None => (1, 1),
+            };
+            crate::krea2_app::resolve_krea2_size(rw, rh, mp)?
+        } else {
+            match aspect_ratio.as_deref() {
+                Some(ar) => resolve_aspect_ratio(ar)?,
+                None => (1024, 1024),
+            }
+        }
+    } else if family == ModelFamily::MossImage {
+        if let Some(mp) = explicit_megapixels.or_else(|| ep_upscale.then_some(4.0)) {
+            let (rw, rh) = match aspect_ratio.as_deref() {
+                Some(ar) => resolve_aspect_ratio(ar)?,
+                None => (1, 1),
+            };
+            crate::moss_image_app::resolve_moss_size(rw, rh, mp)?
+        } else {
+            match aspect_ratio.as_deref() {
+                Some(ar) => resolve_aspect_ratio(ar)?,
+                None => (1024, 1024),
+            }
+        }
+    } else if family == ModelFamily::Sdxl {
+        if let Some(mp) = explicit_megapixels.or_else(|| ep_upscale.then_some(8.0)) {
+            let (rw, rh) = match aspect_ratio.as_deref() {
+                Some(ar) => resolve_aspect_ratio(ar)?,
+                None => (1, 1),
+            };
+            crate::sdxl_app::resolve_sdxl_size(rw, rh, mp)?
+        } else {
+            match aspect_ratio.as_deref() {
+                Some(ar) => resolve_aspect_ratio(ar)?,
+                None => (1024, 1024),
+            }
+        }
     } else {
         match aspect_ratio.as_deref() {
             Some(ar) => resolve_aspect_ratio(ar)?,
@@ -10865,22 +10968,6 @@ fn parse_generation_params(
         ));
     }
 
-    let default_turbo = entrypoint == "image"
-        && matches!(
-            family,
-            ModelFamily::Fibo2
-                | ModelFamily::Krea2
-                | ModelFamily::Flux3Klein
-                | ModelFamily::QwenImage2
-                | ModelFamily::Flux2
-                | ModelFamily::HunyuanImage3
-        );
-    let turbo = entrypoint.contains("turbo")
-        || obj
-            .get("turbo")
-            .and_then(Value::as_bool)
-            .unwrap_or(default_turbo);
-
     let default_steps = if turbo {
         match family {
             ModelFamily::QwenImage2 => QwenImage2RequestExtras::default_steps(true),
@@ -10893,6 +10980,8 @@ fn parse_generation_params(
             ModelFamily::HiDreamO1 => HiDreamO1RequestExtras::default_steps(true),
             ModelFamily::HunyuanImage3 => HunyuanImage3RequestExtras::default_steps(true),
             ModelFamily::PH3Image => minimax_h3::PH3_IMAGE_STEPS,
+            ModelFamily::Flux2 if variant.contains("klein") => 4,
+            ModelFamily::Flux2 => 8,
             _ if variant.contains("klein") => 4,
             _ => 8,
         }
@@ -10909,6 +10998,18 @@ fn parse_generation_params(
             ModelFamily::HiDreamO1 => HiDreamO1RequestExtras::default_steps(false),
             ModelFamily::HunyuanImage3 => HunyuanImage3RequestExtras::default_steps(false),
             ModelFamily::PH3Image => minimax_h3::PH3_IMAGE_STEPS,
+            // Owner decision (2026-12-13): match `packages/flux-2/flux_2/__init__.py:66-68`:
+            // `Flux2Model::variant_name()` emits `"flux-2-klein-9b"` / `"flux-2-klein-4b"` (never
+            // containing `"distilled"`). Treat Klein (`!variant.contains("base")`) as 4 steps when
+            // `turbo` is not explicitly forced `false`, and Klein Base / FLUX.2 [dev] full as 50 steps.
+            ModelFamily::Flux2
+                if variant.contains("klein")
+                    && !variant.contains("base")
+                    && !explicit_turbo_false =>
+            {
+                4
+            }
+            ModelFamily::Flux2 => 50,
             _ => 28,
         }
     };
@@ -14870,7 +14971,140 @@ mod tests {
         )
         .unwrap();
         assert!(!p_klein_img_off.turbo);
-        assert_eq!(p_klein_img_off.steps, 28);
+        // Owner decision (2026-12-13): FLUX.2 non-turbo full/base schedule defaults to 50 steps
+        // (matching `packages/flux-2/flux_2/__init__.py:68`).
+        assert_eq!(p_klein_img_off.steps, 50);
+    }
+
+    #[test]
+    fn legacy_python_packages_parity_steps_turbo_and_megapixels_across_apps() {
+        // 1. FLUX.2: dev full=50, dev turbo=8, klein distilled=4, klein base=50, upscale turbo=true + 4 MP, megapixels 1|2|4.
+        let f2_dev = parse_generation_params(&json!({}), "generate", ModelFamily::Flux2, "flux-2-dev").unwrap();
+        assert!(!f2_dev.turbo);
+        assert_eq!(f2_dev.steps, 50);
+        assert_eq!((f2_dev.width, f2_dev.height), (1024, 1024));
+
+        let f2_dev_2mp = parse_generation_params(
+            &json!({"megapixels": 2}),
+            "generate",
+            ModelFamily::Flux2,
+            "flux-2-dev",
+        )
+        .unwrap();
+        assert_eq!((f2_dev_2mp.width, f2_dev_2mp.height), (1456, 1456));
+
+        let f2_up_dev = parse_generation_params(&json!({}), "upscale", ModelFamily::Flux2, "flux-2-dev").unwrap();
+        assert!(f2_up_dev.turbo);
+        assert_eq!(f2_up_dev.steps, 8);
+        assert_eq!((f2_up_dev.width, f2_up_dev.height), (2048, 2048));
+
+        let f2_up_klein = parse_generation_params(&json!({}), "upscale", ModelFamily::Flux2, "flux-2-klein-4b").unwrap();
+        assert!(f2_up_klein.turbo);
+        assert_eq!(f2_up_klein.steps, 4);
+        assert_eq!((f2_up_klein.width, f2_up_klein.height), (2048, 2048));
+
+        // Real `Flux2Model::variant_name()` values (`flux-2-klein-4b` / `flux-2-klein-9b`) default
+        // to 4 steps on `generate`, while `*-base` or explicit `turbo: false` runs 50 steps.
+        for klein_variant in ["flux-2-klein-4b", "flux-2-klein-9b"] {
+            let f2_klein_gen = parse_generation_params(
+                &json!({}),
+                "generate",
+                ModelFamily::Flux2,
+                klein_variant,
+            )
+            .unwrap();
+            assert_eq!(f2_klein_gen.steps, 4, "{klein_variant} generate must default to 4 steps");
+        }
+        let f2_klein_base = parse_generation_params(
+            &json!({}),
+            "generate",
+            ModelFamily::Flux2,
+            "flux-2-klein-9b-base",
+        )
+        .unwrap();
+        assert_eq!(f2_klein_base.steps, 50);
+        let f2_klein_turbo_false = parse_generation_params(
+            &json!({"turbo": false}),
+            "generate",
+            ModelFamily::Flux2,
+            "flux-2-klein-9b",
+        )
+        .unwrap();
+        assert_eq!(f2_klein_turbo_false.steps, 50);
+
+        // 2. FLUX.3 Klein: honors megapixels 1|2|4 and defaults upscale to 4 MP.
+        let f3_2mp = parse_generation_params(
+            &json!({"megapixels": 2}),
+            "generate_turbo",
+            ModelFamily::Flux3Klein,
+            "flux-3-klein-4b",
+        )
+        .unwrap();
+        assert_eq!((f3_2mp.width, f3_2mp.height), (1440, 1440));
+        let f3_up = parse_generation_params(
+            &json!({}),
+            "upscale",
+            ModelFamily::Flux3Klein,
+            "flux-3-klein-4b",
+        )
+        .unwrap();
+        assert_eq!((f3_up.width, f3_up.height), (2048, 2048));
+
+        // 3. Qwen-Image 2.1: default 2 MP on generate/image, 4 MP + turbo=true (4 steps) on upscale; explicit width/height override.
+        let q2_gen = parse_generation_params(&json!({}), "generate", ModelFamily::QwenImage2, "qwen-image-2.1").unwrap();
+        assert_eq!((q2_gen.width, q2_gen.height), (1440, 1440));
+        assert!(!q2_gen.turbo);
+        assert_eq!(q2_gen.steps, 40);
+
+        let q2_explicit = parse_generation_params(
+            &json!({"width": 512, "height": 512}),
+            "generate",
+            ModelFamily::QwenImage2,
+            "qwen-image-2.1",
+        )
+        .unwrap();
+        assert_eq!((q2_explicit.width, q2_explicit.height), (512, 512));
+
+        let q2_up = parse_generation_params(&json!({}), "upscale", ModelFamily::QwenImage2, "qwen-image-2.1").unwrap();
+        assert!(q2_up.turbo);
+        assert_eq!(q2_up.steps, 4);
+        assert_eq!((q2_up.width, q2_up.height), (2048, 2048));
+
+        // 4. Krea 2: Raw defaults to 1 MP (1024x1024), Turbo defaults to 4 MP (2048x2048), explicit megapixels/width overrides.
+        let k2_raw = parse_generation_params(&json!({}), "generate", ModelFamily::Krea2, "krea-2").unwrap();
+        assert!(!k2_raw.turbo);
+        assert_eq!((k2_raw.width, k2_raw.height), (1024, 1024));
+
+        let k2_turbo = parse_generation_params(&json!({}), "generate_turbo", ModelFamily::Krea2, "krea-2").unwrap();
+        assert!(k2_turbo.turbo);
+        assert_eq!((k2_turbo.width, k2_turbo.height), (2048, 2048));
+
+        let k2_turbo_1mp = parse_generation_params(
+            &json!({"megapixels": 1}),
+            "generate_turbo",
+            ModelFamily::Krea2,
+            "krea-2",
+        )
+        .unwrap();
+        assert_eq!((k2_turbo_1mp.width, k2_turbo_1mp.height), (1024, 1024));
+
+        // 5. MOSS-Image: honors megapixels for T2I & upscale (default 4 MP).
+        let moss_2mp = parse_generation_params(&json!({"megapixels": 2}), "generate", ModelFamily::MossImage, "moss-image").unwrap();
+        assert_eq!((moss_2mp.width, moss_2mp.height), (1456, 1456));
+        let moss_up = parse_generation_params(&json!({}), "upscale", ModelFamily::MossImage, "moss-image").unwrap();
+        assert_eq!((moss_up.width, moss_up.height), (2048, 2048));
+
+        // 6. SDXL: honors megapixels 1|2|4|8|16, upscale defaults to 8 MP, Euler default = 20 steps, CFG 7.0.
+        let sdxl_gen = parse_generation_params(&json!({}), "generate", ModelFamily::Sdxl, "sdxl").unwrap();
+        assert_eq!(sdxl_gen.steps, 20);
+        assert!((sdxl_gen.guidance_scale - 7.0).abs() < 1e-6);
+        assert_eq!((sdxl_gen.width, sdxl_gen.height), (1024, 1024));
+
+        let sdxl_up = parse_generation_params(&json!({}), "upscale", ModelFamily::Sdxl, "sdxl").unwrap();
+        assert_eq!((sdxl_up.width, sdxl_up.height), (2880, 2880));
+
+        let sdxl_16mp = parse_generation_params(&json!({"megapixels": 16}), "generate", ModelFamily::Sdxl, "sdxl").unwrap();
+        assert_eq!((sdxl_16mp.width, sdxl_16mp.height), (4096, 4096));
     }
 
     #[test]

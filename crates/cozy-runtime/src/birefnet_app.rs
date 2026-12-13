@@ -48,9 +48,10 @@ use tensorfs::store::Checkpoint;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BiRefNetOutputMode {
     /// Transparent RGBA cutout (`color_type = 6` PNG or RGBA WebP).
-    #[default]
     RgbaCutout,
-    /// Opaque RGB composited on pure white `[255, 255, 255]`.
+    /// Opaque RGB composited on pure white `[255, 255, 255]` (Owner decision 2026-12-13:
+    /// default matching `packages/birefnet/birefnet/__init__.py:36-60` and `builtins/birefnet.json`).
+    #[default]
     WhiteBackground,
     /// Opaque RGB composited on caller-specified `[r, g, b]`.
     CustomRgb([u8; 3]),
@@ -110,34 +111,38 @@ impl BiRefNetRequest {
                     .ok_or_else(|| "`background_rgb` entries must be integers in 0..=255".to_owned())?;
             }
             BiRefNetOutputMode::CustomRgb(rgb)
-        } else if obj
-            .get("white_background")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            BiRefNetOutputMode::WhiteBackground
+        } else if let Some(explicit_white) = obj.get("white_background").and_then(Value::as_bool) {
+            if explicit_white {
+                BiRefNetOutputMode::WhiteBackground
+            } else {
+                BiRefNetOutputMode::RgbaCutout
+            }
         } else {
             match obj
                 .get("output_mode")
                 .or_else(|| obj.get("mode"))
                 .and_then(Value::as_str)
             {
-                None | Some("") | Some("rgba") | Some("cutout") | Some("transparent") => {
+                None | Some("") | Some("white") | Some("white_background") => {
+                    BiRefNetOutputMode::WhiteBackground
+                }
+                Some("rgba") | Some("cutout") | Some("transparent") => {
                     BiRefNetOutputMode::RgbaCutout
                 }
-                Some("white") | Some("white_background") => BiRefNetOutputMode::WhiteBackground,
                 Some("mask") | Some("alpha") => BiRefNetOutputMode::AlphaMask,
                 Some(other) => {
                     return Err(format!(
-                        "unsupported birefnet `output_mode` {other:?} (expected `rgba`, `white`, or `mask`)"
+                        "unsupported birefnet `output_mode` {other:?} (expected `white`, `rgba`, or `mask`)"
                     ));
                 }
             }
         };
 
+        // Owner decision (2026-12-13): default to lossless WebP matching `builtins/birefnet.json`
+        // (`media_types: ["image/webp"]`) and `packages/birefnet/birefnet/__init__.py:60`.
         let output_format = match obj.get("output_format").and_then(Value::as_str) {
             Some(s) => ImageFormat::parse(s)?,
-            None => ImageFormat::Png,
+            None => ImageFormat::Webp,
         };
 
         Ok(Self {
@@ -563,5 +568,37 @@ mod tests {
         assert_eq!((out.width, out.height), (32, 32));
         assert_eq!(&out.bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         assert_eq!(out.bytes[25], 6); // RGBA PNG!
+    }
+
+    #[test]
+    fn birefnet_omitted_defaults_match_python_white_background_webp() {
+        let rgb = [64u8, 128, 192].repeat(16 * 16);
+        let req = BiRefNetRequest::from_payload(
+            &json!({
+                "image": {
+                    "width": 16,
+                    "height": 16,
+                    "rgb_base64": encode_base64(&rgb),
+                }
+            }),
+            "remove_background",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(req.output_mode, BiRefNetOutputMode::WhiteBackground);
+        assert_eq!(req.output_format, ImageFormat::Webp);
+
+        let mut sink = Vec::new();
+        let out = run_birefnet_synthetic_pipeline(
+            "req-biref-default",
+            &req,
+            &AtomicBool::new(false),
+            &mut sink,
+        )
+        .unwrap();
+        assert!(!out.has_alpha);
+        assert_eq!(out.media_type, "image/webp");
+        assert_eq!(&out.bytes[..4], b"RIFF");
+        assert_eq!(&out.bytes[8..12], b"WEBP");
     }
 }

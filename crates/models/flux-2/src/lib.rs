@@ -888,7 +888,7 @@ pub fn load_flux2_turbo_lora_from_safetensors(
 }
 
 /// Load fal's FLUX.2 `[dev]` Turbo PEFT LoRA from a TensorFS [`Checkpoint`]'s `"transformer"`
-/// component (`flux2.lora`, `packages/flux-2/flux_2/turbo.py::TurboGraph`).
+/// or `"model"` component (`flux2.lora`, `packages/flux-2/flux_2/turbo.py::TurboGraph`).
 pub fn load_flux2_turbo_lora_from_checkpoint(
     checkpoint: &Checkpoint,
     strength: f32,
@@ -898,9 +898,23 @@ pub fn load_flux2_turbo_lora_from_checkpoint(
             "{FLUX2_TURBO_LORA_REPO}: non-finite strength {strength}"
         )));
     }
-    let comp = checkpoint
-        .component("transformer")
-        .map_err(|e| strassen::Error::Weights(format!("Turbo LoRA missing 'transformer' component: {e}")))?;
+    let (comp_name, comp) = if let Ok(c) = checkpoint.component("transformer")
+        && c.tensors.iter().any(|t| parse_lora_key(&t.key).is_some())
+    {
+        ("transformer", c)
+    } else if let Ok(c) = checkpoint.component("model")
+        && c.tensors.iter().any(|t| parse_lora_key(&t.key).is_some())
+    {
+        ("model", c)
+    } else if let Ok(c) = checkpoint.component("transformer") {
+        ("transformer", c)
+    } else if let Ok(c) = checkpoint.component("model") {
+        ("model", c)
+    } else {
+        return Err(strassen::Error::Weights(
+            "Turbo LoRA missing 'transformer' or 'model' component".into(),
+        ));
+    };
     let cfg_json: serde_json::Value =
         serde_json::from_slice(&tensorfs::format::config_json(&comp.config))
             .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
@@ -921,7 +935,7 @@ pub fn load_flux2_turbo_lora_from_checkpoint(
             continue;
         };
         let raw = checkpoint
-            .read("transformer", &t.key)
+            .read(comp_name, &t.key)
             .map_err(|e| strassen::Error::Weights(format!("read {}: {e}", t.key)))?;
         let vals = convert_bytes_to_f32(t.dtype.name(), &raw)
             .map_err(|e| strassen::Error::Weights(format!("decode {}: {e}", t.key)))?;
@@ -941,7 +955,7 @@ pub fn load_flux2_turbo_lora_from_checkpoint(
 
     if partials.is_empty() {
         return Err(strassen::Error::Weights(format!(
-            "{FLUX2_TURBO_LORA_REPO}: checkpoint 'transformer' component has no LoRA factors"
+            "{FLUX2_TURBO_LORA_REPO}: checkpoint '{comp_name}' component has no LoRA factors"
         )));
     }
 
