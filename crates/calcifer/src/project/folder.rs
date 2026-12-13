@@ -321,7 +321,10 @@ impl Version {
 
 /// The file people mean by a set of files.
 pub(crate) fn main_of(files: &Files) -> Option<&String> {
-    ["video", "image", "audio"].iter().find_map(|name| files.get(*name)).or_else(|| files.values().next())
+    ["video", "image", "audio"]
+        .iter()
+        .find_map(|name| files.get(*name))
+        .or_else(|| files.iter().find(|(role, _)| role.as_str() != "cleaned").map(|(_, sha)| sha))
 }
 
 /// The words a file of words in the project at `dir` holds (xs-204). None: it isn't here.

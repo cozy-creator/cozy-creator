@@ -615,6 +615,8 @@ pub(crate) fn of_landing(out_dir: &FsPath) -> Option<&FsPath> {
 const OPAQUE_BELOW: f64 = 0.05;
 /// Tool target used for automatic background removal on opaque character/prop reference images.
 const BIREFNET_TOOL: &str = "birefnet/remove_background";
+/// Upper bound on waiting for a single automatic BiRefNet cutout run before falling back to the original image.
+const BIREFNET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// Whether `package`/`function` benefits from automatic BiRefNet `.cleaned` cutouts for opaque prompt image references.
 pub(super) fn prefers_cleaned_refs(package: &str, function: &str) -> bool {
@@ -4114,6 +4116,10 @@ struct Walk {
     measuring: AtomicBool,
     /// The ranges of videos cut on this computer, by hash, where each is: sent from there, never kept in the project.
     clips: Mutex<HashMap<String, PathBuf>>,
+    /// Per-image-digest async mutexes deduplicating concurrent automatic BiRefNet cleanups across sibling shots.
+    cleaning: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Walk-scoped cache of `orig_sha -> cleaned_sha` populated once BiRefNet succeeds for an image digest.
+    cleaned_cache: Mutex<HashMap<String, String>>,
     /// The asks it finished, which its end names.
     ended: Mutex<Vec<String>>,
 }
@@ -4432,6 +4438,8 @@ impl Walk {
             replaced: Mutex::default(),
             measuring: AtomicBool::new(false),
             clips: Mutex::new(HashMap::new()),
+            cleaning: Mutex::default(),
+            cleaned_cache: Mutex::default(),
             ended: Mutex::default(),
         }
     }
@@ -6095,7 +6103,11 @@ impl Walk {
         let sent = async {
             let inputs = standing.inputs.clone().ok_or_else(|| cannot(&name, "something it reads isn't ready yet".into()))?;
             for read in &standing.reads {
-                let gone: Vec<&str> = (read.files.values())
+                let gone: Vec<&str> = read
+                    .files
+                    .iter()
+                    .filter(|(role, _)| role.as_str() != format::CLEANED)
+                    .map(|(_, sha256)| sha256)
                     .filter(|sha256| lock.files.get(*sha256).is_none_or(|file| self.folder().missing(file)))
                     .map(|sha256| folder::prefix_of(sha256))
                     .collect();
@@ -6153,8 +6165,11 @@ impl Walk {
                     pickup: pickup.as_ref(), inline: &[], prefer_cleaned: true,
                 };
                 let candidates = binder::cleanable_refs(&probe);
+                let take_key = next.take.as_ref().map(|take| take.key.as_str());
                 if !candidates.is_empty()
-                    && self.ensure_cleaned_refs(&name, &key, &target.hub, &planned, lock, &candidates, &member).await
+                    && self
+                        .ensure_cleaned_refs(&ask.id, take_key, &name, &key, &target.hub, &planned, lock, &gone, &candidates, &member)
+                        .await
                 {
                     let refreshed = self.folder().lock()?;
                     let refreshed_stand = doc.stand(&refreshed);
@@ -6244,40 +6259,53 @@ impl Walk {
         sent
     }
 
+    /// Whether the parent ask/take is still active (not canceled or settled).
+    fn still_stands(&self, ask_id: &str, take_key: Option<&str>, owner_name: &str) -> bool {
+        let Ok(walk) = self.folder().walk_now() else { return false };
+        walk.walk.asks.iter().find(|mine| mine.id == ask_id).is_some_and(|mine| match take_key {
+            Some(take_key) => mine.takes.iter().any(|still| still.key == take_key),
+            None => !mine.sent.contains(&name_key(owner_name)),
+        })
+    }
+
     /// Ensures each opaque prompt reference image in `candidates` has a cached `"cleaned"` variant on its version,
-    /// running `birefnet/remove_background` on `planned` when needed. Returns `true` if the lock was updated.
-    /// Any error logs a warning and falls back cleanly to the original image.
+    /// running `birefnet/remove_background` on `planned` when needed (singleflight-deduplicated per image digest).
+    /// Returns `true` if the lock was updated. Any error logs a warning and falls back cleanly to the original image.
     #[allow(clippy::too_many_arguments)]
     async fn ensure_cleaned_refs(
         &self,
+        ask_id: &str,
+        take_key: Option<&str>,
         owner_name: &str,
         job_key: &str,
         hub: &str,
         planned: &[On],
         lock: &Lock,
+        gone: &BTreeSet<String>,
         candidates: &[binder::CleanCandidate],
         member: &host::Member,
     ) -> bool {
         let mut updated = false;
-        let mut cleaned_by_orig: HashMap<String, String> = HashMap::new();
         let mut left_batch = false;
 
-        for candidate in candidates {
-            let orig_sha = &candidate.sha256;
-            let already_cleaned = self.folder().reading_lock(|now| {
-                now.asset(&candidate.asset_name)
-                    .and_then(|held| held.version(candidate.version))
-                    .is_some_and(|ver| ver.files.contains_key("cleaned"))
-            }).unwrap_or(false);
-            if already_cleaned {
-                updated = true;
-                continue;
-            }
+        let already_cleaned = |asset_name: &str, version: u32| -> bool {
+            self.folder()
+                .reading_lock(|now| {
+                    now.asset(asset_name)
+                        .and_then(|held| held.version(version))
+                        .and_then(|ver| ver.files.get(format::CLEANED))
+                        .is_some_and(|sha| !gone.contains(sha))
+                })
+                .unwrap_or(false)
+        };
 
-            if let Some(cleaned_sha) = cleaned_by_orig.get(orig_sha) {
-                if self.cache_cleaned_variant(&candidate.asset_name, candidate.version, cleaned_sha, None) {
-                    updated = true;
-                }
+        for candidate in candidates {
+            if !self.still_stands(ask_id, take_key, owner_name) {
+                break;
+            }
+            let orig_sha = &candidate.sha256;
+            if already_cleaned(&candidate.asset_name, candidate.version) {
+                updated = true;
                 continue;
             }
 
@@ -6308,12 +6336,46 @@ impl Walk {
                 left_batch = true;
             }
 
-            match self.clean_reference_image(job_key, hub, planned, file).await {
+            // Singleflight per `orig_sha`: concurrent sibling shots wait on the first BiRefNet run instead of duplicating it.
+            let gate = {
+                let mut map = self.cleaning.lock().expect("cleaning lock");
+                map.entry(orig_sha.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
+            };
+            let _singleflight = gate.lock().await;
+
+            if !self.still_stands(ask_id, take_key, owner_name) {
+                break;
+            }
+            if already_cleaned(&candidate.asset_name, candidate.version) {
+                updated = true;
+                continue;
+            }
+            let cached_sha = self
+                .cleaned_cache
+                .lock()
+                .expect("cleaned_cache lock")
+                .get(orig_sha)
+                .filter(|sha| !gone.contains(*sha))
+                .cloned();
+            if let Some(cleaned_sha) = cached_sha {
+                if self.cache_cleaned_variant(&candidate.asset_name, candidate.version, &cleaned_sha, None) {
+                    updated = true;
+                }
+                continue;
+            }
+
+            match self.clean_reference_image(ask_id, take_key, owner_name, job_key, hub, planned, file).await {
                 Ok((cleaned_sha, run_number)) => {
+                    self.cleaned_cache
+                        .lock()
+                        .expect("cleaned_cache lock")
+                        .insert(orig_sha.clone(), cleaned_sha.clone());
                     if self.cache_cleaned_variant(&candidate.asset_name, candidate.version, &cleaned_sha, Some(run_number)) {
                         updated = true;
                     }
-                    cleaned_by_orig.insert(orig_sha.clone(), cleaned_sha);
+                }
+                Err(err) if err.code == host::CANCELED => {
+                    break;
                 }
                 Err(err) => {
                     warn!(
@@ -6337,7 +6399,7 @@ impl Walk {
             if let Some(held) = lock.asset_existing_mut(asset_name)
                 && let Some(version) = held.versions.iter_mut().find(|v| v.number == version_number)
             {
-                version.files.insert("cleaned".to_owned(), cleaned_sha.to_owned());
+                version.files.insert(format::CLEANED.to_owned(), cleaned_sha.to_owned());
                 stored = true;
             }
         });
@@ -6348,8 +6410,12 @@ impl Walk {
         stored
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn clean_reference_image(
         &self,
+        ask_id: &str,
+        take_key: Option<&str>,
+        owner_name: &str,
         job_key: &str,
         hub: &str,
         planned: &[On],
@@ -6470,11 +6536,42 @@ impl Walk {
         };
         let clean_key = format!("auto-clean-{job_key}-{}", folder::prefix_of(orig_sha));
         let run = self.host.submit(&clean_key, submit).await?;
-        let ended = self.host.wait(&run.id).await?;
-        if ended.status != RunStatus::Completed {
+        let prune_run = |number: u64| {
             let _ = self.folder().update_lock(|lock| {
-                lock.runs.retain(|row| row.run != ended.number);
+                lock.runs.retain(|row| row.run != number);
             });
+        };
+        let canceled = async {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                if !self.still_stands(ask_id, take_key, owner_name) {
+                    return;
+                }
+            }
+        };
+        let ended = tokio::select! {
+            res = self.host.wait(&run.id) => match res {
+                Ok(ended) => ended,
+                Err(err) => {
+                    prune_run(run.number);
+                    return Err(err);
+                }
+            },
+            () = canceled => {
+                let _ = self.host.api().calcifer.cancel(&run.id);
+                prune_run(run.number);
+                return Err(Error::new(Kind::Conflict, host::CANCELED, "parent render was canceled while cleaning reference image"));
+            }
+            () = tokio::time::sleep(BIREFNET_TIMEOUT) => {
+                let _ = self.host.api().calcifer.cancel(&run.id);
+                prune_run(run.number);
+                return Err(Error::new(Kind::Unavailable, "birefnet_timeout", format!("run {} timed out after {}s", run.number, BIREFNET_TIMEOUT.as_secs())));
+            }
+        };
+        if ended.status != RunStatus::Completed {
+            prune_run(ended.number);
             let why = ended
                 .reason
                 .as_ref()
@@ -6482,23 +6579,58 @@ impl Walk {
                 .unwrap_or_else(|| format!("status {:?}", ended.status));
             return Err(Error::new(Kind::Unavailable, "birefnet_failed", format!("run {} did not complete: {why}", ended.number)));
         }
-        let output = ended
+        let Some(output) = ended
             .output
             .iter()
             .find(|item| item.name == "image")
             .or_else(|| ended.output.first())
-            .ok_or_else(|| Error::new(Kind::Unavailable, "birefnet_no_output", format!("run {} produced no output image", ended.number)))?;
+        else {
+            prune_run(ended.number);
+            return Err(Error::new(Kind::Unavailable, "birefnet_no_output", format!("run {} produced no output image", ended.number)));
+        };
         if let Some(export_err) = &output.export_error {
-            let _ = self.folder().update_lock(|lock| {
-                lock.runs.retain(|row| row.run != ended.number);
-            });
+            prune_run(ended.number);
             return Err(Error::new(Kind::Unavailable, "birefnet_export_failed", export_err.clone()));
         }
         let cleaned_sha = match output.path.as_ref().filter(|p| p.is_file()) {
-            Some(out_path) => self.folder().keep(out_path)?,
+            Some(out_path) => {
+                let project = self.project.clone();
+                let out_path = out_path.to_path_buf();
+                let access = match vault::admit_work(&self.project).await {
+                    Ok(access) => access,
+                    Err(err) => {
+                        prune_run(ended.number);
+                        return Err(err);
+                    }
+                };
+                match tokio::task::spawn_blocking(move || {
+                    let _access = access.here();
+                    project.folder.keep(&out_path)
+                })
+                .await
+                {
+                    Ok(Ok(sha)) => sha,
+                    Ok(Err(err)) => {
+                        prune_run(ended.number);
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        prune_run(ended.number);
+                        return Err(Error::new(Kind::Internal, "birefnet_keep_join", err.to_string()));
+                    }
+                }
+            }
             None => match output.sha256.as_ref().map(ToString::to_string) {
-                Some(sha) if self.folder().lock()?.files.get(&sha).is_some_and(|f| self.folder().file_exists(&f.path)) => sha,
+                Some(sha)
+                    if self
+                        .folder()
+                        .reading_lock(|lock| lock.files.get(&sha).is_some_and(|f| self.folder().file_exists(&f.path)))
+                        .unwrap_or(false) =>
+                {
+                    sha
+                }
                 _ => {
+                    prune_run(ended.number);
                     return Err(Error::new(
                         Kind::Unavailable,
                         "birefnet_output_missing",

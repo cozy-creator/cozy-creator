@@ -1142,6 +1142,10 @@ fn write(project: &Arc<Project>, folder: &Folder, name: &str, write: &Write, rea
             let first = files.first().ok_or_else(|| Error::new(Kind::Internal, "apply_file", format!("{name} has no file")))?;
             let description = ask.fields.get("description").and_then(Value::as_str);
             super::element(project, &project.id, name, None, description, copied(file(first)?), true, Default::default(), &Default::default()).map_err(|Refusal(why)| why)?;
+            if let Some(asset_type) = ask.fields.get(ASSET_TYPE) {
+                let fields = Map::from_iter([(ASSET_TYPE.to_owned(), asset_type.clone())]);
+                folder.edit(|written| written.set(name, &fields).map(drop))?;
+            }
             (files[1..].to_vec(), approved.map(Some))
         }
         (Write::New { files, approved, .. }, Ready::New(readied)) => {

@@ -32,6 +32,8 @@ pub(super) const TEXT: &str = "text";
 pub(super) const NODE_KIND: &str = "node_kind";
 /// Semantic asset category (`character`, `prop`, `environment`); project metadata, never a tool input.
 pub(super) const ASSET_TYPE: &str = "asset_type";
+/// Derived background-removed variant cached alongside an image version; never invalidates memo keys.
+pub(super) const CLEANED: &str = "cleaned";
 /// The exact current media version, independently of whether two versions contain identical bytes.
 pub(super) const SELECTED_VERSION: &str = "selected_version";
 /// A person's star on an asset, to find it again (cl-892): no input, so it's in no key.
@@ -607,7 +609,7 @@ impl Doc {
         let tool = self.tool(i).is_some();
         let sent = |read: &Reading| {
             let held = now.iter().find(|held| held.asset == read.asset && held.number == read.number)?;
-            let files: Vec<_> = held.files.values().collect();
+            let files: Vec<_> = held.files.iter().filter(|(role, _)| role.as_str() != CLEANED).map(|(_, sha)| sha).collect();
             let sends = if tool || read.asset == i { json!({"files": files}) } else { json!({"description": super::binder::OFF, "files": files}) };
             Some(digest(&sends)[..READ_PART].to_owned())
         };
@@ -928,7 +930,7 @@ impl Doc {
                 }
                 None => {
                     let mut read: Vec<(Option<u32>, Value)> = reads.iter().filter(|read| read.asset == j).map(|read| {
-                        let files: Vec<_> = read.files.values().collect();
+                        let files: Vec<_> = read.files.iter().filter(|(role, _)| role.as_str() != CLEANED).map(|(_, sha)| sha).collect();
                         (read.number, if tool || j == i { json!({"files": files}) } else { json!({"description": super::binder::OFF, "files": files}) })
                     }).collect();
                     read.sort_by_key(|(number, _)| *number);
@@ -1227,5 +1229,53 @@ mod tests {
         };
         let err = Doc::of(&Folder::at(dir.path()), &invalid_written, &Lock::default()).err().unwrap();
         assert_eq!(err.code, ASSET_TYPE);
+    }
+
+    #[test]
+    fn caching_cleaned_variant_preserves_downstream_inputs_and_reads_digests() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig = format!("sha256:{}", "a".repeat(64));
+        let cleaned = format!("sha256:{}", "b".repeat(64));
+        let written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed {
+                    id: "hero-id".into(),
+                    name: "hero".into(),
+                    fields: vec![("node_kind".into(), json!("image")), ("asset_type".into(), json!("character"))],
+                    at: None,
+                },
+                Boxed {
+                    id: "shot-id".into(),
+                    name: "shot".into(),
+                    fields: vec![
+                        ("tool".into(), json!("minimax-h3/generate")),
+                        ("summary".into(), json!("<hero> walks down the street")),
+                    ],
+                    at: None,
+                },
+            ],
+        };
+
+        let mut lock_before = Lock::default();
+        lock_before.asset_mut("hero", "image").versions.push(Version {
+            number: 1,
+            files: Files::from([("image".to_owned(), orig.clone())]),
+            ..Default::default()
+        });
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock_before).unwrap();
+        let shot = doc.find("shot").unwrap();
+        let stand_before = doc.stand(&lock_before);
+        let reads_before = doc.reads_of(shot, &stand_before[shot].reads);
+
+        let mut lock_after = lock_before.clone();
+        lock_after.asset_mut("hero", "image").versions[0]
+            .files
+            .insert(CLEANED.to_owned(), cleaned);
+        let stand_after = doc.stand(&lock_after);
+        let reads_after = doc.reads_of(shot, &stand_after[shot].reads);
+
+        assert_eq!(stand_before[shot].inputs, stand_after[shot].inputs);
+        assert_eq!(reads_before, reads_after);
     }
 }

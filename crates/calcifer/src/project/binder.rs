@@ -1466,9 +1466,9 @@ mod tests {
             "request": {
                 "fields": [
                     {"name": "summary", "type": {"prompt": ["image"]}, "wire": "required"},
-                    {"name": "beats", "type": {"list": {"struct": {"fields": [
+                    {"name": "beats", "type": {"list": {"fields": [
                         {"name": "description", "type": {"prompt": ["image"]}, "wire": "required"}
-                    ]}}}, "wire": "optional"},
+                    ]}}, "wire": "optional"},
                     {"name": "first_frame", "type": {"asset": "image"}, "wire": "optional"},
                     {"name": "last_frame", "type": {"asset": "image"}, "wire": "optional"}
                 ]

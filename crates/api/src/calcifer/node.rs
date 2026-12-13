@@ -363,6 +363,7 @@ pub fn explain_file(tools: &[Tool]) -> Vec<String> {
     let mut lines = vec![
         "A file: node name to node, each in this order:".to_owned(),
         row("kind", "image, video, audio, text or edit; implied by its tool or a take's file"),
+        row("asset_type", "character, prop or environment, or null"),
         row("description", "text, for whatever mentions it"),
         row("text", "a text node's words"),
         row("<tool id>", "its fields, model slots and loras: cozy explain <tool id>"),
