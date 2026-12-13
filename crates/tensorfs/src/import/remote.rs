@@ -861,18 +861,22 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<Member>) -> Result<()> {
 
 /// Weights in a format the import does not read: other serializations of the weights it
 /// converts from safetensors. They are the only files of a source a model does not keep.
-const OTHER_WEIGHTS: [&str; 11] = [
+const OTHER_WEIGHTS: [&str; 15] = [
     ".bin",
     ".pt",
     ".pth",
     ".ckpt",
     ".onnx",
     ".onnx_data",
+    ".onnx.data",
     ".msgpack",
     ".h5",
     ".gguf",
     ".ot",
     ".tflite",
+    ".xml",
+    ".pb",
+    ".cozytensors",
 ];
 
 /// A safetensors weights file, or its index.
@@ -888,8 +892,21 @@ fn other_weights(path: &str) -> bool {
     (OTHER_WEIGHTS.iter()).any(|e| lower.ends_with(e) || lower.contains(&format!("{e}.index")))
 }
 
-/// A configuration a converter's reference supplies: configs, tokenizers, templates, licenses.
+/// Whether `path` is a Diffusers pipeline index (`model_index.json` / `modular_model_index.json`).
+fn is_pipeline_index(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let lower = name.to_ascii_lowercase();
+    [super::PIPELINE_FILE, super::MODULAR_INDEX].contains(&lower.as_str())
+}
+
+/// A non-index configuration or runtime data file beside weights: configs, tokenizers,
+/// templates, licenses — never weights, other serializations of weights, or pipeline indexes
+/// (pipeline indexes are pulled explicitly in `Files::Configs`, never into `listing.exact`
+/// single-file imports such as a root-level LoRA beside `model_index.json`).
 fn config(path: &str) -> bool {
+    if weights(path) || other_weights(path) || is_pipeline_index(path) {
+        return false;
+    }
     let name = path.rsplit('/').next().unwrap_or(path);
     let lower = name.to_ascii_lowercase();
     super::run_data(path) || lower.starts_with("license")
@@ -1042,7 +1059,7 @@ pub(crate) fn select(
             }
         }
         return Ok(listing.members.into_iter().filter(|m| required.contains(&m.path)
-            || ((parent.is_empty() || m.path.starts_with(&format!("{parent}/"))) && !weights(&m.path) && !other_weights(&m.path) && config(&m.path))).collect());
+            || ((parent.is_empty() || m.path.starts_with(&format!("{parent}/"))) && config(&m.path))).collect());
     }
     let root = listing.root.as_str();
     let under = |p: &str| {
@@ -1093,12 +1110,12 @@ pub(crate) fn select(
         .filter(|m| match files {
             _ if weights(&m.path) => keep(&m.path),
             Files::All => !other_weights(&m.path),
-            Files::Configs => config(&m.path) && keep(&m.path),
+            Files::Configs => (config(&m.path) || is_pipeline_index(&m.path)) && keep(&m.path),
         })
         .collect();
     // A GGUF is the model only where no safetensors are, and then one of them: a GGUF repository
     // holds one file per quantization, and this takes the one the lane rule would.
-    if !members.iter().any(|m| m.path.ends_with(".safetensors")) {
+    if files == Files::All && !members.iter().any(|m| m.path.ends_with(".safetensors")) {
         members.extend(ggufs.into_iter().max_by_key(|m| (gguf_bits(&m.path), m.length)));
     }
     Ok(one_variant(members, variant))
@@ -1367,6 +1384,226 @@ mod selection_tests {
             assert_eq!(selected.len(), 5);
             assert!(!selected.iter().any(|m| m.path == "unrelated.safetensors"));
         }
+    }
+
+    #[test]
+    fn config_excludes_weights_and_other_weight_formats_while_keeping_configs_and_tokenizers() {
+        for idx in ["model_index.json", "modular_model_index.json"] {
+            assert!(is_pipeline_index(idx), "expected is_pipeline_index({idx:?}) to be true");
+            assert!(!config(idx), "expected config({idx:?}) to be false so exact single-file imports skip pipeline indexes");
+        }
+        for kept in [
+            "LICENSE",
+            "LICENSE.md",
+            "scheduler/scheduler_config.json",
+            "tokenizer/vocab.json",
+            "tokenizer/merges.txt",
+            "tokenizer/tokenizer_config.json",
+            "tokenizer/special_tokens_map.json",
+            "tokenizer/tokenizer.model",
+            "tokenizer/spiece.model",
+            "tokenizer/spiece.spm",
+            "tokenizer/tokenizer.tiktoken",
+            "tokenizer/tokenizer.bin",
+            "tokenizer/custom.vocab",
+            "chat_template.jinja",
+            "unet/config.json",
+        ] {
+            assert!(config(kept), "expected config({kept:?}) to be true");
+        }
+        for excluded in [
+            "README.md",
+            "sd_xl_base_1.0.safetensors",
+            "unet/diffusion_pytorch_model.safetensors",
+            "unet/diffusion_pytorch_model.fp16.safetensors",
+            "unet/model.safetensors.index.json",
+            "unet/diffusion_flax_model.msgpack",
+            "text_encoder/flax_model.msgpack",
+            "unet/model.onnx",
+            "unet/model.onnx_data",
+            "unet/model.onnx.data",
+            "unet/weights.pb",
+            "unet/openvino_model.bin",
+            "unet/openvino_model.xml",
+            "text_encoder/pytorch_model.bin",
+            "text_encoder/pytorch_model.bin.index.json",
+            "text_encoder/model.pt",
+            "text_encoder/model.pth",
+            "text_encoder/model.ckpt",
+            "text_encoder/model.h5",
+            "text_encoder/model.gguf",
+            "text_encoder/model.ot",
+            "text_encoder/model.tflite",
+            "model.cozytensors",
+        ] {
+            assert!(!config(excluded), "expected config({excluded:?}) to be false");
+        }
+    }
+
+    #[test]
+    fn configs_selection_on_sdxl_reference_excludes_flax_onnx_openvino_and_keeps_index_and_configs() {
+        let model_index = br#"{
+            "_class_name": "StableDiffusionXLPipeline",
+            "scheduler": ["diffusers", "EulerDiscreteScheduler"],
+            "text_encoder": ["transformers", "CLIPTextModel"],
+            "text_encoder_2": ["transformers", "CLIPTextModelWithProjection"],
+            "tokenizer": ["transformers", "CLIPTokenizer"],
+            "tokenizer_2": ["transformers", "CLIPTokenizer"],
+            "unet": ["diffusers", "UNet2DConditionModel"],
+            "vae": ["diffusers", "AutoencoderKL"]
+        }"#;
+        let members = [
+            "README.md",
+            "LICENSE.md",
+            "model_index.json",
+            "sd_xl_base_1.0.safetensors",
+            "sd_xl_base_1.0_0.9vae.safetensors",
+            "scheduler/scheduler_config.json",
+            "text_encoder/config.json",
+            "text_encoder/model.safetensors",
+            "text_encoder/model.fp16.safetensors",
+            "text_encoder/flax_model.msgpack",
+            "text_encoder/model.onnx",
+            "text_encoder/openvino_model.bin",
+            "text_encoder/openvino_model.xml",
+            "text_encoder_2/config.json",
+            "text_encoder_2/model.safetensors",
+            "text_encoder_2/flax_model.msgpack",
+            "text_encoder_2/model.onnx",
+            "text_encoder_2/model.onnx_data",
+            "text_encoder_2/openvino_model.bin",
+            "text_encoder_2/openvino_model.xml",
+            "tokenizer/merges.txt",
+            "tokenizer/special_tokens_map.json",
+            "tokenizer/tokenizer_config.json",
+            "tokenizer/vocab.json",
+            "tokenizer/tokenizer.model",
+            "tokenizer_2/merges.txt",
+            "tokenizer_2/special_tokens_map.json",
+            "tokenizer_2/tokenizer_config.json",
+            "tokenizer_2/vocab.json",
+            "unet/config.json",
+            "unet/diffusion_pytorch_model.safetensors",
+            "unet/diffusion_pytorch_model.fp16.safetensors",
+            "unet/diffusion_flax_model.msgpack",
+            "unet/model.onnx",
+            "unet/model.onnx_data",
+            "unet/weights.pb",
+            "unet/openvino_model.bin",
+            "unet/openvino_model.xml",
+            "vae/config.json",
+            "vae/diffusion_pytorch_model.safetensors",
+            "vae/diffusion_flax_model.msgpack",
+            "vae_encoder/model.onnx",
+            "vae_decoder/model.onnx",
+        ]
+        .into_iter()
+        .map(member)
+        .collect();
+        let listing = Listing {
+            pinned: "hf://stabilityai/stable-diffusion-xl-base-1.0@462165984030d82259a11f4367a4eed129e94a7b".into(),
+            root: String::new(),
+            exact: false,
+            members,
+            trigger: vec![],
+        };
+        let selected = select(listing, None, Files::Configs, &|m| {
+            assert_eq!(m.path, "model_index.json");
+            Ok(model_index.to_vec())
+        })
+        .unwrap();
+        let non_weights: Vec<&str> = selected
+            .iter()
+            .filter(|m| !weights(&m.path))
+            .map(|m| m.path.as_str())
+            .collect();
+        let expected_docs = [
+            "model_index.json",
+            "scheduler/scheduler_config.json",
+            "text_encoder/config.json",
+            "text_encoder_2/config.json",
+            "tokenizer/merges.txt",
+            "tokenizer/special_tokens_map.json",
+            "tokenizer/tokenizer_config.json",
+            "tokenizer/vocab.json",
+            "tokenizer/tokenizer.model",
+            "tokenizer_2/merges.txt",
+            "tokenizer_2/special_tokens_map.json",
+            "tokenizer_2/tokenizer_config.json",
+            "tokenizer_2/vocab.json",
+            "unet/config.json",
+            "vae/config.json",
+        ];
+        assert_eq!(non_weights, expected_docs);
+        // Root loose checkpoints are excluded; component safetensors remain only as folder-weight markers.
+        assert!(!selected.iter().any(|m| m.path == "sd_xl_base_1.0.safetensors"));
+        assert!(!selected.iter().any(|m| m.path == "sd_xl_base_1.0_0.9vae.safetensors"));
+        let weighted_folders: Vec<&str> = selected
+            .iter()
+            .filter(|m| weights(&m.path))
+            .map(|m| folder(&m.path))
+            .collect();
+        assert_eq!(weighted_folders, ["text_encoder", "text_encoder_2", "unet", "vae"]);
+    }
+
+    #[test]
+    fn configs_selection_does_not_pull_gguf_fallback() {
+        let listing = Listing {
+            pinned: "hf://fixture/gguf-ref@0000000000000000000000000000000000000000".into(),
+            root: String::new(),
+            exact: false,
+            members: [
+                "config.json",
+                "tokenizer.json",
+                "tokenizer.model",
+                "LICENSE",
+                "model-Q8_0.gguf",
+                "model.onnx",
+                "openvino_model.xml",
+            ]
+            .into_iter()
+            .map(member)
+            .collect(),
+            trigger: vec![],
+        };
+        let selected = select(listing, None, Files::Configs, &|_| unreachable!()).unwrap();
+        let paths: Vec<&str> = selected.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(paths, ["config.json", "tokenizer.json", "tokenizer.model", "LICENSE"]);
+    }
+
+    #[test]
+    fn exact_selection_beside_model_index_does_not_pull_pipeline_index() {
+        let listing = Listing {
+            pinned: "hf://stabilityai/stable-diffusion-xl-base-1.0@462165984030d82259a11f4367a4eed129e94a7b".into(),
+            root: "sd_xl_offset_example-lora_1.0.safetensors".into(),
+            exact: true,
+            members: [
+                "model_index.json",
+                "modular_model_index.json",
+                "LICENSE.md",
+                "README.md",
+                "sd_xl_base_1.0.safetensors",
+                "sd_xl_offset_example-lora_1.0.safetensors",
+                "unet/config.json",
+                "unet/diffusion_pytorch_model.safetensors",
+                "unet/diffusion_flax_model.msgpack",
+                "unet/model.onnx",
+                "unet/openvino_model.xml",
+            ]
+            .into_iter()
+            .map(member)
+            .collect(),
+            trigger: vec![],
+        };
+        let selected = select(listing, None, Files::All, &|_| unreachable!()).unwrap();
+        let paths: Vec<&str> = selected.iter().map(|m| m.path.as_str()).collect();
+        assert!(paths.contains(&"sd_xl_offset_example-lora_1.0.safetensors"));
+        assert!(!paths.contains(&"model_index.json"), "exact single-file import must not pull model_index.json");
+        assert!(!paths.contains(&"modular_model_index.json"), "exact single-file import must not pull modular_model_index.json");
+        assert!(!paths.contains(&"sd_xl_base_1.0.safetensors"));
+        assert!(!paths.contains(&"unet/diffusion_flax_model.msgpack"));
+        assert!(!paths.contains(&"unet/model.onnx"));
+        assert!(!paths.contains(&"unet/openvino_model.xml"));
     }
 
     #[test]
