@@ -4,6 +4,7 @@ import type { Box } from "../graph"
 import { fieldsOf } from "../controls"
 import { ratioWords } from "../ratios"
 import { faceOf as runFace, faceSettles, short, type Face } from "../RunFace"
+import { settled } from "../../panels/runs/words"
 import { orbitOf } from "../Orbit"
 import { type NodeState, viewState } from "../StateDot"
 import { aspectOf, displayAspect, HEAD, hexOf, isPicture, makes, ratioOf, sentPictures, shownOf, toolName, valueIn, valuesOf } from "../shown"
@@ -179,7 +180,9 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
     })
     const left = run?.status === "completed" ? run.arriving?.eta_s : run?.progress?.eta_s
     const since = run ? Math.max(0, (now - run.created_at_ms) / 1000) : undefined
-    const elapsed = run?.status === "in_progress" && run.started_at_ms != null && face.phase === "work" ? Math.max(0, (now - run.started_at_ms) / 1000) : undefined
+    const active = Boolean(run && !["canceling", "failed"].includes(face.phase) && (!settled(run) || face.phase === "result"))
+    const began = run ? (run.started_at_ms ?? run.accepted_at_ms ?? run.created_at_ms) : undefined
+    const elapsed = active && began != null ? Math.max(0, (now - began) / 1000) : undefined
     const time = since !== undefined && left != null ? `${short(since)} of ${short(since + left)}` : elapsed !== undefined ? short(elapsed) : ""
     progress = {
       ...face, time, cancel: !["canceling", "failed", "result"].includes(face.phase), settles: faceSettles(name, store.projectId) ?? undefined,

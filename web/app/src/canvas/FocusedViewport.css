@@ -354,9 +354,27 @@ body:has(.focus-viewport) .zoom {
 .focus-card .here-all .reset {
   font-size: 17px;
 }
-.focus-card .here-all input[type="checkbox"] {
+.focus-card .here-all select.field {
+  min-height: 38px;
+  padding: 6px 10px;
+  font-size: 17px;
+}
+.focus-card .here-all input[type="checkbox"]:not([role="switch"]) {
   width: 20px;
   height: 20px;
+}
+.focus-card .here-all input[type="checkbox"][role="switch"] {
+  width: 42px;
+  height: 24px;
+}
+.focus-card .here-all input[type="checkbox"][role="switch"]::before {
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+}
+.focus-card .here-all input[type="checkbox"][role="switch"]:checked::before {
+  transform: translateX(18px);
 }
 .focus-card .here-all input[type="range"] {
   min-height: 28px;
@@ -416,6 +434,9 @@ body:has(.focus-viewport) .zoom {
   white-space: nowrap;
 }
 .image-models {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   flex: none;
   padding: 4px 10px;
   border: 1px solid var(--line);
@@ -423,6 +444,21 @@ body:has(.focus-viewport) .zoom {
   background: var(--float);
   color: var(--ink);
   white-space: nowrap;
+}
+.image-models.has-overrides {
+  border-color: color-mix(in srgb, var(--ember) 45%, var(--line));
+}
+.image-models .override-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.35em;
+  height: 1.35em;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ember) 18%, transparent);
+  color: var(--ember2);
+  font: 700 0.78em / 1 var(--mono);
 }
 @media (max-width: 760px) {
   .focus-viewport { inset: 58px 6px 6px; }

@@ -137,10 +137,13 @@
   overflow: hidden;
 }
 .beat-heading { display: flex; align-items: center; gap: 8px; padding: 8px 10px; }
-.beat-toggle { display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0; border: 0; background: none; padding: 6px 0; color: var(--ink); text-align: left; cursor: pointer; }
-.beat-toggle b { flex: 1; }
-.beat-toggle > span { color: var(--mute); font: var(--small) var(--mono); }
+.beat-toggle { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; border: 0; background: none; padding: 6px 0; color: var(--ink); text-align: left; cursor: pointer; }
+.beat-title { display: flex; align-items: baseline; gap: 6px; flex: 1; min-width: 0; overflow: hidden; }
+.beat-title > b { flex: none; white-space: nowrap; }
+.beat-preview { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--mute); font: 400 var(--small) var(--sans); }
+.beat-toggle > span:not(.beat-title) { flex: none; color: var(--mute); font: var(--small) var(--mono); }
 .beat-toggle > .beat-status { font-family: var(--sans); }
+.beats-total { font: var(--small) var(--mono); color: var(--mute); white-space: nowrap; }
 .beat-kept .beat-body { opacity: .6; }
 .beat-progress { height: 3px; background: var(--line); overflow: hidden; }
 .beat-progress > span { display: block; height: 100%; background: var(--cur); transition: width 180ms ease; }
@@ -151,6 +154,7 @@
 .beat-panel { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 180ms ease; }
 .beat-panel[data-open] { grid-template-rows: 1fr; }
 .beat-panel > .beat-body { min-height: 0; overflow: hidden; }
+.beat-panel[data-open] > .beat-body { padding-top: 4px; }
 .beat-panel > .beat-body > * { margin-inline: 12px; }
 .beat-panel > .beat-body > :last-child { margin-bottom: 12px; }
 @media (prefers-reduced-motion: reduce) {

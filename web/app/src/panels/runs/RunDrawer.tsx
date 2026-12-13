@@ -109,8 +109,8 @@ function NumberedRun() {
           )}
         </div>
       )}
-      {live && run.progress?.done_fraction != null && <Bar fraction={run.progress.done_fraction} />}
-      {live && <p className="muted">{progressWords(run)}</p>}
+      {live && <Bar fraction={run.progress?.done_fraction} />}
+      {live && <p className="muted">{progressWords(run, { includeEta: false })}</p>}
       <KV
         rows={[
           ["Machine", run.machine && <Link className="more" to={to(`machines/${encodeURIComponent(run.machine)}`)}>{run.machine}</Link>],

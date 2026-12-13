@@ -131,7 +131,7 @@ test("workWords and eta replace 'time left unknown' with informative first-run &
   // Run drawer / Runs list progress line uses `eta()`.
   assert.equal(progressWords(loadingRun), "Loading 3 models (24.5GB) on GPU 0 · estimating (first run)")
 
-  // Once ETA is known (e.g. stepping or warm history), shows time left cleanly.
+  // Once ETA is known (e.g. stepping or warm history), shows time left cleanly with unified ` · ` delimiter.
   const steppingRun = makeRun({
     progress: {
       stage: "denoising",
@@ -146,8 +146,30 @@ test("workWords and eta replace 'time left unknown' with informative first-run &
       eta_basis: "steps",
     },
   })
-  assert.equal(workWords(steppingRun, 120_000), "Rendering, step 4 of 20, 14s left")
+  assert.equal(workWords(steppingRun, 120_000), "Rendering, step 4 of 20 · 14s left")
   assert.equal(eta(steppingRun), "14s left")
+
+  // JSON `eta_s: null` still triggers `firstRun()` cleanly.
+  const jsonNullFirstRun = makeRun({
+    progress: {
+      ...makeRun().progress,
+      eta_s: null,
+      eta_basis: "first_run",
+    },
+  })
+  assert.equal(eta(jsonNullFirstRun), "estimating (first run)")
+  assert.equal(workWords(jsonNullFirstRun, 112_000), "Loading 3 models (24.5GB) on GPU 0 · 12s (first run)")
+
+  // RunDrawer suppresses duplicated ETA via `{ includeEta: false }`, while elapsed works on active runs with unknown ETA.
+  assert.equal(progressWords(steppingRun, { includeEta: false }), "Rendering · step 4 of 20")
+  assert.equal(progressWords(steppingRun), "Rendering · step 4 of 20 · 14s left")
+  const noEtaRun = makeRun({
+    status: "queued",
+    started_at_ms: null,
+    machine_state: "preparing",
+    progress: null,
+  })
+  assert.equal(progressWords(noEtaRun, { now: 115_000 }), "Preparing · 15s")
 
   // Byte-streaming load with rate shows bytes, rate, and ETA.
   const streamingRun = makeRun({
@@ -190,4 +212,63 @@ test("countWords omits '0 tokens' before token streaming starts", async () => {
   const liveTok = { ...zeroTok, completed: 42 }
   assert.equal(countWords(liveTok), "42 tokens")
   assert.equal(stageLine(liveTok), "Rewriting the prompt, 42 tokens")
+})
+
+test("stages.json recognizes 'expanding prompt' as working/token stage", async () => {
+  const { stageOf, stageName, countWords, stageLine } = await loadTs("panels/runs/words.ts")
+  const entry = stageOf("expanding prompt")
+  assert.ok(entry)
+  assert.equal(entry.says, "Expanding prompt")
+  assert.equal(entry.phase, "working")
+  assert.equal(entry.counts, "token")
+  assert.equal(stageName("expanding prompt"), "Expanding prompt")
+  assert.equal(countWords({ stage: "expanding prompt", completed: 0, total: 0, bytes_done: 0, bytes_total: 0 }), "")
+  assert.equal(stageLine({ stage: "expanding prompt", completed: 19, total: 0, bytes_done: 0, bytes_total: 0 }), "Expanding prompt, 19 tokens")
+})
+
+test("board presentation shows live elapsed time across active non-settled phases when ETA is unknown", async () => {
+  if (typeof globalThis.addEventListener !== "function") globalThis.addEventListener = () => {}
+  if (typeof globalThis.removeEventListener !== "function") globalThis.removeEventListener = () => {}
+  if (typeof globalThis.window === "undefined") globalThis.window = globalThis
+  if (typeof globalThis.document === "undefined") globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} }
+  if (typeof globalThis.location === "undefined") globalThis.location = { origin: "http://127.0.0.1:8080", reload() {} }
+  const { present } = await loadTs("canvas/board/presentation.ts")
+  const fakeStore = {
+    projectId: "proj-elapsed",
+    tools: { get: () => new Map() },
+    waitsFor: () => null,
+    aheadOf: () => undefined,
+    preparing: () => undefined,
+    boxOfRun: () => undefined,
+    mentionedPictures: () => [],
+    mentionOf: () => undefined,
+    resolveName: (n) => n,
+    shownName: (n) => n,
+  }
+  const makeNode = (name, run, machine) => ({
+    id: `n-${name}`,
+    name,
+    box: { x: 0, y: 0, w: 240, h: 180 },
+    selected: false,
+    view: {
+      name,
+      asset: { name, standing: "making", kind: "image", noun: "version", tool: "minimax-h3-image/generate", versions: 0, status: "", fields: {} },
+      run,
+    },
+    runContext: { run, machine },
+  })
+  const now = 135_000
+  // Queued phase without ETA shows elapsed time from created_at_ms.
+  const queued = present(fakeStore, makeNode("box_q", makeRun({ number: 1, status: "queued", started_at_ms: null, created_at_ms: 100_000, machine: "pod-a", queue_position: 2, progress: null })), now)
+  assert.equal(queued.progress?.time, "35s")
+  assert.equal(queued.progress?.fraction, undefined)
+
+  // Renting / booting phase without ETA shows elapsed time.
+  const booting = present(fakeStore, makeNode("box_r", makeRun({ number: 2, status: "queued", started_at_ms: null, created_at_ms: 110_000, machine: "pod-b", progress: null }), { name: "pod-b", kind: "rental", state: "booting", boot: "starting vm" }), now)
+  assert.equal(booting.progress?.time, "25s")
+
+  // Download phase without ETA shows elapsed time.
+  const dl = present(fakeStore, makeNode("box_d", makeRun({ number: 3, status: "in_progress", started_at_ms: 120_000, machine: "pod-c", progress: { stage: "downloading", completed: 0, total: 0, bytes_done: 500_000_000, bytes_total: 2_000_000_000, at_ms: 100_000 } })), now)
+  assert.equal(dl.progress?.time, "15s")
+  assert.equal(dl.progress?.fraction, undefined)
 })

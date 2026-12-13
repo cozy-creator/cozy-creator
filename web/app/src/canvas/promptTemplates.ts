@@ -1,4 +1,4 @@
-import type { Tool } from "../api/calcifer"
+import type { Tool, ToolField } from "../api/calcifer"
 import { fullRows } from "./controls"
 import type { Row } from "./text"
 
@@ -60,9 +60,13 @@ const PROMPT_TEMPLATES: Record<string, PromptTemplateSpec> = {
     },
   },
   "minimax-h3-image/generate": {
+    starter: {
+      instructions:
+        "Editorial portrait in warm golden-hour window light, crisp 35mm film grain, shallow depth of field.",
+    },
     placeholders: {
       instructions:
-        "Describe the image, or mention canvas images with <name> (with Prompt upsampling off, name subjects inline like <Subject 1>).",
+        "Describe the image, or mention canvas images with <name> (e.g. \"A warm portrait of <hero> in rain\"; with Prompt upsampling off, name subjects inline like <Subject 1>).",
     },
   },
   "fibo-2/image": {
@@ -107,11 +111,46 @@ const PROMPT_TEMPLATES: Record<string, PromptTemplateSpec> = {
   },
 }
 
-/** Normalize `_/pkg/fn@release` -> `pkg/fn` for template lookup. */
+/** Normalize `<org|local|_>/pkg/fn@release` -> `pkg/fn` for template lookup. */
 export function canonicalToolId(toolId: string | null | undefined): string {
   if (!toolId) return ""
-  const withoutRelease = toolId.trim().split("@")[0] ?? ""
-  return withoutRelease.replace(/^_\//, "").toLowerCase()
+  const withoutRelease = (toolId.trim().split("@")[0] ?? "").replace(/^\/+|\/+$/g, "")
+  if (!withoutRelease) return ""
+  const parts = withoutRelease.split("/").filter(Boolean)
+  return (parts.length >= 2 ? parts.slice(-2).join("/") : parts[0] ?? "").toLowerCase()
+}
+
+/** Whether a field value holds no user-written prompt text or custom list structure (empty string or untouched default list rows). */
+export function isEmptyPromptFieldValue(value: unknown, schemaField?: ToolField): boolean {
+  if (value == null) return true
+  if (typeof value === "string") return value.trim() === ""
+  if (Array.isArray(value)) {
+    if (value.length === 0) return true
+    if (schemaField?.type === "group" && schemaField.list) {
+      const defaults = fullRows(schemaField, [])
+      if (value.length !== defaults.length) return false
+      return value.every((item, index) => {
+        if (item == null) return true
+        if (typeof item !== "object" || Array.isArray(item)) return false
+        const row = item as Record<string, unknown>
+        const fallback = defaults[index] ?? {}
+        return Object.entries(row).every(([key, v]) => {
+          if (v == null) return true
+          if (typeof v === "string") return v.trim() === ""
+          return JSON.stringify(v) === JSON.stringify(fallback[key])
+        })
+      })
+    }
+    return value.every((item) => {
+      if (item == null) return true
+      if (typeof item === "string") return item.trim() === ""
+      if (typeof item === "object") {
+        return Object.values(item as Record<string, unknown>).every((v) => typeof v !== "string" || v.trim() === "")
+      }
+      return false
+    })
+  }
+  return false
 }
 
 /** Normalize an indexed field place (`beats.0.description`) to its template key (`beats.description`). */
@@ -133,6 +172,17 @@ export function starterPromptFields(tool: Tool): Record<string, unknown> {
     } else if (typeof value === "string" && (schemaField.type === "prompt" || schemaField.type === "words")) {
       out[key] = value
     }
+  }
+  return out
+}
+
+/** Starter prompt fields filtered to only those keys currently empty in `existing`. */
+export function emptyStarterPromptFields(tool: Tool, existing: Record<string, unknown>): Record<string, unknown> {
+  const starters = starterPromptFields(tool)
+  const out: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(starters)) {
+    const schemaField = tool.fields.find((field) => field.field === key)
+    if (isEmptyPromptFieldValue(existing[key], schemaField)) out[key] = value
   }
   return out
 }

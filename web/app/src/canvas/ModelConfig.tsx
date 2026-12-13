@@ -3,6 +3,8 @@ import { useState } from "react"
 import { useConnection } from "../app/Connection"
 import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
+import type { Tool } from "../api/calcifer"
+import type { CanvasStore, ElementView } from "./CanvasStore"
 import { useCanvasStore, useElement } from "./context"
 import { modelChoiceLabel, type PickerSlot, slotsOf, withTriggers } from "./ModelPicker"
 import { insertAtCaret } from "./triggers"
@@ -22,12 +24,9 @@ function rowsOf(value: unknown, slot: string, declared: PickerSlot | undefined):
   return [...primary, ...entries(held.lora).flatMap((adapter, index) => typeof adapter.ref === "string" ? [{ ref: adapter.ref, slot, lora: true, strength: adapter.strength, at: { slot, index } }] : [])]
 }
 
-/** The effective overrides remain visible while the picker is closed; each LoRA's strength is set here too (Paul, 11-12). */
-export function ModelConfig({ name }: { name: string }) {
-  const store = useCanvasStore()
-  const view = useElement(name)
-  const tools = useSignal(store.tools)
-  const slots = slotsOf(tools.get(view?.asset?.tool ?? ""))
+/** All effective model and LoRA override rows for a box. */
+export function activeModelRows(store: CanvasStore, name: string, view: ElementView | undefined, tool: Tool | undefined): Row[] {
+  const slots = slotsOf(tool)
   const models = entryOf(store.valueOf(name, "models"))
   const chosen = new Set(slots.map((slot) => slot.slot))
   const rows = [
@@ -44,6 +43,15 @@ export function ModelConfig({ name }: { name: string }) {
     if (shown) Object.assign(shown, { lora: true, ruled: true })
     else rows.push({ ref: held.model, slot: held.slot, lora: true, strength: undefined, ruled: true })
   }
+  return rows
+}
+
+/** The effective overrides remain visible while the picker is closed; each LoRA's strength is set here too (Paul, 11-12). */
+export function ModelConfig({ name }: { name: string }) {
+  const store = useCanvasStore()
+  const view = useElement(name)
+  const tools = useSignal(store.tools)
+  const rows = activeModelRows(store, name, view, tools.get(view?.asset?.tool ?? ""))
   if (!rows.length) return null
   /** One LoRA's strength, written at once: one step in the box's history. */
   const setStrength = (at: NonNullable<Row["at"]>, strength: number) => {

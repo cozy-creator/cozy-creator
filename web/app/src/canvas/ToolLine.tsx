@@ -5,7 +5,7 @@ import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore, useElement } from "./context"
 import { ModelPicker, slotsOf } from "./ModelPicker"
-import { ModelConfig } from "./ModelConfig"
+import { ModelConfig, activeModelRows } from "./ModelConfig"
 import { toolName } from "./shown"
 
 /** What makes a box, named once as the canvas names it, "<Package> · <Tool>", with an X that takes it off: closing it, nothing deleted (Paul, 11-16). */
@@ -30,8 +30,20 @@ function ModelsButton({ name, open, onToggle }: { name: string; open: boolean; o
   const store = useCanvasStore()
   const view = useElement(name)
   const tools = useSignal(store.tools)
-  if (!slotsOf(tools.get(view?.asset?.tool ?? "")).length) return null
-  return <button type="button" className="image-models" aria-label="Overrides" aria-expanded={open} onClick={onToggle}>Overrides</button>
+  const tool = tools.get(view?.asset?.tool ?? "")
+  if (!slotsOf(tool).length) return null
+  const count = activeModelRows(store, name, view, tool).length
+  return (
+    <button
+      type="button"
+      className={`image-models ${count > 0 ? "has-overrides" : ""}`}
+      aria-label={count > 0 ? `Overrides (${count} active)` : "Overrides"}
+      aria-expanded={open}
+      onClick={onToggle}
+    >
+      Overrides{count > 0 && <span className="override-count">{count}</span>}
+    </button>
+  )
 }
 
 /** Beneath every node with a tool, the same for every tool and kind (Paul, 11-12: "We should make this a standard type of interface"): its

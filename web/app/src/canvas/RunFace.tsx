@@ -8,7 +8,7 @@ import { useTo } from "../app/project"
 import { useNow } from "../panels/common"
 import { anchorOf, boxWaitWords, useInstalling, useWaitsOn } from "../panels/machines/activity"
 import { ordinal } from "../panels/format"
-import { attemptWords, bytesKind, phaseOf, rateWords, size, stageParts, waitFor, waitReason, waitWords } from "../panels/runs/words"
+import { attemptWords, bytesKind, phaseOf, rateWords, settled, size, stageParts, waitFor, waitReason, waitWords } from "../panels/runs/words"
 import { useSignal } from "../ui/signal"
 import type { ElementView } from "./CanvasStore"
 import { useCanvasStore, useElement } from "./context"
@@ -50,8 +50,8 @@ export function short(s: number): string {
 
 const sentence = (said: string) => said.charAt(0).toUpperCase() + said.slice(1)
 
-/** Bytes moving: `2.1GB of 7GB, 100MB/s`. */
-const moving = (done: number, total: number, rate?: number | null) => `${size(done)}${total ? ` of ${size(total)}` : ""}${rate ? `, ${rateWords(rate)}` : ""}`
+/** Bytes moving: `2.1GB of 7GB · 100MB/s`. */
+const moving = (done: number, total: number, rate?: number | null) => `${size(done)}${total ? ` of ${size(total)}` : ""}${rate ? ` · ${rateWords(rate)}` : ""}`
 
 /** The whole job's time left, Calcifer's: once it ended, its result coming here. */
 const leftOf = (run: Run) => (run.status === "completed" ? run.arriving?.eta_s : run.progress?.eta_s) ?? undefined
@@ -201,7 +201,7 @@ function faceNow(seen: Seen): Face {
   if (progress?.stage || progress?.total) {
     const { words, count } = stageParts(progress)
     const phase = bytesKind(progress) === "download" ? "download" : /install/i.test(progress.stage) ? "install" : "work"
-    const numbers = [count, progress.bytes_per_s ? rateWords(progress.bytes_per_s) : ""].filter(Boolean).join(", ")
+    const numbers = [count, progress.bytes_per_s ? rateWords(progress.bytes_per_s) : ""].filter(Boolean).join(" · ")
     return face(phase, count || !numbers ? words : `${words},`, where, numbers || undefined)
   }
   return face("work", run.machine_state === "preparing" ? "Preparing" : "Starting")
@@ -260,8 +260,8 @@ export function RunFace({ view, name, number, above = false }: { view: ElementVi
   const installing = useInstalling(run || waits ? undefined : installsOf && (installsOf.installs ?? installsOf.package), store.projectId)
   useElement(store.mentionOf(waits ?? name, "")?.name ?? name)
   useSignal(store.ahead)
-  // Its clock ticks while it has an estimate or live elapsed work time to show.
-  const now = useNow(run !== undefined && (leftOf(run) !== undefined || (run.status === "in_progress" && run.started_at_ms != null)))
+  // Its clock ticks while it has an estimate or live elapsed time across any active phase.
+  const now = useNow(run !== undefined && (leftOf(run) !== undefined || !settled(run) || run.status === "completed"))
   const slot = later ? `${name}\0${number}` : name
   const face = faceOf({ view, run, machine, on, installing: installing?.operation, installingOn: installing?.machine, waits: waits && !on ? waits : undefined, ahead: store.aheadOf(name), preparing: store.preparing(name), canceling: Boolean(view.canceling), boxOf: (n) => store.boxOfRun(n), slot, project: store.projectId })
   // A phase held back is drawn once it has lasted, though nothing else changes by then.
@@ -272,15 +272,19 @@ export function RunFace({ view, name, number, above = false }: { view: ElementVi
     const timer = setTimeout(() => wake((n) => n + 1), Math.max(0, settles - Date.now()) + 1)
     return () => clearTimeout(timer)
   }, [settles])
-  const since = run ? (now - run.created_at_ms) / 1000 : undefined
+  const since = run ? Math.max(0, (now - run.created_at_ms) / 1000) : undefined
   const left = run ? leftOf(run) : undefined
-  const elapsed = run?.status === "in_progress" && run.started_at_ms != null && face.phase === "work" ? Math.max(0, (now - run.started_at_ms) / 1000) : undefined
+  const active = Boolean(run && !["canceling", "failed"].includes(face.phase) && (!settled(run) || face.phase === "result"))
+  const began = run ? (run.started_at_ms ?? run.accepted_at_ms ?? run.created_at_ms) : undefined
+  const elapsed = active && began != null ? Math.max(0, (now - began) / 1000) : undefined
   const time = since !== undefined && left != null ? ` · ${short(since)} of ${short(since + left)}` : elapsed !== undefined ? ` · ${short(elapsed)}` : ""
   const cancel = !["canceling", "failed", "result"].includes(face.phase)
+  const indeterminate = active && left == null
   return (
-    <div className={`prog run-face ${above ? "above" : "lines"} ${face.phase}`} role="status" aria-label={`${name}'s render`} data-phase={face.phase} data-run={number}>
+    <div className={`prog run-face ${above ? "above" : "lines"} ${face.phase} ${indeterminate ? "indeterminate" : ""}`} role="status" aria-label={`${name}'s render`} data-phase={face.phase} data-run={number}>
       {/* Its words give way to a narrow box; its numbers never do (cl-953). */}
       <p className="face-machine">
+        {indeterminate && <span className="face-live" aria-hidden="true" />}
         <span className="face-where">{face.machine}</span>
         {time && <span className="face-time">{time}</span>}
       </p>
@@ -351,7 +355,15 @@ export function RunMeter({ view, number }: { view: ElementView; number?: number 
   const now = useNow(run !== undefined && leftOf(run) !== undefined)
   const since = run ? (now - run.created_at_ms) / 1000 : undefined
   const whole = useWhole(run, since, run ? leftOf(run) : undefined)
-  if (whole === undefined || view.canceling || run?.cancel_requested || run?.status === "failed") return null
+  if (view.canceling || run?.cancel_requested || run?.status === "failed") return null
+  if (whole === undefined) {
+    if (!run || settled(run)) return null
+    return (
+      <span className="tile-meter indeterminate" role="progressbar" aria-label="Working">
+        <i />
+      </span>
+    )
+  }
   return (
     <span className="tile-meter" role="progressbar" aria-label="Overall progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(whole * 100)}>
       <i style={{ transform: `scaleX(${whole})` }} />

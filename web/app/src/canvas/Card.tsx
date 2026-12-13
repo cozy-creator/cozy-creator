@@ -173,7 +173,7 @@ function Takes({ view, name, width }: { view: ElementView; name: string; width: 
             <TakeProgress view={view} />
           </button>
           <button type="button" className="take-off" aria-label="Cancel what's queued" title="Cancel what's queued" onClick={() => store.cancelRender(name)}>
-            <Icon name="trash" />
+            <Icon name="close" />
           </button>
         </span>
       )}

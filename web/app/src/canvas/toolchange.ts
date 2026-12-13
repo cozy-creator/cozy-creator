@@ -1,6 +1,7 @@
 import type { Asset, Tool, ToolField } from "../api/calcifer"
 import { addOnsOf, type Carried, modelsOf, takenOff, wordOf } from "./checkpoints"
 import { fromFields, mainText, OWN, startingFields, TEXT_TOOL } from "./controls"
+import { emptyStarterPromptFields } from "./promptTemplates"
 import { madeHere, toolName } from "./shown"
 import { toolFitsNode } from "./palette"
 
@@ -91,9 +92,11 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
   if (!asset.tool && !holdsPictures(asset)) {
     // Its words are the prompt.
     const words = wordsTo(fields, undefined, tool)
-    back.fields = { ...back.fields, ...Object.fromEntries(Object.keys(words).map((field) => [field, fields[field] ?? null])) }
-    const shown = Object.fromEntries(Object.entries({ ...fields, ...words, ...initial, node_kind: tool.makes }).filter(([, value]) => value !== null))
-    return { row: { ...row, standing: "missing", fields: shown }, tool: tool.id, fields: { ...initial, ...words, node_kind: tool.makes }, back, lost: [] }
+    const starters = emptyStarterPromptFields(tool, { ...fields, ...initial, ...words })
+    const sentFields = { ...initial, ...starters, ...words, node_kind: tool.makes }
+    back.fields = { ...back.fields, ...Object.fromEntries(Object.keys({ ...starters, ...words }).map((field) => [field, fields[field] ?? null])) }
+    const shown = Object.fromEntries(Object.entries({ ...fields, ...sentFields }).filter(([, value]) => value !== null))
+    return { row: { ...row, standing: "missing", fields: shown }, tool: tool.id, fields: sentFields, back, lost: [] }
   }
   // On pictures: its prompt starts from the version shown, and what's approved stays as it was (Paul, 11-06). A lone file is its version 1.
   if (!asset.tool) {
@@ -102,8 +105,9 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
     const main = first && asset.sha256 && asset.path && asset.field ? { output: asset.field, path: asset.path, sha256: asset.sha256, field: asset.field, width: asset.width, height: asset.height, duration_ms: asset.duration_ms, alpha: asset.alpha } : undefined
     const numbered: Partial<Asset> = main ? { prefixes: [{ number: 1, prefix: main.sha256.slice(0, 12), main }], versions: 1, version: 1, ...(asset.pinned ? { approved: 1 } : {}) } : {}
     const words = startsFrom(tool, asset.kind, fields, `<self.${number}>`)
-    back.fields = { ...back.fields, ...Object.fromEntries(Object.keys(words).map((field) => [field, fields[field] ?? null])) }
-    return { row: { ...row, ...numbered, fields: { ...fields, ...initial, ...words, node_kind: tool.makes } }, tool: tool.id, fields: { ...initial, node_kind: tool.makes }, back, lost: [] }
+    const starters = emptyStarterPromptFields(tool, { ...fields, ...initial, ...words })
+    back.fields = { ...back.fields, ...Object.fromEntries(Object.keys({ ...starters, ...words }).map((field) => [field, fields[field] ?? null])) }
+    return { row: { ...row, ...numbered, fields: { ...fields, ...initial, ...starters, ...words, node_kind: tool.makes } }, tool: tool.id, fields: { ...initial, ...starters, node_kind: tool.makes }, back, lost: [] }
   }
   // A swap: what the new tool asks of keeps, and so do its words, in the field it reads them from.
   const asks = new Set(tool.fields.map((field) => field.field))
@@ -111,6 +115,8 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
   const send: Fields = { ...initial, node_kind: tool.makes }
   for (const field of Object.keys(fields)) if (!asks.has(field) && !OWN.includes(field) && field !== "instructions") send[field] = null
   Object.assign(send, wordsTo(fields, from, tool))
+  const effective = Object.fromEntries(Object.entries({ ...fields, ...send }).filter(([, value]) => value !== null))
+  Object.assign(send, emptyStarterPromptFields(tool, effective))
   if (JSON.stringify(addOns.lora ?? undefined) !== JSON.stringify(fields.lora)) send.lora = addOns.lora
   if (JSON.stringify(addOns.models ?? undefined) !== JSON.stringify(fields.models)) send.models = addOns.models
   const shown = Object.fromEntries(Object.entries({ ...fields, ...send }).filter(([, value]) => value !== null))

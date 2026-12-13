@@ -43,6 +43,7 @@ export class CardView {
   private ground = new Graphics()
   private pixels = new Container()
   private ink = new Graphics()
+  private meterAnim = new Graphics()
   private pulse = new Graphics()
   private labels = new Container()
   private parts = new Map<Part, Container>()
@@ -64,9 +65,9 @@ export class CardView {
   readonly drawn = { full: new Map<string, string>(), chips: [] as { text: string; struck: boolean; box: Box }[], controls: [] as { part: Part; box: Box }[], parts: new Map<Part, Box>(), meter: null as Box | null, dot: null as Box | null, unseen: null as Box | null, orbit: null as Box | null }
 
   constructor() {
-    this.pulse.eventMode = this.ground.eventMode = this.ink.eventMode = "none"
+    this.pulse.eventMode = this.ground.eventMode = this.ink.eventMode = this.meterAnim.eventMode = "none"
     this.pixels.eventMode = this.labels.eventMode = "none"
-    this.root.addChild(this.pulse, this.ground, this.pixels, this.ink, this.labels)
+    this.root.addChild(this.pulse, this.ground, this.pixels, this.ink, this.meterAnim, this.labels)
     for (const part of ["body", "title", "delete", "cancel", "corner", "untool", "dot", "waits"] as Part[]) {
       const area = new Container({ eventMode: "static" })
       area.hitArea = new Rectangle(0, 0, 0, 0)
@@ -113,7 +114,7 @@ export class CardView {
 
   /** A card whose drawing threw: a plain tile, still selectable and openable. */
   fault(node: SceneNode, env: CardEnv) {
-    this.ground.clear(); this.ink.clear(); this.pulse.clear()
+    this.ground.clear(); this.ink.clear(); this.meterAnim.clear(); this.pulse.clear()
     for (const label of this.texts.values()) label.view.visible = false
     for (const picture of this.pictures.values()) picture.sprite.visible = false
     this.ground.rect(0, HEAD, node.box.w, Math.max(1, node.box.h - HEAD)).fill(env.palette.well)
@@ -572,7 +573,7 @@ export class CardView {
   /** Animations a card runs while in view; returns whether it needs another frame. */
   animate(now: number, env: CardEnv): boolean {
     const input = this.input
-    if (this.pulsing) { this.pulse.clear(); this.pulsing = false }
+    if (this.pulsing) { this.pulse.clear(); this.meterAnim.clear(); this.pulsing = false }
     if (!input) return false
     const { node, show } = input
     const view = node.view
@@ -581,8 +582,12 @@ export class CardView {
     const rendering = !view.here && Boolean(view.asset?.standing === "making" || view.queued || view.asked !== undefined)
     const main = this.pictures.get("main")
     const loading = Boolean(main && !main.handle?.texture && main.next && !main.next.failed && !main.local)
+    const indeterminate = Boolean(
+      !view.here && show.progress && show.progress.fraction === undefined && !view.canceling
+      && !["canceling", "failed", "local"].includes(show.progress.phase),
+    )
     const still = env.reduced || env.software
-    this.pulsing = loading || rendering
+    this.pulsing = loading || rendering || indeterminate
     if (loading) this.pulse.rect(body.x, body.y, body.w, body.h).fill({ color: env.palette.ink, alpha: still ? 0.04 : 0.08 * (0.5 - 0.5 * Math.cos(((now - this.began) % 2800) / 2800 * Math.PI * 2)) })
     if (rendering) {
       const color = show.state === "queued" ? env.palette.queued : env.palette.running
@@ -598,7 +603,23 @@ export class CardView {
         pulse(24 * phase, 0.75 * (1 - phase))
       }
     }
-    return !still && (loading || rendering)
+    if (indeterminate) {
+      const color = show.progress?.phase === "queued" ? env.palette.queued : env.palette.running
+      const h = Math.min(body.h, 3 / env.zoom)
+      if (still) {
+        this.meterAnim.rect(body.x, body.y, body.w, h).fill({ color, alpha: 0.45 })
+      } else {
+        this.meterAnim.rect(body.x, body.y, body.w, h).fill({ color, alpha: 0.2 })
+        const segW = Math.min(body.w, Math.max(body.w * 0.28, 24 / env.zoom))
+        const cycle = ((((now - this.began) % 1800) + 1800) % 1800) / 1800
+        const travel = body.w + segW
+        const rawX = body.x - segW + cycle * travel
+        const left = Math.max(body.x, rawX)
+        const right = Math.min(body.x + body.w, rawX + segW)
+        if (right > left) this.meterAnim.rect(left, body.y, right - left, h).fill({ color, alpha: 0.85 })
+      }
+    }
+    return !still && (loading || rendering || indeterminate)
   }
 
   private label(key: string, text: string, x: number, y: number, room: number, style: LabelStyle, env: CardEnv, lines = 1): Container | null {

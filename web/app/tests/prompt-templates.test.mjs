@@ -16,6 +16,8 @@ if (typeof globalThis.removeEventListener !== "function") globalThis.removeEvent
 if (typeof globalThis.window === "undefined") globalThis.window = globalThis
 if (typeof globalThis.document === "undefined") globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} }
 if (typeof globalThis.location === "undefined") globalThis.location = { origin: "http://127.0.0.1:8080", reload() {} }
+if (typeof globalThis.requestAnimationFrame !== "function") globalThis.requestAnimationFrame = () => 0
+if (typeof globalThis.cancelAnimationFrame !== "function") globalThis.cancelAnimationFrame = () => {}
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cozy-web-prompt-templates-"))
 test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
@@ -144,8 +146,11 @@ const hyNomasTool = {
   fields: [{ field: "prompt", type: "words", label: "Prompt" }],
 }
 
-test("canonicalToolId normalizes root namespace and release suffixes", () => {
+test("canonicalToolId normalizes org, local, root namespace, and release suffixes", () => {
   assert.equal(canonicalToolId("_/minimax-h3/generate@0.16.0"), "minimax-h3/generate")
+  assert.equal(canonicalToolId("cozy/minimax-h3/generate@0.16.0"), "minimax-h3/generate")
+  assert.equal(canonicalToolId("local/minimax-h3-image/generate"), "minimax-h3-image/generate")
+  assert.equal(canonicalToolId("my-org/Fibo-2/Image@0.2.0"), "fibo-2/image")
   assert.equal(canonicalToolId("Fibo-2/Image@0.2.0"), "fibo-2/image")
   assert.equal(canonicalToolId(null), "")
 })
@@ -185,10 +190,15 @@ test("starterPromptFields populates verified starter templates for structured-te
   assert.equal(typeof hyParsed.perspective_view, "string")
   assert.equal(typeof hyParsed.visual_description_long, "string")
 
-  // Plain natural-language models (including minimax-h3-image and p-h3-image) stay completely blank
+  // MiniMax H3 Image (crisp starter prompt across root, org, and local prefixes)
+  for (const id of ["minimax-h3-image/generate", "_/minimax-h3-image/generate@0.1.0", "cozy/minimax-h3-image/generate", "local/minimax-h3-image/generate"]) {
+    const h3Img = starterPromptFields(imagePromptTool(id, "MiniMax-H3-Image"))
+    assert.equal(typeof h3Img.instructions, "string")
+    assert.ok(h3Img.instructions.length > 20)
+  }
+
+  // Plain natural-language models (including p-h3-image and SDXL) stay completely blank
   for (const plainId of [
-    "minimax-h3-image/generate",
-    "_/minimax-h3-image/generate@0.1.0",
     "p-h3-image/generate",
     "sdxl/image",
     "flux-2/image",
@@ -237,9 +247,10 @@ test("Placer.addTool pre-fills new blank template boxes without clobbering calle
   placer.addTool(imagePromptTool("fibo-2/image", "Fibo 2.0"), { x: 200, y: 200 }, { instructions: "custom prompt" })
   assert.equal(placed[1].view.asset.fields.instructions, "custom prompt")
 
-  // 3. Brand-new blank MiniMax-H3-Image, P-H3-Image, and SDXL boxes stay blank (no pre-filled instructions).
+  // 3. Brand-new blank MiniMax-H3-Image gets its starter template; P-H3-Image and SDXL stay blank.
   placer.addTool(imagePromptTool("minimax-h3-image/generate", "MiniMax-H3-Image"), { x: 200, y: 200 })
-  assert.equal(placed[2].view.asset.fields.instructions, undefined)
+  assert.equal(typeof placed[2].view.asset.fields.instructions, "string")
+  assert.ok(placed[2].view.asset.fields.instructions.length > 20)
 
   placer.addTool(imagePromptTool("p-h3-image/generate", "P-H3-Image"), { x: 200, y: 200 })
   assert.equal(placed[3].view.asset.fields.instructions, undefined)
@@ -263,4 +274,97 @@ test("Placer.addTool pre-fills new blank template boxes without clobbering calle
   }
   const step = goingOn(existingPhoto, existingPhoto.fields, undefined, imagePromptTool("fibo-2/image", "Fibo 2.0"), 1)
   assert.equal(step.row.fields.instructions, "<self.1>")
+
+  // 5. Attaching a structured tool onto an empty box (`goingOn`) fills empty prompt fields with starter templates.
+  const blankVideo = {
+    name: "clip",
+    standing: "missing",
+    kind: "video",
+    noun: "take",
+    versions: 0,
+    status: "",
+    fields: { node_kind: "video" },
+  }
+  const blankStep = goingOn(blankVideo, blankVideo.fields, undefined, h3ShotTool)
+  assert.equal(typeof blankStep.fields.summary, "string")
+  assert.ok(blankStep.fields.beats[0].description.startsWith("[Shot 1] "))
+
+  // 6. Swapping tools (`goingOn`) preserves user-written text in main prompt while filling empty secondary starter fields.
+  const ltxTool = {
+    id: "ltx-2.5/generate",
+    package: "_/ltx-2.5",
+    package_title: "LTX 2.5",
+    function: "generate",
+    release: "0.1.0",
+    name: "shot",
+    label: "LTX 2.5",
+    makes: "video",
+    fields: [{ field: "prompt", type: "prompt", label: "Prompt" }],
+  }
+  const authoredVideo = {
+    ...blankVideo,
+    tool: ltxTool.id,
+    fields: { node_kind: "video", prompt: "My custom dragon scene" },
+  }
+  const swapStep = goingOn(authoredVideo, authoredVideo.fields, ltxTool, h3ShotTool)
+  assert.equal(swapStep.row.fields.summary, "My custom dragon scene", "user prompt preserved on tool swap")
+  assert.ok(swapStep.row.fields.beats[0].description.startsWith("[Shot 1] "), "empty beats populated on tool swap")
+
+  // 7. Custom-duration or multi-beat empty beat arrays are NEVER clobbered by the 1-beat starter template.
+  const customDurationVideo = {
+    ...blankVideo,
+    tool: h3EditTool.id,
+    fields: { node_kind: "video", beats: [{ duration: 25 }] },
+  }
+  const customDurStep = goingOn(customDurationVideo, customDurationVideo.fields, h3EditTool, h3ShotTool)
+  assert.deepEqual(customDurStep.row.fields.beats, [{ duration: 25 }], "custom beat duration preserved")
+
+  const multiBeatVideo = {
+    ...blankVideo,
+    tool: h3EditTool.id,
+    fields: { node_kind: "video", beats: [{ duration: 15 }, { duration: 15 }] },
+  }
+  const multiBeatStep = goingOn(multiBeatVideo, multiBeatVideo.fields, h3EditTool, h3ShotTool)
+  assert.deepEqual(multiBeatStep.row.fields.beats, [{ duration: 15 }, { duration: 15 }], "multi-beat array preserved")
+})
+
+test("CanvasStore.madeFrom applies starter templates to empty prompt fields without overwriting the <from> reference", async () => {
+  const { CanvasStore } = await loadTs("canvas/CanvasStore.ts")
+  const { Board } = await loadTs("canvas/board/Board.ts")
+  const { nextProjectOrder } = await loadTs("api/projectOrder.ts")
+
+  const created = []
+  const client = {
+    async newAsset(_project, _once, body) {
+      created.push(body)
+      return { name: body.name, etag: "e1", kept: {} }
+    },
+    async moveCards() { return { seq: 2, kept: {} } },
+  }
+  const outbox = {
+    add(action) { Promise.resolve().then(() => action.send(new AbortController().signal, "a1")).then((res) => action.done?.(res)) },
+    owing: () => () => {},
+    wait: () => Promise.resolve(),
+  }
+  const store = new CanvasStore(client, outbox, "proj-t", [])
+  store.addTools([h3ShotTool, h3EditTool])
+  const board = new Board()
+  store.attach(board)
+  store.applyCanvas({ hero: { x: 0, y: 0, w: 240 } }, 0, 1)
+  const b0 = nextProjectOrder()
+  store.applyState({
+    id: "proj-t",
+    assets: [{ name: "hero", standing: "current", kind: "image", noun: "version", versions: 1, status: "", fields: {}, chosen: [] }],
+    entities: [],
+    began: b0,
+    wholeBegan: b0,
+  })
+
+  // Dropping MiniMax H3 Shot onto an image box creates a new Shot box reading <hero> in summary and starter template in beats!
+  store.putTool("hero", h3ShotTool)
+  await new Promise((r) => setTimeout(r, 15))
+  assert.equal(created.length, 1)
+  assert.equal(created[0].fields.summary, "<hero>")
+  assert.ok(created[0].fields.beats[0].description.startsWith("[Shot 1] "))
+  store.retire()
 })
