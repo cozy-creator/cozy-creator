@@ -19,7 +19,7 @@
 //!    decode (`H3AudioVae::decode_stereo`) -> playable BT.709 H.264+AAC MP4 via `Mp4StreamWriter`
 //!    (or `splice_retake_mp4` for `retake`), plus `AVContext` v3 `.safetensors` sidecar export!
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -56,6 +56,9 @@ use minimax_h3::regenerate::LatentResizer3DConfig;
 use minimax_h3::runner::MinimaxH3Pipeline;
 #[cfg(feature = "cuda")]
 use minimax_h3::runner::MinimaxH3Weights;
+use minimax_h3::story::{
+    self as h3_story, SegmentCallOptions, StoryReference, StoryReferenceKind,
+};
 use minimax_h3::video_vae::decoder::H3ViTDecoder;
 #[cfg(feature = "cuda")]
 use minimax_h3::video_vae::decoder::H3ViTDecoderConfig;
@@ -221,6 +224,9 @@ pub struct MinimaxH3Request {
     pub profile: InferenceProfile,
     /// Optional explicit attention backend override (validated against GPU arch; retired keys fail loudly).
     pub attention_backend: Option<AttentionBackend>,
+    /// Non-fatal prompt/reference normalization warnings emitted during request parsing
+    /// (e.g. duplicate reference names, dropped references, or rewritten summary task tags).
+    pub warnings: Vec<String>,
 }
 
 impl MinimaxH3Request {
@@ -239,84 +245,125 @@ impl MinimaxH3Request {
 
         let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
         let mut prompt = extracted_prompt.text;
+        let mut story_base_text = prompt.clone();
         let mut beats_duration_s: Option<u32> = None;
+        let mut used_beats_schema = false;
+
+        let extract_text_field = |val: &Value| -> String {
+            match val {
+                Value::String(s) => s.trim().to_owned(),
+                Value::Object(m) => m
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_owned(),
+                _ => String::new(),
+            }
+        };
+
+        let ref_kind_tag = |k: RefKind| -> u8 {
+            match k {
+                RefKind::Image => 0,
+                RefKind::Video => 1,
+                RefKind::Audio => 2,
+            }
+        };
+        let mut embedded_ref_entries: Vec<ParsedStoryRef> = Vec::new();
+        let mut embedded_dedup: BTreeSet<(String, u8, String)> = BTreeSet::new();
+        let mut anon_counts: [usize; 3] = [0; 3];
+        let mut collect_prompt_refs =
+            |val: &Value, prefix: &str| -> std::result::Result<(), String> {
+                let Some(refs_val) = val.as_object().and_then(|m| m.get("references")) else {
+                    return Ok(());
+                };
+                match refs_val {
+                    Value::Array(refs) => {
+                        for (idx, item) in refs.iter().enumerate() {
+                            let Some(rmap) = item.as_object() else {
+                                continue;
+                            };
+                            let field_key = format!("{prefix}.references.{idx}.file");
+                            let parsed = parse_story_reference_entry(
+                                item,
+                                rmap,
+                                None,
+                                Some(&field_key),
+                                inputs_map,
+                                &mut anon_counts,
+                            )?;
+                            let dedup_key = (
+                                h3_story::name_key(&parsed.story.name),
+                                ref_kind_tag(parsed.input.kind),
+                                media_source_dedup_key(&parsed.input.source),
+                            );
+                            if embedded_dedup.insert(dedup_key) {
+                                embedded_ref_entries.push(parsed);
+                            }
+                        }
+                    }
+                    Value::Object(refs_map) => {
+                        for (key, item) in refs_map {
+                            let Some(rmap) = item.as_object() else {
+                                continue;
+                            };
+                            let field_key = format!("{prefix}.references.{key}.file");
+                            let parsed = parse_story_reference_entry(
+                                item,
+                                rmap,
+                                Some(key.as_str()),
+                                Some(&field_key),
+                                inputs_map,
+                                &mut anon_counts,
+                            )?;
+                            let dedup_key = (
+                                h3_story::name_key(&parsed.story.name),
+                                ref_kind_tag(parsed.input.kind),
+                                media_source_dedup_key(&parsed.input.source),
+                            );
+                            if embedded_dedup.insert(dedup_key) {
+                                embedded_ref_entries.push(parsed);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            };
+
+        if let Some(p_val) = obj.get("prompt").filter(|v| !v.is_null()) {
+            collect_prompt_refs(p_val, "prompt")?;
+        } else if let Some(i_val) = obj.get("instructions").filter(|v| !v.is_null()) {
+            collect_prompt_refs(i_val, "instructions")?;
+        }
+
+        let soundscape_txt = match obj.get("soundscape") {
+            Some(v) if !v.is_null() => {
+                collect_prompt_refs(v, "soundscape")?;
+                extract_text_field(v)
+            }
+            _ => String::new(),
+        };
+        let music_txt = match obj.get("music") {
+            Some(v) if !v.is_null() => {
+                collect_prompt_refs(v, "music")?;
+                extract_text_field(v)
+            }
+            _ => String::new(),
+        };
 
         // Official `minimax-h3.json` `generate` schema passes `summary`, `beats: [{duration,
         // description}]`, `soundscape`, and `music` instead of flat `prompt` / `duration_s`.
-        let mut beat_ref_entries: Vec<H3ReferenceInput> = Vec::new();
         if prompt.trim().is_empty()
             && (obj.get("beats").is_some()
                 || obj.get("summary").is_some()
                 || obj.get("soundscape").is_some()
                 || obj.get("music").is_some())
         {
-            let extract_text_field = |val: &Value| -> String {
-                match val {
-                    Value::String(s) => s.trim().to_owned(),
-                    Value::Object(m) => m
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .unwrap_or("")
-                        .to_owned(),
-                    _ => String::new(),
-                }
-            };
-            let mut collect_prompt_refs =
-                |val: &Value, prefix: &str| -> std::result::Result<(), String> {
-                    if let Some(refs) = val
-                        .as_object()
-                        .and_then(|m| m.get("references"))
-                        .and_then(Value::as_array)
-                    {
-                        for (idx, item) in refs.iter().enumerate() {
-                            let Some(rmap) = item.as_object() else {
-                                continue;
-                            };
-                            let kind_str = rmap
-                                .get("type")
-                                .or_else(|| rmap.get("kind"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("image");
-                            let (kind, hint) = match kind_str.to_ascii_lowercase().as_str() {
-                                "video" | "clip" => (RefKind::Video, MediaKindHint::Video),
-                                "audio" | "sound" => (RefKind::Audio, MediaKindHint::Audio),
-                                _ => (RefKind::Image, MediaKindHint::Image),
-                            };
-                            let has_audio = rmap.get("has_audio").and_then(Value::as_bool);
-                            let field_key = format!("{prefix}.references.{idx}.file");
-                            let source = if let Some(path) = inputs_map.get(&field_key) {
-                                MediaSource::Path(path.clone())
-                            } else {
-                                parse_media_source(item, hint, inputs_map)?
-                            };
-                            beat_ref_entries.push(H3ReferenceInput {
-                                kind,
-                                source,
-                                has_audio,
-                            });
-                        }
-                    }
-                    Ok(())
-                };
-
+            used_beats_schema = true;
             let summary_txt = match obj.get("summary") {
                 Some(v) if !v.is_null() => {
                     collect_prompt_refs(v, "summary")?;
-                    extract_text_field(v)
-                }
-                _ => String::new(),
-            };
-            let soundscape_txt = match obj.get("soundscape") {
-                Some(v) if !v.is_null() => {
-                    collect_prompt_refs(v, "soundscape")?;
-                    extract_text_field(v)
-                }
-                _ => String::new(),
-            };
-            let music_txt = match obj.get("music") {
-                Some(v) if !v.is_null() => {
-                    collect_prompt_refs(v, "music")?;
                     extract_text_field(v)
                 }
                 _ => String::new(),
@@ -368,7 +415,7 @@ impl MinimaxH3Request {
                 beats_duration_s = Some(total_dur_s.clamp(1, 60));
             }
 
-            let mut body = if let Some(single) = raw_single_beat {
+            let raw_body = if let Some(single) = raw_single_beat {
                 single
             } else {
                 let mut sections = Vec::new();
@@ -380,7 +427,9 @@ impl MinimaxH3Request {
                 }
                 sections.join("\n\n")
             };
-            if !body.is_empty() {
+            story_base_text = raw_body.clone();
+            if !raw_body.is_empty() {
+                let mut body = raw_body;
                 let lower = body.to_ascii_lowercase();
                 if !soundscape_txt.is_empty()
                     && !lower.contains("audio:")
@@ -394,6 +443,7 @@ impl MinimaxH3Request {
                 prompt = body;
             }
         }
+        drop(collect_prompt_refs);
 
         // Plate / video-edit mode (`character_swap | head_swap | style_transfer | vfx_edit | motion_transfer`).
         // Supports BOTH the official `minimax-h3.json` `edit` schema (`edit`: mode string defaulting
@@ -496,20 +546,25 @@ impl MinimaxH3Request {
             ));
         }
 
-        let effective_prompt = match plate {
-            Some(mode) => inject_plate_trigger(&prompt, mode),
-            None => prompt.clone(),
-        };
-
-        // Ordered references: either unified `references` array, embedded `beats`/`summary` refs,
-        // or flat `images`/`videos`/`audios`.
-        let mut references = beat_ref_entries;
+        // Ordered references: embedded `prompt`/`summary`/`beats`/`soundscape`/`music` refs,
+        // plus either unified `references` array or flat `images`/`videos`/`audios`.
+        let mut parsed_refs = embedded_ref_entries;
         if let Some(refs_val) = obj.get("references").filter(|v| !v.is_null()) {
             let arr = refs_val
                 .as_array()
                 .ok_or_else(|| "`references` must be a JSON array".to_owned())?;
             for item in arr {
-                references.push(parse_unified_reference(item, inputs_map)?);
+                let rmap = item
+                    .as_object()
+                    .ok_or_else(|| "each entry in `references` must be a JSON object".to_owned())?;
+                parsed_refs.push(parse_story_reference_entry(
+                    item,
+                    rmap,
+                    None,
+                    None,
+                    inputs_map,
+                    &mut anon_counts,
+                )?);
             }
         } else {
             for key in ["images", "image_references"] {
@@ -519,10 +574,17 @@ impl MinimaxH3Request {
                         .ok_or_else(|| format!("`{key}` must be a JSON array"))?;
                     for item in arr {
                         let source = parse_media_source(item, MediaKindHint::Image, inputs_map)?;
-                        references.push(H3ReferenceInput {
-                            kind: RefKind::Image,
-                            source,
-                            has_audio: Some(false),
+                        anon_counts[0] += 1;
+                        let name = format!("Image {}", anon_counts[0]);
+                        parsed_refs.push(ParsedStoryRef {
+                            input: H3ReferenceInput {
+                                kind: RefKind::Image,
+                                source,
+                                has_audio: Some(false),
+                            },
+                            story: StoryReference::new(name, StoryReferenceKind::Character),
+                            voice_source: None,
+                            always_include: true,
                         });
                     }
                 }
@@ -533,12 +595,23 @@ impl MinimaxH3Request {
                         .as_array()
                         .ok_or_else(|| format!("`{key}` must be a JSON array"))?;
                     for item in arr {
-                        let has_audio = item.get("has_audio").and_then(Value::as_bool);
+                        let has_audio = item
+                            .get("use_audio")
+                            .or_else(|| item.get("has_audio"))
+                            .and_then(Value::as_bool);
                         let source = parse_media_source(item, MediaKindHint::Video, inputs_map)?;
-                        references.push(H3ReferenceInput {
-                            kind: RefKind::Video,
-                            source,
-                            has_audio,
+                        anon_counts[1] += 1;
+                        let name = format!("Video {}", anon_counts[1]);
+                        parsed_refs.push(ParsedStoryRef {
+                            input: H3ReferenceInput {
+                                kind: RefKind::Video,
+                                source,
+                                has_audio,
+                            },
+                            story: StoryReference::new(name, StoryReferenceKind::Video)
+                                .with_use_audio(has_audio.unwrap_or(false)),
+                            voice_source: None,
+                            always_include: true,
                         });
                     }
                 }
@@ -550,20 +623,21 @@ impl MinimaxH3Request {
                         .ok_or_else(|| format!("`{key}` must be a JSON array"))?;
                     for item in arr {
                         let source = parse_media_source(item, MediaKindHint::Audio, inputs_map)?;
-                        references.push(H3ReferenceInput {
-                            kind: RefKind::Audio,
-                            source,
-                            has_audio: Some(true),
+                        anon_counts[2] += 1;
+                        let name = format!("Audio {}", anon_counts[2]);
+                        parsed_refs.push(ParsedStoryRef {
+                            input: H3ReferenceInput {
+                                kind: RefKind::Audio,
+                                source,
+                                has_audio: Some(true),
+                            },
+                            story: StoryReference::new(name, StoryReferenceKind::Audio),
+                            voice_source: None,
+                            always_include: true,
                         });
                     }
                 }
             }
-        }
-
-        // Validate official reference cardinality policy (and audio-only refusal!).
-        if !references.is_empty() {
-            let kinds: Vec<RefKind> = references.iter().map(|r| r.kind).collect();
-            validate_reference_policy(&kinds).map_err(|e| e.to_string())?;
         }
 
         let first_frame = obj
@@ -584,6 +658,103 @@ impl MinimaxH3Request {
             .filter(|v| !v.is_null())
             .map(|v| parse_continuation_request(v, inputs_map))
             .transpose()?;
+
+        // Synthesize canonical prompt & ordered references via `minimax_h3::story`
+        // (`cozy-creator#4408` Phase 1, Owner decision 2026-12-13).
+        let is_plate_edit = plate.is_some()
+            || (guide_video.is_some()
+                && obj.get("retake").filter(|v| !v.is_null()).is_none()
+                && !entrypoint.eq_ignore_ascii_case("retake"));
+        if !parsed_refs.is_empty()
+            && !is_plate_edit
+            && parsed_refs.iter().all(|r| r.input.kind == RefKind::Audio)
+        {
+            let kinds: Vec<RefKind> = parsed_refs.iter().map(|r| r.input.kind).collect();
+            validate_reference_policy(&kinds).map_err(|e| e.to_string())?;
+        }
+
+        let mut warnings: Vec<String> = Vec::new();
+        let (references, synthesized_prompt) = if !parsed_refs.is_empty() || is_plate_edit {
+            let mut story_refs: Vec<StoryReference> = parsed_refs
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| r.story.clone().with_source_index(idx))
+                .collect();
+            if is_plate_edit {
+                story_refs.push(StoryReference::new("Plate", StoryReferenceKind::AnchorVideo));
+            }
+            warnings.extend(h3_story::unique_names(&mut story_refs));
+
+            let mut forced = BTreeSet::new();
+            for sref in &story_refs {
+                if sref.kind == StoryReferenceKind::AnchorVideo {
+                    forced.insert(sref.name.clone());
+                } else if let Some(idx) = sref.source_index
+                    && parsed_refs[idx].always_include
+                {
+                    forced.insert(sref.name.clone());
+                }
+            }
+
+            let opts = SegmentCallOptions {
+                soundscape: soundscape_txt.clone(),
+                music: music_txt.clone(),
+                index: 0,
+                forced,
+                retained: BTreeMap::new(),
+                added: BTreeSet::new(),
+                keyframes: first_frame.is_some() || last_frame.is_some(),
+                continues: continuation.is_some(),
+            };
+            let call = h3_story::segment_call(&story_base_text, &story_refs, &opts);
+            warnings.extend(call.warnings);
+
+            let mut final_refs = Vec::with_capacity(call.references.len());
+            for sref in &call.references {
+                // `AnchorVideo` travels via `req.guide_video` (`guide_rows`), NEVER in
+                // `req.references` or Qwen3-VL (`qwen_sees_plate == false`).
+                if sref.kind == StoryReferenceKind::AnchorVideo {
+                    continue;
+                }
+                let Some(idx) = sref.source_index else {
+                    continue;
+                };
+                if sref.voice_owner.is_some() {
+                    if let Some(ref voice_src) = parsed_refs[idx].voice_source {
+                        final_refs.push(H3ReferenceInput {
+                            kind: RefKind::Audio,
+                            source: voice_src.clone(),
+                            has_audio: Some(true),
+                        });
+                    }
+                } else {
+                    final_refs.push(parsed_refs[idx].input.clone());
+                }
+            }
+            if !final_refs.is_empty() {
+                let kinds: Vec<RefKind> = final_refs.iter().map(|r| r.kind).collect();
+                validate_reference_policy(&kinds).map_err(|e| e.to_string())?;
+            }
+            let is_fl2va = final_refs.is_empty() && !is_plate_edit && continuation.is_none();
+            let enc = h3_story::encoder_prompt(is_fl2va, &call.prompt);
+            (final_refs, enc)
+        } else {
+            let is_fl2va = continuation.is_none();
+            let base = if used_beats_schema
+                || !soundscape_txt.is_empty()
+                || !music_txt.is_empty()
+            {
+                h3_story::fl2va_text(&story_base_text, &soundscape_txt, &music_txt)
+            } else {
+                h3_story::encoder_prompt(is_fl2va, &prompt)
+            };
+            (Vec::new(), base)
+        };
+
+        let effective_prompt = match plate {
+            Some(mode) => inject_plate_trigger(&synthesized_prompt, mode),
+            None => synthesized_prompt,
+        };
 
         // Retake (`[start_s, end_s]`, nested object, or top-level `video` + `start_s` + `end_s`
         // matching `minimax-h3.json` `retake` entrypoint).
@@ -842,6 +1013,7 @@ impl MinimaxH3Request {
             steppe_upscale,
             profile,
             attention_backend,
+            warnings,
         })
     }
 
@@ -2548,7 +2720,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
         peak_vram_bytes: 0,
         cancelled: false,
         used_ffmpeg_mux,
-        warnings: Vec::new(),
+        warnings: req.warnings.clone(),
         upscale_resolution: None,
         upscale_strength: None,
     })
@@ -3356,34 +3528,220 @@ fn resolve_h3_aspect_ratio(raw: &str) -> std::result::Result<(u32, u32), String>
     Ok((rw, rh))
 }
 
-fn parse_unified_reference(
+struct ParsedStoryRef {
+    input: H3ReferenceInput,
+    story: StoryReference,
+    voice_source: Option<MediaSource>,
+    always_include: bool,
+}
+
+fn media_source_dedup_key(source: &MediaSource) -> String {
+    match source {
+        MediaSource::Path(p) => format!("path:{}", p.to_string_lossy()),
+        MediaSource::InlineRgb { width, height, rgb } => {
+            format!("rgb:{width}x{height}:{}", hex_digest(rgb))
+        }
+        MediaSource::InlineVideo {
+            width,
+            height,
+            rgb_frames,
+            num_frames,
+            ..
+        } => format!(
+            "vid:{width}x{height}x{num_frames}:{}",
+            hex_digest(rgb_frames)
+        ),
+        MediaSource::InlineAudio {
+            left,
+            right,
+            sample_rate,
+        } => format!("aud:{sample_rate}:{}:{}", left.len(), right.len()),
+        MediaSource::InlineBytes(b) => format!("bytes:{}", hex_digest(b)),
+    }
+}
+
+fn parse_story_reference_entry(
     item: &Value,
+    obj: &serde_json::Map<String, Value>,
+    fallback_key: Option<&str>,
+    inputs_field_key: Option<&str>,
     inputs_map: &BTreeMap<String, PathBuf>,
-) -> std::result::Result<H3ReferenceInput, String> {
-    let obj = item
-        .as_object()
-        .ok_or_else(|| "each entry in `references` must be a JSON object".to_owned())?;
-    let kind_str = obj
+    anon_counts: &mut [usize; 3],
+) -> std::result::Result<ParsedStoryRef, String> {
+    let follow_loose = obj
+        .get("follow")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("loose"));
+    let asset_type = obj
+        .get("asset_type")
+        .or_else(|| obj.get("metadata").and_then(|m| m.get("asset_type")))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let description = obj
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let use_audio_flag = obj
+        .get("use_audio")
+        .or_else(|| obj.get("has_audio"))
+        .and_then(Value::as_bool);
+
+    let has_video_field = obj.get("video").is_some_and(|v| !v.is_null());
+    let has_image_field = obj.get("image").is_some_and(|v| !v.is_null());
+    let has_audio_field = obj.get("audio").is_some_and(|v| !v.is_null());
+
+    let (ref_kind, story_kind, hint) = if let Some(kind_str) = obj
         .get("kind")
         .or_else(|| obj.get("type"))
         .and_then(Value::as_str)
-        .ok_or_else(|| "reference entry requires string `kind` (`image`, `video`, or `audio`)".to_owned())?;
-    let (kind, hint) = match kind_str.to_ascii_lowercase().as_str() {
-        "image" | "picture" => (RefKind::Image, MediaKindHint::Image),
-        "video" | "clip" => (RefKind::Video, MediaKindHint::Video),
-        "audio" | "sound" => (RefKind::Audio, MediaKindHint::Audio),
-        other => {
-            return Err(format!(
-                "unsupported reference kind {other:?} (expected `image`, `video`, or `audio`)"
-            ));
+    {
+        match kind_str.trim().to_ascii_lowercase().as_str() {
+            "character" => (
+                RefKind::Image,
+                if follow_loose {
+                    StoryReferenceKind::WorldState
+                } else {
+                    StoryReferenceKind::Character
+                },
+                MediaKindHint::Image,
+            ),
+            "prop" => (
+                RefKind::Image,
+                if follow_loose {
+                    StoryReferenceKind::WorldState
+                } else {
+                    StoryReferenceKind::Prop
+                },
+                MediaKindHint::Image,
+            ),
+            "background" | "environment" => (
+                RefKind::Image,
+                if follow_loose {
+                    StoryReferenceKind::WorldState
+                } else {
+                    StoryReferenceKind::Background
+                },
+                MediaKindHint::Image,
+            ),
+            "world_state" | "world-state" => (
+                RefKind::Image,
+                StoryReferenceKind::WorldState,
+                MediaKindHint::Image,
+            ),
+            "image" | "picture" => (
+                RefKind::Image,
+                StoryReferenceKind::from_image_asset_type(asset_type, follow_loose),
+                MediaKindHint::Image,
+            ),
+            "video" | "clip" => (RefKind::Video, StoryReferenceKind::Video, MediaKindHint::Video),
+            "anchor_video" | "plate" => (
+                RefKind::Video,
+                StoryReferenceKind::AnchorVideo,
+                MediaKindHint::Video,
+            ),
+            "audio" | "sound" => (RefKind::Audio, StoryReferenceKind::Audio, MediaKindHint::Audio),
+            other => {
+                return Err(format!(
+                    "unsupported reference kind {other:?} (expected `image`, `video`, `audio`, `character`, `prop`, `background`, or `world_state`)"
+                ));
+            }
+        }
+    } else if has_video_field {
+        (RefKind::Video, StoryReferenceKind::Video, MediaKindHint::Video)
+    } else if has_image_field {
+        (
+            RefKind::Image,
+            StoryReferenceKind::from_image_asset_type(asset_type, follow_loose),
+            MediaKindHint::Image,
+        )
+    } else if has_audio_field {
+        (RefKind::Audio, StoryReferenceKind::Audio, MediaKindHint::Audio)
+    } else {
+        return Err(
+            "reference entry requires string `kind` (`image`, `video`, or `audio`) or a media field (`image`, `video`, `audio`)"
+                .to_owned(),
+        );
+    };
+
+    let explicit_name = obj
+        .get("name")
+        .or_else(|| obj.get("key"))
+        .or_else(|| obj.get("id"))
+        .and_then(Value::as_str)
+        .or(fallback_key)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (name, always_include) = match explicit_name {
+        Some(n) => (n.to_owned(), false),
+        None => {
+            let (slot_idx, prefix) = match ref_kind {
+                RefKind::Image => (0usize, "Image"),
+                RefKind::Video => (1usize, "Video"),
+                RefKind::Audio => (2usize, "Audio"),
+            };
+            anon_counts[slot_idx] += 1;
+            (format!("{prefix} {}", anon_counts[slot_idx]), true)
         }
     };
-    let has_audio = obj.get("has_audio").and_then(Value::as_bool);
-    let source = parse_media_source(item, hint, inputs_map)?;
-    Ok(H3ReferenceInput {
-        kind,
-        source,
-        has_audio,
+
+    let source = if let Some(fkey) = inputs_field_key
+        && let Some(path) = inputs_map.get(fkey)
+    {
+        MediaSource::Path(path.clone())
+    } else {
+        let dedicated = match ref_kind {
+            RefKind::Image => obj.get("image"),
+            RefKind::Video => obj.get("video"),
+            RefKind::Audio => obj.get("audio"),
+        }
+        .filter(|v| !v.is_null())
+        .or_else(|| obj.get("file").filter(|v| !v.is_null()));
+        match dedicated {
+            Some(sub) => parse_media_source(sub, hint, inputs_map)?,
+            None => parse_media_source(item, hint, inputs_map)?,
+        }
+    };
+
+    let voice_source = if story_kind == StoryReferenceKind::Character {
+        let voice_val = obj
+            .get("voice")
+            .filter(|v| !v.is_null())
+            .or_else(|| {
+                if ref_kind == RefKind::Image {
+                    obj.get("audio").filter(|v| !v.is_null())
+                } else {
+                    None
+                }
+            });
+        voice_val
+            .map(|v| parse_media_source(v, MediaKindHint::Audio, inputs_map))
+            .transpose()?
+    } else {
+        None
+    };
+
+    let has_audio = match ref_kind {
+        RefKind::Image => Some(false),
+        RefKind::Video => use_audio_flag,
+        RefKind::Audio => Some(true),
+    };
+    let story = StoryReference::new(name, story_kind)
+        .with_description(description)
+        .with_use_audio(ref_kind == RefKind::Video && use_audio_flag.unwrap_or(false))
+        .with_voice(voice_source.is_some());
+
+    Ok(ParsedStoryRef {
+        input: H3ReferenceInput {
+            kind: ref_kind,
+            source,
+            has_audio,
+        },
+        story,
+        voice_source,
+        always_include,
     })
 }
 
@@ -4093,7 +4451,7 @@ fn cancelled_h3_output(req: &MinimaxH3Request) -> MinimaxH3Output {
         peak_vram_bytes: 0,
         cancelled: true,
         used_ffmpeg_mux: false,
-        warnings: Vec::new(),
+        warnings: req.warnings.clone(),
         upscale_resolution: None,
         upscale_strength: None,
     }
@@ -4303,6 +4661,9 @@ pub struct MinimaxH3UpscaleRequest {
     pub profile: InferenceProfile,
     /// Optional explicit attention backend override (validated against GPU arch; retired keys fail loudly).
     pub attention_backend: Option<AttentionBackend>,
+    /// Non-fatal prompt/reference normalization warnings emitted during request parsing
+    /// (e.g. duplicate reference names, dropped references, or rewritten summary task tags).
+    pub warnings: Vec<String>,
 }
 
 impl MinimaxH3UpscaleRequest {
@@ -5157,11 +5518,12 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
     // 5. Extract text-only Qwen3-VL conditioning (`[text | clean silent audio | video]`).
     send_progress_frame(writer, request_id, "encoding prompt", 0, 1, 0.0, 0)?;
     let prompt_t0 = Instant::now();
+    let encoder_prompt = h3_story::encoder_prompt(true, &effective_prompt);
     let hs = resolve_minimax_h3_hidden_states_cached(
         llm_cfg,
         llm_cache,
         req.precomputed_hidden_states.as_deref(),
-        &effective_prompt,
+        &encoder_prompt,
         Qwen3VlMode::Fl2va,
         Vec::new(),
         cfg.text_dim as usize,
@@ -6326,10 +6688,16 @@ mod tests {
         assert_eq!(refs1.len(), 1, "plate guide_video must NOT be sent to Qwen3-VL");
         assert_eq!(refs1[0]["kind"], json!("image"));
 
-        // Verify FL2VA payload:
+        // Verify FL2VA payload: raw `effective_prompt` (with `encoder_prompt` `non_diegetic_music: N/A`
+        // suppression, and zero `<Picture 1>:` double-wrapping) + both keyframes in `references`.
         let p2 = &payloads[1];
         assert_eq!(p2["qwen3vl_mode"], json!("fl2va"));
-        assert_eq!(p2["prompt"], json!("camera glides from dawn to dusk"));
+        assert_eq!(p2["prompt"], json!(fl2va_req.effective_prompt));
+        assert_eq!(
+            fl2va_req.effective_prompt,
+            "camera glides from dawn to dusk\n\nnon_diegetic_music: N/A"
+        );
+        assert!(!p2["prompt"].as_str().unwrap().contains("<Picture 1>:"));
         let refs2 = p2["references"].as_array().unwrap();
         assert_eq!(refs2.len(), 2, "FL2VA first_frame + last_frame must be sent to Qwen3-VL");
         assert_eq!(refs2[0]["kind"], json!("image"));
@@ -8264,5 +8632,179 @@ mod tests {
         );
         assert!(top_retake.turbo);
         assert_eq!(top_retake.steps, 8);
+    }
+
+    #[test]
+    fn minimax_h3_story_rs_end_to_end_payload_synthesis_and_plate_no_dangling_video_1() {
+        let empty = BTreeMap::new();
+
+        // 1. Multi-character + environment + loose world_state + character voice via `beats` + `references`.
+        let req = MinimaxH3Request::from_payload(
+            &json!({
+                "summary": { "text": "<Theo> and <Juno> walk along <Dock> past <Layout>." },
+                "beats": [
+                    { "duration": 6, "description": { "text": "<Theo> (S1) hands a brass lantern to <Juno> on <Dock>." } }
+                ],
+                "soundscape": { "text": "Harbor gulls and creaking pilings." },
+                "music": { "text": "" },
+                "first_frame": "/tmp/opening.png",
+                "references": [
+                    {
+                        "name": "Theo",
+                        "asset_type": "character",
+                        "description": "Grizzled captain in a navy wool coat.",
+                        "image": "/tmp/theo.png",
+                        "voice": "/tmp/theo_voice.wav"
+                    },
+                    {
+                        "name": "Juno",
+                        "asset_type": "character",
+                        "description": "Biologist in yellow rain gear.",
+                        "image": "/tmp/juno.png"
+                    },
+                    {
+                        "name": "Dock",
+                        "asset_type": "environment",
+                        "description": "Foggy cedar pier at dawn.",
+                        "image": "/tmp/dock.png"
+                    },
+                    {
+                        "name": "Layout",
+                        "asset_type": "environment",
+                        "follow": "loose",
+                        "image": "/tmp/layout.png"
+                    },
+                    {
+                        "name": "UnmentionedProp",
+                        "asset_type": "prop",
+                        "image": "/tmp/unused.png"
+                    }
+                ]
+            }),
+            "generate",
+            &empty,
+        )
+        .unwrap();
+
+        // Unmentioned prop dropped; Theo's voice expanded right after Theo (total 5: Theo, voice, Juno, Dock, Layout).
+        assert_eq!(req.references.len(), 5);
+        assert_eq!(req.references[0].kind, RefKind::Image);
+        assert_eq!(req.references[1].kind, RefKind::Audio);
+        assert_eq!(req.references[2].kind, RefKind::Image);
+        assert_eq!(req.references[3].kind, RefKind::Image);
+        assert_eq!(req.references[4].kind, RefKind::Image);
+        assert_eq!(req.qwen3vl_mode(), Qwen3VlMode::Ref2va);
+
+        let ep = &req.effective_prompt;
+        let order: Vec<usize> = minimax_h3::story::STORY_SECTIONS
+            .iter()
+            .map(|sec| ep.find(&format!("{sec}:")).unwrap_or_else(|| panic!("missing {sec}: in:\n{ep}")))
+            .collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "sections out of canonical order:\n{ep}");
+        assert!(ep.contains("<Theo> is the character shown in <Picture 1>. Grizzled captain in a navy wool coat."));
+        assert!(ep.contains("<Audio 1> is the voice-timbre reference for <Theo> (S1)."));
+        assert!(ep.contains("<Juno> is the character shown in <Picture 2>. Biologist in yellow rain gear."));
+        assert!(ep.contains("<Dock> is the background shown in <Picture 3>. Foggy cedar pier at dawn."));
+        assert!(ep.contains("<Layout> is the world state shown in <Picture 4>:"));
+        assert!(ep.contains("[keyframe completion + reference generation + audio reference] <Theo> and <Juno> walk along <Dock> past <Layout>."));
+        assert!(ep.contains(&format!("<Theo>: {}", minimax_h3::story::KEEP_LOOK_RETENTION)));
+        assert!(ep.contains("<Layout>: attribute_transfer - use the layout"));
+        assert!(ep.contains("overall_soundscape:\nHarbor gulls and creaking pilings."));
+        assert!(ep.contains("non_diegetic_music:\nN/A"));
+        assert!(!ep.contains("UnmentionedProp"));
+
+        // 2. Plate edit (`anchor_video`, `qwen_sees_plate == false`) MUST synthesize `[video editing + reference generation]`
+        //    with exact-case trigger and ZERO dangling `<Video 1>` or `<Plate>`.
+        let plate_req = MinimaxH3Request::from_payload(
+            &json!({
+                "plate": "/tmp/source_plate.mp4",
+                "edit": "character_swap",
+                "beats": [
+                    { "duration": 5, "description": { "text": "Replace the runner with <Theo>." } }
+                ],
+                "references": [
+                    { "name": "Theo", "asset_type": "character", "image": "/tmp/theo.png" }
+                ]
+            }),
+            "edit",
+            &empty,
+        )
+        .unwrap();
+        assert_eq!(plate_req.references.len(), 1);
+        assert_eq!(plate_req.references[0].kind, RefKind::Image);
+        assert!(plate_req.guide_video.is_some());
+        assert!(plate_req.effective_prompt.contains("character_swap:"));
+        assert!(plate_req.effective_prompt.contains("[video editing + reference generation]"));
+        assert!(plate_req.effective_prompt.contains("<Theo> is the character shown in <Picture 1>."));
+        assert!(!plate_req.effective_prompt.contains("<Video 1>"));
+        assert!(!plate_req.effective_prompt.contains("<Plate>"));
+
+        // 3. Embedded Calcifer `summary.references` + `beats[0].description.references` deduplicates
+        //    repeated `<Theo>` cleanly instead of duplicating or renaming to `<Theo 2>`.
+        let calcifer_ref2va = MinimaxH3Request::from_payload(
+            &json!({
+                "summary": {
+                    "text": "<Theo> crosses the pier.",
+                    "references": [
+                        { "key": "Theo", "type": "image", "file": "/tmp/theo.png", "description": "Navy wool coat." }
+                    ]
+                },
+                "beats": [
+                    {
+                        "duration": 5,
+                        "description": {
+                            "text": "<Theo> waves toward the lighthouse.",
+                            "references": [
+                                { "key": "Theo", "type": "image", "file": "/tmp/theo.png", "description": "Navy wool coat." }
+                            ]
+                        }
+                    }
+                ]
+            }),
+            "generate",
+            &empty,
+        )
+        .unwrap();
+        assert_eq!(calcifer_ref2va.references.len(), 1);
+        assert!(calcifer_ref2va.warnings.is_empty());
+        assert!(calcifer_ref2va.effective_prompt.contains("<Theo> is the character shown in <Picture 1>. Navy wool coat."));
+        assert!(!calcifer_ref2va.effective_prompt.contains("<Theo 2>"));
+
+        // 4. Duplicate names in top-level `references` rename to `<Bob 2>` with a warning.
+        let dup_req = MinimaxH3Request::from_payload(
+            &json!({
+                "prompt": "<Bob> meets <Bob 2>.",
+                "references": [
+                    { "name": "Bob", "asset_type": "character", "image": "/tmp/bob_a.png" },
+                    { "name": "Bob", "asset_type": "character", "image": "/tmp/bob_b.png" }
+                ]
+            }),
+            "generate",
+            &empty,
+        )
+        .unwrap();
+        assert_eq!(dup_req.references.len(), 2);
+        assert!(dup_req.warnings.iter().any(|w| w.contains("<Bob 2>")));
+        assert!(dup_req.effective_prompt.contains("<Bob> is the character shown in <Picture 1>."));
+        assert!(dup_req.effective_prompt.contains("<Bob 2> is the character shown in <Picture 2>."));
+
+        // 5. T2VA / FL2VA never injects Ref2VA `subject_definitions:` / `retention_analysis:` and
+        //    always suppresses unwanted music with `non_diegetic_music: N/A`.
+        let t2va_beats = MinimaxH3Request::from_payload(
+            &json!({
+                "summary": { "text": "Rain on a quiet alley." },
+                "beats": [
+                    { "duration": 5, "description": { "text": "Wide shot of glowing puddles." } }
+                ]
+            }),
+            "generate",
+            &empty,
+        )
+        .unwrap();
+        assert!(t2va_beats.references.is_empty());
+        assert!(!t2va_beats.effective_prompt.contains("subject_definitions:"));
+        assert!(!t2va_beats.effective_prompt.contains("retention_analysis:"));
+        assert!(t2va_beats.effective_prompt.contains("audio: N/A"));
+        assert!(t2va_beats.effective_prompt.contains("non_diegetic_music: N/A"));
     }
 }

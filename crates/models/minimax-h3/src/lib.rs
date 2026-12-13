@@ -40,6 +40,7 @@ pub mod plates;
 pub mod ref2va;
 pub mod regenerate;
 pub mod runner;
+pub mod story;
 pub mod video_vae;
 
 pub use continuation::{
@@ -103,6 +104,11 @@ pub use regenerate::{
     H3_REGENERATE_OVERLAP, H3_REGENERATE_WINDOW_ROWS, LatentResizer3D, LatentResizer3DConfig,
     Regenerate2kPlan, RegeneratePreset, RegenerateResolution, ResBlockEmb3D, TemporalConv,
     TemporalWindow, blend_temporal_windows,
+};
+pub use story::{
+    KEEP_LOOK_RETENTION, STORY_SECTIONS, STORY_TASKS, SegmentCall, SegmentCallOptions,
+    StoryReference, StoryReferenceKind, description_span, encoder_prompt, expand_voices,
+    fl2va_text, name_key, named_in, own_retention, segment_call, unique_names, without_sections,
 };
 
 use std::collections::BTreeMap;
