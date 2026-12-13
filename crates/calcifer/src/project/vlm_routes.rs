@@ -1,0 +1,757 @@
+//! Project HTTP endpoints backed by the shared fast VLM client (`crate::vlm`):
+//! - `POST /v1/projects/{id}/rewrite` (SSE streaming Universal Live Prompt Rewriter, `#4406` Phase 1)
+//! - `POST /v1/projects/{id}/assets/{name}/caption` (per-asset VLM auto-description, `#4408` Phase 3)
+use std::{
+    collections::HashSet,
+    convert::Infallible,
+    path::{Path as FsPath, PathBuf},
+    sync::Arc,
+};
+
+use ::api::error::{Error, Kind};
+use axum::{
+    Json,
+    body::Bytes,
+    extract::{Path, State, rejection::BytesRejection},
+    http::StatusCode,
+    response::{
+        IntoResponse as _, Response,
+        sse::{self, KeepAlive, Sse},
+    },
+};
+use futures_util::{StreamExt as _, stream};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use tokio::sync::watch;
+
+use super::{Doc, folder, format, graph, thumbs, vault};
+use crate::{
+    api::{Api, Refusal, parse},
+    rewrite::{self, RewriteMention, RewriteMode, RewriteRequest},
+    vlm::{self, ChatRequest, VlmBackend, VlmImage},
+};
+
+/// Maximum number of referenced image assets attached as vision context to a single rewrite call.
+const MAX_REWRITE_IMAGES: usize = 4;
+/// Maximum raw image file size read into memory for VLM vision input (10 MiB).
+const MAX_VLM_IMAGE_BYTES: u64 = 10 << 20;
+/// Maximum draft prompt length accepted by `POST /v1/projects/{id}/rewrite` (64 KiB, matching `qwen4.json`).
+const MAX_REWRITE_PROMPT_BYTES: usize = 65_536;
+/// Maximum tokens requested for a single 1–2 sentence asset caption.
+const CAPTION_MAX_TOKENS: u32 = 160;
+
+/// Returns a cancellation signal that fires on Calcifer shutdown OR when an encrypted project's
+/// vault locks while a long-running VLM call is in flight.
+fn project_cancel_signal(api: &Api, root: &FsPath) -> watch::Receiver<bool> {
+    let mut stop = api.stop_signal();
+    if !vault::encrypted(root) {
+        return stop;
+    }
+    let already = *stop.borrow() || vault::require_path(root).is_err();
+    let (tx, rx) = watch::channel(already);
+    if already {
+        return rx;
+    }
+    let root = root.to_owned();
+    let mut revoked = vault::subscribe_revoked();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = tx.closed() => break,
+                res = stop.wait_for(|stopped| *stopped) => {
+                    if res.is_ok() {
+                        let _ = tx.send(true);
+                    }
+                    break;
+                }
+                res = revoked.changed() => {
+                    if res.is_err() || vault::require_path(&root).is_err() {
+                        let _ = tx.send(true);
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    rx
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct RewriteHttpRequest {
+    /// Tool target (e.g. `"minimax-h3/generate"`, `"qwen-image-2/image"`, `"sdxl/image"`).
+    /// Optional when `asset` is supplied (inferred from the asset's configured tool).
+    #[serde(default)]
+    tool: Option<String>,
+    /// Optional asset name in the project used to infer `tool`, `model`, and `aspect_ratio`.
+    #[serde(default)]
+    asset: Option<String>,
+    /// Optional checkpoint/model identifier (e.g. `"pony-diffusion-v6-xl"`).
+    #[serde(default)]
+    model: Option<String>,
+    /// Optional checkpoint/model discovery tags (e.g. `["dialect-pony"]`).
+    #[serde(default)]
+    model_tags: Vec<String>,
+    /// Target prompt field name (e.g. `"instructions"`, `"summary"`, `"beats.0.description"`).
+    #[serde(default)]
+    field: String,
+    /// Raw draft prompt to rewrite.
+    prompt: String,
+    /// Desired rewrite intensity (`auto`, `expand`, `polish`, `shorten`).
+    #[serde(default)]
+    mode: RewriteMode,
+    /// Optional aspect ratio framing hint (e.g. `"16:9"`, `"3:4"`).
+    #[serde(default)]
+    aspect_ratio: Option<String>,
+    /// Whether to attach referenced image assets as vision inputs (default: true).
+    #[serde(default = "default_true")]
+    include_images: bool,
+}
+
+#[derive(Default, Deserialize)]
+struct CaptionAssetRequest {
+    /// Optional explicit version number to caption; defaults to the asset's standing version.
+    #[serde(default)]
+    version: Option<u32>,
+    /// When true, generates and returns the caption without persisting it to the asset.
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// Resolves a safe, non-symlink image path on disk for `sha256`, preferring a pre-generated 512 px
+/// project thumbnail (for lower latency and VLM token cost) before falling back to `files/`.
+fn resolve_image_path(
+    folder: &folder::Folder,
+    lock: &folder::Lock,
+    sha256: &str,
+) -> Option<PathBuf> {
+    let hex = folder::hex_of(sha256).to_ascii_lowercase();
+    let thumb_dir = folder.dir.join(thumbs::STORE);
+    for ext in ["jpg", "jpeg", "png", "webp"] {
+        let candidate = thumb_dir.join(format!("{hex}-512-0.{ext}"));
+        if is_bounded_regular_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    let file = lock.files.get(sha256)?;
+    let full = folder.path(&file.path)?;
+    is_bounded_regular_file(&full).then_some(full)
+}
+
+fn is_bounded_regular_file(path: &FsPath) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.file_type().is_file() && meta.len() > 0 && meta.len() <= MAX_VLM_IMAGE_BYTES
+    })
+}
+
+/// Picks the best image file (`(sha256, path)`) for asset index `i`, optionally preferring a
+/// `.cleaned` background-removed cutout when `prefer_cleaned` is true.
+fn asset_image_file(
+    folder: &folder::Folder,
+    doc: &Doc,
+    lock: &folder::Lock,
+    stand: &[format::Standing],
+    i: usize,
+    version: Option<u32>,
+    prefer_cleaned: bool,
+) -> Option<(String, PathBuf)> {
+    let asset = &doc.assets[i];
+    let files = match version {
+        Some(number) => doc.version_files(i, number, lock)?,
+        None => stand[i]
+            .files
+            .as_ref()
+            .filter(|files| !files.is_empty())
+            .cloned()
+            .or_else(|| {
+                lock.asset(&asset.name)
+                    .and_then(|held| held.versions.last())
+                    .map(|v| v.files.clone())
+            })?,
+    };
+
+    if prefer_cleaned
+        && let Some(cleaned) = files.get("cleaned")
+        && let Some(path) = resolve_image_path(folder, lock, cleaned)
+    {
+        return Some((cleaned.clone(), path));
+    }
+
+    let main = folder::main_of(&files)?;
+    let is_image = files
+        .iter()
+        .find(|(_, sha)| *sha == main)
+        .is_some_and(|(role, _)| role == "image")
+        || lock.files.get(main).and_then(folder::File::media) == Some("image");
+    if !is_image {
+        return None;
+    }
+    let path = resolve_image_path(folder, lock, main)?;
+    Some((main.clone(), path))
+}
+
+fn infer_asset_model(asset: &format::Asset) -> Option<String> {
+    let models = asset.made.get("models")?;
+    match models {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Value::Object(map) => map
+            .values()
+            .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
+/// Resolves mentions and optional reference image paths for a rewrite request from project state.
+fn collect_rewrite_context(
+    folder: &folder::Folder,
+    doc: &Doc,
+    lock: &folder::Lock,
+    stand: &[format::Standing],
+    prompt: &str,
+    include_images: bool,
+) -> (Vec<RewriteMention>, Vec<(String, PathBuf)>) {
+    let mut mentions = Vec::new();
+    let mut image_targets = Vec::new();
+    let mut seen_keys = HashSet::new();
+    let mut seen_images = HashSet::new();
+
+    for inner in graph::mentions(prompt) {
+        let Some(parsed) = graph::mention(inner) else {
+            continue;
+        };
+        let role = if parsed.edit { "edit" } else { "reference" };
+        // Include name, version, part, AND span so e.g. `<clip:0-48>` and `<clip:48-96>` stay distinct.
+        let dedup = (
+            parsed.edit,
+            parsed
+                .spelled(&graph::name_key(parsed.name))
+                .to_ascii_lowercase(),
+        );
+        if !seen_keys.insert(dedup) {
+            continue;
+        }
+        let found_idx = doc
+            .find(parsed.name)
+            .or_else(|| doc.dotted_box(parsed.name));
+        match found_idx {
+            Some(j) => {
+                let asset = &doc.assets[j];
+                let description =
+                    (!asset.description.trim().is_empty()).then(|| asset.description.clone());
+                mentions.push(RewriteMention {
+                    key: parsed.spelled(&asset.name),
+                    role: role.to_owned(),
+                    kind: asset.kind.clone(),
+                    asset_type: asset.asset_type.clone(),
+                    description,
+                });
+                if include_images
+                    && image_targets.len() < MAX_REWRITE_IMAGES
+                    && asset.kind == "image"
+                {
+                    let prefer_cleaned =
+                        !parsed.edit && asset.asset_type.as_deref() != Some("environment");
+                    if let Some((sha, path)) = asset_image_file(
+                        folder,
+                        doc,
+                        lock,
+                        stand,
+                        j,
+                        parsed.version,
+                        prefer_cleaned,
+                    ) && seen_images.insert(sha.clone())
+                    {
+                        image_targets.push((sha, path));
+                    }
+                }
+            }
+            None => {
+                mentions.push(RewriteMention {
+                    key: parsed.spelled(parsed.name),
+                    role: role.to_owned(),
+                    kind: "unknown".to_owned(),
+                    asset_type: None,
+                    description: None,
+                });
+            }
+        }
+    }
+
+    (mentions, image_targets)
+}
+
+/// `POST /v1/projects/{id}/rewrite`: streams SSE events (`event: delta`, `event: done`, `event: error`)
+/// rewriting a draft prompt using the declarative per-tool/per-checkpoint Prompt Profile.
+pub(super) async fn rewrite_prompt(
+    State(api): State<Arc<Api>>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Response, Refusal> {
+    let asked: RewriteHttpRequest = parse(&body?)?;
+    if asked.prompt.trim().is_empty() {
+        return Err(Refusal(Error::new(
+            Kind::Validation,
+            "rewrite_prompt_empty",
+            "Write a draft prompt before asking Cozy to rewrite it.",
+        )));
+    }
+    if asked.prompt.len() > MAX_REWRITE_PROMPT_BYTES {
+        return Err(Refusal(Error::new(
+            Kind::Validation,
+            "rewrite_prompt_too_long",
+            format!(
+                "Draft prompt exceeds the {MAX_REWRITE_PROMPT_BYTES}-byte limit for live rewriting."
+            ),
+        )));
+    }
+
+    let project = api.projects.get(&api, &id)?;
+    let backend = VlmBackend::resolve(Some((&api, &project.id))).map_err(Refusal)?;
+    let doc = Doc::load(&project.folder).map_err(Refusal)?;
+    let lock = project.folder.lock().map_err(Refusal)?;
+    let stand = doc.stand(&lock);
+
+    let asset_idx = asked.asset.as_deref().and_then(|name| doc.find(name));
+    let tool = asked
+        .tool
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| asset_idx.and_then(|i| doc.assets[i].tool.clone()))
+        .unwrap_or_default();
+    let model = asked
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| asset_idx.and_then(|i| infer_asset_model(&doc.assets[i])));
+    let aspect_ratio = asked
+        .aspect_ratio
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            asset_idx.and_then(|i| {
+                doc.assets[i]
+                    .inputs
+                    .get("aspect_ratio")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+        });
+
+    let (mentions, image_targets) = collect_rewrite_context(
+        &project.folder,
+        &doc,
+        &lock,
+        &stand,
+        &asked.prompt,
+        asked.include_images,
+    );
+
+    let images = if image_targets.is_empty() {
+        Vec::new()
+    } else if matches!(backend, VlmBackend::CalciferRun { .. }) {
+        // Calcifer machine runs reference project CAS digests directly — no disk read or base64 needed.
+        image_targets
+            .into_iter()
+            .map(|(sha, _)| VlmImage::from_sha256(sha))
+            .collect()
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let mut loaded = Vec::with_capacity(image_targets.len());
+            for (sha, path) in image_targets {
+                if let Ok(bytes) = std::fs::read(&path)
+                    && !bytes.is_empty()
+                    && (bytes.len() as u64) <= MAX_VLM_IMAGE_BYTES
+                {
+                    loaded.push(VlmImage::from_bytes(&bytes, Some(sha)));
+                }
+            }
+            loaded
+        })
+        .await
+        .map_err(|e| {
+            Refusal(Error::new(
+                Kind::Internal,
+                "rewrite_image_read",
+                e.to_string(),
+            ))
+        })?
+    };
+
+    let rewrite_req = RewriteRequest {
+        tool,
+        model,
+        model_tags: asked.model_tags,
+        field: asked.field,
+        prompt: asked.prompt.clone(),
+        mentions,
+        mode: asked.mode,
+        aspect_ratio,
+    };
+    let (system, user, profile) = rewrite::build_messages(&rewrite_req);
+
+    let chat_req = ChatRequest {
+        system,
+        user,
+        images,
+        max_tokens: profile.max_tokens,
+        temperature: profile.temperature,
+        timeout: vlm::DEFAULT_TIMEOUT,
+        cancel: Some(project_cancel_signal(&api, &project.root)),
+    };
+    let vlm_stream = vlm::stream_chat(&backend, chat_req)
+        .await
+        .map_err(Refusal)?;
+
+    struct SseState {
+        inner: futures_util::stream::BoxStream<'static, Result<String, Error>>,
+        original_prompt: String,
+        profile_id: &'static str,
+        profile_label: &'static str,
+        accumulated: String,
+        finished: bool,
+    }
+
+    let state = SseState {
+        inner: vlm_stream,
+        original_prompt: asked.prompt,
+        profile_id: profile.id,
+        profile_label: profile.label,
+        accumulated: String::new(),
+        finished: false,
+    };
+
+    let sse_stream = stream::unfold(state, |mut st| async move {
+        if st.finished {
+            return None;
+        }
+        match st.inner.next().await {
+            Some(Ok(delta)) => {
+                st.accumulated.push_str(&delta);
+                let data = json!({ "delta": delta }).to_string();
+                let ev = sse::Event::default().event("delta").data(data);
+                Some((Ok::<_, Infallible>(ev), st))
+            }
+            Some(Err(err)) => {
+                st.finished = true;
+                let data = json!({
+                    "code": err.code,
+                    "message": err.message,
+                })
+                .to_string();
+                let ev = sse::Event::default().event("error").data(data);
+                Some((Ok::<_, Infallible>(ev), st))
+            }
+            None => {
+                st.finished = true;
+                let text = st.accumulated.trim().to_owned();
+                let missing = rewrite::verify_preserved_mentions(&st.original_prompt, &text);
+                let warnings: Vec<String> = if missing.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![format!(
+                        "Rewriter omitted original mention(s): {}",
+                        missing.join(", ")
+                    )]
+                };
+                let data = json!({
+                    "text": text,
+                    "profile": st.profile_id,
+                    "profile_label": st.profile_label,
+                    "warnings": warnings,
+                })
+                .to_string();
+                let ev = sse::Event::default().event("done").data(data);
+                Some((Ok::<_, Infallible>(ev), st))
+            }
+        }
+    });
+
+    Ok(Sse::new(sse_stream)
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
+/// `POST /v1/projects/{id}/assets/{name}/caption`: auto-describes an image asset via VLM,
+/// persists the concise description into the asset's `description` field (emitting `ProjectChanged`),
+/// and returns `{ "description": "..." }`.
+pub(super) async fn caption_asset(
+    State(api): State<Arc<Api>>,
+    Path((id, name)): Path<(String, String)>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<Value>, Refusal> {
+    let raw_body = body?;
+    let asked: CaptionAssetRequest = if raw_body.iter().all(u8::is_ascii_whitespace) {
+        CaptionAssetRequest::default()
+    } else {
+        parse(&raw_body)?
+    };
+
+    let project = api.projects.get(&api, &id)?;
+    let backend = VlmBackend::resolve(Some((&api, &project.id))).map_err(Refusal)?;
+    let doc = Doc::load(&project.folder).map_err(Refusal)?;
+    let lock = project.folder.lock().map_err(Refusal)?;
+    let stand = doc.stand(&lock);
+
+    let i = doc.find(&name).ok_or_else(|| {
+        Refusal(Error::new(
+            Kind::NotFound,
+            "asset_unknown",
+            format!("There's no box called {name} in this project."),
+        ))
+    })?;
+    let canonical_name = doc.assets[i].name.clone();
+    let asset_type = doc.assets[i].asset_type.clone();
+    let prefer_cleaned = asset_type.as_deref() != Some("environment");
+
+    let (sha, image_path) = asset_image_file(
+        &project.folder,
+        &doc,
+        &lock,
+        &stand,
+        i,
+        asked.version,
+        prefer_cleaned,
+    )
+    .ok_or_else(|| {
+        Refusal(Error::new(
+            Kind::Validation,
+            "caption_no_image",
+            format!("{canonical_name} has no image version on this computer to caption."),
+        ))
+    })?;
+
+    let image = if matches!(backend, VlmBackend::CalciferRun { .. }) {
+        VlmImage::from_sha256(sha)
+    } else {
+        let bytes = tokio::task::spawn_blocking(move || std::fs::read(&image_path))
+            .await
+            .map_err(|e| {
+                Refusal(Error::new(
+                    Kind::Internal,
+                    "caption_read_task",
+                    e.to_string(),
+                ))
+            })?
+            .map_err(|e| {
+                Refusal(Error::new(
+                    Kind::Unavailable,
+                    "caption_image_unreadable",
+                    format!("Cozy couldn't read {canonical_name}'s image file: {e}"),
+                ))
+            })?;
+        if bytes.is_empty() || (bytes.len() as u64) > MAX_VLM_IMAGE_BYTES {
+            return Err(Refusal(Error::new(
+                Kind::Validation,
+                "caption_image_invalid",
+                format!(
+                    "{canonical_name}'s image file is empty or exceeds the {MAX_VLM_IMAGE_BYTES}-byte VLM limit."
+                ),
+            )));
+        }
+        VlmImage::from_bytes(&bytes, Some(sha))
+    };
+
+    let (system, user) = rewrite::caption_prompts(&canonical_name, asset_type.as_deref());
+    let chat_req = ChatRequest {
+        system,
+        user,
+        images: vec![image],
+        max_tokens: CAPTION_MAX_TOKENS,
+        temperature: 0.25,
+        timeout: vlm::DEFAULT_TIMEOUT,
+        cancel: Some(project_cancel_signal(&api, &project.root)),
+    };
+
+    let raw_caption = vlm::complete_chat(&backend, chat_req)
+        .await
+        .map_err(Refusal)?;
+    let description = rewrite::clean_caption(&raw_caption);
+    if description.is_empty() {
+        return Err(Refusal(Error::new(
+            Kind::Unavailable,
+            "caption_empty",
+            format!("VLM backend returned an empty description for {canonical_name}."),
+        )));
+    }
+
+    let payload = json!({ "description": description });
+    if !asked.dry_run {
+        let desc_for_write = description;
+        let name_for_write = canonical_name;
+        let answered = payload.clone();
+        project
+            .folder
+            .act(|| {
+                project.folder.edit(|written| {
+                    written
+                        .set(
+                            &name_for_write,
+                            &Map::from_iter([("description".to_owned(), json!(desc_for_write))]),
+                        )
+                        .map(drop)
+                })?;
+                super::keyed::answering(StatusCode::OK, &answered);
+                Ok(())
+            })
+            .map_err(Refusal)?;
+    }
+
+    Ok(Json(payload))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::{
+        folder::{File, Files, Folder, Lock, Version},
+        written::{Boxed, Written},
+    };
+
+    #[test]
+    fn collect_rewrite_context_resolves_descriptions_roles_and_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let files_dir = dir.path().join(folder::FILES);
+        std::fs::create_dir_all(&files_dir).unwrap();
+
+        let hero_hex = "a".repeat(64);
+        let hero_clean_hex = "b".repeat(64);
+        let coast_hex = "c".repeat(64);
+        let hero_sha = format!("sha256:{hero_hex}");
+        let hero_clean_sha = format!("sha256:{hero_clean_hex}");
+        let coast_sha = format!("sha256:{coast_hex}");
+
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        std::fs::write(files_dir.join(format!("{hero_hex}.png")), png).unwrap();
+        std::fs::write(files_dir.join(format!("{hero_clean_hex}.png")), png).unwrap();
+        std::fs::write(files_dir.join(format!("{coast_hex}.png")), png).unwrap();
+
+        let mut lock = Lock::default();
+        for (sha, hex) in [
+            (&hero_sha, &hero_hex),
+            (&hero_clean_sha, &hero_clean_hex),
+            (&coast_sha, &coast_hex),
+        ] {
+            lock.files.insert(
+                sha.clone(),
+                File {
+                    sha256: sha.clone(),
+                    path: format!("files/{hex}.png"),
+                    here: true,
+                    ..Default::default()
+                },
+            );
+        }
+        lock.asset_mut("hero", "image").versions.push(Version {
+            number: 1,
+            files: Files::from([
+                ("image".to_owned(), hero_sha.clone()),
+                ("cleaned".to_owned(), hero_clean_sha.clone()),
+            ]),
+            ..Default::default()
+        });
+        lock.asset_mut("coast", "image").versions.push(Version {
+            number: 1,
+            files: Files::from([("image".to_owned(), coast_sha.clone())]),
+            ..Default::default()
+        });
+
+        let written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed {
+                    id: "hero-id".into(),
+                    name: "hero".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        ("asset_type".into(), json!("character")),
+                        (
+                            "description".into(),
+                            json!("Tall ranger in a waxed canvas coat."),
+                        ),
+                    ],
+                    at: None,
+                },
+                Boxed {
+                    id: "coast-id".into(),
+                    name: "coast".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        ("asset_type".into(), json!("environment")),
+                        (
+                            "description".into(),
+                            json!("Stormy basalt cliffs overlooking the sea."),
+                        ),
+                    ],
+                    at: None,
+                },
+            ],
+        };
+        let folder = Folder::at(dir.path());
+        let doc = Doc::of(&folder, &written, &lock).unwrap();
+        let stand = doc.stand(&lock);
+
+        // Edit mention keeps original hero image (not `.cleaned`), while reference coast keeps its image.
+        let (mentions, images) = collect_rewrite_context(
+            &folder,
+            &doc,
+            &lock,
+            &stand,
+            "Change <edit:hero>'s cloak beside <coast> and <uncreated>",
+            true,
+        );
+        assert_eq!(mentions.len(), 3);
+        assert_eq!(mentions[0].key, "hero");
+        assert_eq!(mentions[0].role, "edit");
+        assert_eq!(mentions[0].asset_type.as_deref(), Some("character"));
+        assert_eq!(
+            mentions[0].description.as_deref(),
+            Some("Tall ranger in a waxed canvas coat.")
+        );
+        assert_eq!(mentions[1].key, "coast");
+        assert_eq!(mentions[1].role, "reference");
+        assert_eq!(mentions[1].asset_type.as_deref(), Some("environment"));
+        assert_eq!(mentions[2].key, "uncreated");
+        assert_eq!(mentions[2].kind, "unknown");
+
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0].0, hero_sha);
+        assert_eq!(images[1].0, coast_sha);
+
+        // Plain reference to character prefers `.cleaned` cutout when available.
+        let (_mentions_ref, images_ref) = collect_rewrite_context(
+            &folder,
+            &doc,
+            &lock,
+            &stand,
+            "<hero> runs along <coast>",
+            true,
+        );
+        assert_eq!(images_ref[0].0, hero_clean_sha);
+        assert_eq!(images_ref[1].0, coast_sha);
+
+        // Distinct spans on the same asset are kept as separate entries in referenced project assets.
+        let (span_mentions, _) = collect_rewrite_context(
+            &folder,
+            &doc,
+            &lock,
+            &stand,
+            "Cut from <clip:0-48> into <clip:48-96> and repeat <clip:0-48>",
+            false,
+        );
+        assert_eq!(span_mentions.len(), 2);
+        assert_eq!(span_mentions[0].key, "clip:0-48");
+        assert_eq!(span_mentions[1].key, "clip:48-96");
+    }
+}

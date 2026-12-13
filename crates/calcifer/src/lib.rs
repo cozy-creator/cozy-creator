@@ -50,6 +50,7 @@ mod project;
 mod rentals;
 mod reports;
 mod responses;
+mod rewrite;
 mod runs;
 pub mod serve;
 mod slow;
@@ -60,6 +61,7 @@ mod store;
 mod toolbox;
 mod took;
 mod update;
+mod vlm;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},

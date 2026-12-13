@@ -42,6 +42,7 @@ pub(crate) use binder::Inline;
 mod tools;
 mod unseen;
 mod values;
+mod vlm_routes;
 mod walker;
 mod written;
 pub(crate) mod vault;
@@ -269,6 +270,8 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets", post(assets::create))
         .route("/v1/projects/{id}/copies", post(assets::copy))
         .route("/v1/projects/{id}/assets/{name}", get(assets::read).patch(assets::patch).delete(assets::delete))
+        .route("/v1/projects/{id}/assets/{name}/caption", post(vlm_routes::caption_asset))
+        .route("/v1/projects/{id}/rewrite", post(vlm_routes::rewrite_prompt))
         .route("/v1/projects/{id}/read", post(assets::read_many))
         .route("/v1/projects/{id}/assets/{name}/versions", post(assets::join))
         .route("/v1/projects/{id}/assets/{name}/versions/{number}", delete(assets::discard).patch(assets::patch_version))

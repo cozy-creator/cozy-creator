@@ -102,15 +102,14 @@ struct Named {
     /// Its file's hash, or `cut:<n>` for a range.
     file: String,
     files: Files,
-    /// What its version's file says of itself (`orbit`).
+    /// Cached asset visual description (from VLM auto-captioning or manual edit, #4408 Phase 3).
+    description: String,
+    /// What its version's file says of itself (`orbit`), sent beside its description.
     metadata: Map<String, Value>,
     made_by: String,
     own: bool,
     asset_type: Option<String>,
 }
-
-/// A box's description, as every reader gets it: descriptions are off for now (cl-900, tools §9). What's stored stays in project.db.
-pub(super) const OFF: &str = "";
 
 struct Binder<'a> {
     call: &'a Call<'a>,
@@ -670,11 +669,14 @@ impl Binder<'_> {
                         None => {
                             let idx = references.len();
                             keys.insert(foreseen_key.clone(), idx);
+                            let description = self
+                                .box_of(&mention)
+                                .map_or("", |j| self.call.doc.assets[j].description.as_str());
                             let mut reference = json!({
                                 "key": foreseen_key,
                                 "type": kind,
                                 "file": "",
-                                "description": OFF,
+                                "description": description,
                                 "role": role,
                             });
                             if let Some(asset_type) = self.box_of(&mention).and_then(|j| self.call.doc.assets[j].asset_type.as_ref()) {
@@ -732,7 +734,7 @@ impl Binder<'_> {
                         "key": named.key,
                         "type": named.kind,
                         "file": file,
-                        "description": OFF,
+                        "description": named.description,
                         "role": role,
                     });
                     if let Some(asset_type) = &named.asset_type {
@@ -860,7 +862,7 @@ impl Binder<'_> {
         let made_by = version.and_then(|version| version.tool.clone()).unwrap_or_default();
         let metadata = version.map(|version| version.metadata_of(&file)).unwrap_or_default();
         let asset_type = asset.asset_type.clone();
-        Some(Some(Named { key: mention.spelled(&asset.name), kind, file, files, metadata, made_by, own: Some(j) == self.call.own, asset_type }))
+        Some(Some(Named { key: mention.spelled(&asset.name), kind, file, files, description: asset.description.clone(), metadata, made_by, own: Some(j) == self.call.own, asset_type }))
     }
 
     /// The run's own reference `mention` names, whole: no version, part or range of it.
@@ -870,7 +872,7 @@ impl Binder<'_> {
         }
         let own = self.call.inline.iter().find(|inline| name_key(&inline.name) == name_key(mention.name))?;
         let files = Files::from([(own.kind.clone(), own.file.clone())]);
-        Some(Named { key: own.name.clone(), kind: own.kind.clone(), file: own.file.clone(), files, metadata: Map::new(), made_by: String::new(), own: false, asset_type: None })
+        Some(Named { key: own.name.clone(), kind: own.kind.clone(), file: own.file.clone(), files, description: String::new(), metadata: Map::new(), made_by: String::new(), own: false, asset_type: None })
     }
 
     /// Frames `from` to `to` of a video, to be cut: past its end, to its end.
@@ -991,8 +993,8 @@ impl Binder<'_> {
                     [file] if kind != "file" && file.media().is_some_and(|media| media != kind) => {
                         self.warn(format!("{}'s {at} takes {}, but {text} is {}, so Cozy left it empty.", self.call.name, a(kind), a(file.media().unwrap_or_default())));
                     }
-                    [file] => found.push(Named { key: String::new(), kind: file.media().unwrap_or(kind).to_owned(), file: file.sha256.clone(), files: Files::new(), metadata: Map::new(), made_by: String::new(), own: false, asset_type: None }),
-                    _ => found.push(Named { key: String::new(), kind: kind.to_owned(), file: text.to_owned(), files: Files::new(), metadata: Map::new(), made_by: String::new(), own: false, asset_type: None }),
+                    [file] => found.push(Named { key: String::new(), kind: file.media().unwrap_or(kind).to_owned(), file: file.sha256.clone(), files: Files::new(), description: String::new(), metadata: Map::new(), made_by: String::new(), own: false, asset_type: None }),
+                    _ => found.push(Named { key: String::new(), kind: kind.to_owned(), file: text.to_owned(), files: Files::new(), description: String::new(), metadata: Map::new(), made_by: String::new(), own: false, asset_type: None }),
                 }
                 continue;
             }
@@ -1007,7 +1009,17 @@ impl Binder<'_> {
                     continue;
                 }
                 match self.named(&mention).flatten() {
-                    None if self.foreseen => found.push(Named { key: inner.to_owned(), kind: held, file: String::new(), files: Files::new(), metadata: Map::new(), made_by: String::new(), own: false, asset_type: None }),
+                    None if self.foreseen => found.push(Named {
+                        key: inner.to_owned(),
+                        kind: held,
+                        file: String::new(),
+                        files: Files::new(),
+                        description: self.box_of(&mention).map(|j| self.call.doc.assets[j].description.clone()).unwrap_or_default(),
+                        metadata: Map::new(),
+                        made_by: String::new(),
+                        own: false,
+                        asset_type: self.box_of(&mention).and_then(|j| self.call.doc.assets[j].asset_type.clone()),
+                    }),
                     None => self.warn(format!("{}'s {at}: <{inner}> has no file on this computer, so Cozy left it empty.", self.call.name)),
                     Some(named) if kind != "file" && named.kind != kind => {
                         let why = self.unusable(&[kind], &named.kind).unwrap_or_default();
@@ -1024,9 +1036,9 @@ impl Binder<'_> {
         Ok(found)
     }
 
-    /// A file, and the extras its struct names: what its version holds by that name, when this package made it.
+    /// A file with its description, and the extras its struct names: what its version holds by that name, when this package made it.
     fn media(&self, named: &Named, extras: &Struct) -> Value {
-        let mut out = Map::from_iter([("type".to_owned(), json!(named.kind)), ("file".to_owned(), json!(named.file)), ("description".to_owned(), json!(OFF))]);
+        let mut out = Map::from_iter([("type".to_owned(), json!(named.kind)), ("file".to_owned(), json!(named.file)), ("description".to_owned(), json!(named.description))]);
         if !named.metadata.is_empty() {
             out.insert("metadata".to_owned(), Value::Object(named.metadata.clone()));
         }
@@ -1363,6 +1375,7 @@ mod tests {
             kind: "video".into(),
             file: sha,
             files: Files::new(),
+            description: String::new(),
             metadata: meta,
             made_by: String::new(),
             own: false,
@@ -1995,5 +2008,111 @@ mod tests {
         assert_eq!(beat_refs[0]["key"], json!("hero"));
         assert_eq!(beat_refs[0]["role"], json!("edit"));
         assert_eq!(beat_refs[0]["file"], json!(hero_orig));
+    }
+
+    #[test]
+    fn asset_description_forwarded_in_prompt_references_and_media_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let hero_sha = format!("sha256:{}", "a".repeat(64));
+        let plain_sha = format!("sha256:{}", "b".repeat(64));
+        let mut lock = Lock::default();
+        for (name, sha) in [("hero", &hero_sha), ("plain", &plain_sha)] {
+            lock.files.insert(
+                sha.clone(),
+                folder::File {
+                    sha256: sha.clone(),
+                    path: format!("files/{}.png", sha.trim_start_matches("sha256:")),
+                    here: true,
+                    ..Default::default()
+                },
+            );
+            lock.asset_mut(name, "image").versions.push(folder::Version {
+                number: 1,
+                files: Files::from([("image".to_owned(), sha.clone())]),
+                ..Default::default()
+            });
+        }
+        let mut written = Written::default();
+        written.boxes.push(Boxed {
+            id: "hero-id".into(),
+            name: "hero".into(),
+            fields: vec![
+                ("node_kind".into(), json!("image")),
+                ("asset_type".into(), json!("character")),
+                ("description".into(), json!("Tall red-haired ranger in a waxed canvas coat.")),
+            ],
+            at: None,
+        });
+        written.boxes.push(Boxed {
+            id: "plain-id".into(),
+            name: "plain".into(),
+            fields: vec![("node_kind".into(), json!("image"))],
+            at: None,
+        });
+        written.boxes.push(Boxed {
+            id: "future-id".into(),
+            name: "future".into(),
+            fields: vec![
+                ("node_kind".into(), json!("image")),
+                ("description".into(), json!("A glowing brass lantern.")),
+            ],
+            at: None,
+        });
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let stand = doc.stand(&lock);
+        let callable: Callable = serde_json::from_value(json!({
+            "name": "minimax-h3/generate",
+            "request": {
+                "fields": [
+                    {"name": "summary", "type": {"prompt": ["image"]}, "wire": "required"},
+                    {"name": "first_frame", "type": {"media": "image"}, "wire": "optional"}
+                ]
+            }
+        }))
+        .unwrap();
+        let gone = BTreeSet::new();
+        let fields: Map<String, Value> = serde_json::from_value(json!({
+            "summary": "<hero> stands beside <plain>",
+            "first_frame": "<hero>"
+        }))
+        .unwrap();
+        let call = Call {
+            name: "shot",
+            tool: "minimax-h3/generate",
+            package: "minimax-h3",
+            title: "MiniMax-H3",
+            callable: &callable,
+            fields: &fields,
+            reserved: &[],
+            doc: &doc,
+            own: None,
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            prefer_cleaned: false,
+        };
+        let bound = bind(&call).unwrap();
+        let refs = bound.payload["summary"]["references"].as_array().unwrap();
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0]["key"], json!("hero"));
+        assert_eq!(refs[0]["description"], json!("Tall red-haired ranger in a waxed canvas coat."));
+        assert_eq!(refs[1]["key"], json!("plain"));
+        assert_eq!(refs[1]["description"], json!(""));
+        assert_eq!(
+            bound.payload["first_frame"]["description"],
+            json!("Tall red-haired ranger in a waxed canvas coat.")
+        );
+
+        let fields_foreseen: Map<String, Value> = serde_json::from_value(json!({
+            "summary": "<future> lights the pier"
+        }))
+        .unwrap();
+        let call_foreseen = Call { fields: &fields_foreseen, ..call };
+        let payload_foreseen = foreseen(&call_foreseen);
+        let refs_foreseen = payload_foreseen["summary"]["references"].as_array().unwrap();
+        assert_eq!(refs_foreseen[0]["key"], json!("future"));
+        assert_eq!(refs_foreseen[0]["description"], json!("A glowing brass lantern."));
     }
 }
