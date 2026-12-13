@@ -37,7 +37,7 @@ use crate::allocator::{
 use crate::allocator::VarenaBackend;
 #[cfg(any(feature = "llama", test))]
 use crate::engine::{
-    encode_hidden_states_safetensors, write_hidden_states_to_spool, GenerationOutput,
+    encode_hidden_states_safetensors, write_encoded_hidden_states_to_spool, GenerationOutput,
     HiddenStateOutput,
 };
 use crate::engine::{
@@ -284,6 +284,15 @@ impl HiddenStateRequest {
                     .ok_or_else(|| "max_layer must be a positive integer".to_owned())?,
             ),
         };
+        let max_length = match obj.get("max_length").filter(|v| !v.is_null()) {
+            None => None,
+            Some(mv) => Some(
+                mv.as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| "max_length must be a positive integer".to_owned())?,
+            ),
+        };
         let right_pad = match obj.get("pad_multiple").filter(|v| !v.is_null()) {
             None => None,
             Some(v) => {
@@ -292,14 +301,7 @@ impl HiddenStateRequest {
                     .and_then(|n| usize::try_from(n).ok())
                     .filter(|&n| n > 0)
                     .ok_or_else(|| "pad_multiple must be a positive integer".to_owned())?;
-                let max_length = match obj.get("max_length").filter(|v| !v.is_null()) {
-                    None => 4096usize,
-                    Some(mv) => mv
-                        .as_u64()
-                        .and_then(|n| usize::try_from(n).ok())
-                        .filter(|&n| n > 0)
-                        .ok_or_else(|| "max_length must be a positive integer".to_owned())?,
-                };
+                let rp_max_length = max_length.unwrap_or(4096usize);
                 let pad_position_id = match obj.get("pad_position_id").filter(|v| !v.is_null()) {
                     None => 1i32,
                     Some(pv) => pv
@@ -317,7 +319,7 @@ impl HiddenStateRequest {
                 };
                 Some(RightPadConfig {
                     pad_multiple,
-                    max_length,
+                    max_length: rp_max_length,
                     pad_position_id,
                     pad_token_id,
                 })
@@ -405,6 +407,7 @@ impl HiddenStateRequest {
             output_filename,
             max_layer,
             right_pad,
+            max_length,
             position_ids,
             drop_idx,
             return_image_pad_mask,
@@ -3371,10 +3374,11 @@ impl ExecutorServer {
             }
         };
 
-        // Check `invoke.max_output_bytes` BEFORE writing any artifact bytes to disk.
-        let encoded_len = match spec.format {
+        // Encode once (or borrow raw `.bin` bytes), check `invoke.max_output_bytes` BEFORE writing
+        // any artifact bytes to disk, and write the already-encoded bytes directly to spool.
+        let encoded_bytes: std::borrow::Cow<'_, [u8]> = match spec.format {
             HiddenStateSpoolFormat::Safetensors => match encode_hidden_states_safetensors(output) {
-                Ok(b) => b.len() as u64,
+                Ok(b) => std::borrow::Cow::Owned(b),
                 Err(err) => {
                     return Ok(invoke_failure(
                         &invoke.request_id,
@@ -3386,7 +3390,7 @@ impl ExecutorServer {
                 }
             },
             HiddenStateSpoolFormat::Bin => match output.bytes() {
-                Some(b) => b.len() as u64,
+                Some(b) => std::borrow::Cow::Borrowed(b),
                 None => {
                     return Ok(invoke_failure(
                         &invoke.request_id,
@@ -3398,6 +3402,7 @@ impl ExecutorServer {
                 }
             },
         };
+        let encoded_len = encoded_bytes.len() as u64;
         if invoke.max_output_bytes > 0 && encoded_len > invoke.max_output_bytes {
             return Ok(invoke_failure(
                 &invoke.request_id,
@@ -3420,11 +3425,11 @@ impl ExecutorServer {
             HiddenStateSpoolFormat::Bin => "application/octet-stream",
         };
 
-        let receipt = match write_hidden_states_to_spool(
+        let receipt = match write_encoded_hidden_states_to_spool(
             &invoke.spool,
             &spool_filename,
             spec.format,
-            output,
+            &encoded_bytes,
         ) {
             Ok(r) => r,
             Err(err) => {
@@ -7365,5 +7370,99 @@ mod tests {
                 .load(Ordering::Acquire),
             "multimodal invoke carrying images must lazily attach mmproj"
         );
+    }
+
+    #[test]
+    fn hidden_state_request_preserves_max_length_without_pad_multiple() {
+        // Ideogram 4.6 sends `max_length: 2048` with `pad_multiple` omitted.
+        let req = HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "<|im_start|>user\na giant brass teapot<|im_end|>\n<|im_start|>assistant\n",
+            "layers": [0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 35],
+            "packing": "gemma_interleaved",
+            "max_length": 2048
+        }))
+        .expect("ideogram payload with standalone max_length must parse");
+        assert!(req.spec.right_pad.is_none());
+        assert_eq!(req.spec.max_length, Some(2048));
+        assert_eq!(req.spec.effective_max_length(), Some(2048));
+
+        // When `pad_multiple` is present alongside `max_length`, both fields match.
+        let padded = HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "hello",
+            "pad_multiple": 80,
+            "max_length": 1024
+        }))
+        .expect("padded payload with max_length");
+        assert_eq!(padded.spec.max_length, Some(1024));
+        assert_eq!(padded.spec.right_pad.unwrap().max_length, 1024);
+
+        // `max_length: 0` must be refused even when `pad_multiple` is omitted.
+        let err = HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "hello",
+            "max_length": 0
+        }))
+        .unwrap_err();
+        assert!(err.contains("max_length"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn finish_hidden_state_reply_single_safetensors_encode_matches_direct_encode() {
+        use crate::engine::{HiddenStateData, HiddenStateStats};
+        use crate::vision::TOKEN_TAG_TEXT;
+
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool");
+        fs::create_dir_all(&spool).unwrap();
+
+        let bridge = AllocatorBridge::new(Arc::new(AccountingBackend::new()), None);
+        let server = ExecutorServer::new(dir.path().to_path_buf(), bridge);
+        let invoke: Invoke = serde_json::from_value(json!({
+            "request_id": "req-single-encode",
+            "construction": "qwen3-vl",
+            "entrypoint": "encode_hidden_states",
+            "spool": spool,
+            "max_output_bytes": 1024 * 1024
+        }))
+        .expect("deserialize Invoke");
+        let spec = HiddenStateSpec {
+            targets: vec![HiddenStateTarget::LayerOut(0), HiddenStateTarget::LayerOut(3)],
+            dtype: HiddenStateDtype::Bf16,
+            format: HiddenStateSpoolFormat::Safetensors,
+            ..HiddenStateSpec::default()
+        };
+        let output = HiddenStateOutput {
+            shape: [2, 4],
+            dtype: HiddenStateDtype::Bf16,
+            token_tags: vec![TOKEN_TAG_TEXT, TOKEN_TAG_TEXT],
+            attention_mask: None,
+            image_pad_mask: None,
+            captured_layers: vec!["l_out-0".into(), "l_out-3".into()],
+            data: HiddenStateData::Bytes((1u8..=16).collect()),
+            stats: HiddenStateStats::default(),
+        };
+
+        let expected_bytes = encode_hidden_states_safetensors(&output).expect("direct encode");
+        let expected_digest = format!(
+            "sha256:{}",
+            tensorfs::sha256::hex_digest(&expected_bytes)
+        );
+
+        let reply = server
+            .finish_hidden_state_reply(&invoke, 0, &spec, &output)
+            .expect("finish_hidden_state_reply");
+        assert_eq!(reply["ok"], true, "reply={reply}");
+
+        let doc: Value = serde_json::from_slice(
+            &fs::read(spool.join(RESULT_DOCUMENT)).expect("read result document"),
+        )
+        .expect("parse result document");
+        assert_eq!(doc["artifact"]["digest"], expected_digest);
+        assert_eq!(doc["artifact"]["length"], expected_bytes.len() as u64);
+
+        let written_path = spool.join(doc["artifact"]["filename"].as_str().unwrap());
+        assert_eq!(fs::read(written_path).unwrap(), expected_bytes);
     }
 }

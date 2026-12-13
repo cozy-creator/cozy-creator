@@ -1183,10 +1183,9 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
     }
 
     // Register the active engine (including freshly built cold runners) so `LlmClientCheckout::drop`
-    // counts its live DiT + VAE VRAM when checking post-TE co-residency on 32 GB GPUs.
-    if let Some(cache) = llm_cache {
-        cache.register_incoming_engine(Arc::clone(warm.pipeline.engine()));
-    }
+    // and `ensure_vram_for_llm_load` count its live DiT + VAE VRAM while held out of `warm_cache`.
+    let _incoming_engine_guard = llm_cache
+        .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(warm.pipeline.engine())));
 
     let res = execute_p_h3_image_with_components(
         request_id,

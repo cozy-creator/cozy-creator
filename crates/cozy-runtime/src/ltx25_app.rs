@@ -1013,6 +1013,11 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
         }
     };
 
+    // Register the active engine while held out of `warm_cache` so `ensure_vram_for_llm_load` and
+    // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
+    let _incoming_engine_guard = llm_cache
+        .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(warm.pipeline.engine())));
+
     let res = execute_ltx25_with_components(
         request_id,
         req,

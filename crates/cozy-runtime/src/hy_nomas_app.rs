@@ -783,6 +783,11 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
         let _ = warm.pipeline.rollback_last_turn(&mut session)?;
     }
 
+    // Register the active engine while held out of `warm_cache` so `ensure_vram_for_llm_load` and
+    // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
+    let _incoming_engine_guard =
+        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
+
     let turn_idx = session.committed_turns();
     let text_hs = resolve_hy_nomas_hidden_states_cached(
         llm_cfg,

@@ -988,6 +988,11 @@ pub(crate) fn run_fibo2_real_gpu_pipeline<W: Write + Send>(
         }
     };
 
+    // Register the active engine while held out of `warm_cache` so `ensure_vram_for_llm_load` and
+    // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
+    let _incoming_engine_guard =
+        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
+
     let res = execute_fibo2_with_pipeline(
         request_id,
         &mut warm.pipeline,

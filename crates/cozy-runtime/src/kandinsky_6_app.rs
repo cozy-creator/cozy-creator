@@ -936,6 +936,11 @@ pub(crate) fn run_kandinsky6_real_gpu_pipeline<W: Write + Send>(
         }
     };
 
+    // Register the active engine while held out of `warm_cache` so `ensure_vram_for_llm_load` and
+    // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
+    let _incoming_engine_guard =
+        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
+
     let res = execute_kandinsky6_with_runner(
         request_id,
         req,

@@ -3170,6 +3170,12 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
         None
     };
 
+    // Register the active engine (including freshly built cold runners) while held out of
+    // `warm_cache` so `ensure_vram_for_llm_load` and `LlmClientCheckout::drop` account for its
+    // live VRAM across `cozy-llama` calls.
+    let _incoming_engine_guard =
+        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
+
     let res = execute_minimax_h3_with_components_inner(
         request_id,
         req,
@@ -5822,6 +5828,9 @@ pub(crate) fn run_minimax_h3_upscale_gpu_pipeline_cached<W: Write + Send>(
         Some(ck) => Some(load_audio_vae_from_checkpoint(ck, &audio_ctx)?),
         None => None,
     };
+
+    let _incoming_engine_guard =
+        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&engine)));
 
     execute_minimax_h3_upscale_with_components(
         request_id,

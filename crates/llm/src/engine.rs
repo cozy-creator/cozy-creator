@@ -32,7 +32,7 @@ pub struct EngineConfig {
     pub n_gpu_layers: i32,
     /// Primary GPU ordinal (`llama_model_params::main_gpu`).
     pub main_gpu: i32,
-    /// CPU thread count (`0` = keep libllama default).
+    /// CPU thread count (`0` = auto-resolve via [`resolved_cpu_threads`], clamped to `1..=32`).
     pub n_threads: i32,
     /// Flash Attention policy (`Auto`, `Disabled`, `Enabled`).
     #[serde(skip)]
@@ -71,6 +71,23 @@ impl Default for EngineConfig {
             skip_lm_head: false,
         }
     }
+}
+
+/// Resolve the effective CPU thread count for `llama_context_params` (`n_threads` and
+/// `n_threads_batch`) and `mtmd_context_params`.
+///
+/// When `configured <= 0` (the default `EngineConfig::n_threads = 0`), instead of leaving
+/// `llama.cpp`'s hardcoded 4-thread fallback (which turns partial CPU layer offload on a
+/// multi-core server into a multi-minute stall), select `available_parallelism().clamp(1, 32)`
+/// (falling back to `8` if parallelism cannot be queried). Explicit positive thread counts are
+/// honored verbatim.
+pub fn resolved_cpu_threads(configured: i32) -> i32 {
+    if configured > 0 {
+        return configured;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 32) as i32)
+        .unwrap_or(8)
 }
 
 /// Default compute scratch + cuBLAS + CUDA graph reserve subtracted from available GPU VRAM
@@ -1188,13 +1205,21 @@ pub fn plan_text_hidden_state_batch(
             "prompt tokenized to 0 tokens".into(),
         ));
     }
+    if let Some(max_len) = spec.max_length
+        && max_len == 0
+    {
+        return Err(EngineError::HiddenState(
+            "max_length must be >= 1".into(),
+        ));
+    }
     let plan = if let Some(rp) = spec.right_pad {
         rp.validate()?;
-        let real_len = tokens.len().min(rp.max_length);
+        let max_len = spec.effective_max_length().unwrap_or(rp.max_length);
+        let real_len = tokens.len().min(max_len);
         let padded_len = real_len
             .div_ceil(rp.pad_multiple)
             .saturating_mul(rp.pad_multiple)
-            .min(rp.max_length);
+            .min(max_len);
         let pad_count = padded_len - real_len;
         let mut attn_mask = Vec::with_capacity(padded_len);
         attn_mask.extend(std::iter::repeat_n(1u8, real_len));
@@ -1214,15 +1239,23 @@ pub fn plan_text_hidden_state_batch(
                 tokens.len()
             )));
         }
-        let n = tokens.len();
+        let n = spec
+            .max_length
+            .map_or(tokens.len(), |max_len| tokens.len().min(max_len));
         TextHiddenStateBatchPlan {
-            decode_tokens: tokens,
-            position_ids: Some(custom_pos.clone()),
+            decode_tokens: tokens[..n].to_vec(),
+            position_ids: Some(custom_pos[..n].to_vec()),
             attention_mask: None,
             real_len: n,
             padded_len: n,
         }
     } else {
+        let mut tokens = tokens;
+        if let Some(max_len) = spec.max_length
+            && tokens.len() > max_len
+        {
+            tokens.truncate(max_len);
+        }
         let n = tokens.len();
         TextHiddenStateBatchPlan {
             decode_tokens: tokens,
@@ -1599,6 +1632,11 @@ pub struct HiddenStateSpec {
     /// `pad_multiple = 80`, `max_length = 4096`, `pad_position_id = 1`).
     #[serde(default)]
     pub right_pad: Option<RightPadConfig>,
+    /// Optional maximum text token length cap applied even when `right_pad` is `None`
+    /// (truncating tokenized prompts longer than `max_length` before prefill and `n_ctx` growth,
+    /// e.g. `ideogram-4-6` `max_length = 2048`).
+    #[serde(default)]
+    pub max_length: Option<usize>,
     /// Optional explicit per-token `position_ids` override (mutually exclusive with `right_pad`).
     #[serde(default)]
     pub position_ids: Option<Vec<i32>>,
@@ -1631,6 +1669,7 @@ impl Default for HiddenStateSpec {
             output_filename: None,
             max_layer: None,
             right_pad: None,
+            max_length: None,
             position_ids: None,
             drop_idx: 0,
             return_image_pad_mask: false,
@@ -1667,10 +1706,27 @@ impl HiddenStateSpec {
         (max_needed > 0).then_some(max_needed)
     }
 
+    /// Effective maximum text sequence length cap from `right_pad` and/or standalone `max_length`.
+    pub fn effective_max_length(&self) -> Option<usize> {
+        match (self.right_pad.map(|rp| rp.max_length), self.max_length) {
+            (Some(rp_max), Some(ml)) => Some(rp_max.min(ml)),
+            (Some(rp_max), None) => Some(rp_max),
+            (None, Some(ml)) => Some(ml),
+            (None, None) => None,
+        }
+    }
+
     /// Validate all fields of this hidden-state specification eagerly (zero GPU work).
     pub fn validate(&self) -> Result<(), EngineError> {
         self.resolved_filename()?;
         let _ = HiddenStateCaptureState::new(&self.targets)?;
+        if let Some(max_len) = self.max_length
+            && max_len == 0
+        {
+            return Err(EngineError::HiddenState(
+                "max_length must be >= 1".into(),
+            ));
+        }
         if let Some(cap) = self.max_layer {
             if cap == 0 {
                 return Err(EngineError::HiddenState(
@@ -2839,6 +2895,26 @@ pub fn resolve_safe_spool_path(spool: &Path, filename: &str) -> Result<PathBuf, 
     Ok(target)
 }
 
+/// Write pre-encoded hidden-state artifact bytes to `<spool>/<filename>`, validating against
+/// path traversal and symlink redirection, and return its digest receipt.
+pub fn write_encoded_hidden_states_to_spool(
+    spool: &Path,
+    filename: &str,
+    format: HiddenStateSpoolFormat,
+    bytes: &[u8],
+) -> Result<SpoolWriteReceipt, EngineError> {
+    let target = resolve_safe_spool_path(spool, filename)?;
+    write_file_no_symlink(&target, bytes)?;
+    let digest = format!("sha256:{}", hex_digest(bytes));
+    Ok(SpoolWriteReceipt {
+        path: target,
+        filename: filename.to_owned(),
+        format,
+        digest,
+        length: bytes.len() as u64,
+    })
+}
+
 /// Write a [`HiddenStateOutput`] to `<spool>/<filename>` in `.safetensors` or raw `.bin` format,
 /// validating against path traversal and symlink redirection, and return its digest receipt.
 pub fn write_hidden_states_to_spool(
@@ -2847,28 +2923,20 @@ pub fn write_hidden_states_to_spool(
     format: HiddenStateSpoolFormat,
     output: &HiddenStateOutput,
 ) -> Result<SpoolWriteReceipt, EngineError> {
-    let target = resolve_safe_spool_path(spool, filename)?;
-    let bytes = match format {
-        HiddenStateSpoolFormat::Safetensors => encode_hidden_states_safetensors(output)?,
-        HiddenStateSpoolFormat::Bin => output
-            .bytes()
-            .ok_or_else(|| {
+    match format {
+        HiddenStateSpoolFormat::Safetensors => {
+            let bytes = encode_hidden_states_safetensors(output)?;
+            write_encoded_hidden_states_to_spool(spool, filename, format, &bytes)
+        }
+        HiddenStateSpoolFormat::Bin => {
+            let bytes = output.bytes().ok_or_else(|| {
                 EngineError::HiddenState(
                     "hidden_states output has no in-memory bytes to write".into(),
                 )
-            })?
-            .to_vec(),
-    };
-
-    write_file_no_symlink(&target, &bytes)?;
-    let digest = format!("sha256:{}", hex_digest(&bytes));
-    Ok(SpoolWriteReceipt {
-        path: target,
-        filename: filename.to_owned(),
-        format,
-        digest,
-        length: bytes.len() as u64,
-    })
+            })?;
+            write_encoded_hidden_states_to_spool(spool, filename, format, bytes)
+        }
+    }
 }
 
 pub(crate) fn write_file_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), EngineError> {
@@ -3323,8 +3391,11 @@ pub mod live {
                 );
             }
 
-            if config.n_gpu_layers < 0 && budget.planned_ngl >= 0 {
-                tracing::info!(
+            if config.n_gpu_layers < 0
+                && budget.planned_ngl >= 0
+                && (budget.planned_ngl as usize) < budget.n_layers
+            {
+                tracing::warn!(
                     device = config.main_gpu,
                     total_weight_mib = plan.total_weight_bytes() / (1024 * 1024),
                     ple_cpu_mib = budget.ple_cpu_bytes / (1024 * 1024),
@@ -3332,6 +3403,7 @@ pub mod live {
                     mmproj_mib = budget.mmproj_vram_bytes / (1024 * 1024),
                     n_layers = budget.n_layers,
                     planned_n_gpu_layers = budget.planned_ngl,
+                    n_threads = super::resolved_cpu_threads(config.n_threads),
                     "budgeted partial GPU layer offload for model exceeding GPU VRAM"
                 );
             }
@@ -3491,14 +3563,18 @@ pub mod live {
                 super::initial_available_vram_bytes(allocator.as_deref(), config.main_gpu);
             let budget = GpuLayerBudget::from_plan(plan, config, initial_avail_vram);
 
-            if config.n_gpu_layers < 0 && budget.planned_ngl >= 0 {
-                tracing::info!(
+            if config.n_gpu_layers < 0
+                && budget.planned_ngl >= 0
+                && (budget.planned_ngl as usize) < budget.n_layers
+            {
+                tracing::warn!(
                     device = config.main_gpu,
                     total_weight_mib = plan.total_weight_bytes() / (1024 * 1024),
                     avail_vram_mib = initial_avail_vram.unwrap_or(0) / (1024 * 1024),
                     mmproj_mib = budget.mmproj_vram_bytes / (1024 * 1024),
                     n_layers = budget.n_layers,
                     planned_n_gpu_layers = budget.planned_ngl,
+                    n_threads = super::resolved_cpu_threads(config.n_threads),
                     "budgeted partial GPU layer offload for pinned-RAM model exceeding GPU VRAM"
                 );
             }
@@ -3658,8 +3734,11 @@ pub mod live {
                 super::initial_available_vram_bytes(allocator.as_deref(), config.main_gpu);
             let budget = GpuLayerBudget::from_plan(plan, config, initial_avail_vram);
 
-            if config.n_gpu_layers < 0 && budget.planned_ngl >= 0 {
-                tracing::info!(
+            if config.n_gpu_layers < 0
+                && budget.planned_ngl >= 0
+                && (budget.planned_ngl as usize) < budget.n_layers
+            {
+                tracing::warn!(
                     device = config.main_gpu,
                     path = %path.display(),
                     total_weight_mib = plan.total_weight_bytes() / (1024 * 1024),
@@ -3667,6 +3746,7 @@ pub mod live {
                     mmproj_mib = budget.mmproj_vram_bytes / (1024 * 1024),
                     n_layers = budget.n_layers,
                     planned_n_gpu_layers = budget.planned_ngl,
+                    n_threads = super::resolved_cpu_threads(config.n_threads),
                     "budgeted partial GPU layer offload for cached GGUF model exceeding GPU VRAM"
                 );
             }
@@ -3897,6 +3977,20 @@ pub mod live {
             let model_size_bytes = unsafe { ffi::llama_model_size(model) };
             let model_desc = read_model_desc(model);
 
+            let effective_n_threads = super::resolved_cpu_threads(config.n_threads);
+            if config.n_gpu_layers >= 0 && (config.n_gpu_layers as usize) < n_layer {
+                let cpu_layers = n_layer - config.n_gpu_layers as usize;
+                tracing::warn!(
+                    device = config.main_gpu,
+                    model = %model_desc,
+                    n_gpu_layers = config.n_gpu_layers,
+                    total_layers = n_layer,
+                    cpu_layers,
+                    n_threads = effective_n_threads,
+                    "partial CPU layer offload active in cozy-llama; CPU-resident transformer layers will run on host threads"
+                );
+            }
+
             let mut engine = Self {
                 ctx,
                 model,
@@ -3914,7 +4008,7 @@ pub mod live {
                 model_size_bytes,
                 model_desc,
                 device: config.main_gpu,
-                n_threads: config.n_threads,
+                n_threads: effective_n_threads,
                 use_gpu: config.n_gpu_layers != 0,
                 offload_kqv: cparams.offload_kqv,
                 flash_attn: config.flash_attn,
@@ -4022,10 +4116,9 @@ pub mod live {
                 params.flash_attn_type = self.flash_attn.to_raw();
                 params.offload_kqv = offload_kqv;
                 params.no_perf = true;
-                if self.n_threads > 0 {
-                    params.n_threads = self.n_threads;
-                    params.n_threads_batch = self.n_threads;
-                }
+                let threads = super::resolved_cpu_threads(self.n_threads);
+                params.n_threads = threads;
+                params.n_threads_batch = threads;
                 if !capture_ptr.is_null() {
                     params.cb_eval = Some(hidden_state_eval_callback);
                     params.cb_eval_user_data = capture_ptr;
@@ -4905,9 +4998,8 @@ pub mod live {
                             self.fallback_empty_hidden_state_tokens(&mut raw_tokens);
                         }
                         let required = spec
-                            .right_pad
-                            .as_ref()
-                            .map_or(raw_tokens.len(), |rp| raw_tokens.len().min(rp.max_length));
+                            .effective_max_length()
+                            .map_or(raw_tokens.len(), |max_len| raw_tokens.len().min(max_len));
                         self.ensure_n_ctx(required, spec.n_ctx)?;
                         PreparedHsInput::Text { raw_tokens }
                     }
@@ -4918,9 +5010,8 @@ pub mod live {
                         self.fallback_empty_hidden_state_tokens(&mut raw_tokens);
                     }
                     let required = spec
-                        .right_pad
-                        .as_ref()
-                        .map_or(raw_tokens.len(), |rp| raw_tokens.len().min(rp.max_length));
+                        .effective_max_length()
+                        .map_or(raw_tokens.len(), |max_len| raw_tokens.len().min(max_len));
                     self.ensure_n_ctx(required, spec.n_ctx)?;
                     PreparedHsInput::Text { raw_tokens }
                 };
@@ -4981,7 +5072,16 @@ pub mod live {
                         (total_tokens, total_tokens, token_tags, None, imask, true)
                     }
                     PreparedHsInput::Text { raw_tokens } => {
+                        let raw_len = raw_tokens.len();
                         let plan = self.prepare_text_hidden_state_batch(raw_tokens, spec)?;
+                        if raw_len > plan.real_len {
+                            tracing::info!(
+                                raw_tokens = raw_len,
+                                truncated_tokens = plan.real_len,
+                                max_length = ?spec.effective_max_length(),
+                                "truncated hidden-state prompt tokens to max_length"
+                            );
+                        }
                         let mut tokens = plan.decode_tokens;
                         let n_tokens = plan.real_len;
                         let padded_len = plan.padded_len;
@@ -5224,10 +5324,9 @@ pub mod live {
         params.flash_attn_type = config.flash_attn.to_raw();
         params.offload_kqv = config.n_gpu_layers != 0;
         params.no_perf = true;
-        if config.n_threads > 0 {
-            params.n_threads = config.n_threads;
-            params.n_threads_batch = config.n_threads;
-        }
+        let threads = super::resolved_cpu_threads(config.n_threads);
+        params.n_threads = threads;
+        params.n_threads_batch = threads;
         params
     }
 
@@ -7076,5 +7175,96 @@ mod tests {
         // Healthy VRAM headroom (>= mmproj + 1 GiB): initialize on GPU!
         assert!(should_init_mmproj_on_gpu(true, mmproj_vram, Some(needed_with_safety)));
         assert!(should_init_mmproj_on_gpu(true, mmproj_vram, Some(5 * gib)));
+    }
+
+    #[test]
+    fn resolved_cpu_threads_auto_bounds_and_honors_explicit_values() {
+        let auto = resolved_cpu_threads(0);
+        assert!(
+            (1..=32).contains(&auto),
+            "resolved_cpu_threads(0) must be clamped in 1..=32, got {auto}"
+        );
+        assert_eq!(resolved_cpu_threads(-1), auto);
+        assert_eq!(resolved_cpu_threads(1), 1);
+        assert_eq!(resolved_cpu_threads(12), 12);
+        assert_eq!(resolved_cpu_threads(64), 64);
+    }
+
+    #[test]
+    fn plan_text_hidden_state_batch_enforces_max_length_without_right_pad() {
+        let spec = HiddenStateSpec {
+            targets: vec![HiddenStateTarget::LayerOut(0)],
+            dtype: HiddenStateDtype::Bf16,
+            right_pad: None,
+            max_length: Some(2048),
+            ..HiddenStateSpec::default()
+        };
+        assert_eq!(spec.effective_max_length(), Some(2048));
+        spec.validate().expect("valid standalone max_length");
+
+        // 4500-token Magic Prompt must truncate cleanly to 2048 even when `n_ctx = 2048` and `right_pad = None`.
+        let long_tokens: Vec<i32> = (0..4500).collect();
+        let plan = plan_text_hidden_state_batch(long_tokens, &spec, 2048)
+            .expect("truncate long prompt to standalone max_length");
+        assert_eq!(plan.real_len, 2048);
+        assert_eq!(plan.padded_len, 2048);
+        assert_eq!(plan.decode_tokens.len(), 2048);
+        assert_eq!(plan.decode_tokens[0], 0);
+        assert_eq!(plan.decode_tokens[2047], 2047);
+        assert!(plan.attention_mask.is_none());
+        assert!(plan.position_ids.is_none());
+
+        // Short prompt passes through unchanged.
+        let short_plan = plan_text_hidden_state_batch(vec![10, 20, 30], &spec, 2048)
+            .expect("short prompt unchanged");
+        assert_eq!(short_plan.real_len, 3);
+        assert_eq!(short_plan.decode_tokens, vec![10, 20, 30]);
+
+        // Zero `max_length` must fail validation and batch planning.
+        let bad_spec = HiddenStateSpec {
+            max_length: Some(0),
+            ..HiddenStateSpec::default()
+        };
+        assert!(bad_spec.validate().is_err());
+        assert!(plan_text_hidden_state_batch(vec![1, 2], &bad_spec, 2048).is_err());
+    }
+
+    #[test]
+    fn write_encoded_hidden_states_to_spool_matches_write_hidden_states_to_spool() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = HiddenStateOutput {
+            shape: [2, 4],
+            dtype: HiddenStateDtype::Bf16,
+            token_tags: vec![TOKEN_TAG_TEXT, TOKEN_TAG_TEXT],
+            attention_mask: None,
+            image_pad_mask: None,
+            captured_layers: vec!["l_out-0".into(), "l_out-3".into()],
+            data: HiddenStateData::Bytes((0u8..16).collect()),
+            stats: HiddenStateStats::default(),
+        };
+
+        let expected = write_hidden_states_to_spool(
+            dir.path(),
+            "expected.safetensors",
+            HiddenStateSpoolFormat::Safetensors,
+            &out,
+        )
+        .expect("write_hidden_states_to_spool");
+
+        let encoded = encode_hidden_states_safetensors(&out).expect("single encode");
+        let actual = write_encoded_hidden_states_to_spool(
+            dir.path(),
+            "actual.safetensors",
+            HiddenStateSpoolFormat::Safetensors,
+            &encoded,
+        )
+        .expect("write_encoded_hidden_states_to_spool");
+
+        assert_eq!(actual.digest, expected.digest);
+        assert_eq!(actual.length, expected.length);
+        assert_eq!(
+            fs::read(&actual.path).unwrap(),
+            fs::read(&expected.path).unwrap()
+        );
     }
 }

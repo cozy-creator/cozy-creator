@@ -40,8 +40,8 @@ use strassen_media::image::RgbImage;
 use tensorfs::store::Checkpoint;
 
 use crate::llm_client::{
-    LlmClientConfig, SharedLlmClientCache, resolve_ideogram46_hidden_states_cached,
-    resolve_ideogram46_magic_prompt_caption,
+    ExtractedHiddenStates, LlmClientConfig, SharedLlmClientCache,
+    resolve_ideogram46_hidden_states_cached, resolve_ideogram46_magic_prompt_caption,
 };
 use crate::media_io::{ImageFormat, ImageInputSource, encode_rgb_with_format};
 use crate::sdxl_app::deterministic_gaussian_f32;
@@ -496,25 +496,32 @@ fn maybe_expand_ideogram46_prompt(
     }
 }
 
-/// Execute Ideogram 4.6 dev generation against any caller-provided [`Ideogram46Pipeline`]
-/// (CPU or CUDA).
+/// Zero-GPU prepared inputs for Ideogram 4.6 (decoded references/mask + Magic Prompt expansion +
+/// Qwen3-VL 13-layer text hidden states).
 ///
-/// Returns `(images, rewritten_prompt, cancelled, peak_vram_bytes)`.
+/// Running this phase BEFORE cold-loading the ~20 GiB Ideogram DiT + `Flux2Vae` eliminates cold
+/// VRAM overlap between `cozy-llama` (16 GiB) and the DiT, preserves full GPU offload in
+/// `cozy-llama`, and surfaces `"expanding prompt"` / `"encoding prompt"` immediately instead of
+/// blocking behind cold DiT weight loading.
+pub(crate) struct PreparedIdeogram46Inputs {
+    ref_images: Vec<RgbImage>,
+    mask_gray: Option<(Vec<u8>, usize, usize)>,
+    hs: ExtractedHiddenStates,
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) fn execute_ideogram46_with_pipeline<W: Write + Send>(
+pub(crate) fn prepare_ideogram46_inputs<W: Write + Send>(
     request_id: &str,
-    pipeline: &mut Ideogram46Pipeline,
     params: &GenerationParams,
     extras: &Ideogram46RequestExtras,
     llm_cfg: &LlmClientConfig,
     magic_prompt_slot: Option<&Ideogram46MagicPromptSlot>,
     llm_cache: Option<&SharedLlmClientCache>,
-    cancel_flag: Arc<AtomicBool>,
+    llm_dim: usize,
+    cancel_flag: &AtomicBool,
     writer: &mut W,
-) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
-    let t_start = Instant::now();
-
+) -> Result<(Option<PreparedIdeogram46Inputs>, Option<String>, bool)> {
     // 1. Decode any reference images and optional mask.
     let mut ref_images: Vec<RgbImage> = Vec::with_capacity(extras.references.len());
     for src in &extras.references {
@@ -536,6 +543,8 @@ pub(crate) fn execute_ideogram46_with_pipeline<W: Write + Send>(
     let has_references = !ref_images.is_empty();
 
     // 1b. Optionally expand the prompt via `magic_prompt_lora` (`magic_prompt: true`, default).
+    //     Emit a stage-only frame (zero `step_ms`, no synthetic `position` counts) so pre-DiT
+    //     prompt expansion never prematurely triggers `pool.stepped()` or misreports token counts.
     if extras.magic_prompt
         && !params.prompt.trim().is_empty()
         && extras.hidden_states_path.is_none()
@@ -556,13 +565,12 @@ pub(crate) fn execute_ideogram46_with_pipeline<W: Write + Send>(
         .unwrap_or(params.prompt.as_str());
 
     if cancel_flag.load(Ordering::Relaxed) {
-        return Ok((Vec::new(), rewritten_prompt, true, 0));
+        return Ok((None, rewritten_prompt, true));
     }
 
     // 2. Encode prompt via unmodified Qwen3-VL-8B-Instruct 13-layer `GemmaInterleaved` extraction
     //    (`add_generation_prompt = !has_references`).
     let _ = send_stage_frame(writer, request_id, "encoding prompt");
-    let llm_dim = pipeline.transformer().config.llm_features_dim;
     let hs = resolve_ideogram46_hidden_states_cached(
         llm_cfg,
         llm_cache,
@@ -572,7 +580,44 @@ pub(crate) fn execute_ideogram46_with_pipeline<W: Write + Send>(
         llm_dim,
     )?;
 
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Ok((None, rewritten_prompt, true));
+    }
+
+    Ok((
+        Some(PreparedIdeogram46Inputs {
+            ref_images,
+            mask_gray,
+            hs,
+        }),
+        rewritten_prompt,
+        false,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send>(
+    request_id: &str,
+    pipeline: &mut Ideogram46Pipeline,
+    params: &GenerationParams,
+    extras: &Ideogram46RequestExtras,
+    prepared: PreparedIdeogram46Inputs,
+    rewritten_prompt: Option<String>,
+    t_start: Instant,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
+    let PreparedIdeogram46Inputs {
+        ref_images,
+        mask_gray,
+        hs,
+    } = prepared;
+
     // 3. Encode reference images through shared Flux2Vae into 4x4 `(ph, pw, C=32)` tokens.
+    if !ref_images.is_empty() {
+        let _ = send_stage_frame(writer, request_id, "encoding reference images");
+    }
     let reference_latents = pipeline.encode_reference_images(&ref_images)?;
     let cond = Ideogram46DenoiseConditioning {
         llm_features_bf16: hs.hidden_states_bf16,
@@ -602,6 +647,21 @@ pub(crate) fn execute_ideogram46_with_pipeline<W: Write + Send>(
             snapback: extras.snapback,
             snapback_params: SnapbackParams::default(),
         };
+
+        // Transition explicitly to `"denoising"` (0 / steps) before Step 0 / CUDA graph capture so
+        // graph compilation never appears stuck under `"encoding prompt"` or
+        // `"encoding reference images"`.
+        if !cancel_flag.load(Ordering::Relaxed) {
+            let _ = send_progress_frame(
+                writer,
+                request_id,
+                "denoising",
+                0,
+                params.steps.max(1) as u64,
+                0.0,
+                0,
+            );
+        }
 
         let mut last_step = Instant::now();
         let out = pipeline.generate_rgb8(
@@ -661,6 +721,52 @@ pub(crate) fn execute_ideogram46_with_pipeline<W: Write + Send>(
     );
 
     Ok((images, rewritten_prompt, false, 0))
+}
+
+/// Execute Ideogram 4.6 dev generation against any caller-provided [`Ideogram46Pipeline`]
+/// (CPU or CUDA).
+///
+/// Returns `(images, rewritten_prompt, cancelled, peak_vram_bytes)`.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn execute_ideogram46_with_pipeline<W: Write + Send>(
+    request_id: &str,
+    pipeline: &mut Ideogram46Pipeline,
+    params: &GenerationParams,
+    extras: &Ideogram46RequestExtras,
+    llm_cfg: &LlmClientConfig,
+    magic_prompt_slot: Option<&Ideogram46MagicPromptSlot>,
+    llm_cache: Option<&SharedLlmClientCache>,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
+    let t_start = Instant::now();
+    let llm_dim = pipeline.transformer().config.llm_features_dim;
+    let (prepared, rewritten_prompt, cancelled) = prepare_ideogram46_inputs(
+        request_id,
+        params,
+        extras,
+        llm_cfg,
+        magic_prompt_slot,
+        llm_cache,
+        llm_dim,
+        &cancel_flag,
+        writer,
+    )?;
+    let Some(prepared) = prepared else {
+        return Ok((Vec::new(), rewritten_prompt, cancelled, 0));
+    };
+    execute_ideogram46_denoise_with_pipeline(
+        request_id,
+        pipeline,
+        params,
+        extras,
+        prepared,
+        rewritten_prompt,
+        t_start,
+        cancel_flag,
+        writer,
+    )
 }
 
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -771,16 +877,72 @@ pub(crate) fn run_ideogram46_real_gpu_pipeline<W: Write + Send>(
     if let Some(ev_dev) = evicted_device {
         let _ = strassen::alloc::reclaim_idle(ev_dev, true);
     }
-    let mut warm = match cached {
+
+    let t_start = Instant::now();
+    match cached {
         Some(WarmRunner::Ideogram46(mut runner)) => {
             if runner.active_adapters != requested_adapters {
                 let lora_set = load_ideogram46_lora_set(lora_slots)?;
                 runner.pipeline.set_loras(lora_set);
                 runner.active_adapters = requested_adapters.clone();
             }
-            *runner
+            let mut warm = *runner;
+            // Register the active engine with `llm_cache` while held out of `warm_cache` so
+            // `ensure_vram_for_llm_load` and `LlmClientCheckout::drop` can trim/VMM-demote the
+            // ~20 GiB DiT before `cozy-llama` loads Magic Prompt LoRA or Qwen3-VL TE!
+            let _incoming_engine_guard = llm_cache
+                .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
+
+            let res = execute_ideogram46_with_pipeline(
+                request_id,
+                &mut warm.pipeline,
+                params,
+                extras,
+                llm_cfg,
+                magic_prompt_slot,
+                llm_cache,
+                cancel_flag,
+                writer,
+            );
+            let peak_vram_bytes = warm.engine.mem_info().map_or(0, |(used, _)| used);
+            if res.is_ok() {
+                warm_cache.insert(warm_key, WarmRunner::Ideogram46(Box::new(warm)));
+            }
+            res.map(|(images, rewritten, cancelled, _)| {
+                (images, rewritten, cancelled, peak_vram_bytes)
+            })
         }
         _ => {
+            // Cold start: read `dit_cfg` header metadata (0 VRAM!) and run Magic Prompt + Qwen3-VL
+            // hidden-state extraction BEFORE allocating the ~20 GiB Ideogram DiT + `Flux2Vae`.
+            // This eliminates cold VRAM overlap (preserving full GPU offload in `cozy-llama`) and
+            // avoids waiting behind cold DiT weight loading before `"expanding prompt"` begins.
+            let dit_comp = dit_checkpoint
+                .component("transformer")
+                .map_err(|e| Error::Weights(e.to_string()))?;
+            let dit_cfg = Ideogram46Config::from_component(dit_comp)
+                .map_err(|e| Error::Config(e.to_string()))?;
+
+            let (prepared, rewritten_prompt, cancelled) = prepare_ideogram46_inputs(
+                request_id,
+                params,
+                extras,
+                llm_cfg,
+                magic_prompt_slot,
+                llm_cache,
+                dit_cfg.llm_features_dim,
+                &cancel_flag,
+                writer,
+            )?;
+            let Some(prepared) = prepared else {
+                return Ok((Vec::new(), rewritten_prompt, cancelled, 0));
+            };
+
+            let _ = send_stage_frame(
+                writer,
+                request_id,
+                &format!("loading transformer on GPU {device}"),
+            );
             let engine = Engine::cuda(
                 EngineConfig::new()
                     .with_device(device)
@@ -789,11 +951,6 @@ pub(crate) fn run_ideogram46_real_gpu_pipeline<W: Write + Send>(
                     .with_optional_vram_budget_bytes(vram_cap_bytes),
             )?;
 
-            let dit_comp = dit_checkpoint
-                .component("transformer")
-                .map_err(|e| Error::Weights(e.to_string()))?;
-            let dit_cfg = Ideogram46Config::from_component(dit_comp)
-                .map_err(|e| Error::Config(e.to_string()))?;
             let dit_loader = WeightLoader::from_checkpoint_live(
                 Arc::clone(&engine),
                 Arc::clone(&dit_checkpoint),
@@ -834,30 +991,34 @@ pub(crate) fn run_ideogram46_real_gpu_pipeline<W: Write + Send>(
             if let Some(lora_set) = load_ideogram46_lora_set(lora_slots)? {
                 pipeline = pipeline.with_loras(lora_set);
             }
-            WarmIdeogram46Runner {
+            let mut warm = WarmIdeogram46Runner {
                 pipeline,
                 active_adapters: requested_adapters.clone(),
                 engine,
-            }
-        }
-    };
+            };
+            let _incoming_engine_guard = llm_cache
+                .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
 
-    let res = execute_ideogram46_with_pipeline(
-        request_id,
-        &mut warm.pipeline,
-        params,
-        extras,
-        llm_cfg,
-        magic_prompt_slot,
-        llm_cache,
-        cancel_flag,
-        writer,
-    );
-    let peak_vram_bytes = warm.engine.mem_info().map_or(0, |(used, _)| used);
-    if res.is_ok() {
-        warm_cache.insert(warm_key, WarmRunner::Ideogram46(Box::new(warm)));
+            let res = execute_ideogram46_denoise_with_pipeline(
+                request_id,
+                &mut warm.pipeline,
+                params,
+                extras,
+                prepared,
+                rewritten_prompt,
+                t_start,
+                cancel_flag,
+                writer,
+            );
+            let peak_vram_bytes = warm.engine.mem_info().map_or(0, |(used, _)| used);
+            if res.is_ok() {
+                warm_cache.insert(warm_key, WarmRunner::Ideogram46(Box::new(warm)));
+            }
+            res.map(|(images, rewritten, cancelled, _)| {
+                (images, rewritten, cancelled, peak_vram_bytes)
+            })
+        }
     }
-    res.map(|(images, rewritten, cancelled, _)| (images, rewritten, cancelled, peak_vram_bytes))
 }
 
 #[cfg(test)]
@@ -1228,5 +1389,331 @@ mod tests {
         assert_eq!(slot.systems.t2i_brief, "ASSET_BRIEF");
         assert_eq!(slot.systems.t2i_caption, "ASSET_CAPTION");
         assert_eq!(slot.systems.image_to_image, "ASSET_I2I");
+    }
+
+    #[test]
+    fn ideogram46_stage_and_progress_frame_ordering_t2i_and_i2i() {
+        use std::io::Cursor;
+
+        use executor_api::{Command, Frame, RESULT_DOCUMENT, read_frame, write_frame};
+        use ideogram_4_6::{
+            Flux2Vae, IDEOGRAM46_ROPE_THETA, Ideogram46Config, Ideogram46Flux2VaeBnStats,
+            Ideogram46Transformer, Ideogram46Variant,
+        };
+        use platform::ipc::LocalListener;
+        use sdxl::vae::{VaeConfig, VaeDecoder, VaeEncoder};
+        use strassen::engine::Engine;
+        use strassen::kernels::{QuantLane, SmArch};
+        use strassen::v1::weights::WeightLoader;
+
+        use crate::llm_client::{ExtractedHiddenStates, encode_hidden_states_safetensors};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("ideogram46-stages.ipc");
+        let listener = LocalListener::bind(&sock).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            let own = platform::process::Birth::own()
+                .and_then(|b| platform::process::Exact::open(&b))
+                .expect("open own process handle")
+                .expect("own process handle");
+            let mut gen_idx = 0usize;
+            let mut hs_idx = 0usize;
+            while let Ok(Some(mut stream)) = listener.accept_unless(&own) {
+                let mut prepared: BTreeMap<String, Value> = BTreeMap::new();
+                while let Ok(Some(raw)) = read_frame(&mut stream) {
+                    let Ok(cmd) = Command::decode(&raw) else {
+                        break;
+                    };
+                    match cmd {
+                        Command::Hello => {
+                            let _ = write_frame(
+                                &mut stream,
+                                &json!({"reply": "hello", "ok": true, "runtime_version": "mock"}),
+                            );
+                        }
+                        Command::Start(_) => {
+                            let _ = write_frame(&mut stream, &json!({"reply": "start", "ok": true}));
+                        }
+                        Command::Load(_) => {
+                            let _ = write_frame(&mut stream, &json!({"reply": "load", "ok": true}));
+                        }
+                        Command::Release(_) => {}
+                        Command::PrepareRequest(req) => {
+                            prepared.insert(req.request_id.clone(), req.payload.0.clone());
+                            let _ = write_frame(
+                                &mut stream,
+                                &json!({"reply": "prepare_request", "ok": true, "request_id": req.request_id}),
+                            );
+                        }
+                        Command::Invoke(inv) => {
+                            let payload = prepared.remove(&inv.request_id).unwrap();
+                            std::fs::create_dir_all(&inv.spool).unwrap();
+                            let mode = payload.get("mode").and_then(Value::as_str).unwrap_or("");
+                            if mode == "encode_hidden_states" {
+                                let hs = ExtractedHiddenStates {
+                                    hidden_states_bf16: vec![0u8; 4 * 64 * 2],
+                                    seq_len: 4,
+                                    hidden_dim: 64,
+                                    token_tags: vec![1u8; 4],
+                                    attention_mask: None,
+                                    image_pad_mask: None,
+                                    captured_layers: vec!["l_out-0".into()],
+                                };
+                                let st_bytes = encode_hidden_states_safetensors(&hs).unwrap();
+                                let filename = "tensor-hidden_states.safetensors";
+                                std::fs::write(inv.spool.join(filename), &st_bytes).unwrap();
+                                let doc = json!({
+                                    "mode": "encode_hidden_states",
+                                    "shape": [4, 64],
+                                    "dtype": "bf16",
+                                    "captured_layers": ["l_out-0"],
+                                    "token_tags": [1, 1, 1, 1],
+                                    "artifact": {
+                                        "filename": filename,
+                                        "format": "safetensors",
+                                        "length": st_bytes.len()
+                                    }
+                                });
+                                std::fs::write(
+                                    inv.spool.join(RESULT_DOCUMENT),
+                                    serde_json::to_vec(&doc).unwrap(),
+                                )
+                                .unwrap();
+                                hs_idx += 1;
+                            } else {
+                                let reply_text = match gen_idx {
+                                    0 => r#"{"aspect_ratio":"1:1","prompt":"medium: photograph\nscene: A teapot."}"#,
+                                    1 => r#"{"aspect_ratio":"1:1","high_level_description":"A teapot.","compositional_deconstruction":{"background":"Wood table","elements":[{"bbox":[0,0,10,10],"desc":"Teapot","type":"obj"}]}}"#,
+                                    _ => r#"{"target_canvas":"1:1","instruction_caption":{"high_level_instruction":"Make it green","content_change_instructions":[{"desc":"Green glaze","type":"obj"}],"content_that_stay_the_same":[],"style_change_instructions":[],"style_that_stay_the_same":[]}}"#,
+                                };
+                                gen_idx += 1;
+                                let doc = json!({"text": reply_text, "finish_reason": "stop"});
+                                std::fs::write(
+                                    inv.spool.join(RESULT_DOCUMENT),
+                                    serde_json::to_vec(&doc).unwrap(),
+                                )
+                                .unwrap();
+                            }
+                            let _ = write_frame(
+                                &mut stream,
+                                &json!({"reply": "invoke", "ok": true, "request_id": inv.request_id}),
+                            );
+                        }
+                        _ => break,
+                    }
+                }
+                if hs_idx >= 2 && gen_idx >= 3 {
+                    break;
+                }
+            }
+        });
+
+        let engine = Engine::cpu(SmArch::Sm90);
+        let dit_cfg = Ideogram46Config {
+            variant: Ideogram46Variant::Custom,
+            emb_dim: 32,
+            num_layers: 1,
+            num_heads: 2,
+            intermediate_size: 48,
+            adaln_dim: 16,
+            in_channels: 128,
+            ref_in_channels: 512,
+            llm_features_dim: 64,
+            rope_theta: IDEOGRAM46_ROPE_THETA,
+            mrope_section: [3, 2, 2],
+            norm_eps: 1e-5,
+            llm_norm_eps: 1e-6,
+            final_norm_eps: 1e-6,
+            fused_qkv: false,
+        };
+        let dit_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 17);
+        let transformer = Ideogram46Transformer::load(&dit_cfg, &dit_loader).unwrap();
+        let vae_cfg = VaeConfig {
+            latent_channels: 32,
+            block_out_channels: vec![8, 8, 8, 8],
+            layers_per_block: 1,
+            norm_num_groups: 4,
+            has_batch_norm: false,
+            ..VaeConfig::flux2()
+        };
+        let vae_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 23);
+        let vae_enc = VaeEncoder::load(vae_cfg.clone(), &vae_loader).unwrap();
+        let vae_dec = VaeDecoder::load(vae_cfg.clone(), &vae_loader).unwrap();
+        let vae = Flux2Vae::new(vae_cfg, Some(vae_enc), Some(vae_dec), None, None).unwrap();
+        let mut pipeline = Ideogram46Pipeline::new(Arc::clone(&engine), transformer)
+            .with_vae(vae, Ideogram46Flux2VaeBnStats::none());
+
+        let llm_cfg = LlmClientConfig {
+            endpoint: Some(sock.clone()),
+            construction: "qwen3-vl-8b".into(),
+            model_snapshot: Some(PathBuf::from("sha256:qwen3vl")),
+            model_component: Some("model".into()),
+            ..Default::default()
+        };
+        let slot = Ideogram46MagicPromptSlot {
+            snapshot: PathBuf::from("sha256:magic_lora"),
+            store: None,
+            component: "model".into(),
+            systems: Ideogram46MagicPromptSystems::default(),
+        };
+        let llm_cache = SharedLlmClientCache::new();
+        let params = GenerationParams {
+            prompt: "a teapot".into(),
+            negative_prompt: String::new(),
+            width: 32,
+            height: 32,
+            steps: 2,
+            guidance_scale: 1.0,
+            seed: 42,
+            num_images: 1,
+            turbo: false,
+            aspect_ratio: None,
+        };
+
+        let decode_frames = |buf: Vec<u8>| -> Vec<Frame> {
+            let mut cur = Cursor::new(buf);
+            let mut out = Vec::new();
+            while let Ok(Some(raw)) = read_frame(&mut cur) {
+                let frame: Frame = serde_json::from_slice(&raw).unwrap();
+                out.push(frame);
+            }
+            out
+        };
+        let assert_pre_denoise_stage_only = |frames: &[Frame]| {
+            for f in frames.iter().take_while(|f| f.stage != "denoising") {
+                assert!(
+                    f.position.is_none() && f.total.is_none(),
+                    "pre-denoise stage `{}` must not emit fake step/token counts: {f:?}",
+                    f.stage
+                );
+                assert_eq!(
+                    f.advance, 0,
+                    "pre-denoise stage `{}` must have advance == 0",
+                    f.stage
+                );
+                assert_eq!(
+                    f.step_ms.unwrap_or(0.0),
+                    0.0,
+                    "pre-denoise stage `{}` must have step_ms == 0.0 so pool.stepped() is not triggered early",
+                    f.stage
+                );
+            }
+        };
+
+        // 1. T2I with Magic Prompt: stage-only expanding prompt -> encoding prompt ->
+        //    denoising (0/2, 1/2, 2/2), NO encoding reference images.
+        let mut t2i_sink = Cursor::new(Vec::<u8>::new());
+        let (t2i_imgs, t2i_rewritten, t2i_cancelled, _) = execute_ideogram46_with_pipeline(
+            "req-t2i-stages",
+            &mut pipeline,
+            &params,
+            &Ideogram46RequestExtras::default(),
+            &llm_cfg,
+            Some(&slot),
+            Some(&llm_cache),
+            Arc::new(AtomicBool::new(false)),
+            &mut t2i_sink,
+        )
+        .expect("T2I pipeline must succeed");
+        assert!(!t2i_cancelled);
+        assert_eq!(t2i_imgs.len(), 1);
+        assert!(t2i_rewritten.is_some());
+        let t2i_frames = decode_frames(t2i_sink.into_inner());
+        assert_pre_denoise_stage_only(&t2i_frames);
+        let t2i_stages: Vec<_> = t2i_frames
+            .iter()
+            .map(|f| (f.stage.clone(), f.position, f.total, f.advance))
+            .collect();
+        assert_eq!(
+            t2i_stages,
+            vec![
+                ("expanding prompt".into(), None, None, 0),
+                ("encoding prompt".into(), None, None, 0),
+                ("denoising".into(), Some(0), Some(2), 0),
+                ("denoising".into(), Some(1), Some(2), 1),
+                ("denoising".into(), Some(2), Some(2), 1),
+            ]
+        );
+
+        // 2. I2I with reference image: stage-only expanding prompt -> encoding prompt ->
+        //    encoding reference images -> denoising (0/2, 1/2, 2/2).
+        let ref_png_path = dir.path().join("ref.png");
+        let ref_png = strassen_media::image::encode_png_rgb(
+            &vec![128u8; 256 * 256 * 3],
+            256,
+            256,
+        )
+        .unwrap();
+        std::fs::write(&ref_png_path, ref_png).unwrap();
+        let i2i_extras = Ideogram46RequestExtras {
+            references: vec![ImageInputSource::Path(ref_png_path)],
+            ..Default::default()
+        };
+        let mut i2i_sink = Cursor::new(Vec::<u8>::new());
+        let (i2i_imgs, i2i_rewritten, i2i_cancelled, _) = execute_ideogram46_with_pipeline(
+            "req-i2i-stages",
+            &mut pipeline,
+            &params,
+            &i2i_extras,
+            &llm_cfg,
+            Some(&slot),
+            Some(&llm_cache),
+            Arc::new(AtomicBool::new(false)),
+            &mut i2i_sink,
+        )
+        .expect("I2I pipeline must succeed");
+        assert!(!i2i_cancelled);
+        assert_eq!(i2i_imgs.len(), 1);
+        assert!(i2i_rewritten.is_some());
+        let i2i_frames = decode_frames(i2i_sink.into_inner());
+        assert_pre_denoise_stage_only(&i2i_frames);
+        let i2i_stages: Vec<_> = i2i_frames
+            .iter()
+            .map(|f| (f.stage.clone(), f.position, f.total, f.advance))
+            .collect();
+        assert_eq!(
+            i2i_stages,
+            vec![
+                ("expanding prompt".into(), None, None, 0),
+                ("encoding prompt".into(), None, None, 0),
+                ("encoding reference images".into(), None, None, 0),
+                ("denoising".into(), Some(0), Some(2), 0),
+                ("denoising".into(), Some(1), Some(2), 1),
+                ("denoising".into(), Some(2), Some(2), 1),
+            ]
+        );
+
+        drop(llm_cache);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn ideogram46_register_incoming_engine_scoped_raii_and_dedup() {
+        use strassen::engine::Engine;
+        use strassen::kernels::SmArch;
+
+        let cache = SharedLlmClientCache::new();
+        let eng1 = Engine::cpu(SmArch::Sm90);
+        let eng2 = Engine::cpu(SmArch::Sm90);
+        assert_eq!(cache.incoming_engine_count(), 0);
+
+        {
+            let _g1 = cache.register_incoming_engine_scoped(Arc::clone(&eng1));
+            assert_eq!(cache.incoming_engine_count(), 1);
+
+            // Re-registering the same engine deduplicates and leaves cleanup to the outer guard.
+            {
+                let _g1_nested = cache.register_incoming_engine_scoped(Arc::clone(&eng1));
+                assert_eq!(cache.incoming_engine_count(), 1);
+            }
+            assert_eq!(cache.incoming_engine_count(), 1);
+
+            let _g2 = cache.register_incoming_engine_scoped(Arc::clone(&eng2));
+            assert_eq!(cache.incoming_engine_count(), 2);
+        }
+
+        // Dropping both guards removes all registered engines without leaking stale entries.
+        assert_eq!(cache.incoming_engine_count(), 0);
     }
 }
