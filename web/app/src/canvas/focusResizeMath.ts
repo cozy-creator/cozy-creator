@@ -61,13 +61,24 @@ export function clampSizeToRoom(width: number, height: number, maxWidth: number,
   }
 }
 
+/** Fits `ratio` (`width / height`) tightly into `(maxWidth, maxHeight)`, matching Focus room fit. */
+export function fitRatioToRoom(ratio: number, maxWidth: number, maxHeight: number): { width: number; height: number } {
+  if (!Number.isFinite(ratio) || ratio <= 0) return { width: 0, height: 0 }
+  if (!Number.isFinite(maxWidth) || maxWidth <= 0 || !Number.isFinite(maxHeight) || maxHeight <= 0) return { width: 0, height: 0 }
+  const width = Math.min(maxWidth, maxHeight * ratio)
+  const height = Math.min(maxHeight, width / ratio)
+  return { width, height }
+}
+
 /**
- * Computes the dead-centered, aspect-bounded, unclipped preview frame dimensions for a bottom-right corner drag.
+ * Computes the dead-centered, aspect-bounded, full-room preview frame dimensions for a bottom-right corner drag.
  *
  * 1. Projects the dragged corner with its initial grab offset so there is zero jump on pointerdown.
- * 2. Computes symmetrical center-anchored extents `rawW = 2 * (cornerX - centerX)` and `rawH = 2 * (cornerY - centerY)`.
- * 3. Clamps the resulting aspect ratio to `[minRatio, maxRatio]`.
- * 4. Uniformly scales down to fit strictly inside `(maxWidth, maxHeight)` while preserving `ratio`.
+ * 2. Computes symmetrical center-anchored extents `rawW = max(minExtent, 2 * (cornerX - centerX))` and
+ *    `rawH = max(minExtent, 2 * (cornerY - centerY))`.
+ * 3. Clamps the resulting aspect ratio `rawW / rawH` to `[minRatio, maxRatio]`.
+ * 4. Fits `ratio` tightly into `(maxWidth, maxHeight)` (matching Focus room fit) so inward, diagonal,
+ *    and ratio-clamped drags stay full-sized with zero shrink-and-pop on release.
  */
 export function computeCenterFitResize(
   stage: Pick<FocusResizeStage, "centerX" | "centerY" | "maxWidth" | "maxHeight">,
@@ -86,11 +97,12 @@ export function computeCenterFitResize(
   const rawW = Math.max(minExtent, 2 * (cornerX - stage.centerX))
   const rawH = Math.max(minExtent, 2 * (cornerY - stage.centerY))
 
-  const boundedW = Math.min(rawW, rawH * maxRatio)
-  const boundedH = Math.min(rawH, rawW / minRatio)
-  const ratio = boundedW / boundedH
+  const rawRatio = rawW / rawH
+  const ratio = Number.isNaN(rawRatio)
+    ? Math.max(minRatio, Math.min(maxRatio, 1))
+    : Math.max(minRatio, Math.min(maxRatio, rawRatio))
 
-  const fitted = clampSizeToRoom(boundedW, boundedH, stage.maxWidth, stage.maxHeight)
+  const fitted = fitRatioToRoom(ratio, stage.maxWidth, stage.maxHeight)
   return {
     width: fitted.width,
     height: fitted.height,

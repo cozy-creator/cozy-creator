@@ -373,6 +373,7 @@ function Corner({ name, view, width }: { name: string; view: ElementView; width:
   const control = view.asset && reshapes(view) ? fieldsOf(view.asset, tools).find((held) => held.type === "shape") : undefined
   const validRatio = (ratio: unknown): ratio is string => typeof ratio === "string" && ratio.split(":").length === 2 && ratio.split(":").map(Number).every((value) => value > 0 && Number.isFinite(value))
   const ratios = (control?.ratios ?? []).filter(validRatio)
+  const resizable = Boolean(control && ratios.length !== 1)
   const dynamic = Boolean(control?.auto) && ratios.length !== 1
   const fallback = control?.default
   const defaultShape = ratios.length === 1 ? ratios[0] : validRatio(fallback) ? fallback : ratios[0] ?? "1:1"
@@ -383,7 +384,7 @@ function Corner({ name, view, width }: { name: string; view: ElementView; width:
   type ActiveDrag = {
     pointerId: number
     target: HTMLDivElement
-    stage: FocusResizeStage
+    stage: FocusResizeStage | null
     bounds: { minRatio: number; maxRatio: number }
     start: { x: number; y: number }
     grabOffset: { x: number; y: number }
@@ -399,7 +400,23 @@ function Corner({ name, view, width }: { name: string; view: ElementView; width:
   const said = nearest ?? override
   const label = said ? ratioWords(said) : dynamic ? autoWords(view) : ratioWords(defaultShape)
 
-  const applyPoint = (active: ActiveDrag, point: { clientX: number; clientY: number }): string => {
+  const beginDrag = (active: ActiveDrag): boolean => {
+    if (active.stage) return true
+    const stage = focusResizeRef.current?.start()
+    if (!stage) return false
+    const clampGrip = (value: number) => Math.max(-24, Math.min(24, value))
+    active.stage = stage
+    active.grabOffset = stage.wasZoomed
+      ? { x: 0, y: 0 }
+      : {
+          x: clampGrip(stage.frameRect.right - active.start.x),
+          y: clampGrip(stage.frameRect.bottom - active.start.y),
+        }
+    return true
+  }
+
+  const applyPoint = (active: ActiveDrag, point: { clientX: number; clientY: number }): string | null => {
+    if (!active.stage) return null
     const next = computeCenterFitResize(active.stage, point, active.grabOffset, active.bounds)
     focusResizeRef.current?.move(next.width, next.height)
     const shape = shapeNear(active.control, next.ratio)
@@ -429,18 +446,24 @@ function Corner({ name, view, width }: { name: string; view: ElementView; width:
   const cancelDrag = () => {
     const active = drag.current
     if (!active) return
+    const wasStarted = active.stage !== null
     teardownDrag(active)
     setNearest(null)
-    focusResizeRef.current?.end()
+    if (wasStarted) focusResizeRef.current?.end(false)
   }
+
+  useEffect(() => {
+    if (!resizable) cancelDrag()
+  }, [resizable])
 
   useEffect(() => () => {
     const active = drag.current
     if (!active) return
+    const wasStarted = active.stage !== null
     if (active.rafId !== null) cancelAnimationFrame(active.rafId)
     window.removeEventListener("keydown", active.onKeyDown, true)
     drag.current = null
-    focusResizeRef.current?.end()
+    if (wasStarted) focusResizeRef.current?.end(false)
   }, [])
 
   const moved = (event: PointerEvent<HTMLDivElement>) => {
@@ -448,6 +471,11 @@ function Corner({ name, view, width }: { name: string; view: ElementView; width:
     if (!active || active.pointerId !== event.pointerId) return
     if (!active.moved) {
       if (Math.hypot(event.clientX - active.start.x, event.clientY - active.start.y) < 2) return
+      if (!beginDrag(active)) {
+        teardownDrag(active)
+        setNearest(null)
+        return
+      }
       active.moved = true
     }
     active.latest = { clientX: event.clientX, clientY: event.clientY }
@@ -464,10 +492,11 @@ function Corner({ name, view, width }: { name: string; view: ElementView; width:
     const active = drag.current
     if (!active || active.pointerId !== event.pointerId) return
     const dragged = active.moved || Math.hypot(event.clientX - active.start.x, event.clientY - active.start.y) >= 2
-    const finalShape = dragged ? applyPoint(active, { clientX: event.clientX, clientY: event.clientY }) : null
+    const finalShape = dragged && beginDrag(active) ? applyPoint(active, { clientX: event.clientX, clientY: event.clientY }) : null
+    const wasStarted = active.stage !== null
     teardownDrag(active)
     if (finalShape) store.setShape(name, active.control, undefined, finalShape)
-    focusResizeRef.current?.end()
+    if (wasStarted) focusResizeRef.current?.end(Boolean(finalShape))
     setNearest(null)
   }
 
@@ -493,69 +522,53 @@ function Corner({ name, view, width }: { name: string; view: ElementView; width:
           <span>{ratioWords(nearest)}</span>
         </div>
       )}
-      <div
-        className="corner canvas-control"
-        role="slider"
-        aria-label="Its size"
-        aria-valuenow={Math.round(width)}
-        tabIndex={-1}
-        onClick={(event) => event.stopPropagation()}
-        onPointerDown={(event) => {
-          if (event.button !== 0 || !control || !focusResize) return
-          event.stopPropagation()
-          event.preventDefault()
-          if (drag.current) cancelDrag()
-          const target = event.currentTarget
-          try {
-            target.setPointerCapture(event.pointerId)
-          } catch {
-            return
-          }
-          const stage = focusResize.start()
-          if (!stage) {
-            if (target.hasPointerCapture(event.pointerId)) {
-              try {
-                target.releasePointerCapture(event.pointerId)
-              } catch {
-                // Capture may already have been released.
-              }
+      {resizable && (
+        <div
+          className="corner canvas-control"
+          role="slider"
+          aria-label="Its size"
+          aria-valuenow={Math.round(width)}
+          tabIndex={-1}
+          onClick={(event) => event.stopPropagation()}
+          onPointerDown={(event) => {
+            if (event.button !== 0 || !control || !resizable || !focusResize) return
+            event.stopPropagation()
+            event.preventDefault()
+            if (drag.current) cancelDrag()
+            const target = event.currentTarget
+            try {
+              target.setPointerCapture(event.pointerId)
+            } catch {
+              return
             }
-            return
-          }
-          const clampGrip = (value: number) => Math.max(-24, Math.min(24, value))
-          const grabOffset = stage.wasZoomed
-            ? { x: 0, y: 0 }
-            : {
-                x: clampGrip(stage.frameRect.right - event.clientX),
-                y: clampGrip(stage.frameRect.bottom - event.clientY),
-              }
-          const onKeyDown = (keyEvent: KeyboardEvent) => {
-            if (keyEvent.key !== "Escape") return
-            keyEvent.preventDefault()
-            keyEvent.stopPropagation()
-            cancelDrag()
-          }
-          window.addEventListener("keydown", onKeyDown, true)
-          drag.current = {
-            pointerId: event.pointerId,
-            target,
-            stage,
-            bounds: ratioBoundsOf(control),
-            start: { x: event.clientX, y: event.clientY },
-            grabOffset,
-            control,
-            latest: null,
-            moved: false,
-            lastShape: null,
-            rafId: null,
-            onKeyDown,
-          }
-        }}
-        onPointerMove={moved}
-        onPointerUp={commit}
-        onPointerCancel={abort}
-        onLostPointerCapture={abort}
-      />
+            const onKeyDown = (keyEvent: KeyboardEvent) => {
+              if (keyEvent.key !== "Escape") return
+              keyEvent.preventDefault()
+              keyEvent.stopPropagation()
+              cancelDrag()
+            }
+            window.addEventListener("keydown", onKeyDown, true)
+            drag.current = {
+              pointerId: event.pointerId,
+              target,
+              stage: null,
+              bounds: ratioBoundsOf(control),
+              start: { x: event.clientX, y: event.clientY },
+              grabOffset: { x: 0, y: 0 },
+              control,
+              latest: null,
+              moved: false,
+              lastShape: null,
+              rafId: null,
+              onKeyDown,
+            }
+          }}
+          onPointerMove={moved}
+          onPointerUp={commit}
+          onPointerCancel={abort}
+          onLostPointerCapture={abort}
+        />
+      )}
     </>
   )
 }
