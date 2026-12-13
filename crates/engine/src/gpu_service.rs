@@ -3,6 +3,10 @@
 //! construction it serves once. Runtime owns allocations and model residency in each executor.
 //! Engine schedules calls with GPU permits, ends idle executors, and observes exact process
 //! exit. Engine owns acceptance and run custody.
+use executor_api::{
+    CUDA_CONTEXT_POISONED_CODE, is_frame_cuda_poisoned as is_reply_cuda_poisoned,
+    is_sticky_cuda_fault,
+};
 use platform::contain::{host_memory, host_pressure::HostMode};
 use platform::process::{Birth, Exact};
 use crate::{
@@ -2897,8 +2901,9 @@ impl Pool {
             }),
             &mut callbacks,
         );
+        let cuda_poisoned = reply.as_ref().is_ok_and(is_reply_cuda_poisoned);
         let usable = reply.as_ref().is_ok_and(|reply|
-            reply.poisoned.is_empty() && (member.payload.is_none() || reply.quiescent));
+            reply.poisoned.is_empty() && !cuda_poisoned && (member.payload.is_none() || reply.quiescent));
         let ready = member.payload.is_some() && usable
             && reply.as_ref().is_ok_and(|reply| reply.ok && reply.prepared == Some(true));
         if reply.as_ref().is_ok_and(|reply| reply.ok) {
@@ -2922,6 +2927,9 @@ impl Pool {
                 return Err(error);
             }
         } else {
+            if cuda_poisoned && session.executor.is_lane_attached() {
+                self.retire_poisoned_node_daemon(&session.executor.birth);
+            }
             // A command with no proven completion never returns its GPU permit while its
             // exact executor might still execute. retire_canceled joins every rank's exit.
             self.retire_canceled(engine, preparation.map_or("warm", Stoppable::id), session);
@@ -5062,6 +5070,47 @@ impl Pool {
         self.idle_changed();
     }
 
+    /// Terminate and purge a supervised node-wide `cozy-runtime` daemon whose CUDA context has
+    /// been poisoned (or left unsettled), ensuring neither this lane nor any sibling lane can
+    /// reuse the poisoned OS process and the next queued run spawns a fresh healthy daemon.
+    ///
+    /// Returns `true` when an active daemon matching `poisoned_birth` was found and terminated.
+    fn retire_poisoned_node_daemon(&self, poisoned_birth: &Birth) -> bool {
+        let entries: Vec<Arc<NodeDaemonEntry>> = {
+            self.node_daemons.lock().unwrap().values().cloned().collect()
+        };
+        let mut terminated = false;
+        for entry in entries {
+            let taken = {
+                let mut guard = entry.state.lock().unwrap();
+                match guard.as_ref() {
+                    Some(NodeDaemonState::Active { control, .. })
+                        if control.birth == *poisoned_birth =>
+                    {
+                        guard.take()
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(NodeDaemonState::Active { control, .. }) = taken {
+                tracing::warn!(
+                    pid = poisoned_birth.pid,
+                    "retiring poisoned node-wide cozy-runtime daemon so the next run spawns a fresh CUDA context"
+                );
+                if let Err(err) = control.terminate() {
+                    tracing::warn!(
+                        pid = poisoned_birth.pid,
+                        error = %err,
+                        "terminating poisoned node-wide cozy-runtime daemon failed"
+                    );
+                }
+                terminated = true;
+            }
+        }
+        self.purge_dead_node_daemon(poisoned_birth);
+        terminated
+    }
+
     /// Terminate every active supervised node-wide `cozy-runtime` daemon cleanly, returning the
     /// terminated daemon `Birth`s so callers like `retire_native_executors` can await their exit.
     fn terminate_all_node_daemons(&self) -> io::Result<Vec<Birth>> {
@@ -5241,9 +5290,12 @@ impl Pool {
                     return Ok(Some(lane));
                 }
                 Err(err) if attempt == 0 => {
+                    let err_text = err.to_string();
+                    let daemon_poisoned = err_text.contains(CUDA_CONTEXT_POISONED_CODE)
+                        || is_sticky_cuda_fault(&err_text);
                     let daemon_dead = match guard.as_ref() {
                         Some(NodeDaemonState::Active { control, .. }) => {
-                            !control.is_alive() || channel_lost(&err)
+                            !control.is_alive() || channel_lost(&err) || daemon_poisoned
                         }
                         _ => true,
                     };
@@ -5254,8 +5306,9 @@ impl Pool {
                         let dead_birth = control.birth.clone();
                         tracing::warn!(
                             pid = dead_birth.pid,
+                            poisoned = daemon_poisoned,
                             error = %err,
-                            "node daemon lost during open_lane; restarting daemon and retrying lane"
+                            "node daemon lost or CUDA-poisoned during open_lane; restarting daemon and retrying lane"
                         );
                         let _ = control.terminate();
                         drop(guard);
@@ -5745,6 +5798,43 @@ impl Pool {
         if retained && !prepared.ok && prepared.code == "attention_kernel_needs_executor" {
             return Err(io::Error::other(Undelivered(prepared.detail.clone())));
         }
+        if !prepared.ok && is_reply_cuda_poisoned(&prepared) {
+            let detail = if !prepared.detail.is_empty() {
+                prepared.detail.clone()
+            } else if !prepared.poisoned.is_empty() {
+                prepared.poisoned.clone()
+            } else {
+                "sticky fatal CUDA driver fault poisoned the executor context".into()
+            };
+            if session.executor.is_lane_attached() {
+                if !self.retire_poisoned_node_daemon(&session.executor.birth) {
+                    let _ = session.executor.kill();
+                }
+            } else if let Err(error) = session.executor.kill() {
+                tracing::warn!("run {id}: killing CUDA-poisoned executor after prepare_request: {error}");
+            }
+            if retained {
+                // This request never entered a handler on the retained executor — retire the
+                // poisoned daemon/executor and let `run_on` automatically redeliver on a fresh
+                // healthy process.
+                return Err(io::Error::other(Undelivered(format!(
+                    "retained executor CUDA context poisoned before entry: {detail}"
+                ))));
+            }
+            keep_lifecycle_triage(
+                engine,
+                id,
+                session.executor.birth.pid,
+                CUDA_CONTEXT_POISONED_CODE,
+                &detail,
+                &session.executor.stderr_tail(),
+                &detail,
+            );
+            return Err(io::Error::other(Refused {
+                code: CUDA_CONTEXT_POISONED_CODE.into(),
+                detail,
+            }));
+        }
         if !prepared.ok
             && !matches!(
                 prepared.code.as_str(),
@@ -5884,17 +5974,25 @@ impl Pool {
         }
         // Rank 0 answered, so a follower that ended during the call is the group's first fault.
         let lost = self.lost_followers(start, degree, &session.followers);
-        let lost_state = !reply.quiescent || !reply.poisoned.is_empty() || !lost.is_empty();
+        let cuda_poisoned = is_reply_cuda_poisoned(&reply);
+        let lost_state =
+            !reply.quiescent || !reply.poisoned.is_empty() || !lost.is_empty() || cuda_poisoned;
         if !reply.ok || lost_state {
-            let reason = unsettled(&reply, &lost);
+            let mut reason = unsettled(&reply, &lost);
+            if cuda_poisoned && reason.code != CUDA_CONTEXT_POISONED_CODE {
+                reason.code = CUDA_CONTEXT_POISONED_CODE.into();
+            }
             // What ended its GPU state: a follower that died (its pid and GPU), else the leader's
             // own latch. Every rank writes the leader's stderr (followers inherit its fd), so the
             // dead rank's last words, its abort or CUDA error, are in the tail kept with it.
-            let fault = match (lost.is_empty(), reply.poisoned.is_empty()) {
-                (false, _) => lost.clone(),
-                (true, false) => reply.poisoned.clone(),
-                (true, true) if lost_state => "the executor did not settle quiescent".to_string(),
-                (true, true) => String::new(),
+            let fault = match (lost.is_empty(), reply.poisoned.is_empty(), cuda_poisoned) {
+                (false, _, _) => lost.clone(),
+                (true, false, _) => reply.poisoned.clone(),
+                (true, true, true) => reason.detail.clone(),
+                (true, true, false) if lost_state => {
+                    "the executor did not settle quiescent".to_string()
+                }
+                (true, true, false) => String::new(),
             };
             // The author's failure keeps its traceback and origin in triage; a group fault keeps
             // the dead rank's stderr too. Kept before the kill, while the leader still holds it.
@@ -5912,7 +6010,24 @@ impl Pool {
             // a graceful end could spin on that state and keep its GPU memory from every later call.
             // A plain failure (quiescent) is the package's on a healthy GPU: its pages stay.
             if lost_state {
-                if let Err(error) = session.executor.kill() {
+                if cuda_poisoned {
+                    tracing::warn!(
+                        run = id,
+                        pid = session.executor.birth.pid,
+                        lane_attached = session.executor.is_lane_attached(),
+                        detail = %reason.detail,
+                        "sticky fatal CUDA fault detected; retiring poisoned executor instead of keeping it idle"
+                    );
+                    if session.executor.is_lane_attached() {
+                        if !self.retire_poisoned_node_daemon(&session.executor.birth) {
+                            if let Err(error) = session.executor.kill() {
+                                tracing::warn!("run {id}: killing its CUDA-poisoned executor: {error}");
+                            }
+                        }
+                    } else if let Err(error) = session.executor.kill() {
+                        tracing::warn!("run {id}: killing its CUDA-poisoned executor: {error}");
+                    }
+                } else if let Err(error) = session.executor.kill() {
                     tracing::warn!("run {id}: killing its unsettled executor: {error}");
                 }
             }
@@ -8306,5 +8421,679 @@ if __name__ == "__main__":
 
         drop(lane0);
         pool.stop().expect("stop pool cleanly");
+    }
+
+    #[test]
+    fn sticky_cuda_fault_classifier_and_reply_detection() {
+        for msg in [
+            "cuStreamSynchronize failed: CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700) — GPU illegal memory access",
+            "cuLaunchKernel failed: CUDA_ERROR_ILLEGAL_INSTRUCTION (CUresult 715)",
+            "cuCtxSynchronize failed: CUDA_ERROR_MISALIGNED_ADDRESS (CUresult 716)",
+            "cuLaunchKernel failed: CUDA_ERROR_INVALID_ADDRESS_SPACE (CUresult 717)",
+            "cuLaunchKernel failed: CUDA_ERROR_HARDWARE_STACK_ERROR (CUresult 714)",
+            "cuStreamSynchronize failed: CUDA_ERROR_LAUNCH_TIMEOUT (CUresult 702)",
+            "cuLaunchKernel failed: CUDA_ERROR_LAUNCH_FAILED (CUresult 719)",
+            "cuMemcpyDtoH failed: CUDA_ERROR_ECC_UNCORRECTABLE (CUresult 214)",
+            "cuCtxSetCurrent failed: CUDA_ERROR_CONTEXT_IS_DESTROYED (CUresult 709)",
+            "cudaErrorContextIsDestroyed: context invalidated",
+            "cuStreamSynchronize failed: CUDA_ERROR_UNKNOWN (CUresult 999)",
+            "GPU hit ECC uncorrectable error",
+            "CUDA error: an illegal memory access was encountered",
+            "NVRM: Xid (PCI:0000:01:00): 31, pid=9876",
+            "GPU Xid 79: fallen off the bus",
+            "cuda_context_poisoned",
+        ] {
+            assert!(is_sticky_cuda_fault(msg), "expected sticky fault for: {msg}");
+        }
+
+        for msg in [
+            "",
+            "cuMemAlloc_v2 failed: CUDA_ERROR_OUT_OF_MEMORY (CUresult 2) — GPU ran out of VRAM",
+            "CUDA_ERROR_INVALID_VALUE (CUresult 1)",
+            "CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES (CUresult 701)",
+            "CUresult 7000 is not sticky",
+            "prompt mentions iron oxide and hydrogen peroxide",
+            "rendered 700x700 image with seed=999",
+            "HTTP 214 Transformation Applied",
+            "request xid=42 failed validation",
+            "transaction xid 7 aborted",
+        ] {
+            assert!(
+                !is_sticky_cuda_fault(msg),
+                "non-sticky/innocent string must NOT match: {msg}"
+            );
+        }
+
+        // Reply frame checks:
+        let poisoned_code_reply = Frame {
+            reply: "invoke".into(),
+            ok: true,
+            quiescent: true,
+            outcome: Some(executor_api::Outcome {
+                terminal: "failed".into(),
+                origin: "runtime".into(),
+                code: CUDA_CONTEXT_POISONED_CODE.into(),
+                message: "verbatim fault".into(),
+                traceback: String::new(),
+            }),
+            ..Frame::default()
+        };
+        assert!(is_reply_cuda_poisoned(&poisoned_code_reply));
+
+        let raw_illegal_reply = Frame {
+            reply: "invoke".into(),
+            ok: true,
+            quiescent: true,
+            outcome: Some(executor_api::Outcome {
+                terminal: "failed".into(),
+                origin: "runtime".into(),
+                code: "execution_failed".into(),
+                message: "flux-2 execution failed: CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)".into(),
+                traceback: String::new(),
+            }),
+            ..Frame::default()
+        };
+        assert!(is_reply_cuda_poisoned(&raw_illegal_reply));
+
+        let oom_reply = Frame {
+            reply: "invoke".into(),
+            ok: true,
+            quiescent: true,
+            outcome: Some(executor_api::Outcome {
+                terminal: "failed".into(),
+                origin: "runtime".into(),
+                code: "device_out_of_memory".into(),
+                message: "cuMemAlloc_v2 failed: CUDA_ERROR_OUT_OF_MEMORY (CUresult 2)".into(),
+                traceback: String::new(),
+            }),
+            ..Frame::default()
+        };
+        assert!(!is_reply_cuda_poisoned(&oom_reply));
+
+        let sidecar_te_reply = Frame {
+            reply: "invoke".into(),
+            ok: true,
+            quiescent: true,
+            outcome: Some(executor_api::Outcome {
+                terminal: "failed".into(),
+                origin: "runtime".into(),
+                code: "text_encoder_failed".into(),
+                message: "cozy-llama sidecar failed: CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)".into(),
+                traceback: String::new(),
+            }),
+            ..Frame::default()
+        };
+        assert!(!is_reply_cuda_poisoned(&sidecar_te_reply));
+
+        // Multi-tenant DoS guard: `invalid_input` / `invalid_request` echoing sticky CUDA text
+        // MUST NOT poison the daemon!
+        let invalid_input_reply = Frame {
+            reply: "invoke".into(),
+            ok: true,
+            quiescent: true,
+            outcome: Some(executor_api::Outcome {
+                terminal: "refused".into(),
+                origin: "request".into(),
+                code: "invalid_input".into(),
+                message: "bad prompt: CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)".into(),
+                traceback: String::new(),
+            }),
+            ..Frame::default()
+        };
+        assert!(!is_reply_cuda_poisoned(&invalid_input_reply));
+    }
+
+    fn write_mock_fault_cozy_runtime(
+        dir: &Path,
+        name: &str,
+        multi_lane: u32,
+        mode: &str,
+        counter_file: &Path,
+    ) -> PathBuf {
+        let path = dir.join(name);
+        let counter_str = counter_file.to_string_lossy();
+        let script = format!(
+            r#"#!/usr/bin/python3
+import json, os, socket, struct, sys, threading
+
+SEALED_NAMES = [
+    "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "OMP_NUM_THREADS",
+    "COZY_HOME", "TMPDIR", "CUDA_CACHE_PATH", "PYTHONPYCACHEPREFIX",
+    "TORCH_EXTENSIONS_DIR", "TORCHINDUCTOR_CACHE_DIR", "COZY_KERNEL_CACHE",
+    "TRITON_CACHE_DIR", "PYTORCH_KERNEL_CACHE_PATH",
+    "FLASH_ATTENTION_CUTE_DSL_CACHE_DIR", "FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED",
+    "TENSORFS_HOME", "TENSORFS_LOCAL_ORIGINS", "NCCL_NVLS_ENABLE",
+]
+MULTI_LANE = {multi_lane}
+MODE = {mode:?}
+COUNTER_FILE = {counter_str:?}
+LOCK = threading.Lock()
+
+def next_invoke_count():
+    with LOCK:
+        try:
+            n = int(open(COUNTER_FILE).read().strip())
+        except Exception:
+            n = 0
+        n += 1
+        with open(COUNTER_FILE, "w") as f:
+            f.write(str(n))
+        return n
+
+def recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+def read_frame(sock):
+    hdr = recv_exact(sock, 4)
+    if hdr is None:
+        return None
+    (length,) = struct.unpack(">I", hdr)
+    body = recv_exact(sock, length)
+    if body is None:
+        return None
+    return json.loads(body.decode("utf-8"))
+
+def write_frame(sock, obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sock.sendall(struct.pack(">I", len(raw)) + raw)
+
+def serve_conn(sock):
+    try:
+        while True:
+            cmd = read_frame(sock)
+            if cmd is None:
+                break
+            name = cmd.get("cmd", "")
+            req_id = cmd.get("request_id", "")
+            if name == "hello":
+                sealed = {{k: os.environ.get(k, "") for k in SEALED_NAMES}}
+                reply = {{
+                    "reply": "hello",
+                    "ok": True,
+                    "pid": os.getpid(),
+                    "ppid": os.getppid(),
+                    "pgid": os.getpgrp(),
+                    "runtime_version": "cozy-runtime/0.29.0-test",
+                    "tensorfs_version": "0.28.0",
+                    "sealed": sealed,
+                    "previews": 1,
+                    "releases": 1,
+                    "prewarms": 1,
+                }}
+                if MULTI_LANE > 0:
+                    reply["multi_lane"] = MULTI_LANE
+                write_frame(sock, reply)
+            elif name == "open_lane":
+                if MULTI_LANE == 0:
+                    write_frame(sock, {{
+                        "reply": "open_lane", "ok": False,
+                        "code": "unsupported", "detail": "legacy single-lane binary",
+                    }})
+                    continue
+                if MODE == "open_lane_poison_once":
+                    n = next_invoke_count()
+                    if n == 1:
+                        # Simulate a still-alive daemon refusing open_lane with cuda_context_poisoned.
+                        write_frame(sock, {{
+                            "reply": "open_lane", "ok": False,
+                            "code": "cuda_context_poisoned",
+                            "detail": "CUDA context poisoned by prior sticky fault",
+                            "quiescent": False,
+                            "poisoned": "CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)",
+                        }})
+                        continue
+                target = cmd.get("socket", "")
+                lane_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                lane_sock.connect(target)
+                t = threading.Thread(target=serve_conn, args=(lane_sock,), daemon=True)
+                t.start()
+                write_frame(sock, {{"reply": "open_lane", "ok": True, "quiescent": True}})
+            elif name in ("start", "load", "map"):
+                write_frame(sock, {{"reply": name, "ok": True, "quiescent": True}})
+            elif name == "prepare_request":
+                if MODE == "prepare_poison_on_second":
+                    n = next_invoke_count()
+                    if n == 2:
+                        write_frame(sock, {{
+                            "reply": "prepare_request", "ok": False, "request_id": req_id,
+                            "code": "cuda_context_poisoned",
+                            "detail": "CUDA context poisoned by sibling lane",
+                            "terminal": "failed",
+                            "origin": "runtime",
+                            "quiescent": False,
+                            "poisoned": "CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)",
+                        }})
+                        continue
+                write_frame(sock, {{
+                    "reply": "prepare_request", "ok": True, "request_id": req_id,
+                    "quiescent": True, "features": {{}},
+                }})
+            elif name == "invoke":
+                n = next_invoke_count() if MODE in (
+                    "sticky_cuda_poisoned_code",
+                    "sticky_cuda_raw_msg",
+                    "oom_non_sticky",
+                ) else 0
+                if n == 1 and MODE == "sticky_cuda_poisoned_code":
+                    # Even if a worker left quiescent=true / poisoned="", engine must still recycle!
+                    write_frame(sock, {{
+                        "reply": "invoke", "ok": True, "request_id": req_id,
+                        "quiescent": True,
+                        "outcome": {{
+                            "terminal": "failed",
+                            "origin": "runtime",
+                            "code": "cuda_context_poisoned",
+                            "message": "minimax-h3 execution failed: cuStreamSynchronize failed: CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)",
+                        }},
+                    }})
+                elif n == 1 and MODE == "sticky_cuda_raw_msg":
+                    write_frame(sock, {{
+                        "reply": "invoke", "ok": True, "request_id": req_id,
+                        "quiescent": True,
+                        "outcome": {{
+                            "terminal": "failed",
+                            "origin": "runtime",
+                            "code": "execution_failed",
+                            "message": "minimax-h3 execution failed: cuLaunchKernel failed: CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)",
+                        }},
+                    }})
+                elif n == 1 and MODE == "oom_non_sticky":
+                    write_frame(sock, {{
+                        "reply": "invoke", "ok": True, "request_id": req_id,
+                        "quiescent": True,
+                        "outcome": {{
+                            "terminal": "failed",
+                            "origin": "runtime",
+                            "code": "device_out_of_memory",
+                            "message": "cuMemAlloc_v2 failed: CUDA_ERROR_OUT_OF_MEMORY (CUresult 2)",
+                        }},
+                    }})
+                else:
+                    write_frame(sock, {{
+                        "reply": "invoke", "ok": True, "request_id": req_id,
+                        "quiescent": True,
+                        "outcome": {{"terminal": "succeeded", "origin": "", "code": "", "message": ""}},
+                    }})
+            elif name in ("cancel", "release", "preview", "prewarm"):
+                pass
+            else:
+                write_frame(sock, {{"reply": name, "ok": False, "code": "unsupported", "detail": name}})
+    except Exception:
+        pass
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+def main():
+    endpoint = None
+    args = sys.argv[1:]
+    for i, a in enumerate(args):
+        if a == "--connect" and i + 1 < len(args):
+            endpoint = args[i + 1]
+    if not endpoint:
+        sys.exit(2)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(endpoint)
+    serve_conn(s)
+
+if __name__ == "__main__":
+    main()
+"#
+        );
+        fs::write(&path, script).expect("write mock fault cozy-runtime");
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).expect("chmod +x");
+        path
+    }
+
+    fn accept_claimed_test_run(
+        engine: &Arc<Engine>,
+        held: &HeldGeneration,
+        run_id: &str,
+        digest_hex: &str,
+    ) -> String {
+        let inv = crate::journal::Invocation {
+            package: held.record.package.clone(),
+            generation: held.record.identity.clone(),
+            module: held.record.application.clone(),
+            entrypoint: "upscale".into(),
+            input: serde_json::json!({}),
+            local_private: None,
+            attention_kernel: String::new(),
+            attention_capture: String::new(),
+            gpus: 1,
+            lane: "0".into(),
+            inputs: Vec::new(),
+            degree: 1,
+            widths: vec![1],
+            prepares: false,
+            background: false,
+            parent: String::new(),
+            root: String::new(),
+            family: String::new(),
+        };
+        let accepted = engine
+            .accept_runs(
+                "actor-1",
+                vec![crate::journal::Accepting {
+                    id: run_id,
+                    digest: &format!("sha256:{digest_hex}"),
+                    invocation: inv,
+                    objects: &[],
+                    spec: &[],
+                }],
+                true,
+            )
+            .expect("accept run");
+        let (record, _) = accepted
+            .into_iter()
+            .next()
+            .expect("one accepted entry")
+            .expect("run accepted cleanly");
+        let id = record.id;
+        engine
+            .with_journal(|j| {
+                assert!(j.claim(&id, 1)?);
+                Ok(())
+            })
+            .expect("claim run");
+        id
+    }
+
+    #[test]
+    fn gpu_service_retires_poisoned_node_daemon_and_standalone_executor_but_keeps_oom_idle() {
+        // 1. Multi-lane NodeDaemon returning `cuda_context_poisoned`: must retire & recycle daemon
+        //    (NOT keep idle), preserve verbatim failure on run 1, and spawn a fresh PID on run 2!
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let counter = dir.path().join("counter");
+            let mock_bin = write_mock_fault_cozy_runtime(
+                dir.path(),
+                "mock-node-daemon-poison",
+                1,
+                "sticky_cuda_poisoned_code",
+                &counter,
+            );
+            let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+            let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
+                .expect("gpu config");
+            let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
+            let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
+            let held = make_held_strassen_gen(dir.path(), mock_bin.clone());
+            let plan = make_strassen_plan(&held, &mock_bin, 1);
+
+            // Seed a second idle lane on GPU 1 of the same daemon to prove sibling lanes are purged too.
+            let lane1 = pool
+                .new_session(&engine, &held, &plan, 1, |_, _| Ok(()))
+                .expect("open sibling lane 1");
+            let first_pid = pool
+                .node_daemon_pid_for(&mock_bin)
+                .expect("first node daemon pid");
+            pool.keep_idle(&engine, lane1).expect("cache sibling lane 1");
+            assert_eq!(pool.sessions.lock().unwrap().len(), 1);
+
+            let id1 = accept_claimed_test_run(&engine, &held, "run-poison-1", &"a".repeat(64));
+            let mut disp1 = Disposition::Cached;
+            let err1 = pool
+                .run_on(&engine, &id1, held.clone(), plan.clone(), 0, None, &mut disp1)
+                .err()
+                .expect("sticky CUDA fault must return Err rather than Ok(None)/keep_idle");
+            settle(&pool, &engine, &id1, &err1).expect("settle run 1");
+
+            let rec1 = engine.get(&id1).expect("run 1 record");
+            assert_eq!(rec1.state, crate::journal::State::Failed);
+            let fail1 = rec1.failure.as_deref().expect("run 1 failure");
+            assert!(
+                fail1.contains(CUDA_CONTEXT_POISONED_CODE)
+                    && fail1.contains("CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)"),
+                "run 1 must record cuda_context_poisoned + verbatim detail, got: {fail1}"
+            );
+            assert!(
+                pool.sessions.lock().unwrap().is_empty(),
+                "poisoned daemon lanes (including idle siblings) must NOT remain cached"
+            );
+            assert!(
+                pool.node_daemon_pid_for(&mock_bin).is_none(),
+                "poisoned node daemon must be retired and removed from supervisor map"
+            );
+
+            // Run 2 immediately spawns a fresh healthy daemon with a NEW PID and succeeds!
+            let id2 = accept_claimed_test_run(&engine, &held, "run-poison-2", &"b".repeat(64));
+            let mut disp2 = Disposition::Cached;
+            let post2 = pool
+                .run_on(&engine, &id2, held.clone(), plan.clone(), 0, None, &mut disp2)
+                .expect("run 2 on fresh daemon must succeed");
+            assert!(post2.is_some(), "run 2 must return succeeded Postprocess");
+            let second_pid = pool
+                .node_daemon_pid_for(&mock_bin)
+                .expect("fresh node daemon pid");
+            assert_ne!(
+                first_pid, second_pid,
+                "run 2 must execute on a freshly spawned NodeDaemon PID"
+            );
+            assert_eq!(
+                pool.sessions.lock().unwrap().len(),
+                1,
+                "healthy fresh lane should stay idle after succeeding"
+            );
+
+            pool.stop().expect("stop pool cleanly");
+        }
+
+        // 2. Standalone (legacy single-lane) executor returning raw `CUDA_ERROR_ILLEGAL_ADDRESS`:
+        //    must be retired/killed (NOT kept idle), and run 2 spawns a fresh PID and succeeds!
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let counter = dir.path().join("counter");
+            let mock_bin = write_mock_fault_cozy_runtime(
+                dir.path(),
+                "mock-standalone-poison",
+                0,
+                "sticky_cuda_raw_msg",
+                &counter,
+            );
+            let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+            let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" }))
+                .expect("gpu config");
+            let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
+            let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
+            let held = make_held_strassen_gen(dir.path(), mock_bin.clone());
+            let plan = make_strassen_plan(&held, &mock_bin, 1);
+
+            let id1 = accept_claimed_test_run(&engine, &held, "run-standalone-1", &"c".repeat(64));
+            let mut disp1 = Disposition::Cached;
+            let err1 = pool
+                .run_on(&engine, &id1, held.clone(), plan.clone(), 0, None, &mut disp1)
+                .err()
+                .expect("standalone sticky CUDA fault must retire executor");
+            settle(&pool, &engine, &id1, &err1).expect("settle standalone run 1");
+
+            let rec1 = engine.get(&id1).expect("standalone run 1");
+            assert_eq!(rec1.state, crate::journal::State::Failed);
+            let fail1 = rec1.failure.as_deref().expect("standalone failure");
+            assert!(
+                fail1.contains(CUDA_CONTEXT_POISONED_CODE)
+                    && fail1.contains("CUDA_ERROR_ILLEGAL_ADDRESS"),
+                "standalone sticky fault must classify as cuda_context_poisoned: {fail1}"
+            );
+            assert!(
+                pool.sessions.lock().unwrap().is_empty(),
+                "poisoned standalone executor must NOT be kept idle"
+            );
+            let pid1 = rec1.executor.as_ref().expect("run 1 executor facts").pid;
+
+            let id2 = accept_claimed_test_run(&engine, &held, "run-standalone-2", &"d".repeat(64));
+            let mut disp2 = Disposition::Cached;
+            let post2 = pool
+                .run_on(&engine, &id2, held.clone(), plan.clone(), 0, None, &mut disp2)
+                .expect("standalone run 2 must succeed on fresh process");
+            assert!(post2.is_some());
+            let rec2 = engine.get(&id2).expect("standalone run 2");
+            let pid2 = rec2.executor.as_ref().expect("run 2 executor facts").pid;
+            assert_ne!(pid1, pid2, "standalone run 2 must spawn a fresh process PID");
+
+            pool.stop().expect("stop pool cleanly");
+        }
+
+        // 3. Non-sticky OOM (`CUDA_ERROR_OUT_OF_MEMORY`): executor stays healthy & idle (same PID)!
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let counter = dir.path().join("counter");
+            let mock_bin = write_mock_fault_cozy_runtime(
+                dir.path(),
+                "mock-oom-non-sticky",
+                1,
+                "oom_non_sticky",
+                &counter,
+            );
+            let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+            let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" }))
+                .expect("gpu config");
+            let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
+            let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
+            let held = make_held_strassen_gen(dir.path(), mock_bin.clone());
+            let plan = make_strassen_plan(&held, &mock_bin, 1);
+
+            let id1 = accept_claimed_test_run(&engine, &held, "run-oom-1", &"e".repeat(64));
+            let mut disp1 = Disposition::Cached;
+            let post1 = pool
+                .run_on(&engine, &id1, held.clone(), plan.clone(), 0, None, &mut disp1)
+                .expect("non-sticky OOM must return Ok(None) and keep healthy executor idle");
+            assert!(post1.is_none());
+            assert!(matches!(disp1, Disposition::Cached));
+            let pid1 = pool
+                .node_daemon_pid_for(&mock_bin)
+                .expect("healthy daemon must remain alive after OOM");
+            assert_eq!(
+                pool.sessions.lock().unwrap().len(),
+                1,
+                "healthy lane must remain cached after non-sticky OOM"
+            );
+            engine.finish_pending(&id1).expect("finish pending OOM");
+
+            let id2 = accept_claimed_test_run(&engine, &held, "run-oom-2", &"f".repeat(64));
+            let mut disp2 = Disposition::Cached;
+            let post2 = pool
+                .run_on(&engine, &id2, held.clone(), plan.clone(), 0, None, &mut disp2)
+                .expect("run 2 after OOM must succeed on the same warm daemon");
+            assert!(post2.is_some());
+            let pid2 = pool
+                .node_daemon_pid_for(&mock_bin)
+                .expect("same daemon still alive");
+            assert_eq!(pid1, pid2, "non-sticky OOM must reuse the same healthy daemon PID");
+
+            pool.stop().expect("stop pool cleanly");
+        }
+    }
+
+    #[test]
+    fn open_node_daemon_lane_recycles_poisoned_daemon_and_prepare_on_retained_lane_auto_retries() {
+        // 1. [P1-3] `open_node_daemon_lane`: when a still-alive daemon refuses `open_lane` with
+        //    `cuda_context_poisoned` on attempt 0, Engine must terminate/purge it and succeed on
+        //    attempt 1 with a brand-new daemon PID!
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let counter = dir.path().join("counter");
+            let mock_bin = write_mock_fault_cozy_runtime(
+                dir.path(),
+                "mock-open-lane-poison",
+                1,
+                "open_lane_poison_once",
+                &counter,
+            );
+            let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+            let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
+                .expect("gpu config");
+            let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
+            let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
+            let held = make_held_strassen_gen(dir.path(), mock_bin.clone());
+            let plan = make_strassen_plan(&held, &mock_bin, 1);
+
+            // Pre-spawn the daemon so we can capture its first PID before `open_lane` refuses.
+            let binary = canonical_strassen_binary(held.record.native_executor.as_ref())
+                .expect("canonical binary");
+            pool.ensure_node_daemon(&engine, &held, &binary)
+                .expect("spawn initial daemon");
+            let first_pid = pool
+                .node_daemon_pid_for(&mock_bin)
+                .expect("initial daemon pid");
+
+            let lane = pool
+                .open_node_daemon_lane(&engine, &held, &plan, 0, |_, _| Ok(()))
+                .expect("open_node_daemon_lane must recycle poisoned daemon and succeed on retry")
+                .expect("node daemon lane opened");
+            let second_pid = pool
+                .node_daemon_pid_for(&mock_bin)
+                .expect("recycled daemon pid");
+            assert_ne!(
+                first_pid, second_pid,
+                "open_node_daemon_lane must replace the poisoned daemon with a fresh PID"
+            );
+            assert_eq!(lane.birth.pid, second_pid);
+            drop(lane);
+            pool.stop().expect("stop pool cleanly");
+        }
+
+        // 2. [P1-4] `PrepareRequest` on a retained lane returning `cuda_context_poisoned`:
+        //    must retire the poisoned daemon and return `Undelivered` so `run_on` automatically
+        //    retries innocent Run B on a freshly spawned healthy daemon!
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let counter = dir.path().join("counter");
+            let mock_bin = write_mock_fault_cozy_runtime(
+                dir.path(),
+                "mock-prepare-poison-retained",
+                1,
+                "prepare_poison_on_second",
+                &counter,
+            );
+            let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+            let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" }))
+                .expect("gpu config");
+            let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
+            let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
+            let held = make_held_strassen_gen(dir.path(), mock_bin.clone());
+            let plan = make_strassen_plan(&held, &mock_bin, 1);
+
+            // Run 1 succeeds and leaves its lane cached/retained on `first_pid`.
+            let id1 = accept_claimed_test_run(&engine, &held, "run-prep-1", &"1".repeat(64));
+            let mut disp1 = Disposition::Cached;
+            let post1 = pool
+                .run_on(&engine, &id1, held.clone(), plan.clone(), 0, None, &mut disp1)
+                .expect("run 1 must succeed");
+            assert!(post1.is_some());
+            let first_pid = pool
+                .node_daemon_pid_for(&mock_bin)
+                .expect("first daemon pid");
+            assert_eq!(pool.sessions.lock().unwrap().len(), 1);
+
+            // Run 2 picks up the retained lane, receives `cuda_context_poisoned` on
+            // `prepare_request`, retires `first_pid`, and automatically retries via `Undelivered`
+            // on a fresh daemon (`second_pid != first_pid`) — succeeding transparently!
+            let id2 = accept_claimed_test_run(&engine, &held, "run-prep-2", &"2".repeat(64));
+            let mut disp2 = Disposition::Cached;
+            let post2 = pool
+                .run_on(&engine, &id2, held.clone(), plan.clone(), 0, None, &mut disp2)
+                .expect("run 2 must transparently redeliver on a fresh healthy daemon");
+            assert!(post2.is_some());
+            let second_pid = pool
+                .node_daemon_pid_for(&mock_bin)
+                .expect("second daemon pid");
+            assert_ne!(
+                first_pid, second_pid,
+                "retained prepare_request poison must recycle daemon and succeed on a fresh PID"
+            );
+
+            pool.stop().expect("stop pool cleanly");
+        }
     }
 }

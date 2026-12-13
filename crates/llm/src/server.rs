@@ -53,7 +53,8 @@ use crate::engine::live::LlamaEngine;
 use crate::engine::EngineError;
 use crate::ffi::MemoryBreakdown;
 use crate::gguf_cache::{
-    gguf_cache_key, lookup_cached_gguf, GgufCacheConfig, GgufWriteThroughSession,
+    gguf_cache_key, lookup_cached_gguf, prune_gguf_cache, GgufCacheConfig, GgufWriteThroughSession,
+    GGUF_CACHE_DIR,
 };
 use crate::loader::{
     open_checkpoint_by_id, GgufMetadataPlan, LoadPlanOptions, PinnedModelWeights,
@@ -2399,6 +2400,13 @@ impl ExecutorServer {
         let cached_gguf_path = cache_ctx
             .as_ref()
             .and_then(|(key, layout)| lookup_cached_gguf(&self.root, key, &plan, layout));
+        if let Some(ref hit_path) = cached_gguf_path {
+            let _ = prune_gguf_cache(
+                &self.root.join(GGUF_CACHE_DIR),
+                Some(hit_path),
+                &self.gguf_cache_config,
+            );
+        }
 
         #[cfg(feature = "llama")]
         let engine = {
