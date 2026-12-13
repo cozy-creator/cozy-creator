@@ -519,6 +519,9 @@ pub fn segment_call(
         for line in work[ra.body_start..ra.body_end].lines() {
             let trimmed = line.trim_start_matches([' ', '\t', '-', '*']);
             if let Some(first) = match_leading_mention(trimmed)
+                && !trimmed[first.end..]
+                    .split_once(':')
+                    .is_some_and(|(_, rhs)| rhs.trim().is_empty())
                 && let Some(idx) = lookup_mention(first.inner, &by_key, &by_slot)
             {
                 retained.insert(mention_part(first.inner, &pool[idx], &by_key));
@@ -1301,11 +1304,11 @@ fn parse_own_retention_line(line: &str) -> Option<(&str, &str)> {
         let close = after.find(')')?;
         after = after[close + 1..].trim_start_matches([' ', '\t']);
     }
-    let body = after.strip_prefix(':')?;
+    let body = after.strip_prefix(':')?.trim();
     if body.is_empty() {
         return None;
     }
-    Some((mention.inner, body.trim()))
+    Some((mention.inner, body))
 }
 
 fn renumber_media_mentions(
@@ -1835,5 +1838,17 @@ detailed_description:
 
         let refs = vec![StoryReference::new("Theo", StoryReferenceKind::Character)];
         assert!(named_in(prompt, &refs).contains("Theo"));
+
+        // Whitespace-only retention line (`<Theo>:   `) must be ignored and fall back to default.
+        let blank_ret = "retention_analysis:\n<Theo>:   \n\ndetailed_description:\n<Theo> waves.";
+        assert!(own_retention(blank_ret).is_empty());
+        let blank_call = segment_call(blank_ret, &refs, &SegmentCallOptions::default());
+        assert!(
+            blank_call
+                .prompt
+                .contains(&format!("<Theo>: {KEEP_LOOK_RETENTION}")),
+            "whitespace-only retention line must fall back to KEEP_LOOK_RETENTION:\n{}",
+            blank_call.prompt
+        );
     }
 }

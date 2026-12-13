@@ -269,6 +269,27 @@ impl MinimaxH3Request {
                 RefKind::Audio => 2,
             }
         };
+        let embedded_dedup_source =
+            |rmap: &serde_json::Map<String, Value>, parsed: &ParsedStoryRef| -> String {
+                let raw_file_id = rmap
+                    .get("file")
+                    .or_else(|| rmap.get("image"))
+                    .or_else(|| rmap.get("video"))
+                    .or_else(|| rmap.get("audio"))
+                    .or_else(|| rmap.get("path"))
+                    .or_else(|| rmap.get("sha256"))
+                    .or_else(|| rmap.get("digest"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if !parsed.always_include {
+                    raw_file_id.unwrap_or("").to_owned()
+                } else {
+                    raw_file_id
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| media_source_dedup_key(&parsed.input.source))
+                }
+            };
         let mut embedded_ref_entries: Vec<ParsedStoryRef> = Vec::new();
         let mut embedded_dedup: BTreeSet<(String, u8, String)> = BTreeSet::new();
         let mut anon_counts: [usize; 3] = [0; 3];
@@ -295,7 +316,7 @@ impl MinimaxH3Request {
                             let dedup_key = (
                                 h3_story::name_key(&parsed.story.name),
                                 ref_kind_tag(parsed.input.kind),
-                                media_source_dedup_key(&parsed.input.source),
+                                embedded_dedup_source(rmap, &parsed),
                             );
                             if embedded_dedup.insert(dedup_key) {
                                 embedded_ref_entries.push(parsed);
@@ -319,7 +340,7 @@ impl MinimaxH3Request {
                             let dedup_key = (
                                 h3_story::name_key(&parsed.story.name),
                                 ref_kind_tag(parsed.input.kind),
-                                media_source_dedup_key(&parsed.input.source),
+                                embedded_dedup_source(rmap, &parsed),
                             );
                             if embedded_dedup.insert(dedup_key) {
                                 embedded_ref_entries.push(parsed);
@@ -462,7 +483,7 @@ impl MinimaxH3Request {
             .or_else(|| obj.get("source_video"))
             .filter(|v| !v.is_null());
 
-        let (plate, guide_video) = if let Some(edit_val) = explicit_edit_raw {
+        let (plate, mut guide_video) = if let Some(edit_val) = explicit_edit_raw {
             let mode = match edit_val {
                 Value::String(s) if s.trim().is_empty() => {
                     if is_edit_entrypoint {
@@ -659,9 +680,30 @@ impl MinimaxH3Request {
             .map(|v| parse_continuation_request(v, inputs_map))
             .transpose()?;
 
+        // Wire any `kind: "anchor_video" | "plate"` entry from `references[]` into `guide_video`
+        // (refusing duplicate plates loudly so an anchor video is never silently dropped).
+        let anchor_ref_indices: Vec<usize> = parsed_refs
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.story.kind == StoryReferenceKind::AnchorVideo)
+            .map(|(i, _)| i)
+            .collect();
+        if anchor_ref_indices.len() > 1
+            || (!anchor_ref_indices.is_empty() && guide_video.is_some())
+        {
+            return Err(
+                "at most one `plate` / `anchor_video` reference is allowed per call".to_owned(),
+            );
+        }
+        if let Some(&anchor_idx) = anchor_ref_indices.first() {
+            guide_video = Some(parsed_refs[anchor_idx].input.source.clone());
+        }
+
         // Synthesize canonical prompt & ordered references via `minimax_h3::story`
         // (`cozy-creator#4408` Phase 1, Owner decision 2026-12-13).
+        let has_ref_anchor = !anchor_ref_indices.is_empty();
         let is_plate_edit = plate.is_some()
+            || has_ref_anchor
             || (guide_video.is_some()
                 && obj.get("retake").filter(|v| !v.is_null()).is_none()
                 && !entrypoint.eq_ignore_ascii_case("retake"));
@@ -680,7 +722,7 @@ impl MinimaxH3Request {
                 .enumerate()
                 .map(|(idx, r)| r.story.clone().with_source_index(idx))
                 .collect();
-            if is_plate_edit {
+            if is_plate_edit && !has_ref_anchor {
                 story_refs.push(StoryReference::new("Plate", StoryReferenceKind::AnchorVideo));
             }
             warnings.extend(h3_story::unique_names(&mut story_refs));
@@ -752,7 +794,7 @@ impl MinimaxH3Request {
         };
 
         let effective_prompt = match plate {
-            Some(mode) => inject_plate_trigger(&synthesized_prompt, mode),
+            Some(mode) => inject_plate_trigger_preserving_sections(&synthesized_prompt, mode),
             None => synthesized_prompt,
         };
 
@@ -1037,7 +1079,11 @@ impl MinimaxH3Request {
 
     /// Which Qwen3-VL prompt presentation mode this request uses.
     pub fn qwen3vl_mode(&self) -> Qwen3VlMode {
-        if !self.references.is_empty() || self.plate.is_some() || self.continuation.is_some() {
+        if !self.references.is_empty()
+            || self.plate.is_some()
+            || (self.guide_video.is_some() && self.retake.is_none())
+            || self.continuation.is_some()
+        {
             Qwen3VlMode::Ref2va
         } else if self.first_frame.is_some() || self.last_frame.is_some() {
             Qwen3VlMode::Fl2va
@@ -1050,6 +1096,7 @@ impl MinimaxH3Request {
     pub fn target_trunk(&self) -> MinimaxH3Variant {
         if !self.references.is_empty()
             || self.plate.is_some()
+            || self.guide_video.is_some()
             || self.continuation.is_some()
             || self.retake.is_some()
         {
@@ -1985,7 +2032,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
     }
 
     let decoded_guide = match req.guide_video.as_ref() {
-        Some(src) => Some(decode_video_source(src, req.width, req.height, true)?),
+        Some(src) => Some(decode_video_source(src, req.width, req.height, true, true)?),
         None => None,
     };
 
@@ -3535,6 +3582,26 @@ struct ParsedStoryRef {
     always_include: bool,
 }
 
+fn inject_plate_trigger_preserving_sections(prompt: &str, mode: PlateMode) -> String {
+    let trimmed = prompt.trim();
+    let starts_with_section = trimmed.lines().next().is_some_and(|first_line| {
+        first_line.split_once(':').is_some_and(|(head, _)| {
+            let norm = h3_story::name_key(head).replace(' ', "_");
+            h3_story::STORY_SECTIONS.contains(&norm.as_str())
+        })
+    });
+    if starts_with_section {
+        let injected = inject_plate_trigger(trimmed, mode);
+        if injected == trimmed {
+            trimmed.to_owned()
+        } else {
+            format!("{}\n\n{trimmed}", mode.prompt_trigger())
+        }
+    } else {
+        inject_plate_trigger(prompt, mode)
+    }
+}
+
 fn media_source_dedup_key(source: &MediaSource) -> String {
     match source {
         MediaSource::Path(p) => format!("path:{}", p.to_string_lossy()),
@@ -4121,7 +4188,13 @@ fn decode_reference_media(
                 audio_stereo: None,
             })
         }
-        RefKind::Video => decode_video_source(&r.source, target_width, target_height, false),
+        RefKind::Video => decode_video_source(
+            &r.source,
+            target_width,
+            target_height,
+            false,
+            r.has_audio.unwrap_or(false),
+        ),
         RefKind::Audio => {
             let (left, right) = decode_audio_source(&r.source)?;
             Ok(DecodedRefMedia {
@@ -4163,6 +4236,7 @@ fn decode_video_source(
     target_width: u32,
     target_height: u32,
     is_guide: bool,
+    include_audio: bool,
 ) -> Result<DecodedRefMedia> {
     let (dst_w, dst_h) = if is_guide {
         // Plate guide videos align 1:1 with the render's target spatial grid.
@@ -4194,7 +4268,11 @@ fn decode_video_source(
                 num_frames: *num_frames,
                 fps: *fps,
                 rgb_frames: resized,
-                audio_stereo: audio_stereo.clone(),
+                audio_stereo: if include_audio {
+                    audio_stereo.clone()
+                } else {
+                    None
+                },
             })
         }
         MediaSource::Path(path) => {
@@ -4215,7 +4293,7 @@ fn decode_video_source(
                     dst_h,
                 ));
             }
-            let audio_stereo = if probe.has_audio {
+            let audio_stereo = if include_audio && probe.has_audio {
                 let aud = Mp4Reader::read_audio_stereo_f32(path, H3_AUDIO_SAMPLING_RATE, None, None)
                     .map_err(|e| Error::Config(format!("Mp4Reader audio decode failed: {e}")))?;
                 Some((aud.left, aud.right))
@@ -4661,9 +4739,6 @@ pub struct MinimaxH3UpscaleRequest {
     pub profile: InferenceProfile,
     /// Optional explicit attention backend override (validated against GPU arch; retired keys fail loudly).
     pub attention_backend: Option<AttentionBackend>,
-    /// Non-fatal prompt/reference normalization warnings emitted during request parsing
-    /// (e.g. duplicate reference names, dropped references, or rewritten summary task tags).
-    pub warnings: Vec<String>,
 }
 
 impl MinimaxH3UpscaleRequest {
@@ -8733,20 +8808,78 @@ mod tests {
         assert_eq!(plate_req.references.len(), 1);
         assert_eq!(plate_req.references[0].kind, RefKind::Image);
         assert!(plate_req.guide_video.is_some());
-        assert!(plate_req.effective_prompt.contains("character_swap:"));
+        assert!(
+            plate_req
+                .effective_prompt
+                .contains(PlateMode::CharacterSwap.prompt_trigger())
+        );
+        assert!(
+            plate_req
+                .effective_prompt
+                .starts_with("body_swap:\n\nsubject_definitions:\n"),
+            "plate trigger must preserve column-0 canonical section headers:\n{}",
+            plate_req.effective_prompt
+        );
         assert!(plate_req.effective_prompt.contains("[video editing + reference generation]"));
         assert!(plate_req.effective_prompt.contains("<Theo> is the character shown in <Picture 1>."));
         assert!(!plate_req.effective_prompt.contains("<Video 1>"));
         assert!(!plate_req.effective_prompt.contains("<Plate>"));
 
+        // 2b. `kind: "anchor_video"` in top-level `references[]` wires into `guide_video` (never silently dropped)
+        //     and refuses duplicate plates loudly.
+        let anchor_ref_req = MinimaxH3Request::from_payload(
+            &json!({
+                "prompt": "Replace subject with <Theo>.",
+                "references": [
+                    { "name": "Theo", "asset_type": "character", "image": "/tmp/theo.png" },
+                    { "name": "SourcePlate", "kind": "anchor_video", "video": "/tmp/anchor.mp4" }
+                ]
+            }),
+            "generate",
+            &empty,
+        )
+        .unwrap();
+        assert_eq!(anchor_ref_req.references.len(), 1);
+        assert_eq!(
+            anchor_ref_req.guide_video,
+            Some(MediaSource::Path(PathBuf::from("/tmp/anchor.mp4")))
+        );
+        assert!(anchor_ref_req.effective_prompt.contains("[video editing + reference generation]"));
+        assert!(!anchor_ref_req.effective_prompt.contains("<Video 1>"));
+        assert!(
+            MinimaxH3Request::from_payload(
+                &json!({
+                    "plate": "/tmp/plate_a.mp4",
+                    "beats": [{ "duration": 5, "description": { "text": "edit <Theo>" } }],
+                    "references": [
+                        { "name": "Theo", "asset_type": "character", "image": "/tmp/theo.png" },
+                        { "name": "PlateB", "kind": "anchor_video", "video": "/tmp/plate_b.mp4" }
+                    ]
+                }),
+                "edit",
+                &empty,
+            )
+            .is_err(),
+            "duplicate plate + anchor_video reference must fail loudly"
+        );
+
         // 3. Embedded Calcifer `summary.references` + `beats[0].description.references` deduplicates
-        //    repeated `<Theo>` cleanly instead of duplicating or renaming to `<Theo 2>`.
+        //    repeated `<Theo>` cleanly even when `inputs_map` maps distinct per-field spool paths!
+        let mut calcifer_inputs = BTreeMap::new();
+        calcifer_inputs.insert(
+            "summary.references.0.file".to_owned(),
+            PathBuf::from("/spool/000-summary.references.0.file"),
+        );
+        calcifer_inputs.insert(
+            "beats.0.description.references.0.file".to_owned(),
+            PathBuf::from("/spool/001-beats.0.description.references.0.file"),
+        );
         let calcifer_ref2va = MinimaxH3Request::from_payload(
             &json!({
                 "summary": {
                     "text": "<Theo> crosses the pier.",
                     "references": [
-                        { "key": "Theo", "type": "image", "file": "/tmp/theo.png", "description": "Navy wool coat." }
+                        { "key": "Theo", "type": "image", "file": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "description": "Navy wool coat." }
                     ]
                 },
                 "beats": [
@@ -8755,20 +8888,56 @@ mod tests {
                         "description": {
                             "text": "<Theo> waves toward the lighthouse.",
                             "references": [
-                                { "key": "Theo", "type": "image", "file": "/tmp/theo.png", "description": "Navy wool coat." }
+                                { "key": "Theo", "type": "image", "file": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "description": "Navy wool coat." }
                             ]
                         }
                     }
                 ]
             }),
             "generate",
-            &empty,
+            &calcifer_inputs,
         )
         .unwrap();
         assert_eq!(calcifer_ref2va.references.len(), 1);
         assert!(calcifer_ref2va.warnings.is_empty());
         assert!(calcifer_ref2va.effective_prompt.contains("<Theo> is the character shown in <Picture 1>. Navy wool coat."));
         assert!(!calcifer_ref2va.effective_prompt.contains("<Theo 2>"));
+
+        // 3b. Video reference drops soundtrack when `use_audio == false` (matching `story.use_audio`)
+        //     and keeps it when `use_audio == true`.
+        let vid_frame = vec![40u8; 32 * 32 * 3];
+        let inline_vid = MediaSource::InlineVideo {
+            width: 32,
+            height: 32,
+            rgb_frames: vid_frame,
+            num_frames: 1,
+            fps: 24.0,
+            audio_stereo: Some((vec![0.1f32; 16], vec![0.1f32; 16])),
+        };
+        let silent_ref = H3ReferenceInput {
+            kind: RefKind::Video,
+            source: inline_vid.clone(),
+            has_audio: Some(false),
+        };
+        assert!(
+            decode_reference_media(&silent_ref, 64, 64)
+                .unwrap()
+                .audio_stereo
+                .is_none(),
+            "non-use_audio video ref must drop soundtrack to match story.rs <Audio N> slots"
+        );
+        let audio_ref = H3ReferenceInput {
+            kind: RefKind::Video,
+            source: inline_vid,
+            has_audio: Some(true),
+        };
+        assert!(
+            decode_reference_media(&audio_ref, 64, 64)
+                .unwrap()
+                .audio_stereo
+                .is_some(),
+            "use_audio video ref must preserve soundtrack"
+        );
 
         // 4. Duplicate names in top-level `references` rename to `<Bob 2>` with a warning.
         let dup_req = MinimaxH3Request::from_payload(
