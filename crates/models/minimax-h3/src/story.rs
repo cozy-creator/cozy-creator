@@ -295,6 +295,42 @@ pub fn own_retention(text: &str) -> BTreeMap<String, String> {
     out
 }
 
+/// Returns `true` when the first non-empty line of `text` begins with a recognized canonical
+/// MiniMax-H3 section header (`subject_definitions:`, `summary:`, `retention_analysis:`,
+/// `detailed_description:`, `overall_soundscape:`, or `non_diegetic_music:`), using the exact
+/// same indent and header normalization rules as [`parse_sections`].
+pub fn starts_with_section_header(text: &str) -> bool {
+    let Some(raw_line) = text.split('\n').find(|l| !l.trim().is_empty()) else {
+        return false;
+    };
+    let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    let indent = line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    line[indent..].find(':').is_some_and(|colon_rel| {
+        normalize_section_header(&line[indent..indent + colon_rel]).is_some()
+    })
+}
+
+/// Appends `addition` to the end of an explicit canonical section (e.g. `"detailed_description"`)
+/// in `text` while preserving any following sections, returning `None` when `text` has no explicit
+/// header for `section` (ignoring any implicit leading `detailed_description` span).
+pub fn append_to_explicit_section(text: &str, section: &str, addition: &str) -> Option<String> {
+    let span = parse_sections(text)
+        .get(section)
+        .copied()
+        .filter(|s| s.body_start > s.header_start)?;
+    let addition = addition.trim();
+    if addition.is_empty() {
+        return Some(text.to_owned());
+    }
+    let at = span.body_start + text[span.body_start..span.body_end].trim_end().len();
+    let mut out = text.to_owned();
+    out.insert_str(at, &format!("\n{addition}"));
+    Some(out)
+}
+
 /// Remove the named canonical sections (headers and bodies) from `text`
 /// (`story.py::without_sections`).
 pub fn without_sections(text: &str, names: &[&str]) -> String {
@@ -588,15 +624,18 @@ pub fn segment_call(
         }
     }
 
-    // Detect author-written `subject_definitions:` lines and append any missing reference
-    // `description` onto them.
+    // Detect author-written `subject_definitions:` lines, rewrite any single mismatched
+    // `<Picture N>` slot on a named image reference's line to that reference's own slot so it
+    // never contradicts or duplicates, and append any missing reference `description` onto them.
     let mut own: BTreeMap<(String, &'static str), usize> = BTreeMap::new();
+    let mut sd_edits: Vec<(usize, usize, String)> = Vec::new();
     let sd_start = sections.get("subject_definitions").map_or(0, |s| s.body_start);
     if let Some(sd) = sections.get("subject_definitions") {
         let mut cursor = sd.body_start;
         for raw_line in work[sd.body_start..sd.body_end].split('\n') {
+            let line_start = cursor;
             let line_no_cr = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            let line_end = cursor + line_no_cr.len();
+            let line_end = line_start + line_no_cr.len();
             cursor += raw_line.len() + 1;
             if line_no_cr.is_empty() {
                 continue;
@@ -614,11 +653,38 @@ pub fn segment_call(
             {
                 continue;
             }
-            let cited = reference.kind.ref_kind() != RefKind::Image
-                || find_mentions(line_no_cr).into_iter().any(|tok| {
-                    lookup_mention(tok.inner, &by_key, &by_slot) == Some(ref_idx)
-                        && parse_media_label(&name_key(tok.inner)).is_some()
-                });
+            let cited = if reference.kind.ref_kind() != RefKind::Image {
+                true
+            } else {
+                let pic_tokens: Vec<MentionSpan<'_>> = find_mentions(line_no_cr)
+                    .into_iter()
+                    .filter(|tok| {
+                        parse_media_label(&name_key(tok.inner))
+                            .is_some_and(|(kind, _)| kind == "picture")
+                    })
+                    .collect();
+                if pic_tokens
+                    .iter()
+                    .any(|tok| lookup_mention(tok.inner, &by_key, &by_slot) == Some(ref_idx))
+                {
+                    true
+                } else if pic_tokens.len() == 1
+                    && parse_media_label(&name_key(first.inner)).is_none()
+                    && let Some(global_slot) = by_slot.iter().find_map(|(&(kind, num), &idx)| {
+                        (kind == "picture" && idx == ref_idx).then_some(num)
+                    })
+                {
+                    let tok = pic_tokens[0];
+                    sd_edits.push((
+                        line_start + tok.start,
+                        line_start + tok.end,
+                        format!("<Picture {global_slot}>"),
+                    ));
+                    true
+                } else {
+                    false
+                }
+            };
             if cited {
                 own.entry(mention_part(first.inner, reference, &by_key))
                     .or_insert(line_end);
@@ -626,9 +692,8 @@ pub fn segment_call(
         }
     }
 
-    // Append reference `description` onto author-written `subject_definitions:` lines in reverse
-    // offset order so byte indices remain valid.
-    let mut own_desc_edits: Vec<(usize, String)> = Vec::new();
+    // Append reference `description` onto author-written `subject_definitions:` lines and apply
+    // any mismatched `<Picture N>` slot rewrites in reverse offset order so byte indices stay valid.
     for ((name, kind), &at) in &own {
         if let Some(&idx) = by_key.get(&name_key(name)) {
             let reference = &pool[idx];
@@ -637,13 +702,13 @@ pub fn segment_call(
                 && !desc.is_empty()
                 && !work[sd_start..at].contains(desc)
             {
-                own_desc_edits.push((at, format!(" {desc}")));
+                sd_edits.push((at, at, format!(" {desc}")));
             }
         }
     }
-    own_desc_edits.sort_by(|a, b| b.0.cmp(&a.0));
-    for (at, insert) in own_desc_edits {
-        work.insert_str(at, &insert);
+    sd_edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (start, end, replacement) in sd_edits {
+        work.replace_range(start..end, &replacement);
     }
 
     // Renumber `<Picture N>` / `<Audio N>` / `<Video N>` labels to call-local 1-based slots.
@@ -1849,6 +1914,77 @@ detailed_description:
                 .contains(&format!("<Theo>: {KEEP_LOOK_RETENTION}")),
             "whitespace-only retention line must fall back to KEEP_LOOK_RETENTION:\n{}",
             blank_call.prompt
+        );
+    }
+
+    #[test]
+    fn starts_with_section_header_append_explicit_and_mismatched_picture_slot_rewrite() {
+        assert!(starts_with_section_header("subject_definitions:\nfoo"));
+        assert!(starts_with_section_header("  Subject Definitions:\nfoo"));
+        assert!(starts_with_section_header("\n\tRetention-Analysis:\nfoo"));
+        assert!(starts_with_section_header("SUMMARY: inline"));
+        assert!(!starts_with_section_header("[reference generation] foo"));
+        assert!(!starts_with_section_header("At 00:05.000, foo"));
+        assert!(!starts_with_section_header("- summary: bulleted line"));
+        assert!(!starts_with_section_header(""));
+
+        assert_eq!(
+            append_to_explicit_section("Neon rain in Tokyo", "detailed_description", "[Shot 1] X"),
+            None
+        );
+        let merged = append_to_explicit_section(
+            "summary:\n[reference generation] Test.\n\ndetailed_description:\n[Shot 1] First.\n\noverall_soundscape:\nRain.",
+            "detailed_description",
+            "[Shot 2] Second.",
+        )
+        .unwrap();
+        assert_eq!(
+            merged,
+            "summary:\n[reference generation] Test.\n\ndetailed_description:\n[Shot 1] First.\n[Shot 2] Second.\n\noverall_soundscape:\nRain."
+        );
+
+        let refs = vec![
+            StoryReference::new("Dock", StoryReferenceKind::Background),
+            StoryReference::new("Theo", StoryReferenceKind::Character)
+                .with_description("Navy wool coat."),
+        ];
+        // Author copied `<Theo> is the character shown in <Picture 1>.` even though `<Dock>` is
+        // `<Picture 1>` and `<Theo>` is `<Picture 2>`.
+        let text = "\
+subject_definitions:
+<Theo> is the character shown in <Picture 1>.
+
+summary:
+[reference generation] <Theo> walks on <Dock>.
+
+detailed_description:
+[Shot 1] <Theo> walks across <Dock>.";
+        let call = segment_call(text, &refs, &SegmentCallOptions::default());
+        assert!(call.warnings.is_empty(), "warnings: {:?}", call.warnings);
+        assert_eq!(
+            call.prompt.matches("<Theo> is the").count(),
+            1,
+            "must not duplicate <Theo> definition:\n{}",
+            call.prompt
+        );
+        assert!(
+            call.prompt
+                .contains("<Theo> is the character shown in <Picture 2>. Navy wool coat."),
+            "must rewrite mismatched <Picture 1> to <Theo>'s own <Picture 2> and append description:\n{}",
+            call.prompt
+        );
+        assert!(
+            !call
+                .prompt
+                .contains("<Theo> is the character shown in <Picture 1>"),
+            "must not leave contradictory <Picture 1> on <Theo>'s line:\n{}",
+            call.prompt
+        );
+        assert!(
+            call.prompt
+                .contains("<Dock> is the background shown in <Picture 1>."),
+            "must preserve <Dock> as <Picture 1>:\n{}",
+            call.prompt
         );
     }
 }
