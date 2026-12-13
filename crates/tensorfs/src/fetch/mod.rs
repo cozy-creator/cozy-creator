@@ -328,6 +328,12 @@ impl Fetcher {
         objects.iter().map(|object| self.shared.fetching(object)).collect()
     }
 
+    /// Raises any open download task for `objects` to `priority` when more urgent (smaller) than
+    /// its current order, without spawning new tasks or altering waiter counts.
+    pub fn promote(&self, objects: &[ObjectRef], priority: u64) {
+        self.shared.promote(objects, priority);
+    }
+
     /// Resolves once nothing is queued, downloading or being written back to the volume.
     pub(crate) async fn settled(&self) {
         self.shared.settled().await

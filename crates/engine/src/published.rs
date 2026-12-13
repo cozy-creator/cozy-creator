@@ -630,10 +630,13 @@ impl Publisher {
         }
         // Room for all it lacks first, the machine's own way: one object's at a time freed only a bake or a LoRA, never an
         // idle executor's models, and parallel admissions took it before the next (derived-disk 43857521603).
+        let absent: u64 = storage::chunks(&held, components.unwrap_or(&[])).iter().filter(|o| !self.store.holds(o)).map(|o| o.length).sum();
         if let Some(room) = room {
-            let absent: u64 = storage::chunks(&held, components.unwrap_or(&[])).iter().filter(|o| !self.store.holds(o)).map(|o| o.length).sum();
             room(absent).map_err(|why| ("machine_disk_full", why.trim_start_matches("machine_disk_full: ").to_owned()))?;
         }
+        // Re-band class-0 queued-root pulls (e.g. small LoRA adapters during resolve) by their exact
+        // missing bytes so a tiny LoRA never HOL-blocks behind a multi-GiB download (Owner decision 2026-12-13).
+        let order = origin::priority::with_absent(order, absent);
         let progress = Arc::new(Counted::default());
         let pulled = origin::watched(&progress, bytes, || {
             self.machine.pull(&remote, header, components, order, Some(progress.clone()), &stop)

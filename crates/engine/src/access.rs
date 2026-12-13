@@ -206,14 +206,19 @@ struct Required {
     wants: Vec<RequiredWant>,
     /// What the machine had of its needs and what it fetches, as `ahead` reckoned it.
     account: Account,
+    /// Active SRDF size band (`0..=priority::SIZE_BAND_MAX`) applied to this run's wants;
+    /// monotonically decreases toward 0 as remaining bytes shrink or wall-clock wait ages.
+    band: u64,
 }
 
 /// One required component's want: what it is, where its chunks come from, the chunks that were
-/// absent when it was wanted, and whether the downloader has answered it.
+/// absent when it was wanted, its component rank within the run, and whether the downloader has
+/// answered it.
 struct RequiredWant {
     label: String,
     remote: Remote,
     objects: Vec<ObjectRef>,
+    rank: u32,
     settled: bool,
 }
 
@@ -279,6 +284,7 @@ struct Guessed {
 /// chunks, and those absent.
 struct Lining {
     bytes: u64,
+    rank: u32,
     remote: Remote,
     model: String,
     release: String,
@@ -410,6 +416,12 @@ impl Fetch {
         self.machine.store()
     }
 
+    /// Whether this fetch belongs to an already-started GPU family (`priority::STARTED`), which
+    /// must never be downgraded into a queued-root SRDF band.
+    pub(crate) fn is_started(&self) -> bool {
+        self.order == priority::STARTED
+    }
+
     /// Where the absent objects of `header` come from.
     fn source(&self, header: &ObjectRef) -> io::Result<Option<Remote>> {
         let Some(hub) = &self.hub else {
@@ -493,9 +505,10 @@ impl Fetch {
             io::Error::other(why)
         };
         let order = self.order;
+        let sure = |absent, rank| priority::next_sized(order, absent, rank);
         let lined = match extras {
-            Some((guess, free)) => self.lined(needs, &|rank| priority::next(order, rank), guess, free),
-            None => self.lined(&Needs { needed: needs.needed.clone(), extras: vec![] }, &|rank| priority::next(order, rank), &|_| priority::BEHIND, 0),
+            Some((guess, free)) => self.lined_sized(needs, &sure, guess, free),
+            None => self.lined_sized(&Needs { needed: needs.needed.clone(), extras: vec![] }, &sure, &|_| priority::BEHIND, 0),
         };
         let mut lined = lined.map_err(|error| refuse(error.to_string()))?;
         if let Some(unsourced) = lined.unsourced.take() {
@@ -510,8 +523,9 @@ impl Fetch {
             let mut state = self.required.lock().unwrap();
             state.pending = wanted.len();
             state.account = account;
+            state.band = priority::size_band(account.needs);
             state.wants = wanted.iter().map(|(_, part)| RequiredWant {
-                label: part.label.clone(), remote: part.remote.clone(), objects: part.absent.clone(), settled: false,
+                label: part.label.clone(), remote: part.remote.clone(), objects: part.absent.clone(), rank: part.rank, settled: false,
             }).collect();
         }
         let missing = account.needs;
@@ -666,6 +680,13 @@ impl Fetch {
     /// `free` beside all before it (an extra never makes room; a wrong one costs bytes only). A component twice comes once, and a
     /// checkpoint with no components named comes whole. Every fetch of a call reckons what it has and fetches here, once.
     pub(crate) fn lined(&self, needs: &Needs, sure: &dyn Fn(u32) -> u64, guess: &dyn Fn(u32) -> u64, free: u64) -> io::Result<Lined> {
+        self.lined_sized(needs, &|_, rank| sure(rank), guess, free)
+    }
+
+    /// As [`Fetch::lined`], passing the run's exact total missing bytes (`absent`) alongside `rank`
+    /// to `sure(absent, rank)` for Shortest-Remaining-Download-First (SRDF) priority ordering
+    /// (Owner decision 2026-12-13).
+    pub(crate) fn lined_sized(&self, needs: &Needs, sure: &dyn Fn(u64, u32) -> u64, guess: &dyn Fn(u32) -> u64, free: u64) -> io::Result<Lined> {
         let (mut lined, mut seen, mut counted, mut taken, mut rank) = (Lined::default(), HashSet::new(), HashSet::new(), 0u64, 0u32);
         // An extra's checkpoints stay held only while it does (`guess`): they may go when a need makes room.
         let sets = std::iter::once((None, &needs.needed)).chain(needs.extras.iter().map(|(name, set)| (Some(name.as_str()), set)));
@@ -689,7 +710,7 @@ impl Fetch {
                                 None => model.clone(),
                             };
                             parts.push(Lining {
-                                bytes, remote: remote.clone(), model: model.clone(), release: release.clone(), component, label, objects, absent,
+                                bytes, rank: 0, remote: remote.clone(), model: model.clone(), release: release.clone(), component, label, objects, absent,
                             });
                         }
                     }
@@ -713,7 +734,7 @@ impl Fetch {
             }
             taken += absent;
             counted.extend(new);
-            let (wants, order): (&mut Vec<_>, &dyn Fn(u32) -> u64) = match guessed {
+            match guessed {
                 None => {
                     // What of its needs is here already, each object once.
                     let whole: u64 = (parts.iter().flat_map(|part| &part.objects)).filter(|o| all.insert(o.sha256.clone())).map(|o| o.length).sum();
@@ -725,20 +746,71 @@ impl Fetch {
                         .collect();
                     self.held.lock().unwrap().extend(held);
                     self.leases.lock().unwrap().extend(new_leases);
-                    (&mut lined.wants, sure)
+                    for mut part in parts {
+                        part.rank = rank;
+                        lined.wants.push((sure(absent, rank), part));
+                        rank += 1;
+                    }
                 }
                 Some(_) => {
                     lined.account.extras += absent;
                     lined.guesses.extend(held);
-                    (&mut lined.guessed, guess)
+                    for mut part in parts {
+                        part.rank = rank;
+                        lined.guessed.push((guess(rank), part));
+                        rank += 1;
+                    }
                 }
-            };
-            for part in parts {
-                wants.push((order(rank), part));
-                rank += 1;
             }
         }
         Ok(lined)
+    }
+
+    /// Re-evaluates this run's SRDF band from both remaining bytes (true SRDF, when known) and
+    /// wall-clock wait time (anti-starvation aging). When the effective band drops (e.g. remaining
+    /// bytes cross into a smaller band, or another `priority::AGE_STEP` elapses), promotes all
+    /// remaining unsettled objects in the downloader without opening new tasks or performing
+    /// filesystem I/O while holding `self.required`. Returns `true` if a promotion occurred.
+    pub(crate) fn promote_if_needed(&self, remaining_bytes: Option<u64>, waited: std::time::Duration) -> bool {
+        if self.ended() || self.order == priority::STARTED || self.order == u64::MAX {
+            return false;
+        }
+        // Snapshot candidate objects under `self.required` and drop the mutex before calling
+        // `Store::holds` (filesystem stat) or `Machine::promote`.
+        let candidates: Vec<(Remote, Vec<ObjectRef>, u64)> = {
+            let mut state = self.required.lock().unwrap();
+            if state.pending == 0 {
+                return false;
+            }
+            let remaining = remaining_bytes.unwrap_or(state.account.needs);
+            let target = priority::effective_band(state.account.needs, remaining, waited);
+            if target >= state.band {
+                return false;
+            }
+            let prev = state.band;
+            state.band = target;
+            tracing::info!(
+                run_seq = self.order,
+                from_band = prev,
+                to_band = target,
+                remaining_bytes = remaining,
+                waited_s = waited.as_secs(),
+                "SRDF download priority promoted"
+            );
+            state.wants.iter()
+                .filter(|w| !w.settled)
+                .map(|w| (w.remote.clone(), w.objects.clone(), priority::next_band(self.order, target, w.rank)))
+                .collect()
+        };
+        let mut promoted = false;
+        for (remote, objects, order) in candidates {
+            let absent: Vec<ObjectRef> = objects.into_iter().filter(|o| !self.store().holds(o)).collect();
+            if !absent.is_empty() {
+                self.machine.promote(&remote, &absent, order);
+                promoted = true;
+            }
+        }
+        promoted
     }
 
     /// Every needed component `lined` holds here, each at its order, reporting its bytes (a warm run of
@@ -963,6 +1035,15 @@ pub(crate) fn meter(engine: Arc<Engine>, id: String, fetch: &Arc<Fetch>) {
                 return;
             }
             let on = live.as_ref().map(|f| f.awaited()).unwrap_or_default();
+            // Fire SRDF aging / remaining-bytes promotion whenever either `arriving` (`weights`) OR
+            // `required` (`on`) is still unsettled, so `carries(before)` replacing `arriving` can
+            // never silence anti-starvation for remaining required wants.
+            if weights.is_some() || !on.is_empty() {
+                if let Some(live) = &live {
+                    let remaining = weights.as_ref().map(|w| w.total.saturating_sub(w.done));
+                    live.promote_if_needed(remaining, began.elapsed());
+                }
+            }
             // Its readers hear the downloads it waits on (`waiting_on`) and its record what it had and needed (`weights`), never
             // has/needs words set here (cl-1230: they showed only once its downloads had landed, still saying what was to download).
             if on != said {
@@ -1031,5 +1112,86 @@ impl Extras {
         if let Err(error) = started {
             tracing::warn!("its extras aren't followed: {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tensorfs::fetch::{Boxed, Location, Origin};
+
+    struct DummyOrigin;
+    impl Origin for DummyOrigin {
+        fn locate<'a>(&'a self, _objects: &'a [ObjectRef]) -> Boxed<'a, tensorfs::err::Result<Vec<Location>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn public(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn promote_if_needed_steps_monotonically_and_skips_started_or_settled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+        let machine = Machine::new(store, None).unwrap();
+        let remote = Remote { origin: Arc::new(DummyOrigin), trust: None };
+        let missing_obj = ObjectRef::of(b"pending-chunk-not-in-store");
+        let moss_bytes = 9 * (1u64 << 30) + 205 * (1u64 << 20); // ~9.2 GiB -> Band 4
+
+        // Queued root run #101 starts in Band 4.
+        let fetch = Fetch::new(machine.clone(), None, 101);
+        {
+            let mut state = fetch.required.lock().unwrap();
+            state.pending = 1;
+            state.account = Account { has: 0, needs: moss_bytes, extras: 0 };
+            state.band = priority::size_band(moss_bytes);
+            state.wants.push(RequiredWant {
+                label: "moss text_encoder".into(),
+                remote: remote.clone(),
+                objects: vec![missing_obj.clone()],
+                rank: 0,
+                settled: false,
+            });
+        }
+
+        // Before first AGE_STEP (15s) with unchanged remaining bytes: no promotion.
+        assert!(!fetch.promote_if_needed(Some(moss_bytes), Duration::from_secs(10)));
+        assert_eq!(fetch.required.lock().unwrap().band, 4);
+
+        // At 15s (even when remaining bytes are unknown / None after `carries`): promotes 4 -> 3;
+        // repeated tick at 16s is a no-op.
+        assert!(fetch.promote_if_needed(None, Duration::from_secs(15)));
+        assert_eq!(fetch.required.lock().unwrap().band, 3);
+        assert!(!fetch.promote_if_needed(None, Duration::from_secs(16)));
+
+        // If remaining bytes drop into Band 1 (200 MiB) at 20s: jumps directly 3 -> 1.
+        assert!(fetch.promote_if_needed(Some(200 << 20), Duration::from_secs(20)));
+        assert_eq!(fetch.required.lock().unwrap().band, 1);
+
+        // At 60s: promotes 1 -> 0 (anti-starvation floor).
+        assert!(fetch.promote_if_needed(Some(200 << 20), Duration::from_secs(60)));
+        assert_eq!(fetch.required.lock().unwrap().band, 0);
+        assert!(!fetch.promote_if_needed(Some(200 << 20), Duration::from_secs(120)));
+
+        // STARTED (order == 0) never promotes and reports `is_started()`.
+        let started_fetch = Fetch::new(machine, None, priority::STARTED);
+        assert!(started_fetch.is_started());
+        assert!(!fetch.is_started());
+        {
+            let mut state = started_fetch.required.lock().unwrap();
+            state.pending = 1;
+            state.account = Account { has: 0, needs: moss_bytes, extras: 0 };
+            state.band = 4;
+            state.wants.push(RequiredWant {
+                label: "child".into(),
+                remote,
+                objects: vec![missing_obj],
+                rank: 0,
+                settled: false,
+            });
+        }
+        assert!(!started_fetch.promote_if_needed(Some(0), Duration::from_secs(120)));
     }
 }

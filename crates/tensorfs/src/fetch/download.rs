@@ -1776,6 +1776,39 @@ impl Shared {
         Waiter { answer: task.done.subscribe(), task }
     }
 
+    /// Raises any open task for `objects` to `priority` when more urgent (smaller) than its
+    /// current order, without opening new tasks or changing waiter counts. Used for
+    /// Shortest-Remaining-Download-First (SRDF) remaining-byte promotion and anti-starvation aging.
+    pub(crate) fn promote(&self, objects: &[ObjectRef], priority: u64) {
+        if objects.is_empty() {
+            return;
+        }
+        let mut queue = lock(&self.queue);
+        let mut moved = false;
+        for object in objects {
+            let Some(task) = queue.tasks.get(&object.sha256).cloned() else {
+                continue;
+            };
+            let was = task.priority.load(Ordering::Acquire);
+            if priority < was {
+                task.priority.store(priority, Ordering::Release);
+                queue.count(was, -1);
+                queue.count(priority, 1);
+                if !task.started.load(Ordering::Acquire) {
+                    queue.seq += 1;
+                    let seq = queue.seq;
+                    queue.heap.push(Reverse((priority, seq, object.sha256.clone())));
+                }
+                moved = true;
+            }
+        }
+        if moved {
+            self.calmed(&queue);
+            self.queued.notify_one();
+            self.moved.notify_waiters();
+        }
+    }
+
     /// The order of the most urgent task nobody has started that someone still wants, which stays in line.
     fn next(&self) -> Option<u64> {
         let mut queue = lock(&self.queue);
@@ -2508,6 +2541,260 @@ mod tests {
             share.allowance.store(1024.0f64.to_bits(), Ordering::Release);
             let mut pacer = Pacer { tokens: f64::NAN, at: Some(Instant::now()) };
             assert!(share.earned(&mut pacer).await);
+        });
+    }
+
+    fn srdf_priority(band: u64, seq: u64, rank: u32) -> u64 {
+        let slot = (band << 27) | seq;
+        2 + ((slot << 32) | u64::from(rank))
+    }
+
+    #[test]
+    fn slots_outranked_preempts_large_band_for_small_band_and_respects_aging() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let slots = Slots::new(1);
+            let _held = slots.take(srdf_priority(4, 101, 0)).await;
+
+            // Band-0 tiny job (seq 102) waiting in Slots strictly outranks in-flight Band-4 job (seq 101).
+            let waiter = tokio::spawn({
+                let slots = Arc::clone(&slots);
+                async move { slots.take(srdf_priority(0, 102, 0)).await }
+            });
+            tokio::task::yield_now().await;
+
+            assert!(
+                slots.outranked(srdf_priority(4, 101, 0)),
+                "waiting Band-0 job (seq 102) must preempt in-flight Band-4 job (seq 101)"
+            );
+            // Same-job components do not outrank each other.
+            assert!(
+                !slots.outranked(srdf_priority(0, 102, 1)),
+                "same job (seq 102) must not preempt itself across ranks"
+            );
+            // Once seq 101 ages to Band 0, younger Band-0 seq 102 must NOT preempt seq 101.
+            assert!(
+                !slots.outranked(srdf_priority(0, 101, 0)),
+                "aged Band-0 seq 101 must not yield to younger Band-0 seq 102"
+            );
+
+            drop(_held);
+            let _ = waiter.await.unwrap();
+        });
+    }
+
+    struct BarrierOrigin {
+        files: HashMap<String, PathBuf>,
+        gate_sha: String,
+        entered: watch::Sender<bool>,
+        release: watch::Receiver<bool>,
+        located: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Origin for BarrierOrigin {
+        fn locate<'a>(&'a self, objects: &'a [ObjectRef]) -> super::super::Boxed<'a, Result<Vec<Location>>> {
+            let objects = objects.to_vec();
+            Box::pin(async move {
+                let mut out = Vec::with_capacity(objects.len());
+                for obj in &objects {
+                    lock(&self.located).push(obj.sha256.clone());
+                    if obj.sha256 == self.gate_sha {
+                        let _ = self.entered.send(true);
+                        let mut rx = self.release.clone();
+                        let _ = rx.wait_for(|&released| released).await;
+                    }
+                    let path = self.files.get(&obj.sha256).expect("fixture file").clone();
+                    out.push(Location::File(path));
+                }
+                Ok(out)
+            })
+        }
+
+        fn public(&self) -> bool {
+            false
+        }
+    }
+
+    fn write_fixture_blob(dir: &std::path::Path, name: &str, bytes: &[u8]) -> (ObjectRef, PathBuf) {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        (ObjectRef::of(bytes), path)
+    }
+
+    #[test]
+    fn fetcher_srdf_small_want_finishes_before_large_wants_remaining_chunks() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+            let blobs = tmp.path().join("blobs");
+            std::fs::create_dir_all(&blobs).unwrap();
+
+            // Job #101 (Band 4, e.g. 9.2 GiB): 4 chunks; Job #102 (Band 0, e.g. 1.5 MiB): 1 chunk.
+            let (a1, p_a1) = write_fixture_blob(&blobs, "a1", &vec![0xA1u8; 4096]);
+            let (a2, p_a2) = write_fixture_blob(&blobs, "a2", &vec![0xA2u8; 4096]);
+            let (a3, p_a3) = write_fixture_blob(&blobs, "a3", &vec![0xA3u8; 4096]);
+            let (a4, p_a4) = write_fixture_blob(&blobs, "a4", &vec![0xA4u8; 4096]);
+            let (b1, p_b1) = write_fixture_blob(&blobs, "b1", &vec![0xB1u8; 4096]);
+
+            let (entered_tx, mut entered_rx) = watch::channel(false);
+            let (release_tx, release_rx) = watch::channel(false);
+            let located = Arc::new(Mutex::new(Vec::new()));
+            let origin: Arc<dyn Origin> = Arc::new(BarrierOrigin {
+                files: HashMap::from([
+                    (a1.sha256.clone(), p_a1),
+                    (a2.sha256.clone(), p_a2),
+                    (a3.sha256.clone(), p_a3),
+                    (a4.sha256.clone(), p_a4),
+                    (b1.sha256.clone(), p_b1),
+                ]),
+                gate_sha: a1.sha256.clone(),
+                entered: entered_tx,
+                release: release_rx,
+                located: Arc::clone(&located),
+            });
+
+            let client = Client::new(super::super::SourcePolicy::default());
+            let fetcher = Arc::new(super::super::Fetcher::new(
+                store,
+                client,
+                None,
+                super::super::Config { requests: 1 },
+            ));
+
+            let p_large = srdf_priority(4, 101, 0);
+            let p_small = srdf_priority(0, 102, 0);
+
+            let finished = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let large_task = tokio::spawn({
+                let fetcher = Arc::clone(&fetcher);
+                let origin = Arc::clone(&origin);
+                let objs = vec![a1.clone(), a2.clone(), a3.clone(), a4.clone()];
+                let finished = Arc::clone(&finished);
+                async move {
+                    fetcher.objects(&origin, &objs, &super::super::Want { priority: p_large, ..Default::default() }).await.unwrap();
+                    lock(&finished).push("large_101");
+                }
+            });
+
+            // Wait via level-triggered watch until chunk a1 of Job #101 is in flight while a2..a4 are queued.
+            let _ = entered_rx.wait_for(|&entered| entered).await;
+
+            // Now Job #102 (1.5 MiB, Band 0) arrives while Job #101 is mid-download.
+            let small_task = tokio::spawn({
+                let fetcher = Arc::clone(&fetcher);
+                let origin = Arc::clone(&origin);
+                let objs = vec![b1.clone()];
+                let finished = Arc::clone(&finished);
+                async move {
+                    fetcher.objects(&origin, &objs, &super::super::Want { priority: p_small, ..Default::default() }).await.unwrap();
+                    lock(&finished).push("small_102");
+                }
+            });
+
+            // Ensure b1 is registered in the queue before releasing a1.
+            while fetcher.fetching(std::slice::from_ref(&b1))[0].is_none() {
+                tokio::task::yield_now().await;
+            }
+            let _ = release_tx.send(true);
+
+            let (r_small, r_large) = tokio::join!(small_task, large_task);
+            r_small.unwrap();
+            r_large.unwrap();
+
+            let order = lock(&located).clone();
+            assert_eq!(order[0], a1.sha256, "a1 started first before small job arrived");
+            assert_eq!(order[1], b1.sha256, "small job #102 (Band 0) must preempt queued chunks a2..a4 of large job #101 (Band 4)");
+            assert_eq!(*lock(&finished), vec!["small_102", "large_101"], "small job #102 must finish before large job #101");
+        });
+    }
+
+    #[test]
+    fn fetcher_promote_prevents_starvation_of_aged_large_want() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+            let blobs = tmp.path().join("blobs");
+            std::fs::create_dir_all(&blobs).unwrap();
+
+            let (a1, p_a1) = write_fixture_blob(&blobs, "a1", &vec![0x11u8; 4096]);
+            let (a2, p_a2) = write_fixture_blob(&blobs, "a2", &vec![0x12u8; 4096]);
+            let (b1, p_b1) = write_fixture_blob(&blobs, "b1", &vec![0x21u8; 4096]);
+            let (c1, p_c1) = write_fixture_blob(&blobs, "c1", &vec![0x31u8; 4096]);
+
+            let (entered_tx, mut entered_rx) = watch::channel(false);
+            let (release_tx, release_rx) = watch::channel(false);
+            let located = Arc::new(Mutex::new(Vec::new()));
+            let origin: Arc<dyn Origin> = Arc::new(BarrierOrigin {
+                files: HashMap::from([
+                    (a1.sha256.clone(), p_a1),
+                    (a2.sha256.clone(), p_a2),
+                    (b1.sha256.clone(), p_b1),
+                    (c1.sha256.clone(), p_c1),
+                ]),
+                gate_sha: a1.sha256.clone(),
+                entered: entered_tx,
+                release: release_rx,
+                located: Arc::clone(&located),
+            });
+
+            let client = Client::new(super::super::SourcePolicy::default());
+            let fetcher = Arc::new(super::super::Fetcher::new(
+                store,
+                client,
+                None,
+                super::super::Config { requests: 1 },
+            ));
+
+            // Job #101 starts in Band 4.
+            let large_task = tokio::spawn({
+                let fetcher = Arc::clone(&fetcher);
+                let origin = Arc::clone(&origin);
+                let objs = vec![a1.clone(), a2.clone()];
+                async move {
+                    fetcher.objects(&origin, &objs, &super::super::Want { priority: srdf_priority(4, 101, 0), ..Default::default() }).await.unwrap();
+                }
+            });
+            let _ = entered_rx.wait_for(|&entered| entered).await;
+
+            // Younger Band-0 job #120 and EMERGENCY job arrive.
+            let young_task = tokio::spawn({
+                let fetcher = Arc::clone(&fetcher);
+                let origin = Arc::clone(&origin);
+                let objs = vec![b1.clone()];
+                async move {
+                    fetcher.objects(&origin, &objs, &super::super::Want { priority: srdf_priority(0, 120, 0), ..Default::default() }).await.unwrap();
+                }
+            });
+            let emergency_task = tokio::spawn({
+                let fetcher = Arc::clone(&fetcher);
+                let origin = Arc::clone(&origin);
+                let objs = vec![c1.clone()];
+                async move {
+                    fetcher.objects(&origin, &objs, &super::super::Want { priority: EMERGENCY, ..Default::default() }).await.unwrap();
+                }
+            });
+
+            while fetcher.fetching(std::slice::from_ref(&b1))[0].is_none()
+                || fetcher.fetching(std::slice::from_ref(&c1))[0].is_none()
+            {
+                tokio::task::yield_now().await;
+            }
+
+            // Simulate 60s anti-starvation aging: Job #101 promotes from Band 4 -> Band 0 (seq=101 < seq=120).
+            // Also verify promote never demotes EMERGENCY c1.
+            fetcher.promote(&[a2.clone(), c1.clone()], srdf_priority(0, 101, 0));
+
+            let _ = release_tx.send(true);
+            let (r_e, r_l, r_y) = tokio::join!(emergency_task, large_task, young_task);
+            r_e.unwrap();
+            r_l.unwrap();
+            r_y.unwrap();
+
+            let order = lock(&located).clone();
+            assert_eq!(order, vec![a1.sha256, c1.sha256, a2.sha256, b1.sha256],
+                "EMERGENCY c1 must never be demoted, and aged Band-0 seq 101 (a2) must preempt younger Band-0 seq 120 (b1)");
         });
     }
 }

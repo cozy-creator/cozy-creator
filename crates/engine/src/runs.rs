@@ -369,25 +369,39 @@ pub(crate) fn upload(
 }
 
 impl Runs {
-    /// Run `id`'s place in this machine's install and download lines (cl-905), `rank` within it: a
-    /// started run's call first, then each root in job order (its acceptance, as its GPU work
-    /// queues); a project's fetch ahead behind every run, as the job it prepares will be; a prepare
-    /// item behind those, where its list has it (`ahead::place`).
+    /// Run `id`'s place in this machine's install and download lines (cl-905; Owner decision
+    /// 2026-12-13), `rank` within it: a started run's call first, then each root in SRDF order when
+    /// `absent_bytes` is known (or FIFO acceptance fallback otherwise); a project's fetch ahead
+    /// behind every run, as the job it prepares will be; a prepare item behind those, where its
+    /// list has it (`ahead::place`).
     fn order(&self, id: &str, spec: &Spec, rank: u32) -> u64 {
         self.place(id, fetches_ahead(spec), rank)
     }
 
-    /// `order`, for a run that fetches ahead or not.
+    /// `order`, for a run that fetches ahead or not (unsized fallback).
     fn place(&self, id: &str, ahead: bool, rank: u32) -> u64 {
+        self.place_with(id, ahead, None, rank)
+    }
+
+    /// `order`, sized by total missing bytes (`absent_bytes`) for SRDF class-0 ordering.
+    fn place_sized(&self, id: &str, ahead: bool, absent_bytes: u64, rank: u32) -> u64 {
+        self.place_with(id, ahead, Some(absent_bytes), rank)
+    }
+
+    fn place_with(&self, id: &str, ahead: bool, absent_bytes: Option<u64>, rank: u32) -> u64 {
         use crate::origin::priority;
+        let next = |run: u64| match absent_bytes {
+            Some(bytes) => priority::next_sized(run, bytes, rank),
+            None => priority::next(run, rank),
+        };
         match self.service.engine.get(id) {
-            Ok(record) if !record.invocation.parent.is_empty() => priority::next(call_order(&record), rank),
+            Ok(record) if !record.invocation.parent.is_empty() => next(call_order(&record)),
             // A caller's guess goes at its item's place in its list, not at its run's acceptance (cl-1278).
             Ok(_) if ahead && crate::ahead::guess(&self.service.engine.caller_id(id)) => {
                 priority::prepare(crate::ahead::place(&self.service.engine.caller_id(id)), false, rank)
             }
             Ok(record) if ahead => priority::ahead(record.root_seq(), rank),
-            Ok(record) => priority::next(record.root_seq(), rank),
+            Ok(record) => next(record.root_seq()),
             Err(_) => priority::BEHIND,
         }
     }
@@ -1727,7 +1741,14 @@ impl Runs {
         }
         crate::ahead::lines(&caller, fetch, reads);
         let free = crate::reclaim::Disk::measure(self.publisher.store().root())?.free();
-        let lined = fetch.lined(reads, &|rank| self.place(id, ahead, rank), &|rank| self.order_guess(id, rank), free)?;
+        // Preserve `priority::STARTED` when `fetch` belongs to an active GPU family (e.g.
+        // `Runs::prefetch` with `family.is_some()`), rather than downgrading it into a queued-root
+        // SRDF band via the parent's root_seq.
+        let sure = |absent: u64, rank: u32| match fetch.is_started() {
+            true => crate::origin::priority::next_sized(crate::origin::priority::STARTED, absent, rank),
+            false => self.place_sized(id, ahead, absent, rank),
+        };
+        let lined = fetch.lined_sized(reads, &sure, &|rank| self.order_guess(id, rank), free)?;
         // What another download under way has taken its room for already isn't asked again (cl-1256).
         let needed = lined.account.needs.saturating_sub(fetch.under_way(&lined));
         match ahead {
