@@ -53,12 +53,14 @@ pub const DEFAULT_CUBLAS_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
 /// Default maximum per-block/phase `CUgraphExec` slots managed by an [`Engine`].
 pub const DEFAULT_MAX_GRAPH_SLOTS: usize = 256;
 
-/// Default virtual address reservation size per stable-VA CUDA VMM scratch slab (2 GiB).
+/// Default virtual address reservation size per stable-VA CUDA VMM scratch slab (16 GiB).
 ///
 /// Virtual address reservations via `cuMemAddressReserve` cost 0 bytes of physical VRAM;
 /// physical pages are mapped on demand in VMM granularity chunks (typically 2 MiB) and unmapped
-/// on `Map(Level::Ram)` while preserving the exact base virtual address.
-pub const DEFAULT_VMM_SCRATCH_RESERVE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+/// on `Map(Level::Ram)` while preserving the exact base virtual address. 16 GiB keeps long-sequence
+/// video workloads (e.g. 15s Orbit/H3 at ~9 GiB peak scratch) on stable-VA VMM without falling back
+/// to raw `DeviceBuf` reallocation or multi-GiB D2D copies.
+pub const DEFAULT_VMM_SCRATCH_RESERVE_BYTES: usize = 16 * 1024 * 1024 * 1024;
 
 /// Checked round-up of `bytes` to a multiple of `granularity` (`granularity > 0`).
 #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
@@ -4694,6 +4696,35 @@ mod tests {
         assert_eq!(st.live_handles, 0);
         assert_eq!(st.live_mapped_ranges, 0);
         assert_eq!(st.live_physical_bytes, 0);
+    }
+
+    #[test]
+    fn default_vmm_scratch_reserve_accommodates_long_video_scratch_without_raw_fallback() {
+        const GIB: usize = 1024 * 1024 * 1024;
+        assert!(
+            DEFAULT_VMM_SCRATCH_RESERVE_BYTES >= 16 * GIB,
+            "DEFAULT_VMM_SCRATCH_RESERVE_BYTES must be >= 16 GiB (got {} B)",
+            DEFAULT_VMM_SCRATCH_RESERVE_BYTES
+        );
+
+        let ops = MockVmmOps::new(2 * 1024 * 1024);
+        {
+            let mut slab =
+                VmmSlabMachine::reserve(ops.clone(), DEFAULT_VMM_SCRATCH_RESERVE_BYTES).unwrap();
+            let base_va = slab.ptr();
+            // Pure virtual reservation consumes 0 bytes of physical VRAM.
+            assert_eq!(ops.stats().live_physical_bytes, 0);
+            // Growing across 6.5 GiB -> 9 GiB (e.g. Orbit 112.5k-token Q/K/V/out + 2.32 GiB Sol
+            // workspace) stays on the exact same virtual address with zero raw fallback!
+            assert!(slab.ensure_mapped(6_500 * 1024 * 1024).unwrap());
+            assert_eq!(slab.ptr(), base_va);
+            assert!(slab.ensure_mapped(9 * GIB).unwrap());
+            assert_eq!(slab.ptr(), base_va);
+            assert_eq!(slab.mapped_bytes(), 9 * GIB);
+        }
+        assert_eq!(ops.stats().live_reservations, 0);
+        assert_eq!(ops.stats().live_handles, 0);
+        assert_eq!(ops.stats().live_physical_bytes, 0);
     }
 
     #[cfg(feature = "cuda")]

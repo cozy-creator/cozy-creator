@@ -780,7 +780,7 @@ pub fn map_hf_tensor_to_gguf(arch: &str, hf_key: &str) -> Option<UpstreamToGguf>
             return Some(mapped);
         }
     }
-    if matches!(arch, "qwen3vl" | "qwen35" | "gemma4")
+    if matches!(arch, "qwen3vl" | "qwen35" | "qwen35moe" | "gemma4")
         && let Some(rest) = hf_key.strip_prefix("model.")
         && !rest.starts_with("language_model.")
     {
@@ -838,11 +838,29 @@ fn is_qwen35_zero_centered_norm(llama_name: &str) -> bool {
         || llama_name.ends_with(".attn_k_norm.weight")
 }
 
-/// Resolve Qwen3.5 `_LinearAttentionVReorderBase` V-head reordering for the 8 Gated DeltaNet
-/// linear-attention tensors (`attn_qkv` V-slice rows, `attn_gate` rows, `ssm_alpha` rows,
+/// Returns `true` for Multi-Token Prediction (`mtp.*` / `model.mtp.*`) draft-head tensors, which
+/// must be skipped when loading a text/VLM checkpoint without `nextn_predict_layers`.
+fn is_mtp_draft_tensor_key(key: &str) -> bool {
+    key.starts_with("mtp.") || key.starts_with("model.mtp.")
+}
+
+fn is_moe_gate_inp_shexp_weight(llama_name: &str) -> bool {
+    parse_gguf_block_index(llama_name).is_some()
+        && llama_name.ends_with(".ffn_gate_inp_shexp.weight")
+}
+
+fn is_moe_gate_weight_requiring_f32(llama_name: &str) -> bool {
+    parse_gguf_block_index(llama_name).is_some()
+        && (llama_name.ends_with(".ffn_gate_inp.weight")
+            || llama_name.ends_with(".ffn_gate_inp_shexp.weight"))
+}
+
+/// Resolve Qwen3.5 / Qwen3.5-MoE `_LinearAttentionVReorderBase` V-head reordering for the 8 Gated
+/// DeltaNet linear-attention tensors (`attn_qkv` V-slice rows, `attn_gate` rows, `ssm_alpha` rows,
 /// `ssm_beta` rows, `ssm_a` dim0, `ssm_dt.bias` dim0, `ssm_conv1d` V-slice rows, `ssm_out` cols;
 /// explicitly NOT `ssm_norm`) when `num_k_heads != num_v_heads`.
 fn resolve_qwen35_v_reorder(
+    arch: &str,
     llama_name: &str,
     ne: &[u64],
     kv: &[(String, GgufValue)],
@@ -872,14 +890,16 @@ fn resolve_qwen35_v_reorder(
         _ => return Ok(None),
     };
 
-    let num_k_heads = kv_u64(kv, "qwen35.ssm.group_count").ok_or_else(|| {
+    let group_key = format!("{arch}.ssm.group_count");
+    let num_k_heads = kv_u64(kv, &group_key).ok_or_else(|| {
         LoadError::Metadata(format!(
-            "missing `qwen35.ssm.group_count` KV entry required for V-head reorder on `{llama_name}`"
+            "missing `{group_key}` KV entry required for V-head reorder on `{llama_name}`"
         ))
     })?;
-    let num_v_heads = kv_u64(kv, "qwen35.ssm.time_step_rank").ok_or_else(|| {
+    let rank_key = format!("{arch}.ssm.time_step_rank");
+    let num_v_heads = kv_u64(kv, &rank_key).ok_or_else(|| {
         LoadError::Metadata(format!(
-            "missing `qwen35.ssm.time_step_rank` KV entry required for V-head reorder on `{llama_name}`"
+            "missing `{rank_key}` KV entry required for V-head reorder on `{llama_name}`"
         ))
     })?;
     if num_k_heads == num_v_heads {
@@ -887,17 +907,19 @@ fn resolve_qwen35_v_reorder(
     }
     if num_k_heads == 0 || num_v_heads == 0 || !num_v_heads.is_multiple_of(num_k_heads) {
         return Err(LoadError::Metadata(format!(
-            "invalid qwen35 linear-attention head counts for `{llama_name}`: num_k_heads={num_k_heads}, num_v_heads={num_v_heads}"
+            "invalid {arch} linear-attention head counts for `{llama_name}`: num_k_heads={num_k_heads}, num_v_heads={num_v_heads}"
         )));
     }
-    let head_k_dim = kv_u64(kv, "qwen35.ssm.state_size").ok_or_else(|| {
+    let state_key = format!("{arch}.ssm.state_size");
+    let head_k_dim = kv_u64(kv, &state_key).ok_or_else(|| {
         LoadError::Metadata(format!(
-            "missing `qwen35.ssm.state_size` KV entry required for V-head reorder on `{llama_name}`"
+            "missing `{state_key}` KV entry required for V-head reorder on `{llama_name}`"
         ))
     })?;
-    let inner_size = kv_u64(kv, "qwen35.ssm.inner_size").ok_or_else(|| {
+    let inner_key = format!("{arch}.ssm.inner_size");
+    let inner_size = kv_u64(kv, &inner_key).ok_or_else(|| {
         LoadError::Metadata(format!(
-            "missing `qwen35.ssm.inner_size` KV entry required for V-head reorder on `{llama_name}`"
+            "missing `{inner_key}` KV entry required for V-head reorder on `{llama_name}`"
         ))
     })?;
     if inner_size == 0 || !inner_size.is_multiple_of(num_v_heads) {
@@ -1327,11 +1349,19 @@ impl GgufMetadataPlan {
     ) -> Result<(Vec<MappedTensor>, BTreeMap<String, usize>)> {
         let mut tensors = Vec::with_capacity(component.tensors.len());
         let mut tensor_index = BTreeMap::new();
+        let has_nextn_predict_layers = arch_name
+            .and_then(|arch| kv_u64(kv, &format!("{arch}.nextn_predict_layers")))
+            .is_some_and(|n| n > 0);
         for tensor in &component.tensors {
             // In HF-synthesized text loading, exclude ALL vision-only tensors (`model.visual.*`,
             // `visual.*`, `vision_tower.*`, `multi_modal_projector.*`, `v.*`, `mm.*`) cleanly —
             // they belong strictly in `crate::mmproj`, never in the text LLM `gguf_context`.
             if skip_all_vision && is_vision_only_tensor_key(&tensor.key) {
+                continue;
+            }
+            // Skip Multi-Token Prediction (`mtp.*` / `model.mtp.*`) draft-head tensors when the
+            // model metadata does not declare `nextn_predict_layers`.
+            if !has_nextn_predict_layers && is_mtp_draft_tensor_key(&tensor.key) {
                 continue;
             }
 
@@ -1372,16 +1402,24 @@ impl GgufMetadataPlan {
             {
                 continue;
             }
-            let is_qwen35_hf = skip_all_vision && arch_name == Some("qwen35");
+            let is_qwen35_hf =
+                skip_all_vision && matches!(arch_name, Some("qwen35" | "qwen35moe"));
             let is_qwen35_ssm_conv1d = is_qwen35_hf && is_qwen35_ssm_conv1d_weight(&llama_name);
             let is_qwen35_ssm_a = is_qwen35_hf && is_qwen35_ssm_a_tensor(&llama_name);
             let is_qwen35_zero_norm = is_qwen35_hf && is_qwen35_zero_centered_norm(&llama_name);
+            let is_moe_gate_inp_shexp =
+                skip_all_vision && is_moe_gate_inp_shexp_weight(&llama_name);
+            let is_moe_gate_f32 = skip_all_vision && is_moe_gate_weight_requiring_f32(&llama_name);
 
             // Qwen3.5 HF stores depthwise `linear_attn.conv1d.weight` as 3D `[d_inner, 1, d_conv]`
             // (typically BF16), whereas `llama.cpp` expects 2D `ne = [d_conv, d_inner]` in `F32`.
+            // Qwen3.5-MoE HF stores `mlp.shared_expert_gate.weight` as 2D `[1, n_embd]`, whereas
+            // `llama.cpp` expects 1D `ne = [n_embd]` in `F32`.
             let effective_shape: Vec<u64> =
                 if is_qwen35_ssm_conv1d && tensor.shape.len() == 3 && tensor.shape[1] == 1 {
                     vec![tensor.shape[0], tensor.shape[2]]
+                } else if is_moe_gate_inp_shexp && tensor.shape.len() == 2 && tensor.shape[0] == 1 {
+                    vec![tensor.shape[1]]
                 } else {
                     tensor.shape.clone()
                 };
@@ -1389,13 +1427,16 @@ impl GgufMetadataPlan {
             let numel: u64 = ne.iter().product();
             let src_nbytes = ty.bytes(numel).expect("validated by cozy_shape_to_ggml_ne");
             // In `llama.cpp`, 1D norm & bias tensors (plus Qwen3.5 `ssm_conv1d.weight`, `ssm_a`,
-            // and zero-centered RMSNorm weights) must be `GGML_TYPE_F32` (never `BF16`/`F16`);
-            // keeping them as `BF16` triggers `GGML_ABORT` / CPU binary-ops aborts.
+            // zero-centered RMSNorm weights, and MoE router/shared-expert gate weights
+            // `ffn_gate_inp.weight` & `ffn_gate_inp_shexp.weight`) must be `GGML_TYPE_F32` (never
+            // quantized/BF16/F16); keeping them as `BF16` or quantized triggers `GGML_ABORT` or
+            // degraded routing accuracy.
             let promote_to_f32 = skip_all_vision
                 && (tensor.shape.len() == 1
                     || is_qwen35_ssm_conv1d
                     || is_qwen35_ssm_a
-                    || is_qwen35_zero_norm)
+                    || is_qwen35_zero_norm
+                    || is_moe_gate_f32)
                 && matches!(tensor.dtype, Dtype::BF16 | Dtype::F16);
             let f32_transform = if is_qwen35_ssm_a {
                 F32ElementTransform::NegExp
@@ -1433,16 +1474,57 @@ impl GgufMetadataPlan {
                         (vec![loc], TensorReadMode::Direct)
                     }
                 }
-                ResolvedSource::TranscodeEncodedToQ8_0 { logical_dtype } => (
-                    Vec::new(),
-                    TensorReadMode::TranscodeEncodedToQ8_0 {
-                        component: component.name.clone(),
-                        cozy_key: tensor.key.clone(),
-                        logical_dtype,
-                    },
-                ),
+                ResolvedSource::TranscodeEncodedToQ8_0 { logical_dtype } => {
+                    if is_moe_gate_f32 || promote_to_f32 {
+                        let f32_ty = GgmlType::by_name("f32").expect("f32 is a built-in ggml type");
+                        nbytes = f32_ty.bytes(numel).ok_or_else(|| LoadError::InvalidShape {
+                            tensor: tensor.key.clone(),
+                            shape: effective_shape.clone(),
+                            ggml_type: f32_ty.name.to_owned(),
+                            detail: "promoted f32 byte length overflows u64".into(),
+                        })?;
+                        ty = f32_ty;
+                        if matches!(logical_dtype, Dtype::BF16 | Dtype::F16) {
+                            (
+                                Vec::new(),
+                                TensorReadMode::PromoteEncodedToF32 {
+                                    component: component.name.clone(),
+                                    cozy_key: tensor.key.clone(),
+                                    logical_dtype,
+                                },
+                            )
+                        } else if logical_dtype == Dtype::F32 {
+                            (
+                                Vec::new(),
+                                TensorReadMode::DecodeEncodedLogical {
+                                    component: component.name.clone(),
+                                    cozy_key: tensor.key.clone(),
+                                    logical_dtype,
+                                },
+                            )
+                        } else {
+                            return Err(LoadError::UnsupportedEncoding {
+                                tensor: tensor.key.clone(),
+                                detail: format!(
+                                    "cannot force encoded logical dtype {logical_dtype} to f32 for `{llama_name}`"
+                                ),
+                            });
+                        }
+                    } else {
+                        (
+                            Vec::new(),
+                            TensorReadMode::TranscodeEncodedToQ8_0 {
+                                component: component.name.clone(),
+                                cozy_key: tensor.key.clone(),
+                                logical_dtype,
+                            },
+                        )
+                    }
+                }
                 ResolvedSource::DecodeEncodedLogical { logical_dtype } => {
-                    if promote_to_f32 && matches!(logical_dtype, Dtype::BF16 | Dtype::F16) {
+                    if (promote_to_f32 || is_moe_gate_f32)
+                        && matches!(logical_dtype, Dtype::BF16 | Dtype::F16)
+                    {
                         let f32_ty = GgmlType::by_name("f32").expect("f32 is a built-in ggml type");
                         nbytes = f32_ty.bytes(numel).ok_or_else(|| LoadError::InvalidShape {
                             tensor: tensor.key.clone(),
@@ -1473,7 +1555,7 @@ impl GgufMetadataPlan {
             };
 
             let qwen35_v_reorder = if is_qwen35_hf {
-                resolve_qwen35_v_reorder(&llama_name, &ne, kv)?
+                resolve_qwen35_v_reorder(arch_name.unwrap_or("qwen35"), &llama_name, &ne, kv)?
             } else {
                 None
             };
@@ -7343,5 +7425,323 @@ mod tests {
         .expect("chunked stream");
         assert!(chunk_count >= 2, "expected multiple bounded chunks, got {chunk_count}");
         assert_eq!(streamed, expected);
+    }
+
+    #[test]
+    fn qwen35moe_hf_plan_maps_fused_experts_squeezes_f32_gates_transforms_ssm_and_skips_mtp() {
+        use serde_json::json;
+        use tensorfs::format::decode::PartBytes;
+        use tensorfs::format::encode::{quantize_measured, Input, FP8_ROWWISE_STRATEGY};
+        use tensorfs::format::Encoding;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut chunk = Vec::new();
+        let mut tensors = Vec::new();
+
+        let append_aligned = |chunk: &mut Vec<u8>, bytes: &[u8]| -> Location {
+            let aligned = chunk.len().next_multiple_of(4096);
+            chunk.resize(aligned, 0);
+            let offset = chunk.len() as u64;
+            chunk.extend_from_slice(bytes);
+            Location {
+                chunk: 0,
+                offset,
+                length: bytes.len() as u64,
+            }
+        };
+        let push_bf16 = |chunk: &mut Vec<u8>,
+                         tensors: &mut Vec<Tensor>,
+                         key: &str,
+                         shape: Vec<u64>,
+                         vals: &[f32]| {
+            let mut raw = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                raw.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+            }
+            let loc = append_aligned(chunk, &raw);
+            tensors.push(Tensor {
+                key: key.to_owned(),
+                dtype: Dtype::BF16,
+                shape,
+                body: Body::Data(loc),
+            });
+        };
+        let push_f32 = |chunk: &mut Vec<u8>,
+                        tensors: &mut Vec<Tensor>,
+                        key: &str,
+                        shape: Vec<u64>,
+                        vals: &[f32]| {
+            let mut raw = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            let loc = append_aligned(chunk, &raw);
+            tensors.push(Tensor {
+                key: key.to_owned(),
+                dtype: Dtype::F32,
+                shape,
+                body: Body::Data(loc),
+            });
+        };
+        let push_fp8_rowwise = |chunk: &mut Vec<u8>,
+                                tensors: &mut Vec<Tensor>,
+                                key: &str,
+                                shape: Vec<u64>,
+                                vals: &[f32]| {
+            let mut raw = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            let encoding = Encoding::fp8_rowwise();
+            let arrays = BTreeMap::from([(
+                "values",
+                PartBytes {
+                    dtype: &Dtype::F32,
+                    shape: &shape,
+                    bytes: &raw,
+                },
+            )]);
+            let encoded = quantize_measured(
+                &Input {
+                    dtype: &Dtype::BF16,
+                    shape: &shape,
+                    encoding: &encoding,
+                    arrays: &arrays,
+                },
+                FP8_ROWWISE_STRATEGY,
+            )
+            .expect("encode fp8.rowwise");
+            let mut parts = Vec::with_capacity(encoded.parts.len());
+            for p in encoded.parts {
+                let loc = append_aligned(chunk, &p.bytes);
+                parts.push(Part {
+                    role: p.role,
+                    dtype: p.dtype,
+                    shape: p.shape,
+                    chunk: loc.chunk,
+                    offset: loc.offset,
+                    length: loc.length,
+                });
+            }
+            tensors.push(Tensor {
+                key: key.to_owned(),
+                dtype: Dtype::BF16,
+                shape,
+                body: Body::Encoded { encoding, parts },
+            });
+        };
+
+        let n_embd = 32usize;
+        let n_expert = 4usize;
+        let n_ff_exp = 16usize;
+        let n_ff_shexp = 32usize;
+        let num_k_heads = 2usize;
+        let num_v_heads = 4usize; // asymmetric: num_v_per_k = 2
+        let head_k_dim = 4usize;
+        let head_v_dim = 4usize;
+        let conv_dim = 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim; // 32
+
+        // Trunk embeddings & output norm
+        push_bf16(&mut chunk, &mut tensors, "model.language_model.embed_tokens.weight", vec![8, n_embd as u64], &vec![0.5; 8 * n_embd]);
+        let out_norm_vals: Vec<f32> = (0..n_embd).map(|i| (i as f32) * 0.25).collect();
+        push_bf16(&mut chunk, &mut tensors, "model.language_model.norm.weight", vec![n_embd as u64], &out_norm_vals);
+
+        // Layer 0 (linear_attention + MoE with plain BF16 routers/experts)
+        let attn_norm_vals = vec![0.5f32; n_embd];
+        let ssm_norm_vals = vec![2.0f32; head_v_dim];
+        let a_log_vals = vec![0.0f32, 0.5, 1.0, 1.5];
+        let conv_vals: Vec<f32> = (0..(conv_dim * 4)).map(|i| (i % 7) as f32 * 0.25).collect();
+        let gate_inp_vals: Vec<f32> = (0..(n_expert * n_embd)).map(|i| ((i % 5) as f32) * 0.25).collect();
+        let shexp_gate_vals: Vec<f32> = (0..n_embd).map(|i| ((i % 4) as f32 + 1.0) * 0.5).collect();
+
+        push_bf16(&mut chunk, &mut tensors, "model.language_model.layers.0.input_layernorm.weight", vec![n_embd as u64], &attn_norm_vals);
+        push_bf16(&mut chunk, &mut tensors, "model.language_model.layers.0.post_attention_layernorm.weight", vec![n_embd as u64], &attn_norm_vals);
+        push_bf16(&mut chunk, &mut tensors, "model.language_model.layers.0.linear_attn.conv1d.weight", vec![conv_dim as u64, 1, 4], &conv_vals);
+        push_f32(&mut chunk, &mut tensors, "model.language_model.layers.0.linear_attn.A_log", vec![num_v_heads as u64], &a_log_vals);
+        push_bf16(&mut chunk, &mut tensors, "model.language_model.layers.0.linear_attn.dt_bias", vec![num_v_heads as u64], &[0.25, 0.5, 0.75, 1.0]);
+        push_bf16(&mut chunk, &mut tensors, "model.language_model.layers.0.linear_attn.norm.weight", vec![head_v_dim as u64], &ssm_norm_vals);
+        push_bf16(&mut chunk, &mut tensors, "model.language_model.layers.0.mlp.gate.weight", vec![n_expert as u64, n_embd as u64], &gate_inp_vals);
+        push_bf16(&mut chunk, &mut tensors, "model.language_model.layers.0.mlp.experts.gate_up_proj", vec![n_expert as u64, (n_ff_exp * 2) as u64, n_embd as u64], &vec![0.25; n_expert * n_ff_exp * 2 * n_embd]);
+        push_bf16(&mut chunk, &mut tensors, "model.language_model.layers.0.mlp.experts.down_proj", vec![n_expert as u64, n_embd as u64, n_ff_exp as u64], &vec![0.25; n_expert * n_embd * n_ff_exp]);
+        push_bf16(&mut chunk, &mut tensors, "model.language_model.layers.0.mlp.shared_expert_gate.weight", vec![1, n_embd as u64], &shexp_gate_vals);
+        push_bf16(&mut chunk, &mut tensors, "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight", vec![n_ff_shexp as u64, n_embd as u64], &vec![0.25; n_ff_shexp * n_embd]);
+        push_bf16(&mut chunk, &mut tensors, "model.language_model.layers.0.mlp.shared_expert.up_proj.weight", vec![n_ff_shexp as u64, n_embd as u64], &vec![0.25; n_ff_shexp * n_embd]);
+        push_bf16(&mut chunk, &mut tensors, "model.language_model.layers.0.mlp.shared_expert.down_proj.weight", vec![n_embd as u64, n_ff_shexp as u64], &vec![0.25; n_embd * n_ff_shexp]);
+
+        // Layer 1 (full_attention + FP8-encoded router & shared gate — MUST STILL BE FORCED TO F32!)
+        push_bf16(&mut chunk, &mut tensors, "model.language_model.layers.1.self_attn.q_proj.weight", vec![64, n_embd as u64], &vec![0.25; 64 * n_embd]);
+        push_fp8_rowwise(&mut chunk, &mut tensors, "model.language_model.layers.1.mlp.gate.weight", vec![n_expert as u64, n_embd as u64], &gate_inp_vals);
+        push_fp8_rowwise(&mut chunk, &mut tensors, "model.language_model.layers.1.mlp.shared_expert_gate.weight", vec![1, n_embd as u64], &shexp_gate_vals);
+        {
+            // 3D stacked experts stored as `fp8.tensorwise` transcode to `Q8_0`.
+            let exp_shape = vec![n_expert as u64, (n_ff_exp * 2) as u64, n_embd as u64];
+            let exp_numel = n_expert * n_ff_exp * 2 * n_embd;
+            let weight_loc = append_aligned(&mut chunk, &vec![0x38u8; exp_numel]);
+            let scale_loc = append_aligned(&mut chunk, &0.25f32.to_le_bytes());
+            tensors.push(Tensor {
+                key: "model.language_model.layers.1.mlp.experts.gate_up_proj".into(),
+                dtype: Dtype::BF16,
+                shape: exp_shape.clone(),
+                body: Body::Encoded {
+                    encoding: Encoding::fp8_tensorwise(),
+                    parts: vec![
+                        Part {
+                            role: "weight".into(),
+                            dtype: Dtype::F8_E4M3,
+                            shape: exp_shape,
+                            chunk: weight_loc.chunk,
+                            offset: weight_loc.offset,
+                            length: weight_loc.length,
+                        },
+                        Part {
+                            role: "scale".into(),
+                            dtype: Dtype::F32,
+                            shape: vec![],
+                            chunk: scale_loc.chunk,
+                            offset: scale_loc.offset,
+                            length: scale_loc.length,
+                        },
+                    ],
+                },
+            });
+        }
+
+        // MTP draft-head tensors that must be skipped without `nextn_predict_layers`.
+        push_bf16(&mut chunk, &mut tensors, "mtp.fc.weight", vec![n_embd as u64, (2 * n_embd) as u64], &vec![0.1; 2 * n_embd * n_embd]);
+        push_bf16(&mut chunk, &mut tensors, "model.mtp.layers.0.mlp.gate.weight", vec![n_expert as u64, n_embd as u64], &gate_inp_vals);
+
+        let chunk_ref = store.put_bytes(&chunk).unwrap();
+        let tok_json = serde_json::to_vec(&json!({
+            "model": { "vocab": {"a": 0, "b": 1}, "merges": ["a b"] }
+        }))
+        .unwrap();
+        let mut assets = BTreeMap::new();
+        assets.insert("processor/tokenizer.json".into(), store.put_bytes(&tok_json).unwrap());
+
+        let mut cfg = Config::new();
+        cfg.insert("architectures".into(), json!(["Qwen3_5MoeForConditionalGeneration"]));
+        cfg.insert("model_type".into(), json!("qwen3_5_moe"));
+        cfg.insert(
+            "text_config".into(),
+            json!({
+                "hidden_size": n_embd,
+                "max_position_embeddings": 65536,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 8,
+                "num_hidden_layers": 2,
+                "rms_norm_eps": 1e-6,
+                "vocab_size": 8,
+                "linear_conv_kernel_dim": 4,
+                "linear_key_head_dim": head_k_dim,
+                "linear_num_key_heads": num_k_heads,
+                "linear_num_value_heads": num_v_heads,
+                "linear_value_head_dim": head_v_dim,
+                "full_attention_interval": 2,
+                "layer_types": ["linear_attention", "full_attention"],
+                "num_experts": n_expert,
+                "num_experts_per_tok": 2,
+                "moe_intermediate_size": n_ff_exp,
+                "shared_expert_intermediate_size": n_ff_shexp
+            }),
+        );
+
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("transformers", "4", "Qwen3_5MoeForConditionalGeneration"),
+                config: cfg,
+                tensors,
+                assets,
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let ck = store
+            .checkpoint(&store.put_bytes(&header.to_cbor().unwrap()).unwrap())
+            .unwrap();
+        let plan = GgufMetadataPlan::from_checkpoint(&ck, Some("model")).expect("qwen35moe plan");
+        assert_eq!(plan.architecture(), Some("qwen35moe"));
+
+        let read_f32 = |name: &str| -> Vec<f32> {
+            let info = plan.tensor(name).unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(info.ggml_type_name, "f32", "{name} must be F32");
+            let mut buf = vec![0u8; info.nbytes as usize];
+            plan.read_tensor_bytes(&ck, name, &mut buf)
+                .unwrap_or_else(|e| panic!("read {name}: {e}"));
+            buf.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()
+        };
+
+        // 1. Fused expert tensors map with expected 3D ggml ne=[cols, rows, n_expert].
+        let gate_up = plan.tensor("blk.0.ffn_gate_up_exps.weight").expect("blk.0 gate_up");
+        assert_eq!(gate_up.ne, vec![n_embd as u64, (n_ff_exp * 2) as u64, n_expert as u64]);
+        let down_exps = plan.tensor("blk.0.ffn_down_exps.weight").expect("blk.0 down_exps");
+        assert_eq!(down_exps.ne, vec![n_ff_exp as u64, n_embd as u64, n_expert as u64]);
+        // FP8-encoded fused experts transcode to Q8_0.
+        let gate_up_fp8 = plan.tensor("blk.1.ffn_gate_up_exps.weight").expect("blk.1 gate_up");
+        assert_eq!(gate_up_fp8.ggml_type_name, "q8_0");
+        assert_eq!(gate_up_fp8.ne, vec![n_embd as u64, (n_ff_exp * 2) as u64, n_expert as u64]);
+
+        // 2. Both plain BF16 and FP8-encoded router & shared-expert gate weights are forced to F32,
+        //    and `ffn_gate_inp_shexp.weight` is squeezed from [1, n_embd] -> 1D [n_embd]!
+        for blk in [0, 1] {
+            let r_name = format!("blk.{blk}.ffn_gate_inp.weight");
+            let r_info = plan.tensor(&r_name).unwrap();
+            assert_eq!(r_info.ggml_type_name, "f32");
+            assert_eq!(r_info.ne, vec![n_embd as u64, n_expert as u64]);
+            let r_vals = read_f32(&r_name);
+            assert_eq!(r_vals.len(), n_expert * n_embd);
+
+            let s_name = format!("blk.{blk}.ffn_gate_inp_shexp.weight");
+            let s_info = plan.tensor(&s_name).unwrap();
+            assert_eq!(s_info.ggml_type_name, "f32");
+            assert_eq!(s_info.ne, vec![n_embd as u64]);
+            let s_vals = read_f32(&s_name);
+            assert_eq!(s_vals.len(), n_embd);
+            if blk == 0 {
+                assert_eq!(s_vals, shexp_gate_vals);
+            }
+        }
+
+        // 3. SSM conv1d squeezed to 2D F32, ssm_a has V-head reorder (`[0, 2, 1, 3]`) + `-exp`,
+        //    zero-centered RMSNorm has `+1.0`, and `ssm_norm` does NOT have `+1.0`.
+        let conv_info = plan.tensor("blk.0.ssm_conv1d.weight").expect("conv1d");
+        assert_eq!(conv_info.ne, vec![4, conv_dim as u64]);
+        assert_eq!(conv_info.ggml_type_name, "f32");
+        assert!(conv_info.qwen35_v_reorder.is_some());
+
+        let got_a = read_f32("blk.0.ssm_a");
+        // V-head reorder for (num_k=2, num_v_per_k=2) transposes indices [0, 1, 2, 3] -> [0, 2, 1, 3].
+        let expected_a = [
+            -a_log_vals[0].exp(),
+            -a_log_vals[2].exp(),
+            -a_log_vals[1].exp(),
+            -a_log_vals[3].exp(),
+        ];
+        for (got, exp) in got_a.iter().zip(expected_a.iter()) {
+            assert!((got - exp).abs() < 1e-5, "ssm_a mismatch: got {got}, expected {exp}");
+        }
+
+        assert_eq!(
+            read_f32("blk.0.attn_norm.weight"),
+            attn_norm_vals.iter().map(|v| v + 1.0).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            read_f32("output_norm.weight"),
+            out_norm_vals.iter().map(|v| v + 1.0).collect::<Vec<_>>()
+        );
+        assert_eq!(read_f32("blk.0.ssm_norm.weight"), ssm_norm_vals);
+
+        // 4. MTP draft-head tensors skipped cleanly.
+        assert!(plan.tensor("mtp.fc.weight").is_none());
+        assert!(plan.tensor("model.mtp.layers.0.mlp.gate.weight").is_none());
     }
 }

@@ -18,6 +18,9 @@
 //! - **Qwen3.5 (`qwen35`)**: `Qwen3_5ForConditionalGeneration` / `Qwen3_5ForCausalLM` /
 //!   `model_type == "qwen3_5"`, including Gated DeltaNet SSM hyperparameters and recurrent layer
 //!   masks.
+//! - **Qwen3.5 MoE / Qwen3.6 (`qwen35moe`)**: `Qwen3_5MoeForConditionalGeneration` /
+//!   `Qwen3_5MoeForCausalLM` / `model_type == "qwen3_5_moe"`, combining Gated DeltaNet SSM
+//!   hyperparameters with routed + shared MoE expert dimensions.
 //! - **Mistral3 (`mistral3`)**: `Mistral3ForConditionalGeneration` / `Ministral3ForCausalLM` /
 //!   `model_type == "mistral3"`.
 //! - **Gemma4 (`gemma4`)**: `Gemma4ForConditionalGeneration` / `model_type == "gemma4"`,
@@ -73,6 +76,7 @@ pub enum HfArch {
     Qwen25Vl,
     Qwen3Vl,
     Qwen35,
+    Qwen35Moe,
     Qwen3,
     Mistral3,
     Gemma4,
@@ -85,6 +89,7 @@ impl HfArch {
             Self::Qwen25Vl => "qwen2",
             Self::Qwen3Vl => "qwen3vl",
             Self::Qwen35 => "qwen35",
+            Self::Qwen35Moe => "qwen35moe",
             Self::Qwen3 => "qwen3",
             Self::Mistral3 => "mistral3",
             Self::Gemma4 => "gemma4",
@@ -94,7 +99,12 @@ impl HfArch {
     /// Default `tokenizer.ggml.model` string expected by `llama.cpp` `b12466`.
     pub const fn default_tokenizer_model(self) -> &'static str {
         match self {
-            Self::Qwen25Vl | Self::Qwen3Vl | Self::Qwen35 | Self::Qwen3 | Self::Mistral3 => "gpt2",
+            Self::Qwen25Vl
+            | Self::Qwen3Vl
+            | Self::Qwen35
+            | Self::Qwen35Moe
+            | Self::Qwen3
+            | Self::Mistral3 => "gpt2",
             Self::Gemma4 => "gemma4",
         }
     }
@@ -102,7 +112,9 @@ impl HfArch {
     /// Default `tokenizer.ggml.pre` pre-tokenizer identifier expected by `llama.cpp` `b12466`.
     pub const fn default_tokenizer_pre(self) -> &'static str {
         match self {
-            Self::Qwen25Vl | Self::Qwen3Vl | Self::Qwen35 | Self::Qwen3 => "qwen2",
+            Self::Qwen25Vl | Self::Qwen3Vl | Self::Qwen35 | Self::Qwen35Moe | Self::Qwen3 => {
+                "qwen2"
+            }
             Self::Mistral3 => "tekken",
             Self::Gemma4 => "gemma4",
         }
@@ -111,7 +123,7 @@ impl HfArch {
     /// Default `tokenizer.ggml.add_bos_token` when omitted from `tokenizer_config.json`.
     pub const fn default_add_bos_token(self) -> bool {
         match self {
-            Self::Qwen25Vl | Self::Qwen3Vl | Self::Qwen35 | Self::Qwen3 => false,
+            Self::Qwen25Vl | Self::Qwen3Vl | Self::Qwen35 | Self::Qwen35Moe | Self::Qwen3 => false,
             Self::Mistral3 | Self::Gemma4 => true,
         }
     }
@@ -151,6 +163,13 @@ fn match_arch_tag(tag: &str) -> Option<HfArch> {
         | "qwen3_5"
         | "qwen3_5_text"
         | "qwen35" => Some(HfArch::Qwen35),
+        "Qwen3_5MoeForConditionalGeneration"
+        | "Qwen3_5MoeForCausalLM"
+        | "Qwen3_5MoeModel"
+        | "Qwen3_5MoeTextModel"
+        | "qwen3_5_moe"
+        | "qwen3_5_moe_text"
+        | "qwen35moe" => Some(HfArch::Qwen35Moe),
         "Qwen3ForCausalLM" | "Qwen3Model" | "qwen3" => Some(HfArch::Qwen3),
         "Mistral3ForConditionalGeneration"
         | "Mistral3Model"
@@ -289,7 +308,10 @@ impl<'a> TextConfigView<'a> {
 /// Extract the 0-based text transformer layer index from either a GGUF key (`blk.<N>.*`) or
 /// an HF key (`*.layers.<N>.*` / `layers.<N>.*`), returning `None` for vision-only keys.
 fn extract_text_layer_index(key: &str) -> Option<usize> {
-    if is_vision_only_tensor_key(key) {
+    if is_vision_only_tensor_key(key)
+        || key.starts_with("mtp.")
+        || key.starts_with("model.mtp.")
+    {
         return None;
     }
     if let Some(rest) = key.strip_prefix("blk.") {
@@ -1203,7 +1225,7 @@ fn synthesize_tokenizer_kvs(
 
     let tok_model = arch.default_tokenizer_model();
     let tok_pre = match arch {
-        HfArch::Qwen35 if parsed.detected_qwen35_pre => "qwen35",
+        HfArch::Qwen35 | HfArch::Qwen35Moe if parsed.detected_qwen35_pre => "qwen35",
         _ => arch.default_tokenizer_pre(),
     };
 
@@ -1389,18 +1411,23 @@ pub fn synthesize_hf_gguf_metadata(
     let head_count_kv = text_cfg
         .get_u32_any(&["num_key_value_heads", "n_kv_heads"])?
         .unwrap_or(head_count);
-    let feed_forward_length = text_cfg.req_u32_any(
-        &[
-            "intermediate_size",
-            "dense_intermediate_size",
-            "n_inner",
-            "hidden_dim",
-        ],
+    let feed_forward_length = match text_cfg.get_u32_any(&[
         "intermediate_size",
-    )?;
-    if feed_forward_length == 0 {
-        return Err(LoadError::Metadata("intermediate_size must be >= 1".into()));
-    }
+        "dense_intermediate_size",
+        "n_inner",
+        "hidden_dim",
+    ])? {
+        Some(0) => {
+            return Err(LoadError::Metadata("intermediate_size must be >= 1".into()));
+        }
+        Some(v) => Some(v),
+        None if hf_arch == HfArch::Qwen35Moe => None,
+        None => {
+            return Err(LoadError::Metadata(
+                "missing required HuggingFace config field `intermediate_size` (tried [\"intermediate_size\", \"dense_intermediate_size\", \"n_inner\", \"hidden_dim\"])".into(),
+            ));
+        }
+    };
     let rms_norm_eps = text_cfg
         .get_f32_any(&["rms_norm_eps", "layer_norm_eps"])
         .unwrap_or(1e-6);
@@ -1459,6 +1486,7 @@ pub fn synthesize_hf_gguf_metadata(
 
     match hf_arch {
         HfArch::Qwen25Vl => {
+            let feed_forward_length = feed_forward_length.expect("validated for non-MoE arch");
             push_kv(
                 &mut kv,
                 format!("{arch}.feed_forward_length"),
@@ -1512,6 +1540,7 @@ pub fn synthesize_hf_gguf_metadata(
             push_rope_scaling_kvs(&mut kv, arch, &text_cfg)?;
         }
         HfArch::Qwen3Vl => {
+            let feed_forward_length = feed_forward_length.expect("validated for non-MoE arch");
             push_kv(
                 &mut kv,
                 format!("{arch}.feed_forward_length"),
@@ -1572,6 +1601,7 @@ pub fn synthesize_hf_gguf_metadata(
             }
         }
         HfArch::Qwen3 => {
+            let feed_forward_length = feed_forward_length.expect("validated for non-MoE arch");
             push_kv(
                 &mut kv,
                 format!("{arch}.feed_forward_length"),
@@ -1605,12 +1635,14 @@ pub fn synthesize_hf_gguf_metadata(
             );
             push_rope_scaling_kvs(&mut kv, arch, &text_cfg)?;
         }
-        HfArch::Qwen35 => {
-            push_kv(
-                &mut kv,
-                format!("{arch}.feed_forward_length"),
-                GgufValue::Uint32(feed_forward_length),
-            );
+        HfArch::Qwen35 | HfArch::Qwen35Moe => {
+            if let Some(ff) = feed_forward_length {
+                push_kv(
+                    &mut kv,
+                    format!("{arch}.feed_forward_length"),
+                    GgufValue::Uint32(ff),
+                );
+            }
             push_kv(
                 &mut kv,
                 format!("{arch}.attention.head_count_kv"),
@@ -1655,7 +1687,7 @@ pub fn synthesize_hf_gguf_metadata(
             );
             push_rope_scaling_kvs(&mut kv, arch, &text_cfg)?;
 
-            // Gated DeltaNet SSM hyperparameters required by `llama_model_qwen35::load_arch_hparams`.
+            // Gated DeltaNet SSM hyperparameters required by `llama_model_qwen35{,moe}::load_arch_hparams`.
             let conv_kernel =
                 text_cfg.req_u32_any(&["linear_conv_kernel_dim"], "linear_conv_kernel_dim")?;
             let key_head_dim =
@@ -1667,7 +1699,7 @@ pub fn synthesize_hf_gguf_metadata(
             let value_head_dim =
                 text_cfg.req_u32_any(&["linear_value_head_dim"], "linear_value_head_dim")?;
             let inner_size = value_head_dim.checked_mul(num_value_heads).ok_or_else(|| {
-                LoadError::Metadata("qwen35 ssm.inner_size overflows u32".into())
+                LoadError::Metadata(format!("{arch} ssm.inner_size overflows u32"))
             })?;
 
             push_kv(
@@ -1722,8 +1754,56 @@ pub fn synthesize_hf_gguf_metadata(
                     },
                 );
             }
+
+            if hf_arch == HfArch::Qwen35Moe {
+                let expert_count = text_cfg
+                    .req_u32_any(&["num_experts", "num_local_experts"], "num_experts")?;
+                if expert_count == 0 {
+                    return Err(LoadError::Metadata("num_experts must be >= 1".into()));
+                }
+                let expert_used_count =
+                    text_cfg.req_u32_any(&["num_experts_per_tok"], "num_experts_per_tok")?;
+                if expert_used_count == 0 || expert_used_count > expert_count {
+                    return Err(LoadError::Metadata(format!(
+                        "num_experts_per_tok={expert_used_count} must be in 1..={expert_count}"
+                    )));
+                }
+                let expert_ff =
+                    text_cfg.req_u32_any(&["moe_intermediate_size"], "moe_intermediate_size")?;
+                if expert_ff == 0 {
+                    return Err(LoadError::Metadata(
+                        "moe_intermediate_size must be >= 1".into(),
+                    ));
+                }
+                push_kv(
+                    &mut kv,
+                    format!("{arch}.expert_count"),
+                    GgufValue::Uint32(expert_count),
+                );
+                push_kv(
+                    &mut kv,
+                    format!("{arch}.expert_used_count"),
+                    GgufValue::Uint32(expert_used_count),
+                );
+                push_kv(
+                    &mut kv,
+                    format!("{arch}.expert_feed_forward_length"),
+                    GgufValue::Uint32(expert_ff),
+                );
+                if let Some(shared_ff) =
+                    text_cfg.get_u32_any(&["shared_expert_intermediate_size"])?
+                    && shared_ff > 0
+                {
+                    push_kv(
+                        &mut kv,
+                        format!("{arch}.expert_shared_feed_forward_length"),
+                        GgufValue::Uint32(shared_ff),
+                    );
+                }
+            }
         }
         HfArch::Mistral3 => {
+            let feed_forward_length = feed_forward_length.expect("validated for non-MoE arch");
             push_kv(
                 &mut kv,
                 format!("{arch}.feed_forward_length"),
@@ -1776,6 +1856,7 @@ pub fn synthesize_hf_gguf_metadata(
             }
         }
         HfArch::Gemma4 => {
+            let feed_forward_length = feed_forward_length.expect("validated for non-MoE arch");
             let layer_types = text_cfg
                 .get("layer_types")
                 .and_then(Json::as_array)
@@ -3792,6 +3873,145 @@ mod tests {
             }
             other => panic!("unexpected token_type KV: {other:?}"),
         }
+    }
+
+    #[test]
+    fn synthesizes_qwen35moe_metadata_without_intermediate_size_and_emits_moe_and_ssm_kvs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut chunk = Vec::new();
+        let mut tensors = Vec::new();
+
+        // Layer 0 (linear_attention) + Layer 1 (full_attention) + vision + MTP draft tensors.
+        push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.embed_tokens.weight", vec![8, 32], 0.5);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.norm.weight", vec![32], 0.0);
+        push_plain_f32(&mut chunk, &mut tensors, "model.language_model.layers.0.linear_attn.A_log", vec![4], 1.0);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.layers.0.mlp.gate.weight", vec![8, 32], 0.1);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.layers.0.mlp.experts.gate_up_proj", vec![8, 32, 32], 0.1);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.layers.0.mlp.experts.down_proj", vec![8, 32, 16], 0.1);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.layers.0.mlp.shared_expert_gate.weight", vec![1, 32], 0.25);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.layers.1.self_attn.q_proj.weight", vec![64, 32], 0.25);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.visual.blocks.0.attn.qkv.weight", vec![12, 4], 0.1);
+        // MTP draft-head tensors must NOT inflate block_count and must be skipped when nextn_predict_layers is absent.
+        push_plain_bf16(&mut chunk, &mut tensors, "mtp.layers.5.self_attn.q_proj.weight", vec![64, 32], 0.1);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.mtp.fc.weight", vec![32, 64], 0.1);
+        let chunk_ref = store.put_bytes(&chunk).unwrap();
+
+        let tok_json = serde_json::to_vec(&json!({
+            "model": { "vocab": {"a": 0, "b": 1}, "merges": ["a b"] },
+            "pre_tokenizer": { "type": "Split", "pattern": { "Regex": "[\\p{L}\\p{M}]+" } }
+        }))
+        .unwrap();
+        let mut assets = BTreeMap::new();
+        assets.insert("processor/tokenizer.json".into(), store.put_bytes(&tok_json).unwrap());
+
+        let mut config = Config::new();
+        config.insert(
+            "architectures".into(),
+            json!(["Qwen3_5MoeForConditionalGeneration"]),
+        );
+        config.insert("model_type".into(), json!("qwen3_5_moe"));
+        // Intentionally omit `intermediate_size` — Qwen3.5-MoE / Qwen3.6 only defines MoE sizes.
+        config.insert(
+            "text_config".into(),
+            json!({
+                "model_type": "qwen3_5_moe_text",
+                "hidden_size": 32,
+                "max_position_embeddings": 262144,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 8,
+                "num_hidden_layers": 4,
+                "rms_norm_eps": 1e-6,
+                "vocab_size": 8,
+                "linear_conv_kernel_dim": 4,
+                "linear_key_head_dim": 16,
+                "linear_num_key_heads": 2,
+                "linear_num_value_heads": 4,
+                "linear_value_head_dim": 16,
+                "full_attention_interval": 4,
+                "layer_types": ["linear_attention", "full_attention", "linear_attention", "full_attention"],
+                "num_experts": 8,
+                "num_experts_per_tok": 2,
+                "moe_intermediate_size": 16,
+                "shared_expert_intermediate_size": 32
+            }),
+        );
+
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("transformers", "4", "Qwen3_5MoeForConditionalGeneration"),
+                config,
+                tensors,
+                assets,
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let ck = store
+            .checkpoint(&store.put_bytes(&header.to_cbor().unwrap()).unwrap())
+            .unwrap();
+
+        let plan = GgufMetadataPlan::from_checkpoint(&ck, Some("model")).expect("qwen35moe plan");
+        assert_eq!(plan.architecture(), Some("qwen35moe"));
+        assert_eq!(plan.block_count(), Some(2));
+        // `feed_forward_length` omitted when `intermediate_size` is absent.
+        assert!(
+            !plan.kv.iter().any(|(k, _)| k == "qwen35moe.feed_forward_length"),
+            "qwen35moe should omit feed_forward_length when intermediate_size is absent"
+        );
+        assert_eq!(kv_get(&plan, "qwen35moe.expert_count"), &GgufValue::Uint32(8));
+        assert_eq!(kv_get(&plan, "qwen35moe.expert_used_count"), &GgufValue::Uint32(2));
+        assert_eq!(
+            kv_get(&plan, "qwen35moe.expert_feed_forward_length"),
+            &GgufValue::Uint32(16)
+        );
+        assert_eq!(
+            kv_get(&plan, "qwen35moe.expert_shared_feed_forward_length"),
+            &GgufValue::Uint32(32)
+        );
+        assert_eq!(kv_get(&plan, "qwen35moe.ssm.conv_kernel"), &GgufValue::Uint32(4));
+        assert_eq!(kv_get(&plan, "qwen35moe.ssm.state_size"), &GgufValue::Uint32(16));
+        assert_eq!(kv_get(&plan, "qwen35moe.ssm.group_count"), &GgufValue::Uint32(2));
+        assert_eq!(kv_get(&plan, "qwen35moe.ssm.time_step_rank"), &GgufValue::Uint32(4));
+        assert_eq!(kv_get(&plan, "qwen35moe.ssm.inner_size"), &GgufValue::Uint32(64));
+        assert_eq!(kv_get(&plan, "qwen35moe.full_attention_interval"), &GgufValue::Uint32(4));
+        assert_eq!(kv_get(&plan, "qwen35moe.rope.dimension_count"), &GgufValue::Uint32(2));
+        assert_eq!(kv_get(&plan, "tokenizer.ggml.model"), &GgufValue::String("gpt2".into()));
+        assert_eq!(kv_get(&plan, "tokenizer.ggml.pre"), &GgufValue::String("qwen35".into()));
+        assert_eq!(kv_get(&plan, "tokenizer.ggml.add_bos_token"), &GgufValue::Bool(false));
+        assert_eq!(
+            kv_get(&plan, "qwen35moe.attention.recurrent_layers"),
+            &GgufValue::Array {
+                elem_type: GgufScalarType::Bool,
+                values: vec![GgufValue::Bool(true), GgufValue::Bool(false)],
+            }
+        );
+
+        // Verify MoE tensors mapped + F32 router/shared-gate + MTP skipped.
+        assert_eq!(
+            plan.tensor("blk.0.ffn_gate_up_exps.weight").expect("gate_up_exps").ne,
+            vec![32, 32, 8]
+        );
+        assert_eq!(
+            plan.tensor("blk.0.ffn_down_exps.weight").expect("down_exps").ne,
+            vec![16, 32, 8]
+        );
+        let gate_inp = plan.tensor("blk.0.ffn_gate_inp.weight").expect("gate_inp");
+        assert_eq!(gate_inp.ggml_type_name, "f32");
+        assert_eq!(gate_inp.ne, vec![32, 8]);
+        let shexp_gate = plan
+            .tensor("blk.0.ffn_gate_inp_shexp.weight")
+            .expect("shexp_gate");
+        assert_eq!(shexp_gate.ggml_type_name, "f32");
+        assert_eq!(shexp_gate.ne, vec![32]);
+        assert!(plan.tensor("mtp.layers.5.self_attn.q_proj.weight").is_none());
+        assert!(plan.tensor("model.mtp.fc.weight").is_none());
+        assert!(plan.tensor("v.blk.0.attn_qkv.weight").is_none());
     }
 }
 
