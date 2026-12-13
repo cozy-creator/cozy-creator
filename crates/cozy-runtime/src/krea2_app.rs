@@ -76,6 +76,54 @@ const KREA2_VLM_EDIT_MAX_SIDE: u32 = 768;
 const KREA2_VLM_CONTROL_MAX_SIDE: u32 = 384;
 /// Default img2img denoise strength when `image` is supplied without explicit `denoise`.
 pub const KREA2_DEFAULT_IMG2IMG_DENOISE: f64 = 0.7;
+/// Default output megapixels for Krea 2 Raw (`packages/krea-2/krea_2/__init__.py:30`).
+pub const KREA2_RAW_DEFAULT_MEGAPIXELS: f64 = 1.0;
+/// Default output megapixels for Krea 2 Turbo (`packages/krea-2/krea_2/__init__.py:30`: 2048² = 4 MP).
+pub const KREA2_TURBO_DEFAULT_MEGAPIXELS: f64 = 4.0;
+
+/// Fit an aspect ratio `(aspect_w, aspect_h)` to `target_megapixels` (in `1024²` binary MiP units)
+/// on Krea 2's 16-pixel stride within `256..=4096` px sides and `0.25..=4.0 MiP`
+/// (`packages/krea-2/krea_2/__init__.py:27`).
+pub fn resolve_krea2_size(
+    aspect_w: u32,
+    aspect_h: u32,
+    target_megapixels: f64,
+) -> std::result::Result<(u32, u32), String> {
+    const MIN_SIDE: u32 = 256;
+    const MAX_SIDE: u32 = 4096;
+    const GRID: u32 = krea_2::KREA2_PIXEL_STRIDE;
+    const MIN_PIXELS: u64 = (MIN_SIDE as u64) * (MIN_SIDE as u64);
+    const MAX_PIXELS: u64 = 4 * 1024 * 1024;
+
+    if aspect_w == 0 || aspect_h == 0 {
+        return Err(format!(
+            "Krea 2 aspect dimensions must be non-zero, got {aspect_w}x{aspect_h}"
+        ));
+    }
+    if !target_megapixels.is_finite() || target_megapixels <= 0.0 {
+        return Err(format!(
+            "Krea 2 `megapixels` ({target_megapixels}) must be finite and positive"
+        ));
+    }
+    let area = (target_megapixels * (1u64 << 20) as f64).clamp(MIN_PIXELS as f64, MAX_PIXELS as f64);
+    let ratio = f64::from(aspect_w) / f64::from(aspect_h);
+    let snap = |v: f64| -> u32 {
+        let clamped = v.clamp(f64::from(MIN_SIDE), f64::from(MAX_SIDE));
+        (((clamped / f64::from(GRID)).round() as u32) * GRID).clamp(MIN_SIDE, MAX_SIDE)
+    };
+    let mut w = snap((area * ratio).sqrt());
+    let mut h = snap((area / ratio).sqrt());
+    while u64::from(w) * u64::from(h) > MAX_PIXELS {
+        if w >= h && w > MIN_SIDE {
+            w -= GRID;
+        } else if h > MIN_SIDE {
+            h -= GRID;
+        } else {
+            break;
+        }
+    }
+    Ok((w, h))
+}
 
 /// Classification of an active Krea 2 adapter checkpoint slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2724,5 +2772,17 @@ mod tests {
                 Krea2RefSpec::before(64, 48, 2.0, 0.0, 64.0, 2.0),
             ]
         );
+    }
+
+    #[test]
+    fn krea2_megapixels_size_resolution_matches_python_sizes() {
+        assert_eq!(resolve_krea2_size(1, 1, KREA2_RAW_DEFAULT_MEGAPIXELS).unwrap(), (1024, 1024));
+        assert_eq!(resolve_krea2_size(1, 1, 2.0).unwrap(), (1456, 1456));
+        assert_eq!(resolve_krea2_size(1, 1, KREA2_TURBO_DEFAULT_MEGAPIXELS).unwrap(), (2048, 2048));
+        let (w16, h16) = resolve_krea2_size(16, 9, 4.0).unwrap();
+        assert!(w16 > h16);
+        assert_eq!(w16 % krea_2::KREA2_PIXEL_STRIDE, 0);
+        assert_eq!(h16 % krea_2::KREA2_PIXEL_STRIDE, 0);
+        assert!(u64::from(w16) * u64::from(h16) <= 4 * 1024 * 1024);
     }
 }

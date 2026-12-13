@@ -115,13 +115,62 @@ pub const SDXL_MAX_REFERENCES: usize = 8;
 #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 const DPM_PRED_EXTRACT_DT: f64 = 256.0;
 
+/// Fit an aspect ratio `(aspect_w, aspect_h)` to `target_megapixels` (in `1024²` binary MiP units)
+/// on SDXL's 64-pixel grid (`64..=4096` px sides; up to `16 MiP` for `1:1` and `8 MiP` otherwise,
+/// matching `packages/sdxl/sdxl/__init__.py:91-93`).
+pub fn resolve_sdxl_size(
+    aspect_w: u32,
+    aspect_h: u32,
+    target_megapixels: f64,
+) -> std::result::Result<(u32, u32), String> {
+    const MIN_SIDE: u32 = 64;
+    const MAX_SIDE: u32 = 4096;
+    const GRID: u32 = 64;
+
+    if aspect_w == 0 || aspect_h == 0 {
+        return Err(format!(
+            "SDXL aspect dimensions must be non-zero, got {aspect_w}x{aspect_h}"
+        ));
+    }
+    if !target_megapixels.is_finite() || target_megapixels <= 0.0 {
+        return Err(format!(
+            "SDXL `megapixels` ({target_megapixels}) must be finite and positive"
+        ));
+    }
+    let min_pixels: u64 = 1024 * 1024;
+    let max_pixels: u64 = if aspect_w == aspect_h {
+        16 * 1024 * 1024
+    } else {
+        8 * 1024 * 1024
+    };
+    let area = (target_megapixels * (1u64 << 20) as f64).clamp(min_pixels as f64, max_pixels as f64);
+    let ratio = f64::from(aspect_w) / f64::from(aspect_h);
+    let snap = |v: f64| -> u32 {
+        let clamped = v.clamp(f64::from(MIN_SIDE), f64::from(MAX_SIDE));
+        (((clamped / f64::from(GRID)).round() as u32) * GRID).clamp(MIN_SIDE, MAX_SIDE)
+    };
+    let mut w = snap((area * ratio).sqrt());
+    let mut h = snap((area / ratio).sqrt());
+    while u64::from(w) * u64::from(h) > max_pixels {
+        if w >= h && w > MIN_SIDE {
+            w -= GRID;
+        } else if h > MIN_SIDE {
+            h -= GRID;
+        } else {
+            break;
+        }
+    }
+    Ok((w, h))
+}
+
 /// SDXL sampling scheduler choice parsed from the request payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SdxlSchedulerKind {
     /// Diffusers `DPMSolverMultistepScheduler` (2nd-order DPM++ 2M Karras, 30 steps default).
-    #[default]
     Dpmpp2mKarras,
-    /// `EulerDiscreteScheduler` (linear sigma schedule).
+    /// `EulerDiscreteScheduler` (linear sigma schedule, 20 steps default; Owner decision
+    /// 2026-12-13 matching `packages/sdxl/sdxl/__init__.py:319,599`).
+    #[default]
     Euler,
     /// `EulerDiscreteScheduler` with Karras sigmas.
     EulerKarras,
@@ -130,13 +179,13 @@ pub enum SdxlSchedulerKind {
 impl SdxlSchedulerKind {
     pub fn parse(raw: &str) -> std::result::Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "dpmpp_2m_karras" | "dpm++" | "dpmpp" | "dpm_solver_multistep" => {
+            "" | "euler" | "euler_discrete" => Ok(Self::Euler),
+            "dpmpp_2m_karras" | "dpm++" | "dpmpp" | "dpm_solver_multistep" => {
                 Ok(Self::Dpmpp2mKarras)
             }
-            "euler" | "euler_discrete" => Ok(Self::Euler),
             "euler_karras" => Ok(Self::EulerKarras),
             other => Err(format!(
-                "unsupported SDXL scheduler {other:?} (expected `dpmpp_2m_karras`, `euler`, or `euler_karras`)"
+                "unsupported SDXL scheduler {other:?} (expected `euler`, `euler_karras`, or `dpmpp_2m_karras`)"
             )),
         }
     }
@@ -177,12 +226,16 @@ pub struct SdxlRequestExtras {
     pub reference_strength: f32,
     pub controls: Vec<SdxlControlInput>,
     pub upscale: bool,
+    /// Optional target output area in binary megapixels (`1024²`), defaulting to `8.0` on `upscale`.
+    pub megapixels: Option<f64>,
+    /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
+    pub explicit_dimensions: bool,
 }
 
 impl Default for SdxlRequestExtras {
     fn default() -> Self {
         Self {
-            scheduler: SdxlSchedulerKind::Dpmpp2mKarras,
+            scheduler: SdxlSchedulerKind::Euler,
             init_image: None,
             strength: SDXL_DEFAULT_STRENGTH,
             reference_images: Vec::new(),
@@ -190,8 +243,27 @@ impl Default for SdxlRequestExtras {
             reference_strength: SDXL_DEFAULT_REFERENCE_STRENGTH,
             controls: Vec::new(),
             upscale: false,
+            megapixels: None,
+            explicit_dimensions: true,
         }
     }
+}
+
+/// Preserve the input image's aspect ratio at the requested/default megapixels (`8.0` MP) on
+/// `sdxl/upscale` when `width`, `height`, and `aspect_ratio` were omitted.
+pub fn resolve_sdxl_upscale_dimensions(
+    params_w: u32,
+    params_h: u32,
+    extras: &SdxlRequestExtras,
+    src_dims: Option<(u32, u32)>,
+) -> std::result::Result<(u32, u32), String> {
+    if extras.upscale
+        && !extras.explicit_dimensions
+        && let Some((sw, sh)) = src_dims
+    {
+        return resolve_sdxl_size(sw, sh, extras.megapixels.unwrap_or(8.0));
+    }
+    Ok((params_w, params_h))
 }
 
 impl SdxlRequestExtras {
@@ -211,6 +283,8 @@ impl SdxlRequestExtras {
         entrypoint: &str,
         inputs_map: &BTreeMap<String, PathBuf>,
     ) -> std::result::Result<Self, String> {
+        // Owner decision (2026-12-07) & Rule 2: fail loudly on retired `hidiffusion` / `face_adapter` keys.
+        sdxl::options::validate_sdxl_request_options(payload).map_err(|e| e.to_string())?;
         let ep_upscale = entrypoint.to_ascii_lowercase().contains("upscale");
         let Some(obj) = payload.as_object() else {
             return Ok(Self {
@@ -220,6 +294,8 @@ impl SdxlRequestExtras {
                     SDXL_DEFAULT_STRENGTH
                 },
                 upscale: ep_upscale,
+                megapixels: ep_upscale.then_some(8.0),
+                explicit_dimensions: false,
                 ..Self::default()
             });
         };
@@ -230,7 +306,7 @@ impl SdxlRequestExtras {
                 .unwrap_or(false);
         let scheduler = match obj.get("scheduler").and_then(Value::as_str) {
             Some(s) => SdxlSchedulerKind::parse(s)?,
-            None => SdxlSchedulerKind::Dpmpp2mKarras,
+            None => SdxlSchedulerKind::Euler,
         };
         let default_strength = if upscale {
             SDXL_DEFAULT_UPSCALE_DENOISE
@@ -365,6 +441,26 @@ impl SdxlRequestExtras {
             }
         }
 
+        let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
+            None => upscale.then_some(8.0),
+            Some(v) => {
+                let mp = v
+                    .as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                    .ok_or_else(|| "`megapixels` must be a positive number".to_owned())?;
+                if !mp.is_finite() || mp <= 0.0 {
+                    return Err(format!("`megapixels` ({mp}) must be finite and positive"));
+                }
+                Some(mp)
+            }
+        };
+        let explicit_dimensions = obj.get("width").is_some_and(|v| !v.is_null())
+            || obj.get("height").is_some_and(|v| !v.is_null())
+            || obj
+                .get("aspect_ratio")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+
         Ok(Self {
             scheduler,
             init_image,
@@ -374,6 +470,8 @@ impl SdxlRequestExtras {
             reference_strength,
             controls,
             upscale,
+            megapixels,
+            explicit_dimensions,
         })
     }
 
@@ -1696,6 +1794,20 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                     .into(),
             )
         })?;
+
+    let mut effective_params = params.clone();
+    if extras.upscale
+        && !extras.explicit_dimensions
+        && let Some(ref src) = extras.init_image
+    {
+        let (sw, sh, _) = decode_sdxl_media_rgb(src)?;
+        let (eff_w, eff_h) =
+            resolve_sdxl_upscale_dimensions(params.width, params.height, extras, Some((sw, sh)))
+                .map_err(Error::Config)?;
+        effective_params.width = eff_w;
+        effective_params.height = eff_h;
+    }
+    let params = &effective_params;
 
     let mut peak_vram_bytes = 0u64;
     let h0 = (params.height / SDXL_LATENT_SCALE) as usize;
@@ -3026,6 +3138,72 @@ mod tests {
         assert!(
             diff > 1e-3,
             "SDXL CFG IP-Adapter cond tokens must differ from zero-pixel uncond baseline (diff={diff})"
+        );
+    }
+
+    #[test]
+    fn sdxl_default_euler_scheduler_megapixels_and_retired_option_refusal() {
+        let empty = BTreeMap::new();
+
+        // 1. Omitted scheduler defaults to `Euler` (20 steps, matching `packages/sdxl/__init__.py:319,599`).
+        let default_ex = SdxlRequestExtras::from_payload(&json!({"prompt": "alpine lake"}), &empty)
+            .unwrap();
+        assert_eq!(default_ex.scheduler, SdxlSchedulerKind::Euler);
+        assert_eq!(default_ex.scheduler.default_steps(), 20);
+
+        // 2. Retired `hidiffusion` / `face_adapter` keys MUST fail loudly via `validate_sdxl_request_options`.
+        let err_hi = SdxlRequestExtras::from_payload(
+            &json!({"prompt": "alpine lake", "hidiffusion": false}),
+            &empty,
+        )
+        .unwrap_err();
+        assert!(err_hi.contains("hidiffusion") && err_hi.contains("Owner decision (2026-12-07)"));
+
+        let err_face = SdxlRequestExtras::from_payload(
+            &json!({"prompt": "alpine lake", "face_adapter": true}),
+            &empty,
+        )
+        .unwrap_err();
+        assert!(err_face.contains("face_adapter") && err_face.contains("Owner decision (2026-12-07)"));
+
+        // 3. Megapixel sizing supports 1, 2, 4, 8, 16 MP on 64 px grid, and `sdxl/upscale`
+        //    preserves non-square input aspect ratio (16:9 and 3:4) at 8 MP when omitted.
+        assert_eq!(resolve_sdxl_size(1, 1, 1.0).unwrap(), (1024, 1024));
+        assert_eq!(resolve_sdxl_size(1, 1, 2.0).unwrap(), (1472, 1472));
+        assert_eq!(resolve_sdxl_size(1, 1, 4.0).unwrap(), (2048, 2048));
+        assert_eq!(resolve_sdxl_size(1, 1, 8.0).unwrap(), (2880, 2880));
+        assert_eq!(resolve_sdxl_size(1, 1, 16.0).unwrap(), (4096, 4096));
+
+        let up_ex = SdxlRequestExtras::from_payload_with_entrypoint(
+            &json!({"image": "/tmp/wide.png"}),
+            "upscale",
+            &empty,
+        )
+        .unwrap();
+        assert!(up_ex.upscale);
+        assert_eq!(up_ex.megapixels, Some(8.0));
+        let (up_w16, up_h16) =
+            resolve_sdxl_upscale_dimensions(2880, 2880, &up_ex, Some((1280, 720))).unwrap();
+        assert!(up_w16 > up_h16, "16:9 sdxl upscale must stay landscape, got {up_w16}x{up_h16}");
+        assert_eq!(up_w16 % 64, 0);
+        assert_eq!(up_h16 % 64, 0);
+        assert!(u64::from(up_w16) * u64::from(up_h16) >= 7_500_000);
+
+        let (up_w34, up_h34) =
+            resolve_sdxl_upscale_dimensions(2880, 2880, &up_ex, Some((600, 800))).unwrap();
+        assert!(up_h34 > up_w34, "3:4 sdxl upscale must stay portrait, got {up_w34}x{up_h34}");
+        assert_eq!(up_w34 % 64, 0);
+        assert_eq!(up_h34 % 64, 0);
+
+        let up_explicit = SdxlRequestExtras::from_payload_with_entrypoint(
+            &json!({"image": "/tmp/wide.png", "aspect_ratio": "1:1"}),
+            "upscale",
+            &empty,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_sdxl_upscale_dimensions(2880, 2880, &up_explicit, Some((1280, 720))).unwrap(),
+            (2880, 2880)
         );
     }
 }

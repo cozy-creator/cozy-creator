@@ -70,10 +70,11 @@ pub const FIBO2_EDIT_UPSAMPLER_FIELDS: &[&str] = &[
     "edit_instruction",
 ];
 
-/// Upsampler sampling defaults (`packages/fibo-2/fibo_2/upsampler.py`).
+/// Upsampler sampling defaults (`packages/fibo-2/fibo_2/upsampler.py:7,100`: greedy deterministic
+/// decoding, temperature 0.0, so a caption is a deterministic function of its request).
 pub const FIBO2_UPSAMPLER_MAX_TOKENS: u32 = 4096;
-pub const FIBO2_UPSAMPLER_TEMPERATURE: f32 = 0.2;
-pub const FIBO2_EDIT_UPSAMPLER_TEMPERATURE: f32 = 0.4;
+pub const FIBO2_UPSAMPLER_TEMPERATURE: f32 = 0.0;
+pub const FIBO2_EDIT_UPSAMPLER_TEMPERATURE: f32 = 0.0;
 pub const FIBO2_UPSAMPLER_TOP_P: f32 = 0.9;
 pub const FIBO2_UPSAMPLER_TOP_K: i32 = 20;
 pub const FIBO2_UPSAMPLER_STOP_TOKENS: &[&str] = &["<|im_end|>", "<|endoftext|>"];

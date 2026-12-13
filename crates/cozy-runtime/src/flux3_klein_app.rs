@@ -65,6 +65,10 @@ pub struct Flux3KleinRequestExtras {
     pub negative_hidden_states_path: Option<PathBuf>,
     pub profile: InferenceProfile,
     pub attention_backend: Option<AttentionBackend>,
+    /// Optional target output area in binary megapixels (`1024²`), defaulting to `4.0` on `upscale`.
+    pub megapixels: Option<f64>,
+    /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
+    pub explicit_dimensions: bool,
 }
 
 impl Default for Flux3KleinRequestExtras {
@@ -79,7 +83,106 @@ impl Default for Flux3KleinRequestExtras {
             negative_hidden_states_path: None,
             profile: InferenceProfile::Quality,
             attention_backend: None,
+            megapixels: None,
+            explicit_dimensions: true,
         }
+    }
+}
+
+/// Mirror `packages/flux-3-klein/flux_3_klein/klein.py::reference_canvas` (lines 139-148):
+/// fit a single reference image `(width, height)` without upscaling, rounding up onto the 16 px
+/// patch grid while keeping sides in `64..=4096` and total area `<= 4 MiP`.
+/// Returns `(fit_dims, canvas_dims)`.
+pub fn flux3_klein_reference_canvas(width: u32, height: u32) -> ((u32, u32), (u32, u32)) {
+    const MIN_SIDE: u32 = 64;
+    const MAX_SIDE: u32 = 4096;
+    const PATCH: u32 = flux_3_klein::FLUX3_PATCH_PX;
+    const MATCH_MAX_PIXELS: u64 = 4 * 1024 * 1024;
+
+    let w = width.max(1);
+    let h = height.max(1);
+    let ceil_patch = |v: u32| -> u32 { v.div_ceil(PATCH) * PATCH };
+    let mut scale = 1.0_f64
+        .min((MATCH_MAX_PIXELS as f64 / (f64::from(w) * f64::from(h))).sqrt())
+        .min(f64::from(MAX_SIDE) / f64::from(w.max(h)));
+    loop {
+        let fit_w = ((f64::from(w) * scale).round() as u32).max(1);
+        let fit_h = ((f64::from(h) * scale).round() as u32).max(1);
+        let canvas_w = ceil_patch(fit_w).clamp(MIN_SIDE, MAX_SIDE);
+        let canvas_h = ceil_patch(fit_h).clamp(MIN_SIDE, MAX_SIDE);
+        if u64::from(canvas_w) * u64::from(canvas_h) <= MATCH_MAX_PIXELS {
+            return ((fit_w, fit_h), (canvas_w, canvas_h));
+        }
+        scale *= 0.995;
+    }
+}
+
+/// Fit an aspect ratio `(aspect_w, aspect_h)` to `target_megapixels` (in `1024²` binary MiP units)
+/// on FLUX.3 Klein's 32-pixel canvas grid (`64..=4096` px sides, `<= 4 MiP`, matching
+/// `packages/flux-3-klein/flux_3_klein/__init__.py::SIZES`).
+pub fn resolve_flux3_klein_size(
+    aspect_w: u32,
+    aspect_h: u32,
+    target_megapixels: f64,
+) -> std::result::Result<(u32, u32), String> {
+    const MIN_SIDE: u32 = 64;
+    const MAX_SIDE: u32 = 4096;
+    const GRID: u32 = 32;
+    const MIN_PIXELS: u64 = (MIN_SIDE as u64) * (MIN_SIDE as u64);
+    const MAX_PIXELS: u64 = 4 * 1024 * 1024;
+
+    if aspect_w == 0 || aspect_h == 0 {
+        return Err(format!(
+            "FLUX.3 Klein aspect dimensions must be non-zero, got {aspect_w}x{aspect_h}"
+        ));
+    }
+    if !target_megapixels.is_finite() || target_megapixels <= 0.0 {
+        return Err(format!(
+            "FLUX.3 Klein `megapixels` ({target_megapixels}) must be finite and positive"
+        ));
+    }
+    let area = (target_megapixels * (1u64 << 20) as f64).clamp(MIN_PIXELS as f64, MAX_PIXELS as f64);
+    let ratio = f64::from(aspect_w) / f64::from(aspect_h);
+    let snap = |v: f64| -> u32 {
+        let clamped = v.clamp(f64::from(MIN_SIDE), f64::from(MAX_SIDE));
+        (((clamped / f64::from(GRID)).round() as u32) * GRID).clamp(MIN_SIDE, MAX_SIDE)
+    };
+    let mut w = snap((area * ratio).sqrt());
+    let mut h = snap((area / ratio).sqrt());
+    while u64::from(w) * u64::from(h) > MAX_PIXELS {
+        if w >= h && w > MIN_SIDE {
+            w -= GRID;
+        } else if h > MIN_SIDE {
+            h -= GRID;
+        } else {
+            break;
+        }
+    }
+    Ok((w, h))
+}
+
+/// Resolve the effective FLUX.3 Klein canvas dimensions given decoded reference/init dimensions
+/// and parsed request flags (`explicit_dimensions`, `megapixels`, `upscale`).
+pub fn resolve_flux3_klein_canvas_dimensions(
+    params_w: u32,
+    params_h: u32,
+    extras: &Flux3KleinRequestExtras,
+    first_media_dims: Option<(u32, u32)>,
+    total_media_count: usize,
+) -> std::result::Result<(u32, u32), String> {
+    if extras.explicit_dimensions {
+        return Ok((params_w, params_h));
+    }
+    let Some((ref_w, ref_h)) = first_media_dims else {
+        return Ok((params_w, params_h));
+    };
+    if total_media_count == 1 && !extras.upscale && extras.megapixels.is_none() {
+        Ok(flux3_klein_reference_canvas(ref_w, ref_h).1)
+    } else {
+        let target_mp = extras
+            .megapixels
+            .unwrap_or(if extras.upscale { 4.0 } else { 1.0 });
+        resolve_flux3_klein_size(ref_w, ref_h, target_mp)
     }
 }
 
@@ -104,6 +207,8 @@ impl Flux3KleinRequestExtras {
                 } else {
                     1.0
                 },
+                megapixels: upscale.then_some(4.0),
+                explicit_dimensions: false,
                 ..Self::default()
             });
         };
@@ -191,6 +296,26 @@ impl Flux3KleinRequestExtras {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
 
+        let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
+            None => upscale.then_some(4.0),
+            Some(v) => {
+                let mp = v
+                    .as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                    .ok_or_else(|| "`megapixels` must be a positive number".to_owned())?;
+                if !mp.is_finite() || mp <= 0.0 {
+                    return Err(format!("`megapixels` ({mp}) must be finite and positive"));
+                }
+                Some(mp)
+            }
+        };
+        let explicit_dimensions = obj.get("width").is_some_and(|v| !v.is_null())
+            || obj.get("height").is_some_and(|v| !v.is_null())
+            || obj
+                .get("aspect_ratio")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+
         let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
 
         Ok(Self {
@@ -203,6 +328,8 @@ impl Flux3KleinRequestExtras {
             negative_hidden_states_path,
             profile,
             attention_backend,
+            megapixels,
+            explicit_dimensions,
         })
     }
 
@@ -299,16 +426,32 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
     let mut ref_media: Vec<ReferenceMedia> = Vec::with_capacity(
         extras.references.len() + usize::from(extras.init_image.is_some()),
     );
+    let mut first_media_dims: Option<(u32, u32)> = None;
     if let Some(ref init_src) = extras.init_image {
         let (w, h, rgb) = init_src.decode_rgb()?;
+        if first_media_dims.is_none() {
+            first_media_dims = Some((w, h));
+        }
         let mut media = ReferenceMedia::image(ReferenceRole::StartFrame, rgb, w, h);
         media.weight = extras.denoise as f32;
         ref_media.push(media);
     }
     for src in &extras.references {
         let (w, h, rgb) = src.decode_rgb()?;
+        if first_media_dims.is_none() {
+            first_media_dims = Some((w, h));
+        }
         ref_media.push(ReferenceMedia::image(ReferenceRole::Subject, rgb, w, h));
     }
+
+    let (effective_w, effective_h) = resolve_flux3_klein_canvas_dimensions(
+        params.width,
+        params.height,
+        extras,
+        first_media_dims,
+        ref_media.len(),
+    )
+    .map_err(Error::Config)?;
 
     let task = if extras.upscale {
         TaskKind::Upscale
@@ -345,8 +488,8 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
         }
         let img_seed = params.seed.wrapping_add(u64::from(img_idx));
         let mut gen_req = GenerateRequest::text_to_image(
-            params.width,
-            params.height,
+            effective_w,
+            effective_h,
             params.steps.max(1),
         );
         gen_req.task = task;
@@ -747,6 +890,63 @@ mod tests {
                 None,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn flux3_klein_megapixels_and_single_reference_aspect_ratio_preservation() {
+        // 1. Single reference with omitted aspect_ratio/width/height/megapixels preserves its
+        //    native aspect ratio via `reference_canvas` (`packages/flux-3-klein/flux_3_klein/klein.py:139-148`).
+        let extras = Flux3KleinRequestExtras::from_payload(
+            &json!({"references": ["img0.png"]}),
+            "generate_turbo",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(!extras.explicit_dimensions);
+        assert_eq!(extras.megapixels, None);
+        assert_eq!(
+            resolve_flux3_klein_canvas_dimensions(1024, 1024, &extras, Some((1280, 720)), 1)
+                .unwrap(),
+            (1280, 720)
+        );
+        // Oversized single reference (> 4 MiP) is fitted down while preserving aspect ratio on 16px grid.
+        let (w_big, h_big) =
+            resolve_flux3_klein_canvas_dimensions(1024, 1024, &extras, Some((4000, 2000)), 1)
+                .unwrap();
+        assert!(w_big > h_big);
+        assert_eq!(w_big % 16, 0);
+        assert_eq!(h_big % 16, 0);
+        assert!(u64::from(w_big) * u64::from(h_big) <= 4 * 1024 * 1024);
+
+        // 2. `upscale` entrypoint defaults `megapixels = 4` and preserves input aspect ratio at 4 MP.
+        let up = Flux3KleinRequestExtras::from_payload(
+            &json!({"image": "lowres.png"}),
+            "upscale",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(up.upscale);
+        assert_eq!(up.megapixels, Some(4.0));
+        let (up_w, up_h) =
+            resolve_flux3_klein_canvas_dimensions(2048, 2048, &up, Some((800, 400)), 1).unwrap();
+        assert!(up_w > up_h);
+        assert_eq!(up_w % 32, 0);
+        assert_eq!(up_h % 32, 0);
+        assert!(u64::from(up_w) * u64::from(up_h) >= 3_500_000);
+
+        // 3. Explicit `width`/`height` or `aspect_ratio` overrides reference sizing.
+        let explicit = Flux3KleinRequestExtras::from_payload(
+            &json!({"references": ["img0.png"], "aspect_ratio": "1:1"}),
+            "generate_turbo",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(explicit.explicit_dimensions);
+        assert_eq!(
+            resolve_flux3_klein_canvas_dimensions(1024, 1024, &explicit, Some((1280, 720)), 1)
+                .unwrap(),
+            (1024, 1024)
         );
     }
 }

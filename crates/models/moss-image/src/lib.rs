@@ -197,9 +197,9 @@ pub fn resolve_moss_edit_dimensions(
         )));
     }
     let mp = megapixels.unwrap_or(MOSS_EDIT_DEFAULT_MEGAPIXELS);
-    if !mp.is_finite() || mp <= 0.0 {
+    if !mp.is_finite() || mp <= 0.0 || mp > 16.0 {
         return Err(strassen::Error::Config(format!(
-            "MOSS-Image edit megapixels must be finite and positive, got {mp}"
+            "MOSS-Image edit megapixels must be finite and in (0.0, 16.0], got {mp}"
         )));
     }
     let area = mp * f64::from(1u32 << 20);

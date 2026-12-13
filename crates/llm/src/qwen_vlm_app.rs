@@ -31,9 +31,10 @@ use crate::vision::{
     MultimodalPayload, ReferenceInputPayload, VideoInputPayload,
 };
 
-/// Default captioning question used by `caption` when the caller omits `prompt` / `instructions`.
+/// Default captioning question used by `caption` when the caller omits `prompt` / `instructions`
+/// (Owner decision 2026-12-13: matches legacy Python `packages/qwen3.5` / `packages/qwen3.6`).
 pub const DEFAULT_CAPTION_PROMPT: &str =
-    "Describe what this image or video shows in clear, literal detail.";
+    "Say what this shows, in one or two plain sentences, for someone who can't see it: who or what it is and how it looks. Say only what you can see.";
 
 /// Explicit demuxer whitelist passed to `ffmpeg`/`ffprobe` (`-format_whitelist`) so unsafe
 /// demuxers such as `concat`, `hls`, or `tty` can never be triggered by crafted media blobs.
@@ -2427,6 +2428,10 @@ mod tests {
         let turns35 = req35
             .materialize_turns(&invoke_inputs, None, None, None)
             .unwrap();
+        assert_eq!(
+            DEFAULT_CAPTION_PROMPT,
+            "Say what this shows, in one or two plain sentences, for someone who can't see it: who or what it is and how it looks. Say only what you can see."
+        );
         assert!(turns35[0].prompt.contains(DEFAULT_CAPTION_PROMPT));
 
         // `qwen3/caption` (`TextBox` -> `TextResult` `{"text": "..."}`) even when called with `images`!

@@ -82,6 +82,11 @@ pub struct Fibo2RequestExtras {
     pub output_format: ImageFormat,
     pub hidden_states_path: Option<PathBuf>,
     pub negative_hidden_states_path: Option<PathBuf>,
+    /// Optional target output area in binary megapixels (`1024²`, default `1.0`) used to preserve
+    /// `images[0]`'s aspect ratio when editing without explicit `aspect_ratio`/`width`/`height`.
+    pub megapixels: Option<f64>,
+    /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
+    pub explicit_dimensions: bool,
 }
 
 impl Default for Fibo2RequestExtras {
@@ -96,8 +101,23 @@ impl Default for Fibo2RequestExtras {
             output_format: ImageFormat::Png,
             hidden_states_path: None,
             negative_hidden_states_path: None,
+            megapixels: None,
+            explicit_dimensions: true,
         }
     }
+}
+
+/// Preserve `references[0]`'s aspect ratio at `megapixels` (default `1.0` MP, clamped to Fibo 2.0's
+/// `0.25..=1.0` MP range) on Fibo 2.0's 16-pixel grid (`packages/fibo-2/fibo_2/__init__.py:139`).
+pub fn resolve_fibo2_edit_dimensions(
+    ref0_w: u32,
+    ref0_h: u32,
+    megapixels: Option<f64>,
+) -> (u32, u32) {
+    let mp = megapixels.unwrap_or(1.0).clamp(0.25, 1.0);
+    let area = (mp * 1_048_576.0).round() as u32;
+    let aspect = f64::from(ref0_w.max(1)) / f64::from(ref0_h.max(1));
+    BriaFibo2ImageProcessor::default().get_image_size(aspect, area)
 }
 
 impl Fibo2RequestExtras {
@@ -112,6 +132,7 @@ impl Fibo2RequestExtras {
         let Some(obj) = payload.as_object() else {
             return Ok(Self {
                 is_canvas_box,
+                explicit_dimensions: false,
                 ..Self::default()
             });
         };
@@ -278,6 +299,26 @@ impl Fibo2RequestExtras {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
 
+        let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let mp = v
+                    .as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                    .ok_or_else(|| "`megapixels` must be a positive number".to_owned())?;
+                if !mp.is_finite() || mp <= 0.0 {
+                    return Err(format!("`megapixels` ({mp}) must be finite and positive"));
+                }
+                Some(mp)
+            }
+        };
+        let explicit_dimensions = obj.get("width").is_some_and(|v| !v.is_null())
+            || obj.get("height").is_some_and(|v| !v.is_null())
+            || obj
+                .get("aspect_ratio")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+
         Ok(Self {
             images,
             reference_keys,
@@ -288,6 +329,8 @@ impl Fibo2RequestExtras {
             output_format,
             hidden_states_path,
             negative_hidden_states_path,
+            megapixels,
+            explicit_dimensions,
         })
     }
 
@@ -541,12 +584,23 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
         llm_cache,
     )?;
 
-    // 3. Preprocess edit images into VAE crops + 768px Qwen3-VL copies.
+    // 3. Preserve `edit_images[0]` aspect ratio at requested/default megapixels (1.0 MP) when
+    //    editing without explicit `aspect_ratio`/`width`/`height` (`packages/fibo-2/__init__.py:139`),
+    //    then preprocess edit images into VAE crops + 768px Qwen3-VL copies.
+    let (effective_w, effective_h) = if !edit_images.is_empty() && !extras.explicit_dimensions {
+        resolve_fibo2_edit_dimensions(
+            edit_images[0].width as u32,
+            edit_images[0].height as u32,
+            extras.megapixels,
+        )
+    } else {
+        (params.width, params.height)
+    };
     let processor = BriaFibo2ImageProcessor::default();
     let (vae_crops, te_edit_images) = processor.preprocess(
         &edit_images,
-        Some(params.width),
-        Some(params.height),
+        Some(effective_w),
+        Some(effective_h),
         mask_image.as_ref(),
     )?;
 
@@ -647,8 +701,8 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
         context_latents,
     };
 
-    let rows = (params.height / FIBO2_PIXEL_STRIDE) as usize;
-    let cols = (params.width / FIBO2_PIXEL_STRIDE) as usize;
+    let rows = (effective_h / FIBO2_PIXEL_STRIDE) as usize;
+    let cols = (effective_w / FIBO2_PIXEL_STRIDE) as usize;
     let patch_c = pipeline.transformer().config.patch_channels();
     let num_images = params.num_images.max(1);
     let mut images = Vec::with_capacity(num_images as usize);
@@ -657,8 +711,8 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
         let img_seed = params.seed.wrapping_add(u64::from(img_idx));
         let init_noise = deterministic_gaussian_f32(img_seed, rows * cols * patch_c);
         let gen_params = Fibo2GenerateParams {
-            width: params.width,
-            height: params.height,
+            width: effective_w,
+            height: effective_h,
             steps: params.steps,
             guidance_scale: params.guidance_scale,
             seed: img_seed,
@@ -1412,5 +1466,47 @@ mod tests {
         assert_eq!(reclaimed, 0, "CPU engine has 0 VMM weight bytes to reclaim");
         assert_eq!(engine.ephemeral_vram_bytes(), 0);
         assert_eq!(pipe.cached_graph_count(), before_graphs);
+    }
+
+    #[test]
+    fn fibo2_edit_preserves_reference_aspect_ratio_and_uses_greedy_upsampler_temperature() {
+        // 1. Greedy deterministic upsampler temperature (`packages/fibo-2/fibo_2/upsampler.py:7,100`).
+        assert_eq!(fibo_2::FIBO2_UPSAMPLER_TEMPERATURE, 0.0);
+        assert_eq!(fibo_2::FIBO2_EDIT_UPSAMPLER_TEMPERATURE, 0.0);
+
+        // 2. Editing without explicit `aspect_ratio`/`width`/`height` preserves `references[0]`
+        //    aspect ratio at requested/default megapixels (1.0 MP) instead of forcing 1024x1024.
+        let edit_extras = Fibo2RequestExtras::from_payload(
+            &serde_json::json!({
+                "prompt": "change sky to sunset",
+                "image": "/tmp/wide.png"
+            }),
+            "edit",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(!edit_extras.explicit_dimensions);
+        assert_eq!(edit_extras.megapixels, None);
+        let (w_wide, h_wide) = resolve_fibo2_edit_dimensions(1920, 1080, edit_extras.megapixels);
+        assert!(w_wide > h_wide, "16:9 edit must stay landscape, got {w_wide}x{h_wide}");
+        assert_eq!(w_wide % FIBO2_PIXEL_STRIDE, 0);
+        assert_eq!(h_wide % FIBO2_PIXEL_STRIDE, 0);
+
+        let (w_tall, h_tall) = resolve_fibo2_edit_dimensions(1080, 1920, Some(0.5));
+        assert!(h_tall > w_tall, "9:16 edit must stay portrait, got {w_tall}x{h_tall}");
+        assert!(u64::from(w_tall) * u64::from(h_tall) < 700_000);
+
+        // Explicit `aspect_ratio` marks `explicit_dimensions = true`.
+        let explicit = Fibo2RequestExtras::from_payload(
+            &serde_json::json!({
+                "prompt": "change sky",
+                "image": "/tmp/wide.png",
+                "aspect_ratio": "1:1"
+            }),
+            "edit",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(explicit.explicit_dimensions);
     }
 }
