@@ -417,18 +417,17 @@ impl MossPinnedModules {
 
 /// One MOSS-Image single-stream DiT block (`layers.{i}`, 10 tensors; 42 blocks = 420 tensors).
 ///
-/// Attention uses modulated RMSNorm + separate `q/k/v/o` + fused per-head QK-RMSNorm + split-half
-/// 4D RoPE; FFN uses modulated RMSNorm + packed `ffn_up_gate` (`[up | gate]`, `up` FIRST, `gate`
-/// SECOND) + `LinearPrologue::SiTU` into `ffn_down`.
+/// Attention uses modulated RMSNorm + load-time row-concatenated `proj_qkv` (`[q; k; v]`) +
+/// fused per-head QK-RMSNorm + split-half 4D RoPE + `proj_o`; FFN uses modulated RMSNorm + packed
+/// `ffn_up_gate` (`[up | gate]`, `up` FIRST, `gate` SECOND) + `LinearPrologue::SiTU` into `ffn_down`.
 #[derive(Debug)]
 pub struct MossDiTBlock {
     pub norm1: RMSNorm,
     pub norm2: RMSNorm,
     pub q_norm: RMSNorm,
     pub k_norm: RMSNorm,
-    pub proj_q: Linear,
-    pub proj_k: Linear,
-    pub proj_v: Linear,
+    /// Load-time row-concatenated `[proj.q; proj.k; proj.v]` (`[3 * dim, dim]`).
+    pub proj_qkv: Linear,
     pub proj_o: Linear,
     pub ffn_up_gate: Linear,
     pub ffn_down: Linear,
@@ -447,9 +446,7 @@ impl MossDiTBlock {
             norm2: w.rms_norm("norm2", d, cfg.eps)?,
             q_norm: w.rms_norm("q_norm", hd, cfg.eps)?,
             k_norm: w.rms_norm("k_norm", hd, cfg.eps)?,
-            proj_q: p.linear("q", d, d)?,
-            proj_k: p.linear("k", d, d)?,
-            proj_v: p.linear("v", d, d)?,
+            proj_qkv: p.linear_concat_rows(&[("q", d), ("k", d), ("v", d)], d)?,
             proj_o: p.linear("o", d, d)?,
             ffn_up_gate: p.linear("ffn_up_gate", d, 2 * ff)?,
             ffn_down: p.linear("ffn_down", ff, d)?,
@@ -478,27 +475,17 @@ impl MossDiTBlock {
         let (h, hd) = (self.attn.heads, self.attn.head_dim);
         let m = modulation.chunk(6, 1)?;
 
-        // Attention sub-block: AdaLN-RMSNorm -> Q/K/V -> QK-RMSNorm + SplitHalf 4D RoPE -> SDPA -> O + gate residual
+        // Attention sub-block: AdaLN-RMSNorm -> fused QKV -> QK-RMSNorm + SplitHalf 4D RoPE -> SDPA -> O + gate residual
         ctx.scope(|s| {
             let attn_out = s.scoped_out([seq, d], hidden.dtype(), |in_s, out| {
                 let norm_a = self.norm1.forward_adaln(in_s, hidden, &m[0], &m[1])?;
-                let prep_qkv = Linear::prepare_int8_input(
-                    in_s,
-                    &norm_a,
-                    &[&self.proj_q, &self.proj_k, &self.proj_v],
-                )?;
-                let mut q = self
-                    .proj_q
-                    .forward_prepared(in_s, &prep_qkv)?
-                    .view([1, seq, h, hd])?;
-                let mut k = self
-                    .proj_k
-                    .forward_prepared(in_s, &prep_qkv)?
-                    .view([1, seq, h, hd])?;
-                let v = self
-                    .proj_v
-                    .forward_prepared(in_s, &prep_qkv)?
-                    .view([1, seq, h, hd])?;
+                let qkv = self
+                    .proj_qkv
+                    .forward(in_s, &norm_a)?
+                    .view([1, seq, 3, h, hd])?;
+                let mut q = qkv.narrow(2, 0, 1)?.squeeze(2)?;
+                let mut k = qkv.narrow(2, 1, 1)?.squeeze(2)?;
+                let v = qkv.narrow(2, 2, 1)?.squeeze(2)?;
                 rope.apply_qk_in_place(
                     in_s,
                     &mut q,
@@ -532,11 +519,14 @@ impl MossDiTBlock {
     }
 
     /// Execute one non-skipped CFG DiT block in-place over packed `[s_cond + s_uncond, dim]`
-    /// (`[cond_tokens; uncond_tokens]`) using batched `M = s_cond + s_uncond` GEMMs, norms,
-    /// SiTU FFN, and gated residuals — and full `B = 2` batched QK-RMSNorm + 4D RoPE +
-    /// FlashAttention whenever `same_seq_and_rope && s_cond == s_uncond` (falling back to
-    /// zero-copy split SDPA when `cond_txt_tokens != uncond_txt_tokens` for exact zero-padding
-    /// numerical parity!).
+    /// (`[cond_tokens; uncond_tokens]`) using a single fused `[q; k; v]` GEMM (`M = s_cond + s_uncond`),
+    /// norms, SiTU FFN, and gated residuals:
+    /// - When `same_seq_and_rope && s_cond == s_uncond`: runs `B = 2` batched QK-RMSNorm + 4D RoPE
+    ///   + FlashAttention directly on zero-copy strided QKV views.
+    /// - Otherwise (`s_cond != s_uncond`): runs ONE single `rope_cfg_packed.apply_qk_in_place`
+    ///   over `[1, s_cond + s_uncond, h, hd]` directly on strided `q_packed`/`k_packed`, then
+    ///   two zero-copy `B = 1` SDPA calls so `AttentionBackend::SolInt8` stays active with
+    ///   zero padding error.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_cfg_batched(
         &self,
@@ -547,6 +537,7 @@ impl MossDiTBlock {
         modulation: &Tensor,
         rope_cond: &RopeTable,
         rope_uncond: &RopeTable,
+        rope_cfg_packed: Option<&RopeTable>,
         same_seq_and_rope: bool,
         ref_kv_layer: Option<(&Tensor, &Tensor)>,
         layer_idx: usize,
@@ -558,23 +549,17 @@ impl MossDiTBlock {
         let (h, hd) = (self.attn.heads, self.attn.head_dim);
         let m = modulation.chunk(6, 1)?;
 
-        // 1. Batched attention sub-block (`M = s_cond + s_uncond` for Q/K/V/O; `B = 2` SDPA when equal length).
+        // 1. Batched attention sub-block (`M = s_cond + s_uncond` fused QKV + O).
         ctx.scope(|s| {
             let attn_out = s.scoped_out([total_seq, d], joint_packed.dtype(), |in_s, out| {
                 let norm_a = self.norm1.forward_adaln(in_s, joint_packed, &m[0], &m[1])?;
-                let prep_qkv = Linear::prepare_int8_input(
-                    in_s,
-                    &norm_a,
-                    &[&self.proj_q, &self.proj_k, &self.proj_v],
-                )?;
-                let q_all = self.proj_q.forward_prepared(in_s, &prep_qkv)?;
-                let k_all = self.proj_k.forward_prepared(in_s, &prep_qkv)?;
-                let v_all = self.proj_v.forward_prepared(in_s, &prep_qkv)?;
+                let qkv_all = self.proj_qkv.forward(in_s, &norm_a)?;
 
                 if same_seq_and_rope && s_cond == s_uncond {
-                    let mut q = q_all.view([2, s_cond, h, hd])?;
-                    let mut k = k_all.view([2, s_cond, h, hd])?;
-                    let v = v_all.view([2, s_cond, h, hd])?;
+                    let qkv_5d = qkv_all.view([2, s_cond, 3, h, hd])?;
+                    let mut q = qkv_5d.narrow(2, 0, 1)?.squeeze(2)?;
+                    let mut k = qkv_5d.narrow(2, 1, 1)?.squeeze(2)?;
+                    let v = qkv_5d.narrow(2, 2, 1)?.squeeze(2)?;
                     rope_cond.apply_qk_in_place(
                         in_s,
                         &mut q,
@@ -602,17 +587,45 @@ impl MossDiTBlock {
                     let mut out_4d = out.view([2, s_cond, h, hd])?;
                     self.attn.forward_into(in_s, &q, &k, &v, spec, &mut out_4d)
                 } else {
-                    // Batched Q/K/V GEMMs + exact per-branch RoPE & SDPA (zero padding error).
-                    let mut q_c = q_all.narrow(0, 0, s_cond)?.view([1, s_cond, h, hd])?;
-                    let mut k_c = k_all.narrow(0, 0, s_cond)?.view([1, s_cond, h, hd])?;
-                    let v_c = v_all.narrow(0, 0, s_cond)?.view([1, s_cond, h, hd])?;
-                    rope_cond.apply_qk_in_place(
-                        in_s,
-                        &mut q_c,
-                        &mut k_c,
-                        Some(&self.q_norm),
-                        Some(&self.k_norm),
-                    )?;
+                    // Single fused QKV GEMM + single packed QK-RMSNorm+RoPE over `[1, s_cond + s_uncond, h, hd]`
+                    // + two zero-copy `B = 1` SDPA calls (keeping `SolInt8` active, zero padding error!).
+                    let qkv_packed = qkv_all.view([1, total_seq, 3, h, hd])?;
+                    let mut q_packed = qkv_packed.narrow(2, 0, 1)?.squeeze(2)?;
+                    let mut k_packed = qkv_packed.narrow(2, 1, 1)?.squeeze(2)?;
+                    let v_packed = qkv_packed.narrow(2, 2, 1)?.squeeze(2)?;
+
+                    if let Some(rope_packed) = rope_cfg_packed {
+                        rope_packed.apply_qk_in_place(
+                            in_s,
+                            &mut q_packed,
+                            &mut k_packed,
+                            Some(&self.q_norm),
+                            Some(&self.k_norm),
+                        )?;
+                    } else {
+                        let mut q_c = q_packed.narrow(1, 0, s_cond)?;
+                        let mut k_c = k_packed.narrow(1, 0, s_cond)?;
+                        rope_cond.apply_qk_in_place(
+                            in_s,
+                            &mut q_c,
+                            &mut k_c,
+                            Some(&self.q_norm),
+                            Some(&self.k_norm),
+                        )?;
+                        let mut q_u = q_packed.narrow(1, s_cond, s_uncond)?;
+                        let mut k_u = k_packed.narrow(1, s_cond, s_uncond)?;
+                        rope_uncond.apply_qk_in_place(
+                            in_s,
+                            &mut q_u,
+                            &mut k_u,
+                            Some(&self.q_norm),
+                            Some(&self.k_norm),
+                        )?;
+                    }
+
+                    let q_c = q_packed.narrow(1, 0, s_cond)?;
+                    let k_c = k_packed.narrow(1, 0, s_cond)?;
+                    let v_c = v_packed.narrow(1, 0, s_cond)?;
                     let mut spec_c = AttnSpec::new()
                         .with_layer(layer_idx)
                         .with_step(step_idx)
@@ -627,16 +640,9 @@ impl MossDiTBlock {
                     self.attn
                         .forward_into(in_s, &q_c, &k_c, &v_c, spec_c, &mut out_c)?;
 
-                    let mut q_u = q_all.narrow(0, s_cond, s_uncond)?.view([1, s_uncond, h, hd])?;
-                    let mut k_u = k_all.narrow(0, s_cond, s_uncond)?.view([1, s_uncond, h, hd])?;
-                    let v_u = v_all.narrow(0, s_cond, s_uncond)?.view([1, s_uncond, h, hd])?;
-                    rope_uncond.apply_qk_in_place(
-                        in_s,
-                        &mut q_u,
-                        &mut k_u,
-                        Some(&self.q_norm),
-                        Some(&self.k_norm),
-                    )?;
+                    let q_u = q_packed.narrow(1, s_cond, s_uncond)?;
+                    let k_u = k_packed.narrow(1, s_cond, s_uncond)?;
+                    let v_u = v_packed.narrow(1, s_cond, s_uncond)?;
                     let mut spec_u = AttnSpec::new()
                         .with_layer(layer_idx)
                         .with_step(step_idx)
@@ -740,6 +746,10 @@ pub struct MossStepState {
     /// enabling `B = 2` batched execution on non-skipped CFG blocks (`!= UNCOND_SKIP`).
     pub joint_hidden_cfg_packed: Option<Tensor>,
     pub rope_uncond: Option<RopeTable>,
+    /// Precomputed persistent packed CFG RoPE table `[s_cond + s_uncond, half]`
+    /// (`[rope_cond[..s_cond]; rope_uncond[..s_uncond]]`) so uneven-length CFG runs ONE single
+    /// fused QK-RMSNorm+RoPE launch per block instead of two.
+    pub rope_cfg_packed: Option<RopeTable>,
     pub img_tokens: usize,
     pub cond_txt_tokens: usize,
     pub uncond_txt_tokens: usize,
@@ -779,6 +789,7 @@ impl MossStepState {
             text_hidden_uncond,
             joint_hidden_uncond,
             joint_hidden_cfg_packed,
+            rope_cfg_packed,
             pred_uncond,
             uncond_len,
         ) = match (uncond_txt_tokens, &rope_uncond) {
@@ -789,24 +800,50 @@ impl MossStepState {
                             .into(),
                     ));
                 }
-                if ru.seq_len() < img_tokens + ut {
+                let s_cond = img_tokens + cond_txt_tokens;
+                let s_uncond = img_tokens + ut;
+                if ru.seq_len() < s_uncond {
                     return Err(strassen::Error::Config(format!(
                         "MossStepState rope_uncond len {} < img_tokens ({img_tokens}) + uncond_txt_tokens ({ut})",
                         ru.seq_len()
                     )));
                 }
+                if rope_cond.rotary_dim() != ru.rotary_dim() || rope_cond.layout() != ru.layout() {
+                    return Err(strassen::Error::Config(format!(
+                        "MossStepState rope_cond/rope_uncond mismatch: cond=({}, {:?}), uncond=({}, {:?})",
+                        rope_cond.rotary_dim(),
+                        rope_cond.layout(),
+                        ru.rotary_dim(),
+                        ru.layout()
+                    )));
+                }
+                let half = rope_cond.cos().dim(1)?;
+                let packed_cos = ctx.alloc_persistent([s_cond + s_uncond, half], DType::F32)?;
+                let packed_sin = ctx.alloc_persistent([s_cond + s_uncond, half], DType::F32)?;
+                let mut cos_c_dst = packed_cos.narrow(0, 0, s_cond)?;
+                let mut cos_u_dst = packed_cos.narrow(0, s_cond, s_uncond)?;
+                let mut sin_c_dst = packed_sin.narrow(0, 0, s_cond)?;
+                let mut sin_u_dst = packed_sin.narrow(0, s_cond, s_uncond)?;
+                nn::copy_into(ctx, &rope_cond.cos().narrow(0, 0, s_cond)?, &mut cos_c_dst)?;
+                nn::copy_into(ctx, &ru.cos().narrow(0, 0, s_uncond)?, &mut cos_u_dst)?;
+                nn::copy_into(ctx, &rope_cond.sin().narrow(0, 0, s_cond)?, &mut sin_c_dst)?;
+                nn::copy_into(ctx, &ru.sin().narrow(0, 0, s_uncond)?, &mut sin_u_dst)?;
+                let packed_rope = RopeTable::from_cos_sin(
+                    packed_cos,
+                    packed_sin,
+                    rope_cond.rotary_dim(),
+                    rope_cond.layout(),
+                )?;
                 (
                     Some(ctx.alloc_persistent([ut, cfg.dim], DType::Bf16)?),
-                    Some(ctx.alloc_persistent([img_tokens + ut, cfg.dim], DType::Bf16)?),
-                    Some(ctx.alloc_persistent(
-                        [2 * img_tokens + cond_txt_tokens + ut, cfg.dim],
-                        DType::Bf16,
-                    )?),
+                    Some(ctx.alloc_persistent([s_uncond, cfg.dim], DType::Bf16)?),
+                    Some(ctx.alloc_persistent([s_cond + s_uncond, cfg.dim], DType::Bf16)?),
+                    Some(packed_rope),
                     Some(ctx.alloc_persistent([img_tokens, cfg.latent_channels], DType::Bf16)?),
                     ut,
                 )
             }
-            (None, None) => (None, None, None, None, 0),
+            (None, None) => (None, None, None, None, None, 0),
             _ => {
                 return Err(strassen::Error::Config(
                     "MossStepState::allocate requires uncond_txt_tokens and rope_uncond to both be Some or both None"
@@ -830,6 +867,7 @@ impl MossStepState {
             joint_hidden_uncond,
             joint_hidden_cfg_packed,
             rope_uncond,
+            rope_cfg_packed,
             img_tokens,
             cond_txt_tokens,
             uncond_txt_tokens: uncond_len,
@@ -842,6 +880,7 @@ impl MossStepState {
             && self.joint_hidden_uncond.is_some()
             && self.joint_hidden_cfg_packed.is_some()
             && self.rope_uncond.is_some()
+            && self.rope_cfg_packed.is_some()
             && self.pred_uncond.is_some()
     }
 }
@@ -1335,6 +1374,7 @@ impl MOSSImageTransformer {
         let mod_block = &state.mod_block;
         let rope_cond = &state.rope_cond;
         let rope_uncond = state.rope_uncond.as_ref().expect("checked has_cfg");
+        let rope_cfg_packed = state.rope_cfg_packed.as_ref();
         let skip_layers = &self.config.uncond_skip_layers;
         self.blocks
             .for_each_with_geometry(ctx, geom_cfg, graphs, |c, idx, block| {
@@ -1365,6 +1405,7 @@ impl MOSSImageTransformer {
                         mod_block,
                         rope_cond,
                         rope_uncond,
+                        rope_cfg_packed,
                         same_seq_and_rope,
                         ref_kv_layer,
                         idx,

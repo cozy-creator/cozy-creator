@@ -65,6 +65,11 @@ impl RMSNorm {
         self.forward_impl(ctx, x, None, None)
     }
 
+    /// Standard RMSNorm written directly into contiguous caller-supplied `out`.
+    pub fn forward_into(&self, ctx: &StepCtx, x: &Tensor, out: &mut Tensor) -> Result<()> {
+        self.forward_impl_into(ctx, x, None, None, out)
+    }
+
     /// Fused RMSNorm + AdaLN modulation:
     /// `out = (RMSNorm(x, eps) * weight?) * (1 + scale) + shift`.
     ///
@@ -77,6 +82,22 @@ impl RMSNorm {
         scale: &Tensor,
     ) -> Result<Tensor> {
         self.forward_impl(ctx, x, Some(shift), Some(scale))
+    }
+
+    /// Fused RMSNorm + AdaLN modulation written directly into contiguous caller-supplied `out`:
+    /// `out = (RMSNorm(x, eps) * weight?) * (1 + scale) + shift`.
+    ///
+    /// Eliminates intermediate scratch allocation and D2D `copy_into` when writing into
+    /// contiguous token spans (e.g. Fibo-2 `SplitSlices`).
+    pub fn forward_adaln_into(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        shift: &Tensor,
+        scale: &Tensor,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        self.forward_impl_into(ctx, x, Some(shift), Some(scale), out)
     }
 
     fn forward_impl(
@@ -97,205 +118,155 @@ impl RMSNorm {
                 self.dim
             )));
         }
-        let x_c = contiguous(ctx, x)?;
-        let out = ctx.alloc_like(&x_c)?;
-        let rows = x_c.numel() / cols;
+        let mut out = ctx.alloc(x.dim_vec(), x.dtype())?;
+        self.forward_impl_into(ctx, x, shift, scale, &mut out)?;
+        Ok(out)
+    }
 
-        let (shift_rows, rows_per_shift) = match shift {
-            Some(s) => {
-                s.validate_live()?;
-                resolve_rows_per_mod("RMSNorm::forward_adaln(shift)", rows, cols, s)?
-            }
-            None => (0, rows.max(1) as i64),
-        };
-        let (scale_rows, rows_per_scale) = match scale {
-            Some(s) => {
-                s.validate_live()?;
-                resolve_rows_per_mod("RMSNorm::forward_adaln(scale)", rows, cols, s)?
-            }
-            None => (0, rows.max(1) as i64),
-        };
-        if shift.is_some() && scale.is_some() && rows_per_shift != rows_per_scale {
+    fn forward_impl_into(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        shift: Option<&Tensor>,
+        scale: Option<&Tensor>,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        x.validate_live()?;
+        out.validate_live()?;
+        if x.ndim() == 0 {
+            return Err(Error::Config("RMSNorm requires rank >= 1".into()));
+        }
+        let cols = x.dim(-1)?;
+        if cols != self.dim {
             return Err(Error::Config(format!(
-                "RMSNorm::forward_adaln shift rows ({shift_rows}) != scale rows ({scale_rows})"
+                "RMSNorm last dim {cols} != configured dim {}",
+                self.dim
             )));
         }
-        let rows_per_mod = if shift.is_some() {
-            rows_per_shift
-        } else {
-            rows_per_scale
-        };
-
-        #[cfg(feature = "metal")]
-        if ctx.engine().is_metal() {
-            let dt = MetalDType::from_dtype(x_c.dtype())?;
-            let sh_c = match shift {
-                Some(s) => Some(to_dtype(ctx, s, x_c.dtype())?),
-                None => None,
-            };
-            let sc_c = match scale {
-                Some(s) => Some(to_dtype(ctx, s, x_c.dtype())?),
-                None => None,
-            };
-            let metal = ctx.engine().metal_inner()?;
-            let (x_buf, x_off) = metal.resolve_tensor(&x_c)?;
-            let (o_buf, o_off) = metal.resolve_tensor_mut(&out)?;
-            let w_res = match &self.weight {
-                Some(w) => {
-                    let w_dt = MetalDType::from_dtype(w.dtype)?;
-                    let (b, o) = metal.resolve_tensor(w.as_tensor())?;
-                    Some((b, o, w_dt))
-                }
-                None => None,
-            };
-            let sh_res = match &sh_c {
-                Some(s) => Some(metal.resolve_tensor(s)?),
-                None => None,
-            };
-            let sc_res = match &sc_c {
-                Some(s) => Some(metal.resolve_tensor(s)?),
-                None => None,
-            };
-            let mod_rows = if shift.is_some() { shift_rows } else { scale_rows };
-            metal.ctx().rms_norm(
-                MetalBufSlice::new(&x_buf, x_off),
-                w_res
-                    .as_ref()
-                    .map(|(b, o, w_dt)| (MetalBufSlice::new(b, *o), *w_dt)),
-                sh_res.as_ref().map(|(b, o)| MetalBufSlice::new(b, *o)),
-                sc_res.as_ref().map(|(b, o)| MetalBufSlice::new(b, *o)),
-                MetalBufSlice::new(&o_buf, o_off),
-                rows,
-                cols,
-                self.zero_center,
-                mod_rows,
-                rows_per_mod.max(1) as usize,
-                self.eps,
-                dt,
-            )?;
-            return Ok(out);
+        if out.shape() != x.shape() {
+            return Err(Error::Config(format!(
+                "RMSNorm output shape {:?} != input shape {:?}",
+                out.shape(),
+                x.shape()
+            )));
+        }
+        if out.dtype() != x.dtype() {
+            return Err(Error::Config(format!(
+                "RMSNorm output dtype {} != input dtype {}",
+                out.dtype(),
+                x.dtype()
+            )));
+        }
+        if !out.is_contiguous() {
+            return Err(Error::Config(
+                "RMSNorm output tensor must be contiguous".into(),
+            ));
         }
 
-        #[cfg(feature = "cuda")]
-        if ctx.engine().is_cuda() {
-            let cuda = ctx.engine().cuda_inner()?;
-            if x_c.dtype() == DType::F32 {
-                if shift.is_some() || scale.is_some() {
-                    return Err(Error::Unsupported(
-                        "CUDA FP32 RMSNorm::forward_adaln is not yet exported by sidecar; use non-AdaLN FP32 RMSNorm or BF16".into(),
-                    ));
+        ctx.scope(|s| {
+            let x_c = contiguous(s, x)?;
+            let rows = x_c.numel() / cols;
+
+            let (shift_rows, rows_per_shift) = match shift {
+                Some(sh) => {
+                    sh.validate_live()?;
+                    resolve_rows_per_mod("RMSNorm::forward_adaln(shift)", rows, cols, sh)?
                 }
-                let x_va = cuda.resolve_va(&x_c)?;
-                let out_va = cuda.resolve_va(&out)?;
-                let w_va = match &self.weight {
+                None => (0, rows.max(1) as i64),
+            };
+            let (scale_rows, rows_per_scale) = match scale {
+                Some(sc) => {
+                    sc.validate_live()?;
+                    resolve_rows_per_mod("RMSNorm::forward_adaln(scale)", rows, cols, sc)?
+                }
+                None => (0, rows.max(1) as i64),
+            };
+            if shift.is_some() && scale.is_some() && rows_per_shift != rows_per_scale {
+                return Err(Error::Config(format!(
+                    "RMSNorm::forward_adaln shift rows ({shift_rows}) != scale rows ({scale_rows})"
+                )));
+            }
+            let rows_per_mod = if shift.is_some() {
+                rows_per_shift
+            } else {
+                rows_per_scale
+            };
+
+            #[cfg(feature = "metal")]
+            if s.engine().is_metal() {
+                let dt = MetalDType::from_dtype(x_c.dtype())?;
+                let sh_c = match shift {
+                    Some(sh) => Some(to_dtype(s, sh, x_c.dtype())?),
+                    None => None,
+                };
+                let sc_c = match scale {
+                    Some(sc) => Some(to_dtype(s, sc, x_c.dtype())?),
+                    None => None,
+                };
+                let metal = s.engine().metal_inner()?;
+                let (x_buf, x_off) = metal.resolve_tensor(&x_c)?;
+                let (o_buf, o_off) = metal.resolve_tensor_mut(out)?;
+                let w_res = match &self.weight {
                     Some(w) => {
-                        if w.dtype != DType::F32 {
-                            return Err(Error::Config(format!(
-                                "CUDA FP32 RMSNorm requires F32 weight (got {})",
-                                w.dtype
-                            )));
-                        }
-                        Some(cuda.resolve_va(w.as_tensor())?)
+                        let w_dt = MetalDType::from_dtype(w.dtype)?;
+                        let (b, o) = metal.resolve_tensor(w.as_tensor())?;
+                        Some((b, o, w_dt))
                     }
                     None => None,
                 };
-                if self.zero_center && w_va.is_some() {
-                    cuda.ops().zero_center_rms_norm_f32(
-                        x_va,
-                        w_va,
-                        out_va,
-                        rows as i64,
-                        cols as i32,
-                        self.eps,
-                        cuda.compute_stream(),
-                    )?;
-                } else {
-                    cuda.ops().rmsnorm_fp32(
-                        x_va,
-                        w_va,
-                        out_va,
-                        rows as i64,
-                        cols as i32,
-                        self.eps,
-                        cuda.compute_stream(),
-                    )?;
-                }
-                return Ok(out);
+                let sh_res = match &sh_c {
+                    Some(sh) => Some(metal.resolve_tensor(sh)?),
+                    None => None,
+                };
+                let sc_res = match &sc_c {
+                    Some(sc) => Some(metal.resolve_tensor(sc)?),
+                    None => None,
+                };
+                let mod_rows = if shift.is_some() { shift_rows } else { scale_rows };
+                metal.ctx().rms_norm(
+                    MetalBufSlice::new(&x_buf, x_off),
+                    w_res
+                        .as_ref()
+                        .map(|(b, o, w_dt)| (MetalBufSlice::new(b, *o), *w_dt)),
+                    sh_res.as_ref().map(|(b, o)| MetalBufSlice::new(b, *o)),
+                    sc_res.as_ref().map(|(b, o)| MetalBufSlice::new(b, *o)),
+                    MetalBufSlice::new(&o_buf, o_off),
+                    rows,
+                    cols,
+                    self.zero_center,
+                    mod_rows,
+                    rows_per_mod.max(1) as usize,
+                    self.eps,
+                    dt,
+                )?;
+                return Ok(());
             }
-            if x_c.dtype() != DType::Bf16 {
-                return Err(Error::Unsupported(format!(
-                    "CUDA RMSNorm requires BF16 or F32 (got {})",
-                    x_c.dtype()
-                )));
-            }
-            let w_va = match &self.weight {
-                Some(w) => {
-                    if w.dtype != DType::Bf16 {
-                        return Err(Error::Config(format!(
-                            "CUDA BF16 RMSNorm requires BF16 weight (got {})",
-                            w.dtype
-                        )));
+
+            #[cfg(feature = "cuda")]
+            if s.engine().is_cuda() {
+                let cuda = s.engine().cuda_inner()?;
+                if x_c.dtype() == DType::F32 {
+                    if shift.is_some() || scale.is_some() {
+                        return Err(Error::Unsupported(
+                            "CUDA FP32 RMSNorm::forward_adaln is not yet exported by sidecar; use non-AdaLN FP32 RMSNorm or BF16".into(),
+                        ));
                     }
-                    Some(cuda.resolve_va(w.as_tensor())?)
-                }
-                None => None,
-            };
-            let sh_c = match shift {
-                Some(s) => {
-                    if s.dtype() != DType::Bf16 {
-                        return Err(Error::Config(format!(
-                            "CUDA BF16 RMSNorm::forward_adaln requires BF16 shift (got {})",
-                            s.dtype()
-                        )));
-                    }
-                    Some(contiguous(ctx, s)?)
-                }
-                None => None,
-            };
-            let sc_c = match scale {
-                Some(s) => {
-                    if s.dtype() != DType::Bf16 {
-                        return Err(Error::Config(format!(
-                            "CUDA BF16 RMSNorm::forward_adaln requires BF16 scale (got {})",
-                            s.dtype()
-                        )));
-                    }
-                    Some(contiguous(ctx, s)?)
-                }
-                None => None,
-            };
-            // Resolve `x_va` and `out_va` strictly AFTER `sh_c`/`sc_c` contiguous allocations!
-            let x_va = cuda.resolve_va(&x_c)?;
-            let out_va = cuda.resolve_va(&out)?;
-            let sh_va = match &sh_c {
-                Some(s) => Some(cuda.resolve_va(s)?),
-                None => None,
-            };
-            let sc_va = match &sc_c {
-                Some(s) => Some(cuda.resolve_va(s)?),
-                None => None,
-            };
-            if self.zero_center && w_va.is_some() {
-                // Prefer single-pass `strassen_zero_center_rms_norm_bf16` (1 launch, zero scratch);
-                // gracefully fall back to 2-pass `rms_norm(w) + rms_norm(1)` on older sidecars.
-                let mut zc_out = out;
-                if cuda.ops().has_zero_center_rms_norm_bf16() {
-                    cuda.ops().zero_center_rms_norm_bf16(
-                        x_va,
-                        w_va,
-                        out_va,
-                        rows as i64,
-                        cols as i32,
-                        self.eps,
-                        cuda.compute_stream(),
-                    )?;
-                } else {
-                    ctx.scope(|s| {
-                        let unit = s.alloc_like(&x_c)?;
-                        let x_va = cuda.resolve_va(&x_c)?;
-                        let out_va = cuda.resolve_va(&zc_out)?;
-                        let unit_va = cuda.resolve_va(&unit)?;
-                        cuda.ops().rms_norm_bf16(
+                    let x_va = cuda.resolve_va(&x_c)?;
+                    let out_va = cuda.resolve_va(out)?;
+                    let w_va = match &self.weight {
+                        Some(w) => {
+                            if w.dtype != DType::F32 {
+                                return Err(Error::Config(format!(
+                                    "CUDA FP32 RMSNorm requires F32 weight (got {})",
+                                    w.dtype
+                                )));
+                            }
+                            Some(cuda.resolve_va(w.as_tensor())?)
+                        }
+                        None => None,
+                    };
+                    if self.zero_center && w_va.is_some() {
+                        cuda.ops().zero_center_rms_norm_f32(
                             x_va,
                             w_va,
                             out_va,
@@ -304,98 +275,195 @@ impl RMSNorm {
                             self.eps,
                             cuda.compute_stream(),
                         )?;
-                        cuda.ops().rms_norm_bf16(
+                    } else {
+                        cuda.ops().rmsnorm_fp32(
                             x_va,
-                            None,
-                            unit_va,
+                            w_va,
+                            out_va,
                             rows as i64,
                             cols as i32,
                             self.eps,
                             cuda.compute_stream(),
                         )?;
-                        add_in_place(s, &mut zc_out, &unit)
-                    })?;
+                    }
+                    return Ok(());
                 }
-                if let (Some(sh), Some(sc)) = (shift, scale) {
-                    return affine_modulate(ctx, &zc_out, sh, sc);
+                if x_c.dtype() != DType::Bf16 {
+                    return Err(Error::Unsupported(format!(
+                        "CUDA RMSNorm requires BF16 or F32 (got {})",
+                        x_c.dtype()
+                    )));
                 }
-                return Ok(zc_out);
+                let w_va = match &self.weight {
+                    Some(w) => {
+                        if w.dtype != DType::Bf16 {
+                            return Err(Error::Config(format!(
+                                "CUDA BF16 RMSNorm requires BF16 weight (got {})",
+                                w.dtype
+                            )));
+                        }
+                        Some(cuda.resolve_va(w.as_tensor())?)
+                    }
+                    None => None,
+                };
+                let sh_c = match shift {
+                    Some(sh) => {
+                        if sh.dtype() != DType::Bf16 {
+                            return Err(Error::Config(format!(
+                                "CUDA BF16 RMSNorm::forward_adaln requires BF16 shift (got {})",
+                                sh.dtype()
+                            )));
+                        }
+                        Some(contiguous(s, sh)?)
+                    }
+                    None => None,
+                };
+                let sc_c = match scale {
+                    Some(sc) => {
+                        if sc.dtype() != DType::Bf16 {
+                            return Err(Error::Config(format!(
+                                "CUDA BF16 RMSNorm::forward_adaln requires BF16 scale (got {})",
+                                sc.dtype()
+                            )));
+                        }
+                        Some(contiguous(s, sc)?)
+                    }
+                    None => None,
+                };
+                // Resolve `x_va` and `out_va` strictly AFTER `sh_c`/`sc_c` contiguous allocations!
+                let x_va = cuda.resolve_va(&x_c)?;
+                let out_va = cuda.resolve_va(out)?;
+                let sh_va = match &sh_c {
+                    Some(sh) => Some(cuda.resolve_va(sh)?),
+                    None => None,
+                };
+                let sc_va = match &sc_c {
+                    Some(sc) => Some(cuda.resolve_va(sc)?),
+                    None => None,
+                };
+                if self.zero_center && w_va.is_some() {
+                    // Prefer single-pass `strassen_zero_center_rms_norm_bf16` (1 launch, zero scratch);
+                    // gracefully fall back to 2-pass `rms_norm(1)` + `rms_norm(w)` on older sidecars.
+                    if cuda.ops().has_zero_center_rms_norm_bf16() {
+                        cuda.ops().zero_center_rms_norm_bf16(
+                            x_va,
+                            w_va,
+                            out_va,
+                            rows as i64,
+                            cols as i32,
+                            self.eps,
+                            cuda.compute_stream(),
+                        )?;
+                    } else {
+                        s.scope(|inner| {
+                            let unit = inner.alloc_like(&x_c)?;
+                            let x_va = cuda.resolve_va(&x_c)?;
+                            let out_va = cuda.resolve_va(out)?;
+                            let unit_va = cuda.resolve_va(&unit)?;
+                            cuda.ops().rms_norm_bf16(
+                                x_va,
+                                None,
+                                unit_va,
+                                rows as i64,
+                                cols as i32,
+                                self.eps,
+                                cuda.compute_stream(),
+                            )?;
+                            cuda.ops().rms_norm_bf16(
+                                x_va,
+                                w_va,
+                                out_va,
+                                rows as i64,
+                                cols as i32,
+                                self.eps,
+                                cuda.compute_stream(),
+                            )?;
+                            add_in_place(inner, out, &unit)
+                        })?;
+                    }
+                    if let (Some(sh), Some(sc)) = (shift, scale) {
+                        return s.scope(|inner| {
+                            let modulated = affine_modulate(inner, out, sh, sc)?;
+                            copy_into(inner, &modulated, out)
+                        });
+                    }
+                    return Ok(());
+                }
+                if sh_va.is_none() && sc_va.is_none() {
+                    cuda.ops().rms_norm_bf16(
+                        x_va,
+                        w_va,
+                        out_va,
+                        rows as i64,
+                        cols as i32,
+                        self.eps,
+                        cuda.compute_stream(),
+                    )?;
+                } else {
+                    cuda.ops().fused_adaln_rmsnorm_bf16(
+                        out_va,
+                        x_va,
+                        w_va,
+                        sh_va,
+                        sc_va,
+                        rows as i64,
+                        cols as i32,
+                        rows_per_mod,
+                        self.eps,
+                        cuda.compute_stream(),
+                    )?;
+                }
+                return Ok(());
             }
-            if sh_va.is_none() && sc_va.is_none() {
-                cuda.ops().rms_norm_bf16(
-                    x_va,
-                    w_va,
-                    out_va,
-                    rows as i64,
-                    cols as i32,
-                    self.eps,
-                    cuda.compute_stream(),
-                )?;
-            } else {
-                cuda.ops().fused_adaln_rmsnorm_bf16(
-                    out_va,
-                    x_va,
-                    w_va,
-                    sh_va,
-                    sc_va,
-                    rows as i64,
-                    cols as i32,
-                    rows_per_mod,
-                    self.eps,
-                    cuda.compute_stream(),
-                )?;
-            }
-            return Ok(out);
-        }
 
-        let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
-        let w_vals = match &self.weight {
-            Some(w) => Some(ctx.engine().read_weight_f32_cpu(w)?),
-            None => None,
-        };
-        let sh_vals = match shift {
-            Some(s) => Some(ctx.engine().read_tensor_f32_cpu(s)?),
-            None => None,
-        };
-        let sc_vals = match scale {
-            Some(s) => Some(ctx.engine().read_tensor_f32_cpu(s)?),
-            None => None,
-        };
-        let rpm = rows_per_mod.max(1) as usize;
-        let mut res = vec![0.0f32; rows * cols];
-        for r in 0..rows {
-            let row = &x_vals[r * cols..(r + 1) * cols];
-            let mut sum_sq = 0.0f32;
-            for &v in row {
-                sum_sq += v * v;
-            }
-            let inv_rms = 1.0f32 / (sum_sq / (cols as f32) + self.eps).sqrt();
-            let mr_sh = if shift_rows > 0 {
-                (r / rpm).min(shift_rows - 1)
-            } else {
-                0
+            let x_vals = s.engine().read_tensor_f32_cpu(&x_c)?;
+            let w_vals = match &self.weight {
+                Some(w) => Some(s.engine().read_weight_f32_cpu(w)?),
+                None => None,
             };
-            let mr_sc = if scale_rows > 0 {
-                (r / rpm).min(scale_rows - 1)
-            } else {
-                0
+            let sh_vals = match shift {
+                Some(sh) => Some(s.engine().read_tensor_f32_cpu(sh)?),
+                None => None,
             };
-            for c in 0..cols {
-                let mut v = row[c] * inv_rms;
-                if let Some(ref w) = w_vals {
-                    v *= if self.zero_center { 1.0 + w[c] } else { w[c] };
+            let sc_vals = match scale {
+                Some(sc) => Some(s.engine().read_tensor_f32_cpu(sc)?),
+                None => None,
+            };
+            let rpm = rows_per_mod.max(1) as usize;
+            let mut res = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                let row = &x_vals[r * cols..(r + 1) * cols];
+                let mut sum_sq = 0.0f32;
+                for &v in row {
+                    sum_sq += v * v;
                 }
-                if let Some(ref sc) = sc_vals {
-                    v *= 1.0 + sc[mr_sc * cols + c];
+                let inv_rms = 1.0f32 / (sum_sq / (cols as f32) + self.eps).sqrt();
+                let mr_sh = if shift_rows > 0 {
+                    (r / rpm).min(shift_rows - 1)
+                } else {
+                    0
+                };
+                let mr_sc = if scale_rows > 0 {
+                    (r / rpm).min(scale_rows - 1)
+                } else {
+                    0
+                };
+                for c in 0..cols {
+                    let mut v = row[c] * inv_rms;
+                    if let Some(ref w) = w_vals {
+                        v *= if self.zero_center { 1.0 + w[c] } else { w[c] };
+                    }
+                    if let Some(ref sc) = sc_vals {
+                        v *= 1.0 + sc[mr_sc * cols + c];
+                    }
+                    if let Some(ref sh) = sh_vals {
+                        v += sh[mr_sh * cols + c];
+                    }
+                    res[r * cols + c] = v;
                 }
-                if let Some(ref sh) = sh_vals {
-                    v += sh[mr_sh * cols + c];
-                }
-                res[r * cols + c] = v;
             }
-        }
-        ctx.engine().write_tensor_f32_cpu(&out, &res)?;
-        Ok(out)
+            s.engine().write_tensor_f32_cpu(out, &res)
+        })
     }
 }
 
@@ -683,6 +751,11 @@ impl LayerNorm {
         self.forward_impl(ctx, x, None, None)
     }
 
+    /// Standard LayerNorm written directly into contiguous caller-supplied `out`.
+    pub fn forward_into(&self, ctx: &StepCtx, x: &Tensor, out: &mut Tensor) -> Result<()> {
+        self.forward_impl_into(ctx, x, None, None, out)
+    }
+
     /// Fused LayerNorm + AdaLN modulation:
     /// `out = (LayerNorm(x, eps) * weight? + bias?) * (1 + scale) + shift`.
     ///
@@ -697,6 +770,18 @@ impl LayerNorm {
         self.forward_impl(ctx, x, Some(shift), Some(scale))
     }
 
+    /// Fused LayerNorm + AdaLN modulation written directly into contiguous caller-supplied `out`.
+    pub fn forward_adaln_into(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        shift: &Tensor,
+        scale: &Tensor,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        self.forward_impl_into(ctx, x, Some(shift), Some(scale), out)
+    }
+
     /// Fused LayerNorm + AdaLN modulation with optional `shift` (zero-shift scale-only AdaLN
     /// such as Qwen-Image-2 `LayerNorm(x) * (1 + scale)` avoids allocating a dummy zero buffer).
     pub fn forward_adaln_opt(
@@ -707,6 +792,19 @@ impl LayerNorm {
         scale: &Tensor,
     ) -> Result<Tensor> {
         self.forward_impl(ctx, x, shift, Some(scale))
+    }
+
+    /// Fused LayerNorm + AdaLN modulation with optional `shift`, written directly into
+    /// contiguous caller-supplied `out`.
+    pub fn forward_adaln_opt_into(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        shift: Option<&Tensor>,
+        scale: &Tensor,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        self.forward_impl_into(ctx, x, shift, Some(scale), out)
     }
 
     fn forward_impl(
@@ -727,274 +825,320 @@ impl LayerNorm {
                 self.dim
             )));
         }
-        let x_c = contiguous(ctx, x)?;
-        let out = ctx.alloc_like(&x_c)?;
-        let rows = x_c.numel() / cols;
+        let mut out = ctx.alloc(x.dim_vec(), x.dtype())?;
+        self.forward_impl_into(ctx, x, shift, scale, &mut out)?;
+        Ok(out)
+    }
 
-        let (shift_rows, rows_per_shift) = match shift {
-            Some(s) => {
-                s.validate_live()?;
-                resolve_rows_per_mod("LayerNorm::forward_adaln(shift)", rows, cols, s)?
-            }
-            None => (0, rows.max(1) as i64),
-        };
-        let (scale_rows, rows_per_scale) = match scale {
-            Some(s) => {
-                s.validate_live()?;
-                resolve_rows_per_mod("LayerNorm::forward_adaln(scale)", rows, cols, s)?
-            }
-            None => (0, rows.max(1) as i64),
-        };
-        if shift.is_some() && scale.is_some() && rows_per_shift != rows_per_scale {
+    fn forward_impl_into(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        shift: Option<&Tensor>,
+        scale: Option<&Tensor>,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        x.validate_live()?;
+        out.validate_live()?;
+        if x.ndim() == 0 {
+            return Err(Error::Config("LayerNorm requires rank >= 1".into()));
+        }
+        let cols = x.dim(-1)?;
+        if cols != self.dim {
             return Err(Error::Config(format!(
-                "LayerNorm::forward_adaln shift rows ({shift_rows}) != scale rows ({scale_rows})"
+                "LayerNorm last dim {cols} != configured dim {}",
+                self.dim
             )));
         }
-        let rows_per_mod = if shift.is_some() {
-            rows_per_shift
-        } else {
-            rows_per_scale
-        };
-
-        #[cfg(feature = "metal")]
-        if ctx.engine().is_metal() {
-            let dt = MetalDType::from_dtype(x_c.dtype())?;
-            let sh_c = match shift {
-                Some(s) => Some(to_dtype(ctx, s, x_c.dtype())?),
-                None => None,
-            };
-            let sc_c = match scale {
-                Some(s) => Some(to_dtype(ctx, s, x_c.dtype())?),
-                None => None,
-            };
-            let metal = ctx.engine().metal_inner()?;
-            let (x_buf, x_off) = metal.resolve_tensor(&x_c)?;
-            let (o_buf, o_off) = metal.resolve_tensor_mut(&out)?;
-            let w_res = match &self.weight {
-                Some(w) => {
-                    let w_dt = MetalDType::from_dtype(w.dtype)?;
-                    let (b, o) = metal.resolve_tensor(w.as_tensor())?;
-                    Some((b, o, w_dt))
-                }
-                None => None,
-            };
-            let b_res = match &self.bias {
-                Some(b) => {
-                    let b_dt = MetalDType::from_dtype(b.dtype)?;
-                    let (buf, o) = metal.resolve_tensor(b.as_tensor())?;
-                    Some((buf, o, b_dt))
-                }
-                None => None,
-            };
-            let sh_res = match &sh_c {
-                Some(s) => Some(metal.resolve_tensor(s)?),
-                None => None,
-            };
-            let sc_res = match &sc_c {
-                Some(s) => Some(metal.resolve_tensor(s)?),
-                None => None,
-            };
-            let mod_rows = if shift.is_some() { shift_rows } else { scale_rows };
-            metal.ctx().layer_norm(
-                MetalBufSlice::new(&x_buf, x_off),
-                w_res
-                    .as_ref()
-                    .map(|(b, o, w_dt)| (MetalBufSlice::new(b, *o), *w_dt)),
-                b_res
-                    .as_ref()
-                    .map(|(b, o, b_dt)| (MetalBufSlice::new(b, *o), *b_dt)),
-                sh_res.as_ref().map(|(b, o)| MetalBufSlice::new(b, *o)),
-                sc_res.as_ref().map(|(b, o)| MetalBufSlice::new(b, *o)),
-                MetalBufSlice::new(&o_buf, o_off),
-                rows,
-                cols,
-                mod_rows,
-                rows_per_mod.max(1) as usize,
-                self.eps,
-                dt,
-            )?;
-            return Ok(out);
+        if out.shape() != x.shape() {
+            return Err(Error::Config(format!(
+                "LayerNorm output shape {:?} != input shape {:?}",
+                out.shape(),
+                x.shape()
+            )));
+        }
+        if out.dtype() != x.dtype() {
+            return Err(Error::Config(format!(
+                "LayerNorm output dtype {} != input dtype {}",
+                out.dtype(),
+                x.dtype()
+            )));
+        }
+        if !out.is_contiguous() {
+            return Err(Error::Config(
+                "LayerNorm output tensor must be contiguous".into(),
+            ));
         }
 
-        #[cfg(feature = "cuda")]
-        if ctx.engine().is_cuda() {
-            if x_c.dtype() == DType::F32 {
-                if shift.is_some() || scale.is_some() {
-                    return Err(Error::Unsupported(
-                        "CUDA LayerNorm with AdaLN shift/scale currently requires BF16".into(),
-                    ));
+        ctx.scope(|s| {
+            let x_c = contiguous(s, x)?;
+            let rows = x_c.numel() / cols;
+
+            let (shift_rows, rows_per_shift) = match shift {
+                Some(sh) => {
+                    sh.validate_live()?;
+                    resolve_rows_per_mod("LayerNorm::forward_adaln(shift)", rows, cols, sh)?
                 }
-                let cuda = ctx.engine().cuda_inner()?;
-                let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
-                    Error::Kernel(
-                        "CUDA sidecar missing strassen_conv_vae bundle for FP32 LayerNorm".into(),
-                    )
-                })?;
-                let x_va = cuda.resolve_va(&x_c)?;
-                let out_va = cuda.resolve_va(&out)?;
-                let w_va = match &self.weight {
+                None => (0, rows.max(1) as i64),
+            };
+            let (scale_rows, rows_per_scale) = match scale {
+                Some(sc) => {
+                    sc.validate_live()?;
+                    resolve_rows_per_mod("LayerNorm::forward_adaln(scale)", rows, cols, sc)?
+                }
+                None => (0, rows.max(1) as i64),
+            };
+            if shift.is_some() && scale.is_some() && rows_per_shift != rows_per_scale {
+                return Err(Error::Config(format!(
+                    "LayerNorm::forward_adaln shift rows ({shift_rows}) != scale rows ({scale_rows})"
+                )));
+            }
+            let rows_per_mod = if shift.is_some() {
+                rows_per_shift
+            } else {
+                rows_per_scale
+            };
+
+            #[cfg(feature = "metal")]
+            if s.engine().is_metal() {
+                let dt = MetalDType::from_dtype(x_c.dtype())?;
+                let sh_c = match shift {
+                    Some(sh) => Some(to_dtype(s, sh, x_c.dtype())?),
+                    None => None,
+                };
+                let sc_c = match scale {
+                    Some(sc) => Some(to_dtype(s, sc, x_c.dtype())?),
+                    None => None,
+                };
+                let metal = s.engine().metal_inner()?;
+                let (x_buf, x_off) = metal.resolve_tensor(&x_c)?;
+                let (o_buf, o_off) = metal.resolve_tensor_mut(out)?;
+                let w_res = match &self.weight {
                     Some(w) => {
-                        if w.dtype != DType::F32 {
-                            return Err(Error::Config(format!(
-                                "CUDA FP32 LayerNorm weight dtype mismatch: expected F32, got {}",
-                                w.dtype
-                            )));
-                        }
-                        Some(cuda.resolve_va(w.as_tensor())?)
+                        let w_dt = MetalDType::from_dtype(w.dtype)?;
+                        let (b, o) = metal.resolve_tensor(w.as_tensor())?;
+                        Some((b, o, w_dt))
                     }
+                    None => None,
+                };
+                let b_res = match &self.bias {
+                    Some(b) => {
+                        let b_dt = MetalDType::from_dtype(b.dtype)?;
+                        let (buf, o) = metal.resolve_tensor(b.as_tensor())?;
+                        Some((buf, o, b_dt))
+                    }
+                    None => None,
+                };
+                let sh_res = match &sh_c {
+                    Some(sh) => Some(metal.resolve_tensor(sh)?),
+                    None => None,
+                };
+                let sc_res = match &sc_c {
+                    Some(sc) => Some(metal.resolve_tensor(sc)?),
+                    None => None,
+                };
+                let mod_rows = if shift.is_some() { shift_rows } else { scale_rows };
+                metal.ctx().layer_norm(
+                    MetalBufSlice::new(&x_buf, x_off),
+                    w_res
+                        .as_ref()
+                        .map(|(b, o, w_dt)| (MetalBufSlice::new(b, *o), *w_dt)),
+                    b_res
+                        .as_ref()
+                        .map(|(b, o, b_dt)| (MetalBufSlice::new(b, *o), *b_dt)),
+                    sh_res.as_ref().map(|(b, o)| MetalBufSlice::new(b, *o)),
+                    sc_res.as_ref().map(|(b, o)| MetalBufSlice::new(b, *o)),
+                    MetalBufSlice::new(&o_buf, o_off),
+                    rows,
+                    cols,
+                    mod_rows,
+                    rows_per_mod.max(1) as usize,
+                    self.eps,
+                    dt,
+                )?;
+                return Ok(());
+            }
+
+            #[cfg(feature = "cuda")]
+            if s.engine().is_cuda() {
+                if x_c.dtype() == DType::F32 {
+                    if shift.is_some() || scale.is_some() {
+                        return Err(Error::Unsupported(
+                            "CUDA LayerNorm with AdaLN shift/scale currently requires BF16".into(),
+                        ));
+                    }
+                    let cuda = s.engine().cuda_inner()?;
+                    let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                        Error::Kernel(
+                            "CUDA sidecar missing strassen_conv_vae bundle for FP32 LayerNorm"
+                                .into(),
+                        )
+                    })?;
+                    let x_va = cuda.resolve_va(&x_c)?;
+                    let out_va = cuda.resolve_va(out)?;
+                    let w_va = match &self.weight {
+                        Some(w) => {
+                            if w.dtype != DType::F32 {
+                                return Err(Error::Config(format!(
+                                    "CUDA FP32 LayerNorm weight dtype mismatch: expected F32, got {}",
+                                    w.dtype
+                                )));
+                            }
+                            Some(cuda.resolve_va(w.as_tensor())?)
+                        }
+                        None => None,
+                    };
+                    let b_va = match &self.bias {
+                        Some(b) => {
+                            if b.dtype != DType::F32 {
+                                return Err(Error::Config(format!(
+                                    "CUDA FP32 LayerNorm bias dtype mismatch: expected F32, got {}",
+                                    b.dtype
+                                )));
+                            }
+                            Some(cuda.resolve_va(b.as_tensor())?)
+                        }
+                        None => None,
+                    };
+                    conv_ops.layer_norm_affine_f32(
+                        x_va,
+                        w_va,
+                        b_va,
+                        out_va,
+                        rows,
+                        cols,
+                        self.eps,
+                        cuda.compute_stream(),
+                    )?;
+                    return Ok(());
+                }
+                if x_c.dtype() != DType::Bf16 {
+                    return Err(Error::Unsupported(format!(
+                        "CUDA LayerNorm currently requires BF16 or F32 (got {})",
+                        x_c.dtype()
+                    )));
+                }
+                let cuda = s.engine().cuda_inner()?;
+                let sh_c = match shift {
+                    Some(sh) => Some(contiguous(s, sh)?),
+                    None => None,
+                };
+                let sc_c = match scale {
+                    Some(sc) => Some(contiguous(s, sc)?),
+                    None => None,
+                };
+                // Resolve `x_va` and `out_va` strictly AFTER `sh_c`/`sc_c` contiguous allocations!
+                let x_va = cuda.resolve_va(&x_c)?;
+                let out_va = cuda.resolve_va(out)?;
+                let w_va = match &self.weight {
+                    Some(w) => Some(cuda.resolve_va(w.as_tensor())?),
                     None => None,
                 };
                 let b_va = match &self.bias {
-                    Some(b) => {
-                        if b.dtype != DType::F32 {
-                            return Err(Error::Config(format!(
-                                "CUDA FP32 LayerNorm bias dtype mismatch: expected F32, got {}",
-                                b.dtype
-                            )));
-                        }
-                        Some(cuda.resolve_va(b.as_tensor())?)
-                    }
+                    Some(b) => Some(cuda.resolve_va(b.as_tensor())?),
                     None => None,
                 };
-                conv_ops.layer_norm_affine_f32(
+                let sh_va = match &sh_c {
+                    Some(sh) => Some(cuda.resolve_va(sh)?),
+                    None => None,
+                };
+                let sc_va = match &sc_c {
+                    Some(sc) => Some(cuda.resolve_va(sc)?),
+                    None => None,
+                };
+                if sh_va.is_none()
+                    && sc_va.is_none()
+                    && !cuda.ops().has_fused_adaln_layernorm()
+                    && let Some(conv_ops) = cuda.conv_vae_ops()
+                {
+                    conv_ops.layer_norm_affine_bf16(
+                        x_va,
+                        w_va,
+                        b_va,
+                        out_va,
+                        rows,
+                        cols,
+                        self.eps,
+                        cuda.compute_stream(),
+                    )?;
+                    return Ok(());
+                }
+                cuda.ops().fused_adaln_layernorm_bf16(
+                    out_va,
                     x_va,
                     w_va,
                     b_va,
-                    out_va,
-                    rows,
-                    cols,
+                    sh_va,
+                    sc_va,
+                    rows as i64,
+                    cols as i32,
+                    rows_per_mod,
                     self.eps,
                     cuda.compute_stream(),
                 )?;
-                return Ok(out);
+                return Ok(());
             }
-            if x_c.dtype() != DType::Bf16 {
-                return Err(Error::Unsupported(format!(
-                    "CUDA LayerNorm currently requires BF16 or F32 (got {})",
-                    x_c.dtype()
-                )));
-            }
-            let cuda = ctx.engine().cuda_inner()?;
-            let sh_c = match shift {
-                Some(s) => Some(contiguous(ctx, s)?),
-                None => None,
-            };
-            let sc_c = match scale {
-                Some(s) => Some(contiguous(ctx, s)?),
-                None => None,
-            };
-            // Resolve `x_va` and `out_va` strictly AFTER `sh_c`/`sc_c` contiguous allocations!
-            let x_va = cuda.resolve_va(&x_c)?;
-            let out_va = cuda.resolve_va(&out)?;
-            let w_va = match &self.weight {
-                Some(w) => Some(cuda.resolve_va(w.as_tensor())?),
-                None => None,
-            };
-            let b_va = match &self.bias {
-                Some(b) => Some(cuda.resolve_va(b.as_tensor())?),
-                None => None,
-            };
-            let sh_va = match &sh_c {
-                Some(s) => Some(cuda.resolve_va(s)?),
-                None => None,
-            };
-            let sc_va = match &sc_c {
-                Some(s) => Some(cuda.resolve_va(s)?),
-                None => None,
-            };
-            if sh_va.is_none()
-                && sc_va.is_none()
-                && !cuda.ops().has_fused_adaln_layernorm()
-                && let Some(conv_ops) = cuda.conv_vae_ops()
-            {
-                conv_ops.layer_norm_affine_bf16(
-                    x_va,
-                    w_va,
-                    b_va,
-                    out_va,
-                    rows,
-                    cols,
-                    self.eps,
-                    cuda.compute_stream(),
-                )?;
-                return Ok(out);
-            }
-            cuda.ops().fused_adaln_layernorm_bf16(
-                out_va,
-                x_va,
-                w_va,
-                b_va,
-                sh_va,
-                sc_va,
-                rows as i64,
-                cols as i32,
-                rows_per_mod,
-                self.eps,
-                cuda.compute_stream(),
-            )?;
-            return Ok(out);
-        }
 
-        let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
-        let w_vals = match &self.weight {
-            Some(w) => Some(ctx.engine().read_weight_f32_cpu(w)?),
-            None => None,
-        };
-        let b_vals = match &self.bias {
-            Some(b) => Some(ctx.engine().read_weight_f32_cpu(b)?),
-            None => None,
-        };
-        let sh_vals = match shift {
-            Some(s) => Some(ctx.engine().read_tensor_f32_cpu(s)?),
-            None => None,
-        };
-        let sc_vals = match scale {
-            Some(s) => Some(ctx.engine().read_tensor_f32_cpu(s)?),
-            None => None,
-        };
-        let rpm = rows_per_mod.max(1) as usize;
-        let mut res = vec![0.0f32; rows * cols];
-        for r in 0..rows {
-            let row = &x_vals[r * cols..(r + 1) * cols];
-            let mean = row.iter().copied().sum::<f32>() / (cols as f32);
-            let var = row
-                .iter()
-                .map(|&v| {
-                    let d = v - mean;
-                    d * d
-                })
-                .sum::<f32>()
-                / (cols as f32);
-            let inv_std = 1.0f32 / (var + self.eps).sqrt();
-            let mr_sh = if shift_rows > 0 {
-                (r / rpm).min(shift_rows - 1)
-            } else {
-                0
+            let x_vals = s.engine().read_tensor_f32_cpu(&x_c)?;
+            let w_vals = match &self.weight {
+                Some(w) => Some(s.engine().read_weight_f32_cpu(w)?),
+                None => None,
             };
-            let mr_sc = if scale_rows > 0 {
-                (r / rpm).min(scale_rows - 1)
-            } else {
-                0
+            let b_vals = match &self.bias {
+                Some(b) => Some(s.engine().read_weight_f32_cpu(b)?),
+                None => None,
             };
-            for c in 0..cols {
-                let mut v = (row[c] - mean) * inv_std;
-                if let Some(ref w) = w_vals {
-                    v *= w[c];
+            let sh_vals = match shift {
+                Some(sh) => Some(s.engine().read_tensor_f32_cpu(sh)?),
+                None => None,
+            };
+            let sc_vals = match scale {
+                Some(sc) => Some(s.engine().read_tensor_f32_cpu(sc)?),
+                None => None,
+            };
+            let rpm = rows_per_mod.max(1) as usize;
+            let mut res = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                let row = &x_vals[r * cols..(r + 1) * cols];
+                let mean = row.iter().copied().sum::<f32>() / (cols as f32);
+                let var = row
+                    .iter()
+                    .map(|&v| {
+                        let d = v - mean;
+                        d * d
+                    })
+                    .sum::<f32>()
+                    / (cols as f32);
+                let inv_std = 1.0f32 / (var + self.eps).sqrt();
+                let mr_sh = if shift_rows > 0 {
+                    (r / rpm).min(shift_rows - 1)
+                } else {
+                    0
+                };
+                let mr_sc = if scale_rows > 0 {
+                    (r / rpm).min(scale_rows - 1)
+                } else {
+                    0
+                };
+                for c in 0..cols {
+                    let mut v = (row[c] - mean) * inv_std;
+                    if let Some(ref w) = w_vals {
+                        v *= w[c];
+                    }
+                    if let Some(ref b) = b_vals {
+                        v += b[c];
+                    }
+                    if let Some(ref sc) = sc_vals {
+                        v *= 1.0 + sc[mr_sc * cols + c];
+                    }
+                    if let Some(ref sh) = sh_vals {
+                        v += sh[mr_sh * cols + c];
+                    }
+                    res[r * cols + c] = v;
                 }
-                if let Some(ref b) = b_vals {
-                    v += b[c];
-                }
-                if let Some(ref sc) = sc_vals {
-                    v *= 1.0 + sc[mr_sc * cols + c];
-                }
-                if let Some(ref sh) = sh_vals {
-                    v += sh[mr_sh * cols + c];
-                }
-                res[r * cols + c] = v;
             }
-        }
-        ctx.engine().write_tensor_f32_cpu(&out, &res)?;
-        Ok(out)
+            s.engine().write_tensor_f32_cpu(out, &res)
+        })
     }
 }
 
@@ -1656,5 +1800,182 @@ impl AdalnTable {
         }
         ctx.engine().write_tensor_f32_cpu(&out, &res)?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LayerNorm, RMSNorm};
+    use crate::kernels::QuantLane;
+    use crate::v1::ctx::StepCtx;
+    use crate::v1::tensor::DType;
+    use crate::v1::weights::WeightLoader;
+
+    #[test]
+    fn rmsnorm_forward_adaln_into_matches_forward_adaln_bit_for_bit() {
+        let loader = WeightLoader::synthetic(QuantLane::Bf16, 17);
+        let norm_w = loader.rms_norm("norm_w", 16, 1e-6).unwrap();
+        let norm_zc = loader.rms_norm_zero_center("norm_zc", 16, 1e-6).unwrap();
+        let norm_plain = RMSNorm::no_affine(16, 1e-6);
+
+        let ctx = StepCtx::new(2 * 1024 * 1024);
+        ctx.begin_step();
+
+        let x_f32: Vec<f32> = (0..(2 * 7 * 16))
+            .map(|i| (((i * 17 + 3) % 31) as f32 - 15.0) * 0.08)
+            .collect();
+        let shift_f32: Vec<f32> = (0..16)
+            .map(|i| (((i * 5 + 1) % 13) as f32 - 6.0) * 0.05)
+            .collect();
+        let scale_f32: Vec<f32> = (0..16)
+            .map(|i| (((i * 7 + 2) % 11) as f32 - 5.0) * 0.04)
+            .collect();
+
+        for (label, use_bf16) in [("f32", false), ("bf16", true)] {
+            let (x, shift, scale) = if use_bf16 {
+                (
+                    ctx.from_host_f32_as_bf16(&x_f32, [2, 7, 16]).unwrap(),
+                    ctx.from_host_f32_as_bf16(&shift_f32, [1, 16]).unwrap(),
+                    ctx.from_host_f32_as_bf16(&scale_f32, [1, 16]).unwrap(),
+                )
+            } else {
+                (
+                    ctx.from_host_f32(&x_f32, [2, 7, 16]).unwrap(),
+                    ctx.from_host_f32(&shift_f32, [1, 16]).unwrap(),
+                    ctx.from_host_f32(&scale_f32, [1, 16]).unwrap(),
+                )
+            };
+
+            for (name, norm) in [
+                ("affine", &norm_w),
+                ("zero_center", &norm_zc),
+                ("no_affine", &norm_plain),
+            ] {
+                let expected = norm.forward_adaln(&ctx, &x, &shift, &scale).unwrap();
+                let mut got = ctx.alloc([2, 7, 16], x.dtype()).unwrap();
+                norm.forward_adaln_into(&ctx, &x, &shift, &scale, &mut got)
+                    .unwrap();
+                assert_eq!(
+                    ctx.to_host_f32(&expected).unwrap(),
+                    ctx.to_host_f32(&got).unwrap(),
+                    "RMSNorm::forward_adaln_into mismatch for {label}/{name}"
+                );
+            }
+
+            // Writing directly into contiguous token slices of a larger [2, 7, 16] buffer (SplitSlices pattern)
+            let out_sliced = ctx.alloc([2, 7, 16], x.dtype()).unwrap();
+            let mut ref_all = Vec::new();
+            for bi in 0..2 {
+                let xb = x.narrow(0, bi, 1).unwrap().view([7, 16]).unwrap();
+                let ob = out_sliced.narrow(0, bi, 1).unwrap().view([7, 16]).unwrap();
+                for (start, end) in [(0, 2), (2, 5), (5, 7)] {
+                    let seg = xb.slice(0, start..end).unwrap();
+                    let expected_seg = norm_w.forward_adaln(&ctx, &seg, &shift, &scale).unwrap();
+                    ref_all.extend(ctx.to_host_f32(&expected_seg).unwrap());
+                    let mut dst = ob.slice(0, start..end).unwrap();
+                    norm_w
+                        .forward_adaln_into(&ctx, &seg, &shift, &scale, &mut dst)
+                        .unwrap();
+                }
+            }
+            assert_eq!(
+                ref_all,
+                ctx.to_host_f32(&out_sliced).unwrap(),
+                "RMSNorm::forward_adaln_into sliced write mismatch for {label}"
+            );
+        }
+
+        // Validation guards: shape mismatch, dtype mismatch, non-contiguous destination.
+        let x = ctx.from_host_f32(&x_f32[..32], [2, 16]).unwrap();
+        let shift = ctx.from_host_f32(&shift_f32, [1, 16]).unwrap();
+        let scale = ctx.from_host_f32(&scale_f32, [1, 16]).unwrap();
+        let mut bad_shape = ctx.alloc([3, 16], DType::F32).unwrap();
+        assert!(norm_w
+            .forward_adaln_into(&ctx, &x, &shift, &scale, &mut bad_shape)
+            .is_err());
+        let mut bad_dtype = ctx.alloc([2, 16], DType::Bf16).unwrap();
+        assert!(norm_w
+            .forward_adaln_into(&ctx, &x, &shift, &scale, &mut bad_dtype)
+            .is_err());
+        let wide = ctx.alloc([2, 24], DType::F32).unwrap();
+        let mut non_contig = wide.narrow(1, 0, 16).unwrap();
+        assert!(!non_contig.is_contiguous());
+        assert!(norm_w
+            .forward_adaln_into(&ctx, &x, &shift, &scale, &mut non_contig)
+            .is_err());
+    }
+
+    #[test]
+    fn layernorm_forward_adaln_opt_into_matches_forward_adaln_opt_bit_for_bit() {
+        let loader = WeightLoader::synthetic(QuantLane::Bf16, 23);
+        let ln_affine = loader.layer_norm("ln_aff", 16, 1e-6, true).unwrap();
+        let ln_plain = LayerNorm::no_affine(16, 1e-6);
+
+        let ctx = StepCtx::new(2 * 1024 * 1024);
+        ctx.begin_step();
+
+        let x_f32: Vec<f32> = (0..(2 * 5 * 16))
+            .map(|i| (((i * 11 + 5) % 27) as f32 - 13.0) * 0.07)
+            .collect();
+        let shift_f32: Vec<f32> = (0..16).map(|i| (i as f32 - 7.5) * 0.03).collect();
+        let scale_f32: Vec<f32> = (0..16).map(|i| (i as f32 - 7.5) * 0.02).collect();
+
+        let x = ctx.from_host_f32_as_bf16(&x_f32, [2, 5, 16]).unwrap();
+        let shift = ctx.from_host_f32_as_bf16(&shift_f32, [1, 16]).unwrap();
+        let scale = ctx.from_host_f32_as_bf16(&scale_f32, [1, 16]).unwrap();
+
+        for (name, ln) in [("affine", &ln_affine), ("no_affine", &ln_plain)] {
+            let exp_opt = ln.forward_adaln_opt(&ctx, &x, None, &scale).unwrap();
+            let mut got_opt = ctx.alloc([2, 5, 16], DType::Bf16).unwrap();
+            ln.forward_adaln_opt_into(&ctx, &x, None, &scale, &mut got_opt)
+                .unwrap();
+            assert_eq!(
+                ctx.to_host_f32(&exp_opt).unwrap(),
+                ctx.to_host_f32(&got_opt).unwrap(),
+                "LayerNorm::forward_adaln_opt_into mismatch for {name}"
+            );
+
+            let exp_full = ln.forward_adaln(&ctx, &x, &shift, &scale).unwrap();
+            let mut got_full = ctx.alloc([2, 5, 16], DType::Bf16).unwrap();
+            ln.forward_adaln_into(&ctx, &x, &shift, &scale, &mut got_full)
+                .unwrap();
+            assert_eq!(
+                ctx.to_host_f32(&exp_full).unwrap(),
+                ctx.to_host_f32(&got_full).unwrap(),
+                "LayerNorm::forward_adaln_into mismatch for {name}"
+            );
+        }
+
+        // Non-contiguous inputs to `forward_adaln_into` must rewind internal `contiguous()`
+        // temporaries cleanly and leave ZERO leaked scratch bytes in the caller's `StepCtx`.
+        let wide_f32: Vec<f32> = (0..(4 * 24))
+            .map(|i| (((i * 13 + 3) % 29) as f32 - 14.0) * 0.05)
+            .collect();
+        let wide = ctx.from_host_f32_as_bf16(&wide_f32, [4, 24]).unwrap();
+        let non_contig_x = wide.narrow(1, 4, 16).unwrap();
+        assert!(!non_contig_x.is_contiguous());
+
+        let rms = loader.rms_norm("rms_noleak", 16, 1e-6).unwrap();
+        let mut out_rms = ctx.alloc([4, 16], DType::Bf16).unwrap();
+        let mut out_ln = ctx.alloc([4, 16], DType::Bf16).unwrap();
+
+        let cursor_before_rms = ctx.scratch().cursor();
+        rms.forward_adaln_into(&ctx, &non_contig_x, &shift, &scale, &mut out_rms)
+            .unwrap();
+        assert_eq!(
+            ctx.scratch().cursor(),
+            cursor_before_rms,
+            "RMSNorm::forward_adaln_into leaked scratch bytes for non-contiguous input"
+        );
+
+        let cursor_before_ln = ctx.scratch().cursor();
+        ln_affine
+            .forward_adaln_opt_into(&ctx, &non_contig_x, Some(&shift), &scale, &mut out_ln)
+            .unwrap();
+        assert_eq!(
+            ctx.scratch().cursor(),
+            cursor_before_ln,
+            "LayerNorm::forward_adaln_opt_into leaked scratch bytes for non-contiguous input"
+        );
     }
 }

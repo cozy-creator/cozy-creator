@@ -11,15 +11,19 @@
 use crate::kernels::QuantLane;
 use crate::v1::ctx::StepCtx;
 use crate::v1::nn::norm::{LayerNorm, RMSNorm};
+#[cfg(any(feature = "cuda", feature = "metal"))]
+use crate::v1::nn::ops::{cat, copy_into};
 use crate::v1::nn::ops::{contiguous, gelu_tanh, silu, situ, swiglu, swiglu_split};
 #[cfg(feature = "cuda")]
 use crate::v1::tensor::DType;
 use crate::v1::tensor::Tensor;
+#[cfg(feature = "cuda")]
+use crate::v1::weights::is_row_concatenable_lane;
 use crate::v1::weights::WeightTensor;
 use crate::{Error, Result};
 
 #[cfg(feature = "cuda")]
-use crate::cuda_ffi::CozyInt8Prologue;
+use crate::cuda_ffi::{CozyInt8Prologue, CuDevicePtr};
 #[cfg(feature = "cuda")]
 use crate::ops::gpu as gpu_ops;
 #[cfg(feature = "cuda")]
@@ -34,12 +38,21 @@ use crate::v1::nn::ops::resolve_rows_per_mod;
 #[cfg(feature = "metal")]
 use crate::metal_ffi::{MetalBufSlice, MetalDType};
 #[cfg(feature = "metal")]
-use crate::v1::nn::ops::{copy_into, to_dtype};
+use crate::v1::nn::ops::to_dtype;
 
 /// Default GEMM tile/cluster config sentinel (`-1`) passed to Cozy's quantized GEMM launchers
 /// (`linear_int8_best`, `linear_fp8`, `linear_w4a8`) so each per-SM kernel invokes its shape-aware
 /// `choose(M, N, K[, sms])` selector instead of pinning config `0`.
 pub const DEFAULT_AUTO_GEMM_CONFIG: i32 = -1;
+
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+#[inline]
+fn lane_needs_per_row_scale(lane: QuantLane) -> bool {
+    matches!(
+        lane,
+        QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise | QuantLane::W4A8ConvRot
+    )
+}
 
 /// Optional fused activation/normalization prologue applied immediately before [`Linear`] GEMM.
 #[derive(Debug, Clone)]
@@ -193,8 +206,8 @@ impl PreparedInt8Input {
                     lin.quantizable
                         && lin.in_features == k
                         && matches!(
-                            policy.resolve_lane(lin.weight_key(), lin.weight.lane, arch),
-                            QuantLane::Int8ConvRot | QuantLane::W4A8ConvRot
+                            lin.resolved_effective_lane(policy, arch),
+                            Some(QuantLane::Int8ConvRot | QuantLane::W4A8ConvRot)
                         )
                 })
                 .count();
@@ -206,8 +219,7 @@ impl PreparedInt8Input {
                 .filter(|lin| {
                     lin.quantizable
                         && lin.in_features == k
-                        && policy.resolve_lane(lin.weight_key(), lin.weight.lane, arch)
-                            == QuantLane::Fp8Rowwise
+                        && lin.resolved_effective_lane(policy, arch) == Some(QuantLane::Fp8Rowwise)
                 })
                 .count();
             if fp8_siblings >= 2 {
@@ -386,8 +398,7 @@ impl PreparedFp8Input {
                 .filter(|lin| {
                     lin.quantizable
                         && lin.in_features == k
-                        && policy.resolve_lane(lin.weight_key(), lin.weight.lane, arch)
-                            == QuantLane::Fp8Rowwise
+                        && lin.resolved_effective_lane(policy, arch) == Some(QuantLane::Fp8Rowwise)
                 })
                 .count();
             if fp8_siblings >= 2 {
@@ -457,10 +468,121 @@ impl Linear {
         &self.lora_target
     }
 
+    /// Return every canonical `(lora_target, out_features)` slice covered by this [`Linear`].
+    ///
+    /// For a standard `Linear`, returns `[(self.name(), self.out_features)]`. For a load-time
+    /// row-concatenated `Linear` built via [`crate::v1::weights::WeightLoader::linear_concat_rows`],
+    /// returns each constituent member's `(lora_target, out_features)` in declaration order.
+    pub fn lora_targets(&self) -> Vec<(&str, usize)> {
+        if let Some(info) = self.weight.concat_info() {
+            info.members
+                .iter()
+                .map(|m| (m.lora_target.as_str(), m.out_features))
+                .collect()
+        } else {
+            vec![(self.name(), self.out_features)]
+        }
+    }
+
     /// Full checkpoint weight key (e.g. `"transformer_blocks.0.attn.to_q.weight"`).
     #[inline]
     pub fn weight_key(&self) -> &str {
         &self.weight.key
+    }
+
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    fn has_active_loras(&self, loras: &crate::v1::adapter::LoraSet) -> bool {
+        if let Some(info) = self.weight.concat_info() {
+            info.members
+                .iter()
+                .any(|m| !loras.deltas_for(&m.lora_target).is_empty())
+        } else {
+            !loras.deltas_for(self.name()).is_empty()
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn resolved_effective_lane(
+        &self,
+        policy: &crate::v1::adapter::QuantPolicy,
+        arch: crate::kernels::SmArch,
+    ) -> Option<QuantLane> {
+        if !self.quantizable {
+            return Some(QuantLane::Bf16);
+        }
+        if let Some(info) = self.weight.concat_info() {
+            if !info.is_packed || info.members.is_empty() {
+                return None;
+            }
+            let first = policy.resolve_lane(&info.members[0].weight.key, info.members[0].weight.lane, arch);
+            if !is_row_concatenable_lane(first) {
+                return None;
+            }
+            if info
+                .members
+                .iter()
+                .all(|m| policy.resolve_lane(&m.weight.key, m.weight.lane, arch) == first)
+            {
+                Some(first)
+            } else {
+                None
+            }
+        } else {
+            Some(policy.resolve_lane(self.weight_key(), self.weight.lane, arch))
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn resolve_weight_and_scale_vas_cuda(
+        &self,
+        cuda: &crate::v1::engine::CudaEngineInner,
+        effective_lane: QuantLane,
+    ) -> Result<Option<(CuDevicePtr, Option<CuDevicePtr>)>> {
+        let needs_scale = lane_needs_per_row_scale(effective_lane);
+        let Some(info) = self.weight.concat_info() else {
+            let w_va = cuda.resolve_va(self.weight.as_tensor())?;
+            let ws_va = if needs_scale {
+                Some(cuda.resolve_weight_part_va(&self.weight, "scale")?)
+            } else {
+                None
+            };
+            return Ok(Some((w_va, ws_va)));
+        };
+
+        if !info.is_packed || !is_row_concatenable_lane(effective_lane) || info.members.is_empty() {
+            return Ok(None);
+        }
+
+        let base_w_va = cuda.resolve_va(info.members[0].weight.as_tensor())?;
+        let mut expected_w_va = base_w_va;
+        for member in &info.members {
+            let va = cuda.resolve_va(member.weight.as_tensor())?;
+            if va != expected_w_va {
+                return Ok(None);
+            }
+            let elem_bytes = if needs_scale {
+                1usize
+            } else {
+                member.weight.dtype.byte_size()
+            };
+            let step = (member.out_features * self.in_features * elem_bytes) as u64;
+            expected_w_va = expected_w_va.saturating_add(step);
+        }
+
+        if needs_scale {
+            let base_s_va = cuda.resolve_weight_part_va(&info.members[0].weight, "scale")?;
+            let mut expected_s_va = base_s_va;
+            for member in &info.members {
+                let s_va = cuda.resolve_weight_part_va(&member.weight, "scale")?;
+                if s_va != expected_s_va {
+                    return Ok(None);
+                }
+                expected_s_va = expected_s_va.saturating_add((member.out_features * 4) as u64);
+            }
+            Ok(Some((base_w_va, Some(base_s_va))))
+        } else {
+            Ok(Some((base_w_va, None)))
+        }
     }
 
     /// Execute `[..., in_features] -> [..., out_features]` into a newly allocated scratch tensor.
@@ -540,13 +662,8 @@ impl Linear {
             && let (Some(q_act), Some(act_scales)) = (&prepared.q_act, &prepared.act_scales)
         {
             let arch = ctx.engine().arch();
-            let effective_lane = if self.quantizable {
-                ctx.quant_policy()
-                    .resolve_lane(self.weight_key(), self.weight.lane, arch)
-            } else {
-                QuantLane::Bf16
-            };
-            if effective_lane == QuantLane::Fp8Rowwise {
+            if self.resolved_effective_lane(ctx.quant_policy(), arch) == Some(QuantLane::Fp8Rowwise)
+            {
                 return self.forward_prepared_fp8_cuda_into(
                     ctx,
                     &prepared.x,
@@ -610,16 +727,12 @@ impl Linear {
             }
             if let (Some(q_act), Some(act_scales)) = (&prepared.q_act, &prepared.act_scales) {
                 let arch = ctx.engine().arch();
-                let effective_lane = if self.quantizable {
-                    ctx.quant_policy()
-                        .resolve_lane(self.weight_key(), self.weight.lane, arch)
-                } else {
-                    QuantLane::Bf16
-                };
-                if matches!(
-                    effective_lane,
-                    QuantLane::Int8ConvRot | QuantLane::W4A8ConvRot
-                ) {
+                if let Some(effective_lane) = self.resolved_effective_lane(ctx.quant_policy(), arch)
+                    && matches!(
+                        effective_lane,
+                        QuantLane::Int8ConvRot | QuantLane::W4A8ConvRot
+                    )
+                {
                     return self.forward_prepared_cuda_into(
                         ctx,
                         &prepared.x,
@@ -744,11 +857,33 @@ impl Linear {
         prologue: LinearPrologue<'_>,
         out: &mut Tensor,
     ) -> Result<()> {
-        if !ctx.loras().deltas_for(self.name()).is_empty() {
+        if self.has_active_loras(ctx.loras()) {
             return Err(Error::Unsupported(format!(
                 "runtime LoRA deltas on Linear {:?} are not yet implemented on Metal backend",
                 self.name()
             )));
+        }
+        if let Some(info) = self.weight.concat_info()
+            && !info.is_packed
+        {
+            return ctx.scope(|s| {
+                let x_post = apply_prologue_tensor(s, x, prologue)?;
+                let mut outs = Vec::with_capacity(info.members.len());
+                for member in &info.members {
+                    let sub = Linear {
+                        weight: member.weight.clone(),
+                        bias: None,
+                        in_features: self.in_features,
+                        out_features: member.out_features,
+                        quantizable: self.quantizable,
+                        lora_target: member.lora_target.clone(),
+                    };
+                    outs.push(sub.forward(s, &x_post)?);
+                }
+                let refs: Vec<&Tensor> = outs.iter().collect();
+                let joined = cat(s, &refs, -1)?;
+                copy_into(s, &joined, out)
+            });
         }
         let x_eff = match prologue {
             LinearPrologue::None => contiguous(ctx, x)?,
@@ -889,7 +1024,15 @@ impl Linear {
         ctx.scope(|s| {
             let x_post = apply_prologue_tensor(s, x, prologue)?;
             let x_vals = s.engine().read_tensor_f32_cpu(&x_post)?;
-            let w_vals = s.engine().read_weight_f32_cpu(&self.weight)?;
+            let w_vals = if let Some(info) = self.weight.concat_info() {
+                let mut combined = Vec::with_capacity(self.out_features * self.in_features);
+                for member in &info.members {
+                    combined.extend_from_slice(&s.engine().read_weight_f32_cpu(&member.weight)?);
+                }
+                combined
+            } else {
+                s.engine().read_weight_f32_cpu(&self.weight)?
+            };
             let b_vals = match &self.bias {
                 Some(b) => Some(s.engine().read_weight_f32_cpu(b)?),
                 None => None,
@@ -913,50 +1056,98 @@ impl Linear {
                 }
             }
 
-            // Apply active runtime LoRA low-rank deltas (if any match `self.name()`).
-            let deltas = s.loras().deltas_for(self.name());
-            for delta in deltas {
-                if delta.dora_magnitude.is_some() {
-                    return Err(Error::Unsupported(format!(
-                        "runtime DoRA delta on {:?} requires eager weight baking via LoraSet::bake_*_weight",
-                        self.name()
-                    )));
-                }
-                if delta.in_features != k || delta.out_features != n {
-                    return Err(Error::Weights(format!(
-                        "runtime LoRA {:?} shape [{}, {}] does not match Linear {:?} [{n}, {k}]",
-                        delta.adapter_name,
-                        delta.out_features,
-                        delta.in_features,
-                        self.name()
-                    )));
-                }
-                let r = delta.rank;
-                let scale = f64::from(delta.effective_scale);
-                let mut h = vec![0.0f64; r];
-                for row in 0..m {
-                    let x_row = &x_vals[row * k..(row + 1) * k];
-                    for (ri, h_slot) in h.iter_mut().enumerate().take(r) {
-                        let a_row = &delta.down[ri * k..(ri + 1) * k];
-                        let mut sum = 0.0f64;
-                        for i in 0..k {
-                            sum += f64::from(x_row[i]) * f64::from(a_row[i]);
-                        }
-                        *h_slot = sum * scale;
+            // Apply active runtime LoRA low-rank deltas (either on `self.name()` or on each
+            // constituent member's canonical `lora_target` slice for row-concatenated linears).
+            let lora_slices: Vec<(&str, usize, usize)> =
+                if let Some(info) = self.weight.concat_info() {
+                    info.members
+                        .iter()
+                        .map(|mem| (mem.lora_target.as_str(), mem.row_offset, mem.out_features))
+                        .collect()
+                } else {
+                    vec![(self.name(), 0, n)]
+                };
+            for (target_name, row_off, slice_n) in lora_slices {
+                let deltas = s.loras().deltas_for(target_name);
+                for delta in deltas {
+                    if delta.dora_magnitude.is_some() {
+                        return Err(Error::Unsupported(format!(
+                            "runtime DoRA delta on {target_name:?} requires eager weight baking via LoraSet::bake_*_weight"
+                        )));
                     }
-                    let y_row = &mut y[row * n..(row + 1) * n];
-                    for (col, y_slot) in y_row.iter_mut().enumerate().take(n) {
-                        let b_row = &delta.up[col * r..(col + 1) * r];
-                        let mut sum = 0.0f64;
-                        for (ri, &hv) in h.iter().enumerate().take(r) {
-                            sum += f64::from(b_row[ri]) * hv;
+                    if delta.in_features != k || delta.out_features != slice_n {
+                        return Err(Error::Weights(format!(
+                            "runtime LoRA {:?} shape [{}, {}] does not match Linear {target_name:?} [{slice_n}, {k}]",
+                            delta.adapter_name, delta.out_features, delta.in_features
+                        )));
+                    }
+                    let r = delta.rank;
+                    let scale = f64::from(delta.effective_scale);
+                    let mut h = vec![0.0f64; r];
+                    for row in 0..m {
+                        let x_row = &x_vals[row * k..(row + 1) * k];
+                        for (ri, h_slot) in h.iter_mut().enumerate().take(r) {
+                            let a_row = &delta.down[ri * k..(ri + 1) * k];
+                            let mut sum = 0.0f64;
+                            for i in 0..k {
+                                sum += f64::from(x_row[i]) * f64::from(a_row[i]);
+                            }
+                            *h_slot = sum * scale;
                         }
-                        *y_slot = (f64::from(*y_slot) + sum) as f32;
+                        let y_slice = &mut y[row * n + row_off..row * n + row_off + slice_n];
+                        for (col, y_slot) in y_slice.iter_mut().enumerate().take(slice_n) {
+                            let b_row = &delta.up[col * r..(col + 1) * r];
+                            let mut sum = 0.0f64;
+                            for (ri, &hv) in h.iter().enumerate().take(r) {
+                                sum += f64::from(b_row[ri]) * hv;
+                            }
+                            *y_slot = (f64::from(*y_slot) + sum) as f32;
+                        }
                     }
                 }
             }
 
             s.engine().write_tensor_f32_cpu(out, &y)
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn fallback_concat_cuda_into(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        prologue: LinearPrologue<'_>,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        let info = self.weight.concat_info().ok_or_else(|| {
+            Error::Config(format!(
+                "Linear {:?} fallback_concat_cuda_into requires concat_info",
+                self.name()
+            ))
+        })?;
+        ctx.scope(|s| {
+            let x_post = apply_prologue_tensor(s, x, prologue)?;
+            let member_linears: Vec<Linear> = info
+                .members
+                .iter()
+                .map(|mem| Linear {
+                    weight: mem.weight.clone(),
+                    bias: None,
+                    in_features: self.in_features,
+                    out_features: mem.out_features,
+                    quantizable: self.quantizable,
+                    lora_target: mem.lora_target.clone(),
+                })
+                .collect();
+            let member_refs: Vec<&Linear> = member_linears.iter().collect();
+            let prep = PreparedInt8Input::for_linears(s, &x_post, &member_refs)?;
+            let mut outs = Vec::with_capacity(member_linears.len());
+            for lin in &member_linears {
+                outs.push(lin.forward_prepared(s, &prep)?);
+            }
+            let out_refs: Vec<&Tensor> = outs.iter().collect();
+            let joined = cat(s, &out_refs, -1)?;
+            copy_into(s, &joined, out)
         })
     }
 
@@ -976,11 +1167,16 @@ impl Linear {
         }
         let cuda = ctx.engine().cuda_inner()?;
         let arch = ctx.engine().arch();
-        let effective_lane = if self.quantizable {
-            ctx.quant_policy()
-                .resolve_lane(self.weight_key(), self.weight.lane, arch)
+        let Some(effective_lane) = self.resolved_effective_lane(ctx.quant_policy(), arch) else {
+            return self.fallback_concat_cuda_into(ctx, x, prologue, out);
+        };
+        let concat_vas = if self.weight.concat_info().is_some() {
+            match self.resolve_weight_and_scale_vas_cuda(cuda, effective_lane)? {
+                Some(vas) => Some(vas),
+                None => return self.fallback_concat_cuda_into(ctx, x, prologue, out),
+            }
         } else {
-            QuantLane::Bf16
+            None
         };
 
         let k = self.in_features;
@@ -1027,8 +1223,13 @@ impl Linear {
                     let q_view = TensorView::new(cuda.resolve_va(&q_act)?, DType::I8, vec![m, k])?;
                     let as_view =
                         TensorView::new(cuda.resolve_va(&act_scales)?, DType::F32, vec![m])?;
-                    let w_va = cuda.resolve_va(self.weight.as_tensor())?;
-                    let ws_va = cuda.resolve_weight_part_va(&self.weight, "scale")?;
+                    let (w_va, ws_va) = match concat_vas {
+                        Some((w, Some(ws))) => (w, ws),
+                        _ => (
+                            cuda.resolve_va(self.weight.as_tensor())?,
+                            cuda.resolve_weight_part_va(&self.weight, "scale")?,
+                        ),
+                    };
                     let w_view = TensorView::new(w_va, DType::I8, vec![n, k])?;
                     let ws_view = TensorView::new(ws_va, DType::F32, vec![n])?;
                     gpu_ops::linear_int8_best(
@@ -1063,8 +1264,13 @@ impl Linear {
                         TensorView::new(cuda.resolve_va(&q_act)?, DType::Fp8E4m3, vec![m, k])?;
                     let as_view =
                         TensorView::new(cuda.resolve_va(&act_scales)?, DType::F32, vec![m])?;
-                    let w_va = cuda.resolve_va(self.weight.as_tensor())?;
-                    let ws_va = cuda.resolve_weight_part_va(&self.weight, "scale")?;
+                    let (w_va, ws_va) = match concat_vas {
+                        Some((w, Some(ws))) => (w, ws),
+                        _ => (
+                            cuda.resolve_va(self.weight.as_tensor())?,
+                            cuda.resolve_weight_part_va(&self.weight, "scale")?,
+                        ),
+                    };
                     let w_view = TensorView::new(w_va, DType::Fp8E4m3, vec![n, k])?;
                     let ws_view = TensorView::new(ws_va, DType::F32, vec![n])?;
                     gpu_ops::linear_fp8(
@@ -1260,7 +1466,10 @@ impl Linear {
                     let x_view =
                         TensorView::new(cuda.resolve_va(&x_for_gemm)?, x_for_gemm.dtype(), vec![m, x_cols])?;
                     let out_view = TensorView::new(cuda.resolve_va(out)?, out.dtype(), vec![m, n])?;
-                    let w_va = cuda.resolve_va(self.weight.as_tensor())?;
+                    let w_va = match concat_vas {
+                        Some((w, _)) => w,
+                        None => cuda.resolve_va(self.weight.as_tensor())?,
+                    };
                     let w_view = TensorView::new(w_va, self.weight.dtype, vec![n, k])?;
                     if x_for_gemm.dtype() == DType::F32
                         && self.weight.dtype == DType::F32
@@ -1298,8 +1507,7 @@ impl Linear {
             }
 
             // Runtime LoRA deltas on CUDA (for instant hot-swapped LoRAs without re-baking).
-            let deltas = s.loras().deltas_for(self.name());
-            if !deltas.is_empty() {
+            if self.has_active_loras(s.loras()) {
                 let x_lora = if has_fused_quant_prologue {
                     // When prologue was fused inside quantized GEMM, materialize post-prologue input for LoRA branch.
                     apply_prologue_tensor(s, x, prologue)?
@@ -1345,12 +1553,16 @@ impl Linear {
             None => None,
         };
 
+        let Some((w_va, Some(ws_va))) =
+            self.resolve_weight_and_scale_vas_cuda(cuda, effective_lane)?
+        else {
+            return self.forward_into(ctx, x_raw, out);
+        };
+
         ctx.scope(|s| {
             let out_view = TensorView::new(cuda.resolve_va(out)?, out.dtype(), vec![m, n])?;
             let q_view = TensorView::new(cuda.resolve_va(q_act)?, DType::I8, vec![m, k])?;
             let as_view = TensorView::new(cuda.resolve_va(act_scales)?, DType::F32, vec![m])?;
-            let w_va = cuda.resolve_va(self.weight.as_tensor())?;
-            let ws_va = cuda.resolve_weight_part_va(&self.weight, "scale")?;
             let ws_view = TensorView::new(ws_va, DType::F32, vec![n])?;
 
             match effective_lane {
@@ -1469,7 +1681,7 @@ impl Linear {
                 }
             }
 
-            if !s.loras().deltas_for(self.name()).is_empty() {
+            if self.has_active_loras(s.loras()) {
                 let x_lora = contiguous(s, x_raw)?;
                 self.apply_runtime_loras_cuda(s, cuda, &x_lora, out, m, n, k)?;
             }
@@ -1507,13 +1719,16 @@ impl Linear {
             )?),
             None => None,
         };
+        let Some((w_va, Some(ws_va))) =
+            self.resolve_weight_and_scale_vas_cuda(cuda, QuantLane::Fp8Rowwise)?
+        else {
+            return self.forward_into(ctx, x_raw, out);
+        };
 
         ctx.scope(|s| {
             let out_view = TensorView::new(cuda.resolve_va(out)?, out.dtype(), vec![m, n])?;
             let q_view = TensorView::new(cuda.resolve_va(q_act)?, DType::Fp8E4m3, vec![m, k])?;
             let as_view = TensorView::new(cuda.resolve_va(act_scales)?, DType::F32, vec![m])?;
-            let w_va = cuda.resolve_va(self.weight.as_tensor())?;
-            let ws_va = cuda.resolve_weight_part_va(&self.weight, "scale")?;
             let w_view = TensorView::new(w_va, DType::Fp8E4m3, vec![n, k])?;
             let ws_view = TensorView::new(ws_va, DType::F32, vec![n])?;
             gpu_ops::linear_fp8_prepared(
@@ -1532,7 +1747,7 @@ impl Linear {
                 cuda.compute_stream(),
             )?;
 
-            if !s.loras().deltas_for(self.name()).is_empty() {
+            if self.has_active_loras(s.loras()) {
                 let x_lora = contiguous(s, x_raw)?;
                 self.apply_runtime_loras_cuda(s, cuda, &x_lora, out, m, n, k)?;
             }
@@ -1552,6 +1767,91 @@ impl Linear {
         n: usize,
         k: usize,
     ) -> Result<()> {
+        if let Some(info) = self.weight.concat_info() {
+            for member in &info.members {
+                let deltas = s.loras().deltas_for(&member.lora_target);
+                if deltas.is_empty() {
+                    continue;
+                }
+                if out.dtype() != DType::Bf16 {
+                    return Err(Error::Unsupported(format!(
+                        "CUDA runtime LoRA deltas currently require BF16 outputs (got {})",
+                        out.dtype()
+                    )));
+                }
+                for delta in deltas {
+                    if delta.dora_magnitude.is_some() {
+                        return Err(Error::Unsupported(format!(
+                            "CUDA runtime DoRA on {:?} requires eager weight baking via LoraSet::bake_bf16_weight",
+                            member.lora_target
+                        )));
+                    }
+                    if delta.in_features != k || delta.out_features != member.out_features {
+                        return Err(Error::Weights(format!(
+                            "CUDA runtime LoRA {:?} shape [{}, {}] does not match Linear {:?} [{}, {k}]",
+                            delta.adapter_name,
+                            delta.out_features,
+                            delta.in_features,
+                            member.lora_target,
+                            member.out_features
+                        )));
+                    }
+                    let r = delta.rank;
+                    let cache_key = format!(
+                        "{}::{}::concat@{}:{n}",
+                        delta.adapter_name, delta.target_module, member.row_offset
+                    );
+                    // Probe `lora_cache` first with `is_capturing = true` so warm / capture /
+                    // eager hits incur zero host `padded_up` allocation; materialize `padded_up`
+                    // lazily on cold cache miss only.
+                    let (a_buf, b_buf) =
+                        match cuda.get_or_upload_lora_bf16(&cache_key, &[], &[], true) {
+                            Ok(pair) => pair,
+                            Err(err) if s.is_capturing() => return Err(err),
+                            Err(_) => {
+                                let mut padded_up = vec![0.0f32; n * r];
+                                let start = member.row_offset * r;
+                                padded_up[start..start + member.out_features * r]
+                                    .copy_from_slice(delta.up);
+                                cuda.get_or_upload_lora_bf16(
+                                    &cache_key,
+                                    delta.down,
+                                    &padded_up,
+                                    false,
+                                )?
+                            }
+                        };
+                    let tmp_h = s.alloc([m, r], DType::Bf16)?;
+                    // Resolve `xl_va` and `out_va` strictly AFTER `tmp_h` allocation!
+                    let xl_va = cuda.resolve_va(x_lora)?;
+                    let out_va = cuda.resolve_va(out)?;
+                    let th_va = cuda.resolve_va(&tmp_h)?;
+                    cuda.cublas().linear_bf16(
+                        xl_va,
+                        a_buf.ptr(),
+                        th_va,
+                        m,
+                        r,
+                        k,
+                        cuda.cublas_workspace(),
+                        cuda.compute_stream(),
+                    )?;
+                    cuda.cublas().linear_bf16_accum(
+                        th_va,
+                        b_buf.ptr(),
+                        out_va,
+                        m,
+                        n,
+                        r,
+                        delta.effective_scale,
+                        cuda.cublas_workspace(),
+                        cuda.compute_stream(),
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+
         let deltas = s.loras().deltas_for(self.name());
         if deltas.is_empty() {
             return Ok(());
@@ -2235,5 +2535,131 @@ mod tests {
             to_k.forward_prepared_fp8_into(&ctx, &prep, &mut bad_dtype_out)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn linear_concat_rows_matches_separate_linears_across_lanes_and_active_loras() {
+        for lane in [
+            QuantLane::Bf16,
+            QuantLane::Int8ConvRot,
+            QuantLane::Fp8Rowwise,
+            QuantLane::Nvfp4,
+        ] {
+            let loader_sep = WeightLoader::synthetic(lane, 211);
+            let to_q = loader_sep.pp("blk.0.attn").linear("to_q", 16, 12).unwrap();
+            let to_k = loader_sep.pp("blk.0.attn").linear("to_k", 16, 8).unwrap();
+            let to_v = loader_sep.pp("blk.0.attn").linear("to_v", 16, 8).unwrap();
+
+            let loader_cat = WeightLoader::synthetic(lane, 211);
+            let to_qkv = loader_cat
+                .pp("blk.0.attn")
+                .linear_concat_rows(&[("to_q", 12), ("to_k", 8), ("to_v", 8)], 16)
+                .unwrap();
+
+            assert_eq!(
+                to_qkv.lora_targets(),
+                vec![
+                    ("blk.0.attn.to_q", 12),
+                    ("blk.0.attn.to_k", 8),
+                    ("blk.0.attn.to_v", 8),
+                ]
+            );
+            assert_eq!(
+                loader_sep.finish_manifest().weights,
+                loader_cat.finish_manifest().weights,
+                "linear_concat_rows must preserve exact WeightManifest for lane {lane:?}"
+            );
+
+            // Attach runtime LoRAs targeting `to_q` and `to_v` (leaving `to_k` untouched)
+            let d_q = LoraLayerDelta::new(
+                "blk.0.attn.to_q",
+                16,
+                12,
+                2,
+                4.0,
+                (0..(2 * 16)).map(|i| ((i % 7) as f32 - 3.0) * 0.04).collect(),
+                (0..(12 * 2)).map(|i| ((i % 5) as f32 - 2.0) * 0.05).collect(),
+                None,
+                LoraFormat::StandardLora,
+            )
+            .unwrap();
+            let d_v = LoraLayerDelta::new(
+                "blk.0.attn.to_v",
+                16,
+                8,
+                3,
+                3.0,
+                (0..(3 * 16)).map(|i| ((i % 9) as f32 - 4.0) * 0.03).collect(),
+                (0..(8 * 3)).map(|i| ((i % 6) as f32 - 2.5) * 0.04).collect(),
+                None,
+                LoraFormat::StandardLora,
+            )
+            .unwrap();
+            let adapter = LoraAdapter::from_layers(
+                "qkv_lora",
+                LoraFormat::StandardLora,
+                0.75,
+                vec![d_q, d_v],
+            );
+            let loras_active = Arc::new(LoraSet::empty().with_adapter(adapter));
+
+            for (lora_label, loras) in [
+                ("no_lora", LoraSet::empty_arc()),
+                ("with_lora", loras_active),
+            ] {
+                let ctx = StepCtx::new(2 * 1024 * 1024).with_loras(loras);
+                ctx.begin_step();
+                let x_f32: Vec<f32> = (0..(2 * 5 * 16))
+                    .map(|i| (((i * 13 + 5) % 29) as f32 - 14.0) * 0.06)
+                    .collect();
+                let x = ctx.from_host_f32_as_bf16(&x_f32, [2, 5, 16]).unwrap();
+
+                let q_ref = to_q.forward(&ctx, &x).unwrap();
+                let k_ref = to_k.forward(&ctx, &x).unwrap();
+                let v_ref = to_v.forward(&ctx, &x).unwrap();
+                let ref_cat = crate::v1::nn::ops::cat(&ctx, &[&q_ref, &k_ref, &v_ref], -1).unwrap();
+
+                let got = to_qkv.forward(&ctx, &x).unwrap();
+                assert_eq!(
+                    ctx.to_host_f32(&ref_cat).unwrap(),
+                    ctx.to_host_f32(&got).unwrap(),
+                    "linear_concat_rows mismatch for lane={lane:?} ({lora_label})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn w4a8_per_row_scale_and_concat_fallback_policy() {
+        assert!(super::lane_needs_per_row_scale(QuantLane::Int8ConvRot));
+        assert!(super::lane_needs_per_row_scale(QuantLane::Fp8Rowwise));
+        assert!(super::lane_needs_per_row_scale(QuantLane::W4A8ConvRot));
+        assert!(!super::lane_needs_per_row_scale(QuantLane::Bf16));
+        assert!(!super::lane_needs_per_row_scale(QuantLane::Fp16));
+        assert!(!super::lane_needs_per_row_scale(QuantLane::Nvfp4));
+
+        #[cfg(feature = "cuda")]
+        {
+            use crate::kernels::SmArch;
+            use crate::v1::adapter::QuantPolicy;
+
+            let wl = WeightLoader::synthetic(QuantLane::W4A8ConvRot, 7);
+            let (single, concat) = wl
+                .pinned_group("blk", |g| {
+                    let s = g.linear("single", 256, 32)?;
+                    let c = g.linear_concat_rows(&[("q", 32), ("k", 32)], 256)?;
+                    Ok((s, c))
+                })
+                .unwrap()
+                .into_inner();
+            let policy = QuantPolicy::auto();
+            // Non-concat W4A8ConvRot resolves directly to W4A8ConvRot (uses prepared path + scale VA).
+            assert_eq!(
+                single.resolved_effective_lane(&policy, SmArch::Sm120),
+                Some(QuantLane::W4A8ConvRot)
+            );
+            // Concat W4A8ConvRot is NOT row-concatenable -> resolves to None (per-member fallback).
+            assert_eq!(concat.resolved_effective_lane(&policy, SmArch::Sm120), None);
+        }
     }
 }

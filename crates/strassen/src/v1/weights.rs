@@ -438,6 +438,42 @@ impl WeightManifest {
     }
 }
 
+/// Whether `lane` supports load-time zero-copy contiguous row-concatenation of `[weight; scale?]`
+/// parts across sibling bias-free linears without re-quantizing or extra memory.
+#[inline]
+pub(crate) fn is_row_concatenable_lane(lane: QuantLane) -> bool {
+    matches!(
+        lane,
+        QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise | QuantLane::Bf16 | QuantLane::Fp16
+    )
+}
+
+/// Deterministic internal key identifying a load-time row-concatenated weight buffer
+/// (never emitted into [`WeightManifest`]).
+pub(crate) fn concat_weight_key(member_keys: &[String]) -> String {
+    format!("__concat__:{}", member_keys.join("+"))
+}
+
+/// One constituent member of a load-time row-concatenated [`WeightTensor`].
+#[derive(Debug, Clone)]
+pub(crate) struct ConcatMemberSpec {
+    pub(crate) lora_target: String,
+    pub(crate) weight: WeightTensor,
+    pub(crate) row_offset: usize,
+    pub(crate) out_features: usize,
+}
+
+/// Metadata describing the constituent checkpoint tensors backing a load-time row-concatenated
+/// [`WeightTensor`] built via [`WeightLoader::linear_concat_rows`].
+#[derive(Debug, Clone)]
+pub(crate) struct ConcatWeightInfo {
+    /// Whether all members shared a row-concatenable lane at load time and were requested to pack
+    /// contiguously back-to-back inside the owning GPU weight region.
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal", test)), allow(dead_code))]
+    pub(crate) is_packed: bool,
+    pub(crate) members: Vec<ConcatMemberSpec>,
+}
+
 /// Safe handle to a declared model weight tensor (no raw pointers).
 #[derive(Debug, Clone)]
 pub struct WeightTensor {
@@ -451,6 +487,7 @@ pub struct WeightTensor {
     tensor: Tensor,
     host_data: Option<Arc<Vec<u8>>>,
     synthetic_seed: Option<u64>,
+    concat_info: Option<Arc<ConcatWeightInfo>>,
 }
 
 impl WeightTensor {
@@ -466,6 +503,10 @@ impl WeightTensor {
 
     pub(crate) fn synthetic_seed(&self) -> Option<u64> {
         self.synthetic_seed
+    }
+
+    pub(crate) fn concat_info(&self) -> Option<&ConcatWeightInfo> {
+        self.concat_info.as_deref()
     }
 
     /// Decode host-resident weight bytes into `Vec<f32>` if available (e.g. for small 1D norm
@@ -667,6 +708,7 @@ struct ActiveWeightEntry {
     dtype: DType,
     lane: QuantLane,
     logical_bytes: u64,
+    concat_group: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -691,6 +733,7 @@ struct LoaderState {
     groups: Vec<BlockGroupManifest>,
     active_group: Option<ActiveGroup>,
     active_sub_phase: Option<(String, u64, u64)>,
+    next_concat_group_id: u64,
 }
 
 /// RAII guard for an active weight group (`pinned_group` / `streamed_blocks`).
@@ -1033,6 +1076,7 @@ impl WeightLoader {
                 groups: Vec::new(),
                 active_group: None,
                 active_sub_phase: None,
+                next_concat_group_id: 1,
             })),
         }
     }
@@ -1204,6 +1248,7 @@ impl WeightLoader {
                 dtype,
                 lane,
                 logical_bytes,
+                concat_group: None,
             });
             grp.logical_bytes = next_logical;
             grp.aligned_bytes = next_aligned;
@@ -1261,6 +1306,7 @@ impl WeightLoader {
             tensor,
             host_data,
             synthetic_seed,
+            concat_info: None,
         })
     }
 
@@ -1281,6 +1327,152 @@ impl WeightLoader {
         out_features: usize,
     ) -> Result<LinearWeights> {
         self.build_linear(name, in_features, out_features, false, true, false)
+    }
+
+    /// Declare a load-time row-concatenated bias-free linear projection stacking `members`
+    /// (`(name, out_features)` pairs) along output rows (`[sum(out_features), in_features]`).
+    ///
+    /// Every constituent checkpoint key (`<prefix>.<name>.weight`) is declared individually in
+    /// [`WeightManifest`] under its original canonical name, preserving exact 1:1 manifest
+    /// bijection. When all members resolve to the same row-concatenable lane
+    /// (`Int8ConvRot`, `Fp8Rowwise`, `Bf16`, `Fp16`), their weight payloads (and per-row
+    /// `"scale"` vectors) are packed contiguously back-to-back inside the owning GPU weight
+    /// region with zero extra VRAM or host RAM, executing as a single fused GEMM while
+    /// preserving per-member runtime [`crate::v1::adapter::LoraSet`] deltas. Non-concatenable
+    /// lanes (e.g. `Nvfp4`, `SvdqNvfp4`, `W4A8ConvRot`) or mixed lanes transparently fall back
+    /// to per-member execution.
+    pub fn linear_concat_rows(
+        &self,
+        members: &[(&str, usize)],
+        in_features: usize,
+    ) -> Result<LinearWeights> {
+        if members.is_empty() {
+            return Err(Error::Config(
+                "linear_concat_rows requires at least one member".into(),
+            ));
+        }
+        if in_features == 0 {
+            return Err(Error::Config(
+                "linear_concat_rows requires in_features > 0".into(),
+            ));
+        }
+        if members.len() == 1 {
+            return self.linear(members[0].0, in_features, members[0].1);
+        }
+
+        let mut seen_keys = std::collections::BTreeSet::new();
+        let mut total_out = 0usize;
+        for &(name, out_f) in members {
+            if out_f == 0 {
+                return Err(Error::Config(format!(
+                    "linear_concat_rows member {name:?} requires out_features > 0"
+                )));
+            }
+            let weight_key = format!("{}.weight", self.full_key(name));
+            if !seen_keys.insert(weight_key.clone()) {
+                return Err(Error::Config(format!(
+                    "linear_concat_rows duplicate member weight key {weight_key:?}"
+                )));
+            }
+            total_out = total_out.checked_add(out_f).ok_or_else(|| {
+                Error::Config("linear_concat_rows total out_features overflow".into())
+            })?;
+        }
+
+        let mut member_specs = Vec::with_capacity(members.len());
+        let mut member_keys = Vec::with_capacity(members.len());
+        let mut member_names = Vec::with_capacity(members.len());
+        let mut row_offset = 0usize;
+        for &(name, out_f) in members {
+            let module_path = self.full_key(name);
+            let lora_target = canonicalize_module_key(&module_path);
+            let weight_key = format!("{module_path}.weight");
+            let wt = self.register_tensor(
+                weight_key.clone(),
+                DimVec::from_slice(&[out_f, in_features])?,
+                DType::Bf16,
+                true,
+                false,
+                Some(lora_target.clone()),
+            )?;
+            member_keys.push(weight_key);
+            member_names.push(name);
+            member_specs.push(ConcatMemberSpec {
+                lora_target,
+                weight: wt,
+                row_offset,
+                out_features: out_f,
+            });
+            row_offset += out_f;
+        }
+
+        let first_lane = member_specs[0].weight.lane;
+        let same_lane = member_specs.iter().all(|m| m.weight.lane == first_lane);
+        let mut is_packed = false;
+
+        if same_lane && is_row_concatenable_lane(first_lane) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let gid = st.next_concat_group_id;
+            st.next_concat_group_id = st.next_concat_group_id.wrapping_add(1).max(1);
+            if let Some(ref mut grp) = st.active_group {
+                let n_mem = member_specs.len();
+                let start = grp.entries.len().saturating_sub(n_mem);
+                if grp.entries.len() - start == n_mem
+                    && grp.entries[start..]
+                        .iter()
+                        .zip(member_keys.iter())
+                        .all(|(e, k)| &e.key == k)
+                {
+                    for entry in &mut grp.entries[start..] {
+                        entry.concat_group = Some(gid);
+                    }
+                    is_packed = true;
+                }
+            }
+        }
+
+        let fused_shape = DimVec::from_slice(&[total_out, in_features])?;
+        let fused_logical_bytes = fused_shape.byte_len(DType::Bf16)?;
+        let fused_key = concat_weight_key(&member_keys);
+        let joined = member_names.join("+");
+        let fused_lora_target = canonicalize_module_key(&self.full_key(&joined));
+        let first_wt = &member_specs[0].weight;
+        let group_name = first_wt.group.clone();
+        let sub_phase = first_wt.sub_phase.clone();
+        let synthetic_seed = first_wt.synthetic_seed;
+
+        let slice = WeightSlice {
+            group: group_name.clone(),
+            key: fused_key.clone(),
+            byte_offset: 0,
+            byte_len: fused_logical_bytes,
+        };
+        let tensor = Tensor::from_weight(slice, fused_shape, DType::Bf16)?;
+        let fused_wt = WeightTensor {
+            key: fused_key,
+            group: group_name,
+            sub_phase,
+            shape: fused_shape,
+            dtype: DType::Bf16,
+            quantizable: true,
+            lane: if is_packed { first_lane } else { QuantLane::Bf16 },
+            tensor,
+            host_data: None,
+            synthetic_seed,
+            concat_info: Some(Arc::new(ConcatWeightInfo {
+                is_packed,
+                members: member_specs,
+            })),
+        };
+
+        Ok(LinearWeights {
+            weight: fused_wt,
+            bias: None,
+            in_features,
+            out_features: total_out,
+            quantizable: true,
+            lora_target: fused_lora_target,
+        })
     }
 
     /// Declare a quantizable linear projection with bias (`weight` + `bias`).
@@ -2238,128 +2430,165 @@ impl WeightLoader {
         };
         let mut bound = std::collections::HashMap::with_capacity(entries.len());
 
-        for entry in entries {
-            let expected_bytes = usize::try_from(entry.logical_bytes).map_err(|_| {
-                Error::Weights(format!(
-                    "weight {:?} byte length {} exceeds usize",
-                    entry.key, entry.logical_bytes
-                ))
-            })?;
+        let load_metal_entry =
+            |entry: &ActiveWeightEntry| -> Result<(Vec<u8>, Option<varena::chunk_slab::ChunkSha256>, usize)> {
+                let expected_bytes = usize::try_from(entry.logical_bytes).map_err(|_| {
+                    Error::Weights(format!(
+                        "weight {:?} byte length {} exceeds usize",
+                        entry.key, entry.logical_bytes
+                    ))
+                })?;
 
-            let (bytes, chunk_sha) = match &mode_snapshot {
-                LoaderMode::Checkpoint {
-                    spec,
-                    live_checkpoint: Some(ck),
-                    ..
-                } => {
-                    let comp = ck.header().component(&spec.component).ok_or_else(|| {
-                        Error::Weights(format!(
-                            "checkpoint missing component {:?}",
-                            spec.component
-                        ))
-                    })?;
-                    let t_hdr = crate::weights::resolve_component_tensor(comp, &entry.key)
-                        .ok_or_else(|| {
+                let (bytes, chunk_sha) = match &mode_snapshot {
+                    LoaderMode::Checkpoint {
+                        spec,
+                        live_checkpoint: Some(ck),
+                        ..
+                    } => {
+                        let comp = ck.header().component(&spec.component).ok_or_else(|| {
                             Error::Weights(format!(
-                                "Metal weight {:?} missing from component {:?}",
-                                entry.key, spec.component
+                                "checkpoint missing component {:?}",
+                                spec.component
                             ))
                         })?;
-                    let loc_sha = match &t_hdr.body {
-                        Body::Data(loc) => {
-                            let chunk_hdr = ck.header().chunks.get(loc.chunk as usize);
-                            chunk_hdr.and_then(|c| {
-                                if loc.offset == 0 && loc.length == c.length {
-                                    varena::chunk_slab::parse_chunk_sha256(&c.sha256)
-                                } else {
-                                    None
-                                }
-                            })
+                        let t_hdr = crate::weights::resolve_component_tensor(comp, &entry.key)
+                            .ok_or_else(|| {
+                                Error::Weights(format!(
+                                    "Metal weight {:?} missing from component {:?}",
+                                    entry.key, spec.component
+                                ))
+                            })?;
+                        let loc_sha = match &t_hdr.body {
+                            Body::Data(loc) => {
+                                let chunk_hdr = ck.header().chunks.get(loc.chunk as usize);
+                                chunk_hdr.and_then(|c| {
+                                    if loc.offset == 0 && loc.length == c.length {
+                                        varena::chunk_slab::parse_chunk_sha256(&c.sha256)
+                                    } else {
+                                        None
+                                    }
+                                })
+                            }
+                            Body::Encoded { .. } => {
+                                return Err(Error::Unsupported(format!(
+                                    "Metal Phase 1A does not yet decode quantized encoded weight {:?} (use BF16/FP16/FP32 checkpoint)",
+                                    entry.key
+                                )));
+                            }
+                        };
+                        let src_dtype_name = t_hdr.dtype.name();
+                        validate_checkpoint_tensor_numel(
+                            &entry.key,
+                            &t_hdr.shape,
+                            &entry.shape,
+                            src_dtype_name,
+                            entry.dtype,
+                        )?;
+                        let raw = ck.read(&spec.component, &t_hdr.key)?;
+                        let src_dtype = match src_dtype_name {
+                            "BF16" => DType::Bf16,
+                            "F16" => DType::Fp16,
+                            "F32" => DType::F32,
+                            other => {
+                                return Err(Error::Unsupported(format!(
+                                    "Metal weight {:?} unsupported source dtype {other}",
+                                    entry.key
+                                )));
+                            }
+                        };
+                        let converted = if src_dtype == entry.dtype {
+                            raw
+                        } else {
+                            let f32s = crate::v1::engine::decode_bytes_to_f32(&raw, src_dtype)?;
+                            crate::v1::engine::encode_f32_to_bytes(&f32s, entry.dtype)?
+                        };
+                        let sha = if src_dtype == entry.dtype {
+                            loc_sha
+                        } else {
+                            None
+                        };
+                        (converted, sha)
+                    }
+                    LoaderMode::HostMap { tensors, seed, .. } => {
+                        if let Some(buf) = tensors.get(&entry.key) {
+                            (buf.as_ref().clone(), None)
+                        } else {
+                            let numel = entry.shape.numel()?;
+                            let vals = crate::v1::engine::synthesize_weight_f32(
+                                &entry.key,
+                                seed.unwrap_or(0x57A5_5E11),
+                                numel,
+                                entry.shape.as_slice(),
+                            );
+                            (crate::v1::engine::encode_f32_to_bytes(&vals, entry.dtype)?, None)
                         }
-                        Body::Encoded { .. } => {
-                            return Err(Error::Unsupported(format!(
-                                "Metal Phase 1A does not yet decode quantized encoded weight {:?} (use BF16/FP16/FP32 checkpoint)",
-                                entry.key
-                            )));
-                        }
-                    };
-                    let src_dtype_name = t_hdr.dtype.name();
-                    validate_checkpoint_tensor_numel(
-                        &entry.key,
-                        &t_hdr.shape,
-                        &entry.shape,
-                        src_dtype_name,
-                        entry.dtype,
-                    )?;
-                    let raw = ck.read(&spec.component, &t_hdr.key)?;
-                    let src_dtype = match src_dtype_name {
-                        "BF16" => DType::Bf16,
-                        "F16" => DType::Fp16,
-                        "F32" => DType::F32,
-                        other => {
-                            return Err(Error::Unsupported(format!(
-                                "Metal weight {:?} unsupported source dtype {other}",
-                                entry.key
-                            )));
-                        }
-                    };
-                    let converted = if src_dtype == entry.dtype {
-                        raw
-                    } else {
-                        let f32s = crate::v1::engine::decode_bytes_to_f32(&raw, src_dtype)?;
-                        crate::v1::engine::encode_f32_to_bytes(&f32s, entry.dtype)?
-                    };
-                    let sha = if src_dtype == entry.dtype {
-                        loc_sha
-                    } else {
-                        None
-                    };
-                    (converted, sha)
-                }
-                LoaderMode::HostMap { tensors, seed, .. } => {
-                    if let Some(buf) = tensors.get(&entry.key) {
-                        (buf.as_ref().clone(), None)
-                    } else {
+                    }
+                    LoaderMode::Synthetic { seed, .. } => {
                         let numel = entry.shape.numel()?;
                         let vals = crate::v1::engine::synthesize_weight_f32(
                             &entry.key,
-                            seed.unwrap_or(0x57A5_5E11),
+                            *seed,
                             numel,
                             entry.shape.as_slice(),
                         );
                         (crate::v1::engine::encode_f32_to_bytes(&vals, entry.dtype)?, None)
                     }
+                    _ => {
+                        let numel = entry.shape.numel()?;
+                        let vals = crate::v1::engine::synthesize_weight_f32(
+                            &entry.key,
+                            0,
+                            numel,
+                            entry.shape.as_slice(),
+                        );
+                        (crate::v1::engine::encode_f32_to_bytes(&vals, entry.dtype)?, None)
+                    }
+                };
+
+                if bytes.len() != expected_bytes {
+                    return Err(Error::Weights(format!(
+                        "Metal weight {:?} byte length {} != expected {expected_bytes}",
+                        entry.key,
+                        bytes.len()
+                    )));
                 }
-                LoaderMode::Synthetic { seed, .. } => {
-                    let numel = entry.shape.numel()?;
-                    let vals = crate::v1::engine::synthesize_weight_f32(
-                        &entry.key,
-                        *seed,
-                        numel,
-                        entry.shape.as_slice(),
-                    );
-                    (crate::v1::engine::encode_f32_to_bytes(&vals, entry.dtype)?, None)
-                }
-                _ => {
-                    let numel = entry.shape.numel()?;
-                    let vals = crate::v1::engine::synthesize_weight_f32(
-                        &entry.key,
-                        0,
-                        numel,
-                        entry.shape.as_slice(),
-                    );
-                    (crate::v1::engine::encode_f32_to_bytes(&vals, entry.dtype)?, None)
-                }
+                Ok((bytes, chunk_sha, expected_bytes))
             };
 
-            if bytes.len() != expected_bytes {
-                return Err(Error::Weights(format!(
-                    "Metal weight {:?} byte length {} != expected {expected_bytes}",
-                    entry.key,
-                    bytes.len()
-                )));
+        let mut i = 0usize;
+        while i < entries.len() {
+            if let Some(gid) = entries[i].concat_group {
+                let mut j = i + 1;
+                while j < entries.len() && entries[j].concat_group == Some(gid) {
+                    j += 1;
+                }
+                if j - i >= 2 {
+                    let group = &entries[i..j];
+                    let mut member_keys = Vec::with_capacity(group.len());
+                    let mut spans = Vec::with_capacity(group.len());
+                    let mut combined = Vec::new();
+                    for entry in group {
+                        let (bytes, _sha, expected_bytes) = load_metal_entry(entry)?;
+                        let off = combined.len();
+                        combined.extend_from_slice(&bytes);
+                        member_keys.push(entry.key.clone());
+                        spans.push((entry.key.clone(), off, expected_bytes));
+                    }
+                    let handle = metal
+                        .pool()
+                        .alloc_with_bytes(&combined)
+                        .map_err(map_metal_err)?;
+                    for (key, off, len) in spans {
+                        bound.insert(key, (Arc::clone(&handle), off, len));
+                    }
+                    bound.insert(concat_weight_key(&member_keys), (handle, 0usize, combined.len()));
+                    i = j;
+                    continue;
+                }
             }
 
+            let entry = &entries[i];
+            let (bytes, chunk_sha, expected_bytes) = load_metal_entry(entry)?;
             let handle = if let Some(sha) = chunk_sha {
                 metal
                     .pool()
@@ -2373,6 +2602,7 @@ impl WeightLoader {
                     .map_err(map_metal_err)?
             };
             bound.insert(entry.key.clone(), (handle, 0usize, expected_bytes));
+            i += 1;
         }
 
         metal.register_weight_group(manifest.name.clone(), bound);
@@ -2416,6 +2646,552 @@ fn validate_checkpoint_tensor_numel(
 }
 
 #[cfg(feature = "cuda")]
+fn try_pack_cuda_concat_group(
+    group: &[ActiveWeightEntry],
+    mode: &LoaderMode,
+    cursor: &mut u64,
+    raw_stored_bytes: &mut u64,
+    logical_bytes: &mut u64,
+    dominant_lane: &mut QuantLane,
+    tensors: &mut Vec<BoundTensor>,
+) -> Result<bool> {
+    if group.len() < 2 {
+        return Ok(false);
+    }
+    let lane = group[0].lane;
+    if !is_row_concatenable_lane(lane) {
+        return Ok(false);
+    }
+    if group[0].shape.len() != 2 {
+        return Ok(false);
+    }
+    let dtype = group[0].dtype;
+    let in_dim = group[0].shape[1] as u64;
+    if !group.iter().all(|e| {
+        e.lane == lane && e.dtype == dtype && e.shape.len() == 2 && e.shape[1] as u64 == in_dim
+    }) {
+        return Ok(false);
+    }
+
+    match lane {
+        QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise => {
+            let mut templates: Vec<(BoundPart, BoundPart)> = Vec::with_capacity(group.len());
+            for e in group {
+                let out_dim = e.shape[0] as u64;
+                let expected_w_len = out_dim * in_dim;
+                let expected_s_len = out_dim * 4;
+                if let LoaderMode::Checkpoint {
+                    spec,
+                    live_checkpoint: Some(ck),
+                    ..
+                } = mode
+                    && let Some(comp) = ck.header().component(&spec.component)
+                    && let Some(t_hdr) = crate::weights::resolve_component_tensor(comp, &e.key)
+                {
+                    let Body::Encoded {
+                        parts: enc_parts, ..
+                    } = &t_hdr.body
+                    else {
+                        return Ok(false);
+                    };
+                    if enc_parts.len() != 2 {
+                        return Ok(false);
+                    }
+                    let Some(w_p) = enc_parts.iter().find(|p| p.role == "weight") else {
+                        return Ok(false);
+                    };
+                    let Some(s_p) = enc_parts.iter().find(|p| p.role == "scale") else {
+                        return Ok(false);
+                    };
+                    if w_p.length != expected_w_len || s_p.length != expected_s_len {
+                        return Ok(false);
+                    }
+                    templates.push((
+                        BoundPart {
+                            role: w_p.role.clone(),
+                            dtype: w_p.dtype.name().to_owned(),
+                            shape: w_p.shape.clone(),
+                            region_offset: 0,
+                            length: w_p.length,
+                            chunk: w_p.chunk,
+                            chunk_offset: w_p.offset,
+                        },
+                        BoundPart {
+                            role: s_p.role.clone(),
+                            dtype: s_p.dtype.name().to_owned(),
+                            shape: s_p.shape.clone(),
+                            region_offset: 0,
+                            length: s_p.length,
+                            chunk: s_p.chunk,
+                            chunk_offset: s_p.offset,
+                        },
+                    ));
+                } else {
+                    templates.push((
+                        BoundPart {
+                            role: "weight".into(),
+                            dtype: if lane == QuantLane::Fp8Rowwise {
+                                "fp8_e4m3".into()
+                            } else {
+                                "i8".into()
+                            },
+                            shape: e.shape.to_u64_vec(),
+                            region_offset: 0,
+                            length: expected_w_len,
+                            chunk: 0,
+                            chunk_offset: 0,
+                        },
+                        BoundPart {
+                            role: "scale".into(),
+                            dtype: "f32".into(),
+                            shape: vec![out_dim],
+                            region_offset: 0,
+                            length: expected_s_len,
+                            chunk: 0,
+                            chunk_offset: 0,
+                        },
+                    ));
+                }
+            }
+
+            let base_w = align_up_256(*cursor);
+            let mut w_cursor = base_w;
+            for (w_part, _) in &mut templates {
+                w_part.region_offset = w_cursor;
+                w_cursor += w_part.length;
+            }
+            let base_s = align_up_256(w_cursor);
+            let mut s_cursor = base_s;
+            for (_, s_part) in &mut templates {
+                s_part.region_offset = s_cursor;
+                s_cursor += s_part.length;
+            }
+            *cursor = s_cursor;
+            *dominant_lane = lane;
+
+            for (e, (w_part, s_part)) in group.iter().zip(templates) {
+                let t_stored = w_part.length + s_part.length;
+                *raw_stored_bytes += t_stored;
+                *logical_bytes += e.logical_bytes;
+                tensors.push(BoundTensor {
+                    key: e.key.clone(),
+                    logical_dtype: e.dtype.to_string(),
+                    logical_shape: e.shape.to_u64_vec(),
+                    lane: e.lane,
+                    stored_bytes: t_stored,
+                    logical_bytes: e.logical_bytes,
+                    parts: vec![w_part, s_part],
+                });
+            }
+            Ok(true)
+        }
+        QuantLane::Bf16 | QuantLane::Fp16 => {
+            let mut templates: Vec<BoundPart> = Vec::with_capacity(group.len());
+            for e in group {
+                let shape_u64 = e.shape.to_u64_vec();
+                if let LoaderMode::Checkpoint {
+                    spec,
+                    live_checkpoint: Some(ck),
+                    ..
+                } = mode
+                    && let Some(comp) = ck.header().component(&spec.component)
+                    && let Some(t_hdr) = crate::weights::resolve_component_tensor(comp, &e.key)
+                {
+                    match &t_hdr.body {
+                        Body::Data(loc) => {
+                            let src_dtype = t_hdr.dtype.name();
+                            validate_checkpoint_tensor_numel(
+                                &e.key,
+                                &t_hdr.shape,
+                                &e.shape,
+                                src_dtype,
+                                e.dtype,
+                            )?;
+                            let needs_conv_perm = crate::weights::is_channels_last_conv_perm(
+                                &t_hdr.shape,
+                                &shape_u64,
+                            );
+                            let (role, stored_dtype, len) = if e.dtype == DType::Bf16
+                                && (!src_dtype.eq_ignore_ascii_case("BF16") || needs_conv_perm)
+                            {
+                                ("convert_bf16".to_owned(), "bf16".to_owned(), e.logical_bytes)
+                            } else if e.dtype == DType::F32
+                                && (!src_dtype.eq_ignore_ascii_case("F32") || needs_conv_perm)
+                            {
+                                ("convert_f32".to_owned(), "f32".to_owned(), e.logical_bytes)
+                            } else {
+                                if loc.length != e.logical_bytes {
+                                    return Err(Error::Weights(format!(
+                                        "tensor {:?}: checkpoint plain dtype {src_dtype} byte length {} != expected {} B for {:?} ({})",
+                                        e.key,
+                                        loc.length,
+                                        e.logical_bytes,
+                                        e.shape.as_slice(),
+                                        e.dtype
+                                    )));
+                                }
+                                (String::new(), src_dtype.to_owned(), loc.length)
+                            };
+                            templates.push(BoundPart {
+                                role,
+                                dtype: stored_dtype,
+                                shape: shape_u64,
+                                region_offset: 0,
+                                length: len,
+                                chunk: loc.chunk,
+                                chunk_offset: loc.offset,
+                            });
+                        }
+                        Body::Encoded { .. } if e.lane == QuantLane::Bf16 => {
+                            validate_checkpoint_tensor_numel(
+                                &e.key,
+                                &t_hdr.shape,
+                                &e.shape,
+                                t_hdr.dtype.name(),
+                                e.dtype,
+                            )?;
+                            let (role, stored_dtype) = if e.dtype == DType::F32 {
+                                ("convert_f32".to_owned(), "f32".to_owned())
+                            } else {
+                                ("decoded_bf16".to_owned(), "bf16".to_owned())
+                            };
+                            templates.push(BoundPart {
+                                role,
+                                dtype: stored_dtype,
+                                shape: shape_u64,
+                                region_offset: 0,
+                                length: e.logical_bytes,
+                                chunk: 0,
+                                chunk_offset: 0,
+                            });
+                        }
+                        _ => return Ok(false),
+                    }
+                } else {
+                    templates.push(BoundPart {
+                        role: String::new(),
+                        dtype: e.dtype.to_string(),
+                        shape: shape_u64,
+                        region_offset: 0,
+                        length: e.logical_bytes,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    });
+                }
+            }
+
+            let base_w = align_up_256(*cursor);
+            let mut w_cursor = base_w;
+            for part in &mut templates {
+                part.region_offset = w_cursor;
+                w_cursor += part.length;
+            }
+            *cursor = w_cursor;
+            if lane != QuantLane::Bf16 {
+                *dominant_lane = lane;
+            }
+
+            for (e, part) in group.iter().zip(templates) {
+                let t_stored = part.length;
+                *raw_stored_bytes += t_stored;
+                *logical_bytes += e.logical_bytes;
+                tensors.push(BoundTensor {
+                    key: e.key.clone(),
+                    logical_dtype: e.dtype.to_string(),
+                    logical_shape: e.shape.to_u64_vec(),
+                    lane: e.lane,
+                    stored_bytes: t_stored,
+                    logical_bytes: e.logical_bytes,
+                    parts: vec![part],
+                });
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn pack_cuda_single_entry(
+    e: &ActiveWeightEntry,
+    mode: &LoaderMode,
+    cursor: &mut u64,
+    raw_stored_bytes: &mut u64,
+    logical_bytes: &mut u64,
+    dominant_lane: &mut QuantLane,
+    tensors: &mut Vec<BoundTensor>,
+) -> Result<()> {
+    if e.lane != QuantLane::Bf16 {
+        *dominant_lane = e.lane;
+    }
+    let shape_u64 = e.shape.to_u64_vec();
+    let dtype_str = e.dtype.to_string();
+    let mut parts = Vec::new();
+    let mut t_stored = 0u64;
+
+    if let LoaderMode::Checkpoint {
+        spec,
+        live_checkpoint: Some(ck),
+        ..
+    } = mode
+        && let Some(comp) = ck.header().component(&spec.component)
+        && let Some(t_hdr) = crate::weights::resolve_component_tensor(comp, &e.key)
+    {
+        match &t_hdr.body {
+            Body::Data(loc) => {
+                let off = align_up_256(*cursor);
+                let src_dtype = t_hdr.dtype.name();
+                validate_checkpoint_tensor_numel(
+                    &e.key,
+                    &t_hdr.shape,
+                    &e.shape,
+                    src_dtype,
+                    e.dtype,
+                )?;
+                let needs_conv_perm =
+                    crate::weights::is_channels_last_conv_perm(&t_hdr.shape, &shape_u64);
+                let (role, stored_dtype, len) = if e.dtype == DType::Bf16
+                    && (!src_dtype.eq_ignore_ascii_case("BF16") || needs_conv_perm)
+                {
+                    ("convert_bf16".to_owned(), "bf16".to_owned(), e.logical_bytes)
+                } else if e.dtype == DType::F32
+                    && (!src_dtype.eq_ignore_ascii_case("F32") || needs_conv_perm)
+                {
+                    ("convert_f32".to_owned(), "f32".to_owned(), e.logical_bytes)
+                } else {
+                    if loc.length != e.logical_bytes {
+                        return Err(Error::Weights(format!(
+                            "tensor {:?}: checkpoint plain dtype {src_dtype} byte length {} != expected {} B for {:?} ({})",
+                            e.key,
+                            loc.length,
+                            e.logical_bytes,
+                            e.shape.as_slice(),
+                            e.dtype
+                        )));
+                    }
+                    (String::new(), src_dtype.to_owned(), loc.length)
+                };
+                parts.push(BoundPart {
+                    role,
+                    dtype: stored_dtype,
+                    shape: shape_u64.clone(),
+                    region_offset: off,
+                    length: len,
+                    chunk: loc.chunk,
+                    chunk_offset: loc.offset,
+                });
+                *cursor = off + len;
+                t_stored = len;
+            }
+            Body::Encoded { parts: enc_parts, .. } => {
+                if e.lane == QuantLane::Bf16 {
+                    validate_checkpoint_tensor_numel(
+                        &e.key,
+                        &t_hdr.shape,
+                        &e.shape,
+                        t_hdr.dtype.name(),
+                        e.dtype,
+                    )?;
+                    let off = align_up_256(*cursor);
+                    let (role, stored_dtype) = if e.dtype == DType::F32 {
+                        ("convert_f32".to_owned(), "f32".to_owned())
+                    } else {
+                        ("decoded_bf16".to_owned(), "bf16".to_owned())
+                    };
+                    parts.push(BoundPart {
+                        role,
+                        dtype: stored_dtype,
+                        shape: shape_u64.clone(),
+                        region_offset: off,
+                        length: e.logical_bytes,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    });
+                    *cursor = off + e.logical_bytes;
+                    t_stored = e.logical_bytes;
+                } else {
+                    for p in enc_parts {
+                        let off = align_up_256(*cursor);
+                        parts.push(BoundPart {
+                            role: p.role.clone(),
+                            dtype: p.dtype.name().to_owned(),
+                            shape: p.shape.clone(),
+                            region_offset: off,
+                            length: p.length,
+                            chunk: p.chunk,
+                            chunk_offset: p.offset,
+                        });
+                        *cursor = off + p.length;
+                        t_stored += p.length;
+                    }
+                }
+            }
+        }
+    }
+
+    if parts.is_empty() {
+        match e.lane {
+            QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise if e.shape.len() == 2 => {
+                let out_dim = e.shape[0] as u64;
+                let in_dim = e.shape[1] as u64;
+                let w_len = out_dim * in_dim;
+                let w_off = align_up_256(*cursor);
+                parts.push(BoundPart {
+                    role: "weight".into(),
+                    dtype: if e.lane == QuantLane::Fp8Rowwise {
+                        "fp8_e4m3".into()
+                    } else {
+                        "i8".into()
+                    },
+                    shape: shape_u64.clone(),
+                    region_offset: w_off,
+                    length: w_len,
+                    chunk: 0,
+                    chunk_offset: 0,
+                });
+                *cursor = w_off + w_len;
+                let s_len = out_dim * 4;
+                let s_off = align_up_256(*cursor);
+                parts.push(BoundPart {
+                    role: "scale".into(),
+                    dtype: "f32".into(),
+                    shape: vec![out_dim],
+                    region_offset: s_off,
+                    length: s_len,
+                    chunk: 0,
+                    chunk_offset: 0,
+                });
+                *cursor = s_off + s_len;
+                t_stored = w_len + s_len;
+            }
+            QuantLane::W4A8ConvRot if e.shape.len() == 2 => {
+                let out_dim = e.shape[0] as u64;
+                let in_dim = e.shape[1] as u64;
+                if !in_dim.is_multiple_of(16) {
+                    return Err(Error::Weights(format!(
+                        "W4A8ConvRot weight {:?} requires in_dim ({in_dim}) divisible by 16 (got shape {:?})",
+                        e.key,
+                        e.shape.as_slice()
+                    )));
+                }
+                let w_len = out_dim * (in_dim / 2);
+                let w_off = align_up_256(*cursor);
+                parts.push(BoundPart {
+                    role: "weight".into(),
+                    dtype: "u8".into(),
+                    shape: vec![out_dim, in_dim / 2],
+                    region_offset: w_off,
+                    length: w_len,
+                    chunk: 0,
+                    chunk_offset: 0,
+                });
+                *cursor = w_off + w_len;
+                let gs_len = out_dim * (in_dim / 16);
+                let gs_off = align_up_256(*cursor);
+                parts.push(BoundPart {
+                    role: "group_scale".into(),
+                    dtype: "fp8_e4m3".into(),
+                    shape: vec![out_dim, in_dim / 16],
+                    region_offset: gs_off,
+                    length: gs_len,
+                    chunk: 0,
+                    chunk_offset: 0,
+                });
+                *cursor = gs_off + gs_len;
+                let s_len = out_dim * 4;
+                let s_off = align_up_256(*cursor);
+                parts.push(BoundPart {
+                    role: "scale".into(),
+                    dtype: "f32".into(),
+                    shape: vec![out_dim],
+                    region_offset: s_off,
+                    length: s_len,
+                    chunk: 0,
+                    chunk_offset: 0,
+                });
+                *cursor = s_off + s_len;
+                t_stored = w_len + gs_len + s_len;
+            }
+            QuantLane::Nvfp4 if e.shape.len() == 2 => {
+                let out_dim = e.shape[0] as u64;
+                let in_dim = e.shape[1] as u64;
+                if !in_dim.is_multiple_of(16) {
+                    return Err(Error::Weights(format!(
+                        "Nvfp4 weight {:?} requires in_dim ({in_dim}) divisible by 16 (got shape {:?})",
+                        e.key,
+                        e.shape.as_slice()
+                    )));
+                }
+                let w_len = out_dim * (in_dim / 2);
+                let w_off = align_up_256(*cursor);
+                parts.push(BoundPart {
+                    role: "weight".into(),
+                    dtype: "u8".into(),
+                    shape: vec![out_dim, in_dim / 2],
+                    region_offset: w_off,
+                    length: w_len,
+                    chunk: 0,
+                    chunk_offset: 0,
+                });
+                *cursor = w_off + w_len;
+                let s_len = out_dim * (in_dim / 16);
+                let s_off = align_up_256(*cursor);
+                parts.push(BoundPart {
+                    role: "scale".into(),
+                    dtype: "fp8_e4m3".into(),
+                    shape: vec![out_dim, in_dim / 16],
+                    region_offset: s_off,
+                    length: s_len,
+                    chunk: 0,
+                    chunk_offset: 0,
+                });
+                *cursor = s_off + s_len;
+                let s2_len = 4;
+                let s2_off = align_up_256(*cursor);
+                parts.push(BoundPart {
+                    role: "scale_2".into(),
+                    dtype: "f32".into(),
+                    shape: vec![1],
+                    region_offset: s2_off,
+                    length: s2_len,
+                    chunk: 0,
+                    chunk_offset: 0,
+                });
+                *cursor = s2_off + s2_len;
+                t_stored = w_len + s_len + s2_len;
+            }
+            _ => {
+                let off = align_up_256(*cursor);
+                parts.push(BoundPart {
+                    role: String::new(),
+                    dtype: dtype_str.clone(),
+                    shape: shape_u64.clone(),
+                    region_offset: off,
+                    length: e.logical_bytes,
+                    chunk: 0,
+                    chunk_offset: 0,
+                });
+                *cursor = off + e.logical_bytes;
+                t_stored = e.logical_bytes;
+            }
+        }
+    }
+
+    *raw_stored_bytes += t_stored;
+    *logical_bytes += e.logical_bytes;
+    tensors.push(BoundTensor {
+        key: e.key.clone(),
+        logical_dtype: dtype_str,
+        logical_shape: shape_u64,
+        lane: e.lane,
+        stored_bytes: t_stored,
+        logical_bytes: e.logical_bytes,
+        parts,
+    });
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
 fn build_cuda_region_layout(
     manifest: &BlockGroupManifest,
     entries: &[ActiveWeightEntry],
@@ -2427,274 +3203,53 @@ fn build_cuda_region_layout(
     let mut logical_bytes = 0u64;
     let mut dominant_lane = QuantLane::Bf16;
 
-    for e in entries {
-        if e.lane != QuantLane::Bf16 {
-            dominant_lane = e.lane;
-        }
-        let shape_u64 = e.shape.to_u64_vec();
-        let dtype_str = e.dtype.to_string();
-        let mut parts = Vec::new();
-        let mut t_stored = 0u64;
-
-        if let LoaderMode::Checkpoint {
-            spec,
-            live_checkpoint: Some(ck),
-            ..
-        } = mode
-            && let Some(comp) = ck.header().component(&spec.component)
-            && let Some(t_hdr) = crate::weights::resolve_component_tensor(comp, &e.key)
-        {
-            match &t_hdr.body {
-                Body::Data(loc) => {
-                    let off = align_up_256(cursor);
-                    let src_dtype = t_hdr.dtype.name();
-                    validate_checkpoint_tensor_numel(
-                        &e.key,
-                        &t_hdr.shape,
-                        &e.shape,
-                        src_dtype,
-                        e.dtype,
+    let mut idx = 0usize;
+    while idx < entries.len() {
+        if let Some(gid) = entries[idx].concat_group {
+            let mut end = idx + 1;
+            while end < entries.len() && entries[end].concat_group == Some(gid) {
+                end += 1;
+            }
+            if end - idx >= 2 {
+                if try_pack_cuda_concat_group(
+                    &entries[idx..end],
+                    mode,
+                    &mut cursor,
+                    &mut raw_stored_bytes,
+                    &mut logical_bytes,
+                    &mut dominant_lane,
+                    &mut tensors,
+                )? {
+                    idx = end;
+                    continue;
+                }
+                // Fallback must pack ALL members of the rejected concat group individually with
+                // full 256B alignment (never re-trying a partial suffix `[idx+1..end]`).
+                for e in &entries[idx..end] {
+                    pack_cuda_single_entry(
+                        e,
+                        mode,
+                        &mut cursor,
+                        &mut raw_stored_bytes,
+                        &mut logical_bytes,
+                        &mut dominant_lane,
+                        &mut tensors,
                     )?;
-                    let needs_conv_perm =
-                        crate::weights::is_channels_last_conv_perm(&t_hdr.shape, &shape_u64);
-                    let (role, stored_dtype, len) = if e.dtype == DType::Bf16
-                        && (!src_dtype.eq_ignore_ascii_case("BF16") || needs_conv_perm)
-                    {
-                        ("convert_bf16".to_owned(), "bf16".to_owned(), e.logical_bytes)
-                    } else if e.dtype == DType::F32
-                        && (!src_dtype.eq_ignore_ascii_case("F32") || needs_conv_perm)
-                    {
-                        ("convert_f32".to_owned(), "f32".to_owned(), e.logical_bytes)
-                    } else {
-                        if loc.length != e.logical_bytes {
-                            return Err(Error::Weights(format!(
-                                "tensor {:?}: checkpoint plain dtype {src_dtype} byte length {} != expected {} B for {:?} ({})",
-                                e.key,
-                                loc.length,
-                                e.logical_bytes,
-                                e.shape.as_slice(),
-                                e.dtype
-                            )));
-                        }
-                        (String::new(), src_dtype.to_owned(), loc.length)
-                    };
-                    parts.push(BoundPart {
-                        role,
-                        dtype: stored_dtype,
-                        shape: shape_u64.clone(),
-                        region_offset: off,
-                        length: len,
-                        chunk: loc.chunk,
-                        chunk_offset: loc.offset,
-                    });
-                    cursor = off + len;
-                    t_stored = len;
                 }
-                Body::Encoded { parts: enc_parts, .. } => {
-                    if e.lane == QuantLane::Bf16 {
-                        validate_checkpoint_tensor_numel(
-                            &e.key,
-                            &t_hdr.shape,
-                            &e.shape,
-                            t_hdr.dtype.name(),
-                            e.dtype,
-                        )?;
-                        let off = align_up_256(cursor);
-                        let (role, stored_dtype) = if e.dtype == DType::F32 {
-                            ("convert_f32".to_owned(), "f32".to_owned())
-                        } else {
-                            ("decoded_bf16".to_owned(), "bf16".to_owned())
-                        };
-                        parts.push(BoundPart {
-                            role,
-                            dtype: stored_dtype,
-                            shape: shape_u64.clone(),
-                            region_offset: off,
-                            length: e.logical_bytes,
-                            chunk: 0,
-                            chunk_offset: 0,
-                        });
-                        cursor = off + e.logical_bytes;
-                        t_stored = e.logical_bytes;
-                    } else {
-                        for p in enc_parts {
-                            let off = align_up_256(cursor);
-                            parts.push(BoundPart {
-                                role: p.role.clone(),
-                                dtype: p.dtype.name().to_owned(),
-                                shape: p.shape.clone(),
-                                region_offset: off,
-                                length: p.length,
-                                chunk: p.chunk,
-                                chunk_offset: p.offset,
-                            });
-                            cursor = off + p.length;
-                            t_stored += p.length;
-                        }
-                    }
-                }
+                idx = end;
+                continue;
             }
         }
-
-        if parts.is_empty() {
-            match e.lane {
-                QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise if e.shape.len() == 2 => {
-                    let out_dim = e.shape[0] as u64;
-                    let in_dim = e.shape[1] as u64;
-                    let w_len = out_dim * in_dim;
-                    let w_off = align_up_256(cursor);
-                    parts.push(BoundPart {
-                        role: "weight".into(),
-                        dtype: if e.lane == QuantLane::Fp8Rowwise {
-                            "fp8_e4m3".into()
-                        } else {
-                            "i8".into()
-                        },
-                        shape: shape_u64.clone(),
-                        region_offset: w_off,
-                        length: w_len,
-                        chunk: 0,
-                        chunk_offset: 0,
-                    });
-                    cursor = w_off + w_len;
-                    let s_len = out_dim * 4;
-                    let s_off = align_up_256(cursor);
-                    parts.push(BoundPart {
-                        role: "scale".into(),
-                        dtype: "f32".into(),
-                        shape: vec![out_dim],
-                        region_offset: s_off,
-                        length: s_len,
-                        chunk: 0,
-                        chunk_offset: 0,
-                    });
-                    cursor = s_off + s_len;
-                    t_stored = w_len + s_len;
-                }
-                QuantLane::W4A8ConvRot if e.shape.len() == 2 => {
-                    let out_dim = e.shape[0] as u64;
-                    let in_dim = e.shape[1] as u64;
-                    if !in_dim.is_multiple_of(16) {
-                        return Err(Error::Weights(format!(
-                            "W4A8ConvRot weight {:?} requires in_dim ({in_dim}) divisible by 16 (got shape {:?})",
-                            e.key,
-                            e.shape.as_slice()
-                        )));
-                    }
-                    let w_len = out_dim * (in_dim / 2);
-                    let w_off = align_up_256(cursor);
-                    parts.push(BoundPart {
-                        role: "weight".into(),
-                        dtype: "u8".into(),
-                        shape: vec![out_dim, in_dim / 2],
-                        region_offset: w_off,
-                        length: w_len,
-                        chunk: 0,
-                        chunk_offset: 0,
-                    });
-                    cursor = w_off + w_len;
-                    let gs_len = out_dim * (in_dim / 16);
-                    let gs_off = align_up_256(cursor);
-                    parts.push(BoundPart {
-                        role: "group_scale".into(),
-                        dtype: "fp8_e4m3".into(),
-                        shape: vec![out_dim, in_dim / 16],
-                        region_offset: gs_off,
-                        length: gs_len,
-                        chunk: 0,
-                        chunk_offset: 0,
-                    });
-                    cursor = gs_off + gs_len;
-                    let s_len = out_dim * 4;
-                    let s_off = align_up_256(cursor);
-                    parts.push(BoundPart {
-                        role: "scale".into(),
-                        dtype: "f32".into(),
-                        shape: vec![out_dim],
-                        region_offset: s_off,
-                        length: s_len,
-                        chunk: 0,
-                        chunk_offset: 0,
-                    });
-                    cursor = s_off + s_len;
-                    t_stored = w_len + gs_len + s_len;
-                }
-                QuantLane::Nvfp4 if e.shape.len() == 2 => {
-                    let out_dim = e.shape[0] as u64;
-                    let in_dim = e.shape[1] as u64;
-                    if !in_dim.is_multiple_of(16) {
-                        return Err(Error::Weights(format!(
-                            "Nvfp4 weight {:?} requires in_dim ({in_dim}) divisible by 16 (got shape {:?})",
-                            e.key,
-                            e.shape.as_slice()
-                        )));
-                    }
-                    let w_len = out_dim * (in_dim / 2);
-                    let w_off = align_up_256(cursor);
-                    parts.push(BoundPart {
-                        role: "weight".into(),
-                        dtype: "u8".into(),
-                        shape: vec![out_dim, in_dim / 2],
-                        region_offset: w_off,
-                        length: w_len,
-                        chunk: 0,
-                        chunk_offset: 0,
-                    });
-                    cursor = w_off + w_len;
-                    let s_len = out_dim * (in_dim / 16);
-                    let s_off = align_up_256(cursor);
-                    parts.push(BoundPart {
-                        role: "scale".into(),
-                        dtype: "fp8_e4m3".into(),
-                        shape: vec![out_dim, in_dim / 16],
-                        region_offset: s_off,
-                        length: s_len,
-                        chunk: 0,
-                        chunk_offset: 0,
-                    });
-                    cursor = s_off + s_len;
-                    let s2_len = 4;
-                    let s2_off = align_up_256(cursor);
-                    parts.push(BoundPart {
-                        role: "scale_2".into(),
-                        dtype: "f32".into(),
-                        shape: vec![1],
-                        region_offset: s2_off,
-                        length: s2_len,
-                        chunk: 0,
-                        chunk_offset: 0,
-                    });
-                    cursor = s2_off + s2_len;
-                    t_stored = w_len + s_len + s2_len;
-                }
-                _ => {
-                    let off = align_up_256(cursor);
-                    parts.push(BoundPart {
-                        role: String::new(),
-                        dtype: dtype_str.clone(),
-                        shape: shape_u64.clone(),
-                        region_offset: off,
-                        length: e.logical_bytes,
-                        chunk: 0,
-                        chunk_offset: 0,
-                    });
-                    cursor = off + e.logical_bytes;
-                    t_stored = e.logical_bytes;
-                }
-            }
-        }
-
-        raw_stored_bytes += t_stored;
-        logical_bytes += e.logical_bytes;
-        tensors.push(BoundTensor {
-            key: e.key.clone(),
-            logical_dtype: dtype_str,
-            logical_shape: shape_u64,
-            lane: e.lane,
-            stored_bytes: t_stored,
-            logical_bytes: e.logical_bytes,
-            parts,
-        });
+        pack_cuda_single_entry(
+            &entries[idx],
+            mode,
+            &mut cursor,
+            &mut raw_stored_bytes,
+            &mut logical_bytes,
+            &mut dominant_lane,
+            &mut tensors,
+        )?;
+        idx += 1;
     }
 
     Ok(BlockRegionLayout {
@@ -3765,6 +4320,7 @@ mod tests {
             dtype: DType::Bf16,
             lane: QuantLane::Bf16,
             logical_bytes: 1024 * 24 * 2,
+            concat_group: None,
         };
         let err = build_cuda_region_layout(&manifest, &[bad_bf16_entry], &mode)
             .expect_err("convert_bf16 shape mismatch must fail loudly at layout time");
@@ -3779,6 +4335,7 @@ mod tests {
             dtype: DType::F32,
             lane: QuantLane::Bf16,
             logical_bytes: 1024 * 24 * 4,
+            concat_group: None,
         };
         let err = build_cuda_region_layout(&manifest, &[bad_f32_entry], &mode)
             .expect_err("convert_f32 shape mismatch must fail loudly at layout time");
@@ -3935,5 +4492,321 @@ mod tests {
         // MUST activate BEFORE Step 0's block loop!
         assert!(should_activate_plan_before_loop(true, true, false));
         assert!(!should_activate_plan_before_loop(true, true, true));
+    }
+
+    #[test]
+    fn linear_concat_rows_preserves_exact_manifest_bijection_and_lane_packing_flags() {
+        let ck = CheckpointSpec::from_keys("transformer", Vec::new())
+            .with_lane("layers.0.proj.q.weight", QuantLane::Int8ConvRot)
+            .with_lane("layers.0.proj.k.weight", QuantLane::Int8ConvRot)
+            .with_lane("layers.0.proj.v.weight", QuantLane::Int8ConvRot)
+            .with_lane("layers.0.ff.w3.weight", QuantLane::Nvfp4)
+            .with_lane("layers.0.ff.w1.weight", QuantLane::Nvfp4);
+        let wl = WeightLoader::from_checkpoint(ck, QuantPolicy::auto())
+            .with_target_arch(SmArch::Sm120);
+
+        let (qkv, ff_up_gate) = wl
+            .pinned_group("blk0", |g| {
+                let b = g.pp("layers.0");
+                let qkv = b
+                    .pp("proj")
+                    .linear_concat_rows(&[("q", 32), ("k", 32), ("v", 32)], 16)?;
+                let ff = b
+                    .pp("ff")
+                    .linear_concat_rows(&[("w3", 48), ("w1", 48)], 16)?;
+                Ok((qkv, ff))
+            })
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(qkv.in_features, 16);
+        assert_eq!(qkv.out_features, 96);
+        assert!(qkv.weight.concat_info().unwrap().is_packed);
+        assert_eq!(
+            qkv.lora_targets(),
+            vec![
+                ("layers.0.proj.q", 32),
+                ("layers.0.proj.k", 32),
+                ("layers.0.proj.v", 32),
+            ]
+        );
+
+        assert_eq!(ff_up_gate.in_features, 16);
+        assert_eq!(ff_up_gate.out_features, 96);
+        // Nvfp4 is not row-concatenable -> is_packed must be false (per-member fallback).
+        assert!(!ff_up_gate.weight.concat_info().unwrap().is_packed);
+
+        let manifest = wl.finish_manifest();
+        let keys: Vec<&str> = manifest.weights.iter().map(|w| w.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "layers.0.proj.q.weight",
+                "layers.0.proj.k.weight",
+                "layers.0.proj.v.weight",
+                "layers.0.ff.w3.weight",
+                "layers.0.ff.w1.weight",
+            ]
+        );
+        assert!(keys.iter().all(|k| !k.contains("__concat__")));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn build_cuda_region_layout_packs_concat_group_back_to_back_for_int8_fp8_and_bf16() {
+        use std::collections::BTreeMap;
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Encoding, Header, Location, Metadata, Part,
+            Tensor as TfsTensor,
+        };
+        use tensorfs::store::Store;
+
+        // 1. Live checkpoint with Int8ConvRot, Fp8Rowwise, and Bf16 concat groups verifying zero
+        //    inter-member 256B gaps AND 100% DirectChunkPlan compatibility.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        // Use non-256-aligned row byte sizes (out=12, in=16 -> 192 B weight, 48 B scale, 384 B bf16)
+        // to prove there is ZERO 256-byte gap inserted between members!
+        let mut chunk = vec![0u8; 64 * 1024];
+        for (idx, b) in chunk.iter_mut().enumerate() {
+            *b = (idx % 251) as u8;
+        }
+        let chunk_ref = store.put_bytes(&chunk).unwrap();
+
+        let make_enc = |key: &str, scheme: &str, w_dt: Dtype, w_off: u64, s_off: u64| TfsTensor {
+            key: key.into(),
+            dtype: Dtype::BF16,
+            shape: vec![12, 16],
+            body: Body::Encoded {
+                encoding: Encoding {
+                    scheme: scheme.into(),
+                    params: BTreeMap::new(),
+                },
+                parts: vec![
+                    Part {
+                        role: "weight".into(),
+                        dtype: w_dt,
+                        shape: vec![12, 16],
+                        chunk: 0,
+                        offset: w_off,
+                        length: 12 * 16,
+                    },
+                    Part {
+                        role: "scale".into(),
+                        dtype: Dtype::F32,
+                        shape: vec![12],
+                        chunk: 0,
+                        offset: s_off,
+                        length: 12 * 4,
+                    },
+                ],
+            },
+        };
+        let make_bf16 = |key: &str, off: u64| TfsTensor {
+            key: key.into(),
+            dtype: Dtype::BF16,
+            shape: vec![12, 16],
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: off,
+                length: 12 * 16 * 2,
+            }),
+        };
+
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "transformer".into(),
+                class: ClassRef::new("diffusers", "0.37.0", "TestModel"),
+                config: Config::new(),
+                tensors: vec![
+                    make_enc("int8.q.weight", "int8.convrot", Dtype::I8, 0, 4096),
+                    make_enc("int8.k.weight", "int8.convrot", Dtype::I8, 8192, 12288),
+                    make_enc("int8.v.weight", "int8.convrot", Dtype::I8, 16384, 20480),
+                    make_enc("fp8.w3.weight", "fp8.rowwise", Dtype::F8_E4M3, 24576, 28672),
+                    make_enc("fp8.w1.weight", "fp8.rowwise", Dtype::F8_E4M3, 32768, 36864),
+                    make_bf16("bf16.k.weight", 40960),
+                    make_bf16("bf16.v.weight", 45056),
+                ],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let ck = Arc::new(
+            store
+                .checkpoint(&store.put_bytes(&header.to_cbor().unwrap()).unwrap())
+                .unwrap(),
+        );
+        let spec = Arc::new(CheckpointSpec::from_header(ck.header(), "transformer").unwrap());
+        let mode = LoaderMode::Checkpoint {
+            spec,
+            policy: QuantPolicy::auto(),
+            live_checkpoint: Some(Arc::clone(&ck)),
+        };
+        let manifest = BlockGroupManifest {
+            name: "block_0".into(),
+            kind: BlockGroupKind::StreamedBlock,
+            weights: Vec::new(),
+            sub_phases: Vec::new(),
+            logical_bytes: 0,
+            aligned_bytes: 0,
+        };
+        let mk_entry = |key: &str, lane: QuantLane, gid: u64| ActiveWeightEntry {
+            key: key.into(),
+            shape: DimVec::from_slice(&[12, 16]).unwrap(),
+            dtype: DType::Bf16,
+            lane,
+            logical_bytes: 12 * 16 * 2,
+            concat_group: Some(gid),
+        };
+        let entries = vec![
+            mk_entry("int8.q.weight", QuantLane::Int8ConvRot, 1),
+            mk_entry("int8.k.weight", QuantLane::Int8ConvRot, 1),
+            mk_entry("int8.v.weight", QuantLane::Int8ConvRot, 1),
+            mk_entry("fp8.w3.weight", QuantLane::Fp8Rowwise, 2),
+            mk_entry("fp8.w1.weight", QuantLane::Fp8Rowwise, 2),
+            mk_entry("bf16.k.weight", QuantLane::Bf16, 3),
+            mk_entry("bf16.v.weight", QuantLane::Bf16, 3),
+        ];
+
+        let layout = build_cuda_region_layout(&manifest, &entries, &mode).unwrap();
+        assert_eq!(layout.tensors.len(), 7);
+
+        // Int8 group: weights strictly contiguous from 256B-aligned base_w (0, 192, 384)
+        // and scales strictly contiguous from 256B-aligned base_s (768, 816, 864)!
+        let q_w = &layout.tensors[0].parts[0];
+        let k_w = &layout.tensors[1].parts[0];
+        let v_w = &layout.tensors[2].parts[0];
+        assert_eq!(q_w.region_offset % 256, 0);
+        assert_eq!(k_w.region_offset, q_w.region_offset + 192);
+        assert_eq!(v_w.region_offset, k_w.region_offset + 192);
+
+        let q_s = &layout.tensors[0].parts[1];
+        let k_s = &layout.tensors[1].parts[1];
+        let v_s = &layout.tensors[2].parts[1];
+        assert_eq!(q_s.region_offset % 256, 0);
+        assert!(q_s.region_offset >= v_w.region_offset + 192);
+        assert_eq!(k_s.region_offset, q_s.region_offset + 48);
+        assert_eq!(v_s.region_offset, k_s.region_offset + 48);
+
+        // Fp8 group: weights contiguous (192B step) and scales contiguous (48B step)!
+        let w3_w = &layout.tensors[3].parts[0];
+        let w1_w = &layout.tensors[4].parts[0];
+        assert_eq!(w3_w.region_offset % 256, 0);
+        assert_eq!(w1_w.region_offset, w3_w.region_offset + 192);
+        let w3_s = &layout.tensors[3].parts[1];
+        let w1_s = &layout.tensors[4].parts[1];
+        assert_eq!(w3_s.region_offset % 256, 0);
+        assert_eq!(w1_s.region_offset, w3_s.region_offset + 48);
+
+        // Bf16 group: weights contiguous (384B step, NOT padded to 512B)!
+        let bk = &layout.tensors[5].parts[0];
+        let bv = &layout.tensors[6].parts[0];
+        assert_eq!(bk.region_offset % 256, 0);
+        assert_eq!(bv.region_offset, bk.region_offset + 384);
+
+        // DirectChunkPlan MUST accept the packed back-to-back region layout cleanly!
+        let plan = crate::weights::DirectChunkPlan::try_from_layout(
+            ck.header(),
+            &layout,
+            layout.aligned_bytes as usize,
+        )
+        .unwrap()
+        .expect("packed concat layout must support DirectChunkPlan zero-copy streaming");
+        assert_eq!(plan.total_data_bytes, 3 * (192 + 48) + 2 * (192 + 48) + 2 * 384);
+    }
+
+    #[test]
+    fn linear_concat_rows_rejects_duplicate_members_and_marks_ungrouped_unpacked() {
+        let wl = WeightLoader::synthetic(QuantLane::Int8ConvRot, 7);
+        let err = wl
+            .linear_concat_rows(&[("q", 16), ("k", 16), ("q", 16)], 16)
+            .expect_err("duplicate member names must be rejected up front");
+        assert!(
+            err.to_string().contains("duplicate member"),
+            "unexpected error: {err}"
+        );
+        // No partial registrations should leak on duplicate-member error.
+        assert!(wl.finish_manifest().weights.is_empty());
+
+        // Ungrouped linear_concat_rows (outside pinned_group/streamed_group) must set
+        // `is_packed = false` because no active GPU block group tagged its entries.
+        let wl2 = WeightLoader::synthetic(QuantLane::Int8ConvRot, 9);
+        let ungrouped = wl2
+            .linear_concat_rows(&[("q", 16), ("k", 16)], 16)
+            .unwrap();
+        assert!(!ungrouped.weight.concat_info().unwrap().is_packed);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn build_cuda_region_layout_failed_concat_group_packs_all_members_individually_256b_aligned() {
+        let manifest = BlockGroupManifest {
+            name: "block_fallback".into(),
+            kind: BlockGroupKind::StreamedBlock,
+            weights: Vec::new(),
+            sub_phases: Vec::new(),
+            logical_bytes: 0,
+            aligned_bytes: 0,
+        };
+        let mode = LoaderMode::Synthetic {
+            lane: QuantLane::Int8ConvRot,
+            seed: 42,
+        };
+        // entries[0] has mismatched dtype (F32) while entries[1..3] are identical Bf16/Int8ConvRot.
+        // Previously, falling through with `idx += 1` would re-pack entries[1..3] as a suffix
+        // concat group without 256B alignment. All 3 must be packed individually, 256B-aligned.
+        let entries = vec![
+            ActiveWeightEntry {
+                key: "blk.q.weight".into(),
+                shape: DimVec::from_slice(&[12, 16]).unwrap(),
+                dtype: DType::F32,
+                lane: QuantLane::Int8ConvRot,
+                logical_bytes: 12 * 16 * 4,
+                concat_group: Some(7),
+            },
+            ActiveWeightEntry {
+                key: "blk.k.weight".into(),
+                shape: DimVec::from_slice(&[12, 16]).unwrap(),
+                dtype: DType::Bf16,
+                lane: QuantLane::Int8ConvRot,
+                logical_bytes: 12 * 16 * 2,
+                concat_group: Some(7),
+            },
+            ActiveWeightEntry {
+                key: "blk.v.weight".into(),
+                shape: DimVec::from_slice(&[12, 16]).unwrap(),
+                dtype: DType::Bf16,
+                lane: QuantLane::Int8ConvRot,
+                logical_bytes: 12 * 16 * 2,
+                concat_group: Some(7),
+            },
+        ];
+
+        let layout = build_cuda_region_layout(&manifest, &entries, &mode).unwrap();
+        assert_eq!(layout.tensors.len(), 3);
+        for t in &layout.tensors {
+            assert_eq!(t.parts.len(), 2, "each int8 entry has weight + scale");
+            for p in &t.parts {
+                assert_eq!(
+                    p.region_offset % 256,
+                    0,
+                    "fallback tensor {} part {} offset {} must be 256B-aligned",
+                    t.key,
+                    p.role,
+                    p.region_offset
+                );
+            }
+        }
+        // Verify entries[1] and entries[2] were NOT suffix-packed back-to-back (192B apart):
+        let k_w_off = layout.tensors[1].parts[0].region_offset;
+        let v_w_off = layout.tensors[2].parts[0].region_offset;
+        assert!(
+            v_w_off >= k_w_off + 512,
+            "k and v must each occupy individually aligned weight+scale slots, got k={k_w_off}, v={v_w_off}"
+        );
     }
 }
