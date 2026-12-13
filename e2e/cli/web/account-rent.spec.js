@@ -36,7 +36,6 @@ const CONTAINERS = ['ps', '-aq', '--filter', 'label=com.cozy.tensorhub.provider=
 const FILLED_BY = 'cpu';
 const CARD = {
   name: 'rtx-4090', accelerator_model: 'NVIDIA GeForce RTX 4090', base_worker_profile: '', compute_capability: '8.9', vram_gb: 24,
-  python_provisionable_minors: ['3.12'], python_interpreters: [],
   widths: [{ accelerator_count: 1, price_usd_micros_per_hour: 690_000, container_disk_gb: 100,
     expected_price: { hours: 1, download_gb: 0, gpu_usd_micros: 690_000, disk_usd_micros: 0, download_usd_micros: 0, total_usd_micros: 690_000 } }],
 };
