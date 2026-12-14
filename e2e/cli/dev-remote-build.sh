@@ -162,6 +162,9 @@ def exercise():
     first = cli(*source)
     assert manifest["digest"] == "sha256:" + first["build"]["source_sha256"]
     assert first["build"]["executor_sha256"] == serving(1)
+    assert first["build"]["archive_bytes"] == manifest["archive_bytes"]
+    assert first["build"]["packing_ms"] >= 0 and first["build"]["controller_stage_ms"] >= 0
+    assert first["build"]["compile_ms"] > 0 and first["build"]["activation_ms"] >= 0
     assert cli(*source)["build"]["reused"] is True
     old.unlink()
     edit(2)

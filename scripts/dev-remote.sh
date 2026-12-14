@@ -30,7 +30,7 @@ say() { printf '%s %s\n' "$(date -Is)" "$*"; }
 die() { printf '%s dev-remote: %s\n' "$(date -Is)" "$*" >&2; exit 1; }
 
 usage() {
-    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,22p' "$root/scripts/dev-remote.sh" | sed 's/^# \{0,1\}//'
 }
 
 machine=

@@ -256,6 +256,7 @@ pub(crate) async fn update(
             tensorfs.is_some(),
         ));
     }
+    let mut packed = None;
     let (engine, strassen) = if remote_build {
         let root = engine.as_deref().or(strassen.as_deref()).ok_or_else(||
             Error::new(Kind::Usage, "build_source_required", "use --remote-build with --engine DIR or --strassen DIR"))?;
@@ -273,11 +274,14 @@ pub(crate) async fn update(
             super::source::list(ctx, &archive)?;
             return Ok(ExitCode::SUCCESS);
         }
+        let size = archive.as_file().metadata().map_err(|e| Error::internal("source_archive_failed", e.to_string()))?.len();
+        let pack_ms = packing.elapsed().as_millis() as u64;
         if !ctx.json {
-            let size = archive.as_file().metadata().map_err(|e| Error::internal("source_archive_failed", e.to_string()))?.len();
-            output::say(ctx, &format!("Packed {size} bytes in {} ms", packing.elapsed().as_millis()));
+            output::say(ctx, &format!("Packed {size} bytes in {pack_ms} ms"));
         }
+        let staging = std::time::Instant::now();
         let sha256 = crate::send::Sender::new(ctx).await?.file(archive.path()).await?;
+        packed = Some((size, pack_ms, staging.elapsed().as_millis() as u64));
         let source = Component::Source(calcifer::DevBuild { sha256, name: api::machine::DEV_SOURCE.into(), version: None });
         (engine.map(|_| source.clone()), strassen.map(|_| source))
     } else {
@@ -322,7 +326,14 @@ pub(crate) async fn update(
         },
         _ => now.status.clone().unwrap_or_default(),
     };
-    updated(ctx, &m.name, &status, run.result.as_ref().and_then(|r| r.get("build")));
+    let mut receipt = run.result.as_ref().and_then(|r| r.get("build")).cloned();
+    if let (Some(build), Some((size, pack_ms, stage_ms))) = (receipt.as_mut(), packed) {
+        build["run_id"] = run.id.to_string().into();
+        build["archive_bytes"] = size.into();
+        build["packing_ms"] = pack_ms.into();
+        build["controller_stage_ms"] = stage_ms.into();
+    }
+    updated(ctx, &m.name, &status, receipt.as_ref());
     // `local` runs the installed cozy, which just moved: Calcifer runs it too, so the CLI and
     // Calcifer stay one build.
     if named && m.kind == MachineKind::Local && (dev || was.as_ref() != Some(&status.commit)) {
@@ -590,7 +601,11 @@ fn updated(ctx: &Context, name: &str, s: &MachineStatus, receipt: Option<&serde_
         if let Some(receipt) = receipt {
             let digest = receipt["source_sha256"].as_str().unwrap_or_default();
             let ms = receipt["compile_ms"].as_u64().unwrap_or_default();
-            output::say(ctx, &format!("Source {digest}, compile {ms} ms"));
+            if receipt["reused"] == true {
+                output::say(ctx, &format!("Source {digest} is already active"));
+            } else {
+                output::say(ctx, &format!("Source {digest}, compile {ms} ms"));
+            }
             output::say(ctx, &format!("Engine {}, executor {}", s.engine_sha256, s.executor_sha256));
         }
         let build = if s.dev { " (dev build)" } else { "" };
