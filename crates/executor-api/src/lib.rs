@@ -464,6 +464,46 @@ pub enum Level {
     Ram,
 }
 
+/// Authoritative post-command residency tier reported by an executor for one construction or
+/// runtime-owned sidecar model (`#4474`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResidencyTier {
+    /// Model weights currently mapped in GPU VRAM.
+    #[default]
+    Gpu,
+    /// Model weights demoted to Host RAM (0 GPU VRAM, fast PCIe reload).
+    Ram,
+    /// Construction metadata remains loaded in the executor (no `Command::Load` required),
+    /// but its weights were evicted to Cold/NVMe and are neither VRAM-warm nor host-RAM-warm.
+    Cold,
+}
+
+/// One construction's (or runtime-owned sidecar's) authoritative residency on a physical GPU,
+/// carried in [`Frame::resident_models`] on `load`/`map`/`invoke` replies so Engine reconciles
+/// `Session::loaded` and `Pool::levels` against in-process demotions and evictions (`#4474`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResidentModel {
+    /// Construction key as Engine passed it in `Load::construction` (or a runtime-owned sidecar
+    /// key such as `"sidecar-llm:<digest>"` when `checkpoints` is populated).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub construction: String,
+    /// Physical GPU ordinal (within this executor's visible CUDA devices) holding this entry.
+    pub gpu: u32,
+    /// Authoritative residency tier (`gpu`, `ram`, or `cold`).
+    pub tier: ResidencyTier,
+    /// Optional checkpoint manifest digests (`sha256:<hex>`) for models loaded outside Engine's
+    /// `Load` plan (e.g., `cozy-llama` sidecar text encoders / VLMs warm on a GPU).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub checkpoints: Vec<String>,
+    /// True when the executor unloaded the construction handle (e.g. `cozy-llama` `Map(Ram)` into
+    /// `pinned_host_cache`), so Engine must send `Command::Load` again before invoking it while
+    /// still advertising its Host-RAM residency tier.
+    #[serde(skip_serializing_if = "is_false")]
+    pub needs_load: bool,
+}
+
 /// Where the forked executor runs: its seam's socket, its root directory and its environment.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Fork {
@@ -913,6 +953,11 @@ pub struct Frame {
     /// `invoke`: the rows of how the request was served other than as sent; read row by row.
     #[serde(skip_serializing_if = "Value::is_null")]
     pub adjustments: Value,
+    /// `load`/`map`/`invoke`: authoritative post-command residency snapshot across this
+    /// executor's GPUs. `Some(entries)` reconciles Engine's `Session::loaded` and `Pool::levels`;
+    /// `None` preserves legacy behavior for older executors (`#4474`).
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub resident_models: Option<Vec<ResidentModel>>,
 }
 
 impl Frame {
@@ -1578,6 +1623,73 @@ mod tests {
             Command::Invoke(inv) => assert_eq!(inv.target_devices, vec![0, 1]),
             other => panic!("expected Invoke, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn frame_resident_models_roundtrip_empty_and_legacy_compat() {
+        // Legacy reply without `resident_models` decodes as `None` and omits field on wire.
+        let legacy: Frame =
+            serde_json::from_slice(br#"{"reply":"invoke","ok":true,"quiescent":true}"#)
+                .expect("decode legacy invoke");
+        assert!(legacy.resident_models.is_none());
+        let legacy_json = serde_json::to_value(&legacy).expect("serialize legacy");
+        assert!(legacy_json.get("resident_models").is_none());
+
+        // Explicit empty snapshot decodes as `Some(vec![])` (distinct from legacy `None`).
+        let empty: Frame = serde_json::from_slice(
+            br#"{"reply":"map","ok":true,"resident_models":[]}"#,
+        )
+        .expect("decode empty snapshot");
+        assert_eq!(empty.resident_models, Some(vec![]));
+
+        // Full multi-GPU snapshot round-trips every tier, checkpoint list, and `needs_load`.
+        let entries = vec![
+            ResidentModel {
+                construction: "gpu-h3".into(),
+                gpu: 0,
+                tier: ResidencyTier::Gpu,
+                checkpoints: vec![],
+                needs_load: false,
+            },
+            ResidentModel {
+                construction: "gpu-qwen".into(),
+                gpu: 1,
+                tier: ResidencyTier::Ram,
+                checkpoints: vec![],
+                needs_load: true,
+            },
+            ResidentModel {
+                construction: "gpu-flux".into(),
+                gpu: 0,
+                tier: ResidencyTier::Cold,
+                checkpoints: vec![],
+                needs_load: false,
+            },
+            ResidentModel {
+                construction: "sidecar-llm:sha256:abc".into(),
+                gpu: 1,
+                tier: ResidencyTier::Gpu,
+                checkpoints: vec!["sha256:abc".into()],
+                needs_load: false,
+            },
+        ];
+        let frame = Frame {
+            reply: "invoke".into(),
+            ok: true,
+            quiescent: true,
+            resident_models: Some(entries.clone()),
+            ..Frame::default()
+        };
+        let wire = serde_json::to_vec(&frame).expect("encode frame");
+        let decoded: Frame = serde_json::from_slice(&wire).expect("decode frame");
+        assert_eq!(decoded.resident_models, Some(entries));
+
+        // Malformed `resident_models` falls back leniently to `None` without failing decode.
+        let malformed: Frame = serde_json::from_slice(
+            br#"{"reply":"invoke","ok":true,"resident_models":"not-an-array"}"#,
+        )
+        .expect("decode malformed leniently");
+        assert!(malformed.resident_models.is_none());
     }
 }
 

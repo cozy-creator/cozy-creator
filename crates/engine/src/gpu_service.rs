@@ -1070,6 +1070,11 @@ fn parse_session_key(key: &str) -> (&str, usize) {
     }
 }
 
+/// Prefix used by `cozy-runtime` for runtime-owned `cozy-llama` sidecar checkpoints reported
+/// through `Frame::resident_models` (`#4474`). Excluded from app `levels()` and job construction
+/// warm sets while still reported in `StatusFrame::resident` and `gpu_affinity` `other_vram_lanes`.
+const SIDECAR_LLM_PREFIX: &str = "sidecar-llm:";
+
 /// Per-construction residency record kept in [`Pool::levels`], tracking which GPU lane width the
 /// owning executor holds so multi-GPU affinity can match exact lanes and avoid evicting other
 /// resident models.
@@ -1078,6 +1083,9 @@ struct ResidentLevel {
     level: Level,
     owner: Birth,
     width: usize,
+    /// Checkpoint manifest digests (`sha256:<hex>`) held by this construction or runtime sidecar,
+    /// enabling [`Pool::resident`] to report both active and idle GPU residency accurately (`#4474`).
+    manifests: Vec<String>,
 }
 
 /// Build a [`crate::gpu_allocation::GpuAffinity`] hint for `target` from a snapshot of resident
@@ -1209,6 +1217,9 @@ fn resident_entries_for_loaded(
 ) -> Vec<crate::api::v1::Resident> {
     let mut by_level: BTreeMap<Level, std::collections::BTreeSet<String>> = BTreeMap::new();
     for (construction, &level) in loaded {
+        if level < Level::Host {
+            continue;
+        }
         let Some(manifests) = loaded_manifests.get(construction) else {
             continue;
         };
@@ -2948,10 +2959,19 @@ impl Pool {
             reply.poisoned.is_empty() && !cuda_poisoned && (member.payload.is_none() || reply.quiescent));
         let ready = member.payload.is_some() && usable
             && reply.as_ref().is_ok_and(|reply| reply.ok && reply.prepared == Some(true));
-        if reply.as_ref().is_ok_and(|reply| reply.ok) {
-            // An unready program leaves its models loaded, and memory is the core's to give back.
-            session.loaded.insert(plan.construction.clone(), if member.payload.is_none() || ready { level } else { Level::Host });
-            session.built.extend(build.iter().map(|parameter| format!("{}#{parameter}", plan.construction)));
+        if let Ok(ref map_reply) = reply {
+            if map_reply.ok {
+                if let Some(snapshot) = map_reply.resident_models.as_deref() {
+                    self.reconcile_resident_models(&mut session, snapshot);
+                } else {
+                    // An unready program leaves its models loaded, and memory is the core's to give back.
+                    session.loaded.insert(
+                        plan.construction.clone(),
+                        if member.payload.is_none() || ready { level } else { Level::Host },
+                    );
+                }
+                session.built.extend(build.iter().map(|parameter| format!("{}#{parameter}", plan.construction)));
+            }
         }
         if member.payload.is_some() {
             *member.prepared.lock().unwrap() = Some(ready && usable);
@@ -3087,18 +3107,31 @@ impl Pool {
             let width = (session.degree as usize).max(1);
             let mut levels = self.levels.lock().unwrap();
             for (construction, level) in &session.loaded {
+                let entry_key = session_key(construction, session.start);
+                if *level < Level::Host {
+                    if levels.get(&entry_key).is_some_and(|e| e.owner == session.executor.birth) {
+                        levels.remove(&entry_key);
+                    }
+                    continue;
+                }
                 let app = session
                     .loaded_apps
                     .get(construction)
                     .cloned()
                     .unwrap_or_else(|| fallback_app.clone());
+                let manifests = session
+                    .loaded_manifests
+                    .get(construction)
+                    .cloned()
+                    .unwrap_or_default();
                 levels.insert(
-                    session_key(construction, session.start),
+                    entry_key,
                     ResidentLevel {
                         app,
                         level: *level,
                         owner: session.executor.birth.clone(),
                         width,
+                        manifests,
                     },
                 );
             }
@@ -3265,6 +3298,9 @@ impl Pool {
             .map(|(app, _)| (app, Level::Imported))
             .collect();
         for entry in self.levels.lock().unwrap().values() {
+            if entry.app.0.is_empty() && entry.app.1.is_empty() {
+                continue;
+            }
             let held = highest.entry(entry.app.clone()).or_insert(entry.level);
             *held = (*held).max(entry.level);
         }
@@ -4026,16 +4062,322 @@ impl Pool {
         self.hosting(plan).iter().any(|(_, loaded)| *loaded)
     }
 
-    /// Each idle executor's loaded models, its GPUs and the highest place each construction has
-    /// them (`StatusFrame::resident`).
+    /// Record a construction's active `Level::Gpu` residency in [`Pool::levels`] as an invocation
+    /// begins so [`Pool::resident`] includes checked-out active GPU sessions alongside idle ones
+    /// (`#4474`). Deviceless (`degree == 0`) sessions never touch GPU residency.
+    fn record_active_gpu_level(&self, session: &Session, construction: &str) {
+        if session.degree == 0 {
+            return;
+        }
+        let width = session.degree as usize;
+        let app = session
+            .loaded_apps
+            .get(construction)
+            .cloned()
+            .unwrap_or_else(|| (session.generation.clone(), session.application.clone()));
+        let manifests = session
+            .loaded_manifests
+            .get(construction)
+            .cloned()
+            .unwrap_or_default();
+        self.levels.lock().unwrap().insert(
+            session_key(construction, session.start),
+            ResidentLevel {
+                app,
+                level: Level::Gpu,
+                owner: session.executor.birth.clone(),
+                width,
+                manifests,
+            },
+        );
+    }
+
+    /// Reconcile `session.loaded`, [`Pool::levels`], and any idle sibling lanes owned by the same
+    /// node-wide daemon against an authoritative [`executor_api::Frame::resident_models`] snapshot
+    /// returned by `cozy-runtime` or `cozy-llama` (`#4474`).
     ///
-    /// Inside a unified `cozy-runtime` process holding multiple constructions at different tiers
-    /// (e.g. Model A at `Level::Gpu` and Model B demoted to `Level::Host`), each residency tier
-    /// reports only the manifests actually resident at that tier.
+    /// Preserves lock order (`self.sessions` -> `self.levels`, matching [`Self::keep_idle`]).
+    fn reconcile_resident_models(
+        &self,
+        session: &mut Session,
+        snapshot: &[executor_api::ResidentModel],
+    ) {
+        let lane_attached = session.executor.is_lane_attached();
+        let birth = session.executor.birth.clone();
+        let lane = session.lane();
+        let width = (session.degree as usize).max(1);
+        let fallback_app = (session.generation.clone(), session.application.clone());
+        let max_gpus = self.devices.len().max(session.start + width);
+
+        let envelope_gpu = |local_gpu: u32| -> usize {
+            if lane_attached {
+                local_gpu as usize
+            } else {
+                session.start + local_gpu as usize
+            }
+        };
+
+        let tier_rank = |t: executor_api::ResidencyTier| -> u8 {
+            match t {
+                executor_api::ResidencyTier::Cold => 0,
+                executor_api::ResidencyTier::Ram => 1,
+                executor_api::ResidencyTier::Gpu => 2,
+            }
+        };
+
+        // Group authoritative entries by `(envelope_gpu, construction)`, preserving the highest
+        // reported tier if duplicates occur.
+        let mut by_gpu_construction: BTreeMap<
+            (usize, String),
+            (executor_api::ResidencyTier, Vec<String>, bool),
+        > = BTreeMap::new();
+        for item in snapshot {
+            if item.construction.is_empty() {
+                continue;
+            }
+            let gpu_idx = envelope_gpu(item.gpu);
+            if max_gpus > 0 && gpu_idx >= max_gpus {
+                continue;
+            }
+            let key = (gpu_idx, item.construction.clone());
+            match by_gpu_construction.get(&key) {
+                Some((existing_tier, _, _)) if tier_rank(*existing_tier) > tier_rank(item.tier) => {
+                }
+                _ => {
+                    by_gpu_construction
+                        .insert(key, (item.tier, item.checkpoints.clone(), item.needs_load));
+                }
+            }
+        }
+
+        // Lock order: `self.sessions` -> `self.levels` (identical to `keep_idle`).
+        let mut sessions = self.sessions.lock().unwrap();
+        let mut levels = self.levels.lock().unwrap();
+
+        // 1. Reconcile constructions owned by THIS session's lane.
+        let existing_constructions: Vec<String> = session.loaded.keys().cloned().collect();
+        let existing_set: std::collections::HashSet<&str> =
+            existing_constructions.iter().map(String::as_str).collect();
+        for c in &existing_constructions {
+            // For multi-GPU sessions, a construction spanning `lane` may be reported per GPU;
+            // pick the highest tier reported across `lane`.
+            let reported = lane
+                .clone()
+                .filter_map(|g| by_gpu_construction.get(&(g, c.clone())))
+                .max_by_key(|(tier, _, _)| tier_rank(*tier))
+                .cloned();
+            let entry_key = session_key(c, session.start);
+            match reported {
+                Some((executor_api::ResidencyTier::Gpu, checkpoints, _)) => {
+                    session.loaded.insert(c.clone(), Level::Gpu);
+                    let app = session
+                        .loaded_apps
+                        .get(c)
+                        .cloned()
+                        .unwrap_or_else(|| fallback_app.clone());
+                    let manifests = if !checkpoints.is_empty() {
+                        checkpoints
+                    } else {
+                        session.loaded_manifests.get(c).cloned().unwrap_or_default()
+                    };
+                    levels.insert(
+                        entry_key,
+                        ResidentLevel {
+                            app,
+                            level: Level::Gpu,
+                            owner: birth.clone(),
+                            width,
+                            manifests,
+                        },
+                    );
+                }
+                Some((executor_api::ResidencyTier::Ram, checkpoints, needs_load)) => {
+                    if needs_load {
+                        session.loaded.remove(c);
+                    } else {
+                        session.loaded.insert(c.clone(), Level::Host);
+                    }
+                    let app = session
+                        .loaded_apps
+                        .get(c)
+                        .cloned()
+                        .unwrap_or_else(|| fallback_app.clone());
+                    let manifests = if !checkpoints.is_empty() {
+                        checkpoints
+                    } else {
+                        session.loaded_manifests.get(c).cloned().unwrap_or_default()
+                    };
+                    levels.insert(
+                        entry_key,
+                        ResidentLevel {
+                            app,
+                            level: Level::Host,
+                            owner: birth.clone(),
+                            width,
+                            manifests,
+                        },
+                    );
+                }
+                Some((executor_api::ResidencyTier::Cold, _, needs_load)) => {
+                    if needs_load {
+                        session.loaded.remove(c);
+                    } else {
+                        // Construction metadata stays loaded in `cozy-runtime` (no re-Load
+                        // needed), while weights are cold and absent from `Pool::levels`.
+                        session.loaded.insert(c.clone(), Level::Imported);
+                    }
+                    if levels.get(&entry_key).is_some_and(|e| e.owner == birth) {
+                        levels.remove(&entry_key);
+                    }
+                }
+                None => {
+                    session.loaded.remove(c);
+                    if levels.get(&entry_key).is_some_and(|e| e.owner == birth) {
+                        levels.remove(&entry_key);
+                    }
+                }
+            }
+        }
+
+        // 2. Drop stale `sidecar-llm:*` entries owned by this birth, AND prune any ghost entries
+        //    on `session.start` owned by `birth` (e.g. `cozy-llama` `needs_load` Host-RAM entries
+        //    already removed from `session.loaded`) no longer reported at `Gpu`/`Ram` (`#4474`).
+        levels.retain(|key, entry| {
+            if entry.owner != birth {
+                return true;
+            }
+            let (c, start) = parse_session_key(key);
+            if c.starts_with(SIDECAR_LLM_PREFIX) {
+                return false;
+            }
+            if start == session.start {
+                return lane.clone().any(|g| {
+                    matches!(
+                        by_gpu_construction.get(&(g, c.to_owned())),
+                        Some((
+                            executor_api::ResidencyTier::Gpu | executor_api::ResidencyTier::Ram,
+                            _,
+                            _,
+                        ))
+                    )
+                });
+            }
+            true
+        });
+
+        // 3. Apply `sidecar-llm:*` entries and cross-lane sibling updates owned by the same birth
+        //    (e.g., sibling GPUs demoted to Host RAM by `quiesce_gpus_for_gang` or Tier-3 reclaim).
+        for ((gpu_idx, c), (tier, checkpoints, needs_load)) in by_gpu_construction {
+            if c.starts_with(SIDECAR_LLM_PREFIX) {
+                let level = match tier {
+                    executor_api::ResidencyTier::Gpu => Level::Gpu,
+                    executor_api::ResidencyTier::Ram => Level::Host,
+                    executor_api::ResidencyTier::Cold => continue,
+                };
+                if checkpoints.is_empty() {
+                    continue;
+                }
+                levels.insert(
+                    session_key(&c, gpu_idx),
+                    ResidentLevel {
+                        app: (String::new(), String::new()),
+                        level,
+                        owner: birth.clone(),
+                        width: 1,
+                        manifests: checkpoints,
+                    },
+                );
+                continue;
+            }
+            if existing_set.contains(c.as_str()) && lane.contains(&gpu_idx) {
+                continue;
+            }
+            let sibling_key = session_key(&c, gpu_idx);
+            match tier {
+                executor_api::ResidencyTier::Gpu => {
+                    if let Some(entry) = levels.get_mut(&sibling_key) {
+                        if entry.owner == birth {
+                            entry.level = Level::Gpu;
+                        }
+                    }
+                }
+                executor_api::ResidencyTier::Ram => {
+                    if let Some(entry) = levels.get_mut(&sibling_key) {
+                        if entry.owner == birth {
+                            entry.level = Level::Host;
+                        }
+                    }
+                }
+                executor_api::ResidencyTier::Cold => {
+                    if levels.get(&sibling_key).is_some_and(|e| e.owner == birth) {
+                        levels.remove(&sibling_key);
+                    }
+                }
+            }
+            // Keep idle sibling sessions of the same node daemon synchronized so returning or
+            // re-checking them out never resurrects stale `Level::Gpu` residency.
+            for sibling in sessions.values_mut() {
+                if sibling.executor.birth != birth || sibling.start != gpu_idx {
+                    continue;
+                }
+                if !sibling.loaded.contains_key(&c) {
+                    continue;
+                }
+                match tier {
+                    executor_api::ResidencyTier::Gpu => {
+                        sibling.loaded.insert(c.clone(), Level::Gpu);
+                    }
+                    executor_api::ResidencyTier::Ram => {
+                        if needs_load {
+                            sibling.loaded.remove(&c);
+                        } else {
+                            sibling.loaded.insert(c.clone(), Level::Host);
+                        }
+                    }
+                    executor_api::ResidencyTier::Cold => {
+                        if needs_load {
+                            sibling.loaded.remove(&c);
+                        } else {
+                            sibling.loaded.insert(c.clone(), Level::Imported);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Each live executor's resident models (both active checked-out and idle GPUs, plus warm
+    /// `cozy-llama` sidecars), grouped by `(gpus, level)` (`StatusFrame::resident`).
+    ///
+    /// Reads from [`Pool::levels`] (authoritatively reconciled against `cozy-runtime` /
+    /// `cozy-llama` via `Frame::resident_models`) so active GPU sessions never vanish during
+    /// execution and `"gpu"` vs `"host"` residency stays accurate (`#4474`).
     pub(crate) fn resident(&self) -> Vec<crate::api::v1::Resident> {
         let held = self.serving.held.lock().unwrap().clone();
+        // Lock order: `self.sessions` -> `self.levels` (matching `keep_idle`).
         let sessions = self.sessions.lock().unwrap();
-        let mut out = Vec::new();
+        let levels = self.levels.lock().unwrap();
+
+        let mut grouped: BTreeMap<(Vec<u32>, Level), std::collections::BTreeSet<String>> =
+            BTreeMap::new();
+        for (key, entry) in levels.iter() {
+            if entry.level < Level::Host || entry.manifests.is_empty() {
+                continue;
+            }
+            let (_, start) = parse_session_key(key);
+            let width = entry.width.max(1);
+            let gpus: Vec<u32> = (start..start + width)
+                .filter(|&device| device < self.devices.len())
+                .map(|device| self.index(device))
+                .collect();
+            let slot = grouped.entry((gpus, entry.level)).or_default();
+            for manifest in &entry.manifests {
+                slot.insert(manifest.clone());
+            }
+        }
+
+        // Legacy fallback for idle sessions without per-construction manifests (or tests that
+        // populate idle `sessions` without `levels`).
         for session in sessions.values() {
             let gpus: Vec<u32> = session
                 .lane()
@@ -4043,26 +4385,42 @@ impl Pool {
                 .map(|device| self.index(device))
                 .collect();
             if session.loaded_manifests.is_empty() {
-                let Some(level) = session.loaded.values().max() else {
+                let Some(&level) = session.loaded.values().filter(|&&l| l >= Level::Host).max()
+                else {
                     continue;
                 };
                 let Some(checkpoints) = held.get(&session.serving).filter(|m| !m.is_empty()) else {
                     continue;
                 };
-                out.push(crate::api::v1::Resident {
-                    checkpoints: checkpoints.clone(),
-                    gpus,
-                    level: level.name().into(),
-                });
+                let slot = grouped.entry((gpus, level)).or_default();
+                for manifest in checkpoints {
+                    slot.insert(manifest.clone());
+                }
             } else {
-                out.extend(resident_entries_for_loaded(
+                for entry in resident_entries_for_loaded(
                     &session.loaded,
                     &session.loaded_manifests,
                     &gpus,
-                ));
+                ) {
+                    if let Some(level) = Level::named(&entry.level) {
+                        let slot = grouped.entry((entry.gpus, level)).or_default();
+                        for manifest in entry.checkpoints {
+                            slot.insert(manifest);
+                        }
+                    }
+                }
             }
         }
-        out
+
+        grouped
+            .into_iter()
+            .filter(|(_, manifests)| !manifests.is_empty())
+            .map(|((gpus, level), manifests)| crate::api::v1::Resident {
+                checkpoints: manifests.into_iter().collect(),
+                gpus,
+                level: level.name().into(),
+            })
+            .collect()
     }
 
     /// Constructions currently warm on any GPU (active or idle at `Level::Gpu`), used by
@@ -4072,9 +4430,44 @@ impl Pool {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, entry)| entry.level == Level::Gpu)
+            .filter(|(key, entry)| {
+                entry.level == Level::Gpu
+                    && !parse_session_key(key).0.starts_with(SIDECAR_LLM_PREFIX)
+            })
             .map(|(key, _)| parse_session_key(key).0.to_owned())
             .collect()
+    }
+
+    /// Per-GPU warm constructions (`envelope_gpu -> {construction}`) currently resident at
+    /// `Level::Gpu`, used by multi-GPU `Queue::order_multi_gpu` to preserve GPU model locality
+    /// without thrashing sibling GPUs (`#4474`).
+    pub(crate) fn warm_gpu_constructions_by_device(
+        &self,
+    ) -> BTreeMap<usize, std::collections::HashSet<String>> {
+        let mut by_gpu: BTreeMap<usize, std::collections::HashSet<String>> = BTreeMap::new();
+        for (key, entry) in self.levels.lock().unwrap().iter() {
+            if entry.level != Level::Gpu {
+                continue;
+            }
+            let (construction, start) = parse_session_key(key);
+            if construction.starts_with(SIDECAR_LLM_PREFIX) {
+                continue;
+            }
+            let width = entry.width.max(1);
+            for device in start..start + width {
+                by_gpu
+                    .entry(device)
+                    .or_default()
+                    .insert(construction.to_owned());
+            }
+        }
+        by_gpu
+    }
+
+    /// Envelope indices of GPUs currently in service and free (unheld and idle), used by
+    /// multi-GPU `Queue::order_multi_gpu` (`#4474`).
+    pub(crate) fn free_gpu_devices(&self) -> Vec<usize> {
+        self.allocations.free_devices()
     }
 
     /// Per-GPU warm affinity hint for `construction`, distinguishing VRAM (`Level::Gpu`) and host
@@ -6097,7 +6490,7 @@ impl Pool {
                     }))
                 }
             };
-            command_ok(session.executor.command(&load, &mut callbacks).map_err(before_entry)?)?;
+            let loaded_reply = command_ok(session.executor.command(&load, &mut callbacks).map_err(before_entry)?)?;
             session.loaded.insert(construction.clone(), Level::Host);
             session.loaded_apps.insert(
                 construction.clone(),
@@ -6106,6 +6499,9 @@ impl Pool {
             session
                 .loaded_manifests
                 .insert(construction.clone(), construction_manifests.clone());
+            if let Some(snapshot) = loaded_reply.resident_models.as_deref() {
+                self.reconcile_resident_models(&mut session, snapshot);
+            }
             let lane_key = session_key(&session.env, session.start);
             if let Some(entry) = self.models.lock().unwrap().get_mut(&session.executor.birth.pid) {
                 entry
@@ -6268,6 +6664,9 @@ impl Pool {
         engine.watch_previews(id, session.executor.previews(id));
         engine.notify_activity(); // Queued work may have arrived before this executor became ready.
         self.invoked(id);
+        if degree > 0 && !plan.slots.is_empty() {
+            self.record_active_gpu_level(&session, &construction);
+        }
         let reply = session.executor.command(
             &Command::Invoke(Box::new(Invoke {
                 tensorfs: calls.and_then(|calls| calls.tensorfs(id)),
@@ -6313,7 +6712,11 @@ impl Pool {
         phase(serde_json::json!({"phase": "executor_replied", "handler_ms": metrics.handler_ms,
             "device_lease_ms": metrics.device_lease_ms, "d2h_wait_ms": metrics.d2h_wait_ms}));
         dispatched.record(&reply, &self.config.inventory);
-        session.loaded.insert(construction.clone(), Level::Gpu);
+        if let Some(snapshot) = reply.resident_models.as_deref() {
+            self.reconcile_resident_models(&mut session, snapshot);
+        } else {
+            session.loaded.insert(construction.clone(), Level::Gpu);
+        }
         self.note_decisions(id, session.executor.birth.pid, &lane, &reply);
         let used = driver.map(platform::gpu::Peak::end).unwrap_or_default();
         record_measurements(engine, id, &plan, &reply, &used);
@@ -7691,6 +8094,7 @@ mod gpu_affinity_tests {
             level,
             owner: fake_birth(pid),
             width,
+            manifests: Vec::new(),
         }
     }
 
@@ -7952,11 +8356,23 @@ mod gpu_affinity_tests {
             let mut levels = pool.levels.lock().unwrap();
             levels.insert(
                 session_key("model-a", 0),
-                ResidentLevel { app: ("gen-1".into(), "app:main".into()), level: Level::Gpu, owner: birth.clone(), width: 1 },
+                ResidentLevel {
+                    app: ("gen-1".into(), "app:main".into()),
+                    level: Level::Gpu,
+                    owner: birth.clone(),
+                    width: 1,
+                    manifests: Vec::new(),
+                },
             );
             levels.insert(
                 session_key("model-b", 0),
-                ResidentLevel { app: ("gen-1".into(), "app:main".into()), level: Level::Gpu, owner: birth.clone(), width: 1 },
+                ResidentLevel {
+                    app: ("gen-1".into(), "app:main".into()),
+                    level: Level::Gpu,
+                    owner: birth.clone(),
+                    width: 1,
+                    manifests: Vec::new(),
+                },
             );
             levels.insert(session_key("model-a", 1), resident(Level::Gpu, 1, pid + 999));
         }
@@ -8024,11 +8440,23 @@ mod gpu_affinity_tests {
             let mut levels = pool.levels.lock().unwrap();
             levels.insert(
                 session_key("model-drop", 0),
-                ResidentLevel { app: ("gen-1".into(), "app:main".into()), level: Level::Gpu, owner: birth.clone(), width: 1 },
+                ResidentLevel {
+                    app: ("gen-1".into(), "app:main".into()),
+                    level: Level::Gpu,
+                    owner: birth.clone(),
+                    width: 1,
+                    manifests: Vec::new(),
+                },
             );
             levels.insert(
                 session_key("model-keep", 0),
-                ResidentLevel { app: ("gen-1".into(), "app:main".into()), level: Level::Host, owner: birth.clone(), width: 1 },
+                ResidentLevel {
+                    app: ("gen-1".into(), "app:main".into()),
+                    level: Level::Host,
+                    owner: birth.clone(),
+                    width: 1,
+                    manifests: Vec::new(),
+                },
             );
             levels.insert(session_key("other-gpu", 1), resident(Level::Gpu, 1, pid + 500));
         }
@@ -8095,6 +8523,215 @@ mod gpu_affinity_tests {
             loading_models_stage(&[slot(2_500_000_000, true)], 0, 1),
             "loading 1 model (2.5GB) on GPU 0"
         );
+    }
+
+    #[test]
+    fn reconcile_resident_models_demotes_evicts_and_reports_active_gpu_sessions() {
+        let (dir, pool) = make_pool("0,1");
+        let engine = Engine::open(&dir.path().join("exec"), pool.store.clone()).expect("engine");
+        let mut session = make_stub_session(
+            "env-strassen",
+            0,
+            1,
+            BTreeMap::from([
+                ("model-a".to_owned(), Level::Gpu),
+                ("model-b".to_owned(), Level::Gpu),
+                ("model-c".to_owned(), Level::Gpu),
+            ]),
+        );
+        session
+            .loaded_manifests
+            .insert("model-a".into(), vec!["sha256:a".into()]);
+        session
+            .loaded_manifests
+            .insert("model-b".into(), vec!["sha256:b".into()]);
+        session
+            .loaded_manifests
+            .insert("model-c".into(), vec!["sha256:c".into()]);
+
+        // Active checked-out session recorded before Invoke is immediately visible in `resident()`.
+        pool.record_active_gpu_level(&session, "model-b");
+        let active_resident = pool.resident();
+        assert_eq!(active_resident.len(), 1);
+        assert_eq!(active_resident[0].level, "gpu");
+        assert_eq!(active_resident[0].gpus, vec![0]);
+        assert_eq!(active_resident[0].checkpoints, vec!["sha256:b"]);
+
+        // Runtime reports: model-b stayed on GPU, model-a demoted to Host RAM, model-c evicted Cold.
+        let snapshot = vec![
+            executor_api::ResidentModel {
+                construction: "model-b".into(),
+                gpu: 0,
+                tier: executor_api::ResidencyTier::Gpu,
+                checkpoints: vec![],
+                needs_load: false,
+            },
+            executor_api::ResidentModel {
+                construction: "model-a".into(),
+                gpu: 0,
+                tier: executor_api::ResidencyTier::Ram,
+                checkpoints: vec![],
+                needs_load: false,
+            },
+            executor_api::ResidentModel {
+                construction: "model-c".into(),
+                gpu: 0,
+                tier: executor_api::ResidencyTier::Cold,
+                checkpoints: vec![],
+                needs_load: false,
+            },
+        ];
+        pool.reconcile_resident_models(&mut session, &snapshot);
+
+        assert_eq!(session.loaded.get("model-b"), Some(&Level::Gpu));
+        assert_eq!(session.loaded.get("model-a"), Some(&Level::Host));
+        // Evicted model-c stays in `session.loaded` at `Level::Imported` (no redundant Load),
+        // but MUST NOT remain in `Pool::levels` or `StatusFrame::resident`.
+        assert_eq!(session.loaded.get("model-c"), Some(&Level::Imported));
+        assert!(!pool.levels.lock().unwrap().contains_key(&session_key("model-c", 0)));
+        assert_eq!(pool.gpu_affinity("model-b").vram_lanes, vec![0..1]);
+        assert_eq!(pool.gpu_affinity("model-a").ram_lanes, vec![0..1]);
+        assert!(pool.gpu_affinity("model-a").vram_lanes.is_empty());
+        assert!(pool.gpu_affinity("model-c").vram_lanes.is_empty());
+        assert!(pool.gpu_affinity("model-c").ram_lanes.is_empty());
+
+        // Returning via `keep_idle` MUST NOT resurrect evicted `model-c` or demoted `model-a`!
+        let disp = pool.keep_idle(&engine, session).expect("keep_idle");
+        assert!(matches!(disp, Disposition::Cached));
+        assert!(!pool.levels.lock().unwrap().contains_key(&session_key("model-c", 0)));
+        let res = pool.resident();
+        let gpu_res = res.iter().find(|r| r.level == "gpu").expect("gpu resident");
+        let host_res = res.iter().find(|r| r.level == "host").expect("host resident");
+        assert_eq!(gpu_res.checkpoints, vec!["sha256:b"]);
+        assert_eq!(host_res.checkpoints, vec!["sha256:a"]);
+        assert!(!res.iter().any(|r| r.checkpoints.iter().any(|c| c == "sha256:c")));
+
+        pool.stop().expect("stop pool");
+    }
+
+    #[test]
+    fn reconcile_resident_models_handles_cozy_llama_needs_load_and_sidecar_checkpoints() {
+        let (_dir, pool) = make_pool("0,1");
+        let mut session = make_stub_session(
+            "env-llm",
+            1,
+            1,
+            BTreeMap::from([("vlm-qwen4".to_owned(), Level::Gpu)]),
+        );
+        session
+            .loaded_manifests
+            .insert("vlm-qwen4".into(), vec!["sha256:qwen4".into()]);
+
+        // 1. Standalone `cozy-llama` on GPU 1 (`local gpu=0` -> envelope GPU 1) unloads into
+        //    `pinned_host_cache` (`needs_load = true`, `tier = Ram`) plus a warm sidecar checkpoint.
+        let snap1 = vec![
+            executor_api::ResidentModel {
+                construction: "vlm-qwen4".into(),
+                gpu: 0,
+                tier: executor_api::ResidencyTier::Ram,
+                checkpoints: vec![],
+                needs_load: true,
+            },
+            executor_api::ResidentModel {
+                construction: "sidecar-llm:sha256:te-qwen".into(),
+                gpu: 0,
+                tier: executor_api::ResidencyTier::Gpu,
+                checkpoints: vec!["sha256:te-qwen".into()],
+                needs_load: false,
+            },
+        ];
+        pool.reconcile_resident_models(&mut session, &snap1);
+
+        // `needs_load = true` removes from `session.loaded` so Engine sends `Command::Load` next
+        // time, while keeping `Level::Host` in `Pool::levels` and `StatusFrame::resident`!
+        assert!(!session.loaded.contains_key("vlm-qwen4"));
+        assert_eq!(pool.gpu_affinity("vlm-qwen4").ram_lanes, vec![1..2]);
+        // Warm sidecar is reported in `resident()` at `"gpu"` on GPU 1, counts as
+        // `other_vram_lanes` on GPU 1, and does NOT pollute `levels()` or `warm_gpu_constructions()`.
+        let res = pool.resident();
+        assert!(res.iter().any(|r| {
+            r.level == "host" && r.gpus == vec![1] && r.checkpoints == vec!["sha256:qwen4"]
+        }));
+        assert!(res.iter().any(|r| {
+            r.level == "gpu" && r.gpus == vec![1] && r.checkpoints == vec!["sha256:te-qwen"]
+        }));
+        assert!(pool.warm_gpu_constructions().is_empty());
+        assert_eq!(pool.gpu_affinity("other-dit").other_vram_lanes, vec![1..2]);
+        assert!(!pool.levels().contains_key(&(String::new(), String::new())));
+
+        // 2. Subsequent reply without the sidecar or `vlm-qwen4` (after `ReclaimIdleLlmSidecar`
+        //    and `pinned_host_cache` eviction) MUST prune BOTH the sidecar AND the ghost
+        //    `needs_load` `Level::Host` entry from `Pool::levels` and `Pool::resident()`.
+        pool.reconcile_resident_models(&mut session, &[]);
+        assert!(
+            !pool.levels.lock().unwrap().contains_key(&session_key("vlm-qwen4", 1)),
+            "evicted needs_load Host-RAM construction must be pruned from Pool::levels"
+        );
+        assert!(pool.gpu_affinity("vlm-qwen4").ram_lanes.is_empty());
+        let res_after = pool.resident();
+        assert!(!res_after
+            .iter()
+            .any(|r| r.checkpoints.iter().any(|c| c == "sha256:te-qwen")));
+        assert!(
+            !res_after
+                .iter()
+                .any(|r| r.checkpoints.iter().any(|c| c == "sha256:qwen4")),
+            "evicted needs_load Host-RAM checkpoint must disappear from Pool::resident()"
+        );
+
+        pool.stop().expect("stop pool");
+    }
+
+    #[test]
+    fn record_active_gpu_level_skips_deviceless_sessions() {
+        let (_dir, pool) = make_pool("0,1");
+        let mut deviceless = make_stub_session(
+            "env-cpu",
+            0,
+            0,
+            BTreeMap::from([("cpu-tool".to_owned(), Level::Host)]),
+        );
+        deviceless
+            .loaded_manifests
+            .insert("cpu-tool".into(), vec!["sha256:cpu".into()]);
+
+        pool.record_active_gpu_level(&deviceless, "cpu-tool");
+        assert!(
+            pool.levels.lock().unwrap().is_empty(),
+            "deviceless (degree == 0) invoke must not pollute GPU 0 in Pool::levels"
+        );
+        assert!(pool.warm_gpu_constructions_by_device().is_empty());
+        assert!(pool.resident().is_empty());
+
+        pool.stop().expect("stop pool");
+    }
+
+    #[test]
+    fn warm_gpu_constructions_by_device_tracks_per_gpu_locality_and_excludes_sidecars() {
+        let (_dir, pool) = make_pool("0,1");
+        {
+            let mut levels = pool.levels.lock().unwrap();
+            levels.insert(session_key("model-h3", 0), resident(Level::Gpu, 1, 1001));
+            levels.insert(session_key("model-qwen", 1), resident(Level::Gpu, 1, 1002));
+            levels.insert(session_key("model-flux-ram", 0), resident(Level::Host, 1, 1001));
+            levels.insert(
+                session_key("sidecar-llm:sha256:te", 1),
+                resident(Level::Gpu, 1, 1002),
+            );
+        }
+
+        let by_gpu = pool.warm_gpu_constructions_by_device();
+        assert_eq!(
+            by_gpu.get(&0),
+            Some(&std::collections::HashSet::from(["model-h3".to_owned()]))
+        );
+        assert_eq!(
+            by_gpu.get(&1),
+            Some(&std::collections::HashSet::from(["model-qwen".to_owned()]))
+        );
+        assert_eq!(pool.free_gpu_devices(), vec![0, 1]);
+
+        pool.stop().expect("stop pool");
     }
 }
 

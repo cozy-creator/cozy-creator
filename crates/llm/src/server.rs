@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use executor_api::{
-    Answer, Command, Invoke, Level, Load, LoadFacts, Map, PrepareRequest, Release, Start,
-    RESULT_DOCUMENT,
+    Answer, Command, Invoke, Level, Load, LoadFacts, Map, PrepareRequest, Release, ResidencyTier,
+    ResidentModel, Start, RESULT_DOCUMENT,
 };
 #[cfg(any(feature = "llama", test))]
 use executor_api::{Metrics, Output};
@@ -1972,15 +1972,27 @@ impl ExecutorServer {
         match cmd {
             Command::Hello => Ok(Some(self.on_hello())),
             Command::Start(start) => Ok(Some(self.on_start(start))),
-            Command::Load(load) => Ok(Some(self.on_load(*load))),
+            Command::Load(load) => {
+                let mut reply = self.on_load(*load);
+                self.attach_resident_models(&mut reply);
+                Ok(Some(reply))
+            }
             Command::PrepareRequest(req) => Ok(Some(self.on_prepare(req))),
             Command::Cancel(cancel) => {
                 self.prepared.remove(&cancel.request_id);
                 clear_and_mark_cancelled(&self.canceled, &cancel.request_id);
                 Ok(None)
             }
-            Command::Invoke(invoke) => Ok(Some(self.on_invoke(*invoke, writer)?)),
-            Command::Map(map) => Ok(Some(self.on_map(map))),
+            Command::Invoke(invoke) => {
+                let mut reply = self.on_invoke(*invoke, writer)?;
+                self.attach_resident_models(&mut reply);
+                Ok(Some(reply))
+            }
+            Command::Map(map) => {
+                let mut reply = self.on_map(map);
+                self.attach_resident_models(&mut reply);
+                Ok(Some(reply))
+            }
             Command::Release(release) => {
                 self.on_release(release);
                 Ok(None)
@@ -2002,6 +2014,59 @@ impl ExecutorServer {
                 "terminal": "refused",
                 "origin": "runtime",
             }))),
+        }
+    }
+
+    /// Snapshot authoritative residency of every construction loaded in GPU VRAM or retained in
+    /// the pinned host-RAM cache (`#4474`), so Engine never mistakes an LRU-evicted or
+    /// `Map(Level::Ram)`-unloaded LLM/VLM for VRAM-warm.
+    pub fn resident_models_snapshot(&self) -> Vec<ResidentModel> {
+        let gpu = u32::try_from(self.engine_config.main_gpu).unwrap_or(0);
+        let active_tier = if self.engine_config.n_gpu_layers != 0 && self.engine_config.main_gpu >= 0
+        {
+            ResidencyTier::Gpu
+        } else {
+            ResidencyTier::Ram
+        };
+        let mut by_name: BTreeMap<String, ResidentModel> = BTreeMap::new();
+        for name in self.constructions.keys() {
+            by_name.insert(
+                name.clone(),
+                ResidentModel {
+                    construction: name.clone(),
+                    gpu,
+                    tier: active_tier,
+                    checkpoints: Vec::new(),
+                    needs_load: false,
+                },
+            );
+        }
+        for (name, fp) in &self.construction_fingerprints {
+            if by_name.contains_key(name) {
+                continue;
+            }
+            if self.pinned_host_cache.contains(fp) {
+                by_name.insert(
+                    name.clone(),
+                    ResidentModel {
+                        construction: name.clone(),
+                        gpu,
+                        tier: ResidencyTier::Ram,
+                        checkpoints: Vec::new(),
+                        needs_load: true,
+                    },
+                );
+            }
+        }
+        by_name.into_values().collect()
+    }
+
+    fn attach_resident_models(&self, reply: &mut Value) {
+        if let Some(map) = reply.as_object_mut() {
+            map.insert(
+                "resident_models".into(),
+                serde_json::to_value(self.resident_models_snapshot()).unwrap_or_else(|_| json!([])),
+            );
         }
     }
 
@@ -8497,5 +8562,108 @@ mod tests {
             .expect("idempotent mmproj attach");
         assert_eq!(server.resident_vram_bytes(), before_vram + 4096);
         let _ = GIB;
+    }
+
+    #[cfg(not(feature = "llama"))]
+    #[test]
+    fn resident_models_snapshot_tracks_gpu_pinned_host_ram_and_eviction() {
+        use executor_api::{Binding, Frame};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        let snap_a = write_minimal_q8_checkpoint(&store, 0xD1);
+
+        let mut server = ExecutorServer::with_default_allocator(dir.path().to_path_buf());
+        server.engine_config.main_gpu = 0;
+        server.engine_config.n_gpu_layers = 99;
+        let mut sink = Vec::new();
+
+        let load_a = Command::Load(Box::new(Load {
+            construction: "vlm-qwen4".into(),
+            tensorfs: None,
+            actor: String::new(),
+            devices: String::new(),
+            sequence_parallel_degree: 1,
+            models: vec![Binding {
+                store: dir.path().to_string_lossy().into_owned(),
+                snapshot: snap_a.clone(),
+                components: vec!["text_encoder".into()],
+                ..Binding::default()
+            }],
+            attention_pin: String::new(),
+        }));
+        let load_val = server
+            .handle(load_a, &mut sink)
+            .expect("handle load")
+            .expect("load reply");
+        let load_frame: Frame = serde_json::from_value(load_val).expect("decode load Frame");
+        assert!(load_frame.ok);
+        assert_eq!(
+            load_frame.resident_models,
+            Some(vec![ResidentModel {
+                construction: "vlm-qwen4".into(),
+                gpu: 0,
+                tier: ResidencyTier::Gpu,
+                checkpoints: vec![],
+                needs_load: false,
+            }])
+        );
+
+        let fp = server
+            .constructions
+            .get("vlm-qwen4")
+            .expect("vlm-qwen4 loaded")
+            .weights_fingerprint
+            .clone();
+        let roomy = 32i64 * 1024 * 1024 * 1024;
+        server
+            .pinned_host_cache_mut()
+            .set_admission_override(Some(roomy));
+        let mut buf = PinnedHostBuf::try_alloc_for_test(64, roomy).expect("test pinned buf");
+        buf.as_mut_slice()[..34].fill(0x22);
+        let mut tensors = HashMap::new();
+        tensors.insert("blk.0.attn_q.weight".into(), (0, 34));
+        assert!(
+            server
+                .pinned_host_cache_mut()
+                .insert(fp, Arc::new(PinnedModelWeights::from_parts(buf, tensors)))
+        );
+
+        // `Map(Level::Ram)` unloads GPU weights while keeping `pinned_host_cache`:
+        // reply carries `ResidencyTier::Ram` with `needs_load = true`!
+        let map_val = server
+            .handle(
+                Command::Map(Map {
+                    construction: "vlm-qwen4".into(),
+                    level: Level::Ram,
+                    ..Map::default()
+                }),
+                &mut sink,
+            )
+            .expect("handle map")
+            .expect("map reply");
+        let map_frame: Frame = serde_json::from_value(map_val).expect("decode map Frame");
+        assert!(map_frame.ok);
+        assert_eq!(
+            map_frame.resident_models,
+            Some(vec![ResidentModel {
+                construction: "vlm-qwen4".into(),
+                gpu: 0,
+                tier: ResidencyTier::Ram,
+                checkpoints: vec![],
+                needs_load: true,
+            }])
+        );
+
+        // After `Release`, both GPU and pinned host-RAM cache clear -> empty snapshot.
+        let _ = server
+            .handle(
+                Command::Release(Release {
+                    constructions: vec!["vlm-qwen4".into()],
+                }),
+                &mut sink,
+            )
+            .expect("handle release");
+        assert!(server.resident_models_snapshot().is_empty());
     }
 }

@@ -898,8 +898,17 @@ impl Service {
             }),
             false => Default::default(),
         };
-        let warm_models = pool.warm_gpu_constructions();
-        let ready = self.queue.lock().unwrap().order(source_ready, &warm_models, model);
+        let ready = if pool.width() > 1 {
+            let warm_by_gpu = pool.warm_gpu_constructions_by_device();
+            let free_gpus = pool.free_gpu_devices();
+            self.queue
+                .lock()
+                .unwrap()
+                .order_multi_gpu(source_ready, pool.width(), &free_gpus, &warm_by_gpu, model)
+        } else {
+            let warm_models = pool.warm_gpu_constructions();
+            self.queue.lock().unwrap().order(source_ready, &warm_models, model)
+        };
         let (mut place, held) = (0, self.held.get().is_some_and(|held| held()));
         let fence_limit = gpu_fence_timeout();
         let mut fenced_ids = HashSet::new();
