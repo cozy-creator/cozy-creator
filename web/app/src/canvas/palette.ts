@@ -51,10 +51,13 @@ export function operationOf(tool: Tool): Operation | null {
   return tool.makes
 }
 
+const FACE_IDENTITY_TOOL = /^(?:_\/)?face-identity(?:\/|$)/i
+
 /** A tool's row in its group: its model, its package's title as its description writes it (Calcifer's `title`: MiniMax H3, Qwen-Image-2.1),
  *  and for a video edit what it does too, its model said once: MiniMax H3 Edit beside MiniMax H3. */
 export const modelLabel = (tool: Tool) => {
   if (tool.id === EDIT) return "Video Timeline"
+  if ((FACE_IDENTITY_TOOL.test(tool.package) || FACE_IDENTITY_TOOL.test(tool.id)) && tool.label) return tool.label
   const title = tool.package_title || tool.label
   if (operationOf(tool) !== "video" || !changes(tool) || !tool.label || title.toLowerCase().endsWith(tool.label.toLowerCase())) return title
   return namesItsPackage(tool) ? tool.label : `${title} ${tool.label}`
