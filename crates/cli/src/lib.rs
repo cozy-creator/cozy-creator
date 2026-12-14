@@ -286,3 +286,23 @@ mod error_tests {
         assert_eq!(body.remedy.as_deref(), Some("cozy machine show --help"));
     }
 }
+
+#[test]
+fn editorial_guide_examples_parse_with_this_cli() {
+    // Inline commands and standalone shell examples. Package names in
+    // YAML are checked by the live tool schema, never by clap.
+    let guide = node::EDITING_GUIDE;
+    let commands = guide.lines().flat_map(|line| {
+        line.split('`').enumerate().filter_map(|(index, text)| {
+            ((index % 2 == 1 || text == line) && text.starts_with("cozy ")).then_some(text)
+        })
+    });
+    let mut checked = 0;
+    for command in commands {
+        if let Err(e) = Cli::try_parse_from(command.split_whitespace()) {
+            assert_eq!(e.kind(), clap::error::ErrorKind::DisplayHelp, "{command}: {e}");
+        }
+        checked += 1;
+    }
+    assert!(checked > 0);
+}
