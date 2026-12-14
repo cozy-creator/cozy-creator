@@ -100,9 +100,16 @@ fn copy_and_rename_preserve_edit_mention_prefix_and_suffix() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn typed_nodes_fixture() {
+#[test]
+fn typed_nodes_fixture() {
     let Some(root) = std::env::var_os("COZY_TYPED_NODE_ROOT").map(std::path::PathBuf::from) else { return };
+    // This fixture dispatches a real render walk. Use Calcifer's worker
+    // stack size for the nested dev-mode futures (serve::runtime, cl-1069).
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(32 << 20)
+        .enable_all().build().unwrap().block_on(typed_nodes(root));
+}
+
+async fn typed_nodes(root: std::path::PathBuf) {
     let home = platform::paths::Home::under(&root.join("cozy"));
     home.open().unwrap();
     std::fs::create_dir_all(home.calcifer()).unwrap();
@@ -384,11 +391,30 @@ async fn typed_nodes_fixture() {
 
     let empty = make(&api, &series.id, json!({"name":"unfinished","tool":"fixture/image","kind":"image","fields":{"instructions":"its first image"}})).await;
     let waiting = make(&api, &series.id, json!({"name":"waiting","tool":"fixture/video","kind":"video","fields":{"summary":format!("<{}>", empty)}})).await;
-    let names = [&original.name, &reader, &waiting];
+    // Only named boxes render (cl-1192). A reader alone cannot summon
+    // an unfinished dependency. Verify its turn with the real project graph.
+    {
+        use super::super::{AskedText, Graph, Named, Now, Turn, walker};
+        let lock = series.folder.lock().unwrap();
+        let doc = Doc::load(&series.folder).unwrap();
+        let missing = doc.find(&empty).unwrap();
+        let mut reading = AskedText::new(doc);
+        let mut now = Now { reading: &mut reading, lock: &lock };
+        let mut graph = Graph::default();
+        let jobs = graph.add("reader-only", &mut now, &walker::Asked {
+            takes: vec![Named { key: "reader-only".into(), asset: waiting.clone(), approve: false }],
+        });
+        assert_eq!(jobs.len(), 1);
+        assert!(graph.jobs[jobs[0]].needs.is_empty());
+        assert_eq!(graph.turn(jobs[0], &mut now), Turn::Unread { read: missing });
+    }
+    // Explicitly requesting the unfinished source makes its reader wait.
+    let names = [&original.name, &reader, &empty, &waiting];
     let (_, Json(asked)) = super::super::runs(State(api.clone()), Path(series.id.clone()), Ok(Bytes::from(json!({"names":names,"on":["local"]}).to_string()))).await.unwrap();
-    assert_eq!(asked.added, 3);
+    assert_eq!(asked.added, 4);
     let reader_job = asked.board.jobs.iter().find(|job| job.asset == reader).unwrap();
     assert!(reader_job.needs.is_empty(), "{reader_job:?}");
     let waiting_job = asked.board.jobs.iter().find(|job| job.asset == waiting).unwrap();
     assert_eq!(waiting_job.needs, vec![empty], "{waiting_job:?}");
+    api.down().await.unwrap();
 }
