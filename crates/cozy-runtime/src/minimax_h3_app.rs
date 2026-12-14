@@ -1233,6 +1233,8 @@ pub struct MinimaxH3Output {
     pub av_context_provenance: Option<String>,
     pub effective_prompt: String,
     pub plate_mode: Option<PlateMode>,
+    /// Bound TensorFS plate adapter present in the actual denoising stack.
+    pub plate_adapter: Option<Value>,
     pub turbo: bool,
     pub steps: usize,
     pub seed: u64,
@@ -1252,6 +1254,8 @@ pub struct MinimaxH3Output {
 #[derive(Clone, Default)]
 pub struct MinimaxH3Checkpoints {
     pub primary: Option<Arc<Checkpoint>>,
+    /// Selected edit-mode Weights parameter from this invoke only.
+    pub plate_lora: Option<Arc<Checkpoint>>,
     pub video_vae: Option<Arc<Checkpoint>>,
     pub audio_vae: Option<Arc<Checkpoint>>,
     pub pdd8_overlay_bytes: Option<Vec<u8>>,
@@ -1717,7 +1721,78 @@ pub fn build_h3_adapter_stack_with_checkpoint(
         pdd8_overlay_bytes,
         pdd8_checkpoint,
         adaln_layout,
+        None,
     )
+}
+
+/// The public edit slot stores a standalone PEFT adapter under `transformer`.
+/// Its targets are layers of the active Ref2VA trunk (`transformer_ref`).
+#[derive(Clone, Copy)]
+struct BoundH3Plate<'a> {
+    mode: PlateMode,
+    checkpoint: &'a Checkpoint,
+    primary: &'a Checkpoint,
+}
+
+impl BoundH3Plate<'_> {
+    fn name(self) -> String {
+        format!(
+            "{}:sha256:{}",
+            self.mode.as_str(),
+            self.checkpoint.id().sha256
+        )
+    }
+
+    fn push(self, stack: &mut H3AdapterStack) -> Result<()> {
+        let adapter = crate::lora_slots::load_standalone_transformer_lora(
+            self.checkpoint,
+            "H3 edit",
+            &self.name(),
+            self.mode.default_strength(),
+        )?;
+        // A valid PEFT pair for the wrong model otherwise silently matches no linears.
+        for target in adapter.target_modules() {
+            let layer = adapter.get(target).ok_or_else(|| {
+                Error::Weights(format!("invalid H3 edit adapter target {target:?}"))
+            })?;
+            let base = self
+                .primary
+                .tensor("transformer_ref", &format!("{target}.weight"))
+                .map_err(|e| {
+                    Error::Weights(format!(
+                        "H3 edit adapter {} target {target:?} missing from transformer_ref: {e}",
+                        self.mode.as_str()
+                    ))
+                })?;
+            if base.shape != [layer.out_features as u64, layer.in_features as u64] {
+                return Err(Error::Weights(format!(
+                    "H3 edit adapter {} target {target:?} expects [{}, {}], got {:?}",
+                    self.mode.as_str(),
+                    layer.out_features,
+                    layer.in_features,
+                    base.shape
+                )));
+            }
+        }
+        stack.push_lora_adapter(H3AdapterKind::Plate(self.mode), adapter);
+        Ok(())
+    }
+
+    #[cfg(any(feature = "cuda", test))]
+    fn receipt(self, set: Option<&LoraSet>) -> Result<Value> {
+        let name = self.name();
+        let adapter = set
+            .and_then(|set| set.adapters().iter().find(|a| a.name == name))
+            .ok_or_else(|| {
+                Error::Weights(format!("H3 edit adapter {name} absent from active stack"))
+            })?;
+        Ok(json!({
+            "slot": self.mode.as_str(),
+            "header": format!("sha256:{}", self.checkpoint.id().sha256),
+            "strength": adapter.strength,
+            "targets": adapter.len(),
+        }))
+    }
 }
 
 fn build_h3_adapter_stack_for_trunk(
@@ -1727,6 +1802,7 @@ fn build_h3_adapter_stack_for_trunk(
     pdd8_overlay_bytes: Option<&[u8]>,
     pdd8_checkpoint: Option<&Checkpoint>,
     adaln_layout: Option<AdalnTableLayout>,
+    plate: Option<BoundH3Plate<'_>>,
 ) -> Result<BuiltH3Adapters> {
     let mut stack = H3AdapterStack::new();
     let mut applied_names = Vec::new();
@@ -1790,6 +1866,26 @@ fn build_h3_adapter_stack_for_trunk(
             pdd8_manifest_sha256 = Some(format!("sha256:{digest}"));
             stack = overlay.compose_with_stack(&stack);
         }
+    }
+
+    if let Some(plate) = plate {
+        if trunk != MinimaxH3Variant::Ref2va || req.plate != Some(plate.mode) {
+            return Err(Error::Config(
+                "H3 edit adapter requires the matching Ref2VA mode".into(),
+            ));
+        }
+        if req
+            .loras
+            .iter()
+            .any(|lora| matches!(lora.kind, H3AdapterKind::Plate(_)))
+        {
+            return Err(Error::Config(format!(
+                "duplicate H3 edit adapter for {}: cannot combine bound TensorFS plate slot with explicit `loras` plate adapter",
+                plate.mode.as_str()
+            )));
+        }
+        plate.push(&mut stack)?;
+        applied_names.push(plate.mode.as_str().to_owned());
     }
 
     for lora in &req.loras {
@@ -2777,6 +2873,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
         av_context_provenance,
         effective_prompt: req.effective_prompt.clone(),
         plate_mode: req.plate,
+        plate_adapter: None,
         turbo: req.turbo,
         steps: schedule.num_evaluations(),
         seed: req.seed,
@@ -2869,11 +2966,12 @@ pub fn run_minimax_h3_synthetic_pipeline<W: Write + Send>(
 /// Build the deterministic runtime adapter fingerprint list (PDD-8 Turbo overlay + caller/plate/
 /// `orb360` LoRAs + canonical strength bits) for hot-swapping adapters on a warm
 /// [`WarmMinimaxH3Runner`] without reloading the 30 GB base DiT, Video VAE, or Audio VAE.
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
 pub(crate) fn minimax_h3_adapter_keys(
     effective_trunk: MinimaxH3Variant,
     pdd8_checkpoint_sha256: Option<&str>,
     pdd8_overlay_bytes: Option<&[u8]>,
+    plate_lora_sha256: Option<&str>,
     req: &MinimaxH3Request,
 ) -> Vec<WarmAdapterKey> {
     let mut out = Vec::new();
@@ -2893,6 +2991,14 @@ pub(crate) fn minimax_h3_adapter_keys(
                 1.0,
             ));
         }
+    }
+    if let (Some(mode), Some(sha)) = (req.plate, plate_lora_sha256) {
+        out.push(WarmAdapterKey::new(
+            mode.as_str(),
+            sha,
+            "plate_lora",
+            mode.default_strength(),
+        ));
     }
     for lora in &req.loras {
         let identity = if let Some(ref path) = lora.path {
@@ -3164,10 +3270,35 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
         .pdd8_checkpoint
         .as_ref()
         .map(|ck| ck.id().sha256.as_str());
+    let plate = match (req.plate, checkpoints.plate_lora.as_deref()) {
+        (Some(mode), Some(checkpoint)) => Some(BoundH3Plate {
+            mode,
+            checkpoint,
+            primary: primary_ck,
+        }),
+        (Some(mode), None)
+            if req
+                .loras
+                .iter()
+                .any(|lora| lora.kind == H3AdapterKind::Plate(mode)) =>
+        {
+            None
+        }
+        (Some(mode), None) => {
+            return Err(Error::Weights(format!(
+                "missing H3 edit adapter for {}",
+                mode.as_str()
+            )));
+        }
+        (None, _) => None,
+    };
+
+    let plate_sha = plate.map(|p| p.checkpoint.id().sha256.as_str());
     let requested_adapters = minimax_h3_adapter_keys(
         effective_trunk,
         pdd8_sha,
         checkpoints.pdd8_overlay_bytes.as_deref(),
+        plate_sha,
         req,
     );
     let warm_key = build_minimax_h3_warm_key(
@@ -3214,6 +3345,7 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
             effective_pdd8_bytes,
             None,
             extracted_adaln_layout,
+            plate,
         )?;
         if !req.turbo && built.adaln_tables.is_none() {
             built.adaln_tables =
@@ -3343,6 +3475,10 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
         }
     };
 
+    let plate_adapter = plate
+        .map(|plate| plate.receipt(warm.adapters.lora_set.as_deref()))
+        .transpose()?;
+
     // Lazily load `H3VaeEncoder` ONLY when the request supplies visual conditioning inputs.
     if minimax_h3_request_needs_video_encoder(req) && warm.video_encoder.is_none() {
         let v_enc_loader = WeightLoader::from_checkpoint_live(
@@ -3431,6 +3567,9 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
         writer,
     )
     .map(|mut out| {
+        if !out.cancelled {
+            out.plate_adapter = plate_adapter;
+        }
         if let Some((used, _)) = warm.engine.mem_info() {
             out.peak_vram_bytes = out.peak_vram_bytes.max(used);
         }
@@ -4727,6 +4866,7 @@ fn cancelled_h3_output(req: &MinimaxH3Request) -> MinimaxH3Output {
         av_context_provenance: None,
         effective_prompt: req.effective_prompt.clone(),
         plate_mode: req.plate,
+        plate_adapter: None,
         turbo: req.turbo,
         steps: req.steps,
         seed: req.seed,
@@ -4838,6 +4978,9 @@ pub fn write_minimax_h3_spool_outputs(
     doc.insert("seed".into(), json!(out.seed));
     if let Some(mode) = out.plate_mode {
         doc.insert("plate".into(), json!(mode));
+    }
+    if let Some(receipt) = &out.plate_adapter {
+        doc.insert("plate_adapter".into(), receipt.clone());
     }
     if !out.adapter_names.is_empty() {
         doc.insert("adapters".into(), json!(out.adapter_names));
@@ -5551,6 +5694,7 @@ fn cancelled_h3_upscale_output(req: &MinimaxH3UpscaleRequest) -> MinimaxH3Output
         av_context_provenance: None,
         effective_prompt: req.prompt.clone(),
         plate_mode: None,
+        plate_adapter: None,
         turbo: false,
         steps: 0,
         seed: req.effective_seed(),
@@ -5637,6 +5781,7 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
             av_context_provenance: None,
             effective_prompt: req.prompt.clone(),
             plate_mode: None,
+            plate_adapter: None,
             turbo: false,
             steps: 0,
             seed,
@@ -6130,6 +6275,7 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
         av_context_provenance: None,
         effective_prompt,
         plate_mode: None,
+        plate_adapter: None,
         turbo: false,
         steps: plan.num_steps(),
         seed,
@@ -7105,6 +7251,62 @@ mod tests {
         out
     }
 
+    /// One BF16 PEFT target in TensorFS with the same exactly representable matrices as
+    /// build_tiny_plate_lora_safetensors(dim, 4, 0.5). Alpha comes from adapter_config.
+    fn tiny_h3_plate_checkpoints(dir: &Path, dim: usize) -> (Checkpoint, Checkpoint) {
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor,
+        };
+        use tensorfs::store::Store;
+
+        let store = Store::open(dir).unwrap();
+        let mut bytes = Vec::new();
+        let mut tensor = |key: &str, rows: usize, cols: usize, period: usize| {
+            let offset = bytes
+                .len()
+                .next_multiple_of(tensorfs::format::layout::ALIGN as usize);
+            bytes.resize(offset, 0);
+            for i in 0..rows * cols {
+                let val = ((i % period) as f32 - (period / 2) as f32) * 0.5;
+                bytes.extend_from_slice(&((val.to_bits() >> 16) as u16).to_le_bytes());
+            }
+            Tensor {
+                key: format!("transformer_blocks.0.attn.to_q.{key}"),
+                dtype: Dtype::BF16,
+                shape: vec![rows as u64, cols as u64],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: offset as u64,
+                    length: (2 * rows * cols) as u64,
+                }),
+            }
+        };
+        let target = tensor("weight", dim, dim, 1);
+        let a = tensor("lora_A.weight", 4, dim, 7);
+        let b = tensor("lora_B.weight", dim, 4, 5);
+        let obj = store.put_bytes(&bytes).unwrap();
+        let checkpoint = |name: &str, config, tensors| {
+            let component = Component {
+                name: name.to_owned(),
+                class: ClassRef::new("", "", ""),
+                config,
+                tensors,
+                ..Default::default()
+            };
+            let header =
+                Header::new(vec![obj.clone()], None, vec![component], Metadata::new()).unwrap();
+            let id = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            store.checkpoint_by_digest(&id.sha256).unwrap()
+        };
+        let mut config = Config::new();
+        config.insert("lora_alpha".into(), json!(4));
+        config.insert("r".into(), json!(4));
+        (
+            checkpoint("transformer_ref", Config::new(), vec![target]),
+            checkpoint("transformer", config, vec![a, b]),
+        )
+    }
+
     #[test]
     fn plate_lora_via_h3_adapter_stack_actually_changes_denoise_ref2va_output() {
         let dir = tempfile::tempdir().unwrap();
@@ -7217,8 +7419,102 @@ mod tests {
             ctx.to_host_f32(&out.target_video).unwrap()
         };
 
+        let (primary, checkpoint) = tiny_h3_plate_checkpoints(dir.path(), h);
+        let edit = MinimaxH3Request::from_payload(
+            &json!({
+                "prompt": "follow the guide", "plate": "guide.mp4",
+                "edit": "motion_transfer", "turbo": false
+            }),
+            "edit",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(edit.loras.is_empty());
+        let plate = BoundH3Plate {
+            mode: PlateMode::MotionTransfer,
+            checkpoint: &checkpoint,
+            primary: &primary,
+        };
+        let resolved = build_h3_adapter_stack_for_trunk(
+            &edit,
+            edit.target_trunk(),
+            Some(&cfg),
+            None,
+            None,
+            None,
+            Some(plate),
+        )
+        .unwrap();
+        assert_eq!(resolved.applied_names, ["motion_transfer"]);
+        let set = resolved.lora_set.as_deref().unwrap();
+        let layer = set.adapters()[0]
+            .get("transformer_blocks.0.attn.to_q")
+            .unwrap();
+        assert_eq!((layer.rank, layer.alpha), (4, 4.0));
+        assert_eq!(layer.down[0], -1.5);
+        assert_eq!(layer.up[0], -1.0);
+        assert_eq!(
+            plate.receipt(Some(set)).unwrap(),
+            json!({
+                "slot": "motion_transfer", "header": format!("sha256:{}", checkpoint.id().sha256),
+                "strength": 1.0, "targets": 1,
+            })
+        );
+        assert!(plate.receipt(built.lora_set.as_deref()).is_err());
+        let mut style_edit = edit.clone();
+        style_edit.plate = Some(PlateMode::StyleTransfer);
+        assert_ne!(
+            minimax_h3_adapter_keys(
+                edit.target_trunk(),
+                None,
+                None,
+                Some(&checkpoint.id().sha256),
+                &edit,
+            ),
+            minimax_h3_adapter_keys(
+                style_edit.target_trunk(),
+                None,
+                None,
+                Some(&checkpoint.id().sha256),
+                &style_edit,
+            )
+        );
+        let wrong = BoundH3Plate {
+            checkpoint: &primary,
+            ..plate
+        };
+        assert_ne!(
+            minimax_h3_adapter_keys(
+                edit.target_trunk(),
+                None,
+                None,
+                Some(&checkpoint.id().sha256),
+                &edit,
+            ),
+            minimax_h3_adapter_keys(
+                edit.target_trunk(),
+                None,
+                None,
+                Some(&primary.id().sha256),
+                &edit,
+            )
+        );
+        assert!(wrong.push(&mut H3AdapterStack::new()).is_err());
+        assert!(
+            BoundH3Plate {
+                primary: &checkpoint,
+                ..plate
+            }
+            .push(&mut H3AdapterStack::new())
+            .is_err()
+        );
         let base_out = run_once(None);
         let lora_out = run_once(built.lora_set);
+        let slot_out = run_once(resolved.lora_set);
+        assert_eq!(
+            slot_out, lora_out,
+            "TensorFS plate must apply the same delta as the explicit file"
+        );
         let max_diff = base_out
             .iter()
             .zip(lora_out.iter())
@@ -7228,6 +7524,270 @@ mod tests {
             max_diff > 1e-3,
             "non-zero Plate LoRA must measurably change denoise_ref2va output (max_diff={max_diff})"
         );
+    }
+
+    #[test]
+    fn h3_duplicate_plate_adapter_refused_and_legacy_generate_edit_mode_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let dim = 16usize;
+        let (primary, plate_ck) = tiny_h3_plate_checkpoints(dir.path(), dim);
+        let local_plate = dir.path().join("local-plate.safetensors");
+        fs::write(&local_plate, build_tiny_plate_lora_safetensors(dim, 4, 0.5)).unwrap();
+
+        let plate = BoundH3Plate {
+            mode: PlateMode::MotionTransfer,
+            checkpoint: &plate_ck,
+            primary: &primary,
+        };
+
+        // Bound TensorFS plate + explicit `kind: "plate"` in `req.loras` must be refused.
+        let dup_req = MinimaxH3Request::from_payload(
+            &json!({
+                "prompt": "follow",
+                "plate": "guide.mp4",
+                "edit": "motion_transfer",
+                "turbo": false,
+                "loras": [{
+                    "name": "local-plate",
+                    "path": &local_plate,
+                    "kind": "plate",
+                    "strength": 1.0
+                }]
+            }),
+            "edit",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let err = build_h3_adapter_stack_for_trunk(
+            &dup_req,
+            dup_req.target_trunk(),
+            None,
+            None,
+            None,
+            None,
+            Some(plate),
+        )
+        .err()
+        .expect("duplicate plate adapter must be refused");
+        assert!(
+            err.to_string().contains("duplicate H3 edit adapter"),
+            "unexpected error: {err}"
+        );
+
+        // Bound TensorFS plate + explicit mismatched plate mode in `req.loras` must also be refused.
+        let mismatch_req = MinimaxH3Request::from_payload(
+            &json!({
+                "prompt": "follow",
+                "plate": "guide.mp4",
+                "edit": "motion_transfer",
+                "turbo": false,
+                "loras": [{
+                    "name": "other-plate",
+                    "path": &local_plate,
+                    "kind": "style_transfer",
+                    "strength": 1.0
+                }]
+            }),
+            "edit",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let err = build_h3_adapter_stack_for_trunk(
+            &mismatch_req,
+            mismatch_req.target_trunk(),
+            None,
+            None,
+            None,
+            None,
+            Some(plate),
+        )
+        .err()
+        .expect("conflicting explicit plate adapter must be refused");
+        assert!(
+            err.to_string().contains("duplicate H3 edit adapter"),
+            "unexpected error: {err}"
+        );
+
+        // Legacy `generate` + `edit_mode` with an explicit local `req.loras` plate adapter
+        // (and no bound TensorFS plate) must remain supported.
+        let legacy_req = MinimaxH3Request::from_payload(
+            &json!({
+                "prompt": "follow",
+                "edit_mode": "motion_transfer",
+                "guide_video": "guide.mp4",
+                "turbo": false,
+                "loras": [{
+                    "name": "local-plate",
+                    "path": &local_plate,
+                    "kind": "plate",
+                    "strength": 1.0
+                }]
+            }),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(legacy_req.plate, Some(PlateMode::MotionTransfer));
+        assert_eq!(legacy_req.loras.len(), 1);
+        assert_eq!(
+            legacy_req.loras[0].kind,
+            H3AdapterKind::Plate(PlateMode::MotionTransfer)
+        );
+        let built = build_h3_adapter_stack_for_trunk(
+            &legacy_req,
+            legacy_req.target_trunk(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(built.applied_names, ["local-plate"]);
+        assert_eq!(built.lora_set.as_deref().unwrap().adapters().len(), 1);
+    }
+
+    #[test]
+    fn minimax_h3_adapter_keys_distinguish_plate_and_turbo_transitions() {
+        let empty = BTreeMap::new();
+        let mk_req = |payload: Value, ep: &str| {
+            MinimaxH3Request::from_payload(&payload, ep, &empty).unwrap()
+        };
+        let req_turbo = mk_req(json!({ "prompt": "scene", "turbo": true }), "generate");
+        let req_turbo_motion = mk_req(
+            json!({
+                "prompt": "scene",
+                "plate": "guide.mp4",
+                "edit": "motion_transfer",
+                "turbo": true
+            }),
+            "edit",
+        );
+        let req_turbo_style = mk_req(
+            json!({
+                "prompt": "scene",
+                "plate": "guide.mp4",
+                "edit": "style_transfer",
+                "turbo": true
+            }),
+            "edit",
+        );
+        let req_base_motion = mk_req(
+            json!({
+                "prompt": "scene",
+                "plate": "guide.mp4",
+                "edit": "motion_transfer",
+                "turbo": false
+            }),
+            "edit",
+        );
+
+        // Transition chain: (Turbo) -> (Turbo+motion) -> (Turbo+style) -> (non-Turbo+motion) -> (Turbo)
+        let k_turbo_0 = minimax_h3_adapter_keys(
+            MinimaxH3Variant::Ref2va,
+            Some("pdd8-sha"),
+            None,
+            None,
+            &req_turbo,
+        );
+        let k_turbo_motion = minimax_h3_adapter_keys(
+            MinimaxH3Variant::Ref2va,
+            Some("pdd8-sha"),
+            None,
+            Some("motion-sha-1"),
+            &req_turbo_motion,
+        );
+        let k_turbo_style = minimax_h3_adapter_keys(
+            MinimaxH3Variant::Ref2va,
+            Some("pdd8-sha"),
+            None,
+            Some("style-sha-1"),
+            &req_turbo_style,
+        );
+        let k_base_motion = minimax_h3_adapter_keys(
+            MinimaxH3Variant::Ref2va,
+            Some("pdd8-sha"),
+            None,
+            Some("motion-sha-1"),
+            &req_base_motion,
+        );
+        let k_turbo_1 = minimax_h3_adapter_keys(
+            MinimaxH3Variant::Ref2va,
+            Some("pdd8-sha"),
+            None,
+            None,
+            &req_turbo,
+        );
+
+        assert_ne!(k_turbo_0, k_turbo_motion);
+        assert_ne!(k_turbo_motion, k_turbo_style);
+        assert_ne!(k_turbo_style, k_base_motion);
+        assert_ne!(k_base_motion, k_turbo_1);
+        assert_eq!(k_turbo_0, k_turbo_1);
+
+        let distinct = [&k_turbo_0, &k_turbo_motion, &k_turbo_style, &k_base_motion];
+        for i in 0..distinct.len() {
+            for j in (i + 1)..distinct.len() {
+                assert_ne!(
+                    distinct[i], distinct[j],
+                    "warm adapter key states {i} and {j} must be pairwise distinct"
+                );
+            }
+        }
+
+        // Swapping plate checkpoint digest for the same mode also invalidates the adapter key.
+        let k_turbo_motion_v2 = minimax_h3_adapter_keys(
+            MinimaxH3Variant::Ref2va,
+            Some("pdd8-sha"),
+            None,
+            Some("motion-sha-2"),
+            &req_turbo_motion,
+        );
+        assert_ne!(k_turbo_motion, k_turbo_motion_v2);
+
+        // Single-source-of-truth order matches stack composition: Turbo -> Plate -> User.
+        let mut req_with_user = req_turbo_motion.clone();
+        req_with_user.loras.push(H3LoraRequest {
+            name: "user-style".into(),
+            path: None,
+            model_ref: Some("cozy/user@1.0".into()),
+            strength: 0.5,
+            kind: H3AdapterKind::User,
+        });
+        let k_stack = minimax_h3_adapter_keys(
+            MinimaxH3Variant::Ref2va,
+            Some("pdd8-sha"),
+            None,
+            Some("motion-sha-1"),
+            &req_with_user,
+        );
+        assert_eq!(k_stack.len(), 3);
+        assert_eq!(k_stack[0].kind, "pdd8_overlay");
+        assert_eq!(k_stack[1].kind, "plate_lora");
+        assert_eq!(k_stack[1].name, "motion_transfer");
+        assert_eq!(k_stack[2].name, "user-style");
+
+        // All transitions on Ref2va still share the same resident base `WarmRunnerKey`.
+        let warm_key_for = |req: &MinimaxH3Request| {
+            build_minimax_h3_warm_key(
+                0,
+                48 << 30,
+                "prim",
+                "transformer_ref",
+                MinimaxH3Variant::Ref2va,
+                "vvae",
+                "video_vae",
+                "avae",
+                Some("pdd8-sha"),
+                None,
+                req,
+                None,
+                QuantPolicy::auto(),
+            )
+        };
+        assert_eq!(warm_key_for(&req_turbo), warm_key_for(&req_turbo_motion));
+        assert_eq!(warm_key_for(&req_turbo_motion), warm_key_for(&req_turbo_style));
+        assert_eq!(warm_key_for(&req_turbo_style), warm_key_for(&req_base_motion));
     }
 
     #[test]
@@ -7372,6 +7932,43 @@ mod tests {
         assert!((ref_heads.video.bias[0] - 2.5).abs() < 1e-6);
         assert!(ref_built.lora_set.is_some());
 
+        let (base, plate_ck) = tiny_h3_plate_checkpoints(dir.path(), dim);
+        let user_path = dir.path().join("user.safetensors");
+        fs::write(&user_path, build_tiny_plate_lora_safetensors(dim, 4, 0.25)).unwrap();
+        let edit = MinimaxH3Request::from_payload(
+            &json!({
+                "prompt": "follow", "edit": "motion_transfer", "plate": "guide.mp4", "turbo": true,
+                "loras": [{"name": "user", "path": user_path, "strength": 0.5}]
+            }),
+            "edit",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let plate = BoundH3Plate {
+            mode: PlateMode::MotionTransfer,
+            checkpoint: &plate_ck,
+            primary: &base,
+        };
+        let stack = build_h3_adapter_stack_for_trunk(
+            &edit,
+            edit.target_trunk(),
+            None,
+            None,
+            Some(&ck),
+            None,
+            Some(plate),
+        )
+        .unwrap();
+        assert_eq!(
+            stack.applied_names,
+            ["transformer_ref_turbo", "motion_transfer", "user"]
+        );
+        let set = stack.lora_set.unwrap();
+        assert_eq!(set.adapters().len(), 3);
+        assert_eq!(set.adapters()[1].name, plate.name());
+        assert_eq!(set.adapters()[2].strength, 0.5);
+        assert!(stack.pdd8_heads.is_some());
+
         // 3. Single-trunk `transformer_ref` primary checkpoint resolves `effective_trunk = Ref2va`
         //    even for a FL2VA request, selecting `ref2va_turbo` cleanly!
         let ref_only_header = Header::new(
@@ -7395,7 +7992,7 @@ mod tests {
         assert_eq!(resolved_name, "transformer_ref");
         assert_eq!(resolved_trunk, MinimaxH3Variant::Ref2va);
         let single_trunk_built =
-            build_h3_adapter_stack_for_trunk(&fl_req, resolved_trunk, None, None, Some(&ck), None)
+            build_h3_adapter_stack_for_trunk(&fl_req, resolved_trunk, None, None, Some(&ck), None, None)
                 .unwrap();
         assert_eq!(single_trunk_built.applied_names, vec!["transformer_ref_turbo"]);
         assert!((single_trunk_built.pdd8_heads.unwrap().video.bias[0] - 2.5).abs() < 1e-6);
@@ -7554,6 +8151,7 @@ mod tests {
             None,
             Some(&ck),
             None,
+            None,
         )
         .unwrap();
         let turbo_tables = built
@@ -7616,6 +8214,7 @@ mod tests {
             Some(&prefixed_st),
             None,
             Some(layout),
+            None,
         )
         .unwrap();
         let raw_tables = raw_built

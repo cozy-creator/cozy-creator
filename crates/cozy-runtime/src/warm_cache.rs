@@ -1248,10 +1248,17 @@ mod tests {
             "MiniMax-H3 LoRA strength tweak must hit resident base WarmRunnerKey"
         );
         assert_ne!(
-            minimax_h3_adapter_keys(MinimaxH3Variant::Fl2va, Some("pdd8-sha-1"), None, &h3_req),
             minimax_h3_adapter_keys(
                 MinimaxH3Variant::Fl2va,
                 Some("pdd8-sha-1"),
+                None,
+                None,
+                &h3_req
+            ),
+            minimax_h3_adapter_keys(
+                MinimaxH3Variant::Fl2va,
+                Some("pdd8-sha-1"),
+                None,
                 None,
                 &h3_req_strength
             ),
@@ -1281,8 +1288,20 @@ mod tests {
             "MiniMax-H3 turbo toggle must hit resident base WarmRunnerKey"
         );
         assert_ne!(
-            minimax_h3_adapter_keys(MinimaxH3Variant::Fl2va, Some("pdd8-sha-1"), None, &h3_req),
-            minimax_h3_adapter_keys(MinimaxH3Variant::Fl2va, Some("pdd8-sha-1"), None, &h3_req_base),
+            minimax_h3_adapter_keys(
+                MinimaxH3Variant::Fl2va,
+                Some("pdd8-sha-1"),
+                None,
+                None,
+                &h3_req
+            ),
+            minimax_h3_adapter_keys(
+                MinimaxH3Variant::Fl2va,
+                Some("pdd8-sha-1"),
+                None,
+                None,
+                &h3_req_base
+            ),
         );
 
         // Changing PDD-8 checkpoint SHA hits base WarmRunnerKey, but changes runtime adapter keys!
@@ -1306,8 +1325,20 @@ mod tests {
             "MiniMax-H3 PDD-8 SHA swap must hit resident base WarmRunnerKey"
         );
         assert_ne!(
-            minimax_h3_adapter_keys(MinimaxH3Variant::Fl2va, Some("pdd8-sha-1"), None, &h3_req),
-            minimax_h3_adapter_keys(MinimaxH3Variant::Fl2va, Some("pdd8-sha-2"), None, &h3_req),
+            minimax_h3_adapter_keys(
+                MinimaxH3Variant::Fl2va,
+                Some("pdd8-sha-1"),
+                None,
+                None,
+                &h3_req
+            ),
+            minimax_h3_adapter_keys(
+                MinimaxH3Variant::Fl2va,
+                Some("pdd8-sha-2"),
+                None,
+                None,
+                &h3_req
+            ),
         );
 
         // Switching trunk (`fl2va` -> `ref2va`) MUST still invalidate base WarmRunnerKey!
