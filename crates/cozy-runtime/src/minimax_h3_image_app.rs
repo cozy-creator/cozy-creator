@@ -33,15 +33,17 @@ use strassen::ctx::StepCtx;
 use strassen::models::ModelFamily;
 use strassen::{Error, Result};
 
+use crate::edit_frame::{
+    EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
+};
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmRefMedia, LlmRgbImage, SharedLlmClientCache,
     resolve_minimax_h3_image_expander_caption, resolve_minimax_h3_image_hidden_states_cached,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, ReferenceRole, encode_rgb_with_format,
-    maybe_preserve_edit_rgb8, parse_reference_role_field, record_edit_reference_index,
+    maybe_preserve_edit_rgb8_masked, parse_reference_role_field, record_edit_reference_index,
 };
-use crate::minimax_h3_app::resize_rgb8;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
 use crate::warm_cache::WarmRunnerKey;
 #[cfg(feature = "cuda")]
@@ -161,6 +163,8 @@ pub struct MinimaxH3ImageRequest {
     pub references: Vec<ImageInputSource>,
     /// `true` strictly when an `<edit:name>` (`role == "edit"`) reference is present.
     pub has_edit_target: bool,
+    /// Optional normalized crop/outpaint framing rectangle in source image coordinates.
+    pub edit_frame: Option<EditFrame>,
     pub prompt_upsampling: bool,
     pub seed: u64,
     pub num_images: u32,
@@ -254,6 +258,16 @@ pub fn resolve_minimax_h3_image_target_canvas_with_override(
 ) -> Result<(u32, u32)> {
     if req.aspect_ratio.is_none() && !req.explicit_dimensions && vae_grid == H3_IMAGE_GRID {
         let canonical = MinimaxH3ImageConfig::canonical();
+        if let Some(frame) = req.edit_frame
+            && let Some((rw, rh)) = first_ref_wh
+            && rw > 0
+            && rh > 0
+        {
+            let (fw, fh) = frame.framed_dimensions(rw, rh);
+            return canonical
+                .fit_canvas(f64::from(fw), f64::from(fh), req.megapixels)
+                .map_err(|e| Error::Config(e.to_string()));
+        }
         if let Some(ar) = expanded_aspect_ratio
             && let Ok((aw, ah)) = strassen_media::aspect::parse_aspect_pair(ar)
         {
@@ -481,6 +495,7 @@ impl MinimaxH3ImageRequest {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let edit_frame = EditFrame::parse_field(obj)?;
 
         Ok(Self {
             prompt,
@@ -491,6 +506,7 @@ impl MinimaxH3ImageRequest {
             aspect_ratio,
             references,
             has_edit_target,
+            edit_frame,
             prompt_upsampling,
             seed,
             num_images,
@@ -559,7 +575,13 @@ pub fn prepare_minimax_h3_image_conditioning_cached(
     for (w, h, rgb) in ref_images_rgb {
         let (vw, vh) = bound_short_edge(*w, *h, H3_IMAGE_VISION_SHORT_EDGES)
             .map_err(|e| Error::Config(e.to_string()))?;
-        let resized = resize_rgb8(rgb, *w, *h, vw, vh);
+        let resized = if vw == *w && vh == *h {
+            rgb.clone()
+        } else {
+            prepare_edit_frame(rgb, *w, *h, &EditFrame::identity(), vw, vh)
+                .map_err(Error::Config)?
+                .rgb
+        };
         llm_refs.push(LlmRefMedia::Image(LlmRgbImage::new(vw, vh, resized)?));
     }
     let hs = resolve_minimax_h3_image_hidden_states_cached(
@@ -611,7 +633,15 @@ fn maybe_expand_minimax_h3_image_prompt(
         let resized = if pw == *w && ph == *h {
             rgb.clone()
         } else {
-            resize_rgb8(rgb, *w, *h, pw, ph)
+            match prepare_edit_frame(rgb, *w, *h, &EditFrame::identity(), pw, ph) {
+                Ok(prepared) => prepared.rgb,
+                Err(err) => {
+                    tracing::warn!(
+                        "minimax-h3-image expander image prep failed ({err}); rendering prompt as written"
+                    );
+                    return Ok(None);
+                }
+            }
         };
         match LlmRgbImage::new(pw, ph, resized) {
             Ok(img) => pe_images.push(img),
@@ -669,13 +699,44 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
     let ratio = vae_bridge.spatial_compression_ratio() as u32;
     let vae_grid = ratio * 2;
 
-    // 1. Decode reference pictures FIRST so the expander sees their exact aspect ratios and
-    //    when `aspect_ratio` is `None` we can use the expander's choice or Picture 1's ratio.
+    // 1. Decode reference pictures upfront so edit framing (`edit_frame` / zero-stretch aspect
+    //    defense-in-depth) is applied before prompt expansion, Qwen3-VL vision encoding, and VAE
+    //    reference encoding.
     let mut ref_decoded: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(req.references.len());
-    let mut ref_vae_resized: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(req.references.len());
-    let mut ref_raw_grids: Vec<(u32, u32)> = Vec::with_capacity(req.references.len());
     for src in &req.references {
-        let (w, h, rgb) = src.decode_rgb()?;
+        ref_decoded.push(src.decode_rgb()?);
+    }
+
+    let mut outpaint_mask: Option<Vec<u8>> = None;
+    let pre_resolved_edit_canvas: Option<(u32, u32)> =
+        if req.has_edit_target || req.edit_frame.is_some() {
+            let (tw, th) = resolve_minimax_h3_image_target_canvas_with_override(
+                req,
+                None,
+                ref_decoded.first().map(|&(w, h, _)| (w, h)),
+                vae_grid,
+            )?;
+            if let Some((w0, h0, rgb0)) = ref_decoded.first_mut() {
+                let effective_frame =
+                    resolve_effective_edit_frame(req.edit_frame, *w0, *h0, tw, th);
+                if !effective_frame.is_identity() || aspect_ratio_mismatches(*w0, *h0, tw, th) {
+                    let prepared = prepare_edit_frame(rgb0, *w0, *h0, &effective_frame, tw, th)
+                        .map_err(Error::Config)?;
+                    outpaint_mask = prepared.mask_gray;
+                    *w0 = prepared.width;
+                    *h0 = prepared.height;
+                    *rgb0 = prepared.rgb;
+                }
+            }
+            Some((tw, th))
+        } else {
+            None
+        };
+
+    let mut ref_vae_resized: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(ref_decoded.len());
+    let mut ref_raw_grids: Vec<(u32, u32)> = Vec::with_capacity(ref_decoded.len());
+    for (w, h, rgb) in &ref_decoded {
+        let (w, h) = (*w, *h);
         let (vw, vh, grid) = if vae_grid == H3_IMAGE_GRID {
             let (vw, vh) = bound_short_edge(w, h, H3_IMAGE_VAE_SHORT_EDGES)
                 .map_err(|e| Error::Config(e.to_string()))?;
@@ -689,11 +750,12 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
         let vae_rgb = if vw == w && vh == h {
             rgb.clone()
         } else {
-            resize_rgb8(&rgb, w, h, vw, vh)
+            prepare_edit_frame(rgb, w, h, &EditFrame::identity(), vw, vh)
+                .map_err(Error::Config)?
+                .rgb
         };
         ref_raw_grids.push(grid);
         ref_vae_resized.push((vw, vh, vae_rgb));
-        ref_decoded.push((w, h, rgb));
     }
 
     // 1b. Optionally expand the prompt via MiniMax-H3-Image-PE (`prompt_upsampling: true`).
@@ -728,16 +790,15 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
         None
     };
 
-    let (target_width, target_height) = resolve_minimax_h3_image_target_canvas_with_override(
-        req,
-        if req.has_edit_target {
-            None
-        } else {
-            expanded_ratio
-        },
-        ref_decoded.first().map(|&(w, h, _)| (w, h)),
-        vae_grid,
-    )?;
+    let (target_width, target_height) = match pre_resolved_edit_canvas {
+        Some(dims) => dims,
+        None => resolve_minimax_h3_image_target_canvas_with_override(
+            req,
+            expanded_ratio,
+            ref_decoded.first().map(|&(w, h, _)| (w, h)),
+            vae_grid,
+        )?,
+    };
     let target_lat_h = target_height / ratio;
     let target_lat_w = target_width / ratio;
     if target_lat_h == 0 || target_lat_w == 0 || !target_lat_h.is_multiple_of(2) || !target_lat_w.is_multiple_of(2) {
@@ -929,8 +990,9 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
         if let Some((used, _)) = engine.mem_info() {
             peak_vram_bytes = peak_vram_bytes.max(used);
         }
-        let rgb = maybe_preserve_edit_rgb8(
+        let rgb = maybe_preserve_edit_rgb8_masked(
             raw_edit_source.as_ref(),
+            outpaint_mask.as_deref(),
             chunk.data,
             chunk.width as u32,
             chunk.height as u32,
@@ -1376,6 +1438,7 @@ mod tests {
             aspect_ratio: Some("1:1".into()),
             references: Vec::new(),
             has_edit_target: false,
+            edit_frame: None,
             prompt_upsampling: false,
             seed: 9,
             num_images: 1,
@@ -1581,6 +1644,7 @@ mod tests {
             aspect_ratio: Some("1:1".into()),
             references: Vec::new(),
             has_edit_target: false,
+            edit_frame: None,
             prompt_upsampling: false,
             seed: 5,
             num_images: 1,
@@ -1707,6 +1771,46 @@ mod tests {
         assert!(!req_no_up.prompt_upsampling);
         assert_eq!(req_no_up.megapixels, 4.0);
         assert_eq!((req_no_up.width, req_no_up.height), (2048, 2048));
+
+        // `edit_frame` parses cleanly, rejects invalid frames, and drives framed target canvas.
+        let req_framed = MinimaxH3ImageRequest::from_payload(
+            &json!({
+                "prompt": {
+                    "text": "extend <portrait> into cinema wide shot",
+                    "references": [{"key": "portrait", "type": "image", "file": "p1", "role": "edit"}]
+                },
+                "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}
+            }),
+            "generate",
+            &inputs,
+        )
+        .unwrap();
+        assert!(req_framed.has_edit_target);
+        assert_eq!(
+            req_framed.edit_frame,
+            Some(EditFrame {
+                x: -0.5,
+                y: 0.0,
+                w: 2.0,
+                h: 1.0,
+            })
+        );
+        let (fw, fh) = resolve_minimax_h3_image_target_canvas_with_override(
+            &req_framed,
+            Some("9:16"),
+            Some((768, 1024)),
+            H3_IMAGE_GRID,
+        )
+        .unwrap();
+        assert!(fw > fh, "2x horizontal outpaint of 3:4 must stay landscape, got {fw}x{fh}");
+        assert!(
+            MinimaxH3ImageRequest::from_payload(
+                &json!({"prompt": "bad", "edit_frame": {"x": 2.0, "y": 0.0, "w": 0.5, "h": 1.0}}),
+                "generate",
+                &inputs,
+            )
+            .is_err()
+        );
 
         let req_up = MinimaxH3ImageRequest::from_payload(
             &json!({"prompt": "opt-in edit", "prompt_upsampling": true}),
@@ -1956,6 +2060,7 @@ mod tests {
                 rgb: vec![128u8; 8 * 8 * 3],
             }],
             has_edit_target: false,
+            edit_frame: None,
             prompt_upsampling: true,
             seed: 42,
             num_images: 1,

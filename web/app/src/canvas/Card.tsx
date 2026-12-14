@@ -22,6 +22,7 @@ import { VideoEditor } from "./timeline/VideoEditor"
 import { ToolLine } from "./ToolLine"
 import { FocusFrame, type FocusResizeStage, useFocusResize } from "./FocusFrame"
 import { CropOverlay } from "./CropOverlay"
+import { type CropRect, framePixelAspect, isIdentityCrop, isOutpaintRect, parseEditFrame } from "./cropMath"
 import { computeCenterFitResize, ratioBoundsOf } from "./focusResizeMath"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "./RenderOnNew"
 import { SlowNotice } from "./RenderTime"
@@ -127,9 +128,9 @@ function FocusActions({ view, name, canCrop, cropping, onToggleCrop }: { view: E
         <button
           type="button"
           className={`tb focus-crop ${cropping ? "on" : ""}`}
-          aria-label={cropping ? "Exit crop mode" : "Crop image"}
+          aria-label={cropping ? "Exit crop mode" : hasTool ? "Crop or outpaint image" : "Crop image"}
           aria-pressed={Boolean(cropping)}
-          title={cropping ? "Exit crop mode (Esc)" : "Crop image"}
+          title={cropping ? "Exit crop mode (Esc)" : hasTool ? "Crop or outpaint frame" : "Crop image"}
           onClick={onToggleCrop}
         >
           <Icon name="crop" />
@@ -674,7 +675,11 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
   const showing = shownNow?.number
   const shownSha = shownNow?.sha256
   const unseen = view?.asset?.unseen
-  const canCropNow = Boolean(
+  const editTargetImg =
+    here && view && !view.placing && !view.asset?.timeline && view.asset?.kind === "image" && Boolean(view.hereWords)
+      ? store.editTargetImage(name)
+      : null
+  const canCropOwn = Boolean(
     here &&
     view &&
     !view.placing &&
@@ -687,6 +692,7 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
     shownNow.width &&
     shownNow.height,
   )
+  const canCropNow = canCropOwn || Boolean(editTargetImg)
   useEffect(() => {
     if (showing !== undefined && unseen?.includes(showing)) store.markSeen(name, showing)
   }, [store, name, showing, unseen])
@@ -701,11 +707,42 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
   const asset = view.asset
   const shown = shownNow
   const canCrop = canCropNow
+  const canOutpaint = Boolean(asset?.tool)
+  const savedEditFrame = parseEditFrame(store.valueOf(name, "edit_frame"))
+  const applyEditFrame = (frame: CropRect, srcW: number, srcH: number) => {
+    const nextFields: Record<string, unknown> = {
+      edit_frame: { x: frame.x, y: frame.y, w: frame.w, h: frame.h },
+    }
+    const shapeField = asset ? fieldsOf(asset, tools).find((held) => held.type === "shape") : undefined
+    if (shapeField) {
+      nextFields[shapeField.field] = shapeNear(shapeField, framePixelAspect(frame, srcW, srcH))
+    }
+    void store.setFields(name, nextFields)
+    if (!view.hereWords && asset?.tool) {
+      store.writeNext(name, true)
+    }
+    say(
+      isOutpaintRect(frame)
+        ? "Outpaint frame saved — click Render to generate"
+        : "Crop frame saved — click Render to generate",
+    )
+  }
+  const clearEditFrame = () => {
+    void store.setField(name, "edit_frame", null)
+  }
   const toggleCrop = () => {
     if (!canCrop) return
     if (!cropping) store.focusFit?.()
     setCropping((was) => !was)
   }
+  const framingEditTarget = Boolean(cropping && editTargetImg)
+  const frameAspect = framingEditTarget && editTargetImg ? editTargetImg.width / editTargetImg.height : aspectOf(view)
+  const framePixels =
+    framingEditTarget && editTargetImg
+      ? { width: editTargetImg.width, height: editTargetImg.height }
+      : (shown?.field === "image" || shown?.field === "video") && shown.width && shown.height
+        ? { width: shown.width, height: shown.height }
+        : undefined
   const face = faceOf(view)
   const canFlip = asset?.kind !== "image" && makes(view)
   const editing = here && (asset?.kind === "image" || (asset?.kind === "video" && !asset.timeline) ? Boolean(view.hereWords) : asset?.timeline ? face === "edit" : Boolean(asset?.tool) || Boolean(view.hereWords))
@@ -734,20 +771,60 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
       onClick={buttonsOnly}
     >
       {!view.placing && !cut && <FocusActions view={view} name={name} canCrop={canCrop} cropping={cropping} onToggleCrop={toggleCrop} />}
-      {cut ? <VideoEditor name={name} settings={here && asset?.tool && <AssetEdit name={name} view={view} editing />} /> : <FocusFrame aspect={aspectOf(view)} pixels={(shown?.field === "image" || shown?.field === "video") && shown.width && shown.height ? { width: shown.width, height: shown.height } : undefined} fitted={asset?.kind !== "text"} full={plays} cropping={cropping} under={plays ? <VideoTransport name={name} view={view} /> : undefined}>
-        <Media view={view} name={name} cardWidth={here ? HERE_THUMB : bodyWidth(view, width)} restWidth={width}>
-          {here && (asset?.kind === "text" && !asset.tool ? <TextAsset name={name} view={view} /> : <InFrame name={name} view={view} />)}
-          {here && editing && view.continuing && <LeadIn name={name} view={view} />}
-          {drawn && asset && !view.placing && view.hereWords && <Corner name={name} view={view} width={width} />}
-        </Media>
-        {cropping && canCrop && shown?.width && shown?.height && (
-          <CropOverlay
-            name={name}
-            version={shown.number}
-            srcW={shown.width}
-            srcH={shown.height}
-            onClose={() => setCropping(false)}
-          />
+      {cut ? <VideoEditor name={name} settings={here && asset?.tool && <AssetEdit name={name} view={view} editing />} /> : <FocusFrame aspect={frameAspect} pixels={framePixels} fitted={asset?.kind !== "text"} full={plays} cropping={cropping} under={plays ? <VideoTransport name={name} view={view} /> : undefined}>
+        {framingEditTarget && editTargetImg ? (
+          <>
+            <div className="crop-edit-preview">
+              <Thumb sha256={editTargetImg.sha256} cardWidth={HERE_THUMB} />
+            </div>
+            <CropOverlay
+              name={name}
+              version={editTargetImg.version}
+              srcW={editTargetImg.width}
+              srcH={editTargetImg.height}
+              canOutpaint={canOutpaint}
+              canInstantCrop={editTargetImg.targetName === name}
+              initialRect={savedEditFrame}
+              onApplyFrame={(frame) => applyEditFrame(frame, editTargetImg.width, editTargetImg.height)}
+              onClearFrame={clearEditFrame}
+              onClose={() => setCropping(false)}
+            />
+          </>
+        ) : (
+          <>
+            <Media view={view} name={name} cardWidth={here ? HERE_THUMB : bodyWidth(view, width)} restWidth={width}>
+              {here && (asset?.kind === "text" && !asset.tool ? <TextAsset name={name} view={view} /> : <InFrame name={name} view={view} />)}
+              {here && editing && view.continuing && <LeadIn name={name} view={view} />}
+              {drawn && asset && !view.placing && view.hereWords && <Corner name={name} view={view} width={width} />}
+              {here && view.hereWords && !cropping && savedEditFrame && !isIdentityCrop(savedEditFrame) && (
+                <div className="focus-edit-frame-pill canvas-control" data-edit-frame-active="true">
+                  <span>{isOutpaintRect(savedEditFrame) ? "Outpaint frame" : "Crop frame"}</span>
+                  {canCrop && (
+                    <button type="button" onClick={toggleCrop}>
+                      Adjust
+                    </button>
+                  )}
+                  <button type="button" aria-label="Clear saved frame" onClick={clearEditFrame}>
+                    Clear
+                  </button>
+                </div>
+              )}
+            </Media>
+            {cropping && canCrop && shown?.width && shown?.height && (
+              <CropOverlay
+                name={name}
+                version={shown.number}
+                srcW={shown.width}
+                srcH={shown.height}
+                canOutpaint={canOutpaint}
+                canInstantCrop
+                initialRect={savedEditFrame}
+                onApplyFrame={(frame) => applyEditFrame(frame, shown.width!, shown.height!)}
+                onClearFrame={clearEditFrame}
+                onClose={() => setCropping(false)}
+              />
+            )}
+          </>
         )}
       </FocusFrame>}
       {plays && <Segments name={name} view={view} />}

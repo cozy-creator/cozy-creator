@@ -1,8 +1,10 @@
 /**
- * Pure geometry math for Focus-mode interactive image crop (`#4465` Phase 2).
+ * Pure geometry math for Focus-mode Dual-Box Edit Frame: interactive crop & outpaint (`#4465`).
  *
- * All crop rectangles live in normalized `[0, 1] × [0, 1]` source-image coordinates,
+ * Box 1 (original image) occupies `[0, 1] × [0, 1]` in normalized source-image coordinates,
  * where `(0, 0)` is the top-left pixel and `(1, 1)` is the bottom-right pixel.
+ * Box 2 (output frame) can stay strictly inside `[0, 1]^2` (instant lossless crop), extend outside
+ * `[0, 1]^2` (outpaint), or overlap partially (combined crop + outpaint).
  */
 
 export interface CropRect {
@@ -36,6 +38,15 @@ export const IDENTITY_CROP: CropRect = { x: 0, y: 0, w: 1, h: 1 }
 /** Minimum crop side in source pixels so crops never collapse into unusable slivers. */
 export const MIN_CROP_PIXELS = 16
 
+/** Maximum normalized width or height in UI outpaint mode (`4×` source image dimension). */
+export const MAX_OUTPAINT_SPAN = 4
+
+/** Tolerance used to distinguish pure crop from outpaint across Box 1's `[0, 1]^2` boundary. */
+export const OUTPAINT_EPS = 1e-4
+
+/** Minimum fraction of Box 1 that Box 2 must continue to overlap on each axis. */
+export const MIN_OVERLAP_FRACTION = 0.05
+
 export interface MinCropFraction {
   minW: number
   minH: number
@@ -48,12 +59,27 @@ export interface CropPixels {
   pxH: number
 }
 
+export interface DualBoxViewport {
+  /** Uniform scale applied to Box 1 and Box 2 so their union fits cleanly inside the stage. */
+  scale: number
+  /** Horizontal stage offset in fraction of frame width (`transform-origin: 0 0`). */
+  tx: number
+  /** Vertical stage offset in fraction of frame height (`transform-origin: 0 0`). */
+  ty: number
+  /** Union bounding box of Box 1 (`[0, 1]^2`) and Box 2 in Box 1 normalized coordinates. */
+  union: CropRect
+}
+
 export interface ResizeCropOptions {
   srcW: number
   srcH: number
   /** Target pixel aspect ratio (`width / height`), or `null` / `undefined` for freeform crop. */
   targetAspect?: number | null
   minPixels?: number
+  /** When `true`, allows dragging Box 2 outside `[0, 1] × [0, 1]` for outpaint / uncrop framing. */
+  allowOutpaint?: boolean
+  /** Maximum normalized width or height when `allowOutpaint` is `true` (default `MAX_OUTPAINT_SPAN`). */
+  maxSpan?: number
 }
 
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value))
@@ -204,8 +230,24 @@ export function resizeCropRect(
   dy: number,
   options: ResizeCropOptions,
 ): CropRect {
-  const { srcW, srcH, targetAspect = null, minPixels = MIN_CROP_PIXELS } = options
+  const {
+    srcW,
+    srcH,
+    targetAspect = null,
+    minPixels = MIN_CROP_PIXELS,
+    allowOutpaint = false,
+    maxSpan = MAX_OUTPAINT_SPAN,
+  } = options
   const mins = minCropFraction(srcW, srcH, minPixels)
+  if (allowOutpaint) {
+    return resizeEditFrameRect(startRect, handle, dx, dy, {
+      srcW,
+      srcH,
+      targetAspect,
+      mins,
+      maxSpan: Number.isFinite(maxSpan) && maxSpan >= 1 ? maxSpan : MAX_OUTPAINT_SPAN,
+    })
+  }
   const safe = clampCropRect(startRect, mins)
   const stepX = Number.isFinite(dx) ? dx : 0
   const stepY = Number.isFinite(dy) ? dy : 0
@@ -341,4 +383,358 @@ export function isIdentityCrop(rect: CropRect, eps = 1e-4): boolean {
     Math.abs(rect.w - 1) <= eps &&
     Math.abs(rect.h - 1) <= eps
   )
+}
+
+/** True when any edge of Box 2 extends outside Box 1 (`[0, 1] × [0, 1]`), requiring outpainting. */
+export function isOutpaintRect(rect: CropRect, eps = OUTPAINT_EPS): boolean {
+  return rect.x < -eps || rect.y < -eps || rect.x + rect.w > 1 + eps || rect.y + rect.h > 1 + eps
+}
+
+/** True when Box 2 is strictly inside Box 1 and smaller than the full image (instant lossless crop). */
+export function isPureCropRect(rect: CropRect, eps = OUTPAINT_EPS): boolean {
+  return !isIdentityCrop(rect, eps) && !isOutpaintRect(rect, eps)
+}
+
+/** Exact output pixel aspect ratio (`(w * srcW) / (h * srcH)`) for Box 2. */
+export function framePixelAspect(rect: CropRect, srcW: number, srcH: number): number {
+  if (
+    !(srcW > 0) ||
+    !(srcH > 0) ||
+    !Number.isFinite(srcW) ||
+    !Number.isFinite(srcH) ||
+    !(rect.w > 0) ||
+    !(rect.h > 0) ||
+    !Number.isFinite(rect.w) ||
+    !Number.isFinite(rect.h)
+  ) {
+    return 1
+  }
+  return (rect.w * srcW) / (rect.h * srcH)
+}
+
+/** Converts a normalized Box 2 rect (crop or outpaint) into integer output pixel coordinates & size. */
+export function framePixels(rect: CropRect, srcW: number, srcH: number): CropPixels {
+  const w = Number.isFinite(srcW) ? Math.max(0, Math.round(srcW)) : 0
+  const h = Number.isFinite(srcH) ? Math.max(0, Math.round(srcH)) : 0
+  if (w <= 0 || h <= 0) return { pxX: 0, pxY: 0, pxW: 0, pxH: 0 }
+  if (!isOutpaintRect(rect)) return cropPixels(rect, w, h)
+  const safe = clampEditFrame(rect, 0)
+  return {
+    pxX: Math.round(safe.x * w),
+    pxY: Math.round(safe.y * h),
+    pxW: Math.max(1, Math.round(safe.w * w)),
+    pxH: Math.max(1, Math.round(safe.h * h)),
+  }
+}
+
+/** Parses and validates a saved `edit_frame` JSON value, returning `null` if unset or invalid. */
+export function parseEditFrame(value: unknown, maxSpan = 8): CropRect | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
+  const obj = value as Record<string, unknown>
+  const x = typeof obj.x === "number" ? obj.x : Number.NaN
+  const y = typeof obj.y === "number" ? obj.y : Number.NaN
+  const w = typeof obj.w === "number" ? obj.w : Number.NaN
+  const h = typeof obj.h === "number" ? obj.h : Number.NaN
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) return null
+  if (w <= 0 || h <= 0 || w > maxSpan || h > maxSpan) return null
+  const ox = Math.min(x + w, 1) - Math.max(x, 0)
+  const oy = Math.min(y + h, 1) - Math.max(y, 0)
+  if (ox <= 1e-6 || oy <= 1e-6) return null
+  return { x, y, w, h }
+}
+
+/**
+ * Clamps a Dual-Box EditFrame so dimensions stay in `[minFrac, maxSpan]` and Box 2 always keeps a
+ * strictly positive overlap with Box 1 (`[0, 1] × [0, 1]`).
+ */
+export function clampEditFrame(
+  rect: CropRect,
+  minFrac: number | MinCropFraction = 0.01,
+  maxSpan = MAX_OUTPAINT_SPAN,
+): CropRect {
+  if (
+    !Number.isFinite(rect.x) ||
+    !Number.isFinite(rect.y) ||
+    !Number.isFinite(rect.w) ||
+    !Number.isFinite(rect.h)
+  ) {
+    return { ...IDENTITY_CROP }
+  }
+  const span = Number.isFinite(maxSpan) && maxSpan >= 1 ? maxSpan : MAX_OUTPAINT_SPAN
+  const minW = clamp(typeof minFrac === "number" ? minFrac : minFrac.minW, 0, 1)
+  const minH = clamp(typeof minFrac === "number" ? minFrac : minFrac.minH, 0, 1)
+  const w = clamp(rect.w, minW, span)
+  const h = clamp(rect.h, minH, span)
+  const minOvX = Math.min(Math.max(minW, MIN_OVERLAP_FRACTION), w, 1)
+  const minOvY = Math.min(Math.max(minH, MIN_OVERLAP_FRACTION), h, 1)
+  const x = clamp(rect.x, minOvX - w, 1 - minOvX)
+  const y = clamp(rect.y, minOvY - h, 1 - minOvY)
+  return { x, y, w, h }
+}
+
+/** Translates Box 2 by normalized `(dx, dy)` preserving exact size and positive overlap with Box 1. */
+export function moveEditFrame(
+  startRect: CropRect,
+  dx: number,
+  dy: number,
+  minFrac: number | MinCropFraction = 0,
+  maxSpan = MAX_OUTPAINT_SPAN,
+): CropRect {
+  const safe = clampEditFrame(startRect, minFrac, maxSpan)
+  const stepX = Number.isFinite(dx) ? dx : 0
+  const stepY = Number.isFinite(dy) ? dy : 0
+  return clampEditFrame({ x: safe.x + stepX, y: safe.y + stepY, w: safe.w, h: safe.h }, minFrac, maxSpan)
+}
+
+/**
+ * Fits Box 2 to `targetAspect` in either `"crop"` mode (staying inside `[0, 1]^2`) or `"outpaint"`
+ * mode (expanding outward around the current center so the full Box 1 `[0, 1]^2` is contained
+ * without cropping off original image pixels).
+ */
+export function fitEditFrameToAspect(
+  rect: CropRect,
+  targetAspect: number | null,
+  srcW: number,
+  srcH: number,
+  mode: "crop" | "outpaint" = "crop",
+  minPixels = MIN_CROP_PIXELS,
+  maxSpan = MAX_OUTPAINT_SPAN,
+): CropRect {
+  if (mode === "crop") {
+    return fitCropToAspect(rect, targetAspect, srcW, srcH, minPixels)
+  }
+  const mins = minCropFraction(srcW, srcH, minPixels)
+  const safe = clampEditFrame(rect, mins, maxSpan)
+  if (targetAspect === null || !(targetAspect > 0) || !Number.isFinite(targetAspect)) {
+    return safe
+  }
+  const srcAspect = srcW > 0 && srcH > 0 && Number.isFinite(srcW) && Number.isFinite(srcH) ? srcW / srcH : 1
+  const normRatio = targetAspect / srcAspect
+  const span = Number.isFinite(maxSpan) && maxSpan >= 1 ? maxSpan : MAX_OUTPAINT_SPAN
+
+  // Expand around Box 1's center so the entire source image fits inside Box 2 uncropped.
+  let nextW: number
+  let nextH: number
+  if (normRatio >= 1) {
+    nextH = 1
+    nextW = normRatio
+  } else {
+    nextW = 1
+    nextH = 1 / normRatio
+  }
+  // If already outpainting with matching or larger scale, preserve center while capping to maxSpan.
+  const maxScale = Math.min(span / nextW, span / nextH)
+  if (maxScale < 1) {
+    nextW *= maxScale
+    nextH *= maxScale
+  }
+  const cx = isIdentityCrop(safe) ? 0.5 : clamp(safe.x + safe.w / 2, 0.5 - nextW / 2, 0.5 + nextW / 2)
+  const cy = isIdentityCrop(safe) ? 0.5 : clamp(safe.y + safe.h / 2, 0.5 - nextH / 2, 0.5 + nextH / 2)
+  return clampEditFrame(
+    {
+      x: cx - nextW / 2,
+      y: cy - nextH / 2,
+      w: nextW,
+      h: nextH,
+    },
+    mins,
+    span,
+  )
+}
+
+function resizeEditFrameRect(
+  startRect: CropRect,
+  handle: CropHandle,
+  dx: number,
+  dy: number,
+  opts: {
+    srcW: number
+    srcH: number
+    targetAspect: number | null
+    mins: MinCropFraction
+    maxSpan: number
+  },
+): CropRect {
+  const { srcW, srcH, targetAspect, mins, maxSpan } = opts
+  const safe = clampEditFrame(startRect, mins, maxSpan)
+  const stepX = Number.isFinite(dx) ? dx : 0
+  const stepY = Number.isFinite(dy) ? dy : 0
+
+  const left = safe.x
+  const right = safe.x + safe.w
+  const top = safe.y
+  const bottom = safe.y + safe.h
+  const cx = (left + right) / 2
+  const cy = (top + bottom) / 2
+  const minOvX = Math.min(Math.max(mins.minW, MIN_OVERLAP_FRACTION), 1)
+  const minOvY = Math.min(Math.max(mins.minH, MIN_OVERLAP_FRACTION), 1)
+
+  if (targetAspect === null || !(targetAspect > 0) || !Number.isFinite(targetAspect)) {
+    let nextX = left
+    let nextW = safe.w
+    let nextY = top
+    let nextH = safe.h
+
+    if (handle.includes("w")) {
+      const maxLeft = Math.min(right - mins.minW, 1 - Math.min(minOvX, right))
+      const nextLeft = clamp(left + stepX, right - maxSpan, maxLeft)
+      nextX = nextLeft
+      nextW = right - nextLeft
+    } else if (handle.includes("e")) {
+      const minRight = Math.max(left + mins.minW, Math.min(minOvX, 1 - left))
+      const nextRight = clamp(right + stepX, minRight, left + maxSpan)
+      nextX = left
+      nextW = nextRight - left
+    }
+
+    if (handle.includes("n")) {
+      const maxTop = Math.min(bottom - mins.minH, 1 - Math.min(minOvY, bottom))
+      const nextTop = clamp(top + stepY, bottom - maxSpan, maxTop)
+      nextY = nextTop
+      nextH = bottom - nextTop
+    } else if (handle.includes("s")) {
+      const minBottom = Math.max(top + mins.minH, Math.min(minOvY, 1 - top))
+      const nextBottom = clamp(bottom + stepY, minBottom, top + maxSpan)
+      nextY = top
+      nextH = nextBottom - top
+    }
+
+    return clampEditFrame({ x: nextX, y: nextY, w: nextW, h: nextH }, mins, maxSpan)
+  }
+
+  const validSrcW = srcW > 0 && Number.isFinite(srcW) ? srcW : 1
+  const validSrcH = srcH > 0 && Number.isFinite(srcH) ? srcH : 1
+  const srcAspect = validSrcW / validSrcH
+  const normRatio = targetAspect / srcAspect
+  const effMinW = Math.max(mins.minW, mins.minH * normRatio)
+  const effMinH = effMinW / normRatio
+  const boundW = Math.min(maxSpan, maxSpan * normRatio)
+  const boundH = boundW / normRatio
+
+  if (handle.length === 2) {
+    const sx = handle.includes("e") ? 1 : -1
+    const sy = handle.includes("s") ? 1 : -1
+    const anchorX = sx > 0 ? left : right
+    const anchorY = sy > 0 ? top : bottom
+
+    const ovMinW = sx > 0 ? Math.max(0, minOvX - anchorX) : Math.max(0, anchorX - (1 - minOvX))
+    const ovMinH = sy > 0 ? Math.max(0, minOvY - anchorY) : Math.max(0, anchorY - (1 - minOvY))
+    const minW = Math.max(effMinW, ovMinW, ovMinH * normRatio)
+
+    const rawW = safe.w + sx * stepX
+    const rawH = safe.h + sy * stepY
+    const pxW = rawW * validSrcW
+    const pxH = rawH * validSrcH
+    const projectedH = (pxW * targetAspect + pxH) / ((targetAspect * targetAspect + 1) * validSrcH)
+    const projectedW = projectedH * normRatio
+
+    const nextW = clamp(projectedW, Math.min(minW, boundW), boundW)
+    const nextH = nextW / normRatio
+    const nextX = sx > 0 ? anchorX : anchorX - nextW
+    const nextY = sy > 0 ? anchorY : anchorY - nextH
+    return { x: nextX, y: nextY, w: nextW, h: nextH }
+  }
+
+  if (handle === "n" || handle === "s") {
+    const anchorY = handle === "s" ? top : bottom
+    const ovMinH = handle === "s" ? Math.max(0, minOvY - anchorY) : Math.max(0, anchorY - (1 - minOvY))
+    const minH = Math.max(effMinH, ovMinH)
+    const rawH = handle === "s" ? safe.h + stepY : safe.h - stepY
+    const nextH = clamp(rawH, Math.min(minH, boundH), boundH)
+    const nextW = nextH * normRatio
+    const ovX = Math.min(minOvX, nextW, 1)
+    const nextX = clamp(cx - nextW / 2, ovX - nextW, 1 - ovX)
+    const nextY = handle === "s" ? anchorY : anchorY - nextH
+    return { x: nextX, y: nextY, w: nextW, h: nextH }
+  }
+
+  // "e" or "w"
+  const anchorX = handle === "e" ? left : right
+  const ovMinW = handle === "e" ? Math.max(0, minOvX - anchorX) : Math.max(0, anchorX - (1 - minOvX))
+  const minW = Math.max(effMinW, ovMinW)
+  const rawW = handle === "e" ? safe.w + stepX : safe.w - stepX
+  const nextW = clamp(rawW, Math.min(minW, boundW), boundW)
+  const nextH = nextW / normRatio
+  const nextX = handle === "e" ? anchorX : anchorX - nextW
+  const ovY = Math.min(minOvY, nextH, 1)
+  const nextY = clamp(cy - nextH / 2, ovY - nextH, 1 - ovY)
+  return { x: nextX, y: nextY, w: nextW, h: nextH }
+}
+
+/**
+ * Computes the uniform scale & translation mapping Box 1 (`[0, 1]^2`) and Box 2 (`rect`) cleanly
+ * into the `[0, 1] × [0, 1]` Focus stage with ZERO aspect distortion.
+ */
+export function computeDualBoxViewport(rect: CropRect, padFraction = 0): DualBoxViewport {
+  const safePad = Number.isFinite(padFraction) ? clamp(padFraction, 0, 0.35) : 0
+  const minX = Math.min(0, Number.isFinite(rect.x) ? rect.x : 0)
+  const minY = Math.min(0, Number.isFinite(rect.y) ? rect.y : 0)
+  const maxX = Math.max(1, Number.isFinite(rect.x + rect.w) ? rect.x + rect.w : 1)
+  const maxY = Math.max(1, Number.isFinite(rect.y + rect.h) ? rect.y + rect.h : 1)
+  const unionW = Math.max(1, maxX - minX)
+  const unionH = Math.max(1, maxY - minY)
+  const avail = 1 - 2 * safePad
+  const scale = Math.min(avail / unionW, avail / unionH)
+  const unionCx = (minX + maxX) / 2
+  const unionCy = (minY + maxY) / 2
+  return {
+    scale,
+    tx: 0.5 - unionCx * scale,
+    ty: 0.5 - unionCy * scale,
+    union: { x: minX, y: minY, w: unionW, h: unionH },
+  }
+}
+
+/** Maps a Box-1-normalized rectangle into stage `[0, 1] × [0, 1]` coordinates under `viewport`. */
+export function toStageRect(rect: CropRect, viewport: DualBoxViewport): CropRect {
+  return {
+    x: viewport.tx + rect.x * viewport.scale,
+    y: viewport.ty + rect.y * viewport.scale,
+    w: rect.w * viewport.scale,
+    h: rect.h * viewport.scale,
+  }
+}
+
+/**
+ * Computes up to 4 non-overlapping dimmed scrim rectangles covering `Box 1 \ Box 2`
+ * (the cropped-out portion of the original image) in Box 1 normalized coordinates.
+ */
+export function computeCropScrims(rect: CropRect): CropRect[] {
+  const ovLeft = clamp(rect.x, 0, 1)
+  const ovTop = clamp(rect.y, 0, 1)
+  const ovRight = clamp(rect.x + rect.w, 0, 1)
+  const ovBottom = clamp(rect.y + rect.h, 0, 1)
+  const ovH = Math.max(0, ovBottom - ovTop)
+  const scrims: CropRect[] = []
+  if (ovTop > 1e-6) scrims.push({ x: 0, y: 0, w: 1, h: ovTop })
+  if (1 - ovBottom > 1e-6) scrims.push({ x: 0, y: ovBottom, w: 1, h: 1 - ovBottom })
+  if (ovLeft > 1e-6 && ovH > 1e-6) scrims.push({ x: 0, y: ovTop, w: ovLeft, h: ovH })
+  if (1 - ovRight > 1e-6 && ovH > 1e-6) scrims.push({ x: ovRight, y: ovTop, w: 1 - ovRight, h: ovH })
+  return scrims
+}
+
+/**
+ * Computes up to 4 non-overlapping outpaint margin rectangles covering `Box 2 \ Box 1`
+ * (regions extending outside the original image) in Box 1 normalized coordinates.
+ */
+export function computeOutpaintStrips(rect: CropRect): CropRect[] {
+  const x0 = rect.x
+  const y0 = rect.y
+  const x1 = rect.x + rect.w
+  const y1 = rect.y + rect.h
+  const ovTop = clamp(y0, 0, 1)
+  const ovBottom = clamp(y1, 0, 1)
+  const ovH = Math.max(0, ovBottom - ovTop)
+  const strips: CropRect[] = []
+  if (y0 < -1e-6) strips.push({ x: x0, y: y0, w: rect.w, h: Math.min(0, y1) - y0 })
+  if (y1 > 1 + 1e-6) {
+    const startY = Math.max(1, y0)
+    strips.push({ x: x0, y: startY, w: rect.w, h: y1 - startY })
+  }
+  if (x0 < -1e-6 && ovH > 1e-6) strips.push({ x: x0, y: ovTop, w: Math.min(0, x1) - x0, h: ovH })
+  if (x1 > 1 + 1e-6 && ovH > 1e-6) {
+    const startX = Math.max(1, x0)
+    strips.push({ x: startX, y: ovTop, w: x1 - startX, h: ovH })
+  }
+  return strips
 }

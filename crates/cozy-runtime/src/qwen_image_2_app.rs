@@ -32,13 +32,17 @@ use strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
 use strassen::{Error, Result};
 use tensorfs::store::Checkpoint;
 
+use crate::edit_frame::{
+    EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
+};
 use crate::llm_client::{
     SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig, LlmRefMedia, LlmRgbImage,
     resolve_qwen_image_2_hidden_states_cached,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, encode_rgb_with_format,
-    encode_rgba_with_format, parse_reference_role_field, record_edit_reference_index,
+    encode_rgba_with_format, maybe_preserve_edit_rgb8_masked, parse_reference_role_field,
+    record_edit_reference_index,
 };
 use crate::sdxl_app::deterministic_gaussian_f32;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
@@ -130,6 +134,8 @@ pub struct QwenImage2RequestExtras {
     pub megapixels: Option<f64>,
     /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
     pub explicit_dimensions: bool,
+    /// Optional normalized crop/outpaint framing rectangle in source image coordinates.
+    pub edit_frame: Option<EditFrame>,
 }
 
 impl Default for QwenImage2RequestExtras {
@@ -150,14 +156,16 @@ impl Default for QwenImage2RequestExtras {
             upscale: false,
             megapixels: None,
             explicit_dimensions: true,
+            edit_frame: None,
         }
     }
 }
 
 /// Preserve the input image's aspect ratio when `width`, `height`, and `aspect_ratio` were omitted:
 /// - On `qwen-image-2/upscale`, snaps at `megapixels` (default `4.0` MP).
-/// - On `<edit:name>` edits (`has_edit_target == true`), snaps at `megapixels` (defaulting to the
-///   edit target's native binary megapixels clamped to `1.0..=4.0` MP).
+/// - On `<edit:name>` edits (`has_edit_target == true`) or explicit `edit_frame`, snaps the framed
+///   aspect ratio at `megapixels` (defaulting to the framed target's binary megapixels clamped to
+///   `1.0..=4.0` MP).
 pub fn resolve_qwen_image_2_upscale_dimensions(
     params_w: u32,
     params_h: u32,
@@ -170,11 +178,14 @@ pub fn resolve_qwen_image_2_upscale_dimensions(
         if extras.upscale {
             return resolve_qwen_image_2_size(sw, sh, extras.megapixels.unwrap_or(4.0));
         }
-        if extras.has_edit_target {
+        if extras.has_edit_target || extras.edit_frame.is_some() {
+            let (fw, fh) = extras
+                .edit_frame
+                .map_or((sw, sh), |f| f.framed_dimensions(sw, sh));
             let target_mp = extras.megapixels.unwrap_or_else(|| {
-                (f64::from(sw) * f64::from(sh) / (1024.0 * 1024.0)).clamp(1.0, 4.0)
+                (f64::from(fw) * f64::from(fh) / (1024.0 * 1024.0)).clamp(1.0, 4.0)
             });
-            return resolve_qwen_image_2_size(sw, sh, target_mp);
+            return resolve_qwen_image_2_size(fw, fh, target_mp);
         }
     }
     Ok((params_w, params_h))
@@ -501,6 +512,7 @@ impl QwenImage2RequestExtras {
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
 
+        let edit_frame = EditFrame::parse_field(obj)?;
         let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
 
         Ok(Self {
@@ -519,6 +531,7 @@ impl QwenImage2RequestExtras {
             upscale,
             megapixels,
             explicit_dimensions,
+            edit_frame,
         })
     }
 
@@ -755,42 +768,33 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
         .map(|v| v.config.spatial_scale_factor())
         .unwrap_or(QWEN2_VAE_SCALE_FACTOR);
     let align = vae_scale.max(QWEN2_SIZE_MULTIPLE.min(vae_scale * 2));
-    // 1. Decode optional reference images (snapped to Diffusers 1024x1024 area / 32-aligned dims),
-    //    re-fit output canvas to preserve the input image's aspect ratio on `upscale` when
-    //    `width`/`height`/`aspect_ratio` were omitted, then decode any img2img init canvas.
-    let mut ref_sources: Vec<SourceImage> = Vec::with_capacity(extras.reference_images.len());
-    let mut ref_rgb_for_llm: Vec<(u32, u32, Vec<u8>)> =
-        Vec::with_capacity(extras.reference_images.len());
-    let mut first_ref_raw_dims: Option<(u32, u32)> = None;
-    let mut raw_edit_source: Option<SourceImage> = None;
-    for (idx, src) in extras.reference_images.iter().enumerate() {
-        let (w, h, rgba) = src.decode_rgba()?;
-        if first_ref_raw_dims.is_none() {
-            first_ref_raw_dims = Some((w, h));
-        }
-        // Retain full-resolution edit target BEFORE 1 MP VAE downscale so 2 MP / 4 MP `<edit:name>`
-        // runs benefit from smart pixel preservation without triggering the >1.25x upscale bypass!
-        if idx == 0 && extras.has_edit_target && !extras.edit_from_init_image && !extras.upscale {
-            raw_edit_source = Some(
-                SourceImage::from_rgba8(w as usize, h as usize, rgba.clone())
-                    .map_err(|e| Error::Config(e.to_string()))?,
-            );
-        }
-        let (target_w, target_h) = calculate_qwen2_reference_dimensions(w, h)?;
-        let (resized_rgba, resized_rgb) = resize_rgba8_and_rgb8(&rgba, w, h, target_w, target_h)?;
-        ref_rgb_for_llm.push((target_w, target_h, resized_rgb));
-        ref_sources.push(
-            SourceImage::rgba8(target_w as usize, target_h as usize, resized_rgba)
-                .map_err(|e| Error::Config(e.to_string()))?,
-        );
+    // 1. Decode optional reference images & img2img init canvas upfront so we can resolve the
+    //    effective target canvas (honoring `edit_frame` / input aspect ratio when dimensions were
+    //    omitted) and prepare edit inputs with zero aspect distortion via `prepare_edit_frame`.
+    let mut ref_decoded: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(extras.reference_images.len());
+    for src in &extras.reference_images {
+        ref_decoded.push(src.decode_rgba()?);
     }
+    let init_decoded: Option<(u32, u32, Vec<u8>)> = match extras.init_image.as_ref() {
+        Some(src) => Some(src.decode_rgba()?),
+        None => None,
+    };
+
+    let edit_src_raw_dims: Option<(u32, u32)> = if extras.edit_from_init_image {
+        init_decoded.as_ref().map(|(w, h, _)| (*w, *h))
+    } else {
+        ref_decoded
+            .first()
+            .map(|(w, h, _)| (*w, *h))
+            .or_else(|| init_decoded.as_ref().map(|(w, h, _)| (*w, *h)))
+    };
 
     let mut effective_params = params.clone();
     let (eff_w, eff_h) = resolve_qwen_image_2_upscale_dimensions(
         params.width,
         params.height,
         extras,
-        first_ref_raw_dims,
+        edit_src_raw_dims,
     )
     .map_err(Error::Config)?;
     effective_params.width = eff_w;
@@ -803,24 +807,129 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
         )));
     }
 
-    let init_source = match extras.init_image {
-        Some(ref src) => {
-            let (w, h, rgba) = src.decode_rgba()?;
-            if extras.edit_from_init_image && !extras.upscale {
+    let mut ref_sources: Vec<SourceImage> = Vec::with_capacity(ref_decoded.len());
+    let mut ref_rgb_for_llm: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(ref_decoded.len());
+    let mut raw_edit_source: Option<SourceImage> = None;
+    let mut outpaint_mask: Option<Vec<u8>> = None;
+    for (idx, (w, h, rgba)) in ref_decoded.into_iter().enumerate() {
+        let is_primary_edit = idx == 0
+            && !extras.upscale
+            && !extras.edit_from_init_image
+            && (extras.has_edit_target || extras.edit_frame.is_some());
+        if is_primary_edit {
+            let effective_frame =
+                resolve_effective_edit_frame(extras.edit_frame, w, h, params.width, params.height);
+            let needs_framing = !effective_frame.is_identity()
+                || aspect_ratio_mismatches(w, h, params.width, params.height);
+            if needs_framing {
+                let rgb_over_white = composite_rgba_over_white_rgb8(&rgba);
+                let prepared_full = prepare_edit_frame(
+                    &rgb_over_white,
+                    w,
+                    h,
+                    &effective_frame,
+                    params.width,
+                    params.height,
+                )
+                .map_err(Error::Config)?;
+                outpaint_mask = prepared_full.mask_gray;
+                if extras.has_edit_target {
+                    raw_edit_source = Some(
+                        SourceImage::from_rgb8(
+                            params.width as usize,
+                            params.height as usize,
+                            prepared_full.rgb,
+                        )
+                        .map_err(|e| Error::Config(e.to_string()))?,
+                    );
+                }
+                let (ref_w, ref_h) =
+                    calculate_qwen2_reference_dimensions(params.width, params.height)?;
+                let prepared_ref = prepare_edit_frame(
+                    &rgb_over_white,
+                    w,
+                    h,
+                    &effective_frame,
+                    ref_w,
+                    ref_h,
+                )
+                .map_err(Error::Config)?;
+                let ref_rgba = rgb8_to_opaque_rgba8(&prepared_ref.rgb);
+                ref_rgb_for_llm.push((ref_w, ref_h, prepared_ref.rgb));
+                ref_sources.push(
+                    SourceImage::rgba8(ref_w as usize, ref_h as usize, ref_rgba)
+                        .map_err(|e| Error::Config(e.to_string()))?,
+                );
+                continue;
+            }
+            // Retain full-resolution edit target BEFORE 1 MP VAE downscale so 2 MP / 4 MP `<edit:name>`
+            // runs benefit from smart pixel preservation without triggering the >1.25x upscale bypass!
+            if extras.has_edit_target {
                 raw_edit_source = Some(
                     SourceImage::from_rgba8(w as usize, h as usize, rgba.clone())
                         .map_err(|e| Error::Config(e.to_string()))?,
                 );
             }
-            let final_rgba = if (w, h) != (params.width, params.height) {
-                resize_rgba8_and_rgb8(&rgba, w, h, params.width, params.height)?.0
+        }
+        let (target_w, target_h) = calculate_qwen2_reference_dimensions(w, h)?;
+        let (resized_rgba, resized_rgb) = resize_rgba8_and_rgb8(&rgba, w, h, target_w, target_h)?;
+        ref_rgb_for_llm.push((target_w, target_h, resized_rgb));
+        ref_sources.push(
+            SourceImage::rgba8(target_w as usize, target_h as usize, resized_rgba)
+                .map_err(|e| Error::Config(e.to_string()))?,
+        );
+    }
+
+    let init_source = match init_decoded {
+        Some((w, h, rgba)) => {
+            let effective_frame =
+                resolve_effective_edit_frame(extras.edit_frame, w, h, params.width, params.height);
+            let needs_framing = !effective_frame.is_identity()
+                || aspect_ratio_mismatches(w, h, params.width, params.height);
+            if needs_framing {
+                let rgb_over_white = composite_rgba_over_white_rgb8(&rgba);
+                let prepared = prepare_edit_frame(
+                    &rgb_over_white,
+                    w,
+                    h,
+                    &effective_frame,
+                    params.width,
+                    params.height,
+                )
+                .map_err(Error::Config)?;
+                if extras.edit_from_init_image && !extras.upscale {
+                    outpaint_mask = prepared.mask_gray;
+                    raw_edit_source = Some(
+                        SourceImage::from_rgb8(
+                            params.width as usize,
+                            params.height as usize,
+                            prepared.rgb.clone(),
+                        )
+                        .map_err(|e| Error::Config(e.to_string()))?,
+                    );
+                }
+                let final_rgba = rgb8_to_opaque_rgba8(&prepared.rgb);
+                Some(
+                    SourceImage::rgba8(params.width as usize, params.height as usize, final_rgba)
+                        .map_err(|e| Error::Config(e.to_string()))?,
+                )
             } else {
-                rgba
-            };
-            Some(
-                SourceImage::rgba8(params.width as usize, params.height as usize, final_rgba)
-                    .map_err(|e| Error::Config(e.to_string()))?,
-            )
+                if extras.edit_from_init_image && !extras.upscale {
+                    raw_edit_source = Some(
+                        SourceImage::from_rgba8(w as usize, h as usize, rgba.clone())
+                            .map_err(|e| Error::Config(e.to_string()))?,
+                    );
+                }
+                let final_rgba = if (w, h) != (params.width, params.height) {
+                    resize_rgba8_and_rgb8(&rgba, w, h, params.width, params.height)?.0
+                } else {
+                    rgba
+                };
+                Some(
+                    SourceImage::rgba8(params.width as usize, params.height as usize, final_rgba)
+                        .map_err(|e| Error::Config(e.to_string()))?,
+                )
+            }
         }
         None => None,
     };
@@ -951,16 +1060,70 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
         } else {
             None
         };
-        let (decoded, kept) = pipeline
-            .decode_with_keep_unchanged(
-                &denoised_latents,
-                params.width,
-                params.height,
-                keep_src,
-                None,
-                None,
-            )
-            .map_err(|e| Error::Kernel(format!("Qwen-Image 2.1 VAE decode: {e}")))?;
+        let (mut decoded, kept) = if outpaint_mask.is_some() {
+            pipeline
+                .decode_with_keep_unchanged(
+                    &denoised_latents,
+                    params.width,
+                    params.height,
+                    None,
+                    None,
+                    None,
+                )
+                .map_err(|e| Error::Kernel(format!("Qwen-Image 2.1 VAE decode: {e}")))?
+        } else {
+            pipeline
+                .decode_with_keep_unchanged(
+                    &denoised_latents,
+                    params.width,
+                    params.height,
+                    keep_src,
+                    None,
+                    None,
+                )
+                .map_err(|e| Error::Kernel(format!("Qwen-Image 2.1 VAE decode: {e}")))?
+        };
+        if let Some(mask) = outpaint_mask.as_deref()
+            && keep_src.is_some()
+        {
+            match decoded.format {
+                PixelFormat::Rgb8 => {
+                    decoded.data = maybe_preserve_edit_rgb8_masked(
+                        keep_src,
+                        Some(mask),
+                        decoded.data,
+                        decoded.width,
+                        decoded.height,
+                        "qwen-image-2",
+                    )?;
+                }
+                PixelFormat::Rgba8 => {
+                    let mut rgb = Vec::with_capacity((decoded.data.len() / 4) * 3);
+                    for px in decoded.data.as_chunks::<4>().0 {
+                        rgb.extend_from_slice(&px[..3]);
+                    }
+                    let preserved = maybe_preserve_edit_rgb8_masked(
+                        keep_src,
+                        Some(mask),
+                        rgb,
+                        decoded.width,
+                        decoded.height,
+                        "qwen-image-2",
+                    )?;
+                    for (dst, src_px) in decoded
+                        .data
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(preserved.as_chunks::<3>().0)
+                    {
+                        dst[0] = src_px[0];
+                        dst[1] = src_px[1];
+                        dst[2] = src_px[2];
+                    }
+                }
+            }
+        }
         if let Some(kept) = kept {
             tracing::info!(
                 model = "qwen-image-2",
@@ -1437,6 +1600,14 @@ fn resize_rgba8_and_rgb8(
         resized_rgba.push(resized_alpha[i]);
     }
     Ok((resized_rgba, resized_rgb_over_white))
+}
+
+fn rgb8_to_opaque_rgba8(rgb: &[u8]) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity((rgb.len() / 3) * 4);
+    for px in rgb.as_chunks::<3>().0 {
+        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+    }
+    rgba
 }
 
 #[cfg(test)]
@@ -2343,6 +2514,44 @@ mod tests {
             resolve_qwen_image_2_upscale_dimensions(2048, 2048, &up_explicit, Some((1280, 720)))
                 .unwrap(),
             (2048, 2048)
+        );
+
+        // 4. `edit_frame` parses cleanly, rejects invalid rectangles, and drives unstretched
+        //    output dimensions when `width`/`height`/`aspect_ratio` are omitted.
+        let framed = QwenImage2RequestExtras::from_payload(
+            &serde_json::json!({
+                "prompt": {
+                    "text": "extend background of <hero>",
+                    "references": [{"key": "hero", "type": "image", "file": "in0", "role": "edit"}]
+                },
+                "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}
+            }),
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(
+            framed.edit_frame,
+            Some(EditFrame {
+                x: -0.5,
+                y: 0.0,
+                w: 2.0,
+                h: 1.0,
+            })
+        );
+        // 3:4 portrait source (768x1024) widened 2x -> 1536x1024 (3:2 landscape).
+        let (fw, fh) =
+            resolve_qwen_image_2_upscale_dimensions(1024, 1024, &framed, Some((768, 1024)))
+                .unwrap();
+        assert!(fw > fh, "2x horizontal outpaint of 3:4 must be landscape, got {fw}x{fh}");
+        assert_eq!(fw % QWEN2_SIZE_MULTIPLE, 0);
+        assert_eq!(fh % QWEN2_SIZE_MULTIPLE, 0);
+
+        assert!(
+            QwenImage2RequestExtras::from_payload(
+                &serde_json::json!({"edit_frame": {"x": 2.0, "y": 0.0, "w": 1.0, "h": 1.0}}),
+                &inputs,
+            )
+            .is_err()
         );
     }
 }

@@ -14,11 +14,19 @@ export interface FocusResize {
 }
 const ResizeContext = createContext<FocusResize | null>(null)
 export const useFocusResize = () => useContext(ResizeContext)
+/** Stage transform applied uniformly to Box 1 while Dual-Box outpaint framing is active. */
+export interface CropStageTransform {
+  scale: number
+  tx: number
+  ty: number
+  dragging?: boolean
+}
 /** What's drawn over the frame and never zoomed with it (an orbit's bar, a picture's Edit, or Focus crop), and how far it's zoomed now. */
 export interface FocusLayer {
   overlay: HTMLElement | null
   cropBar: HTMLElement | null
   scale(): number
+  setCropStage(stage: CropStageTransform | null): void
 }
 const LayerContext = createContext<FocusLayer | null>(null)
 export const useFocusLayer = () => useContext(LayerContext)
@@ -65,6 +73,7 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
   const underEl = useRef<HTMLDivElement>(null)
   const [overlay, setOverlay] = useState<HTMLDivElement | null>(null)
   const [cropBar, setCropBar] = useState<HTMLDivElement | null>(null)
+  const [cropStage, setCropStage] = useState<CropStageTransform | null>(null)
   const player = plays && canFull()
   const showing = useSignal(fullElement)
   const full = showing !== null && showing === element.current
@@ -117,7 +126,7 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
     })
   }, [bound])
   const reset = useCallback(() => setCamera({ scale: 1, x: 0, y: 0 }), [])
-  const layer = useMemo<FocusLayer>(() => ({ overlay, cropBar, scale: () => cameraNow.current.scale }), [overlay, cropBar])
+  const layer = useMemo<FocusLayer>(() => ({ overlay, cropBar, scale: () => cameraNow.current.scale, setCropStage }), [overlay, cropBar])
   const startResize = useCallback((): FocusResizeStage | null => {
     if (unmountedRef.current) return null
     const viewerEl = element.current
@@ -232,6 +241,7 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
   }, [])
   useLayoutEffect(() => {
     if (cropping) reset()
+    else setCropStage(null)
   }, [cropping, reset])
   useLayoutEffect(() => {
     if (!resizingRef.current) setCamera((was) => { const next = bound(was); return was.x === next.x && was.y === next.y && was.scale === next.scale ? was : next })
@@ -346,7 +356,21 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
   }} onPointerUp={end} onPointerCancel={end} onLostPointerCapture={end}>
     <div className="focus-stack">
       <div ref={frame} className="focus-frame" style={{ width: width || "100%", height: height || "100%" }}>
-        <div className="focus-image-transform" data-pixelated={pixelated || undefined} style={{ transform: fitted ? `translate(${shown.x}px, ${shown.y}px) scale(${shown.scale})` : "none" }}>{children}</div>
+        <div
+          className="focus-image-transform"
+          data-pixelated={pixelated || undefined}
+          data-crop-stage={cropping && cropStage ? (cropStage.dragging ? "dragging" : "settled") : undefined}
+          style={
+            cropping && cropStage
+              ? {
+                  transformOrigin: "0 0",
+                  transform: `translate(${cropStage.tx * 100}%, ${cropStage.ty * 100}%) scale(${cropStage.scale})`,
+                }
+              : { transform: fitted ? `translate(${shown.x}px, ${shown.y}px) scale(${shown.scale})` : "none" }
+          }
+        >
+          {children}
+        </div>
         {/* Over the frame, at its size, never zoomed: an orbit's bar, a picture's Edit. */}
         <div ref={setOverlay} className="focus-overlay" />
         {/* In the frame's bottom right, its own (cl-958): held to the frame, not the window, and not scaled with what's zoomed. */}

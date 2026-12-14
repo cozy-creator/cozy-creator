@@ -390,4 +390,174 @@ test("Focus crop overlay wiring preserves Focus invariants and CSS brace balance
     assert.ok(depth >= 0, "CropOverlay.css brace depth never goes negative")
   }
   assert.equal(depth, 0, "CropOverlay.css braces are balanced")
+
+  // Dual-Box Outpaint wiring checks across CropOverlay, FocusFrame, Card, and controls.
+  assert.ok(overlayTsx.includes("Apply Outpaint Frame"), "CropOverlay switches CTA to Apply Outpaint Frame")
+  assert.ok(overlayTsx.includes("crop-outpaint-region"), "CropOverlay renders outpaint margin strips")
+  assert.ok(overlayTsx.includes("crop-source-outline"), "CropOverlay renders Box 1 reference outline")
+  assert.ok(overlayTsx.includes("setCropStage"), "CropOverlay syncs Box 1 stage transform with FocusFrame")
+  assert.ok(frameTsx.includes("setCropStage"), "FocusFrame exposes setCropStage on FocusLayer")
+  assert.ok(cardTsx.includes("editTargetImage(name)"), "Card resolves <edit:name> target image for Dual-Box framing")
+  assert.ok(cardTsx.includes("edit_frame"), "Card persists edit_frame onto the card")
+})
+
+test("Dual-Box outpaint predicates, clamping, parsing, and pixel readout handle outpaint and combined crop+outpaint", async () => {
+  const {
+    IDENTITY_CROP,
+    isOutpaintRect,
+    isPureCropRect,
+    framePixelAspect,
+    framePixels,
+    parseEditFrame,
+    clampEditFrame,
+    moveEditFrame,
+  } = await loadTs("canvas/cropMath.ts")
+
+  assert.equal(isOutpaintRect(IDENTITY_CROP), false)
+  assert.equal(isPureCropRect(IDENTITY_CROP), false)
+
+  const pureCrop = { x: 0.1, y: 0.2, w: 0.5, h: 0.5 }
+  assert.equal(isOutpaintRect(pureCrop), false)
+  assert.equal(isPureCropRect(pureCrop), true)
+
+  const outpaintWide = { x: -0.5, y: 0, w: 2.0, h: 1.0 }
+  assert.equal(isOutpaintRect(outpaintWide), true)
+  assert.equal(isPureCropRect(outpaintWide), false)
+  approx(framePixelAspect(outpaintWide, 768, 1024), 1.5, 1e-9, "3:4 widened 2x -> 3:2")
+  assert.deepEqual(framePixels(outpaintWide, 768, 1024), { pxX: -384, pxY: 0, pxW: 1536, pxH: 1024 })
+
+  // Pure crop delegates cleanly to bounded cropPixels.
+  assert.deepEqual(framePixels(pureCrop, 1000, 800), { pxX: 100, pxY: 160, pxW: 500, pxH: 400 })
+
+  // clampEditFrame preserves positive overlap with Box 1 and respects maxSpan.
+  const farRight = clampEditFrame({ x: 3.0, y: 0.0, w: 1.0, h: 1.0 }, 0.01, 4)
+  assert.ok(farRight.x < 1 && farRight.x + farRight.w > 1, "farRight keeps positive overlap with Box 1")
+  const huge = clampEditFrame({ x: -5, y: -5, w: 10, h: 10 }, 0.01, 4)
+  approx(huge.w, 4, 1e-9, "maxSpan caps w")
+  approx(huge.h, 4, 1e-9, "maxSpan caps h")
+  assert.deepEqual(clampEditFrame({ x: Number.NaN, y: 0, w: 1, h: 1 }), IDENTITY_CROP)
+
+  // moveEditFrame preserves exact size while keeping positive overlap with Box 1.
+  const moved = moveEditFrame(outpaintWide, 0.25, -0.25)
+  approx(moved.x, -0.25, 1e-9, "moved x")
+  approx(moved.y, -0.25, 1e-9, "moved y")
+  approx(moved.w, 2.0, 1e-9, "moved w unchanged")
+  approx(moved.h, 1.0, 1e-9, "moved h unchanged")
+
+  const clampedMove = moveEditFrame(outpaintWide, 20, 20)
+  assert.ok(clampedMove.x < 1 && clampedMove.y < 1, "clamped move retains Box 1 overlap")
+  approx(clampedMove.w, 2.0, 1e-9, "clamped move preserves w")
+  approx(clampedMove.h, 1.0, 1e-9, "clamped move preserves h")
+
+  // parseEditFrame accepts valid frames and rejects invalid / non-overlapping payloads.
+  assert.deepEqual(parseEditFrame({ x: -0.5, y: 0, w: 2, h: 1 }), { x: -0.5, y: 0, w: 2, h: 1 })
+  assert.equal(parseEditFrame(null), null)
+  assert.equal(parseEditFrame("invalid"), null)
+  assert.equal(parseEditFrame({ x: 1.5, y: 0, w: 1, h: 1 }), null)
+  assert.equal(parseEditFrame({ x: 0, y: 0, w: 0, h: 1 }), null)
+  assert.equal(parseEditFrame({ x: 0, y: 0, w: 9, h: 1 }), null)
+})
+
+test("resizeCropRect with allowOutpaint supports all 8 handles outward and aspect-locked without jumping anchors", async () => {
+  const { resizeCropRect, fitEditFrameToAspect, isOutpaintRect, IDENTITY_CROP, framePixelAspect } =
+    await loadTs("canvas/cropMath.ts")
+
+  // Freeform outward expansion from identity on every handle.
+  const opts = { srcW: 768, srcH: 1024, targetAspect: null, allowOutpaint: true }
+  const expRight = resizeCropRect(IDENTITY_CROP, "e", 0.5, 0, opts)
+  assert.equal(isOutpaintRect(expRight), true)
+  approx(expRight.x, 0, 1e-9, "e pins left at 0")
+  approx(expRight.w, 1.5, 1e-9, "e expands right to 1.5")
+
+  const expLeft = resizeCropRect(IDENTITY_CROP, "w", -0.5, 0, opts)
+  approx(expLeft.x, -0.5, 1e-9, "w expands left to -0.5")
+  approx(expLeft.x + expLeft.w, 1, 1e-9, "w pins right at 1")
+
+  const expTop = resizeCropRect(IDENTITY_CROP, "n", 0, -0.4, opts)
+  approx(expTop.y, -0.4, 1e-9, "n expands top to -0.4")
+  approx(expTop.y + expTop.h, 1, 1e-9, "n pins bottom at 1")
+
+  const expBottom = resizeCropRect(IDENTITY_CROP, "s", 0, 0.6, opts)
+  approx(expBottom.y, 0, 1e-9, "s pins top at 0")
+  approx(expBottom.h, 1.6, 1e-9, "s expands bottom to 1.6")
+
+  const expSE = resizeCropRect(IDENTITY_CROP, "se", 0.5, 0.25, opts)
+  approx(expSE.x, 0, 1e-9, "se pins left")
+  approx(expSE.y, 0, 1e-9, "se pins top")
+  approx(expSE.w, 1.5, 1e-9, "se widens")
+  approx(expSE.h, 1.25, 1e-9, "se tallens")
+
+  // fitEditFrameToAspect in outpaint mode converts 3:4 portrait -> 16:9 containing full Box 1.
+  const out16x9 = fitEditFrameToAspect(IDENTITY_CROP, 16 / 9, 768, 1024, "outpaint")
+  assert.equal(isOutpaintRect(out16x9), true)
+  approx(framePixelAspect(out16x9, 768, 1024), 16 / 9, 1e-6, "outpaint 3:4 -> 16:9 aspect")
+  approx(out16x9.y, 0, 1e-6, "outpaint 3:4 -> 16:9 keeps full vertical height")
+  approx(out16x9.h, 1, 1e-6, "outpaint 3:4 -> 16:9 h == 1")
+  assert.ok(out16x9.x < 0 && out16x9.x + out16x9.w > 1, "expands symmetrically left & right")
+
+  // Aspect-locked outpaint resize on all 8 handles preserves pixel aspect and opposite anchor.
+  const lockedOpts = { srcW: 768, srcH: 1024, targetAspect: 16 / 9, allowOutpaint: true }
+  const left = out16x9.x
+  const right = out16x9.x + out16x9.w
+  const top = out16x9.y
+  const bottom = out16x9.y + out16x9.h
+  for (const handle of ["nw", "n", "ne", "e", "se", "s", "sw", "w"]) {
+    const next = resizeCropRect(out16x9, handle, 0.2, 0.2, lockedOpts)
+    approx(framePixelAspect(next, 768, 1024), 16 / 9, 1e-5, `outpaint locked ${handle} aspect`)
+    const ox = Math.min(next.x + next.w, 1) - Math.max(next.x, 0)
+    const oy = Math.min(next.y + next.h, 1) - Math.max(next.y, 0)
+    assert.ok(ox > 0.01 && oy > 0.01, `outpaint locked ${handle} keeps positive Box 1 overlap`)
+    if (handle === "se") {
+      approx(next.x, left, 1e-6, "se pins left")
+      approx(next.y, top, 1e-6, "se pins top")
+    } else if (handle === "nw") {
+      approx(next.x + next.w, right, 1e-6, "nw pins right")
+      approx(next.y + next.h, bottom, 1e-6, "nw pins bottom")
+    }
+  }
+})
+
+test("Dual-Box viewport transform, crop scrims, and outpaint strips partition Box 1 and Box 2 without overlap", async () => {
+  const {
+    IDENTITY_CROP,
+    computeDualBoxViewport,
+    toStageRect,
+    computeCropScrims,
+    computeOutpaintStrips,
+  } = await loadTs("canvas/cropMath.ts")
+
+  // Pure crop with pad=0 keeps identity viewport (scale=1, tx=0, ty=0).
+  const vpPure = computeDualBoxViewport({ x: 0.1, y: 0.2, w: 0.5, h: 0.5 }, 0)
+  approx(vpPure.scale, 1, 1e-9, "pure crop scale")
+  approx(vpPure.tx, 0, 1e-9, "pure crop tx")
+  approx(vpPure.ty, 0, 1e-9, "pure crop ty")
+
+  // Outpaint 2x right with pad=0 shrinks uniformly to 0.5 and fits [0..2] inside [0..1].
+  const rectRight = { x: 0, y: 0, w: 2, h: 1 }
+  const vpRight = computeDualBoxViewport(rectRight, 0)
+  approx(vpRight.scale, 0.5, 1e-9, "2x wide scale")
+  const box1Stage = toStageRect(IDENTITY_CROP, vpRight)
+  const box2Stage = toStageRect(rectRight, vpRight)
+  approx(box1Stage.x, 0, 1e-9, "box1 left")
+  approx(box1Stage.w, 0.5, 1e-9, "box1 width")
+  approx(box1Stage.h, 0.5, 1e-9, "box1 height stays uniform (zero stretch)")
+  approx(box2Stage.x, 0, 1e-9, "box2 left")
+  approx(box2Stage.w, 1, 1e-9, "box2 fills stage width")
+
+  // Combined crop + outpaint (crop top & bottom, outpaint left & right): exact area conservation.
+  const combined = { x: -0.5, y: 0.1, w: 2.0, h: 0.8 }
+  const scrims = computeCropScrims(combined)
+  const strips = computeOutpaintStrips(combined)
+  const scrimArea = scrims.reduce((sum, r) => sum + r.w * r.h, 0)
+  const stripArea = strips.reduce((sum, r) => sum + r.w * r.h, 0)
+  // Box 1 area = 1.0, overlap area = 1.0 * 0.8 = 0.8 -> scrim area must be 0.2.
+  approx(scrimArea, 0.2, 1e-9, "scrim area == Box 1 \\ Box 2")
+  // Box 2 area = 2.0 * 0.8 = 1.6, overlap area = 0.8 -> outpaint strip area must be 0.8.
+  approx(stripArea, 0.8, 1e-9, "outpaint strip area == Box 2 \\ Box 1")
+
+  // Full outpaint on all 4 sides: zero crop scrims, exact strip area == (2*2 - 1*1) = 3.0.
+  const allSides = { x: -0.5, y: -0.5, w: 2.0, h: 2.0 }
+  assert.equal(computeCropScrims(allSides).length, 0)
+  const allStripArea = computeOutpaintStrips(allSides).reduce((sum, r) => sum + r.w * r.h, 0)
+  approx(allStripArea, 3.0, 1e-9, "all-sides outpaint strip area == 3.0")
 })
