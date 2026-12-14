@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     folder::prefix_of,
-    format::{ASSET_TYPE, NODE_KIND, SELECTED_VERSION, STARRED, TEXT, canonical, end_trimmed},
+    format::{ASSET_TYPE, ENHANCED, NODE_KIND, SELECTED_VERSION, STARRED, TEXT, canonical, end_trimmed},
     graph::{mention, mention_moved, name_key},
 };
 
@@ -18,7 +18,7 @@ use super::{
 pub(super) const TOOL: &str = "tool";
 const SECTION: &str = "assets";
 /// What a box holds whatever its tool: the platform's words.
-const BOX: [&str; 10] = ["tool", "approved", "description", "models", "lora", "text", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, STARRED];
+const BOX: [&str; 11] = ["tool", "approved", "description", "models", "lora", "text", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, STARRED, ENHANCED];
 
 /// A project's boxes and what else it says, in order.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -135,6 +135,7 @@ impl Written {
         super::format::node_kind(fields.get(NODE_KIND))?;
         super::format::asset_type(fields.get(ASSET_TYPE))?;
         super::format::selected_version(fields.get(SELECTED_VERSION))?;
+        super::format::enhanced_map(fields.get(ENHANCED))?;
         // An Edit's points count frames at its rate: a new rate moves them with it, whoever writes it (the page, PATCH, `cozy apply`).
         let held = self.get(name).filter(|_| fields.contains_key("fps"));
         let fields = match held.and_then(|held| super::tools::retimed_timeline(&held.map(), fields)) {
@@ -442,6 +443,78 @@ mod tests {
         assert_eq!(
             written.get("shot").unwrap().get("instructions"),
             Some(&json!("Edit <edit:protagonist.3:0-24> with <protagonist>, <first-frame:protagonist.3>, <last_frame:protagonist> and legacy <edit:hero.2>"))
+        );
+    }
+
+    #[test]
+    fn with_tool_preserves_enhanced_and_renamed_updates_mentions_inside_enhanced() {
+        let enhanced = json!({
+            "sdxl/image@purplesmartai/pony-diffusion-v6-xl": {
+                "prompt": "score_9, <edit:hero> holding <sword>",
+                "negative_prompt": "score_4, blurry"
+            },
+            "flux.3-klein/image": {
+                "prompt": "A cinematic portrait of <hero> in rain"
+            }
+        });
+        let mut written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed { id: "h".into(), name: "hero".into(), fields: vec![(NODE_KIND.into(), json!("image"))], at: None },
+                Boxed {
+                    id: "s".into(),
+                    name: "shot".into(),
+                    fields: vec![
+                        (NODE_KIND.into(), json!("image")),
+                        ("tool".into(), json!("sdxl/image")),
+                        ("instructions".into(), json!("<hero> in rain")),
+                        ("guidance".into(), json!(7.0)),
+                        (ENHANCED.into(), enhanced),
+                    ],
+                    at: None,
+                },
+            ],
+        };
+
+        // Swapping to another tool preserves `enhanced`.
+        let mut swap_fields = Map::new();
+        written
+            .with_tool(
+                "shot",
+                "flux.3-klein/image",
+                None,
+                None,
+                &Words { from: Some("instructions".into()), to: Some("instructions".into()) },
+                &mut swap_fields,
+            )
+            .unwrap();
+        assert!(!swap_fields.contains_key(ENHANCED));
+
+        // Removing the tool clears tool-specific inputs (`guidance`) while preserving `enhanced`.
+        let mut remove_fields = Map::new();
+        written
+            .with_tool(
+                "shot",
+                "",
+                None,
+                None,
+                &Words { from: Some("instructions".into()), to: None },
+                &mut remove_fields,
+            )
+            .unwrap();
+        assert_eq!(remove_fields.get("guidance"), Some(&Value::Null));
+        assert!(!remove_fields.contains_key(ENHANCED));
+
+        // Renaming `hero` -> `ranger` updates mentions inside all per-model `enhanced` prompts.
+        written.renamed("hero", "ranger").unwrap();
+        let after = written.get("shot").unwrap().get(ENHANCED).unwrap();
+        assert_eq!(
+            after["sdxl/image@purplesmartai/pony-diffusion-v6-xl"]["prompt"],
+            json!("score_9, <edit:ranger> holding <sword>")
+        );
+        assert_eq!(
+            after["flux.3-klein/image"]["prompt"],
+            json!("A cinematic portrait of <ranger> in rain")
         );
     }
 }
