@@ -110,21 +110,23 @@ impl Remote {
                 }
             }
         };
-        let progress = fetch::Progress::default();
-        let selected = Want {
-            priority: want.priority,
-            progress: Some(&progress),
-            ..Want::default()
-        };
-        let mut work = std::pin::pin!(fetcher.objects(&origin, &objects, &selected));
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
-        let result = loop {
-            tokio::select! {
-                biased;
-                result = &mut work => break result.map_err(from_native)?,
-                _ = tick.tick(), if want.progress.is_some() => {
-                    if let Some(report) = want.progress {
-                        report(progress.done(), total)?;
+        let result = {
+            let progress = fetch::Progress::default();
+            let selected = Want {
+                priority: want.priority,
+                progress: Some(&progress),
+                ..Want::default()
+            };
+            let mut work = std::pin::pin!(fetcher.objects(&origin, &objects, &selected));
+            let mut tick = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut work => break result.map_err(from_native)?,
+                    _ = tick.tick(), if want.progress.is_some() => {
+                        if let Some(report) = want.progress {
+                            report(progress.done(), total)?;
+                        }
                     }
                 }
             }
