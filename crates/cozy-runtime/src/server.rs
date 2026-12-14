@@ -5833,6 +5833,7 @@ impl ExecutorSession {
         // Keep one primary-context runtime handle open for the duration of this check so every
         // re-check calls synchronous `cuMemGetInfo_v2` directly (reflecting freed pages immediately).
         let cu_rt = strassen::cuda_ffi::CudaBlockGraphRuntime::new_on_device(dev, 0).ok();
+        let llm_cache_for_mem = self.llm_client_cache.clone();
         let query_mem = || -> Option<(u64, u64)> {
             if let Some(ref rt) = cu_rt
                 && let Ok((free, total)) = rt.driver_arc().mem_info()
@@ -5840,8 +5841,7 @@ impl ExecutorSession {
                 return Some((free as u64, total as u64));
             }
             let free = varena::device_free_bytes(dev)?;
-            let total = self
-                .llm_client_cache
+            let total = llm_cache_for_mem
                 .vram_budget_bytes
                 .load(Ordering::Acquire);
             Some((free, total))

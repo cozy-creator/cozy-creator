@@ -6500,7 +6500,7 @@ impl Pool {
                 .loaded_manifests
                 .insert(construction.clone(), construction_manifests.clone());
             if let Some(snapshot) = loaded_reply.resident_models.as_deref() {
-                self.reconcile_resident_models(&mut session, snapshot);
+                self.reconcile_resident_models(session, snapshot);
             }
             let lane_key = session_key(&session.env, session.start);
             if let Some(entry) = self.models.lock().unwrap().get_mut(&session.executor.birth.pid) {
@@ -6713,7 +6713,7 @@ impl Pool {
             "device_lease_ms": metrics.device_lease_ms, "d2h_wait_ms": metrics.d2h_wait_ms}));
         dispatched.record(&reply, &self.config.inventory);
         if let Some(snapshot) = reply.resident_models.as_deref() {
-            self.reconcile_resident_models(&mut session, snapshot);
+            self.reconcile_resident_models(session, snapshot);
         } else {
             session.loaded.insert(construction.clone(), Level::Gpu);
         }
