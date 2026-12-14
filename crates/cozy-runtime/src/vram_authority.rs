@@ -842,6 +842,17 @@ impl GpuDeviceContext {
             .cloned()
     }
 
+    /// Snapshot all tracked model residency records on this GPU in deterministic name order.
+    pub fn models(&self) -> Vec<ModelVramRecord> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .models
+            .values()
+            .cloned()
+            .collect()
+    }
+
     /// Returns `true` when any tracked model on this GPU currently holds an active execution lease.
     pub fn has_active_model_leases(&self) -> bool {
         self.state

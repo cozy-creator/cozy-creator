@@ -3080,6 +3080,22 @@ pub struct TeInvokeRouteContext {
     pub router: Arc<crate::te_placement::TePlacementRouter>,
 }
 
+/// Extract a TensorFS checkpoint manifest digest (`sha256:<hex>`) from a snapshot path or
+/// inline digest string, if present.
+pub(crate) fn extract_checkpoint_digest(path: &Path) -> Option<String> {
+    if let Some(s) = path.to_str() {
+        let trimmed = s.trim();
+        if trimmed.starts_with("sha256:") {
+            return Some(trimmed.to_owned());
+        }
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|name| name.starts_with("sha256:"))
+        .map(str::to_owned)
+}
+
 #[derive(Clone)]
 pub struct SharedLlmClientCache {
     pub(crate) slot: Arc<Mutex<Option<CozyLlamaClient>>>,
@@ -3164,6 +3180,18 @@ impl SharedLlmClientCache {
             te_invoke_route: Arc::new(Mutex::new(None)),
             pre_encode_cache: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Return the checkpoint digest (`sha256:<hex>`) currently loaded in the cached `cozy-llama`
+    /// client, if any, without blocking an in-flight RPC (`try_lock`).
+    pub fn loaded_snapshot_digest(&self) -> Option<String> {
+        let guard = self.slot.try_lock().ok()?;
+        let client = guard.as_ref()?;
+        if !client.loaded {
+            return None;
+        }
+        let path = client.loaded_snapshot.as_deref()?;
+        extract_checkpoint_digest(path)
     }
 
     /// Record the GPU ordinal and total VRAM budget for continuous headroom tracking.

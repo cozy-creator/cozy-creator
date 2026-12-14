@@ -24,7 +24,7 @@ pub use executor_api::{
 };
 use executor_api::{
     Answer, CheckpointItem, Command, Event, Frame, Hello, Kind, Level, LoadFacts, Metrics, Outcome,
-    Output, RESULT_DOCUMENT, ResultRef, SEALED_ENV_NAMES,
+    Output, RESULT_DOCUMENT, ResidencyTier, ResidentModel, ResultRef, SEALED_ENV_NAMES,
 };
 use platform::ipc::{LocalListener, LocalStream};
 use platform::process::{Birth, Exact};
@@ -63,7 +63,7 @@ use crate::kandinsky_6_app::{
 use crate::krea2_app::Krea2RequestExtras;
 use crate::llm_client::{
     CancelFlag, Flux2EncoderProfile, LlmClientConfig, LlmHiddenStateQuery, ModelNeedRelay,
-    Qwen3VlMode, SharedLlmClientCache,
+    Qwen3VlMode, SharedLlmClientCache, extract_checkpoint_digest,
 };
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 use crate::llm_client::{CozyLlamaClient, LlmMemorySnapshot};
@@ -101,10 +101,10 @@ use crate::upscale_dat2_app::{
 };
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 use crate::vram_authority::{
-    AdmissionAction, CudnnAndGraphPool, LlmMemorySource, LlmSidecarResidency, SharedFlux2VaePool,
+    AdmissionAction, CudnnAndGraphPool, LlmSidecarResidency, SharedFlux2VaePool,
     VmmScratchPoolHandle,
 };
-use crate::vram_authority::{GpuMemoryAuthority, ModelResidencyTier};
+use crate::vram_authority::{GpuMemoryAuthority, LlmMemorySource, ModelResidencyTier};
 use crate::warm_cache::{ConstructionWarmCache, WarmResidency, component_weights_fingerprint};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::warm_cache::{SharedFlux2VaeCache, WarmRunner};
@@ -2228,6 +2228,164 @@ impl ExecutorSession {
         self.node_state.scheduler()
     }
 
+    /// Snapshot authoritative post-command residency across every GPU tracked by this session's
+    /// [`GpuMemoryAuthority`], this lane's loaded constructions, and any warm `cozy-llama`
+    /// sidecars (`#4474`).
+    ///
+    /// Emitted on `Map` and `Invoke` replies so Engine immediately learns about in-process
+    /// VRAM -> Host RAM demotions, Cold/NVMe evictions, multi-GPU Ulysses gang quiesce, and
+    /// `cozy-llama` sidecar warm/reclaim transitions.
+    pub fn snapshot_resident_models(&self) -> Vec<ResidentModel> {
+        let mut entries: BTreeMap<(u32, String), (ResidencyTier, Vec<String>)> = BTreeMap::new();
+
+        // 1. Authoritative node-wide per-GPU model residency from `GpuMemoryAuthority`.
+        for ctx in self.vram_authority.device_contexts() {
+            let Ok(gpu) = u32::try_from(ctx.gpu_id()) else {
+                continue;
+            };
+            for rec in ctx.models() {
+                let tier = match rec.residency {
+                    ModelResidencyTier::Gpu => ResidencyTier::Gpu,
+                    ModelResidencyTier::HostRam => ResidencyTier::Ram,
+                    ModelResidencyTier::Cold => ResidencyTier::Cold,
+                };
+                entries.insert((gpu, rec.name), (tier, Vec::new()));
+            }
+        }
+
+        // 2. Overlay this lane's own loaded constructions (ensuring non-CUDA builds and immediate
+        //    post-`Map`/post-`Invoke` transitions are reflected accurately without downgrading
+        //    sibling lanes on the same GPU).
+        let session_devs = parse_all_cuda_devices(&self.devices);
+        for (name, c) in &self.constructions {
+            let tier = match c.warm_runner.residency() {
+                Some(WarmResidency::Gpu) => ResidencyTier::Gpu,
+                Some(WarmResidency::HostRam) => ResidencyTier::Ram,
+                None if c.warm_level == Some(Level::Gpu) => ResidencyTier::Gpu,
+                None if c.warm_level == Some(Level::Ram) => ResidencyTier::Ram,
+                None => ResidencyTier::Cold,
+            };
+            #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+            let engine_devs: Vec<i32> = c
+                .warm_runner
+                .with_runner(WarmRunner::engines)
+                .unwrap_or_default()
+                .iter()
+                .map(|e| e.device_ordinal())
+                .collect();
+            #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+            let engine_devs: Vec<i32> = Vec::new();
+            let cached_key_dev = c.warm_runner.cached_key().map(|k| k.device);
+            let target_devs =
+                construction_target_devices(&engine_devs, cached_key_dev, &session_devs);
+            for dev in target_devs {
+                let Ok(gpu) = u32::try_from(dev) else {
+                    continue;
+                };
+                if tier == ResidencyTier::Cold
+                    && self
+                        .node_state
+                        .has_other_lane_model_on_gpu(dev, name, self.lane_id)
+                {
+                    continue;
+                }
+                entries.insert((gpu, name.clone()), (tier, Vec::new()));
+            }
+        }
+        // Keep weightless & WASM constructions represented at `Cold` so Engine knows they remain
+        // loaded in this executor (no redundant `Command::Load`) without reporting GPU/Host VRAM.
+        for name in self
+            .weightless_constructions
+            .keys()
+            .chain(self.wasm_constructions.iter())
+        {
+            for &dev in &session_devs {
+                let Ok(gpu) = u32::try_from(dev) else {
+                    continue;
+                };
+                entries
+                    .entry((gpu, name.clone()))
+                    .or_insert((ResidencyTier::Cold, Vec::new()));
+            }
+        }
+
+        // 3. Report warm / host-cached `cozy-llama` sidecar checkpoints across all known GPUs
+        //    (dropping evicted sidecars once `ReclaimIdleLlmSidecar` / `reclaim_gpu` clears VRAM).
+        let te_router = self.node_state.te_placement_router();
+        let mut all_gpus: BTreeSet<i32> = BTreeSet::new();
+        for ctx in self.vram_authority.device_contexts() {
+            if ctx.gpu_id() >= 0 {
+                all_gpus.insert(ctx.gpu_id());
+            }
+        }
+        for dev in te_router.known_gpus() {
+            if dev >= 0 {
+                all_gpus.insert(dev);
+            }
+        }
+        for &dev in &session_devs {
+            if dev >= 0 {
+                all_gpus.insert(dev);
+            }
+        }
+        for dev in all_gpus {
+            let Ok(gpu) = u32::try_from(dev) else {
+                continue;
+            };
+            let dev_llm = self.node_state.llm_client_for_gpu(dev);
+            let ctx_llm = self.vram_authority.device(dev).map(|ctx| ctx.llm_residency());
+            let warm_tes = te_router.warm_tes_on_gpu(dev);
+            let mut digests: BTreeSet<String> = BTreeSet::new();
+            for te in &warm_tes {
+                if let Some(ref snap) = te.snapshot
+                    && let Some(digest) = extract_checkpoint_digest(snap)
+                {
+                    digests.insert(digest);
+                }
+            }
+            if let Some(digest) = dev_llm.loaded_snapshot_digest() {
+                digests.insert(digest);
+            }
+            if digests.is_empty() {
+                continue;
+            }
+            let tier = match ctx_llm {
+                Some(ref llm) if llm.vram_bytes > 0 || llm.loaded_constructions > 0 => {
+                    Some(ResidencyTier::Gpu)
+                }
+                Some(ref llm) if llm.source != LlmMemorySource::None => {
+                    if llm.host_ram_bytes > 0 {
+                        Some(ResidencyTier::Ram)
+                    } else {
+                        None
+                    }
+                }
+                _ if dev_llm.live_vram_bytes() > 0 => Some(ResidencyTier::Gpu),
+                _ if !warm_tes.is_empty() && !te_router.is_gpu_reclaimed(dev) => {
+                    Some(ResidencyTier::Gpu)
+                }
+                _ => None,
+            };
+            if let Some(tier) = tier {
+                for digest in digests {
+                    let key = format!("sidecar-llm:{digest}");
+                    entries.insert((gpu, key), (tier, vec![digest]));
+                }
+            }
+        }
+
+        entries
+            .into_iter()
+            .map(|((gpu, construction), (tier, checkpoints))| ResidentModel {
+                construction,
+                gpu,
+                tier,
+                checkpoints,
+                needs_load: false,
+            })
+            .collect()
+    }
+
     fn ensure_external_vram_donor_registered(&mut self) {
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         {
@@ -2571,6 +2729,9 @@ impl ExecutorSession {
                 if frame.request_id.is_empty() && !req_id.is_empty() {
                     frame.request_id = req_id;
                 }
+                if frame.ok {
+                    frame.resident_models = Some(self.snapshot_resident_models());
+                }
                 Ok(Some(frame))
             }
             Command::Invoke(invoke) => {
@@ -2579,6 +2740,7 @@ impl ExecutorSession {
                 if frame.request_id.is_empty() && !req_id.is_empty() {
                     frame.request_id = req_id;
                 }
+                frame.resident_models = Some(self.snapshot_resident_models());
                 Ok(Some(frame))
             }
             Command::OpenLane(open_lane) => Ok(Some(self.on_open_lane(open_lane))),
@@ -5444,22 +5606,22 @@ impl ExecutorSession {
     /// Enforce the safe host-RAM budget across all `WarmResidency::HostRam` constructions by
     /// dropping speculative retained prewarm slabs first, then evicting least-recently-used
     /// host-RAM runners until total retained bytes fit within budget.
-    fn enforce_host_ram_budget(&self) -> usize {
+    fn enforce_host_ram_budget(&mut self) -> usize {
         self.enforce_host_ram_budget_excluding(None)
     }
 
     /// Same as [`Self::enforce_host_ram_budget`], while protecting `exclude` (e.g. the incoming
     /// construction about to be invoked) from both prewarm-slab dropping and host-RAM eviction.
-    fn enforce_host_ram_budget_excluding(&self, exclude: Option<&str>) -> usize {
+    fn enforce_host_ram_budget_excluding(&mut self, exclude: Option<&str>) -> usize {
         let budget = self.effective_host_ram_budget_bytes();
-        let mut host_entries: Vec<(u64, &String, u64)> = self
+        let mut host_entries: Vec<(u64, String, u64)> = self
             .constructions
             .iter()
             .filter(|(_, c)| c.warm_runner.residency() == Some(WarmResidency::HostRam))
             .map(|(name, c)| {
                 (
                     c.warm_runner.last_used_seq().unwrap_or(0),
-                    name,
+                    name.clone(),
                     c.estimated_host_ram_bytes(),
                 )
             })
@@ -5542,6 +5704,7 @@ impl ExecutorSession {
             }
         }
         let reclaim_device_idle = !self.has_active_gpu_construction();
+        let session_devs = parse_all_cuda_devices(&self.devices);
         let mut evicted = 0usize;
         for (_, name, bytes) in host_entries {
             if retained <= budget {
@@ -5550,7 +5713,7 @@ impl ExecutorSession {
             if exclude.is_some_and(|keep| keep == name.as_str()) {
                 continue;
             }
-            if let Some(loaded) = self.constructions.get(name) {
+            if let Some(loaded) = self.constructions.get_mut(&name) {
                 tracing::info!(
                     construction = %name,
                     evicted_mib = bytes / (1024 * 1024),
@@ -5558,7 +5721,24 @@ impl ExecutorSession {
                     budget_mib = budget / (1024 * 1024),
                     "evicting LRU host-RAM warm runner to stay within safe host-RAM budget"
                 );
+                let cached_key_dev = loaded.warm_runner.cached_key().map(|k| k.device);
+                let target_devs =
+                    construction_target_devices(&[], cached_key_dev, &session_devs);
                 loaded.clear_warm_runner(reclaim_device_idle);
+                loaded.warm_level = None;
+                let peak = loaded.effective_verified_peak_vram();
+                for dev in target_devs {
+                    if let Some(ctx) = self.vram_authority.device(dev) {
+                        ctx.set_model_residency(
+                            &name,
+                            ModelResidencyTier::Cold,
+                            0,
+                            peak,
+                            0,
+                            0,
+                        );
+                    }
+                }
                 retained = retained.saturating_sub(bytes);
                 evicted += 1;
             }
@@ -5585,6 +5765,9 @@ impl ExecutorSession {
         }
         if let Some(client) = self.llm_client_cache.take() {
             drop(client);
+            self.node_state
+                .te_placement_router()
+                .clear_warm_tes(primary_dev);
         }
     }
 
@@ -5810,11 +5993,16 @@ impl ExecutorSession {
                                 SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES,
                                 false,
                             );
-                            if let Some(snap) = dev_llm.last_memory_snapshot() {
+                            let llm_cleared = if let Some(snap) = dev_llm.last_memory_snapshot() {
                                 gpu_ctx.update_llm_from_rpc_snapshot(&snap, dev_llm.is_in_flight());
+                                snap.loaded_constructions == 0
+                            } else {
+                                dev_llm.live_vram_bytes() == 0
+                            };
+                            if freed > 0 || llm_cleared {
+                                self.node_state.te_placement_router().clear_warm_tes(dev);
                             }
                             if freed > 0 {
-                                self.node_state.te_placement_router().clear_warm_tes(dev);
                                 tracing::info!(
                                     incoming = %incoming_name,
                                     device = dev,
@@ -6000,6 +6188,11 @@ impl ExecutorSession {
                                 SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES,
                                 false,
                             );
+                            if dev_llm_for_fallback.live_vram_bytes() == 0 {
+                                self.node_state
+                                    .te_placement_router()
+                                    .clear_warm_tes(dev);
+                            }
                             false
                         }
                         VramEvictionAction::ClearSharedFlux2Vae => {
@@ -6233,9 +6426,15 @@ impl ExecutorSession {
             let cached_key_dev = c.warm_runner.cached_key().map(|k| k.device);
             let target_devs =
                 construction_target_devices(&engine_devs, cached_key_dev, &session_devs);
-            let tier = match map.level {
-                Level::Gpu => ModelResidencyTier::Gpu,
-                Level::Ram => ModelResidencyTier::HostRam,
+            // Derive tier from actual post-`enforce_host_ram_budget()` runner state so a
+            // construction evicted to Cold under zero/tight host-RAM budget is never resurrected
+            // back to `HostRam` in `vram_authority` (`#4474`).
+            let tier = match c.warm_runner.residency() {
+                Some(WarmResidency::Gpu) => ModelResidencyTier::Gpu,
+                Some(WarmResidency::HostRam) => ModelResidencyTier::HostRam,
+                None if c.warm_level == Some(Level::Gpu) => ModelResidencyTier::Gpu,
+                None if c.warm_level == Some(Level::Ram) => ModelResidencyTier::HostRam,
+                None => ModelResidencyTier::Cold,
             };
             for ctx in self.vram_authority.device_contexts() {
                 if target_devs.contains(&ctx.gpu_id()) {
@@ -20348,5 +20547,250 @@ mod tests {
         let outcome = frame.outcome.expect("outcome");
         assert_eq!(outcome.terminal, "canceled");
         assert_eq!(outcome.code, "canceled");
+    }
+
+    #[test]
+    fn map_reply_reports_gpu_ram_and_cross_gpu_vram_authority_residency() {
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("flux2-residency.cozytensors");
+        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+
+        let mut session = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        });
+        assert!(session.handle_command(sample_start_command()).unwrap().ok);
+        let load = |name: &str| {
+            Command::Load(Box::new(Load {
+                construction: name.into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    model_class: "Flux2Transformer2DModel".into(),
+                    snapshot: header_path.to_string_lossy().into_owned(),
+                    ..Default::default()
+                }],
+                attention_pin: String::new(),
+            }))
+        };
+        assert!(session.handle_command(load("model-a")).unwrap().ok);
+        assert!(session.handle_command(load("model-b")).unwrap().ok);
+
+        // Register a sibling GPU 1 model demoted by gang quiesce in `vram_authority`.
+        let gpu1 = session
+            .vram_authority()
+            .get_or_create_device(1, 80 * 1024 * 1024 * 1024);
+        gpu1.set_model_residency(
+            "model-gpu1",
+            ModelResidencyTier::HostRam,
+            0,
+            40 * 1024 * 1024 * 1024,
+            30 * 1024 * 1024 * 1024,
+            1,
+        );
+        gpu1.set_model_residency(
+            "model-evicted",
+            ModelResidencyTier::Cold,
+            0,
+            40 * 1024 * 1024 * 1024,
+            0,
+            0,
+        );
+
+        let gpu_reply = session
+            .handle_command(Command::Map(Map {
+                construction: "model-a".into(),
+                level: Level::Gpu,
+                ..Default::default()
+            }))
+            .unwrap();
+        assert!(gpu_reply.ok);
+        let snap = gpu_reply.resident_models.expect("resident_models on Map");
+        assert!(snap.iter().any(|r| {
+            r.construction == "model-a" && r.gpu == 0 && r.tier == ResidencyTier::Gpu
+        }));
+        assert!(snap.iter().any(|r| {
+            r.construction == "model-b" && r.gpu == 0 && r.tier == ResidencyTier::Cold
+        }));
+        assert!(snap.iter().any(|r| {
+            r.construction == "model-gpu1" && r.gpu == 1 && r.tier == ResidencyTier::Ram
+        }));
+        assert!(snap.iter().any(|r| {
+            r.construction == "model-evicted" && r.gpu == 1 && r.tier == ResidencyTier::Cold
+        }));
+
+        // Demote `model-a` to Host RAM and confirm `Map(Ram)` reports `ResidencyTier::Ram`.
+        let ram_reply = session
+            .handle_command(Command::Map(Map {
+                construction: "model-a".into(),
+                level: Level::Ram,
+                ..Default::default()
+            }))
+            .unwrap();
+        assert!(ram_reply.ok);
+        let snap = ram_reply.resident_models.expect("resident_models on Map(Ram)");
+        assert!(snap.iter().any(|r| {
+            r.construction == "model-a" && r.gpu == 0 && r.tier == ResidencyTier::Ram
+        }));
+        assert!(!snap.iter().any(|r| {
+            r.construction == "model-a" && r.gpu == 0 && r.tier == ResidencyTier::Gpu
+        }));
+    }
+
+    #[test]
+    fn snapshot_resident_models_tracks_cozy_llama_sidecar_warm_host_and_evicted_states() {
+        use crate::te_placement::TeModelKey;
+        use crate::vram_authority::LlmSidecarResidency;
+
+        let mut session = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        });
+        assert!(session.handle_command(sample_start_command()).unwrap().ok);
+
+        let digest = "sha256:qwen4sidecar0000000000000000000000000000000000000000000000000000";
+        let gpu1 = session
+            .vram_authority()
+            .get_or_create_device(1, 80 * 1024 * 1024 * 1024);
+        let router = session.node_state().te_placement_router();
+        router.register_gpu_ordinals(&[0, 1]);
+        router.record_warm_te(
+            1,
+            TeModelKey {
+                snapshot: Some(PathBuf::from(digest)),
+                component: Some("text_encoder".into()),
+                weights_fingerprint: None,
+                construction: "qwen4-te".into(),
+            },
+            34 * 1024 * 1024 * 1024,
+        );
+        gpu1.update_llm_residency(LlmSidecarResidency {
+            vram_bytes: 34 * 1024 * 1024 * 1024,
+            host_ram_bytes: 34 * 1024 * 1024 * 1024,
+            active_allocations: 1,
+            loaded_constructions: 1,
+            in_flight: false,
+            source: LlmMemorySource::RpcSnapshot,
+        });
+
+        let warm_snap = session.snapshot_resident_models();
+        let entry = warm_snap
+            .iter()
+            .find(|r| r.gpu == 1 && r.checkpoints == vec![digest.to_owned()])
+            .expect("warm sidecar checkpoint reported on GPU 1");
+        assert_eq!(entry.tier, ResidencyTier::Gpu);
+
+        // After `ReclaimIdleLlmSidecar` demotes sidecar VRAM -> Host RAM (`vram_bytes = 0`, `host_ram_bytes > 0`):
+        gpu1.update_llm_residency(LlmSidecarResidency {
+            vram_bytes: 0,
+            host_ram_bytes: 34 * 1024 * 1024 * 1024,
+            active_allocations: 0,
+            loaded_constructions: 0,
+            in_flight: false,
+            source: LlmMemorySource::RpcSnapshot,
+        });
+        let ram_snap = session.snapshot_resident_models();
+        let entry = ram_snap
+            .iter()
+            .find(|r| r.gpu == 1 && r.checkpoints == vec![digest.to_owned()])
+            .expect("demoted sidecar checkpoint downgraded to Ram");
+        assert_eq!(entry.tier, ResidencyTier::Ram);
+
+        // After full eviction / `clear_warm_tes`: completely absent from snapshot.
+        router.clear_warm_tes(1);
+        let evicted_snap = session.snapshot_resident_models();
+        assert!(
+            !evicted_snap
+                .iter()
+                .any(|r| r.checkpoints.iter().any(|c| c == digest)),
+            "evicted sidecar checkpoint must vanish from resident_models"
+        );
+    }
+
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
+    #[test]
+    fn on_map_ram_does_not_resurrect_host_ram_when_budget_evicts_to_cold() {
+        use crate::warm_cache::WarmRunnerKey;
+
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("flux2-zero-budget.cozytensors");
+        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+
+        let mut session = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            host_ram_budget_bytes: Some(0),
+            ..ServerConfig::default()
+        });
+        assert!(session.handle_command(sample_start_command()).unwrap().ok);
+        assert!(
+            session
+                .handle_command(Command::Load(Box::new(Load {
+                    construction: "model-evict".into(),
+                    tensorfs: None,
+                    actor: String::new(),
+                    devices: "cuda:0".into(),
+                    sequence_parallel_degree: 1,
+                    models: vec![Binding {
+                        model_class: "Flux2Transformer2DModel".into(),
+                        snapshot: header_path.to_string_lossy().into_owned(),
+                        ..Default::default()
+                    }],
+                    attention_pin: String::new(),
+                })))
+                .unwrap()
+                .ok
+        );
+
+        let gpu0 = session
+            .vram_authority()
+            .get_or_create_device(0, 80 * 1024 * 1024 * 1024);
+        let key = WarmRunnerKey::new(
+            ModelFamily::Flux2,
+            0,
+            24 * 1024 * 1024 * 1024,
+            "prim-evict",
+            "vae-evict",
+            strassen::adapter::QuantPolicy::auto(),
+        );
+        session
+            .constructions
+            .get("model-evict")
+            .unwrap()
+            .warm_runner
+            .insert(key, ());
+        gpu0.set_model_residency(
+            "model-evict",
+            ModelResidencyTier::Gpu,
+            24 * 1024 * 1024 * 1024,
+            30 * 1024 * 1024 * 1024,
+            24 * 1024 * 1024 * 1024,
+            1,
+        );
+
+        // `Map(Level::Ram)` demotes to HostRam, then `enforce_host_ram_budget()` (budget = 0)
+        // immediately evicts the warm runner to Cold; `vram_authority` and `resident_models` MUST
+        // both report Cold (never resurrecting `HostRam`).
+        let reply = session
+            .handle_command(Command::Map(Map {
+                construction: "model-evict".into(),
+                level: Level::Ram,
+                ..Default::default()
+            }))
+            .unwrap();
+        assert!(reply.ok);
+        assert_eq!(
+            gpu0.model("model-evict").map(|m| m.residency),
+            Some(ModelResidencyTier::Cold),
+            "vram_authority must stay Cold after zero-budget Map(Ram) eviction"
+        );
+        let snap = reply.resident_models.expect("resident_models on Map(Ram)");
+        assert!(
+            snap.iter().any(|r| {
+                r.construction == "model-evict" && r.gpu == 0 && r.tier == ResidencyTier::Cold
+            }),
+            "resident_models must report Cold after zero-budget eviction, got {snap:?}"
+        );
     }
 }

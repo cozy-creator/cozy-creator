@@ -13,7 +13,7 @@
 //!   `max_starve_age = 60s`) guarantee that no waiting job of another model can ever starve under
 //!   a continuous stream of same-model arrivals or slow jobs.
 use crate::journal::Execution;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// Maximum consecutive jobs coalesced into a single model's turn while another model waits.
@@ -37,6 +37,9 @@ pub(crate) struct Queue {
     /// Most recently started model and its consecutive served count (used so an unstarted cold
     /// turn yields back to a staggered warm arrival ONLY while within `max_coalesce_batch`).
     last_started: Option<(String, usize)>,
+    /// Per-model consecutive warm-promoted starts while other models wait (used by multi-GPU
+    /// `order_multi_gpu` so no single model monopolizes a warm GPU beyond `max_coalesce_batch`).
+    per_model_served: HashMap<String, usize>,
     /// Each ready job's `(root_seq, model)` from the most recent `order` pass.
     models: HashMap<String, (u64, String)>,
     /// How many times a younger job of another model started while this job was waiting.
@@ -53,6 +56,7 @@ impl Default for Queue {
         Self {
             turn: None,
             last_started: None,
+            per_model_served: HashMap::new(),
             models: HashMap::new(),
             skips: HashMap::new(),
             waiting_since: HashMap::new(),
@@ -94,6 +98,224 @@ impl Queue {
         model: impl FnMut(&Execution) -> String,
     ) -> Vec<Execution> {
         self.order_at(ready, warm, Instant::now(), model)
+    }
+
+    /// Per-GPU affinity-aware ordering for multi-GPU pods (`#4474`):
+    /// - When `gpu_count <= 1`, delegates directly to single-GPU [`Self::order`].
+    /// - When `gpu_count > 1`, matches each currently free GPU `d` in `free_gpus` to a waiting
+    ///   job whose model is already warm on `d` (`warm_by_gpu[d]`) before spreading distinct cold
+    ///   models onto remaining cold free GPUs (strictly work-conserving, bounded by the same
+    ///   `max_coalesce_batch` / `max_starve_skips` / `max_starve_age` fairness guarantees).
+    pub(crate) fn order_multi_gpu(
+        &mut self,
+        ready: Vec<Execution>,
+        gpu_count: usize,
+        free_gpus: &[usize],
+        warm_by_gpu: &BTreeMap<usize, HashSet<String>>,
+        model: impl FnMut(&Execution) -> String,
+    ) -> Vec<Execution> {
+        if gpu_count <= 1 {
+            let warm: HashSet<String> = warm_by_gpu
+                .values()
+                .flat_map(|set| set.iter().cloned())
+                .collect();
+            return self.order(ready, &warm, model);
+        }
+        self.order_multi_gpu_at(ready, free_gpus, warm_by_gpu, Instant::now(), model)
+    }
+
+    fn order_multi_gpu_at(
+        &mut self,
+        ready: Vec<Execution>,
+        free_gpus: &[usize],
+        warm_by_gpu: &BTreeMap<usize, HashSet<String>>,
+        now: Instant,
+        mut model: impl FnMut(&Execution) -> String,
+    ) -> Vec<Execution> {
+        let mut non_jobs = Vec::new();
+        let mut jobs = Vec::new();
+        for record in ready {
+            if job(&record) {
+                jobs.push(record);
+            } else {
+                non_jobs.push(record);
+            }
+        }
+
+        let mut models = HashMap::new();
+        for root in &jobs {
+            let known = self
+                .models
+                .remove(&root.id)
+                .map(|(_, m)| m)
+                .unwrap_or_else(|| model(root));
+            models.insert(root.id.clone(), (root.root_seq(), known));
+        }
+
+        // Drop starvation bookkeeping for jobs no longer waiting in `ready`.
+        self.skips.retain(|id, _| models.contains_key(id));
+        self.waiting_since.retain(|id, _| models.contains_key(id));
+        for id in models.keys() {
+            self.waiting_since.entry(id.clone()).or_insert(now);
+        }
+        let waiting_models: HashSet<&str> = models.values().map(|(_, m)| m.as_str()).collect();
+        self.per_model_served
+            .retain(|m, _| waiting_models.contains(m.as_str()));
+
+        let is_starved = |id: &str| -> bool {
+            let skips = self.skips.get(id).copied().unwrap_or(0);
+            let waited = self
+                .waiting_since
+                .get(id)
+                .map_or(Duration::ZERO, |since| now.saturating_duration_since(*since));
+            skips >= self.max_starve_skips || waited >= self.max_starve_age
+        };
+
+        let multiple_models_waiting = waiting_models.len() > 1;
+        let model_eligible = |m: &str| -> bool {
+            !multiple_models_waiting
+                || self.per_model_served.get(m).copied().unwrap_or(0) < self.max_coalesce_batch
+        };
+
+        let mut picked = vec![false; jobs.len()];
+        let mut selected: Vec<usize> = Vec::new();
+        let mut avail_gpus: Vec<usize> = free_gpus.to_vec();
+        avail_gpus.sort_unstable();
+        avail_gpus.dedup();
+        let mut picked_models: HashSet<String> = HashSet::new();
+
+        let consume_gpus = |avail: &mut Vec<usize>, need: usize, target_model: &str| {
+            let take = need.min(avail.len());
+            for _ in 0..take {
+                let pos = avail
+                    .iter()
+                    .position(|d| warm_by_gpu.get(d).is_some_and(|w| w.contains(target_model)))
+                    .or_else(|| {
+                        avail
+                            .iter()
+                            .position(|d| warm_by_gpu.get(d).is_none_or(HashSet::is_empty))
+                    })
+                    .unwrap_or(avail.len() - 1);
+                avail.remove(pos);
+            }
+        };
+
+        // 1. Hard fairness floor: starved jobs always go first, ahead of warm promotions.
+        for (idx, rec) in jobs.iter().enumerate() {
+            if is_starved(&rec.id) {
+                picked[idx] = true;
+                selected.push(idx);
+                let m = &models[&rec.id].1;
+                picked_models.insert(m.clone());
+                let need = (rec.invocation.degree as usize).max(1);
+                consume_gpus(&mut avail_gpus, need, m);
+            }
+        }
+
+        // 2. Per-GPU warm-affinity matching: match each currently free GPU `d` to an eligible
+        //    waiting job whose model is warm on `d`, preventing GPU 1's warm model B from being
+        //    evicted by a 2nd copy of model A while B waits.
+        while !avail_gpus.is_empty() {
+            let mut matched: Option<(usize, usize, usize)> = None;
+            for (gpu_pos, &gpu) in avail_gpus.iter().enumerate() {
+                let Some(warm_set) = warm_by_gpu.get(&gpu) else {
+                    continue;
+                };
+                if let Some(idx) = jobs.iter().enumerate().find_map(|(i, rec)| {
+                    if picked[i] {
+                        return None;
+                    }
+                    let need = (rec.invocation.degree as usize).max(1);
+                    if need > avail_gpus.len() {
+                        return None;
+                    }
+                    let m = &models[&rec.id].1;
+                    if warm_set.contains(m) && model_eligible(m) {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                }) {
+                    let need = (jobs[idx].invocation.degree as usize).max(1);
+                    matched = Some((gpu_pos, idx, need));
+                    break;
+                }
+            }
+            let Some((gpu_pos, idx, need)) = matched else {
+                break;
+            };
+            picked[idx] = true;
+            selected.push(idx);
+            let m = models[&jobs[idx].id].1.clone();
+            picked_models.insert(m.clone());
+            avail_gpus.remove(gpu_pos);
+            if need > 1 {
+                consume_gpus(&mut avail_gpus, need - 1, &m);
+            }
+        }
+
+        // 3. Remaining cold/unmatched free GPUs (strictly work-conserving):
+        //    Prefer a model not already picked AND not warm on a currently busy GPU, then a model
+        //    not already picked, then oldest remaining job so no free GPU ever sits idle.
+        let free_set: HashSet<usize> = free_gpus.iter().copied().collect();
+        let busy_warm_models: HashSet<&str> = warm_by_gpu
+            .iter()
+            .filter(|(gpu, _)| !free_set.contains(gpu))
+            .flat_map(|(_, set)| set.iter().map(String::as_str))
+            .collect();
+
+        while !avail_gpus.is_empty() {
+            let avail_len = avail_gpus.len();
+            let candidate = jobs
+                .iter()
+                .enumerate()
+                .find_map(|(i, rec)| {
+                    if picked[i] || (rec.invocation.degree as usize).max(1) > avail_len {
+                        return None;
+                    }
+                    let m = models[&rec.id].1.as_str();
+                    (!picked_models.contains(m) && !busy_warm_models.contains(m)).then_some(i)
+                })
+                .or_else(|| {
+                    jobs.iter().enumerate().find_map(|(i, rec)| {
+                        if picked[i] || (rec.invocation.degree as usize).max(1) > avail_len {
+                            return None;
+                        }
+                        let m = models[&rec.id].1.as_str();
+                        (!picked_models.contains(m)).then_some(i)
+                    })
+                })
+                .or_else(|| {
+                    jobs.iter().enumerate().find_map(|(i, rec)| {
+                        (!picked[i] && (rec.invocation.degree as usize).max(1) <= avail_len)
+                            .then_some(i)
+                    })
+                });
+            let Some(idx) = candidate else {
+                break;
+            };
+            picked[idx] = true;
+            selected.push(idx);
+            let m = models[&jobs[idx].id].1.clone();
+            picked_models.insert(m.clone());
+            let need = (jobs[idx].invocation.degree as usize).max(1);
+            consume_gpus(&mut avail_gpus, need, &m);
+        }
+
+        // 4. Assemble final order: non-jobs -> selected free-GPU jobs -> remaining jobs in root order.
+        let mut slots: Vec<Option<Execution>> = jobs.into_iter().map(Some).collect();
+        let mut out = Vec::with_capacity(non_jobs.len() + slots.len());
+        out.extend(non_jobs);
+        for idx in selected {
+            if let Some(rec) = slots[idx].take() {
+                out.push(rec);
+            }
+        }
+        for rec in slots.into_iter().flatten() {
+            out.push(rec);
+        }
+        self.models = models;
+        out
     }
 
     fn order_at(
@@ -261,11 +483,25 @@ impl Queue {
             }
         }
         // Charge one skip to every older waiting job of another model that `run` overtook.
+        let mut other_model_waiting = false;
         for (other_id, (other_seq, other_model)) in &self.models {
-            if other_id != &run.id && other_model != &started_model && *other_seq < started_seq {
-                let entry = self.skips.entry(other_id.clone()).or_insert(0);
-                *entry = entry.saturating_add(1);
+            if other_id != &run.id && other_model != &started_model {
+                other_model_waiting = true;
+                if *other_seq < started_seq {
+                    let entry = self.skips.entry(other_id.clone()).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
             }
+        }
+        if other_model_waiting {
+            // Models that had already hit `max_coalesce_batch` and yielded to `started_model`
+            // reset their consecutive counter cleanly.
+            self.per_model_served
+                .retain(|m, count| m == &started_model || *count < self.max_coalesce_batch);
+            let entry = self.per_model_served.entry(started_model).or_insert(0);
+            *entry = entry.saturating_add(1);
+        } else {
+            self.per_model_served.clear();
         }
         self.skips.remove(&run.id);
         self.waiting_since.remove(&run.id);
@@ -541,6 +777,140 @@ mod tests {
         assert_eq!(
             r_capped[0].id, "2",
             "after max_coalesce_batch=4 consecutive A runs, staggered A5 must NOT preempt B1"
+        );
+    }
+
+    #[test]
+    fn multi_gpu_preserves_per_gpu_affinity_without_thrashing() {
+        // 2x H100: GPU 0 warm on Qwen-Image-2 (A), GPU 1 warm on MiniMax-H3 (B).
+        // Burst [A1(1), B1(2), A2(3), B2(4)] must dispatch A1 -> GPU 0 and B1 -> GPU 1 first
+        // (NOT [A1, A2, B1, B2] which evicts B from GPU 1!).
+        let mut q = Queue::default();
+        let warm_by_gpu = BTreeMap::from([
+            (0usize, HashSet::from(["A".to_owned()])),
+            (1usize, HashSet::from(["B".to_owned()])),
+        ]);
+        let ready = vec![
+            make_job(1, "A"),
+            make_job(2, "B"),
+            make_job(3, "A"),
+            make_job(4, "B"),
+        ];
+        let ordered = q.order_multi_gpu(ready, 2, &[0, 1], &warm_by_gpu, model_of);
+        let ids: Vec<&str> = ordered.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["1", "2", "3", "4"],
+            "free GPU 0 (A) and GPU 1 (B) must receive A1 and B1 with zero evictions"
+        );
+        q.started(&ordered[0]);
+        q.started(&ordered[1]);
+
+        // GPU 0 busy on A1, GPU 1 finishes B1 and is free (still warm on B):
+        // Remaining queue [A2(3), B2(4)] MUST pick B2 for warm GPU 1 instead of putting A2 there!
+        let wave2 = q.order_multi_gpu(
+            vec![make_job(3, "A"), make_job(4, "B")],
+            2,
+            &[1],
+            &warm_by_gpu,
+            model_of,
+        );
+        let ids2: Vec<&str> = wave2.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            ids2,
+            vec!["4", "3"],
+            "free GPU 1 warm on B must run B2 ahead of A2 to avoid evicting B"
+        );
+    }
+
+    #[test]
+    fn multi_gpu_is_work_conserving_and_spreads_distinct_cold_models() {
+        let mut q = Queue::default();
+        let warm_by_gpu = BTreeMap::from([
+            (0usize, HashSet::from(["A".to_owned()])),
+            (1usize, HashSet::from(["B".to_owned()])),
+        ]);
+        // GPU 0 busy on A1, GPU 1 free (warm on B), only [A2, A3] waiting -> strictly work-conserving!
+        let work_conserving = q.order_multi_gpu(
+            vec![make_job(2, "A"), make_job(3, "A")],
+            2,
+            &[1],
+            &warm_by_gpu,
+            model_of,
+        );
+        assert_eq!(work_conserving[0].id, "2");
+
+        // Both GPUs free & cold, queue = [A1(1), A2(2), B1(3)]: spread distinct models (A1, B1)
+        // across GPU 0 and GPU 1 instead of loading two copies of A.
+        let mut q_cold = Queue::default();
+        let cold = q_cold.order_multi_gpu(
+            vec![make_job(1, "A"), make_job(2, "A"), make_job(3, "B")],
+            2,
+            &[0, 1],
+            &BTreeMap::new(),
+            model_of,
+        );
+        let ids: Vec<&str> = cold.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["1", "3", "2"]);
+
+        // GPU 0 busy (warm on A), GPU 1 free & cold, queue = [A2(2), C1(3)]:
+        // put C1 on cold GPU 1 while GPU 0 keeps A warm for A2.
+        let mut q_busy = Queue::default();
+        let warm0 = BTreeMap::from([(0usize, HashSet::from(["A".to_owned()]))]);
+        let spread = q_busy.order_multi_gpu(
+            vec![make_job(2, "A"), make_job(3, "C")],
+            2,
+            &[1],
+            &warm0,
+            model_of,
+        );
+        let spread_ids: Vec<&str> = spread.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(spread_ids, vec!["3", "2"]);
+    }
+
+    #[test]
+    fn multi_gpu_respects_starvation_caps_and_non_job_priority() {
+        let mut q = Queue::with_caps(2, 3, Duration::from_secs(60));
+        let t0 = Instant::now();
+        let warm_by_gpu = BTreeMap::from([
+            (0usize, HashSet::from(["A".to_owned()])),
+            (1usize, HashSet::from(["B".to_owned()])),
+        ]);
+
+        // Non-job child on ancestor GPU always stays ahead of all jobs on multi-GPU too.
+        let with_child = q.order_multi_gpu_at(
+            vec![make_job(1, "C"), make_job(2, "A"), make_child_on_ancestor_gpu("child-1", 1)],
+            &[0],
+            &warm_by_gpu,
+            t0,
+            model_of,
+        );
+        assert_eq!(with_child[0].id, "child-1");
+        assert_eq!(with_child[1].id, "2", "warm A runs ahead of cold C before cap");
+
+        // Run A twice (reaching max_coalesce_batch = 2) while C(1) waits.
+        q.started(&with_child[1]);
+        let pass2 = q.order_multi_gpu_at(
+            vec![make_job(1, "C"), make_job(3, "A")],
+            &[0],
+            &warm_by_gpu,
+            t0 + Duration::from_secs(1),
+            model_of,
+        );
+        assert_eq!(pass2[0].id, "3");
+        q.started(&pass2[0]);
+
+        // 3rd pass: A hit max_coalesce_batch = 2, so C(1) MUST run ahead of A(4)!
+        let pass3 = q.order_multi_gpu_at(
+            vec![make_job(1, "C"), make_job(4, "A")],
+            &[0],
+            &warm_by_gpu,
+            t0 + Duration::from_secs(2),
+            model_of,
+        );
+        assert_eq!(
+            pass3[0].id, "1",
+            "waiting cold job C must not starve past max_coalesce_batch on multi-GPU"
         );
     }
 }

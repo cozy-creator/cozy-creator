@@ -243,6 +243,18 @@ impl Allocations {
     pub(crate) fn width(&self, root: u64) -> usize {
         self.table.lock().unwrap().roots.get(&root).map_or(0, |r| r.width)
     }
+    /// Envelope indices of GPUs currently in service and idle (neither held by a root nor running
+    /// any call), in ascending index order (`#4474`).
+    pub(crate) fn free_devices(&self) -> Vec<usize> {
+        let table = self.table.lock().unwrap();
+        table
+            .gpus
+            .iter()
+            .enumerate()
+            .filter(|(_, gpu)| !gpu.out && gpu.root.is_none() && gpu.calling == 0)
+            .map(|(idx, _)| idx)
+            .collect()
+    }
     /// A registered root that has never held a lane: its width is still the machine's to choose (`choose`).
     pub(crate) fn open(&self, root: u64) -> bool {
         self.table.lock().unwrap().roots.get(&root).is_some_and(|r| !r.started && r.lane.is_none())

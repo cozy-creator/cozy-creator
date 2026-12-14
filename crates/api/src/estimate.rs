@@ -27,6 +27,18 @@ pub const LINK: f64 = 100_000.0;
 pub const NO_GPU: &str = "no_gpu";
 /// Why a machine with fewer GPUs in service than explicitly requested isn't quoted (`quote`): a `Quote::refusal`'s code.
 pub const INSUFFICIENT_GPUS: &str = "insufficient_gpus";
+/// Effective PCIe Host-RAM -> GPU-VRAM reload bandwidth (bytes per ms, ~16 GB/s) charged when a
+/// model is demoted to `"host"` rather than resident in GPU VRAM (`"gpu"`, `#4474`).
+pub const PCIE_HOST_RELOAD_BYTES_PER_MS: f64 = 16_000_000.0;
+/// Fallback fraction of cold `load_ms` charged for `"host"`-resident models whose byte size is
+/// unknown, ensuring VRAM-warm (`"gpu"`) pods strictly outrank host-RAM (`"host"`) pods.
+const HOST_RELOAD_FALLBACK_SHARE: f64 = 0.25;
+/// Minimum PCIe reload penalty (ms) for a `"host"`-resident model when `load_ms == 0.0`, so
+/// truly VRAM-warm (`"gpu"`) machines always strictly beat `"host"` machines.
+const HOST_RELOAD_MIN_MS: f64 = 500.0;
+/// Maximum consecutive same-model jobs coalesced on a single-GPU machine (matching Engine's
+/// `Queue::DEFAULT_MAX_COALESCE_BATCH`, `#4474`).
+const MAX_COALESCE_BATCH: usize = 4;
 
 /// A job's preparation before it can start on a machine that holds nothing of it, with nothing ahead: its install, then its
 /// weights' download at `link` (bytes a millisecond) and their load onto the GPUs.
@@ -144,6 +156,78 @@ pub fn pack(gpus: usize, jobs: &[Job]) -> Vec<Placed> {
     waiting.sort_by(|&a, &b| sooner(jobs[a].ready_ms, jobs[b].ready_ms).then(a.cmp(&b)));
     for (position, &at) in waiting.iter().enumerate() {
         placed[at] = Placed { position, ..place(&mut free, &jobs[at]) };
+    }
+    placed
+}
+
+/// Pack `jobs` on `gpus` GPUs, reflecting Engine's bounded warm-coalescing (`Queue::order`) on
+/// single-GPU machines (`gpus == 1`) while preserving standard packing on multi-GPU machines
+/// (`#4474`).
+fn pack_warm_coalescing(
+    gpus: usize,
+    jobs: &[Job],
+    keys: &[Option<String>],
+    max_coalesce_batch: usize,
+) -> Vec<Placed> {
+    if gpus != 1 || jobs.is_empty() {
+        return pack(gpus, jobs);
+    }
+    let mut free = vec![Gpu { free_ms: Some(0.0) }; gpus];
+    let mut placed = vec![Placed::default(); jobs.len()];
+    let mut active_key: Option<&str> = None;
+    let mut active_served: usize = 0;
+    for (at, job) in jobs.iter().enumerate() {
+        if let Some((width, left)) = job.running {
+            let width = width.min(gpus as u32);
+            take(&mut free, width, Some(0.0), left);
+            placed[at] = Placed { width, start_ms: Some(0.0), finish_ms: left, position: 0 };
+            if let Some(k) = keys.get(at).and_then(Option::as_deref) {
+                active_key = Some(k);
+                active_served = active_served.saturating_add(1);
+            }
+        }
+    }
+    let mut remaining: Vec<usize> = (0..jobs.len()).filter(|&at| jobs[at].running.is_none()).collect();
+    remaining.sort_by(|&a, &b| sooner(jobs[a].ready_ms, jobs[b].ready_ms).then(a.cmp(&b)));
+
+    let mut position = 0usize;
+    while !remaining.is_empty() {
+        let gpu_free_ms = free[0].free_ms;
+        let is_ready = |idx: usize| match (jobs[idx].ready_ms, gpu_free_ms) {
+            (Some(r), Some(f)) => r <= f,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        let pick_pos = if let Some(turn_key) = active_key {
+            let has_other = remaining
+                .iter()
+                .any(|&idx| keys.get(idx).and_then(Option::as_deref) != Some(turn_key));
+            if !has_other || active_served < max_coalesce_batch {
+                remaining.iter().position(|&idx| {
+                    keys.get(idx).and_then(Option::as_deref) == Some(turn_key) && is_ready(idx)
+                })
+            } else {
+                // Batch cap reached while another model waits: rotate to the first ready job of
+                // another model (even if more same-model jobs sit ahead of it in `remaining`),
+                // falling back to `0` only if no other-model job is ready yet.
+                remaining.iter().position(|&idx| {
+                    keys.get(idx).and_then(Option::as_deref) != Some(turn_key) && is_ready(idx)
+                })
+            }
+        } else {
+            None
+        };
+        let pos = pick_pos.unwrap_or(0);
+        let at = remaining.remove(pos);
+        placed[at] = Placed { position, ..place(&mut free, &jobs[at]) };
+        position += 1;
+        let next_key = keys.get(at).and_then(Option::as_deref);
+        if next_key.is_some() && next_key == active_key {
+            active_served = active_served.saturating_add(1);
+        } else {
+            active_key = next_key;
+            active_served = usize::from(next_key.is_some());
+        }
     }
     placed
 }
@@ -1153,16 +1237,97 @@ fn header(frame: &StatusFrame, model: &v1::ModelRef) -> String {
     held(frame, model).map_or(model.checkpoint.clone(), |c| c.manifest.clone())
 }
 
-/// Whether an idle executor of `frame` holds any of `models` loaded: their function's plan compiled there, its model warm.
-fn warm_there(frame: &StatusFrame, models: &[v1::ModelRef]) -> bool {
-    let loaded: HashSet<&String> = frame.resident.iter().flat_map(|r| &r.checkpoints).collect();
-    models.iter().any(|model| loaded.contains(&header(frame, model)))
+/// True when `resident` represents GPU-VRAM residency (`level == "gpu"`).
+fn is_gpu_level(level: &str) -> bool {
+    level.eq_ignore_ascii_case("gpu")
 }
 
-/// Whether an idle executor of `frame` holds every one of `models` loaded: a job of them loads nothing.
-fn resident(frame: &StatusFrame, models: &[v1::ModelRef]) -> bool {
-    let loaded: HashSet<&String> = frame.resident.iter().flat_map(|r| &r.checkpoints).collect();
-    !models.is_empty() && models.iter().all(|model| loaded.contains(&header(frame, model)))
+/// True when `resident` represents Host-RAM residency (`level == "host"` or `"ram"`).
+fn is_host_level(level: &str) -> bool {
+    level.eq_ignore_ascii_case("host") || level.eq_ignore_ascii_case("ram")
+}
+
+/// Physical GPU indices on `frame` where ANY of `models` is warm in GPU VRAM (`level == "gpu"`).
+fn gpu_warm_gpus(frame: &StatusFrame, models: &[v1::ModelRef]) -> HashSet<u32> {
+    if models.is_empty() {
+        return HashSet::new();
+    }
+    let wanted: HashSet<String> = models.iter().map(|m| header(frame, m)).collect();
+    let mut gpus = HashSet::new();
+    for r in frame.resident.iter().filter(|r| is_gpu_level(&r.level)) {
+        if r.checkpoints.iter().any(|c| wanted.contains(c)) {
+            if r.gpus.is_empty() {
+                gpus.insert(0);
+            } else {
+                gpus.extend(r.gpus.iter().copied());
+            }
+        }
+    }
+    gpus
+}
+
+/// Physical GPU indices on `frame` where EVERY model in `models` is resident in GPU VRAM
+/// (`level == "gpu"`, `#4474`).
+fn gpu_resident_gpus(frame: &StatusFrame, models: &[v1::ModelRef]) -> HashSet<u32> {
+    if models.is_empty() {
+        return HashSet::new();
+    }
+    let headers: Vec<String> = models.iter().map(|m| header(frame, m)).collect();
+    let mut by_gpu: HashMap<u32, HashSet<&str>> = HashMap::new();
+    for r in frame.resident.iter().filter(|r| is_gpu_level(&r.level)) {
+        let gpu_list: &[u32] = if r.gpus.is_empty() { &[0] } else { &r.gpus };
+        for &g in gpu_list {
+            let set = by_gpu.entry(g).or_default();
+            for ckpt in &r.checkpoints {
+                set.insert(ckpt.as_str());
+            }
+        }
+    }
+    by_gpu
+        .into_iter()
+        .filter(|(_, held)| headers.iter().all(|h| held.contains(h.as_str())))
+        .map(|(g, _)| g)
+        .collect()
+}
+
+/// Whether EVERY model in `models` is resident in Host RAM (`level == "host"`/`"ram"`, or also
+/// `"gpu"` when `allow_gpu` is true).
+fn host_resident(frame: &StatusFrame, models: &[v1::ModelRef], allow_gpu: bool) -> bool {
+    if models.is_empty() {
+        return false;
+    }
+    let loaded: HashSet<&String> = frame
+        .resident
+        .iter()
+        .filter(|r| is_host_level(&r.level) || (allow_gpu && is_gpu_level(&r.level)))
+        .flat_map(|r| &r.checkpoints)
+        .collect();
+    models.iter().all(|model| loaded.contains(&header(frame, model)))
+}
+
+/// Estimated PCIe reload penalty (ms) to restore `"host"`-resident `models` back into GPU VRAM
+/// (always strictly `> 0` so VRAM-warm `"gpu"` machines outrank Host-RAM `"host"` machines, while
+/// remaining faster than cold NVMe `cold_load_ms`, `#4474`).
+fn host_reload_ms(frame: &StatusFrame, models: &[v1::ModelRef], cold_load_ms: f64) -> f64 {
+    let total_bytes: u64 = models
+        .iter()
+        .map(|m| {
+            held(frame, m)
+                .map(|c| c.bytes)
+                .filter(|&b| b > 0)
+                .unwrap_or_else(|| m.bytes.max(m.reads))
+        })
+        .fold(0u64, u64::saturating_add);
+    let raw = if total_bytes > 0 {
+        (total_bytes as f64 / PCIE_HOST_RELOAD_BYTES_PER_MS).max(HOST_RELOAD_MIN_MS)
+    } else {
+        (cold_load_ms * HOST_RELOAD_FALLBACK_SHARE).max(HOST_RELOAD_MIN_MS)
+    };
+    if cold_load_ms > 0.0 {
+        raw.min(cold_load_ms * 0.9).max(HOST_RELOAD_MIN_MS.min(cold_load_ms))
+    } else {
+        raw
+    }
 }
 
 fn refused(code: &str, message: String) -> Option<v1::Reason> {
@@ -1201,6 +1366,25 @@ pub fn quote(frame: &StatusFrame, now_ms: i64, jobs: &[EstimateJob], references:
     let machine = Machine::of(frame, now_ms, references);
     let queue = frame.queue.as_deref().unwrap_or_default();
     let (mut packed, mut line) = machine.queue(queue);
+    let mut pack_keys: Vec<Option<String>> = queue
+        .iter()
+        .map(|root| (!root.function.is_empty()).then(|| root.function.clone()))
+        .collect();
+    let mut running_slots: usize = 0;
+    let mut running_by_fn: HashMap<String, usize> = HashMap::new();
+    let mut running_by_model: HashMap<String, usize> = HashMap::new();
+    for root in queue.iter().filter(|root| root.running && !root.gpu_waits) {
+        let w = (root.width as usize).max(1);
+        running_slots = running_slots.saturating_add(w).min(machine.gpus);
+        if !root.function.is_empty() {
+            *running_by_fn.entry(root.function.clone()).or_insert(0) += w;
+        }
+        for model in &root.models {
+            *running_by_model.entry(model.clone()).or_insert(0) += w;
+        }
+    }
+    let mut assigned_idle_slots: usize = 0;
+    let mut assigned_vram_by_fn: HashMap<String, usize> = HashMap::new();
     let mut warm: HashSet<String> = queue.iter().map(|root| root.function.clone()).filter(|function| !function.is_empty()).collect();
     // What a download may take on its disk, and what its queue still brings into it.
     let room = frame.disk.as_ref().map_or(u64::MAX, v1::Disk::room);
@@ -1230,8 +1414,37 @@ pub fn quote(frame: &StatusFrame, now_ms: i64, jobs: &[EstimateJob], references:
             (0, None) => machine.unheld(&timed_as, &job.function, runs_of(&job.models)),
             _ => unheld_widths(machine.gpus, job.gpus),
         };
-        // Warm: a job of its function goes before it here, or an idle executor holds its model; else its first call's cold time.
-        let hot = !function.is_empty() && (warm.contains(&function) || warm_there(frame, &job.models));
+        // Warm: distinguish VRAM-resident (`level == "gpu"`) from Host-RAM (`level == "host"`) and
+        // check per-GPU residency on multi-GPU pods so a cold idle sibling GPU is not misquoted as
+        // VRAM-warm because a busy GPU holds the model (`#4474`).
+        let vram_gpus = gpu_resident_gpus(frame, &job.models);
+        let any_vram_gpus = gpu_warm_gpus(frame, &job.models);
+        let idle_gpus = machine.gpus.saturating_sub(running_slots.saturating_add(assigned_idle_slots));
+        let same_running = running_by_fn
+            .get(&function)
+            .copied()
+            .unwrap_or(0)
+            .max(
+                job.models
+                    .iter()
+                    .filter_map(|m| running_by_model.get(&m.model).copied())
+                    .max()
+                    .unwrap_or(0),
+            );
+        let assigned_same = assigned_vram_by_fn.get(&function).copied().unwrap_or(0);
+        let claimed_same = same_running.saturating_add(assigned_same);
+        let multi_gpu_idle_sibling = machine.gpus > 1 && idle_gpus > 0;
+        let vram_hit = if multi_gpu_idle_sibling {
+            !job.models.is_empty() && vram_gpus.len() > claimed_same
+        } else {
+            (!function.is_empty() && warm.contains(&function)) || !vram_gpus.is_empty()
+        };
+        let hot = !function.is_empty()
+            && if multi_gpu_idle_sibling {
+                any_vram_gpus.len() > claimed_same
+            } else {
+                warm.contains(&function) || !any_vram_gpus.is_empty()
+            };
         // Its runs scale as its formula does where it declares one (cl-1286): its times at the size asked and at its runs' sizes.
         let formula: Vec<(JobSize, f64)> = job.formula_ms.map(|ms| (job.size.clone(), ms)).into_iter().chain(job.formula_at.iter().cloned()).collect();
         let shape = machine.shape(&timed_as, &job.function, runs_of(&job.models), formula);
@@ -1303,19 +1516,30 @@ pub fn quote(frame: &StatusFrame, now_ms: i64, jobs: &[EstimateJob], references:
         let models: Vec<String> = job.models.iter().map(|model| model.model.clone()).collect();
         quote.fetch_bytes = new.bytes;
         let fetched = line.fetch(&models, machine.fetch_ms(new), install_end);
-        let load = match (!function.is_empty() && warm.contains(&function)) || resident(frame, &job.models) || job.models.is_empty() {
-            true => 0.0,
-            false => time.load_ms,
+        let load = if job.models.is_empty() || vram_hit {
+            0.0
+        } else if host_resident(frame, &job.models, !multi_gpu_idle_sibling) {
+            host_reload_ms(frame, &job.models, time.load_ms)
+        } else {
+            time.load_ms
         };
-        warm.insert(function);
+        if multi_gpu_idle_sibling {
+            let take_w = widths.first().copied().unwrap_or(1) as usize;
+            assigned_idle_slots = assigned_idle_slots.saturating_add(take_w);
+            if vram_hit && !function.is_empty() {
+                *assigned_vram_by_fn.entry(function.clone()).or_insert(0) += take_w;
+            }
+        }
+        warm.insert(function.clone());
         let ready = install_end.max(fetched).max(job.after_ms as f64) + load;
         quote.prepare_ms = ready as u64;
         // After work whose end is unknown, its start is too.
         let ready_ms = (!job.after_untimed).then_some(ready);
         packed.push(Job { widths, one_ms: time.one_ms, scaling: time.scaling, ready_ms, running: None });
+        pack_keys.push((!function.is_empty()).then_some(function));
         asked.push((Some(packed.len() - 1), quote));
     }
-    let placed = pack(machine.gpus, &packed);
+    let placed = pack_warm_coalescing(machine.gpus, &packed, &pack_keys, MAX_COALESCE_BATCH);
     (asked.into_iter())
         .map(|(at, mut quote)| {
             if let Some(place) = at.map(|at| placed[at]) {
@@ -1447,5 +1671,307 @@ mod tests {
         let unknown = StatusFrame::default();
         let q_unknown = quote(&unknown, 1_000, &[sample_job(2)], &refs);
         assert!(q_unknown[0].fits);
+    }
+}
+
+#[cfg(test)]
+mod residency_tests {
+    use super::*;
+
+    fn base_frame(gpus: u32, model_manifest: &str, load_ms: f64, run_ms: f64) -> StatusFrame {
+        StatusFrame {
+            phase: "ready".into(),
+            serving_gpus: gpus,
+            gpus: (0..gpus)
+                .map(|index| v1::Gpu {
+                    index,
+                    name: "NVIDIA H100".into(),
+                    memory_bytes: 80 << 30,
+                    ..Default::default()
+                })
+                .collect(),
+            environments: vec![v1::Environment {
+                package: "org/h3".into(),
+                release: "1.0.0".into(),
+                functions: vec![v1::HeldFunction {
+                    entrypoint: "generate".into(),
+                    timed_as: "org/h3/generate".into(),
+                    widths: vec![1],
+                }],
+                ..Default::default()
+            }],
+            models: vec![v1::Model {
+                model: "org/h3-weights".into(),
+                checkpoints: vec![v1::Checkpoint {
+                    manifest: model_manifest.into(),
+                    tree: model_manifest.into(),
+                    role: "model".into(),
+                    complete: Some(true),
+                    bytes: 32_000_000_000,
+                    held_bytes: 32_000_000_000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            times: Some(vec![
+                v1::Timed {
+                    function: "org/h3/generate".into(),
+                    runs: vec![TimedRun { width: 1, ms: run_ms, load_ms, cold: false, ..Default::default() }],
+                    ..Default::default()
+                },
+                v1::Timed {
+                    function: "org/qwen/generate".into(),
+                    runs: vec![TimedRun { width: 1, ms: 150_000.0, load_ms: 8_000.0, cold: false, ..Default::default() }],
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        }
+    }
+
+    fn h3_job(key: &str, manifest: &str) -> EstimateJob {
+        EstimateJob {
+            key: key.into(),
+            function: "org/h3/generate@1.0.0".into(),
+            gpu: true,
+            models: vec![v1::ModelRef {
+                checkpoint: manifest.into(),
+                model: "org/h3-weights".into(),
+                bytes: 32_000_000_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn quote_distinguishes_gpu_vram_host_ram_and_cold_residency() {
+        let manifest = "sha256:h3ckpt";
+        let refs = References::default();
+        let job = h3_job("0", manifest);
+
+        let mut gpu_pod = base_frame(1, manifest, 12_000.0, 40_000.0);
+        gpu_pod.resident.push(v1::Resident {
+            checkpoints: vec![manifest.into()],
+            gpus: vec![0],
+            level: "gpu".into(),
+        });
+
+        let mut host_pod = base_frame(1, manifest, 12_000.0, 40_000.0);
+        host_pod.resident.push(v1::Resident {
+            checkpoints: vec![manifest.into()],
+            gpus: vec![0],
+            level: "host".into(),
+        });
+
+        let cold_pod = base_frame(1, manifest, 12_000.0, 40_000.0);
+
+        let q_gpu = quote(&gpu_pod, 1_000, std::slice::from_ref(&job), &refs).remove(0);
+        let q_host = quote(&host_pod, 1_000, std::slice::from_ref(&job), &refs).remove(0);
+        let q_cold = quote(&cold_pod, 1_000, std::slice::from_ref(&job), &refs).remove(0);
+
+        assert!(q_gpu.fits && q_host.fits && q_cold.fits);
+        assert!(q_gpu.warm, "level == \"gpu\" must mark quote warm");
+        assert!(!q_host.warm, "level == \"host\" must NOT masquerade as VRAM-warm");
+        assert!(!q_cold.warm, "cold pod must not be warm");
+
+        assert_eq!(q_gpu.prepare_ms, 0);
+        assert_eq!(q_cold.prepare_ms, 12_000);
+        assert!(
+            q_host.prepare_ms > 0 && q_host.prepare_ms < q_cold.prepare_ms,
+            "host-RAM pod must pay PCIe reload penalty strictly between 0 and cold load (got {})",
+            q_host.prepare_ms
+        );
+        assert!(q_gpu.finish_ms < q_host.finish_ms && q_host.finish_ms < q_cold.finish_ms);
+    }
+
+    #[test]
+    fn quote_respects_per_gpu_residency_on_multi_gpu_pods() {
+        let manifest = "sha256:h3ckpt";
+        let refs = References::default();
+        let job = h3_job("0", manifest);
+
+        // Case 1: 2x H100 where GPU 0 is BUSY running H3 (`resident` only on GPU 0), GPU 1 is idle & cold.
+        let mut busy_same = base_frame(2, manifest, 12_000.0, 60_000.0);
+        busy_same.resident.push(v1::Resident {
+            checkpoints: vec![manifest.into()],
+            gpus: vec![0],
+            level: "gpu".into(),
+        });
+        busy_same.queue = Some(vec![v1::Queued {
+            run: "r-h3".into(),
+            function: "org/h3/generate".into(),
+            widths: vec![1],
+            running: true,
+            width: 1,
+            gpu_at_unix_ms: 1_000,
+            models: vec!["org/h3-weights".into()],
+            ..Default::default()
+        }]);
+        let q_cold_gpu1 = quote(&busy_same, 11_000, std::slice::from_ref(&job), &refs).remove(0);
+        assert!(q_cold_gpu1.fits);
+        assert!(!q_cold_gpu1.warm, "cold idle GPU 1 must NOT inherit warmth from busy GPU 0");
+        assert_eq!(q_cold_gpu1.prepare_ms, 12_000);
+        assert_eq!(q_cold_gpu1.start_ms, Some(12_000));
+
+        // Case 2: 2x H100 where GPU 0 is BUSY running Qwen, while idle GPU 1 holds H3 warm in VRAM!
+        let mut busy_other = base_frame(2, manifest, 12_000.0, 60_000.0);
+        busy_other.resident.push(v1::Resident {
+            checkpoints: vec![manifest.into()],
+            gpus: vec![1],
+            level: "gpu".into(),
+        });
+        busy_other.queue = Some(vec![v1::Queued {
+            run: "r-qwen".into(),
+            function: "org/qwen/generate".into(),
+            widths: vec![1],
+            running: true,
+            width: 1,
+            gpu_at_unix_ms: 1_000,
+            models: vec!["org/qwen-weights".into()],
+            ..Default::default()
+        }]);
+        let q_warm_gpu1 = quote(&busy_other, 11_000, std::slice::from_ref(&job), &refs).remove(0);
+        assert!(q_warm_gpu1.fits);
+        assert!(q_warm_gpu1.warm, "idle GPU 1 holding H3 in VRAM must be quoted warm");
+        assert_eq!(q_warm_gpu1.prepare_ms, 0);
+        assert_eq!(q_warm_gpu1.start_ms, Some(0));
+    }
+
+    #[test]
+    fn quote_coalesces_warm_same_model_on_single_gpu_bounded_by_max_batch() {
+        let manifest = "sha256:h3ckpt";
+        let refs = References::default();
+        let job = h3_job("0", manifest);
+
+        // 1x H100 running H3 (30s left) with two 150s Qwen jobs queued behind it:
+        // Engine's `Queue::order` coalesces the incoming H3 job immediately after the running H3.
+        let mut frame = base_frame(1, manifest, 12_000.0, 40_000.0);
+        frame.resident.push(v1::Resident {
+            checkpoints: vec![manifest.into()],
+            gpus: vec![0],
+            level: "gpu".into(),
+        });
+        frame.queue = Some(vec![
+            v1::Queued {
+                run: "h3-1".into(),
+                function: "org/h3/generate".into(),
+                widths: vec![1],
+                running: true,
+                width: 1,
+                gpu_at_unix_ms: 0,
+                ..Default::default()
+            },
+            v1::Queued {
+                run: "qwen-1".into(),
+                function: "org/qwen/generate".into(),
+                widths: vec![1],
+                running: false,
+                ..Default::default()
+            },
+            v1::Queued {
+                run: "qwen-2".into(),
+                function: "org/qwen/generate".into(),
+                widths: vec![1],
+                running: false,
+                ..Default::default()
+            },
+        ]);
+
+        // At now_ms = 10_000, running h3-1 has 30_000ms left.
+        let q = quote(&frame, 10_000, std::slice::from_ref(&job), &refs).remove(0);
+        assert!(q.fits);
+        assert_eq!(q.queue_position, 0, "coalesced H3 job runs ahead of queued Qwen jobs");
+        assert_eq!(q.start_ms, Some(30_000));
+        assert_eq!(q.finish_ms, Some(70_000));
+
+        // When 4 consecutive H3 jobs already fill MAX_COALESCE_BATCH (1 running + 3 queued),
+        // the 5th H3 job must NOT overtake queued Qwen!
+        let mut capped = base_frame(1, manifest, 12_000.0, 40_000.0);
+        capped.resident.push(v1::Resident {
+            checkpoints: vec![manifest.into()],
+            gpus: vec![0],
+            level: "gpu".into(),
+        });
+        capped.queue = Some(vec![
+            v1::Queued {
+                run: "h3-1".into(),
+                function: "org/h3/generate".into(),
+                widths: vec![1],
+                running: true,
+                width: 1,
+                gpu_at_unix_ms: 0,
+                ..Default::default()
+            },
+            v1::Queued {
+                run: "h3-2".into(),
+                function: "org/h3/generate".into(),
+                widths: vec![1],
+                running: false,
+                ..Default::default()
+            },
+            v1::Queued {
+                run: "h3-3".into(),
+                function: "org/h3/generate".into(),
+                widths: vec![1],
+                running: false,
+                ..Default::default()
+            },
+            v1::Queued {
+                run: "h3-4".into(),
+                function: "org/h3/generate".into(),
+                widths: vec![1],
+                running: false,
+                ..Default::default()
+            },
+            v1::Queued {
+                run: "qwen-1".into(),
+                function: "org/qwen/generate".into(),
+                widths: vec![1],
+                running: false,
+                ..Default::default()
+            },
+        ]);
+        let q_capped = quote(&capped, 10_000, std::slice::from_ref(&job), &refs).remove(0);
+        assert!(q_capped.fits);
+        assert!(
+            q_capped.start_ms.unwrap() >= 30_000 + 3 * 40_000 + 150_000,
+            "5th H3 job must wait behind qwen-1 once MAX_COALESCE_BATCH=4 is reached (got {:?})",
+            q_capped.start_ms
+        );
+    }
+
+    #[test]
+    fn pack_warm_coalescing_rotates_to_other_model_at_cap_even_when_more_same_model_precede_it() {
+        // Queue: [h3-1(running, 30s left), h3-2, h3-3, h3-4, h3-5, qwen-1].
+        // After h3-1..h3-4 hit MAX_COALESCE_BATCH = 4, `qwen-1` MUST rotate in ahead of `h3-5`!
+        let jobs = vec![
+            Job { widths: vec![1], one_ms: Some(40_000.0), scaling: Scaling::PRIOR, ready_ms: Some(0.0), running: Some((1, Some(30_000.0))) },
+            Job { widths: vec![1], one_ms: Some(40_000.0), scaling: Scaling::PRIOR, ready_ms: Some(0.0), running: None },
+            Job { widths: vec![1], one_ms: Some(40_000.0), scaling: Scaling::PRIOR, ready_ms: Some(0.0), running: None },
+            Job { widths: vec![1], one_ms: Some(40_000.0), scaling: Scaling::PRIOR, ready_ms: Some(0.0), running: None },
+            Job { widths: vec![1], one_ms: Some(40_000.0), scaling: Scaling::PRIOR, ready_ms: Some(0.0), running: None },
+            Job { widths: vec![1], one_ms: Some(150_000.0), scaling: Scaling::PRIOR, ready_ms: Some(0.0), running: None },
+        ];
+        let keys: Vec<Option<String>> = vec![
+            Some("org/h3/generate".into()),
+            Some("org/h3/generate".into()),
+            Some("org/h3/generate".into()),
+            Some("org/h3/generate".into()),
+            Some("org/h3/generate".into()),
+            Some("org/qwen/generate".into()),
+        ];
+
+        let placed = pack_warm_coalescing(1, &jobs, &keys, MAX_COALESCE_BATCH);
+        // h3-2, h3-3, h3-4 take waiting positions 0, 1, 2 (finishing at 150s).
+        assert_eq!(placed[1].position, 0);
+        assert_eq!(placed[2].position, 1);
+        assert_eq!(placed[3].position, 2);
+        // qwen-1 rotates in at position 3 (start = 150s, finish = 300s), ahead of h3-5!
+        assert_eq!(placed[5].position, 3, "qwen-1 must rotate in at MAX_COALESCE_BATCH");
+        assert_eq!(placed[5].start_ms, Some(150_000.0));
+        // h3-5 runs at position 4 (start = 300s), after qwen-1!
+        assert_eq!(placed[4].position, 4, "h3-5 must wait behind qwen-1 after batch cap");
+        assert_eq!(placed[4].start_ms, Some(300_000.0));
     }
 }
