@@ -321,3 +321,19 @@ export function showAssetDescription(asset: DescribableAsset | undefined, descri
   if (!asset || asset.kind !== "image") return false
   return canAutoDescribeAsset(asset) || (typeof description === "string" && description.trim().length > 0)
 }
+
+const NEGATIVE_FIELD = /^neg(ative)?(_|$)/i
+
+/**
+ * Whether a tool field should expose the Live Prompt Rewriter:
+ * any `"prompt"` field, or the tool's main non-negative `"words"` field (e.g. SDXL and Ideogram 4.6
+ * declare their primary prompt as `"str"` / `"words"`). Never matches negative prompts.
+ */
+export function isRewritablePromptField(
+  field: { field: string; type: string },
+  mainTextFieldName?: string,
+): boolean {
+  if (NEGATIVE_FIELD.test(field.field)) return false
+  if (field.type === "prompt") return true
+  return field.type === "words" && Boolean(mainTextFieldName) && field.field === mainTextFieldName
+}

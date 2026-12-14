@@ -51,8 +51,10 @@ const {
   formatVlmError,
   canAutoDescribeAsset,
   showAssetDescription,
+  isRewritablePromptField,
 } = await loadTs("canvas/rewrite.ts")
 
+const { mainText } = await loadTs("canvas/controls.ts")
 const { Client, ApiError } = await loadTs("api/client.ts")
 
 test("parseRewriteSseChunk handles delta (both delta and text keys), done with warnings, and error frames", () => {
@@ -363,4 +365,23 @@ test("rewrite helpers infer model, aspect ratio, VLM errors, and describable ima
   assert.equal(showAssetDescription({ kind: "image" }, "Saved caption"), true)
   assert.equal(showAssetDescription({ kind: "image" }, ""), false)
   assert.equal(showAssetDescription({ kind: "video", sha256: "sha256:abc" }, "desc"), false)
+})
+
+test("isRewritablePromptField enables SDXL/Ideogram main words prompts while excluding negative prompts and secondary words", () => {
+  // SDXL / Pony / Illustrious / NoobAI & Ideogram 4.6 declare their main prompt as `words` (`str`).
+  const sdxlFields = [
+    { field: "negative_prompt", type: "words", label: "Negative prompt" },
+    { field: "prompt", type: "words", label: "Prompt" },
+    { field: "style_note", type: "words", label: "Style note" },
+  ]
+  const sdxlMain = mainText(sdxlFields)?.field
+  assert.equal(sdxlMain, "prompt")
+  assert.equal(isRewritablePromptField(sdxlFields[1], sdxlMain), true, "SDXL main words prompt must be rewritable")
+  assert.equal(isRewritablePromptField(sdxlFields[0], sdxlMain), false, "negative_prompt must never be rewritable")
+  assert.equal(isRewritablePromptField(sdxlFields[2], sdxlMain), false, "secondary non-main words field must not be rewritable")
+
+  // Explicit `prompt` fields (Qwen Image, MiniMax H3 summary/beats/soundscape/music) are always rewritable unless negative.
+  assert.equal(isRewritablePromptField({ field: "instructions", type: "prompt" }, "instructions"), true)
+  assert.equal(isRewritablePromptField({ field: "description", type: "prompt" }, undefined), true)
+  assert.equal(isRewritablePromptField({ field: "neg_prompt", type: "prompt" }, "neg_prompt"), false)
 })

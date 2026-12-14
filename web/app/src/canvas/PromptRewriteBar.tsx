@@ -53,6 +53,8 @@ export function PromptRewriteField({
   const [error, setError] = useState<string | null>(null)
 
   const abortRef = useRef<AbortController | null>(null)
+  const requestIdRef = useRef(0)
+  const receivedDeltaRef = useRef(false)
   const mountedRef = useRef(true)
   const boundRef = useRef({ onDraft, onSave })
   boundRef.current = { onDraft, onSave }
@@ -64,12 +66,16 @@ export function PromptRewriteField({
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      requestIdRef.current++
+      receivedDeltaRef.current = false
       abortRef.current?.abort()
       abortRef.current = null
     }
   }, [])
 
   useEffect(() => {
+    requestIdRef.current++
+    receivedDeltaRef.current = false
     abortRef.current?.abort()
     abortRef.current = null
     setStreaming(false)
@@ -84,6 +90,8 @@ export function PromptRewriteField({
     prevRendering.current = rendering
     if (!started) return
     if (abortRef.current) {
+      requestIdRef.current++
+      receivedDeltaRef.current = false
       abortRef.current.abort()
       abortRef.current = null
       setStreaming(false)
@@ -93,9 +101,11 @@ export function PromptRewriteField({
   }, [rendering])
 
   const stopRewrite = () => {
+    requestIdRef.current++
     abortRef.current?.abort()
     abortRef.current = null
     setStreaming(false)
+    if (!receivedDeltaRef.current) setPreRewrite(null)
   }
 
   const startRewrite = async () => {
@@ -104,6 +114,8 @@ export function PromptRewriteField({
     const original = value
     if (!projectId || !original.trim()) return
 
+    const reqId = ++requestIdRef.current
+    receivedDeltaRef.current = false
     abortRef.current?.abort()
     const controller = new AbortController()
     abortRef.current = controller
@@ -132,38 +144,41 @@ export function PromptRewriteField({
     }
 
     let accumulated = ""
-    let receivedDelta = false
 
     try {
       await client.rewritePromptStream(projectId, req, {
         signal: controller.signal,
         onDelta: (chunk) => {
-          if (!mountedRef.current || controller.signal.aborted || abortRef.current !== controller) return
+          if (!mountedRef.current || controller.signal.aborted || requestIdRef.current !== reqId) return
           if (!chunk) return
           accumulated += chunk
-          receivedDelta = true
+          receivedDeltaRef.current = true
           boundRef.current.onDraft(accumulated)
         },
         onDone: (result) => {
-          if (!mountedRef.current || controller.signal.aborted || abortRef.current !== controller) return
-          const finalText = result.text || accumulated.trim()
-          if (finalText) {
-            receivedDelta = true
-            boundRef.current.onDraft(finalText)
-            boundRef.current.onSave()
+          if (!mountedRef.current || controller.signal.aborted || requestIdRef.current !== reqId) return
+          const finalText = result.text.trim() || accumulated.trim()
+          if (!finalText) {
+            if (!receivedDeltaRef.current) setPreRewrite(null)
+            setDone(null)
+            setError("Rewriter returned an empty prompt.")
+            return
           }
+          receivedDeltaRef.current = true
+          boundRef.current.onDraft(finalText)
+          boundRef.current.onSave()
           setDone(result)
         },
         onError: (err) => {
-          if (!mountedRef.current || controller.signal.aborted || abortRef.current !== controller) return
+          if (!mountedRef.current || controller.signal.aborted || requestIdRef.current !== reqId) return
           setError(formatVlmError(err))
-          if (!receivedDelta) setPreRewrite(null)
+          if (!receivedDeltaRef.current) setPreRewrite(null)
         },
       })
     } catch (caught) {
-      if (!mountedRef.current) return
+      if (!mountedRef.current || requestIdRef.current !== reqId) return
       if (caught instanceof DOMException && caught.name === "AbortError") {
-        if (!receivedDelta) setPreRewrite(null)
+        if (!receivedDeltaRef.current) setPreRewrite(null)
       } else {
         const message = caught instanceof ApiError
           ? formatVlmError(caught.body)
@@ -171,10 +186,10 @@ export function PromptRewriteField({
             ? caught.message
             : "Prompt rewrite failed."
         setError(message)
-        if (!receivedDelta) setPreRewrite(null)
+        if (!receivedDeltaRef.current) setPreRewrite(null)
       }
     } finally {
-      if (mountedRef.current && abortRef.current === controller) {
+      if (mountedRef.current && requestIdRef.current === reqId) {
         abortRef.current = null
         setStreaming(false)
       }
@@ -183,6 +198,8 @@ export function PromptRewriteField({
 
   const revertRewrite = () => {
     if (preRewrite === null) return
+    requestIdRef.current++
+    receivedDeltaRef.current = false
     abortRef.current?.abort()
     abortRef.current = null
     const restore = preRewrite
@@ -196,11 +213,14 @@ export function PromptRewriteField({
 
   const onUserDraft = (next: string) => {
     if (abortRef.current) {
+      requestIdRef.current++
+      receivedDeltaRef.current = false
       abortRef.current.abort()
       abortRef.current = null
       setStreaming(false)
     }
     if (preRewrite !== null || done !== null || error !== null) {
+      receivedDeltaRef.current = false
       setPreRewrite(null)
       setDone(null)
       setError(null)
@@ -211,10 +231,13 @@ export function PromptRewriteField({
   const onUserSubmit = onSubmit
     ? () => {
         if (abortRef.current) {
+          requestIdRef.current++
+          receivedDeltaRef.current = false
           abortRef.current.abort()
           abortRef.current = null
           setStreaming(false)
         }
+        receivedDeltaRef.current = false
         setPreRewrite(null)
         setDone(null)
         setError(null)

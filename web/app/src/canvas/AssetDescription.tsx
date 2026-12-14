@@ -30,18 +30,23 @@ export function AssetDescription({ name, view }: { name: string; view: ElementVi
   const containerRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const abortRef = useRef<AbortController | null>(null)
+  const requestIdRef = useRef(0)
+  const editingRef = useRef(editing)
+  editingRef.current = editing
   const mountedRef = useRef(true)
 
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      requestIdRef.current++
       abortRef.current?.abort()
       abortRef.current = null
     }
   }, [])
 
   useEffect(() => {
+    requestIdRef.current++
     abortRef.current?.abort()
     abortRef.current = null
     setEditing(false)
@@ -82,6 +87,13 @@ export function AssetDescription({ name, view }: { name: string; view: ElementVi
     setEditing(false)
     setError(null)
     if (next === shownDescription.trim()) return
+    // Abort any in-flight auto-describe so a late response never overwrites a manual edit.
+    if (abortRef.current) {
+      requestIdRef.current++
+      abortRef.current.abort()
+      abortRef.current = null
+      setBusy(false)
+    }
     setJustDescribed(null)
     void store.setField(name, "description", next || null)
   }
@@ -117,6 +129,7 @@ export function AssetDescription({ name, view }: { name: string; view: ElementVi
     const projectId = store.projectId
     if (!projectId) return
 
+    const reqId = ++requestIdRef.current
     abortRef.current?.abort()
     const controller = new AbortController()
     abortRef.current = controller
@@ -124,19 +137,20 @@ export function AssetDescription({ name, view }: { name: string; view: ElementVi
     setError(null)
 
     const shown = shownOf(view)
-    const body = shown?.number !== undefined ? { version: shown.number } : {}
+    const body = shown && !shown.absent && shown.number !== undefined ? { version: shown.number } : {}
+    const servedName = store.servedName(name)
 
     try {
-      const result = await client.captionAsset(projectId, store.servedName(name), body, controller.signal)
-      if (!mountedRef.current || controller.signal.aborted || abortRef.current !== controller) return
+      const result = await client.captionAsset(projectId, servedName, body, controller.signal)
+      if (!mountedRef.current || controller.signal.aborted || requestIdRef.current !== reqId) return
       const description = result.description.trim()
       if (description) {
         setJustDescribed({ asset: name, base: storeDescription, text: description })
-        if (editing) setDraft(description)
-        store.readAgain([name])
+        if (editingRef.current) setDraft(description)
+        store.readAgain([store.servedName(name)])
       }
     } catch (caught) {
-      if (!mountedRef.current) return
+      if (!mountedRef.current || requestIdRef.current !== reqId) return
       if (caught instanceof DOMException && caught.name === "AbortError") return
       const message = caught instanceof ApiError
         ? formatVlmError(caught.body)
@@ -145,7 +159,7 @@ export function AssetDescription({ name, view }: { name: string; view: ElementVi
           : "Couldn't auto-describe this image."
       setError(message)
     } finally {
-      if (mountedRef.current && abortRef.current === controller) {
+      if (mountedRef.current && requestIdRef.current === reqId) {
         abortRef.current = null
         setBusy(false)
       }
