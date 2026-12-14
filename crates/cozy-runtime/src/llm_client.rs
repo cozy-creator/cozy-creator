@@ -15,7 +15,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use executor_api::{
@@ -481,10 +481,9 @@ pub(crate) fn estimate_config_llm_weight_bytes(config: &LlmClientConfig) -> Opti
 /// - Scaled KV-cache reserve `clamp(stored_weight_bytes / 8, 512 MiB, 4 GiB)`.
 /// - Capped at `total_vram_bytes - MIN_DRIVER_OVERHEAD_BYTES` when `total_vram_bytes > 0` so models
 ///   larger than a tight GPU still trigger full relief and get maximum possible GPU layers.
-#[cfg_attr(
-    not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
-    allow(dead_code)
-)]
+/// Compute conservative live GPU VRAM required by `cozy-llama` for `stored_weight_bytes`
+/// (weights + 10% overhead + compute reserve + KV reserve), optionally clamped to
+/// `total_vram_bytes - MIN_DRIVER_OVERHEAD_BYTES` when `total_vram_bytes > 0`.
 pub(crate) fn required_llm_vram_bytes(stored_weight_bytes: u64, total_vram_bytes: u64) -> u64 {
     if stored_weight_bytes == 0 {
         return 0;
@@ -1519,7 +1518,10 @@ impl LlmHiddenStateQuery {
         if let Some(ml) = self.max_layer {
             obj.insert("max_layer".into(), json!(ml));
         }
-        obj.insert("format".into(), json!("safetensors"));
+        // Request zero-serialization raw `.bin` tensor bytes from `cozy-llama`
+        // (`HiddenStateSpoolFormat::Bin`, Owner decision 2026-12-13: zero `.safetensors` on live
+        // IPC; decoder still accepts `.safetensors` from legacy mocks).
+        obj.insert("format".into(), json!("bin"));
         obj.insert("concat_layers".into(), json!(self.concat_layers));
         obj.insert("add_special_tokens".into(), json!(self.add_special_tokens));
         obj.insert("parse_special".into(), json!(self.parse_special));
@@ -1951,7 +1953,13 @@ pub struct CozyLlamaClient<S: LlmIpcStream = LocalStream> {
     /// PID reported by the remote `cozy-llama` process in its `Hello` reply (covers both
     /// auto-spawned managed children and shared per-GPU multi-client daemons).
     remote_pid: Option<u32>,
+    /// Parent logical device string (e.g. `"cuda:1"`) used for cache/config identity matching.
     devices: String,
+    /// Wire device string sent to `cozy-llama` in `Start.devices` / `Load.devices`.
+    /// When `cozy-runtime` spawns an isolated per-GPU child via `CUDA_VISIBLE_DEVICES=<phys>`,
+    /// this is `"cuda:0"` so `llama.cpp`, `libmtmd`, `ggml-cuda`, and `varena` strictly target
+    /// that single isolated physical GPU; for external explicit endpoints it mirrors `devices`.
+    wire_devices: String,
     construction: String,
     max_output_bytes: u64,
     spool_root: Option<PathBuf>,
@@ -2159,6 +2167,16 @@ impl CozyLlamaClient<LocalStream> {
                 config.max_output_bytes,
                 config.spool_root.clone(),
             );
+            // Auto-spawned shared daemons and companion children are isolated to a single physical
+            // GPU via `CUDA_VISIBLE_DEVICES=<phys_token>`, so inside the child the target GPU is
+            // always logical `"cuda:0"` (preventing `libmtmd` GPU-0 leaks and non-zero
+            // `CUDA_VISIBLE_DEVICES=1,2` remapping bugs).
+            if config.endpoint.is_none()
+                && config.auto_spawn
+                && resolve_child_cuda_visible_for_devices(&config.devices).is_some()
+            {
+                client.wire_devices = "cuda:0".to_owned();
+            }
             client.managed_child = managed_child;
             client.endpoint_path = endpoint_path;
             client.model_need_fetcher = config.model_need_relay.0.clone();
@@ -2215,6 +2233,12 @@ impl CozyLlamaClient<LocalStream> {
             config.max_output_bytes,
             config.spool_root.clone(),
         );
+        if config.endpoint.is_none()
+            && config.shared_daemon
+            && resolve_child_cuda_visible_for_devices(&config.devices).is_some()
+        {
+            client.wire_devices = "cuda:0".to_owned();
+        }
         client.endpoint_path = Some(endpoint);
         client.model_need_fetcher = config.model_need_relay.0.clone();
         client.cancel_flag = config.cancel_flag.0.clone();
@@ -2982,11 +3006,26 @@ pub(crate) fn relieve_vram_for_llm_load_with(
     )
 }
 
+/// Per-invoke opportunistic TE placement context armed by `server.rs::on_invoke` on `dit_gpu`'s
+/// [`SharedLlmClientCache`] and cleared automatically on `PostTeHeadroomGuard::drop`.
+#[derive(Clone)]
+pub struct TeInvokeRouteContext {
+    pub dit_gpu: i32,
+    pub active_dit_gpus: Vec<i32>,
+    pub dit_required_vram_bytes: u64,
+    pub dit_warm_vram_bytes: u64,
+    pub request_id: String,
+    pub router: Arc<crate::te_placement::TePlacementRouter>,
+}
+
 #[derive(Clone)]
 pub struct SharedLlmClientCache {
     pub(crate) slot: Arc<Mutex<Option<CozyLlamaClient>>>,
     /// Number of active in-flight text-encoding RPCs or background prewarms (>0 blocks donor reclaim).
     pub(crate) in_flight: Arc<AtomicU32>,
+    /// Condvar notified whenever `in_flight` transitions back to `0` (used by
+    /// `TePlacementRouter::reclaim_gpu` to drain only the in-flight TE RPC without polling).
+    pub(crate) idle_condvar: Arc<(Mutex<()>, Condvar)>,
     pub(crate) child_pid: Arc<AtomicU32>,
     pub(crate) shared_daemon: Arc<Mutex<Option<(PathBuf, u32)>>>,
     pub(crate) reclaim_device: Arc<AtomicI32>,
@@ -3006,9 +3045,15 @@ pub struct SharedLlmClientCache {
     /// [`Self::ensure_vram_for_llm_load`] can trim ephemera / demote VMM weight pages to host RAM
     /// before `cozy-llama` loads a large PE/TE that cannot coexist with the warm DiT.
     pub(crate) incoming_engines: Arc<Mutex<Vec<Weak<strassen::engine::Engine>>>>,
-    /// Optional host callback for Tier-1 ephemeral pool trimming and Tier-2 idle sibling demotion
-    /// before `cozy-llama` loads a model under tight live VRAM.
+    /// Optional per-invoke host callback for Tier-1 ephemeral pool trimming and Tier-2 idle sibling
+    /// demotion before `cozy-llama` loads a model under tight live VRAM.
     pub(crate) pre_llm_vram_host: Arc<Mutex<Option<Arc<dyn PreLlmVramHost>>>>,
+    /// Persistent daemon-level fallback [`PreLlmVramHost`] wired onto every per-GPU cache owned by
+    /// `NodeDaemonState` (never cleared by `clear_post_te_headroom_context`), so idle peer GPUs
+    /// hosting an unleased warm DiT cleanly trim ephemera / demote idle DiTs before loading a TE.
+    pub(crate) default_pre_llm_vram_host: Arc<Mutex<Option<Arc<dyn PreLlmVramHost>>>>,
+    /// Optional per-invoke intra-node multi-GPU TE placement routing context.
+    pub(crate) te_invoke_route: Arc<Mutex<Option<TeInvokeRouteContext>>>,
 }
 
 /// RAII guard returned by [`SharedLlmClientCache::register_incoming_engine_scoped`] that removes
@@ -3039,6 +3084,7 @@ impl SharedLlmClientCache {
         Self {
             slot: Arc::new(Mutex::new(None)),
             in_flight: Arc::new(AtomicU32::new(0)),
+            idle_condvar: Arc::new((Mutex::new(()), Condvar::new())),
             child_pid: Arc::new(AtomicU32::new(0)),
             shared_daemon: Arc::new(Mutex::new(None)),
             reclaim_device: Arc::new(AtomicI32::new(-1)),
@@ -3049,6 +3095,8 @@ impl SharedLlmClientCache {
             required_post_te_headroom_bytes: Arc::new(AtomicU64::new(0)),
             incoming_engines: Arc::new(Mutex::new(Vec::new())),
             pre_llm_vram_host: Arc::new(Mutex::new(None)),
+            default_pre_llm_vram_host: Arc::new(Mutex::new(None)),
+            te_invoke_route: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -3096,6 +3144,34 @@ impl SharedLlmClientCache {
             .pre_llm_vram_host
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = host;
+    }
+
+    /// Register the persistent daemon-level fallback pre-LLM VRAM host hook (used when no
+    /// per-invoke override is armed, e.g. when this GPU acts as an idle peer for opportunistic TE
+    /// placement). Never cleared by [`Self::clear_post_te_headroom_context`].
+    pub fn set_default_pre_llm_vram_host(&self, host: Option<Arc<dyn PreLlmVramHost>>) {
+        *self
+            .default_pre_llm_vram_host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = host;
+    }
+
+    /// Return the active [`PreLlmVramHost`] (per-invoke override if set, else daemon default).
+    #[cfg_attr(
+        not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+        allow(dead_code)
+    )]
+    pub(crate) fn effective_pre_llm_vram_host(&self) -> Option<Arc<dyn PreLlmVramHost>> {
+        self.pre_llm_vram_host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .or_else(|| {
+                self.default_pre_llm_vram_host
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            })
     }
 
     /// Register an additional live incoming `Engine` (e.g. constructed lazily on a cold invoke
@@ -3168,12 +3244,39 @@ impl SharedLlmClientCache {
         guard.len()
     }
 
+    /// Arm or disarm the per-invoke intra-node opportunistic TE placement routing context.
+    /// Cleared automatically by [`Self::clear_post_te_headroom_context`].
+    pub fn set_te_invoke_route(&self, route: Option<TeInvokeRouteContext>) {
+        *self
+            .te_invoke_route
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = route;
+    }
+
+    /// Block cleanly (zero polling) until all currently in-flight checkouts on this cache return.
+    pub fn wait_until_idle(&self) {
+        if self.in_flight.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let (lock, cv) = &*self.idle_condvar;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.in_flight.load(Ordering::Acquire) > 0 {
+            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Return `true` when the cached `cozy-llama` client currently holds any loaded model
+    /// (without blocking if contended).
+    pub(crate) fn has_loaded_client(&self) -> bool {
+        self.slot
+            .try_lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(CozyLlamaClient::is_loaded))
+            .unwrap_or(false)
+    }
+
     /// Return `true` when the cached `cozy-llama` client currently holds a GPU-loaded text encoder
     /// matching `(snapshot, component)` or `weights_fingerprint` (without blocking if contended).
-    #[cfg_attr(
-        not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
-        allow(dead_code)
-    )]
     pub(crate) fn has_loaded_text_encoder(
         &self,
         snapshot: &Path,
@@ -3210,6 +3313,10 @@ impl SharedLlmClientCache {
             .clear();
         *self
             .pre_llm_vram_host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .te_invoke_route
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -3493,7 +3600,6 @@ impl SharedLlmClientCache {
         !self.is_some()
     }
 
-    #[cfg(test)]
     pub(crate) fn shared_daemon_target(&self) -> Option<(PathBuf, u32)> {
         self.shared_daemon
             .lock()
@@ -3594,6 +3700,89 @@ impl SharedLlmClientCache {
         f(guard.as_mut())
     }
 
+    /// Run `f` with exclusive RAII checkout of a [`CozyLlamaClient`], opportunistically routing
+    /// heavy TE/PE RPCs onto an idle peer GPU via [`crate::te_placement::TePlacementRouter`] when
+    /// armed by `server.rs::on_invoke` on a multi-GPU host.
+    ///
+    /// Zero-overhead fallback to `self` (`dit_gpu`) on single-GPU hosts, when
+    /// `COZY_TE_PLACEMENT=colocated`, when `config.endpoint` is explicitly pinned, when co-locating
+    /// does not thrash `dit_gpu`, or when all peer GPUs are busy running DiTs.
+    pub fn with_checked_out_routed<T>(
+        &self,
+        config: &LlmClientConfig,
+        f: impl FnOnce(&mut Option<CozyLlamaClient>, &LlmClientConfig) -> T,
+    ) -> T {
+        let route = self
+            .te_invoke_route
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(route) = route else {
+            return self.with_checked_out_for(config, |slot| f(slot, config));
+        };
+        let te_vram = estimate_config_llm_weight_bytes(config)
+            .map_or(0, |stored| required_llm_vram_bytes(stored, 0));
+        let req = crate::te_placement::TePlacementRequest {
+            dit_gpu: route.dit_gpu,
+            active_dit_gpus: route.active_dit_gpus.clone(),
+            dit_required_vram_bytes: route.dit_required_vram_bytes,
+            dit_warm_vram_bytes: route.dit_warm_vram_bytes,
+            te_estimated_vram_bytes: te_vram,
+            te_model: crate::te_placement::TeModelKey::from_config(config),
+            explicit_endpoint: config.endpoint.is_some(),
+        };
+        let grant = route.router.acquire_for_te_rpc(&req, &route.request_id);
+        let decision = grant.decision();
+        if !decision.is_offloaded() {
+            drop(grant);
+            return self.with_checked_out_for(config, |slot| f(slot, config));
+        }
+        let te_gpu = decision.te_gpu;
+        let Some(peer_cache) = route.router.llm_client_for_gpu(te_gpu) else {
+            drop(grant);
+            return self.with_checked_out_for(config, |slot| f(slot, config));
+        };
+        let peer_total_vram = route.router.total_vram_bytes(te_gpu);
+        if peer_total_vram > 0 {
+            peer_cache.set_gpu_vram_context(te_gpu, peer_total_vram);
+        }
+        let mut routed_cfg = config.clone();
+        routed_cfg.devices = format!("cuda:{te_gpu}");
+        tracing::info!(
+            dit_gpu = route.dit_gpu,
+            te_gpu,
+            reason = ?decision.reason,
+            construction = %routed_cfg.construction,
+            te_vram_mib = te_vram >> 20,
+            "opportunistic intra-node TE placement: routing cozy-llama RPC to idle peer GPU"
+        );
+        // Panic-safe RAII recorder: declared AFTER `grant` so it drops BEFORE `grant` on every
+        // exit path (normal return, `Err`, or panic/unwind), ensuring `TePlacementRouter` never
+        // misses a loaded or spawned `cozy-llama` sidecar on `te_gpu` during reclaim.
+        struct RecordPeerTeOnExit<'a> {
+            grant: &'a crate::te_placement::TeRpcGrant,
+            peer_cache: &'a SharedLlmClientCache,
+        }
+        impl Drop for RecordPeerTeOnExit<'_> {
+            fn drop(&mut self) {
+                if self.peer_cache.has_loaded_client()
+                    || self.peer_cache.live_vram_bytes() > 0
+                    || self.peer_cache.shared_daemon_target().is_some()
+                {
+                    self.grant.record_post_rpc_state(
+                        self.peer_cache.live_vram_bytes(),
+                        self.peer_cache.last_memory_snapshot(),
+                    );
+                }
+            }
+        }
+        let _record_guard = RecordPeerTeOnExit {
+            grant: &grant,
+            peer_cache: &peer_cache,
+        };
+        peer_cache.with_checked_out_for(&routed_cfg, |slot| f(slot, &routed_cfg))
+    }
+
     /// Ensure GPU VRAM has room for `config` before `cozy-llama` loads it. No-op when:
     /// - the requested model (or same `weights_fingerprint`) is already loaded in `cozy-llama`,
     /// - `live_free + will_release_old_llm >= required_llm_vram_bytes`, or
@@ -3667,11 +3856,7 @@ impl SharedLlmClientCache {
             });
             live
         };
-        let vram_host = self
-            .pre_llm_vram_host
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let vram_host = self.effective_pre_llm_vram_host();
 
         let total_incoming_vmm_bytes: u64 = incoming_engines
             .iter()
@@ -3800,13 +3985,24 @@ impl SharedLlmClientCache {
         {
             return false;
         }
-        struct ResetInFlight(Arc<AtomicU32>);
+        struct ResetInFlight {
+            in_flight: Arc<AtomicU32>,
+            idle_condvar: Arc<(Mutex<()>, Condvar)>,
+        }
         impl Drop for ResetInFlight {
             fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
+                let prev = self.in_flight.fetch_sub(1, Ordering::AcqRel);
+                if prev == 1 {
+                    let (lock, cv) = &*self.idle_condvar;
+                    let _notify_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    cv.notify_all();
+                }
             }
         }
-        let _reset = ResetInFlight(Arc::clone(&self.in_flight));
+        let _reset = ResetInFlight {
+            in_flight: Arc::clone(&self.in_flight),
+            idle_condvar: Arc::clone(&self.idle_condvar),
+        };
 
         {
             let Ok(guard) = self.slot.try_lock() else {
@@ -3887,6 +4083,11 @@ impl Drop for LlmClientCheckout {
         drop(displaced);
         if snap.is_some() {
             self.cache.record_memory_snapshot(snap);
+        }
+        if prev_in_flight == 1 {
+            let (lock, cv) = &*self.cache.idle_condvar;
+            let _notify_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            cv.notify_all();
         }
 
         // Continuous VRAM headroom reclaim across EVERY GPU size (12 GB – 192 GB; zero `<= 40 GiB`
@@ -3970,12 +4171,15 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
         max_output_bytes: u64,
         spool_root: Option<PathBuf>,
     ) -> Self {
+        let devices = devices.into();
+        let wire_devices = devices.clone();
         Self {
             stream,
             managed_child: None,
             endpoint_path: None,
             remote_pid: None,
-            devices: devices.into(),
+            devices,
+            wire_devices,
             construction: construction.into(),
             max_output_bytes,
             spool_root,
@@ -4106,7 +4310,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
             }
 
             let start = self.send_and_recv(&Command::Start(Start {
-                devices: self.devices.clone(),
+                devices: self.wire_devices.clone(),
                 application: "cozy-llm".into(),
                 package_interface: PathBuf::new(),
                 sequence_parallel_degree: 1,
@@ -4170,7 +4374,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
                 construction: self.construction.clone(),
                 tensorfs: None,
                 actor: String::new(),
-                devices: self.devices.clone(),
+                devices: self.wire_devices.clone(),
                 sequence_parallel_degree: 1,
                 models,
                 attention_pin: String::new(),
@@ -4353,16 +4557,19 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
         } else {
             DEFAULT_LLM_MAX_OUTPUT_BYTES
         };
-        let raw_safetensors = read_file_no_symlink_bounded(&tensor_path, max_tensor_bytes)
-            .map_err(|e| {
-                Error::TextEncoder(format!(
-                    "failed to read cozy-llama hidden-state safetensors {}: {e}",
-                    tensor_path.display()
-                ))
-            })?;
+        let raw_bytes = read_file_no_symlink_bounded(&tensor_path, max_tensor_bytes).map_err(|e| {
+            Error::TextEncoder(format!(
+                "failed to read cozy-llama hidden-state artifact {}: {e}",
+                tensor_path.display()
+            ))
+        })?;
 
-        let mut parsed =
-            parse_hidden_states_safetensors(&raw_safetensors, query.expected_hidden_dim)?;
+        let is_raw_bin = is_raw_bin_artifact(&canon, artifact_filename);
+        let mut parsed = if is_raw_bin {
+            parse_hidden_states_bin(raw_bytes, &canon, query.expected_hidden_dim)?
+        } else {
+            parse_hidden_states_safetensors(&raw_bytes, query.expected_hidden_dim)?
+        };
 
         // Merge canonical JSON metadata if absent from safetensors header.
         if parsed.captured_layers.is_empty()
@@ -4415,9 +4622,12 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
         if self.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let (canon, raw_safetensors) = self.invoke_hidden_states_raw(query)?;
-        let mut parsed =
-            parse_hidden_states_safetensors_f32(&raw_safetensors, query.expected_hidden_dim)?;
+        let (canon, artifact_filename, raw_bytes) = self.invoke_hidden_states_raw(query)?;
+        let mut parsed = if is_raw_bin_artifact(&canon, &artifact_filename) {
+            parse_hidden_states_bin_f32(&raw_bytes, &canon, query.expected_hidden_dim)?
+        } else {
+            parse_hidden_states_safetensors_f32(&raw_bytes, query.expected_hidden_dim)?
+        };
         if parsed.captured_layers.is_empty()
             && let Some(arr) = canon.get("captured_layers").and_then(Value::as_array)
         {
@@ -4433,7 +4643,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
     fn invoke_hidden_states_raw(
         &mut self,
         query: &LlmHiddenStateQuery,
-    ) -> Result<(Value, Vec<u8>)> {
+    ) -> Result<(Value, String, Vec<u8>)> {
         if self.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -4563,14 +4773,13 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
         } else {
             DEFAULT_LLM_MAX_OUTPUT_BYTES
         };
-        let raw_safetensors = read_file_no_symlink_bounded(&tensor_path, max_tensor_bytes)
-            .map_err(|e| {
-                Error::TextEncoder(format!(
-                    "failed to read cozy-llama hidden-state safetensors {}: {e}",
-                    tensor_path.display()
-                ))
-            })?;
-        Ok((canon, raw_safetensors))
+        let raw_bytes = read_file_no_symlink_bounded(&tensor_path, max_tensor_bytes).map_err(|e| {
+            Error::TextEncoder(format!(
+                "failed to read cozy-llama hidden-state artifact {}: {e}",
+                tensor_path.display()
+            ))
+        })?;
+        Ok((canon, artifact_filename.to_owned(), raw_bytes))
     }
 
     /// Call `cozy-llama`'s `generate` endpoint (used by `briaai/fibo-vlm` and
@@ -5044,8 +5253,8 @@ pub fn resolve_minimax_h3_hidden_states_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => slot.with_checked_out_for(&eff, |c| {
-                CozyLlamaClient::extract_reusing(c, &eff, &query)
+            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
+                CozyLlamaClient::extract_reusing(c, cfg, &query)
             }),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
@@ -5102,8 +5311,8 @@ pub fn resolve_flux2_text_embeds_cached(
     if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::flux2(prompt, profile);
         let raw = match client_cache {
-            Some(slot) => slot.with_checked_out_for(&eff, |c| {
-                CozyLlamaClient::extract_reusing(c, &eff, &query)
+            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
+                CozyLlamaClient::extract_reusing(c, cfg, &query)
             })?,
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
@@ -5168,8 +5377,8 @@ pub fn resolve_qwen_image_2_hidden_states_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => slot.with_checked_out_for(&eff, |c| {
-                CozyLlamaClient::extract_reusing(c, &eff, &query)
+            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
+                CozyLlamaClient::extract_reusing(c, cfg, &query)
             }),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
@@ -5231,7 +5440,9 @@ pub fn resolve_kandinsky6_qwen25vl_hidden_states_cached(
         let query = LlmHiddenStateQuery::kandinsky6_qwen25vl(prompt, Some(expected_hidden_dim));
         return match client_cache {
             Some(slot) => {
-                slot.with_checked_out_for(&eff, |c| CozyLlamaClient::extract_reusing(c, &eff, &query))
+                slot.with_checked_out_routed(&eff, |c, cfg| {
+                    CozyLlamaClient::extract_reusing(c, cfg, &query)
+                })
             }
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
@@ -5279,8 +5490,8 @@ pub fn resolve_ltx25_gemma_hidden_states_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => slot.with_checked_out_for(&eff, |c| {
-                CozyLlamaClient::extract_reusing(c, &eff, &query)
+            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
+                CozyLlamaClient::extract_reusing(c, cfg, &query)
             }),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
@@ -5325,7 +5536,9 @@ pub fn resolve_ideogram46_hidden_states_cached(
         );
         return match client_cache {
             Some(slot) => {
-                slot.with_checked_out_for(&eff, |c| CozyLlamaClient::extract_reusing(c, &eff, &query))
+                slot.with_checked_out_routed(&eff, |c, cfg| {
+                    CozyLlamaClient::extract_reusing(c, cfg, &query)
+                })
             }
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
@@ -5365,7 +5578,9 @@ pub fn resolve_hy_nomas_hidden_states_cached(
         let query = LlmHiddenStateQuery::hy_nomas(prompt, turn_index, Some(expected_hidden_dim));
         return match client_cache {
             Some(slot) => {
-                slot.with_checked_out_for(&eff, |c| CozyLlamaClient::extract_reusing(c, &eff, &query))
+                slot.with_checked_out_routed(&eff, |c, cfg| {
+                    CozyLlamaClient::extract_reusing(c, cfg, &query)
+                })
             }
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
@@ -5428,8 +5643,8 @@ pub fn resolve_minimax_h3_image_hidden_states_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => slot.with_checked_out_for(&eff, |c| {
-                CozyLlamaClient::extract_reusing(c, &eff, &query)
+            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
+                CozyLlamaClient::extract_reusing(c, cfg, &query)
             }),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
@@ -5497,8 +5712,8 @@ pub fn resolve_p_h3_image_hidden_states_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => slot.with_checked_out_for(&eff, |c| {
-                CozyLlamaClient::extract_reusing(c, &eff, &query)
+            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
+                CozyLlamaClient::extract_reusing(c, cfg, &query)
             }),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
@@ -5553,8 +5768,8 @@ pub fn resolve_flux3_klein_hidden_states_cached(
     if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::flux3_klein_qwen3_vl(prompt, Some(expected_hidden_dim));
         return match client_cache {
-            Some(slot) => slot.with_checked_out_for(&eff, |c| {
-                CozyLlamaClient::extract_reusing(c, &eff, &query)
+            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
+                CozyLlamaClient::extract_reusing(c, cfg, &query)
             }),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
@@ -5635,8 +5850,8 @@ pub fn resolve_krea2_hidden_states_with_pictures_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => slot.with_checked_out_for(&eff, |c| {
-                CozyLlamaClient::extract_reusing(c, &eff, &query)
+            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
+                CozyLlamaClient::extract_reusing(c, cfg, &query)
             }),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
@@ -5728,9 +5943,9 @@ pub fn resolve_moss_image_hidden_states_cached(
         );
     }
     match client_cache {
-        Some(slot) => slot.with_checked_out_for(&eff, |c| {
+        Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
             resolve_moss_image_hidden_states_with_client(
-                &eff,
+                cfg,
                 c,
                 precomputed_override,
                 prompt,
@@ -5839,6 +6054,237 @@ pub fn assemble_fibo2_bundles_from_15_layers_f32(
         bundles_bf16,
         seq_len,
         cap_feat_dim,
+    })
+}
+
+/// Returns `true` when `cozy-llama`'s canonical result document describes a zero-serialization raw
+/// binary hidden-state tensor (`HiddenStateSpoolFormat::Bin`).
+fn is_raw_bin_artifact(canon: &Value, artifact_filename: &str) -> bool {
+    canon
+        .get("artifact")
+        .and_then(|a| a.get("format"))
+        .and_then(Value::as_str)
+        .is_some_and(|fmt| fmt.eq_ignore_ascii_case("bin") || fmt.eq_ignore_ascii_case("raw"))
+        || artifact_filename
+            .to_ascii_lowercase()
+            .ends_with(".bin")
+}
+
+fn parse_bin_shape_and_dtype(
+    canon: &Value,
+    expected_hidden_dim: Option<usize>,
+) -> Result<(usize, usize, String)> {
+    let shape_arr = canon
+        .get("shape")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            Error::Config("cozy-llama raw bin result.json missing `shape` array".into())
+        })?;
+    let mut dims = Vec::with_capacity(shape_arr.len());
+    for v in shape_arr {
+        let d = v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| {
+                Error::Config(format!("invalid dimension {v:?} in cozy-llama raw bin shape"))
+            })?;
+        dims.push(d);
+    }
+    let (seq_len, hidden_dim) = match dims.as_slice() {
+        [s, d] => (*s, *d),
+        [1, s, d] => (*s, *d),
+        other => {
+            return Err(Error::Config(format!(
+                "raw bin hidden_states shape must be [S, D] or [1, S, D], got {other:?}"
+            )));
+        }
+    };
+    if seq_len == 0 || hidden_dim == 0 {
+        return Err(Error::Config(format!(
+            "raw bin hidden_states tensor must be non-empty, got [{seq_len}, {hidden_dim}]"
+        )));
+    }
+    if let Some(exp_d) = expected_hidden_dim
+        && hidden_dim != exp_d
+    {
+        return Err(Error::Config(format!(
+            "hidden_states hidden_dim ({hidden_dim}) != expected ({exp_d})"
+        )));
+    }
+    let dtype = canon
+        .get("dtype")
+        .and_then(Value::as_str)
+        .unwrap_or("bf16")
+        .to_ascii_lowercase();
+    Ok((seq_len, hidden_dim, dtype))
+}
+
+/// Decode zero-serialization raw `.bin` hidden-state tensor bytes returned by `cozy-llama`
+/// (`HiddenStateSpoolFormat::Bin`), moving BF16 buffers with zero extra copy.
+pub fn parse_hidden_states_bin(
+    raw_bytes: Vec<u8>,
+    canon: &Value,
+    expected_hidden_dim: Option<usize>,
+) -> Result<ExtractedHiddenStates> {
+    let (seq_len, hidden_dim, dtype) = parse_bin_shape_and_dtype(canon, expected_hidden_dim)?;
+    let elems = seq_len
+        .checked_mul(hidden_dim)
+        .ok_or_else(|| Error::Config("hidden_states element count overflow".into()))?;
+    let hidden_states_bf16 = match dtype.as_str() {
+        "bf16" => {
+            let expected = elems
+                .checked_mul(2)
+                .ok_or_else(|| Error::Config("BF16 hidden_states byte length overflow".into()))?;
+            if raw_bytes.len() != expected {
+                return Err(Error::Config(format!(
+                    "raw bin BF16 hidden_states byte length {} != expected {expected}",
+                    raw_bytes.len()
+                )));
+            }
+            raw_bytes
+        }
+        "f32" => {
+            let expected = elems
+                .checked_mul(4)
+                .ok_or_else(|| Error::Config("F32 hidden_states byte length overflow".into()))?;
+            if raw_bytes.len() != expected {
+                return Err(Error::Config(format!(
+                    "raw bin F32 hidden_states byte length {} != expected {expected}",
+                    raw_bytes.len()
+                )));
+            }
+            let mut bf16 = Vec::with_capacity(elems * 2);
+            for &chunk in raw_bytes.as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(chunk);
+                bf16.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+            }
+            bf16
+        }
+        other => {
+            return Err(Error::Config(format!(
+                "unsupported raw bin hidden_states dtype {other:?} (expected bf16 or f32)"
+            )));
+        }
+    };
+
+    let token_tags = canon
+        .get("token_tags")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_u64)
+                .map(|n| u8::try_from(n).unwrap_or(1))
+                .collect::<Vec<u8>>()
+        })
+        .filter(|tags| tags.len() == seq_len)
+        .unwrap_or_else(|| vec![1u8; seq_len]);
+
+    let attention_mask = canon
+        .get("attention_mask")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_u64)
+                .map(|n| u8::from(n != 0))
+                .collect::<Vec<u8>>()
+        })
+        .filter(|mask| mask.len() == seq_len);
+
+    let image_pad_mask = canon
+        .get("image_pad_mask")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_bool).collect::<Vec<bool>>())
+        .filter(|mask| mask.len() == seq_len);
+
+    let captured_layers = canon
+        .get("captured_layers")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<String>>()
+        })
+        .unwrap_or_default();
+
+    Ok(ExtractedHiddenStates {
+        hidden_states_bf16,
+        seq_len,
+        hidden_dim,
+        token_tags,
+        attention_mask,
+        image_pad_mask,
+        captured_layers,
+    })
+}
+
+/// Decode zero-serialization raw `.bin` float32 (or BF16 upcast) hidden-state tensor bytes
+/// returned by `cozy-llama` (`HiddenStateSpoolFormat::Bin`).
+pub fn parse_hidden_states_bin_f32(
+    raw_bytes: &[u8],
+    canon: &Value,
+    expected_hidden_dim: Option<usize>,
+) -> Result<ExtractedHiddenStatesF32> {
+    let (seq_len, hidden_dim, dtype) = parse_bin_shape_and_dtype(canon, expected_hidden_dim)?;
+    let elems = seq_len
+        .checked_mul(hidden_dim)
+        .ok_or_else(|| Error::Config("hidden_states element count overflow".into()))?;
+    let data_f32 = match dtype.as_str() {
+        "f32" => {
+            let expected = elems
+                .checked_mul(4)
+                .ok_or_else(|| Error::Config("F32 hidden_states byte length overflow".into()))?;
+            if raw_bytes.len() != expected {
+                return Err(Error::Config(format!(
+                    "raw bin F32 hidden_states byte length {} != expected {expected}",
+                    raw_bytes.len()
+                )));
+            }
+            raw_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&chunk| f32::from_le_bytes(chunk))
+                .collect()
+        }
+        "bf16" => {
+            let expected = elems
+                .checked_mul(2)
+                .ok_or_else(|| Error::Config("BF16 hidden_states byte length overflow".into()))?;
+            if raw_bytes.len() != expected {
+                return Err(Error::Config(format!(
+                    "raw bin BF16 hidden_states byte length {} != expected {expected}",
+                    raw_bytes.len()
+                )));
+            }
+            raw_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&chunk| bf16_bits_to_f32(u16::from_le_bytes(chunk)))
+                .collect()
+        }
+        other => {
+            return Err(Error::Config(format!(
+                "unsupported raw bin hidden_states dtype {other:?} (expected f32 or bf16)"
+            )));
+        }
+    };
+    let captured_layers = canon
+        .get("captured_layers")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<String>>()
+        })
+        .unwrap_or_default();
+    Ok(ExtractedHiddenStatesF32 {
+        data_f32,
+        seq_len,
+        hidden_dim,
+        captured_layers,
     })
 }
 
@@ -5981,8 +6427,8 @@ pub fn resolve_fibo2_bundles_cached(
     if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::fibo2(prompt, images, Some(expected_15_dim));
         let raw = match client_cache {
-            Some(slot) => slot.with_checked_out_for(&eff, |c| {
-                CozyLlamaClient::extract_f32_reusing(c, &eff, &query)
+            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
+                CozyLlamaClient::extract_f32_reusing(c, cfg, &query)
             })?,
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
@@ -6040,8 +6486,8 @@ pub fn resolve_minimax_h3_image_expander_caption(
             attempt_seed,
         );
         let raw_text = match client_cache {
-            Some(slot) => slot.with_checked_out_for(&eff, |c| {
-                CozyLlamaClient::generate_caption_reusing(c, &eff, &query)
+            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
+                CozyLlamaClient::generate_caption_reusing(c, cfg, &query)
             })?,
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
@@ -6088,8 +6534,8 @@ pub fn resolve_fibo2_upsampler_caption(
     }
     let query = LlmGenerateQuery::fibo2_upsampler(prompt, edit_image, seed);
     let raw_text = match client_cache {
-        Some(slot) => slot.with_checked_out_for(&eff, |c| {
-            CozyLlamaClient::generate_caption_reusing(c, &eff, &query)
+        Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
+            CozyLlamaClient::generate_caption_reusing(c, cfg, &query)
         })?,
         None => {
             let mut client = CozyLlamaClient::connect(&eff)?;
@@ -6151,8 +6597,8 @@ pub fn resolve_ideogram46_magic_prompt_caption(
         )?;
         let query = LlmGenerateQuery::ideogram46_magic_prompt(chat_prompt, llm_imgs, seed);
         let raw_edit = match client_cache {
-            Some(slot) => slot.with_checked_out_for(&eff, |c| {
-                CozyLlamaClient::generate_caption_reusing(c, &eff, &query)
+            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
+                CozyLlamaClient::generate_caption_reusing(c, cfg, &query)
             }),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
@@ -6182,9 +6628,9 @@ pub fn resolve_ideogram46_magic_prompt_caption(
     };
 
     match client_cache {
-        Some(slot) => slot.with_checked_out_for(&eff, |c| {
+        Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
             let mut call =
-                |q: &LlmGenerateQuery| CozyLlamaClient::generate_caption_reusing(c, &eff, q);
+                |q: &LlmGenerateQuery| CozyLlamaClient::generate_caption_reusing(c, cfg, q);
             run_t2i(&mut call)
         }),
         None => {
@@ -6225,8 +6671,8 @@ pub fn resolve_anima_hidden_states_cached(
     if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::anima_qwen3(prompt, Some(expected_hidden_dim));
         return match client_cache {
-            Some(slot) => slot.with_checked_out_for(&eff, |c| {
-                CozyLlamaClient::extract_reusing(c, &eff, &query)
+            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
+                CozyLlamaClient::extract_reusing(c, cfg, &query)
             }),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
@@ -7509,11 +7955,13 @@ fn connect_or_spawn_shared_llama(
             .unwrap_or_else(|_| Stdio::null())
     };
 
+    let child_cuda_visible = resolve_child_cuda_visible_for_devices(&config.devices);
     tracing::info!(
         bin = %bin.display(),
         socket = %socket_path.display(),
         root = %root_dir.display(),
         devices = %config.devices,
+        child_cuda_visible = child_cuda_visible.as_deref().unwrap_or(""),
         "spawning shared multi-client per-GPU cozy-llama daemon"
     );
 
@@ -7530,6 +7978,12 @@ fn connect_or_spawn_shared_llama(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr_stdio);
+    // Isolate the spawned `cozy-llama` daemon to its single target physical GPU so `llama.cpp`,
+    // `libmtmd` (which leaves `device = NULL` -> CUDA device 0), `ggml-cuda`, and `varena` can
+    // never allocate onto `dit_gpu` or mis-map non-zero-based `CUDA_VISIBLE_DEVICES=1,2`.
+    if let Some(ref vis) = child_cuda_visible {
+        cmd.env("CUDA_VISIBLE_DEVICES", vis);
+    }
     // Isolate the shared daemon in its own OS process group so Engine evicting the spawner
     // `cozy-runtime` process group never SIGKILLs the shared daemon out from under siblings.
     #[cfg(unix)]
@@ -7629,12 +8083,57 @@ fn spawn_companion_llama(config: &LlmClientConfig) -> Result<(LocalStream, Manag
         }
     }
     let bin = discover_companion_llama_binary(config)?;
+    let child_cuda_visible = resolve_child_cuda_visible_for_devices(&config.devices);
     spawn_companion_llama_with(
         &bin,
         config.companion_root.as_deref(),
         config.spool_root.as_deref(),
         DEFAULT_AUTO_SPAWN_TIMEOUT,
+        child_cuda_visible.as_deref(),
     )
+}
+
+/// Map a parent logical CUDA ordinal (e.g. `1` from `"cuda:1"`) through the parent's optional
+/// `CUDA_VISIBLE_DEVICES` list to the single physical GPU token (ordinal or UUID) to export as
+/// `CUDA_VISIBLE_DEVICES` on an isolated per-GPU `cozy-llama` child process.
+///
+/// - `(None, 1)` -> `Some("1")`
+/// - `(Some("0,1"), 1)` -> `Some("1")`
+/// - `(Some("1,2"), 1)` -> `Some("2")`
+/// - `(Some("GPU-aaa,GPU-bbb"), 1)` -> `Some("GPU-bbb")`
+/// - `(Some("1,2"), 2)` -> `None` (out of range)
+pub(crate) fn resolve_child_cuda_visible_device(
+    parent_visible: Option<&str>,
+    logical_ordinal: usize,
+) -> Option<String> {
+    match parent_visible {
+        None => Some(logical_ordinal.to_string()),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("nodevfiles")
+            {
+                return None;
+            }
+            let mut visible = Vec::new();
+            for token in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(ord) = token.parse::<i32>()
+                    && ord < 0
+                {
+                    break;
+                }
+                visible.push(token);
+            }
+            visible.get(logical_ordinal).map(|&tok| tok.to_owned())
+        }
+    }
+}
+
+fn resolve_child_cuda_visible_for_devices(devices: &str) -> Option<String> {
+    let ord = parse_cuda_ordinal_for_llama(devices)?;
+    let parent_visible = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+    resolve_child_cuda_visible_device(parent_visible.as_deref(), ord as usize)
 }
 
 fn parse_cuda_ordinal_for_llama(devices: &str) -> Option<i32> {
@@ -7661,6 +8160,7 @@ fn spawn_companion_llama_with(
     root_override: Option<&Path>,
     spool_root: Option<&Path>,
     startup_timeout: Duration,
+    cuda_visible_device: Option<&str>,
 ) -> Result<(LocalStream, ManagedLlamaProcess)> {
     let (socket_dir, socket_path) = create_companion_socket_dir(spool_root)?;
     let cleanup_guard = ScopedSpoolDir {
@@ -7697,6 +8197,9 @@ fn spawn_companion_llama_with(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr_stdio);
+    if let Some(vis) = cuda_visible_device {
+        cmd.env("CUDA_VISIBLE_DEVICES", vis);
+    }
 
     let child = cmd.spawn().map_err(|err| {
         Error::TextEncoder(format!(
@@ -8770,6 +9273,7 @@ pub(crate) mod tests {
             Some(dir.path()),
             Some(dir.path()),
             Duration::from_secs(10),
+            None,
         )
         .err()
         .expect("early-exiting mock must fail");

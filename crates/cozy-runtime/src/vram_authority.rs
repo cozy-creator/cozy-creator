@@ -842,6 +842,16 @@ impl GpuDeviceContext {
             .cloned()
     }
 
+    /// Returns `true` when any tracked model on this GPU currently holds an active execution lease.
+    pub fn has_active_model_leases(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .models
+            .values()
+            .any(|m| m.active_leases > 0)
+    }
+
     /// Acquire an RAII active-use lease on `name`, guaranteeing the planner will never evict
     /// `name` until the returned [`ModelLeaseGuard`] drops.
     pub fn acquire_model_lease(self: &Arc<Self>, name: &str) -> ModelLeaseGuard {
