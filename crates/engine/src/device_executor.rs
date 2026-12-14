@@ -199,6 +199,53 @@ impl std::fmt::Display for AbandonedPreparation {
 }
 impl std::error::Error for AbandonedPreparation {}
 
+/// Environment variable overriding the no-progress silence watchdog (in seconds) for executor
+/// commands.
+const ENV_EXEC_SILENCE_TIMEOUT_S: &str = "COZY_EXEC_SILENCE_TIMEOUT_S";
+/// Default silence window (20 minutes) before a silent executor is considered wedged and stopped.
+const DEFAULT_EXEC_SILENCE_TIMEOUT_S: u64 = 20 * 60;
+/// Minimum allowed configured silence window (60 seconds) so cold loads are not prematurely killed.
+const MIN_EXEC_SILENCE_TIMEOUT_S: u64 = 60;
+
+fn parse_silence_timeout(raw: Option<&str>) -> Duration {
+    let secs = raw
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map_or(DEFAULT_EXEC_SILENCE_TIMEOUT_S, |secs| {
+            secs.max(MIN_EXEC_SILENCE_TIMEOUT_S)
+        });
+    Duration::from_secs(secs)
+}
+
+fn exec_silence_timeout() -> Duration {
+    parse_silence_timeout(std::env::var(ENV_EXEC_SILENCE_TIMEOUT_S).ok().as_deref())
+}
+
+/// The executor emitted no progress, request, or reply frame within the silence window and was
+/// terminated to prevent an indefinite stall.
+#[derive(Debug)]
+pub(crate) struct ExecutorSilenceTimeout {
+    pub(crate) timeout: Duration,
+}
+impl std::fmt::Display for ExecutorSilenceTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let secs = self.timeout.as_secs();
+        if secs >= 60 && secs.is_multiple_of(60) {
+            let minutes = secs / 60;
+            write!(
+                f,
+                "This run stopped because the executor made no progress for {minutes} minutes. Try running it again, or check the machine logs if it repeats."
+            )
+        } else {
+            write!(
+                f,
+                "This run stopped because the executor made no progress for {secs} seconds. Try running it again, or check the machine logs if it repeats."
+            )
+        }
+    }
+}
+impl std::error::Error for ExecutorSilenceTimeout {}
+
 /// `command`'s wire bytes. Only the typed TensorFS options may carry supplied access: the bytes
 /// keep the token, every other field is scanned.
 fn command_bytes(command: &Command) -> io::Result<Vec<u8>> {
@@ -1282,6 +1329,48 @@ impl DeviceExecutor {
         command: &Command,
         services: &mut impl Services,
     ) -> io::Result<Frame> {
+        self.exchange_with_timeout(command, services, exec_silence_timeout())
+    }
+
+    fn exchange_with_timeout(
+        &mut self,
+        command: &Command,
+        services: &mut impl Services,
+        silence_timeout: Duration,
+    ) -> io::Result<Frame> {
+        let result = self.exchange_inner(command, services, silence_timeout);
+        let _ = self.stream.set_read_timeout(None);
+        result
+    }
+
+    fn silence_timed_out(
+        &self,
+        request: Option<&str>,
+        command_name: &str,
+        silence_timeout: Duration,
+    ) -> io::Error {
+        tracing::warn!(
+            request = request.unwrap_or(""),
+            command = command_name,
+            silent_s = silence_timeout.as_secs(),
+            lane_attached = self.lane_attached,
+            "executor produced no progress or reply frames within silence watchdog; stopping"
+        );
+        let _ = self.cancellation.kill();
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            ExecutorSilenceTimeout {
+                timeout: silence_timeout,
+            },
+        )
+    }
+
+    fn exchange_inner(
+        &mut self,
+        command: &Command,
+        services: &mut impl Services,
+        silence_timeout: Duration,
+    ) -> io::Result<Frame> {
         let request = match command {
             Command::PrepareRequest(c) => Some(c.request_id.as_str()),
             Command::Invoke(c) => Some(c.request_id.as_str()),
@@ -1311,11 +1400,34 @@ impl DeviceExecutor {
             let bytes = command_bytes(command)?;
             seam::write_body(&mut self.writer.lock().unwrap(), &bytes)?;
         }
+        let mut last_activity = Instant::now();
         loop {
-            let frame = read_frame(&mut self.stream)?
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::UnexpectedEof, "stock executor EOF before reply")
-                })?;
+            let Some(remaining) = silence_timeout
+                .checked_sub(last_activity.elapsed())
+                .filter(|remaining| !remaining.is_zero())
+            else {
+                return Err(self.silence_timed_out(request, command.name(), silence_timeout));
+            };
+            self.stream.set_read_timeout(Some(remaining))?;
+            let frame = match read_frame(&mut self.stream) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "stock executor EOF before reply",
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Err(self.silence_timed_out(request, command.name(), silence_timeout));
+                }
+                Err(error) => return Err(error),
+            };
             self.cancellation.heard(&frame);
             let pending = request != Some(frame.request_id.as_str())
                 && self.lookahead.lock().unwrap().queued.as_ref()
@@ -1328,21 +1440,29 @@ impl DeviceExecutor {
                 }
                 Some(Event::Progress) if !frame.malformed.is_empty() => (),
                 Some(Event::Progress) if outside => (),
-                Some(Event::Progress) => services.progress(&frame),
+                Some(Event::Progress) => {
+                    last_activity = Instant::now();
+                    services.progress(&frame);
+                }
                 Some(Event::Request) if outside => {
                     // A queued preflight has no current attempt's spool or child-call grants.
+                    last_activity = Instant::now();
                     self.answer(&frame, &mut Baseline)?;
                 }
                 Some(Event::Request)
                     if matches!(frame.request, Some(Request::StageMemoLookup(_) | Request::StageMemoStore(_))) =>
                 {
+                    last_activity = Instant::now();
                     let answer = match (&self.memo, spool(command)) {
                         (Some(memo), Some((run, spool))) => memo.answer(run, spool, frame.seq, frame.request.as_ref().expect("a memo request")),
                         _ => Answer::unavailable(frame.seq),
                     };
                     write_frame(&mut self.writer.lock().unwrap(), &answer)?;
                 }
-                Some(Event::Request) => self.answer(&frame, services)?,
+                Some(Event::Request) => {
+                    last_activity = Instant::now();
+                    self.answer(&frame, services)?;
+                }
                 Some(Event::Unknown) => (),
                 None if frame.reply == command.name() && request.is_none_or(|id|
                     frame.request_id == id
@@ -1354,6 +1474,7 @@ impl DeviceExecutor {
                     return Ok(frame);
                 }
                 None if frame.reply == "prepare_request" => {
+                    last_activity = Instant::now();
                     let mut state = self.lookahead.lock().unwrap();
                     let Some(queued) = state.queued.as_mut().filter(|q| q.command.request_id == frame.request_id) else {
                         return Err(io::Error::other(format!(
@@ -2179,5 +2300,178 @@ mod tests {
             *cancellation.stopping.lock().unwrap() = Stopping::default();
             drop(writer);
         }
+    }
+
+    fn lane_executor_for_exchange_test(request_id: &str) -> (DeviceExecutor, LocalStream) {
+        let birth = Birth::own().expect("own birth");
+        let exact = Exact::open(&birth).expect("open own").expect("exact");
+        let cancel_exact = Arc::new(exact.try_clone().expect("clone exact"));
+        let (engine_stream, exec_stream) = platform::ipc::pair().expect("ipc pair");
+        let writer_stream = engine_stream.try_clone().expect("clone stream");
+        let writer = Arc::new(Mutex::new(writer_stream));
+        let line_lock = Arc::new(OnceLock::new());
+        let _ = line_lock.set(Line(Arc::downgrade(&writer)));
+        let cancellation = Cancellation {
+            enabled: Arc::new(Mutex::new(true)),
+            exact: cancel_exact,
+            serving: Arc::new(Mutex::new(request_id.to_owned())),
+            killed: Arc::new(AtomicBool::new(false)),
+            line: line_lock,
+            stopping: Arc::new(Mutex::new(Stopping::default())),
+            lane_attached: true,
+        };
+        let executor = DeviceExecutor {
+            child: None,
+            forked: false,
+            lane_attached: true,
+            lane_streams: LaneStreamRegistry::default(),
+            lane_registration: None,
+            exact,
+            stream: engine_stream,
+            writer,
+            birth,
+            hello: Hello::default(),
+            root: PathBuf::new(),
+            stderr_root: PathBuf::new(),
+            socket: PathBuf::new(),
+            _generation_hold: None,
+            retained: vec![],
+            cancellation,
+            log_from: 0,
+            call_log: None,
+            memo: None,
+            lookahead: Arc::new(Mutex::new(LookaheadState::default())),
+        };
+        (executor, exec_stream)
+    }
+
+    #[test]
+    fn parse_silence_timeout_defaults_floors_and_overrides() {
+        assert_eq!(
+            parse_silence_timeout(None),
+            Duration::from_secs(DEFAULT_EXEC_SILENCE_TIMEOUT_S)
+        );
+        assert_eq!(
+            parse_silence_timeout(Some("")),
+            Duration::from_secs(DEFAULT_EXEC_SILENCE_TIMEOUT_S)
+        );
+        assert_eq!(
+            parse_silence_timeout(Some("0")),
+            Duration::from_secs(DEFAULT_EXEC_SILENCE_TIMEOUT_S)
+        );
+        assert_eq!(
+            parse_silence_timeout(Some("not-a-number")),
+            Duration::from_secs(DEFAULT_EXEC_SILENCE_TIMEOUT_S)
+        );
+        assert_eq!(
+            parse_silence_timeout(Some("5")),
+            Duration::from_secs(MIN_EXEC_SILENCE_TIMEOUT_S)
+        );
+        assert_eq!(
+            parse_silence_timeout(Some("1800")),
+            Duration::from_secs(1800)
+        );
+    }
+
+    #[test]
+    fn exchange_kills_silent_executor_after_silence_timeout() {
+        let (mut executor, mut exec_stream) = lane_executor_for_exchange_test("req-silent");
+        let cmd = Command::Map(Map {
+            request_id: "req-silent".into(),
+            ..Map::default()
+        });
+        let err = executor
+            .exchange_with_timeout(&cmd, &mut Baseline, Duration::from_millis(80))
+            .expect_err("silent executor must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let timeout = err
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<ExecutorSilenceTimeout>())
+            .expect("typed ExecutorSilenceTimeout");
+        assert_eq!(timeout.timeout, Duration::from_millis(80));
+        assert!(executor.killed(), "silence timeout must kill the wedged executor");
+
+        // Drain the initial Map command and confirm the lane stream was shut down after kill.
+        let _ = executor_api::read_frame(&mut exec_stream);
+        let mut saw_eof = false;
+        for _ in 0..4 {
+            match executor_api::read_frame(&mut exec_stream) {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => {
+                    saw_eof = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_eof, "lane stream must close on silence timeout");
+    }
+
+    #[test]
+    fn exchange_resets_silence_watchdog_on_progress_frames_and_succeeds() {
+        let (mut executor, mut exec_stream) = lane_executor_for_exchange_test("req-progress");
+        let cmd = Command::Map(Map {
+            request_id: "req-progress".into(),
+            ..Map::default()
+        });
+
+        let peer = std::thread::spawn(move || {
+            let _ = executor_api::read_frame(&mut exec_stream).expect("read command");
+            for step in 1..=3 {
+                std::thread::sleep(Duration::from_millis(50));
+                let progress = serde_json::json!({
+                    "event": "progress",
+                    "request_id": "req-progress",
+                    "stage": format!("step-{step}"),
+                });
+                seam::write_body(&mut exec_stream, &serde_json::to_vec(&progress).unwrap())
+                    .expect("write progress");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            let reply = serde_json::json!({
+                "reply": "map",
+                "request_id": "req-progress",
+                "ok": true,
+            });
+            seam::write_body(&mut exec_stream, &serde_json::to_vec(&reply).unwrap())
+                .expect("write reply");
+        });
+
+        // Total duration (~200ms) exceeds the 120ms silence window, yet each gap (~50ms) resets it.
+        let reply = executor
+            .exchange_with_timeout(&cmd, &mut Baseline, Duration::from_millis(120))
+            .expect("progress frames must reset silence watchdog");
+        peer.join().unwrap();
+        assert!(reply.ok);
+        assert!(!executor.killed());
+    }
+
+    #[test]
+    fn exchange_ignores_unknown_frames_for_silence_watchdog() {
+        let (mut executor, mut exec_stream) = lane_executor_for_exchange_test("req-unknown");
+        let cmd = Command::Map(Map {
+            request_id: "req-unknown".into(),
+            ..Map::default()
+        });
+
+        let peer = std::thread::spawn(move || {
+            let _ = executor_api::read_frame(&mut exec_stream);
+            for _ in 0..8 {
+                std::thread::sleep(Duration::from_millis(25));
+                let noise = serde_json::json!({
+                    "event": "bogus_event",
+                    "request_id": "req-unknown",
+                });
+                if seam::write_body(&mut exec_stream, &serde_json::to_vec(&noise).unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let err = executor
+            .exchange_with_timeout(&cmd, &mut Baseline, Duration::from_millis(100))
+            .expect_err("unknown events must not reset silence watchdog");
+        peer.join().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(executor.killed());
     }
 }

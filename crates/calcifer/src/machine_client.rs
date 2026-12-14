@@ -484,24 +484,35 @@ pub(crate) struct Bulk {
 
 impl Bulk {
     /// Lands many whole objects in one request (`PUT /v1/objects`, cl-1123): `body`, `length` bytes of `OBJECTS_TYPE`. Answers
-    /// what the machine holds of each, in their order.
-    pub(crate) async fn put_objects(&self, length: u64, body: impl Into<reqwest::Body>) -> Result<Vec<HeldObject>, Error> {
-        let request = self
+    /// what the machine holds of each, in their order. When `background` is true, marks the upload
+    /// so the machine does not reset its rental idle clock.
+    pub(crate) async fn put_objects(
+        &self,
+        length: u64,
+        body: impl Into<reqwest::Body>,
+        background: bool,
+    ) -> Result<Vec<HeldObject>, Error> {
+        let mut request = self
             .request(Method::PUT, path::OBJECTS, &[])
             .header(header::CONTENT_LENGTH, length)
-            .header(header::CONTENT_TYPE, api::machine::OBJECTS_TYPE)
-            .body(body);
+            .header(header::CONTENT_TYPE, api::machine::OBJECTS_TYPE);
+        if background {
+            request = request.header(api::machine::BACKGROUND, "1");
+        }
+        let request = request.body(body);
         let answer: HeldAnswer = json(send(request).await?).await?;
         Ok(answer.held)
     }
 
     /// Lands `[first, first + length)` of the object (`sha256:<hex>`, `total` bytes) from `body`;
-    /// answers the ranges held after it.
+    /// answers the ranges held after it. When `background` is true, marks the upload so the
+    /// machine does not reset its rental idle clock.
     pub(crate) async fn put(
         &self,
         digest: &str,
         (first, length, total): (u64, u64, u64),
         body: impl Into<reqwest::Body>,
+        background: bool,
     ) -> Result<Ranges, Error> {
         let mut request = self.request(Method::PUT, path::OBJECT, &[digest]);
         if total > 0 {
@@ -510,6 +521,9 @@ impl Bulk {
                 header::CONTENT_RANGE,
                 format!("bytes {first}-{last}/{total}"),
             );
+        }
+        if background {
+            request = request.header(api::machine::BACKGROUND, "1");
         }
         let request = request
             .header(header::CONTENT_LENGTH, length)

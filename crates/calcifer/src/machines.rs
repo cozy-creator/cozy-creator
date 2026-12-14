@@ -134,6 +134,8 @@ pub(crate) struct Seen {
     stopped: bool,
     /// The boot this computer last vouched for to the rental's Hub, and when (cl-977).
     vouched: Option<(String, tokio::time::Instant)>,
+    /// Last time a skipped vouch (all active runs stalled) was logged, rate-limiting the warning.
+    vouch_skip_logged: Option<tokio::time::Instant>,
     /// Connected, it didn't answer its frame (xs-199): asked again in the background, and meanwhile no job is placed on it.
     unanswered: Option<Unanswered>,
 }
@@ -156,10 +158,32 @@ const VOUCH_EVERY: Duration = Duration::from_secs(5 * 60);
 /// The least time between asks of a machine that couldn't say its GPU use (`follow_gpus`).
 const GPUS_AGAIN: Duration = Duration::from_secs(1);
 
+fn live_state(state: &str) -> bool {
+    matches!(state, "queued" | "preparing" | "needs_access" | "starting" | "running")
+}
+
 /// A ready machine's frame shows this computer's runs (or an update) queued or running there.
 fn working(frame: &v1::StatusFrame) -> bool {
-    let live = |state: &str| matches!(state, "queued" | "preparing" | "needs_access" | "starting" | "running");
-    frame.phase == "ready" && (frame.runs.iter().any(|run| live(&run.state)) || frame.update.as_ref().is_some_and(|u| live(&u.state)))
+    frame.phase == "ready"
+        && (frame.runs.iter().any(|run| live_state(&run.state))
+            || frame.update.as_ref().is_some_and(|u| live_state(&u.state)))
+}
+
+/// Whether a rental's status frame should be vouched to its Hub: true when the machine is ready
+/// and has either a live update or at least one live run that is not stalled. When every active
+/// run on the rental is already stalled, we stop vouching so TensorHub is not kept extending a
+/// wedged pod indefinitely.
+fn should_vouch_frame(frame: &v1::StatusFrame, mut is_stalled: impl FnMut(&str) -> bool) -> bool {
+    if frame.phase != "ready" {
+        return false;
+    }
+    if frame.update.as_ref().is_some_and(|u| live_state(&u.state)) {
+        return true;
+    }
+    frame
+        .runs
+        .iter()
+        .any(|run| live_state(&run.state) && !is_stalled(&run.id))
 }
 
 impl Machines {
@@ -1565,20 +1589,49 @@ impl Machines {
 
     /// Tells a rental's Hub that this computer's runs are live on it, on the boot its last frame names, at most every `VOUCH_EVERY`
     /// for a boot: the Hub releases a ready machine that shows no sign of life, and this is one when it neither hears the machine
-    /// check in nor reaches it (cl-977). Nothing while no run of this computer's is live there.
+    /// check in nor reaches it (cl-977). Nothing while no run of this computer's is live there, or when all active runs on the
+    /// rental are already stalled.
     fn vouch(self: &Arc<Self>, name: &str) {
         let Ok(Some(row)) = self.store().machine(name) else { return };
         let Some(rental) = row.rental_id.clone().filter(|_| row.kind == MachineKind::Rental && row.state != MachineState::Ended) else {
             return;
         };
+        let now = tokio::time::Instant::now();
+        let frame = {
+            let seen = lock(&self.seen);
+            let Some(seen) = seen.get(name) else { return };
+            let Some(frame) = seen.frame.as_ref().filter(|frame| working(frame)) else { return };
+            if seen.vouched.as_ref().is_some_and(|(at_boot, at)| *at_boot == frame.boot_id && now.duration_since(*at) < VOUCH_EVERY) {
+                return;
+            }
+            frame.clone()
+        };
+        if !should_vouch_frame(&frame, |id| self.calcifer.is_run_stalled(id)) {
+            let log = {
+                let mut seen = lock(&self.seen);
+                seen.get_mut(name).is_some_and(|seen| {
+                    let due = seen
+                        .vouch_skip_logged
+                        .is_none_or(|at| now.duration_since(at) >= VOUCH_EVERY);
+                    if due {
+                        seen.vouch_skip_logged = Some(now);
+                    }
+                    due
+                })
+            };
+            if log {
+                warn!(machine = name, "skipping rental vouch: all active runs on this rental are stalled");
+            }
+            return;
+        }
         let boot = {
             let mut seen = lock(&self.seen);
             let Some(seen) = seen.get_mut(name) else { return };
-            let Some(boot) = seen.frame.as_ref().filter(|frame| working(frame)).map(|frame| frame.boot_id.clone()) else { return };
-            let now = tokio::time::Instant::now();
+            let Some(boot) = seen.frame.as_ref().filter(|f| working(f)).map(|f| f.boot_id.clone()) else { return };
             if seen.vouched.as_ref().is_some_and(|(at_boot, at)| *at_boot == boot && now.duration_since(*at) < VOUCH_EVERY) {
                 return;
             }
+            seen.vouch_skip_logged = None;
             seen.vouched = Some((boot.clone(), now));
             boot
         };
@@ -3077,4 +3130,56 @@ fn merged(activity: Vec<v1::Operation>) -> Vec<v1::Operation> {
         }
     }
     each
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame_with_runs(phase: &str, runs: &[(&str, &str)]) -> v1::StatusFrame {
+        v1::StatusFrame {
+            phase: phase.into(),
+            runs: runs
+                .iter()
+                .map(|(id, state)| v1::RunState {
+                    id: (*id).into(),
+                    state: (*state).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn should_vouch_skips_when_all_active_runs_are_stalled() {
+        let frame = frame_with_runs("ready", &[("run-1", "running"), ("run-2", "starting")]);
+        assert!(working(&frame));
+        assert!(!should_vouch_frame(&frame, |_| true));
+    }
+
+    #[test]
+    fn should_vouch_continues_when_any_active_run_is_not_stalled() {
+        let frame = frame_with_runs(
+            "ready",
+            &[("run-stalled", "running"), ("run-healthy", "running")],
+        );
+        assert!(should_vouch_frame(&frame, |id| id == "run-stalled"));
+    }
+
+    #[test]
+    fn should_vouch_handles_idle_terminal_not_ready_and_updates() {
+        let terminal = frame_with_runs("ready", &[("run-done", "succeeded")]);
+        assert!(!should_vouch_frame(&terminal, |_| false));
+
+        let releasing = frame_with_runs("releasing", &[("run-1", "running")]);
+        assert!(!should_vouch_frame(&releasing, |_| false));
+
+        let mut with_update = frame_with_runs("ready", &[("run-stalled", "running")]);
+        with_update.update = Some(v1::RunState {
+            state: "running".into(),
+            ..Default::default()
+        });
+        assert!(should_vouch_frame(&with_update, |_| true));
+    }
 }

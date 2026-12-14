@@ -634,7 +634,7 @@ impl Runs {
             inputs: spec.inputs.clone(),
             parent: spec.parent.clone(),
             prepares: spec.warm || spec.remove,
-            background: crate::ahead::guess(id),
+            background: crate::ahead::hidden(id),
             ..Default::default() // root and family: stamped at acceptance
         };
         Ok(Drafted::New(Box::new(draft), references))
@@ -2697,5 +2697,73 @@ mod model_need_tests {
         assert!(all_objs.contains(&fl2va));
         assert!(all_objs.contains(&ref2va));
         assert!(all_objs.contains(&tok));
+    }
+
+    #[test]
+    fn upcoming_and_prepare_items_are_both_marked_background() {
+        let upcoming = format!("{}job-1", crate::ahead::UPCOMING);
+        let prepare = format!("{}guess-1", crate::ahead::PREPARE);
+        let real_run = "run-abc12345";
+        assert!(crate::ahead::hidden(&upcoming));
+        assert!(crate::ahead::hidden(&prepare));
+        assert!(!crate::ahead::hidden(real_run));
+
+        // Verify Journal::jobs() excludes background=true runs (both prepare and upcoming)
+        // while still counting real user runs.
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = crate::journal::Journal::open(dir.path()).unwrap();
+        let inv = |id: &str| crate::journal::Invocation {
+            package: "pkg".into(),
+            entrypoint: "run".into(),
+            prepares: crate::ahead::hidden(id),
+            background: crate::ahead::hidden(id),
+            ..Default::default()
+        };
+        let accepted = journal
+            .accept_runs(
+                "actor-1",
+                vec![
+                    crate::journal::Accepting {
+                        id: &upcoming,
+                        digest: "d-upcoming",
+                        invocation: inv(&upcoming),
+                        objects: &[],
+                        spec: &[],
+                    },
+                    crate::journal::Accepting {
+                        id: &prepare,
+                        digest: "d-prepare",
+                        invocation: inv(&prepare),
+                        objects: &[],
+                        spec: &[],
+                    },
+                ],
+                false,
+            )
+            .unwrap();
+        assert_eq!(accepted.len(), 2);
+        assert!(accepted[0].as_ref().unwrap().0.invocation.background);
+        assert!(accepted[1].as_ref().unwrap().0.invocation.background);
+
+        let (working, ended_ms) = journal.jobs(0).unwrap();
+        assert!(!working, "background upcoming/prepare runs must not hold Lifecycle::working()");
+        assert_eq!(ended_ms, 0, "background upcoming/prepare runs must not advance ended_ms");
+
+        let real = journal
+            .accept_runs(
+                "actor-1",
+                vec![crate::journal::Accepting {
+                    id: real_run,
+                    digest: "d-real",
+                    invocation: inv(real_run),
+                    objects: &[],
+                    spec: &[],
+                }],
+                true,
+            )
+            .unwrap();
+        assert!(!real[0].as_ref().unwrap().0.invocation.background);
+        let (working, _) = journal.jobs(0).unwrap();
+        assert!(working, "real user run must hold Lifecycle::working()");
     }
 }

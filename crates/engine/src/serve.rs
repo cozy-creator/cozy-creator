@@ -378,9 +378,15 @@ fn run_machine(
         // API or a download or an install does meanwhile, and releases it only once it falls silent (cl-977).
         let check_ins = crate::machine::hub::Hub::for_check_ins(&hub)?;
         let leased = state.clone();
+        let check_in_lifecycle = lifecycle.clone();
         std::thread::Builder::new().name("rental-check-ins".into()).spawn(move || {
             match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(own) => own.block_on(crate::machine::lifecycle::keep_authority(Arc::new(check_ins), keys, leased)),
+                Ok(own) => own.block_on(crate::machine::lifecycle::keep_authority(
+                    Arc::new(check_ins),
+                    keys,
+                    leased,
+                    check_in_lifecycle,
+                )),
                 Err(error) => tracing::error!("no runtime for the rental's check-ins ({error}): its Hub releases it once it hears nothing"),
             }
         })?;

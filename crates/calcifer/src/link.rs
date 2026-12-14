@@ -299,8 +299,12 @@ impl Link {
 
     /// Lands `objects` (each its digest, length and the file it is), whole, in one call: what the
     /// machine holds of each after, in their order.
-    pub(crate) async fn write_many(&self, objects: Vec<(Digest, u64, std::path::PathBuf)>) -> Result<Vec<v1::Ranges>, LinkError> {
-        self.machine.write_many(objects).await
+    pub(crate) async fn write_many(
+        &self,
+        objects: Vec<(Digest, u64, std::path::PathBuf)>,
+        background: bool,
+    ) -> Result<Vec<v1::Ranges>, LinkError> {
+        self.machine.write_many(objects, background).await
     }
 
     /// Uploads the object at `path`, reporting landed bytes and optional rate to `progress`.
@@ -310,11 +314,11 @@ impl Link {
         length: u64,
         path: &Path,
         held: v1::Ranges,
-        lanes_and_part: (usize, u64),
+        options: crate::compute_machine::WriteOptions,
         mut progress: impl FnMut(u64, Option<f64>) + Send,
     ) -> Result<(), LinkError> {
         self.machine
-            .write_object(digest, length, path, held, lanes_and_part, &mut progress)
+            .write_object(digest, length, path, held, options, &mut progress)
             .await
     }
 }

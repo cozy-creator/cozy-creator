@@ -58,6 +58,8 @@ pub(crate) struct Service {
     held: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     /// Each run left waiting by a dispatch pass: since when, and what for, as this machine's log said it (cl-1086).
     waits: Mutex<HashMap<String, (std::time::Instant, String)>>,
+    /// Each queued GPU run currently blocked behind `gpu_fenced`, since when it first saw the fence.
+    fenced_waits: Mutex<HashMap<String, std::time::Instant>>,
     /// Join handle for the `machine-dispatch` thread so `force_stop` waits for it to exit before
     /// in-process locks (`owner.lock`, `store_claim`) are released.
     dispatch_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -69,6 +71,30 @@ pub(crate) struct Service {
 }
 
 const SWEEP_EVERY: std::time::Duration = crate::reclaim::IDLE;
+const ENV_GPU_FENCE_TIMEOUT_S: &str = "COZY_GPU_FENCE_TIMEOUT_S";
+const DEFAULT_GPU_FENCE_TIMEOUT_S: u64 = 10 * 60;
+const MIN_GPU_FENCE_TIMEOUT_S: u64 = 60;
+
+fn parse_gpu_fence_timeout(raw: Option<&str>) -> std::time::Duration {
+    let secs = raw
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map_or(DEFAULT_GPU_FENCE_TIMEOUT_S, |secs| {
+            secs.max(MIN_GPU_FENCE_TIMEOUT_S)
+        });
+    std::time::Duration::from_secs(secs)
+}
+
+fn gpu_fence_timeout() -> std::time::Duration {
+    parse_gpu_fence_timeout(std::env::var(ENV_GPU_FENCE_TIMEOUT_S).ok().as_deref())
+}
+
+fn fence_wait_due(
+    waits: &HashMap<String, std::time::Instant>,
+    limit: std::time::Duration,
+) -> Option<std::time::Instant> {
+    waits.values().copied().min().map(|since| since + limit)
+}
 
 /// Whether an executor this machine run does not supervise still fences GPU dispatch: it, or a
 /// member of its group born before `before`, is alive and not stuck in the kernel after its kill.
@@ -154,6 +180,7 @@ impl Service {
             queue: Default::default(),
             held: Default::default(),
             waits: Default::default(),
+            fenced_waits: Default::default(),
             dispatch_thread: Mutex::new(None),
             reclaim_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             reclaim_thread: Mutex::new(None),
@@ -408,9 +435,14 @@ impl Service {
             if let Err(error) = self.dispatch_ready() {
                 tracing::warn!("dispatch observation: {error}");
             }
-            // Dispatch wakes on events: an arrival, an exit, a cancel, freed room; and when a told GPU wait says its next minute
-            // (cl-1233), as nothing else does while the runs ahead only compute.
-            let due = self.pool().and_then(|pool| pool.told_due());
+            // Dispatch wakes on events: an arrival, an exit, a cancel, freed room; when a told GPU wait says its next minute
+            // (cl-1233), or when a queued GPU run's fence wait timeout expires.
+            let told_due = self.pool().and_then(|pool| pool.told_due());
+            let fenced_due = fence_wait_due(&self.fenced_waits.lock().unwrap(), gpu_fence_timeout());
+            let due = match (told_due, fenced_due) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             self.engine.wait_activity(epoch, due.map(|due| due.saturating_duration_since(std::time::Instant::now())));
         }
     }
@@ -869,6 +901,8 @@ impl Service {
         let warm_models = pool.warm_gpu_constructions();
         let ready = self.queue.lock().unwrap().order(source_ready, &warm_models, model);
         let (mut place, held) = (0, self.held.get().is_some_and(|held| held()));
+        let fence_limit = gpu_fence_timeout();
+        let mut fenced_ids = HashSet::new();
         let mut next_gpu = None;
         let mut next_gpu_seen = false;
         // The GPU calls this pass leaves waiting, at the width each takes: a predicted request's load of another model yields to them.
@@ -883,6 +917,33 @@ impl Service {
             let width = widths.get(&record.id).map(|start| start.width);
             if let Some(start) = widths.get(&invocation.root).filter(|_| open(&record)) {
                 pool.choose(record.root_seq(), start.width, start.wait_ms);
+            }
+            if invocation.degree > 0 && gpu_fenced && !(held && root) {
+                let since = *self
+                    .fenced_waits
+                    .lock()
+                    .unwrap()
+                    .entry(record.id.clone())
+                    .or_insert_with(std::time::Instant::now);
+                if since.elapsed() >= fence_limit {
+                    self.fenced_waits.lock().unwrap().remove(&record.id);
+                    self.waits.lock().unwrap().remove(&record.id);
+                    tracing::warn!(
+                        run = %self.engine.caller_id(&record.id),
+                        waited_s = since.elapsed().as_secs(),
+                        "failing queued GPU run after waiting past the GPU fence timeout"
+                    );
+                    self.engine.fail_unstarted(
+                        &record.id,
+                        "gpu_fenced_timeout",
+                        "This run waited too long for an earlier process to release the GPUs. Try running it again, or restart the machine if this repeats.",
+                    )?;
+                    if let Some(calls) = &calls {
+                        calls.ended(&record.id);
+                    }
+                    continue;
+                }
+                fenced_ids.insert(record.id.clone());
             }
             if !(held && root || invocation.degree > 0 && gpu_fenced) && admit()?
                 && self.offer(&pool, &record, width, &mut claims, calls.clone(), admit)? {
@@ -944,6 +1005,7 @@ impl Service {
         }
         // A run that left the queue some other way (canceled, failed) waits no more.
         self.waits.lock().unwrap().retain(|id, _| waiting.contains(id));
+        self.fenced_waits.lock().unwrap().retain(|id, _| fenced_ids.contains(id));
         pool.lookahead(&self.engine, next_gpu.as_ref().map(|(record, plan)| (record, plan)));
         Ok(())
     }
@@ -1023,4 +1085,48 @@ const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// What a waiting reason says without its counts (`52GB to download`, `215MB of 18GB`, `305 of 484 pieces`): its words.
 fn gist(why: &str) -> String {
     why.chars().filter(|c| !c.is_ascii_digit() && *c != '.').collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn parse_gpu_fence_timeout_defaults_floors_and_overrides() {
+        assert_eq!(
+            parse_gpu_fence_timeout(None),
+            Duration::from_secs(DEFAULT_GPU_FENCE_TIMEOUT_S)
+        );
+        assert_eq!(
+            parse_gpu_fence_timeout(Some("0")),
+            Duration::from_secs(DEFAULT_GPU_FENCE_TIMEOUT_S)
+        );
+        assert_eq!(
+            parse_gpu_fence_timeout(Some("invalid")),
+            Duration::from_secs(DEFAULT_GPU_FENCE_TIMEOUT_S)
+        );
+        assert_eq!(
+            parse_gpu_fence_timeout(Some("10")),
+            Duration::from_secs(MIN_GPU_FENCE_TIMEOUT_S)
+        );
+        assert_eq!(
+            parse_gpu_fence_timeout(Some("900")),
+            Duration::from_secs(900)
+        );
+    }
+
+    #[test]
+    fn fence_wait_due_picks_earliest_deadline() {
+        let mut waits = HashMap::new();
+        assert_eq!(fence_wait_due(&waits, Duration::from_secs(600)), None);
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(30);
+        waits.insert("run-b".into(), t1);
+        waits.insert("run-a".into(), t0);
+        assert_eq!(
+            fence_wait_due(&waits, Duration::from_secs(600)),
+            Some(t0 + Duration::from_secs(600))
+        );
+    }
 }

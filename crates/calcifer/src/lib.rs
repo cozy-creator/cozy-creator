@@ -289,14 +289,26 @@ struct Carry {
     /// A larger one's parts in flight side by side, and the most one carries (`Link::write`).
     lanes: usize,
     part: u64,
+    /// Speculative prefetch upload that must not reset a rental's idle clock.
+    background: bool,
 }
 
 /// A run's carry: as fast as its link takes it.
-const RUN: Carry = Carry { batched_each: 64 << 20, lanes: link::UPLOAD_LANES, part: link::PART };
+const RUN: Carry = Carry {
+    batched_each: 64 << 20,
+    lanes: link::UPLOAD_LANES,
+    part: link::PART,
+    background: false,
+};
 /// A guess's carry: a part of 1 MiB at a time, in ranges the machine keeps as they land. What it has handed to its connections when a
 /// run's carry cuts it still goes, and what of that hasn't landed when it goes on is sent again: cut once with four 6 MB parts in
 /// flight, a 24.4 MB picture took 35.4 MB of a 16 Mbit/s uplink (44242484131). A part at a time bounds both by 1 MiB.
-const AHEAD: Carry = Carry { batched_each: 1 << 20, lanes: 1, part: 1 << 20 };
+const AHEAD: Carry = Carry {
+    batched_each: 1 << 20,
+    lanes: 1,
+    part: 1 << 20,
+    background: true,
+};
 
 /// A file a box's guess reads (cl-1123), carried ahead to the machine its render would go to (`Calcifer::carry_ahead`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1496,6 +1508,19 @@ impl Calcifer {
             usd_micros_per_hour: self.machines().and_then(|machines| machines.hourly(&machine)),
             machine,
         })
+    }
+
+    /// Whether run `machine_run_id` (as reported in a machine's `StatusFrame`, possibly with a
+    /// `~<attempt>` suffix) is currently stalled (`no_progress`).
+    pub(crate) fn is_run_stalled(&self, machine_run_id: &str) -> bool {
+        let id = store::calcifer_id(machine_run_id);
+        let Ok(Some(row)) = self.with_run_store(id, |store| store.run(id)) else {
+            return false;
+        };
+        let Ok(run) = self.record(&row) else {
+            return false;
+        };
+        run.stalled.is_some()
     }
 
     /// This computer slept, or went without a turn: it heard nothing meanwhile, which says nothing of what a run did.
@@ -3442,8 +3467,8 @@ impl Calcifer {
 
     /// Local code carried to the machine a box's guess goes to, as a run of it carries it (cl-1104), so a fresh rental installs it too:
     /// what `machine` lacks of it, landed as a guess's files are (`ahead_to`), behind every run's carry (`behind_runs`). `project`: the
-    /// encrypted project whose own code it is, which goes through that project's check as its files do (Paul, 11-18). The bytes moving
-    /// hold its idle clock as any upload's do.
+    /// encrypted project whose own code it is, which goes through that project's check as its files do (Paul, 11-18). Tagged as
+    /// background so speculative carries do not reset a rental's idle clock.
     pub(crate) async fn ship(&self, machine: &str, project: Option<(&str, &Path)>, inputs: &[StagedInput]) -> Result<(), String> {
         let inputs: Vec<&StagedInput> = inputs.iter().collect();
         let inputs = &inputs;
@@ -3648,7 +3673,7 @@ impl Calcifer {
                 many => format!("uploading {} files, {size}", many.len()),
             });
             let (sent, began) = (batched.iter().map(|object| (object.digest, object.length, object.path.clone())).collect(), std::time::Instant::now());
-            let landed = link.write_many(sent).await?;
+            let landed = link.write_many(sent, carry.background).await?;
             tracing::info!(machine, "{} objects ({size}) landed in one request in {} ms", batched.len(), began.elapsed().as_millis());
             if let Some((object, _)) = batched.iter().zip(&landed).find(|(object, held)| !whole(held, object.length)) {
                 return Err(LinkError::Unanswered(format!("{} didn't land whole on {machine}", object.name)));
@@ -3672,13 +3697,24 @@ impl Calcifer {
             };
             *lock(&turn.1) = number;
             let written = link
-                .write(&digest, length, &path, held, (carry.lanes, carry.part), |done, rate| {
-                    let mut reason = format!("uploading {name}, {} of {}", bytes(done as f64), bytes(length as f64));
-                    if let Some(rate) = rate {
-                        reason = format!("{reason} at {}/s", bytes(rate));
-                    }
-                    waiting(reason);
-                })
+                .write(
+                    &digest,
+                    length,
+                    &path,
+                    held,
+                    compute_machine::WriteOptions {
+                        lanes: carry.lanes,
+                        part: carry.part,
+                        background: carry.background,
+                    },
+                    |done, rate| {
+                        let mut reason = format!("uploading {name}, {} of {}", bytes(done as f64), bytes(length as f64));
+                        if let Some(rate) = rate {
+                            reason = format!("{reason} at {}/s", bytes(rate));
+                        }
+                        waiting(reason);
+                    },
+                )
                 .await;
             drop(mine);
             {
