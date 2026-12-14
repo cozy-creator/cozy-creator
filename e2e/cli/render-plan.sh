@@ -48,6 +48,18 @@ with tempfile.TemporaryDirectory(prefix="render-plan-", dir=Path.home()) as tmp:
     cli("new", str(project), "--unencrypted", "--no-open")
     cli("apply", "-f", "-", data={"source": {"takes": [{"file": str(source)}]}, "draft": {"kind": "video"}})
     cli("apply", "-f", "-", data={"first": edit("<source.1>"), "other": edit("<source>"), "blocked": edit("<draft>")})
+    def shot(text):
+        return {"minimax-h3/generate": {
+            "summary": text, "turbo": True, "seed": 73,
+            "beats": [{"duration": 15, "description": "Camera moves left."}],
+        }}
+
+    cli("apply", "-f", "-", data={
+        "shot": shot("Private text with <source.1>."),
+        "next_shot": shot("Different angle on <source>."),
+        "text_only": shot("A hillside."),
+        "combined": edit("<shot>"),
+    })
     before = cli("get", "--all", "--takes", "--full")
     runs = cli("run", "ls")
     plan = cli("plan", "first", "--offline", "--on", "local")
@@ -58,7 +70,29 @@ with tempfile.TemporaryDirectory(prefix="render-plan-", dir=Path.home()) as tmp:
     assert ref["name"] == "source" and ref["take"] == 1 and ref["files"]["image"] == sha, first
     both = cli("plan", "other", "first", "--full", "--offline")
     assert [t["name"] for t in both["targets"]] == ["other", "first"], both
-    assert all(t["request"]["fps"] == 24 for t in both["targets"]), both
+    assert all(t["settings"]["fps"] == 24 and t["settings"]["frames"] == 72 for t in both["targets"]), both
+    assert both["unique_missing_bytes"] == 0
+    assert all(t["estimate"]["cost_usd_micros"] == 0 for t in both["targets"])
+    shots = cli("plan", "shot", "next_shot", "--on", "machine-without-report", "--offline")
+    assert shots["reported"] is None and shots["unique_missing_bytes"] is None, shots
+    assert "Private text" not in json.dumps(shots)
+    assert [t["name"] for t in shots["targets"]] == ["shot", "next_shot"]
+    for target in shots["targets"]:
+        assert target["settings"]["seed"] == 73 and target["seed_policy"] == "fixed", target
+        assert target["estimate"]["size"]["steps"] == 8, target
+        assert target["estimate"]["run_ms"] is None and target["estimate"]["cost_usd_micros"] is None, target
+        assert target["package"]["executor_compatible"] is None
+        components = {c for m in target["models"] if m["need"] == "required" for c in m["components"]}
+        assert "transformer_ref" in components and "transformer" not in components, target
+    assert shots["downloads"] and all(v["targets"] == ["shot", "next_shot"] for v in shots["downloads"].values())
+    one, = cli("plan", "shot", "--full", "--offline")["targets"]
+    assert one["request"]["summary"]["references"][0]["file"] == sha, one
+    without, = cli("plan", "text_only", "--offline")["targets"]
+    components = {c for m in without["models"] if m["need"] == "required" for c in m["components"]}
+    assert "transformer" in components and "transformer_ref" not in components, without
+    upstream, downstream = cli("plan", "shot", "combined", "--offline")["targets"]
+    assert downstream["inputs"][0]["selection"] == "pending_target", downstream
+    assert downstream["inputs"][0]["take"] is None and downstream["inputs"][0]["files"] is None
     blocked = cli("plan", "blocked", "--offline", status=1)
     assert blocked["targets"][0]["blockers"], blocked
     assert cli("get", "--all", "--takes", "--full") == before

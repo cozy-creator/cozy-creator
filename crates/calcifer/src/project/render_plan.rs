@@ -348,15 +348,39 @@ fn local(asking: &Asking, folder: &Folder, i: usize, out: &mut Target, full: boo
     if let Some(why) = doc.missing_inputs(i, &[], lock) {
         out.blockers.push(why);
     }
-    if doc.tool(i) == Some(Tool::Cut) && out.inputs.iter().all(|input| input.selection != "pending_target") {
-        out.reuse_take = stand[i]
-            .inputs
-            .as_deref()
-            .and_then(|inputs| super::shown_cut(folder, lock, &doc.assets[i], &stand[i], inputs))
-            .map(|v| v.number);
-    }
     let fields = doc.inputs_of(i);
     out.settings = compact(&fields);
+    if doc.tool(i) == Some(Tool::Cut) {
+        let canvas = super::Canvas::of(&fields, &mut out.warnings);
+        out.settings.insert("fps".into(), Value::from(canvas.fps));
+        if out.inputs.iter().all(|input| input.selection != "pending_target") && out.blockers.is_empty() {
+            let current = &stand[i];
+            out.reuse_take = current
+                .inputs
+                .as_deref()
+                .and_then(|inputs| super::shown_cut(folder, lock, &doc.assets[i], current, inputs))
+                .map(|v| v.number);
+            let (mut pieces, skipped) = super::tools::pieces(&fields, &current.reads, folder, lock);
+            out.warnings.extend(super::tools::past_end(&mut pieces, canvas.fps));
+            if pieces.is_empty() {
+                out.blockers
+                    .push("The timeline has no usable clips. Add a clip with a take before rendering.".into());
+            } else if skipped.is_empty() {
+                if let Some(cut) = super::tools::measure(&pieces, canvas.fps) {
+                    out.settings.insert("frames".into(), Value::from(cut.frames));
+                }
+                if let Some(file) = lock
+                    .files
+                    .get(&pieces[0].digest)
+                    .filter(|file| file.width > 0 && file.height > 0)
+                {
+                    let (width, height) = canvas.edit_size((file.width, file.height));
+                    out.settings.insert("width".into(), Value::from(width));
+                    out.settings.insert("height".into(), Value::from(height));
+                }
+            }
+        }
+    }
     out.request = full.then_some(Value::Object(fields));
     out.estimate.cost_usd_micros = Some(0);
     out.estimate.cost_basis = Some("local_composition".into());
@@ -493,6 +517,12 @@ fn preview(
         out.warnings
             .push(format!("The rule for {field} could not be evaluated. {why}"));
     }
+    if plan.cost.sized() {
+        out.estimate.size = Some(plan.cost.size.values.clone());
+    }
+    for (field, why) in &plan.cost.size_unanswered {
+        out.warnings.push(format!("The package could not estimate {field}. {why}"));
+    }
     let picked = models(&renderer, &asset.made, &plan.wants, out)?;
     if let Some(frame) = frame {
         if let Some(broken) = &frame.broken {
@@ -584,6 +614,7 @@ fn estimate(out: &mut Target, renderer: &Renderer, card: &Card, frame: &StatusFr
     };
     let prediction = cost.on(&renderer.target(), &machine, &references);
     let result = &mut out.estimate;
+    result.peak_ram_bytes = prediction.peak_host_bytes.map(|bytes| bytes.ceil() as u64);
     if prediction.basis != api::machine::Basis::None {
         result.run_ms = prediction.ms.map(|ms| ms.round() as u64);
         result.basis = prediction.basis;
@@ -676,7 +707,7 @@ mod tests {
                         ("tool".into(), json!(tool)),
                         ("summary".into(), json!("Walk with <hero.1>")),
                         ("beats".into(), json!([{"duration": 5,"description":"The camera moves."}])),
-                        ("steps".into(), json!(8)),
+                        ("turbo".into(), json!(true)),
                         ("seed".into(), json!(7)),
                     ],
                     ..Default::default()
@@ -702,7 +733,7 @@ mod tests {
         assert_eq!(target.inputs[0].files.as_ref().unwrap()["image"], sha);
         assert_eq!(target.request, asking.request("shot", &package, "generate"));
         assert_eq!(target.seed_policy.as_deref(), Some("fixed"));
-        assert_eq!(target.settings["steps"], 8);
+        assert_eq!(target.estimate.size.as_ref().unwrap()["steps"], 8.0);
         let required: Vec<_> = target
             .models
             .iter()

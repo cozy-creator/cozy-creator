@@ -93,6 +93,9 @@ pub struct Download {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Estimate {
+    /// Size variables computed by the package's own estimate expressions, before a worker has run.
+    pub size: Option<BTreeMap<String, f64>>,
+    pub peak_ram_bytes: Option<u64>,
     pub run_ms: Option<u64>,
     pub basis: crate::machine::Basis,
     pub peak_vram_bytes: Option<u64>,
