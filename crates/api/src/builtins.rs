@@ -714,6 +714,9 @@ mod tests {
 
         check_default("p-h3-image", "generate", serde_json::Value::Null);
         check_default("p-h3-image", "upscale", serde_json::json!(8));
+
+        // Fibo 2.0 keeps default 1 MP on canvas until visually verified on GPU in Phase 3 (#4468).
+        check_default("fibo-2", "image", serde_json::json!(1));
     }
 
     #[test]

@@ -25,12 +25,13 @@ use std::time::Instant;
 
 use fibo_2::{
     BriaFibo2ImageProcessor, FIBO2_DEFAULT_NEGATIVE_PROMPT, FIBO2_DEV_DEFAULT_GUIDANCE,
-    FIBO2_DEV_DEFAULT_STEPS, FIBO2_MAX_EDIT_PICTURES, FIBO2_MTMD_MEDIA_MARKER, FIBO2_PIXEL_STRIDE,
+    FIBO2_DEV_DEFAULT_STEPS, FIBO2_HIRES_TRIGGER_PIXELS, FIBO2_MAX_EDIT_PICTURES,
+    FIBO2_MAX_MEGAPIXELS, FIBO2_MIN_MEGAPIXELS, FIBO2_MTMD_MEDIA_MARKER, FIBO2_PIXEL_STRIDE,
     FIBO2_T2I_NEGATIVE_PROMPT, FIBO2_TEXT_IMAGES_MAX_NOISE_LEVEL, FIBO2_TEXT_LAYER_DIM,
     FIBO2_TURBO_DEFAULT_GUIDANCE, FIBO2_TURBO_DEFAULT_STEPS, FIBO2_UPSAMPLER_IMAGE_SIZE,
     Fibo2DenoiseConditioning, Fibo2GenerateParams, Fibo2Pipeline, Fibo2TextBundles,
-    draw_text_image, extract_text_render_strings, format_prompt_references, prepare_edit_prompt,
-    prepare_t2i_prompt,
+    draw_text_image, extract_text_render_strings, fibo2_hires_base_size, format_prompt_references,
+    prepare_edit_prompt, prepare_t2i_prompt,
 };
 use serde_json::Value;
 use strassen::adapter::QuantPolicy;
@@ -114,13 +115,15 @@ impl Default for Fibo2RequestExtras {
 }
 
 /// Preserve `references[0]`'s aspect ratio at `megapixels` (default `1.0` MP, clamped to Fibo 2.0's
-/// `0.25..=1.0` MP range) on Fibo 2.0's 16-pixel grid (`packages/fibo-2/fibo_2/__init__.py:139`).
+/// `0.25..=4.0` MP range) on Fibo 2.0's 16-pixel grid.
 pub fn resolve_fibo2_edit_dimensions(
     ref0_w: u32,
     ref0_h: u32,
     megapixels: Option<f64>,
 ) -> (u32, u32) {
-    let mp = megapixels.unwrap_or(1.0).clamp(0.25, 1.0);
+    let mp = megapixels
+        .unwrap_or(1.0)
+        .clamp(FIBO2_MIN_MEGAPIXELS, FIBO2_MAX_MEGAPIXELS);
     let area = (mp * 1_048_576.0).round() as u32;
     let aspect = f64::from(ref0_w.max(1)) / f64::from(ref0_h.max(1));
     BriaFibo2ImageProcessor::default().get_image_size(aspect, area)
@@ -555,8 +558,9 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
     }
 
     // 3. Preserve `edit_images[0]` aspect ratio at requested/default megapixels (1.0 MP) when
-    //    editing without explicit `aspect_ratio`/`width`/`height` (`packages/fibo-2/__init__.py:139`),
-    //    then preprocess edit images into VAE crops + 768px Qwen3-VL copies.
+    //    editing without explicit `aspect_ratio`/`width`/`height`, then preprocess edit images into
+    //    VAE crops + 768px Qwen3-VL copies. When routing >1.25 MiP targets through two-stage hires,
+    //    keep edit reference crops at Pass-1 1 MP so Pass-2 context latents stay <= ~20.5K tokens.
     let (effective_w, effective_h) = if !edit_images.is_empty() && !extras.explicit_dimensions {
         resolve_fibo2_edit_dimensions(
             edit_images[0].width as u32,
@@ -566,11 +570,17 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
     } else {
         (params.width, params.height)
     };
+    let use_hires = u64::from(effective_w) * u64::from(effective_h) > FIBO2_HIRES_TRIGGER_PIXELS;
+    let (pass1_w, pass1_h) = if use_hires {
+        fibo2_hires_base_size(effective_w, effective_h)
+    } else {
+        (effective_w, effective_h)
+    };
     let processor = BriaFibo2ImageProcessor::default();
     let (vae_crops, te_edit_images) = processor.preprocess(
         &edit_images,
-        Some(effective_w),
-        Some(effective_h),
+        Some(pass1_w),
+        Some(pass1_h),
         mask_image.as_ref(),
     )?;
 
@@ -679,15 +689,15 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
         context_latents,
     };
 
-    let rows = (effective_h / FIBO2_PIXEL_STRIDE) as usize;
-    let cols = (effective_w / FIBO2_PIXEL_STRIDE) as usize;
+    let pass1_rows = (pass1_h / FIBO2_PIXEL_STRIDE) as usize;
+    let pass1_cols = (pass1_w / FIBO2_PIXEL_STRIDE) as usize;
     let patch_c = pipeline.transformer().config.patch_channels();
     let num_images = params.num_images.max(1);
     let mut images = Vec::with_capacity(num_images as usize);
 
     for img_idx in 0..num_images {
         let img_seed = params.seed.wrapping_add(u64::from(img_idx));
-        let init_noise = deterministic_gaussian_f32(img_seed, rows * cols * patch_c);
+        let init_noise = deterministic_gaussian_f32(img_seed, pass1_rows * pass1_cols * patch_c);
         let gen_params = Fibo2GenerateParams {
             width: effective_w,
             height: effective_h,
@@ -697,36 +707,76 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
             text_images_max_noise_level: FIBO2_TEXT_IMAGES_MAX_NOISE_LEVEL,
         };
         let mut last_step = Instant::now();
-        if !cancel_flag.load(Ordering::Relaxed) {
-            let _ = send_progress_frame(
-                writer,
-                request_id,
-                "denoising",
-                0,
-                params.steps.max(1) as u64,
-                0.0,
-                0,
-            );
-        }
-        let out = pipeline.generate_png(
-            &gen_params,
-            &cond,
-            init_noise,
-            |step, total| {
-                let step_ms = last_step.elapsed().as_secs_f64() * 1000.0;
-                last_step = Instant::now();
+        let out = if use_hires {
+            pipeline.generate_hires_png(
+                &gen_params,
+                params.turbo,
+                Some((pass1_w, pass1_h)),
+                &cond,
+                init_noise,
+                |stage, step, total| {
+                    if total == 0 {
+                        let _ = send_stage_frame(writer, request_id, stage);
+                        last_step = Instant::now();
+                    } else if step == 0 {
+                        let _ = send_progress_frame(
+                            writer,
+                            request_id,
+                            stage,
+                            0,
+                            total as u64,
+                            0.0,
+                            0,
+                        );
+                        last_step = Instant::now();
+                    } else {
+                        let step_ms = last_step.elapsed().as_secs_f64() * 1000.0;
+                        last_step = Instant::now();
+                        let _ = send_progress_frame(
+                            writer,
+                            request_id,
+                            stage,
+                            step as u64,
+                            total as u64,
+                            step_ms,
+                            1,
+                        );
+                    }
+                },
+                || cancel_flag.load(Ordering::Relaxed),
+            )?
+        } else {
+            if !cancel_flag.load(Ordering::Relaxed) {
                 let _ = send_progress_frame(
                     writer,
                     request_id,
                     "denoising",
-                    step as u64,
-                    total as u64,
-                    step_ms,
-                    1,
+                    0,
+                    params.steps.max(1) as u64,
+                    0.0,
+                    0,
                 );
-            },
-            || cancel_flag.load(Ordering::Relaxed),
-        )?;
+            }
+            pipeline.generate_png(
+                &gen_params,
+                &cond,
+                init_noise,
+                |step, total| {
+                    let step_ms = last_step.elapsed().as_secs_f64() * 1000.0;
+                    last_step = Instant::now();
+                    let _ = send_progress_frame(
+                        writer,
+                        request_id,
+                        "denoising",
+                        step as u64,
+                        total as u64,
+                        step_ms,
+                        1,
+                    );
+                },
+                || cancel_flag.load(Ordering::Relaxed),
+            )?
+        };
         if out.cancelled {
             return Ok((images, true, 0));
         }
@@ -758,8 +808,9 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
 
     tracing::info!(
         request_id,
-        width = params.width,
-        height = params.height,
+        width = effective_w,
+        height = effective_h,
+        hires = use_hires,
         steps = params.steps,
         guidance = params.guidance_scale,
         refs = edit_images.len(),
@@ -1501,5 +1552,30 @@ mod tests {
         )
         .unwrap();
         assert!(explicit.explicit_dimensions);
+
+        // 3. Hires 2 MP / 4 MP canvas resolution clamps cleanly to 0.25..=4.0 MP.
+        let (w_2mp, h_2mp) = resolve_fibo2_edit_dimensions(1024, 1024, Some(2.0));
+        assert_eq!((w_2mp, h_2mp), (1456, 1456));
+        assert!(u64::from(w_2mp) * u64::from(h_2mp) > FIBO2_HIRES_TRIGGER_PIXELS);
+
+        let (w_4mp, h_4mp) = resolve_fibo2_edit_dimensions(1024, 1024, Some(4.0));
+        assert_eq!((w_4mp, h_4mp), (2048, 2048));
+        assert!(u64::from(w_4mp) * u64::from(h_4mp) > FIBO2_HIRES_TRIGGER_PIXELS);
+
+        // Above 4.0 MP clamps to 4.0 MP; below 0.25 MP clamps to 0.25 MP.
+        assert_eq!(
+            resolve_fibo2_edit_dimensions(1024, 1024, Some(8.0)),
+            (2048, 2048)
+        );
+        assert_eq!(
+            resolve_fibo2_edit_dimensions(1024, 1024, Some(0.1)),
+            (512, 512)
+        );
+
+        let (w_4mp_wide, h_4mp_wide) = resolve_fibo2_edit_dimensions(1920, 1080, Some(4.0));
+        assert!(w_4mp_wide > h_4mp_wide);
+        assert!(w_4mp_wide.is_multiple_of(FIBO2_PIXEL_STRIDE));
+        assert!(h_4mp_wide.is_multiple_of(FIBO2_PIXEL_STRIDE));
+        assert!(u64::from(w_4mp_wide) * u64::from(h_4mp_wide) > 3_700_000);
     }
 }

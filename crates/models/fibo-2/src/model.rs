@@ -19,6 +19,7 @@ use strassen::v1::nn::{
 use strassen::v1::tensor::{DType, Tensor};
 use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
 use strassen::{Error, Result};
+use strassen_components::hires::ntk_by_parts_scaled_omega;
 use strassen_components::rope::persist_tensor;
 use strassen_components::schedule::{
     SinusoidalTimestepConfig, TrigPrecision, sinusoidal_timestep_embedding_f32,
@@ -97,6 +98,180 @@ pub fn fibo2_joint_rope_positions(
     positions
 }
 
+/// NTK-by-parts low-frequency ramp lower bound (`alpha`) for Fibo 2.0 2D spatial RoPE scaling.
+pub const FIBO2_ROPE_NTK_ALPHA: f64 = 1.0;
+
+/// NTK-by-parts high-frequency ramp upper bound (`beta`) for Fibo 2.0 2D spatial RoPE scaling.
+pub const FIBO2_ROPE_NTK_BETA: f64 = 4.0;
+
+fn build_fibo2_rope_table_scaled(
+    ctx: &StepCtx,
+    cfg: &Fibo2Config,
+    num_gist_tokens: usize,
+    img_rows: usize,
+    img_cols: usize,
+    context_grids: &[(usize, usize)],
+    base_grid: Option<(usize, usize)>,
+) -> Result<RopeTable> {
+    for (ax, &d) in cfg.axes_dims.iter().enumerate() {
+        if d == 0 || !d.is_multiple_of(2) {
+            return Err(Error::Config(format!(
+                "build_fibo2_rope_scaled axis {ax} dim {d} must be even and positive"
+            )));
+        }
+    }
+
+    let (s_h, s_w, base_h, base_w) = match base_grid {
+        Some((br, bc)) => {
+            let sh = if br > 0 && img_rows > br {
+                (img_rows as f64) / (br as f64)
+            } else {
+                1.0
+            };
+            let sw = if bc > 0 && img_cols > bc {
+                (img_cols as f64) / (bc as f64)
+            } else {
+                1.0
+            };
+            (sh, sw, br as f64, bc as f64)
+        }
+        None => (1.0, 1.0, img_rows as f64, img_cols as f64),
+    };
+
+    let rotary_dim: usize = cfg.axes_dims.iter().sum();
+    let half = rotary_dim / 2;
+
+    // Axis 0 (`t` / plane): 100% unscaled native frequencies.
+    let d_t = cfg.axes_dims[0];
+    let freq_t: Vec<f64> = (0..d_t / 2)
+        .map(|i| 1.0 / cfg.rope_theta.powf((2 * i) as f64 / (d_t as f64)))
+        .collect();
+
+    // Axis 1 (`h` / row): NTK-by-parts scaled angular frequencies when `s_h > 1.0`.
+    let d_h = cfg.axes_dims[1];
+    let freq_h: Vec<f64> = (0..d_h / 2)
+        .map(|i| {
+            let omega = 1.0 / cfg.rope_theta.powf((2 * i) as f64 / (d_h as f64));
+            ntk_by_parts_scaled_omega(
+                omega,
+                s_h,
+                base_h,
+                FIBO2_ROPE_NTK_ALPHA,
+                FIBO2_ROPE_NTK_BETA,
+            )
+        })
+        .collect();
+
+    // Axis 2 (`w` / col): NTK-by-parts scaled angular frequencies when `s_w > 1.0`.
+    let d_w = cfg.axes_dims[2];
+    let freq_w: Vec<f64> = (0..d_w / 2)
+        .map(|i| {
+            let omega = 1.0 / cfg.rope_theta.powf((2 * i) as f64 / (d_w as f64));
+            ntk_by_parts_scaled_omega(
+                omega,
+                s_w,
+                base_w,
+                FIBO2_ROPE_NTK_ALPHA,
+                FIBO2_ROPE_NTK_BETA,
+            )
+        })
+        .collect();
+
+    let ref_tokens: usize = context_grids.iter().map(|&(r, c)| r * c).sum();
+    let seq_len = num_gist_tokens + img_rows * img_cols + ref_tokens;
+    let mut cos_vals = Vec::with_capacity(seq_len * half);
+    let mut sin_vals = Vec::with_capacity(seq_len * half);
+
+    let mut push_token = |pt: f64, ph: f64, pw: f64| {
+        for &f in &freq_t {
+            let angle = pt * f;
+            cos_vals.push(angle.cos() as f32);
+            sin_vals.push(angle.sin() as f32);
+        }
+        for &f in &freq_h {
+            let angle = ph * f;
+            cos_vals.push(angle.cos() as f32);
+            sin_vals.push(angle.sin() as f32);
+        }
+        for &f in &freq_w {
+            let angle = pw * f;
+            cos_vals.push(angle.cos() as f32);
+            sin_vals.push(angle.sin() as f32);
+        }
+    };
+
+    // 1. Gist tokens (joint RoPE only): `(1..=num_gist, 0, 0)`.
+    for g in 0..num_gist_tokens {
+        push_token((g + 1) as f64, 0.0, 0.0);
+    }
+
+    // 2. Target image tokens: `(max_num_gist + 1, row, col)`.
+    let img_plane = (cfg.max_num_gist_tokens + 1) as f64;
+    for r in 0..img_rows {
+        for c in 0..img_cols {
+            push_token(img_plane, r as f64, c as f64);
+        }
+    }
+
+    // 3. Context image tokens: `(max_num_gist + 2 + k, row * s_h, col * s_w)`.
+    //    In Pass-2 hires edit mode, context latents stay at 1 MP `(base_rows, base_cols)` while
+    //    their spatial coordinates scale by `(s_h, s_w)` so low-frequency global alignment matches
+    //    the 2–4 MP target 1:1 while keeping total sequence length <= ~20.5K tokens.
+    for (k, &(rows, cols)) in context_grids.iter().enumerate() {
+        let plane = (cfg.max_num_gist_tokens + 2 + k) as f64;
+        for r in 0..rows {
+            let pr = (r as f64) * s_h;
+            for c in 0..cols {
+                push_token(plane, pr, (c as f64) * s_w);
+            }
+        }
+    }
+
+    let cos = ctx.from_host_f32(&cos_vals, [seq_len, half])?;
+    let sin = ctx.from_host_f32(&sin_vals, [seq_len, half])?;
+    RopeTable::from_cos_sin(cos, sin, rotary_dim, RopeLayout::Interleaved)
+}
+
+/// Build a 3D Interleaved [`RopeTable`] for `noise_refiner` (`[image, context...]`) with optional
+/// NTK-by-parts spatial frequency scaling (`alpha = 1.0, beta = 4.0`) relative to `base_grid`.
+///
+/// Plane axis `t` (`axes_dims[0] = 32`) remains 100% unscaled; spatial axes `h` and `w`
+/// (`axes_dims[1] = 48`, `axes_dims[2] = 48`) smoothly interpolate low frequencies while
+/// preserving high-frequency local bands. When `base_grid` is `None` or unit-scale, produces a
+/// bit-for-bit match with [`build_fibo2_image_rope`].
+pub fn build_fibo2_image_rope_scaled(
+    ctx: &StepCtx,
+    cfg: &Fibo2Config,
+    img_rows: usize,
+    img_cols: usize,
+    context_grids: &[(usize, usize)],
+    base_grid: Option<(usize, usize)>,
+) -> Result<RopeTable> {
+    build_fibo2_rope_table_scaled(ctx, cfg, 0, img_rows, img_cols, context_grids, base_grid)
+}
+
+/// Build a 3D Interleaved [`RopeTable`] for main blocks (`[gist, image, context...]`) with
+/// optional NTK-by-parts spatial frequency scaling relative to `base_grid`.
+pub fn build_fibo2_joint_rope_scaled(
+    ctx: &StepCtx,
+    cfg: &Fibo2Config,
+    num_gist_tokens: usize,
+    img_rows: usize,
+    img_cols: usize,
+    context_grids: &[(usize, usize)],
+    base_grid: Option<(usize, usize)>,
+) -> Result<RopeTable> {
+    build_fibo2_rope_table_scaled(
+        ctx,
+        cfg,
+        num_gist_tokens,
+        img_rows,
+        img_cols,
+        context_grids,
+        base_grid,
+    )
+}
+
 /// Build a 3D Interleaved [`RopeTable`] for `noise_refiner` (`[image, context...]`).
 pub fn build_fibo2_image_rope(
     ctx: &StepCtx,
@@ -105,8 +280,7 @@ pub fn build_fibo2_image_rope(
     img_cols: usize,
     context_grids: &[(usize, usize)],
 ) -> Result<RopeTable> {
-    let pos = fibo2_image_rope_positions(cfg.max_num_gist_tokens, img_rows, img_cols, context_grids);
-    RopeTable::from_nd_axes(ctx, &pos, &cfg.axes_dims, cfg.rope_theta, RopeLayout::Interleaved)
+    build_fibo2_image_rope_scaled(ctx, cfg, img_rows, img_cols, context_grids, None)
 }
 
 /// Build a 3D Interleaved [`RopeTable`] for main blocks (`[gist, image, context...]`).
@@ -118,14 +292,15 @@ pub fn build_fibo2_joint_rope(
     img_cols: usize,
     context_grids: &[(usize, usize)],
 ) -> Result<RopeTable> {
-    let pos = fibo2_joint_rope_positions(
+    build_fibo2_joint_rope_scaled(
+        ctx,
+        cfg,
         num_gist_tokens,
-        cfg.max_num_gist_tokens,
         img_rows,
         img_cols,
         context_grids,
-    );
-    RopeTable::from_nd_axes(ctx, &pos, &cfg.axes_dims, cfg.rope_theta, RopeLayout::Interleaved)
+        None,
+    )
 }
 
 /// Patchify `[B, C, H, W]` into `[B, (H/p)*(W/p), C*p*p]` with features in `(c, dy, dx)` order.

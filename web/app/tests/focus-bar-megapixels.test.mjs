@@ -118,6 +118,7 @@ test("discrete MP models resolve in natural numeric order with active default", 
     ["anima.json", "image", ["1", "2.25"], ["1 MP", "2.25 MP"], 1, false],
     ["krea-2.json", "image", [1, 2, 4], ["1", "2", "4"], 2, true],
     ["moss-image.json", "image", [1, 2], ["1", "2"], 1, true],
+    ["fibo-2.json", "image", [1, 2, 4], ["1", "2", "4"], 0, true],
     ["qwen-image-2.json", "upscale", [2, 4], ["2", "4"], 1, true],
   ]
 

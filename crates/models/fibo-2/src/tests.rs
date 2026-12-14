@@ -1097,3 +1097,347 @@ fn fibo2_prepared_qkv_swiglu_batched_adaln_and_split_slices_match_reference_and_
     pipe.set_attn_policy(fast_pol.clone());
     assert_eq!(pipe.attn_policy(), &fast_pol);
 }
+
+#[test]
+fn fibo2_resolution_mu_continuity_and_4mp_log_snr_scaling() {
+    use strassen_components::schedule::linear_seq_shift;
+
+    use crate::config::{
+        FIBO2_HIRES_TRIGGER_PIXELS, FIBO2_MAX_MEGAPIXELS, FIBO2_NATIVE_MAX_MEGAPIXELS,
+        FIBO2_SCHEDULER_BASE_IMAGE_SEQ_LEN, FIBO2_SCHEDULER_BASE_SHIFT,
+        FIBO2_SCHEDULER_MAX_IMAGE_SEQ_LEN, FIBO2_SCHEDULER_MAX_SHIFT, fibo2_resolution_mu,
+    };
+
+    assert_eq!(FIBO2_NATIVE_MAX_MEGAPIXELS, 1.0);
+    assert_eq!(FIBO2_MAX_MEGAPIXELS, 4.0);
+    assert_eq!(FIBO2_HIRES_TRIGGER_PIXELS, 1_310_720);
+
+    // Zero regression on <= 1 MP (seq <= 4096): exact match with linear_seq_shift.
+    for seq in [256usize, 1024, 2048, 4096] {
+        let expected = linear_seq_shift(
+            seq,
+            FIBO2_SCHEDULER_BASE_IMAGE_SEQ_LEN,
+            FIBO2_SCHEDULER_MAX_IMAGE_SEQ_LEN,
+            FIBO2_SCHEDULER_BASE_SHIFT,
+            FIBO2_SCHEDULER_MAX_SHIFT,
+        );
+        assert_eq!(
+            fibo2_resolution_mu(seq),
+            expected,
+            "seq={seq} must preserve exact linear shift"
+        );
+    }
+
+    // Continuous at the 4096 seam.
+    let mu_4096 = fibo2_resolution_mu(4096);
+    let mu_4097 = fibo2_resolution_mu(4097);
+    assert!((mu_4096 - 1.15).abs() < 1e-12);
+    assert!(mu_4097 > mu_4096 && (mu_4097 - mu_4096) < 1e-3);
+
+    // Esser log-SNR scaling above 1 MP: 2 MP (8100) ~= 1.491, 4 MP (16384) ~= 1.843.
+    let mu_2mp = fibo2_resolution_mu(8100);
+    assert!(
+        (mu_2mp - 1.490915).abs() < 1e-3,
+        "2 MP mu expected ~1.491, got {mu_2mp}"
+    );
+    let mu_4mp = fibo2_resolution_mu(16384);
+    let expected_4mp = 1.15 + 0.5 * (16384.0_f64 / 4096.0).ln();
+    assert!(
+        (mu_4mp - expected_4mp).abs() < 1e-12,
+        "4 MP mu expected {expected_4mp}, got {mu_4mp}"
+    );
+    assert!(
+        (mu_4mp - 1.843147).abs() < 1e-3 && mu_4mp < 2.0,
+        "4 MP mu must stay bounded at ~1.843 (not linear 3.23), got {mu_4mp}"
+    );
+
+    // Strictly monotonic across resolutions and produces valid descending sigmas at 4 MP.
+    assert!(fibo2_resolution_mu(256) < fibo2_resolution_mu(1024));
+    assert!(fibo2_resolution_mu(1024) < mu_4096);
+    assert!(mu_4096 < mu_2mp);
+    assert!(mu_2mp < mu_4mp);
+
+    let sigmas_4mp = fibo2_sigmas(50, 16384);
+    assert_eq!(sigmas_4mp.len(), 50);
+    assert!((sigmas_4mp[0] - 1.0).abs() < 1e-12);
+    assert!(sigmas_4mp.iter().all(|&s| s.is_finite() && s > 0.0 && s <= 1.0));
+    assert!(sigmas_4mp.windows(2).all(|w| w[0] > w[1]));
+}
+
+#[test]
+fn fibo2_scaled_rope_unit_parity_2x_ntk_band_separation_and_context_alignment() {
+    use crate::model::{
+        build_fibo2_image_rope, build_fibo2_image_rope_scaled, build_fibo2_joint_rope,
+        build_fibo2_joint_rope_scaled,
+    };
+
+    let engine = Engine::cpu(SmArch::Sm89);
+    let ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024).unwrap();
+    let cfg = Fibo2Config::dev();
+    let half_t = cfg.axes_dims[0] / 2; // 16
+    let half_h = cfg.axes_dims[1] / 2; // 24
+    let half_w = cfg.axes_dims[2] / 2; // 24
+    let half_total = half_t + half_h + half_w; // 64
+
+    // 1. Unit-scale parity: `base_grid = None` and `base_grid = Some((rows, cols))` match
+    //    unscaled `build_fibo2_{image,joint}_rope` bit-for-bit.
+    ctx.begin_step();
+    let ref_img = build_fibo2_image_rope(&ctx, &cfg, 4, 4, &[(2, 2)]).unwrap();
+    let none_img = build_fibo2_image_rope_scaled(&ctx, &cfg, 4, 4, &[(2, 2)], None).unwrap();
+    let unit_img =
+        build_fibo2_image_rope_scaled(&ctx, &cfg, 4, 4, &[(2, 2)], Some((4, 4))).unwrap();
+    assert_eq!(
+        ctx.to_host_f32(ref_img.cos()).unwrap(),
+        ctx.to_host_f32(none_img.cos()).unwrap()
+    );
+    assert_eq!(
+        ctx.to_host_f32(ref_img.sin()).unwrap(),
+        ctx.to_host_f32(none_img.sin()).unwrap()
+    );
+    assert_eq!(
+        ctx.to_host_f32(ref_img.cos()).unwrap(),
+        ctx.to_host_f32(unit_img.cos()).unwrap()
+    );
+    assert_eq!(
+        ctx.to_host_f32(ref_img.sin()).unwrap(),
+        ctx.to_host_f32(unit_img.sin()).unwrap()
+    );
+
+    let ref_joint = build_fibo2_joint_rope(&ctx, &cfg, 8, 4, 4, &[(2, 2)]).unwrap();
+    let unit_joint =
+        build_fibo2_joint_rope_scaled(&ctx, &cfg, 8, 4, 4, &[(2, 2)], Some((4, 4))).unwrap();
+    assert_eq!(
+        ctx.to_host_f32(ref_joint.cos()).unwrap(),
+        ctx.to_host_f32(unit_joint.cos()).unwrap()
+    );
+    assert_eq!(
+        ctx.to_host_f32(ref_joint.sin()).unwrap(),
+        ctx.to_host_f32(unit_joint.sin()).unwrap()
+    );
+
+    // 2. 2x NTK-by-parts band separation on canonical 4 MP (128x128) vs 1 MP base (64x64) with
+    //    1 MP edit context (64x64) -> seq len 16384 + 4096 = 20480 (<= 20.5K!).
+    ctx.begin_step();
+    let scaled_4mp =
+        build_fibo2_image_rope_scaled(&ctx, &cfg, 128, 128, &[(64, 64)], Some((64, 64))).unwrap();
+    assert_eq!(scaled_4mp.seq_len(), 128 * 128 + 64 * 64);
+    let native_1mp = build_fibo2_image_rope(&ctx, &cfg, 64, 64, &[]).unwrap();
+    let native_4mp = build_fibo2_image_rope(&ctx, &cfg, 128, 128, &[(64, 64)]).unwrap();
+
+    let s_cos = ctx.to_host_f32(scaled_4mp.cos()).unwrap();
+    let s_sin = ctx.to_host_f32(scaled_4mp.sin()).unwrap();
+    let n1_cos = ctx.to_host_f32(native_1mp.cos()).unwrap();
+    let n1_sin = ctx.to_host_f32(native_1mp.sin()).unwrap();
+    let n4_cos = ctx.to_host_f32(native_4mp.cos()).unwrap();
+    let n4_sin = ctx.to_host_f32(native_4mp.sin()).unwrap();
+
+    let (r_base, c_base) = (17usize, 29usize);
+    let target_hi_tok = (2 * r_base) * 128 + (2 * c_base);
+    let native_1mp_tok = r_base * 64 + c_base;
+    let ctx_tok = 128 * 128 + r_base * 64 + c_base;
+
+    // 2a. Plane axis `t` (channels 0..16) is 100% unscaled for target AND context tokens.
+    for ch in 0..half_t {
+        assert_eq!(
+            s_cos[target_hi_tok * half_total + ch],
+            n4_cos[target_hi_tok * half_total + ch],
+            "target plane cos ch={ch} must be unscaled"
+        );
+        assert_eq!(
+            s_sin[target_hi_tok * half_total + ch],
+            n4_sin[target_hi_tok * half_total + ch],
+            "target plane sin ch={ch} must be unscaled"
+        );
+        assert_eq!(
+            s_cos[ctx_tok * half_total + ch],
+            n4_cos[ctx_tok * half_total + ch],
+            "context plane cos ch={ch} must be unscaled"
+        );
+    }
+
+    // 2b. Highest-frequency spatial bands (`h` ch=0, `w` ch=0) preserve native omega (gamma = 1.0).
+    let hi_h_ch = half_t;
+    let hi_w_ch = half_t + half_h;
+    assert!(
+        (s_cos[target_hi_tok * half_total + hi_h_ch] - n4_cos[target_hi_tok * half_total + hi_h_ch])
+            .abs()
+            < 1e-6,
+        "high-freq h band must stay native"
+    );
+    assert!(
+        (s_cos[target_hi_tok * half_total + hi_w_ch] - n4_cos[target_hi_tok * half_total + hi_w_ch])
+            .abs()
+            < 1e-6,
+        "high-freq w band must stay native"
+    );
+
+    // 2c. Lowest-frequency spatial bands (`h` ch=23, `w` ch=23) use omega / 2.0 (gamma = 0.0),
+    //     so target `(2*r, 2*c)` matches 1 MP `(r, c)` AND context `(r, c)` (scaled by 2x) 1:1!
+    let lo_h_ch = half_t + half_h - 1;
+    let lo_w_ch = half_t + half_h + half_w - 1;
+    assert!(
+        (s_cos[target_hi_tok * half_total + lo_h_ch] - n1_cos[native_1mp_tok * half_total + lo_h_ch])
+            .abs()
+            < 1e-6,
+        "low-freq h band at (2r, 2c) must match 1 MP (r, c)"
+    );
+    assert!(
+        (s_sin[target_hi_tok * half_total + lo_w_ch] - n1_sin[native_1mp_tok * half_total + lo_w_ch])
+            .abs()
+            < 1e-6,
+        "low-freq w band at (2r, 2c) must match 1 MP (r, c)"
+    );
+    assert!(
+        (s_cos[ctx_tok * half_total + lo_h_ch] - s_cos[target_hi_tok * half_total + lo_h_ch]).abs()
+            < 1e-6,
+        "1 MP context low-freq h band must align 1:1 with 4 MP target at (2r, 2c)"
+    );
+    assert!(
+        (s_sin[ctx_tok * half_total + lo_w_ch] - s_sin[target_hi_tok * half_total + lo_w_ch]).abs()
+            < 1e-6,
+        "1 MP context low-freq w band must align 1:1 with 4 MP target at (2r, 2c)"
+    );
+}
+
+#[test]
+fn fibo2_hires_pass2_plan_dev_turbo_schedules_and_tiny_cpu_hires_end_to_end() {
+    use strassen_components::vae::autoencoder_kl::{
+        Flux2Vae, VaeConfig, VaeDecoder, VaeEncoder, VaeTileConfig,
+    };
+
+    use crate::config::fibo2_resolution_mu;
+    use crate::pipeline::{fibo2_hires_base_size, fibo2_hires_pass2_plan};
+
+    // 1. Pass-1 1 MP base size preserves aspect ratio.
+    assert_eq!(fibo2_hires_base_size(2048, 2048), (1024, 1024));
+    assert_eq!(fibo2_hires_base_size(1456, 1456), (1024, 1024));
+    let (bw, bh) = fibo2_hires_base_size(2720, 1536);
+    assert!(bw > bh && bw.is_multiple_of(FIBO2_PIXEL_STRIDE) && bh.is_multiple_of(FIBO2_PIXEL_STRIDE));
+
+    // 2. Dev Pass-2 plan at 2 MP (<= 2.5 MP) vs 4 MP (> 2.5 MP).
+    let dev_2mp = fibo2_hires_pass2_plan(1456, 1456, false, 5.0);
+    assert_eq!(dev_2mp.t_start, 0.40);
+    assert_eq!(dev_2mp.refine_steps, 10);
+    assert_eq!(dev_2mp.guidance_scale, 4.5);
+    assert_eq!(dev_2mp.sigmas.len(), 11);
+    assert_eq!(dev_2mp.sigmas[0], 0.40);
+    assert_eq!(dev_2mp.sigmas[10], 0.0);
+    assert!(dev_2mp.sigmas.windows(2).all(|w| w[0] > w[1]));
+    assert_eq!(dev_2mp.hiflow.lambda0, 0.30);
+    assert_eq!(dev_2mp.hiflow.t_end, 0.12);
+    assert_eq!(dev_2mp.hiflow.weights_at(0.40), (0.30, 0.0));
+    let (lam_mid, beta_mid) = dev_2mp.hiflow.weights_at(0.25);
+    assert!(lam_mid > 0.0 && lam_mid < 0.30);
+    assert_eq!(beta_mid, 0.05);
+    assert_eq!(dev_2mp.hiflow.weights_at(0.08), (0.0, 0.0));
+
+    let dev_4mp = fibo2_hires_pass2_plan(2048, 2048, false, 3.0);
+    assert_eq!(dev_4mp.t_start, 0.38);
+    assert_eq!(dev_4mp.refine_steps, 12);
+    assert_eq!(dev_4mp.guidance_scale, 3.0);
+    assert_eq!(dev_4mp.mu, fibo2_resolution_mu(16384));
+    assert_eq!(dev_4mp.sigmas.len(), 13);
+    assert_eq!(dev_4mp.sigmas[0], 0.38);
+    assert_eq!(dev_4mp.sigmas[12], 0.0);
+    assert!(dev_4mp.sigmas.windows(2).all(|w| w[0] > w[1]));
+
+    // 3. Edit Turbo Pass-2 plan at 4 MP: 2 steps, t_start = 0.50, guidance = 1.0, lambda0 = 0.25.
+    let turbo_4mp = fibo2_hires_pass2_plan(2048, 2048, true, 5.0);
+    assert_eq!(turbo_4mp.t_start, 0.50);
+    assert_eq!(turbo_4mp.refine_steps, 2);
+    assert_eq!(turbo_4mp.guidance_scale, 1.0);
+    assert_eq!(turbo_4mp.sigmas.len(), 3);
+    assert_eq!(turbo_4mp.sigmas[0], 0.50);
+    assert_eq!(turbo_4mp.sigmas[2], 0.0);
+    assert!(turbo_4mp.sigmas.windows(2).all(|w| w[0] > w[1]));
+    assert_eq!(turbo_4mp.hiflow.lambda0, 0.25);
+    assert_eq!(turbo_4mp.hiflow.beta_hf, 0.0);
+
+    // 4. Tiny CPU end-to-end `generate_hires_png` (32x32 Pass 1 -> Lanczos-3 -> tiled VAE encode
+    //    -> 64x64 Pass 2 with NTK RoPE + HiFlow-Lite -> tiled VAE decode -> PNG), plus warm LRU
+    //    cache coexistence across Pass 1 and Pass 2!
+    let cfg = tiny_fibo2_config();
+    let engine = Engine::cpu(SmArch::Sm89);
+    let tf_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 83);
+    let transformer = BriaFibo2Transformer2DModel::load(&cfg, &tf_loader).unwrap();
+
+    let vae_cfg = VaeConfig {
+        latent_channels: 4,
+        block_out_channels: vec![8, 8, 8, 8],
+        layers_per_block: 1,
+        norm_num_groups: 4,
+        has_batch_norm: false,
+        ..VaeConfig::flux2()
+    };
+    let vae_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 97);
+    let vae_dec = VaeDecoder::load(vae_cfg.clone(), &vae_loader).unwrap();
+    let vae_enc = VaeEncoder::load(vae_cfg.clone(), &vae_loader).unwrap();
+    let vae = Flux2Vae::new(vae_cfg, Some(vae_enc), Some(vae_dec), None, None).unwrap();
+
+    let mut pipe = Fibo2Pipeline::new(Arc::clone(&engine), transformer)
+        .with_vae(vae)
+        .with_tile_config(VaeTileConfig::new(4, 2).unwrap());
+
+    let patch_c = cfg.patch_channels(); // 16
+    let pass1_noise = vec![0.05_f32; 2 * 2 * patch_c];
+    let cond = Fibo2DenoiseConditioning {
+        prompt: make_bundles(6, cfg.cap_feat_dim, 1.0),
+        base: None,
+        negative: None,
+        context_latents: vec![Fibo2ContextLatent {
+            tokens_bf16: make_bf16_pattern(2 * 2 * patch_c, 2.0),
+            rows: 2,
+            cols: 2,
+        }],
+    };
+    let params = Fibo2GenerateParams {
+        width: 64,
+        height: 64,
+        steps: 2,
+        guidance_scale: 1.0,
+        seed: 42,
+        text_images_max_noise_level: 0.9,
+    };
+
+    let mut stages = Vec::new();
+    let out1 = pipe
+        .generate_hires_png(
+            &params,
+            true,
+            Some((32, 32)),
+            &cond,
+            pass1_noise.clone(),
+            |stage, step, total| {
+                if step == 0 || total == 0 {
+                    stages.push(stage.to_owned());
+                }
+            },
+            || false,
+        )
+        .expect("tiny CPU hires Edit Turbo generation");
+    assert!(!out1.cancelled);
+    assert_eq!(out1.image.width, 64);
+    assert_eq!(out1.image.height, 64);
+    assert_eq!(out1.steps_executed, 2 + 2);
+    assert_eq!(&out1.png_bytes[..4], &[0x89, b'P', b'N', b'G']);
+    assert_eq!(stages, vec!["denoising (1 MP)", "upscaling", "refining"]);
+    // Pass 1 ((2, 2), None) and Pass 2 ((4, 4), Some((2, 2))) coexist in the 4-slot LRU cache!
+    assert_eq!(pipe.cached_graph_count(), 2);
+    assert_eq!(pipe.graph_cache_misses(), 2);
+
+    // Repeating with the same geometry hits BOTH Pass-1 and Pass-2 cached graphs with 0 misses!
+    let out2 = pipe
+        .generate_hires_png(
+            &params,
+            true,
+            Some((32, 32)),
+            &cond,
+            pass1_noise,
+            |_, _, _| {},
+            || false,
+        )
+        .expect("warm repeat hires generation");
+    assert_eq!(pipe.graph_cache_misses(), 2);
+    assert_eq!(pipe.graph_cache_hits(), 2);
+    assert_eq!(out1.png_bytes, out2.png_bytes);
+}
