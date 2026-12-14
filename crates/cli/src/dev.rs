@@ -6,6 +6,8 @@ use api::error::{Error, Kind};
 /// subcommand's name, or an option's field name).
 const DEV_ONLY: &[(&[&str], &str)] = &[
     (&["machine", "rent"], "provider"),
+    (&["machine", "update"], "remote_build"),
+    (&["machine", "update"], "list_source"),
     (&["run"], "attention_capture"),
     (&["model", "show"], "gpu"),
     (&["model", "show"], "components"),

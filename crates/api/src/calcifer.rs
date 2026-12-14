@@ -1546,6 +1546,15 @@ pub struct MachineStatus {
     /// Its binary arrived by a dev update, not a release.
     #[serde(default)]
     pub dev: bool,
+    /// The owner can submit development source through an update.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_build: bool,
+    /// SHA-256 of the running Engine image on a development rental.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub engine_sha256: String,
+    /// SHA-256 of the executable selected for Strassen, including unified Engine dispatch.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub executor_sha256: String,
     pub platform: String,
     /// `booting`, `ready` or `releasing`.
     pub phase: String,
@@ -1977,6 +1986,18 @@ pub fn package_source(installed_from: &str, hub: &str) -> String {
 }
 
 impl Machine {
+    /// Missing fields on an older worker or controller fail closed before any source is sent.
+    pub fn require_remote_build(&self) -> Result<(), crate::error::Error> {
+        if self.kind != MachineKind::Rental || self.unreachable.is_some()
+            || !self.status.as_ref().is_some_and(|s| s.dev && s.remote_build && s.phase == "ready")
+        {
+            return Err(crate::error::Error::new(crate::error::Kind::Validation, "dev_rental_required",
+                format!("{} must be your ready development rental with source update support", self.name))
+                .remedy(format!("Enable dev mode in the controller and update the worker once with `cozy machine update {} --engine /path/to/compatible/linux/cozy`", self.name)));
+        }
+        Ok(())
+    }
+
     /// What people see it called: its name, or while its Hub hasn't named its host, its placeholder.
     pub fn called(&self) -> &str {
         self.placeholder.as_deref().unwrap_or(&self.name)
@@ -2412,6 +2433,8 @@ pub struct MachineUpdate {
 pub enum Component {
     Version(String),
     File(DevBuild),
+    // Explicit variant so a pre-source-build Calcifer fails closed on receipt.
+    Source(DevBuild),
 }
 
 /// A dev build by content: a wheel named `<distribution>-<version>-….whl`, or a `cozy` binary and

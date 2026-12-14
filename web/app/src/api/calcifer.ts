@@ -685,7 +685,7 @@ retry_after_s?: number | null, };
  * One component of a `MachineUpdate`: `{"version": "0.33.1"}`, or a dev build sent first
  * (`PUT /v1/files`): `{"file": {sha256, name, version?}}`.
  */
-export type Component = { "version": string } | { "file": DevBuild };
+export type Component = { "version": string } | { "file": DevBuild } | { "source": DevBuild };
 
 /**
  * What `POST /v1/projects/{id}/copies` made: each copy, in the order asked.
@@ -1562,7 +1562,19 @@ commit: string,
 /**
  * Its binary arrived by a dev update, not a release.
  */
-dev: boolean, platform: string,
+dev: boolean,
+/**
+ * The owner can submit development source through an update.
+ */
+remote_build?: boolean,
+/**
+ * SHA-256 of the running Engine image on a development rental.
+ */
+engine_sha256?: string,
+/**
+ * SHA-256 of the executable selected for Strassen, including unified Engine dispatch.
+ */
+executor_sha256?: string, platform: string,
 /**
  * `booting`, `ready` or `releasing`.
  */

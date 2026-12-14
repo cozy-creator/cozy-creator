@@ -7,6 +7,8 @@
 //! leaf, journal and outputs are kept. A cancel ends an update
 //! that has not begun activating (`canceled`); a pair the machine already runs is unchanged:
 //! the same version, or for a wheel file the same bytes (sha256), never just the same version.
+mod source;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -47,9 +49,21 @@ pub(crate) struct Pair {
     pub strassen_sha256: String,
 }
 
+/// Exact outputs of an owner-authorized compile, durable across Engine activation.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct BuildReceipt {
+    pub source_sha256: String,
+    pub engine_sha256: String,
+    pub executor_sha256: String,
+    pub compile_ms: u64,
+    pub reused: bool,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Status {
     pub operation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<BuildReceipt>,
     /// waiting | preparing | waiting_activation | installing | starting | succeeded | rolled_back | failed | canceled
     pub state: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -127,6 +141,9 @@ impl Status {
 /// held to `sha256`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Choice {
+    /// Internal only. An in-flight dev build exclusively owns its Cargo target.
+    #[serde(skip)]
+    pub(crate) from_workspace: bool,
     #[serde(default)]
     pub file: String,
     #[serde(default)]
@@ -172,6 +189,8 @@ pub(crate) struct Request {
     /// staged dev build, like a wheel.
     #[serde(default)]
     pub binary: Option<Choice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<(::api::machine::DevTarget, Choice)>,
     /// Zero-Python Strassen runtime binaries/bundle (`cozy machine update --strassen`): a signed
     /// `strassen-v*`/`strassen-rc-*` release tag, or a staged binary / `.tar.gz` / `.zip` bundle.
     #[serde(default)]
@@ -192,7 +211,7 @@ impl Request {
     /// Whether it changes the machine's software or settings.
     fn software(&self) -> bool {
         self.runtime.is_some() || self.tensorfs.is_some() || self.cozy.is_some() || self.binary.is_some()
-            || self.strassen.is_some()
+            || self.source.is_some() || self.strassen.is_some()
             || self.gpu_memory_limit.is_some() || self.mode.is_some()
     }
 }
@@ -630,6 +649,9 @@ pub(crate) struct Updates {
     machine: Option<Arc<Machine>>,
     /// The running update's stop: its cancel ends the download in flight.
     stop: Mutex<Stop>,
+    /// Cancellation publishes a terminal state before the compiler exits. Keep
+    /// the source workspace exclusively owned until the worker thread leaves.
+    building: std::sync::atomic::AtomicBool,
     /// Optional restart callback for in-process hosting (replaces `supervise::leave` so an update
     /// never calls `std::process::exit` inside Calcifer).
     on_restart: std::sync::OnceLock<Arc<dyn Fn(i32) + Send + Sync>>,
@@ -638,6 +660,7 @@ pub(crate) struct Updates {
     on_retire_native: std::sync::OnceLock<Arc<dyn Fn() -> io::Result<()> + Send + Sync>>,
     /// Cached active Strassen binary/bundle SHA-256 hex digest.
     strassen_sha256: Mutex<Option<String>>,
+    executor_image: Mutex<Option<source::ExecutorImage>>,
 }
 
 impl Updates {
@@ -672,9 +695,11 @@ impl Updates {
             lifecycle,
             machine,
             stop: Mutex::default(),
+            building: Default::default(),
             on_restart: std::sync::OnceLock::new(),
             on_retire_native: std::sync::OnceLock::new(),
             strassen_sha256: Mutex::new(None),
+            executor_image: Mutex::default(),
         }))
     }
 
@@ -886,7 +911,8 @@ impl Updates {
                             == Some(crate::native_executor::RUNTIME_BIN_NAME)
                     })
             });
-            if !swapped_runtime {
+            // A source build of Engine alone leaves a prior manual executor selected.
+            if !swapped_runtime && status.build.is_none() {
                 // Pushing a newer unified `cozy` binary without an accompanying `--strassen`
                 // `cozy-runtime` swap hands execution back to the new binary's embedded
                 // `cozy __cozy_runtime` (#4429 Phase 3). Never leave `strassen-runtime-override`
@@ -958,7 +984,8 @@ impl Updates {
         if status.terminal() {
             return Ok(status.clone());
         }
-        if !matches!(status.state.as_str(), "waiting" | "preparing" | "waiting_activation") {
+        if !matches!(status.state.as_str(), "waiting" | "preparing" | "waiting_activation"
+            | "syncing source" | "preparing compiler" | "compiling" | "checking build") {
             return Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
                 "this update is activating and ends on its own",
@@ -991,7 +1018,7 @@ impl Updates {
         }
         refuse_legacy_python_stage(file)?;
         let strassen_file = is_strassen_stage_file(file);
-        if file != BINARY && !strassen_file {
+        if file != BINARY && file != ::api::machine::DEV_SOURCE && !strassen_file {
             return Err((
                 400,
                 format!("stage the {BINARY} binary or a Strassen binary/bundle"),
@@ -1012,9 +1039,10 @@ impl Updates {
                 break;
             }
             length += n as u64;
-            if length > MAX_BINARY_BYTES {
+            let limit = if file == ::api::machine::DEV_SOURCE { ::api::machine::DEV_SOURCE_LIMIT } else { MAX_BINARY_BYTES };
+            if length > limit {
                 let _ = fs::remove_file(&temp);
-                return Err((400, format!("{file} exceeds {} MiB", MAX_BINARY_BYTES >> 20)));
+                return Err((400, format!("{file} exceeds {} MiB", limit >> 20)));
             }
             hash.update(&buffer[..n]);
             out.write_all(&buffer[..n]).map_err(server)?;
@@ -1056,7 +1084,7 @@ impl Updates {
             return Ok(waiting.status.clone());
         }
         // Another update runs, or waits to, or the service is starting: this one waits behind them.
-        if !ready || current.as_ref().is_some_and(|s| !s.terminal()) || !queued.is_empty() {
+        if !ready || self.building.load(std::sync::atomic::Ordering::Acquire) || current.as_ref().is_some_and(|s| !s.terminal()) || !queued.is_empty() {
             let mut status = Status {
                 operation: request.operation.clone(),
                 toolchain: request.toolchain,
@@ -1076,7 +1104,7 @@ impl Updates {
     /// end, or (when it ended in a restart) from the restarted service once it proves readiness.
     pub(crate) fn next(self: &Arc<Self>, exit: fn(i32)) {
         let mut current = self.status.lock().unwrap();
-        if current.as_ref().is_some_and(|s| !s.terminal()) {
+        if self.building.load(std::sync::atomic::Ordering::Acquire) || current.as_ref().is_some_and(|s| !s.terminal()) {
             return;
         }
         loop {
@@ -1149,6 +1177,8 @@ impl Updates {
         *current = Some(status.clone());
         *self.stop.lock().unwrap() = Stop::default();
         let updates = self.clone();
+        let building = request.source.is_some();
+        self.building.store(building, std::sync::atomic::Ordering::Release);
         std::thread::Builder::new()
             .name("runtime-update".into())
             .spawn(move || {
@@ -1173,8 +1203,12 @@ impl Updates {
                     }
                 }
                 // Ended without a restart (one that activates never returns here).
+                if building {
+                    updates.building.store(false, std::sync::atomic::Ordering::Release);
+                }
                 updates.next(exit);
             })
+            .inspect_err(|_| self.building.store(false, std::sync::atomic::Ordering::Release))
             .map_err(server)?;
         crate::activity::status_changed();
         Ok(status)
@@ -1201,13 +1235,24 @@ impl Updates {
                 message,
             }));
         }
+        // Resolve an owner-authorized source update into ordinary staged artifacts before
+        // draining. The activation, validation and rollback paths below remain identical.
+        let built;
+        let request = if let Some((target, archive)) = &request.source {
+            built = self.build_source(request, *target, archive)?;
+            &built
+        } else { request };
         let mut from = this_binary(Pair::default());
         from.strassen_sha256 = self.strassen_sha256();
         // A binary renamed over the launch path activates too, once it runs and is the release
         // the caller named, and its previous one is kept to roll back to.
         let binary = self.binary(request)?;
         let strassen_choice = request.strassen.as_ref().filter(|choice| {
-            choice.file.is_empty() || choice.sha256 != from.strassen_sha256
+            if choice.from_workspace {
+                choice.sha256 != self.executor_digest()
+            } else {
+                choice.file.is_empty() || choice.sha256 != from.strassen_sha256
+            }
         });
         let needs_restart = binary.is_some()
             || request.gpu_memory_limit.is_some()
@@ -1224,7 +1269,7 @@ impl Updates {
             Some(choice) => {
                 self.set(|s| s.enter("preparing"))?;
                 let prepared = self.prepare_strassen(choice)?;
-                if !needs_restart && prepared.sha256 == from.strassen_sha256 {
+                if !choice.from_workspace && !needs_restart && prepared.sha256 == from.strassen_sha256 {
                     let _ = fs::remove_dir_all(&prepared.staging_dir);
                     return self.set(|s| {
                         s.to = from.clone();
@@ -1497,6 +1542,9 @@ impl Updates {
         #[cfg(unix)]
         fs::set_permissions(&staged, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
         let version = super::binary::check(&staged).map_err(|why| coded("binary_incompatible", why))?;
+        if choice.from_workspace && !::api::prerelease::dev(&version) {
+            return Err(coded("dev_build_only", "the source checkout must produce a development Engine".into()));
+        }
         let named = request.cozy.as_ref().or((!choice.version.is_empty()).then_some(&choice.version));
         if let Some(named) = named.filter(|named| **named != version) {
             return Err(coded("binary_mismatch", format!("the binary is cozy {version}, not {named}")));
@@ -1577,12 +1625,17 @@ impl Updates {
     /// A staged `{file, sha256}`, or a release `{version}` the machine fetches (`cozy` from GitHub Releases).
     fn resolve(&self, distribution: &str, choice: &Choice) -> io::Result<PathBuf> {
         if !choice.file.is_empty() {
-            let path = self
-                .paths
-                .update(&format!("staged/{}/{}", choice.sha256, choice.file));
+            let path = if choice.from_workspace {
+                if !matches!(choice.file.as_str(), BINARY | "cozy-runtime") {
+                    return Err(invalid("unknown build product"));
+                }
+                self.paths.update("dev-build/target/debug").join(&choice.file)
+            } else {
+                self.paths.update(&format!("staged/{}/{}", choice.sha256, choice.file))
+            };
             if choice.file.contains('/')
                 || !path.is_file()
-                || hex(&Sha256::digest(fs::read(&path)?)) != choice.sha256
+                || source::digest(&path)? != choice.sha256
             {
                 return Err(invalid(&format!(
                     "{} was not staged with digest {}",
@@ -2027,6 +2080,7 @@ mod tests {
             gpu_memory_limit: None,
             mode: None,
             binary: None,
+            source: None,
             strassen: None,
             toolchain: false,
             torch: None,

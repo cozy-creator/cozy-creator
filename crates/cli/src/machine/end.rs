@@ -243,6 +243,8 @@ pub(crate) async fn update(
     tensorfs: Option<String>,
     engine: Option<String>,
     strassen: Option<String>,
+    remote_build: bool,
+    list_source: bool,
     gpu_memory_limit: Option<u64>,
     mode: Option<api::config::MachineMode>,
 ) -> Result<ExitCode, Error> {
@@ -254,11 +256,38 @@ pub(crate) async fn update(
             tensorfs.is_some(),
         ));
     }
+    let (engine, strassen) = if remote_build {
+        let root = engine.as_deref().or(strassen.as_deref()).ok_or_else(||
+            Error::new(Kind::Usage, "build_source_required", "use --remote-build with --engine DIR or --strassen DIR"))?;
+        if gpu_memory_limit.is_some() || mode.is_some() || !Path::new(root).is_dir()
+            || strassen.as_deref().is_some_and(|other| other != root)
+        {
+            return Err(Error::new(Kind::Usage, "build_source_invalid", "a remote build takes one checkout directory for all selected components and no settings"));
+        }
+        if !list_source {
+            machine(ctx, name).await?.require_remote_build()?;
+        }
+        let packing = std::time::Instant::now();
+        let archive = super::source::archive(ctx, Path::new(root)).await?;
+        if list_source {
+            super::source::list(ctx, &archive)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        if !ctx.json {
+            let size = archive.as_file().metadata().map_err(|e| Error::internal("source_archive_failed", e.to_string()))?.len();
+            output::say(ctx, &format!("Packed {size} bytes in {} ms", packing.elapsed().as_millis()));
+        }
+        let sha256 = crate::send::Sender::new(ctx).await?.file(archive.path()).await?;
+        let source = Component::Source(calcifer::DevBuild { sha256, name: api::machine::DEV_SOURCE.into(), version: None });
+        (engine.map(|_| source.clone()), strassen.map(|_| source))
+    } else {
+        (engine_component(ctx, engine).await?, strassen_component(ctx, strassen).await?)
+    };
     let ask = MachineUpdate {
         runtime: None,
         tensorfs: None,
-        engine: engine_component(ctx, engine).await?,
-        strassen: strassen_component(ctx, strassen).await?,
+        engine,
+        strassen,
         gpu_memory_limit,
         mode,
         torch: false,
@@ -272,6 +301,9 @@ pub(crate) async fn update(
     let Some(run) = run else {
         return up_to_date(ctx, &m, &m.status.clone().unwrap_or_default());
     };
+    if remote_build && !ctx.json {
+        output::say(ctx, &format!("Follow this update again with `cozy run watch {}`", crate::run::handle(&run)));
+    }
     // A failed update is this command's refusal, typed (its run's reason), not a bare exit status.
     let run = crate::run::carry_out(ctx, run).await?;
     if run.status != calcifer::Status::Completed {
@@ -290,7 +322,7 @@ pub(crate) async fn update(
         },
         _ => now.status.clone().unwrap_or_default(),
     };
-    updated(ctx, &m.name, &status);
+    updated(ctx, &m.name, &status, run.result.as_ref().and_then(|r| r.get("build")));
     // `local` runs the installed cozy, which just moved: Calcifer runs it too, so the CLI and
     // Calcifer stay one build.
     if named && m.kind == MachineKind::Local && (dev || was.as_ref() != Some(&status.commit)) {
@@ -536,7 +568,7 @@ fn build_engine(dir: &Path) -> Result<PathBuf, Error> {
 }
 
 /// The machine's components after an update.
-fn updated(ctx: &Context, name: &str, s: &MachineStatus) {
+fn updated(ctx: &Context, name: &str, s: &MachineStatus, receipt: Option<&serde_json::Value>) {
     let executor = if s.executor_backend.is_empty() { "strassen" } else { s.executor_backend.as_str() };
     if ctx.json {
         let mut doc = serde_json::json!({
@@ -548,11 +580,23 @@ fn updated(ctx: &Context, name: &str, s: &MachineStatus) {
         if !s.strassen_sha256.is_empty() {
             doc["strassen_sha256"] = serde_json::Value::String(s.strassen_sha256.clone());
         }
+        if let Some(receipt) = receipt {
+            doc["build"] = receipt.clone();
+            doc["engine_sha256"] = s.engine_sha256.clone().into();
+            doc["executor_sha256"] = s.executor_sha256.clone().into();
+        }
         output::json(&doc);
     } else {
+        if let Some(receipt) = receipt {
+            let digest = receipt["source_sha256"].as_str().unwrap_or_default();
+            let ms = receipt["compile_ms"].as_u64().unwrap_or_default();
+            output::say(ctx, &format!("Source {digest}, compile {ms} ms"));
+            output::say(ctx, &format!("Engine {}, executor {}", s.engine_sha256, s.executor_sha256));
+        }
         let build = if s.dev { " (dev build)" } else { "" };
         let mode = if s.mode.is_empty() { "unknown" } else { &s.mode };
-        let strassen = match s.strassen_sha256.get(..12) {
+        let digest = if s.executor_sha256.is_empty() { &s.strassen_sha256 } else { &s.executor_sha256 };
+        let strassen = match digest.get(..12) {
             Some(short) => format!("{executor} ({short})"),
             None if !s.strassen_sha256.is_empty() => format!("{executor} ({})", s.strassen_sha256),
             None => executor.to_owned(),

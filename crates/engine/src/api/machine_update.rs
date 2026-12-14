@@ -39,6 +39,7 @@ pub(crate) fn owns(
 /// file) a dev build the caller staged; a wheel also `{url, sha256}`, a file the machine fetches.
 #[derive(serde::Deserialize)]
 struct Cohort {
+    source: Option<v1::DevTarget>,
     runtime: Option<serde_json::Value>,
     tensorfs: Option<serde_json::Value>,
     /// The `cozy` binary, Engine: a release version, or the `engine` input's dev binary.
@@ -197,6 +198,17 @@ fn stage(
             "only the machine owner's keys install a build no release vouches for (a staged file): name released versions",
         ));
     }
+    if cohort.source.is_some() {
+        if !owns || !updates.accepts_source() {
+            return Err(Error::forbidden("dev_build_only", "only the owner can compile source on a machine running a development engine"));
+        }
+        if !matches!(&spec.inputs[..], [file] if file.field == "source" && file.length > 0 && file.length <= v1::DEV_SOURCE_LIMIT)
+            || cohort.engine.is_some() || cohort.strassen.is_some() || cohort.mode.is_some()
+            || cohort.gpu_memory_limit.is_some() || cohort.cozy.is_some()
+        {
+            return Err(Error::validation("invalid_source", "a source update needs one source ZIP and no other components or settings"));
+        }
+    }
     // The file an input binds to `member`, staged as `file` and held to its digest.
     let held = |member: &str, file: &str| -> Result<Option<Choice>, Error> {
         let Some(input) = spec.inputs.iter().find(|i| i.field == member) else {
@@ -231,6 +243,10 @@ fn stage(
         let file = if file.is_empty() { value.as_str() } else { file };
         Ok(Some(held(member, file)?.unwrap_or(Choice { version: value, ..Default::default() })))
     };
+    let source = if let Some(target) = cohort.source {
+        let archive = held("source", v1::DEV_SOURCE)?.ok_or_else(|| Error::validation("invalid_source", "missing source archive"))?;
+        Some((target, archive))
+    } else { None };
     let binary = choose("engine", BINARY, cohort.engine)?;
     let strassen = choose("strassen", "", cohort.strassen)?;
     if let Some(choice) = &strassen {
@@ -260,6 +276,7 @@ fn stage(
         gpu_memory_limit: limit,
         mode: cohort.mode,
         binary,
+        source,
         strassen,
         toolchain: false,
         torch: None,
@@ -342,6 +359,9 @@ fn observation_error(update: &Update) -> Option<Error> {
 fn step_event(update: &Update, step: &crate::machine::update::Step) -> v1::Event {
     let outcome = |status: &str, code: &str| {
         let mut result = serde_json::json!({"from": update.from, "to": update.to});
+        if let Some(build) = &update.build {
+            result["build"] = serde_json::json!(build);
+        }
         if !update.notes.is_empty() {
             result["notes"] = serde_json::json!(update.notes);
         }

@@ -148,7 +148,7 @@ async fn look(watching: &Watching) -> Result<v1::StatusFrame, Error> {
                 held
             }
         };
-        pictured(identity, &runs, held).await
+        pictured(identity, &runs, held, actor).await
     }).await
 }
 
@@ -270,15 +270,21 @@ async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: Veri
 }
 
 pub(crate) async fn frame(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: VerifiedActor) -> Result<v1::StatusFrame, Error> {
-    pictured(identity.clone(), runs, held_now(identity, runs, actor).await?).await
+    pictured(identity.clone(), runs, held_now(identity, runs, actor).await?, actor).await
 }
 
 /// `picture` on the blocking pool: it reads the disk (the store's space, the installed software,
 /// the kernels' verdicts) and `/proc`.
-async fn pictured(identity: Arc<MachineIdentity>, runs: &Arc<Runs>, held: Held) -> Result<v1::StatusFrame, Error> {
+async fn pictured(identity: Arc<MachineIdentity>, runs: &Arc<Runs>, held: Held, actor: VerifiedActor) -> Result<v1::StatusFrame, Error> {
     blocking(runs, move |runs| {
         let resident = runs.service.pool().map(|pool| pool.resident()).unwrap_or_default();
-        Ok(picture(&identity, held, resident))
+        let mut frame = picture(&identity, held, resident);
+        if identity.authority.keys.owns(&actor.public_key) && identity.updates.accepts_source() {
+            frame.remote_build = true;
+            frame.engine_sha256 = identity.updates.engine_digest();
+            frame.executor_sha256 = identity.updates.executor_digest();
+        }
+        Ok(frame)
     })
     .await
 }
