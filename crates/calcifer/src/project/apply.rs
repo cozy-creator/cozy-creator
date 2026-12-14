@@ -559,13 +559,19 @@ impl Planning<'_> {
         self.node_name = name.to_owned();
         self.edit_target = None;
         let mut checked = Map::new();
+        // Bind prompts in declaration order, as the render binder does. JSON
+        // map iteration may be lexical or insertion-ordered depending on
+        // enabled features. The second edit target must be the same in both.
+        for field in &tool.fields {
+            let Some(value) = block.get(&field.field) else { continue };
+            if let Some(value) = self.value(&format!("{name}.{}", field.field), field, value, &tags) {
+                checked.insert(field.field.clone(), value);
+            }
+        }
         for (key, value) in block {
+            if tool.fields.iter().any(|field| field.field == *key) { continue; }
             let path = format!("{name}.{key}");
-            if let Some(field) = tool.fields.iter().find(|field| field.field == *key) {
-                if let Some(value) = self.value(&path, field, value, &tags) {
-                    checked.insert(key.clone(), value);
-                }
-            } else if slots.iter().any(|(slot, _)| slot == key) || (held.contains_key(key) && *key != node::LORAS) {
+            if slots.iter().any(|(slot, _)| slot == key) || (held.contains_key(key) && *key != node::LORAS) {
                 match value {
                     Value::String(_) | Value::Null => drop(checked.insert(key.clone(), value.clone())),
                     Value::Object(slot) if slot.get("ref").is_some_and(Value::is_string) => drop(checked.insert(key.clone(), value.clone())),
@@ -641,7 +647,9 @@ impl Planning<'_> {
                     };
                     let mut checked = Map::new();
                     let mut good = true;
-                    for (key, value) in members {
+                    let mut ordered: Vec<_> = members.iter().collect();
+                    ordered.sort_by_key(|(key, _)| field.members.iter().position(|member| member.field == **key).unwrap_or(usize::MAX));
+                    for (key, value) in ordered {
                         let at = format!("{at}.{key}");
                         match field.members.iter().find(|member| member.field == *key) {
                             Some(member) => match planning.value(&at, member, value, tags) {
@@ -1368,6 +1376,16 @@ mod tests {
         .unwrap());
         assert!(bad.is_none());
         assert!(told.errors.iter().any(|e| e.path == "shot.instructions" && e.message.contains("only one asset can be edited")));
+
+        // A file may put instructions first. The binder still reads summary
+        // first and diagnoses the conflicting edit at instructions.
+        let (reversed, other) = run(serde_json::from_value(json!({
+            "instructions": "Also edit <edit:hero>",
+            "summary": "Relight <edit:studio>"
+        })).unwrap());
+        assert!(reversed.is_none());
+        assert_eq!(other.errors, told.errors);
+        assert!(other.errors[0].message.contains("already editing <edit:studio>"));
 
         // 3. Malformed `<edit:>` is rejected as an error
         let (bad, told) = run(serde_json::from_value(json!({
