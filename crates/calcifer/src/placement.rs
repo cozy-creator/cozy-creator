@@ -852,10 +852,12 @@ mod tests {
         omega.load = 1;
         omega.busy_gpus = 1;
 
-        let picked = soonest(&[gremmy.clone(), zodd.clone(), omega], 1_000).expect("picked");
+        let all_offers = [gremmy.clone(), zodd.clone(), omega];
+        let picked = soonest(&all_offers, 1_000).expect("picked");
         assert_eq!(picked.machine, On::Machine("omega".into()));
 
-        let picked_two = soonest(&[gremmy, zodd], 1_000).expect("picked");
+        let two_offers = [gremmy, zodd];
+        let picked_two = soonest(&two_offers, 1_000).expect("picked");
         assert_eq!(picked_two.machine, On::Machine("zodd".into()));
     }
 
@@ -865,20 +867,23 @@ mod tests {
         let cold_alpha = offer("alpha");
         let mut warm_zodd = offer("zodd");
         warm_zodd.warm = true;
-        let picked = soonest(&[cold_alpha.clone(), warm_zodd], 1_000).expect("picked");
+        let warm_offers = [cold_alpha.clone(), warm_zodd];
+        let picked = soonest(&warm_offers, 1_000).expect("picked");
         assert_eq!(picked.machine, On::Machine("zodd".into()));
 
         // On-disk (fetch_bytes == 0) beats downloading pod on untimed/tie quote.
         let mut needs_download = offer("alpha");
         needs_download.fetch_bytes = 20 << 30;
         let cached = offer("zodd");
-        let picked_cached = soonest(&[needs_download, cached], 1_000).expect("picked");
+        let cached_offers = [needs_download, cached];
+        let picked_cached = soonest(&cached_offers, 1_000).expect("picked");
         assert_eq!(picked_cached.machine, On::Machine("zodd".into()));
 
         // Between equally idle cold pods, multi-GPU pod beats alphabetically earlier 1-GPU pod.
         let mut idle_2 = offer("zodd");
         idle_2.serving_gpus = 2;
-        let picked_wide = soonest(&[cold_alpha, idle_2], 1_000).expect("picked");
+        let wide_offers = [cold_alpha, idle_2];
+        let picked_wide = soonest(&wide_offers, 1_000).expect("picked");
         assert_eq!(picked_wide.machine, On::Machine("zodd".into()));
     }
 
