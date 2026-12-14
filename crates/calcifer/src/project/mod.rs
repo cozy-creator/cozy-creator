@@ -28,6 +28,7 @@ mod retired_storage_tests;
 #[cfg(test)]
 mod web_seed_tests;
 pub(crate) mod host;
+mod inspect;
 mod jobs;
 pub(crate) mod journal;
 pub(crate) mod key;
@@ -248,6 +249,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/imports", post(import))
         .route("/v1/projects/{id}/canvas", get(canvas::read).patch(canvas::patch))
         .route("/v1/projects/{id}/view", get(view::read).patch(view::patch))
+        .route("/v1/projects/{id}/inspect", get(inspect::inspect))
         .route("/v1/projects/{id}/thumbs/{sha256}", get(thumbs::thumb))
         .route("/v1/projects/{id}/runs", post(runs).get(crate::api::project_list))
         .route("/v1/projects/{id}/render-actions", post(actions::submit))
