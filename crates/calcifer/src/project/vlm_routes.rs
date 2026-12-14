@@ -7,6 +7,7 @@ use std::{
     convert::Infallible,
     path::{Path as FsPath, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use ::api::error::{Error, Kind};
@@ -40,6 +41,9 @@ const MAX_VLM_IMAGE_BYTES: u64 = 10 << 20;
 const MAX_REWRITE_PROMPT_BYTES: usize = 65_536;
 /// Maximum tokens requested for a single 1–2 sentence asset caption.
 const CAPTION_MAX_TOKENS: u32 = 160;
+/// Interval between SSE keepalive comments (`: keepalive\n\n`) emitted by
+/// `POST /v1/projects/{id}/rewrite` while waiting for cold weight downloads or model loads.
+const REWRITE_SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Returns a cancellation signal that fires on Calcifer shutdown OR when an encrypted project's
 /// vault locks while a long-running VLM call is in flight.
@@ -451,6 +455,24 @@ pub(super) async fn rewrite_prompt(
         .await
         .map_err(Refusal)?;
 
+    Ok(rewrite_sse_response(
+        vlm_stream,
+        asked.prompt,
+        profile,
+        model_key,
+        supports_negative,
+        REWRITE_SSE_KEEPALIVE_INTERVAL,
+    ))
+}
+
+fn rewrite_sse_response(
+    vlm_stream: futures_util::stream::BoxStream<'static, Result<String, Error>>,
+    original_prompt: String,
+    profile: &'static rewrite::PromptProfile,
+    model_key: String,
+    supports_negative: bool,
+    keep_alive_interval: Duration,
+) -> Response {
     struct SseState {
         inner: futures_util::stream::BoxStream<'static, Result<String, Error>>,
         original_prompt: String,
@@ -466,7 +488,7 @@ pub(super) async fn rewrite_prompt(
 
     let state = SseState {
         inner: vlm_stream,
-        original_prompt: asked.prompt,
+        original_prompt,
         profile_id: profile.id,
         profile_label: profile.label,
         model_key,
@@ -522,9 +544,13 @@ pub(super) async fn rewrite_prompt(
         }
     });
 
-    Ok(Sse::new(sse_stream)
-        .keep_alive(KeepAlive::default())
-        .into_response())
+    Sse::new(sse_stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(keep_alive_interval)
+                .text("keepalive"),
+        )
+        .into_response()
 }
 
 fn sse_delta_payload(chunk: StreamChunk) -> Value {
@@ -1345,5 +1371,42 @@ mod tests {
         );
         assert!(resolve_model_expert_from(&cache, hub, Some("studio/unknown")).is_none());
         assert!(resolve_model_expert_from(&cache, hub, None).is_none());
+    }
+
+    #[tokio::test]
+    async fn rewrite_sse_emits_keepalive_comments_while_waiting_for_cold_download() {
+        let delayed_vlm: futures_util::stream::BoxStream<'static, Result<String, Error>> =
+            stream::unfold(0u8, |step| async move {
+                match step {
+                    0 => {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        Some((Ok("A cinematic fox".to_owned()), 1))
+                    }
+                    1 => Some((Ok(" in snow.".to_owned()), 2)),
+                    _ => None,
+                }
+            })
+            .boxed();
+        let profile = rewrite::profile_for("flux.3-klein/image", None, &[], false);
+        let response = rewrite_sse_response(
+            delayed_vlm,
+            "a fox".to_owned(),
+            profile,
+            "flux.3-klein/image".to_owned(),
+            false,
+            Duration::from_millis(15),
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(
+            body.contains(": keepalive\n\n"),
+            "expected SSE keepalive comment while waiting for cold download, got: {body:?}"
+        );
+        assert!(body.contains("event: delta\n"));
+        assert!(body.contains("event: done\n"));
+        assert!(body.contains("A cinematic fox in snow."));
     }
 }
