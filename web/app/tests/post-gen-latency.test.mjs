@@ -67,11 +67,14 @@ function compileTs(filename) {
     outputText = stripTypeScriptTypes(source, { mode: "transform" })
   }
 
-  outputText = outputText.replace(/\bfrom\s+(["'])([^"']+)\1/g, (whole, quote, specifier) => {
+  outputText = outputText.replace(/\bfrom\s+(["'])([^"']+)\1(\s+with\s*\{[^}]*\})?/g, (whole, quote, specifier, attrs = "") => {
     if (specifier.endsWith(".css")) return whole
     let resolved
     if (specifier.startsWith(".")) {
       const base = path.resolve(path.dirname(filename), specifier)
+      // JSON imports such as RunFace's stage labels are data. Leave the
+      // original file intact and use Node's native JSON module loader.
+      if (base.endsWith(".json")) return `from ${quote}${pathToFileURL(base).href}${quote} with { type: "json" }`
       const found = [base, `${base}.ts`, `${base}.tsx`, `${base}.js`].find((c) => fs.existsSync(c) && fs.statSync(c).isFile())
       if (!found) return whole
       resolved = compileTs(found)
@@ -85,7 +88,7 @@ function compileTs(filename) {
     } else {
       return whole
     }
-    return `from ${quote}${pathToFileURL(resolved).href}${quote}`
+    return `from ${quote}${pathToFileURL(resolved).href}${quote}${attrs}`
   })
   outputText = outputText.replace(/^\s*import\s+["'][^"']+\.css["'];?\s*$/gm, "")
   fs.mkdirSync(path.dirname(target), { recursive: true })
