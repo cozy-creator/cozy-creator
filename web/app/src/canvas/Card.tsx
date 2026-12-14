@@ -21,6 +21,7 @@ import { chipWords, noHash, piecesOf, rowsIn, took } from "./text"
 import { VideoEditor } from "./timeline/VideoEditor"
 import { ToolLine } from "./ToolLine"
 import { FocusFrame, type FocusResizeStage, useFocusResize } from "./FocusFrame"
+import { CropOverlay } from "./CropOverlay"
 import { computeCenterFitResize, ratioBoundsOf } from "./focusResizeMath"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "./RenderOnNew"
 import { SlowNotice } from "./RenderTime"
@@ -112,22 +113,36 @@ function nextTake(store: CanvasStore, view: ElementView, name: string, tools: Ma
   return { adds, write, label, title: writes ? "New image" : "New video", tool: tools.get(asset.tool ?? "")?.label, on: Boolean(view.hereWords), word: writes || asset.kind === "video" }
 }
 
-/** In Focus, on the title row above the frame's right edge, the same for every tool (Paul, 11-12): New, then Render, never hidden while a
- *  take renders, so another can be queued. */
-function FocusActions({ view, name }: { view: ElementView; name: string }) {
+/** In Focus, on the title row above the frame's right edge, the same for every tool (Paul, 11-12): Crop (when viewing an image), New, then
+ *  Render, never hidden while a take renders, so another can be queued. */
+function FocusActions({ view, name, canCrop, cropping, onToggleCrop }: { view: ElementView; name: string; canCrop?: boolean; cropping?: boolean; onToggleCrop?: () => void }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
-  if (!view.asset?.tool) return null
-  const next = nextTake(store, view, name, tools)
+  const hasTool = Boolean(view.asset?.tool)
+  if (!hasTool && !canCrop) return null
+  const next = hasTool ? nextTake(store, view, name, tools) : null
   return (
     <div className="focus-actions canvas-control">
-      {next.adds && (
+      {canCrop && onToggleCrop && (
+        <button
+          type="button"
+          className={`tb focus-crop ${cropping ? "on" : ""}`}
+          aria-label={cropping ? "Exit crop mode" : "Crop image"}
+          aria-pressed={Boolean(cropping)}
+          title={cropping ? "Exit crop mode (Esc)" : "Crop image"}
+          onClick={onToggleCrop}
+        >
+          <Icon name="crop" />
+          Crop
+        </button>
+      )}
+      {next?.adds && (
         <button type="button" className={`tb take add focus-new ${next.on && !watched(view) ? "on" : ""}`} aria-label={next.label} title={next.title} onClick={next.write}>
           <Icon name="plus" />
           {next.label === "Its words" ? "Its words" : "New take"}
         </button>
       )}
-      <RenderButton name={name} view={view} />
+      {hasTool && <RenderButton name={name} view={view} />}
     </div>
   )
 }
@@ -649,20 +664,50 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
   const here = Boolean(view?.here)
   const drawn = useSignal(store.drawn)
   const tools = useSignal(store.tools)
+  const [cropping, setCropping] = useState(false)
   // Its first text has taken the keys.
   useEffect(() => {
     if (store.focusing === name) store.focusing = null
   })
   // What it shows has been looked at: its dot goes (cl-928).
-  const showing = view ? shownOf(view)?.number : undefined
+  const shownNow = view ? shownOf(view) : null
+  const showing = shownNow?.number
+  const shownSha = shownNow?.sha256
   const unseen = view?.asset?.unseen
+  const canCropNow = Boolean(
+    here &&
+    view &&
+    !view.placing &&
+    !view.asset?.timeline &&
+    view.asset?.kind === "image" &&
+    !view.hereWords &&
+    shownNow &&
+    !shownNow.absent &&
+    shownNow.field === "image" &&
+    shownNow.width &&
+    shownNow.height,
+  )
   useEffect(() => {
     if (showing !== undefined && unseen?.includes(showing)) store.markSeen(name, showing)
   }, [store, name, showing, unseen])
+  useEffect(() => {
+    if (!canCropNow) setCropping(false)
+  }, [canCropNow])
+  useEffect(() => {
+    setCropping(false)
+  }, [name, showing, shownSha])
   if (!view) return null
 
   const asset = view.asset
-  const shown = shownOf(view)
+  const shown = shownNow
+  const canCrop = canCropNow
+  const toggleCrop = () => {
+    if (!canCrop) return
+    setCropping((was) => {
+      if (!was) store.focusFit?.()
+      return !was
+    })
+  }
   const face = faceOf(view)
   const canFlip = asset?.kind !== "image" && makes(view)
   const editing = here && (asset?.kind === "image" || (asset?.kind === "video" && !asset.timeline) ? Boolean(view.hereWords) : asset?.timeline ? face === "edit" : Boolean(asset?.tool) || Boolean(view.hereWords))
@@ -690,13 +735,22 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
       style={style}
       onClick={buttonsOnly}
     >
-      {!view.placing && !cut && <FocusActions view={view} name={name} />}
-      {cut ? <VideoEditor name={name} settings={here && asset?.tool && <AssetEdit name={name} view={view} editing />} /> : <FocusFrame aspect={aspectOf(view)} pixels={(shown?.field === "image" || shown?.field === "video") && shown.width && shown.height ? { width: shown.width, height: shown.height } : undefined} fitted={asset?.kind !== "text"} full={plays} under={plays ? <VideoTransport name={name} view={view} /> : undefined}>
+      {!view.placing && !cut && <FocusActions view={view} name={name} canCrop={canCrop} cropping={cropping} onToggleCrop={toggleCrop} />}
+      {cut ? <VideoEditor name={name} settings={here && asset?.tool && <AssetEdit name={name} view={view} editing />} /> : <FocusFrame aspect={aspectOf(view)} pixels={(shown?.field === "image" || shown?.field === "video") && shown.width && shown.height ? { width: shown.width, height: shown.height } : undefined} fitted={asset?.kind !== "text"} full={plays} cropping={cropping} under={plays ? <VideoTransport name={name} view={view} /> : undefined}>
         <Media view={view} name={name} cardWidth={here ? HERE_THUMB : bodyWidth(view, width)} restWidth={width}>
           {here && (asset?.kind === "text" && !asset.tool ? <TextAsset name={name} view={view} /> : <InFrame name={name} view={view} />)}
           {here && editing && view.continuing && <LeadIn name={name} view={view} />}
           {drawn && asset && !view.placing && view.hereWords && <Corner name={name} view={view} width={width} />}
         </Media>
+        {cropping && canCrop && shown?.width && shown?.height && (
+          <CropOverlay
+            name={name}
+            version={shown.number}
+            srcW={shown.width}
+            srcH={shown.height}
+            onClose={() => setCropping(false)}
+          />
+        )}
       </FocusFrame>}
       {plays && <Segments name={name} view={view} />}
       {here && asset?.tool && !view.placing && <ToolLine name={name} view={view} width={width} />}

@@ -94,6 +94,23 @@ export type { VaultAsk, VaultStatus, VaultChanged } from "./calcifer"
 /** Only non-secret acknowledgement/progress events may leave the vault request reader. */
 export type VaultProgress = Extract<VaultEvent, { type: "accepted" | "progress" }>
 
+/** Normalized `[0..1]` source-image crop payload for `POST /v1/projects/{id}/assets/{name}/crop`. */
+export interface CropAssetRequest {
+  version?: number
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+/** Response returned when a cropped image version is created. */
+export interface CropAssetResponse {
+  version: number
+  width: number
+  height: number
+  sha256: string
+}
+
 export const TRIES = 5
 
 export class ApiError extends Error {
@@ -630,6 +647,22 @@ export class Client {
     return this.write(
       "POST",
       `${project(id)}/assets/${encodeURIComponent(name)}/caption`,
+      body,
+      undefined,
+      { once: signal },
+    )
+  }
+
+  /** Crops an image asset (`POST /v1/projects/{id}/assets/{name}/crop`) to normalized `[0..1]` source coordinates and creates a new version. */
+  cropAsset(
+    id: string,
+    name: string,
+    body: CropAssetRequest,
+    signal?: AbortSignal,
+  ): Promise<CropAssetResponse> {
+    return this.write(
+      "POST",
+      `${project(id)}/assets/${encodeURIComponent(name)}/crop`,
       body,
       undefined,
       { once: signal },

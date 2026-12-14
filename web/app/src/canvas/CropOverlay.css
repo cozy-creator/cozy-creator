@@ -1,0 +1,426 @@
+/* Interactive Focus-mode Dual-Box Crop Overlay & Floating Toolbar (#4465 Phase 2). */
+
+.crop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 11;
+  user-select: none;
+  touch-action: none;
+  outline: none;
+}
+
+.crop-overlay[data-saving] {
+  pointer-events: none;
+}
+
+/* 4-region non-overlapping dark scrim around Box 2 so the selected image region stays crystal clear. */
+.crop-scrim {
+  position: absolute;
+  background: rgba(12, 12, 14, 0.58);
+  pointer-events: none;
+}
+.crop-scrim-top {
+  top: 0;
+  left: 0;
+  right: 0;
+}
+.crop-scrim-bottom {
+  bottom: 0;
+  left: 0;
+  right: 0;
+}
+.crop-scrim-left {
+  left: 0;
+}
+.crop-scrim-right {
+  right: 0;
+}
+
+/* Box 2: crisp border with subtle dark halo so it reads over both bright and dark imagery. */
+.crop-box {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1.5px solid rgba(255, 255, 255, 0.95);
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.48),
+    inset 0 0 0 1px rgba(0, 0, 0, 0.28);
+  cursor: move;
+  touch-action: none;
+}
+
+.crop-overlay[data-dragging="move"] .crop-box {
+  cursor: grabbing;
+}
+
+/* Subtle rule-of-thirds composition guides inside Box 2. */
+.crop-grid {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.72;
+  transition: opacity 120ms ease;
+}
+
+.crop-overlay[data-dragging] .crop-grid {
+  opacity: 1;
+}
+
+.crop-grid-v,
+.crop-grid-h {
+  position: absolute;
+  background: rgba(255, 255, 255, 0.42);
+  box-shadow: 0 0 1px rgba(0, 0, 0, 0.55);
+}
+
+.crop-grid-v {
+  top: 0;
+  bottom: 0;
+  width: 1px;
+}
+.crop-grid-v1 {
+  left: 33.3333%;
+}
+.crop-grid-v2 {
+  left: 66.6667%;
+}
+
+.crop-grid-h {
+  left: 0;
+  right: 0;
+  height: 1px;
+}
+.crop-grid-h1 {
+  top: 33.3333%;
+}
+.crop-grid-h2 {
+  top: 66.6667%;
+}
+
+/* 8 tactile corner & edge drag handles with generous pointer hit targets. */
+.crop-handle {
+  position: absolute;
+  z-index: 2;
+  touch-action: none;
+}
+
+.crop-handle::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  transition: transform 100ms ease, background 100ms ease;
+}
+
+/* Corner handles: crisp L-bracket accents. */
+.crop-handle-nw,
+.crop-handle-ne,
+.crop-handle-se,
+.crop-handle-sw {
+  width: 24px;
+  height: 24px;
+}
+
+.crop-handle-nw {
+  top: -12px;
+  left: -12px;
+  cursor: nwse-resize;
+}
+.crop-handle-ne {
+  top: -12px;
+  right: -12px;
+  cursor: nesw-resize;
+}
+.crop-handle-se {
+  bottom: -12px;
+  right: -12px;
+  cursor: nwse-resize;
+}
+.crop-handle-sw {
+  bottom: -12px;
+  left: -12px;
+  cursor: nesw-resize;
+}
+
+.crop-handle-nw::after,
+.crop-handle-ne::after,
+.crop-handle-se::after,
+.crop-handle-sw::after {
+  width: 14px;
+  height: 14px;
+  border-color: #fff;
+  border-style: solid;
+  border-width: 0;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.65));
+}
+
+.crop-handle-nw::after {
+  top: 9px;
+  left: 9px;
+  border-top-width: 3px;
+  border-left-width: 3px;
+  border-top-left-radius: 2px;
+}
+.crop-handle-ne::after {
+  top: 9px;
+  right: 9px;
+  border-top-width: 3px;
+  border-right-width: 3px;
+  border-top-right-radius: 2px;
+}
+.crop-handle-se::after {
+  bottom: 9px;
+  right: 9px;
+  border-bottom-width: 3px;
+  border-right-width: 3px;
+  border-bottom-right-radius: 2px;
+}
+.crop-handle-sw::after {
+  bottom: 9px;
+  left: 9px;
+  border-bottom-width: 3px;
+  border-left-width: 3px;
+  border-bottom-left-radius: 2px;
+}
+
+/* Edge handles: tactile centered bars. */
+.crop-handle-n,
+.crop-handle-s {
+  left: 50%;
+  width: 40px;
+  height: 18px;
+  transform: translateX(-50%);
+  cursor: ns-resize;
+}
+
+.crop-handle-n {
+  top: -9px;
+}
+.crop-handle-s {
+  bottom: -9px;
+}
+
+.crop-handle-n::after,
+.crop-handle-s::after {
+  left: 50%;
+  top: 50%;
+  width: 24px;
+  height: 3.5px;
+  transform: translate(-50%, -50%);
+  border-radius: 999px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+}
+
+.crop-handle-e,
+.crop-handle-w {
+  top: 50%;
+  width: 18px;
+  height: 40px;
+  transform: translateY(-50%);
+  cursor: ew-resize;
+}
+
+.crop-handle-e {
+  right: -9px;
+}
+.crop-handle-w {
+  left: -9px;
+}
+
+.crop-handle-e::after,
+.crop-handle-w::after {
+  left: 50%;
+  top: 50%;
+  width: 3.5px;
+  height: 24px;
+  transform: translate(-50%, -50%);
+  border-radius: 999px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+}
+
+.crop-handle:hover::after {
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--ember) 65%, #fff));
+}
+
+/* Floating crop toolbar anchored cleanly underneath FocusFrame. */
+.focus-viewer[data-cropping] > .focus-stack {
+  max-width: 100%;
+}
+
+.focus-crop-bar {
+  display: flex;
+  justify-content: center;
+  flex: none;
+  max-width: 100%;
+  margin-top: 14px;
+  position: relative;
+  z-index: 12;
+}
+
+.crop-toolbar {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 6px 10px;
+  border: 1px solid var(--line2);
+  border-radius: var(--round2);
+  background: color-mix(in srgb, var(--panel) 94%, transparent);
+  box-shadow: 0 8px 28px var(--shadow);
+  backdrop-filter: blur(10px);
+  color: var(--ink);
+  font: 500 14px / 1 var(--sans);
+}
+
+.crop-presets {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.crop-preset {
+  min-height: 30px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: var(--round);
+  background: transparent;
+  color: var(--mute);
+  font: 600 13px / 1 var(--sans);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.crop-preset:hover:not(:disabled) {
+  background: var(--tint);
+  color: var(--ink);
+}
+
+.crop-preset.on {
+  border-color: color-mix(in srgb, var(--ember) 60%, var(--line));
+  background: color-mix(in srgb, var(--ember) 14%, var(--float));
+  color: var(--ink);
+}
+
+.crop-preset:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.crop-sep {
+  width: 1px;
+  height: 20px;
+  background: var(--line);
+  flex: none;
+}
+
+.crop-pixels {
+  font: 600 13px / 1 var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  white-space: nowrap;
+  padding: 0 4px;
+}
+
+.crop-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.crop-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  background: var(--float);
+  color: var(--ink);
+  font: 600 14px / 1 var(--sans);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+
+.crop-btn:hover:not(:disabled) {
+  background: var(--tint);
+  border-color: var(--line2);
+}
+
+.crop-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.crop-apply {
+  border-color: var(--ember);
+  background: var(--ember);
+  color: var(--on-ember);
+}
+
+.crop-apply:hover:not(:disabled) {
+  background: var(--ember2);
+  border-color: var(--ember2);
+}
+
+.crop-spinner {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--on-ember) 35%, transparent);
+  border-top-color: var(--on-ember);
+  animation: crop-spin 700ms linear infinite;
+}
+
+@keyframes crop-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Focus header Crop action button matching New take height & feel. */
+.focus-actions .focus-crop {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 44px;
+  padding: 8px 14px;
+  border: 1px solid var(--line2);
+  border-radius: var(--round);
+  background: var(--float);
+  color: var(--ink);
+  font: 600 19px / 1 var(--sans);
+}
+
+.focus-actions .focus-crop.on {
+  border-color: var(--ember);
+  background: var(--tint);
+}
+
+.focus-actions .focus-crop .icon {
+  width: 18px;
+  height: 18px;
+}
+
+/* Hide the floating Edit badge while cropping so it never obscures the bottom-right handle. */
+.focus-viewer[data-cropping] .image-edit-action {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .crop-grid,
+  .crop-handle::after,
+  .crop-preset,
+  .crop-btn {
+    transition: none;
+  }
+  .crop-spinner {
+    animation: none;
+  }
+}

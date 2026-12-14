@@ -14,9 +14,10 @@ export interface FocusResize {
 }
 const ResizeContext = createContext<FocusResize | null>(null)
 export const useFocusResize = () => useContext(ResizeContext)
-/** What's drawn over the frame and never zoomed with it (an orbit's bar, a picture's Edit), and how far it's zoomed now. */
+/** What's drawn over the frame and never zoomed with it (an orbit's bar, a picture's Edit, or Focus crop), and how far it's zoomed now. */
 export interface FocusLayer {
   overlay: HTMLElement | null
+  cropBar: HTMLElement | null
   scale(): number
 }
 const LayerContext = createContext<FocusLayer | null>(null)
@@ -25,6 +26,9 @@ export const useFocusLayer = () => useContext(LayerContext)
 /** Image-space pan/zoom never changes the Wander camera. */
 /** What sits right under the frame (a video's segments and Redo): its row's height is kept out of the fit. */
 const UNDER = 44
+/** Room kept around the frame while cropping: horizontal handle clearance and bottom floating toolbar clearance. */
+const CROP_SIDE_PAD = 28
+const CROP_VERTICAL_PAD = 84
 /** Full screen, the transport goes once the pointer has rested this long, and comes back as it moves (cl-1080). */
 const REST_MS = 2500
 /** Brief glide onto the committed snapped aspect ratio after a corner drag ends (never active during drag or window resize). */
@@ -40,8 +44,8 @@ const MOST = 8
  *  of its own, its pixels are drawn as they are (`pixels`: its own size).
  *  `zooms` false: a player that's its own control (an Edit's cut, cl-957) is only fitted. `full`: it plays, and goes full screen (cl-1080),
  *  letterboxed on black at its own aspect, what's `under` it over its bottom. */
-export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: plays = !zooms, under, children }: { aspect: number; pixels?: { width: number; height: number }; fitted?: boolean; zooms?: boolean; full?: boolean; under?: ReactNode; children: ReactNode }) {
-  const zoomable = fitted && zooms
+export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: plays = !zooms, cropping = false, under, children }: { aspect: number; pixels?: { width: number; height: number }; fitted?: boolean; zooms?: boolean; full?: boolean; cropping?: boolean; under?: ReactNode; children: ReactNode }) {
+  const zoomable = fitted && zooms && !cropping
   const store = useCanvasStore()
   const element = useRef<HTMLDivElement>(null)
   const [room, setRoom] = useState({ width: 0, height: 0 })
@@ -60,6 +64,7 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
   const frame = useRef<HTMLDivElement>(null)
   const underEl = useRef<HTMLDivElement>(null)
   const [overlay, setOverlay] = useState<HTMLDivElement | null>(null)
+  const [cropBar, setCropBar] = useState<HTMLDivElement | null>(null)
   const player = plays && canFull()
   const showing = useSignal(fullElement)
   const full = showing !== null && showing === element.current
@@ -80,13 +85,15 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
   const screen = useMemo(() => ({ full, toggle, offer }), [full, toggle, offer])
   const [resting, setResting] = useState(false)
   // Full screen, what's under it lies over the picture, which has the whole height.
-  const roomHeight = Math.max(0, room.height - (under && !full ? UNDER : 0))
-  const fitWidth = fitted && room.width && roomHeight ? Math.min(room.width, roomHeight * aspect) : room.width
+  const cropVerticalPad = room.width > 0 && room.width < 820 ? 120 : CROP_VERTICAL_PAD
+  const roomWidth = cropping ? Math.max(0, room.width - CROP_SIDE_PAD) : room.width
+  const roomHeight = Math.max(0, room.height - (under && !full ? UNDER : 0) - (cropping && !full ? cropVerticalPad : 0))
+  const fitWidth = fitted && roomWidth && roomHeight ? Math.min(roomWidth, roomHeight * aspect) : roomWidth
   const fitHeight = fitted && fitWidth ? fitWidth / aspect : room.height
   const activeSize = resizing ? liveSize.current : null
   const width = activeSize?.width ?? fitWidth
   const height = activeSize?.height ?? fitHeight
-  const shown = resizing ? { scale: 1, x: 0, y: 0 } : camera
+  const shown = resizing || cropping ? { scale: 1, x: 0, y: 0 } : camera
   // Its own width as it's drawn: a file whose measured sides lie the other way from its shape (turned by its EXIF) is drawn turned.
   const own = pixels ? ((pixels.width >= pixels.height) === (aspect >= 1) ? pixels.width : pixels.height) : 0
   const density = (window.devicePixelRatio || 1) * (window.visualViewport?.scale ?? 1)
@@ -110,7 +117,7 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
     })
   }, [bound])
   const reset = useCallback(() => setCamera({ scale: 1, x: 0, y: 0 }), [])
-  const layer = useMemo<FocusLayer>(() => ({ overlay, scale: () => cameraNow.current.scale }), [overlay])
+  const layer = useMemo<FocusLayer>(() => ({ overlay, cropBar, scale: () => cameraNow.current.scale }), [overlay, cropBar])
   const startResize = useCallback((): FocusResizeStage | null => {
     if (unmountedRef.current) return null
     const viewerEl = element.current
@@ -224,6 +231,9 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
     return () => observer.disconnect()
   }, [])
   useLayoutEffect(() => {
+    if (cropping) reset()
+  }, [cropping, reset])
+  useLayoutEffect(() => {
     if (!resizingRef.current) setCamera((was) => { const next = bound(was); return was.x === next.x && was.y === next.y && was.scale === next.scale ? was : next })
   }, [width, height, room.width, room.height, bound])
   useLayoutEffect(() => {
@@ -305,7 +315,7 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
     if (resizingRef.current || !zoomable || cameraNow.current.scale <= 1 || isControl(target) || !target.closest(".focus-image-transform")) return false
     return event.button === 1 || (event.button === 0 && (event.shiftKey || !target.closest(".orbit")))
   }
-  return <ResizeContext.Provider value={resizeApi}><LayerContext.Provider value={layer}><FullScreenContext.Provider value={player ? screen : null}><div ref={element} className="focus-viewer" data-zoomed={shown.scale > 1 || undefined} data-resizing={resizing || undefined} data-settling={(!resizing && settling) || undefined} data-full={full || undefined} data-resting={(full && resting) || undefined} onDoubleClick={(event) => {
+  return <ResizeContext.Provider value={resizeApi}><LayerContext.Provider value={layer}><FullScreenContext.Provider value={player ? screen : null}><div ref={element} className="focus-viewer" data-zoomed={shown.scale > 1 || undefined} data-resizing={resizing || undefined} data-settling={(!resizing && settling) || undefined} data-cropping={cropping || undefined} data-full={full || undefined} data-resting={(full && resting) || undefined} onDoubleClick={(event) => {
     if (isControl(event.target)) return
     // Zoomed, a double-click goes back to the fit; at the fit, a player's toggles full screen.
     if (zoomable && cameraNow.current.scale > 1) {
@@ -347,6 +357,7 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
         </div>}
       </div>
       {under && <div ref={underEl} className="focus-under canvas-control" style={full ? undefined : { width: width || "100%" }}>{under}</div>}
+      {cropping && <div ref={setCropBar} className="focus-crop-bar canvas-control" />}
     </div>
   </div></FullScreenContext.Provider></LayerContext.Provider></ResizeContext.Provider>
 }
