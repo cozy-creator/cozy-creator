@@ -1,3 +1,4 @@
+import "@openrails/auth-ui/styles.css"
 import { AuthUiProvider, ContactSignIn } from "@openrails/auth-ui"
 import { AuthProvider } from "@openrails/auth-ui/react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"

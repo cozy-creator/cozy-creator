@@ -1,19 +1,24 @@
+import { lazy, type ReactNode, Suspense } from "react"
 import { createBrowserRouter, Navigate, type RouteObject } from "react-router-dom"
-import { Account } from "../panels/Account"
-import { Files } from "../panels/Files"
-import { ModelDrawer, Models } from "../panels/library/Models"
-import { PackageDrawer, Packages } from "../panels/library/Packages"
-import { MachineDrawer } from "../panels/machines/MachineDrawer"
-import { Machines, NewMachine } from "../panels/machines/Machines"
-import { NewRun } from "../panels/newrun/NewRun"
-import { Projects } from "../panels/Projects"
-import { ProjectSettings } from "../panels/ProjectSettings"
-import { Settings } from "../panels/Settings"
-import { RunDrawer } from "../panels/runs/RunDrawer"
-import { Runs } from "../panels/runs/Runs"
 import { guardRedirects } from "./redirect"
 import { Shell } from "./Shell"
 import { ProjectRoute } from "./project"
+
+const Account = lazy(() => import("../panels/Account").then((m) => ({ default: m.Account })))
+const Files = lazy(() => import("../panels/Files").then((m) => ({ default: m.Files })))
+const Models = lazy(() => import("../panels/library/Models").then((m) => ({ default: m.Models })))
+const ModelDrawer = lazy(() => import("../panels/library/Models").then((m) => ({ default: m.ModelDrawer })))
+const Packages = lazy(() => import("../panels/library/Packages").then((m) => ({ default: m.Packages })))
+const PackageDrawer = lazy(() => import("../panels/library/Packages").then((m) => ({ default: m.PackageDrawer })))
+const MachineDrawer = lazy(() => import("../panels/machines/MachineDrawer").then((m) => ({ default: m.MachineDrawer })))
+const Machines = lazy(() => import("../panels/machines/Machines").then((m) => ({ default: m.Machines })))
+const NewMachine = lazy(() => import("../panels/machines/Machines").then((m) => ({ default: m.NewMachine })))
+const NewRun = lazy(() => import("../panels/newrun/NewRun").then((m) => ({ default: m.NewRun })))
+const Projects = lazy(() => import("../panels/Projects").then((m) => ({ default: m.Projects })))
+const ProjectSettings = lazy(() => import("../panels/ProjectSettings").then((m) => ({ default: m.ProjectSettings })))
+const Settings = lazy(() => import("../panels/Settings").then((m) => ({ default: m.Settings })))
+const RunDrawer = lazy(() => import("../panels/runs/RunDrawer").then((m) => ({ default: m.RunDrawer })))
+const Runs = lazy(() => import("../panels/runs/Runs").then((m) => ({ default: m.Runs })))
 
 /** Whatever threw, a person gets a line and a way back, and the file holds what was saved. */
 function Broke() {
@@ -27,9 +32,9 @@ function Broke() {
   )
 }
 
-const drawer = (path: string, element: React.ReactNode, kind: "normal" | "wide" = "normal"): RouteObject => ({
+const drawer = (path: string, element: ReactNode, kind: "normal" | "wide" = "normal"): RouteObject => ({
   path,
-  element,
+  element: <Suspense fallback={null}>{element}</Suspense>,
   handle: { drawer: kind },
 })
 

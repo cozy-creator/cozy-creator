@@ -259,10 +259,11 @@ code {
 }
 /* What only holds controls takes the pointer only on them: between them, a press is the canvas's. */
 .top > .history-controls,
-.history {
+.history,
+.history-placeholder {
   pointer-events: none;
 }
-:where(.history-controls, .history) > * {
+:where(.history-controls, .history) > :not(.history-placeholder) {
   pointer-events: auto;
 }
 .icon {
@@ -1928,6 +1929,11 @@ video.preview.on {
   align-items: center;
   gap: 10px;
 }
+.render-notes {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
 .render-time,
 .ready-on {
   color: var(--mute);
@@ -3476,20 +3482,29 @@ a.tab:hover {
 }
 
 /* Undo, Redo and the project's history, at the top bar's left. */
-.history-controls:empty {
+.history-controls:not(:has(> .history-slot:not(:empty), > .history-placeholder)) {
   display: none;
 }
-.history {
+.history-controls > .history-slot {
+  display: contents;
+}
+.history-controls:has(> .history-slot:not(:empty)) > .history-placeholder {
+  display: none;
+}
+.history,
+.history-placeholder {
   position: relative;
   display: flex;
   align-items: center;
   gap: 2px;
 }
-.history > .tb {
+.history > .tb,
+.history-placeholder > .tb {
   padding: 0 7px;
   background: var(--float);
 }
-.history > .tb:disabled {
+.history > .tb:disabled,
+.history-placeholder > .tb:disabled {
   opacity: 0.4;
 }
 .history > .tb.on {

@@ -549,6 +549,15 @@ body:has(.focus-viewport) .zoom {
 .focus-actions .render-at {
   gap: 12px;
 }
+/* Status notes beside Render sit out of flow to the left of New take + Render so late Ready/estimate arrival never shifts either button. */
+.focus-actions .render-notes {
+  position: absolute;
+  right: calc(100% + 12px);
+  top: 50%;
+  transform: translateY(-50%);
+  gap: 12px;
+  white-space: nowrap;
+}
 .focus-actions .render-time,
 .focus-actions .ready-on {
   color: var(--ink);
