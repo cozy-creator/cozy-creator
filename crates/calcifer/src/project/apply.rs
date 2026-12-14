@@ -37,6 +37,8 @@ use super::{
 };
 use crate::api::{Api, Refusal, parse};
 
+mod references;
+
 /// What a check says, by where in the file.
 #[derive(Default)]
 struct Told {
@@ -669,10 +671,6 @@ impl Planning<'_> {
                 }
             }
             FieldType::Timeline => {
-                if let Err(errors) = super::tools::checked_timeline(value, path) {
-                    self.told.errors.extend(errors);
-                    return None;
-                }
                 for mention in graph::mentions_in(value) {
                     self.mention(path, &mention, tags, false);
                 }
@@ -1098,7 +1096,9 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
     let names = written.boxes.iter().map(|held| name_key(&held.name)).chain(asked.nodes.keys().map(|name| name_key(name))).collect();
     let mut planning = Planning { folder, lock: &lock, written: &written, document: &document, tools: &tools, bases: &bases, names, fields: &fields, force: asked.force_conflicts, told, changes: vec![], conflicts: vec![], kept: vec![], reads: values::reads_of(""), node_name: String::new(), edit_target: None };
     let planned: Vec<Planned> = wrote.iter().filter_map(|wrote| planning.plan(wrote)).collect();
-    let Planning { told, changes, conflicts, kept: stood, .. } = planning;
+    let Planning { mut told, changes, conflicts, kept: stood, .. } = planning;
+    let checks = references::Checks::new(&planned, &tools, &mut told);
+    let pins = checks.validate(&planned, &written, &lock, folder, &fields, &mut told);
     let mut answer = Applied {
         applied: false,
         nodes: planned.iter().map(|planned| Outcome { name: planned.name.clone(), did: planned.did.to_owned(), changed: planned.changed.clone() }).collect(),
@@ -1139,6 +1139,14 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
             let now = folder.reading_boxes(|written| written.get(&planned.name).cloned())?;
             if now.as_ref().map(|held| (&held.id, &held.fields)) != planned.on.as_ref().map(|held| (&held.id, &held.fields)) {
                 return Err(Error::new(Kind::Conflict, "apply_raced", format!("{} changed while this applied", planned.name)).next("cozy apply again"));
+            }
+        }
+        if !checks.empty() {
+            let mut now = Told::default();
+            let current = checks.validate(&planned, &folder.written()?, &folder.lock()?, folder, &fields, &mut now);
+            if pins != current || !now.errors.is_empty() {
+                return Err(Error::new(Kind::Conflict, "apply_raced", "A referenced take or node changed while this applied.")
+                    .remedy("Review the current takes and retry the edit.").next("cozy get --all --takes"));
             }
         }
         for (planned, ready) in writes.iter().zip(&readied) {
