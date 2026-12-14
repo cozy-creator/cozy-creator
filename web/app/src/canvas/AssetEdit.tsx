@@ -19,7 +19,8 @@ import { partitionAssetEditFields } from "./megapixelsBar"
 import { MentionText } from "./MentionText"
 import { PromptRewriteField } from "./PromptRewriteBar"
 import { promptPlaceholder, promptStarter } from "./promptTemplates"
-import { isRewritablePromptField } from "./rewrite"
+import { effectivePromptText, toolSupportsNegativePrompt } from "./enhancedPrompts"
+import { enhancedModelKey, isRewritablePromptField } from "./rewrite"
 import { angleOf, baseOf, degrees, FPS, framesIn, rangeOf, ranged, timecode } from "./ranges"
 import { RenderTime } from "./RenderTime"
 import { makes, makingRun, valuesOf, watched } from "./shown"
@@ -106,9 +107,12 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
   const canInsertExample = Boolean(starter && !value.trim())
   const insertExample = starter ? () => bound.write(starter) : undefined
   const missing = view.asset?.missing ?? []
-  const mainField = place === field.field && view.asset ? mainText(fieldsOf(view.asset, tools))?.field : undefined
+  const allFields = view.asset ? fieldsOf(view.asset, tools) : []
+  const mainField = place === field.field && view.asset ? mainText(allFields)?.field : undefined
+  const isPrimaryPrompt = Boolean(mainField && place === mainField)
+  const supportsNegative = toolSupportsNegativePrompt(allFields)
   const rewritable = isRewritablePromptField(field, mainField)
-  const submit = field.type === "prompt" ? () => store.run(name) : undefined
+  const submit = field.type === "prompt" || isPrimaryPrompt ? () => store.run(name) : undefined
   const text = rewritable ? (
     <PromptRewriteField
       name={name}
@@ -117,24 +121,27 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
       view={view}
       value={value}
       framed={Boolean(framed) && !sections}
+      isPrimary={isPrimaryPrompt}
+      supportsNegative={supportsNegative}
       onDraft={bound.draft}
       onSave={bound.save}
       onSubmit={submit}
       onInsertExample={canInsertExample ? insertExample : undefined}
     >
-      {({ onUserDraft, onUserSubmit }) => (
+      {({ editorKey, value: activeValue, label: activeLabel, placeholder: activePlaceholder, onUserDraft, onUserSave, onUserSubmit }) => (
         <MentionText
+          key={editorKey}
           asset={name}
           place={place}
           field={field}
-          value={value}
-          label={label}
-          placeholder={placeholder}
+          value={activeValue}
+          label={activeLabel}
+          placeholder={activePlaceholder ?? placeholder}
           missing={missing}
           focus={focus}
           thumbs={!inFrame}
           onDraft={onUserDraft}
-          onSave={bound.save}
+          onSave={onUserSave}
           onSubmit={onUserSubmit}
         />
       )}
@@ -864,9 +871,16 @@ export function InFrame({ name, view }: { name: string; view: ElementView }) {
   const values = (field: ToolField) => store.valueOf(name, field.field)
   const rows = list ? rowsIn(values(list)) : []
   const mentionsOf = (texts: string[]) => [...new Set(texts.flatMap(mentionsIn))]
-  // What it's made from: what the words being written mention, and its pictures given as inputs (cl-949: every one, never one picked).
+  const modelKey = enhancedModelKey(view.asset?.tool, store.valueOf(name, "models"))
+  const enhancedRaw = store.valueOf(name, "enhanced")
+  const firstEffective =
+    first && first.type !== "slot"
+      ? effectivePromptText(said(values(first)), enhancedRaw, modelKey)
+      : values(first)
+  // What it's made from: what the words being written mention (using active Enhanced positive prompt when non-empty),
+  // and its pictures given as inputs (cl-949: every one, never one picked).
   const inputs = view.asset ? fieldsOf(view.asset, tools).filter((field) => field.type === "slot").flatMap((field) => textsIn(values(field))) : []
-  const written = writing === "first" ? textsIn(values(first)) : typeof writing === "number" ? textsIn(rows[writing]) : [...textsIn(values(first)), ...rows.flatMap(textsIn)]
+  const written = writing === "first" ? textsIn(firstEffective) : typeof writing === "number" ? textsIn(rows[writing]) : [...textsIn(firstEffective), ...rows.flatMap(textsIn)]
   const mentions = mentionsOf([...written, ...inputs])
   if (!list) {
     return (
@@ -883,8 +897,7 @@ export function InFrame({ name, view }: { name: string; view: ElementView }) {
     return row ? Number(row[1]) : place === first.field ? "first" : null
   }
   const shut = open !== "first"
-  const firstRaw = values(first)
-  const firstPreview = typeof firstRaw === "string" ? firstRaw.replace(/\s+/g, " ").trim() : ""
+  const firstPreview = typeof firstEffective === "string" ? firstEffective.replace(/\s+/g, " ").trim() : ""
   return (
     <Sections.Provider value={{ row: typeof open === "number" ? open : null, setRow: (action) => setOpen((now) => {
       const row = typeof action === "function" ? action(typeof now === "number" ? now : null) : action
