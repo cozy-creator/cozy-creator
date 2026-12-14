@@ -2105,6 +2105,9 @@ impl Drop for ExecutorSession {
 impl ExecutorSession {
     pub fn new(config: ServerConfig) -> Self {
         let node_state = NodeDaemonState::new(&[]);
+        if !config.cpu_smoke_mode {
+            node_state.discover_and_register_visible_gpus();
+        }
         let lane_id = node_state.allocate_lane_id();
         Self::build(config, node_state, lane_id, None, true)
     }
@@ -6447,6 +6450,22 @@ impl ExecutorSession {
             None
         };
 
+        // Strict work-conserving handover: if any target GPU hosts an opportunistically offloaded
+        // peer TE (or this is a multi-GPU Ulysses gang), reclaim it cleanly (draining only any
+        // in-flight TE RPC and unloading `cozy-llama`) before executing the DiT/gang, releasing
+        // the reclaim reservation automatically via RAII when this invoke exits.
+        let _te_reclaim_guards: Vec<_> = if !self.config.cpu_smoke_mode && !target_devs.is_empty() {
+            let router = self.node_state.te_placement_router();
+            let is_gang = target_devs.len() > 1;
+            target_devs
+                .iter()
+                .filter(|&&d| is_gang || router.has_opportunistic_te_on(d))
+                .map(|&d| router.reclaim_gpu_scoped(d).1)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         // Multi-GPU Ulysses gang execution: quiesce idle sibling single-GPU models across all
         // participating GPUs to the single shared Host-RAM pool and acquire an atomic gang VRAM
         // reservation (`GpuMemoryAuthority::reserve_gang`) for the duration of the invoke.
@@ -6531,6 +6550,23 @@ impl ExecutorSession {
                     node_state: Arc::clone(&self.node_state),
                     protected_construction: invoke.construction.clone(),
                 })));
+                if let Some(&primary_dev) = target_devs.first() {
+                    let dit_warm_vram_bytes = self
+                        .constructions
+                        .get(&invoke.construction)
+                        .filter(|c| c.warm_runner.residency() == Some(WarmResidency::Gpu))
+                        .map_or(0, LoadedConstruction::estimated_gpu_weight_bytes);
+                    invoke_llm_cache.set_te_invoke_route(Some(
+                        crate::llm_client::TeInvokeRouteContext {
+                            dit_gpu: primary_dev,
+                            active_dit_gpus: target_devs.clone(),
+                            dit_required_vram_bytes: required_headroom,
+                            dit_warm_vram_bytes,
+                            request_id: invoke.request_id.clone(),
+                            router: self.node_state.te_placement_router(),
+                        },
+                    ));
+                }
                 let leases: Vec<_> = target_devs
                     .iter()
                     .map(|&d| {

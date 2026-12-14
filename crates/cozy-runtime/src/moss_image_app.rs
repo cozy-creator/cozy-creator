@@ -662,14 +662,13 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
     //    `SharedLlmClientCache` checkout so CFG runs encode both prompts in a single TE residency
     //    window without triggering post-TE VRAM reclaim between `pos_hs` and `neg_hs`.
     let use_cfg = effective_guidance > 1.0;
-    let encode_pair = |client: &mut Option<CozyLlamaClient>| -> Result<(
-        ExtractedHiddenStates,
-        Option<ExtractedHiddenStates>,
-    )> {
+    let encode_pair = |client: &mut Option<CozyLlamaClient>,
+                       active_llm_cfg: &LlmClientConfig|
+     -> Result<(ExtractedHiddenStates, Option<ExtractedHiddenStates>)> {
         let pos = prepare_moss_image_conditioning_with_client(
             &compiled_prompt,
             expected_dim,
-            llm_cfg,
+            active_llm_cfg,
             client,
             extras.hidden_states_path.as_deref(),
         )?;
@@ -677,7 +676,7 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
             Some(prepare_moss_image_conditioning_with_client(
                 &params.negative_prompt,
                 expected_dim,
-                llm_cfg,
+                active_llm_cfg,
                 client,
                 extras.negative_hidden_states_path.as_deref(),
             )?)
@@ -691,11 +690,11 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
         && (extras.hidden_states_path.is_none()
             || (use_cfg && extras.negative_hidden_states_path.is_none()));
     let (pos_hs, neg_hs) = match (llm_cache, needs_live_llm) {
-        (Some(cache), true) => cache.with_checked_out_for(&eff_llm_cfg, encode_pair)?,
-        (Some(cache), false) => cache.with_checked_out(encode_pair)?,
+        (Some(cache), true) => cache.with_checked_out_routed(&eff_llm_cfg, encode_pair)?,
+        (Some(cache), false) => cache.with_checked_out(|c| encode_pair(c, llm_cfg))?,
         (None, _) => {
             let mut local_client = None;
-            encode_pair(&mut local_client)?
+            encode_pair(&mut local_client, llm_cfg)?
         }
     };
 

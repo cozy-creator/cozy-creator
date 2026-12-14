@@ -29,6 +29,9 @@ use strassen::{Error, Result};
 use crate::llm_client::SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES;
 use crate::llm_client::SharedLlmClientCache;
 use crate::server::{ExecutorSession, ServerConfig, serve_ipc_stream_with_session};
+use crate::te_placement::{
+    TePlacementMode, TePlacementRouter, VisibleGpuInfo, discover_visible_gpus,
+};
 use crate::vram_authority::{GpuMemoryAuthority, ModelResidencyTier};
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -52,6 +55,7 @@ struct ActiveLaneHolder {
     #[allow(dead_code)]
     job_id: String,
     is_gang: bool,
+    is_stage: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +87,7 @@ struct LaneSchedulerState {
     next_lease_id: u64,
     pending_gangs: VecDeque<PendingGang>,
     active_single_gpu: usize,
+    active_stages: usize,
     active_gangs: usize,
     max_concurrent_single_gpu: usize,
     total_single_gpu_completed: u64,
@@ -100,6 +105,7 @@ impl LaneSchedulerState {
             next_lease_id: 1,
             pending_gangs: VecDeque::new(),
             active_single_gpu: 0,
+            active_stages: 0,
             active_gangs: 0,
             max_concurrent_single_gpu: 0,
             total_single_gpu_completed: 0,
@@ -173,6 +179,68 @@ impl GpuLaneScheduler {
     /// Wake any waiters (e.g. after a cooperative cancellation flag flips).
     pub fn notify_all(&self) {
         self.condvar.notify_all();
+    }
+
+    /// Register visible GPU ordinals so peer routers and diagnostics see all node GPUs even
+    /// before a lane first executes on them.
+    pub fn register_managed_gpus(&self, gpu_ids: &[i32]) {
+        if gpu_ids.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for &g in gpu_ids {
+            st.managed_gpus.insert(g);
+        }
+    }
+
+    /// Return all GPU ordinals known to this scheduler in ascending order.
+    pub fn managed_gpus(&self) -> Vec<i32> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .managed_gpus
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    /// Strictly non-blocking stage lease acquisition on a single peer GPU `gpu_id`.
+    ///
+    /// Succeeds iff `gpu_id` is currently idle (`!busy.contains_key(&gpu_id)`) AND has no pending
+    /// multi-GPU Ulysses gang overlapping `gpu_id`. Never blocks on `condvar`, guaranteeing zero
+    /// hold-and-wait deadlock cycles when called by a thread already holding a
+    /// [`LaneExecutionGuard`] on another GPU.
+    pub fn try_acquire_stage_nonblocking(
+        self: &Arc<Self>,
+        gpu_id: i32,
+        job_id: impl Into<String>,
+    ) -> Option<LaneExecutionGuard> {
+        let gpus = [gpu_id];
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.managed_gpus.insert(gpu_id);
+        if !st.all_idle(&gpus) || st.has_pending_gang_overlapping(&gpus) {
+            return None;
+        }
+        let lease_id = st.next_lease_id;
+        st.next_lease_id = st.next_lease_id.saturating_add(1);
+        st.busy.insert(
+            gpu_id,
+            ActiveLaneHolder {
+                lease_id,
+                job_id: job_id.into(),
+                is_gang: false,
+                is_stage: true,
+            },
+        );
+        st.active_stages += 1;
+        drop(st);
+        Some(LaneExecutionGuard {
+            scheduler: Arc::clone(self),
+            gpus: vec![gpu_id],
+            lease_id,
+            is_gang: false,
+            is_stage: true,
+        })
     }
 
     /// Returns `true` if `gpu_id` currently has an active single-GPU or gang execution lease.
@@ -297,7 +365,7 @@ impl GpuLaneScheduler {
                 st.next_lease_id = st.next_lease_id.saturating_add(1);
                 for &g in &gpus {
                     if let Some(existing) = st.busy.get(&g)
-                        && existing.is_gang != is_gang
+                        && (existing.is_gang != is_gang || existing.is_stage)
                     {
                         st.gang_single_overlap_violations =
                             st.gang_single_overlap_violations.saturating_add(1);
@@ -308,6 +376,7 @@ impl GpuLaneScheduler {
                             lease_id,
                             job_id: job_id.clone(),
                             is_gang,
+                            is_stage: false,
                         },
                     );
                 }
@@ -324,6 +393,7 @@ impl GpuLaneScheduler {
                     gpus,
                     lease_id,
                     is_gang,
+                    is_stage: false,
                 });
             }
 
@@ -339,14 +409,16 @@ impl GpuLaneScheduler {
         }
     }
 
-    fn release(&self, gpus: &[i32], lease_id: u64, is_gang: bool) {
+    fn release(&self, gpus: &[i32], lease_id: u64, is_gang: bool, is_stage: bool) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for &g in gpus {
             if st.busy.get(&g).is_some_and(|h| h.lease_id == lease_id) {
                 st.busy.remove(&g);
             }
         }
-        if is_gang {
+        if is_stage {
+            st.active_stages = st.active_stages.saturating_sub(1);
+        } else if is_gang {
             st.active_gangs = st.active_gangs.saturating_sub(1);
             st.total_gang_completed = st.total_gang_completed.saturating_add(1);
         } else {
@@ -364,6 +436,7 @@ pub struct LaneExecutionGuard {
     gpus: Vec<i32>,
     lease_id: u64,
     is_gang: bool,
+    is_stage: bool,
 }
 
 impl LaneExecutionGuard {
@@ -374,12 +447,16 @@ impl LaneExecutionGuard {
     pub fn is_gang(&self) -> bool {
         self.is_gang
     }
+
+    pub fn is_stage(&self) -> bool {
+        self.is_stage
+    }
 }
 
 impl Drop for LaneExecutionGuard {
     fn drop(&mut self) {
         self.scheduler
-            .release(&self.gpus, self.lease_id, self.is_gang);
+            .release(&self.gpus, self.lease_id, self.is_gang, self.is_stage);
     }
 }
 
@@ -414,7 +491,8 @@ pub struct GangQuiesceReport {
 pub struct NodeDaemonState {
     vram_authority: Arc<GpuMemoryAuthority>,
     scheduler: Arc<GpuLaneScheduler>,
-    llm_clients: Mutex<BTreeMap<i32, SharedLlmClientCache>>,
+    llm_clients: Arc<Mutex<BTreeMap<i32, SharedLlmClientCache>>>,
+    te_placement_router: Arc<TePlacementRouter>,
     #[cfg(any(feature = "cuda", feature = "metal"))]
     shared_flux2_vae: SharedFlux2VaeCache,
     next_lane_id: AtomicU64,
@@ -434,10 +512,28 @@ impl NodeDaemonState {
     /// Create a [`NodeDaemonState`] using an explicit [`GpuMemoryAuthority`] (useful for
     /// deterministic capacity/budget testing).
     pub fn with_authority(vram_authority: Arc<GpuMemoryAuthority>, gpu_ids: &[i32]) -> Arc<Self> {
+        let scheduler = Arc::new(GpuLaneScheduler::new(gpu_ids));
+        let llm_clients: Arc<Mutex<BTreeMap<i32, SharedLlmClientCache>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let llm_clients_lookup = Arc::clone(&llm_clients);
+        let te_placement_router = TePlacementRouter::with_llm_lookup(
+            Arc::clone(&scheduler),
+            Arc::clone(&vram_authority),
+            TePlacementMode::from_env(),
+            Arc::new(move |gpu_id| {
+                let mut map = llm_clients_lookup
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                map.entry(gpu_id)
+                    .or_insert_with(SharedLlmClientCache::new)
+                    .clone()
+            }),
+        );
         Arc::new(Self {
             vram_authority,
-            scheduler: Arc::new(GpuLaneScheduler::new(gpu_ids)),
-            llm_clients: Mutex::new(BTreeMap::new()),
+            scheduler,
+            llm_clients,
+            te_placement_router,
             #[cfg(any(feature = "cuda", feature = "metal"))]
             shared_flux2_vae: SharedFlux2VaeCache::new(),
             next_lane_id: AtomicU64::new(1),
@@ -488,6 +584,29 @@ impl NodeDaemonState {
     /// Shared in-process multi-GPU lane & gang scheduler.
     pub fn scheduler(&self) -> Arc<GpuLaneScheduler> {
         Arc::clone(&self.scheduler)
+    }
+
+    /// Shared intra-node opportunistic TE placement router.
+    pub fn te_placement_router(&self) -> Arc<TePlacementRouter> {
+        Arc::clone(&self.te_placement_router)
+    }
+
+    /// Discover all visible CUDA GPUs on this host (respecting `CUDA_VISIBLE_DEVICES`, without
+    /// creating primary CUDA contexts) and register them in `GpuLaneScheduler`,
+    /// `GpuMemoryAuthority`, and `TePlacementRouter`.
+    pub fn discover_and_register_visible_gpus(&self) -> Vec<VisibleGpuInfo> {
+        let discovered = discover_visible_gpus();
+        if discovered.is_empty() {
+            return discovered;
+        }
+        let ordinals: Vec<i32> = discovered.iter().map(|g| g.ordinal).collect();
+        self.scheduler.register_managed_gpus(&ordinals);
+        for info in &discovered {
+            self.vram_authority
+                .get_or_create_device(info.ordinal, info.total_vram_bytes);
+        }
+        self.te_placement_router.register_gpus(&discovered);
+        discovered
     }
 
     /// Shared process-wide Flux2 VAE cache (internally keyed per physical GPU ordinal).
@@ -856,9 +975,13 @@ pub struct NodeDaemon {
 
 impl NodeDaemon {
     pub fn new(config: ServerConfig, gpu_ids: &[i32]) -> Self {
+        let state = NodeDaemonState::new(gpu_ids);
+        if !config.cpu_smoke_mode && gpu_ids.is_empty() {
+            state.discover_and_register_visible_gpus();
+        }
         Self {
             config,
-            state: NodeDaemonState::new(gpu_ids),
+            state,
             shutdown: Arc::new(AtomicBool::new(false)),
         }
     }
