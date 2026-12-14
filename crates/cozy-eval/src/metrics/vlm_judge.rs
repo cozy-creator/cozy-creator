@@ -2290,3 +2290,21 @@ impl VlmJudgeBackend for CozyLlamaJudge {
         }
     }
 }
+
+impl<B: VlmJudgeBackend + ?Sized> VlmJudgeBackend for &B {
+    fn name(&self) -> &str {
+        (**self).name()
+    }
+
+    fn supports_native_video(&self) -> bool {
+        (**self).supports_native_video()
+    }
+
+    fn complete(&self, request: &VlmRequest) -> Result<String> {
+        (**self).complete(request)
+    }
+
+    fn complete_batch(&self, requests: &[VlmRequest]) -> Result<Vec<String>> {
+        (**self).complete_batch(requests)
+    }
+}

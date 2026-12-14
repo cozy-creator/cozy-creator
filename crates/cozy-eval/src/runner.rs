@@ -542,12 +542,12 @@ pub fn is_valid_video_file(path: &Path) -> bool {
 }
 
 /// Find the largest exported image file (`.png`, `.webp`, `.jpg`, `.jpeg`, `.ppm`) under `dir`.
-fn find_exported_image(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn find_exported_image(dir: &Path) -> Option<PathBuf> {
     find_exported_by_ext(dir, &["png", "webp", "jpg", "jpeg", "ppm"])
 }
 
 /// Find the largest exported video file (`.mp4`, `.mov`, `.webm`, `.mkv`) under `dir`.
-fn find_exported_video(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn find_exported_video(dir: &Path) -> Option<PathBuf> {
     find_exported_by_ext(dir, &["mp4", "mov", "webm", "mkv"])
 }
 
@@ -587,7 +587,7 @@ fn collect_files_recursive(dir: &Path, exts: &[&str], out: &mut Vec<(u64, PathBu
     }
 }
 
-fn tail_string(s: &str, max_chars: usize) -> String {
+pub(crate) fn tail_string(s: &str, max_chars: usize) -> String {
     let count = s.chars().count();
     if count <= max_chars {
         s.to_owned()

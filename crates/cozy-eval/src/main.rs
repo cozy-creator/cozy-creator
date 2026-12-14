@@ -45,6 +45,13 @@ use cozy_eval::metrics::vlm_judge::{
     validate_vlm_target,
 };
 use cozy_eval::metrics::MetricRegistry;
+use cozy_eval::prompt_expander::{
+    CalciferRewriteHttpClient, CozyRunRewriter, DEFAULT_REWRITER_MODEL, DEFAULT_REWRITER_TARGET,
+    OpenAiHttpRewriter, PromptExpanderConfig, PromptExpanderCorpus, PromptRewriterBackend,
+    default_prompt_expander_corpus, prompt_expander_model_catalog, render_prompt_expander_html,
+    render_prompt_expander_markdown, resolve_prompt_expander_models, run_prompt_expander_benchmark,
+    save_prompt_expander_json,
+};
 use cozy_eval::protocols::{
     EvalProtocolMode, compute_protocol_reports, grade_dpg_item, grade_geneval_item, grade_ocr_item,
     parse_protocol_modes,
@@ -483,6 +490,153 @@ enum Commands {
         /// Optional output path for structured JSON `DistributionReport`.
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// 3-Arm Prompt-Expander Benchmark (#4457): compare Arm 1 (Raw draft) vs Arm 2 (Official PE)
+    /// vs Arm 3 (4-bit Qwen4-35B + `rewrite.rs` profiles) and emit JSON + side-by-side HTML +
+    /// Markdown reports + win-rate matrix verifying `Arm 3 > Arm 2 > Arm 1`.
+    #[command(name = "prompt-expander", visible_alias = "pe-bench")]
+    PromptExpander {
+        /// Comma-separated model names or presets (`pe-core`, `pe-models`, `all-pe`).
+        #[arg(long, default_value = "pe-core")]
+        models: String,
+        /// Optional path to a custom `PromptExpanderCorpus` JSON manifest (overrides built-in 21-item corpus).
+        #[arg(long)]
+        corpus: Option<PathBuf>,
+        /// Export the built-in curated 21-item corpus to JSON and exit without running.
+        #[arg(long)]
+        dump_corpus: Option<PathBuf>,
+        /// Optional comma-separated category filter (`terse_draft,portrait_identity,typography_text,multi_subject_spatial,image_edit,video_motion_audio,sdxl_dialect`).
+        #[arg(long)]
+        categories: Option<String>,
+        /// Optional comma-separated corpus item IDs to run.
+        #[arg(long)]
+        items: Option<String>,
+        /// Target Cozy machine (`cozy run --on <machine>`) for rendering (and default for rewriter & VLM judge).
+        #[arg(long)]
+        machine: Option<String>,
+        /// Optional target model precision lane (`bf16`, `fp8`, `int8`).
+        #[arg(long)]
+        lane: Option<String>,
+        /// Optional global seed override (by default each corpus item uses its deterministic fixed seed).
+        #[arg(long)]
+        seed_override: Option<u64>,
+        /// Optional megapixels override (clamped per model).
+        #[arg(long)]
+        megapixels: Option<f32>,
+        /// Per-invocation timeout in seconds.
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+        /// Isolated scratch Cozy project directory (defaults to `<temp_dir>/cozy_eval_pe_proj`).
+        #[arg(long)]
+        project_dir: Option<PathBuf>,
+        /// Base directory for resolving relative dataset reference paths.
+        #[arg(long, conflicts_with = "dataset")]
+        datasets_dir: Option<PathBuf>,
+        /// TensorHub dataset reference (`<org>/<name>[@<release|sha256:...>]`) to materialize for ref/edit items.
+        #[arg(long, value_name = "ORG/NAME[@REV]", conflicts_with = "datasets_dir")]
+        dataset: Option<String>,
+        /// Output directory for rendered per-arm media and `.meta.json` caches.
+        #[arg(long, default_value = "eval_prompt_expander_results")]
+        results_dir: PathBuf,
+        /// Output directory for `prompt_expander_report.{json,html,md}` and optional `blind_sheets/`.
+        #[arg(long, default_value = "eval_prompt_expander_report")]
+        out_dir: PathBuf,
+        /// Path to the `cozy` binary.
+        #[arg(long, default_value = "cozy")]
+        cozy_bin: String,
+        /// Target Cozy machine for Arm 3 universal rewriter (defaults to `--machine`).
+        #[arg(long)]
+        rewriter_machine: Option<String>,
+        /// Cozy tool target for Arm 3 universal rewriter (default `qwen4/ask`).
+        #[arg(long, default_value = DEFAULT_REWRITER_TARGET)]
+        rewriter_target: String,
+        /// Model checkpoint override for Arm 3 universal rewriter (default 4-bit `openuncensored/qwen4-35b-a3b-uncensored@0.2.0`).
+        #[arg(long, default_value = DEFAULT_REWRITER_MODEL)]
+        rewriter_model: String,
+        /// Optional precision lane forwarded to Arm 3 rewriter (e.g. `q4_k_m`).
+        #[arg(long)]
+        rewriter_lane: Option<String>,
+        /// Optional OpenAI-compatible HTTP base URL for Arm 3 rewriter (overrides `cozy run` rewriter).
+        #[arg(long, conflicts_with = "calcifer_url")]
+        rewriter_url: Option<String>,
+        /// Optional API key for `--rewriter-url` (falls back to `COZY_EVAL_VLM_API_KEY`).
+        #[arg(long)]
+        rewriter_api_key: Option<String>,
+        /// Optional live Calcifer HTTP base URL (e.g. `http://127.0.0.1:8881`) to call `POST /v1/projects/{id}/rewrite`.
+        #[arg(long, requires = "calcifer_project")]
+        calcifer_url: Option<String>,
+        /// Project ID paired with `--calcifer-url` for live Calcifer `/rewrite` benchmarking.
+        #[arg(long, requires = "calcifer_url")]
+        calcifer_project: Option<String>,
+        /// Optional JSON file mapping `profile_id -> custom_rules` to test tuned `rewrite.rs` instructions live on a GPU pod.
+        #[arg(long)]
+        profile_overrides: Option<PathBuf>,
+        /// Target Cozy machine for VLM judging (defaults to `--machine` unless `--skip-judge`, `--vlm-url`, or `--vlm-socket` is set).
+        #[arg(long)]
+        vlm_machine: Option<String>,
+        /// Built-in Cozy VLM entrypoint for judging (default `qwen4/ask`).
+        #[arg(long, default_value = DEFAULT_REWRITER_TARGET)]
+        vlm_target: String,
+        /// VLM evaluation rubric preset (`viescore`, `unified-reward`, `hpsv3`).
+        #[arg(long, default_value = "viescore")]
+        vlm_preset: String,
+        /// Prompts packed per `cozy run` VLM judge call (clamped `1..=16`).
+        #[arg(long, default_value_t = DEFAULT_COZY_VLM_BATCH_SIZE)]
+        vlm_batch_size: usize,
+        /// Native `cozy-llama` IPC socket path for VLM judging.
+        #[arg(long)]
+        vlm_socket: Option<PathBuf>,
+        /// Checkpoint snapshot path or TensorFS digest loaded onto `--vlm-socket`.
+        #[arg(long, value_name = "PATH_OR_DIGEST")]
+        vlm_snapshot: Option<PathBuf>,
+        /// Optional TensorFS store directory used with `--vlm-snapshot`.
+        #[arg(long, value_name = "PATH")]
+        vlm_store: Option<PathBuf>,
+        /// Optional checkpoint component name used with `--vlm-snapshot`.
+        #[arg(long, value_name = "NAME")]
+        vlm_component: Option<String>,
+        /// Device spec passed to `cozy-llama` IPC (`cuda:0` or `cpu`).
+        #[arg(long, default_value = "cuda:0")]
+        vlm_devices: String,
+        /// OpenAI-compatible HTTP base URL for VLM judging.
+        #[arg(long)]
+        vlm_url: Option<String>,
+        /// Model name sent to `--vlm-url`.
+        #[arg(long, default_value = DEFAULT_REWRITER_MODEL)]
+        vlm_model: String,
+        /// Optional API key for `--vlm-url` (falls back to `COZY_EVAL_VLM_API_KEY`).
+        #[arg(long)]
+        vlm_api_key: Option<String>,
+        /// Skip automated VLM pointwise & pairwise judging (still renders all 3 arms & HTML/JSON reports).
+        #[arg(long)]
+        skip_judge: bool,
+        /// Skip blind pairwise head-to-head arena matches (keep pointwise VIEScore & OCR).
+        #[arg(long)]
+        skip_pairwise: bool,
+        /// Disable position-swap `(A,B)` + `(B,A)` de-biasing in pairwise matches (default is ON).
+        #[arg(long)]
+        no_swap: bool,
+        /// Render anonymized shuffled A/B/C PNG contact strips under `<out-dir>/blind_sheets/`.
+        #[arg(long)]
+        blind_sheets: bool,
+        /// Fail loudly if a ref/edit item's reference image file is missing on disk.
+        #[arg(long)]
+        strict_refs: bool,
+        /// Number of evenly spaced keyframes sampled per video clip (1..=32).
+        #[arg(long, default_value_t = DEFAULT_VIDEO_KEYFRAMES)]
+        video_keyframes: usize,
+        /// Re-run items even if valid cached outputs already exist.
+        #[arg(long)]
+        overwrite: bool,
+        /// Validate models, corpus, PE flags, and rewrite profiles without running any GPU jobs.
+        #[arg(long)]
+        dry_run: bool,
+        /// Protocol metadata: git SHA.
+        #[arg(long, default_value = "unknown")]
+        git_sha: String,
+        /// Protocol metadata: GPU model.
+        #[arg(long, default_value = "unknown")]
+        gpu: String,
     },
 }
 
@@ -2065,6 +2219,237 @@ fn run_cli() -> Result<ExitCode> {
                 fs::write(out_path, serde_json::to_string_pretty(&report)? + "\n")?;
             }
             print!("{}", render_distribution_markdown(&report));
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::PromptExpander {
+            models,
+            corpus,
+            dump_corpus,
+            categories,
+            items,
+            machine,
+            lane,
+            seed_override,
+            megapixels,
+            timeout,
+            project_dir,
+            datasets_dir,
+            dataset,
+            results_dir,
+            out_dir,
+            cozy_bin,
+            rewriter_machine,
+            rewriter_target,
+            rewriter_model,
+            rewriter_lane,
+            rewriter_url,
+            rewriter_api_key,
+            calcifer_url,
+            calcifer_project,
+            profile_overrides,
+            vlm_machine,
+            vlm_target,
+            vlm_preset,
+            vlm_batch_size,
+            vlm_socket,
+            vlm_snapshot,
+            vlm_store,
+            vlm_component,
+            vlm_devices,
+            vlm_url,
+            vlm_model,
+            vlm_api_key,
+            skip_judge,
+            skip_pairwise,
+            no_swap,
+            blind_sheets,
+            strict_refs,
+            video_keyframes,
+            overwrite,
+            dry_run,
+            git_sha,
+            gpu,
+        } => {
+            if let Some(ref dump_path) = dump_corpus {
+                let default_corpus = default_prompt_expander_corpus();
+                default_corpus.save_to_path(dump_path)?;
+                println!(
+                    "Exported {} curated prompt-expander items to {}",
+                    default_corpus.items.len(),
+                    dump_path.display()
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            let loaded_corpus = match corpus.as_deref() {
+                Some(path) => PromptExpanderCorpus::load_from_path(path)?,
+                None => default_prompt_expander_corpus(),
+            };
+
+            let ds_dir = if let Some(ref spec) = dataset {
+                let (_suite, dir, pulled) = resolve_hub_dataset(spec, None)?;
+                eprintln!(
+                    "Dataset {} ({}) materialized at {}",
+                    pulled.dataset,
+                    pulled.snapshot,
+                    dir.display()
+                );
+                dir
+            } else {
+                datasets_dir.unwrap_or_else(|| {
+                    corpus
+                        .as_deref()
+                        .and_then(Path::parent)
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| PathBuf::from("."))
+                })
+            };
+
+            let catalog = prompt_expander_model_catalog();
+            let selected_models = resolve_prompt_expander_models(&models, &catalog)?;
+            let cat_filter = categories.as_deref().map(parse_csv_list);
+            let item_filter = items.as_deref().map(parse_csv_list);
+            let filtered_items =
+                loaded_corpus.filter_items(cat_filter.as_deref(), item_filter.as_deref());
+            if filtered_items.is_empty() {
+                return Err(EvalError::Config(
+                    "no prompt-expander corpus items matched filters".into(),
+                ));
+            }
+
+            let parsed_profile_overrides: BTreeMap<String, String> = match profile_overrides {
+                Some(ref path) => {
+                    let raw = fs::read_to_string(path).map_err(|e| {
+                        EvalError::Config(format!(
+                            "failed to read --profile-overrides {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                    serde_json::from_str(&raw).map_err(|e| {
+                        EvalError::Config(format!(
+                            "invalid JSON in --profile-overrides {}: {e}",
+                            path.display()
+                        ))
+                    })?
+                }
+                None => BTreeMap::new(),
+            };
+
+            let proj_dir =
+                project_dir.unwrap_or_else(|| std::env::temp_dir().join("cozy_eval_pe_proj"));
+            let parsed_vlm_preset: VlmRubricPreset = vlm_preset.parse()?;
+
+            // Build Arm 3 universal rewriter backend (skipped in `--dry-run`).
+            let rewriter_box: Option<Box<dyn PromptRewriterBackend>> = if dry_run {
+                None
+            } else if let (Some(curl), Some(cproj)) = (calcifer_url, calcifer_project) {
+                Some(Box::new(CalciferRewriteHttpClient::new(curl, cproj)))
+            } else if let Some(rurl) = rewriter_url {
+                let key = rewriter_api_key.or_else(|| std::env::var("COZY_EVAL_VLM_API_KEY").ok());
+                Some(Box::new(OpenAiHttpRewriter::new(rurl, rewriter_model, key)))
+            } else {
+                let rw_machine = rewriter_machine
+                    .or_else(|| machine.clone())
+                    .unwrap_or_else(|| "local".to_owned());
+                Some(Box::new(CozyRunRewriter::new(
+                    cozy_bin.as_str(),
+                    rw_machine,
+                    rewriter_target,
+                    rewriter_model,
+                    rewriter_lane,
+                    proj_dir.as_path(),
+                )))
+            };
+
+            // Build optional VLM judge backend (defaults to `--machine` unless `--skip-judge` or `--dry-run`).
+            let vlm_backend = if skip_judge || dry_run {
+                None
+            } else {
+                let effective_vlm_machine = if vlm_machine.is_none()
+                    && vlm_socket.is_none()
+                    && vlm_url.is_none()
+                {
+                    machine.clone()
+                } else {
+                    vlm_machine
+                };
+                build_optional_vlm_backend(
+                    effective_vlm_machine,
+                    vlm_target,
+                    vlm_batch_size,
+                    PathBuf::from(&cozy_bin),
+                    Some(proj_dir.clone()),
+                    vlm_socket,
+                    vlm_snapshot,
+                    vlm_store,
+                    vlm_component,
+                    vlm_devices,
+                    vlm_url,
+                    vlm_model,
+                    vlm_api_key,
+                )?
+            };
+
+            let pe_cfg = PromptExpanderConfig {
+                cozy_bin,
+                project_dir: proj_dir,
+                datasets_dir: ds_dir,
+                results_dir,
+                out_dir: out_dir.clone(),
+                machine,
+                lane,
+                seed_override,
+                megapixels_override: megapixels,
+                timeout_secs: timeout,
+                overwrite,
+                dry_run,
+                strict_refs,
+                skip_pairwise,
+                swap_debiasing: !no_swap,
+                render_blind_sheets: blind_sheets,
+                vlm_preset: parsed_vlm_preset,
+                video_cfg: VideoEvalConfig {
+                    keyframe_count: video_keyframes.clamp(1, 32),
+                    ..VideoEvalConfig::default()
+                },
+                profile_overrides: parsed_profile_overrides,
+                git_sha,
+                gpu_model: gpu,
+                ..PromptExpanderConfig::default()
+            };
+
+            let report = run_prompt_expander_benchmark(
+                &selected_models,
+                &filtered_items,
+                &loaded_corpus.corpus_name,
+                rewriter_box.as_deref(),
+                vlm_backend.as_ref(),
+                &pe_cfg,
+            )?;
+
+            fs::create_dir_all(&out_dir)?;
+            let json_path = out_dir.join("prompt_expander_report.json");
+            let html_path = out_dir.join("prompt_expander_report.html");
+            let md_path = out_dir.join("prompt_expander_report.md");
+
+            save_prompt_expander_json(&report, &json_path)?;
+            let md = render_prompt_expander_markdown(&report);
+            fs::write(&md_path, &md)?;
+            let html = render_prompt_expander_html(&report, &out_dir);
+            fs::write(&html_path, html)?;
+
+            println!(
+                "Prompt-Expander Benchmark ({}) complete: {} model(s), {} item comparison(s) | verdict={} | wrote {}, {}, {}",
+                if dry_run { "dry-run" } else { "live" },
+                report.models.len(),
+                report.records.len(),
+                report.overall_ordering_verdict.as_str(),
+                json_path.display(),
+                html_path.display(),
+                md_path.display(),
+            );
             Ok(ExitCode::SUCCESS)
         }
     }
