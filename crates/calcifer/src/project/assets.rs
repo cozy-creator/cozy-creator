@@ -419,15 +419,32 @@ pub(super) async fn ready_patch(api: &Arc<Api>, folder: &folder::Folder, name: &
     // Where its words are now and where they go: each tool's main text (`tool::main_text`), as the page carries them.
     let words = match asked.tool.as_deref() {
         Some(tool) => {
-            let held = folder.written()?.get(name).and_then(|held| held.get("tool").and_then(Value::as_str).map(str::to_owned)).filter(|held| !held.is_empty());
-            let main = |fields: Option<Vec<tool::ToolField>>| fields.and_then(|fields| tool::main_text(&fields).map(|field| field.field.clone()));
-            let from = match held { Some(held) => main(crate::toolbox::fields_of(api, &held, &folder.dir).await), None => None };
-            let to = match tool.is_empty() { true => None, false => main(crate::toolbox::fields_of(api, tool, &folder.dir).await) };
+            let held = folder.reading_boxes(|written| written.get(name).cloned())?;
+            let from = match held.as_ref().and_then(|b| b.get("tool")).and_then(Value::as_str).filter(|id| !id.is_empty()) {
+                Some(id) => prompt_field(crate::toolbox::fields_of(api, id, &folder.dir).await, held.as_ref()),
+                None => None,
+            };
+            let to = if tool.is_empty() { None } else {
+                prompt_field(crate::toolbox::fields_of(api, tool, &folder.dir).await, None)
+            };
             Words { from, to }
         }
         None => Words::default(),
     };
     Ok(PatchReady { validated_tool, incoming, start, words })
+}
+
+/// A readable declaration is authoritative, even for a tool with no text input.
+/// Only a missing declaration needs a fallback. Recover the existing positive
+/// prompt by its stored field, or use the page's default for a newly assigned tool.
+fn prompt_field(fields: Option<Vec<tool::ToolField>>, existing: Option<&Boxed>) -> Option<String> {
+    if let Some(fields) = fields {
+        return tool::main_text(&fields).map(|field| field.field.clone());
+    }
+    let Some(held) = existing else { return Some(format::INSTRUCTIONS.to_owned()) };
+    format::LEADS.into_iter().chain(["prompt"])
+        .find(|key| held.get(key).and_then(Value::as_str).is_some_and(|value| !value.trim().is_empty()))
+        .map(str::to_owned)
 }
 
 /// Where a box of a tool with `fields` starts from a box of `kind` (`tool::reads_kind`).
