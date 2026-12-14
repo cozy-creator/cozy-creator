@@ -17,6 +17,256 @@ const same = (a: Viewport, b: Viewport) => a.x === b.x && a.y === b.y && a.zoom 
 const valid = (view: Viewport) => Number.isFinite(view.x) && Number.isFinite(view.y) && Number.isFinite(view.zoom) && view.zoom > 0
 const GESTURES = ["drag", "pinch", "wheel", "decelerate"] as const
 
+interface FitBox { left: number; top: number; right: number; bottom: number; cx: number; cy: number }
+interface FitBounds { left: number; top: number; right: number; bottom: number }
+interface FitCluster extends FitBounds { count: number; spanRatio: number; centerX: number; centerY: number; medianDistSq: number; originDistSq: number }
+
+/** Exact 2D sweep up to this box count; above it, O(N) spatial-grid clustering avoids superlinear stalls on huge boards. */
+const EXACT_CLUSTER_LIMIT = 250
+
+const medianOf = (sorted: ArrayLike<number>): number => {
+  const mid = sorted.length >> 1
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
+}
+
+const isBetterCluster = (cand: FitCluster, best: FitCluster): boolean => {
+  if (cand.count !== best.count) return cand.count > best.count
+  if (Math.abs(cand.spanRatio - best.spanRatio) > 1e-6) return cand.spanRatio < best.spanRatio
+  if (Math.abs(cand.medianDistSq - best.medianDistSq) > 1e-6) return cand.medianDistSq < best.medianDistSq
+  if (Math.abs(cand.originDistSq - best.originDistSq) > 1e-6) return cand.originDistSq < best.originDistSq
+  if (cand.centerX !== best.centerX) return cand.centerX < best.centerX
+  return cand.centerY < best.centerY
+}
+
+const boundsOf = (boxes: readonly FitBox[]): FitBounds => {
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
+  for (const box of boxes) {
+    if (box.left < left) left = box.left
+    if (box.top < top) top = box.top
+    if (box.right > right) right = box.right
+    if (box.bottom > bottom) bottom = box.bottom
+  }
+  return { left, top, right, bottom }
+}
+
+const makeCluster = (
+  count: number,
+  left: number,
+  top: number,
+  right: number,
+  bottom: number,
+  width: number,
+  height: number,
+  medianX: number,
+  medianY: number,
+): FitCluster => {
+  const centerX = (left + right) / 2, centerY = (top + bottom) / 2
+  return {
+    count,
+    left,
+    top,
+    right,
+    bottom,
+    spanRatio: Math.max(Math.max(1, right - left) / width, Math.max(1, bottom - top) / height),
+    centerX,
+    centerY,
+    medianDistSq: (centerX - medianX) ** 2 + (centerY - medianY) ** 2,
+    originDistSq: centerX ** 2 + centerY ** 2,
+  }
+}
+
+/** O(N) spatial-grid cluster finder for large boards (> EXACT_CLUSTER_LIMIT boxes). */
+function findGridCluster(
+  boxes: readonly FitBox[],
+  winW: number,
+  winH: number,
+  width: number,
+  height: number,
+): FitBounds {
+  const xs = new Float64Array(boxes.length)
+  const ys = new Float64Array(boxes.length)
+  const cellW = Math.max(1, winW / 2), cellH = Math.max(1, winH / 2)
+  interface Cell extends FitBounds { gx: number; gy: number; boxes: FitBox[] }
+  const grid = new Map<string, Cell>()
+
+  for (let i = 0; i < boxes.length; i++) {
+    const box = boxes[i]
+    xs[i] = box.cx
+    ys[i] = box.cy
+    const gx = Math.floor(box.cx / cellW), gy = Math.floor(box.cy / cellH)
+    const key = `${gx},${gy}`
+    let cell = grid.get(key)
+    if (!cell) {
+      cell = { gx, gy, boxes: [box], left: box.left, top: box.top, right: box.right, bottom: box.bottom }
+      grid.set(key, cell)
+    } else {
+      cell.boxes.push(box)
+      if (box.left < cell.left) cell.left = box.left
+      if (box.top < cell.top) cell.top = box.top
+      if (box.right > cell.right) cell.right = box.right
+      if (box.bottom > cell.bottom) cell.bottom = box.bottom
+    }
+  }
+  xs.sort()
+  ys.sort()
+  const medianX = medianOf(xs), medianY = medianOf(ys)
+
+  let best: (FitCluster & { gx: number; gy: number }) | null = null
+  for (const cell of grid.values()) {
+    let count = 0, cl = Infinity, ct = Infinity, cr = -Infinity, cb = -Infinity
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        const neighbor = grid.get(`${cell.gx + dx},${cell.gy + dy}`)
+        if (!neighbor) continue
+        count += neighbor.boxes.length
+        if (neighbor.left < cl) cl = neighbor.left
+        if (neighbor.top < ct) ct = neighbor.top
+        if (neighbor.right > cr) cr = neighbor.right
+        if (neighbor.bottom > cb) cb = neighbor.bottom
+      }
+    }
+    const cand = makeCluster(count, cl, ct, cr, cb, width, height, medianX, medianY)
+    const better = !best || isBetterCluster(cand, best)
+      || (!isBetterCluster(best, cand) && (cell.gx < best.gx || (cell.gx === best.gx && cell.gy < best.gy)))
+    if (better) best = { ...cand, gx: cell.gx, gy: cell.gy }
+  }
+
+  if (!best) return boundsOf(boxes)
+  // If the winning 3×3 neighborhood already fits within one (winW × winH) viewport, frame it whole.
+  if (best.right - best.left <= winW + 1e-6 && best.bottom - best.top <= winH + 1e-6) {
+    return { left: best.left, top: best.top, right: best.right, bottom: best.bottom }
+  }
+
+  // Otherwise clip to a (winW × winH) window centered on the occupied winning cell's median, guaranteeing
+  // every box in the winning cell stays in view without falling into a bimodal gap.
+  const centerCell = grid.get(`${best.gx},${best.gy}`)!
+  const cxs = new Float64Array(centerCell.boxes.length)
+  const cys = new Float64Array(centerCell.boxes.length)
+  for (let i = 0; i < centerCell.boxes.length; i++) {
+    cxs[i] = centerCell.boxes[i].cx
+    cys[i] = centerCell.boxes[i].cy
+  }
+  cxs.sort()
+  cys.sort()
+  const anchorX = medianOf(cxs), anchorY = medianOf(cys)
+  const halfW = winW / 2 + 1e-6, halfH = winH / 2 + 1e-6
+  let cl = Infinity, ct = Infinity, cr = -Infinity, cb = -Infinity
+  let matched = 0
+  for (let dx = -1; dx <= 1; dx++) {
+    for (let dy = -1; dy <= 1; dy++) {
+      const neighbor = grid.get(`${best.gx + dx},${best.gy + dy}`)
+      if (!neighbor) continue
+      for (const box of neighbor.boxes) {
+        if (Math.abs(box.cx - anchorX) > halfW || Math.abs(box.cy - anchorY) > halfH) continue
+        matched++
+        if (box.left < cl) cl = box.left
+        if (box.top < ct) ct = box.top
+        if (box.right > cr) cr = box.right
+        if (box.bottom > cb) cb = box.bottom
+      }
+    }
+  }
+  return matched > 0 ? { left: cl, top: ct, right: cr, bottom: cb } : { left: best.left, top: best.top, right: best.right, bottom: best.bottom }
+}
+
+/**
+ * Compute the target viewport that frames `bounds` inside a `rectWidth × rectHeight` pane.
+ * When every box fits at or above `minZoom`, frames the full union. When outliers push the full
+ * union below `minZoom`, picks the densest cluster that fits inside one `(width / minZoom) × (height / minZoom)`
+ * viewport and fits that cluster cleanly instead of centering on an empty midpoint at `minZoom`.
+ */
+export function computeFitViewport({
+  bounds,
+  rectWidth,
+  rectHeight,
+  padding = {},
+  minZoom = MIN_ZOOM,
+  maxZoom = MAX_ZOOM,
+}: {
+  bounds: readonly Box[]
+  rectWidth: number
+  rectHeight: number
+  padding?: Padding
+  minZoom?: number
+  maxZoom?: number
+}): Viewport | null {
+  if (!Number.isFinite(rectWidth) || !Number.isFinite(rectHeight) || rectWidth <= 0 || rectHeight <= 0) return null
+  const floorZoom = Number.isFinite(minZoom) && minZoom > 0 ? minZoom : MIN_ZOOM
+  const ceilZoom = Number.isFinite(maxZoom) && maxZoom > 0 ? maxZoom : MAX_ZOOM
+  const boxes: FitBox[] = []
+  for (const box of bounds) {
+    if (![box.x, box.y, box.w, box.h].every(Number.isFinite)) continue
+    const left = Math.min(box.x, box.x + box.w), right = Math.max(box.x, box.x + box.w)
+    const top = Math.min(box.y, box.y + box.h), bottom = Math.max(box.y, box.y + box.h)
+    const cx = (left + right) / 2, cy = (top + bottom) / 2
+    if (![left, top, right, bottom, cx, cy].every(Number.isFinite)) continue
+    boxes.push({ left, top, right, bottom, cx, cy })
+  }
+  if (!boxes.length) return null
+  const room = (value = 0) => Math.max(0, Number.isFinite(value) ? value : 0)
+  const [pl, pt, pr, pb] = [room(padding.left), room(padding.top), room(padding.right), room(padding.bottom)]
+  const width = Math.max(1, rectWidth - pl - pr), height = Math.max(1, rectHeight - pt - pb)
+
+  const union = boundsOf(boxes)
+  const rawUnionZoom = Math.min(width / Math.max(1, union.right - union.left), height / Math.max(1, union.bottom - union.top))
+  if (rawUnionZoom >= floorZoom || boxes.length === 1) {
+    const zoom = Math.max(floorZoom, Math.min(ceilZoom, rawUnionZoom))
+    return { x: pl + width / 2 - ((union.left + union.right) / 2) * zoom, y: pt + height / 2 - ((union.top + union.bottom) / 2) * zoom, zoom }
+  }
+
+  const winW = width / floorZoom
+  const winH = height / floorZoom
+
+  let target: FitBounds
+  if (boxes.length > EXACT_CLUSTER_LIMIT) {
+    target = findGridCluster(boxes, winW, winH, width, height)
+  } else {
+    const byX = boxes
+      .map((box, index) => ({ ...box, xRank: index }))
+      .sort((a, b) => a.cx - b.cx || a.cy - b.cy || a.left - b.left || a.top - b.top)
+    for (let i = 0; i < byX.length; i++) byX[i].xRank = i
+    const byY = [...byX].sort((a, b) => a.cy - b.cy || a.cx - b.cx || a.top - b.top || a.left - b.left)
+    const medianX = medianOf(byX.map((box) => box.cx))
+    const medianY = medianOf(byY.map((box) => box.cy))
+
+    let best: FitCluster | null = null
+    let prevJ = -1
+    let j = 0
+    for (let i = 0; i < byX.length; i++) {
+      while (j + 1 < byX.length && byX[j + 1].cx - byX[i].cx <= winW + 1e-6) j++
+      if (j === prevJ) continue
+      prevJ = j
+      if (best && j - i + 1 < best.count) continue
+
+      const slab = byY.filter((box) => box.xRank >= i && box.xRank <= j)
+      let prevYl = -1
+      let yl = 0
+      for (let yk = 0; yk < slab.length; yk++) {
+        while (yl + 1 < slab.length && slab[yl + 1].cy - slab[yk].cy <= winH + 1e-6) yl++
+        if (yl === prevYl) continue
+        prevYl = yl
+        const count = yl - yk + 1
+        if (best && count < best.count) continue
+
+        let cl = Infinity, ct = Infinity, cr = -Infinity, cb = -Infinity
+        for (let k = yk; k <= yl; k++) {
+          const box = slab[k]
+          if (box.left < cl) cl = box.left
+          if (box.top < ct) ct = box.top
+          if (box.right > cr) cr = box.right
+          if (box.bottom > cb) cb = box.bottom
+        }
+        const cand = makeCluster(count, cl, ct, cr, cb, width, height, medianX, medianY)
+        if (!best || isBetterCluster(cand, best)) best = cand
+      }
+    }
+    target = best ?? union
+  }
+
+  const zoom = Math.max(floorZoom, Math.min(ceilZoom, width / Math.max(1, target.right - target.left), height / Math.max(1, target.bottom - target.top)))
+  return { x: pl + width / 2 - ((target.left + target.right) / 2) * zoom, y: pt + height / 2 - ((target.top + target.bottom) / 2) * zoom, zoom }
+}
+
 /** The one camera: pixi-viewport, read once per tick after its update. Until a renderer binds it, it holds the saved view. */
 export class Camera {
   private view: Viewport
@@ -133,15 +383,10 @@ export class Camera {
   fitView({ bounds, padding = {}, minZoom = MIN_ZOOM, maxZoom = MAX_ZOOM, duration }: Fit): Promise<boolean> {
     this.measure()
     const rect = this.rect
-    const boxes = bounds.filter((box) => [box.x, box.y, box.w, box.h].every(Number.isFinite))
-    if (!rect || rect.width <= 0 || rect.height <= 0 || !boxes.length) return Promise.resolve(false)
-    const left = Math.min(...boxes.map((box) => box.x)), top = Math.min(...boxes.map((box) => box.y))
-    const right = Math.max(...boxes.map((box) => box.x + box.w)), bottom = Math.max(...boxes.map((box) => box.y + box.h))
-    const room = (value = 0) => Math.max(0, Number.isFinite(value) ? value : 0)
-    const [pl, pt, pr, pb] = [room(padding.left), room(padding.top), room(padding.right), room(padding.bottom)]
-    const width = Math.max(1, rect.width - pl - pr), height = Math.max(1, rect.height - pt - pb)
-    const zoom = Math.max(minZoom, Math.min(maxZoom, width / Math.max(1, right - left), height / Math.max(1, bottom - top)))
-    return this.setViewport({ x: pl + width / 2 - (left + right) / 2 * zoom, y: pt + height / 2 - (top + bottom) / 2 * zoom, zoom }, { duration })
+    if (!rect || rect.width <= 0 || rect.height <= 0) return Promise.resolve(false)
+    const target = computeFitViewport({ bounds, rectWidth: rect.width, rectHeight: rect.height, padding, minZoom, maxZoom })
+    if (!target) return Promise.resolve(false)
+    return this.setViewport(target, { duration })
   }
 
   setInteractionEnabled(enabled: boolean) {

@@ -100,7 +100,7 @@ export function Stage(props: StageProps) {
     // The open, counted (cl-1018): frames rendered from the first tick that has the project read to the first with every box in view built
     // (cards); how many frames drew pictures until every one in view is drawn (previews); and each of those frames' start, scene and render ms.
     const open = { read: -1, cards: -1, previews: -1, log: [] as number[][] }
-    let pictured = 0, drewMore = 0, shownBlank = false
+    let pictured = 0, drewMore = 0, shownBlank = false, readDrawn = false
     const stops: (() => void)[] = []
     const stage = new Container({ eventMode: "static" })
     // Frames on demand: asked for, the next animation frame draws. Not Pixi's Ticker: started on demand it skips a frame stamped before its start,
@@ -240,6 +240,7 @@ export function Stage(props: StageProps) {
         moving = board.camera.sync()
       } catch (error) { console.error("Camera:", error) }
       if (moving) placeWorld()
+      let updatedScene = false
       if (dirty || moving || animating || fading || board.fade.moving) {
         dirty = false
         try {
@@ -247,6 +248,7 @@ export function Stage(props: StageProps) {
           const focus = store.focusedName.get()
           if (focus && !store.focusEntering.get()) hidden.add(store.resolveName(focus))
           const result = scene.update({ moving: board.camera.isMoving, camera: board.camera.getViewport(), width, height, dpr: devicePixelRatio || 1, settled: !board.camera.isMoving, slow, theme: theme.get() === "dark" ? "dark" : "paper", now: performance.now(), hidden, offering: element.closest(".stage")?.hasAttribute("data-offering") ?? false })
+          updatedScene = true
           animating = result.animating
           fadeWorld()
           clearTimeout(wakeTimer)
@@ -259,6 +261,7 @@ export function Stage(props: StageProps) {
       shownBlank = blank
       const updated = performance.now()
       if (paint) { renderer.render(stage); frames++ }
+      if (store.hasRead && updatedScene && frames > 0) readDrawn = true
       if (paint && open.read >= 0 && open.previews < 0) {
         const rendered = performance.now(), held = scene.coverage
         if (open.log.length < 24) open.log.push([Math.round(began), Math.round(updated - began), Math.round(rendered - updated)])
@@ -269,7 +272,7 @@ export function Stage(props: StageProps) {
         pictured = held.pictured
         if (open.cards >= 0 && held.pictured >= held.wanting) open.previews = drewMore
       }
-      if (!board.camera.hasDrawn && ((store.hasRead && store.empty) || [...scene.views()].length > 0)) board.camera.markDrawn()
+      if (!board.camera.hasDrawn && (readDrawn || [...scene.views()].length > 0)) board.camera.markDrawn()
       if (!dirty && !moving && !animating && !board.camera.isMoving && !board.fade.moving) stop()
     }
 

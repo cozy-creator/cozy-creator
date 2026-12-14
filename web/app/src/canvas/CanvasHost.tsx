@@ -406,7 +406,7 @@ function Canvas({
   }
   /** Focus one asset while preserving Wander's camera and palette state. */
   const writeHere = useCallback(
-    (name: string) => {
+    (name: string, options?: { immediate?: boolean }) => {
       name = store.resolveName(name)
       closingAddress.current = null
       if (store.inPlace?.name === name) return
@@ -433,7 +433,7 @@ function Canvas({
       store.writeOnOpen = null
       const nextView = store.get(name) ?? view
       const pose = store.poseOf(name)
-      const frame = pose && bodyBox(nextView, pose)
+      const frame = !options?.immediate && pose ? bodyBox(nextView, pose) : null
       focusTravel.current = frame ? { owner, body: { x: frame.x, y: frame.y + HEAD, w: frame.w, h: frame.w / aspectOf(nextView) } } : null
       if (toolsBeforeFocus.current === null) toolsBeforeFocus.current = shutNow.current
       setShut(true)
@@ -850,6 +850,8 @@ function Canvas({
       if (store.viewing.get()) return
       const here = store.inPlace?.name
       if (event.key === "Escape" && here && !store.menu.get() && store.get(here)?.draft === undefined) return leaveHere()
+      // Never leak keystrokes into canvas hotkeys while gliding into Focus (its input is still hidden) or gliding back from it.
+      if (store.focusEntering.get() || motion.current.homing) return
       // Undo and redo are the project's, but in a field with words in it, which keeps its own.
       const letter = event.key.toLowerCase()
       if ((event.metaKey || event.ctrlKey) && !event.altKey && (letter === "z" || letter === "y") && !words(event.target)) {
@@ -896,7 +898,7 @@ function Canvas({
       } else if (event.key === "-" || event.key === "_") {
         event.preventDefault()
         zoomBy(-1)
-      } else if (!command && (event.key === "f" || (event.shiftKey && event.code === "Digit1"))) {
+      } else if (!command && ((event.key === "f" && !event.altKey && !event.shiftKey && !store.focusedName.get()) || (event.shiftKey && event.code === "Digit1"))) {
         fit()
       } else if (!command && event.shiftKey && event.code === "Digit2") {
         fitSelected()
@@ -950,13 +952,13 @@ function Canvas({
     [flow],
   )
   const focusNode = useCallback(
-    (name: string) => {
+    (name: string, options?: { immediate?: boolean }) => {
       const key = store.resolveName(name)
       const view = store.get(key)
       if (!store.projectId || !view?.asset || view.placing || view.draft !== undefined) return
       if (store.focusedName.get() === key) return
       flow.replaceNodes(flow.getNodes().map((held) => (held.selected ? { ...held, selected: false } : held)))
-      writeHere(key)
+      writeHere(key, options)
       navigate(to(`assets/${encodeURIComponent(key)}`))
     },
     [store, flow, writeHere, navigate, to],
@@ -971,10 +973,10 @@ function Canvas({
     if (!store.focusedName.get() && pressBeganOutside((element) => Boolean(element.closest(".canvas-node, .canvas-selection")))) leaveHere()
   }, [store, leaveHere])
   // A double click on open canvas starts words there (Paul, 11-16: "there is no way to just start typing text"): a Text box, as Tools › Text
-  // drops one, opened on its words as a double click on it opens it.
+  // drops one, opened immediately on its words so typing never drops during an entry glide.
   const paneDoubleClicked = useCallback((_: MouseEvent, at: { x: number; y: number }) => {
     if (!store.projectId || store.focusedName.get()) return
-    focusNode(placer.addTool(TEXT_TOOL, at))
+    focusNode(placer.addTool(TEXT_TOOL, at), { immediate: true })
   }, [store, placer, focusNode])
   const nodeMenu = useCallback(
     (event: MouseEvent, node: ElementNode) => {
