@@ -21,6 +21,7 @@ import { CARD_WIDTH, CanvasStore, type ElementNode } from "./CanvasStore"
 import { CanvasStoreProvider, useCanvasStore, useElement } from "./context"
 import { carriedAt, LET_GO, type Load, type LetGo } from "./carry"
 import { boxAt, carriedOver, letGo } from "./checkpoints"
+import { CompareTakes } from "./CompareTakes"
 import { TEXT_TOOL } from "./controls"
 import { copyBoxes, copyOf, middleOf, ownCopy } from "./copy"
 import { FocusedViewport } from "./FocusedViewport"
@@ -1079,6 +1080,7 @@ function Canvas({
       {opened && <Addressed name={opened} enter={enterAddressed} leave={leaveHere} />}
       {active && <AssetMenu />}
       {active && <Viewer />}
+      {active && readable && read && <CompareTakes project={readable} assets={read.assets} />}
       <input ref={picker} className="picker" type="file" multiple accept={ACCEPT} onChange={picked} aria-label="Add a file" />
       {history && createPortal(<HistoryControls onAddFiles={choose} />, history)}
       {projectId && <ProjectSync id={projectId} />}
