@@ -651,7 +651,15 @@ fn detail(progress: &Progress) -> Option<String> {
     let bytes = (done > 0 || total > 0).then(|| {
         let mut said = match total {
             0 => crate::bytes(done as f64),
-            total => format!("{}/{}", crate::bytes(done as f64), crate::bytes(total as f64)),
+            total => {
+                let done_text = crate::bytes(done as f64);
+                let total_text = crate::bytes(total as f64);
+                if done < total && done_text == total_text {
+                    format!("{done_text}/{total_text} ({} left)", crate::bytes((total - done) as f64))
+                } else {
+                    format!("{done_text}/{total_text}")
+                }
+            }
         };
         if let Some(rate) = progress.bytes_per_s {
             said += &format!(" at {}/s", crate::bytes(rate));
@@ -659,7 +667,16 @@ fn detail(progress: &Progress) -> Option<String> {
         said
     });
     let steps = (progress.total > 0).then(|| format!("{}/{}", progress.completed, progress.total));
-    let share = progress.stage_fraction.filter(|_| steps.is_none() && bytes.is_none()).map(|share| format!("{:.0}%", share.clamp(0.0, 1.0) * 100.0));
+    let share = progress.stage_fraction.filter(|_| steps.is_none() && bytes.is_none()).map(|share| {
+        let pct = if !share.is_finite() || share <= 0.0 {
+            0.0
+        } else if share >= 1.0 {
+            100.0
+        } else {
+            (share * 100.0).floor().min(99.0)
+        };
+        format!("{pct:.0}%")
+    });
     let said: Vec<String> = [steps, share, bytes].into_iter().flatten().collect();
     (!said.is_empty()).then(|| said.join(" "))
 }

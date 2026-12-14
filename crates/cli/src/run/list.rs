@@ -295,7 +295,7 @@ pub(crate) fn progress(run: &Run) -> String {
         _ if run.queue_position.is_some() && !waits => String::new(),
         (Status::InProgress, Some(p)) => {
             let mut shown = match p.done_fraction {
-                Some(f) => format!("{} {:.0}%", p.stage, f * 100.0),
+                Some(f) => format!("{} {}%", p.stage, output::percent(f)),
                 None => p.stage.clone(),
             };
             if let Some(left) = follow::left(p) {

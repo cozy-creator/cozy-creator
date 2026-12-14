@@ -50,6 +50,21 @@ export const stamp = (iso: string) => {
 /** A name as people read it: first-party names drop their `_/`. */
 export const shown = (name: string) => name.replace(/^_\//, "")
 
+/** Progress fraction in [0, 1], capped at 0.99 whenever `done < total` so incomplete work never displays 100%. */
+export function incompleteFraction(done: number, total: number): number | undefined {
+  if (!(total > 0)) return undefined
+  if (done >= total) return 1
+  if (done <= 0) return 0
+  return Math.min(0.99, done / total)
+}
+
+/** Whole percentage in [0, 100], capped at 99 whenever `fraction < 1` so incomplete progress never rounds up to 100%. */
+export function percentOf(fraction: number): number {
+  if (!Number.isFinite(fraction) || fraction <= 0) return 0
+  if (fraction >= 1) return 100
+  return Math.min(99, Math.floor(fraction * 100))
+}
+
 /** A value as text, with no file's hash in it: the hash is never shown. */
 export function masked(value: unknown): string {
   return JSON.stringify(value, (_, held) => (typeof held === "string" && /^sha256:[0-9a-f]{16,}/i.test(held) ? "(a file)" : held), 2) ?? ""

@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query"
 import { AnimatePresence, motion, useIsPresent } from "framer-motion"
-import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { flushSync } from "react-dom"
 import { Link } from "react-router-dom"
 import { machinesQuery, projectQuery } from "../../api/queries"
@@ -8,11 +8,12 @@ import { useConnection } from "../../app/Connection"
 import type { Machine, Operation } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
 import { POPOVER_TRANSITION } from "../../ui/motion"
+import { say } from "../../ui/notes"
 import { Bar, useNow } from "../common"
 import { ordinal } from "../format"
 import { downloadWait, runName as runLabel, settled, waitWords, workWords } from "../runs/words"
 import { Checks, Spec } from "./RenderHere"
-import { anchorOf, byRelation, clientFraction, clientFrom, clientFunction, clientWords, type Doing, doingOf, fetchedWords, fetchesWords, fractionOf, namedOf, operationName, ownActivity, runName, showRow, waitersWords, waitingWords, waits, working } from "./activity"
+import { anchorOf, byRelation, type CancelTarget, clientFraction, clientFrom, clientFunction, clientWords, type Doing, doingOf, fetchedWords, fetchesWords, fractionOf, isTargetCanceling, namedOf, operationCancelTargets, operationName, ownActivity, runCancelTarget, runName, showRow, waitersWords, waitingWords, waits, working } from "./activity"
 import type { MachinesAsk } from "./Machines"
 import { called, gpusWords, slowWords, stableName, stateWords } from "./words"
 import "./MachineTabs.css"
@@ -75,7 +76,25 @@ function Face({ machine, doing }: { machine: Machine; doing: Doing[] }) {
 
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 
-function Row({ doing, boxes, to, activity, now }: { doing: Doing; boxes: Map<number, string>; to: (rest?: string) => string; activity: Operation[]; now: number }) {
+function Row({
+  doing,
+  allDoing,
+  boxes,
+  to,
+  activity,
+  now,
+  cancelingKeys,
+  onCancel,
+}: {
+  doing: Doing
+  allDoing: Doing[]
+  boxes: Map<number, string>
+  to: (rest?: string) => string
+  activity: Operation[]
+  now: number
+  cancelingKeys: ReadonlySet<string>
+  onCancel: (targets: CancelTarget[]) => void
+}) {
   if (doing.kind === "boot")
     return (
       <li className="doing">
@@ -115,14 +134,36 @@ function Row({ doing, boxes, to, activity, now }: { doing: Doing; boxes: Map<num
   if (doing.kind !== "run") {
     const { operation } = doing
     const fraction = fractionOf(operation)
+    const targets = operationCancelTargets(operation, allDoing)
+    const uncanceled = targets.filter((cancelTarget) => !isTargetCanceling(cancelTarget, allDoing, cancelingKeys))
+    const opCanceling = targets.length > 0 && uncanceled.length === 0 && !operation.unnamed
     return (
       <li className="doing" data-doing={doing.kind} data-operation={operation.id}>
-        <MarkOf mark={doing.kind} />
+        <MarkOf mark={opCanceling ? "idle" : doing.kind} />
         <b title={fetchesWords(operation)}>{operationName(operation)}</b>
-        <span className="kind">{doing.kind === "download" ? "Download" : "Install"}</span>
-        {doing.kind === "download" && fraction !== undefined && <Bar fraction={fraction} />}
+        <span className="row-end">
+          <span className="kind">{doing.kind === "download" ? "Download" : "Install"}</span>
+          {uncanceled.length > 0 && (
+            <button
+              type="button"
+              className="row-cancel"
+              aria-label={doing.kind === "download" ? "Cancel download" : "Cancel install"}
+              title={uncanceled.length === 1 ? `Cancel ${uncanceled[0].label}` : `Cancel ${uncanceled.length} runs`}
+              onClick={(event) => {
+                event.preventDefault()
+                event.stopPropagation()
+                onCancel(uncanceled)
+              }}
+            >
+              ×
+            </button>
+          )}
+        </span>
+        {doing.kind === "download" && !opCanceling && fraction !== undefined && <Bar fraction={fraction} />}
         <span className="said">
-          {doing.kind === "download" ? fetchedWords(operation) : sentence(operation.stage || "installing")} · for {waitersWords(operation)}
+          {opCanceling
+            ? "Canceling…"
+            : `${doing.kind === "download" ? fetchedWords(operation) : sentence(operation.stage || "installing")} · for ${waitersWords(operation)}`}
         </span>
       </li>
     )
@@ -132,7 +173,8 @@ function Row({ doing, boxes, to, activity, now }: { doing: Doing; boxes: Map<num
   const going = working(run, on)
   // Waiting on an install or downloads, it says so and leads there, which alone shows how far it is (cl-1205, cl-1218).
   const waited = namedOf(activity, run, on)
-  const canceling = Boolean(run.cancel_requested && !settled(run))
+  const cancelTarget = runCancelTarget(run)
+  const canceling = Boolean(!settled(run) && (run.cancel_requested || (cancelTarget && cancelingKeys.has(cancelTarget.key))))
   const said = run.status === "canceled"
     ? "Canceled"
     : canceling
@@ -151,7 +193,24 @@ function Row({ doing, boxes, to, activity, now }: { doing: Doing; boxes: Map<num
       >
         <b>{runName(run, boxes)}</b>
       </Link>
-      <span className="kind">{run.project_id ? `Run ${runLabel(run)}` : "Job"}</span>
+      <span className="row-end">
+        <span className="kind">{run.project_id ? `Run ${runLabel(run)}` : "Job"}</span>
+        {cancelTarget && !canceling && (
+          <button
+            type="button"
+            className="row-cancel"
+            aria-label="Cancel run"
+            title="Cancel"
+            onClick={(event) => {
+              event.preventDefault()
+              event.stopPropagation()
+              onCancel([cancelTarget])
+            }}
+          >
+            ×
+          </button>
+        )}
+      </span>
       {going && !canceling && fraction != null && <Bar fraction={fraction} />}
       {!canceling && run.status !== "canceled" && waited.length ? (
         <a className="said waits" href={`#${anchorOf(waited[0].id)}`} title={waited.map(fetchesWords).join("; ")} onClick={(event) => { event.preventDefault(); showRow(event.currentTarget, waited[0].id) }}>
@@ -167,7 +226,31 @@ function Row({ doing, boxes, to, activity, now }: { doing: Doing; boxes: Map<num
 /** What a machine is working on, under its chip, as Chrome's downloads under its button (Paul 11-16): each thing a line with how far it
  *  is, then its Render here and Details. On a project that isn't read, no Render here: a locked one says how to get it (cl-1099). Open
  *  until a press elsewhere or Escape. */
-function Activity({ machine, doing, boxes, to, chip, projectId, readable, locked, close }: { machine: Machine; doing: Doing[]; boxes: Map<number, string>; to: (rest?: string) => string; chip: HTMLElement; projectId: string | null; readable: boolean; locked: boolean; close: () => void }) {
+function Activity({
+  machine,
+  doing,
+  boxes,
+  to,
+  chip,
+  projectId,
+  readable,
+  locked,
+  cancelingKeys,
+  onCancel,
+  close,
+}: {
+  machine: Machine
+  doing: Doing[]
+  boxes: Map<number, string>
+  to: (rest?: string) => string
+  chip: HTMLElement
+  projectId: string | null
+  readable: boolean
+  locked: boolean
+  cancelingKeys: ReadonlySet<string>
+  onCancel: (targets: CancelTarget[]) => void
+  close: () => void
+}) {
   const held = useRef<HTMLDivElement>(null)
   const isPresent = useIsPresent()
   const now = useNow(doing.some((one) => one.kind === "run" || one.kind === "client" || one.kind === "hold"))
@@ -230,7 +313,17 @@ function Activity({ machine, doing, boxes, to, chip, projectId, readable, locked
       {doing.length ? (
         <ul>
           {doing.map((one) => (
-            <Row key={one.key} doing={one} boxes={boxes} to={to} activity={ownActivity(machine, readable ? projectId : null)} now={now} />
+            <Row
+              key={one.key}
+              doing={one}
+              allDoing={doing}
+              boxes={boxes}
+              to={to}
+              activity={ownActivity(machine, readable ? projectId : null)}
+              now={now}
+              cancelingKeys={cancelingKeys}
+              onCancel={onCancel}
+            />
           ))}
         </ul>
       ) : (
@@ -255,6 +348,8 @@ export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: s
   const project = readable ? read : undefined
   const doing = (machine: Machine) => doingOf(machine, projectId, !readable)
   const [open, setOpen] = useState<{ name: string; chip: HTMLElement } | null>(null)
+  const [cancelingKeys, setCancelingKeys] = useState<ReadonlySet<string>>(() => new Set())
+  const inFlightCancels = useRef<Set<string>>(new Set())
   const [count, setCount] = useState(Number.POSITIVE_INFINITY)
   const strip = useRef<HTMLElement>(null)
   const sizes = useRef<HTMLDivElement>(null)
@@ -310,6 +405,75 @@ export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: s
 
   const boxes = new Map((project?.assets ?? []).flatMap((asset) => (asset.making ?? []).map((number) => [number, asset.name] as const)))
   const shown = open && tabs.find((machine) => machine.name === open.name)
+
+  // Drop optimistic cancel keys once SSE confirms (`cancel_requested` or settled/gone), never while a cancel request is still in flight.
+  useEffect(() => {
+    setCancelingKeys((prev) => {
+      if (prev.size === 0) return prev
+      const liveUncanceled = new Set<string>()
+      for (const machine of machines) {
+        const machineRuns = machine.status?.runs ?? []
+        for (const held of machineRuns) {
+          const run = held.run
+          if (!run || settled(run) || run.cancel_requested) continue
+          const target = runCancelTarget(run)
+          if (target) liveUncanceled.add(target.key)
+        }
+        for (const operation of machine.status?.activity ?? []) {
+          if (!operation.project) continue
+          for (const number of operation.runs) {
+            const known = machineRuns.find((held) => held.run?.project_id === operation.project && held.run?.number === number)?.run
+            if (!known || (!settled(known) && !known.cancel_requested)) liveUncanceled.add(`${operation.project}:${number}`)
+          }
+        }
+      }
+      let changed = false
+      const next = new Set<string>()
+      for (const key of prev) {
+        if (inFlightCancels.current.has(key) || liveUncanceled.has(key)) next.add(key)
+        else changed = true
+      }
+      return changed ? next : prev
+    })
+  }, [machines])
+
+  const cancelTargets = useCallback(
+    (targets: CancelTarget[]) => {
+      const todo = targets.filter((cancelTarget) => !inFlightCancels.current.has(cancelTarget.key))
+      if (!todo.length) return
+      for (const cancelTarget of todo) inFlightCancels.current.add(cancelTarget.key)
+      setCancelingKeys((prev) => {
+        const next = new Set(prev)
+        for (const cancelTarget of todo) next.add(cancelTarget.key)
+        return next
+      })
+      void Promise.allSettled(
+        todo.map((cancelTarget) =>
+          cancelTarget.project !== null
+            ? client.cancelRun({ project: cancelTarget.project, run: cancelTarget.run })
+            : client.cancelJob(cancelTarget.run),
+        ),
+      ).then((results) => {
+        const failed: string[] = []
+        results.forEach((result, index) => {
+          const cancelTarget = todo[index]
+          inFlightCancels.current.delete(cancelTarget.key)
+          if (result.status === "rejected") {
+            failed.push(cancelTarget.key)
+            say(`Couldn't cancel ${cancelTarget.label}`, result.reason)
+          }
+        })
+        if (failed.length) {
+          setCancelingKeys((prev) => {
+            const next = new Set(prev)
+            for (const key of failed) next.delete(key)
+            return next
+          })
+        }
+      })
+    },
+    [client],
+  )
   return (
     <>
       {!isPending && (machines.length > 0 || renting) && (
@@ -355,7 +519,22 @@ export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: s
         </div>
       </div>
       <AnimatePresence>
-        {open && shown && <Activity key={shown.name} machine={shown} doing={doing(shown)} boxes={boxes} to={to} chip={open.chip} projectId={projectId} readable={readable} locked={locked} close={() => setOpen(null)} />}
+        {open && shown && (
+          <Activity
+            key={shown.name}
+            machine={shown}
+            doing={doing(shown)}
+            boxes={boxes}
+            to={to}
+            chip={open.chip}
+            projectId={projectId}
+            readable={readable}
+            locked={locked}
+            cancelingKeys={cancelingKeys}
+            onCancel={cancelTargets}
+            close={() => setOpen(null)}
+          />
+        )}
       </AnimatePresence>
     </>
   )

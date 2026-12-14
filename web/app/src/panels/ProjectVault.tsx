@@ -42,7 +42,15 @@ function pendingLine(pending: Pending | null): string {
   const event = pending.event
   const counts = [
     ...(event.files_total > 0 ? [`${event.files_done.toLocaleString()} of ${event.files_total.toLocaleString()} files`] : event.files_done > 0 ? [`${event.files_done.toLocaleString()} files so far`] : []),
-    ...(event.bytes_total > 0 ? [`${bytes(event.bytes_done)} of ${bytes(event.bytes_total)}`] : event.bytes_done > 0 ? [`${bytes(event.bytes_done)} so far`] : []),
+    ...(event.bytes_total > 0
+      ? [
+          event.bytes_done < event.bytes_total && bytes(event.bytes_done) === bytes(event.bytes_total)
+            ? `${bytes(event.bytes_done)} of ${bytes(event.bytes_total)} (${bytes(event.bytes_total - event.bytes_done)} left)`
+            : `${bytes(event.bytes_done)} of ${bytes(event.bytes_total)}`,
+        ]
+      : event.bytes_done > 0
+        ? [`${bytes(event.bytes_done)} so far`]
+        : []),
   ]
   const said = phase[event.phase] ?? "Working"
   return counts.length ? `${said}, ${counts.join(", ")}` : `${said}…`

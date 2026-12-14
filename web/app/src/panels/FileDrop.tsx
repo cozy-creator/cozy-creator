@@ -1,7 +1,7 @@
 import { type ReactNode, useEffect, useRef, useState } from "react"
 import { moveBytes } from "../api/upload"
 import { useConnection } from "../app/Connection"
-import { bytes } from "./format"
+import { bytes, percentOf } from "./format"
 
 /** A file on its way to Calcifer, or there: `digest` is what a request names it by, and is never shown. */
 export interface Dropped {
@@ -108,7 +108,7 @@ export function FileRow({ file, label, onRemove, children }: { file: Dropped; la
   const state = file.failed
     ? file.failed
     : file.moving
-      ? `${file.moving.stage === "reading" ? "Reading" : "Uploading"}, ${Math.round(file.moving.done * 100)}%${file.attempt ? `, attempt ${file.attempt}/5` : ""}`
+      ? `${file.moving.stage === "reading" ? "Reading" : "Uploading"}, ${percentOf(file.moving.done)}%${file.attempt ? `, attempt ${file.attempt}/5` : ""}`
       : file.digest
         ? ""
         : "Waiting to upload"
