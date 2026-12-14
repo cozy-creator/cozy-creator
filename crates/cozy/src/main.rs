@@ -1,4 +1,5 @@
-//! The `cozy` binary dispatches to its roles: CLI verbs, `calcifer` and `machine serve`.
+//! The `cozy` binary dispatches to its roles: CLI verbs, `calcifer`, `machine serve`, and
+//! the hidden `__cozy_runtime` GPU worker subcommand (`#4429`).
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 
@@ -10,9 +11,19 @@ static ALLOCATOR: platform::heap::Counted<mimalloc::MiMalloc> = platform::heap::
 
 fn main() -> std::process::ExitCode {
     if let Some(code) = project_mount::run_supervisor() { std::process::exit(code); }
+    let mut raw_args = std::env::args_os();
+    let _exe = raw_args.next();
+    let mut peek_args = raw_args.peekable();
+    if peek_args
+        .peek()
+        .is_some_and(|arg| arg.to_str() == Some(cozy_runtime::MULTI_CALL_SUBCOMMAND))
+    {
+        let _ = peek_args.next();
+        return cozy_runtime::run_from_args(peek_args);
+    }
     // Where this cozy started from, before an update can rename another build over it (cl-981); `machine serve` says a failure.
     let _ = platform::exe::record(api::VERSION);
-    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let args: Vec<std::ffi::OsString> = peek_args.collect();
     let words: Vec<&std::ffi::OsString> = args.iter().filter(|arg| *arg != "--json").collect();
     match words.as_slice() {
         [role] if *role == "calcifer" => calcifer::serve::main(),

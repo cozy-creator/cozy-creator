@@ -1164,7 +1164,10 @@ fn environment(generation: &str, application: &str, degree: u32) -> io::Result<S
 /// Returns `None` for non-Strassen executors (`cozy-llm`, future sandboxed `.wasm` plugins).
 fn canonical_strassen_binary(native: Option<&crate::native_executor::NativeExecutor>) -> Option<String> {
     match native {
-        Some(crate::native_executor::NativeExecutor::Strassen(path)) => {
+        Some(
+            crate::native_executor::NativeExecutor::Strassen(path)
+            | crate::native_executor::NativeExecutor::StrassenMultiCall(path),
+        ) => {
             let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
             Some(canonical.to_string_lossy().into_owned())
         }
@@ -3435,7 +3438,10 @@ impl Pool {
             None => true,
             Some(exec) if exec.supports_multi_gpu_group() => true,
             Some(crate::native_executor::NativeExecutor::Strassen(bin)) => {
-                self.node_daemon_supports_multi_lane(bin, allow_probe)
+                self.node_daemon_supports_multi_lane(bin, false, allow_probe)
+            }
+            Some(crate::native_executor::NativeExecutor::StrassenMultiCall(bin)) => {
+                self.node_daemon_supports_multi_lane(bin, true, allow_probe)
             }
             Some(_) => false,
         }
@@ -3450,7 +3456,12 @@ impl Pool {
     /// scheduling (`degree > 1`), while legacy single-lane binaries (`Hello::multi_lane == 0`)
     /// are cached as `LegacySingleLane` and safely fall back to `degree = 1`. When `allow_probe`
     /// is `false`, returns cached capability only without spawning any subprocess.
-    pub(crate) fn node_daemon_supports_multi_lane(&self, binary: &Path, allow_probe: bool) -> bool {
+    pub(crate) fn node_daemon_supports_multi_lane(
+        &self,
+        binary: &Path,
+        multi_call: bool,
+        allow_probe: bool,
+    ) -> bool {
         if self.stopped.load(Ordering::Acquire) || self.devices.len() <= 1 {
             return false;
         }
@@ -3481,7 +3492,14 @@ impl Pool {
         if !allow_probe || !canonical_path.is_file() {
             return false;
         }
-        match self.ensure_node_daemon_for_binary(None, None, &canonical, &canonical_path, true) {
+        match self.ensure_node_daemon_for_binary(
+            None,
+            None,
+            &canonical,
+            &canonical_path,
+            multi_call,
+            true,
+        ) {
             Ok(Some(_)) => true,
             Ok(None) => false,
             Err(err) => {
@@ -5353,11 +5371,21 @@ impl Pool {
         held: &HeldGeneration,
         binary: &str,
     ) -> io::Result<Option<Arc<NodeDaemonEntry>>> {
-        let binary_path = match held.record.native_executor.as_ref() {
-            Some(crate::native_executor::NativeExecutor::Strassen(path)) => path.clone(),
-            _ => PathBuf::from(binary),
+        let (binary_path, multi_call) = match held.record.native_executor.as_ref() {
+            Some(crate::native_executor::NativeExecutor::Strassen(path)) => (path.clone(), false),
+            Some(crate::native_executor::NativeExecutor::StrassenMultiCall(path)) => {
+                (path.clone(), true)
+            }
+            _ => (PathBuf::from(binary), false),
         };
-        self.ensure_node_daemon_for_binary(Some(engine), Some(held), binary, &binary_path, false)
+        self.ensure_node_daemon_for_binary(
+            Some(engine),
+            Some(held),
+            binary,
+            &binary_path,
+            multi_call,
+            false,
+        )
     }
 
     fn ensure_node_daemon_for_binary(
@@ -5366,6 +5394,7 @@ impl Pool {
         held: Option<&HeldGeneration>,
         binary: &str,
         binary_path: &Path,
+        multi_call: bool,
         is_probe: bool,
     ) -> io::Result<Option<Arc<NodeDaemonEntry>>> {
         struct CleanupDir(Option<PathBuf>);
@@ -5449,6 +5478,9 @@ impl Pool {
                         "legacy_python_executor_retired: generation has no native Strassen/LLM executor",
                     )
                 })?,
+                None if multi_call => {
+                    crate::native_executor::NativeExecutor::StrassenMultiCall(binary_path.to_path_buf())
+                }
                 None => crate::native_executor::NativeExecutor::Strassen(binary_path.to_path_buf()),
             };
             let config = ExecutorConfig {
@@ -7486,11 +7518,13 @@ mod zygote_tests {
         let llm_exec = crate::native_executor::NativeExecutor::Llm(llm_bin);
         let wasm_exec_a = crate::native_executor::NativeExecutor::StrassenWasm {
             binary: strassen_bin.clone(),
+            multi_call: false,
             wasm_module: dir.path().join("alpha.wasm"),
             wasm_sha256: "aaaa".into(),
         };
         let wasm_exec_b = crate::native_executor::NativeExecutor::StrassenWasm {
             binary: strassen_bin,
+            multi_call: false,
             wasm_module: dir.path().join("beta.wasm"),
             wasm_sha256: "bbbb".into(),
         };

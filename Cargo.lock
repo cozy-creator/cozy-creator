@@ -810,6 +810,7 @@ dependencies = [
  "api",
  "calcifer",
  "cli",
+ "cozy-runtime",
  "engine",
  "mimalloc",
  "platform",

@@ -16,6 +16,7 @@
 
 pub mod anima_app;
 pub mod birefnet_app;
+mod cli;
 pub mod dispatch;
 pub mod fibo2_app;
 pub mod flux2_app;
@@ -46,6 +47,8 @@ pub mod upscale_dat2_app;
 pub mod vram_authority;
 pub mod warm_cache;
 pub mod wasm_host;
+
+pub use cli::{MULTI_CALL_SUBCOMMAND, run_from_args};
 
 /// Parse optional `"profile"` (`exact | quality | fast | aggressive`) and
 /// `"attention_backend"` (or alias `"attention_kernel"`) from a JSON request payload, falling back
