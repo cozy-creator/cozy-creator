@@ -206,6 +206,48 @@ fn addressed(parameter: &str, package: &str, interface: &Value) -> Option<String
         .then(|| path.to_string())
 }
 
+/// A child inherits only choices addressed to its declared slots, even when an unrelated
+/// parent slot has the same short name. Keep prediction and actual child calls in sync.
+fn child_choices(
+    models: &[stored::ModelChoice], package: &str, interface: &Value, function: &str,
+) -> Vec<stored::ModelChoice> {
+    let prefix = format!("{function}.");
+    models.iter().filter_map(|choice| {
+        let parameter = addressed(&choice.parameter, package, interface).filter(|path| path.starts_with(&prefix))?;
+        Some(stored::ModelChoice { parameter, ..choice.clone() })
+    }).collect()
+}
+
+/// Predicting the root keeps its normal validation. For a same-package child, bare choices
+/// belong to the root, except where native promotion explicitly maps a slot to that child.
+fn predicted_choices(
+    installation: &Installation, root: &str, function: &str, models: &[stored::ModelChoice],
+) -> Result<Vec<stored::ModelChoice>, Refused> {
+    if function == root {
+        return Ok(models.iter().filter(|c| own_choice(c, root)).cloned().collect());
+    }
+    if models.is_empty() {
+        return Ok(Vec::new());
+    }
+    let interface: Value = serde_json::from_slice(&installation.interface)
+        .map_err(|_| refused("package_interface_invalid", "held interface is corrupt"))?;
+    let mut own = child_choices(models, &installation.package, &interface, function);
+    if let (Some(parent), Some(child)) = (api::interface::entrypoint(&interface, root), api::interface::entrypoint(&interface, function)) {
+        for slot in api::interface::models(parent) {
+            let Some(path) = slot["source_path"].as_str() else { continue };
+            if own.iter().any(|c| c.parameter == path)
+                || !api::interface::models(child).iter().any(|s| api::interface::slot_path(s) == Some(path))
+            {
+                continue;
+            }
+            if let Some(choice) = crate::published::promoted_choice(slot, models) {
+                own.push(stored::ModelChoice { parameter: path.to_owned(), ..choice });
+            }
+        }
+    }
+    Ok(own)
+}
+
 /// The functions that construct a model and that `entrypoint` of `installation` calls (`needs::callees`): its
 /// own, and those of the other packages of its environment it calls (`callees`, cl-1123); none that its rules say the request doesn't
 /// call (`uncalled`, cl-1103).
@@ -430,16 +472,12 @@ impl Runs {
     ) -> Result<crate::access::Needs, Refused> {
         let predicted = |named: &str| -> Result<Option<Plan>, Refused> {
             let (held, function, own, lane) = match named.split_once('/') {
-                None => (installation.clone(), named, models.iter().filter(|c| own_choice(c, named)).cloned().collect::<Vec<_>>(), lane),
+                None => (installation.clone(), named, predicted_choices(installation, entrypoint, named, models)?, lane),
                 Some((distribution, function)) => {
                     let callee = callees.iter().find(|callee| callee.distribution == distribution)
                         .ok_or_else(|| refused("child_undeclared", format!("this environment holds no package {distribution}")))?;
                     let held = self.callee_view(installation.clone(), &callee.application)?;
-                    let prefix = format!("{function}.");
-                    let own: Vec<_> = models.iter().filter_map(|choice| {
-                        let parameter = addressed(&choice.parameter, &held.package, &callee.interface).filter(|path| path.starts_with(&prefix))?;
-                        Some(stored::ModelChoice { parameter, ..choice.clone() })
-                    }).collect();
+                    let own = child_choices(models, &held.package, &callee.interface, function);
                     (held, function, own, "")
                 }
             };
@@ -1913,7 +1951,7 @@ impl Runs {
             let mut plans = vec![plan];
             if item.level > Level::Installed && plans[0].is_none() {
                 for callee in internal_models(&installation, &[], &item.entrypoint, &BTreeSet::new())? {
-                    let own: Vec<_> = item.models.iter().filter(|c| own_choice(c, &callee)).cloned().collect();
+                    let own = predicted_choices(&installation, &item.entrypoint, &callee, &item.models)?;
                     let report = observe.clone();
                     let crate::published::Prepared { plan, held: more, leases: more_leases, .. } = self.resolve(
                         actor,
@@ -2260,18 +2298,7 @@ impl Runs {
             entrypoint: entrypoint.into(),
             input,
             inputs,
-            // A child takes the caller's choices addressed to a slot its own interface declares
-            // (a callee's included), named by that slot's path; any other was a warning at the
-            // caller's preparation.
-            models: context
-                .models
-                .into_iter()
-                .filter_map(|choice| {
-                    let path = addressed(&choice.parameter, &installed.package, &callee_interface)
-                        .filter(|path| path.starts_with(&prefix))?;
-                    Some(stored::ModelChoice { parameter: path, ..choice })
-                })
-                .collect(),
+            models: child_choices(&context.models, &installed.package, &callee_interface, entrypoint),
             attention_kernel: context.attention_kernel,
             attention_capture: context.attention_capture,
             // The caller's count caps a child's group, else the GPUs its root took; the child's own
@@ -2680,9 +2707,10 @@ mod model_need_tests {
             });
         }
         let predict = |name: &str, choices: &[stored::ModelChoice]| {
-            let own: Vec<_> = choices.iter().filter(|c| own_choice(c, name)).cloned().collect();
+            let own = predicted_choices(&installed, "edit", name, choices).unwrap();
             pool.prepare_root(&installed, name, &own, &grants, BTreeMap::new(), 1, false, None)
         };
+        assert_eq!(predicted_choices(&installed, "edit", "edit", &choices).unwrap(), choices);
         let plan = predict(child, &choices).unwrap();
         assert_eq!(plan.slots.len(), 3);
         for grant in &grants {
@@ -2692,7 +2720,69 @@ mod model_need_tests {
         let invalid = [stored::ModelChoice { parameter: "typo".into(), ..Default::default() }];
         let error = predict("edit", &invalid).unwrap_err();
         assert_eq!(error.to_string(), "model choice does not name a declared root slot");
-        assert!(predict(child, &[]).is_ok());
+        assert_eq!(predict(child, &[]).unwrap().id, plan.id);
+        let missing = pool.prepare_root(&installed, child, &[], &[], BTreeMap::new(), 1, false, None).unwrap_err();
+        assert!(missing.to_string().contains("no model was resolved"));
+    }
+
+    #[test]
+    fn child_prediction_respects_slot_ownership_and_explicit_package_paths() {
+        let interface = json!({"entrypoints": [
+            {"name": "parent", "models": [{"path": "parent.models.model"}]},
+            {"name": "child", "models": [{"path": "child.models.model"}]},
+            {"name": "sibling", "models": [{"path": "sibling.models.model"}]},
+        ]});
+        let installation = Installation {
+            package: "org/main".into(),
+            interface: serde_json::to_vec(&interface).unwrap(),
+            ..Default::default()
+        };
+        let choice = |slot: &str, name: &str| stored::ModelChoice {
+            parameter: slot.into(), model: name.into(), ..Default::default()
+        };
+        let mut models = vec![
+            choice("model", "parent"),
+            choice("sibling.models.model", "sibling"),
+            choice("org/other/child.models.model", "external"),
+        ];
+        let predict = |models: &[stored::ModelChoice]| predicted_choices(&installation, "parent", "child", models).unwrap();
+        assert!(predict(&models).is_empty());
+        assert_eq!(child_choices(&models, "org/other", &interface, "child"), [choice("child.models.model", "external")]);
+        models.push(choice("org/main/child.models.model", "override"));
+        assert_eq!(predict(&models), [choice("child.models.model", "override")]);
+    }
+
+    #[test]
+    fn child_prediction_preserves_promoted_model_and_lora_precedence() {
+        let package = "_/minimax-h3";
+        let raw = api::builtins::find_by_application("h3:app").unwrap().interface_value();
+        let interface = crate::published::promote_native_parent_entrypoint_models(package, &raw);
+        let installation = Installation {
+            package: package.into(),
+            interface: serde_json::to_vec(&interface).unwrap(),
+            ..Default::default()
+        };
+        let predict = |models: &[stored::ModelChoice]| predicted_choices(&installation, "generate", "ref2va_segment", models).unwrap();
+        let source = "ref2va_segment.models.base_model";
+        let canonical = stored::ModelChoice {
+            parameter: "base_model".into(), model: "custom/base".into(),
+            ..Default::default()
+        };
+        let lora = stored::DownloadAdapterRef { model: "custom/look".into(), scale: "0.6".into(), ..Default::default() };
+        let overlay = stored::ModelChoice {
+            parameter: "ref2va_segment_base_model".into(), adapters: vec![lora.clone()], ..Default::default()
+        };
+        let explicit = stored::ModelChoice {
+            parameter: source.into(), model: "custom/child".into(), ..Default::default()
+        };
+        let mut choices = vec![canonical, overlay];
+        let projected = predict(&choices);
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].parameter, source);
+        assert_eq!(projected[0].model, "custom/base");
+        assert_eq!(projected[0].adapters, [lora]);
+        choices.push(explicit.clone());
+        assert_eq!(predict(&choices), [explicit]);
     }
 
     #[test]

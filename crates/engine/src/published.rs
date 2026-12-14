@@ -3078,12 +3078,27 @@ fn find_slot_choice<'a>(
     None
 }
 
+fn model_override(choice: &stored::ModelChoice) -> bool {
+    !choice.model.is_empty() || choice.manifest.is_some() || !choice.source.is_empty()
+}
+
+/// Explicit overrides for a native parent slot projected back onto its source function.
+/// As in `grants`, model and adapter overrides resolve separately, including canonical aliases.
+/// An unselected slot keeps its child default.
+pub(crate) fn promoted_choice(slot: &Value, choices: &[stored::ModelChoice]) -> Option<stored::ModelChoice> {
+    let model = find_slot_choice(slot, choices, model_override);
+    let adapters = find_slot_choice(slot, choices, |c| !c.adapters.is_empty());
+    let mut choice = model.or(adapters)?.clone();
+    if let Some(with) = adapters {
+        choice.adapters.clone_from(&with.adapters);
+    }
+    Some(choice)
+}
+
 /// The model a run's `slot` takes: the run's choice for it, else its declared default.
 fn slot_choice(slot: &Value, choices: &[stored::ModelChoice]) -> Option<stored::ModelChoice> {
     let path = slot["path"].as_str().unwrap_or_default();
-    let asked = find_slot_choice(slot, choices, |c| {
-        !c.model.is_empty() || c.manifest.is_some() || !c.source.is_empty()
-    });
+    let asked = find_slot_choice(slot, choices, model_override);
     asked.cloned().or_else(|| default_choice(slot, path))
 }
 
