@@ -34,16 +34,22 @@ pub use config::{
     looks_like_hunyuan_image_3_component,
 };
 pub use moe_transformer::{
-    AttnSegment, HunyuanDecoderDense, HunyuanDecoderLayerDense, HunyuanExpert,
-    HunyuanImage3Transformer, HunyuanKvCache, RopeImageSlice, RoutingStats, build_2d_rope_positions,
-    build_2d_rope_table, build_attn_segments,
+    AttnSegment, HUNYUAN_ROPE_NTK_ALPHA, HUNYUAN_ROPE_NTK_BETA, HunyuanDecoderDense,
+    HunyuanDecoderLayerDense, HunyuanExpert, HunyuanImage3Transformer, HunyuanKvCache,
+    RopeImageSlice, RoutingStats, build_2d_rope_positions, build_2d_rope_table,
+    build_2d_rope_table_scaled, build_attn_segments,
 };
 pub use pipeline::{
     BuiltSequence, ConditionalSliceVocabProcessor, EncodedReferenceImage,
-    FlowMatchDiscreteScheduler, HunyuanGenerateOptions, HunyuanGenerateOutput,
-    HunyuanImage3Pipeline, HunyuanPictureInput, HunyuanSpecialTokens, SeededRng, SequenceMode,
-    StageTransitionProcessor, UNIFIED_SYSTEM_PROMPT_EN, build_multimodal_sequence,
-    extract_recaption, render_picture_mentions, sample_next_token,
+    FlowMatchDiscreteScheduler, HUNYUAN_HIRES_DISTIL_STEPS, HUNYUAN_HIRES_DISTIL_T_START,
+    HUNYUAN_HIRES_FULL_HIFLOW_LAMBDA0, HUNYUAN_HIRES_HIFLOW_T_END, HUNYUAN_HIRES_INSTRUCT_STEPS,
+    HUNYUAN_HIRES_INSTRUCT_T_START, HUNYUAN_HIRES_THRESHOLD_MP, HUNYUAN_HIRES_TILE_LATENT,
+    HUNYUAN_HIRES_TILE_OVERLAP_LATENT, HUNYUAN_HIRES_TILED_HIFLOW_LAMBDA0, HUNYUAN_MAX_MEGAPIXELS,
+    HUNYUAN_MIN_MEGAPIXELS, HUNYUAN_TILED_THRESHOLD_MP, HunyuanGenerateOptions,
+    HunyuanGenerateOutput, HunyuanImage3Pipeline, HunyuanPictureInput, HunyuanSpecialTokens,
+    SeededRng, SequenceMode, StageTransitionProcessor, UNIFIED_SYSTEM_PROMPT_EN,
+    accumulate_tiled_velocity_f64, build_multimodal_sequence, compute_hires_canvas_size,
+    extract_chw_tile, extract_recaption, render_picture_mentions, sample_next_token,
 };
 pub use siglip2::{
     LightProjector, Siglip2EncoderLayer, Siglip2PreprocessedImage, Siglip2VisionInner,
@@ -55,6 +61,7 @@ pub use unet_proj::{
     sinusoidal_timestep_embedding,
 };
 pub use vae::{
-    AttnBlock3d, DownsampleDcae, HunyuanVaeDecoder, HunyuanVaeDecoderInner, HunyuanVaeEncoder,
-    HunyuanVaeEncoderInner, ResnetBlock3d, UpsampleDcae,
+    AttnBlock3d, DownsampleDcae, HUNYUAN_VAE_TILE_LATENT, HUNYUAN_VAE_TILE_OVERLAP_LATENT,
+    HunyuanVaeDecoder, HunyuanVaeDecoderInner, HunyuanVaeEncoder, HunyuanVaeEncoderInner,
+    ResnetBlock3d, UpsampleDcae,
 };

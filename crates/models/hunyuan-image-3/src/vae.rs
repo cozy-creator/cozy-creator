@@ -17,8 +17,17 @@ use strassen::v1::ctx::StepCtx;
 use strassen::v1::tensor::{DType, Tensor};
 use strassen::v1::weights::{PinnedModule, WeightLoader};
 use strassen::{Error, Result};
+use strassen_components::hires::{compute_tile_ranges, raised_cosine_tile_weight_1d};
 
 use crate::config::Vae3dConfig;
+
+/// Default spatial tile side length in latent pixels for 3D VAE tiled encode/decode
+/// (`64` latents = `1024×1024 px` at `ffactor_spatial = 16`).
+pub const HUNYUAN_VAE_TILE_LATENT: usize = 64;
+
+/// Default spatial tile overlap in latent pixels for 3D VAE tiled encode/decode
+/// (`16` latents = `256 px` at `ffactor_spatial = 16`).
+pub const HUNYUAN_VAE_TILE_OVERLAP_LATENT: usize = 16;
 
 /// Apply 2D `GroupNorm` over 5D `[B, C, T, H, W]` by viewing as `[B, C, T * H, W]` (mathematically
 /// identical since GroupNorm reduces over `(C/G, T, H, W)`).
@@ -497,29 +506,25 @@ impl HunyuanVaeEncoder {
         Ok(Self { module })
     }
 
-    /// Encode a 4D `[B, 3, H, W]` image in `[-1, 1]` into scaled 4D latents `[B, latent_channels, H/16, W/16]`
-    /// (replicates single frame along `T = ffactor_temporal = 4`, computes posterior, applies
-    /// `shift_factor` / `scaling_factor`, and squeezes `T = 1`).
-    ///
-    /// When `sample_noise` is `Some([B, latent_channels, 1, H/16, W/16])`, samples
-    /// `mean + exp(0.5 * clamp(logvar, -30, 20)) * noise`; when `None`, returns posterior mode `mean`.
-    pub fn encode(
-        &self,
+    fn encode_inner(
+        inner: &HunyuanVaeEncoderInner,
         ctx: &StepCtx,
         image_bchw: &Tensor,
         sample_noise: Option<&Tensor>,
     ) -> Result<Tensor> {
-        self.module.with_pinned(ctx, |inner| {
-            let cfg = &inner.config;
-            let (b, c, h, w) = (
-                image_bchw.dim(0)?,
-                image_bchw.dim(1)?,
-                image_bchw.dim(2)?,
-                image_bchw.dim(3)?,
-            );
-            let out_h = h / cfg.ffactor_spatial;
-            let out_w = w / cfg.ffactor_spatial;
-            ctx.scoped_out([b, cfg.latent_channels, out_h, out_w], image_bchw.dtype(), |s, final_out| {
+        let cfg = &inner.config;
+        let (b, c, h, w) = (
+            image_bchw.dim(0)?,
+            image_bchw.dim(1)?,
+            image_bchw.dim(2)?,
+            image_bchw.dim(3)?,
+        );
+        let out_h = h / cfg.ffactor_spatial;
+        let out_w = w / cfg.ffactor_spatial;
+        ctx.scoped_out(
+            [b, cfg.latent_channels, out_h, out_w],
+            image_bchw.dtype(),
+            |s, final_out| {
                 let x5 = image_bchw.view([b, c, 1, h, w])?;
                 let x_rep = if cfg.ffactor_temporal > 1 {
                     let refs: Vec<&Tensor> = vec![&x5; cfg.ffactor_temporal];
@@ -543,7 +548,8 @@ impl HunyuanVaeEncoder {
 
                 let last_ch = *cfg.block_out_channels.last().unwrap();
                 let group_size = last_ch / (2 * cfg.latent_channels);
-                let shortcut = channel_group_mean_5d(s, &cur, 2 * cfg.latent_channels, group_size)?;
+                let shortcut =
+                    channel_group_mean_5d(s, &cur, 2 * cfg.latent_channels, group_size)?;
                 let mut out = group_norm_5d(s, &inner.norm_out, &cur)?;
                 out = silu(s, &out)?;
                 out = inner.conv_out.forward(s, &out)?;
@@ -599,7 +605,225 @@ impl HunyuanVaeEncoder {
                 }
                 let flat = latents.view([lb, lc, lh, lw])?;
                 strassen::nn::copy_into(s, &flat, final_out)
-            })
+            },
+        )
+    }
+
+    /// Encode a 4D `[B, 3, H, W]` image in `[-1, 1]` into scaled 4D latents `[B, latent_channels, H/16, W/16]`
+    /// (replicates single frame along `T = ffactor_temporal = 4`, computes posterior, applies
+    /// `shift_factor` / `scaling_factor`, and squeezes `T = 1`).
+    ///
+    /// When `sample_noise` is `Some([B, latent_channels, 1, H/16, W/16])`, samples
+    /// `mean + exp(0.5 * clamp(logvar, -30, 20)) * noise`; when `None`, returns posterior mode `mean`.
+    pub fn encode(
+        &self,
+        ctx: &StepCtx,
+        image_bchw: &Tensor,
+        sample_noise: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        self.module
+            .with_pinned(ctx, |inner| Self::encode_inner(inner, ctx, image_bchw, sample_noise))
+    }
+
+    /// Spatial overlap-tiled 3D VAE encoder using default `tile_lat = 64` (`1024×1024 px`) and
+    /// `overlap_lat = 16` (`256 px`) with C1 raised-cosine seam blending and per-tile `ctx.scope`
+    /// scratch rewind.
+    ///
+    /// Fast path when `h_lat <= 64 && w_lat <= 64` delegates directly to untiled [`Self::encode`]
+    /// with zero overhead on 1 MP images.
+    pub fn encode_tiled(
+        &self,
+        ctx: &StepCtx,
+        image_bchw: &Tensor,
+        sample_noise: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        self.encode_tiled_with(
+            ctx,
+            image_bchw,
+            sample_noise,
+            HUNYUAN_VAE_TILE_LATENT,
+            HUNYUAN_VAE_TILE_OVERLAP_LATENT,
+        )
+    }
+
+    /// Spatial overlap-tiled 3D VAE encoder with explicit latent tile size and overlap.
+    pub fn encode_tiled_with(
+        &self,
+        ctx: &StepCtx,
+        image_bchw: &Tensor,
+        sample_noise: Option<&Tensor>,
+        tile_lat: usize,
+        overlap_lat: usize,
+    ) -> Result<Tensor> {
+        if tile_lat == 0 || overlap_lat >= tile_lat {
+            return Err(Error::Config(format!(
+                "HunyuanVaeEncoder::encode_tiled invalid tile config: tile_lat={tile_lat}, overlap_lat={overlap_lat}"
+            )));
+        }
+        let (b, c, h, w) = (
+            image_bchw.dim(0)?,
+            image_bchw.dim(1)?,
+            image_bchw.dim(2)?,
+            image_bchw.dim(3)?,
+        );
+        self.module.with_pinned(ctx, |inner| {
+            let cfg = &inner.config;
+            let scale = cfg.ffactor_spatial;
+            if scale == 0 || !h.is_multiple_of(scale) || !w.is_multiple_of(scale) {
+                return Err(Error::Config(format!(
+                    "HunyuanVaeEncoder::encode_tiled image {h}x{w} not divisible by ffactor_spatial={scale}"
+                )));
+            }
+            let h_lat = h / scale;
+            let w_lat = w / scale;
+            if h_lat <= tile_lat && w_lat <= tile_lat {
+                return Self::encode_inner(inner, ctx, image_bchw, sample_noise);
+            }
+
+            let dtype = image_bchw.dtype();
+            let lat_c = cfg.latent_channels;
+            let img_host = ctx.to_host_f32(image_bchw)?;
+            let noise_host = match sample_noise {
+                Some(noise) => {
+                    let expected = b * lat_c * h_lat * w_lat;
+                    let host = ctx.to_host_f32(noise)?;
+                    if host.len() != expected {
+                        return Err(Error::Config(format!(
+                            "HunyuanVaeEncoder::encode_tiled sample_noise len {} != expected {expected}",
+                            host.len()
+                        )));
+                    }
+                    Some(host)
+                }
+                None => None,
+            };
+
+            let y_ranges = compute_tile_ranges(h_lat, tile_lat, overlap_lat);
+            let x_ranges = compute_tile_ranges(w_lat, tile_lat, overlap_lat);
+            let mut acc = vec![0.0_f64; b * lat_c * h_lat * w_lat];
+            let mut wsum = vec![0.0_f64; h_lat * w_lat];
+
+            for (yi, &(y0, y1)) in y_ranges.iter().enumerate() {
+                let th = y1 - y0;
+                let py0 = y0 * scale;
+                let tile_ph = th * scale;
+                let top_ov = if yi > 0 {
+                    y_ranges[yi - 1].1.saturating_sub(y0)
+                } else {
+                    0
+                };
+                let bot_ov = if yi + 1 < y_ranges.len() {
+                    y1.saturating_sub(y_ranges[yi + 1].0)
+                } else {
+                    0
+                };
+                let wy_vec = raised_cosine_tile_weight_1d(th, top_ov, bot_ov);
+
+                for (xi, &(x0, x1)) in x_ranges.iter().enumerate() {
+                    ctx.check_cancelled()?;
+                    let tw = x1 - x0;
+                    let px0 = x0 * scale;
+                    let tile_pw = tw * scale;
+                    let left_ov = if xi > 0 {
+                        x_ranges[xi - 1].1.saturating_sub(x0)
+                    } else {
+                        0
+                    };
+                    let right_ov = if xi + 1 < x_ranges.len() {
+                        x1.saturating_sub(x_ranges[xi + 1].0)
+                    } else {
+                        0
+                    };
+                    let wx_vec = raised_cosine_tile_weight_1d(tw, left_ov, right_ov);
+
+                    let mut tile_img_host = vec![0.0_f32; b * c * tile_ph * tile_pw];
+                    for bi in 0..b {
+                        for ci in 0..c {
+                            let src_plane = (bi * c + ci) * h;
+                            let dst_plane = (bi * c + ci) * tile_ph;
+                            for py in 0..tile_ph {
+                                let src_row = (src_plane + (py0 + py)) * w + px0;
+                                let dst_row = (dst_plane + py) * tile_pw;
+                                tile_img_host[dst_row..dst_row + tile_pw]
+                                    .copy_from_slice(&img_host[src_row..src_row + tile_pw]);
+                            }
+                        }
+                    }
+
+                    let tile_noise_host = noise_host.as_ref().map(|nh| {
+                        let mut buf = vec![0.0_f32; b * lat_c * th * tw];
+                        for bi in 0..b {
+                            for ci in 0..lat_c {
+                                let src_plane = (bi * lat_c + ci) * h_lat;
+                                let dst_plane = (bi * lat_c + ci) * th;
+                                for ty in 0..th {
+                                    let src_row = (src_plane + (y0 + ty)) * w_lat + x0;
+                                    let dst_row = (dst_plane + ty) * tw;
+                                    buf[dst_row..dst_row + tw]
+                                        .copy_from_slice(&nh[src_row..src_row + tw]);
+                                }
+                            }
+                        }
+                        buf
+                    });
+
+                    // Per-tile `ctx.scope` rewinds all 3D conv/norm scratch immediately!
+                    let tile_lat_host = ctx.scope(|s| {
+                        let tile_img = match dtype {
+                            DType::Bf16 => {
+                                s.from_host_f32_as_bf16(&tile_img_host, [b, c, tile_ph, tile_pw])?
+                            }
+                            _ => s.from_host_f32(&tile_img_host, [b, c, tile_ph, tile_pw])?,
+                        };
+                        let tile_noise = match &tile_noise_host {
+                            Some(buf) => Some(match dtype {
+                                DType::Bf16 => {
+                                    s.from_host_f32_as_bf16(buf, [b, lat_c, 1, th, tw])?
+                                }
+                                _ => s.from_host_f32(buf, [b, lat_c, 1, th, tw])?,
+                            }),
+                            None => None,
+                        };
+                        let tile_lat = Self::encode_inner(inner, s, &tile_img, tile_noise.as_ref())?;
+                        s.to_host_f32(&tile_lat)
+                    })?;
+
+                    for ty in 0..th {
+                        let gy = y0 + ty;
+                        let wy = f64::from(wy_vec[ty]);
+                        for tx in 0..tw {
+                            let gx = x0 + tx;
+                            let wx = f64::from(wx_vec[tx]);
+                            let wt = wy * wx;
+                            wsum[gy * w_lat + gx] += wt;
+                            for bi in 0..b {
+                                for ci in 0..lat_c {
+                                    let src_idx = ((bi * lat_c + ci) * th + ty) * tw + tx;
+                                    let dst_idx = ((bi * lat_c + ci) * h_lat + gy) * w_lat + gx;
+                                    acc[dst_idx] += f64::from(tile_lat_host[src_idx]) * wt;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut out_f32 = vec![0.0_f32; b * lat_c * h_lat * w_lat];
+            for bi in 0..b {
+                for ci in 0..lat_c {
+                    for gy in 0..h_lat {
+                        for gx in 0..w_lat {
+                            let idx = ((bi * lat_c + ci) * h_lat + gy) * w_lat + gx;
+                            out_f32[idx] = (acc[idx] / wsum[gy * w_lat + gx]) as f32;
+                        }
+                    }
+                }
+            }
+
+            match dtype {
+                DType::Bf16 => ctx.from_host_f32_as_bf16(&out_f32, [b, lat_c, h_lat, w_lat]),
+                _ => ctx.from_host_f32(&out_f32, [b, lat_c, h_lat, w_lat]),
+            }
         })
     }
 }
@@ -713,21 +937,24 @@ impl HunyuanVaeDecoder {
         Ok(Self { module })
     }
 
-    /// Decode 4D latents `[B, latent_channels, H_lat, W_lat]` into 4D RGB `[B, 3, H, W]` in `[-1, 1]`
-    /// (unscales by `scaling_factor` / `shift_factor`, unsqueezes `T = 1`, runs 3D decoder, and
-    /// selects the final frame `decoded[:, :, -1]`, matching `AutoencoderKLConv3D.decode`).
-    pub fn decode(&self, ctx: &StepCtx, latents_bchw: &Tensor) -> Result<Tensor> {
-        self.module.with_pinned(ctx, |inner| {
-            let cfg = &inner.config;
-            let (b, c, lh, lw) = (
-                latents_bchw.dim(0)?,
-                latents_bchw.dim(1)?,
-                latents_bchw.dim(2)?,
-                latents_bchw.dim(3)?,
-            );
-            let out_h = lh * cfg.ffactor_spatial;
-            let out_w = lw * cfg.ffactor_spatial;
-            ctx.scoped_out([b, cfg.out_channels, out_h, out_w], latents_bchw.dtype(), |s, final_out| {
+    fn decode_inner(
+        inner: &HunyuanVaeDecoderInner,
+        ctx: &StepCtx,
+        latents_bchw: &Tensor,
+    ) -> Result<Tensor> {
+        let cfg = &inner.config;
+        let (b, c, lh, lw) = (
+            latents_bchw.dim(0)?,
+            latents_bchw.dim(1)?,
+            latents_bchw.dim(2)?,
+            latents_bchw.dim(3)?,
+        );
+        let out_h = lh * cfg.ffactor_spatial;
+        let out_w = lw * cfg.ffactor_spatial;
+        ctx.scoped_out(
+            [b, cfg.out_channels, out_h, out_w],
+            latents_bchw.dtype(),
+            |s, final_out| {
                 let mut z = contiguous(s, latents_bchw)?;
                 if let Some(scale) = cfg.scaling_factor
                     && (scale - 1.0).abs() > 1e-7
@@ -784,7 +1011,219 @@ impl HunyuanVaeDecoder {
                     .contiguous(s)?
                     .view([ob, oc, oh, ow])?;
                 strassen::nn::copy_into(s, &last_frame, final_out)
-            })
+            },
+        )
+    }
+
+    /// Decode 4D latents `[B, latent_channels, H_lat, W_lat]` into 4D RGB `[B, 3, H, W]` in `[-1, 1]`
+    /// (unscales by `scaling_factor` / `shift_factor`, unsqueezes `T = 1`, runs 3D decoder, and
+    /// selects the final frame `decoded[:, :, -1]`, matching `AutoencoderKLConv3D.decode`).
+    pub fn decode(&self, ctx: &StepCtx, latents_bchw: &Tensor) -> Result<Tensor> {
+        self.module
+            .with_pinned(ctx, |inner| Self::decode_inner(inner, ctx, latents_bchw))
+    }
+
+    /// Spatial overlap-tiled 3D VAE decoder using default `tile_lat = 64` (`1024×1024 px`) and
+    /// `overlap_lat = 16` (`256 px`) with C1 raised-cosine seam blending and per-tile `ctx.scope`
+    /// scratch rewind.
+    ///
+    /// Fast path when `h_lat <= 64 && w_lat <= 64` delegates directly to untiled [`Self::decode`]
+    /// with zero overhead on 1 MP images.
+    pub fn decode_tiled(&self, ctx: &StepCtx, latents_bchw: &Tensor) -> Result<Tensor> {
+        self.decode_tiled_with(
+            ctx,
+            latents_bchw,
+            HUNYUAN_VAE_TILE_LATENT,
+            HUNYUAN_VAE_TILE_OVERLAP_LATENT,
+        )
+    }
+
+    /// Spatial overlap-tiled 3D VAE decoder returning host FP32 `[B, 3, H, W]` directly (avoids a
+    /// redundant H2D+D2H round-trip when converting final decoded RGB pixels to `u8`).
+    pub fn decode_tiled_to_host_f32(&self, ctx: &StepCtx, latents_bchw: &Tensor) -> Result<Vec<f32>> {
+        self.decode_tiled_to_host_f32_with(
+            ctx,
+            latents_bchw,
+            HUNYUAN_VAE_TILE_LATENT,
+            HUNYUAN_VAE_TILE_OVERLAP_LATENT,
+        )
+    }
+
+    /// Spatial overlap-tiled 3D VAE decoder with explicit latent tile size and overlap.
+    pub fn decode_tiled_with(
+        &self,
+        ctx: &StepCtx,
+        latents_bchw: &Tensor,
+        tile_lat: usize,
+        overlap_lat: usize,
+    ) -> Result<Tensor> {
+        if tile_lat == 0 || overlap_lat >= tile_lat {
+            return Err(Error::Config(format!(
+                "HunyuanVaeDecoder::decode_tiled invalid tile config: tile_lat={tile_lat}, overlap_lat={overlap_lat}"
+            )));
+        }
+        let (b, _, h_lat, w_lat) = (
+            latents_bchw.dim(0)?,
+            latents_bchw.dim(1)?,
+            latents_bchw.dim(2)?,
+            latents_bchw.dim(3)?,
+        );
+        if h_lat <= tile_lat && w_lat <= tile_lat {
+            return self.decode(ctx, latents_bchw);
+        }
+        let dtype = latents_bchw.dtype();
+        let (out_c, out_h, out_w, out_f32) =
+            self.decode_tiled_inner_host(ctx, latents_bchw, tile_lat, overlap_lat)?;
+        match dtype {
+            DType::Bf16 => ctx.from_host_f32_as_bf16(&out_f32, [b, out_c, out_h, out_w]),
+            _ => ctx.from_host_f32(&out_f32, [b, out_c, out_h, out_w]),
+        }
+    }
+
+    /// Spatial overlap-tiled 3D VAE decoder with explicit tile config returning host FP32 `[B, 3, H, W]`.
+    pub fn decode_tiled_to_host_f32_with(
+        &self,
+        ctx: &StepCtx,
+        latents_bchw: &Tensor,
+        tile_lat: usize,
+        overlap_lat: usize,
+    ) -> Result<Vec<f32>> {
+        if tile_lat == 0 || overlap_lat >= tile_lat {
+            return Err(Error::Config(format!(
+                "HunyuanVaeDecoder::decode_tiled invalid tile config: tile_lat={tile_lat}, overlap_lat={overlap_lat}"
+            )));
+        }
+        let (h_lat, w_lat) = (latents_bchw.dim(2)?, latents_bchw.dim(3)?);
+        if h_lat <= tile_lat && w_lat <= tile_lat {
+            return ctx.scope(|s| {
+                let decoded = self.decode(s, latents_bchw)?;
+                s.to_host_f32(&decoded)
+            });
+        }
+        let (_, _, _, out_f32) =
+            self.decode_tiled_inner_host(ctx, latents_bchw, tile_lat, overlap_lat)?;
+        Ok(out_f32)
+    }
+
+    fn decode_tiled_inner_host(
+        &self,
+        ctx: &StepCtx,
+        latents_bchw: &Tensor,
+        tile_lat: usize,
+        overlap_lat: usize,
+    ) -> Result<(usize, usize, usize, Vec<f32>)> {
+        let (b, z_c, h_lat, w_lat) = (
+            latents_bchw.dim(0)?,
+            latents_bchw.dim(1)?,
+            latents_bchw.dim(2)?,
+            latents_bchw.dim(3)?,
+        );
+        let dtype = latents_bchw.dtype();
+        let z_host = ctx.to_host_f32(latents_bchw)?;
+
+        self.module.with_pinned(ctx, |inner| {
+            let cfg = &inner.config;
+            let scale = cfg.ffactor_spatial;
+            let out_c = cfg.out_channels;
+            let out_h = h_lat * scale;
+            let out_w = w_lat * scale;
+
+            let y_ranges = compute_tile_ranges(h_lat, tile_lat, overlap_lat);
+            let x_ranges = compute_tile_ranges(w_lat, tile_lat, overlap_lat);
+            let mut acc = vec![0.0_f64; b * out_c * out_h * out_w];
+            let mut wsum = vec![0.0_f64; out_h * out_w];
+
+            for (yi, &(y0, y1)) in y_ranges.iter().enumerate() {
+                let th = y1 - y0;
+                let py0 = y0 * scale;
+                let tile_ph = th * scale;
+                let top_ov_px = if yi > 0 {
+                    y_ranges[yi - 1].1.saturating_sub(y0) * scale
+                } else {
+                    0
+                };
+                let bot_ov_px = if yi + 1 < y_ranges.len() {
+                    y1.saturating_sub(y_ranges[yi + 1].0) * scale
+                } else {
+                    0
+                };
+                let wy_vec = raised_cosine_tile_weight_1d(tile_ph, top_ov_px, bot_ov_px);
+
+                for (xi, &(x0, x1)) in x_ranges.iter().enumerate() {
+                    ctx.check_cancelled()?;
+                    let tw = x1 - x0;
+                    let px0 = x0 * scale;
+                    let tile_pw = tw * scale;
+                    let left_ov_px = if xi > 0 {
+                        x_ranges[xi - 1].1.saturating_sub(x0) * scale
+                    } else {
+                        0
+                    };
+                    let right_ov_px = if xi + 1 < x_ranges.len() {
+                        x1.saturating_sub(x_ranges[xi + 1].0) * scale
+                    } else {
+                        0
+                    };
+                    let wx_vec = raised_cosine_tile_weight_1d(tile_pw, left_ov_px, right_ov_px);
+
+                    let mut tile_z_host = vec![0.0_f32; b * z_c * th * tw];
+                    for bi in 0..b {
+                        for ci in 0..z_c {
+                            let src_plane = (bi * z_c + ci) * h_lat;
+                            let dst_plane = (bi * z_c + ci) * th;
+                            for ty in 0..th {
+                                let src_row = (src_plane + (y0 + ty)) * w_lat + x0;
+                                let dst_row = (dst_plane + ty) * tw;
+                                tile_z_host[dst_row..dst_row + tw]
+                                    .copy_from_slice(&z_host[src_row..src_row + tw]);
+                            }
+                        }
+                    }
+
+                    // Per-tile `ctx.scope` rewinds all 3D conv/norm scratch immediately!
+                    let tile_rgb_host = ctx.scope(|s| {
+                        let tile_z = match dtype {
+                            DType::Bf16 => s.from_host_f32_as_bf16(&tile_z_host, [b, z_c, th, tw])?,
+                            _ => s.from_host_f32(&tile_z_host, [b, z_c, th, tw])?,
+                        };
+                        let tile_rgb = Self::decode_inner(inner, s, &tile_z)?;
+                        s.to_host_f32(&tile_rgb)
+                    })?;
+
+                    for py in 0..tile_ph {
+                        let gy = py0 + py;
+                        let wy = f64::from(wy_vec[py]);
+                        for px in 0..tile_pw {
+                            let gx = px0 + px;
+                            let wx = f64::from(wx_vec[px]);
+                            let wt = wy * wx;
+                            wsum[gy * out_w + gx] += wt;
+                            for bi in 0..b {
+                                for ci in 0..out_c {
+                                    let src_idx =
+                                        ((bi * out_c + ci) * tile_ph + py) * tile_pw + px;
+                                    let dst_idx = ((bi * out_c + ci) * out_h + gy) * out_w + gx;
+                                    acc[dst_idx] += f64::from(tile_rgb_host[src_idx]) * wt;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut out_f32 = vec![0.0_f32; b * out_c * out_h * out_w];
+            for bi in 0..b {
+                for ci in 0..out_c {
+                    for gy in 0..out_h {
+                        for gx in 0..out_w {
+                            let idx = ((bi * out_c + ci) * out_h + gy) * out_w + gx;
+                            out_f32[idx] = (acc[idx] / wsum[gy * out_w + gx]) as f32;
+                        }
+                    }
+                }
+            }
+
+            Ok((out_c, out_h, out_w, out_f32))
         })
     }
 }
