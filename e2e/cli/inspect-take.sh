@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# cl-1337 · Paul asked agents to examine generated clips and revise them with the public CLI.
+# Run on an installed Cozy + matching Calcifer. No inference, rentals or model downloads.
+set -euo pipefail
+work=$(mktemp -d "${1:?pass a scratch directory}/inspect.XXXXXXXX")
+cd "$work"
+# A second at 6 fps followed by one at 12 fps. The white frame at the cut is index 6.
+ffmpeg -nostdin -loglevel error -f lavfi -i color=black:size=160x90:rate=6:duration=1 \
+  -f lavfi -i color=white:size=160x90:rate=12:duration=1 \
+  -f lavfi -i sine=frequency=440:sample_rate=48000:duration=2 \
+  -filter_complex '[0:v][1:v]concat=n=2:v=1:a=0[v]' -map '[v]' -map 2:a -fps_mode vfr \
+  -c:v libx264 -g 12 -pix_fmt yuv420p -c:a aac clip.mp4
+python3 - "${COZY:-cozy}" <<'PY'
+import json, subprocess as sp, sys
+from pathlib import Path
+binary=sys.argv[1]
+root=Path.cwd()/'film'
+sp.run([binary,'new',str(root),'--unencrypted','--no-open'],check=True)
+def run(*args,stdin=None,ok=True):
+    p=sp.run([binary,'--json',*args],input=stdin,cwd=root,capture_output=True,text=True)
+    assert (p.returncode == 0)==ok,(args,p.returncode,p.stderr,p.stdout[:500])
+    return json.loads(p.stdout) if ok else p
+def inspect(*args):return run('inspect',*args)
+src=Path.cwd()/'clip.mp4'
+assert run('apply','-f','-',stdin=json.dumps({'shot':{'kind':'video','takes':[{'file':str(src)}]}}))['applied']
+before=run('get','shot','--takes')['nodes']['shot']
+first=inspect('shot','--at','1s,0.91,1.125,1','--audio','--motion')
+assert first['take']=='shot.1' and first['take_id']==before['takes'][0]['id'],first
+assert [s['frame'] for s in first['samples']]==[6,5,7,6],first
+assert [s['cell'] for s in first['samples']]==[1,0,2,1],first
+assert first['audio']['present'] and first['audio']['peak_dbfs'] < 0,first
+assert first['motion']['peak_frame']==6,first
+sheet=Path(first['sheet'])
+assert sheet.is_file() and sheet.is_relative_to(root/'.thumbs'),sheet
+stamp=sheet.stat().st_mtime_ns
+assert inspect('shot.1','--at','1s,0.91,1.125,1','--audio','--motion')['sheet']==str(sheet)
+assert sheet.stat().st_mtime_ns==stamp
+assert inspect('shot.1','--frame','6')['samples'][0]['time_s']==1
+assert len(inspect('shot','--frames','4')['samples'])==4
+for args in [('shot','--at','-1'),('shot','--at','2.5'),('shot','--frames','0'),('shot','--frames','33'),('shot','--frame','18'),('shot','--at','NaN'),('shot.99','--frames','1'),('shot','--at','1','--frame','1')]:
+    run('inspect',*args,ok=False)
+after=run('get','shot','--takes')['nodes']['shot']
+assert (before['rev'],len(before['takes']))==(after['rev'],len(after['takes']))
+assert run('run','ls')['runs']==[]
+print('PASS cl-1337: exact VFR frames, stable pins, motion, audio, reuse and refusals')
+PY
