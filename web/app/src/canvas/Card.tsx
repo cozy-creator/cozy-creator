@@ -703,10 +703,8 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
   const canCrop = canCropNow
   const toggleCrop = () => {
     if (!canCrop) return
-    setCropping((was) => {
-      if (!was) store.focusFit?.()
-      return !was
-    })
+    if (!cropping) store.focusFit?.()
+    setCropping((was) => !was)
   }
   const face = faceOf(view)
   const canFlip = asset?.kind !== "image" && makes(view)
