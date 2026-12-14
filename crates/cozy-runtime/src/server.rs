@@ -18067,6 +18067,7 @@ mod tests {
             store_root: None,
             warm_level: None,
             warm_runner: Arc::new(ConstructionWarmCache::new()),
+            face_identity_bindings: Default::default(),
         };
 
         let mut invoke_turbo = executor_api::Invoke {
@@ -20134,6 +20135,7 @@ mod tests {
             store_root: None,
             warm_level: None,
             warm_runner: Arc::new(ConstructionWarmCache::new()),
+            face_identity_bindings: Default::default(),
         };
 
         let mut invoke = executor_api::Invoke {
@@ -20844,6 +20846,7 @@ mod tests {
             store_root: None,
             warm_level: None,
             warm_runner: Arc::new(ConstructionWarmCache::new()),
+            face_identity_bindings: Default::default(),
         };
 
         let expected = 19 * gib + 300 * 1024 * 1024;
@@ -20951,6 +20954,7 @@ mod tests {
             store_root: Some(dir.path().to_path_buf()),
             warm_level: None,
             warm_runner: Arc::new(ConstructionWarmCache::new()),
+            face_identity_bindings: Default::default(),
         };
 
         let white_rgb = vec![240u8; 8 * 8 * 3];
