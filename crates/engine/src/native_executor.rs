@@ -10,7 +10,10 @@ use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        RwLock,
+    },
 };
 
 use serde::{Deserialize, Serialize};
@@ -43,8 +46,9 @@ pub(crate) const RUNTIME_BIN_NAME: &str = "cozy-runtime";
 pub(crate) const RUNTIME_SUBCOMMAND: &str = "__cozy_runtime";
 
 static MULTI_CALL_RUNTIME_ENABLED: AtomicBool = AtomicBool::new(false);
+static MANUAL_RUNTIME_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
 
-/// Opt this process into the unified multi-call `cozy __cozy_runtime` fallback (`#4429`).
+/// Opt this process into the unified multi-call `cozy __cozy_runtime` dispatch (`#4429`).
 ///
 /// Called exclusively by the `cozy` binary entrypoint (`crates/cozy/src/main.rs`) after handling
 /// hidden subcommands, so `cargo test -p engine` or other non-`cozy` binaries never accidentally
@@ -53,8 +57,28 @@ pub fn enable_multi_call_runtime() {
     MULTI_CALL_RUNTIME_ENABLED.store(true, Ordering::Release);
 }
 
-fn multi_call_runtime_enabled() -> bool {
+/// Whether this process is running inside the unified multi-call `cozy` binary (`#4429`).
+pub(crate) fn is_multi_call_runtime_enabled() -> bool {
     MULTI_CALL_RUNTIME_ENABLED.load(Ordering::Acquire)
+}
+
+/// Register or clear the explicit standalone `cozy-runtime` binary path installed by
+/// `cozy machine update --strassen` (`#4429`).
+///
+/// When set in a unified multi-call `cozy` process, this explicit hot-swap override takes
+/// precedence over `cozy __cozy_runtime` (while `COZY_NATIVE_RUNTIME_BIN` still wins over both).
+pub(crate) fn set_manual_runtime_override(path: Option<PathBuf>) {
+    match MANUAL_RUNTIME_OVERRIDE.write() {
+        Ok(mut guard) => *guard = path,
+        Err(poisoned) => *poisoned.into_inner() = path,
+    }
+}
+
+pub(crate) fn manual_runtime_override() -> Option<PathBuf> {
+    match MANUAL_RUNTIME_OVERRIDE.read() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
 }
 
 /// Primary binary filename for the native libllama executor (`cozy-llama`) on the current target OS.
@@ -116,9 +140,10 @@ pub(crate) enum NativeFamily {
     Llm,
 }
 
-/// Resolved `cozy-runtime` launch target: either an explicit standalone `cozy-runtime` binary
-/// override (`COZY_NATIVE_RUNTIME_BIN`, sibling, or `~/.cozy/bin/cozy-runtime`), or the unified
-/// `cozy` binary invoked via its hidden `cozy __cozy_runtime` multi-call subcommand (`#4429`).
+/// Resolved `cozy-runtime` launch target: either the unified `cozy` binary invoked via its hidden
+/// `cozy __cozy_runtime` multi-call subcommand (`#4429`), or an explicit standalone `cozy-runtime`
+/// binary (`COZY_NATIVE_RUNTIME_BIN`, manual `--strassen` hot-swap override, or legacy sibling /
+/// `~/.cozy/bin/cozy-runtime` fallback when multi-call is disabled).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ResolvedRuntime {
     pub binary: PathBuf,
@@ -303,15 +328,22 @@ impl NativeDiscovery {
             .and_then(Path::parent)
             .map(Path::to_path_buf);
         let home_dir = home_directory();
+        let multi_call_enabled = is_multi_call_runtime_enabled();
+        let manual_override = if multi_call_enabled {
+            manual_runtime_override()
+        } else {
+            None
+        };
 
-        let runtime_bin = locate_runtime_with_fallback(
+        let runtime_bin = locate_runtime_with_policy(
             env::var(ENV_RUNTIME_BIN),
             exe_dir.as_deref(),
-            if multi_call_runtime_enabled() {
+            if multi_call_enabled {
                 current_exe.as_deref()
             } else {
                 None
             },
+            manual_override.as_deref(),
             home_dir.as_deref(),
         );
         let llm_bin = locate_binary_candidates(
@@ -538,8 +570,8 @@ fn missing_binary_refusal(
 ) -> NativeRefusal {
     let checked = if bin_name == RUNTIME_BIN_NAME {
         format!(
-            "checked {override_env}, sibling of current executable, ~/.cozy/bin/{bin_name}, \
-             and current executable multi-call fallback ({RUNTIME_SUBCOMMAND})"
+            "checked {override_env}, manual --strassen override, unified multi-call \
+             ({RUNTIME_SUBCOMMAND}), sibling of current executable, and ~/.cozy/bin/{bin_name}"
         )
     } else {
         format!(
@@ -555,32 +587,47 @@ fn missing_binary_refusal(
     }
 }
 
-/// Locate the `cozy-runtime` executable to spawn in priority order:
-/// 1. Explicit `COZY_NATIVE_RUNTIME_BIN` override (validated loudly; never silently falls back),
-/// 2. Standalone sibling `cozy-runtime` next to the current executable (dev / hot-swap override),
-/// 3. Standalone `~/.cozy/bin/cozy-runtime` (installed / hot-swap override),
-/// 4. Unified multi-call fallback: `current_exe` invoked with leading arg `__cozy_runtime` (`#4429`).
-pub(crate) fn locate_runtime(
-    override_env_val: Result<String, VarError>,
-    current_exe: Option<&Path>,
-    home_dir: Option<&Path>,
-) -> Result<Option<ResolvedRuntime>, NativeRefusal> {
-    locate_runtime_with_fallback(
-        override_env_val,
-        current_exe.and_then(Path::parent),
-        current_exe,
-        home_dir,
-    )
-}
-
-fn locate_runtime_with_fallback(
+/// Locate the `cozy-runtime` executable to spawn in priority order (`#4429`):
+///
+/// When `multi_call_exe` is `Some` (unified `cozy` binary):
+/// 1. Explicit `COZY_NATIVE_RUNTIME_BIN` env var (validated loudly; never silently falls back),
+/// 2. Explicit manual `--strassen` hot-swap override (`manual_override`), if executable,
+/// 3. Unified multi-call `cozy __cozy_runtime` (`multi_call_exe`) — beats any stale standalone
+///    sibling or `~/.cozy/bin/cozy-runtime` left over from earlier installs,
+/// 4. Standalone sibling / `~/.cozy/bin/cozy-runtime` only if `multi_call_exe` is unavailable.
+///
+/// When `multi_call_exe` is `None` (`cargo test -p engine` or standalone engine builds):
+/// 1. Explicit `COZY_NATIVE_RUNTIME_BIN` env var (validated loudly),
+/// 2. Standalone sibling `cozy-runtime` next to the current executable,
+/// 3. Standalone `~/.cozy/bin/cozy-runtime`.
+pub(crate) fn locate_runtime_with_policy(
     override_env_val: Result<String, VarError>,
     exe_dir: Option<&Path>,
-    fallback_exe: Option<&Path>,
+    multi_call_exe: Option<&Path>,
+    manual_override: Option<&Path>,
     home_dir: Option<&Path>,
 ) -> Result<Option<ResolvedRuntime>, NativeRefusal> {
+    if let Some(explicit) = validate_explicit_override(override_env_val, ENV_RUNTIME_BIN)? {
+        return Ok(Some(ResolvedRuntime::standalone(explicit)));
+    }
+
+    if let Some(exe) = multi_call_exe {
+        if let Some(override_path) = manual_override {
+            if is_executable_file(override_path) {
+                if let Ok(canonical) = fs::canonicalize(override_path) {
+                    return Ok(Some(ResolvedRuntime::standalone(canonical)));
+                }
+            }
+        }
+        if is_executable_file(exe) {
+            if let Ok(canonical) = fs::canonicalize(exe) {
+                return Ok(Some(ResolvedRuntime::multi_call(canonical)));
+            }
+        }
+    }
+
     if let Some(standalone) = locate_binary(
-        override_env_val,
+        Err(VarError::NotPresent),
         exe_dir,
         home_dir,
         RUNTIME_BIN_NAME,
@@ -588,13 +635,7 @@ fn locate_runtime_with_fallback(
     )? {
         return Ok(Some(ResolvedRuntime::standalone(standalone)));
     }
-    if let Some(exe) = fallback_exe {
-        if is_executable_file(exe) {
-            if let Ok(canonical) = fs::canonicalize(exe) {
-                return Ok(Some(ResolvedRuntime::multi_call(canonical)));
-            }
-        }
-    }
+
     Ok(None)
 }
 
@@ -627,23 +668,16 @@ pub(crate) fn locate_binary(
     )
 }
 
-/// Locate and canonicalize the first matching native executor binary among `bin_names` in priority
-/// order (explicit override env var, sibling of current executable checking `bin_names` in order,
-/// then `~/.cozy/bin/` checking `bin_names` in order).
-pub(crate) fn locate_binary_candidates(
+fn validate_explicit_override(
     override_env_val: Result<String, VarError>,
-    exe_dir: Option<&Path>,
-    home_dir: Option<&Path>,
-    bin_names: &[&str],
     override_env: &str,
 ) -> Result<Option<PathBuf>, NativeRefusal> {
     match override_env_val {
-        Err(VarError::NotUnicode(_)) => {
-            return Err(NativeRefusal {
-                code: "native_executor_config_invalid",
-                detail: format!("{override_env} is not valid UTF-8"),
-            });
-        }
+        Err(VarError::NotPresent) => Ok(None),
+        Err(VarError::NotUnicode(_)) => Err(NativeRefusal {
+            code: "native_executor_config_invalid",
+            detail: format!("{override_env} is not valid UTF-8"),
+        }),
         Ok(raw) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -685,9 +719,23 @@ pub(crate) fn locate_binary_candidates(
                     explicit.display()
                 ),
             })?;
-            return Ok(Some(canonical));
+            Ok(Some(canonical))
         }
-        Err(VarError::NotPresent) => {}
+    }
+}
+
+/// Locate and canonicalize the first matching native executor binary among `bin_names` in priority
+/// order (explicit override env var, sibling of current executable checking `bin_names` in order,
+/// then `~/.cozy/bin/` checking `bin_names` in order).
+pub(crate) fn locate_binary_candidates(
+    override_env_val: Result<String, VarError>,
+    exe_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    bin_names: &[&str],
+    override_env: &str,
+) -> Result<Option<PathBuf>, NativeRefusal> {
+    if let Some(canonical) = validate_explicit_override(override_env_val, override_env)? {
+        return Ok(Some(canonical));
     }
 
     if let Some(dir) = exe_dir {
@@ -1272,31 +1320,41 @@ mod tests {
     }
 
     #[test]
-    fn locate_runtime_falls_back_to_unified_multi_call_and_honors_overrides() {
+    fn locate_runtime_prefers_unified_multi_call_over_stale_standalone_and_honors_explicit_overrides()
+    {
         let dir = tempfile::tempdir().unwrap();
         let exe_dir = dir.path().join("exe");
         let fake_cozy = exe_dir.join("cozy");
         let sibling_rt = exe_dir.join(RUNTIME_BIN_NAME);
         let home_dir = dir.path().join("home");
         let home_rt = home_dir.join(".cozy").join("bin").join(RUNTIME_BIN_NAME);
+        let hotswap_rt = dir.path().join("hotswap").join(RUNTIME_BIN_NAME);
         let override_rt = dir.path().join("override").join(RUNTIME_BIN_NAME);
         let socket = Path::new("/tmp/cozy-test/executor.sock");
         let root = Path::new("/tmp/cozy-test/exec-root");
 
-        // 1. Neither standalone override nor current_exe -> Ok(None).
+        // 1. Neither standalone binary nor unified current_exe -> Ok(None).
         assert_eq!(
-            locate_runtime(Err(VarError::NotPresent), None, Some(&home_dir)).unwrap(),
+            locate_runtime_with_policy(
+                Err(VarError::NotPresent),
+                Some(&exe_dir),
+                None,
+                None,
+                Some(&home_dir),
+            )
+            .unwrap(),
             None
         );
 
         // 2. Fresh unified install (only `cozy` exists, no standalone `cozy-runtime`) ->
-        //    non-cozy callers (fallback_exe = None) return Ok(None), while unified `cozy`
-        //    falls back seamlessly to `(current_exe, ["__cozy_runtime"])`.
+        //    non-cozy callers (multi_call_exe = None) return Ok(None), while unified `cozy`
+        //    resolves directly to `(current_exe, ["__cozy_runtime"])`.
         make_fake_exec(&fake_cozy);
         assert_eq!(
-            locate_runtime_with_fallback(
+            locate_runtime_with_policy(
                 Err(VarError::NotPresent),
                 Some(&exe_dir),
+                None,
                 None,
                 Some(&home_dir),
             )
@@ -1304,13 +1362,15 @@ mod tests {
             None
         );
         let cozy_canon = fs::canonicalize(&fake_cozy).unwrap();
-        let resolved = locate_runtime(
+        let resolved = locate_runtime_with_policy(
             Err(VarError::NotPresent),
+            Some(&exe_dir),
             Some(&fake_cozy),
+            None,
             Some(&home_dir),
         )
         .unwrap()
-        .expect("must fall back to unified multi-call cozy binary");
+        .expect("must resolve to unified multi-call cozy binary");
         assert_eq!(resolved, ResolvedRuntime::multi_call(cozy_canon.clone()));
         let exec = resolved.into_strassen_executor();
         assert_eq!(exec, NativeExecutor::StrassenMultiCall(cozy_canon.clone()));
@@ -1324,11 +1384,16 @@ mod tests {
             ]
         );
 
-        // 3. Explicit invalid `COZY_NATIVE_RUNTIME_BIN` fails loudly (NEVER falls back to self).
+        // 3. Explicit invalid `COZY_NATIVE_RUNTIME_BIN` fails loudly (NEVER falls back to self or
+        //    manual hot-swap override).
+        make_fake_exec(&hotswap_rt);
+        let hotswap_rt_canon = fs::canonicalize(&hotswap_rt).unwrap();
         assert_eq!(
-            locate_runtime(
+            locate_runtime_with_policy(
                 Ok(dir.path().join("missing-runtime").to_string_lossy().into_owned()),
+                Some(&exe_dir),
                 Some(&fake_cozy),
+                Some(&hotswap_rt),
                 Some(&home_dir),
             )
             .unwrap_err()
@@ -1336,46 +1401,112 @@ mod tests {
             "native_executor_config_invalid"
         );
         assert_eq!(
-            locate_runtime(Ok("   ".into()), Some(&fake_cozy), Some(&home_dir))
-                .unwrap_err()
-                .code,
+            locate_runtime_with_policy(
+                Ok("   ".into()),
+                Some(&exe_dir),
+                Some(&fake_cozy),
+                Some(&hotswap_rt),
+                Some(&home_dir),
+            )
+            .unwrap_err()
+            .code,
             "native_executor_config_invalid"
         );
 
-        // 4. Standalone `~/.cozy/bin/cozy-runtime` override takes precedence over multi-call fallback.
+        // 4. Upgrade safety (#4429 Phase 3): a stale standalone `~/.cozy/bin/cozy-runtime` OR
+        //    stale sibling `cozy-runtime` MUST NOT shadow unified `cozy __cozy_runtime`!
         make_fake_exec(&home_rt);
         let home_rt_canon = fs::canonicalize(&home_rt).unwrap();
-        let resolved_home = locate_runtime(
-            Err(VarError::NotPresent),
-            Some(&fake_cozy),
-            Some(&home_dir),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(resolved_home, ResolvedRuntime::standalone(home_rt_canon));
-
-        // 5. Sibling `cozy-runtime` next to `cozy` (dev hot-swap) takes precedence over `~/.cozy/bin`.
-        make_fake_exec(&sibling_rt);
-        let sibling_rt_canon = fs::canonicalize(&sibling_rt).unwrap();
-        let resolved_sibling = locate_runtime(
-            Err(VarError::NotPresent),
-            Some(&fake_cozy),
-            Some(&home_dir),
-        )
-        .unwrap()
-        .unwrap();
         assert_eq!(
-            resolved_sibling,
-            ResolvedRuntime::standalone(sibling_rt_canon)
+            locate_runtime_with_policy(
+                Err(VarError::NotPresent),
+                Some(&exe_dir),
+                Some(&fake_cozy),
+                None,
+                Some(&home_dir),
+            )
+            .unwrap(),
+            Some(ResolvedRuntime::multi_call(cozy_canon.clone())),
+            "stale ~/.cozy/bin/cozy-runtime must not shadow unified cozy __cozy_runtime"
         );
 
-        // 6. Explicit `COZY_NATIVE_RUNTIME_BIN` takes top precedence over sibling, `~/.cozy/bin`,
-        //    and multi-call fallback.
+        // In standalone mode (multi_call_exe = None, e.g. `cargo test -p engine`), `~/.cozy/bin`
+        // still works as before.
+        assert_eq!(
+            locate_runtime_with_policy(
+                Err(VarError::NotPresent),
+                Some(&exe_dir),
+                None,
+                None,
+                Some(&home_dir),
+            )
+            .unwrap(),
+            Some(ResolvedRuntime::standalone(home_rt_canon))
+        );
+
+        make_fake_exec(&sibling_rt);
+        let sibling_rt_canon = fs::canonicalize(&sibling_rt).unwrap();
+        assert_eq!(
+            locate_runtime_with_policy(
+                Err(VarError::NotPresent),
+                Some(&exe_dir),
+                Some(&fake_cozy),
+                None,
+                Some(&home_dir),
+            )
+            .unwrap(),
+            Some(ResolvedRuntime::multi_call(cozy_canon.clone())),
+            "stale sibling cozy-runtime must not shadow unified cozy __cozy_runtime"
+        );
+        assert_eq!(
+            locate_runtime_with_policy(
+                Err(VarError::NotPresent),
+                Some(&exe_dir),
+                None,
+                None,
+                Some(&home_dir),
+            )
+            .unwrap(),
+            Some(ResolvedRuntime::standalone(sibling_rt_canon)),
+            "standalone mode still prefers sibling cozy-runtime over ~/.cozy/bin"
+        );
+
+        // 5. Explicit manual `--strassen` hot-swap override beats unified `cozy __cozy_runtime`,
+        //    and falls through cleanly to unified `cozy __cozy_runtime` if the override file was
+        //    later removed from disk.
+        assert_eq!(
+            locate_runtime_with_policy(
+                Err(VarError::NotPresent),
+                Some(&exe_dir),
+                Some(&fake_cozy),
+                Some(&hotswap_rt),
+                Some(&home_dir),
+            )
+            .unwrap(),
+            Some(ResolvedRuntime::standalone(hotswap_rt_canon))
+        );
+        let deleted_hotswap = dir.path().join("hotswap").join("deleted-cozy-runtime");
+        assert_eq!(
+            locate_runtime_with_policy(
+                Err(VarError::NotPresent),
+                Some(&exe_dir),
+                Some(&fake_cozy),
+                Some(&deleted_hotswap),
+                Some(&home_dir),
+            )
+            .unwrap(),
+            Some(ResolvedRuntime::multi_call(cozy_canon))
+        );
+
+        // 6. Explicit `COZY_NATIVE_RUNTIME_BIN` takes top precedence over manual `--strassen`
+        //    hot-swap override, unified `cozy __cozy_runtime`, sibling, and `~/.cozy/bin`.
         make_fake_exec(&override_rt);
         let override_rt_canon = fs::canonicalize(&override_rt).unwrap();
-        let resolved_override = locate_runtime(
+        let resolved_override = locate_runtime_with_policy(
             Ok(override_rt.to_string_lossy().into_owned()),
+            Some(&exe_dir),
             Some(&fake_cozy),
+            Some(&hotswap_rt),
             Some(&home_dir),
         )
         .unwrap()

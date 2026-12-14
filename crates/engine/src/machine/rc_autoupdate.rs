@@ -533,13 +533,23 @@ pub(crate) fn file_sha256(path: &Path) -> io::Result<Option<String>> {
 
 /// Compares each binary in `manifest` against its installed local file under `paths`, returning
 /// only those whose local file is missing or has a different SHA-256 digest.
+///
+/// When `require_standalone_runtime` is `false` (unified multi-call `cozy __cozy_runtime` mode,
+/// `#4429` Phase 3), standalone `cozy-runtime` / `cozy-runtime.exe` entries are skipped so rented
+/// pods sync only external native sidecars (`libvarena.so`, `cozy-llama`).
 pub(crate) fn diff_binaries(
     manifest: &StrassenRcManifest,
     paths: &Paths,
+    require_standalone_runtime: bool,
 ) -> Result<DiffPlan, AutoUpdateError> {
     let mut changed = Vec::new();
     let mut up_to_date = Vec::new();
     for (name, entry) in &manifest.binaries {
+        if !require_standalone_runtime
+            && matches!(name.as_str(), "cozy-runtime" | "cozy-runtime.exe")
+        {
+            continue;
+        }
         let &(_, kind) = ALLOWED_BINARIES
             .iter()
             .find(|(n, _)| *n == name)
@@ -617,6 +627,7 @@ fn sync_strassen_with<V, B>(
     expected_rc_minor: Option<&str>,
     expected_url_prefix: Option<&str>,
     allow_http_loopback: bool,
+    require_standalone_runtime: bool,
     paths: &Paths,
     transport: &dyn Transport,
     verify_manifest: V,
@@ -644,7 +655,7 @@ where
         expected_url_prefix,
         allow_http_loopback,
     )?;
-    let plan = diff_binaries(&manifest, paths)?;
+    let plan = diff_binaries(&manifest, paths, require_standalone_runtime)?;
     if plan.changed.is_empty() {
         return Ok(StrassenSyncReport {
             commit: manifest.commit,
@@ -943,12 +954,14 @@ pub(crate) fn sync_on_boot(
         } else {
             release::strassen_rc_dev_dir()
         };
+        let require_standalone_runtime = !crate::native_executor::is_multi_call_runtime_enabled();
         let result = sync_strassen_with(
             &base_url,
             release::TARGET,
             resolved_minor.as_deref(),
             Some(&pinned_prefix),
             false,
+            require_standalone_runtime,
             paths,
             &transport,
             |manifest, bundles_url, lines| {
@@ -1364,6 +1377,7 @@ mod tests {
             Some("0.29.0"),
             Some(&pinned),
             false,
+            true,
             &paths,
             &transport,
             |_m, _u, _l| Ok("mock-signer".into()),
@@ -1389,6 +1403,7 @@ mod tests {
             Some("0.29.0"),
             Some(&pinned),
             false,
+            true,
             &paths,
             &transport,
             |_m, _u, _l| Ok("mock-signer".into()),
@@ -1448,6 +1463,7 @@ mod tests {
             Some("0.29.0"),
             Some(&pinned),
             false,
+            true,
             &paths,
             &transport,
             |_m, _u, _l| Ok("mock-signer".into()),
@@ -1493,6 +1509,7 @@ mod tests {
             Some("0.29.0"),
             Some(&pinned),
             false,
+            true,
             &paths,
             &rate_limited,
             |_m, _u, _l| Ok("mock".into()),
@@ -1510,6 +1527,7 @@ mod tests {
             Some("0.29.0"),
             Some(&pinned),
             false,
+            true,
             &paths,
             &missing,
             |_m, _u, _l| Ok("mock".into()),
@@ -1543,6 +1561,7 @@ mod tests {
             Some("0.29.0"),
             Some(&pinned),
             false,
+            true,
             &paths,
             &swap_window,
             |_m, _u, _l| Ok("mock".into()),
@@ -1584,6 +1603,7 @@ mod tests {
             Some("0.29.0"),
             Some(&pinned),
             false,
+            true,
             &paths,
             &transport,
             |manifest, bundles_url, lines| {
@@ -1674,6 +1694,7 @@ mod tests {
             Some("0.29.0"),
             Some(&pinned),
             false,
+            true,
             &paths,
             &transport,
             |_m, _u, _l| Ok("mock".into()),
@@ -1732,6 +1753,7 @@ mod tests {
             Some("0.29.0"),
             Some(&pinned),
             false,
+            true,
             &paths,
             &transport,
             |_m, _u, _l| Ok("mock".into()),
@@ -1808,6 +1830,7 @@ mod tests {
             Some("0.29.0"),
             Some(&pinned),
             false,
+            true,
             &paths,
             &transport,
             |_m, _u, _l| Ok("mock".into()),
@@ -1956,5 +1979,111 @@ mod tests {
             !updates.has_manual_engine_override(),
             "commit_pending must clear manual-engine-override when manual_engine=false"
         );
+    }
+
+    #[test]
+    fn multi_call_mode_skips_standalone_cozy_runtime_and_syncs_only_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let bin_dir = dir.path().join("usr/local/bin");
+        let lib_dir = dir.path().join("usr/local/lib");
+        fs::create_dir_all(&engine_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        let old_varena = b"old-varena";
+        let new_varena = b"new-varena-rc-dev";
+        let same_llama = b"same-cozy-llama";
+        let new_runtime = b"unused-standalone-cozy-runtime";
+
+        fs::write(lib_dir.join("libvarena.so"), old_varena).unwrap();
+        fs::write(bin_dir.join("cozy-llama"), same_llama).unwrap();
+
+        let manifest_json = make_manifest_json(
+            "x86_64-unknown-linux-gnu",
+            &sha256_bytes(new_runtime),
+            &sha256_bytes(new_varena),
+            &sha256_bytes(same_llama),
+        );
+        let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), lib_dir.clone());
+        let pinned = release::strassen_rc_dev_dir();
+        let manifest = parse_manifest(
+            &manifest_json,
+            "x86_64-unknown-linux-gnu",
+            Some("0.29.0"),
+            Some(&pinned),
+            false,
+        )
+        .unwrap();
+
+        // 1. `diff_binaries` in multi-call mode skips `cozy-runtime` even when absent on disk,
+        //    while standalone mode still schedules `cozy-runtime` for download.
+        let mc_plan = diff_binaries(&manifest, &paths, false).unwrap();
+        assert_eq!(
+            mc_plan.changed.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            vec!["libvarena.so"]
+        );
+        assert_eq!(mc_plan.up_to_date, vec!["cozy-llama"]);
+
+        let sa_plan = diff_binaries(&manifest, &paths, true).unwrap();
+        assert_eq!(
+            sa_plan.changed.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            vec!["cozy-runtime", "libvarena.so"]
+        );
+
+        // 2. `sync_strassen_with(..., false, ...)` downloads & swaps ONLY `libvarena.so` and
+        //    never fetches or writes standalone `cozy-runtime`.
+        let base = "https://example.invalid/strassen-rc-dev";
+        let transport = MockTransport::new();
+        transport.set_text(format!("{base}/{MANIFEST_ASSET}"), Ok(Some(manifest_json)));
+        transport.set_text(
+            format!("{base}/{MANIFEST_BUNDLES_ASSET}"),
+            Ok(Some("{\"mock\":\"bundle\"}\n".into())),
+        );
+        transport.set_blob(
+            "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/libvarena-abcdef12-linux-x86_64.so",
+            new_varena.to_vec(),
+        );
+        transport.set_blob(
+            "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/cozy-runtime-abcdef12-linux-x86_64",
+            new_runtime.to_vec(),
+        );
+
+        let mc_report = sync_strassen_with(
+            base,
+            "x86_64-unknown-linux-gnu",
+            Some("0.29.0"),
+            Some(&pinned),
+            false,
+            false,
+            &paths,
+            &transport,
+            |_m, _u, _l| Ok("mock".into()),
+            |_item, _libs| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(mc_report.updated, vec!["libvarena.so"]);
+        assert_eq!(mc_report.skipped, vec!["cozy-llama"]);
+        assert!(!bin_dir.join("cozy-runtime").exists());
+        assert_eq!(fs::read(lib_dir.join("libvarena.so")).unwrap(), new_varena);
+        assert_eq!(transport.downloads().len(), 1);
+        assert!(transport.downloads()[0].contains("libvarena-abcdef12"));
+
+        // 3. Standalone mode (`true`) still downloads and installs `cozy-runtime`.
+        let sa_report = sync_strassen_with(
+            base,
+            "x86_64-unknown-linux-gnu",
+            Some("0.29.0"),
+            Some(&pinned),
+            false,
+            true,
+            &paths,
+            &transport,
+            |_m, _u, _l| Ok("mock".into()),
+            |_item, _libs| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(sa_report.updated, vec!["cozy-runtime"]);
+        assert_eq!(fs::read(bin_dir.join("cozy-runtime")).unwrap(), new_runtime);
     }
 }

@@ -471,10 +471,33 @@ pub(crate) fn sidecar_asset_and_local_name(target: &str, sm_arch: &str) -> Optio
 }
 
 /// Checks whether all required native sidecars for `(target, backend)` are already installed.
+///
+/// When running inside the unified multi-call `cozy` binary (`is_multi_call_runtime_enabled()`),
+/// standalone `cozy-runtime` / `cozy-runtime.exe` is NOT required because `cozy __cozy_runtime`
+/// is built into `cozy` itself (`#4429` Phase 3).
 pub(crate) fn check_completeness(
     dirs: &SidecarDirs,
     target: &str,
     backend: &GpuBackend,
+) -> CompletenessReport {
+    check_completeness_with(
+        dirs,
+        target,
+        backend,
+        !crate::native_executor::is_multi_call_runtime_enabled(),
+    )
+}
+
+/// Checks sidecar completeness with explicit `require_standalone_runtime` policy:
+/// - `false` (unified multi-call `cozy` mode): requires only native C++/CUDA/Metal sidecars
+///   (`libstrassen_kernels_sm*` / `.metallib`, `libvarena`, `cozy-llama` + llama shared libs,
+///   Windows CUDA redistrib DLLs).
+/// - `true` (standalone engine mode): also requires standalone `cozy-runtime` / `cozy-runtime.exe`.
+pub(crate) fn check_completeness_with(
+    dirs: &SidecarDirs,
+    target: &str,
+    backend: &GpuBackend,
+    require_standalone_runtime: bool,
 ) -> CompletenessReport {
     let bin_dirs = dirs.all_bin_dirs();
     let lib_dirs = dirs.all_lib_dirs();
@@ -483,7 +506,7 @@ pub(crate) fn check_completeness(
 
     match target {
         "x86_64-unknown-linux-gnu" => {
-            if !has_any_file(&bin_dirs, &["cozy-runtime"]) {
+            if require_standalone_runtime && !has_any_file(&bin_dirs, &["cozy-runtime"]) {
                 missing_runtime.push("cozy-runtime".to_owned());
             }
             if !has_any_file(&bin_dirs, &["cozy-llama", "cozy-llm"]) {
@@ -499,7 +522,7 @@ pub(crate) fn check_completeness(
             }
         }
         "aarch64-unknown-linux-gnu" => {
-            if !has_any_file(&bin_dirs, &["cozy-runtime"]) {
+            if require_standalone_runtime && !has_any_file(&bin_dirs, &["cozy-runtime"]) {
                 missing_runtime.push("cozy-runtime".to_owned());
             }
             if !has_any_file(&bin_dirs, &["cozy-llama", "cozy-llm"]) {
@@ -510,7 +533,7 @@ pub(crate) fn check_completeness(
             }
         }
         "x86_64-pc-windows-msvc" => {
-            if !has_any_file(&bin_dirs, &["cozy-runtime.exe"]) {
+            if require_standalone_runtime && !has_any_file(&bin_dirs, &["cozy-runtime.exe"]) {
                 missing_runtime.push("cozy-runtime.exe".to_owned());
             }
             if !has_any_file(&bin_dirs, &["cozy-llama.exe", "cozy-llm.exe"]) {
@@ -531,7 +554,7 @@ pub(crate) fn check_completeness(
             }
         }
         "aarch64-apple-darwin" => {
-            if !has_any_file(&bin_dirs, &["cozy-runtime"]) {
+            if require_standalone_runtime && !has_any_file(&bin_dirs, &["cozy-runtime"]) {
                 missing_runtime.push("cozy-runtime".to_owned());
             }
             if !has_any_file(&bin_dirs, &["cozy-llama", "cozy-llm"]) {
@@ -732,13 +755,15 @@ fn fetch_with_fallback(
 ///    - Atomically commits with backup + rollback on mid-batch error.
 /// 3. If on `ReleaseChannel::RcDev` on `x86_64-unknown-linux-gnu`:
 ///    - Fetches & Sigstore-verifies `strassen-rc-dev-manifest.json` and atomically updates only
-///      changed `libvarena.so` / `cozy-llama` / `cozy-runtime` binaries.
+///      changed `libvarena.so` / `cozy-llama` (plus `cozy-runtime` only when
+///      `require_standalone_runtime` is true).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn provision_with<VS, VM, VB>(
+pub(super) fn provision_with<VS, VM, VB>(
     target: &str,
     backend: &GpuBackend,
     channel: &ReleaseChannel,
     run_rc_dev_refresh: bool,
+    require_standalone_runtime: bool,
     pinned_tag: Option<&str>,
     releases_api_url: &str,
     release_base_override: Option<&str>,
@@ -756,7 +781,7 @@ where
     VM: Fn(&str, &str, &str) -> Result<String, ProvisionError>,
     VB: Fn(&StrassenSwapItem, &[&Path]) -> Result<(), ProvisionError>,
 {
-    let completeness = check_completeness(dirs, target, backend);
+    let completeness = check_completeness_with(dirs, target, backend, require_standalone_runtime);
     let mut report = ProvisionReport {
         release_tag: None,
         installed_items: Vec::new(),
@@ -852,6 +877,11 @@ where
             let extracted = release::extract_strassen_archive(&staged_archive, &extract_dir, true)
                 .map_err(|e| ProvisionError::new(e.code, e.message))?;
             for entry in extracted {
+                if !require_standalone_runtime
+                    && matches!(entry.name.as_str(), "cozy-runtime" | "cozy-runtime.exe")
+                {
+                    continue;
+                }
                 let target_path = match entry.kind {
                     StrassenFileKind::Executable => dirs.bin_dir.join(&entry.name),
                     StrassenFileKind::Library => dirs.lib_dir.join(&entry.name),
@@ -947,7 +977,7 @@ where
 
     // Phase B: On `-dev`/`-rc` Linux x86_64 builds (when enabled and not overridden by a manual
     // `--strassen` hot-swap), also check moving `strassen-rc-dev` manifest for newer verified
-    // `cozy-llama` / `libvarena.so` / `cozy-runtime` binaries.
+    // `cozy-llama` / `libvarena.so` (and standalone `cozy-runtime` only when not multi-call).
     if run_rc_dev_refresh {
         if let ReleaseChannel::RcDev { rc_minor } = channel {
             if target == "x86_64-unknown-linux-gnu" {
@@ -956,6 +986,7 @@ where
                     target,
                     rc_minor.as_deref(),
                     allow_http_loopback,
+                    require_standalone_runtime,
                     dirs,
                     staging_parent,
                     transport,
@@ -985,6 +1016,7 @@ fn sync_rc_dev_local<VM, VB>(
     expected_target: &str,
     expected_rc_minor: Option<&str>,
     allow_http_loopback: bool,
+    require_standalone_runtime: bool,
     dirs: &SidecarDirs,
     staging_parent: &Path,
     transport: &dyn Transport,
@@ -1022,6 +1054,11 @@ where
 
     let mut pending = Vec::new();
     for (name, entry) in &manifest.binaries {
+        if !require_standalone_runtime
+            && matches!(name.as_str(), "cozy-runtime" | "cozy-runtime.exe")
+        {
+            continue;
+        }
         let kind = match name.as_str() {
             "cozy-runtime" | "cozy-llama" => StrassenFileKind::Executable,
             "libvarena.so" => StrassenFileKind::Library,
@@ -1323,6 +1360,7 @@ pub(crate) fn ensure_on_boot(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(release::strassen_rc_dev_dir);
     let staging_parent = paths.update("local-sidecars");
+    let require_standalone_runtime = !crate::native_executor::is_multi_call_runtime_enabled();
 
     let initial = check_completeness(&dirs, release::TARGET, &backend);
     if initial.is_complete() {
@@ -1342,6 +1380,7 @@ pub(crate) fn ensure_on_boot(
                     release::TARGET,
                     rc_minor.as_deref(),
                     false,
+                    require_standalone_runtime,
                     &bg_dirs,
                     &staging_parent,
                     &transport,
@@ -1393,6 +1432,7 @@ pub(crate) fn ensure_on_boot(
         &backend,
         &channel,
         allow_rc_dev,
+        require_standalone_runtime,
         pinned_tag.as_deref(),
         RELEASES_API_URL,
         None,
@@ -1928,6 +1968,7 @@ mod tests {
             &backend,
             &channel,
             false,
+            true,
             None,
             RELEASES_API_URL,
             Some(base_override),
@@ -1975,6 +2016,7 @@ mod tests {
             &backend,
             &channel,
             false,
+            true,
             None,
             RELEASES_API_URL,
             Some(base_override),
@@ -2014,6 +2056,7 @@ mod tests {
             &backend,
             &channel,
             false,
+            true,
             None,
             RELEASES_API_URL,
             Some(base_override),
@@ -2215,6 +2258,7 @@ mod tests {
             &backend,
             &channel,
             false,
+            true,
             None,
             RELEASES_API_URL,
             None,
@@ -2236,6 +2280,7 @@ mod tests {
             "x86_64-unknown-linux-gnu",
             &backend,
             &channel,
+            true,
             true,
             None,
             RELEASES_API_URL,
@@ -2317,6 +2362,7 @@ mod tests {
             &GpuBackend::Cuda(vec!["sm89".into()]),
             &select_release_channel("0.29.0", false),
             false,
+            true,
             Some(tag),
             RELEASES_API_URL,
             Some(base_override),
@@ -2344,5 +2390,232 @@ mod tests {
             .flatten()
             .collect();
         assert!(leftover.is_empty(), "expected empty staging dir, found {leftover:?}");
+    }
+
+    #[test]
+    fn multi_call_mode_requires_only_native_sidecars_and_skips_standalone_cozy_runtime() {
+        // 1. Linux x86_64 CUDA: complete in multi-call mode WITHOUT `cozy-runtime`, incomplete in standalone mode.
+        let linux_tmp = tempfile::tempdir().unwrap();
+        let linux_bin = linux_tmp.path().join("bin");
+        let linux_lib = linux_tmp.path().join("lib");
+        fs::create_dir_all(&linux_bin).unwrap();
+        fs::create_dir_all(&linux_lib).unwrap();
+        let linux_dirs = SidecarDirs {
+            bin_dir: linux_bin.clone(),
+            lib_dir: linux_lib.clone(),
+            extra_bin_dirs: vec![],
+            extra_lib_dirs: vec![],
+        };
+        let sm89 = GpuBackend::Cuda(vec!["sm89".into()]);
+
+        fs::write(linux_bin.join("cozy-llama"), b"llama").unwrap();
+        fs::write(linux_lib.join("libvarena.so"), b"varena").unwrap();
+        fs::write(linux_lib.join("libllama.so.0"), b"llama").unwrap();
+        fs::write(linux_lib.join("libggml.so.0"), b"ggml").unwrap();
+        fs::write(linux_lib.join("libggml-cuda.so.0"), b"ggml-cuda").unwrap();
+        fs::write(linux_lib.join("libstrassen_kernels_sm89.so"), b"sm89").unwrap();
+
+        let mc_linux = check_completeness_with(&linux_dirs, "x86_64-unknown-linux-gnu", &sm89, false);
+        assert!(
+            mc_linux.is_complete(),
+            "multi-call Linux must be complete without standalone cozy-runtime: {mc_linux:?}"
+        );
+        let sa_linux = check_completeness_with(&linux_dirs, "x86_64-unknown-linux-gnu", &sm89, true);
+        assert_eq!(sa_linux.missing_runtime_items, vec!["cozy-runtime".to_owned()]);
+
+        // Linux aarch64 CUDA: complete in multi-call mode without `cozy-runtime`.
+        assert!(check_completeness_with(&linux_dirs, "aarch64-unknown-linux-gnu", &sm89, false).is_complete());
+        assert_eq!(
+            check_completeness_with(&linux_dirs, "aarch64-unknown-linux-gnu", &sm89, true)
+                .missing_runtime_items,
+            vec!["cozy-runtime".to_owned()]
+        );
+
+        // 2. Windows x86_64 CUDA: complete in multi-call mode WITHOUT `cozy-runtime.exe`,
+        //    incomplete in standalone mode, and still checks CUDA redistrib + per-SM DLLs.
+        let win_tmp = tempfile::tempdir().unwrap();
+        let win_dirs = SidecarDirs {
+            bin_dir: win_tmp.path().to_path_buf(),
+            lib_dir: win_tmp.path().to_path_buf(),
+            extra_bin_dirs: vec![],
+            extra_lib_dirs: vec![],
+        };
+        let sm120 = GpuBackend::Cuda(vec!["sm120".into()]);
+        for file in [
+            "cozy-llama.exe",
+            "varena.dll",
+            "llama.dll",
+            "ggml.dll",
+            "ggml-cuda.dll",
+            "cublasLt64_13.dll",
+            "cublas64_13.dll",
+            "cudart64_13.dll",
+            "strassen_kernels_sm120.dll",
+        ] {
+            fs::write(win_tmp.path().join(file), b"MZ").unwrap();
+        }
+        assert!(
+            check_completeness_with(&win_dirs, "x86_64-pc-windows-msvc", &sm120, false).is_complete()
+        );
+        assert_eq!(
+            check_completeness_with(&win_dirs, "x86_64-pc-windows-msvc", &sm120, true)
+                .missing_runtime_items,
+            vec!["cozy-runtime.exe".to_owned()]
+        );
+
+        // 3. macOS Apple Silicon Metal: complete in multi-call mode WITHOUT `cozy-runtime`,
+        //    incomplete in standalone mode.
+        let mac_tmp = tempfile::tempdir().unwrap();
+        let mac_dirs = SidecarDirs {
+            bin_dir: mac_tmp.path().to_path_buf(),
+            lib_dir: mac_tmp.path().to_path_buf(),
+            extra_bin_dirs: vec![],
+            extra_lib_dirs: vec![],
+        };
+        for file in [
+            "cozy-llama",
+            STRASSEN_APPLE_METALLIB,
+            "libllama.0.dylib",
+            "libggml.0.dylib",
+        ] {
+            fs::write(mac_tmp.path().join(file), b"MTLB").unwrap();
+        }
+        assert!(
+            check_completeness_with(&mac_dirs, "aarch64-apple-darwin", &GpuBackend::Metal, false)
+                .is_complete()
+        );
+        assert_eq!(
+            check_completeness_with(&mac_dirs, "aarch64-apple-darwin", &GpuBackend::Metal, true)
+                .missing_runtime_items,
+            vec!["cozy-runtime".to_owned()]
+        );
+
+        // 4. Cold-boot provisioning in multi-call mode skips installing redundant `cozy-runtime`
+        //    from both the release archive AND `strassen-rc-dev` refresh!
+        let cold_tmp = tempfile::tempdir().unwrap();
+        let cold_bin = cold_tmp.path().join("bin");
+        let cold_lib = cold_tmp.path().join("lib");
+        let staging_parent = cold_tmp.path().join("staging");
+        fs::create_dir_all(&cold_bin).unwrap();
+        fs::create_dir_all(&cold_lib).unwrap();
+        let cold_dirs = SidecarDirs {
+            bin_dir: cold_bin.clone(),
+            lib_dir: cold_lib.clone(),
+            extra_bin_dirs: vec![],
+            extra_lib_dirs: vec![],
+        };
+
+        let archive_bytes = make_zip(&[
+            ("strassen-runtime/cozy-runtime", b"redundant-cozy-runtime"),
+            ("strassen-runtime/cozy-llama", b"sidecar-cozy-llama"),
+            ("strassen-runtime/libvarena.so", b"old-varena"),
+            ("strassen-runtime/libllama.so", b"sidecar-libllama"),
+            ("strassen-runtime/libggml.so", b"sidecar-libggml"),
+            ("strassen-runtime/libggml-cuda.so", b"sidecar-libggml-cuda"),
+        ]);
+        let sm89_bytes = b"verified-sm89".to_vec();
+        let newer_varena = b"newer-rc-dev-varena".to_vec();
+        let newer_runtime = b"newer-rc-dev-runtime".to_vec();
+
+        let tag = "strassen-v0.29.14";
+        let base_override = "https://example.test/releases/download";
+        let tag_base = format!("{base_override}/{tag}");
+        let rc_base = "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev";
+
+        let transport = MockTransport::new();
+        transport.set_text(
+            format!("{tag_base}/STRASSEN-SHA256SUMS"),
+            Ok(Some(format!(
+                "{}  strassen-runtime-x86_64-unknown-linux-gnu.tar.gz\n\
+                 {}  libstrassen_kernels_sm89-linux-x86_64.so\n",
+                sha256_bytes(&archive_bytes),
+                sha256_bytes(&sm89_bytes),
+            ))),
+        );
+        transport.set_text(
+            format!("{tag_base}/STRASSEN-SHA256SUMS.sigstore.jsonl"),
+            Ok(Some("{\"bundle\":true}\n".into())),
+        );
+        transport.set_blob(
+            format!("{tag_base}/strassen-runtime-x86_64-unknown-linux-gnu.tar.gz"),
+            archive_bytes,
+        );
+        transport.set_blob(
+            format!("{tag_base}/libstrassen_kernels_sm89-linux-x86_64.so"),
+            sm89_bytes,
+        );
+        let rc_manifest = serde_json::json!({
+            "schema_version": 1,
+            "channel": "strassen-rc-dev",
+            "rc_branch": "rc/0.29.0",
+            "commit": "abcdef1234567890abcdef1234567890abcdef12",
+            "target": "x86_64-unknown-linux-gnu",
+            "binaries": {
+                "cozy-runtime": {
+                    "sha256": sha256_bytes(&newer_runtime),
+                    "url": format!("{rc_base}/cozy-runtime-abcdef12-linux-x86_64"),
+                    "kind": "executable"
+                },
+                "cozy-llama": {
+                    "sha256": sha256_bytes(b"sidecar-cozy-llama"),
+                    "url": format!("{rc_base}/cozy-llama-abcdef12-linux-x86_64"),
+                    "kind": "executable"
+                },
+                "libvarena.so": {
+                    "sha256": sha256_bytes(&newer_varena),
+                    "url": format!("{rc_base}/libvarena-abcdef12-linux-x86_64.so"),
+                    "kind": "library"
+                }
+            }
+        })
+        .to_string();
+        transport.set_text(format!("{rc_base}/{MANIFEST_ASSET}"), Ok(Some(rc_manifest)));
+        transport.set_text(
+            format!("{rc_base}/{MANIFEST_BUNDLES_ASSET}"),
+            Ok(Some("{\"bundle\":true}\n".into())),
+        );
+        transport.set_blob(
+            format!("{rc_base}/libvarena-abcdef12-linux-x86_64.so"),
+            newer_varena.clone(),
+        );
+
+        let report = provision_with(
+            "x86_64-unknown-linux-gnu",
+            &sm89,
+            &select_release_channel("0.29.0-dev+g12345678", false),
+            true,
+            false,
+            Some(tag),
+            RELEASES_API_URL,
+            Some(base_override),
+            rc_base,
+            false,
+            &cold_dirs,
+            &staging_parent,
+            &transport,
+            |_, _, _, _| Ok("verified".into()),
+            |_, _, _| Ok("verified-rc-dev".into()),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+
+        assert!(
+            !cold_bin.join("cozy-runtime").exists(),
+            "multi-call mode must not install redundant standalone cozy-runtime"
+        );
+        assert!(
+            transport
+                .downloads()
+                .iter()
+                .all(|u| !u.contains("cozy-runtime-")),
+            "multi-call rc-dev refresh must not download standalone cozy-runtime"
+        );
+        assert_eq!(fs::read(cold_bin.join("cozy-llama")).unwrap(), b"sidecar-cozy-llama");
+        assert_eq!(fs::read(cold_lib.join("libvarena.so")).unwrap(), newer_varena);
+        assert_eq!(report.rc_dev_updated, vec!["libvarena.so".to_owned()]);
+        assert!(
+            check_completeness_with(&cold_dirs, "x86_64-unknown-linux-gnu", &sm89, false)
+                .is_complete()
+        );
     }
 }
