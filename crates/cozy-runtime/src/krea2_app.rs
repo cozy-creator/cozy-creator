@@ -46,6 +46,7 @@ use crate::llm_client::{
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, encode_rgb_with_format, encode_rgba_with_format,
+    maybe_preserve_edit_rgb8, parse_reference_role_field, record_edit_reference_index,
 };
 use crate::minimax_h3_app::resize_rgb8;
 use crate::sdxl_app::deterministic_gaussian_f32;
@@ -164,6 +165,12 @@ pub struct Krea2RequestExtras {
     pub denoise: Option<f64>,
     pub reference_images: Vec<ImageInputSource>,
     pub reference_keys: Vec<String>,
+    /// `true` strictly when an `<edit:name>` (`role == "edit"`) reference is present.
+    pub has_edit_target: bool,
+    /// Optional target output area in binary megapixels (`1024²`).
+    pub megapixels: Option<f64>,
+    /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
+    pub explicit_dimensions: bool,
     pub output_format: ImageFormat,
     pub hidden_states_path: Option<PathBuf>,
     pub negative_hidden_states_path: Option<PathBuf>,
@@ -180,6 +187,9 @@ impl Default for Krea2RequestExtras {
             denoise: None,
             reference_images: Vec::new(),
             reference_keys: Vec::new(),
+            has_edit_target: false,
+            megapixels: None,
+            explicit_dimensions: true,
             output_format: ImageFormat::Webp,
             hidden_states_path: None,
             negative_hidden_states_path: None,
@@ -818,6 +828,7 @@ impl Krea2RequestExtras {
 
         let mut reference_images = Vec::new();
         let mut reference_keys = Vec::new();
+        let mut edit_ref_index: Option<usize> = None;
         if let Some(arr_val) = obj
             .get("reference_images")
             .or_else(|| obj.get("references"))
@@ -834,6 +845,7 @@ impl Krea2RequestExtras {
                 ));
             }
             for (i, item) in arr.iter().enumerate() {
+                let role = parse_reference_role_field(item)?;
                 let key = item
                     .as_object()
                     .and_then(|m| {
@@ -843,6 +855,8 @@ impl Krea2RequestExtras {
                     })
                     .unwrap_or("")
                     .to_owned();
+                let idx = reference_images.len();
+                record_edit_reference_index(&mut edit_ref_index, idx, role)?;
                 reference_images.push(ImageInputSource::from_json(
                     item,
                     inputs_map,
@@ -850,20 +864,53 @@ impl Krea2RequestExtras {
                 )?);
                 reference_keys.push(key);
             }
+            if let Some(idx) = edit_ref_index
+                && idx > 0
+            {
+                let img = reference_images.remove(idx);
+                let key = reference_keys.remove(idx);
+                reference_images.insert(0, img);
+                reference_keys.insert(0, key);
+                edit_ref_index = Some(0);
+            }
         }
         if reference_images.is_empty() {
-            let extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+            let mut extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
             if extracted.image_references.len() > 8 {
                 return Err(format!(
                     "Krea 2 supports at most 8 reference images (got {})",
                     extracted.image_references.len()
                 ));
             }
+            if extracted.promote_edit_to_front() {
+                edit_ref_index = Some(0);
+            }
             for (key, src) in extracted.image_references {
                 reference_keys.push(key);
                 reference_images.push(src);
             }
         }
+        let has_edit_target = edit_ref_index.is_some();
+
+        let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let mp = v
+                    .as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                    .ok_or_else(|| "`megapixels` must be a positive number".to_owned())?;
+                if !mp.is_finite() || mp <= 0.0 {
+                    return Err(format!("`megapixels` ({mp}) must be finite and positive"));
+                }
+                Some(mp)
+            }
+        };
+        let explicit_dimensions = obj.get("width").is_some_and(|v| !v.is_null())
+            || obj.get("height").is_some_and(|v| !v.is_null())
+            || obj
+                .get("aspect_ratio")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
 
         // Auto-select `Krea2ControlMode::Builtin(Edit)` when `reference_images` is non-empty and
         // `control_mode` was not explicitly set to a channel/control adapter.
@@ -899,6 +946,9 @@ impl Krea2RequestExtras {
             denoise,
             reference_images,
             reference_keys,
+            has_edit_target,
+            megapixels,
+            explicit_dimensions,
             output_format,
             hidden_states_path,
             negative_hidden_states_path,
@@ -1521,10 +1571,39 @@ fn execute_krea2_with_ctx<W: Write + Send>(
     let cfg = pipeline.transformer.config.clone();
     let expected_concat_dim = cfg.text_num_layers * cfg.text_dim;
 
-    let krea_params = if params.turbo {
-        Krea2GenerateParams::turbo(params.width, params.height)
+    // Retain raw full-resolution edit target BEFORE 1 MP VAE downscale / Identity Edit fit, and
+    // inherit its aspect ratio when `width`/`height`/`aspect_ratio` were omitted.
+    let raw_edit_source: Option<qwen_image_2::SourceImage> = if extras.has_edit_target {
+        match extras.reference_images.first() {
+            Some(src) => {
+                let (rw, rh, rrgb) = src.decode_rgb()?;
+                Some(
+                    qwen_image_2::SourceImage::from_rgb8(rw as usize, rh as usize, rrgb)
+                        .map_err(|e| Error::Config(e.to_string()))?,
+                )
+            }
+            None => None,
+        }
     } else {
-        Krea2GenerateParams::raw(params.width, params.height)
+        None
+    };
+    let (eff_w, eff_h) = if !extras.explicit_dimensions
+        && let Some(ref edit_src) = raw_edit_source
+    {
+        let sw = edit_src.width as u32;
+        let sh = edit_src.height as u32;
+        let target_mp = extras.megapixels.unwrap_or_else(|| {
+            (f64::from(sw) * f64::from(sh) / (1024.0 * 1024.0)).clamp(0.25, 4.0)
+        });
+        resolve_krea2_size(sw, sh, target_mp).map_err(Error::Config)?
+    } else {
+        (params.width, params.height)
+    };
+
+    let krea_params = if params.turbo {
+        Krea2GenerateParams::turbo(eff_w, eff_h)
+    } else {
+        Krea2GenerateParams::raw(eff_w, eff_h)
     }
     .with_steps(params.steps.max(1))
     .with_guidance(params.guidance_scale);
@@ -1544,7 +1623,7 @@ fn execute_krea2_with_ctx<W: Write + Send>(
     // 1. Decode & VAE-encode reference/control/init images (each scoped in `vae_ctx.scope` with
     //    reference area capped to 1 MP) and prepare grounded Qwen3-VL-4B pictures.
     let encoded_cond =
-        encode_krea2_conditioning(&vae_ctx, pipeline, extras, params.width, params.height, stride)?;
+        encode_krea2_conditioning(&vae_ctx, pipeline, extras, eff_w, eff_h, stride)?;
 
     // 2. Rewrite `<key>` prompt mentions and extract real Qwen3-VL-4B 12-layer conditioning
     //    (+ negative branch when Krea CFG active), passing grounded multimodal pictures when present.
@@ -1836,12 +1915,16 @@ fn execute_krea2_with_ctx<W: Write + Send>(
             Some(&strip_cfg),
         )?;
         let encoded = match decoded.format {
-            qwen_image_2::PixelFormat::Rgb8 => encode_rgb_with_format(
-                &decoded.data,
-                decoded.width,
-                decoded.height,
-                extras.output_format,
-            )?,
+            qwen_image_2::PixelFormat::Rgb8 => {
+                let rgb = maybe_preserve_edit_rgb8(
+                    raw_edit_source.as_ref(),
+                    decoded.data,
+                    decoded.width,
+                    decoded.height,
+                    "krea-2",
+                )?;
+                encode_rgb_with_format(&rgb, decoded.width, decoded.height, extras.output_format)?
+            }
             qwen_image_2::PixelFormat::Rgba8 => encode_rgba_with_format(
                 &decoded.data,
                 decoded.width,

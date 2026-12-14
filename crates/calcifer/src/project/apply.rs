@@ -563,6 +563,12 @@ impl Planning<'_> {
                 if let Some(value) = self.value(&path, field, value, &tags) {
                     checked.insert(key.clone(), value);
                 }
+            } else if let Some(reason) = super::binder::retired_option_reason(id, key) {
+                if value.is_null() && held.contains_key(key) {
+                    checked.insert(key.clone(), Value::Null);
+                } else {
+                    self.told.error(path, reason);
+                }
             } else if slots.iter().any(|(slot, _)| slot == key) || (held.contains_key(key) && *key != node::LORAS) {
                 match value {
                     Value::String(_) | Value::Null => drop(checked.insert(key.clone(), value.clone())),

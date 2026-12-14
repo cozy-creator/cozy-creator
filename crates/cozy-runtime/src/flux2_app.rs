@@ -28,9 +28,11 @@ use crate::llm_client::{
     SharedLlmClientCache, ExtractedHiddenStates, Flux2EncoderProfile, LlmClientConfig,
     resolve_flux2_text_embeds_cached,
 };
-use crate::media_io::{ImageFormat, ImageInputSource};
+use crate::media_io::{
+    ImageFormat, ImageInputSource, parse_reference_role_field, record_edit_reference_index,
+};
 #[cfg(any(feature = "cuda", feature = "metal"))]
-use crate::media_io::encode_rgb_with_format;
+use crate::media_io::{encode_rgb_with_format, maybe_preserve_edit_rgb8};
 use crate::sdxl_app::upload_nchw_for_vae;
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
 
@@ -108,6 +110,9 @@ pub fn default_flux2_guidance(variant_name: &str, turbo: bool) -> f32 {
 pub struct Flux2RequestExtras {
     pub references: Vec<ImageInputSource>,
     pub reference_keys: Vec<String>,
+    /// `true` strictly when an `<edit:name>` (`role == "edit"`) image reference is present on a
+    /// non-`upscale` run.
+    pub has_edit_target: bool,
     pub denoise: Option<f64>,
     pub upscale: bool,
     pub hidden_states_path: Option<PathBuf>,
@@ -123,6 +128,7 @@ impl Default for Flux2RequestExtras {
         Self {
             references: Vec::new(),
             reference_keys: Vec::new(),
+            has_edit_target: false,
             denoise: None,
             upscale: false,
             hidden_states_path: None,
@@ -133,21 +139,32 @@ impl Default for Flux2RequestExtras {
     }
 }
 
-/// Preserve the input image's aspect ratio at the requested/default megapixels (`4.0` MP) on
-/// `flux-2/upscale` when `width`, `height`, and `aspect_ratio` were omitted.
+/// Preserve the input image's aspect ratio when `width`, `height`, and `aspect_ratio` were omitted:
+/// - On `flux-2/upscale`, fits `megapixels` (default `4.0` MP).
+/// - On `<edit:name>` edits (`has_edit_target == true`), fits `megapixels` (defaulting to the edit
+///   target's native binary megapixels clamped to `0.25..=4.0` MP).
 pub fn resolve_flux2_upscale_dimensions(
     params_w: u32,
     params_h: u32,
     extras: &Flux2RequestExtras,
     src_dims: Option<(u32, u32)>,
 ) -> std::result::Result<(u32, u32), String> {
-    if extras.upscale
-        && !extras.explicit_dimensions
+    if !extras.explicit_dimensions
         && let Some((sw, sh)) = src_dims
     {
-        let (w, h, _warns) = flux_2::fit_canvas_size(sw, sh, extras.megapixels.unwrap_or(4.0))
-            .map_err(|e| e.to_string())?;
-        return Ok((w, h));
+        if extras.upscale {
+            let (w, h, _warns) = flux_2::fit_canvas_size(sw, sh, extras.megapixels.unwrap_or(4.0))
+                .map_err(|e| e.to_string())?;
+            return Ok((w, h));
+        }
+        if extras.has_edit_target {
+            let target_mp = extras.megapixels.unwrap_or_else(|| {
+                (f64::from(sw) * f64::from(sh) / (1024.0 * 1024.0)).clamp(0.25, 4.0)
+            });
+            let (w, h, _warns) =
+                flux_2::fit_canvas_size(sw, sh, target_mp).map_err(|e| e.to_string())?;
+            return Ok((w, h));
+        }
     }
     Ok((params_w, params_h))
 }
@@ -224,12 +241,14 @@ impl Flux2RequestExtras {
 
         let mut references = Vec::new();
         let mut reference_keys = Vec::new();
+        let mut edit_ref_index: Option<usize> = None;
         for key in ["images", "references", "reference_images", "pictures"] {
             if let Some(val) = obj.get(key).filter(|v| !v.is_null()) {
                 let arr = val
                     .as_array()
                     .ok_or_else(|| format!("`{key}` must be a JSON array"))?;
                 for (i, item) in arr.iter().enumerate() {
+                    let role = parse_reference_role_field(item)?;
                     let ref_key = item
                         .as_object()
                         .and_then(|m| {
@@ -239,6 +258,8 @@ impl Flux2RequestExtras {
                         })
                         .unwrap_or("")
                         .to_owned();
+                    let idx = references.len();
+                    record_edit_reference_index(&mut edit_ref_index, idx, role)?;
                     references.push(ImageInputSource::from_json(
                         item,
                         inputs_map,
@@ -251,6 +272,7 @@ impl Flux2RequestExtras {
         if let Some(img_val) = obj.get("image").filter(|v| !v.is_null()) {
             if let Some(arr) = img_val.as_array() {
                 for (i, item) in arr.iter().enumerate() {
+                    let role = parse_reference_role_field(item)?;
                     let ref_key = item
                         .as_object()
                         .and_then(|m| {
@@ -260,6 +282,8 @@ impl Flux2RequestExtras {
                         })
                         .unwrap_or("")
                         .to_owned();
+                    let idx = references.len();
+                    record_edit_reference_index(&mut edit_ref_index, idx, role)?;
                     references.push(ImageInputSource::from_json(
                         item,
                         inputs_map,
@@ -268,17 +292,33 @@ impl Flux2RequestExtras {
                     reference_keys.push(ref_key);
                 }
             } else {
+                let role = parse_reference_role_field(img_val)?;
+                let idx = references.len();
+                record_edit_reference_index(&mut edit_ref_index, idx, role)?;
                 references.push(ImageInputSource::from_json(img_val, inputs_map, "image")?);
                 reference_keys.push(String::new());
             }
         }
+        if let Some(idx) = edit_ref_index
+            && idx > 0
+        {
+            let img = references.remove(idx);
+            let key = reference_keys.remove(idx);
+            references.insert(0, img);
+            reference_keys.insert(0, key);
+            edit_ref_index = Some(0);
+        }
         if references.is_empty() {
-            let extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+            let mut extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+            if extracted.promote_edit_to_front() {
+                edit_ref_index = Some(0);
+            }
             for (k, src) in extracted.image_references {
                 reference_keys.push(k);
                 references.push(src);
             }
         }
+        let has_edit_target = !upscale && edit_ref_index.is_some();
         if references.len() > flux_2::MAX_REFERENCES {
             return Err(format!(
                 "FLUX.2 supports at most {} reference images (got {})",
@@ -314,6 +354,7 @@ impl Flux2RequestExtras {
         Ok(Self {
             references,
             reference_keys,
+            has_edit_target,
             denoise,
             upscale,
             hidden_states_path,
@@ -629,6 +670,17 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     for src in &extras.references {
         decoded_refs.push(src.decode_rgb()?);
     }
+    let raw_edit_source = if extras.has_edit_target && !extras.upscale {
+        decoded_refs
+            .first()
+            .map(|(w, h, rgb)| {
+                qwen_image_2::SourceImage::from_rgb8(*w as usize, *h as usize, rgb.clone())
+            })
+            .transpose()
+            .map_err(|e| Error::Config(e.to_string()))?
+    } else {
+        None
+    };
     let mut effective_params = params.clone();
     let (eff_w, eff_h) = resolve_flux2_upscale_dimensions(
         params.width,
@@ -862,6 +914,13 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
                 .map_err(|e| Error::Config(format!("FLUX.2 VAE decode: {e}")))?;
             *peak = (*peak).max(vrep.peak_vram_bytes);
 
+            let rgb = maybe_preserve_edit_rgb8(
+                raw_edit_source.as_ref(),
+                rgb,
+                params.width,
+                params.height,
+                "flux-2",
+            )?;
             let png_bytes =
                 encode_rgb_with_format(&rgb, params.width, params.height, extras.output_format)?;
             let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;

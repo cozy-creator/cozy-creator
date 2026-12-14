@@ -40,6 +40,7 @@ use crate::llm_client::{
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, encode_rgb_with_format,
+    maybe_preserve_edit_rgb8, parse_reference_role_field, record_edit_reference_index,
 };
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey, canonical_f32_bits};
@@ -87,6 +88,9 @@ pub struct MossImageRequestExtras {
     /// Ordered `(key, source)` reference conditioning images (up to [`MOSS_MAX_REFERENCES`] = 4).
     /// Preserves each reference's `<key>` identifier for [`rewrite_moss_prompt_mentions`].
     pub references: Vec<(String, ImageInputSource)>,
+    /// `true` strictly when an `<edit:name>` (`role == "edit"`) reference is present on a
+    /// non-`upscale` run.
+    pub has_edit_target: bool,
     pub init_image: Option<ImageInputSource>,
     pub denoise: f64,
     pub upscale: bool,
@@ -111,6 +115,7 @@ impl Default for MossImageRequestExtras {
     fn default() -> Self {
         Self {
             references: Vec::new(),
+            has_edit_target: false,
             init_image: None,
             denoise: 1.0,
             upscale: false,
@@ -163,6 +168,7 @@ impl MossImageRequestExtras {
         };
 
         let mut references: Vec<(String, ImageInputSource)> = Vec::new();
+        let mut edit_ref_index: Option<usize> = None;
         if let Some(arr_val) = obj
             .get("references")
             .or_else(|| obj.get("reference_images"))
@@ -179,9 +185,10 @@ impl MossImageRequestExtras {
                 ));
             }
             for (i, item) in arr.iter().enumerate() {
+                let role = parse_reference_role_field(item)?;
                 let key = item
                     .as_object()
-                    .and_then(|o| o.get("key"))
+                    .and_then(|o| o.get("key").or_else(|| o.get("name")))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -189,26 +196,39 @@ impl MossImageRequestExtras {
                     .unwrap_or_else(|| format!("image_{}", i + 1));
                 let src_val = item
                     .as_object()
-                    .and_then(|o| o.get("file"))
+                    .and_then(|o| o.get("file").or_else(|| o.get("image")))
                     .filter(|v| !v.is_null())
                     .unwrap_or(item);
                 let src =
                     ImageInputSource::from_json(src_val, inputs_map, &format!("references[{i}]"))?;
+                let idx = references.len();
+                record_edit_reference_index(&mut edit_ref_index, idx, role)?;
                 references.push((key, src));
+            }
+            if let Some(idx) = edit_ref_index
+                && idx > 0
+            {
+                let entry = references.remove(idx);
+                references.insert(0, entry);
+                edit_ref_index = Some(0);
             }
         }
         if references.is_empty() {
-            let extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+            let mut extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
             if extracted.image_references.len() > MOSS_MAX_REFERENCES {
                 return Err(format!(
                     "MOSS-Image supports at most {MOSS_MAX_REFERENCES} reference images (got {})",
                     extracted.image_references.len()
                 ));
             }
+            if extracted.promote_edit_to_front() {
+                edit_ref_index = Some(0);
+            }
             for (key, src) in extracted.image_references {
                 references.push((key, src));
             }
         }
+        let has_edit_target = !upscale && edit_ref_index.is_some();
 
         let init_image = obj
             .get("init_image")
@@ -289,6 +309,7 @@ impl MossImageRequestExtras {
 
         Ok(Self {
             references,
+            has_edit_target,
             init_image,
             denoise,
             upscale,
@@ -595,10 +616,17 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
         ref_media.push(media);
     }
     let mut first_ref_dims: Option<(u32, u32)> = None;
-    for (_, src) in &extras.references {
+    let mut raw_edit_source: Option<qwen_image_2::SourceImage> = None;
+    for (idx, (_, src)) in extras.references.iter().enumerate() {
         let (w, h, rgb) = src.decode_rgb()?;
         if first_ref_dims.is_none() {
             first_ref_dims = Some((w, h));
+        }
+        if idx == 0 && extras.has_edit_target && !extras.upscale {
+            raw_edit_source = Some(
+                qwen_image_2::SourceImage::from_rgb8(w as usize, h as usize, rgb.clone())
+                    .map_err(|e| Error::Config(e.to_string()))?,
+            );
         }
         ref_media.push(ReferenceMedia::image(ReferenceRole::Subject, rgb, w, h));
     }
@@ -792,6 +820,13 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
         let rgb = io_ctx.to_host_bytes(img)?;
         let out_h = shape[0] as u32;
         let out_w = shape[1] as u32;
+        let rgb = maybe_preserve_edit_rgb8(
+            raw_edit_source.as_ref(),
+            rgb,
+            out_w,
+            out_h,
+            "moss-image",
+        )?;
         let encoded = encode_rgb_with_format(&rgb, out_w, out_h, extras.output_format)?;
         let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
         send_progress_frame(

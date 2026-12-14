@@ -4668,6 +4668,9 @@ impl ExecutorSession {
                     Value::from(flux2_extras.references.len()),
                 );
             }
+            if flux2_extras.has_edit_target {
+                features.insert("edit_preserve".into(), Value::from(true));
+            }
         }
         if family == ModelFamily::Sdxl {
             let resolved_hd = crate::sdxl_app::resolve_sdxl_hidiffusion(
@@ -4698,6 +4701,9 @@ impl ExecutorSession {
                 features.insert("img2img".into(), Value::from(true));
                 features.insert("strength".into(), Value::from(sdxl_extras.strength));
             }
+            if sdxl_extras.has_edit_target {
+                features.insert("edit_preserve".into(), Value::from(true));
+            }
         }
         if family == ModelFamily::QwenImage2 {
             features.insert(
@@ -4712,8 +4718,8 @@ impl ExecutorSession {
                 features.insert("img2img".into(), Value::from(true));
                 features.insert("strength".into(), Value::from(qwen_image_2_extras.strength));
             }
-            if qwen_image_2_extras.keep_unchanged {
-                features.insert("keep_unchanged".into(), Value::from(true));
+            if qwen_image_2_extras.has_edit_target {
+                features.insert("edit_preserve".into(), Value::from(true));
             }
         }
         if family == ModelFamily::Flux3Klein {
@@ -4729,6 +4735,9 @@ impl ExecutorSession {
                 features.insert("upscale".into(), Value::from(true));
                 features.insert("denoise".into(), Value::from(flux3_klein_extras.denoise));
             }
+            if flux3_klein_extras.has_edit_target {
+                features.insert("edit_preserve".into(), Value::from(true));
+            }
         }
         if family == ModelFamily::Krea2 {
             features.insert(
@@ -4739,6 +4748,9 @@ impl ExecutorSession {
                 "reference_count".into(),
                 Value::from(krea2_extras.reference_images.len()),
             );
+            if krea2_extras.has_edit_target {
+                features.insert("edit_preserve".into(), Value::from(true));
+            }
         }
         if family == ModelFamily::MossImage {
             features.insert(
@@ -4751,6 +4763,9 @@ impl ExecutorSession {
             );
             if !moss_image_extras.regions.is_empty() {
                 features.insert("region_count".into(), Value::from(moss_image_extras.regions.len()));
+            }
+            if moss_image_extras.has_edit_target {
+                features.insert("edit_preserve".into(), Value::from(true));
             }
         }
         if family == ModelFamily::Fibo2 {
@@ -4766,6 +4781,9 @@ impl ExecutorSession {
                 "prompt_upsampling".into(),
                 Value::from(fibo2_extras.prompt_upsampling),
             );
+            if fibo2_extras.has_edit_target {
+                features.insert("edit_preserve".into(), Value::from(true));
+            }
         }
         if family == ModelFamily::Ideogram46 {
             features.insert(
@@ -4776,7 +4794,9 @@ impl ExecutorSession {
                 "reference_count".into(),
                 Value::from(ideogram46_extras.references.len()),
             );
-            features.insert("snapback".into(), Value::from(ideogram46_extras.snapback));
+            if ideogram46_extras.has_edit_target {
+                features.insert("edit_preserve".into(), Value::from(true));
+            }
         }
         if family == ModelFamily::Anima {
             features.insert(

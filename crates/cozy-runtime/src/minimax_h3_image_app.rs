@@ -38,7 +38,8 @@ use crate::llm_client::{
     resolve_minimax_h3_image_expander_caption, resolve_minimax_h3_image_hidden_states_cached,
 };
 use crate::media_io::{
-    ImageFormat, ImageInputSource, IpcStepCallbacks, encode_rgb_with_format,
+    ImageFormat, ImageInputSource, IpcStepCallbacks, ReferenceRole, encode_rgb_with_format,
+    maybe_preserve_edit_rgb8, parse_reference_role_field, record_edit_reference_index,
 };
 use crate::minimax_h3_app::resize_rgb8;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
@@ -158,6 +159,8 @@ pub struct MinimaxH3ImageRequest {
     pub megapixels: f64,
     pub aspect_ratio: Option<String>,
     pub references: Vec<ImageInputSource>,
+    /// `true` strictly when an `<edit:name>` (`role == "edit"`) reference is present.
+    pub has_edit_target: bool,
     pub prompt_upsampling: bool,
     pub seed: u64,
     pub num_images: u32,
@@ -296,8 +299,8 @@ impl MinimaxH3ImageRequest {
         };
         let canonical = MinimaxH3ImageConfig::canonical();
 
-        let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
-        let raw_prompt = extracted_prompt.text;
+        let mut extracted_prompt = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+        let raw_prompt = extracted_prompt.text.clone();
 
         let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
             None => H3_IMAGE_DEFAULT_MEGAPIXELS,
@@ -373,6 +376,7 @@ impl MinimaxH3ImageRequest {
 
         let mut references = Vec::new();
         let mut reference_keys = Vec::new();
+        let mut has_edit_target = false;
         if let Some(arr_val) = obj
             .get("pictures")
             .or_else(|| obj.get("references"))
@@ -388,7 +392,9 @@ impl MinimaxH3ImageRequest {
                     arr.len()
                 ));
             }
+            let mut edit_idx: Option<usize> = None;
             for (i, item) in arr.iter().enumerate() {
+                let role = parse_reference_role_field(item)?;
                 let key = item
                     .as_object()
                     .and_then(|m| {
@@ -398,6 +404,8 @@ impl MinimaxH3ImageRequest {
                     })
                     .unwrap_or("")
                     .to_owned();
+                let idx = references.len();
+                record_edit_reference_index(&mut edit_idx, idx, role)?;
                 references.push(ImageInputSource::from_json(
                     item,
                     inputs_map,
@@ -405,7 +413,18 @@ impl MinimaxH3ImageRequest {
                 )?);
                 reference_keys.push(key);
             }
+            if let Some(idx) = edit_idx {
+                if idx > 0 {
+                    let img = references.remove(idx);
+                    let key = reference_keys.remove(idx);
+                    references.insert(0, img);
+                    reference_keys.insert(0, key);
+                }
+                has_edit_target = true;
+            }
         } else if let Some(single) = obj.get("image").filter(|v| !v.is_null()) {
+            let role = parse_reference_role_field(single)?;
+            has_edit_target = role == ReferenceRole::Edit;
             references.push(ImageInputSource::from_json(single, inputs_map, "image")?);
         } else if !extracted_prompt.image_references.is_empty() {
             if extracted_prompt.image_references.len() > H3_IMAGE_MAX_PICTURES {
@@ -414,6 +433,7 @@ impl MinimaxH3ImageRequest {
                     extracted_prompt.image_references.len()
                 ));
             }
+            has_edit_target = extracted_prompt.promote_edit_to_front();
             for (key, src) in extracted_prompt.image_references {
                 reference_keys.push(key);
                 references.push(src);
@@ -470,6 +490,7 @@ impl MinimaxH3ImageRequest {
             megapixels,
             aspect_ratio,
             references,
+            has_edit_target,
             prompt_upsampling,
             seed,
             num_images,
@@ -508,6 +529,9 @@ impl MinimaxH3ImageRequest {
         f.insert("seed".into(), Value::from(self.seed));
         f.insert("num_images".into(), Value::from(self.num_images));
         f.insert("reference_count".into(), Value::from(self.references.len()));
+        if self.has_edit_target {
+            f.insert("edit_preserve".into(), Value::from(true));
+        }
         f.insert(
             "prompt_upsampling".into(),
             Value::from(self.prompt_upsampling),
@@ -692,9 +716,25 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
         return Ok((Vec::new(), rewritten_prompt, true, 0));
     }
 
+    let raw_edit_source = if req.has_edit_target {
+        ref_decoded
+            .first()
+            .map(|(w, h, rgb)| {
+                qwen_image_2::SourceImage::from_rgb8(*w as usize, *h as usize, rgb.clone())
+            })
+            .transpose()
+            .map_err(|e| Error::Config(e.to_string()))?
+    } else {
+        None
+    };
+
     let (target_width, target_height) = resolve_minimax_h3_image_target_canvas_with_override(
         req,
-        expanded_ratio,
+        if req.has_edit_target {
+            None
+        } else {
+            expanded_ratio
+        },
         ref_decoded.first().map(|&(w, h, _)| (w, h)),
         vae_grid,
     )?;
@@ -889,8 +929,15 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
         if let Some((used, _)) = engine.mem_info() {
             peak_vram_bytes = peak_vram_bytes.max(used);
         }
+        let rgb = maybe_preserve_edit_rgb8(
+            raw_edit_source.as_ref(),
+            chunk.data,
+            chunk.width as u32,
+            chunk.height as u32,
+            "minimax-h3-image",
+        )?;
         let encoded = encode_rgb_with_format(
-            &chunk.data,
+            &rgb,
             chunk.width as u32,
             chunk.height as u32,
             req.output_format,
@@ -1328,6 +1375,7 @@ mod tests {
             megapixels: 16.0,
             aspect_ratio: Some("1:1".into()),
             references: Vec::new(),
+            has_edit_target: false,
             prompt_upsampling: false,
             seed: 9,
             num_images: 1,
@@ -1532,6 +1580,7 @@ mod tests {
             megapixels: 2.0,
             aspect_ratio: Some("1:1".into()),
             references: Vec::new(),
+            has_edit_target: false,
             prompt_upsampling: false,
             seed: 5,
             num_images: 1,
@@ -1898,6 +1947,7 @@ mod tests {
                 height: 8,
                 rgb: vec![128u8; 8 * 8 * 3],
             }],
+            has_edit_target: false,
             prompt_upsampling: true,
             seed: 42,
             num_images: 1,
