@@ -487,6 +487,8 @@ pub(crate) fn classify_package(package: &str) -> Option<NativeFamily> {
         "kandinsky6",
         "hy-nomas",
         "hynomas",
+        "ideogram-4-6",
+        "ideogram46",
     ];
     if STRASSEN_PREFIXES
         .iter()
@@ -879,6 +881,11 @@ mod tests {
             "cozy-creator/kandinsky-6",
             "cozy/kandinsky6",
             "kandinsky-6.0@0.1.0",
+            "_/ideogram-4-6",
+            "cozy-creator/ideogram-4-6",
+            "cozy-creator/ideogram-4.6",
+            "cozy/ideogram46",
+            "ideogram-4-6@0.1.0",
         ] {
             assert_eq!(
                 classify_package(pkg),

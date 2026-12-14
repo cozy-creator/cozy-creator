@@ -207,7 +207,7 @@ pub fn select_sdpa_backend(
     }
     if head_dim == 128 {
         SdpaBackend::StrassenFlashMma
-    } else if has_cudnn_sdpa && (head_dim == 64 || head_dim == 80 || head_dim == 96) {
+    } else if has_cudnn_sdpa && matches!(head_dim, 64 | 80 | 96 | 160 | 192 | 256) {
         SdpaBackend::Cudnn9Flash
     } else {
         SdpaBackend::StrassenFlashScalar
@@ -3174,6 +3174,20 @@ mod tests {
             select_sdpa_backend(SmArch::Sm120, 64, false),
             SdpaBackend::StrassenFlashScalar
         );
+        // Ideogram 4.6 (`head_dim = 256`) routes through cuDNN 9 Flash SDPA on Ampere/Ada/SM120
+        // when available, and falls back to scalar SDPA when cuDNN 9 is unavailable.
+        for sm in [SmArch::Sm80, SmArch::Sm86, SmArch::Sm89, SmArch::Sm120] {
+            assert_eq!(
+                select_sdpa_backend(sm, 256, true),
+                SdpaBackend::Cudnn9Flash,
+                "select_sdpa_backend({sm:?}, 256, true)"
+            );
+            assert_eq!(
+                select_sdpa_backend(sm, 256, false),
+                SdpaBackend::StrassenFlashScalar,
+                "select_sdpa_backend({sm:?}, 256, false)"
+            );
+        }
 
         assert_eq!(select_conv2d_backend(true), Conv2dBackend::Cudnn9TensorCore);
         assert_eq!(select_conv2d_backend(false), Conv2dBackend::Im2ColCublasLt);
