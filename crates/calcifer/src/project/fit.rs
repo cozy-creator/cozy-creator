@@ -593,6 +593,7 @@ async fn checkpoint(api: &Api, hub: &str, written: &str, lane: Option<&str>) -> 
     };
     let reader = api.machines.hubs.reader(hub).ok()?;
     let card = tokio::time::timeout(HUB_LATE, reader.get_model(&model_id.org, &model_id.name)).await.ok()?.ok()?;
+    api.model_tags.record_card(hub, &card);
     let found = match (&checkpoint, &release) {
         (Some(checkpoint), _) => (card.releases.iter().flat_map(|release| release.lanes.iter()))
             .find(|(_, held)| &held.checkpoint == checkpoint)

@@ -152,8 +152,8 @@ fn keep_families(api: &Api) {
     let _ = platform::durable::replace(&kept_families(api), &serde_json::to_vec(&kept).expect("serializes"), 0o600);
 }
 
-/// A declared default: its family label or header, and its real checkpoint kind.
-async fn named(client: &Client, endpoint: &Endpoint, hub: &Origin, default: &str) -> Option<DefaultModel> {
+/// A declared default: its family label or header, its real checkpoint kind, and its card for tag caching.
+async fn named(client: &Client, endpoint: &Endpoint, hub: &Origin, default: &str) -> Option<(DefaultModel, types::ModelCard)> {
     let reference = ModelRef::parse(default).ok()?;
     let model_id = match &reference {
         ModelRef::Hub { model, .. } | ModelRef::Checkpoint { model, .. } => model,
@@ -164,10 +164,11 @@ async fn named(client: &Client, endpoint: &Endpoint, hub: &Origin, default: &str
         Some(header) => read(endpoint, hub, header).await,
         None => None,
     };
-    Some(DefaultModel {
+    let model = DefaultModel {
         family: family(card.model.family.clone(), facts.as_ref().and_then(|facts| facts.family.as_deref())).0,
         kind: known_kind(&card, facts.as_ref()),
-    })
+    };
+    Some((model, card))
 }
 
 fn known_kind(card: &types::ModelCard, facts: Option<&Facts>) -> Option<ModelKind> {
@@ -194,13 +195,14 @@ pub(crate) fn newest_fix<'a>(release: &'a str, card: &'a types::ModelCard) -> &'
 
 /// What `reference` is, as the run that names it loads it: a named release as the newest fix it resolves to, an unnamed one as the
 /// newest, a checkpoint as itself. None: it isn't a Hub model, or its card or header can't be read now.
-async fn held(client: &Client, endpoint: Option<&Endpoint>, hub: &Origin, reference: &str) -> Option<(types::ModelCard, Facts)> {
+async fn held(api: &Api, client: &Client, endpoint: Option<&Endpoint>, hub: &Origin, reference: &str) -> Option<(types::ModelCard, Facts)> {
     let parsed = ModelRef::parse(reference).ok()?;
     let model = match &parsed {
         ModelRef::Hub { model, .. } | ModelRef::Checkpoint { model, .. } => model,
         _ => return None,
     };
     let card = client.get_model(&model.org, &model.name).await.inspect_err(|why| tracing::debug!("{reference}: {why}")).ok()?;
+    api.model_tags.record_card(hub.as_str(), &card);
     let parsed = match parsed {
         ModelRef::Hub { model, release: Some(release) } => ModelRef::Hub { release: Some(newest_fix(&release, &card).to_owned()), model },
         other => other,
@@ -248,14 +250,14 @@ pub(crate) async fn check_choices(api: &Api, hub: &str, slots: &[(&str, &Slot)],
     let (client, endpoint, hub) = (&client, endpoint.as_ref(), &origin);
     for (slot, choice) in chosen {
         let default = slot.default.as_deref().unwrap_or_default();
-        let Some((default_card, default_facts)) = held(client, endpoint, hub, default).await else { continue };
+        let Some((default_card, default_facts)) = held(api, client, endpoint, hub, default).await else { continue };
         let named = &choice.slot;
         let same_family = |want: &str, reference: &str, card: &types::ModelCard, facts: &Facts| match adapts(card, facts) {
             Some(got) if !got.eq_ignore_ascii_case(want) => Err(Error::new(Kind::Validation, "model_choice_family", format!("{named} takes {want} LoRAs, but {reference} is for {got}."))),
             _ => Ok(()),
         };
         if let Some(reference) = choice.reference.as_deref()
-            && let Some((card, facts)) = held(client, endpoint, hub, reference).await
+            && let Some((card, facts)) = held(api, client, endpoint, hub, reference).await
         {
             match (default_facts.lora, facts.lora) {
                 (false, true) => {
@@ -282,7 +284,7 @@ pub(crate) async fn check_choices(api: &Api, hub: &str, slots: &[(&str, &Slot)],
             }
         }
         for adapter in &choice.adapters {
-            let Some((card, facts)) = held(client, endpoint, hub, &adapter.reference).await else { continue };
+            let Some((card, facts)) = held(api, client, endpoint, hub, &adapter.reference).await else { continue };
             if !facts.lora {
                 return Err(Error::new(Kind::Validation, "model_choice_kind", format!("{} is a model, not a LoRA for {named}. Choose it as the model instead.", adapter.reference))
                     .next(format!("cozy run … --model {named}={}", adapter.reference)));
@@ -315,19 +317,30 @@ pub(crate) fn families(api: &std::sync::Arc<Api>, hub: &str, tools: &mut [Tool])
                 let Ok(endpoint) = distribution(&client, &origin).await else { return };
                 let (api, client, endpoint, origin) = (&api, &client, &endpoint, &origin);
                 let reads = unread.into_iter().map(|default| async move {
-                    let model = named(client, endpoint, origin, &default).await.unwrap_or_default();
-                    (default, model)
+                    let read = named(client, endpoint, origin, &default).await;
+                    (default, read)
                 });
-                let reads: Vec<(String, DefaultModel)> = stream::iter(reads).buffered(READS).collect().await;
+                let reads: Vec<(String, Option<(DefaultModel, types::ModelCard)>)> = stream::iter(reads).buffered(READS).collect().await;
+                let mut cards = Vec::new();
                 let changed = {
                     let mut held = named_so_far(api).lock().expect("named lock");
                     let mut changed = false;
-                    for (default, model) in reads {
+                    for (default, read) in reads {
+                        let model = match read {
+                            Some((model, card)) => {
+                                cards.push(card);
+                                model
+                            }
+                            None => DefaultModel::default(),
+                        };
                         let was = held.insert(format!("{origin} {default}"), (Instant::now(), model.clone()));
                         changed |= was.is_none_or(|(_, was)| was != model);
                     }
                     changed
                 };
+                if !cards.is_empty() {
+                    api.model_tags.record_cards(origin.as_str(), &cards);
+                }
                 keep_families(api);
                 if changed {
                     crate::events::tools_changed();

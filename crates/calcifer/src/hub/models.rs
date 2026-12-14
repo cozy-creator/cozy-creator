@@ -3,6 +3,7 @@
 //! model lists its checkpoints to its org's members.
 use std::{
     collections::{BTreeSet, HashMap},
+    path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -25,7 +26,7 @@ use api::{
         At, Families, FoundModel, ModelAuthor, ModelCheckpoint, ModelDeleted, ModelDetail, ModelEdit, ModelEdited,
         ModelLane, ModelRelease, ModelReleaseAsk, ModelReleased, ModelSearch, Provenance,
     },
-    model_ref::{self as refs, ModelId},
+    model_ref::{self as refs, ModelId, ModelRef},
     names::shown,
 };
 use serde::Deserialize;
@@ -130,6 +131,7 @@ pub(super) async fn search(
             cards.into_iter().collect::<Result<Vec<_>, _>>().map_err(|e| refusal(&hub, e))?
         }
     };
+    api.model_tags.record_cards(hub.as_str(), &cards);
     if exact.is_some() {
         total = 1;
     }
@@ -290,6 +292,7 @@ pub(super) async fn info(
 /// A model as its card and its header say: its releases (one, when named) and, to its members, its checkpoints.
 async fn detail(api: &Api, hub: &Origin, model_id: &ModelId, release: Option<String>) -> Result<ModelDetail, Refusal> {
     let card = (reader(api, hub)?.get_model(&model_id.org, &model_id.name).await).map_err(|e| refusal(hub, e))?;
+    api.model_tags.record_card(hub.as_str(), &card);
     let facts = checkpoints::of_card(api, hub, &card).await;
     let role = canonical_role(&card.model);
     let (family, family_from) = checkpoints::family(card.model.family.clone(), facts.as_ref().and_then(|f| f.family.as_deref()));
@@ -466,6 +469,9 @@ async fn deleted(
         (None, None) => client.delete_model(&model_id.org, &model_id.name).await,
     };
     gone.map_err(|e| refusal(&hub, e))?;
+    if release.is_none() && checkpoint.is_none() {
+        api.model_tags.remove(hub.as_str(), &model_id);
+    }
     Ok(Json(ModelDeleted { model: model_id.to_string(), release, checkpoint }))
 }
 
@@ -532,6 +538,277 @@ pub(crate) async fn recommended(hubs: &crate::rentals::Hubs, hub: &str, models: 
             };
         }
         adapter.scale = strength.and_then(|s| refs::strength(&s.to_string()).ok()).unwrap_or_else(|| "1".to_owned());
+    }
+}
+
+/// Maximum number of Hub models kept in the local tag cache (`kept-model-tags.json`).
+const MAX_KEPT_MODELS: usize = 2048;
+/// Maximum byte size read from `kept-model-tags.json` on startup (4 MiB).
+const MAX_KEPT_TAGS_BYTES: u64 = 4 << 20;
+
+/// Cached model discovery tags read from Hub model cards, kept across restarts in
+/// `kept-model-tags.json` under Calcifer's home directory.
+///
+/// Reads are strictly in-memory (zero network I/O) so hot paths such as
+/// `POST /v1/projects/{id}/rewrite` resolve checkpoint dialect tags without blocking.
+pub(crate) struct ModelTags {
+    path: PathBuf,
+    kept: Mutex<HashMap<String, Vec<String>>>,
+    persist: Mutex<()>,
+}
+
+impl ModelTags {
+    /// Loads previously kept model tags from `calcifer_dir/kept-model-tags.json`, if present.
+    pub(crate) fn load(calcifer_dir: &FsPath) -> Self {
+        let path = calcifer_dir.join("kept-model-tags.json");
+        let mut kept: HashMap<String, Vec<String>> = std::fs::metadata(&path)
+            .ok()
+            .filter(|meta| meta.is_file() && meta.len() <= MAX_KEPT_TAGS_BYTES)
+            .and_then(|_| std::fs::read(&path).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        evict_excess(&mut kept, &BTreeSet::new());
+        Self {
+            path,
+            kept: Mutex::new(kept),
+            persist: Mutex::new(()),
+        }
+    }
+
+    /// Records tags from one Hub model card, persisting to disk only when the cache changes.
+    pub(crate) fn record_card(&self, hub: &str, card: &types::ModelCard) {
+        self.record_cards(hub, std::slice::from_ref(card));
+    }
+
+    /// Records tags from a batch of Hub model cards, persisting to disk only when the cache changes.
+    pub(crate) fn record_cards(&self, hub: &str, cards: &[types::ModelCard]) {
+        let mut changed = false;
+        {
+            let mut kept = self
+                .kept
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut fresh = BTreeSet::new();
+            for card in cards {
+                let Some(key) = model_tags_key(hub, &card.model.org, &card.model.name) else {
+                    continue;
+                };
+                if card.model.tags.is_empty() {
+                    changed |= kept.remove(&key).is_some();
+                } else {
+                    fresh.insert(key.clone());
+                    if kept.get(&key) != Some(&card.model.tags) {
+                        kept.insert(key, card.model.tags.clone());
+                        changed = true;
+                    }
+                }
+            }
+            if evict_excess(&mut kept, &fresh) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist();
+        }
+    }
+
+    /// Evicts cached tags for a deleted model.
+    pub(crate) fn remove(&self, hub: &str, model: &ModelId) {
+        let Some(key) = model_tags_key(hub, &model.org, &model.name) else {
+            return;
+        };
+        let changed = self
+            .kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key)
+            .is_some();
+        if changed {
+            self.persist();
+        }
+    }
+
+    /// Returns cached tags for `reference` (accepting `org/name`, `org/name@release`,
+    /// `org/name@sha256:...`, or `:component` suffixes) without any network I/O.
+    pub(crate) fn tags_for(&self, hub: &str, reference: &str) -> Vec<String> {
+        let Some(key) = reference_tags_key(hub, reference) else {
+            return Vec::new();
+        };
+        self.kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn persist(&self) {
+        let _guard = self
+            .persist
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bytes = {
+            let kept = self
+                .kept
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            serde_json::to_vec(&*kept).ok()
+        };
+        if let Some(bytes) = bytes {
+            if let Some(parent) = self.path.parent() {
+                let _ = platform::durable::private_dir(parent);
+            }
+            // Cache file is rebuildable from Hub metadata: atomic swap without blocking on fsync/sync_dir.
+            let _ = platform::durable::swap(&self.path, &bytes, 0o600);
+        }
+    }
+}
+
+/// Bounds `kept` to at most [`MAX_KEPT_MODELS`] entries, preferring to retain keys in `protect`.
+fn evict_excess(kept: &mut HashMap<String, Vec<String>>, protect: &BTreeSet<String>) -> bool {
+    if kept.len() <= MAX_KEPT_MODELS {
+        return false;
+    }
+    let mut overflow = kept.len() - MAX_KEPT_MODELS;
+    let mut removable: Vec<String> = kept
+        .keys()
+        .filter(|key| !protect.contains(*key))
+        .cloned()
+        .collect();
+    removable.sort_unstable();
+    for key in removable.into_iter().take(overflow) {
+        kept.remove(&key);
+        overflow -= 1;
+    }
+    if overflow > 0 {
+        let mut remaining: Vec<String> = kept.keys().cloned().collect();
+        remaining.sort_unstable();
+        for key in remaining.into_iter().take(overflow) {
+            kept.remove(&key);
+        }
+    }
+    true
+}
+
+fn model_tags_key(hub: &str, org: &str, name: &str) -> Option<String> {
+    let org = org.trim();
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let raw = if org.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{org}/{name}")
+    };
+    let id = ModelId::parse(&raw).ok()?;
+    let origin = Origin::parse(hub).ok()?;
+    Some(format!("{origin} {id}"))
+}
+
+fn reference_tags_key(hub: &str, reference: &str) -> Option<String> {
+    let (raw, _) = refs::components(reference.trim());
+    let model = match ModelRef::parse(raw).ok()? {
+        ModelRef::Hub { model, .. } | ModelRef::Checkpoint { model, .. } => model,
+        ModelRef::Local(_) | ModelRef::Provider(_) => return None,
+    };
+    let origin = Origin::parse(hub).ok()?;
+    Some(format!("{origin} {model}"))
+}
+
+#[cfg(test)]
+mod model_tags_tests {
+    use super::*;
+
+    fn card(org: &str, name: &str, tags: &[&str]) -> types::ModelCard {
+        serde_json::from_value(serde_json::json!({
+            "model": {
+                "org": org,
+                "name": name,
+                "tags": tags,
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn model_tags_cache_persists_normalizes_refs_and_evicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = "https://tensorhub.com";
+        let store = ModelTags::load(dir.path());
+
+        store.record_cards(
+            hub,
+            &[
+                card(
+                    "crody",
+                    "nova-anime-xl",
+                    &["anime", "dialect-illustrious", "illustrious", "sdxl"],
+                ),
+                card("purplesmartai", "pony-diffusion-v6-xl", &["dialect-pony", "sdxl"]),
+            ],
+        );
+
+        let reloaded = ModelTags::load(dir.path());
+        let expected = vec![
+            "anime".to_owned(),
+            "dialect-illustrious".to_owned(),
+            "illustrious".to_owned(),
+            "sdxl".to_owned(),
+        ];
+        assert_eq!(reloaded.tags_for("https://tensorhub.com/", "crody/nova-anime-xl"), expected);
+        assert_eq!(reloaded.tags_for(hub, "Crody/Nova-Anime-XL@0.1.0"), expected);
+        assert_eq!(reloaded.tags_for(hub, "crody/nova-anime-xl@latest"), expected);
+        assert_eq!(reloaded.tags_for(hub, "crody/nova-anime-xl:unet"), expected);
+        assert_eq!(
+            reloaded.tags_for(hub, &format!("crody/nova-anime-xl@sha256:{}", "a".repeat(64))),
+            expected
+        );
+        assert!(reloaded.tags_for(hub, "local/my-checkpoint").is_empty());
+        assert!(reloaded.tags_for(hub, "civitai://376130").is_empty());
+        assert!(reloaded.tags_for("https://other.example", "crody/nova-anime-xl").is_empty());
+
+        // Clearing tags on an updated card evicts stale cached tags.
+        reloaded.record_card(hub, &card("crody", "nova-anime-xl", &[]));
+        assert!(reloaded.tags_for(hub, "crody/nova-anime-xl").is_empty());
+        assert!(ModelTags::load(dir.path()).tags_for(hub, "crody/nova-anime-xl").is_empty());
+
+        // Deleting a model evicts its cached tags.
+        let pony = ModelId::parse("purplesmartai/pony-diffusion-v6-xl").unwrap();
+        reloaded.remove(hub, &pony);
+        assert!(reloaded.tags_for(hub, "purplesmartai/pony-diffusion-v6-xl").is_empty());
+        assert!(ModelTags::load(dir.path()).tags_for(hub, "purplesmartai/pony-diffusion-v6-xl").is_empty());
+    }
+
+    #[test]
+    fn model_tags_cache_handles_corrupt_or_oversized_files_and_bounds_entries() {
+        let hub = "https://tensorhub.com";
+
+        // Corrupt JSON falls back cleanly to an empty cache.
+        let corrupt_dir = tempfile::tempdir().unwrap();
+        std::fs::write(corrupt_dir.path().join("kept-model-tags.json"), b"{not valid json").unwrap();
+        let store = ModelTags::load(corrupt_dir.path());
+        assert!(store.tags_for(hub, "crody/nova-anime-xl").is_empty());
+
+        // Oversized cache file exceeding MAX_KEPT_TAGS_BYTES is ignored on load.
+        let big_dir = tempfile::tempdir().unwrap();
+        let oversized = vec![b' '; (MAX_KEPT_TAGS_BYTES as usize) + 1];
+        std::fs::write(big_dir.path().join("kept-model-tags.json"), oversized).unwrap();
+        let big_store = ModelTags::load(big_dir.path());
+        assert!(big_store.tags_for(hub, "crody/nova-anime-xl").is_empty());
+
+        // Bounded eviction caps entries at MAX_KEPT_MODELS while keeping newly recorded models.
+        let cap_dir = tempfile::tempdir().unwrap();
+        let cap_store = ModelTags::load(cap_dir.path());
+        let batch: Vec<types::ModelCard> = (0..=MAX_KEPT_MODELS)
+            .map(|i| card("org", &format!("m-{i:04}"), &["sdxl"]))
+            .collect();
+        cap_store.record_cards(hub, &batch);
+        assert_eq!(cap_store.kept.lock().unwrap().len(), MAX_KEPT_MODELS);
+
+        cap_store.record_card(hub, &card("aaa", "fresh-pony", &["dialect-pony"]));
+        assert_eq!(cap_store.kept.lock().unwrap().len(), MAX_KEPT_MODELS);
+        assert_eq!(cap_store.tags_for(hub, "aaa/fresh-pony"), vec!["dialect-pony".to_owned()]);
     }
 }
 

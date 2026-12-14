@@ -29,6 +29,7 @@ use serde::de::DeserializeOwned;
 use crate::api::{Api, Refusal, parse};
 
 pub(crate) use account::Codes;
+pub(crate) use models::ModelTags;
 
 pub(crate) fn routes() -> Router<Arc<Api>> {
     Router::new()
