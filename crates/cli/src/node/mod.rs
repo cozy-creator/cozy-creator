@@ -205,7 +205,7 @@ fn latest(asset: &Asset) -> Option<String> {
 }
 
 /// The installable skill and the offline guide share a single source.
-pub(crate) const EDITING_GUIDE: &str = include_str!("../../../../skills/cozy/SKILL.md");
+pub(crate) const EDITING_GUIDE: &str = include_str!("../../skills/cozy/SKILL.md");
 
 pub(crate) async fn explain(ctx: &Context, args: Explain) -> Result<ExitCode, Error> {
     let calcifer = ctx.calcifer().await?;

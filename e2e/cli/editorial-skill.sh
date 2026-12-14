@@ -3,7 +3,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 : "${COZY:?set COZY to the candidate executable}"
-python3 - "$COZY" "$root/skills/cozy/SKILL.md" <<'PY'
+python3 - "$COZY" "$root/crates/cli/skills/cozy/SKILL.md" <<'PY'
 import json, os, pathlib, subprocess, sys, tempfile
 binary = pathlib.Path(sys.argv[1]).resolve()
 skill = pathlib.Path(sys.argv[2]).read_text()
