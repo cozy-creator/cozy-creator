@@ -1,0 +1,14 @@
+{
+  "id": "salt-flat",
+  "brief": "Track right across the sunset shallows. The orange-scarf courier runs right beneath two flying manta rays. The gold-spotted ray passes behind a basalt pillar, then returns. The courier jumps over the coral-tipped ray and lands with both boots, sending a ring across the reflected sky.",
+  "fps": 24,
+  "frames": 360,
+  "size": [672, 384],
+  "scene_start": 1,
+  "occlusion": [72, 96],
+  "takeoff": 168,
+  "landing": 252,
+  "camera": {"id": "camera.track", "start_x": -9, "end_x": 9, "width_m": 12.6},
+  "actors": ["courier", "manta.gold", "manta.coral"],
+  "units": "meters"
+}
