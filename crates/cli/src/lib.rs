@@ -293,7 +293,7 @@ fn editorial_guide_examples_parse_with_this_cli() {
     // YAML are checked by the live tool schema, never by clap.
     let guide = node::EDITING_GUIDE;
     let commands = guide.lines().flat_map(|line| {
-        line.split('`').enumerate().filter_map(|(index, text)| {
+        line.split('`').enumerate().filter_map(move |(index, text)| {
             ((index % 2 == 1 || text == line) && text.starts_with("cozy ")).then_some(text)
         })
     });
