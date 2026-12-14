@@ -72,6 +72,7 @@ const ANNOTATIONS: &[(&str, Annotation)] = &[
     ("diff", meta(Mutability::ReadOnly, Cost::None, true, false)),
     ("delete", meta(Mutability::MutatesProject, Cost::None, true, false)),
     ("explain", meta(Mutability::ReadOnly, Cost::None, false, false)),
+    ("inspect", meta(Mutability::ReadOnly, Cost::None, true, false)),
     ("render", meta(Mutability::MutatesProject, Cost::MayIncurCloudSpend, true, false)),
     ("status", meta(Mutability::ReadOnly, Cost::None, true, false)),
     ("key", meta(Mutability::MutatesProject, Cost::None, true, false)),

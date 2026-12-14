@@ -55,61 +55,6 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         motion,
     };
     let report: Inspection = ctx.calcifer().await?.get_query(&route, &request).await?;
-    if ctx.json {
-        output::json(&report);
-    } else {
-        let mut title = report.take.clone();
-        if let Some(seconds) = report.duration_s {
-            title.push_str(&format!(" · {seconds:.3} s"));
-        }
-        if let Some(n) = report.frames {
-            title.push_str(&format!(" · {n} frames"));
-        }
-        output::say(ctx, &title);
-        if let Some(sheet) = report.sheet {
-            output::say(ctx, &format!("Sheet  {}", sheet.display()));
-            for s in report.samples {
-                output::say(
-                    ctx,
-                    &format!(
-                        "  cell {:>2}  frame {:>6}  {:.6} s",
-                        s.cell, s.frame, s.time_s
-                    ),
-                );
-            }
-        }
-        if let Some(a) = report.audio {
-            if a.present {
-                let level =
-                    |n: Option<f64>| n.map_or_else(|| "unknown".into(), |v| format!("{v:.1}"));
-                output::say(
-                    ctx,
-                    &format!(
-                        "Audio  {} LUFS · peak {} dBFS · {} s silence",
-                        level(a.integrated_lufs),
-                        level(a.peak_dbfs),
-                        level(a.silence_s)
-                    ),
-                );
-                if let Some(wave) = a.waveform {
-                    output::say(ctx, &format!("Waveform  {}", wave.display()));
-                }
-            } else {
-                output::say(ctx, "No audio stream");
-            }
-        }
-        if let Some(m) = report.motion {
-            output::say(
-                ctx,
-                &format!(
-                    "Motion  largest change {:.3} at frame {} ({:.6} s)",
-                    m.peak_change, m.peak_frame, m.peak_time_s
-                ),
-            );
-            if !m.possible_cuts_s.is_empty() {
-                output::say(ctx, &format!("Possible cuts (s)  {:?}", m.possible_cuts_s));
-            }
-        }
-    }
+    output::document(ctx, &report)?;
     Ok(ExitCode::SUCCESS)
 }

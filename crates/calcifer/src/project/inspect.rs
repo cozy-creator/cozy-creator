@@ -89,16 +89,17 @@ pub(super) async fn inspect(
     Query(req): Query<Inspect>,
 ) -> Result<Json<Inspection>, Refusal> {
     let select = selection(&req).map_err(Refusal)?;
-    let project = api.projects.get(&api, &id)?;
     // Wait for helpers and a decoder slot without holding an encrypted project open.
     let (ffmpeg, ffprobe) = Host::new(&api).ffmpeg().await.map_err(Refusal)?;
     let permit = thumbs::FFMPEGS
         .acquire()
         .await
         .expect("ffmpeg turns never close");
-    let access = vault::admit_root(project.folder_root())
+    let (root, access) = vault::admit_project_root(&api, &id)
         .await
         .map_err(Refusal)?;
+    let _activity = api.projects.track_request(&api, &root);
+    let project = api.projects.get(&api, &id)?;
     project.require_view().map_err(Refusal)?;
     let task = project.clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -123,6 +124,12 @@ pub(super) async fn inspect(
         let boxed = written.get(&name).ok_or_else(missing)?;
         let versions = &lock.asset(&name).ok_or_else(missing)?.versions;
         let view = nodes::view(boxed, &lock, folder);
+        if number.is_none()
+            && view.approved.is_none()
+            && boxed.get("approved").is_some_and(|v| !v.is_null())
+        {
+            return Err(missing());
+        }
         let version = match number.or(view.approved) {
             Some(n) => versions.iter().find(|v| v.number == n),
             None => versions.last(),
