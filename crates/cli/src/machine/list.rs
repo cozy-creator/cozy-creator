@@ -1,5 +1,8 @@
 //! `cozy machine ls` and `show`: Calcifer's picture of every machine, which never waits on a Hub.
-use std::process::ExitCode;
+use std::{
+    io::{self, Write},
+    process::ExitCode,
+};
 
 use api::{
     calcifer::{ClientRun, GpuReading, GpuUse, LiveRentals, LiveRun, Machine, MachineKind, MachineList, MachineState, MachineStatus, Operation, Rental},
@@ -33,21 +36,29 @@ pub(crate) async fn list(ctx: &Context) -> Result<ExitCode, Error> {
     let mut query = reader(ctx).await;
     query.push(("refresh", "true".into()));
     let list: MachineList = ctx.calcifer().await?.get_query("/v1/machines", &query).await?;
-    let code = if list.unanswered.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    };
-    if ctx.json {
-        output::view(ctx, &list, FIELDS)?;
-        return Ok(code);
+    let result = print(ctx, &list, &mut anstream::stdout().lock());
+    match result {
+        // The usual JSON refusal uses stdout, which has just failed.
+        Err(error) if ctx.json && error.code == "stdout_write" => Ok(output::refuse(false, &error)),
+        other => other,
     }
-    print(ctx, &list);
-    Ok(code)
 }
 
-/// The machines as a view prints them: what the rentals cost, a row each, then what to know of them.
-pub(crate) fn print(ctx: &Context, list: &MachineList) {
+fn print(ctx: &Context, list: &MachineList, out: &mut impl Write) -> Result<ExitCode, Error> {
+    let written = if ctx.json {
+        let document = output::json_view(ctx, list, FIELDS)?;
+        writeln!(out, "{document}")
+    } else {
+        human(ctx, list, out)
+    };
+    output::stdout_result(written.and_then(|()| out.flush()))
+        .map_err(|error| Error::internal("stdout_write", format!("Could not write the machine list: {error}")))?;
+    // A closed reader does not erase an independently unsuccessful lookup.
+    Ok(if list.unanswered.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+/// What the rentals cost, a row per machine, then what to know of them.
+fn human(ctx: &Context, list: &MachineList, out: &mut impl Write) -> io::Result<()> {
     let live = || {
         list.machines
             .iter()
@@ -55,55 +66,63 @@ pub(crate) fn print(ctx: &Context, list: &MachineList) {
     };
     let rentals = &list.rentals;
     if rentals.count > 0 {
-        println!(
+        writeln!(
+            out,
             "Rentals running: {} · {}/hour now{}",
             rentals.count,
             usd(rentals.usd_micros_per_hour),
             accrued(rentals)
-        );
+        )?;
     }
     for problem in &list.unanswered {
-        println!(
+        writeln!(
+            out,
             "hub {} did not answer: {}; its rentals may still be billing",
             problem.hub, problem.message
-        );
+        )?;
     }
     for hub in &list.signed_out {
-        println!("hub {hub}: not logged in; `{}`", ctx.config.login(hub));
+        writeln!(out, "hub {hub}: not logged in; `{}`", ctx.config.login(hub))?;
     }
     let rows = rows(ctx, list);
     if rows.is_empty() {
-        println!("machines: none");
-        output::next(ctx, &["cozy machine rent"]);
-    } else if ctx.full {
-        rows.into_iter().fold(output::Table::new(ctx, HEADERS), output::Table::row).print();
+        writeln!(out, "machines: none")?;
+        writeln!(out, "{}", output::next_line("cozy machine rent"))?;
     } else {
-        let table = output::Table::new(ctx, SHOWN.map(|i| HEADERS[i]));
-        rows.into_iter().map(|cells| SHOWN.map(|i| cells[i].clone())).fold(table, output::Table::row).print();
+        let table = if ctx.full {
+            rows.into_iter().fold(output::Table::new(ctx, HEADERS), output::Table::row)
+        } else {
+            let table = output::Table::new(ctx, SHOWN.map(|i| HEADERS[i]));
+            rows.into_iter().map(|cells| SHOWN.map(|i| cells[i].clone())).fold(table, output::Table::row)
+        };
+        for line in table.lines() {
+            writeln!(out, "{line}")?;
+        }
     }
     if let Some(note) = super::local_note() {
-        println!("{note}");
+        writeln!(out, "{note}")?;
     }
     for note in live().filter_map(closing) {
-        println!("{note}");
+        writeln!(out, "{note}")?;
     }
     for note in live().filter_map(end_failed) {
-        println!("{note}");
+        writeln!(out, "{note}")?;
     }
     for note in live().filter_map(held) {
-        println!("{note}");
+        writeln!(out, "{note}")?;
     }
     for m in live() {
         for note in Notices::default().fresh(m) {
-            println!("{}: {note}", m.called());
+            writeln!(out, "{}: {note}", m.called())?;
         }
         if unreachable_since(m).is_some() {
-            println!("{}: `cozy machine end {}` ends it", m.called(), m.handle());
+            writeln!(out, "{}: `cozy machine end {}` ends it", m.called(), m.handle())?;
         }
     }
     if rentals.count > 0 && ctx.full {
-        println!("{IDLE_RULE}");
+        writeln!(out, "{IDLE_RULE}")?;
     }
+    Ok(())
 }
 
 pub(crate) fn rows(ctx: &Context, list: &MachineList) -> Vec<Vec<String>> {
@@ -858,6 +877,76 @@ mod tests {
             },
             output::Term::detect(),
         )
+    }
+
+    fn listing() -> MachineList {
+        let machine = serde_json::from_value(serde_json::json!({
+            "name": "test-machine",
+            "kind": "rental",
+            "state": "ready",
+            "hub": "https://tensorhub.com"
+        }))
+        .unwrap();
+        MachineList {
+            machines: vec![machine],
+            hubs: vec![],
+            unanswered: vec![],
+            signed_out: vec![],
+            rentals: LiveRentals::default(),
+        }
+    }
+
+    #[test]
+    fn machine_list_closed_pipe_stops_cleanly_but_other_write_errors_propagate() {
+        let mut ctx = test_ctx();
+        let list = listing();
+        for (json, full) in [(false, false), (false, true), (true, false), (true, true)] {
+            ctx.json = json;
+            ctx.full = full;
+            let (reader, mut writer) = io::pipe().unwrap();
+            drop(reader);
+            assert_eq!(print(&ctx, &list, &mut writer).unwrap(), ExitCode::SUCCESS);
+            // A buffered writer sees the closed reader only on flush.
+            let mut buffered = io::BufWriter::with_capacity(65536, writer);
+            assert_eq!(print(&ctx, &list, &mut buffered).unwrap(), ExitCode::SUCCESS);
+            let mut full_device = &mut [][..];
+            assert_eq!(print(&ctx, &list, &mut full_device).unwrap_err().code, "stdout_write");
+        }
+    }
+
+    #[test]
+    fn machine_list_preserves_projection_empty_hints_and_unanswered_status() {
+        let mut ctx = test_ctx();
+        let mut list = listing();
+        for full in [false, true] {
+            ctx.json = true;
+            ctx.full = full;
+            let mut bytes = Vec::new();
+            assert_eq!(print(&ctx, &list, &mut bytes).unwrap(), ExitCode::SUCCESS);
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["machines"][0]["name"], "test-machine");
+            assert_eq!(value.get("hubs").is_some(), full);
+            assert_eq!(bytes.iter().filter(|&&b| b == b'\n').count(), 1);
+        }
+        list.machines.clear();
+        list.unanswered.push(api::calcifer::HubProblem {
+            hub: "example".into(),
+            code: "offline".into(),
+            message: "not reachable".into(),
+        });
+        for json in [false, true] {
+            ctx.json = json;
+            let mut bytes = Vec::new();
+            assert_eq!(print(&ctx, &list, &mut bytes).unwrap(), ExitCode::FAILURE);
+            let (reader, mut writer) = io::pipe().unwrap();
+            drop(reader);
+            assert_eq!(print(&ctx, &list, &mut writer).unwrap(), ExitCode::FAILURE);
+            if !json {
+                let message = String::from_utf8(bytes).unwrap();
+                assert!(message.contains("machines: none"));
+                assert!(message.contains("cozy machine rent"));
+            }
+        }
     }
 
     #[test]

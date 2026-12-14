@@ -4,7 +4,10 @@
 //! component's attention and GEMM kernels, every GPU's attention kernels (the one that served,
 //! the others and why not), each GPU's memory (bytes moved by source, per step, and what make
 //! room took), its calls, and its log.
-use std::process::ExitCode;
+use std::{
+    io::{self, Write},
+    process::ExitCode,
+};
 
 use api::{
     calcifer::{Event, Run, Status},
@@ -39,52 +42,94 @@ pub(crate) async fn exec(
             return Ok(follow::exit_code(&ended));
         }
         run = calcifer.get_query(&crate::calcifer_client::RunAddress::of(&ended).path(), detail).await?;
-        output::ndjson(&run_record_event(&run));
+        if let Err(error) = output::try_ndjson(&run_record_event(&run)) {
+            return Ok(output::refuse(false, &error));
+        }
         return Ok(follow::exit_code(&run));
     }
     if let Some(dir) = download {
         super::downloaded(ctx, &run, dir).await?;
     }
+    let mut log_lines = Vec::new();
+    if ctx.full && !ctx.json && follow::settled(&run) {
+        // A settled run's stream replays its log and closes.
+        let mut events = calcifer.events(&crate::calcifer_client::RunAddress::of(&run), 0);
+        // Each stage the run entered, at its time since the run was accepted: what a run whose
+        // machine was lost has to say about where it got to.
+        let start = run.accepted_at_ms.unwrap_or(run.created_at_ms);
+        while let Some(event) = events.next().await {
+            match event? {
+                Event::Log { level, text, at_ms, .. } if level == "stage" => {
+                    log_lines.push(format!("  stage: {text} (at {})", duration((at_ms - start).max(0) as f64)));
+                }
+                Event::Log { level, text, .. } => log_lines.push(format!("  {level}: {text}")),
+                _ => {}
+            }
+        }
+    }
+    let result = write_snapshot(ctx, &run, &log_lines, &mut anstream::stdout().lock());
+    match result {
+        // The usual JSON refusal uses stdout, which has just failed.
+        Err(error) if ctx.json && error.code == "stdout_write" => Ok(output::refuse(false, &error)),
+        other => other,
+    }
+}
+
+fn write_snapshot(
+    ctx: &Context,
+    run: &Run,
+    log_lines: &[String],
+    out: &mut impl Write,
+) -> Result<ExitCode, Error> {
+    let written = write_snapshot_body(ctx, run, log_lines, out);
+    output::stdout_result(written.and_then(|()| out.flush()))
+        .map_err(|error| Error::internal("stdout_write", format!("Could not write the run summary: {error}")))?;
+    Ok(snapshot_exit_code(run))
+}
+
+fn write_snapshot_body(
+    ctx: &Context,
+    run: &Run,
+    log_lines: &[String],
+    out: &mut impl Write,
+) -> io::Result<()> {
     if ctx.json {
-        output::json(&run);
-        return Ok(snapshot_exit_code(&run));
+        return writeln!(out, "{}", output::format_json(run));
     }
     if !ctx.full && matches!(run.status, Status::Failed | Status::Canceled) {
-        follow::record(ctx, &run);
-        return Ok(snapshot_exit_code(&run));
+        return follow::write_record(ctx, run, None, out);
     }
     let measured = run.report.as_ref().map_or(&[][..], |report| &report.measured);
-    let mut fields = follow::fields(ctx, &run);
+    let mut fields = follow::fields(ctx, run);
     if let Some(report) = run.report.as_ref().filter(|r| !r.attention_pins.is_empty()) {
         fields = fields.field("attention kernel", report.attention_pins.join(", "));
     }
-    if let Some(weights) = weights(&run) {
+    if let Some(weights) = weights(run) {
         fields = fields.field("weights", weights);
     }
-    fields.print(ctx);
+    fields.write(out)?;
     if !ctx.full {
-        if !follow::settled(&run) {
-            follow::next(ctx, &run);
+        if !follow::settled(run) {
+            follow::write_next(ctx, run, out)?;
         }
-        println!("its stages, memory, calls and log: cozy run show {} --full", super::handle(&run));
-        return Ok(snapshot_exit_code(&run));
+        return writeln!(out, "its stages, memory, calls and log: cozy run show {} --full", super::handle(run));
     }
-    grid(&["STAGE", "TIME", "DETAIL"], measured, stage_rows).print(ctx, "stages");
-    grid(&["SLOT", "MODEL", "LANE"], measured, model_rows).print(ctx, "models");
-    grid(&["COMPONENT", "ATTENTION", "GEMM"], measured, component_rows).print(ctx, "components");
+    grid(&["STAGE", "TIME", "DETAIL"], measured, stage_rows).write(ctx, "stages", out)?;
+    grid(&["SLOT", "MODEL", "LANE"], measured, model_rows).write(ctx, "models", out)?;
+    grid(&["COMPONENT", "ATTENTION", "GEMM"], measured, component_rows).write(ctx, "components", out)?;
     let gpus = grid(&["GPU", "ARCH", "KERNEL", "STATE", "COMPILE", "DETAIL"], measured, gpu_rows);
-    gpus.print(ctx, "attention kernels");
+    gpus.write(ctx, "attention kernels", out)?;
     let memory = grid(
         &["GPU", "SCOPE", "KEPT", "LEASED", "STORE", "DERIVED", "STALL", "PEAK", "EXECUTOR", "COMPUTE", "EVICTED", "LEFTOVER"],
         measured,
         memory_rows,
     );
-    memory.print(ctx, "memory");
+    memory.write(ctx, "memory", out)?;
     let steps = grid(&["GPU", "STEP", "CAPACITY", "HIT", "KEPT", "STORE", "DERIVED", "PREFETCHED", "EVICTED"], measured, step_rows);
-    steps.print(ctx, "memory by step");
-    grid(&["GPU", "STEP", "FOR", "NEED", "FREED", "WAITED"], measured, make_room_rows).print(ctx, "make room");
+    steps.write(ctx, "memory by step", out)?;
+    grid(&["GPU", "STEP", "FOR", "NEED", "FREED", "WAITED"], measured, make_room_rows).write(ctx, "make room", out)?;
     if !run.calls.is_empty() {
-        anstream::println!("\ncalls");
+        writeln!(out, "\ncalls")?;
         let mut table =
             output::Table::new(ctx, ["#", "FUNCTION", "LABEL", "STATUS", "TIME", "REASON"]);
         for call in &run.calls {
@@ -109,35 +154,20 @@ pub(crate) async fn exec(
                 reason,
             ]);
         }
-        table.print();
-    }
-    if follow::settled(&run) {
-        // A settled run's stream replays its log and closes.
-        let mut events = calcifer.events(&crate::calcifer_client::RunAddress::of(&run), 0);
-        let mut lines = Vec::new();
-        // Each stage the run entered, at its time since the run was accepted: what a run whose
-        // machine was lost has to say about where it got to.
-        let start = run.accepted_at_ms.unwrap_or(run.created_at_ms);
-        while let Some(event) = events.next().await {
-            match event? {
-                Event::Log { level, text, at_ms, .. } if level == "stage" => {
-                    lines.push(format!("  stage: {text} (at {})", duration((at_ms - start).max(0) as f64)));
-                }
-                Event::Log { level, text, .. } => lines.push(format!("  {level}: {text}")),
-                _ => {}
-            }
-        }
-        if !lines.is_empty() {
-            anstream::println!("\nlog");
-            for line in lines {
-                anstream::println!("{line}");
-            }
+        for line in table.lines() {
+            writeln!(out, "{line}")?;
         }
     }
-    if !follow::settled(&run) {
-        follow::next(ctx, &run);
+    if !log_lines.is_empty() {
+        writeln!(out, "\nlog")?;
+        for line in log_lines {
+            writeln!(out, "{line}")?;
+        }
     }
-    Ok(snapshot_exit_code(&run))
+    if !follow::settled(run) {
+        follow::write_next(ctx, run, out)?;
+    }
+    Ok(())
 }
 
 /// Exit code for a `--once` or already-settled snapshot (no follow was interrupted).
@@ -197,16 +227,16 @@ fn grid(
 }
 
 impl Grid {
-    fn print(self, ctx: &Context, title: &str) {
+    fn write(self, ctx: &Context, title: &str, out: &mut impl Write) -> io::Result<()> {
         if self.rows.is_empty() {
-            return;
+            return Ok(());
         }
-        anstream::println!("\n{title}");
+        writeln!(out, "\n{title}")?;
         let table = output::Table::new(ctx, self.header);
-        self.rows
-            .into_iter()
-            .fold(table, output::Table::row)
-            .print();
+        for line in self.rows.into_iter().fold(table, output::Table::row).lines() {
+            writeln!(out, "{line}")?;
+        }
+        Ok(())
     }
 }
 
@@ -401,6 +431,100 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(parsed["type"], "run.record");
         assert_eq!(parsed["run"]["name"], "CO-42");
+    }
+
+    fn test_ctx(json: bool, full: bool) -> Context {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.keep();
+        Context::new(
+            json,
+            full,
+            false,
+            api::config::Loaded {
+                config: Default::default(),
+                home: platform::paths::Home::under(&path),
+                user_home: path,
+                warnings: vec![],
+            },
+            output::Term::detect(),
+        )
+    }
+
+    fn sample_run(status: &str) -> Run {
+        serde_json::from_value(serde_json::json!({
+            "id": "run-42",
+            "number": 42,
+            "name": "CO-42",
+            "kind": "call",
+            "target": "sdxl/generate",
+            "hub": "https://tensorhub.com",
+            "machine": "local",
+            "status": status,
+            "created_at_ms": 0,
+            "report": {
+                "attention_pins": ["flash"],
+                "measured": [{
+                    "by": "run",
+                    "stages": [{"name": "denoise", "ms": 1200.0}]
+                }]
+            },
+            "calls": [{
+                "run": "run-42/0",
+                "index": 0,
+                "function": "sdxl/encode",
+                "label": "prompt",
+                "status": "succeeded",
+                "called_at_ms": 100,
+                "finished_at_ms": 250
+            }]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn run_summary_closed_pipe_stops_cleanly_and_preserves_exit_code() {
+        let completed = sample_run("completed");
+        let failed = sample_run("failed");
+        let log_lines = vec!["  info: finished".to_owned()];
+
+        for (json, full) in [(false, false), (false, true), (true, false), (true, true)] {
+            let ctx = test_ctx(json, full);
+
+            let (reader, mut writer) = io::pipe().unwrap();
+            drop(reader);
+            assert_eq!(write_snapshot(&ctx, &completed, &log_lines, &mut writer).unwrap(), ExitCode::SUCCESS);
+
+            let mut buffered = io::BufWriter::with_capacity(65536, writer);
+            assert_eq!(write_snapshot(&ctx, &completed, &log_lines, &mut buffered).unwrap(), ExitCode::SUCCESS);
+
+            let mut full_device = &mut [][..];
+            assert_eq!(write_snapshot(&ctx, &completed, &log_lines, &mut full_device).unwrap_err().code, "stdout_write");
+
+            let (reader, mut writer) = io::pipe().unwrap();
+            drop(reader);
+            assert_eq!(write_snapshot(&ctx, &failed, &log_lines, &mut writer).unwrap(), ExitCode::FAILURE);
+        }
+
+        // Control: ordinary writes emit compact summary and --full tables, calls, and log.
+        let mut short_bytes = Vec::new();
+        assert_eq!(
+            write_snapshot(&test_ctx(false, false), &completed, &log_lines, &mut short_bytes).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let short_text = String::from_utf8(short_bytes).unwrap();
+        assert!(short_text.contains("CO-42"));
+        assert!(short_text.contains("cozy run show CO-42 --full"));
+
+        let mut full_bytes = Vec::new();
+        assert_eq!(
+            write_snapshot(&test_ctx(false, true), &completed, &log_lines, &mut full_bytes).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let full_text = String::from_utf8(full_bytes).unwrap();
+        assert!(full_text.contains("stages"));
+        assert!(full_text.contains("calls"));
+        assert!(full_text.contains("log"));
+        assert!(full_text.contains("info: finished"));
     }
 }
 

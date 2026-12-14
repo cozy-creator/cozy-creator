@@ -70,6 +70,31 @@ fn hyperlinks() -> bool {
     ["DOMTERM", "WT_SESSION", "KONSOLE_VERSION"].iter().any(|name| var(name).is_some()) || vte || program || term || colorterm
 }
 
+/// Outcome of one fallible write to stdout: `Open` means more output can follow; `Closed` means
+/// the downstream reader closed the pipe (`BrokenPipe`), so callers should stop writing to stdout
+/// without failing or canceling server work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StdoutState {
+    Open,
+    Closed,
+}
+
+/// Classifies a stdout write/flush result: `BrokenPipe` becomes `Ok(StdoutState::Closed)`,
+/// while any other I/O failure (`ENOSPC`, etc.) propagates as `Err`.
+pub(crate) fn stdout_state(result: std::io::Result<()>) -> std::io::Result<StdoutState> {
+    match result {
+        Ok(()) => Ok(StdoutState::Open),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(StdoutState::Closed),
+        Err(error) => Err(error),
+    }
+}
+
+/// A pipeline consumer can finish before the last line. Only use this for
+/// writing stdout, never for a transport error or an incomplete file export.
+pub(crate) fn stdout_result(result: std::io::Result<()>) -> std::io::Result<()> {
+    stdout_state(result).map(|_| ())
+}
+
 /// Formats one JSON document as compact single-line JSON (never pretty-printed, even on a PTY).
 pub(crate) fn format_json<T: Serialize + ?Sized>(document: &T) -> String {
     serde_json::to_string(document).expect("a document serializes")
@@ -110,10 +135,24 @@ pub(crate) fn view<T: Serialize + ?Sized>(ctx: &Context, value: &T, paths: &[&st
     if ctx.full {
         return document(ctx, value);
     }
+    document(ctx, &projected(value, paths)?)
+}
+
+/// The same projection for callers that must handle a closed output pipe.
+fn projected<T: Serialize + ?Sized>(value: &T, paths: &[&str]) -> Result<serde_json::Value, Error> {
     let value = serde_json::to_value(value).map_err(|_| encoding_error())?;
     let mut value = pick(value, paths);
     truncate(&mut value, None);
-    document(ctx, &value)
+    Ok(value)
+}
+
+pub(crate) fn json_view<T: Serialize + ?Sized>(ctx: &Context, value: &T, paths: &[&str]) -> Result<String, Error> {
+    if ctx.full {
+        serde_json::to_string(value)
+    } else {
+        serde_json::to_string(&projected(value, paths)?)
+    }
+    .map_err(|_| encoding_error())
 }
 
 /// `value` holding only what `paths` name (`machines.rental.sku`): a list is walked through, and a
@@ -218,11 +257,30 @@ pub(crate) fn format_ndjson<T: Serialize + ?Sized>(event: &T) -> String {
     line
 }
 
-/// Prints one typed single-line NDJSON event on stdout, flushed: a follower's reader sees it at once.
-pub(crate) fn ndjson<T: Serialize + ?Sized>(event: &T) {
-    let mut out = anstream::stdout().lock();
+/// Writes one typed single-line NDJSON event to `out` and flushes it.
+/// Returns `Ok(StdoutState::Closed)` on `BrokenPipe` and a `stdout_write` error on other I/O failures.
+pub(crate) fn write_ndjson<T: Serialize + ?Sized>(
+    event: &T,
+    out: &mut impl std::io::Write,
+) -> Result<StdoutState, Error> {
     let line = format_ndjson(event);
-    let _ = writeln!(out, "{line}").and_then(|()| out.flush());
+    stdout_state(writeln!(out, "{line}").and_then(|()| out.flush()))
+        .map_err(|error| Error::internal("stdout_write", format!("Could not write event output: {error}")))
+}
+
+/// Prints one typed single-line NDJSON event on stdout, flushed: a follower's reader sees it at once.
+/// Returns `Ok(StdoutState::Closed)` on `BrokenPipe` and propagates other write failures (such as `ENOSPC`).
+pub(crate) fn try_ndjson<T: Serialize + ?Sized>(event: &T) -> Result<StdoutState, Error> {
+    write_ndjson(event, &mut anstream::stdout().lock())
+}
+
+/// Prints one typed single-line NDJSON event on stdout, flushed: a follower's reader sees it at once.
+/// Stops quietly on `BrokenPipe`; reports other write failures on stderr.
+pub(crate) fn ndjson<T: Serialize + ?Sized>(event: &T) {
+    if let Err(error) = try_ndjson(event) {
+        let mut err = anstream::stderr().lock();
+        let _ = write!(err, "{}", human_error(&error));
+    }
 }
 
 /// Prints a human refusal on stderr, or a JSON envelope on stdout, and answers its exit code.
@@ -231,10 +289,17 @@ pub(crate) fn refusal(ctx: &Context, error: &Error) -> ExitCode {
 }
 
 pub(crate) fn refuse(json: bool, error: &Error) -> ExitCode {
-    if json {
-        self::json(&Envelope { error: error.clone() });
+    if json && error.code != "stdout_write" {
+        let mut out = anstream::stdout().lock();
+        let line = format_json(&Envelope { error: error.clone() });
+        if let Err(io_error) = stdout_result(writeln!(out, "{line}").and_then(|()| out.flush())) {
+            let fallback = Error::internal("stdout_write", format!("Could not write error output: {io_error}"));
+            let mut err = anstream::stderr().lock();
+            let _ = write!(err, "{}", human_error(&fallback));
+        }
     } else {
-        anstream::eprint!("{}", human_error(error));
+        let mut err = anstream::stderr().lock();
+        let _ = write!(err, "{}", human_error(error));
     }
     ExitCode::from(error.exit_code() as u8)
 }
@@ -325,13 +390,17 @@ pub(crate) fn can_ask(ctx: &Context) -> bool {
     !ctx.json && ctx.term.stderr && std::io::stdin().is_terminal()
 }
 
+pub(crate) fn next_line(command: &str) -> String {
+    format!("{DIM}next:{DIM:#} {}", shown(command))
+}
+
 /// At most two commands to try next, for a person; a JSON document carries its own.
 pub(crate) fn next(ctx: &Context, commands: &[&str]) {
     if ctx.json {
         return;
     }
     for command in commands.iter().take(2) {
-        anstream::println!("{DIM}next:{DIM:#} {}", shown(command));
+        anstream::println!("{}", next_line(command));
     }
 }
 
@@ -399,6 +468,13 @@ impl Record {
     pub(crate) fn note(mut self, note: impl Into<String>) -> Self {
         self.notes.push(shown(&note.into()));
         self
+    }
+
+    pub(crate) fn write(self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        for line in self.styled(KEY, DIM, ALARM) {
+            writeln!(out, "{line}")?;
+        }
+        Ok(())
     }
 
     pub(crate) fn print(self, _ctx: &Context) {
@@ -518,13 +594,17 @@ impl Table {
         self
     }
 
-    pub(crate) fn print(mut self) {
+    pub(crate) fn lines(mut self) -> impl Iterator<Item = String> {
         for column in self.table.column_iter_mut() {
             column.set_padding((0, 2));
         }
-        anstream::println!("{}", self.table.trim_fmt());
-        for note in &self.notes {
-            anstream::println!("{DIM}{note}{DIM:#}");
+        std::iter::once(self.table.trim_fmt())
+            .chain(self.notes.into_iter().map(|note| format!("{DIM}{note}{DIM:#}")))
+    }
+
+    pub(crate) fn print(self) {
+        for line in self.lines() {
+            anstream::println!("{line}");
         }
     }
 }
@@ -638,5 +718,28 @@ mod tests {
         assert_eq!(parsed["type"], "machine.log");
         assert_eq!(parsed["machine"], "local");
         assert_eq!(parsed["text"], "ready");
+    }
+
+    #[test]
+    fn write_ndjson_handles_closed_pipe_and_reports_other_write_errors() {
+        let event = super::TypedEvent {
+            kind: "run.progress",
+            payload: json!({"step": 1}),
+        };
+        let mut bytes = Vec::new();
+        assert_eq!(super::write_ndjson(&event, &mut bytes).unwrap(), super::StdoutState::Open);
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.ends_with('\n'));
+        assert_eq!(serde_json::from_str::<Value>(text.trim()).unwrap()["type"], "run.progress");
+
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        drop(reader);
+        assert_eq!(super::write_ndjson(&event, &mut writer).unwrap(), super::StdoutState::Closed);
+
+        let mut buffered = std::io::BufWriter::with_capacity(65536, writer);
+        assert_eq!(super::write_ndjson(&event, &mut buffered).unwrap(), super::StdoutState::Closed);
+
+        let mut full_device = &mut [][..];
+        assert_eq!(super::write_ndjson(&event, &mut full_device).unwrap_err().code, "stdout_write");
     }
 }
