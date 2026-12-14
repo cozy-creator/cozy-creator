@@ -14,9 +14,6 @@ use strassen::v1::adapter::QuantPolicy;
 
 use crate::{Result, SdxlError};
 
-/// Owner decision stamp cited in every retired FaceID/FaceLoRA refusal message.
-pub const SDXL_OWNER_DECISION_TAG: &str = "Owner decision (2026-12-07)";
-
 /// Retired FaceID / FaceLoRA request/config keys that MUST fail loudly with [`SdxlError::Config`]
 /// rather than being silently ignored (even when supplied as `false` or `null`).
 pub const SDXL_RETIRED_FACEID_KEYS: &[&str] = &[
@@ -42,9 +39,8 @@ fn check_single_option_key(raw_key: &str, path: &str) -> Result<()> {
     let norm = normalize_option_key(raw_key);
     if SDXL_RETIRED_FACEID_KEYS.contains(&norm.as_str()) {
         return Err(SdxlError::Config(format!(
-            "retired SDXL option {path:?} is not supported ({SDXL_OWNER_DECISION_TAG}: \
-             FaceID / FaceLoRA was retired from zero-Python Rust SDXL; use IP-Adapter Plus ViT-H \
-             and remove {raw_key:?} from the request/config)"
+            "The `{path}` option is not supported on SDXL. FaceID and FaceLoRA are not supported; \
+             remove `{raw_key}` and use IP-Adapter Plus ViT-H instead."
         )));
     }
     Ok(())
@@ -173,8 +169,12 @@ mod tests {
                     "expected SdxlError::Config for {key:?}, got {err:?}"
                 );
                 assert!(
-                    msg.contains(SDXL_OWNER_DECISION_TAG),
-                    "refusal for {key:?} must cite {SDXL_OWNER_DECISION_TAG}, got: {msg}"
+                    msg.contains("FaceID") && msg.contains("IP-Adapter Plus"),
+                    "refusal for {key:?} must mention FaceID and IP-Adapter Plus, got: {msg}"
+                );
+                assert!(
+                    !msg.contains("Owner decision") && !msg.contains("2026-"),
+                    "refusal for {key:?} must not leak internal metadata, got: {msg}"
                 );
 
                 let obj = Value::Object(map);
@@ -199,7 +199,9 @@ mod tests {
         let msg = err.to_string();
         assert!(matches!(err, SdxlError::Config(_)));
         assert!(msg.contains("options.adapters[0].ip_adapter_faceid"));
-        assert!(msg.contains(SDXL_OWNER_DECISION_TAG));
+        assert!(msg.contains("FaceID"));
+        assert!(!msg.contains("Owner decision"));
+        assert!(!msg.contains("2026-"));
     }
 
     #[test]

@@ -318,9 +318,9 @@ impl QwenImage2RequestExtras {
         // Rule 2 & Owner decision (2026-12-13): hard-cut raw `keep_unchanged` toggle with loud refusal.
         if obj.contains_key("keep_unchanged") {
             return Err(
-                "`keep_unchanged` on qwen-image-2 has been retired (Owner decision 2026-12-13): \
-                 smart pixel preservation is now automatic when editing an image via `<edit:name>` \
-                 and disabled for plain `<name>` references."
+                "The `keep_unchanged` option is no longer needed on Qwen-Image 2.1. \
+                 Use `<edit:name>` in your prompt to edit an image in place with automatic detail \
+                 preservation, or `<name>` to use it as a reference."
                     .to_owned(),
             );
         }
@@ -1680,8 +1680,9 @@ mod tests {
             )
             .unwrap_err();
             assert!(err.contains("keep_unchanged"), "{err}");
-            assert!(err.contains("(Owner decision 2026-12-13)"), "{err}");
             assert!(err.contains("<edit:name>"), "{err}");
+            assert!(!err.contains("Owner decision"), "{err}");
+            assert!(!err.contains("2026-"), "{err}");
         }
 
         // 5. Direct JSON top-level `image` with `role: "edit"` also sets `has_edit_target == true`

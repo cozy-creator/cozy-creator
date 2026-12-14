@@ -1628,12 +1628,10 @@ fn validate(
         .rsplit_once('/')
         .map_or(target, |(package, _)| package);
     for name in document.keys() {
-        if callable.field(name).is_none()
-            && let Some(reason) = crate::project::binder::retired_option_reason(package, name)
-        {
+        if let Some(reason) = crate::project::binder::retired_option_reason(package, name) {
             return Err(
                 Error::new(Kind::Usage, "option_retired", format!("{target}: {reason}")).remedy(
-                    "Remove the retired option and use `<edit:name>` in the prompt to edit an image in place, or `<name>` for reference-only images.",
+                    "Remove this option and use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.",
                 ),
             );
         }

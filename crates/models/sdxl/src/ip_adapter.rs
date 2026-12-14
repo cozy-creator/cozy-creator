@@ -68,7 +68,7 @@ pub const IP_ADAPTER_PLUS_SDXL_ATTN_TENSOR_COUNT: usize = 140;
 /// Exact total key count of raw `h94/ip-adapter-plus_sdxl_vit-h.safetensors` (`51 + 140 = 191`).
 pub const IP_ADAPTER_PLUS_SDXL_RAW_TOTAL_TENSOR_COUNT: usize = 191;
 
-const FACEID_REFUSAL_MSG: &str = "IP-Adapter-FaceID / FaceID-PlusV2 (ONNX/ArcFace/SCRFD/FaceLoRA) is explicitly excluded by Owner decision (2026-12-07): only IP-Adapter Plus (h94/ip-adapter-plus-sdxl-vit-h, Perceiver Resampler + 70-site to_k_ip/to_v_ip) is supported in sdxl";
+const FACEID_REFUSAL_MSG: &str = "IP-Adapter FaceID and FaceLoRA checkpoints are not supported on SDXL. Use IP-Adapter Plus ViT-H (h94/ip-adapter-plus-sdxl-vit-h) instead.";
 
 // ============================================================================
 // Explicit Refusal for FaceID / FaceID-PlusV2 / Unsupported Adapter Checkpoints
@@ -2738,8 +2738,12 @@ mod tests {
             let err = reject_unsupported_ip_adapter_keys(bad_keys, None).unwrap_err();
             let msg = err.to_string();
             assert!(
-                msg.contains("Owner decision (2026-12-07)"),
-                "FaceID refusal must cite owner decision, got: {msg}"
+                msg.contains("FaceID") && msg.contains("IP-Adapter Plus"),
+                "FaceID refusal must explain IP-Adapter Plus alternative, got: {msg}"
+            );
+            assert!(
+                !msg.contains("Owner decision") && !msg.contains("2026-"),
+                "FaceID refusal must not leak internal metadata, got: {msg}"
             );
         }
 
@@ -2749,7 +2753,9 @@ mod tests {
             Some("IPAdapterFaceIDPlusImageProjection"),
         )
         .unwrap_err();
-        assert!(cls_err.to_string().contains("Owner decision (2026-12-07)"));
+        let cls_msg = cls_err.to_string();
+        assert!(cls_msg.contains("FaceID") && cls_msg.contains("IP-Adapter Plus"));
+        assert!(!cls_msg.contains("Owner decision"));
 
         // Component rejection via PerceiverResamplerConfig::from_component & IpAdapterAttnWeights::validate_component
         let mut faceid_map = BTreeMap::new();

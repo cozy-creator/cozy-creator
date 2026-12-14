@@ -595,15 +595,15 @@ impl Planning<'_> {
         let mut checked = Map::new();
         for (key, value) in block {
             let path = format!("{name}.{key}");
-            if let Some(field) = tool.fields.iter().find(|field| field.field == *key) {
-                if let Some(value) = self.value(&path, field, value, &tags) {
-                    checked.insert(key.clone(), value);
-                }
-            } else if let Some(reason) = super::binder::retired_option_reason(id, key) {
+            if let Some(reason) = super::binder::retired_option_reason(id, key) {
                 if value.is_null() && held.contains_key(key) {
                     checked.insert(key.clone(), Value::Null);
                 } else {
                     self.told.error(path, reason);
+                }
+            } else if let Some(field) = tool.fields.iter().find(|field| field.field == *key) {
+                if let Some(value) = self.value(&path, field, value, &tags) {
+                    checked.insert(key.clone(), value);
                 }
             } else if slots.iter().any(|(slot, _)| slot == key) || (held.contains_key(key) && *key != node::LORAS) {
                 match value {

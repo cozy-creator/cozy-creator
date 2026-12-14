@@ -199,40 +199,10 @@ pub(crate) fn unused(call: &Call) -> Vec<Unused> {
     binder.bound.unused
 }
 
-/// Rule 2 & Owner decision (2026-12-13): retired per-model pixel-preservation toggle keys that
-/// must fail loudly on direct `cozy run` / YAML edits instead of being silently ignored.
+/// Retired per-model pixel-preservation toggle keys that must be refused on direct `cozy run` /
+/// YAML edits and stripped from existing saved canvas boxes.
 pub(crate) fn retired_option_reason(package_or_tool: &str, field: &str) -> Option<String> {
-    let trimmed = package_or_tool.trim();
-    let without_version = trimmed.split('@').next().unwrap_or(trimmed);
-    let without_scope = without_version
-        .strip_prefix("_/")
-        .or_else(|| without_version.strip_prefix("local/"))
-        .unwrap_or(without_version);
-    let pkg = without_scope.split('/').next().unwrap_or(without_scope);
-    if matches!(
-        pkg.to_ascii_lowercase().as_str(),
-        "qwen-image-2" | "qwen_image_2" | "qwen-image-2-turbo" | "qwen_image_2_turbo"
-    ) && field == "keep_unchanged"
-    {
-        return Some(
-            "`keep_unchanged` on qwen-image-2 has been retired (Owner decision 2026-12-13): \
-             use `<edit:name>` in the prompt for in-place editing with automatic smart pixel \
-             preservation, or plain `<name>` for reference-only images."
-                .to_owned(),
-        );
-    }
-    if matches!(
-        pkg.to_ascii_lowercase().as_str(),
-        "ideogram-4-6" | "ideogram-4.6" | "ideogram_4_6"
-    ) && matches!(field, "snapback" | "diff_snapback")
-    {
-        return Some(format!(
-            "`{field}` on ideogram-4-6 has been retired (Owner decision 2026-12-13): \
-             use `<edit:name>` in the prompt for in-place editing with automatic smart pixel \
-             preservation, or plain `<name>` for reference-only images."
-        ));
-    }
-    None
+    api::calcifer::tool::retired_option_reason(package_or_tool, field)
 }
 
 /// `call` bound. Err: nothing sensible can be sent, said free before any machine is involved.
@@ -245,16 +215,19 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
     if call.pickup.is_some() && !declared.fields.iter().any(|field| matches!(field.ty.plain(), Type::Pickup(_))) {
         binder.warn(format!("{}: {} can't pick up from a take, so it renders the whole thing.", call.name, call.tool));
     }
-    for written in call.fields.keys().filter(|written| !PLATFORM.contains(&written.as_str()) && declared.fields.iter().all(|field| field.name != **written)) {
+    for written in call.fields.keys().filter(|written| !PLATFORM.contains(&written.as_str())) {
         if let Some(reason) = retired_option_reason(call.package, written) {
             if call.own.is_none() {
                 return Err(Error::new(Kind::Usage, "option_retired", format!("{}: {reason}", call.name))
-                    .remedy("Remove the retired option and use `<edit:name>` in the prompt to edit an image in place, or `<name>` for reference-only images."));
+                    .remedy("Remove this option and use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference."));
             }
-            binder.warn(format!("{}: {reason} (ignored stale persisted setting on saved box).", call.name));
+            // Existing saved canvas boxes may still have a retired toggle persisted from an
+            // earlier release; `fields()` already skipped it so it is stripped cleanly.
             continue;
         }
-        binder.warn(format!("{}: {} has no input {written}, so Cozy ignored it.", call.name, call.tool));
+        if declared.fields.iter().all(|field| field.name != **written) {
+            binder.warn(format!("{}: {} has no input {written}, so Cozy ignored it.", call.name, call.tool));
+        }
     }
     if !binder.malformed_edits.is_empty() {
         let said: Vec<String> = binder.malformed_edits.iter().map(|raw| format!("<{raw}>")).collect();
@@ -627,6 +600,9 @@ impl<'a> Binder<'a> {
         let call = self.call;
         for field in &call.callable.request.fields {
             let at = field.name.as_str();
+            if retired_option_reason(call.package, at).is_some() {
+                continue;
+            }
             let ptr = pointer("", at);
             if let Type::Pickup(members) = field.ty.plain() {
                 let written = call.fields.get(at).filter(|written| !written.is_null());
@@ -2593,6 +2569,8 @@ mod tests {
         assert_eq!(err_qwen.kind, Kind::Usage);
         assert_eq!(err_qwen.code, "option_retired");
         assert!(err_qwen.message.contains("keep_unchanged"));
+        assert!(!err_qwen.message.contains("Owner decision"));
+        assert!(!err_qwen.message.contains("2026-"));
 
         // 2. Direct `cozy run` (`own: None`) refuses `snapback` and `diff_snapback` on `ideogram-4-6`!
         for retired in ["snapback", "diff_snapback"] {
@@ -2619,20 +2597,60 @@ mod tests {
             assert_eq!(err_ideo.kind, Kind::Usage);
             assert_eq!(err_ideo.code, "option_retired");
             assert!(err_ideo.message.contains(retired));
+            assert!(!err_ideo.message.contains("Owner decision"));
+            assert!(!err_ideo.message.contains("2026-"));
         }
 
-        // 3. Existing saved box (`own: Some(0)`) drops stale `keep_unchanged` with a migration warning!
+        // 3. Existing saved box (`own: Some(0)`) strips stale `keep_unchanged` silently without
+        //    blocking the render or alarming the user.
         let saved_box = Call { own: Some(0), ..direct_qwen };
         let bound_saved = bind(&saved_box).unwrap();
         assert!(!bound_saved.payload.contains_key("keep_unchanged"));
-        assert!(
-            bound_saved
-                .warnings
-                .iter()
-                .any(|w| w.contains("keep_unchanged") && w.contains("retired")),
-            "expected migration warning, got {:?}",
-            bound_saved.warnings
-        );
+        assert!(bound_saved.warnings.is_empty(), "expected clean silent strip, got {:?}", bound_saved.warnings);
+
+        // 4. Older published Hub manifests (e.g. `qwen-image-2@0.17.0`) still declare
+        //    `keep_unchanged` with `default: true` in `request.fields`. The binder MUST still:
+        //    - strip `keep_unchanged` on saved canvas boxes (`own: Some(0)`) in both `bind` and `foreseen`,
+        //    - refuse explicit `keep_unchanged` on direct `cozy run` (`own: None`),
+        //    - succeed cleanly on direct `cozy run` when caller did NOT pass `keep_unchanged`.
+        let legacy_qwen_callable: Callable = serde_json::from_value(json!({
+            "name": "image",
+            "request": {
+                "fields": [
+                    {"name": "prompt", "type": {"prompt": ["image"]}, "wire": "optional"},
+                    {"name": "keep_unchanged", "type": "bool", "wire": "optional", "default": true}
+                ]
+            }
+        }))
+        .unwrap();
+        let saved_legacy = Call {
+            callable: &legacy_qwen_callable,
+            own: Some(0),
+            ..direct_qwen
+        };
+        let bound_legacy_saved = bind(&saved_legacy).unwrap();
+        assert!(!bound_legacy_saved.payload.contains_key("keep_unchanged"));
+        assert!(bound_legacy_saved.warnings.is_empty());
+        assert!(!foreseen(&saved_legacy).contains_key("keep_unchanged"));
+
+        let direct_legacy_explicit = Call {
+            callable: &legacy_qwen_callable,
+            own: None,
+            ..direct_qwen
+        };
+        let err_legacy = bind(&direct_legacy_explicit).unwrap_err();
+        assert_eq!(err_legacy.code, "option_retired");
+
+        let clean_fields: Map<String, Value> =
+            serde_json::from_value(json!({"prompt": "a cat"})).unwrap();
+        let direct_legacy_clean = Call {
+            callable: &legacy_qwen_callable,
+            fields: &clean_fields,
+            own: None,
+            ..direct_qwen
+        };
+        let bound_clean = bind(&direct_legacy_clean).unwrap();
+        assert!(!bound_clean.payload.contains_key("keep_unchanged"));
     }
 
     #[test]
