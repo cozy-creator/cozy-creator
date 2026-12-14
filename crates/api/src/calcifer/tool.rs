@@ -15,7 +15,7 @@ use crate::{
 /// The kinds of file a box can be.
 pub const MEDIA: [&str; 3] = ["image", "video", "audio"];
 /// The platform's words on any box, whatever made it: no tool's field goes by one.
-pub const PLATFORM: [&str; 10] = ["tool", "approved", "description", "models", "lora", "text", "node_kind", "asset_type", "selected_version", "starred"];
+pub const PLATFORM: [&str; 11] = ["tool", "approved", "description", "models", "lora", "text", "node_kind", "asset_type", "selected_version", "starred", "enhanced"];
 
 /// The Edit: what Calcifer makes itself, free, with no machine.
 pub const EDIT: &str = "cozy/edit";

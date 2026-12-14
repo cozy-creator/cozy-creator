@@ -15,7 +15,7 @@ pub const KINDS: [&str; 5] = ["image", "video", "audio", "text", "edit"];
 /// Semantic asset categories for reference handling.
 pub const ASSET_TYPES: [&str; 3] = ["character", "prop", "environment"];
 /// A node's own keys, in the file's order; the tool block goes after `text`.
-pub const KEYS: [&str; 9] = ["kind", "asset_type", "description", "text", "attached_to", "collapsed", "approved", "takes", "rev"];
+pub const KEYS: [&str; 10] = ["kind", "asset_type", "description", "text", "attached_to", "collapsed", "enhanced", "approved", "takes", "rev"];
 /// A tool block's LoRAs, beside its fields and model slots.
 pub const LORAS: &str = "loras";
 /// What a take can be.
@@ -229,6 +229,18 @@ pub fn schema(tools: &[Tool]) -> Value {
         ("text".to_owned(), json!({"type": "string", "description": "A text node's words: a mention of it reads them in place"})),
         ("attached_to".to_owned(), json!({"type": ["string", "null"], "description": "Text node only: host node name to attach beside on the canvas (layout metadata only; never a generation input)"})),
         ("collapsed".to_owned(), json!({"type": "boolean", "description": "Text node only: collapse the note to a compact strip on the canvas"})),
+        ("enhanced".to_owned(), json!({
+            "type": ["object", "null"],
+            "description": "Per-model enhanced prompts keyed by model identity (`<tool>` or `<tool>@<checkpoint>`). Non-empty enhanced prompt/negative_prompt for the active model always runs on render; clear it to fall back to the original prompt.",
+            "additionalProperties": {
+                "type": ["object", "null"],
+                "properties": {
+                    "prompt": {"type": ["string", "null"], "description": "Enhanced positive prompt for this model"},
+                    "negative_prompt": {"type": ["string", "null"], "description": "Enhanced negative prompt for this model"}
+                },
+                "additionalProperties": false
+            }
+        })),
         ("approved".to_owned(), json!({"type": ["integer", "null"], "minimum": 1, "description": "The take it stands on"})),
         ("takes".to_owned(), json!({"type": "array", "items": {"$ref": "#/$defs/take"}})),
         ("rev".to_owned(), json!({"type": "string", "readOnly": true, "description": "The version of it this file was read from: `cozy apply` merges against it"})),
@@ -408,6 +420,7 @@ pub fn explain_file(tools: &[Tool]) -> Vec<String> {
         row("attached_to", "text node only: host node name to attach beside on the canvas, or null"),
         row("collapsed", "text node only: true to collapse on the canvas"),
         row("<tool id>", "its fields, model slots and loras: cozy explain <tool id>"),
+        row("enhanced", "per-model enhanced prompts ({<model_key>: {prompt, negative_prompt}})"),
         row("approved", "a take number, or null"),
         row("takes", "read-only; an entry with only file: imports that file as the next take"),
         row("rev", "read-only: what apply merges against"),

@@ -29,7 +29,7 @@ use super::{
     crdt::Document,
     db::CardRow,
     folder::{self, Folder, Lock},
-    format::{self, ASSET_TYPE, NODE_KIND, TEXT, canonical},
+    format::{self, ASSET_TYPE, ENHANCED, EnhancedPrompt, NODE_KIND, TEXT, canonical},
     graph::{self, name_key},
     history,
     nodes::{self, Shown, View},
@@ -70,6 +70,8 @@ struct Wrote {
     attached_to: Option<Option<String>>,
     /// Canvas collapsed state (text node only).
     collapsed: Option<bool>,
+    /// Per-model enhanced prompts (`enhanced[model_key] -> { prompt, negative_prompt }`).
+    enhanced: Option<BTreeMap<String, EnhancedPrompt>>,
     /// Its tool block, by the tool as written; a null block takes the tool off.
     tool: Option<(String, Option<Map<String, Value>>)>,
     approved: Option<Option<u32>>,
@@ -88,6 +90,7 @@ impl Wrote {
             || self.text.is_some()
             || self.attached_to.is_some()
             || self.collapsed.is_some()
+            || self.enhanced.is_some()
             || self.tool.is_some()
             || self.approved.is_some()
             || !self.files.is_empty()
@@ -109,6 +112,7 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
         text: None,
         attached_to: None,
         collapsed: None,
+        enhanced: None,
         tool: None,
         approved: None,
         files: vec![],
@@ -152,6 +156,13 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
                 Value::Null => wrote.collapsed = Some(false),
                 Value::Bool(flag) => wrote.collapsed = Some(*flag),
                 other => told.error(path, format!("collapsed is true or false, not {other}")),
+            },
+            ENHANCED => match value {
+                Value::Null => wrote.enhanced = Some(BTreeMap::new()),
+                value => match format::enhanced_map(Some(value)) {
+                    Ok(map) => wrote.enhanced = Some(map),
+                    Err(why) => told.error(path, why.into_message()),
+                },
             },
             "rev" => match value {
                 Value::String(rev) => wrote.rev = Some(rev.clone()),
@@ -358,6 +369,9 @@ impl Planning<'_> {
         if let Some(Some(asset_type)) = &wrote.asset_type {
             fields.insert(ASSET_TYPE.to_owned(), json!(asset_type));
         }
+        if let Some(enhanced) = wrote.enhanced.as_ref().filter(|map| !map.is_empty()) {
+            fields.insert(ENHANCED.to_owned(), format::enhanced_to_value(enhanced));
+        }
         let approved = wrote.approved.flatten();
         if approved.is_some_and(|number| number as usize > wrote.files.len()) {
             self.told.error(format!("{name}.approved"), format!("a new node's takes are its files: it has {}", wrote.files.len()));
@@ -366,6 +380,7 @@ impl Planning<'_> {
             (ASSET_TYPE, wrote.asset_type.as_ref().is_some_and(Option::is_some)),
             ("description", wrote.description.is_some()),
             (TEXT, wrote.text.is_some()),
+            (ENHANCED, wrote.enhanced.as_ref().is_some_and(|map| !map.is_empty())),
         ].into_iter().filter(|(_, said)| *said).map(|(key, _)| key.to_owned()).collect();
         let (mut ask, element, kind) = match &wrote.tool {
             Some((id, None)) => {
@@ -535,6 +550,64 @@ impl Planning<'_> {
         if let Some((id, block)) = &wrote.tool {
             self.tool_block(&name, id, block.as_ref(), &was, &now, &heads, rev, &mut ask, &mut changed);
         }
+        if let Some(mine_map) = &wrote.enhanced {
+            let keys: BTreeSet<&String> = mine_map
+                .keys()
+                .chain(was.enhanced.keys())
+                .chain(now.enhanced.keys())
+                .collect();
+            let mut merged_map: BTreeMap<String, EnhancedPrompt> = BTreeMap::new();
+            for model_key in keys {
+                let mine_ep = mine_map.get(model_key);
+                let was_ep = was.enhanced.get(model_key);
+                let now_ep = now.enhanced.get(model_key);
+                let mut merged_ep = EnhancedPrompt::default();
+                for (sub, mine_val, was_val, now_val) in [
+                    (
+                        "prompt",
+                        mine_ep.and_then(EnhancedPrompt::prompt_non_empty).unwrap_or(""),
+                        was_ep.and_then(EnhancedPrompt::prompt_non_empty).unwrap_or(""),
+                        now_ep.and_then(EnhancedPrompt::prompt_non_empty).unwrap_or(""),
+                    ),
+                    (
+                        "negative_prompt",
+                        mine_ep.and_then(EnhancedPrompt::negative_non_empty).unwrap_or(""),
+                        was_ep.and_then(EnhancedPrompt::negative_non_empty).unwrap_or(""),
+                        now_ep.and_then(EnhancedPrompt::negative_non_empty).unwrap_or(""),
+                    ),
+                ] {
+                    let leaf_path = format!("{name}.{ENHANCED}.{model_key}.{sub}");
+                    let crdt_at = format!("{ENHANCED}.{model_key}.{sub}");
+                    self.kept(&leaf_path, &json!(mine_val), &json!(was_val), &json!(now_val), &name, Some(ENHANCED), rev);
+                    let merged_str = self
+                        .words(&leaf_path, &now.id, &crdt_at, &heads, rev, &name, was_val, mine_val, now_val)
+                        .unwrap_or_else(|| now_val.to_owned());
+                    if canonical(&json!(merged_str)) != canonical(&json!(now_val)) {
+                        self.change(&leaf_path, json!(now_val), json!(merged_str));
+                        changed.push(format!("{ENHANCED}.{model_key}.{sub}"));
+                    }
+                    if !merged_str.trim().is_empty() {
+                        let trimmed = merged_str.trim_end().to_owned();
+                        if sub == "prompt" {
+                            merged_ep.prompt = Some(trimmed);
+                        } else {
+                            merged_ep.negative_prompt = Some(trimmed);
+                        }
+                    }
+                }
+                if !merged_ep.is_empty() {
+                    merged_map.insert(model_key.clone(), merged_ep);
+                }
+            }
+            let merged_val = format::enhanced_to_value(&merged_map);
+            let now_val = format::enhanced_to_value(&now.enhanced);
+            if canonical(&merged_val) != canonical(&now_val) {
+                ask.fields.insert(
+                    ENHANCED.to_owned(),
+                    if merged_map.is_empty() { Value::Null } else { merged_val },
+                );
+            }
+        }
         // A new frame rate moves an Edit's points, as its write will (`Written::set`): each said with the rest.
         let mut asked = ask.fields.clone();
         if let Some(tool) = &ask.tool {
@@ -637,6 +710,9 @@ impl Planning<'_> {
             && words(&wrote.text, now.text.as_deref().unwrap_or_default())
             && same_attached
             && same_collapsed
+            && wrote.enhanced.as_ref().is_none_or(|mine| {
+                canonical(&format::enhanced_to_value(mine)) == canonical(&format::enhanced_to_value(&now.enhanced))
+            })
             && block
             && wrote.approved.is_none_or(|approved| approved == now.approved)
             && wrote.files.is_empty()
@@ -1548,9 +1624,15 @@ fn write(project: &Arc<Project>, folder: &Folder, name: &str, write: &Write, rea
             let first = files.first().ok_or_else(|| Error::new(Kind::Internal, "apply_file", format!("{name} has no file")))?;
             let description = ask.fields.get("description").and_then(Value::as_str);
             super::element(project, &project.id, name, None, description, copied(file(first)?), true, Default::default(), &Default::default()).map_err(|Refusal(why)| why)?;
+            let mut extra = Map::new();
             if let Some(asset_type) = ask.fields.get(ASSET_TYPE) {
-                let fields = Map::from_iter([(ASSET_TYPE.to_owned(), asset_type.clone())]);
-                folder.edit(|written| written.set(name, &fields).map(drop))?;
+                extra.insert(ASSET_TYPE.to_owned(), asset_type.clone());
+            }
+            if let Some(enhanced) = ask.fields.get(ENHANCED) {
+                extra.insert(ENHANCED.to_owned(), enhanced.clone());
+            }
+            if !extra.is_empty() {
+                folder.edit(|written| written.set(name, &extra).map(drop))?;
             }
             (files[1..].to_vec(), approved.map(Some))
         }
@@ -2088,5 +2170,180 @@ mod tests {
             ("note_host", json!({ "attached_to": "studio" })),
         ]);
         assert!(told.errors.is_empty(), "unexpected errors when detaching child in same batch: {:?}", told.errors);
+    }
+
+    #[test]
+    fn apply_validates_creates_merges_and_clears_enhanced_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(super::super::db::DB);
+        super::super::db::create(&db_path, &super::super::db::Stored::default(), &[], &[]).unwrap();
+        super::super::db::set_identity(
+            &mut super::super::db::open(&db_path).unwrap(),
+            &db_path,
+            "test-apply-enh",
+            "Test Apply Enh",
+            None,
+        )
+        .unwrap();
+        let folder = Folder::at(dir.path());
+
+        // Seed box with dot-containing model_key in `enhanced`.
+        folder
+            .act(|| {
+                folder.edit(|written| {
+                    written
+                        .added(
+                            "shot",
+                            "flux.3-klein/image",
+                            &Map::from_iter([
+                                ("instructions".to_owned(), json!("a fox")),
+                                (
+                                    ENHANCED.to_owned(),
+                                    json!({
+                                        "flux.3-klein/image": {
+                                            "prompt": "a red fox in snow",
+                                            "negative_prompt": "blurry"
+                                        }
+                                    }),
+                                ),
+                            ]),
+                        )
+                        .map(drop)
+                })
+            })
+            .unwrap();
+        let (written_v1, heads_v1) = folder.reading_document(|w, h| (w.clone(), h)).unwrap();
+        let rev_v1 = node::rev_of(&heads_v1);
+
+        // Concurrent peer edit appends " at dusk" to the prompt.
+        folder
+            .act(|| {
+                folder.edit(|written| {
+                    written
+                        .set(
+                            "shot",
+                            &Map::from_iter([(
+                                ENHANCED.to_owned(),
+                                json!({
+                                    "flux.3-klein/image": {
+                                        "prompt": "a red fox in snow at dusk",
+                                        "negative_prompt": "blurry"
+                                    }
+                                }),
+                            )]),
+                        )
+                        .map(drop)
+                })
+            })
+            .unwrap();
+
+        let written_now = folder.written().unwrap();
+        let document = folder.document().unwrap().unwrap();
+        let lock = folder.lock().unwrap();
+        let canvas_rows = BTreeMap::new();
+        let tools = HashMap::new();
+        let fields = HashMap::new();
+        let bases = HashMap::from([(rev_v1.clone(), (heads_v1, written_v1))]);
+        let names: BTreeSet<String> = ["shot".to_owned()].into_iter().collect();
+        let canonical_names: HashMap<String, String> = [("shot".to_owned(), "shot".to_owned())].into_iter().collect();
+
+        // 1. Non-overlapping edit against `rev_v1` merges cleanly at character level via Automerge!
+        let mut told = Told::default();
+        let parsed = wrote(
+            "shot",
+            &json!({
+                "rev": rev_v1,
+                "enhanced": {
+                    "flux.3-klein/image": {
+                        "prompt": "a silver fox in snow",
+                        "negative_prompt": "blurry, watermark"
+                    }
+                }
+            }),
+            &mut told,
+        )
+        .unwrap();
+        assert!(told.errors.is_empty(), "{:?}", told.errors);
+        let mut planning = Planning {
+            folder: &folder,
+            lock: &lock,
+            written: &written_now,
+            canvas: &canvas_rows,
+            document: &document,
+            tools: &tools,
+            bases: &bases,
+            names: names.clone(),
+            canonical_names: canonical_names.clone(),
+            batch_attached: HashMap::new(),
+            batch_detached: BTreeSet::new(),
+            fields: &fields,
+            force: false,
+            told,
+            changes: vec![],
+            conflicts: vec![],
+            kept: vec![],
+            reads: values::reads_of(""),
+            node_name: String::new(),
+            edit_target: None,
+            tool_slots: vec![],
+            slot_targets: HashMap::new(),
+            explicit_slots: HashMap::new(),
+        };
+        let planned = planning.plan(&parsed).unwrap();
+        assert!(planning.told.errors.is_empty(), "{:?}", planning.told.errors);
+        assert!(planning.conflicts.is_empty(), "{:?}", planning.conflicts);
+        let Some(Write::Edit { ask, .. }) = planned.write else {
+            panic!("expected Write::Edit");
+        };
+        assert_eq!(
+            ask.fields[ENHANCED]["flux.3-klein/image"]["prompt"],
+            json!("a silver fox in snow at dusk")
+        );
+        assert_eq!(
+            ask.fields[ENHANCED]["flux.3-klein/image"]["negative_prompt"],
+            json!("blurry, watermark")
+        );
+
+        // 2. Clearing `enhanced` with `null` against current rev emits `Value::Null`.
+        let rev_now = node::rev_of(&document.heads());
+        let bases_now = HashMap::from([(rev_now.clone(), (document.heads(), written_now.clone()))]);
+        let mut told_clear = Told::default();
+        let parsed_clear = wrote("shot", &json!({ "rev": rev_now, "enhanced": null }), &mut told_clear).unwrap();
+        assert!(told_clear.errors.is_empty());
+        let mut planning_clear = Planning {
+            folder: &folder,
+            lock: &lock,
+            written: &written_now,
+            canvas: &canvas_rows,
+            document: &document,
+            tools: &tools,
+            bases: &bases_now,
+            names,
+            canonical_names,
+            batch_attached: HashMap::new(),
+            batch_detached: BTreeSet::new(),
+            fields: &fields,
+            force: false,
+            told: told_clear,
+            changes: vec![],
+            conflicts: vec![],
+            kept: vec![],
+            reads: values::reads_of(""),
+            node_name: String::new(),
+            edit_target: None,
+            tool_slots: vec![],
+            slot_targets: HashMap::new(),
+            explicit_slots: HashMap::new(),
+        };
+        let planned_clear = planning_clear.plan(&parsed_clear).unwrap();
+        let Some(Write::Edit { ask: ask_clear, .. }) = planned_clear.write else {
+            panic!("expected Write::Edit for clear");
+        };
+        assert_eq!(ask_clear.fields.get(ENHANCED), Some(&Value::Null));
+
+        // 3. Invalid `enhanced` payload is rejected during `wrote()`.
+        let mut told_bad = Told::default();
+        let _ = wrote("shot", &json!({ "enhanced": { "sdxl/image": { "bad_key": "nope" } } }), &mut told_bad);
+        assert!(told_bad.errors.iter().any(|e| e.path == "shot.enhanced"));
     }
 }

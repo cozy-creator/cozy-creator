@@ -868,7 +868,7 @@ impl Holding {
         doc.worded(&mut fields, &reserved);
         let own: Vec<binder::Inline> = inline.iter().map(|(named, _)| named.clone()).collect();
         // Its pickup is written (`pickup.take=…`), which the binder reads as a run's own gesture.
-        let call = binder::Call { name: target, tool: target, package, title, callable, fields: &fields, reserved: &reserved, doc: &doc, own: None, lock: &lock, stand: &stand, gone: &BTreeSet::new(), pickup: None, inline: &own, prefer_cleaned: prefers_cleaned_refs(package, &callable.name) };
+        let call = binder::Call { name: target, tool: target, package, title, callable, fields: &fields, reserved: &reserved, doc: &doc, own: None, lock: &lock, stand: &stand, gone: &BTreeSet::new(), pickup: None, inline: &own, prefer_cleaned: prefers_cleaned_refs(package, &callable.name), enhanced: None };
         let mut bound = binder::bind(&call)?;
         // The run's own files go as a cut clip does: by their digest, from where they are here.
         let mut cut: HashMap<String, PathBuf> = inline.iter().map(|(named, path)| (named.file.clone(), path.clone())).collect();
@@ -2308,7 +2308,7 @@ fn unused_of(reading: &Reading, i: usize) -> Vec<Unused> {
     };
     let fields = doc.inputs_of(i);
     let reserved = tags_now(doc, known, i).unwrap_or(heard.tags.as_slice());
-    let call = binder::Call { name: &doc.assets[i].name, tool: &target, package: &heard.name, title: &heard.title, callable, fields: &fields, reserved, doc, own: Some(i), lock, stand, gone: &BTreeSet::new(), pickup: None, inline: &[], prefer_cleaned: false };
+    let call = binder::Call { name: &doc.assets[i].name, tool: &target, package: &heard.name, title: &heard.title, callable, fields: &fields, reserved, doc, own: Some(i), lock, stand, gone: &BTreeSet::new(), pickup: None, inline: &[], prefer_cleaned: false, enhanced: doc.active_enhanced(i) };
     binder::unused(&call)
 }
 
@@ -2328,7 +2328,7 @@ fn chosen_of(reading: &Reading, i: usize) -> Option<Vec<api::calcifer::project::
     }
     let fields = doc.inputs_of(i);
     let reserved = tags_now(doc, known, i).unwrap_or(heard.tags.as_slice());
-    let call = binder::Call { name: &doc.assets[i].name, tool: &target, package: &heard.name, title: &heard.title, callable, fields: &fields, reserved, doc, own: Some(i), lock, stand, gone: &BTreeSet::new(), pickup: None, inline: &[], prefer_cleaned: false };
+    let call = binder::Call { name: &doc.assets[i].name, tool: &target, package: &heard.name, title: &heard.title, callable, fields: &fields, reserved, doc, own: Some(i), lock, stand, gone: &BTreeSet::new(), pickup: None, inline: &[], prefer_cleaned: false, enhanced: doc.active_enhanced(i) };
     let answers = ::needs::answers(entry, &Value::Object(binder::foreseen(&call)));
     let held = doc.assets[i].made.get("models").unwrap_or(&Value::Null);
     let chosen = slots.iter().filter(|slot| ruled(slot)).filter_map(|slot| {
@@ -4273,6 +4273,7 @@ impl Asking {
         let call = binder::Call {
             name, tool: &tool, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc: &self.doc,
             own: Some(i), lock: &self.lock, stand: &self.stand, gone: &gone, pickup: None, inline: &[], prefer_cleaned: false,
+            enhanced: self.doc.active_enhanced(i),
         };
         Some(Value::Object(binder::foreseen(&call)))
     }
@@ -6270,7 +6271,7 @@ impl Walk {
                 let probe = binder::Call {
                     name: &name, tool: &doc.target(i), package: &package.name, title: &title, callable: &callable,
                     fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone,
-                    pickup: pickup.as_ref(), inline: &[], prefer_cleaned: true,
+                    pickup: pickup.as_ref(), inline: &[], prefer_cleaned: true, enhanced: doc.active_enhanced(i),
                 };
                 let candidates = binder::cleanable_refs(&probe);
                 let take_key = next.take.as_ref().map(|take| take.key.as_str());
@@ -6287,7 +6288,7 @@ impl Walk {
             }
             let lock_for_bind = bind_lock.as_ref().unwrap_or(lock);
             let stand_for_bind = bind_stand.as_deref().unwrap_or(stand);
-            let call = binder::Call { name: &name, tool: &doc.target(i), package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock: lock_for_bind, stand: stand_for_bind, gone: &gone, pickup: pickup.as_ref(), inline: &[], prefer_cleaned };
+            let call = binder::Call { name: &name, tool: &doc.target(i), package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock: lock_for_bind, stand: stand_for_bind, gone: &gone, pickup: pickup.as_ref(), inline: &[], prefer_cleaned, enhanced: doc.active_enhanced(i) };
             let mut bound = binder::bind(&call)?;
             self.cut(&mut bound, lock_for_bind).await.map_err(|why| cannot(&name, why))?;
             let (input, mut warnings, unused) = (bound.payload, bound.warnings, bound.unused);

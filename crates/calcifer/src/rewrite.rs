@@ -63,6 +63,9 @@ pub(crate) struct RewriteRequest {
     /// Optional framing aspect ratio hint (e.g. `"16:9"`, `"3:4"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) aspect_ratio: Option<String>,
+    /// Whether the target tool declares a separate `negative_prompt` input (CFG models).
+    #[serde(default)]
+    pub(crate) supports_negative: bool,
 }
 
 /// A declarative tool/checkpoint prompt engineering profile.
@@ -285,6 +288,133 @@ Because no `<asset>` references are present (pure T2VA), emit the official MiniM
 - Shot-by-shot visual prose starting with `[Shot 1] ...` (and `[Shot 2] At 00:05.000, ...` if multi-shot) detailing concrete action, camera motion type + amplitude + speed, lighting, and pacing.
 - `overall_soundscape:` — grounded diegetic ambient & foley sound cues.
 - `non_diegetic_music:` — musical score/mood cues, or `N/A` if silent/diegetic only.";
+
+/// Primary checkpoint/model slot names inspected in priority order when resolving a box's active
+/// model override for per-model enhanced prompts and prompt profiles.
+const PRIMARY_MODEL_SLOTS: &[&str] = &["checkpoint", "model", "base", "unet", "dit", "transformer"];
+
+/// Auxiliary model slot tokens ignored when inferring a box's primary checkpoint override.
+const AUXILIARY_MODEL_SLOTS: &[&str] = &[
+    "lora",
+    "adapter",
+    "controlnet",
+    "vae",
+    "clip",
+    "text_encoder",
+    "encoder",
+    "upscaler",
+    "refiner",
+    "mmproj",
+];
+
+fn model_ref_of(entry: &serde_json::Value) -> Option<String> {
+    match entry {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        serde_json::Value::Object(obj) => obj
+            .get("ref")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
+/// Extracts the explicit primary checkpoint/model reference from a box's `models` field,
+/// ignoring auxiliary slots (`vae`, `lora`, `controlnet`, `text_encoder`, `clip`, `mmproj`, etc.).
+pub(crate) fn primary_model_ref(models_field: Option<&serde_json::Value>) -> Option<String> {
+    let models = models_field?;
+    match models {
+        serde_json::Value::String(_) => model_ref_of(models),
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            for preferred in PRIMARY_MODEL_SLOTS {
+                if let Some(found) = entries
+                    .iter()
+                    .find(|(slot, _)| {
+                        let leaf = slot.rsplit_once(".models.").map_or(slot.as_str(), |(_, p)| p);
+                        leaf.eq_ignore_ascii_case(preferred)
+                    })
+                    .and_then(|(_, entry)| model_ref_of(entry))
+                {
+                    return Some(found);
+                }
+            }
+            entries
+                .into_iter()
+                .filter(|(slot, _)| {
+                    let leaf = slot.rsplit_once(".models.").map_or(slot.as_str(), |(_, p)| p);
+                    let lower = leaf.to_ascii_lowercase().replace('-', "_");
+                    !AUXILIARY_MODEL_SLOTS.iter().any(|aux| lower.contains(aux))
+                })
+                .find_map(|(_, entry)| model_ref_of(entry))
+        }
+        _ => None,
+    }
+}
+
+/// Strips `@release` and leading `_/` or `local/` from a Cozy tool target string.
+fn plain_tool_id(tool: &str) -> &str {
+    let trimmed = tool.trim();
+    let without_release = trimmed.split('@').next().unwrap_or(trimmed).trim();
+    without_release
+        .strip_prefix("_/")
+        .or_else(|| without_release.strip_prefix("local/"))
+        .unwrap_or(without_release)
+        .trim()
+}
+
+/// Strips `@release` from a checkpoint/model reference slug.
+fn strip_model_release(model: &str) -> &str {
+    let trimmed = model.trim();
+    trimmed.split('@').next().unwrap_or(trimmed).trim()
+}
+
+/// Deterministic per-model key used to scope `enhanced[model_key]` in Automerge CRDT.
+///
+/// 1. Strips `@release` and leading `_/` or `local/` from `tool` → `plain_tool`.
+/// 2. Inspects explicit primary checkpoint override in `models_field` (ignoring auxiliary slots)
+///    and strips `@release` from the checkpoint slug.
+/// 3. Returns `"{plain_tool}@{checkpoint_slug}"` if overridden, else `"{plain_tool}"`.
+pub(crate) fn model_key(tool: &str, models_field: Option<&serde_json::Value>) -> String {
+    let plain_tool = plain_tool_id(tool);
+    if plain_tool.is_empty() {
+        return String::new();
+    }
+    if let Some(raw_model) = primary_model_ref(models_field) {
+        let slug = strip_model_release(&raw_model);
+        if !slug.is_empty() {
+            return format!("{plain_tool}@{slug}");
+        }
+    }
+    plain_tool.to_owned()
+}
+
+/// Best-effort fallback for whether `tool` declares a `negative_prompt` field when its
+/// package interface metadata is unavailable.
+pub(crate) fn supports_negative_fallback(tool: &str) -> bool {
+    let (pkg, func) = parse_tool_parts(tool);
+    match pkg.as_str() {
+        "sdxl" | "anima" | "moss-image" => !matches!(func.as_str(), "quantize" | "upscale"),
+        "kandinsky-6" => func.is_empty() || func == "generate",
+        "hidream-o1" | "fibo-2" | "flux.3-klein" | "krea-2" => func == "generate",
+        _ => false,
+    }
+}
+
+/// Recommended maximum output tokens for a rewrite call (adds headroom for the negative prompt
+/// section when splitting positive + negative).
+pub(crate) fn max_tokens_for(profile: &PromptProfile, supports_negative: bool) -> u32 {
+    if supports_negative {
+        profile.max_tokens.saturating_add(128)
+    } else {
+        profile.max_tokens
+    }
+}
 
 /// Splits a Cozy tool target (`[org/]package[/function][@release]`) into lowercase `(package, function)`.
 fn parse_tool_parts(tool: &str) -> (String, String) {
@@ -621,12 +751,558 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
             "- Because an `<edit:...>` mention is present, explicitly specify what changes and what stays preserved on the edited asset.\n",
         );
     }
-    system.push_str(
-        "- Output ONLY the rewritten prompt text with no preamble, no explanation, no surrounding quotes, and no markdown code fences.",
-    );
+    if req.supports_negative {
+        if !original_tokens.is_empty() {
+            system.push_str(
+                "- Keep ALL `<...>` mention tokens strictly inside the `POSITIVE:` section (NEVER place `<...>` mention tokens inside `NEGATIVE:`).\n",
+            );
+        }
+        system.push_str("\nOUTPUT FORMAT (POSITIVE + NEGATIVE SPLIT):\n");
+        system.push_str(
+            "This model supports a separate negative prompt. Split the user's intent into EXACTLY two plain-text sections using these exact uppercase headers on their own lines:\n\
+             POSITIVE:\n\
+             <the enhanced positive prompt describing only what SHOULD appear>\n\
+             NEGATIVE:\n\
+             <the enhanced negative prompt describing what to avoid>\n",
+        );
+        system.push_str(
+            "- Move any exclusions in the draft (\"no X\", \"without Y\", \"avoid Z\") out of `POSITIVE:` and into `NEGATIVE:`.\n",
+        );
+        system.push_str(&format!(
+            "- NEGATIVE guidance: {}\n",
+            negative_prompt_guidance(profile.id)
+        ));
+        system.push_str(
+            "- Output ONLY the `POSITIVE:` and `NEGATIVE:` sections with no preamble, no markdown bold (`**`), no headings (`###`), no surrounding quotes, and no markdown code fences.",
+        );
+    } else {
+        system.push_str(
+            "- This model has NO separate negative prompt: rephrase any user exclusions (\"no X\", \"avoid Y\") positively inside the single prompt.\n",
+        );
+        system.push_str(
+            "- Output ONLY the rewritten prompt text with no preamble, no section headers (no `**Prompt:**` or `Prompt:`), no explanation, no surrounding quotes, and no markdown code fences.",
+        );
+    }
 
     let user = format!("Rewrite this prompt:\n\n{}", req.prompt.trim());
     (system, user, profile)
+}
+
+fn negative_prompt_guidance(profile_id: &str) -> &'static str {
+    match profile_id {
+        "dialect-pony" => "\
+Put Pony v6 score/quality negative tags (e.g. `score_4, score_3, score_2, score_1, worst quality, low quality, bad anatomy, bad hands, blurry, watermark, text, signature`) plus any user-requested exclusions converted to concise Danbooru negative tags.",
+        "dialect-illustrious" | "dialect-noobai" => "\
+Put concise Danbooru quality/artifact negative tags (e.g. `worst quality, low quality, bad anatomy, bad hands, extra digits, blurry, watermark, text, signature, jpeg artifacts`) plus any user-requested exclusions converted to concise Danbooru negative tags.",
+        _ => "\
+Put concise artifact/quality exclusions (e.g. `blurry, low quality, deformed, distorted anatomy, watermark, text, artifacts`) plus any user-requested exclusions from the draft.",
+    }
+}
+
+const POSITIVE_HEADERS: &[&str] = &[
+    "positive prompt",
+    "rewritten prompt",
+    "enhanced prompt",
+    "positive",
+    "prompt",
+];
+
+const NEGATIVE_HEADERS: &[&str] = &["negative prompt", "negative"];
+
+/// Matches an accidental or protocol section header at the start of `line` (case-insensitive),
+/// returning the remaining text after the header on the same line.
+fn match_header_prefix<'a>(line: &'a str, headers: &[&str]) -> Option<&'a str> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Markdown heading (`#`, `##`, `###`, ...)
+    if trimmed.starts_with('#') {
+        let after_hashes = trimmed.trim_start_matches('#');
+        if after_hashes.starts_with(char::is_whitespace) {
+            let title = after_hashes.trim();
+            let title_no_bold = title
+                .strip_prefix("**")
+                .and_then(|s| s.strip_suffix("**"))
+                .unwrap_or(title)
+                .trim();
+            let title_clean = title_no_bold.trim_end_matches(':').trim();
+            if headers.iter().any(|h| title_clean.eq_ignore_ascii_case(h)) {
+                return Some("");
+            }
+        }
+        return None;
+    }
+
+    // 2. Bold prefix (`**Prompt:** ...`, `**Prompt**: ...`, or standalone `**Prompt**`)
+    if let Some(after_open) = trimmed.strip_prefix("**") {
+        let lower_open = after_open.to_ascii_lowercase();
+        for header in headers {
+            if lower_open.starts_with(header) {
+                let after_word = &after_open[header.len()..];
+                if let Some(after_colon) = after_word.strip_prefix(':') {
+                    let after_colon = after_colon.trim_start();
+                    if let Some(after_close) = after_colon.strip_prefix("**") {
+                        return Some(after_close.trim_start());
+                    }
+                }
+                if let Some(after_close) = after_word.strip_prefix("**") {
+                    if let Some(after_colon) = after_close.strip_prefix(':') {
+                        return Some(after_colon.trim_start());
+                    }
+                    if after_close.trim().is_empty() {
+                        return Some("");
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
+    // 3. Plain label (`POSITIVE:`, `Prompt:`, `Negative prompt: ...`) — requires `:`
+    let lower = trimmed.to_ascii_lowercase();
+    for header in headers {
+        if lower.starts_with(header) {
+            let after_word = &trimmed[header.len()..];
+            if let Some(after_colon) = after_word.strip_prefix(':') {
+                return Some(after_colon.trim_start());
+            }
+        }
+    }
+
+    None
+}
+
+fn could_be_header_prefix(s: &str, headers: &[&str], allow_fence: bool) -> bool {
+    let trimmed = s.trim_start();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.len() > 36 {
+        return false;
+    }
+    if allow_fence && trimmed.starts_with('`') {
+        return trimmed.len() <= 16;
+    }
+    if trimmed.starts_with('#') {
+        return trimmed.len() <= 32;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "*" || lower == "**" {
+        return true;
+    }
+    if let Some(after_stars) = lower.strip_prefix("**") {
+        return headers.iter().any(|h| {
+            let colon_inside = format!("{h}:**");
+            let colon_outside = format!("{h}**:");
+            colon_inside.starts_with(after_stars) || colon_outside.starts_with(after_stars)
+        });
+    }
+    headers
+        .iter()
+        .any(|h| format!("{h}:").starts_with(&lower))
+}
+
+fn strip_surrounding_fences(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let Some(after_open) = trimmed.strip_prefix("```") else {
+        return trimmed;
+    };
+    let body = match after_open.find('\n') {
+        Some(nl) => &after_open[nl + 1..],
+        None => after_open,
+    };
+    let body = body.trim();
+    body.strip_suffix("```").map_or(body, str::trim)
+}
+
+/// Strips outer matching `"` or `'` quotes only when they wrap the entire text cleanly
+/// (preserving internal quoted typography such as `"OPEN" ... "CLOSED"`).
+fn strip_outer_quotes(text: &str) -> &str {
+    let trimmed = text.trim();
+    for quote in ['"', '\''] {
+        if let Some(inner) = trimmed
+            .strip_prefix(quote)
+            .and_then(|s| s.strip_suffix(quote))
+            && !inner.contains(quote)
+        {
+            return inner.trim();
+        }
+    }
+    trimmed
+}
+
+fn strip_leading_headers<'a>(mut text: &'a str, headers: &[&str]) -> &'a str {
+    loop {
+        let trimmed = text.trim_start();
+        let (first_line, rest) = match trimmed.find('\n') {
+            Some(nl) => (&trimmed[..nl], Some(&trimmed[nl + 1..])),
+            None => (trimmed, None),
+        };
+        if let Some(rem) = match_header_prefix(first_line, headers) {
+            if rem.is_empty() {
+                text = rest.unwrap_or("");
+                continue;
+            }
+            // Strip only the matched header prefix from the first line while keeping the rest.
+            let offset = first_line.len() - rem.len();
+            text = &trimmed[offset..];
+            continue;
+        }
+        return trimmed;
+    }
+}
+
+fn clean_section_output(raw: &str, headers: &[&str]) -> String {
+    let no_think = crate::vlm::strip_think_blocks(raw);
+    let mut current = no_think.as_str().trim();
+    for _ in 0..4 {
+        let next = strip_outer_quotes(strip_leading_headers(
+            strip_surrounding_fences(current),
+            headers,
+        ));
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    current.trim().to_owned()
+}
+
+/// Sanitizes raw VLM prompt output: strips `<think>...</think>`, surrounding code fences, outer
+/// quotes, and accidental markdown/label headers (`**Prompt:**`, `**Positive Prompt:**`,
+/// `**Rewritten Prompt:**`, `### Prompt`, `Prompt:`, `Positive:`).
+pub(crate) fn clean_prompt_output(raw: &str) -> String {
+    clean_section_output(raw, POSITIVE_HEADERS)
+}
+
+fn is_none_placeholder(text: &str) -> bool {
+    matches!(
+        text.trim().to_ascii_lowercase().as_str(),
+        "" | "none" | "none." | "n/a" | "n/a." | "(none)" | "null"
+    )
+}
+
+/// Parses and sanitizes raw VLM rewrite output into `(positive_prompt, optional_negative_prompt)`.
+///
+/// When `supports_negative == true`, splits cleanly on `NEGATIVE:` (and resilient variants such as
+/// `**Negative Prompt:**`, `Negative prompt:`, `### Negative`). When `supports_negative == false`,
+/// returns `(clean_prompt_output(raw), None)`.
+pub(crate) fn parse_split_output(raw: &str, supports_negative: bool) -> (String, Option<String>) {
+    if !supports_negative {
+        return (clean_prompt_output(raw), None);
+    }
+    let no_think = crate::vlm::strip_think_blocks(raw);
+    let stripped = strip_surrounding_fences(&no_think);
+
+    let mut pos_end = None;
+    let mut neg_parts: Option<(String, &str)> = None;
+    let mut offset = 0usize;
+    for line in stripped.split('\n') {
+        let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
+        let next_offset = (offset + line.len() + 1).min(stripped.len());
+        if let Some(rem) = match_header_prefix(line_no_cr, NEGATIVE_HEADERS) {
+            pos_end = Some(offset);
+            let tail = if next_offset < stripped.len() {
+                &stripped[next_offset..]
+            } else {
+                ""
+            };
+            neg_parts = Some((rem.to_owned(), tail));
+            break;
+        }
+        offset = next_offset;
+    }
+
+    let Some(split_at) = pos_end else {
+        return (clean_prompt_output(stripped), None);
+    };
+    let pos = clean_prompt_output(&stripped[..split_at]);
+    let neg_raw = match neg_parts {
+        Some((head, tail)) if head.is_empty() => tail.to_owned(),
+        Some((head, tail)) if tail.is_empty() => head,
+        Some((head, tail)) => format!("{head}\n{tail}"),
+        None => String::new(),
+    };
+    let neg_clean = clean_section_output(&neg_raw, NEGATIVE_HEADERS);
+    let neg = (!is_none_placeholder(&neg_clean)).then_some(neg_clean);
+    (pos, neg)
+}
+
+/// One incremental chunk emitted by [`SplitStreamParser`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StreamChunk {
+    Positive(String),
+    Negative(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitPhase {
+    LeadingHeader,
+    Positive,
+    Negative,
+}
+
+/// Streaming parser for `POST /v1/projects/{id}/rewrite` that strips leading `POSITIVE:` /
+/// `**Prompt:**` / `### Prompt` headers live and splits positive vs. negative chunks on
+/// `NEGATIVE:` / `**Negative Prompt:**` line boundaries when `supports_negative` is true.
+#[derive(Clone, Debug)]
+pub(crate) struct SplitStreamParser {
+    supports_negative: bool,
+    phase: SplitPhase,
+    pending: String,
+    at_line_start: bool,
+    emitted_positive: bool,
+    emitted_negative: bool,
+    held_newlines: String,
+}
+
+impl SplitStreamParser {
+    pub(crate) fn new(supports_negative: bool) -> Self {
+        Self {
+            supports_negative,
+            phase: SplitPhase::LeadingHeader,
+            pending: String::new(),
+            at_line_start: true,
+            emitted_positive: false,
+            emitted_negative: false,
+            held_newlines: String::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, delta: &str) -> Vec<StreamChunk> {
+        let mut out = Vec::new();
+        if delta.is_empty() {
+            return out;
+        }
+        let mut input = delta.to_owned();
+        loop {
+            if input.is_empty() {
+                break;
+            }
+            match self.phase {
+                SplitPhase::LeadingHeader => {
+                    self.pending.push_str(&input);
+                    input.clear();
+                    loop {
+                        if let Some(nl) = self.pending.find('\n') {
+                            let line = self.pending[..nl].trim_end_matches('\r').to_owned();
+                            let rest = self.pending[nl + 1..].to_owned();
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() || trimmed.starts_with("```") {
+                                self.pending = rest;
+                                continue;
+                            }
+                            if let Some(rem) = match_header_prefix(&line, POSITIVE_HEADERS) {
+                                let rem = rem.to_owned();
+                                self.pending.clear();
+                                if rem.is_empty() && trimmed.starts_with('#') {
+                                    self.pending = rest;
+                                    continue;
+                                }
+                                self.phase = SplitPhase::Positive;
+                                self.at_line_start = true;
+                                input = if rem.is_empty() {
+                                    rest
+                                } else {
+                                    format!("{rem}\n{rest}")
+                                };
+                                break;
+                            }
+                            self.pending.clear();
+                            self.phase = SplitPhase::Positive;
+                            self.at_line_start = true;
+                            input = format!("{line}\n{rest}");
+                            break;
+                        }
+
+                        // No newline yet: check for complete inline header (e.g. `POSITIVE:` or `**Prompt:** `)
+                        let trimmed = self.pending.trim_start();
+                        if let Some(rem) = match_header_prefix(trimmed, POSITIVE_HEADERS) {
+                            let trimmed_end = trimmed.trim_end();
+                            let complete_inline = !rem.is_empty()
+                                || trimmed_end.ends_with(':')
+                                || trimmed_end.ends_with(":**")
+                                || trimmed_end.ends_with("**:");
+                            if complete_inline {
+                                let rem = rem.to_owned();
+                                self.pending.clear();
+                                self.phase = SplitPhase::Positive;
+                                self.at_line_start = rem.is_empty();
+                                input = rem;
+                                break;
+                            }
+                        }
+
+                        if !could_be_header_prefix(&self.pending, POSITIVE_HEADERS, true) {
+                            let flushed = std::mem::take(&mut self.pending);
+                            self.phase = SplitPhase::Positive;
+                            self.at_line_start = true;
+                            input = flushed;
+                            break;
+                        }
+                        break;
+                    }
+                }
+                SplitPhase::Positive => {
+                    if !self.supports_negative {
+                        self.emit_positive(&input, &mut out);
+                        break;
+                    }
+                    let slice = std::mem::take(&mut input);
+                    let mut rest = slice.as_str();
+                    while !rest.is_empty() {
+                        if !self.at_line_start {
+                            if let Some(nl) = rest.find('\n') {
+                                self.emit_positive(&rest[..nl], &mut out);
+                                if self.emitted_positive {
+                                    self.held_newlines.push('\n');
+                                }
+                                self.at_line_start = true;
+                                rest = &rest[nl + 1..];
+                                continue;
+                            }
+                            self.emit_positive(rest, &mut out);
+                            break;
+                        }
+
+                        // At the start of a line: buffer until newline or header resolution.
+                        if let Some(nl) = rest.find('\n') {
+                            self.pending.push_str(&rest[..nl]);
+                            rest = &rest[nl + 1..];
+                            let line = std::mem::take(&mut self.pending);
+                            let line_no_cr = line.trim_end_matches('\r');
+                            if line_no_cr.trim().is_empty() {
+                                if self.emitted_positive {
+                                    self.held_newlines.push_str(&line);
+                                    self.held_newlines.push('\n');
+                                }
+                                continue;
+                            }
+                            if let Some(rem) = match_header_prefix(line_no_cr, NEGATIVE_HEADERS) {
+                                self.held_newlines.clear();
+                                self.phase = SplitPhase::Negative;
+                                input = if rem.is_empty() {
+                                    rest.to_owned()
+                                } else if rest.is_empty() {
+                                    rem.to_owned()
+                                } else {
+                                    format!("{rem}\n{rest}")
+                                };
+                                break;
+                            }
+                            let held = std::mem::take(&mut self.held_newlines);
+                            if !held.is_empty() {
+                                self.emit_positive(&held, &mut out);
+                            }
+                            self.emit_positive(&line, &mut out);
+                            if self.emitted_positive {
+                                self.held_newlines.push('\n');
+                            }
+                            // Stay at_line_start for next line.
+                        } else {
+                            self.pending.push_str(rest);
+                            let trimmed = self.pending.trim_start();
+                            if let Some(rem) = match_header_prefix(trimmed, NEGATIVE_HEADERS) {
+                                let trimmed_end = trimmed.trim_end();
+                                let complete_inline = !rem.is_empty()
+                                    || trimmed_end.ends_with(':')
+                                    || trimmed_end.ends_with(":**")
+                                    || trimmed_end.ends_with("**:");
+                                if complete_inline {
+                                    let rem = rem.to_owned();
+                                    self.pending.clear();
+                                    self.held_newlines.clear();
+                                    self.phase = SplitPhase::Negative;
+                                    input = rem;
+                                    break;
+                                }
+                            }
+                            if !could_be_header_prefix(&self.pending, NEGATIVE_HEADERS, false) {
+                                let held = std::mem::take(&mut self.held_newlines);
+                                let flushed = std::mem::take(&mut self.pending);
+                                if !held.is_empty() {
+                                    self.emit_positive(&held, &mut out);
+                                }
+                                self.emit_positive(&flushed, &mut out);
+                                self.at_line_start = false;
+                            }
+                            break;
+                        }
+                    }
+                }
+                SplitPhase::Negative => {
+                    self.emit_negative(&input, &mut out);
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn finish(&mut self) -> Vec<StreamChunk> {
+        let mut out = Vec::new();
+        match self.phase {
+            SplitPhase::LeadingHeader => {
+                let pending = std::mem::take(&mut self.pending);
+                let trimmed = pending.trim();
+                if trimmed.is_empty() || trimmed.starts_with("```") {
+                    return out;
+                }
+                if let Some(rem) = match_header_prefix(trimmed, POSITIVE_HEADERS) {
+                    self.emit_positive(rem, &mut out);
+                } else {
+                    self.emit_positive(&pending, &mut out);
+                }
+            }
+            SplitPhase::Positive => {
+                let pending = std::mem::take(&mut self.pending);
+                if self.supports_negative && self.at_line_start {
+                    let line_no_cr = pending.trim_end_matches('\r');
+                    if let Some(rem) = match_header_prefix(line_no_cr, NEGATIVE_HEADERS) {
+                        self.held_newlines.clear();
+                        self.phase = SplitPhase::Negative;
+                        self.emit_negative(rem, &mut out);
+                        return out;
+                    }
+                }
+                if !pending.trim().is_empty() {
+                    let held = std::mem::take(&mut self.held_newlines);
+                    if !held.is_empty() {
+                        self.emit_positive(&held, &mut out);
+                    }
+                    self.emit_positive(&pending, &mut out);
+                }
+            }
+            SplitPhase::Negative => {}
+        }
+        out
+    }
+
+    fn emit_positive(&mut self, text: &str, out: &mut Vec<StreamChunk>) {
+        let piece = if self.emitted_positive {
+            text
+        } else {
+            text.trim_start()
+        };
+        if !piece.is_empty() {
+            self.emitted_positive = true;
+            out.push(StreamChunk::Positive(piece.to_owned()));
+        }
+    }
+
+    fn emit_negative(&mut self, text: &str, out: &mut Vec<StreamChunk>) {
+        let piece = if self.emitted_negative {
+            text
+        } else {
+            text.trim_start()
+        };
+        if !piece.is_empty() {
+            self.emitted_negative = true;
+            out.push(StreamChunk::Negative(piece.to_owned()));
+        }
+    }
 }
 
 /// Builds `(system_prompt, user_prompt)` for per-asset VLM auto-captioning (`#4408` Phase 3, `se-066` style).
@@ -1099,6 +1775,7 @@ mod tests {
             ],
             mode: RewriteMode::Auto,
             aspect_ratio: Some("16:9".into()),
+            supports_negative: false,
         };
         let (sys_ref, _user_ref, prof_ref) = build_messages(&ref_req);
         assert_eq!(prof_ref.id, "minimax-h3");
@@ -1216,6 +1893,7 @@ mod tests {
             ],
             mode: RewriteMode::Auto,
             aspect_ratio: Some("3:4".into()),
+            supports_negative: false,
         };
         let (system, user, profile) = build_messages(&req);
         assert_eq!(profile.id, "qwen-image-2-edit");
@@ -1264,5 +1942,233 @@ mod tests {
             ),
             "A weathered brass compass with a cracked glass face."
         );
+    }
+
+    #[test]
+    fn model_key_strips_scopes_releases_and_ignores_auxiliary_slots() {
+        assert_eq!(model_key("sdxl/image", None), "sdxl/image");
+        assert_eq!(model_key("_/sdxl/image@0.2.0", None), "sdxl/image");
+        assert_eq!(
+            model_key("local/flux.3-klein/image@1.0.0", None),
+            "flux.3-klein/image"
+        );
+        assert_eq!(model_key("qwen-image-2/image@0.17.0", None), "qwen-image-2/image");
+
+        let pony = serde_json::json!({
+            "lora": { "ref": "author/style-lora@0.1.0" },
+            "vae": { "ref": "author/sdxl-vae@0.1.0" },
+            "mmproj": { "ref": "author/mmproj@0.1.0" },
+            "model": { "ref": "purplesmartai/pony-diffusion-v6-xl@0.1.0" }
+        });
+        assert_eq!(
+            model_key("_/sdxl/image@0.4.0", Some(&pony)),
+            "sdxl/image@purplesmartai/pony-diffusion-v6-xl"
+        );
+
+        let child_slot = serde_json::json!({
+            "generate.models.checkpoint": { "ref": "crody/nova-anime-xl@0.2.0" }
+        });
+        assert_eq!(
+            model_key("sdxl/image", Some(&child_slot)),
+            "sdxl/image@crody/nova-anime-xl"
+        );
+
+        let aux_only = serde_json::json!({
+            "vae": { "ref": "author/vae@0.1.0" },
+            "lora": { "ref": "author/lora@0.1.0" },
+            "controlnet": { "ref": "author/cn@0.1.0" },
+            "text_encoder": { "ref": "author/te@0.1.0" },
+            "clip": { "ref": "author/clip@0.1.0" },
+            "mmproj": { "ref": "author/mmproj@0.1.0" }
+        });
+        assert_eq!(model_key("sdxl/image", Some(&aux_only)), "sdxl/image");
+        assert_eq!(model_key("", Some(&pony)), "");
+    }
+
+    #[test]
+    fn supports_negative_fallback_and_max_tokens_match_cfg_models() {
+        assert!(supports_negative_fallback("sdxl/image"));
+        assert!(supports_negative_fallback("_/sdxl/generate@0.2.0"));
+        assert!(supports_negative_fallback("anima/image"));
+        assert!(supports_negative_fallback("moss-image/image"));
+        assert!(supports_negative_fallback("fibo-2/generate"));
+        assert!(supports_negative_fallback("flux.3-klein/generate"));
+        assert!(!supports_negative_fallback("fibo-2/image"));
+        assert!(!supports_negative_fallback("flux.3-klein/image"));
+        assert!(!supports_negative_fallback("flux-2/image"));
+        assert!(!supports_negative_fallback("qwen-image-2/image"));
+        assert!(!supports_negative_fallback("ideogram-4-6/image"));
+        assert!(!supports_negative_fallback("minimax-h3/generate"));
+
+        let sdxl = profile_for("sdxl/image", None, &[], false);
+        assert_eq!(max_tokens_for(sdxl, false), sdxl.max_tokens);
+        assert_eq!(max_tokens_for(sdxl, true), sdxl.max_tokens + 128);
+    }
+
+    #[test]
+    fn build_messages_splits_positive_and_negative_when_supported() {
+        let req = RewriteRequest {
+            tool: "sdxl/image".into(),
+            model: Some("purplesmartai/pony-diffusion-v6-xl".into()),
+            model_tags: vec!["dialect-pony".into()],
+            field: "instructions".into(),
+            prompt: "<hero> in a neon alley, no rain, avoid blurry background".into(),
+            mentions: vec![],
+            mode: RewriteMode::Auto,
+            aspect_ratio: Some("3:4".into()),
+            supports_negative: true,
+        };
+        let (system, _user, profile) = build_messages(&req);
+        assert_eq!(profile.id, "dialect-pony");
+        assert!(system.contains("POSITIVE:"));
+        assert!(system.contains("NEGATIVE:"));
+        assert!(system.contains("score_4, score_3"));
+        assert!(system.contains("strictly inside the `POSITIVE:` section"));
+
+        let no_neg = RewriteRequest {
+            tool: "flux-2/image".into(),
+            model: None,
+            model_tags: vec![],
+            supports_negative: false,
+            ..req
+        };
+        let (sys_no_neg, _, _) = build_messages(&no_neg);
+        assert!(sys_no_neg.contains("NO separate negative prompt"));
+        assert!(!sys_no_neg.contains("OUTPUT FORMAT (POSITIVE + NEGATIVE SPLIT)"));
+    }
+
+    #[test]
+    fn clean_prompt_output_strips_think_fences_quotes_and_markdown_headers() {
+        assert_eq!(
+            clean_prompt_output("<think>reasoning</think>\n**Prompt:** A red fox in snow."),
+            "A red fox in snow."
+        );
+        assert_eq!(
+            clean_prompt_output("**Positive Prompt:**\nA sunlit harbor at dawn."),
+            "A sunlit harbor at dawn."
+        );
+        assert_eq!(
+            clean_prompt_output("**Rewritten Prompt**: \"A calm coastal village\""),
+            "A calm coastal village"
+        );
+        assert_eq!(
+            clean_prompt_output("### Prompt\n```text\nPrompt: Golden hour cliffs\n```"),
+            "Golden hour cliffs"
+        );
+        assert_eq!(
+            clean_prompt_output("Positive: score_9, 1girl, night sky"),
+            "score_9, 1girl, night sky"
+        );
+        // Normal prose starting with "Positive" or containing multiple quoted signs stays intact.
+        assert_eq!(
+            clean_prompt_output("Positive energy radiates across the stage."),
+            "Positive energy radiates across the stage."
+        );
+        assert_eq!(
+            clean_prompt_output("\"OPEN\" on the left neon sign and \"CAFE\" on the right"),
+            "\"OPEN\" on the left neon sign and \"CAFE\" on the right"
+        );
+    }
+
+    #[test]
+    fn parse_split_output_handles_strict_and_resilient_headers_and_checks_positive_mentions() {
+        let strict = "POSITIVE:\nscore_9, <hero>, neon alley, sharp focus\nNEGATIVE:\nscore_4, blurry, rain, watermark";
+        let (pos, neg) = parse_split_output(strict, true);
+        assert_eq!(pos, "score_9, <hero>, neon alley, sharp focus");
+        assert_eq!(neg.as_deref(), Some("score_4, blurry, rain, watermark"));
+        assert!(verify_preserved_mentions("<hero> in alley, no rain", &pos).is_empty());
+
+        let resilient = "<think>ok</think>\n```markdown\n**Positive Prompt:**\n<edit:hero> wearing crimson coat\n\n**Negative Prompt:** blurry, deformed hands\n```";
+        let (pos2, neg2) = parse_split_output(resilient, true);
+        assert_eq!(pos2, "<edit:hero> wearing crimson coat");
+        assert_eq!(neg2.as_deref(), Some("blurry, deformed hands"));
+
+        // Mention placed only in NEGATIVE must be flagged missing when verifying positive only.
+        let bad_split = "POSITIVE:\nA portrait in moonlight\nNEGATIVE:\n<hero>, blurry";
+        let (pos3, neg3) = parse_split_output(bad_split, true);
+        assert_eq!(pos3, "A portrait in moonlight");
+        assert_eq!(neg3.as_deref(), Some("<hero>, blurry"));
+        assert_eq!(
+            verify_preserved_mentions("<hero> in moonlight", &pos3),
+            vec!["<hero>".to_owned()]
+        );
+
+        // When supports_negative is false, never split on a negative header.
+        let (pos_single, neg_single) = parse_split_output("**Prompt:** A lone lighthouse", false);
+        assert_eq!(pos_single, "A lone lighthouse");
+        assert_eq!(neg_single, None);
+
+        // "None" negative placeholder collapses to None.
+        let (pos_none, neg_none) = parse_split_output("POSITIVE:\nA crisp mountain\nNEGATIVE:\nNone", true);
+        assert_eq!(pos_none, "A crisp mountain");
+        assert_eq!(neg_none, None);
+    }
+
+    #[test]
+    fn split_stream_parser_streams_positive_then_negative_across_arbitrary_chunk_boundaries() {
+        let samples: &[(&str, bool, &str, &str)] = &[
+            (
+                "POSITIVE:\nscore_9, <hero>, moonlit forest\nNEGATIVE:\nscore_4, blurry, watermark",
+                true,
+                "score_9, <hero>, moonlit forest",
+                "score_4, blurry, watermark",
+            ),
+            (
+                "```text\n**Positive Prompt:**\nA red fox\nNight falls\n**Negative Prompt:** blurry, lowres",
+                true,
+                "A red fox\nNight falls",
+                "blurry, lowres",
+            ),
+            (
+                "### Prompt\n**Prompt:** Golden cliffs at dawn",
+                false,
+                "Golden cliffs at dawn",
+                "",
+            ),
+            (
+                "A red fox on the ridge",
+                true,
+                "A red fox on the ridge",
+                "",
+            ),
+        ];
+
+        for &(raw, supports_neg, want_pos, want_neg) in samples {
+            // 1. Whole-chunk feed
+            let mut whole = SplitStreamParser::new(supports_neg);
+            let mut chunks = whole.push(raw);
+            chunks.extend(whole.finish());
+            let (mut got_pos, mut got_neg) = (String::new(), String::new());
+            for chunk in chunks {
+                match chunk {
+                    StreamChunk::Positive(s) => got_pos.push_str(&s),
+                    StreamChunk::Negative(s) => got_neg.push_str(&s),
+                }
+            }
+            assert_eq!(got_pos, want_pos, "whole pos mismatch for {raw:?}");
+            assert_eq!(got_neg, want_neg, "whole neg mismatch for {raw:?}");
+
+            // 2. Single-character streaming feed (adversarial token boundaries)
+            let mut single = SplitStreamParser::new(supports_neg);
+            let (mut got_pos_c, mut got_neg_c) = (String::new(), String::new());
+            for ch in raw.chars() {
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf);
+                for chunk in single.push(s) {
+                    match chunk {
+                        StreamChunk::Positive(p) => got_pos_c.push_str(&p),
+                        StreamChunk::Negative(n) => got_neg_c.push_str(&n),
+                    }
+                }
+            }
+            for chunk in single.finish() {
+                match chunk {
+                    StreamChunk::Positive(p) => got_pos_c.push_str(&p),
+                    StreamChunk::Negative(n) => got_neg_c.push_str(&n),
+                }
+            }
+            assert_eq!(got_pos_c, want_pos, "char-by-char pos mismatch for {raw:?}");
+            assert_eq!(got_neg_c, want_neg, "char-by-char neg mismatch for {raw:?}");
+        }
     }
 }

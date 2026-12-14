@@ -2,7 +2,7 @@
 //! the tool's id with every default filled from its package's declarations, `approved` a take number, its takes, and the rev it was
 //! read at. Calcifer stores the box as the page writes it; this only regroups it. `GET /v1/projects/{id}/nodes` reads nodes.
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::Path as FsPath,
     sync::Arc,
 };
@@ -24,14 +24,14 @@ use serde_json::{Map, Value, json};
 
 use super::{
     folder::{self, Folder, Lock},
-    format::{self, ASSET_TYPE, NODE_KIND, SELECTED_VERSION, STARRED, TEXT},
+    format::{self, ASSET_TYPE, ENHANCED, EnhancedPrompt, NODE_KIND, SELECTED_VERSION, STARRED, TEXT},
     graph::name_key,
     written::{Boxed, Written},
 };
 use crate::api::{Api, Refusal};
 
 /// What a box holds that is no field of its tool: the node's own keys say these.
-const OWN: [&str; 8] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, STARRED];
+const OWN: [&str; 9] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, STARRED, ENHANCED];
 
 /// A box as its node says it.
 #[derive(Clone, Debug)]
@@ -47,6 +47,8 @@ pub(super) struct View {
     pub tool: Option<String>,
     pub description: String,
     pub text: Option<String>,
+    /// Per-model enhanced prompts (`enhanced[model_key] -> { prompt, negative_prompt }`).
+    pub enhanced: BTreeMap<String, EnhancedPrompt>,
     /// Its tool's fields, `models` and `lora` as the box holds them, an Edit's `tracks` as the wire's `timeline`.
     pub fields: Map<String, Value>,
     pub approved: Option<u32>,
@@ -86,6 +88,7 @@ pub(super) fn view(boxed: &Boxed, lock: &Lock, folder: &Folder) -> View {
         text: (media == TEXT && tool.is_none()).then(|| text(TEXT).unwrap_or_default()),
         tool,
         description: text("description").map(|words| words.trim().to_owned()).unwrap_or_default(),
+        enhanced: format::enhanced_map(held.get(ENHANCED)).unwrap_or_default(),
         fields,
         approved,
     }
@@ -238,6 +241,9 @@ fn node(view: &View, card: Option<&api::calcifer::project::Card>, tool: Option<&
     }
     if let Some(id) = &view.tool {
         node.insert(id.clone(), Value::Object(block(&view.fields, tool)));
+    }
+    if !view.enhanced.is_empty() {
+        node.insert(ENHANCED.to_owned(), format::enhanced_to_value(&view.enhanced));
     }
     let mut older = 0;
     if view.kind != TEXT {
@@ -567,5 +573,59 @@ mod tests {
         assert_ne!(cropped["origin"], "imported");
         assert_eq!(cropped["origin"], "unknown");
         assert!(cropped.get("seams").is_none());
+    }
+
+    #[test]
+    fn node_emits_enhanced_at_top_level_when_non_empty_and_omits_when_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::at(dir.path());
+        let lock = Lock::default();
+
+        let with_enh = Boxed {
+            id: "s1".into(),
+            name: "shot".into(),
+            fields: vec![
+                ("node_kind".into(), json!("image")),
+                ("tool".into(), json!("sdxl/image")),
+                ("instructions".into(), json!("a fox in snow")),
+                (
+                    "enhanced".into(),
+                    json!({
+                        "sdxl/image@purplesmartai/pony-diffusion-v6-xl": {
+                            "prompt": "score_9, fox, winter forest",
+                            "negative_prompt": "score_4, blurry"
+                        }
+                    }),
+                ),
+            ],
+            at: None,
+        };
+        let v_enh = view(&with_enh, &lock, &folder);
+        assert!(!v_enh.fields.contains_key(ENHANCED));
+        let (rendered, _) = node(&v_enh, None, None, &[], Shown::Some, "deadbeef", false);
+        assert_eq!(
+            rendered["enhanced"]["sdxl/image@purplesmartai/pony-diffusion-v6-xl"]["prompt"],
+            json!("score_9, fox, winter forest")
+        );
+        assert_eq!(
+            rendered["enhanced"]["sdxl/image@purplesmartai/pony-diffusion-v6-xl"]["negative_prompt"],
+            json!("score_4, blurry")
+        );
+        assert!(rendered["sdxl/image"].get("enhanced").is_none());
+
+        let without_enh = Boxed {
+            id: "s2".into(),
+            name: "plain".into(),
+            fields: vec![
+                ("node_kind".into(), json!("image")),
+                ("tool".into(), json!("sdxl/image")),
+                ("instructions".into(), json!("a fox in snow")),
+                ("enhanced".into(), json!({ "sdxl/image": { "prompt": "   " } })),
+            ],
+            at: None,
+        };
+        let v_plain = view(&without_enh, &lock, &folder);
+        let (rendered_plain, _) = node(&v_plain, None, None, &[], Shown::Some, "deadbeef", false);
+        assert!(rendered_plain.get("enhanced").is_none());
     }
 }
