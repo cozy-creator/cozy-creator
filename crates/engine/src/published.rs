@@ -2434,6 +2434,7 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
                             }
                         }
                     }
+                    push_promoted_source_path(&mut promoted[idx], &orig_path);
                     continue;
                 }
                 if call_needs.is_none() {
@@ -2441,6 +2442,7 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
                         promoted_unconditional.get(&(raw_param.clone(), default_str.clone()))
                     {
                         merge_slot_components(&mut promoted[idx], &slot);
+                        push_promoted_source_path(&mut promoted[idx], &orig_path);
                         let merged_key = slot_components_key(&promoted[idx]);
                         promoted_by_exact.insert((raw_param, default_str, merged_key), idx);
                         continue;
@@ -2524,6 +2526,49 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
     }
 
     normalized
+}
+
+fn push_promoted_source_path(slot: &mut Value, orig_path: &str) {
+    if orig_path.is_empty() {
+        return;
+    }
+    let Some(obj) = slot.as_object_mut() else {
+        return;
+    };
+    let mut paths: Vec<Value> = match obj.get("source_paths").and_then(Value::as_array) {
+        Some(existing) => existing.clone(),
+        None => obj
+            .get("source_path")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .map(|p| vec![Value::String(p.to_owned())])
+            .unwrap_or_default(),
+    };
+    if !paths.iter().any(|v| v.as_str() == Some(orig_path)) {
+        paths.push(Value::String(orig_path.to_owned()));
+    }
+    obj.insert("source_paths".into(), Value::Array(paths));
+}
+
+/// All child slot paths represented by a promoted native parent slot (its primary
+/// `source_path` plus any deduplicated sibling `source_paths`).
+pub(crate) fn slot_source_paths(slot: &Value) -> Vec<&str> {
+    let mut out = Vec::new();
+    if let Some(primary) = slot.get("source_path").and_then(Value::as_str) {
+        if !primary.is_empty() {
+            out.push(primary);
+        }
+    }
+    if let Some(extra) = slot.get("source_paths").and_then(Value::as_array) {
+        for item in extra {
+            if let Some(path) = item.as_str() {
+                if !path.is_empty() && !out.contains(&path) {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A hold a generation keeps while a run may read it (`catalog`).
@@ -3047,17 +3092,14 @@ pub(crate) fn default_choice(slot: &Value, path: &str) -> Option<stored::ModelCh
     Some(stored::ModelChoice { parameter: path.into(), model, release: release.into(), lane, ..Default::default() })
 }
 
-/// Match a run's `ModelChoice` for `slot`, preferring exact `path` / `parameter` / `source_path`
-/// matches and falling back to `canonical_path` / `canonical_param` only on disambiguated promoted
-/// sibling slots sharing the same `(raw_param, default)` checkpoint.
-fn find_slot_choice<'a>(
+fn find_slot_choice_for<'a>(
     slot: &Value,
+    source_path: Option<&str>,
     choices: &'a [stored::ModelChoice],
     mut predicate: impl FnMut(&stored::ModelChoice) -> bool,
 ) -> Option<&'a stored::ModelChoice> {
     let path = slot["path"].as_str().unwrap_or_default();
     let parameter = path.rsplit('.').next().unwrap_or_default();
-    let source_path = slot.get("source_path").and_then(Value::as_str);
     if let Some(specific) = choices.iter().find(|c| {
         (c.parameter == path
             || c.parameter == parameter
@@ -3078,12 +3120,42 @@ fn find_slot_choice<'a>(
     None
 }
 
+/// Match a run's `ModelChoice` for `slot`, preferring exact `path` / `parameter` / `source_path`
+/// matches and falling back to `canonical_path` / `canonical_param` only on disambiguated promoted
+/// sibling slots sharing the same `(raw_param, default)` checkpoint.
+fn find_slot_choice<'a>(
+    slot: &Value,
+    choices: &'a [stored::ModelChoice],
+    predicate: impl FnMut(&stored::ModelChoice) -> bool,
+) -> Option<&'a stored::ModelChoice> {
+    find_slot_choice_for(slot, slot.get("source_path").and_then(Value::as_str), choices, predicate)
+}
+
+pub(crate) fn model_override(choice: &stored::ModelChoice) -> bool {
+    !choice.model.is_empty() || choice.manifest.is_some() || !choice.source.is_empty()
+}
+
+/// Explicit overrides for a native parent slot projected back onto `target_source_path`.
+/// As in `grants`, model and adapter overrides resolve separately, including canonical aliases.
+/// An unselected slot keeps its child default.
+pub(crate) fn promoted_choice(
+    slot: &Value,
+    target_source_path: &str,
+    choices: &[stored::ModelChoice],
+) -> Option<stored::ModelChoice> {
+    let model = find_slot_choice_for(slot, Some(target_source_path), choices, model_override);
+    let adapters = find_slot_choice_for(slot, Some(target_source_path), choices, |c| !c.adapters.is_empty());
+    let mut choice = model.or(adapters)?.clone();
+    if let Some(with) = adapters {
+        choice.adapters.clone_from(&with.adapters);
+    }
+    Some(choice)
+}
+
 /// The model a run's `slot` takes: the run's choice for it, else its declared default.
 fn slot_choice(slot: &Value, choices: &[stored::ModelChoice]) -> Option<stored::ModelChoice> {
     let path = slot["path"].as_str().unwrap_or_default();
-    let asked = find_slot_choice(slot, choices, |c| {
-        !c.model.is_empty() || c.manifest.is_some() || !c.source.is_empty()
-    });
+    let asked = find_slot_choice(slot, choices, model_override);
     asked.cloned().or_else(|| default_choice(slot, path))
 }
 
