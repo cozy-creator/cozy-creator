@@ -7,8 +7,8 @@ import { useConnection } from "../app/Connection"
 import { useTo } from "../app/project"
 import { useNow } from "../panels/common"
 import { anchorOf, boxWaitWords, useInstalling, useWaitsOn } from "../panels/machines/activity"
-import { ordinal } from "../panels/format"
-import { attemptWords, bytesKind, phaseOf, rateWords, settled, size, stageParts, waitFor, waitReason, waitWords } from "../panels/runs/words"
+import { ordinal, percentOf } from "../panels/format"
+import { attemptWords, byteProgress, bytesKind, phaseOf, rateWords, settled, size, stageParts, waitFor, waitReason, waitWords } from "../panels/runs/words"
 import { useSignal } from "../ui/signal"
 import type { ElementView } from "./CanvasStore"
 import { useCanvasStore, useElement } from "./context"
@@ -51,7 +51,7 @@ export function short(s: number): string {
 const sentence = (said: string) => said.charAt(0).toUpperCase() + said.slice(1)
 
 /** Bytes moving: `2.1GB of 7GB · 100MB/s`. */
-const moving = (done: number, total: number, rate?: number | null) => `${size(done)}${total ? ` of ${size(total)}` : ""}${rate ? ` · ${rateWords(rate)}` : ""}`
+const moving = (done: number, total: number, rate?: number | null) => `${total ? byteProgress(done, total) : size(done)}${rate ? ` · ${rateWords(rate)}` : ""}`
 
 /** The whole job's time left, Calcifer's: once it ended, its result coming here. */
 const leftOf = (run: Run) => (run.status === "completed" ? run.arriving?.eta_s : run.progress?.eta_s) ?? undefined
@@ -366,7 +366,7 @@ export function RunMeter({ view, number }: { view: ElementView; number?: number 
     )
   }
   return (
-    <span className="tile-meter" role="progressbar" aria-label="Overall progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(whole * 100)}>
+    <span className="tile-meter" role="progressbar" aria-label="Overall progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percentOf(whole)}>
       <i style={{ transform: `scaleX(${whole})` }} />
     </span>
   )

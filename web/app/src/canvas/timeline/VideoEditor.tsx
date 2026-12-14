@@ -3,6 +3,7 @@ import { useConnection } from "../../app/Connection"
 import type { ClipNow } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
 import { say } from "../../ui/notes"
+import { percentOf } from "../../panels/format"
 import { useSignal } from "../../ui/signal"
 import type { DropTarget } from "../CanvasStore"
 import { LET_GO, type LetGo } from "../carry"
@@ -624,8 +625,8 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
         <div className="tl-player" style={{ aspectRatio: aspect }} tabIndex={-1} onKeyDown={key}>
           <Monitor preview={preview} layout={layout} empty={!clips.length} />
           {asset?.rendering != null && (
-            <div className="tl-joining" role="progressbar" aria-label="Putting the video together" aria-valuenow={Math.round(asset.rendering * 100)}>
-              <i style={{ transform: `translateX(${Math.round(asset.rendering * 100) - 100}%)` }} />
+            <div className="tl-joining" role="progressbar" aria-label="Putting the video together" aria-valuenow={percentOf(asset.rendering)}>
+              <i style={{ transform: `translateX(${percentOf(asset.rendering) - 100}%)` }} />
             </div>
           )}
         </div>

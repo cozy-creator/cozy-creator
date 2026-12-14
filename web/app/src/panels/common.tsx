@@ -5,6 +5,7 @@ import { ApiError } from "../api/client"
 import { statusQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
 import { ACCORDION_TRANSITION } from "../ui/motion"
+import { percentOf } from "./format"
 
 /** A refusal as Calcifer said it: its message and its remedy. Never `next`: the page shows no commands to paste (Paul, 11-16). */
 /** With `plain`, only what went wrong. */
@@ -54,9 +55,10 @@ export function Bar({ fraction }: { fraction?: number | null }) {
       </div>
     )
   }
+  const percent = percentOf(fraction)
   return (
-    <div className="bar" role="progressbar" aria-valuenow={Math.round(fraction * 100)} aria-valuemin={0} aria-valuemax={100}>
-      <i style={{ transform: `translateX(${Math.min(100, Math.max(0, fraction * 100)) - 100}%)` }} />
+    <div className="bar" role="progressbar" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
+      <i style={{ transform: `translateX(${percent - 100}%)` }} />
     </div>
   )
 }

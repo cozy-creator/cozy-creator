@@ -393,7 +393,7 @@ pub(crate) fn operation_line(operation: &Operation) -> (String, String) {
     cells.extend(Some(what).filter(|what| !what.is_empty()));
     cells.extend(Some(operation.stage.clone()).filter(|stage| !stage.is_empty()));
     if operation.bytes_total > 0 {
-        cells.push(format!("{} of {}", output::bytes(operation.bytes_done), output::bytes(operation.bytes_total)));
+        cells.push(output::byte_progress(operation.bytes_done, operation.bytes_total, " of "));
     }
     if let Some(rate) = operation.bytes_per_s {
         cells.push(format!("{}/s", output::bytes(rate as u64)));

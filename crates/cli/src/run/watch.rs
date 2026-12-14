@@ -271,7 +271,7 @@ fn gpu_rows(measured: &Measured) -> Vec<Vec<String>> {
     let row = |k: &report::Kernel| {
         let state = match (k.served, k.progress) {
             (true, _) => "served".to_owned(),
-            (false, Some(p)) => format!("{} ({:.0}%)", k.state, p * 100.0),
+            (false, Some(p)) => format!("{} ({}%)", k.state, output::percent(p)),
             (false, None) => k.state.clone(),
         };
         let compile = if k.compile_ms > 0.0 { duration(k.compile_ms) } else { "-".into() };

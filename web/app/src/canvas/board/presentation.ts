@@ -4,6 +4,7 @@ import type { Box } from "../graph"
 import { fieldsOf } from "../controls"
 import { ratioWords } from "../ratios"
 import { faceOf as runFace, faceSettles, short, type Face } from "../RunFace"
+import { percentOf } from "../../panels/format"
 import { settled } from "../../panels/runs/words"
 import { orbitOf } from "../Orbit"
 import { type NodeState, viewState } from "../StateDot"
@@ -197,7 +198,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
       fraction: active && since !== undefined && left != null && left > 0 ? Math.min(0.99, since / (since + left)) : undefined,
     }
   } else if (asset?.rendering != null) {
-    progress = { phase: "local", machine: "", state: `Rendering ${Math.round(asset.rendering * 100)}%`, time: "", fraction: asset.rendering, cancel: false }
+    progress = { phase: "local", machine: "", state: `Rendering ${percentOf(asset.rendering)}%`, time: "", fraction: asset.rendering, cancel: false }
   }
   const pickup = asset?.prefixes?.find((version) => version.number === shown?.number)?.pickup
   const continued = pickup && store.mentionOf(pickup.take.replace(/^<|>$/g, ""), name)

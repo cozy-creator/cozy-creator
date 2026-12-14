@@ -1,5 +1,5 @@
 import type { Progress, Retry, Run, Stalled } from "../../api/calcifer"
-import { ordinal, shown, span, usd } from "../format"
+import { ordinal, percentOf, shown, span, usd } from "../format"
 import stages from "./stages.json"
 
 export const settled = (run: Run) => run.status === "completed" || run.status === "failed" || run.status === "canceled"
@@ -149,14 +149,22 @@ export function size(n: number): string {
   return `${unit === 0 ? value : value < 10 ? value.toFixed(1) : value.toFixed(0)}${units[unit]}`
 }
 
+/** Bytes moved of their total: `2.1GB of 7.0GB`, or `6.5GB of 6.5GB (983KB left)` when bytes still remain inside the rounded total. */
+export function byteProgress(done: number, total: number): string {
+  const doneText = size(done)
+  const totalText = size(total)
+  if (done < total && doneText === totalText) return `${doneText} of ${totalText} (${size(total - done)} left)`
+  return `${doneText} of ${totalText}`
+}
+
 /** How far a stage is, by what it counts (cl-1084): `step 7 of 8`, `frame 173 of 350`, a decode's `65 tokens` (a cap is no total),
  *  `2.1GB of 7GB`, `173 of 350` for a count of anything else (`stages.json`'s items), a share. */
 export function countWords(progress: Progress): string {
   const counts = countsOf(progress)
   if (counts === "token") return progress.completed > 0 ? `${progress.completed} token${progress.completed === 1 ? "" : "s"}` : ""
-  if (progress.bytes_total) return `${size(progress.bytes_done)} of ${size(progress.bytes_total)}`
+  if (progress.bytes_total) return byteProgress(progress.bytes_done, progress.bytes_total)
   if (progress.total) return `${counts === "step" ? "step " : counts === "frame" ? "frame " : ""}${progress.completed} of ${progress.total}`
-  if (progress.stage_fraction != null) return `${Math.round(progress.stage_fraction * 100)}%`
+  if (progress.stage_fraction != null) return `${percentOf(progress.stage_fraction)}%`
   return ""
 }
 

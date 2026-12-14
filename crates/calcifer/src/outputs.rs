@@ -689,7 +689,11 @@ impl Calcifer {
             bytes_done: done,
             bytes_total: total,
             bytes_per_s: rate,
-            done_fraction: Some(done as f64 / total as f64),
+            done_fraction: Some(if done < total {
+                (done as f64 / total as f64).min(0.99)
+            } else {
+                1.0
+            }),
             eta_s,
             at_ms: crate::store::now_ms(),
             ..Default::default()

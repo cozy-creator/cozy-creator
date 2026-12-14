@@ -746,6 +746,11 @@ export class Client {
     return this.write("POST", `${run(address)}/cancel`, {}, undefined, { once })
   }
 
+  /** Cancels a Calcifer maintenance job (or named run) by its run id or name (`POST /v1/runs/{id}/cancel`). */
+  cancelJob(id: string, once?: AbortSignal): Promise<Run> {
+    return this.write("POST", `${namedRun(id)}/cancel`, {}, undefined, { once })
+  }
+
   /** A run's log and events after a place in them, opened once: its reader resumes it. */
   runEvents(address: ProjectRun, after: number, signal: AbortSignal): Promise<Response> {
     return this.opened(`${run(address)}/events${after ? `?starting_after=${after}` : ""}`, signal)

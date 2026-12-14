@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query"
 import type { Machine, Operation, Run } from "../api/calcifer"
 import { machinesQuery, runQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
+import { incompleteFraction, percentOf } from "../panels/format"
 import { boxWaitWords, useWaitsOn, waits } from "../panels/machines/activity"
 import { called } from "../panels/machines/words"
 import { bytesKind, countsOf, phaseOf } from "../panels/runs/words"
@@ -14,7 +15,7 @@ import "./Takes.css"
  *  with its own share, never one number for both. Waiting, it has none. */
 export type TakePhase = { phase: string; share?: number }
 
-const share = (done: number, total: number) => (total > 0 ? Math.min(1, Math.max(0, done / total)) : undefined)
+const share = incompleteFraction
 
 export function takeNow(run: Run | undefined, on: Operation | undefined, machine: Machine | undefined): TakePhase {
   if (!run) return { phase: "Queued" }
@@ -66,7 +67,7 @@ export function TakeProgress({ view, run }: { view: ElementView; run?: number })
       {/* Its state, as its words say it (cl-945): grey while it waits, its machine's line too; blue once it's under way. */}
       <span className={`state-dot ${queued ? "queued" : "running"}`} role="img" aria-label={queued ? now.phase : "Rendering"} />
       <span className="take-now">
-        {now.share !== undefined && <b className="take-said">{Math.floor(now.share * 100)}%</b>}
+        {now.share !== undefined && <b className="take-said">{percentOf(now.share)}%</b>}
         <span className="take-phase">{now.phase}</span>
       </span>
       {where && (

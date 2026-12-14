@@ -2,8 +2,8 @@ import { useQuery } from "@tanstack/react-query"
 import { machinesQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import type { ClientRun, Machine, Operation, Run } from "../../api/calcifer"
-import { leftWords, shown, span } from "../format"
-import { rateWords, size, stageLine, target } from "../runs/words"
+import { incompleteFraction, leftWords, shown, span } from "../format"
+import { byteProgress, rateWords, runName as runLabel, settled, size, stageLine, target } from "../runs/words"
 import { holdWords } from "./words"
 
 /** One thing a machine is doing: a package installing, weights arriving, a run, a run of another project or of the open one while it's
@@ -162,21 +162,81 @@ export function clientWords(other: ClientRun, now: number): string {
 }
 
 /** How far its steps are, for a bar; none before it says. */
-export const clientFraction = (other: ClientRun) => (other.running && other.steps ? Math.min(1, other.step / other.steps) : undefined)
+export const clientFraction = (other: ClientRun) => (other.running && other.steps ? incompleteFraction(other.step, other.steps) : undefined)
 
 /** What a run's row is called: its box, where the open project has it, else what it runs. */
 export const runName = (run: Run, boxes: Map<number, string>) => (run.project_id ? boxes.get(run.number) : undefined) ?? target(run)
 
-/** How far a download is, as the run face says it (cl-1074): `6.6GB / 9.4GB · 29MB/s · 3 min left · 8.8GB already here`. */
+/** One unsettled run that this client can cancel via Calcifer's run cancel API. */
+export type CancelTarget =
+  | { key: string; project: string; run: string | number; label: string }
+  | { key: string; project: null; run: string; label: string }
+
+/** Cancel target for a single unsettled run row; `null` once settled or lacking an address. */
+export function runCancelTarget(run: Run): CancelTarget | null {
+  if (settled(run)) return null
+  const label = run.project_id ? `run ${runLabel(run)}` : target(run)
+  if (run.project_id) {
+    return { key: run.id || `${run.project_id}:${run.number}`, project: run.project_id, run: run.id || run.number, label }
+  }
+  if (!run.id) return null
+  return { key: run.id, project: null, run: run.id, label }
+}
+
+/** Unsettled runs owned by `operation` that this client can cancel via Calcifer's run cancel API. */
+export function operationCancelTargets(operation: Operation, doing: Doing[]): CancelTarget[] {
+  if (!operation.runs.length) return []
+  const targets: CancelTarget[] = []
+  const seen = new Set<string>()
+  const opProject = operation.project ?? null
+  for (const item of doing) {
+    if (item.kind !== "run") continue
+    const { run } = item
+    if ((run.project_id ?? null) !== opProject) continue
+    if (!operation.runs.includes(run.number)) continue
+    const cancel = runCancelTarget(run)
+    if (!cancel || seen.has(cancel.key)) continue
+    seen.add(cancel.key)
+    targets.push(cancel)
+  }
+  if (opProject) {
+    for (let i = 0; i < operation.runs.length; i++) {
+      const number = operation.runs[i]
+      const matched = doing.some(
+        (item) => item.kind === "run" && item.run.project_id === opProject && item.run.number === number,
+      )
+      if (matched) continue
+      const key = `${opProject}:${number}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      const name = operation.names[i] || String(number)
+      targets.push({ key, project: opProject, run: number, label: `run ${name}` })
+    }
+  }
+  return targets
+}
+
+/** Whether `cancelTarget` is already canceling, either optimistically or as confirmed on its run row. */
+export function isTargetCanceling(cancelTarget: CancelTarget, doing: Doing[], cancelingKeys: ReadonlySet<string>): boolean {
+  if (cancelingKeys.has(cancelTarget.key)) return true
+  for (const item of doing) {
+    if (item.kind !== "run") continue
+    const candidate = runCancelTarget(item.run)
+    if (candidate && candidate.key === cancelTarget.key) return Boolean(item.run.cancel_requested)
+  }
+  return false
+}
+
+/** How far a download is, as the run face says it (cl-1074): `6.6GB of 9.4GB · 29MB/s · 3 min left · 8.8GB already here`. */
 export function fetchedWords(operation: Operation): string {
-  const parts = [operation.bytes_total ? `${size(operation.bytes_done)} of ${size(operation.bytes_total)}` : size(operation.bytes_done)]
+  const parts = [operation.bytes_total ? byteProgress(operation.bytes_done, operation.bytes_total) : size(operation.bytes_done)]
   if (operation.bytes_per_s) parts.push(rateWords(operation.bytes_per_s))
   if (operation.eta_s != null) parts.push(leftWords(operation.eta_s))
   if (operation.bytes_here) parts.push(`${size(operation.bytes_here)} already on this machine`)
   return parts.join(" · ")
 }
 
-export const fractionOf = (operation: Operation) => (operation.bytes_total ? operation.bytes_done / operation.bytes_total : undefined)
+export const fractionOf = (operation: Operation) => incompleteFraction(operation.bytes_done, operation.bytes_total)
 
 /** What `run` waits on, kept by the machines' stream: a box says it while it waits. */
 export function useWaitsOn(run: Run | undefined): Operation | undefined {

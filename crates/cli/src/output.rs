@@ -436,6 +436,30 @@ fn plain(value: &serde_json::Value) -> String {
 
 pub(crate) use crate::util::bytes;
 
+/// Whole percentage in `0..=100`, capped at 99 whenever `fraction < 1.0` so incomplete progress
+/// never rounds up to 100%.
+pub(crate) fn percent(fraction: f64) -> u64 {
+    if !fraction.is_finite() || fraction <= 0.0 {
+        0
+    } else if fraction >= 1.0 {
+        100
+    } else {
+        (fraction * 100.0).floor().min(99.0) as u64
+    }
+}
+
+/// Formats `done` bytes against `total`, appending remaining bytes whenever `done < total` rounds
+/// to the same display string (e.g. `6.5GB of 6.5GB (983KB left)`).
+pub(crate) fn byte_progress(done: u64, total: u64, sep: &str) -> String {
+    let done_text = bytes(done);
+    let total_text = bytes(total);
+    if done < total && done_text == total_text {
+        format!("{done_text}{sep}{total_text} ({} left)", bytes(total - done))
+    } else {
+        format!("{done_text}{sep}{total_text}")
+    }
+}
+
 /// How long ago a Unix-milliseconds instant was, in its two largest units: `42s`, `3m12s`,
 /// `5h3m`, `2d4h`.
 pub(crate) fn age(at_ms: i64) -> String {

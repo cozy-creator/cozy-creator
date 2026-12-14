@@ -925,7 +925,14 @@ impl View {
                 bar.set_message(shown(&text));
                 if let Some(fraction) = fraction {
                     bar.set_length(1000);
-                    bar.set_position((fraction.clamp(0.0, 1.0) * 1000.0) as u64);
+                    let pos = if !fraction.is_finite() || fraction <= 0.0 {
+                        0
+                    } else if fraction >= 1.0 {
+                        1000
+                    } else {
+                        (fraction * 1000.0).floor().min(990.0) as u64
+                    };
+                    bar.set_position(pos);
                 }
             }
             None => {
@@ -979,12 +986,13 @@ pub(crate) fn said(progress: &Progress) -> String {
     }
     let (done, total) = (progress.bytes_done, progress.bytes_total);
     if let Some(f) = progress.stage_fraction.filter(|_| progress.total == 0 && total == 0) {
-        let _ = write!(text, " {:.0}%", f.clamp(0.0, 1.0) * 100.0);
+        let _ = write!(text, " {}%", output::percent(f));
     }
     if done > 0 || total > 0 {
-        let _ = write!(text, " {}", output::bytes(done));
         if total > 0 {
-            let _ = write!(text, "/{}", output::bytes(total));
+            let _ = write!(text, " {}", output::byte_progress(done, total, "/"));
+        } else {
+            let _ = write!(text, " {}", output::bytes(done));
         }
     }
     let (last, steady) = (progress.step_ms, progress.step_steady_ms);
