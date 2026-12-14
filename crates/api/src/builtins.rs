@@ -119,6 +119,21 @@ pub const BUILTINS: &[BuiltinPackage] = &[
         interface_json: include_str!("../builtins/birefnet.json"),
     },
     BuiltinPackage {
+        package: "_/face-identity",
+        aliases: &[
+            "_/face-detailer",
+            "_/face-swap",
+            "_/refine-faces",
+            "_/swap-face",
+        ],
+        release: "0.1.0",
+        application: "face_identity:app",
+        summary: "Multi-face detailer refinement and identity lock for images",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("face-identity"),
+        interface_json: include_str!("../builtins/face-identity.json"),
+    },
+    BuiltinPackage {
         package: "_/fibo-2",
         aliases: &[],
         release: "0.12.2",
@@ -427,7 +442,7 @@ mod tests {
 
     #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 25);
+        assert_eq!(BUILTINS.len(), 26);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -819,6 +834,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn face_identity_builtin_exposes_refine_faces_and_swap_face_tools() {
+        let builtin = find("face-identity").expect("face-identity builtin");
+        assert_eq!(builtin.package, "_/face-identity");
+        assert_eq!(builtin.application, "face_identity:app");
+        assert_eq!(builtin.runtime, BuiltinRuntime::Strassen);
+        assert_eq!(builtin.model_family, Some("face-identity"));
+        for alias in ["face-detailer", "face-swap", "refine-faces", "swap-face"] {
+            assert_eq!(
+                find(alias).map(|b| b.package),
+                Some("_/face-identity"),
+                "alias {alias} must resolve to _/face-identity"
+            );
+        }
+        assert_eq!(
+            find_by_application("face_identity:app").map(|b| b.package),
+            Some("_/face-identity")
+        );
+
+        let refine = tool_of("face-identity/refine_faces").expect("refine_faces tool");
+        assert_eq!(refine.id, "face-identity/refine_faces");
+        assert_eq!(refine.label, "Refine faces");
+        assert!(refine.fields.iter().any(|f| f.field == "image"));
+        assert!(refine.fields.iter().any(|f| f.field == "references"));
+        assert!(refine.fields.iter().any(|f| f.field == "strength"));
+
+        let swap = tool_of("face-identity/swap_face").expect("swap_face tool");
+        assert_eq!(swap.id, "face-identity/swap_face");
+        assert_eq!(swap.label, "Swap face");
+        assert!(swap.fields.iter().any(|f| f.field == "image"));
+        assert!(swap.fields.iter().any(|f| f.field == "references"));
+        assert!(swap.fields.iter().any(|f| f.field == "strength"));
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(builtin.interface_json).expect("valid face-identity.json");
+        let entrypoints = parsed["entrypoints"].as_array().expect("entrypoints array");
+        assert_eq!(entrypoints.len(), 2);
+        let refine_ep = entrypoints
+            .iter()
+            .find(|e| e["name"] == "refine_faces")
+            .expect("refine_faces entrypoint");
+        assert_eq!(refine_ep["invocable"]["defaults"]["request/strength"], 0.45);
+        let swap_ep = entrypoints
+            .iter()
+            .find(|e| e["name"] == "swap_face")
+            .expect("swap_face entrypoint");
+        assert_eq!(swap_ep["invocable"]["defaults"]["request/strength"], 1.0);
     }
 
     #[test]

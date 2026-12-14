@@ -30,6 +30,13 @@ pub enum ResolvedModel {
         /// Optional leading tensor key prefix (`"model."` or `""`).
         key_prefix: String,
     },
+    FaceIdentity {
+        component_name: String,
+        yunet: Option<(face_detailer::YuNetConfig, String)>,
+        arcface: Option<(face_swap::ArcFaceConfig, String)>,
+        swapper: Option<(face_swap::AdaInSwapperConfig, String)>,
+        variant: String,
+    },
 }
 
 impl ResolvedModel {
@@ -38,6 +45,7 @@ impl ResolvedModel {
             Self::Dit(arch) => arch.family(),
             Self::UpscaleDat2 { .. } => ModelFamily::UpscaleDat2,
             Self::BiRefNet { .. } => ModelFamily::BiRefNet,
+            Self::FaceIdentity { .. } => ModelFamily::FaceIdentity,
         }
     }
 
@@ -46,6 +54,7 @@ impl ResolvedModel {
             Self::Dit(arch) => arch.variant_name(),
             Self::UpscaleDat2 { variant, .. } => variant.clone(),
             Self::BiRefNet { variant, .. } => variant.clone(),
+            Self::FaceIdentity { variant, .. } => variant.clone(),
         }
     }
 
@@ -54,13 +63,14 @@ impl ResolvedModel {
             Self::Dit(arch) => arch.component_name(),
             Self::UpscaleDat2 { component_name, .. } => component_name.as_str(),
             Self::BiRefNet { component_name, .. } => component_name.as_str(),
+            Self::FaceIdentity { component_name, .. } => component_name.as_str(),
         }
     }
 
     pub fn as_dit(&self) -> Option<&dyn DitArchitecture> {
         match self {
             Self::Dit(arch) => Some(arch.as_ref()),
-            Self::UpscaleDat2 { .. } | Self::BiRefNet { .. } => None,
+            Self::UpscaleDat2 { .. } | Self::BiRefNet { .. } | Self::FaceIdentity { .. } => None,
         }
     }
 }
@@ -344,6 +354,315 @@ pub fn infer_birefnet_config_from_component(
     Ok((cfg, key_prefix))
 }
 
+/// Structural heuristic identifying a native Strassen **YuNet** (`face-detailer`) component.
+pub fn looks_like_yunet_component(component: &Component) -> bool {
+    let has = |bare: &str| {
+        let det_prefixed = format!("{}.{bare}", face_detailer::YUNET_COMPONENT_NAME);
+        let model_prefixed = format!("model.{bare}");
+        component
+            .tensors
+            .iter()
+            .any(|t| t.key == bare || t.key == det_prefixed || t.key == model_prefixed)
+    };
+    has("backbone.model0.conv1.weight")
+        && has("neck.lateral_convs.0.conv1.weight")
+        && has("bbox_head.multi_level_kps.0.conv1.weight")
+}
+
+/// Infer [`face_detailer::YuNetConfig`] and tensor key prefix (`""`, `"face_detector."`, or
+/// `"model."`) from a `cozytensors/1` component.
+pub fn infer_yunet_config_from_component(
+    component: &Component,
+) -> Result<(face_detailer::YuNetConfig, String)> {
+    let mut shapes = BTreeMap::new();
+    for t in &component.tensors {
+        shapes.insert(
+            t.key.clone(),
+            t.shape.iter().map(|&d| d as usize).collect::<Vec<_>>(),
+        );
+    }
+    let det_key = format!(
+        "{}.backbone.model0.conv1.weight",
+        face_detailer::YUNET_COMPONENT_NAME
+    );
+    let key_prefix = if shapes.contains_key("backbone.model0.conv1.weight") {
+        String::new()
+    } else if shapes.contains_key(&det_key) {
+        format!("{}.", face_detailer::YUNET_COMPONENT_NAME)
+    } else if shapes.contains_key("model.backbone.model0.conv1.weight") {
+        "model.".to_owned()
+    } else {
+        return Err(Error::Config(
+            "face_detector component is missing backbone.model0.conv1.weight".into(),
+        ));
+    };
+    let get = |bare: &str| -> Option<&[usize]> {
+        if key_prefix.is_empty() {
+            shapes.get(bare).map(Vec::as_slice)
+        } else {
+            shapes
+                .get(&format!("{key_prefix}{bare}"))
+                .map(Vec::as_slice)
+        }
+    };
+
+    let mut cfg = if get("backbone.model1.conv2.conv1.weight")
+        .and_then(|s| s.first().copied())
+        == Some(32)
+    {
+        face_detailer::YuNetConfig::yunet_s()
+    } else {
+        face_detailer::YuNetConfig::yunet_n()
+    };
+    cfg.shared_stacked_convs = if get("bbox_head.multi_level_share_convs.0.0.conv1.weight").is_some()
+    {
+        1
+    } else {
+        0
+    };
+    cfg.validate().map_err(|e| Error::Config(e.to_string()))?;
+    Ok((cfg, key_prefix))
+}
+
+/// Structural heuristic identifying a native Strassen **ArcFace** (`face-swap`) component.
+pub fn looks_like_arcface_component(component: &Component) -> bool {
+    let has = |bare: &str| {
+        let emb_prefixed = format!("{}.{bare}", face_swap::ARCFACE_COMPONENT_NAME);
+        let model_prefixed = format!("model.{bare}");
+        component
+            .tensors
+            .iter()
+            .any(|t| t.key == bare || t.key == emb_prefixed || t.key == model_prefixed)
+    };
+    has("conv1.weight")
+        && has("layer1.0.conv1.weight")
+        && has("fc.weight")
+        && has("features.running_mean")
+}
+
+/// Infer [`face_swap::ArcFaceConfig`] and tensor key prefix (`""`, `"face_embedder."`, or
+/// `"model."`) from a `cozytensors/1` component.
+pub fn infer_arcface_config_from_component(
+    component: &Component,
+) -> Result<(face_swap::ArcFaceConfig, String)> {
+    let mut shapes = BTreeMap::new();
+    for t in &component.tensors {
+        shapes.insert(
+            t.key.clone(),
+            t.shape.iter().map(|&d| d as usize).collect::<Vec<_>>(),
+        );
+    }
+    let emb_key = format!("{}.conv1.weight", face_swap::ARCFACE_COMPONENT_NAME);
+    let key_prefix = if shapes.contains_key("conv1.weight") {
+        String::new()
+    } else if shapes.contains_key(&emb_key) {
+        format!("{}.", face_swap::ARCFACE_COMPONENT_NAME)
+    } else if shapes.contains_key("model.conv1.weight") {
+        "model.".to_owned()
+    } else {
+        return Err(Error::Config(
+            "face_embedder component is missing conv1.weight".into(),
+        ));
+    };
+    let get = |bare: &str| -> Option<&[usize]> {
+        if key_prefix.is_empty() {
+            shapes.get(bare).map(Vec::as_slice)
+        } else {
+            shapes
+                .get(&format!("{key_prefix}{bare}"))
+                .map(Vec::as_slice)
+        }
+    };
+
+    let mut cfg = face_swap::ArcFaceConfig::ir_se50();
+    if let Some(stem) = get("conv1.weight")
+        && stem.len() == 4
+    {
+        cfg.stem_channels = stem[0];
+    }
+    for stage in 0..4 {
+        let mut blocks = 0usize;
+        while get(&format!("layer{}.{blocks}.conv1.weight", stage + 1)).is_some() {
+            blocks += 1;
+        }
+        if blocks > 0 {
+            cfg.stage_blocks[stage] = blocks;
+        }
+        if let Some(s0) = get(&format!("layer{}.0.conv1.weight", stage + 1))
+            && s0.len() == 4
+        {
+            cfg.stage_channels[stage] = s0[0];
+        }
+    }
+    if let Some(se1) = get("layer1.0.se.fc1.weight")
+        && se1.len() == 4
+        && se1[0] > 0
+    {
+        cfg.use_se = true;
+        cfg.se_reduction = (cfg.stage_channels[0] / se1[0]).max(1);
+    } else {
+        cfg.use_se = false;
+    }
+    if let Some(fc) = get("fc.weight")
+        && fc.len() == 2
+        && cfg.stage_channels[3] > 0
+    {
+        cfg.embedding_dim = fc[0];
+        let area = fc[1] / cfg.stage_channels[3];
+        let side = area.isqrt();
+        if side > 0 && side * side == area {
+            cfg.input_size = side * 16;
+        }
+    }
+    if let Some(name) = component
+        .config
+        .get("model_name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        cfg.model_name = name.to_owned();
+    }
+    cfg.license_class = match component
+        .config
+        .get("license_class")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("non_commercial_research") => face_swap::WeightLicenseClass::NonCommercialResearch,
+        _ => face_swap::WeightLicenseClass::CommercialSafe,
+    };
+    cfg.validate().map_err(|e| Error::Config(e.to_string()))?;
+    Ok((cfg, key_prefix))
+}
+
+/// Structural heuristic identifying a native Strassen **AdaIN Latent Swapper** (`face-swap`)
+/// component.
+pub fn looks_like_adain_swapper_component(component: &Component) -> bool {
+    let has = |bare: &str| {
+        let swp_prefixed = format!("face_swapper.{bare}");
+        let model_prefixed = format!("model.{bare}");
+        component
+            .tensors
+            .iter()
+            .any(|t| t.key == bare || t.key == swp_prefixed || t.key == model_prefixed)
+    };
+    has("encoder.stem.weight")
+        && has("bottleneck.0.style1.weight")
+        && has("decoder.out_conv.weight")
+}
+
+/// Infer [`face_swap::AdaInSwapperConfig`] and tensor key prefix (`""`, `"face_swapper."`, or
+/// `"model."`) from a `cozytensors/1` component.
+///
+/// Fails closed on license provenance: defaults to
+/// [`face_swap::WeightLicenseClass::NonCommercialResearch`] unless the checkpoint config
+/// explicitly declares `"license_class": "commercial_safe"`.
+pub fn infer_adain_swapper_config_from_component(
+    component: &Component,
+) -> Result<(face_swap::AdaInSwapperConfig, String)> {
+    let mut shapes = BTreeMap::new();
+    for t in &component.tensors {
+        shapes.insert(
+            t.key.clone(),
+            t.shape.iter().map(|&d| d as usize).collect::<Vec<_>>(),
+        );
+    }
+    let key_prefix = if shapes.contains_key("encoder.stem.weight") {
+        String::new()
+    } else if shapes.contains_key("face_swapper.encoder.stem.weight") {
+        "face_swapper.".to_owned()
+    } else if shapes.contains_key("model.encoder.stem.weight") {
+        "model.".to_owned()
+    } else {
+        return Err(Error::Config(
+            "face_swapper component is missing encoder.stem.weight".into(),
+        ));
+    };
+    let get = |bare: &str| -> Option<&[usize]> {
+        if key_prefix.is_empty() {
+            shapes.get(bare).map(Vec::as_slice)
+        } else {
+            shapes
+                .get(&format!("{key_prefix}{bare}"))
+                .map(Vec::as_slice)
+        }
+    };
+
+    let base_channels = get("encoder.stem.weight")
+        .filter(|s| s.len() == 4)
+        .map_or(64, |s| s[0]);
+    let mut num_downsamples = 0usize;
+    let mut max_channels = base_channels;
+    while let Some(d) = get(&format!("encoder.down.{num_downsamples}.weight")) {
+        if d.len() == 4 {
+            max_channels = max_channels.max(d[0]);
+        }
+        num_downsamples += 1;
+    }
+    let mut num_adain_blocks = 0usize;
+    while get(&format!("bottleneck.{num_adain_blocks}.style1.weight")).is_some() {
+        num_adain_blocks += 1;
+    }
+    let embedding_dim = get("bottleneck.0.style1.weight")
+        .filter(|s| s.len() == 2)
+        .map_or(512, |s| s[1]);
+
+    let model_name = component
+        .config
+        .get("model_name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if !component.class.name.trim().is_empty() {
+                component.class.name.clone()
+            } else {
+                "adain-swapper".to_owned()
+            }
+        });
+    let license_class = match component
+        .config
+        .get("license_class")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("commercial_safe") => face_swap::WeightLicenseClass::CommercialSafe,
+        _ => face_swap::WeightLicenseClass::NonCommercialResearch,
+    };
+    let input_size = component
+        .config
+        .get("input_size")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or_else(|| {
+            if base_channels < 32 {
+                64
+            } else if model_name.to_ascii_lowercase().contains("128") {
+                128
+            } else {
+                256
+            }
+        });
+    let align_template = if input_size == 128 {
+        face_swap::AlignTemplate::InSwapper128
+    } else {
+        face_swap::AlignTemplate::HyperSwap256
+    };
+
+    let cfg = face_swap::AdaInSwapperConfig {
+        model_name,
+        license_class,
+        input_size,
+        align_template,
+        embedding_dim,
+        base_channels,
+        max_channels,
+        num_downsamples: num_downsamples.max(1),
+        num_adain_blocks: num_adain_blocks.max(1),
+        adain_eps: 1e-5,
+    };
+    cfg.validate().map_err(|e| Error::Config(e.to_string()))?;
+    Ok((cfg, key_prefix))
+}
+
 fn try_resolve_non_dit_component(comp: &Component) -> Result<Option<ResolvedModel>> {
     if looks_like_upscale_dat2_component(comp) {
         let (config, key_prefix) = infer_dat2_config_from_component(comp)?;
@@ -367,6 +686,42 @@ fn try_resolve_non_dit_component(comp: &Component) -> Result<Option<ResolvedMode
             config,
             variant,
             key_prefix,
+        }));
+    }
+    if looks_like_yunet_component(comp) {
+        let (config, key_prefix) = infer_yunet_config_from_component(comp)?;
+        let variant = match config.variant {
+            face_detailer::YuNetVariant::Nano => "face-identity-yunet-n".to_owned(),
+            face_detailer::YuNetVariant::Small => "face-identity-yunet-s".to_owned(),
+        };
+        return Ok(Some(ResolvedModel::FaceIdentity {
+            component_name: comp.name.clone(),
+            yunet: Some((config, key_prefix)),
+            arcface: None,
+            swapper: None,
+            variant,
+        }));
+    }
+    if looks_like_arcface_component(comp) {
+        let (config, key_prefix) = infer_arcface_config_from_component(comp)?;
+        let variant = format!("face-identity-{}", config.model_name);
+        return Ok(Some(ResolvedModel::FaceIdentity {
+            component_name: comp.name.clone(),
+            yunet: None,
+            arcface: Some((config, key_prefix)),
+            swapper: None,
+            variant,
+        }));
+    }
+    if looks_like_adain_swapper_component(comp) {
+        let (config, key_prefix) = infer_adain_swapper_config_from_component(comp)?;
+        let variant = format!("face-identity-{}", config.model_name);
+        return Ok(Some(ResolvedModel::FaceIdentity {
+            component_name: comp.name.clone(),
+            yunet: None,
+            arcface: None,
+            swapper: Some((config, key_prefix)),
+            variant,
         }));
     }
     Ok(None)
@@ -500,6 +855,7 @@ pub const SUPPORTED_MODEL_FAMILIES: &[ModelFamily] = &[
     ModelFamily::HunyuanImage3,
     ModelFamily::UpscaleDat2,
     ModelFamily::BiRefNet,
+    ModelFamily::FaceIdentity,
 ];
 
 /// Load a `.cozytensors` header file or folder on disk and build a verified offline VMM
@@ -788,6 +1144,40 @@ mod tests {
             ModelFamily::HunyuanImage3
         );
 
-        assert_eq!(SUPPORTED_MODEL_FAMILIES.len(), 18);
+        // Non-DiT Tier-1: `face-identity` (YuNet detector, ArcFace embedder, AdaIN swapper)
+        let yunet_manifest = face_detailer::YuNetConfig::yunet_n()
+            .canonical_manifest()
+            .unwrap();
+        let yunet_header = header_from_manifest(
+            face_detailer::YUNET_COMPONENT_NAME,
+            "YuNet",
+            &yunet_manifest,
+        );
+        let yunet_resolved = resolve_model(&yunet_header).unwrap();
+        assert_eq!(yunet_resolved.family(), ModelFamily::FaceIdentity);
+        assert!(yunet_resolved.as_dit().is_none());
+
+        let arc_manifest = face_swap::ArcFaceConfig::tiny()
+            .canonical_manifest()
+            .unwrap();
+        let arc_header = header_from_manifest(
+            face_swap::ARCFACE_COMPONENT_NAME,
+            "ArcFaceResNet",
+            &arc_manifest,
+        );
+        let arc_resolved = resolve_model(&arc_header).unwrap();
+        assert_eq!(arc_resolved.family(), ModelFamily::FaceIdentity);
+
+        let swap_manifest = face_swap::AdaInSwapperConfig::tiny(
+            "cozy-adain-tiny",
+            face_swap::WeightLicenseClass::CommercialSafe,
+        )
+        .canonical_manifest()
+        .unwrap();
+        let swap_header = header_from_manifest("face_swapper", "AdaInSwapperNet", &swap_manifest);
+        let swap_resolved = resolve_model(&swap_header).unwrap();
+        assert_eq!(swap_resolved.family(), ModelFamily::FaceIdentity);
+
+        assert_eq!(SUPPORTED_MODEL_FAMILIES.len(), 19);
     }
 }

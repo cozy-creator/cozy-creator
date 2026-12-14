@@ -31,6 +31,8 @@ cuda = [
     "strassen-components/cuda",
     "anima/cuda",
     "birefnet/cuda",
+    "face-detailer/cuda",
+    "face-swap/cuda",
     "fibo-2/cuda",
     "flux-2/cuda",
     "flux-3-klein/cuda",
@@ -69,6 +71,8 @@ strassen = { path = "../strassen" }
 strassen-components.workspace = true
 strassen-media.workspace = true
 executor-api.workspace = true
+face-detailer = { path = "../models/face-detailer" }
+face-swap = { path = "../models/face-swap" }
 fibo-2 = { path = "../models/fibo-2" }
 flux-2 = { path = "../models/flux-2" }
 flux-3-klein = { path = "../models/flux-3-klein" }

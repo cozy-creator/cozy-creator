@@ -669,6 +669,8 @@ pub(crate) enum WarmRunner {
     #[cfg(feature = "cuda")]
     BiRefNet(Box<crate::birefnet_app::WarmBiRefNetRunner>),
     #[cfg(feature = "cuda")]
+    FaceIdentity(Box<crate::face_identity_app::WarmFaceIdentityRunner>),
+    #[cfg(feature = "cuda")]
     UpscaleDat2(Box<crate::upscale_dat2_app::WarmUpscaleDat2Runner>),
     #[cfg(feature = "cuda")]
     Anima(Box<crate::anima_app::WarmAnimaRunner>),
@@ -716,6 +718,8 @@ impl WarmRunner {
             Self::RelayVsr(r) => r.release_gpu_ephemera(),
             #[cfg(feature = "cuda")]
             Self::BiRefNet(r) => r.release_gpu_ephemera(),
+            #[cfg(feature = "cuda")]
+            Self::FaceIdentity(r) => r.release_gpu_ephemera(),
             #[cfg(feature = "cuda")]
             Self::UpscaleDat2(r) => r.release_gpu_ephemera(),
             #[cfg(feature = "cuda")]
@@ -766,6 +770,8 @@ impl WarmRunner {
             Self::RelayVsr(r) => r.engines(),
             #[cfg(feature = "cuda")]
             Self::BiRefNet(r) => r.engines(),
+            #[cfg(feature = "cuda")]
+            Self::FaceIdentity(r) => r.engines(),
             #[cfg(feature = "cuda")]
             Self::UpscaleDat2(r) => r.engines(),
             #[cfg(feature = "cuda")]

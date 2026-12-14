@@ -29,6 +29,9 @@ use crate::edit_frame::EditFrame;
 use crate::edit_frame::{
     aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
 };
+use crate::face_identity_app::FaceIdentityMode;
+#[cfg(any(feature = "cuda", feature = "metal"))]
+use crate::face_identity_app::{FaceIdentityBindings, apply_image_face_identity_post_pass};
 use crate::llm_client::{
     SharedLlmClientCache, ExtractedHiddenStates, Flux2EncoderProfile, LlmClientConfig,
     resolve_flux2_text_embeds_cached,
@@ -128,6 +131,8 @@ pub struct Flux2RequestExtras {
     pub output_format: ImageFormat,
     /// Optional normalized crop/outpaint framing rectangle in source image coordinates.
     pub edit_frame: Option<EditFrame>,
+    /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
+    pub face_identity: FaceIdentityMode,
 }
 
 impl Default for Flux2RequestExtras {
@@ -143,6 +148,7 @@ impl Default for Flux2RequestExtras {
             explicit_dimensions: true,
             output_format: ImageFormat::Webp,
             edit_frame: None,
+            face_identity: FaceIdentityMode::Off,
         }
     }
 }
@@ -364,6 +370,7 @@ impl Flux2RequestExtras {
         };
         let hidden_states_path = parse_flux2_precomputed_path(payload);
         let edit_frame = EditFrame::parse_field(obj)?;
+        let face_identity = FaceIdentityMode::parse_field(obj)?;
         Ok(Self {
             references,
             reference_keys,
@@ -375,6 +382,7 @@ impl Flux2RequestExtras {
             explicit_dimensions,
             output_format,
             edit_frame,
+            face_identity,
         })
     }
 
@@ -646,6 +654,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     sidecar_path: &Path,
     params: &GenerationParams,
     extras: &Flux2RequestExtras,
+    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
@@ -944,6 +953,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     };
 
     let decode_batch = |vae_decoder: &AutoencoderKlGpuDecoder,
+                        face_engine: Option<Arc<strassen::engine::Engine>>,
                         denoised_latents: Vec<(u64, Vec<f32>)>,
                         actual_per_img_steps: u64,
                         tile_cfg: VaeTileConfig,
@@ -970,6 +980,16 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
                 rgb,
                 params.width,
                 params.height,
+                "flux-2",
+            )?;
+            let rgb = apply_image_face_identity_post_pass(
+                extras.face_identity,
+                rgb,
+                params.width,
+                params.height,
+                &decoded_refs,
+                face_identity_bindings,
+                face_engine.clone(),
                 "flux-2",
             )?;
             let png_bytes =
@@ -1171,6 +1191,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             };
             let (images, dec_cancelled) = decode_batch(
                 vae_decoder,
+                Some(Arc::clone(warm.runner.engine())),
                 denoised_latents,
                 actual_per_img_steps,
                 tile_cfg,
@@ -1298,6 +1319,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             .map_err(|e| Error::Config(format!("FLUX.2 VAE init: {e}")))?;
         let (images, dec_cancelled) = decode_batch(
             &vae_decoder,
+            Some(Arc::clone(warm.runner.engine())),
             denoised_latents,
             actual_per_img_steps,
             VaeTileConfig::for_vram(vae_decoder.vram_budget_bytes()),
