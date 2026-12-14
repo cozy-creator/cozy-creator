@@ -253,6 +253,9 @@ impl Review {
             .iter()
             .find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1);
         let audio = streams.iter().find(|s| s["codec_type"] == "audio");
+        if audio.is_none() && video.is_none() {
+            return Err(media_error("No supported picture or sound in this take."));
+        }
         let duration = numeric(&info["format"]["duration"]);
         if duration.is_some_and(|s| s > MAX_SECONDS) {
             return Err(media_error(
@@ -297,7 +300,7 @@ impl Review {
                     "V:0",
                     "-show_frames",
                     "-show_entries",
-                    "frame=best_effort_timestamp_time,duration_time,pkt_duration_time",
+                    "frame=media_type,best_effort_timestamp_time,duration_time,pkt_duration_time",
                     "-of",
                     "compact=p=0:nk=0",
                 ])
@@ -531,10 +534,9 @@ impl Times {
     fn read(lines: &str, duration: Option<f64>) -> Result<Self, Error> {
         let mut starts = Vec::new();
         let mut last_duration = None;
-        for line in lines
-            .lines()
-            .filter(|line| line.contains("best_effort_timestamp_time="))
-        {
+        for line in lines.lines().filter(|line| {
+            line.starts_with("media_type=video") || line.contains("best_effort_timestamp_time=")
+        }) {
             let read = |field: &str| {
                 line.split('|')
                     .find_map(|item| item.strip_prefix(field))?
@@ -654,6 +656,7 @@ mod tests {
         for text in [
             "",
             "best_effort_timestamp_time=N/A",
+            "media_type=video|duration_time=0.2\nbest_effort_timestamp_time=1",
             "best_effort_timestamp_time=1\nbest_effort_timestamp_time=1",
         ] {
             assert!(Times::read(text, None).is_err());
