@@ -283,6 +283,15 @@ impl Review {
             }
         }
         if req.audio || video.is_none() {
+            if let Some(a) = audio
+                && numeric(&a["duration"])
+                    .or(duration)
+                    .is_none_or(|d| d > MAX_SECONDS || d <= 0.0)
+            {
+                return Err(media_error(
+                    "Audio inspection requires a known duration of at most 30 minutes.",
+                ));
+            }
             answer.audio = Some(self.audio(audio)?);
         }
         Ok(())
@@ -300,7 +309,7 @@ impl Review {
                     "V:0",
                     "-show_frames",
                     "-show_entries",
-                    "frame=media_type,best_effort_timestamp_time,duration_time,pkt_duration_time",
+                    "frame=media_type,width,height,pix_fmt,best_effort_timestamp_time,duration_time,pkt_duration_time",
                     "-of",
                     "compact=p=0:nk=0",
                 ])
@@ -455,7 +464,7 @@ impl Review {
         );
         audio.waveform = Some(self.artifact(
             "audio",
-            "[0:a:0]aformat=channel_layouts=mono,showwavespic=s=1200x160:colors=0x49ddd2[wave]",
+            "[0:a:0]aformat=channel_layouts=mono,apad=whole_len=1200,showwavespic=s=1200x160:colors=0x49ddd2[wave]",
             true,
         )?);
         Ok(audio)
@@ -534,9 +543,19 @@ impl Times {
     fn read(lines: &str, duration: Option<f64>) -> Result<Self, Error> {
         let mut starts = Vec::new();
         let mut last_duration = None;
+        let mut layout = None;
         for line in lines.lines().filter(|line| {
             line.starts_with("media_type=video") || line.contains("best_effort_timestamp_time=")
         }) {
+            // Reinitializing an ffmpeg filter resets select's n counter and drops partial tiles.
+            // A sheet with plausible but wrong cells is worse than an explicit refusal.
+            let prop = |key: &str| line.split('|').find_map(|v| v.strip_prefix(key));
+            let current = (prop("width="), prop("height="), prop("pix_fmt="));
+            if layout.replace(current).is_some_and(|prev| prev != current) {
+                return Err(media_error(
+                    "The picture size or pixel format changes mid-stream. Inspect a constant-format clip.",
+                ));
+            }
             let read = |field: &str| {
                 line.split('|')
                     .find_map(|item| item.strip_prefix(field))?
@@ -571,6 +590,11 @@ impl Times {
         let end = duration
             .filter(|&s| s > last)
             .or_else(|| last_duration.map(|d| last + d));
+        if last >= MAX_SECONDS || end.is_some_and(|s| s > MAX_SECONDS) {
+            return Err(media_error(
+                "Choose a clip of at most 30 minutes for local inspection.",
+            ));
+        }
         Ok(Self { starts, end })
     }
 
@@ -658,6 +682,8 @@ mod tests {
             "best_effort_timestamp_time=N/A",
             "media_type=video|duration_time=0.2\nbest_effort_timestamp_time=1",
             "best_effort_timestamp_time=1\nbest_effort_timestamp_time=1",
+            "best_effort_timestamp_time=0\nbest_effort_timestamp_time=1900",
+            "width=160|best_effort_timestamp_time=0\nwidth=320|best_effort_timestamp_time=1",
         ] {
             assert!(Times::read(text, None).is_err());
         }

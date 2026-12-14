@@ -13,6 +13,7 @@ ffmpeg -nostdin -loglevel error -f lavfi -i color=black:size=160x90:rate=6:durat
 ffmpeg -nostdin -loglevel error -i clip.mp4 -an -c:v copy silent.mp4
 ffmpeg -nostdin -loglevel error -i clip.mp4 -frames:v 1 -threads 1 still.png
 ffmpeg -nostdin -loglevel error -i clip.mp4 -vn sound.wav
+ffmpeg -nostdin -loglevel error -i sound.wav -t 0.010 click.wav
 python3 - "${COZY:-cozy}" <<'PY'
 import json, subprocess as sp, sys
 from pathlib import Path
@@ -27,7 +28,7 @@ def inspect(*args):return run('inspect',*args)
 src=Path.cwd()/'clip.mp4'
 nodes={k:{'kind':kind,'takes':[{'file':str(src.with_name(f))}]} for k,kind,f in [
     ('shot','video','clip.mp4'),('silent','video','silent.mp4'),
-    ('still','image','still.png'),('sound','audio','sound.wav')]}
+    ('still','image','still.png'),('sound','audio','sound.wav'),('click','audio','click.wav')]}
 assert run('apply','-f','-',stdin=json.dumps(nodes))['applied']
 before=run('get','shot','--takes')['nodes']['shot']
 first=inspect('shot','--at','1s,0.91,1.125,1','--audio','--motion')
@@ -47,6 +48,7 @@ assert first['audio']['integrated_lufs'] < 0 and first['audio']['silence_s']==0
 assert first['motion']['possible_cuts_s']==[1.0]
 assert not inspect('silent.1','--audio')['audio']['present']
 assert inspect('sound.1')['audio']['sample_rate']==48000
+assert Path(inspect('click.1')['audio']['waveform']).stat().st_size > 0
 assert inspect('still.1')['frames']==1
 run('inspect','sound.1','--frame','0',ok=False)
 stamp=sheet.stat().st_mtime_ns
