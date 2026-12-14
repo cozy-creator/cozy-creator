@@ -933,7 +933,9 @@ fn primary_slot_name(tool: &CatalogTool) -> Option<String> {
     if tool.slots.is_empty() {
         return None;
     }
-    let leaf = |slot: &str| slot.rsplit_once(".models.").map_or(slot, |(_, p)| p);
+    fn leaf(slot: &str) -> &str {
+        slot.rsplit_once(".models.").map_or(slot, |(_, p)| p)
+    }
     for preferred in PRIMARY_SLOT_NAMES {
         if let Some(found) = tool
             .slots

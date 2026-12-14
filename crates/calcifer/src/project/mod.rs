@@ -3389,11 +3389,18 @@ fn build_auto_effective_fields(
             json!([{ "duration": dur, "description": plan.prompt }]),
         );
     }
-    for req_slot in callable.request.fields.iter().filter(|f| {
-        f.wire == api::interface::Wire::Required
-            && matches!(f.name.as_str(), "image" | "video" | "plate")
-            && !fields.contains_key(&f.name)
-    }) {
+    let missing_req_slots: Vec<String> = callable
+        .request
+        .fields
+        .iter()
+        .filter(|f| {
+            f.wire == api::interface::Wire::Required
+                && matches!(f.name.as_str(), "image" | "video" | "plate")
+                && !fields.contains_key(&f.name)
+        })
+        .map(|f| f.name.clone())
+        .collect();
+    for req_slot_name in missing_req_slots {
         let preferred_edit = graph::mentions(original_prompt)
             .into_iter()
             .find_map(|inner| {
@@ -3411,7 +3418,7 @@ fn build_auto_effective_fields(
                 })
         });
         if let Some(mention_tok) = first_ref {
-            fields.insert(req_slot.name.clone(), Value::String(mention_tok));
+            fields.insert(req_slot_name, Value::String(mention_tok));
         }
     }
     fields
