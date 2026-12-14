@@ -1922,7 +1922,7 @@ mod tests {
                     let row = lock.files.entry(v1_kept.file.sha256.clone()).or_default();
                     (row.sha256, row.path, row.here) =
                         (v1_kept.file.sha256.clone(), v1_kept.file.path.clone(), true);
-                    lock.joined(
+                    lock.joined_import(
                         "hero",
                         "image",
                         folder::Files::from([("image".to_owned(), v1_kept.file.sha256.clone())]),
@@ -1967,8 +1967,10 @@ mod tests {
         let held = lock_after.asset("hero").unwrap();
         assert_eq!(held.versions.len(), 2);
         assert_eq!(held.versions[0].number, 1);
+        assert!(held.versions[0].imported);
         assert_eq!(held.versions[0].main(), Some(&v1_kept.file.sha256));
         assert_eq!(held.versions[1].number, 2);
+        assert!(!held.versions[1].imported);
         assert_eq!(held.versions[1].main(), Some(&v2_resp.sha256));
 
         let hero_asset = &doc_after.assets[doc_after.find("hero").unwrap()];
@@ -2012,9 +2014,9 @@ mod tests {
         assert_eq!(v3_resp.version, 3);
         assert_eq!(v3_resp.width, 16);
         assert_eq!(v3_resp.height, 24);
-        assert_eq!(
-            folder.lock().unwrap().asset("hero").unwrap().versions.len(),
-            3
-        );
+        let lock_after_v3 = folder.lock().unwrap();
+        let held_after_v3 = lock_after_v3.asset("hero").unwrap();
+        assert_eq!(held_after_v3.versions.len(), 3);
+        assert!(!held_after_v3.versions[2].imported);
     }
 }

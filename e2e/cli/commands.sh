@@ -2205,6 +2205,8 @@ HOLDER=$(web_path "$HOME/.cozy/calcifer/calcifer.lock.holder") COZY=$(web_path "
   node "$(web_path "$here/agent.js")" > "$json" 2> "$OUT/agent.err" || code=$?
 [ "$code" = 0 ] || check "agent: failed $(jq -c .failures "$json" 2> /dev/null): $(jq -c '(.failures // []) as $f | .seen | with_entries(select(.key as $k | $f | index($k)))' "$json" 2> /dev/null | head -c 2000) $(tail -c 500 "$OUT/agent.err")"
 for folder in $(jq -r '.seen.project.folder // empty, .seen.pier // empty' "$json" 2> /dev/null || true); do drop_folder "$folder"; done
+step "take identity and media facts across import, edit, reuse and YAML (cl-1336)"
+COZY="$COZY" bash "$here/take-provenance.sh" "$OUT" || check "take provenance: public API check failed"
 }
 
 # cl-944 (Paul, 11-12: "the runtime will just ignore that input modality that the model cannot use"), past Calcifer's binder: an API
