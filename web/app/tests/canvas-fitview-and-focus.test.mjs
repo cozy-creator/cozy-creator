@@ -187,8 +187,53 @@ test("Camera.fitView updates viewport cleanly for outlier clusters via bound ele
   for (const box of main) assert.equal(isVisibleInViewport(box, view, 1440, 900), true)
 })
 
+test("computeFitViewport handles 5,000 sheared boxes (58k × 36k) in well under 100ms and frames the densest cluster deterministically", async () => {
+  const { computeFitViewport } = await loadTs("canvas/board/Camera.ts")
+  // 5,000 sheared boxes spanning ~58k × 36k, with a dense cluster of 1,500 boxes near (10_000, 8_000)
+  const sheared = []
+  for (let i = 0; i < 3500; i++) {
+    const col = i % 70
+    const row = Math.floor(i / 70)
+    sheared.push({ x: col * 800 + row * 40, y: row * 720 + col * 10, w: 240, h: 240 })
+  }
+  const denseMain = []
+  for (let i = 0; i < 1500; i++) {
+    const col = i % 50
+    const row = Math.floor(i / 50)
+    denseMain.push({ x: 10_000 + col * 60, y: 8_000 + row * 60, w: 40, h: 40 })
+  }
+  const all = [...sheared, ...denseMain]
+  const reversed = [...all].reverse()
+
+  const t0 = performance.now()
+  const view = computeFitViewport({ bounds: all, rectWidth: 1440, rectHeight: 900, maxZoom: 1 })
+  const elapsedMs = performance.now() - t0
+
+  assert.ok(view)
+  assert.ok(elapsedMs < 100, `expected O(N) spatial-grid fitView on 5,000 sheared boxes to finish in <100ms, took ${elapsedMs.toFixed(1)}ms`)
+  const visibleDense = denseMain.filter((box) => isVisibleInViewport(box, view, 1440, 900)).length
+  assert.equal(visibleDense, denseMain.length, `all ${denseMain.length} dense main-cluster boxes must be visible`)
+
+  // Order-independence check on the >250 spatial-grid path
+  const viewRev = computeFitViewport({ bounds: reversed, rectWidth: 1440, rectHeight: 900, maxZoom: 1 })
+  assert.deepEqual(view, viewRev)
+})
+
+test("computeFitViewport frames a large 500-card cluster cleanly when distant outliers exist", async () => {
+  const { computeFitViewport } = await loadTs("canvas/board/Camera.ts")
+  const main = Array.from({ length: 500 }, (_, i) => ({ x: (i % 25) * 260, y: Math.floor(i / 25) * 260, w: 240, h: 240 }))
+  const outliers = Array.from({ length: 10 }, (_, i) => ({ x: 250_000 + i * 300, y: 0, w: 240, h: 240 }))
+  const view = computeFitViewport({ bounds: [...outliers, ...main], rectWidth: 1440, rectHeight: 900, maxZoom: 1 })
+  assert.ok(view)
+  assert.ok(view.zoom > 0.12, `expected zoom framing 500-card cluster cleanly, got ${view.zoom}`)
+  for (const box of main) assert.equal(isVisibleInViewport(box, view, 1440, 900), true)
+})
+
 test("Stage.tsx marks drawn after project read even when 0 cards are currently in view", () => {
   const stageSrc = fs.readFileSync(path.join(appDir, "src/canvas/board/Stage.tsx"), "utf8")
+  const updateCallIdx = stageSrc.indexOf("const result = scene.update(")
+  const updatedFlagIdx = stageSrc.indexOf("updatedScene = true")
+  assert.ok(updateCallIdx > 0 && updatedFlagIdx > updateCallIdx, "Stage.tsx sets updatedScene = true only after scene.update(...) succeeds")
   assert.ok(
     stageSrc.includes("if (store.hasRead && updatedScene && frames > 0) readDrawn = true"),
     "Stage.tsx tracks readDrawn once store.hasRead, scene.update, and at least one rendered frame have completed",

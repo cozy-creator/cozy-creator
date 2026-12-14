@@ -243,12 +243,12 @@ export function Stage(props: StageProps) {
       let updatedScene = false
       if (dirty || moving || animating || fading || board.fade.moving) {
         dirty = false
-        updatedScene = true
         try {
           const hidden = new Set<string>()
           const focus = store.focusedName.get()
           if (focus && !store.focusEntering.get()) hidden.add(store.resolveName(focus))
           const result = scene.update({ moving: board.camera.isMoving, camera: board.camera.getViewport(), width, height, dpr: devicePixelRatio || 1, settled: !board.camera.isMoving, slow, theme: theme.get() === "dark" ? "dark" : "paper", now: performance.now(), hidden, offering: element.closest(".stage")?.hasAttribute("data-offering") ?? false })
+          updatedScene = true
           animating = result.animating
           fadeWorld()
           clearTimeout(wakeTimer)

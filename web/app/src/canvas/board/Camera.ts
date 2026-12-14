@@ -18,9 +18,13 @@ const valid = (view: Viewport) => Number.isFinite(view.x) && Number.isFinite(vie
 const GESTURES = ["drag", "pinch", "wheel", "decelerate"] as const
 
 interface FitBox { left: number; top: number; right: number; bottom: number; cx: number; cy: number }
-interface FitCluster { count: number; left: number; top: number; right: number; bottom: number; spanRatio: number; centerX: number; centerY: number; medianDistSq: number; originDistSq: number }
+interface FitBounds { left: number; top: number; right: number; bottom: number }
+interface FitCluster extends FitBounds { count: number; spanRatio: number; centerX: number; centerY: number; medianDistSq: number; originDistSq: number }
 
-const medianOf = (sorted: readonly number[]): number => {
+/** Exact 2D sweep up to this box count; above it, O(N) spatial-grid clustering avoids superlinear stalls on huge boards. */
+const EXACT_CLUSTER_LIMIT = 250
+
+const medianOf = (sorted: ArrayLike<number>): number => {
   const mid = sorted.length >> 1
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
 }
@@ -32,6 +36,137 @@ const isBetterCluster = (cand: FitCluster, best: FitCluster): boolean => {
   if (Math.abs(cand.originDistSq - best.originDistSq) > 1e-6) return cand.originDistSq < best.originDistSq
   if (cand.centerX !== best.centerX) return cand.centerX < best.centerX
   return cand.centerY < best.centerY
+}
+
+const boundsOf = (boxes: readonly FitBox[]): FitBounds => {
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
+  for (const box of boxes) {
+    if (box.left < left) left = box.left
+    if (box.top < top) top = box.top
+    if (box.right > right) right = box.right
+    if (box.bottom > bottom) bottom = box.bottom
+  }
+  return { left, top, right, bottom }
+}
+
+const makeCluster = (
+  count: number,
+  left: number,
+  top: number,
+  right: number,
+  bottom: number,
+  width: number,
+  height: number,
+  medianX: number,
+  medianY: number,
+): FitCluster => {
+  const centerX = (left + right) / 2, centerY = (top + bottom) / 2
+  return {
+    count,
+    left,
+    top,
+    right,
+    bottom,
+    spanRatio: Math.max(Math.max(1, right - left) / width, Math.max(1, bottom - top) / height),
+    centerX,
+    centerY,
+    medianDistSq: (centerX - medianX) ** 2 + (centerY - medianY) ** 2,
+    originDistSq: centerX ** 2 + centerY ** 2,
+  }
+}
+
+/** O(N) spatial-grid cluster finder for large boards (> EXACT_CLUSTER_LIMIT boxes). */
+function findGridCluster(
+  boxes: readonly FitBox[],
+  winW: number,
+  winH: number,
+  width: number,
+  height: number,
+): FitBounds {
+  const xs = new Float64Array(boxes.length)
+  const ys = new Float64Array(boxes.length)
+  const cellW = Math.max(1, winW / 2), cellH = Math.max(1, winH / 2)
+  interface Cell extends FitBounds { gx: number; gy: number; boxes: FitBox[] }
+  const grid = new Map<string, Cell>()
+
+  for (let i = 0; i < boxes.length; i++) {
+    const box = boxes[i]
+    xs[i] = box.cx
+    ys[i] = box.cy
+    const gx = Math.floor(box.cx / cellW), gy = Math.floor(box.cy / cellH)
+    const key = `${gx},${gy}`
+    let cell = grid.get(key)
+    if (!cell) {
+      cell = { gx, gy, boxes: [box], left: box.left, top: box.top, right: box.right, bottom: box.bottom }
+      grid.set(key, cell)
+    } else {
+      cell.boxes.push(box)
+      if (box.left < cell.left) cell.left = box.left
+      if (box.top < cell.top) cell.top = box.top
+      if (box.right > cell.right) cell.right = box.right
+      if (box.bottom > cell.bottom) cell.bottom = box.bottom
+    }
+  }
+  xs.sort()
+  ys.sort()
+  const medianX = medianOf(xs), medianY = medianOf(ys)
+
+  let best: (FitCluster & { gx: number; gy: number }) | null = null
+  for (const cell of grid.values()) {
+    let count = 0, cl = Infinity, ct = Infinity, cr = -Infinity, cb = -Infinity
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        const neighbor = grid.get(`${cell.gx + dx},${cell.gy + dy}`)
+        if (!neighbor) continue
+        count += neighbor.boxes.length
+        if (neighbor.left < cl) cl = neighbor.left
+        if (neighbor.top < ct) ct = neighbor.top
+        if (neighbor.right > cr) cr = neighbor.right
+        if (neighbor.bottom > cb) cb = neighbor.bottom
+      }
+    }
+    const cand = makeCluster(count, cl, ct, cr, cb, width, height, medianX, medianY)
+    const better = !best || isBetterCluster(cand, best)
+      || (!isBetterCluster(best, cand) && (cell.gx < best.gx || (cell.gx === best.gx && cell.gy < best.gy)))
+    if (better) best = { ...cand, gx: cell.gx, gy: cell.gy }
+  }
+
+  if (!best) return boundsOf(boxes)
+  // If the winning 3×3 neighborhood already fits within one (winW × winH) viewport, frame it whole.
+  if (best.right - best.left <= winW + 1e-6 && best.bottom - best.top <= winH + 1e-6) {
+    return { left: best.left, top: best.top, right: best.right, bottom: best.bottom }
+  }
+
+  // Otherwise clip to a (winW × winH) window centered on the occupied winning cell's median, guaranteeing
+  // every box in the winning cell stays in view without falling into a bimodal gap.
+  const centerCell = grid.get(`${best.gx},${best.gy}`)!
+  const cxs = new Float64Array(centerCell.boxes.length)
+  const cys = new Float64Array(centerCell.boxes.length)
+  for (let i = 0; i < centerCell.boxes.length; i++) {
+    cxs[i] = centerCell.boxes[i].cx
+    cys[i] = centerCell.boxes[i].cy
+  }
+  cxs.sort()
+  cys.sort()
+  const anchorX = medianOf(cxs), anchorY = medianOf(cys)
+  const halfW = winW / 2 + 1e-6, halfH = winH / 2 + 1e-6
+  let cl = Infinity, ct = Infinity, cr = -Infinity, cb = -Infinity
+  let matched = 0
+  for (let dx = -1; dx <= 1; dx++) {
+    for (let dy = -1; dy <= 1; dy++) {
+      const neighbor = grid.get(`${best.gx + dx},${best.gy + dy}`)
+      if (!neighbor) continue
+      for (const box of neighbor.boxes) {
+        if (Math.abs(box.cx - anchorX) > halfW || Math.abs(box.cy - anchorY) > halfH) continue
+        matched++
+        if (box.left < cl) cl = box.left
+        if (box.top < ct) ct = box.top
+        if (box.right > cr) cr = box.right
+        if (box.bottom > cb) cb = box.bottom
+      }
+    }
+  }
+  return matched > 0 ? { left: cl, top: ct, right: cr, bottom: cb } : { left: best.left, top: best.top, right: best.right, bottom: best.bottom }
 }
 
 /**
@@ -72,74 +207,62 @@ export function computeFitViewport({
   const [pl, pt, pr, pb] = [room(padding.left), room(padding.top), room(padding.right), room(padding.bottom)]
   const width = Math.max(1, rectWidth - pl - pr), height = Math.max(1, rectHeight - pt - pb)
 
-  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
-  for (const box of boxes) {
-    if (box.left < left) left = box.left
-    if (box.top < top) top = box.top
-    if (box.right > right) right = box.right
-    if (box.bottom > bottom) bottom = box.bottom
-  }
-  const rawUnionZoom = Math.min(width / Math.max(1, right - left), height / Math.max(1, bottom - top))
+  const union = boundsOf(boxes)
+  const rawUnionZoom = Math.min(width / Math.max(1, union.right - union.left), height / Math.max(1, union.bottom - union.top))
   if (rawUnionZoom >= floorZoom || boxes.length === 1) {
     const zoom = Math.max(floorZoom, Math.min(ceilZoom, rawUnionZoom))
-    return { x: pl + width / 2 - ((left + right) / 2) * zoom, y: pt + height / 2 - ((top + bottom) / 2) * zoom, zoom }
+    return { x: pl + width / 2 - ((union.left + union.right) / 2) * zoom, y: pt + height / 2 - ((union.top + union.bottom) / 2) * zoom, zoom }
   }
 
   const winW = width / floorZoom
   const winH = height / floorZoom
-  const byX = boxes
-    .map((box, index) => ({ ...box, xRank: index }))
-    .sort((a, b) => a.cx - b.cx || a.cy - b.cy || a.left - b.left || a.top - b.top)
-  for (let i = 0; i < byX.length; i++) byX[i].xRank = i
-  const byY = [...byX].sort((a, b) => a.cy - b.cy || a.cx - b.cx || a.top - b.top || a.left - b.left)
-  const medianX = medianOf(byX.map((box) => box.cx))
-  const medianY = medianOf(byY.map((box) => box.cy))
 
-  let best: FitCluster | null = null
-  let prevJ = -1
-  let j = 0
-  for (let i = 0; i < byX.length; i++) {
-    while (j + 1 < byX.length && byX[j + 1].cx - byX[i].cx <= winW + 1e-6) j++
-    if (j === prevJ) continue
-    prevJ = j
-    if (best && j - i + 1 < best.count) continue
+  let target: FitBounds
+  if (boxes.length > EXACT_CLUSTER_LIMIT) {
+    target = findGridCluster(boxes, winW, winH, width, height)
+  } else {
+    const byX = boxes
+      .map((box, index) => ({ ...box, xRank: index }))
+      .sort((a, b) => a.cx - b.cx || a.cy - b.cy || a.left - b.left || a.top - b.top)
+    for (let i = 0; i < byX.length; i++) byX[i].xRank = i
+    const byY = [...byX].sort((a, b) => a.cy - b.cy || a.cx - b.cx || a.top - b.top || a.left - b.left)
+    const medianX = medianOf(byX.map((box) => box.cx))
+    const medianY = medianOf(byY.map((box) => box.cy))
 
-    const slab = byY.filter((box) => box.xRank >= i && box.xRank <= j)
-    let prevYl = -1
-    let yl = 0
-    for (let yk = 0; yk < slab.length; yk++) {
-      while (yl + 1 < slab.length && slab[yl + 1].cy - slab[yk].cy <= winH + 1e-6) yl++
-      if (yl === prevYl) continue
-      prevYl = yl
-      const count = yl - yk + 1
-      if (best && count < best.count) continue
+    let best: FitCluster | null = null
+    let prevJ = -1
+    let j = 0
+    for (let i = 0; i < byX.length; i++) {
+      while (j + 1 < byX.length && byX[j + 1].cx - byX[i].cx <= winW + 1e-6) j++
+      if (j === prevJ) continue
+      prevJ = j
+      if (best && j - i + 1 < best.count) continue
 
-      let cl = Infinity, ct = Infinity, cr = -Infinity, cb = -Infinity
-      for (let k = yk; k <= yl; k++) {
-        const box = slab[k]
-        if (box.left < cl) cl = box.left
-        if (box.top < ct) ct = box.top
-        if (box.right > cr) cr = box.right
-        if (box.bottom > cb) cb = box.bottom
+      const slab = byY.filter((box) => box.xRank >= i && box.xRank <= j)
+      let prevYl = -1
+      let yl = 0
+      for (let yk = 0; yk < slab.length; yk++) {
+        while (yl + 1 < slab.length && slab[yl + 1].cy - slab[yk].cy <= winH + 1e-6) yl++
+        if (yl === prevYl) continue
+        prevYl = yl
+        const count = yl - yk + 1
+        if (best && count < best.count) continue
+
+        let cl = Infinity, ct = Infinity, cr = -Infinity, cb = -Infinity
+        for (let k = yk; k <= yl; k++) {
+          const box = slab[k]
+          if (box.left < cl) cl = box.left
+          if (box.top < ct) ct = box.top
+          if (box.right > cr) cr = box.right
+          if (box.bottom > cb) cb = box.bottom
+        }
+        const cand = makeCluster(count, cl, ct, cr, cb, width, height, medianX, medianY)
+        if (!best || isBetterCluster(cand, best)) best = cand
       }
-      const centerX = (cl + cr) / 2, centerY = (ct + cb) / 2
-      const cand: FitCluster = {
-        count,
-        left: cl,
-        top: ct,
-        right: cr,
-        bottom: cb,
-        spanRatio: Math.max(Math.max(1, cr - cl) / width, Math.max(1, cb - ct) / height),
-        centerX,
-        centerY,
-        medianDistSq: (centerX - medianX) ** 2 + (centerY - medianY) ** 2,
-        originDistSq: centerX ** 2 + centerY ** 2,
-      }
-      if (!best || isBetterCluster(cand, best)) best = cand
     }
+    target = best ?? union
   }
 
-  const target = best ?? { left, top, right, bottom }
   const zoom = Math.max(floorZoom, Math.min(ceilZoom, width / Math.max(1, target.right - target.left), height / Math.max(1, target.bottom - target.top)))
   return { x: pl + width / 2 - ((target.left + target.right) / 2) * zoom, y: pt + height / 2 - ((target.top + target.bottom) / 2) * zoom, zoom }
 }
