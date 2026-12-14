@@ -12,6 +12,7 @@ import {
   hasEnhancedNegative,
   initialPromptViewMode,
   type PromptViewMode,
+  shouldResetToOriginal,
   shouldShowEnhancedNegative,
   showEnhancedFallbackCue,
   truncatePromptPreview,
@@ -141,6 +142,13 @@ export function PromptRewriteField({
       setViewMode("original")
     }
   }, [name, place, modelKey, accordionEnabled, store])
+
+  // Flip back to Original if Undo or a remote CRDT update deletes `enhanced[modelKey]` while viewing Enhanced.
+  useEffect(() => {
+    if (shouldResetToOriginal(accordionEnabled, streaming, viewMode, savedEntry)) {
+      setViewMode("original")
+    }
+  }, [accordionEnabled, streaming, viewMode, savedEntry])
 
   // Clear transient rewrite indicators once a render is committed from the Render button.
   useEffect(() => {
@@ -489,9 +497,16 @@ export function PromptRewriteField({
             <button
               type="button"
               className="prompt-accordion-toggle canvas-control"
+              disabled={streaming}
               aria-expanded={false}
               aria-label={`Show original ${label}`}
-              title={value.trim() ? `Show original: ${value.trim()}` : "Show original prompt"}
+              title={
+                streaming
+                  ? "Wait for rewrite to finish or click Stop"
+                  : value.trim()
+                    ? `Show original: ${value.trim()}`
+                    : "Show original prompt"
+              }
               onMouseDown={(event) => event.preventDefault()}
               onClick={() => setViewMode("original")}
             >
@@ -539,6 +554,7 @@ export function PromptRewriteField({
                 onKeyDown={(event) => {
                   if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && onUserSubmit) {
                     event.preventDefault()
+                    event.stopPropagation()
                     onUserSubmit()
                   }
                 }}
@@ -706,38 +722,61 @@ export function PromptRewriteField({
               )}
             </button>
             <span className="prompt-accordion-actions">
-              <button
-                type="button"
-                className="prompt-rewrite-btn canvas-control"
-                disabled={streaming || empty || !store.projectId}
-                aria-label={`Regenerate enhanced ${label}`}
-                title={
-                  empty
-                    ? "Write an original prompt first to regenerate"
-                    : "Regenerate enhanced prompt from original"
-                }
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={(event) => {
-                  event.stopPropagation()
-                  void startAccordionRewrite("original")
-                }}
-              >
-                Regenerate
-              </button>
-              <button
-                type="button"
-                className="prompt-rewrite-btn prompt-clear-btn canvas-control"
-                disabled={streaming}
-                aria-label={`Clear enhanced ${label}`}
-                title="Clear enhanced prompt for this model so original runs"
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={(event) => {
-                  event.stopPropagation()
-                  clearEnhanced()
-                }}
-              >
-                Clear
-              </button>
+              {streaming ? (
+                <>
+                  <button
+                    type="button"
+                    className="prompt-rewrite-btn stopping canvas-control"
+                    aria-label={`Stop rewriting ${label}`}
+                    title="Stop rewriting"
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      stopRewrite()
+                    }}
+                  >
+                    <Icon name="stop" />
+                    Stop
+                  </button>
+                  <span className="prompt-rewrite-status" role="status">
+                    Rewriting…
+                  </span>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="prompt-rewrite-btn canvas-control"
+                    disabled={empty || !store.projectId}
+                    aria-label={`Regenerate enhanced ${label}`}
+                    title={
+                      empty
+                        ? "Write an original prompt first to regenerate"
+                        : "Regenerate enhanced prompt from original"
+                    }
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      void startAccordionRewrite("original")
+                    }}
+                  >
+                    Regenerate
+                  </button>
+                  <button
+                    type="button"
+                    className="prompt-rewrite-btn prompt-clear-btn canvas-control"
+                    aria-label={`Clear enhanced ${label}`}
+                    title="Clear enhanced prompt for this model so original runs"
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      clearEnhanced()
+                    }}
+                  >
+                    Clear
+                  </button>
+                </>
+              )}
             </span>
           </div>
         </div>
@@ -756,19 +795,38 @@ export function PromptRewriteField({
           onUserSubmit,
         })}
         <div className="prompt-rewrite-bar canvas-control" role="group" aria-label={`${label} rewrite controls`}>
-          <button
-            type="button"
-            className="prompt-rewrite-btn canvas-control"
-            disabled={empty || !store.projectId}
-            aria-label={`Rewrite ${label}`}
-            title={empty ? "Write a draft prompt first to rewrite it" : "Rewrite prompt for this tool"}
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={() => void startAccordionRewrite("original")}
-          >
-            <Icon name="touch" />
-            Rewrite
-          </button>
-          {empty && onInsertExample && (
+          {streaming ? (
+            <>
+              <button
+                type="button"
+                className="prompt-rewrite-btn stopping canvas-control"
+                aria-label={`Stop rewriting ${label}`}
+                title="Stop rewriting"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={stopRewrite}
+              >
+                <Icon name="stop" />
+                Stop
+              </button>
+              <span className="prompt-rewrite-status" role="status">
+                Rewriting…
+              </span>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="prompt-rewrite-btn canvas-control"
+              disabled={streaming || empty || !store.projectId}
+              aria-label={`Rewrite ${label}`}
+              title={empty ? "Write a draft prompt first to rewrite it" : "Rewrite prompt for this tool"}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => void startAccordionRewrite("original")}
+            >
+              <Icon name="touch" />
+              Rewrite
+            </button>
+          )}
+          {!streaming && empty && onInsertExample && (
             <button
               type="button"
               className="prompt-rewrite-btn prompt-example-btn canvas-control"

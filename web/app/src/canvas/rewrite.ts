@@ -271,11 +271,28 @@ export async function consumeRewriteStream(
 }
 
 const PRIMARY_MODEL_SLOTS = ["checkpoint", "model", "base", "unet", "dit", "transformer"]
+const AUXILIARY_MODEL_SLOTS = [
+  "lora",
+  "adapter",
+  "controlnet",
+  "vae",
+  "clip",
+  "text_encoder",
+  "encoder",
+  "upscaler",
+  "refiner",
+  "mmproj",
+]
 
 function stripRelease(raw: string): string {
   const trimmed = raw.trim()
   const at = trimmed.indexOf("@")
   return (at >= 0 ? trimmed.slice(0, at) : trimmed).trim()
+}
+
+function slotLeaf(slot: string): string {
+  const idx = slot.lastIndexOf(".models.")
+  return idx >= 0 ? slot.slice(idx + ".models.".length) : slot
 }
 
 function modelRefOf(entry: unknown): string | undefined {
@@ -284,13 +301,33 @@ function modelRefOf(entry: unknown): string | undefined {
     return trimmed || undefined
   }
   if (typeof entry === "object" && entry !== null && !Array.isArray(entry)) {
-    const obj = entry as Record<string, unknown>
-    for (const key of ["ref", "model", "id"]) {
-      const value = obj[key]
-      if (typeof value === "string") {
-        const trimmed = value.trim()
-        if (trimmed) return trimmed
-      }
+    const ref = (entry as Record<string, unknown>).ref
+    if (typeof ref === "string") {
+      const trimmed = ref.trim()
+      return trimmed || undefined
+    }
+  }
+  return undefined
+}
+
+function primaryModelRef(modelsField: unknown): string | undefined {
+  if (typeof modelsField === "string") {
+    return modelRefOf(modelsField)
+  }
+  if (typeof modelsField === "object" && modelsField !== null && !Array.isArray(modelsField)) {
+    const entries = Object.entries(modelsField as Record<string, unknown>).sort(([a], [b]) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    )
+    for (const preferred of PRIMARY_MODEL_SLOTS) {
+      const match = entries.find(([slot]) => slotLeaf(slot).toLowerCase() === preferred)
+      const found = match ? modelRefOf(match[1]) : undefined
+      if (found) return found
+    }
+    for (const [slot, entry] of entries) {
+      const lower = slotLeaf(slot).toLowerCase().replaceAll("-", "_")
+      if (AUXILIARY_MODEL_SLOTS.some((aux) => lower.includes(aux))) continue
+      const found = modelRefOf(entry)
+      if (found) return found
     }
   }
   return undefined
@@ -299,9 +336,9 @@ function modelRefOf(entry: unknown): string | undefined {
 /**
  * Deterministic CRDT map key for `fields.enhanced`, matching Rust `rewrite::model_key` character-for-character:
  * 1. Strip `@release` and leading `_/` or `local/` from `tool` -> `plainTool`.
- * 2. Inspect only explicit primary checkpoint overrides in `modelsField` across `PRIMARY_MODEL_SLOTS`
- *    (ignoring auxiliary slots such as `vae`, `lora`, `controlnet`, `text_encoder`, `clip`, `mmproj`),
- *    stripping `@release` -> `checkpointSlug`.
+ * 2. Extract the explicit primary checkpoint override from `modelsField` via `primaryModelRef`
+ *    (supporting bare strings, sorted map keys, `.models.` leaf suffixes, `PRIMARY_MODEL_SLOTS` priority,
+ *    and non-auxiliary fallback for slots such as `full` / `base_model`), stripping `@release` -> `checkpointSlug`.
  * 3. Return `checkpointSlug ? `${plainTool}@${checkpointSlug}` : plainTool`.
  */
 export function enhancedModelKey(tool: string | null | undefined, modelsField?: unknown): string {
@@ -312,23 +349,13 @@ export function enhancedModelKey(tool: string | null | undefined, modelsField?: 
   plainTool = plainTool.trim()
   if (!plainTool) return ""
 
-  let checkpointSlug: string | undefined
-  if (typeof modelsField === "object" && modelsField !== null && !Array.isArray(modelsField)) {
-    const entries = Object.entries(modelsField as Record<string, unknown>)
-    for (const preferred of PRIMARY_MODEL_SLOTS) {
-      const match = entries.find(([slot]) => slot.toLowerCase() === preferred)
-      const raw = match ? modelRefOf(match[1]) : undefined
-      if (raw) {
-        const slug = stripRelease(raw)
-        if (slug) {
-          checkpointSlug = slug
-          break
-        }
-      }
-    }
+  const rawModel = primaryModelRef(modelsField)
+  if (rawModel) {
+    const slug = stripRelease(rawModel)
+    if (slug) return `${plainTool}@${slug}`
   }
 
-  return checkpointSlug ? `${plainTool}@${checkpointSlug}` : plainTool
+  return plainTool
 }
 
 /**

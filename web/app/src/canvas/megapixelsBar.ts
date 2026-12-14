@@ -8,7 +8,8 @@ export type FocusPromotionView = {
   here?: boolean
   hereWords?: boolean
   placing?: unknown
-  asset?: { tool?: string | null }
+  asset?: { tool?: string | null; fields?: Record<string, unknown> }
+  sent?: Record<string, unknown>
 }
 
 export type DiscreteMegapixelsSpec = {
@@ -144,24 +145,27 @@ export function stepMegapixelsValue(spec: ContinuousMegapixelsSpec, current: num
   return Math.round(clamped * 1000) / 1000
 }
 
+const hasNonEmptyString = (value: unknown): boolean => typeof value === "string" && value.trim().length > 0
+
 /**
  * Whether the standalone `negative_prompt` field below the frame should be suppressed:
  * - Always suppressed when an Enhanced entry exists for the active `modelKey` (so negative prompt is never duplicated).
  * - Also hidden by default when empty (single-box intent UX: enhancement splits into positive + negative).
- * - Preserved when a legacy box already holds a non-empty manual `negative_prompt` and has no Enhanced entry yet.
+ * - Preserved when a legacy box already holds a non-empty manual `negative_prompt` (current draft or persisted/sent
+ *   value so backspacing to replace it never unmounts the input mid-keystroke) and has no Enhanced entry yet.
  */
 export function shouldHideStandaloneNegativePrompt(
   field: ToolField,
   fields: readonly ToolField[],
   values: Record<string, unknown>,
   modelKey: string,
+  persistedNegative?: unknown,
 ): boolean {
   if (field.field !== "negative_prompt") return false
   if (!mainText([...fields])) return false
   const entry = modelKey ? getEnhancedEntry(values.enhanced, modelKey) : undefined
   if (hasAnyEnhanced(entry)) return true
-  const legacyManual = typeof values.negative_prompt === "string" ? values.negative_prompt.trim() : ""
-  return legacyManual.length === 0
+  return !hasNonEmptyString(values.negative_prompt) && !hasNonEmptyString(persistedNegative)
 }
 
 /** Computes the remaining bottom-card fields for `AssetEdit` after excluding in-frame, timeline, shape,
@@ -175,6 +179,8 @@ export function partitionAssetEditFields(
   modelKey?: string,
 ) {
   const activeModelKey = modelKey ?? enhancedModelKey(view.asset?.tool, values.models)
+  const persistedNegative =
+    view.sent && "negative_prompt" in view.sent ? view.sent.negative_prompt : view.asset?.fields?.negative_prompt
   const rest = fields.filter(
     (field) =>
       !inFrame.includes(field) &&
@@ -182,7 +188,7 @@ export function partitionAssetEditFields(
       field.type !== "shape" &&
       isFieldRelevant(field, fields, values) &&
       !shouldPromoteMegapixels(view, field) &&
-      !shouldHideStandaloneNegativePrompt(field, fields, values, activeModelKey),
+      !shouldHideStandaloneNegativePrompt(field, fields, values, activeModelKey, persistedNegative),
   )
   const faced = editing ? rest : []
   const beyond = heldBeyond(values, [...fields])

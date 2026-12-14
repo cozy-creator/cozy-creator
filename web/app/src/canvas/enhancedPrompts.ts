@@ -54,6 +54,20 @@ export function initialPromptViewMode(entry: EnhancedEntry | undefined): PromptV
   return hasActiveEnhanced(entry) ? "enhanced" : "original"
 }
 
+/**
+ * Whether an open Enhanced view should reset back to Original because the CRDT entry was
+ * deleted externally (Undo or remote CRDT clear). Manual clearing writes `{ prompt: "" }`,
+ * keeping `savedEntry` defined so the fallback cue stays visible.
+ */
+export function shouldResetToOriginal(
+  accordionEnabled: boolean,
+  streaming: boolean,
+  viewMode: PromptViewMode,
+  savedEntry: EnhancedEntry | undefined,
+): boolean {
+  return accordionEnabled && !streaming && viewMode === "enhanced" && savedEntry === undefined
+}
+
 /** Whether to show the inline fallback cue telling the user Original will run because Enhanced positive is blank. */
 export function showEnhancedFallbackCue(
   viewMode: PromptViewMode,

@@ -81,6 +81,7 @@ const {
   hasAnyEnhanced,
   hasEnhancedNegative,
   initialPromptViewMode,
+  shouldResetToOriginal,
   showEnhancedFallbackCue,
   shouldShowEnhancedNegative,
   toolSupportsNegativePrompt,
@@ -125,13 +126,13 @@ test("enhancedModelKey distinguishes SDXL Base, Illustrious, and Pony while igno
   assert.notEqual(baseKey, illustriousKey)
   assert.notEqual(illustriousKey, ponyKey)
 
-  // All PRIMARY_MODEL_SLOTS work with string and object ({ ref | model | id }) shapes.
+  // All PRIMARY_MODEL_SLOTS work with string and `{ ref }` shapes (matching Rust model_ref_of: ref-only on objects).
   assert.equal(
-    enhancedModelKey("sdxl/image", { base: { model: "org/base-ckpt@2" } }),
+    enhancedModelKey("sdxl/image", { base: { ref: "org/base-ckpt@2" } }),
     "sdxl/image@org/base-ckpt",
   )
   assert.equal(
-    enhancedModelKey("flux.3-klein/image", { transformer: { id: "bfl/flux.3-custom@0.1" } }),
+    enhancedModelKey("flux.3-klein/image", { transformer: { ref: "bfl/flux.3-custom@0.1" } }),
     "flux.3-klein/image@bfl/flux.3-custom",
   )
   assert.equal(
@@ -142,15 +143,57 @@ test("enhancedModelKey distinguishes SDXL Base, Illustrious, and Pony while igno
     enhancedModelKey("sdxl/image", { dit: { ref: "org/dit-v2@1.0" } }),
     "sdxl/image@org/dit-v2",
   )
+  // Non-`ref` object keys are ignored (matching Rust model_ref_of).
+  assert.equal(enhancedModelKey("sdxl/image", { model: { model: "org/wrong", id: "org/also-wrong" } }), "sdxl/image")
 
-  // Auxiliary slots (vae, lora, controlnet, text_encoder, clip, mmproj) and LoRA-only model slot are ignored.
+  // Bare-string modelsField matches Rust primary_model_ref.
+  assert.equal(enhancedModelKey("sdxl/image", "civitai/pony-v6@1.0"), "sdxl/image@civitai/pony-v6")
+  assert.equal(enhancedModelKey("sdxl/image", "   "), "sdxl/image")
+
+  // Leaf extraction after `.models.` for full path slot names.
+  assert.equal(
+    enhancedModelKey("sdxl/image", { "generate.models.checkpoint": { ref: "civitai/pony-v6@2" } }),
+    "sdxl/image@civitai/pony-v6",
+  )
+  assert.equal(
+    enhancedModelKey("sdxl/image", { "generate.models.model": { ref: "civitai/illustrious-xl@1" } }),
+    "sdxl/image@civitai/illustrious-xl",
+  )
+
+  // Non-auxiliary fallback covers `full` (FLUX.3 / Fibo-2 / Krea-2 / Hunyuan) and `base_model` (MiniMax-H3).
+  assert.equal(
+    enhancedModelKey("flux.3-klein/image", { full: { ref: "bfl/flux.3-full@1.0" } }),
+    "flux.3-klein/image@bfl/flux.3-full",
+  )
+  assert.equal(
+    enhancedModelKey("minimax-h3/generate", { base_model: { ref: "minimax/h3-v2@1.0" } }),
+    "minimax-h3/generate@minimax/h3-v2",
+  )
+  assert.equal(
+    enhancedModelKey("minimax-h3/generate", { "segment.models.base_model": { ref: "minimax/h3-seg@1.0" } }),
+    "minimax-h3/generate@minimax/h3-seg",
+  )
+
+  // Lexicographic multi-slot ordering is deterministic regardless of JS key insertion order.
+  const orderA = { zeta: { ref: "org/zeta@1" }, alpha: { ref: "org/alpha@1" } }
+  const orderB = { alpha: { ref: "org/alpha@1" }, zeta: { ref: "org/zeta@1" } }
+  assert.equal(enhancedModelKey("sdxl/image", orderA), "sdxl/image@org/alpha")
+  assert.equal(enhancedModelKey("sdxl/image", orderB), "sdxl/image@org/alpha")
+
+  // Auxiliary slots (lora, adapter, controlnet, vae, clip, text_encoder, encoder, upscaler, refiner, mmproj) are ignored.
   assert.equal(
     enhancedModelKey("sdxl/image", {
       vae: { ref: "madebyollin/sdxl-vae-fp16-fix@1" },
+      "generate.models.vae": { ref: "madebyollin/sdxl-vae@1" },
       lora: { ref: "org/style-lora@1" },
+      adapter: { ref: "org/ip-adapter@1" },
       controlnet: { ref: "xinsir/controlnet-union@1" },
       text_encoder: { ref: "org/clip-l@1" },
+      "text-encoder": { ref: "org/t5@1" },
+      encoder: { ref: "org/img-enc@1" },
       clip: { ref: "org/clip-g@1" },
+      upscaler: { ref: "org/esrgan@1" },
+      refiner: { ref: "org/sdxl-refiner@1" },
       mmproj: { ref: "org/mmproj@1" },
     }),
     "sdxl/image",
@@ -161,10 +204,11 @@ test("enhancedModelKey distinguishes SDXL Base, Illustrious, and Pony while igno
     }),
     "sdxl/image",
   )
-  // Primary slot wins over auxiliary slots when both are present.
+  // Primary slot wins over non-auxiliary fallback and auxiliary slots.
   assert.equal(
     enhancedModelKey("sdxl/image", {
       vae: { ref: "madebyollin/sdxl-vae" },
+      full: { ref: "org/full-model@1" },
       model: { ref: "civitai/illustrious-xl@2.0", lora: [{ ref: "org/style-lora" }] },
     }),
     "sdxl/image@civitai/illustrious-xl",
@@ -321,6 +365,14 @@ test("blank Enhanced triggers fallback cue and effectivePromptText falls back to
   assert.equal(showEnhancedFallbackCue("original", getEnhancedEntry(blankPos, key), false), false)
   assert.equal(effectivePromptText(original, blankPos, key), original)
 
+  // Undo or remote CRDT clear removes `savedEntry` completely -> resets to Original;
+  // manual text clearing keeps `{ prompt: "" }` defined so fallback cue stays visible.
+  assert.equal(shouldResetToOriginal(true, false, "enhanced", undefined), true)
+  assert.equal(shouldResetToOriginal(true, true, "enhanced", undefined), false)
+  assert.equal(shouldResetToOriginal(true, false, "enhanced", { prompt: "" }), false)
+  assert.equal(shouldResetToOriginal(true, false, "original", undefined), false)
+  assert.equal(shouldResetToOriginal(false, false, "enhanced", undefined), false)
+
   // Negative prompt visibility gating.
   assert.equal(shouldShowEnhancedNegative(true, undefined, false), true)
   assert.equal(shouldShowEnhancedNegative(false, undefined, false), false)
@@ -437,6 +489,40 @@ test("partitionAssetEditFields hides empty negative_prompt, suppresses duplicate
   )
   assert.deepEqual(legacy.shown.map((f) => f.field), ["negative_prompt"])
 
+  // 2b. Mid-edit backspace of legacy manual negative_prompt (draft is "" while persisted/sent is non-empty)
+  // must NOT unmount the field under the user's cursor!
+  const legacyMidEdit = partitionAssetEditFields(
+    { ...viewBase, asset: { tool: "sdxl/image", fields: { prompt: "a cat", negative_prompt: "blurry, lowres" } } },
+    sdxlFields,
+    inFrame,
+    { prompt: "a cat", negative_prompt: "" },
+    true,
+  )
+  assert.deepEqual(legacyMidEdit.shown.map((f) => f.field), ["negative_prompt"])
+
+  const legacyMidEditSent = partitionAssetEditFields(
+    { ...viewBase, sent: { negative_prompt: "blurry, lowres" } },
+    sdxlFields,
+    inFrame,
+    { prompt: "a cat", negative_prompt: "" },
+    true,
+  )
+  assert.deepEqual(legacyMidEditSent.shown.map((f) => f.field), ["negative_prompt"])
+
+  // Once the empty draft is saved/sent, standalone negative_prompt hides cleanly.
+  const legacyCleared = partitionAssetEditFields(
+    {
+      ...viewBase,
+      asset: { tool: "sdxl/image", fields: { prompt: "a cat", negative_prompt: "blurry, lowres" } },
+      sent: { negative_prompt: "" },
+    },
+    sdxlFields,
+    inFrame,
+    { prompt: "a cat", negative_prompt: "" },
+    true,
+  )
+  assert.deepEqual(legacyCleared.shown.map((f) => f.field), [])
+
   // 3. Same legacy box once Enhanced entry exists for current modelKey -> hide duplicate standalone negative_prompt!
   const withEnhanced = partitionAssetEditFields(
     viewBase,
@@ -478,11 +564,18 @@ test("UI components and CSS follow accordion, dark-theme, reduced-motion, and cl
   assert.equal(/Owner decision/i.test(barSrc), false)
   assert.equal(/Owner decision/i.test(editSrc), false)
 
-  // Required accordion copy & classes.
+  // Required accordion copy, streaming guards, & keyboard handling.
   assert.ok(barSrc.includes("Enhanced (active)"), "Collapsed Enhanced bar displays active badge")
   assert.ok(barSrc.includes("Empty — Original prompt will run on Generate"), "Fallback cue text matches spec")
   assert.ok(barSrc.includes("Negative prompt"), "Inline negative prompt label present")
   assert.ok(barSrc.includes("e.stopPropagation()") || barSrc.includes("event.stopPropagation()"), "Compact bar buttons stop propagation")
+  assert.ok(barSrc.includes("disabled={streaming}"), "Top Original toggle button disabled while streaming")
+  assert.ok(barSrc.includes("shouldResetToOriginal("), "Undo/remote-clear resets viewMode back to Original")
+  assert.match(
+    barSrc,
+    /event\.key === "Enter" && \(event\.metaKey \|\| event\.ctrlKey\) && onUserSubmit[\s\S]*?event\.preventDefault\(\)\s*event\.stopPropagation\(\)\s*onUserSubmit\(\)/,
+    "Negative prompt Cmd/Ctrl+Enter stops propagation matching MentionText",
+  )
 
   // Required CSS classes, dark-theme tokens, and reduced-motion rules.
   for (const selector of [

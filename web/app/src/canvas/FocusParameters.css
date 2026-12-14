@@ -342,6 +342,10 @@
   outline-offset: 2px;
   border-radius: 4px;
 }
+.prompt-accordion-toggle:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
 .prompt-accordion-toggle > .icon {
   width: 13px;
   height: 13px;
