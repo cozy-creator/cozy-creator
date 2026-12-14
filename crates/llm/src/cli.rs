@@ -43,9 +43,18 @@ struct Cli {
     multi_client: bool,
 
     /// Maximum number of constructions kept loaded simultaneously in VRAM (LRU eviction before
-    /// loading a replacement; defaults to 1 when `--multi-client` is enabled).
+    /// loading a replacement; defaults to 1 when `--multi-client` is enabled and no
+    /// `--max-vram-bytes` / `COZY_LLAMA_MAX_VRAM_BYTES` budget is configured).
     #[arg(long = "max-loaded")]
     max_loaded: Option<usize>,
+
+    /// Maximum cumulative resident VRAM footprint (in bytes) for multi-TE/PE LRU residency
+    /// (also configurable via `COZY_LLAMA_MAX_VRAM_BYTES`). When set > 0, `cozy-llama` keeps
+    /// multiple distinct models warm simultaneously and evicts only the oldest LRU weight set(s)
+    /// needed until `sum(resident) + incoming_bytes <= max_vram_bytes` (still respecting
+    /// `--max-loaded` when explicitly set > 0).
+    #[arg(long = "max-vram-bytes", value_name = "BYTES")]
+    max_vram_bytes: Option<u64>,
 
     /// Optional idle shutdown timeout in seconds for `--multi-client` when 0 clients are connected.
     #[arg(long = "idle-timeout-secs", requires = "multi_client")]
@@ -222,10 +231,15 @@ pub fn run() -> ExitCode {
         srv
     };
 
-    let max_loaded = cli
-        .max_loaded
-        .or_else(|| cli.multi_client.then_some(1));
+    let env_max_vram = std::env::var(crate::server::ENV_COZY_LLAMA_MAX_VRAM_BYTES).ok();
+    let (max_loaded, max_vram_bytes) = resolve_cli_residency_limits(
+        cli.max_loaded,
+        cli.max_vram_bytes,
+        env_max_vram.as_deref(),
+        cli.multi_client,
+    );
     server.set_max_loaded_constructions(max_loaded);
+    server.set_max_vram_bytes(max_vram_bytes);
 
     let (serve_res, shutdown_res) = if let Some(endpoint) = &cli.connect {
         let s = server.serve_connect(endpoint);
@@ -252,6 +266,25 @@ pub fn run() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+fn resolve_cli_residency_limits(
+    cli_max_loaded: Option<usize>,
+    cli_max_vram_bytes: Option<u64>,
+    env_max_vram_bytes: Option<&str>,
+    multi_client: bool,
+) -> (Option<usize>, Option<u64>) {
+    let max_vram_bytes = match cli_max_vram_bytes {
+        Some(0) => None,
+        Some(bytes) => Some(bytes),
+        None => crate::server::parse_max_vram_bytes_env(env_max_vram_bytes),
+    };
+    let max_loaded = match cli_max_loaded {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => (multi_client && max_vram_bytes.is_none()).then_some(1),
+    };
+    (max_loaded, max_vram_bytes)
 }
 
 fn engine_config_from_cli(cli: &Cli) -> EngineConfig {
@@ -656,4 +689,74 @@ fn run_generate(cli: &Cli) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn cli_residency_limits_preserve_backward_compatible_defaults_and_vram_budget() {
+        // Multi-client with no explicit flags keeps backward-compatible `--max-loaded 1`.
+        assert_eq!(
+            resolve_cli_residency_limits(None, None, None, true),
+            (Some(1), None)
+        );
+        // Single-client without flags has no residency cap.
+        assert_eq!(
+            resolve_cli_residency_limits(None, None, None, false),
+            (None, None)
+        );
+        // Multi-client with `--max-vram-bytes` lifts the implicit count=1 cap so multi-TE LRU works.
+        assert_eq!(
+            resolve_cli_residency_limits(None, Some(68 * GIB), None, true),
+            (None, Some(68 * GIB))
+        );
+        // Dedicated TE GPU spawn: both `--max-loaded 8` and `--max-vram-bytes 68GiB` apply.
+        assert_eq!(
+            resolve_cli_residency_limits(Some(8), Some(68 * GIB), None, true),
+            (Some(8), Some(68 * GIB))
+        );
+        // Explicit `--max-loaded 1` still enforces strict single-model cap even with VRAM budget.
+        assert_eq!(
+            resolve_cli_residency_limits(Some(1), Some(68 * GIB), None, true),
+            (Some(1), Some(68 * GIB))
+        );
+        // Environment variable `COZY_LLAMA_MAX_VRAM_BYTES` applies when CLI flag is omitted.
+        let env_str = (68 * GIB).to_string();
+        assert_eq!(
+            resolve_cli_residency_limits(None, None, Some(&env_str), true),
+            (None, Some(68 * GIB))
+        );
+        // Explicit `--max-vram-bytes 0` disables env override and restores `--multi-client` default 1.
+        assert_eq!(
+            resolve_cli_residency_limits(None, Some(0), Some(&env_str), true),
+            (Some(1), None)
+        );
+        // Explicit `--max-loaded 0` means unlimited count.
+        assert_eq!(
+            resolve_cli_residency_limits(Some(0), None, None, true),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn clap_parses_max_vram_bytes_flag() {
+        let cli = Cli::try_parse_from([
+            "cozy-llama",
+            "--listen",
+            "/tmp/test.sock",
+            "--multi-client",
+            "--max-loaded",
+            "8",
+            "--max-vram-bytes",
+            "73014444032",
+        ])
+        .expect("clap must parse --max-vram-bytes");
+        assert!(cli.multi_client);
+        assert_eq!(cli.max_loaded, Some(8));
+        assert_eq!(cli.max_vram_bytes, Some(73_014_444_032));
+    }
 }

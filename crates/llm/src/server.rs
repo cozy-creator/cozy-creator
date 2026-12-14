@@ -703,10 +703,54 @@ fn compute_llm_weights_fingerprint(checkpoint: &Checkpoint, component: Option<&s
     checkpoint.id().sha256.clone()
 }
 
+/// Environment variable configuring the VRAM-budgeted multi-TE LRU cap (in bytes) on
+/// `cozy-llama`. `"0"` or unset disables VRAM-budgeted LRU (preserving `--max-loaded` behavior).
+pub const ENV_COZY_LLAMA_MAX_VRAM_BYTES: &str = "COZY_LLAMA_MAX_VRAM_BYTES";
+
+/// Default fraction (`85%`) of a dedicated TE GPU's total physical VRAM budgeted for multi-TE LRU
+/// residency (leaving `15%` headroom for KV cache, compute scratch, and driver overhead).
+pub const MULTI_TE_VRAM_BUDGET_NUM: u64 = 85;
+pub const MULTI_TE_VRAM_BUDGET_DEN: u64 = 100;
+
+/// Compute the default multi-TE VRAM LRU budget (`85%` of `total_vram_bytes`).
+pub const fn compute_multi_te_vram_budget(total_vram_bytes: u64) -> u64 {
+    ((total_vram_bytes as u128) * (MULTI_TE_VRAM_BUDGET_NUM as u128)
+        / (MULTI_TE_VRAM_BUDGET_DEN as u128)) as u64
+}
+
+/// Parse `COZY_LLAMA_MAX_VRAM_BYTES` into an optional positive byte budget (`None` when unset,
+/// empty, `"0"`, or invalid — logging a warning on invalid non-empty values).
+pub fn parse_max_vram_bytes_env(raw: Option<&str>) -> Option<u64> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "0" {
+        return None;
+    }
+    match trimmed.parse::<u64>() {
+        Ok(0) => None,
+        Ok(bytes) => Some(bytes),
+        Err(_) => {
+            tracing::warn!(
+                env = ENV_COZY_LLAMA_MAX_VRAM_BYTES,
+                value = trimmed,
+                "invalid COZY_LLAMA_MAX_VRAM_BYTES value (expected unsigned integer bytes); ignoring"
+            );
+            None
+        }
+    }
+}
+
 /// Shared resident GPU LLM weight slot keyed by `component_weights_fingerprint` so multiple
 /// checkpoints with identical weight tensors share one GPU model with 0s reload.
 struct ResidentWeightSlot {
     weight_bytes: u64,
+    /// Accounted VRAM footprint of this resident weight slot (live allocator delta when measurable,
+    /// otherwise `weight_bytes`). Used by VRAM-budgeted multi-TE LRU eviction.
+    vram_bytes: u64,
+    /// Monotonic LRU access sequence (higher = more recently used).
+    last_used_seq: u64,
+    /// Timestamp of most recent load/reuse/invoke.
+    last_used_at: Instant,
     mmproj_path: Option<PathBuf>,
     mmproj_attached: Arc<AtomicBool>,
     #[cfg(feature = "llama")]
@@ -1038,12 +1082,23 @@ pub struct ExecutorServer {
     /// so a subsequent `Command::Release` drops the construction's pinned host cache entry cleanly).
     construction_fingerprints: HashMap<String, String>,
     /// Optional cap on simultaneously resident unique GPU weight sets in VRAM (`Some(1)` in shared
-    /// multi-client daemon mode so switching distinct text encoders cleanly evicts the previous LLM
-    /// before loading the next, while checkpoints sharing identical weights reuse the resident slot).
+    /// multi-client daemon mode when VRAM-budgeted LRU is unset, so switching distinct text
+    /// encoders cleanly evicts the previous LLM before loading the next, while checkpoints sharing
+    /// identical weights reuse the resident slot).
     max_loaded_constructions: Option<usize>,
+    /// Optional cumulative VRAM budget (in bytes) for multi-TE/PE LRU residency (`--max-vram-bytes`
+    /// or `COZY_LLAMA_MAX_VRAM_BYTES`). When set (`> 0`), `on_load` evicts only the oldest LRU
+    /// weight set(s) needed until `sum(resident) + incoming_bytes <= max_vram_bytes` (always
+    /// keeping at least the incoming model if it alone exceeds budget, and still enforcing
+    /// `max_loaded_constructions` when set).
+    max_vram_bytes: Option<u64>,
+    /// Monotonic sequence counter for `ResidentWeightSlot::last_used_seq`.
+    lru_seq: u64,
     prepared: HashMap<String, (String, PreparedRequest)>,
     canceled: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     active_fetcher: Arc<SwappableObjectFetcher>,
+    #[cfg(test)]
+    test_vram_footprint_overrides: HashMap<String, u64>,
     #[cfg(test)]
     test_invoke_hook: Option<TestInvokeHook>,
     #[cfg(test)]
@@ -1081,9 +1136,13 @@ impl ExecutorServer {
             pinned_host_cache: PinnedGgufHostCache::new_default(),
             construction_fingerprints: HashMap::new(),
             max_loaded_constructions: None,
+            max_vram_bytes: None,
+            lru_seq: 0,
             prepared: HashMap::new(),
             canceled: Arc::new(Mutex::new(HashMap::new())),
             active_fetcher: Arc::new(SwappableObjectFetcher::new()),
+            #[cfg(test)]
+            test_vram_footprint_overrides: HashMap::new(),
             #[cfg(test)]
             test_invoke_hook: None,
             #[cfg(test)]
@@ -1143,6 +1202,53 @@ impl ExecutorServer {
         self.max_loaded_constructions = max.filter(|&n| n > 0);
     }
 
+    /// Configured `--max-loaded` cap (`None` = unlimited by count).
+    pub fn max_loaded_constructions(&self) -> Option<usize> {
+        self.max_loaded_constructions
+    }
+
+    /// Set the cumulative VRAM budget (in bytes) for multi-TE/PE LRU residency (`None` or `Some(0)`
+    /// disables VRAM-budgeted eviction).
+    pub fn set_max_vram_bytes(&mut self, max_bytes: Option<u64>) {
+        self.max_vram_bytes = max_bytes.filter(|&b| b > 0);
+    }
+
+    /// Configured `--max-vram-bytes` budget (`None` = disabled).
+    pub fn max_vram_bytes(&self) -> Option<u64> {
+        self.max_vram_bytes
+    }
+
+    /// Effective VRAM-budgeted multi-TE LRU cap, clamped to any tighter hard allocator budget
+    /// supplied via `Start.gpu_memory_limit` / `Start.display_limit` / `--budget-mb`.
+    pub fn effective_max_vram_bytes(&self) -> Option<u64> {
+        let configured = self.max_vram_bytes.filter(|&b| b > 0)?;
+        match self.allocator.snapshot().budget_bytes.filter(|&b| b > 0) {
+            Some(hard_budget) => Some(configured.min(hard_budget)),
+            None => Some(configured),
+        }
+    }
+
+    /// Cumulative accounted VRAM bytes across all currently resident unique GPU weight sets.
+    pub fn resident_vram_bytes(&self) -> u64 {
+        self.resident_weights
+            .values()
+            .map(|slot| slot.vram_bytes)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Override the accounted VRAM footprint (bytes) of `construction` in unit tests so
+    /// realistic multi-GiB multi-TE LRU budgets (24 GiB / 80 GiB) can be verified without
+    /// writing multi-GiB checkpoint files on disk.
+    #[cfg(test)]
+    pub fn set_test_vram_footprint_override(
+        &mut self,
+        construction: impl Into<String>,
+        vram_bytes: u64,
+    ) {
+        self.test_vram_footprint_overrides
+            .insert(construction.into(), vram_bytes);
+    }
+
     /// Number of constructions currently loaded in this server.
     pub fn loaded_construction_count(&self) -> usize {
         self.constructions.len()
@@ -1164,6 +1270,11 @@ impl ExecutorServer {
             self.weight_lru_order.remove(pos);
         }
         self.weight_lru_order.push_back(weights_fp.to_owned());
+        self.lru_seq = self.lru_seq.wrapping_add(1);
+        if let Some(slot) = self.resident_weights.get_mut(weights_fp) {
+            slot.last_used_seq = self.lru_seq;
+            slot.last_used_at = Instant::now();
+        }
     }
 
     fn touch_lru(&mut self, id: &str) {
@@ -1233,33 +1344,75 @@ impl ExecutorServer {
         count
     }
 
-    fn evict_lru_to_capacity(&mut self, target_len: usize) {
-        while self.resident_weights.len() > target_len {
-            let Some(victim_fp) = self.weight_lru_order.pop_front() else {
-                break;
-            };
-            let victim_constructions: Vec<String> = self
-                .constructions
-                .iter()
-                .filter(|(_, c)| c.weights_fingerprint == victim_fp)
-                .map(|(k, _)| k.clone())
-                .collect();
-            for name in &victim_constructions {
-                self.constructions.remove(name);
-                if let Some(pos) = self.lru_order.iter().position(|k| k == name) {
-                    self.lru_order.remove(pos);
-                }
-            }
-            if self.resident_weights.remove(&victim_fp).is_some() {
-                self.reclaim_varena_idle();
-                tracing::info!(
-                    weights_fingerprint = %victim_fp,
-                    evicted_constructions = ?victim_constructions,
-                    remaining_weights = self.resident_weights.len(),
-                    "evicted LRU resident LLM weight set in-process before loading replacement LLM"
-                );
+    fn evict_one_lru_weight(&mut self, reason: &'static str) -> Option<(String, u64)> {
+        let victim_fp = self.weight_lru_order.pop_front()?;
+        let victim_constructions: Vec<String> = self
+            .constructions
+            .iter()
+            .filter(|(_, c)| c.weights_fingerprint == victim_fp)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for name in &victim_constructions {
+            self.constructions.remove(name);
+            if let Some(pos) = self.lru_order.iter().position(|k| k == name) {
+                self.lru_order.remove(pos);
             }
         }
+        if let Some(slot) = self.resident_weights.remove(&victim_fp) {
+            let freed_vram_bytes = slot.vram_bytes;
+            let idle_ms = slot.last_used_at.elapsed().as_millis() as u64;
+            let last_used_seq = slot.last_used_seq;
+            drop(slot);
+            tracing::info!(
+                reason,
+                weights_fingerprint = %victim_fp,
+                evicted_constructions = ?victim_constructions,
+                freed_vram_mib = freed_vram_bytes >> 20,
+                idle_ms,
+                last_used_seq,
+                remaining_weights = self.resident_weights.len(),
+                remaining_vram_mib = self.resident_vram_bytes() >> 20,
+                "evicted LRU resident LLM weight set in-process before loading replacement LLM"
+            );
+            Some((victim_fp, freed_vram_bytes))
+        } else {
+            None
+        }
+    }
+
+    /// Evict only the least-recently-used resident weight set(s) needed BEFORE loading an incoming
+    /// model of estimated size `incoming_bytes`:
+    /// 1. Enforces explicit `--max-loaded <N>` count cap when set (`> 0`).
+    /// 2. Enforces `--max-vram-bytes <BYTES>` VRAM budget when set (`> 0`), evicting oldest LRU
+    ///    models until `sum(resident) + incoming_bytes <= max_vram_bytes` (preserving at least the
+    ///    incoming model if it alone exceeds budget).
+    fn evict_lru_for_incoming(&mut self, incoming_bytes: u64) -> Vec<String> {
+        let mut evicted = Vec::new();
+        if let Some(cap) = self.max_loaded_constructions {
+            let target_len = cap.saturating_sub(1);
+            while self.resident_weights.len() > target_len {
+                let Some((fp, _)) = self.evict_one_lru_weight("max_loaded") else {
+                    break;
+                };
+                evicted.push(fp);
+            }
+        }
+        if let Some(budget) = self.effective_max_vram_bytes() {
+            let mut resident = self.resident_vram_bytes();
+            while !self.resident_weights.is_empty()
+                && resident.saturating_add(incoming_bytes) > budget
+            {
+                let Some((fp, freed)) = self.evict_one_lru_weight("max_vram_bytes") else {
+                    break;
+                };
+                resident = resident.saturating_sub(freed);
+                evicted.push(fp);
+            }
+        }
+        if !evicted.is_empty() {
+            self.reclaim_varena_idle();
+        }
+        evicted
     }
 
     /// Return a shared handle to the live cancellation map so an out-of-band reader thread can
@@ -1837,6 +1990,10 @@ impl ExecutorServer {
         // (100% accurate inside Docker PID namespaces, WSL2, Windows, macOS Metal, and Linux).
         memory.insert("vram_live_bytes".into(), json!(snap.live_bytes));
         memory.insert("resident_weight_bytes".into(), json!(resident_weight_bytes));
+        memory.insert("resident_vram_bytes".into(), json!(self.resident_vram_bytes()));
+        if let Some(max_vram) = self.effective_max_vram_bytes() {
+            memory.insert("max_vram_bytes".into(), json!(max_vram));
+        }
         memory.insert(
             "loaded_constructions".into(),
             json!(self.constructions.len() as u64),
@@ -2214,7 +2371,42 @@ impl ExecutorServer {
             });
         }
 
-        // If `load.construction` is being rebound to different weights, drop the old binding first.
+        // Build the CPU-only metadata plan BEFORE evicting any resident models so a malformed
+        // checkpoint never disturbs healthy warm models, and so we know `weight_bytes` for
+        // VRAM-budgeted multi-TE LRU eviction.
+        let t_plan = Instant::now();
+        let plan = match GgufMetadataPlan::from_checkpoint_with_options(
+            &checkpoint,
+            component,
+            &plan_opts,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                return refusal(
+                    "load",
+                    "metadata_plan_failed",
+                    format!(
+                        "failed to build LLM metadata plan for model {model_label} (component {comp_label:?}): {err}"
+                    ),
+                );
+            }
+        };
+        let metadata_plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
+        let tokenizer_assets =
+            TokenizerAssets::from_checkpoint(&binding.snapshot, &checkpoint, component);
+
+        let weight_bytes = plan.total_weight_bytes();
+        #[cfg(test)]
+        let incoming_vram_bytes = self
+            .test_vram_footprint_overrides
+            .get(&load.construction)
+            .copied()
+            .unwrap_or(weight_bytes);
+        #[cfg(not(test))]
+        let incoming_vram_bytes = weight_bytes;
+
+        // If `load.construction` is being rebound to different weights, drop the old binding first
+        // so its freed VRAM is credited before evaluating multi-TE LRU headroom.
         if self.constructions.contains_key(&load.construction) {
             self.unload_construction(&load.construction);
         }
@@ -2242,12 +2434,9 @@ impl ExecutorServer {
             }
         }
 
-        // Evict least-recently-used weight set(s) BEFORE allocating the replacement model so
-        // switching distinct text encoders inside a shared `cozy-llama` daemon never holds two
-        // 8–24 GiB LLMs co-resident in VRAM.
-        if let Some(cap) = self.max_loaded_constructions {
-            self.evict_lru_to_capacity(cap.saturating_sub(1));
-        }
+        // Evict only the least-recently-used weight set(s) needed BEFORE allocating the incoming
+        // model (enforcing both `--max-loaded` count cap and `--max-vram-bytes` VRAM budget).
+        let _evicted_fps = self.evict_lru_for_incoming(incoming_vram_bytes);
 
         #[cfg(all(feature = "cuda", feature = "llama"))]
         if !load.devices.is_empty() {
@@ -2263,29 +2452,6 @@ impl ExecutorServer {
                 );
             }
         }
-
-        let t_plan = Instant::now();
-        let plan = match GgufMetadataPlan::from_checkpoint_with_options(
-            &checkpoint,
-            component,
-            &plan_opts,
-        ) {
-            Ok(p) => p,
-            Err(err) => {
-                return refusal(
-                    "load",
-                    "metadata_plan_failed",
-                    format!(
-                        "failed to build LLM metadata plan for model {model_label} (component {comp_label:?}): {err}"
-                    ),
-                );
-            }
-        };
-        let metadata_plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
-        let tokenizer_assets =
-            TokenizerAssets::from_checkpoint(&binding.snapshot, &checkpoint, component);
-
-        let weight_bytes = plan.total_weight_bytes();
 
         // Automatically synthesize & cache a `libmtmd`-compatible `mmproj` GGUF v3 under the
         // trusted executor `<root>/mmproj-cache/` whenever no explicit `--mmproj` was configured
@@ -2407,6 +2573,9 @@ impl ExecutorServer {
                 &self.gguf_cache_config,
             );
         }
+
+        #[cfg(feature = "llama")]
+        let alloc_before_load = self.allocator.snapshot().live_bytes;
 
         #[cfg(feature = "llama")]
         let engine = {
@@ -2690,6 +2859,14 @@ impl ExecutorServer {
             ..LoadFacts::default()
         };
 
+        #[cfg(feature = "llama")]
+        let slot_vram_bytes = snap
+            .live_bytes
+            .saturating_sub(alloc_before_load)
+            .max(incoming_vram_bytes);
+        #[cfg(not(feature = "llama"))]
+        let slot_vram_bytes = incoming_vram_bytes;
+
         let construction_name = load.construction;
         let mmproj_attached = Arc::new(AtomicBool::new(false));
         #[cfg(feature = "llama")]
@@ -2698,6 +2875,9 @@ impl ExecutorServer {
             weights_fingerprint.clone(),
             ResidentWeightSlot {
                 weight_bytes,
+                vram_bytes: slot_vram_bytes,
+                last_used_seq: 0,
+                last_used_at: Instant::now(),
                 mmproj_path: resolved_mmproj.clone(),
                 mmproj_attached: Arc::clone(&mmproj_attached),
                 #[cfg(feature = "llama")]
@@ -7853,5 +8033,291 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn max_vram_bytes_env_parser_and_budget_math_handle_valid_zero_and_invalid_values() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(parse_max_vram_bytes_env(None), None);
+        assert_eq!(parse_max_vram_bytes_env(Some("")), None);
+        assert_eq!(parse_max_vram_bytes_env(Some("   ")), None);
+        assert_eq!(parse_max_vram_bytes_env(Some("0")), None);
+        assert_eq!(parse_max_vram_bytes_env(Some("not-a-number")), None);
+        assert_eq!(parse_max_vram_bytes_env(Some("-1024")), None);
+        assert_eq!(
+            parse_max_vram_bytes_env(Some("73014444032")),
+            Some(73_014_444_032)
+        );
+        assert_eq!(
+            parse_max_vram_bytes_env(Some(" 68719476736 ")),
+            Some(64 * GIB)
+        );
+
+        // 85% of 80 GiB = 68 GiB exact.
+        assert_eq!(compute_multi_te_vram_budget(80 * GIB), 68 * GIB);
+        // 85% of 40 GiB = 34 GiB exact.
+        assert_eq!(compute_multi_te_vram_budget(40 * GIB), 34 * GIB);
+        assert_eq!(compute_multi_te_vram_budget(0), 0);
+    }
+
+    #[cfg(not(feature = "llama"))]
+    #[test]
+    fn vram_budgeted_multi_te_lru_80gib_holds_four_tes_with_zero_evictions_and_unloads_all() {
+        use executor_api::Binding;
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        let snap_qwen32b = write_minimal_q8_checkpoint(&store, 0xA1);
+        let snap_h3_pe = write_minimal_q8_checkpoint(&store, 0xA2);
+        let snap_qwen_img21 = write_minimal_q8_checkpoint(&store, 0xA3);
+        let snap_qwen4b = write_minimal_q8_checkpoint(&store, 0xA4);
+        let snap_mistral24b = write_minimal_q8_checkpoint(&store, 0xA5);
+
+        let mut server = ExecutorServer::with_default_allocator(dir.path().to_path_buf());
+        // Dedicated 80 GiB H100 TE GPU budget: 85% = 68 GiB, max_loaded = 8.
+        let budget_80g = compute_multi_te_vram_budget(80 * GIB);
+        assert_eq!(budget_80g, 68 * GIB);
+        server.set_max_vram_bytes(Some(budget_80g));
+        server.set_max_loaded_constructions(Some(8));
+
+        server.set_test_vram_footprint_override("qwen3-vl-32b", 32 * GIB);
+        server.set_test_vram_footprint_override("h3-image-pe", 14 * GIB);
+        server.set_test_vram_footprint_override("qwen-image-2.1", 12 * GIB);
+        server.set_test_vram_footprint_override("qwen3-vl-4b", 6 * GIB);
+        server.set_test_vram_footprint_override("mistral-24b", 24 * GIB);
+
+        let mut sink = Vec::new();
+        let make_load = |construction: &str, snap: &str| {
+            Command::Load(Box::new(Load {
+                construction: construction.into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: String::new(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    store: dir.path().to_string_lossy().into_owned(),
+                    snapshot: snap.into(),
+                    components: vec!["text_encoder".into()],
+                    ..Binding::default()
+                }],
+                attention_pin: String::new(),
+            }))
+        };
+
+        // Load 4 distinct TEs totaling 32 + 14 + 12 + 6 = 64 GiB <= 68 GiB -> ZERO evictions!
+        for (name, snap) in [
+            ("qwen3-vl-32b", &snap_qwen32b),
+            ("h3-image-pe", &snap_h3_pe),
+            ("qwen-image-2.1", &snap_qwen_img21),
+            ("qwen3-vl-4b", &snap_qwen4b),
+        ] {
+            let rep = server
+                .handle(make_load(name, snap), &mut sink)
+                .unwrap()
+                .unwrap();
+            assert_eq!(rep["ok"], true);
+            assert_eq!(rep["reused"], false);
+        }
+        assert_eq!(server.loaded_construction_count(), 4);
+        assert_eq!(server.resident_weight_count(), 4);
+        assert_eq!(server.resident_vram_bytes(), 64 * GIB);
+        assert_eq!(
+            server.loaded_constructions_lru(),
+            vec!["qwen3-vl-32b", "h3-image-pe", "qwen-image-2.1", "qwen3-vl-4b"]
+        );
+
+        // PE <-> TE ping-pong hits 100% warm cache (`reused: true`, 0s reload!) and refreshes LRU.
+        let hit_pe = server
+            .handle(make_load("h3-image-pe", &snap_h3_pe), &mut sink)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit_pe["ok"], true);
+        assert_eq!(hit_pe["reused"], true);
+        let hit_te = server
+            .handle(make_load("qwen3-vl-32b", &snap_qwen32b), &mut sink)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit_te["ok"], true);
+        assert_eq!(hit_te["reused"], true);
+        assert_eq!(server.resident_weight_count(), 4);
+        assert_eq!(
+            server.loaded_constructions_lru(),
+            vec!["qwen-image-2.1", "qwen3-vl-4b", "h3-image-pe", "qwen3-vl-32b"]
+        );
+
+        // Loading Mistral-24B (24 GiB) needs 64 + 24 = 88 GiB > 68 GiB:
+        // Evicts oldest `qwen-image-2.1` (12 GiB -> 52+24=76 > 68), then `qwen3-vl-4b`
+        // (6 GiB -> 46+24=70 > 68), then `h3-image-pe` (14 GiB -> 32+24=56 <= 68), keeping
+        // the most-recently-used `qwen3-vl-32b` + incoming `mistral-24b` = 56 GiB resident!
+        let rep_m = server
+            .handle(make_load("mistral-24b", &snap_mistral24b), &mut sink)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rep_m["ok"], true);
+        assert_eq!(rep_m["reused"], false);
+        assert_eq!(server.resident_vram_bytes(), 56 * GIB);
+        assert_eq!(
+            server.loaded_constructions_lru(),
+            vec!["qwen3-vl-32b", "mistral-24b"]
+        );
+        assert_eq!(rep_m["memory"]["resident_vram_bytes"], json!(56 * GIB));
+        assert_eq!(rep_m["memory"]["max_vram_bytes"], json!(budget_80g));
+
+        // `Map(Level::Ram, "*")` (`unload_all` / `reclaim_gpu`) evicts ALL resident TEs cleanly!
+        let unload_rep = server
+            .handle(
+                Command::Map(Map {
+                    construction: "*".into(),
+                    level: Level::Ram,
+                    ..Map::default()
+                }),
+                &mut sink,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(unload_rep["ok"], true);
+        assert_eq!(unload_rep["unloaded"], 2);
+        assert_eq!(server.loaded_construction_count(), 0);
+        assert_eq!(server.resident_weight_count(), 0);
+        assert_eq!(server.resident_vram_bytes(), 0);
+        assert_eq!(unload_rep["memory"]["resident_vram_bytes"], json!(0));
+    }
+
+    #[cfg(not(feature = "llama"))]
+    #[test]
+    fn vram_budgeted_multi_te_lru_24gib_evicts_only_oldest_needed_and_preserves_oversized_incoming() {
+        use executor_api::Binding;
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        let snap_a = write_minimal_q8_checkpoint(&store, 0xB1);
+        let snap_b = write_minimal_q8_checkpoint(&store, 0xB2);
+        let snap_c = write_minimal_q8_checkpoint(&store, 0xB3);
+        let snap_d = write_minimal_q8_checkpoint(&store, 0xB4);
+        let snap_huge = write_minimal_q8_checkpoint(&store, 0xB5);
+
+        let mut server = ExecutorServer::with_default_allocator(dir.path().to_path_buf());
+        server.set_max_vram_bytes(Some(24 * GIB));
+
+        server.set_test_vram_footprint_override("te-a", 8 * GIB);
+        server.set_test_vram_footprint_override("te-b", 8 * GIB);
+        server.set_test_vram_footprint_override("te-c", 6 * GIB);
+        server.set_test_vram_footprint_override("te-d", 10 * GIB);
+        server.set_test_vram_footprint_override("te-huge-32b", 32 * GIB);
+
+        let mut sink = Vec::new();
+        let make_load = |construction: &str, snap: &str| {
+            Command::Load(Box::new(Load {
+                construction: construction.into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: String::new(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    store: dir.path().to_string_lossy().into_owned(),
+                    snapshot: snap.into(),
+                    components: vec!["text_encoder".into()],
+                    ..Binding::default()
+                }],
+                attention_pin: String::new(),
+            }))
+        };
+
+        // Load A (8 GiB), B (8 GiB), C (6 GiB) -> total 22 GiB <= 24 GiB (all 3 co-resident!).
+        for (name, snap) in [("te-a", &snap_a), ("te-b", &snap_b), ("te-c", &snap_c)] {
+            let rep = server
+                .handle(make_load(name, snap), &mut sink)
+                .unwrap()
+                .unwrap();
+            assert_eq!(rep["ok"], true);
+        }
+        assert_eq!(server.resident_vram_bytes(), 22 * GIB);
+        assert_eq!(server.loaded_constructions_lru(), vec!["te-a", "te-b", "te-c"]);
+
+        // Touch A so B becomes the oldest LRU entry: LRU order becomes [B, C, A].
+        let touch_a = server
+            .handle(make_load("te-a", &snap_a), &mut sink)
+            .unwrap()
+            .unwrap();
+        assert_eq!(touch_a["reused"], true);
+        assert_eq!(server.loaded_constructions_lru(), vec!["te-b", "te-c", "te-a"]);
+
+        // Load D (10 GiB): 22 + 10 = 32 > 24 GiB.
+        // Evicting ONLY oldest `te-b` (8 GiB) yields 14 + 10 = 24 GiB <= 24 GiB!
+        // Both `te-c` and `te-a` MUST stay resident!
+        let rep_d = server
+            .handle(make_load("te-d", &snap_d), &mut sink)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rep_d["ok"], true);
+        assert_eq!(rep_d["reused"], false);
+        assert_eq!(server.resident_vram_bytes(), 24 * GIB);
+        assert_eq!(server.loaded_constructions_lru(), vec!["te-c", "te-a", "te-d"]);
+
+        // Load oversized `te-huge-32b` (32 GiB > 24 GiB budget): evicts all prior models cleanly
+        // and still preserves the incoming model itself!
+        let rep_huge = server
+            .handle(make_load("te-huge-32b", &snap_huge), &mut sink)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rep_huge["ok"], true);
+        assert_eq!(server.loaded_constructions_lru(), vec!["te-huge-32b"]);
+        assert_eq!(server.resident_weight_count(), 1);
+        assert_eq!(server.resident_vram_bytes(), 32 * GIB);
+    }
+
+    #[cfg(not(feature = "llama"))]
+    #[test]
+    fn explicit_max_loaded_1_enforces_strict_single_model_cap_even_with_large_vram_budget() {
+        use executor_api::Binding;
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        let snap_a = write_minimal_q8_checkpoint(&store, 0xC1);
+        let snap_b = write_minimal_q8_checkpoint(&store, 0xC2);
+
+        let mut server = ExecutorServer::with_default_allocator(dir.path().to_path_buf());
+        server.set_max_vram_bytes(Some(80 * GIB));
+        server.set_max_loaded_constructions(Some(1));
+        server.set_test_vram_footprint_override("small-a", 4 * GIB);
+        server.set_test_vram_footprint_override("small-b", 4 * GIB);
+
+        let mut sink = Vec::new();
+        let make_load = |construction: &str, snap: &str| {
+            Command::Load(Box::new(Load {
+                construction: construction.into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: String::new(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    store: dir.path().to_string_lossy().into_owned(),
+                    snapshot: snap.into(),
+                    components: vec!["text_encoder".into()],
+                    ..Binding::default()
+                }],
+                attention_pin: String::new(),
+            }))
+        };
+
+        let rep_a = server
+            .handle(make_load("small-a", &snap_a), &mut sink)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rep_a["ok"], true);
+        assert_eq!(server.resident_weight_count(), 1);
+
+        // Even though 4 + 4 = 8 GiB << 80 GiB, explicit `--max-loaded 1` MUST evict `small-a`.
+        let rep_b = server
+            .handle(make_load("small-b", &snap_b), &mut sink)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rep_b["ok"], true);
+        assert_eq!(server.resident_weight_count(), 1);
+        assert_eq!(server.loaded_constructions_lru(), vec!["small-b"]);
+        assert_eq!(server.resident_vram_bytes(), 4 * GIB);
     }
 }

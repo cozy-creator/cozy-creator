@@ -34,6 +34,41 @@ use crate::vram_authority::{
 ///   TE/PE on `dit_gpu`.
 pub const ENV_COZY_TE_PLACEMENT: &str = "COZY_TE_PLACEMENT";
 
+/// Environment variable configuring dedicated/preferred TE GPUs (Disaggregated Serving Phase 2).
+///
+/// - Unset / `"auto"` (default): on `N >= 4` GPU nodes (when `mode == Opportunistic`), designate
+///   the highest-ordinal GPU `[N-1]` as the preferred TE GPU (`dedicated_te_gpus`) with
+///   VRAM-budgeted multi-TE LRU (`85%` of total VRAM, `--max-loaded 8`). On `< 4` GPU nodes, no
+///   GPU is designated dedicated (preserving Phase 1 opportunistic peer behavior).
+/// - `"none"` / `"off"` / `"false"` / `"disabled"`: disable dedicated TE GPU designation even on
+///   `N >= 4` GPU nodes (still allows Phase 1 opportunistic peer offload).
+/// - Comma-separated GPU ordinals (e.g. `"3"` or `"3,7"` or `"cuda:3,cuda:7"`): explicitly
+///   designate those visible GPU ordinal(s) as preferred multi-TE GPUs (out-of-range ordinals are
+///   ignored cleanly).
+pub const ENV_COZY_TE_GPUS: &str = "COZY_TE_GPUS";
+
+/// Minimum number of visible GPUs required before `COZY_TE_GPUS=auto` automatically designates
+/// GPU `[N-1]` as a dedicated multi-TE GPU.
+pub const AUTO_DEDICATED_TE_MIN_GPUS: usize = 4;
+
+/// Default fraction (`85%`) of total GPU VRAM budgeted for multi-TE LRU residency inside
+/// `cozy-llama` on dedicated or large-VRAM peer TE GPUs.
+pub const MULTI_TE_VRAM_BUDGET_NUM: u64 = 85;
+pub const MULTI_TE_VRAM_BUDGET_DEN: u64 = 100;
+
+/// Default `--max-loaded` cap paired with `--max-vram-bytes` on multi-TE LRU GPUs.
+pub const MULTI_TE_DEFAULT_MAX_LOADED: usize = 8;
+
+/// Minimum peer GPU physical VRAM (`40 GiB`) to enable multi-TE VRAM-budgeted LRU on a
+/// non-dedicated opportunistic peer GPU (e.g. 2× A100 40 GB / A6000 48 GB / H100 80 GB).
+pub const PEER_MULTI_TE_MIN_VRAM_BYTES: u64 = 40 * 1024 * 1024 * 1024;
+
+/// Compute the default multi-TE VRAM LRU budget (`85%` of `total_vram_bytes`).
+pub const fn compute_multi_te_vram_budget(total_vram_bytes: u64) -> u64 {
+    ((total_vram_bytes as u128) * (MULTI_TE_VRAM_BUDGET_NUM as u128)
+        / (MULTI_TE_VRAM_BUDGET_DEN as u128)) as u64
+}
+
 /// Co-location VRAM pressure threshold (`90%` of usable VRAM on `dit_gpu`).
 ///
 /// When `dit_effective_need + te_estimated_vram_bytes` exceeds `90%` of `dit_gpu`'s usable VRAM,
@@ -101,6 +136,137 @@ impl TePlacementMode {
     pub fn from_env() -> Self {
         let raw = std::env::var(ENV_COZY_TE_PLACEMENT).ok();
         Self::from_env_str(raw.as_deref())
+    }
+}
+
+/// Configuration policy for dedicated/preferred TE GPUs (`COZY_TE_GPUS`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum TeGpuTopologyPolicy {
+    /// Default (`COZY_TE_GPUS` unset or `"auto"`): designate `[N-1]` on `N >= 4` GPU nodes when
+    /// `mode == Opportunistic`; keep Phase 1 opportunistic behavior on `< 4` GPU nodes.
+    #[default]
+    Auto,
+    /// Explicit opt-out (`COZY_TE_GPUS=none` / `off` / `false` / `disabled`).
+    None,
+    /// Explicit GPU ordinal set (e.g. `COZY_TE_GPUS=3` or `COZY_TE_GPUS=3,7`).
+    Explicit(BTreeSet<i32>),
+}
+
+impl TeGpuTopologyPolicy {
+    /// Parse an optional raw `COZY_TE_GPUS` string into a [`TeGpuTopologyPolicy`].
+    pub fn parse(raw: Option<&str>) -> std::result::Result<Self, String> {
+        let Some(s) = raw else {
+            return Ok(Self::Auto);
+        };
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(lower.as_str(), "none" | "off" | "false" | "disabled") {
+            return Ok(Self::None);
+        }
+        let mut ordinals = BTreeSet::new();
+        for tok in trimmed.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            let num_str = tok
+                .strip_prefix("cuda:")
+                .or_else(|| tok.strip_prefix("CUDA:"))
+                .unwrap_or(tok);
+            let ord = num_str.parse::<i32>().map_err(|_| {
+                format!(
+                    "invalid GPU ordinal `{tok}` in {ENV_COZY_TE_GPUS} (expected `auto`, `none`, or comma-separated non-negative GPU ordinals)"
+                )
+            })?;
+            if ord < 0 {
+                return Err(format!(
+                    "negative GPU ordinal `{ord}` in {ENV_COZY_TE_GPUS} is not allowed"
+                ));
+            }
+            ordinals.insert(ord);
+        }
+        if ordinals.is_empty() {
+            return Err(format!(
+                "{ENV_COZY_TE_GPUS} list contained no valid GPU ordinals"
+            ));
+        }
+        Ok(Self::Explicit(ordinals))
+    }
+
+    /// Resolve a [`TeGpuTopologyPolicy`] from a raw env string, warning and defaulting to
+    /// [`Self::Auto`] on unrecognized values.
+    pub fn from_env_str(raw: Option<&str>) -> Self {
+        match Self::parse(raw) {
+            Ok(policy) => policy,
+            Err(err) => {
+                tracing::warn!(
+                    env = ENV_COZY_TE_GPUS,
+                    value = raw.unwrap_or(""),
+                    error = %err,
+                    "unrecognized COZY_TE_GPUS value; defaulting to auto"
+                );
+                Self::Auto
+            }
+        }
+    }
+
+    /// Read [`ENV_COZY_TE_GPUS`] from the process environment.
+    pub fn from_env() -> Self {
+        let raw = std::env::var(ENV_COZY_TE_GPUS).ok();
+        Self::from_env_str(raw.as_deref())
+    }
+}
+
+/// Resolve the effective sorted list of dedicated/preferred TE GPU ordinals for `(policy, mode,
+/// known_gpus)`. Out-of-range ordinals in `TeGpuTopologyPolicy::Explicit` are safely ignored.
+pub fn resolve_dedicated_te_gpus(
+    policy: &TeGpuTopologyPolicy,
+    mode: TePlacementMode,
+    known_gpus: &[i32],
+) -> Vec<i32> {
+    if mode == TePlacementMode::Colocated || known_gpus.is_empty() {
+        return Vec::new();
+    }
+    let unique_known: BTreeSet<i32> = known_gpus.iter().copied().collect();
+    match policy {
+        TeGpuTopologyPolicy::None => Vec::new(),
+        TeGpuTopologyPolicy::Auto => {
+            if unique_known.len() >= AUTO_DEDICATED_TE_MIN_GPUS {
+                unique_known.iter().next_back().copied().into_iter().collect()
+            } else {
+                Vec::new()
+            }
+        }
+        TeGpuTopologyPolicy::Explicit(configured) => unique_known
+            .intersection(configured)
+            .copied()
+            .collect(),
+    }
+}
+
+/// Residency budget policy passed when spawning a shared `cozy-llama --multi-client` daemon on a
+/// target TE GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TeSidecarResidencyPolicy {
+    /// `--max-loaded <N>` cap passed to `cozy-llama`.
+    pub max_loaded: usize,
+    /// Optional `--max-vram-bytes <BYTES>` VRAM-budgeted multi-TE LRU cap (`None` = single-model
+    /// `--max-loaded 1` residency).
+    pub max_vram_bytes: Option<u64>,
+}
+
+impl Default for TeSidecarResidencyPolicy {
+    fn default() -> Self {
+        Self {
+            max_loaded: 1,
+            max_vram_bytes: None,
+        }
+    }
+}
+
+impl TeSidecarResidencyPolicy {
+    /// Returns `true` when multi-TE LRU co-residency is active on the target GPU.
+    pub const fn is_multi_te(&self) -> bool {
+        self.max_loaded > 1 || matches!(self.max_vram_bytes, Some(b) if b > 0)
     }
 }
 
@@ -328,7 +494,8 @@ pub type TeUnloadHook = Arc<dyn Fn(i32) -> u64 + Send + Sync>;
 
 #[derive(Debug, Clone, Default)]
 struct PeerGpuTracker {
-    warm_te: Option<TeModelKey>,
+    /// Warm TE/PE models currently resident on this GPU (oldest first, most recently used last).
+    warm_tes: Vec<TeModelKey>,
     warm_te_vram_bytes: u64,
     in_flight_rpcs: u32,
     reclaimed_count: u32,
@@ -336,6 +503,7 @@ struct PeerGpuTracker {
 
 struct RouterState {
     mode: TePlacementMode,
+    te_gpu_policy: TeGpuTopologyPolicy,
     gpus: BTreeMap<i32, u64>,
     peers: BTreeMap<i32, PeerGpuTracker>,
     unload_hook: Option<TeUnloadHook>,
@@ -364,24 +532,56 @@ impl TePlacementRouter {
         vram_authority: Arc<GpuMemoryAuthority>,
         mode: TePlacementMode,
     ) -> Arc<Self> {
-        Self::build(scheduler, vram_authority, mode, None)
+        Self::build(
+            scheduler,
+            vram_authority,
+            mode,
+            TeGpuTopologyPolicy::Auto,
+            None,
+        )
     }
 
     /// Create a router wired into [`crate::node_daemon::NodeDaemonState`]'s per-GPU
-    /// `SharedLlmClientCache` map, initialized from `ENV_COZY_TE_PLACEMENT`.
+    /// `SharedLlmClientCache` map, using default [`TeGpuTopologyPolicy::Auto`].
     pub fn with_llm_lookup(
         scheduler: Arc<GpuLaneScheduler>,
         vram_authority: Arc<GpuMemoryAuthority>,
         mode: TePlacementMode,
         llm_lookup: LlmCacheLookup,
     ) -> Arc<Self> {
-        Self::build(scheduler, vram_authority, mode, Some(llm_lookup))
+        Self::build(
+            scheduler,
+            vram_authority,
+            mode,
+            TeGpuTopologyPolicy::Auto,
+            Some(llm_lookup),
+        )
+    }
+
+    /// Create a router wired into [`crate::node_daemon::NodeDaemonState`]'s per-GPU
+    /// `SharedLlmClientCache` map with explicit [`TePlacementMode`] and [`TeGpuTopologyPolicy`]
+    /// (initialized from `COZY_TE_PLACEMENT` and `COZY_TE_GPUS` in live daemon boot).
+    pub fn with_llm_lookup_and_policy(
+        scheduler: Arc<GpuLaneScheduler>,
+        vram_authority: Arc<GpuMemoryAuthority>,
+        mode: TePlacementMode,
+        te_gpu_policy: TeGpuTopologyPolicy,
+        llm_lookup: LlmCacheLookup,
+    ) -> Arc<Self> {
+        Self::build(
+            scheduler,
+            vram_authority,
+            mode,
+            te_gpu_policy,
+            Some(llm_lookup),
+        )
     }
 
     fn build(
         scheduler: Arc<GpuLaneScheduler>,
         vram_authority: Arc<GpuMemoryAuthority>,
         mode: TePlacementMode,
+        te_gpu_policy: TeGpuTopologyPolicy,
         llm_lookup: Option<LlmCacheLookup>,
     ) -> Arc<Self> {
         let mut gpus = BTreeMap::new();
@@ -406,6 +606,7 @@ impl TePlacementRouter {
             llm_lookup,
             state: Mutex::new(RouterState {
                 mode,
+                te_gpu_policy,
                 gpus,
                 peers: BTreeMap::new(),
                 unload_hook: None,
@@ -423,6 +624,75 @@ impl TePlacementRouter {
     /// Override placement mode at runtime (useful for tests).
     pub fn set_mode(&self, mode: TePlacementMode) {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).mode = mode;
+    }
+
+    /// Current dedicated TE GPU topology policy (`COZY_TE_GPUS`).
+    pub fn te_gpu_policy(&self) -> TeGpuTopologyPolicy {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .te_gpu_policy
+            .clone()
+    }
+
+    /// Override dedicated TE GPU topology policy at runtime (useful for tests).
+    pub fn set_te_gpu_policy(&self, policy: TeGpuTopologyPolicy) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .te_gpu_policy = policy;
+    }
+
+    /// Effective dedicated/preferred TE GPU ordinals for the currently registered GPU topology.
+    ///
+    /// - On `N >= 4` GPU nodes with `COZY_TE_GPUS=auto` and `mode == Opportunistic`, returns
+    ///   `[N-1]` (highest visible ordinal).
+    /// - On `< 4` GPU nodes with `COZY_TE_GPUS=auto`, returns `[]` (Phase 1 opportunistic peer
+    ///   behavior).
+    /// - With explicit `COZY_TE_GPUS=3,7`, returns the intersection with `known_gpus()`.
+    pub fn dedicated_te_gpus(&self) -> Vec<i32> {
+        let known = self.known_gpus();
+        let (mode, policy) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.mode, st.te_gpu_policy.clone())
+        };
+        resolve_dedicated_te_gpus(&policy, mode, &known)
+    }
+
+    /// Returns `true` when `gpu_ordinal` is designated as a dedicated/preferred TE GPU.
+    pub fn is_dedicated_te_gpu(&self, gpu_ordinal: i32) -> bool {
+        self.dedicated_te_gpus().contains(&gpu_ordinal)
+    }
+
+    /// Compute the `cozy-llama` multi-TE residency policy (`--max-vram-bytes`, `--max-loaded`)
+    /// for `te_gpu`.
+    ///
+    /// - Dedicated TE GPUs (`dedicated_te_gpus`): `85%` of total GPU VRAM, `--max-loaded 8`.
+    /// - Opportunistic peer GPUs (`is_peer_offload == true`) with `>= 40 GiB` VRAM: `85%` of total
+    ///   GPU VRAM, `--max-loaded 8` (keeps PE + TE hot simultaneously on 2× A100/A6000/H100).
+    /// - Smaller peer GPUs (`< 40 GiB`), colocated `dit_gpu`, or `Colocated` mode: single-model
+    ///   `--max-loaded 1` (Phase 1 behavior).
+    pub fn sidecar_residency_policy(
+        &self,
+        te_gpu: i32,
+        is_peer_offload: bool,
+    ) -> TeSidecarResidencyPolicy {
+        if self.mode() == TePlacementMode::Colocated {
+            return TeSidecarResidencyPolicy::default();
+        }
+        let total_vram = self.total_vram_bytes(te_gpu);
+        if total_vram == 0 {
+            return TeSidecarResidencyPolicy::default();
+        }
+        let is_dedicated = self.is_dedicated_te_gpu(te_gpu);
+        if is_dedicated || (is_peer_offload && total_vram >= PEER_MULTI_TE_MIN_VRAM_BYTES) {
+            TeSidecarResidencyPolicy {
+                max_loaded: MULTI_TE_DEFAULT_MAX_LOADED,
+                max_vram_bytes: Some(compute_multi_te_vram_budget(total_vram)),
+            }
+        } else {
+            TeSidecarResidencyPolicy::default()
+        }
     }
 
     /// Install a custom unload hook invoked by [`Self::reclaim_gpu`] (useful for deterministic
@@ -533,24 +803,48 @@ impl TePlacementRouter {
             .unwrap_or_else(|e| e.into_inner())
             .peers
             .get(&gpu_ordinal)
-            .is_some_and(|p| p.warm_te.is_some() || p.in_flight_rpcs > 0)
+            .is_some_and(|p| !p.warm_tes.is_empty() || p.in_flight_rpcs > 0)
     }
 
-    /// Return the warm TE model recorded on `gpu_ordinal`, if any.
+    /// Return the most recently used warm TE model recorded on `gpu_ordinal`, if any.
     pub fn warm_te_on_gpu(&self, gpu_ordinal: i32) -> Option<TeModelKey> {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .peers
             .get(&gpu_ordinal)
-            .and_then(|p| p.warm_te.clone())
+            .and_then(|p| p.warm_tes.last().cloned())
+    }
+
+    /// Return all warm TE models currently tracked as resident on `gpu_ordinal` (oldest first).
+    pub fn warm_tes_on_gpu(&self, gpu_ordinal: i32) -> Vec<TeModelKey> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peers
+            .get(&gpu_ordinal)
+            .map(|p| p.warm_tes.clone())
+            .unwrap_or_default()
     }
 
     /// Record that `gpu_ordinal` now holds `model` warm in `cozy-llama` VRAM.
+    ///
+    /// On multi-TE GPUs (dedicated TE GPUs or `>= 40 GiB` peers), preserves prior warm models up
+    /// to `policy.max_loaded` in LRU order; on single-TE GPUs, tracks only the latest model.
     pub fn record_warm_te(&self, gpu_ordinal: i32, model: TeModelKey, vram_bytes: u64) {
+        let policy = self.sidecar_residency_policy(gpu_ordinal, true);
+        let max_tracked = if policy.is_multi_te() {
+            policy.max_loaded.max(1)
+        } else {
+            1
+        };
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = st.peers.entry(gpu_ordinal).or_default();
-        entry.warm_te = Some(model);
+        entry.warm_tes.retain(|k| !k.matches(&model));
+        entry.warm_tes.push(model);
+        while entry.warm_tes.len() > max_tracked {
+            entry.warm_tes.remove(0);
+        }
         entry.warm_te_vram_bytes = vram_bytes;
     }
 
@@ -576,10 +870,10 @@ impl TePlacementRouter {
     fn gpu_has_warm_te(
         &self,
         gpu_ordinal: i32,
-        tracker_warm: Option<&TeModelKey>,
+        tracker_warm: &[TeModelKey],
         target: &TeModelKey,
     ) -> bool {
-        if tracker_warm.is_some_and(|k| k.matches(target)) {
+        if tracker_warm.iter().any(|k| k.matches(target)) {
             return true;
         }
         if let Some(ref lookup) = self.llm_lookup
@@ -602,10 +896,15 @@ impl TePlacementRouter {
         &self,
         req: &TePlacementRequest,
     ) -> std::result::Result<Vec<(i32, TePlacementReason)>, TePlacementDecision> {
-        let (mode, gpu_totals, peer_snapshots) = {
+        let (mode, te_gpu_policy, gpu_totals, peer_snapshots) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let peers_copy: BTreeMap<i32, PeerGpuTracker> = st.peers.clone();
-            (st.mode, st.gpus.clone(), peers_copy)
+            (
+                st.mode,
+                st.te_gpu_policy.clone(),
+                st.gpus.clone(),
+                peers_copy,
+            )
         };
 
         if mode == TePlacementMode::Colocated {
@@ -629,6 +928,11 @@ impl TePlacementRouter {
         for ctx in self.vram_authority.device_contexts() {
             all_gpus.insert(ctx.gpu_id());
         }
+        let all_gpus_vec: Vec<i32> = all_gpus.iter().copied().collect();
+        let dedicated_set: BTreeSet<i32> =
+            resolve_dedicated_te_gpus(&te_gpu_policy, mode, &all_gpus_vec)
+                .into_iter()
+                .collect();
 
         let peer_ordinals: Vec<i32> = all_gpus
             .into_iter()
@@ -655,10 +959,11 @@ impl TePlacementRouter {
         };
 
         // If `dit_gpu` already has this exact TE warm AND co-locating doesn't thrash, keep local!
-        let dit_warm_te = peer_snapshots
+        let dit_warm_tes = peer_snapshots
             .get(&req.dit_gpu)
-            .and_then(|p| p.warm_te.as_ref());
-        if !colocated_would_thrash && self.gpu_has_warm_te(req.dit_gpu, dit_warm_te, &req.te_model)
+            .map(|p| p.warm_tes.as_slice())
+            .unwrap_or(&[]);
+        if !colocated_would_thrash && self.gpu_has_warm_te(req.dit_gpu, dit_warm_tes, &req.te_model)
         {
             return Err(TePlacementDecision::colocated(
                 req.dit_gpu,
@@ -668,10 +973,11 @@ impl TePlacementRouter {
 
         // Rank eligible idle peer GPUs:
         // 1. Peer ALREADY holds this exact TE warm in VRAM (`peer_has_warm_te == true`)
-        // 2. Peer won't evict an idle warm DiT (`!would_evict_peer_dit`)
-        // 3. Clean peer with no DiT models at all (`!peer_has_warm_dit`)
-        // 4. Highest ordinal (`N-1` down to `0`) so GPU 0 stays clean for primary DiTs.
-        let mut scored: Vec<((bool, bool, bool, i32), i32, TePlacementReason)> = Vec::new();
+        // 2. Peer is a designated dedicated TE GPU (`dedicated_set.contains(&peer)`)
+        // 3. Peer won't evict an idle warm DiT (`!would_evict_peer_dit`)
+        // 4. Clean peer with no DiT models at all (`!peer_has_warm_dit`)
+        // 5. Highest ordinal (`N-1` down to `0`) so GPU 0 stays clean for primary DiTs.
+        let mut scored: Vec<((bool, bool, bool, bool, i32), i32, TePlacementReason)> = Vec::new();
         for peer in peer_ordinals {
             if self.scheduler.is_gpu_busy(peer) {
                 continue;
@@ -705,11 +1011,9 @@ impl TePlacementRouter {
                 }
             }
 
-            let peer_has_warm_te = self.gpu_has_warm_te(
-                peer,
-                tracker.and_then(|t| t.warm_te.as_ref()),
-                &req.te_model,
-            );
+            let peer_warm_tes = tracker.map(|t| t.warm_tes.as_slice()).unwrap_or(&[]);
+            let peer_has_warm_te = self.gpu_has_warm_te(peer, peer_warm_tes, &req.te_model);
+            let is_dedicated = dedicated_set.contains(&peer);
             let (peer_has_warm_dit, would_evict_peer_dit) = match peer_ctx {
                 Some(ref ctx) => {
                     let snap = ctx.snapshot();
@@ -730,6 +1034,7 @@ impl TePlacementRouter {
             };
             let rank = (
                 peer_has_warm_te,
+                is_dedicated,
                 !would_evict_peer_dit,
                 !peer_has_warm_dit,
                 peer,
@@ -749,11 +1054,14 @@ impl TePlacementRouter {
         // Sort descending by rank so the best peer is first.
         scored.sort_by(|a, b| b.0.cmp(&a.0));
 
-        // Worthiness gate: if co-locating on `dit_gpu` would NOT thrash, only offload to a peer
-        // that ALREADY holds this exact TE warm (avoiding unnecessary cross-GPU hops for small
-        // models like Anima/SDXL or huge GPUs where DiT + TE coexist comfortably).
+        // Worthiness gate: if co-locating on `dit_gpu` would NOT thrash, route only to a peer
+        // that ALREADY holds this exact TE warm OR is a designated dedicated TE GPU (centralizing
+        // multi-TE LRU residency onto dedicated TE GPUs on 4x/8x H100 servers while keeping small
+        // models colocated on 2-GPU hosts).
         if !colocated_would_thrash {
-            scored.retain(|(_, _, reason)| *reason == TePlacementReason::PeerWarmTeHit);
+            scored.retain(|(_, peer, reason)| {
+                *reason == TePlacementReason::PeerWarmTeHit || dedicated_set.contains(peer)
+            });
             if scored.is_empty() {
                 return Err(TePlacementDecision::colocated(
                     req.dit_gpu,
@@ -923,7 +1231,8 @@ impl TePlacementRouter {
                     .unwrap_or_else(|e| e.into_inner());
             }
             let entry = st.peers.entry(gpu_ordinal).or_default();
-            let had_warm = entry.warm_te.take().is_some();
+            let had_warm = !entry.warm_tes.is_empty();
+            entry.warm_tes.clear();
             let warm_vram = std::mem::take(&mut entry.warm_te_vram_bytes);
             let hook = st.unload_hook.clone();
             (drained, had_warm, warm_vram, hook)
@@ -1797,5 +2106,389 @@ mod tests {
             router.has_opportunistic_te_on(1),
             "panic-safe RAII recorder must still track warm TE on peer GPU 1 so reclaim_gpu(1) cleans it up"
         );
+    }
+
+    #[test]
+    fn cozy_te_gpus_env_parser_handles_auto_none_explicit_lists_and_out_of_range() {
+        // Default / auto spellings.
+        assert_eq!(TeGpuTopologyPolicy::parse(None), Ok(TeGpuTopologyPolicy::Auto));
+        assert_eq!(
+            TeGpuTopologyPolicy::parse(Some("")),
+            Ok(TeGpuTopologyPolicy::Auto)
+        );
+        assert_eq!(
+            TeGpuTopologyPolicy::parse(Some("auto")),
+            Ok(TeGpuTopologyPolicy::Auto)
+        );
+        assert_eq!(
+            TeGpuTopologyPolicy::parse(Some("AUTO")),
+            Ok(TeGpuTopologyPolicy::Auto)
+        );
+
+        // Opt-out spellings.
+        for raw in ["none", "NONE", "off", "false", "disabled"] {
+            assert_eq!(
+                TeGpuTopologyPolicy::parse(Some(raw)),
+                Ok(TeGpuTopologyPolicy::None),
+                "expected `{raw}` to parse as None"
+            );
+        }
+
+        // Single ordinal (including GPU 0, which must NOT be treated as false/none!).
+        assert_eq!(
+            TeGpuTopologyPolicy::parse(Some("0")),
+            Ok(TeGpuTopologyPolicy::Explicit(BTreeSet::from([0])))
+        );
+        assert_eq!(
+            TeGpuTopologyPolicy::parse(Some("3")),
+            Ok(TeGpuTopologyPolicy::Explicit(BTreeSet::from([3])))
+        );
+
+        // Comma-separated lists and `cuda:` prefixes.
+        assert_eq!(
+            TeGpuTopologyPolicy::parse(Some("3,7")),
+            Ok(TeGpuTopologyPolicy::Explicit(BTreeSet::from([3, 7])))
+        );
+        assert_eq!(
+            TeGpuTopologyPolicy::parse(Some(" cuda:3 , CUDA:7 , 3 ")),
+            Ok(TeGpuTopologyPolicy::Explicit(BTreeSet::from([3, 7])))
+        );
+
+        // Invalid / negative / empty lists return Err and fall back to Auto in `from_env_str`.
+        for bad in ["-1", "3,-1", "foo", ",,,", "cuda:abc"] {
+            assert!(
+                TeGpuTopologyPolicy::parse(Some(bad)).is_err(),
+                "expected `{bad}` to fail parsing"
+            );
+            assert_eq!(
+                TeGpuTopologyPolicy::from_env_str(Some(bad)),
+                TeGpuTopologyPolicy::Auto
+            );
+        }
+
+        // Out-of-range ordinals are filtered cleanly against `known_gpus`.
+        let policy_with_oob = TeGpuTopologyPolicy::parse(Some("3,7,99")).unwrap();
+        assert_eq!(
+            resolve_dedicated_te_gpus(
+                &policy_with_oob,
+                TePlacementMode::Opportunistic,
+                &[0, 1, 2, 3]
+            ),
+            vec![3]
+        );
+        assert_eq!(
+            resolve_dedicated_te_gpus(
+                &TeGpuTopologyPolicy::Explicit(BTreeSet::from([99])),
+                TePlacementMode::Opportunistic,
+                &[0, 1, 2, 3]
+            ),
+            Vec::<i32>::new()
+        );
+        // Colocated mode always yields no dedicated TE GPUs.
+        assert_eq!(
+            resolve_dedicated_te_gpus(
+                &policy_with_oob,
+                TePlacementMode::Colocated,
+                &[0, 1, 2, 3, 4, 5, 6, 7]
+            ),
+            Vec::<i32>::new()
+        );
+    }
+
+    #[test]
+    fn four_and_eight_gpu_auto_designate_highest_ordinal_and_two_gpu_keeps_phase1_topology() {
+        // 2-GPU host (2x 24 GB): no dedicated TE GPU (Phase 1 opportunistic behavior).
+        let (_s2, _a2, r2) = make_router(&[(0, 24), (1, 24)], TePlacementMode::Opportunistic);
+        assert!(r2.dedicated_te_gpus().is_empty());
+
+        // 3-GPU host: still < 4 GPUs -> no auto-designated dedicated TE GPU.
+        let (_s3, _a3, r3) =
+            make_router(&[(0, 80), (1, 80), (2, 80)], TePlacementMode::Opportunistic);
+        assert!(r3.dedicated_te_gpus().is_empty());
+
+        // 4-GPU host (4x 80 GB H100): auto designates GPU 3 (`[N-1]`)!
+        let (_s4, a4, r4) = make_router(
+            &[(0, 80), (1, 80), (2, 80), (3, 80)],
+            TePlacementMode::Opportunistic,
+        );
+        assert_eq!(r4.dedicated_te_gpus(), vec![3]);
+        assert!(r4.is_dedicated_te_gpu(3));
+        assert!(!r4.is_dedicated_te_gpu(0));
+
+        // Even when DiT + TE (30 + 32 = 62 GiB) would fit under 90% of an 80 GB H100, compute
+        // GPU 0 routes its TE to dedicated GPU 3 so all compute GPUs share GPU 3's multi-TE LRU!
+        seed_warm_dit(&a4, 0, "minimax-h3-dit", 30);
+        let h100_req = heavy_te_req(0, "qwen3-vl-32b", 32, 30);
+        let d4 = r4.plan_placement(&h100_req);
+        assert_eq!(d4.te_gpu, 3);
+        assert!(d4.is_offloaded());
+        assert_eq!(d4.reason, TePlacementReason::PeerIdleOffload);
+
+        // `COZY_TE_GPUS=none` disables dedicated designation on 4-GPU nodes.
+        r4.set_te_gpu_policy(TeGpuTopologyPolicy::None);
+        assert!(r4.dedicated_te_gpus().is_empty());
+        let d4_none = r4.plan_placement(&h100_req);
+        assert_eq!(d4_none.te_gpu, 0);
+        assert_eq!(d4_none.reason, TePlacementReason::FitsColocated);
+
+        // 8-GPU host (8x 80 GB H100): auto designates GPU 7 (`[N-1]`), and explicit `3,7`
+        // designates both GPU 3 and GPU 7!
+        let (s8, _a8, r8) = make_router(
+            &[
+                (0, 80),
+                (1, 80),
+                (2, 80),
+                (3, 80),
+                (4, 80),
+                (5, 80),
+                (6, 80),
+                (7, 80),
+            ],
+            TePlacementMode::Opportunistic,
+        );
+        assert_eq!(r8.dedicated_te_gpus(), vec![7]);
+
+        r8.set_te_gpu_policy(TeGpuTopologyPolicy::parse(Some("3,7")).unwrap());
+        assert_eq!(r8.dedicated_te_gpus(), vec![3, 7]);
+        let req_gpu0 = heavy_te_req(0, "qwen3-vl-32b", 32, 30);
+        assert_eq!(r8.plan_placement(&req_gpu0).te_gpu, 7);
+
+        // When dedicated GPU 7 is busy, compute GPU 0 picks dedicated GPU 3 before touching
+        // compute GPUs 1, 2, 4, 5, 6!
+        let _busy7 = s8.acquire(&[7], "te-on-gpu7");
+        assert_eq!(r8.plan_placement(&req_gpu0).te_gpu, 3);
+        drop(_busy7);
+    }
+
+    #[test]
+    fn multi_te_spawn_args_and_routed_config_apply_85_percent_vram_budget_on_dedicated_and_large_peers()
+    {
+        use crate::llm_client::{
+            LlmClientConfig, TeInvokeRouteContext, shared_daemon_spawn_args,
+        };
+        use crate::node_daemon::NodeDaemonState;
+        use std::ffi::OsStr;
+
+        // 1. 4x 80 GiB H100: dedicated GPU 3 gets `--max-loaded 8 --max-vram-bytes <68 GiB>`.
+        let auth4 = Arc::new(GpuMemoryAuthority::with_host_ram_budget_bytes(128 * GIB));
+        for g in 0..4 {
+            auth4.get_or_create_device(g, 80 * GIB);
+        }
+        seed_warm_dit(&auth4, 0, "minimax-h3-dit", 30);
+        let node4 = NodeDaemonState::with_authority(Arc::clone(&auth4), &[0, 1, 2, 3]);
+        let router4 = node4.te_placement_router();
+        router4.set_mode(TePlacementMode::Opportunistic);
+        router4.set_te_gpu_policy(TeGpuTopologyPolicy::Auto);
+
+        let expected_80g_budget = compute_multi_te_vram_budget(80 * GIB);
+        assert_eq!(expected_80g_budget, 68 * GIB);
+        assert_eq!(
+            router4.sidecar_residency_policy(3, true),
+            TeSidecarResidencyPolicy {
+                max_loaded: MULTI_TE_DEFAULT_MAX_LOADED,
+                max_vram_bytes: Some(expected_80g_budget),
+            }
+        );
+        // Non-dedicated compute GPU 0 when colocated stays single-model `--max-loaded 1`.
+        assert_eq!(
+            router4.sidecar_residency_policy(0, false),
+            TeSidecarResidencyPolicy::default()
+        );
+
+        let gpu0_cache = node4.llm_client_for_gpu(0);
+        gpu0_cache.set_te_invoke_route(Some(TeInvokeRouteContext {
+            dit_gpu: 0,
+            active_dit_gpus: vec![0],
+            dit_required_vram_bytes: 30 * GIB,
+            dit_warm_vram_bytes: 30 * GIB,
+            request_id: "req-h100-dedicated".into(),
+            router: Arc::clone(&router4),
+        }));
+        let cfg = LlmClientConfig {
+            devices: "cuda:0".into(),
+            construction: "qwen3-vl-32b".into(),
+            estimated_weight_bytes: Some(32 * GIB),
+            ..LlmClientConfig::default()
+        };
+        let captured_cfg =
+            gpu0_cache.with_checked_out_routed(&cfg, |_slot, active_cfg| active_cfg.clone());
+        assert_eq!(captured_cfg.devices, "cuda:3");
+        assert_eq!(captured_cfg.shared_daemon_max_loaded, Some(8));
+        assert_eq!(
+            captured_cfg.shared_daemon_max_vram_bytes,
+            Some(expected_80g_budget)
+        );
+        assert!(captured_cfg.is_multi_te_lru());
+
+        let args = shared_daemon_spawn_args(
+            std::path::Path::new("/tmp/cozy-llama.sock"),
+            std::path::Path::new("/tmp/root"),
+            &captured_cfg,
+        );
+        let expected_vram_str = expected_80g_budget.to_string();
+        assert!(args.windows(2).any(|w| {
+            w[0] == OsStr::new("--max-loaded") && w[1] == OsStr::new("8")
+        }));
+        assert!(args.windows(2).any(|w| {
+            w[0] == OsStr::new("--max-vram-bytes") && w[1] == OsStr::new(&expected_vram_str)
+        }));
+
+        // 2. 2x 48 GiB (or 2x 80 GiB) peer GPU (`>= 40 GiB`): keeps Phase 1 opportunistic
+        //    placement (no dedicated GPU) AND enables multi-TE LRU on the peer GPU!
+        let (_s2_big, _a2_big, r2_big) =
+            make_router(&[(0, 48), (1, 48)], TePlacementMode::Opportunistic);
+        assert!(r2_big.dedicated_te_gpus().is_empty());
+        let expected_48g_budget = compute_multi_te_vram_budget(48 * GIB);
+        assert_eq!(
+            r2_big.sidecar_residency_policy(1, true),
+            TeSidecarResidencyPolicy {
+                max_loaded: MULTI_TE_DEFAULT_MAX_LOADED,
+                max_vram_bytes: Some(expected_48g_budget),
+            }
+        );
+        assert_eq!(
+            r2_big.sidecar_residency_policy(0, false),
+            TeSidecarResidencyPolicy::default()
+        );
+
+        // 3. 2x 24 GiB (or 2x 32 GiB) peer GPU (`< 40 GiB`): keeps Phase 1 `--max-loaded 1`
+        //    with NO `--max-vram-bytes` flag!
+        let (_s2_small, _a2_small, r2_small) =
+            make_router(&[(0, 24), (1, 24)], TePlacementMode::Opportunistic);
+        assert_eq!(
+            r2_small.sidecar_residency_policy(1, true),
+            TeSidecarResidencyPolicy::default()
+        );
+        let default_args = shared_daemon_spawn_args(
+            std::path::Path::new("/tmp/cozy-llama.sock"),
+            std::path::Path::new("/tmp/root"),
+            &LlmClientConfig::default(),
+        );
+        assert!(default_args.windows(2).any(|w| {
+            w[0] == OsStr::new("--max-loaded") && w[1] == OsStr::new("1")
+        }));
+        assert!(!default_args.iter().any(|a| a == OsStr::new("--max-vram-bytes")));
+    }
+
+    #[test]
+    fn eight_gpu_ulysses_gang_reclaims_dedicated_multi_te_gpu_cleanly_and_restores_after_release() {
+        let (_sched, auth, router) = make_router(
+            &[
+                (0, 80),
+                (1, 80),
+                (2, 80),
+                (3, 80),
+                (4, 80),
+                (5, 80),
+                (6, 80),
+                (7, 80),
+            ],
+            TePlacementMode::Opportunistic,
+        );
+        assert_eq!(router.dedicated_te_gpus(), vec![7]);
+
+        let unload_calls = Arc::new(AtomicU64::new(0));
+        let unload_calls_hook = Arc::clone(&unload_calls);
+        let auth_hook = Arc::clone(&auth);
+        router.set_unload_hook(Some(Arc::new(move |gpu_ord| {
+            unload_calls_hook.fetch_add(1, Ordering::AcqRel);
+            let freed = auth_hook
+                .device(gpu_ord)
+                .map_or(0, |ctx| ctx.llm_residency().vram_bytes);
+            if let Some(ctx) = auth_hook.device(gpu_ord) {
+                ctx.update_llm_residency(LlmSidecarResidency::default());
+            }
+            freed
+        })));
+
+        // Warm 4 distinct TEs simultaneously on dedicated TE GPU 7 (~64 GiB total in multi-TE LRU).
+        for (name, gib) in [
+            ("qwen3-vl-32b", 32u64),
+            ("h3-image-pe", 14),
+            ("qwen-image-2.1", 12),
+            ("qwen3-vl-4b", 6),
+        ] {
+            let req = heavy_te_req(0, name, gib, 30);
+            let grant = router.acquire_for_te_rpc(&req, &format!("warm-{name}"));
+            assert_eq!(grant.decision().te_gpu, 7);
+            grant.record_post_rpc_state(64 * GIB, None);
+        }
+        assert_eq!(router.warm_tes_on_gpu(7).len(), 4);
+        assert_eq!(auth.device(7).unwrap().llm_residency().vram_bytes, 64 * GIB);
+
+        // Every one of the 4 co-resident TEs hits `PeerWarmTeHit` on dedicated GPU 7!
+        for (name, gib) in [
+            ("qwen3-vl-32b", 32u64),
+            ("h3-image-pe", 14),
+            ("qwen-image-2.1", 12),
+            ("qwen3-vl-4b", 6),
+        ] {
+            let hit = router.plan_placement(&heavy_te_req(2, name, gib, 30));
+            assert_eq!(hit.te_gpu, 7);
+            assert_eq!(
+                hit.reason,
+                TePlacementReason::PeerWarmTeHit,
+                "multi-TE dedicated GPU 7 must report warm hit for {name}"
+            );
+        }
+
+        // Start an in-flight TE RPC on GPU 7 while an 8-GPU Ulysses gang arrives on [0..8].
+        let inflight_req = heavy_te_req(0, "qwen3-vl-32b", 32, 30);
+        let inflight_grant = router.acquire_for_te_rpc(&inflight_req, "req-inflight-gpu7");
+        assert_eq!(inflight_grant.decision().te_gpu, 7);
+
+        let router_gang = Arc::clone(&router);
+        let gang_started = Arc::new(AtomicBool::new(false));
+        let gang_reclaimed = Arc::new(AtomicBool::new(false));
+        let started_flag = Arc::clone(&gang_started);
+        let reclaimed_flag = Arc::clone(&gang_reclaimed);
+        let gang_thread = std::thread::spawn(move || {
+            started_flag.store(true, Ordering::Release);
+            let mut reports = Vec::new();
+            let mut guards = Vec::new();
+            for gpu in 0..8 {
+                let (rep, guard) = router_gang.reclaim_gpu_scoped(gpu);
+                reports.push(rep);
+                guards.push(guard);
+            }
+            reclaimed_flag.store(true, Ordering::Release);
+            (reports, guards)
+        });
+
+        while !gang_started.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(
+            !gang_reclaimed.load(Ordering::Acquire),
+            "8-GPU Ulysses gang reclaim must drain in-flight TE RPC on dedicated GPU 7 first"
+        );
+
+        // Complete the in-flight TE RPC -> gang immediately finishes reclaiming all 8 GPUs!
+        drop(inflight_grant);
+        let (reports, guards) = gang_thread.join().expect("gang reclaim completed");
+        let rep7 = &reports[7];
+        assert_eq!(rep7.gpu_ordinal, 7);
+        assert!(rep7.drained_in_flight_rpcs);
+        assert!(rep7.unloaded_te);
+        assert_eq!(rep7.reclaimed_vram_bytes, 64 * GIB);
+        assert_eq!(auth.device(7).unwrap().llm_residency().vram_bytes, 0);
+        assert!(router.warm_tes_on_gpu(7).is_empty());
+        assert_eq!(unload_calls.load(Ordering::Acquire), 8);
+
+        // While the 8-GPU Ulysses gang owns [0..8], placement strictly falls back to colocated!
+        let mut gang_te_req = heavy_te_req(0, "qwen3-vl-32b", 32, 30);
+        gang_te_req.active_dit_gpus = (0..8).collect();
+        let gang_dec = router.plan_placement(&gang_te_req);
+        assert_eq!(gang_dec.te_gpu, 0);
+        assert_eq!(gang_dec.reason, TePlacementReason::SingleGpuOrNoPeer);
+
+        // Once the 8-GPU gang finishes and drops its guards, GPU 7 immediately returns as the
+        // dedicated multi-TE GPU `[7]`!
+        drop(guards);
+        assert!(!router.is_gpu_busy(7));
+        let restored = router.plan_placement(&heavy_te_req(0, "qwen3-vl-32b", 32, 30));
+        assert_eq!(restored.te_gpu, 7);
+        assert_eq!(restored.reason, TePlacementReason::PeerIdleOffload);
     }
 }

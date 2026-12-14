@@ -222,6 +222,14 @@ pub struct LlmClientConfig {
     pub shared_daemon: bool,
     /// Optional explicit directory for per-GPU shared `cozy-llama` IPC sockets.
     pub shared_daemon_dir: Option<PathBuf>,
+    /// Optional `--max-loaded <N>` residency cap passed when auto-spawning a shared
+    /// `cozy-llama --multi-client` daemon (`None` defaults to `1`, or `8` when
+    /// `shared_daemon_max_vram_bytes` is set).
+    pub shared_daemon_max_loaded: Option<usize>,
+    /// Optional `--max-vram-bytes <BYTES>` VRAM-budgeted multi-TE LRU cap passed when
+    /// auto-spawning a shared `cozy-llama --multi-client` daemon (`None` disables multi-TE LRU
+    /// and preserves single-model `--max-loaded 1` behavior).
+    pub shared_daemon_max_vram_bytes: Option<u64>,
     /// Maximum allowed hidden-state spool artifact bytes.
     pub max_output_bytes: u64,
     /// Optional explicit directory under which temporary IPC spool subdirectories are created.
@@ -259,6 +267,8 @@ impl Default for LlmClientConfig {
             companion_root: None,
             shared_daemon: false,
             shared_daemon_dir: None,
+            shared_daemon_max_loaded: None,
+            shared_daemon_max_vram_bytes: None,
             max_output_bytes: DEFAULT_LLM_MAX_OUTPUT_BYTES,
             spool_root: None,
             model_need_relay: ModelNeedRelay::default(),
@@ -334,12 +344,22 @@ impl LlmClientConfig {
             companion_root: self.companion_root.clone().or(env_cfg.companion_root),
             shared_daemon: self.shared_daemon,
             shared_daemon_dir: self.shared_daemon_dir.clone().or(env_cfg.shared_daemon_dir),
+            shared_daemon_max_loaded: self.shared_daemon_max_loaded,
+            shared_daemon_max_vram_bytes: self.shared_daemon_max_vram_bytes,
             max_output_bytes: self.max_output_bytes,
             spool_root: self.spool_root.clone(),
             model_need_relay: self.model_need_relay.clone(),
             cancel_flag: self.cancel_flag.clone(),
             estimated_weight_bytes: self.estimated_weight_bytes,
         }
+    }
+
+    /// Returns `true` when this configuration targets a multi-TE VRAM-budgeted LRU `cozy-llama`
+    /// daemon (where `cozy-llama` itself manages LRU eviction instead of the client pre-releasing
+    /// the prior construction on every model switch).
+    pub const fn is_multi_te_lru(&self) -> bool {
+        matches!(self.shared_daemon_max_vram_bytes, Some(b) if b > 0)
+            || matches!(self.shared_daemon_max_loaded, Some(n) if n > 1)
     }
 }
 
@@ -547,7 +567,10 @@ pub(crate) fn client_needs_gpu_load(
     if same_weights {
         return (false, false);
     }
-    (true, client.loaded && !client.construction.is_empty())
+    (
+        true,
+        !config.is_multi_te_lru() && client.loaded && !client.construction.is_empty(),
+    )
 }
 
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
@@ -2346,13 +2369,18 @@ impl CozyLlamaClient<LocalStream> {
                     && client.loaded_lora_snapshot == config.lora_snapshot
                     && client.loaded_lora_store == config.lora_store
                     && client.loaded_lora_component.as_deref() == norm_lora_comp;
-                // When switching to a genuinely different LLM model (different or unknown weight
-                // fingerprint), release the previous construction BEFORE loading the replacement
-                // so `cozy-llama` never holds two 8–24 GiB models co-resident in VRAM.
+                // When switching to a genuinely different LLM model on a single-model daemon,
+                // release the previous construction BEFORE loading the replacement so `cozy-llama`
+                // never holds two 8–24 GiB models co-resident in VRAM.
                 // When weight-tensor fingerprints match (e.g. identical Qwen3-VL-4B weights with
-                // different tokenizer/chat-template metadata), skip pre-release so `cozy-llama`
-                // reuses the resident GPU weights with 0s reload!
-                let release_res = if !same_weights && client.loaded && !old_construction.is_empty()
+                // different tokenizer/chat-template metadata) OR when multi-TE VRAM-budgeted LRU
+                // is enabled on a dedicated/large-VRAM TE GPU, skip pre-release so `cozy-llama`
+                // reuses or co-resides warm models cleanly under its own `--max-vram-bytes` LRU!
+                let multi_te_lru = config.is_multi_te_lru();
+                let release_res = if !same_weights
+                    && !multi_te_lru
+                    && client.loaded
+                    && !old_construction.is_empty()
                 {
                     write_frame(
                         &mut client.stream,
@@ -2379,6 +2407,7 @@ impl CozyLlamaClient<LocalStream> {
                 }) {
                     Ok(()) => {
                         if same_weights
+                            && !multi_te_lru
                             && !old_construction.is_empty()
                             && old_construction != client.construction
                         {
@@ -2394,7 +2423,7 @@ impl CozyLlamaClient<LocalStream> {
                         if client.unsettled {
                             *cache = None;
                         } else {
-                            if same_weights && !old_construction.is_empty() {
+                            if (same_weights || multi_te_lru) && !old_construction.is_empty() {
                                 // `old_construction` was intentionally kept warm (pre-release
                                 // skipped) and cancellation fired before `Load` was sent: restore
                                 // its metadata so `old_construction` is never leaked or orphaned.
@@ -2426,7 +2455,11 @@ impl CozyLlamaClient<LocalStream> {
                         // and the replacement `Load` failed, release `old_construction` when it
                         // differs from the target construction (or clear loaded state cleanly) so
                         // `cozy-llama` never leaks an orphaned construction handle.
-                        if same_weights && !old_construction.is_empty() && !client.unsettled {
+                        if same_weights
+                            && !multi_te_lru
+                            && !old_construction.is_empty()
+                            && !client.unsettled
+                        {
                             let _ = write_frame(
                                 &mut client.stream,
                                 &Command::Release(Release {
@@ -3746,14 +3779,24 @@ impl SharedLlmClientCache {
         if peer_total_vram > 0 {
             peer_cache.set_gpu_vram_context(te_gpu, peer_total_vram);
         }
+        let residency_policy = route.router.sidecar_residency_policy(te_gpu, true);
         let mut routed_cfg = config.clone();
         routed_cfg.devices = format!("cuda:{te_gpu}");
+        if residency_policy.is_multi_te()
+            && routed_cfg.shared_daemon_max_vram_bytes.is_none()
+            && routed_cfg.shared_daemon_max_loaded.is_none()
+        {
+            routed_cfg.shared_daemon_max_loaded = Some(residency_policy.max_loaded);
+            routed_cfg.shared_daemon_max_vram_bytes = residency_policy.max_vram_bytes;
+        }
         tracing::info!(
             dit_gpu = route.dit_gpu,
             te_gpu,
             reason = ?decision.reason,
             construction = %routed_cfg.construction,
             te_vram_mib = te_vram >> 20,
+            multi_te_max_loaded = routed_cfg.shared_daemon_max_loaded.unwrap_or(1),
+            multi_te_max_vram_mib = routed_cfg.shared_daemon_max_vram_bytes.map_or(0, |b| b >> 20),
             "opportunistic intra-node TE placement: routing cozy-llama RPC to idle peer GPU"
         );
         // Panic-safe RAII recorder: declared AFTER `grant` so it drops BEFORE `grant` on every
@@ -7877,6 +7920,45 @@ impl Drop for SharedDaemonSpawnLock {
     }
 }
 
+/// Build CLI arguments for spawning a shared per-GPU `cozy-llama --multi-client` daemon.
+///
+/// Passes `--max-loaded 1` by default (Phase 1 single-model residency), or `--max-loaded <N>
+/// --max-vram-bytes <BYTES>` when multi-TE VRAM-budgeted LRU is configured on a dedicated or
+/// large-VRAM (`>= 40 GiB`) TE GPU.
+pub(crate) fn shared_daemon_spawn_args(
+    socket_path: &Path,
+    root_dir: &Path,
+    config: &LlmClientConfig,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "--listen".into(),
+        socket_path.as_os_str().to_os_string(),
+        "--root".into(),
+        root_dir.as_os_str().to_os_string(),
+        "--multi-client".into(),
+    ];
+    let max_vram = config.shared_daemon_max_vram_bytes.filter(|&b| b > 0);
+    let max_loaded = config
+        .shared_daemon_max_loaded
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            if max_vram.is_some() {
+                crate::te_placement::MULTI_TE_DEFAULT_MAX_LOADED
+            } else {
+                1
+            }
+        });
+    args.push("--max-loaded".into());
+    args.push(max_loaded.to_string().into());
+    if let Some(vram_bytes) = max_vram {
+        args.push("--max-vram-bytes".into());
+        args.push(vram_bytes.to_string().into());
+    }
+    args.push("--idle-timeout-secs".into());
+    args.push(DEFAULT_SHARED_DAEMON_IDLE_TIMEOUT_SECS.to_string().into());
+    args
+}
+
 /// Connect to an already-running shared per-GPU `cozy-llama --multi-client` daemon, or atomically
 /// spawn one if none is listening yet. Falls back cleanly to a private managed companion child if
 /// the discovered binary is an older version without `--multi-client`.
@@ -7957,25 +8039,20 @@ fn connect_or_spawn_shared_llama(
     };
 
     let child_cuda_visible = resolve_child_cuda_visible_for_devices(&config.devices);
+    let spawn_args = shared_daemon_spawn_args(&socket_path, &root_dir, config);
     tracing::info!(
         bin = %bin.display(),
         socket = %socket_path.display(),
         root = %root_dir.display(),
         devices = %config.devices,
         child_cuda_visible = child_cuda_visible.as_deref().unwrap_or(""),
+        max_loaded = config.shared_daemon_max_loaded.unwrap_or(if config.shared_daemon_max_vram_bytes.is_some_and(|b| b > 0) { crate::te_placement::MULTI_TE_DEFAULT_MAX_LOADED } else { 1 }),
+        max_vram_mib = config.shared_daemon_max_vram_bytes.map_or(0, |b| b >> 20),
         "spawning shared multi-client per-GPU cozy-llama daemon"
     );
 
     let mut cmd = ProcessCommand::new(&bin);
-    cmd.arg("--listen")
-        .arg(&socket_path)
-        .arg("--root")
-        .arg(&root_dir)
-        .arg("--multi-client")
-        .arg("--max-loaded")
-        .arg("1")
-        .arg("--idle-timeout-secs")
-        .arg(DEFAULT_SHARED_DAEMON_IDLE_TIMEOUT_SECS.to_string())
+    cmd.args(&spawn_args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr_stdio);
@@ -11335,6 +11412,18 @@ pub(crate) mod tests {
             ..same_cfg.clone()
         };
         assert_eq!(client_needs_gpu_load(Some(&client), &diff_cfg), (true, true));
+
+        // On a multi-TE VRAM-budgeted LRU daemon, switching models does NOT unconditionally
+        // pre-release the existing model (cozy-llama keeps both co-resident up to budget).
+        let multi_te_diff_cfg = LlmClientConfig {
+            shared_daemon_max_loaded: Some(8),
+            shared_daemon_max_vram_bytes: Some(68 * 1024 * 1024 * 1024),
+            ..diff_cfg.clone()
+        };
+        assert_eq!(
+            client_needs_gpu_load(Some(&client), &multi_te_diff_cfg),
+            (true, false)
+        );
 
         // Unloaded cached client -> needs GPU load, nothing to release.
         client.loaded = false;
