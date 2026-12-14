@@ -331,10 +331,11 @@ test("CanvasStore cancelTake and cancelRender show immediate optimistic Cancelin
   await flushMicrotasks()
   assert.equal(cancelRunCalls, 1, "double-click must not issue a second cancelRun RPC")
 
-  // Resolving cancelRun with settled status immediately updates view.run to "canceled" without waiting for SSE.
+  // Resolving cancelRun with settled status immediately updates view.run to "canceled" and clears canceling without waiting for SSE.
   resolveCancelRun(makeRun({ status: "canceled", cancel_requested: true }))
   await flushMicrotasks()
   assert.equal(store1.get("hero").run.status, "canceled")
+  assert.equal(store1.get("hero").canceling, undefined, "terminal canceled run in applyRun must clear view.canceling")
 
   // 2. cancelTake rolls back optimistic state if the server refuses.
   const store2 = makeStore({
@@ -442,6 +443,209 @@ test("CanvasStore cancelTake and cancelRender show immediate optimistic Cancelin
   store3.applyRun(makeRun({ id: "run-112", number: 112, name: "FIR-112", status: "canceled", cancel_requested: true }))
   assert.equal(store3.get("hero").run.status, "canceled")
   assert.equal(store3.get("hero").canceling, undefined)
+
+  // 5. SSE fresher/terminal Run arriving while cancelTake or cancelRender POST is in flight must NEVER be clobbered on POST rejection,
+  //    and cancelTake rollback must preserve newly queued entries in `taking` and never restore `watch` onto a settled run.
+  let rejectTakeCancel
+  const store4 = makeStore({
+    cancelRun: () =>
+      new Promise((_, reject) => {
+        rejectTakeCancel = reject
+      }),
+  })
+  const run113 = makeRun({ id: "run-113", number: 113, name: "FIR-113" })
+  store4.runs.set(113, run113)
+  store4.owners.set(113, "hero")
+  store4.ids.set("hero", "e1")
+  store4.namesById.set("e1", "hero")
+  store4.served.set("e1", "hero")
+  store4.views.set("hero", {
+    name: "hero",
+    here: true,
+    watch: "take-3",
+    run: run113,
+    taking: [{ id: "take-3", until: 999 }],
+    asset: {
+      name: "hero",
+      standing: "making",
+      kind: "image",
+      noun: "version",
+      tool: "ideogram-4-6/generate",
+      versions: 0,
+      status: "",
+      fields: {},
+      making: [113],
+      takes: [{ id: "take-3", run: 113 }],
+    },
+  })
+
+  store4.cancelTake("hero", { id: "take-3", run: 113 })
+  await flushMicrotasks()
+  // While cancel POST is in flight, a newer take is queued and SSE delivers terminal "completed" for run 113.
+  store4.patch("hero", { taking: [{ id: "take-new", until: 1000 }] })
+  const settled113 = makeRun({ id: "run-113", number: 113, name: "FIR-113", status: "completed", cancel_requested: false })
+  store4.applyRun(settled113)
+  rejectTakeCancel(new Error("late 500"))
+  await flushMicrotasks()
+  assert.equal(store4.runs.get(113).status, "completed", "refused cancelTake must NOT clobber fresher SSE run in store.runs")
+  assert.equal(store4.get("hero").run.status, "completed", "refused cancelTake must NOT clobber fresher SSE run in view.run")
+  assert.equal(store4.get("hero").watch, undefined, "refused cancelTake must NOT restore watch onto a settled run")
+  assert.deepEqual(
+    store4.get("hero").taking,
+    [{ id: "take-new", until: 1000 }],
+    "refused cancelTake must preserve newly queued takes and not re-add settled take"
+  )
+
+  // When cancelTake rejects while run is still live (non-settled) and a new take was added in flight, restore ONLY the removed take.
+  let rejectTakeCancelLive
+  const store4b = makeStore({
+    cancelRun: () =>
+      new Promise((_, reject) => {
+        rejectTakeCancelLive = reject
+      }),
+  })
+  const run114 = makeRun({ id: "run-114", number: 114, name: "FIR-114" })
+  store4b.runs.set(114, run114)
+  store4b.owners.set(114, "hero")
+  store4b.ids.set("hero", "e1")
+  store4b.namesById.set("e1", "hero")
+  store4b.served.set("e1", "hero")
+  store4b.views.set("hero", {
+    name: "hero",
+    here: true,
+    watch: "take-4",
+    run: run114,
+    taking: [{ id: "take-4", until: 999 }],
+    asset: {
+      name: "hero",
+      standing: "making",
+      kind: "image",
+      noun: "version",
+      tool: "ideogram-4-6/generate",
+      versions: 0,
+      status: "",
+      fields: {},
+      making: [114],
+      takes: [{ id: "take-4", run: 114 }],
+    },
+  })
+  store4b.cancelTake("hero", { id: "take-4", run: 114 })
+  await flushMicrotasks()
+  store4b.patch("hero", { taking: [{ id: "take-fresh", until: 1001 }] })
+  rejectTakeCancelLive(new Error("timeout"))
+  await flushMicrotasks()
+  assert.deepEqual(
+    store4b.get("hero").taking.map((t) => t.id),
+    ["take-fresh", "take-4"],
+    "refused cancelTake must restore only the removed take without clobbering newly added takes"
+  )
+
+  // Same object-identity guard for cancelRender when SSE delivers a newer/terminal Run before POST rejects.
+  let rejectRenderCancel
+  const store5 = makeStore({
+    cancelRender: () =>
+      new Promise((_, reject) => {
+        rejectRenderCancel = reject
+      }),
+  })
+  const run115 = makeRun({ id: "run-115", number: 115, name: "FIR-115" })
+  store5.runs.set(115, run115)
+  store5.owners.set(115, "hero")
+  store5.ids.set("hero", "e1")
+  store5.namesById.set("e1", "hero")
+  store5.served.set("e1", "hero")
+  store5.views.set("hero", {
+    name: "hero",
+    run: run115,
+    asset: {
+      name: "hero",
+      standing: "making",
+      kind: "image",
+      noun: "version",
+      tool: "ideogram-4-6/generate",
+      versions: 0,
+      status: "",
+      fields: {},
+      making: [115],
+    },
+  })
+  store5.cancelRender("hero")
+  await flushMicrotasks()
+  const sseCanceled115 = makeRun({ id: "run-115", number: 115, name: "FIR-115", status: "canceled", cancel_requested: true })
+  store5.applyRun(sseCanceled115)
+  rejectRenderCancel(new Error("transient 502"))
+  await flushMicrotasks()
+  assert.equal(store5.runs.get(115).status, "canceled", "refused cancelRender must NOT clobber fresher SSE run in store.runs")
+  assert.equal(store5.get("hero").run.status, "canceled", "refused cancelRender must NOT clobber fresher SSE run in view.run")
+
+  // 6. cancelRender resolving with `{ dropped: [], canceled: [] }` clears view.canceling immediately and triggers readAfter;
+  //    store.run() also explicitly clears canceling so Undo never inherits a stuck Canceling state.
+  let readAfterCalls = 0
+  const store6 = makeStore({
+    cancelRender: async () => ({ dropped: [], canceled: [] }),
+    render: async () => ({}),
+  })
+  store6.readAfter = () => {
+    readAfterCalls += 1
+  }
+  store6.machines = () => ["pod-h200"]
+  store6.save = async () => true
+  store6.ids.set("hero", "e1")
+  store6.namesById.set("e1", "hero")
+  store6.served.set("e1", "hero")
+  store6.views.set("hero", {
+    name: "hero",
+    asked: 1,
+    asset: {
+      name: "hero",
+      standing: "making",
+      kind: "image",
+      noun: "version",
+      tool: "ideogram-4-6/generate",
+      versions: 0,
+      status: "",
+      fields: {},
+      making: [],
+    },
+  })
+  store6.cancelRender("hero")
+  assert.equal(store6.get("hero").canceling, true)
+  await flushMicrotasks()
+  assert.equal(store6.get("hero").canceling, undefined, "cancelRender with no live canceled runs must clear view.canceling")
+  assert.equal(readAfterCalls, 1, "cancelRender done must trigger readAfter")
+
+  // Clicking Undo / re-rendering via store.run() clears any lingering canceling flag immediately.
+  store6.patch("hero", { canceling: true })
+  store6.run("hero")
+  assert.equal(store6.get("hero").canceling, undefined, "store.run() must clear canceling so Undo never strands Canceling")
+
+  // 7. cancelTake must NOT set view.canceling when another optimistic entry remains in `taking`.
+  const store7 = makeStore()
+  const run116 = makeRun({ id: "run-116", number: 116, name: "FIR-116" })
+  store7.runs.set(116, run116)
+  store7.owners.set(116, "hero")
+  store7.ids.set("hero", "e1")
+  store7.namesById.set("e1", "hero")
+  store7.served.set("e1", "hero")
+  store7.views.set("hero", {
+    name: "hero",
+    run: run116,
+    taking: [{ id: "take-a", until: 999 }, { id: "take-b", until: 999 }],
+    asset: {
+      name: "hero",
+      standing: "making",
+      kind: "image",
+      noun: "version",
+      tool: "ideogram-4-6/generate",
+      versions: 0,
+      status: "",
+      fields: {},
+      making: [116],
+      takes: [{ id: "take-a", run: 116 }],
+    },
+  })
+  store7.cancelTake("hero", { id: "take-a", run: 116 })
+  assert.equal(store7.get("hero").canceling, undefined, "cancelTake must not mark whole box canceling while another optimistic take remains in taking")
 })
 
 test("RunFace, TakeProgress, RunDrawer, MachineTabs, and Queue handle canceled and canceling states explicitly", () => {
@@ -456,6 +660,7 @@ test("RunFace, TakeProgress, RunDrawer, MachineTabs, and Queue handle canceled a
   const tpCanceledIdx = takeProgressSrc.indexOf('run.status === "canceled"')
   const tpCancelingIdx = takeProgressSrc.indexOf("run.cancel_requested")
   assert.ok(tpCanceledIdx > 0 && tpCancelingIdx > 0 && tpCanceledIdx < tpCancelingIdx)
+  assert.match(takeProgressSrc, /const stopped = now\.phase === "Canceled" \|\| now\.phase === "Canceling"/)
 
   const runDrawerSrc = fs.readFileSync(path.join(srcDir, "panels/runs/RunDrawer.tsx"), "utf8")
   assert.match(runDrawerSrc, /queries\.setQueryData\(\["project-run",\s*project,\s*updated\.number\],\s*updated\)/)

@@ -995,10 +995,19 @@ export class CanvasStore {
     if (run.number !== ((view && watched(view)?.run) ?? Math.min(...making))) return
     // Only what's here: an output of a run on another machine, or a revision that hasn't landed, has nothing yet to show. A preview published
     // as it goes is a revision that landed while its output is still in progress.
-    const shown = [...(run.output ?? [])].reverse().find((item) => Boolean(item.url) && /^(image|video)\//.test(item.media_type))
+    const terminal = run.status === "canceled" || run.status === "failed"
+    const soleMaking = !making.length || making.every((number) => number === run.number)
+    const shown = terminal ? undefined : [...(run.output ?? [])].reverse().find((item) => Boolean(item.url) && /^(image|video)\//.test(item.media_type))
     const glimpse = shown && { run: run.id, number: run.number, output: shown.name, index: shown.index, rev: shown.rev, media: shown.media_type.split("/")[0], label: shown.label, sha256: shown.sha256 ?? undefined }
     const held = this.get(owner)?.glimpse
-    this.patch(owner, glimpse && JSON.stringify(glimpse) !== JSON.stringify(held) ? { run, glimpse } : { run })
+    const change: Partial<ElementView> = { run }
+    if (terminal) {
+      change.glimpse = undefined
+      if (soleMaking || view?.run?.number === run.number) change.canceling = undefined
+    } else if (glimpse && JSON.stringify(glimpse) !== JSON.stringify(held)) {
+      change.glimpse = glimpse
+    }
+    this.patch(owner, change)
   }
 
   private reconcile() {
@@ -1703,7 +1712,7 @@ export class CanvasStore {
     const on = also.on ? [also.on] : local ? ["local"] : this.machines()
     const saved = this.save(key)
     if (!on.length) {
-      this.patch(key, { waiting: also })
+      this.patch(key, { canceling: undefined, waiting: also })
       this.askMachine()
       return
     }
@@ -1713,7 +1722,7 @@ export class CanvasStore {
     if (aimed && id) this.aims.delete(id)
     if (aimed && (asset.kind === "image" || asset.kind === "video")) this.watchTake(key, take, asset.kind === "video")
     this.told.delete(key)
-    this.patch(key, { waiting: undefined, scrub: undefined, glimpse: undefined, asked: NOT_YET })
+    this.patch(key, { canceling: undefined, waiting: undefined, scrub: undefined, glimpse: undefined, asked: NOT_YET })
     // Answered, its take is Calcifer's to list from a read begun after; not sent, it's no take.
     const settle = (asked?: number) => {
       this.patchId(id, { asked })
@@ -2248,22 +2257,25 @@ export class CanvasStore {
     const project = this.projectId
     if (!view || !asset || !project) return
     if (take.id && view.gone?.includes(take.id)) return
+    const id = this.ids.get(key)
     const run = take.run
     const priorRun = run !== undefined ? (this.runs.get(run) ?? (view.run?.number === run ? view.run : undefined)) : undefined
     if (priorRun && (priorRun.cancel_requested || settled(priorRun))) return
     const wasWatch = watched(view)?.id === take.id ? view.watch : undefined
-    const priorTaking = view.taking
+    const removedTaking = view.taking?.find((held) => held.id === take.id)
     const priorCanceling = view.canceling
     if (wasWatch !== undefined) this.patch(key, { watch: undefined })
     const taking = view.taking?.filter((held) => held.id !== take.id)
     if (taking?.length !== view.taking?.length) this.patch(key, { taking: taking?.length ? taking : undefined })
     if (take.id) this.patch(key, { gone: [...(view.gone ?? []), take.id] })
     const otherTakes = (asset.takes ?? []).some((held) => held.id !== take.id && !view.gone?.includes(held.id))
+      || Boolean(taking?.length)
     const isSoleWork = run !== undefined
       ? (asset.making ?? []).every((number) => number === run) && !otherTakes
       : !asset.making?.length && !otherTakes
+    let optimistic: Run | undefined
     if (run !== undefined && priorRun) {
-      const optimistic: Run = { ...priorRun, cancel_requested: true }
+      optimistic = { ...priorRun, cancel_requested: true }
       this.runs.set(run, optimistic)
       const patch: Partial<ElementView> = {}
       if (view.run?.number === run) patch.run = optimistic
@@ -2288,21 +2300,26 @@ export class CanvasStore {
           if (answer.id && typeof answer.number === "number" && answer.status) this.applyRun(answer as Run)
         },
         refused: () => {
-          const current = this.get(key)
+          const target = (id && this.namesById.get(id)) || key
+          const current = this.get(target)
           if (!current) return
+          const latestRun = run !== undefined ? this.runs.get(run) : undefined
+          const runSettled = Boolean(latestRun && settled(latestRun))
           const revert: Partial<ElementView> = {}
-          if (wasWatch !== undefined && current.watch === undefined) revert.watch = wasWatch
+          if (wasWatch !== undefined && current.watch === undefined && !runSettled) revert.watch = wasWatch
           if (take.id && current.gone?.includes(take.id)) {
-            const nextGone = current.gone.filter((id) => id !== take.id)
+            const nextGone = current.gone.filter((held) => held !== take.id)
             revert.gone = nextGone.length ? nextGone : undefined
           }
-          if (priorTaking !== undefined && current.taking !== priorTaking) revert.taking = priorTaking
-          if (!priorCanceling && current.canceling) revert.canceling = undefined
-          if (run !== undefined && priorRun && !priorRun.cancel_requested) {
-            this.runs.set(run, priorRun)
-            if (current.run?.number === run) revert.run = priorRun
+          if (removedTaking && !runSettled && !current.taking?.some((held) => held.id === removedTaking.id)) {
+            revert.taking = [...(current.taking ?? []), removedTaking]
           }
-          if (Object.keys(revert).length) this.patch(key, revert)
+          if (!priorCanceling && current.canceling) revert.canceling = undefined
+          if (run !== undefined && priorRun && optimistic) {
+            if (this.runs.get(run) === optimistic) this.runs.set(run, priorRun)
+            if (current.run === optimistic) revert.run = priorRun
+          }
+          if (Object.keys(revert).length) this.patch(target, revert)
         },
       },
     )
@@ -2314,6 +2331,7 @@ export class CanvasStore {
     const key = this.resolveName(name)
     const view = this.get(key)
     if (!view || view.canceling) return
+    const id = this.ids.get(key)
     const busy = Boolean(
       view.asset?.making?.length
       || view.asset?.takes?.length
@@ -2334,14 +2352,31 @@ export class CanvasStore {
     })
     this.act(key, {
       send: (served, write) => this.client.cancelRender(this.projectId!, [served], write.once),
-      done: () => say(`Canceled ${name}'s render`, undefined, { action: { label: "Undo", run: () => this.run(name) } }),
-      refused: (error) => {
-        const revert: Partial<ElementView> = { canceling: undefined }
-        if (priorRun) {
-          this.runs.set(priorRun.number, priorRun)
-          if (this.get(key)?.run?.number === priorRun.number) revert.run = priorRun
+      done: (answer) => {
+        const canceled = answer && typeof answer === "object" && "canceled" in answer && Array.isArray((answer as { canceled?: unknown }).canceled)
+          ? (answer as { canceled: number[] }).canceled
+          : []
+        const anyLive = canceled.some((number) => {
+          const held = this.runs.get(number)
+          return !held || !settled(held)
+        })
+        if (!anyLive) {
+          if (id) this.patchId(id, { canceling: undefined })
+          else this.patch(key, { canceling: undefined })
         }
-        this.patch(key, revert)
+        this.readAfter([id])
+        say(`Canceled ${name}'s render`, undefined, { action: { label: "Undo", run: () => this.run(name) } })
+      },
+      refused: (error) => {
+        const current = (id && this.namesById.get(id) ? this.get(this.namesById.get(id)!) : this.get(key))
+        const target = (id && this.namesById.get(id)) || key
+        const revert: Partial<ElementView> = {}
+        if (current?.canceling) revert.canceling = undefined
+        if (priorRun && optimisticRun) {
+          if (this.runs.get(priorRun.number) === optimisticRun) this.runs.set(priorRun.number, priorRun)
+          if (current?.run === optimisticRun) revert.run = priorRun
+        }
+        if (Object.keys(revert).length) this.patch(target, revert)
         say(`Couldn't cancel ${name}`, error)
       },
     })
