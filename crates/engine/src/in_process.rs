@@ -1351,6 +1351,16 @@ impl InProcessMachine {
         &self,
         objects: Vec<(String, u64, PathBuf)>,
     ) -> Result<Vec<v1::HeldObject>, InProcessError> {
+        self.put_objects_with_background(objects, false).await
+    }
+
+    /// Lands multiple whole objects from local files directly into the object store; when
+    /// `background` is true (speculative prefetch), does not reset the idle clock.
+    pub async fn put_objects_with_background(
+        &self,
+        objects: Vec<(String, u64, PathBuf)>,
+        background: bool,
+    ) -> Result<Vec<v1::HeldObject>, InProcessError> {
         self.scoped(async move {
             drop(self.identity.lifecycle.admit()?);
             let actor = actor_id(self.actor);
@@ -1373,7 +1383,9 @@ impl InProcessMachine {
                     )
                     .into());
                 }
-                self.identity.lifecycle.transferred();
+                if !background {
+                    self.identity.lifecycle.transferred();
+                }
                 let actor_for_call = actor.clone();
                 let digest_for_call = digest.clone();
                 let ranges = blocking(&self.runs, move |runs| {
@@ -1394,6 +1406,20 @@ impl InProcessMachine {
         digest: &str,
         length: u64,
         path: &Path,
+        progress: &mut (dyn FnMut(u64, Option<f64>) + Send),
+    ) -> Result<(), InProcessError> {
+        self.write_object_with_background(digest, length, path, false, progress)
+            .await
+    }
+
+    /// Streams a single object from `path` directly into the local object store; when `background`
+    /// is true (speculative prefetch), does not reset the idle clock.
+    pub async fn write_object_with_background(
+        &self,
+        digest: &str,
+        length: u64,
+        path: &Path,
+        background: bool,
         progress: &mut (dyn FnMut(u64, Option<f64>) + Send),
     ) -> Result<(), InProcessError> {
         let digest = digest.to_owned();
@@ -1462,7 +1488,9 @@ impl InProcessMachine {
                         break;
                     }
                     Ok(n) => {
-                        self.identity.lifecycle.transferred();
+                        if !background {
+                            self.identity.lifecycle.transferred();
+                        }
                         if sender.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
                             break;
                         }
@@ -1689,6 +1717,46 @@ mod tests {
             format!("sha256:{hex}")
         };
 
+        // Background object upload does NOT bump lifecycle.transferred().
+        let bg_small = dir.path().join("bg-small.bin");
+        let bg_small_bytes = b"speculative carry_ahead object";
+        std::fs::write(&bg_small, bg_small_bytes).unwrap();
+        let bg_small_digest = sha256(bg_small_bytes);
+        let before_transferred = machine.identity.lifecycle.transferred_ms();
+        let bg_landed = machine
+            .put_objects_with_background(
+                vec![(bg_small_digest, bg_small_bytes.len() as u64, bg_small)],
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(bg_landed.len(), 1);
+        assert_eq!(
+            machine.identity.lifecycle.transferred_ms(),
+            before_transferred,
+            "background put_objects must not advance lifecycle.transferred()"
+        );
+
+        let bg_large = dir.path().join("bg-large.bin");
+        let bg_large_bytes = vec![0xCD_u8; 64_000];
+        std::fs::write(&bg_large, &bg_large_bytes).unwrap();
+        let bg_large_digest = sha256(&bg_large_bytes);
+        machine
+            .write_object_with_background(
+                &bg_large_digest,
+                bg_large_bytes.len() as u64,
+                &bg_large,
+                true,
+                &mut |_, _| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            machine.identity.lifecycle.transferred_ms(),
+            before_transferred,
+            "background write_object must not advance lifecycle.transferred()"
+        );
+
         // Object upload via put_objects and held_many.
         let small = dir.path().join("small.bin");
         let small_bytes = b"hello in-process engine";
@@ -1700,6 +1768,10 @@ mod tests {
             .unwrap();
         assert_eq!(landed.len(), 1);
         assert_eq!(v1::held_bytes(&landed[0].ranges), small_bytes.len() as u64);
+        assert!(
+            machine.identity.lifecycle.transferred_ms() > before_transferred,
+            "non-background put_objects must advance lifecycle.transferred()"
+        );
 
         let queried = machine.held_many(&[small_digest.clone()]).await.unwrap();
         assert_eq!(queried.len(), 1);

@@ -561,7 +561,7 @@ mod tests {
         let digest_bytes: [u8; 32] = Sha256::digest(payload).into();
         let digest = Digest::from_bytes(digest_bytes);
         let landed = link
-            .write_many(vec![(digest, payload.len() as u64, file)])
+            .write_many(vec![(digest, payload.len() as u64, file)], false)
             .await
             .unwrap();
         assert_eq!(landed.len(), 1);

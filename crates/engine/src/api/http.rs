@@ -1005,6 +1005,18 @@ async fn held_objects(State(m): State<Machine>, headers: HeaderMap, body: Bytes)
     Ok(json(StatusCode::OK, &v1::HeldAnswer { held }))
 }
 
+/// Whether an object upload request is marked as speculative background work (e.g. `carry_ahead`)
+/// and must not reset the rental idle clock.
+fn is_background_transfer(headers: &HeaderMap) -> bool {
+    headers
+        .get(v1::BACKGROUND)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            let trimmed = value.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+}
+
 /// `PUT /v1/objects/sha256:<hex>`: lands the body at the offset its `Content-Range` names (the
 /// whole object without one). What landed is synced and recorded when the body ends, however it
 /// ends; the object is verified and stored once every byte is held. Uploads hold no admission.
@@ -1017,6 +1029,7 @@ async fn put_object(
     let caller = m.caller(&headers)?;
     caller.machine()?;
     drop(m.admit()?);
+    let background = is_background_transfer(&headers);
     let (start, end, length) = span(&headers)?;
     let (runs, actor) = (m.runs.clone(), actor_id(caller.actor));
     let (objects, named) = (runs.clone(), digest.clone());
@@ -1062,8 +1075,10 @@ async fn put_object(
         match frame {
             // A refused writer drops its receiver; its refusal is the answer.
             Ok(data) => {
-                // An upload moving bytes holds the idle clock, as an output read does; a stalled one does not.
-                m.identity.lifecycle.transferred();
+                // Real user uploads hold the idle clock; speculative background transfers do not.
+                if !background {
+                    m.identity.lifecycle.transferred();
+                }
                 if sender.send(data).await.is_err() {
                     break;
                 }
@@ -1097,6 +1112,7 @@ async fn put_objects(State(m): State<Machine>, headers: HeaderMap, body: Body) -
     let caller = m.caller(&headers)?;
     caller.machine()?;
     drop(m.admit()?);
+    let background = is_background_transfer(&headers);
     let (runs, actor) = (m.runs.clone(), actor_id(caller.actor));
     let mut frames = m.authority(&caller).wrap(Box::pin(body.into_data_stream().map(|frame| {
         frame.map_err(|e| Error::validation("request_body_failed", e.to_string()))
@@ -1114,7 +1130,9 @@ async fn put_objects(State(m): State<Machine>, headers: HeaderMap, body: Body) -
             }
             match frames.next().await {
                 Some(data) => {
-                    m.identity.lifecycle.transferred();
+                    if !background {
+                        m.identity.lifecycle.transferred();
+                    }
                     buffer.extend_from_slice(&data?);
                 }
                 None => break None,
@@ -1134,7 +1152,9 @@ async fn put_objects(State(m): State<Machine>, headers: HeaderMap, body: Body) -
         }
         while (buffer.len() as u64) < header.length {
             let data = frames.next().await.ok_or_else(truncated)??;
-            m.identity.lifecycle.transferred();
+            if !background {
+                m.identity.lifecycle.transferred();
+            }
             buffer.extend_from_slice(&data);
         }
         let data: Vec<u8> = buffer.drain(..header.length as usize).collect();
@@ -1186,5 +1206,31 @@ async fn health(headers: HeaderMap) -> Result<StatusCode, Refusal> {
     match headers.contains_key(header::AUTHORIZATION) {
         true => Err(Error::credential("health_takes_no_credential", "health answers a bare probe").into()),
         false => Ok(StatusCode::NO_CONTENT),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_transfer_header_parsing() {
+        let mut headers = HeaderMap::new();
+        assert!(!is_background_transfer(&headers));
+
+        headers.insert(v1::BACKGROUND, HeaderValue::from_static("1"));
+        assert!(is_background_transfer(&headers));
+
+        headers.insert(v1::BACKGROUND, HeaderValue::from_static(" true "));
+        assert!(is_background_transfer(&headers));
+
+        headers.insert(v1::BACKGROUND, HeaderValue::from_static("TRUE"));
+        assert!(is_background_transfer(&headers));
+
+        headers.insert(v1::BACKGROUND, HeaderValue::from_static("0"));
+        assert!(!is_background_transfer(&headers));
+
+        headers.insert(v1::BACKGROUND, HeaderValue::from_static("false"));
+        assert!(!is_background_transfer(&headers));
     }
 }

@@ -34,6 +34,15 @@ pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Boxed, `Send` stream returned by [`ComputeMachine`] streaming methods.
 pub(crate) type MachineStream<T> = Pin<Box<dyn Stream<Item = Result<T, MachineError>> + Send>>;
 
+/// Options for single-object upload (`ComputeMachine::write_object` / `Link::write`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WriteOptions {
+    pub(crate) lanes: usize,
+    pub(crate) part: u64,
+    /// Speculative background prefetch upload that must not reset a rental's idle clock.
+    pub(crate) background: bool,
+}
+
 /// Transport-agnostic contract between Calcifer and any compute machine (remote pinned-TLS
 /// Engine or in-process local engine).
 pub(crate) trait ComputeMachine: Send + Sync + 'static {
@@ -116,7 +125,7 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
     fn held_many<'a>(&'a self, digests: &'a [String]) -> BoxFuture<'a, Result<Vec<v1::HeldObject>, MachineError>>;
 
     /// Lands multiple whole objects in one call, returning what the machine holds of each in order.
-    fn write_many(&self, objects: Vec<(Digest, u64, PathBuf)>) -> BoxFuture<'_, Result<Vec<v1::Ranges>, LinkError>>;
+    fn write_many(&self, objects: Vec<(Digest, u64, PathBuf)>, background: bool) -> BoxFuture<'_, Result<Vec<v1::Ranges>, LinkError>>;
 
     /// Lands a single object from `path`, reporting progress `(landed_bytes, optional_bytes_per_sec)`.
     fn write_object<'a>(
@@ -125,7 +134,7 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
         length: u64,
         path: &'a Path,
         held: v1::Ranges,
-        lanes_and_part: (usize, u64),
+        options: WriteOptions,
         progress: &'a mut (dyn FnMut(u64, Option<f64>) + Send),
     ) -> BoxFuture<'a, Result<(), LinkError>>;
 
@@ -290,7 +299,7 @@ impl ComputeMachine for RemoteMachine {
         Box::pin(self.machine.held_many(digests))
     }
 
-    fn write_many(&self, objects: Vec<(Digest, u64, PathBuf)>) -> BoxFuture<'_, Result<Vec<v1::Ranges>, LinkError>> {
+    fn write_many(&self, objects: Vec<(Digest, u64, PathBuf)>, background: bool) -> BoxFuture<'_, Result<Vec<v1::Ranges>, LinkError>> {
         Box::pin(async move {
             let lane = self.lane(0, false).ok_or_else(|| LinkError::Unreachable("no connection to the machine".into()))?;
             let names: Vec<String> = objects.iter().map(|(digest, ..)| digest.to_string()).collect();
@@ -309,7 +318,7 @@ impl ComputeMachine for RemoteMachine {
                 }
                 Ok::<_, std::io::Error>(bytes::Bytes::from([line, data].concat()))
             });
-            let held = lane.put_objects(total, reqwest::Body::wrap_stream(body)).await?;
+            let held = lane.put_objects(total, reqwest::Body::wrap_stream(body), background).await?;
             if held.len() != names.len() || held.iter().zip(&names).any(|(h, n)| h.digest != *n) {
                 return Err(LinkError::Unanswered("the machine answered for other objects than sent".into()));
             }
@@ -323,17 +332,18 @@ impl ComputeMachine for RemoteMachine {
         length: u64,
         path: &'a Path,
         mut held: v1::Ranges,
-        (flights, most): (usize, u64),
+        options: WriteOptions,
         progress: &'a mut (dyn FnMut(u64, Option<f64>) + Send),
     ) -> BoxFuture<'a, Result<(), LinkError>> {
         Box::pin(async move {
+            let WriteOptions { lanes: flights, part: most, background } = options;
             let name = digest.to_string();
             // An empty object's ranges are empty whether the machine holds it or not, and it has no
             // parts: it goes as one empty PUT, which a machine that holds it answers at once.
             if length == 0 {
                 let unreachable = || LinkError::Unreachable("no connection to the machine".into());
                 let lane = self.lane(0, false).ok_or_else(unreachable)?;
-                lane.put(&name, (0, 0, 0), Vec::new()).await?;
+                lane.put(&name, (0, 0, 0), Vec::new(), background).await?;
                 progress(0, None);
                 return Ok(());
             }
@@ -353,7 +363,7 @@ impl ComputeMachine for RemoteMachine {
                 let parts = lanes::parts(&held, length, flights, most);
                 let sent = lanes::transfer(parts, flights, |leg| {
                     let lane = self.lane(leg.lane, leg.fresh);
-                    put(lane, name.clone(), path.to_owned(), length, leg, landed.clone())
+                    put(lane, name.clone(), path.to_owned(), length, leg, landed.clone(), background)
                 });
                 let tell = async {
                     // The machine says what it holds as bytes land; a machine that cannot say so is
@@ -427,6 +437,7 @@ async fn put(
     total: u64,
     leg: Leg,
     landed: Arc<AtomicU64>,
+    background: bool,
 ) -> Result<(), Ranged<LinkError>> {
     let lane = lane.ok_or_else(|| Ranged::Again("no connection to the machine".into()))?;
     let unreadable = |e: std::io::Error| {
@@ -448,7 +459,7 @@ async fn put(
             at.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         });
     match lane
-        .put(&digest, (leg.first, length, total), reqwest::Body::wrap_stream(body))
+        .put(&digest, (leg.first, length, total), reqwest::Body::wrap_stream(body), background)
         .await
     {
         Ok(held) => {
@@ -635,7 +646,7 @@ impl ComputeMachine for InProcessMachine {
         Box::pin(async move { self.inner.held_many(digests).await.map_err(map_in_process_error) })
     }
 
-    fn write_many(&self, objects: Vec<(Digest, u64, PathBuf)>) -> BoxFuture<'_, Result<Vec<v1::Ranges>, LinkError>> {
+    fn write_many(&self, objects: Vec<(Digest, u64, PathBuf)>, background: bool) -> BoxFuture<'_, Result<Vec<v1::Ranges>, LinkError>> {
         Box::pin(async move {
             let names: Vec<String> = objects.iter().map(|(digest, ..)| digest.to_string()).collect();
             let items: Vec<(String, u64, PathBuf)> = objects
@@ -644,7 +655,7 @@ impl ComputeMachine for InProcessMachine {
                 .collect();
             let held = self
                 .inner
-                .put_objects(items)
+                .put_objects_with_background(items, background)
                 .await
                 .map_err(|e| LinkError::from(map_in_process_error(e)))?;
             if held.len() != names.len() || held.iter().zip(&names).any(|(h, n)| h.digest != *n) {
@@ -660,7 +671,7 @@ impl ComputeMachine for InProcessMachine {
         length: u64,
         path: &'a Path,
         held: v1::Ranges,
-        _lanes_and_part: (usize, u64),
+        options: WriteOptions,
         progress: &'a mut (dyn FnMut(u64, Option<f64>) + Send),
     ) -> BoxFuture<'a, Result<(), LinkError>> {
         Box::pin(async move {
@@ -669,7 +680,7 @@ impl ComputeMachine for InProcessMachine {
             }
             let name = digest.to_string();
             self.inner
-                .write_object(&name, length, path, progress)
+                .write_object_with_background(&name, length, path, options.background, progress)
                 .await
                 .map_err(|e| LinkError::from(map_in_process_error(e)))
         })
@@ -889,7 +900,7 @@ mod tests {
             Box::pin(async move { Ok(held) })
         }
 
-        fn write_many(&self, objects: Vec<(Digest, u64, PathBuf)>) -> BoxFuture<'_, Result<Vec<v1::Ranges>, LinkError>> {
+        fn write_many(&self, objects: Vec<(Digest, u64, PathBuf)>, _background: bool) -> BoxFuture<'_, Result<Vec<v1::Ranges>, LinkError>> {
             let ranges = objects.into_iter().map(|(_, length, _)| vec![(0, length)]).collect();
             Box::pin(async move { Ok(ranges) })
         }
@@ -900,7 +911,7 @@ mod tests {
             length: u64,
             _path: &'a Path,
             _held: v1::Ranges,
-            _lanes_and_part: (usize, u64),
+            _options: WriteOptions,
             progress: &'a mut (dyn FnMut(u64, Option<f64>) + Send),
         ) -> BoxFuture<'a, Result<(), LinkError>> {
             progress(length, None);

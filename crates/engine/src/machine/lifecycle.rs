@@ -27,6 +27,37 @@ use api::error::Error;
 pub(crate) const IDLE_GRACE_MS: i64 = 900_000;
 /// This computer's machine's executors exit after this part of its idle window (5 minutes).
 const EXECUTORS_PART: i64 = 3;
+/// Maximum interval between `rental-lifecycle` heartbeat ticks while waiting for activity.
+const LIFECYCLE_HEARTBEAT_TICK: Duration = Duration::from_secs(15);
+/// Minimum silence window before `rental-check-ins` considers `rental-lifecycle` wedged.
+const LIFECYCLE_HEARTBEAT_MIN_STALE: Duration = Duration::from_secs(60);
+/// Environment variable overriding the maximum cumulative idle keepalive extension (in seconds)
+/// without a real job executing.
+const ENV_KEEPALIVE_MAX_EXTENSION_S: &str = "COZY_KEEPALIVE_MAX_EXTENSION_S";
+/// Default cumulative idle keepalive cap (60 minutes) without a real job executing.
+const DEFAULT_KEEPALIVE_MAX_EXTENSION_S: i64 = 60 * 60;
+/// Minimum allowed configured keepalive cap (60 seconds).
+const MIN_KEEPALIVE_MAX_EXTENSION_S: i64 = 60;
+
+fn parse_keepalive_max_extension_ms(raw: Option<&str>) -> i64 {
+    let secs = raw
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|secs| *secs > 0)
+        .map_or(DEFAULT_KEEPALIVE_MAX_EXTENSION_S, |secs| {
+            secs.max(MIN_KEEPALIVE_MAX_EXTENSION_S)
+        });
+    secs.saturating_mul(1_000)
+}
+
+fn keepalive_max_extension_ms() -> i64 {
+    parse_keepalive_max_extension_ms(std::env::var(ENV_KEEPALIVE_MAX_EXTENSION_S).ok().as_deref())
+}
+
+fn check_in_stale_limit(check_in_interval: Duration) -> Duration {
+    check_in_interval
+        .saturating_mul(3)
+        .max(LIFECYCLE_HEARTBEAT_MIN_STALE)
+}
 
 /// The journal's jobs: one queued or running, and when the last one stopped.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -40,6 +71,9 @@ pub(crate) struct Jobs {
 struct Ledger {
     /// When the idle clock last started without a job: first boot, or a keepalive.
     idle_since_ms: i64,
+    /// When the current consecutive streak of idle keepalive renewals (without a real job ending
+    /// since) began (unix ms). Cleared once a real job runs or completes.
+    keepalive_streak_start_ms: i64,
     released: bool,
 }
 
@@ -74,6 +108,13 @@ pub(crate) struct Lifecycle {
     transferred: AtomicI64,
     /// The idle clock's start a keepalive last set (unix ms), since this process started (cl-1193).
     kept_alive: AtomicI64,
+    /// Maximum cumulative keepalive extension allowed without a real user job executing (ms).
+    max_keepalive_extension_ms: i64,
+    /// Last unix-ms timestamp observed by `rental-lifecycle`'s loop so `rental-check-ins` can
+    /// detect a wedged lifecycle thread and stop renewing liveness at TensorHub.
+    lifecycle_tick_ms: AtomicI64,
+    /// Set to true if `rental-lifecycle` exits or panics.
+    lifecycle_exited: AtomicBool,
     /// Called when an activation starts or ends without its restart (the runs it holds change),
     /// and when an admission or a follower lets go: the idle clock may start.
     changed: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -174,6 +215,9 @@ impl Lifecycle {
             kept: AtomicBool::new(false),
             transferred: AtomicI64::new(0),
             kept_alive: AtomicI64::new(0),
+            max_keepalive_extension_ms: keepalive_max_extension_ms(),
+            lifecycle_tick_ms: AtomicI64::new(now_ms()),
+            lifecycle_exited: AtomicBool::new(false),
             changed: Default::default(),
             broken: Default::default(),
         });
@@ -213,6 +257,35 @@ impl Lifecycle {
     /// window.
     pub(crate) fn transferred(&self) {
         self.transferred.fetch_max(now_ms(), Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transferred_ms(&self) -> i64 {
+        self.transferred.load(Ordering::Acquire)
+    }
+
+    /// Records a heartbeat tick from `rental-lifecycle`.
+    pub(crate) fn record_tick(&self, now: i64) {
+        self.lifecycle_tick_ms.store(now, Ordering::Release);
+    }
+
+    /// Marks `rental-lifecycle` as exited (normal return or panic).
+    pub(crate) fn mark_lifecycle_exited(&self) {
+        self.lifecycle_exited.store(true, Ordering::Release);
+    }
+
+    /// Whether `rental-lifecycle` has exited.
+    pub(crate) fn lifecycle_exited(&self) -> bool {
+        self.lifecycle_exited.load(Ordering::Acquire)
+    }
+
+    /// Whether `rental-lifecycle` is alive and has ticked within `max_stale_ms` of `now`.
+    pub(crate) fn lifecycle_alive(&self, now: i64, max_stale_ms: i64) -> bool {
+        if self.lifecycle_exited.load(Ordering::Acquire) {
+            return false;
+        }
+        let last = self.lifecycle_tick_ms.load(Ordering::Acquire);
+        now.saturating_sub(last) <= max_stale_ms
     }
 
     fn due(&self, state: &State, now: i64) -> bool {
@@ -363,10 +436,13 @@ impl Lifecycle {
 
     /// `POST /v1/keepalive`: restarts the idle clock once; answers the new deadline.
     pub(crate) fn renew(&self) -> Result<i64, Error> {
+        self.renew_at(now_ms())
+    }
+
+    fn renew_at(&self, now: i64) -> Result<i64, Error> {
         if !self.rental {
             return Ok(0);
         }
-        let now = now_ms();
         let mut state = self.state.lock().unwrap();
         // Past its deadline while an update holds the release, it isn't released: the keepalive is taken (cl-1236).
         if state.ledger.released || (self.due(&state, now) && !self.working(&state)) {
@@ -376,6 +452,18 @@ impl Lifecycle {
             ));
         }
         let mut ledger = state.ledger.clone();
+        // A real user job running or completed since the keepalive streak started resets the cap.
+        if state.jobs.working || state.jobs.ended_ms > ledger.keepalive_streak_start_ms {
+            ledger.keepalive_streak_start_ms = 0;
+        }
+        if ledger.keepalive_streak_start_ms == 0 {
+            ledger.keepalive_streak_start_ms = now;
+        } else if now.saturating_sub(ledger.keepalive_streak_start_ms) >= self.max_keepalive_extension_ms {
+            return Err(Error::unavailable(
+                "keepalive_limit_reached",
+                "This rental reached the maximum idle keepalive limit without running a job. Submit a run to continue using it, or let it release when idle.",
+            ));
+        }
         ledger.idle_since_ms = ledger.idle_since_ms.max(now);
         self.save(&ledger).map_err(|e| {
             Error::unavailable("idle_ledger_unwritable", format!("the idle ledger could not be written: {e}"))
@@ -487,18 +575,56 @@ fn keep_lease(state: &std::path::Path, keys: &[ed25519_dalek::VerifyingKey]) {
 /// read them. While the Hub cannot answer the keys stay as they were, and it is asked again when it
 /// said, else after 1 s, doubling to a minute; so while it denies this attempt. A rental the Hub
 /// says has ended is asked no more: nothing it says will change that, and it holds no key.
-pub(crate) async fn keep_authority(hub: Arc<Hub>, keys: Keys, state: PathBuf) {
+///
+/// Coupled to `rental-lifecycle`'s heartbeat: if `rental-lifecycle` exits or stops ticking past
+/// 3× the check-in interval (minimum 60s), check-ins pause/stop so TensorHub's silence reaper
+/// terminates a wedged pod instead of renewing `machine_seen_at` indefinitely.
+pub(crate) async fn keep_authority(
+    hub: Arc<Hub>,
+    keys: Keys,
+    state: PathBuf,
+    lifecycle: Arc<Lifecycle>,
+) {
     const FIRST: Duration = Duration::from_secs(1);
     const MOST: Duration = Duration::from_secs(60);
     let mut unanswered = FIRST;
+    let mut check_in_interval = LIFECYCLE_HEARTBEAT_TICK;
+    let mut paused = false;
     loop {
+        if lifecycle.lifecycle_exited() {
+            tracing::error!(
+                target: crate::config::MACHINE,
+                "rental lifecycle stopped; stopping Hub check-ins"
+            );
+            return;
+        }
+        let max_stale = check_in_stale_limit(check_in_interval);
+        if !lifecycle.lifecycle_alive(now_ms(), max_stale.as_millis() as i64) {
+            if !std::mem::replace(&mut paused, true) {
+                tracing::error!(
+                    target: crate::config::MACHINE,
+                    stale_s = max_stale.as_secs(),
+                    "rental lifecycle stopped ticking; pausing Hub check-ins"
+                );
+            }
+            tokio::time::sleep(LIFECYCLE_HEARTBEAT_TICK).await;
+            continue;
+        }
+        if std::mem::replace(&mut paused, false) {
+            tracing::info!(
+                target: crate::config::MACHINE,
+                "rental lifecycle resumed ticking; resuming Hub check-ins"
+            );
+        }
         let delay = match hub.authorized_keys().await {
             Ok((current, lease, floor)) => {
                 keep_lease(&state, &current);
                 keys.renew(current);
                 super::speed::floor(floor);
                 unanswered = FIRST;
-                lease / 2
+                let next = lease / 2;
+                check_in_interval = next.max(FIRST);
+                next
             }
             Err(Refusal::Ended) => {
                 tracing::error!(target: crate::config::MACHINE, "the Hub says this rental has ended; no new control is admitted, and its keys are asked for no more");
@@ -523,6 +649,15 @@ pub(crate) async fn keep_authority(hub: Arc<Hub>, keys: Keys, state: PathBuf) {
     }
 }
 
+/// Ensures `rental-lifecycle` exit (normal return or panic) is immediately visible to
+/// `rental-check-ins`.
+struct LifecycleExitGuard(Arc<Lifecycle>);
+impl Drop for LifecycleExitGuard {
+    fn drop(&mut self) {
+        self.0.mark_lifecycle_exited();
+    }
+}
+
 /// Reads the journal's jobs at each activity and deadline, and releases the rental once 15
 /// minutes passed with none. Returns when the Hub accepted the release, or when the rental ended
 /// itself at its provider (`provider`, else by stopping) so billing stops: released, it takes no
@@ -533,6 +668,7 @@ pub(crate) async fn release_when_idle(
     provider: Option<super::provider::ProviderSelf>,
     engine: Arc<crate::execution::Engine>,
 ) {
+    let _exit_guard = LifecycleExitGuard(lifecycle.clone());
     let (mut next_ask, mut unanswered, mut unread) = (0, 2_500, false);
     loop {
         let (seen, epoch) = (engine.activity_epoch(), lifecycle.epoch());
@@ -551,6 +687,7 @@ pub(crate) async fn release_when_idle(
             }
         }
         let now = now_ms();
+        lifecycle.record_tick(now);
         if now >= next_ask {
             match lifecycle.claim() {
                 Ok(true) => match hub.release().await {
@@ -596,9 +733,12 @@ pub(crate) async fn release_when_idle(
                 end => end,
             },
         };
-        let wait = (next != i64::MAX).then(|| Duration::from_millis((next - now_ms()).max(1000) as u64));
+        let wait = match next {
+            i64::MAX => LIFECYCLE_HEARTBEAT_TICK,
+            end => Duration::from_millis((end - now_ms()).max(1000) as u64).min(LIFECYCLE_HEARTBEAT_TICK),
+        };
         let engine = engine.clone();
-        let _ = tokio::task::spawn_blocking(move || engine.wait_activity(seen, wait)).await;
+        let _ = tokio::task::spawn_blocking(move || engine.wait_activity(seen, Some(wait))).await;
     }
 }
 
@@ -774,5 +914,126 @@ async fn end_itself(provider: Option<&super::provider::ProviderSelf>) {
     match provider {
         Some(provider) => provider.end_until_gone().await,
         None => tracing::error!("no provider credential; stopping"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_rental(path: PathBuf, grace: i64, max_keepalive_ms: i64) -> Arc<Lifecycle> {
+        let mut lifecycle = Arc::try_unwrap(
+            Lifecycle::open(path, true, true, grace).expect("open rental lifecycle"),
+        )
+        .ok()
+        .expect("unique lifecycle");
+        lifecycle.max_keepalive_extension_ms = max_keepalive_ms;
+        Arc::new(lifecycle)
+    }
+
+    #[test]
+    fn lifecycle_heartbeat_detects_stale_and_exited_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let lifecycle = Lifecycle::open(dir.path().join("idle.json"), true, true, IDLE_GRACE_MS).unwrap();
+        let t0 = 1_000_000;
+        lifecycle.record_tick(t0);
+
+        assert!(lifecycle.lifecycle_alive(t0, 60_000));
+        assert!(lifecycle.lifecycle_alive(t0 + 60_000, 60_000));
+        assert!(!lifecycle.lifecycle_alive(t0 + 60_001, 60_000));
+
+        // Recording a fresh tick restores liveness.
+        lifecycle.record_tick(t0 + 65_000);
+        assert!(lifecycle.lifecycle_alive(t0 + 70_000, 60_000));
+
+        // Marking exited permanently fails liveness regardless of tick freshness.
+        lifecycle.mark_lifecycle_exited();
+        assert!(lifecycle.lifecycle_exited());
+        assert!(!lifecycle.lifecycle_alive(t0 + 65_000, 60_000));
+    }
+
+    #[test]
+    fn check_in_stale_limit_scales_and_floors() {
+        assert_eq!(
+            check_in_stale_limit(Duration::from_secs(15)),
+            LIFECYCLE_HEARTBEAT_MIN_STALE
+        );
+        assert_eq!(
+            check_in_stale_limit(Duration::from_secs(30)),
+            Duration::from_secs(90)
+        );
+    }
+
+    #[test]
+    fn keepalive_ceiling_caps_consecutive_idle_renewals_and_resets_after_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("idle.json");
+        let grace = 900_000; // 15 min
+        let cap = 3_600_000; // 60 min
+        let lifecycle = open_rental(path.clone(), grace, cap);
+        let t0 = lifecycle.state.lock().unwrap().ledger.idle_since_ms;
+
+        // Repeated keepalives within the 60-minute cap succeed (spaced < 15m grace).
+        assert!(lifecycle.renew_at(t0 + 600_000).is_ok()); // streak starts at t0 + 10m
+        assert!(lifecycle.renew_at(t0 + 1_200_000).is_ok()); // +10m (10m in streak)
+        assert!(lifecycle.renew_at(t0 + 1_800_000).is_ok()); // +10m (20m in streak)
+        assert!(lifecycle.renew_at(t0 + 2_400_000).is_ok()); // +10m (30m in streak)
+        assert!(lifecycle.renew_at(t0 + 3_000_000).is_ok()); // +10m (40m in streak)
+        assert!(lifecycle.renew_at(t0 + 3_600_000).is_ok()); // +10m (50m in streak)
+        assert!(lifecycle.renew_at(t0 + 4_199_999).is_ok()); // +9m59.999s (59m59.999s in streak)
+
+        // Once 60 minutes have elapsed since streak start without a real job, keepalive is refused.
+        let err = lifecycle
+            .renew_at(t0 + 4_200_000)
+            .expect_err("keepalive past cap must be refused");
+        assert_eq!(err.code, "keepalive_limit_reached");
+
+        // Persisted streak survives a pod restart (`fresh = false`).
+        let mut reopened = Arc::try_unwrap(
+            Lifecycle::open(path, true, false, grace).expect("reopen rental lifecycle"),
+        )
+        .ok()
+        .expect("unique reopened lifecycle");
+        reopened.max_keepalive_extension_ms = cap;
+        let reopened = Arc::new(reopened);
+        let err = reopened
+            .renew_at(t0 + 4_200_001)
+            .expect_err("persisted keepalive cap must survive restart");
+        assert_eq!(err.code, "keepalive_limit_reached");
+
+        // Once a real user job completes after the streak started, the keepalive cap resets.
+        let epoch = reopened.epoch();
+        reopened.observe(
+            Jobs {
+                working: false,
+                ended_ms: t0 + 4_250_000,
+            },
+            epoch,
+        );
+        let deadline = reopened
+            .renew_at(t0 + 4_300_000)
+            .expect("keepalive allowed again after real job");
+        assert_eq!(deadline, t0 + 4_300_000 + grace);
+    }
+
+    #[test]
+    fn parse_keepalive_max_extension_defaults_floors_and_overrides() {
+        assert_eq!(
+            parse_keepalive_max_extension_ms(None),
+            DEFAULT_KEEPALIVE_MAX_EXTENSION_S * 1_000
+        );
+        assert_eq!(
+            parse_keepalive_max_extension_ms(Some("0")),
+            DEFAULT_KEEPALIVE_MAX_EXTENSION_S * 1_000
+        );
+        assert_eq!(
+            parse_keepalive_max_extension_ms(Some("-10")),
+            DEFAULT_KEEPALIVE_MAX_EXTENSION_S * 1_000
+        );
+        assert_eq!(
+            parse_keepalive_max_extension_ms(Some("15")),
+            MIN_KEEPALIVE_MAX_EXTENSION_S * 1_000
+        );
+        assert_eq!(parse_keepalive_max_extension_ms(Some("7200")), 7_200_000);
     }
 }

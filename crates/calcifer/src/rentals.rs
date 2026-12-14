@@ -1497,17 +1497,58 @@ impl Machines {
     }
 
     /// Waits until the outputs of `name`'s runs have landed (or failed to), or its end is told to
-    /// stop waiting. Each landing is said to whoever watches the machines.
+    /// stop waiting, or the wait stalls past [`END_OUTPUTS_STALL_TIMEOUT`] / [`END_OUTPUTS_MAX_WAIT`].
+    /// Each landing is said to whoever watches the machines.
     async fn outputs_landed(&self, key: &str, name: &str) {
         let mut events = self.calcifer.subscribe();
+        let mut guard = OutputWaitGuard::new(
+            tokio::time::Instant::now(),
+            END_OUTPUTS_STALL_TIMEOUT,
+            END_OUTPUTS_MAX_WAIT,
+        );
         loop {
             let stopped = self.end_waits.notified();
-            if self.end_owes(key, name).is_empty() {
+            let owed = self.end_owes(key, name);
+            if owed.is_empty() {
                 return;
             }
+            let now = tokio::time::Instant::now();
+            match guard.check(&owed, now) {
+                OutputWaitVerdict::Continue => {}
+                verdict => {
+                    match verdict {
+                        OutputWaitVerdict::Stalled => warn!(
+                            machine = name,
+                            owed = owed.len(),
+                            stall_minutes = END_OUTPUTS_STALL_TIMEOUT.as_secs() / 60,
+                            "output downloads made no progress while ending machine; releasing rental now"
+                        ),
+                        OutputWaitVerdict::MaxWaitExceeded => warn!(
+                            machine = name,
+                            owed = owed.len(),
+                            max_minutes = END_OUTPUTS_MAX_WAIT.as_secs() / 60,
+                            "output downloads exceeded maximum end wait; releasing rental now"
+                        ),
+                        OutputWaitVerdict::Continue => {}
+                    }
+                    if let Ok(Some(ask)) = self.store().ask(key) {
+                        let mut body = EndBody::of(&ask);
+                        if body.wait {
+                            body.wait = false;
+                            if let Ok(encoded) = serde_json::to_vec(&body) {
+                                let _ = self.store().rewrite_ask(key, &encoded);
+                            }
+                        }
+                    }
+                    self.calcifer.machine_changed();
+                    return;
+                }
+            }
             self.calcifer.machine_changed();
+            let wake = guard.next_wake(now, END_OUTPUTS_POLL);
             tokio::select! {
                 _ = stopped => {}
+                _ = tokio::time::sleep_until(wake) => {}
                 _ = async {
                     loop {
                         match events.recv().await {
@@ -1669,6 +1710,75 @@ const END_AGAIN_FIRST: Duration = Duration::from_secs(60);
 const END_AGAIN_MOST: Duration = Duration::from_secs(30 * 60);
 /// How long a Hub may take, once it took a release, before the end shows `end_unconfirmed`: `cozy machine end`'s own wait.
 const END_UNCONFIRMED: Duration = Duration::from_secs(300);
+/// How often `outputs_landed` re-checks output byte progress when no export event arrives.
+const END_OUTPUTS_POLL: Duration = Duration::from_secs(15);
+/// If owed outputs make zero progress (count and bytes unchanged) for this long during
+/// `cozy machine end`, stop waiting and proceed to release the rental at TensorHub.
+const END_OUTPUTS_STALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Hard ceiling on waiting for owed outputs during `cozy machine end` even on a slow trickle.
+const END_OUTPUTS_MAX_WAIT: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputWaitVerdict {
+    Continue,
+    Stalled,
+    MaxWaitExceeded,
+}
+
+/// Bounds `outputs_landed()` so repeated `Failure::Again` export retries or a slow trickle never
+/// block `cozy machine end` indefinitely without releasing the rental at TensorHub.
+struct OutputWaitGuard {
+    started_at: tokio::time::Instant,
+    last_progress_at: tokio::time::Instant,
+    last_snapshot: Option<(usize, u64)>,
+    stall_timeout: Duration,
+    max_wait: Duration,
+}
+
+impl OutputWaitGuard {
+    fn new(now: tokio::time::Instant, stall_timeout: Duration, max_wait: Duration) -> Self {
+        Self {
+            started_at: now,
+            last_progress_at: now,
+            last_snapshot: None,
+            stall_timeout,
+            max_wait,
+        }
+    }
+
+    fn check(&mut self, owed: &[crate::outputs::Owed], now: tokio::time::Instant) -> OutputWaitVerdict {
+        let remaining_count = owed.len();
+        let total_moved = owed
+            .iter()
+            .map(|output| output.moved)
+            .fold(0u64, u64::saturating_add);
+        let snapshot = (remaining_count, total_moved);
+        let progressed = match self.last_snapshot {
+            None => true,
+            Some((prev_count, prev_moved)) => {
+                remaining_count < prev_count
+                    || (remaining_count == prev_count && total_moved > prev_moved)
+            }
+        };
+        if progressed {
+            self.last_progress_at = now;
+        }
+        self.last_snapshot = Some(snapshot);
+        if now.saturating_duration_since(self.started_at) >= self.max_wait {
+            return OutputWaitVerdict::MaxWaitExceeded;
+        }
+        if now.saturating_duration_since(self.last_progress_at) >= self.stall_timeout {
+            return OutputWaitVerdict::Stalled;
+        }
+        OutputWaitVerdict::Continue
+    }
+
+    fn next_wake(&self, now: tokio::time::Instant, poll: Duration) -> tokio::time::Instant {
+        let stall_at = self.last_progress_at + self.stall_timeout;
+        let max_at = self.started_at + self.max_wait;
+        (now + poll).min(stall_at).min(max_at)
+    }
+}
 
 /// The key a rental's end is asked under: one end per rental, asked again under the same key.
 fn end_key(rental_id: &str) -> String {
@@ -2303,5 +2413,55 @@ mod tests {
             Some("strassen-cu132-linux-x86"),
         );
         assert_eq!(req_explicit.image.as_deref(), Some("strassen-cu132-custom"));
+    }
+
+    fn owed_item(number: u64, length: u64, moved: u64) -> crate::outputs::Owed {
+        crate::outputs::Owed {
+            number,
+            name: "image".into(),
+            index: 0,
+            length,
+            moved,
+        }
+    }
+
+    #[test]
+    fn output_wait_guard_escalates_on_zero_progress_stall() {
+        let t0 = tokio::time::Instant::now();
+        let mut guard = OutputWaitGuard::new(t0, Duration::from_secs(300), Duration::from_secs(1800));
+        let stuck = vec![owed_item(1, 1024, 128)];
+
+        assert_eq!(guard.check(&stuck, t0), OutputWaitVerdict::Continue);
+        assert_eq!(
+            guard.check(&stuck, t0 + Duration::from_secs(299)),
+            OutputWaitVerdict::Continue
+        );
+        assert_eq!(
+            guard.check(&stuck, t0 + Duration::from_secs(300)),
+            OutputWaitVerdict::Stalled
+        );
+    }
+
+    #[test]
+    fn output_wait_guard_resets_stall_clock_on_progress_and_enforces_max_wait() {
+        let t0 = tokio::time::Instant::now();
+        let mut guard = OutputWaitGuard::new(t0, Duration::from_secs(300), Duration::from_secs(600));
+
+        assert_eq!(guard.check(&[owed_item(1, 1000, 0), owed_item(2, 1000, 0)], t0), OutputWaitVerdict::Continue);
+        // Moving bytes resets the stall timer.
+        assert_eq!(
+            guard.check(&[owed_item(1, 1000, 250), owed_item(2, 1000, 0)], t0 + Duration::from_secs(250)),
+            OutputWaitVerdict::Continue
+        );
+        // Completing one output (count drops) resets the stall timer even if remaining moved is smaller.
+        assert_eq!(
+            guard.check(&[owed_item(2, 1000, 0)], t0 + Duration::from_secs(500)),
+            OutputWaitVerdict::Continue
+        );
+        // Even with steady trickle, max_wait bounds total wait.
+        assert_eq!(
+            guard.check(&[owed_item(2, 1000, 10)], t0 + Duration::from_secs(600)),
+            OutputWaitVerdict::MaxWaitExceeded
+        );
     }
 }

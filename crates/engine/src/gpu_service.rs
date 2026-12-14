@@ -6561,7 +6561,15 @@ fn ended_with(engine: &Engine, id: &str, error: io::Error, executor: DeviceExecu
     // The executor died mid-command (a signal, a GPU fault ending it): its reason names the signal,
     // and its stderr says why.
     let fault = error.to_string();
-    keep_lifecycle_triage(engine, id, pid, "executor_ended", &fault, &stderr_tail, &fault);
+    let code = if error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<device_executor::ExecutorSilenceTimeout>())
+    {
+        "run_stalled"
+    } else {
+        "executor_ended"
+    };
+    keep_lifecycle_triage(engine, id, pid, code, &fault, &stderr_tail, &fault);
     error
 }
 
@@ -6720,6 +6728,11 @@ fn settle(pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io:
         } else { format!("canceled; its executor ended: {error}") };
         if let Err(log) = engine.append_log(id, "warn", &detail) { tracing::warn!("run {id}: {log}"); }
         Outcome::Canceled
+    } else if let Some(stalled) = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<device_executor::ExecutorSilenceTimeout>())
+    {
+        Outcome::Failed(Failure::machine("run_stalled", stalled.to_string()))
     } else if let Some(refusal) = refused(error) {
         // The executor's own reason, typed: a group's first fault names its GPU. An import's
         // traceback is the run's detail, not its one line.

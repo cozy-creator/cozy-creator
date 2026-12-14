@@ -54,7 +54,7 @@ pub(crate) struct Invocation {
     /// It prepares only (warm, remove): it never takes a GPU.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prepares: bool,
-    /// A caller's guess (`ahead::guess`, cl-1104): no job, so it holds no rental and never starts its idle clock again (`jobs`).
+    /// A speculative prefetch item (`ahead::hidden`: `cozy:prepare:` or `cozy:upcoming:`): no job, so it holds no rental and never starts its idle clock again (`jobs`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub background: bool,
     /// A child run's parent (its execution id): children end with it.

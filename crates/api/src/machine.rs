@@ -200,6 +200,10 @@ pub struct RemovedModel {
 /// (inclusive, as `Content-Range` counts); empty when it holds none.
 pub const HELD: &str = "cozy-held";
 
+/// Marks speculative background transfers (such as prefetch object uploads) so the machine does
+/// not reset its rental idle clock on them.
+pub const BACKGROUND: &str = "x-cozy-background";
+
 /// Byte ranges `[start, end)`, sorted and apart.
 pub type Ranges = Vec<(u64, u64)>;
 
