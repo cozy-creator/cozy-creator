@@ -31,7 +31,7 @@ mod records;
 pub mod retention;
 
 pub use checkpoint::{
-    component_weights_fingerprint, wanted, Checkpoint, ObjectFetcher, ResidencyPolicy,
+    component_weights_fingerprint, wanted, wanted_exact, Checkpoint, ObjectFetcher, ResidencyPolicy,
 };
 pub(crate) use records::is_name;
 
@@ -580,10 +580,12 @@ impl Store {
 
     /// True when `object` is here whole, and then it is young for GC: call it before referencing
     /// an object this process did not just put. The one presence check (offline reads, the
-    /// Fetcher, admission): a blob of another length is damaged, so it is removed and reads as
-    /// absent, and the next admission of the object replaces it.
+    /// Fetcher, admission): when the on-disk length differs from `object.length`, hash the blob
+    /// first. If its bytes match `object.sha256`, the caller's length is wrong — leave the valid
+    /// blob untouched and return [`Error::Mismatch`]. Only remove a genuinely corrupt blob whose
+    /// bytes fail their own digest and that is not currently leased.
     pub fn reuse(&self, object: &ObjectRef) -> Result<bool> {
-        let Some(file) = self.young(&object.sha256)? else {
+        let Some(mut file) = self.young(&object.sha256)? else {
             return Ok(false);
         };
         let path = self.path(object)?;
@@ -591,7 +593,54 @@ impl Store {
         if length == object.length {
             return Ok(true);
         }
-        let _fence = retention::exclusive(self)?;
+        let actual = hash_file(&mut file, &path)?;
+        if actual.sha256 == object.sha256 {
+            if actual.length == object.length {
+                return Ok(true);
+            }
+            return Err(Error::Mismatch {
+                expected: object.clone(),
+                got: format!("{} ({} bytes)", actual.sha256, actual.length),
+            });
+        }
+        let corrupt_id = FileId::of(&file).ok();
+        drop(file);
+        if self.leases.is_object_leased(&object.sha256) {
+            return Ok(false);
+        }
+        // Avoid failing with STORE_BUSY when called under an active shared fence
+        // (such as `Store::retain`) or while another reader momentarily holds the fence.
+        let Some(_fence) = retention::try_exclusive(self)? else {
+            return Ok(false);
+        };
+        if self.leases.is_object_leased(&object.sha256) {
+            return Ok(false);
+        }
+        // An admission can replace the damaged instance while this reader waits for GC.
+        match fs::metadata(&path) {
+            Ok(meta) if meta.len() == object.length => return Ok(true),
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(fail("stat", &path)(err)),
+        }
+        if corrupt_id.is_none_or(|id| FileId::at(&path).ok() != Some(id)) {
+            let mut replacement = match File::open(&path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => return Err(fail("open", &path)(err)),
+            };
+            let got = hash_file(&mut replacement, &path)?;
+            if got.sha256 == object.sha256 {
+                return if got.length == object.length {
+                    Ok(true)
+                } else {
+                    Err(Error::Mismatch {
+                        expected: object.clone(),
+                        got: format!("{} ({} bytes)", got.sha256, got.length),
+                    })
+                };
+            }
+        }
         match fs::remove_file(&path) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(fail("remove", &path)(error)),
             _ => self.stamp_eviction().map(|()| false),
@@ -1291,6 +1340,28 @@ impl Store {
     }
 }
 
+/// Hashes `file` from offset 0 to EOF, returning its actual digest and byte length.
+fn hash_file(file: &mut File, path: &Path) -> Result<ObjectRef> {
+    file.seek(SeekFrom::Start(0)).map_err(fail("seek", path))?;
+    let mut hash = Sha256::new();
+    let mut length = 0u64;
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let n = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(fail("read", path)(error)),
+        };
+        hash.update(&buffer[..n]);
+        length += n as u64;
+    }
+    Ok(ObjectRef {
+        sha256: hex(&hash.finish()),
+        length,
+    })
+}
+
 /// Makes an existing file young for GC; `None` when it is absent.
 fn touch(path: &Path) -> Result<Option<File>> {
     #[cfg(windows)]
@@ -1581,7 +1652,9 @@ mod tests {
     #[test]
     fn admission_write_after_sync_data_clears_synced_flag_before_finish() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        // This test exercises fdatasync, even on an ephemeral build worker.
+        let mut store = Store::open(dir.path()).unwrap();
+        store.durability = Durability::Durable;
         let mut admit = store.admit(None).unwrap();
         assert!(!admit.synced);
 
@@ -1602,6 +1675,58 @@ mod tests {
         let obj = admit.finish().unwrap();
         assert_eq!(obj, ObjectRef::of(b"first-half-second-half"));
         assert_eq!(store.read(&obj).unwrap(), b"first-half-second-half");
+    }
+
+    #[test]
+    fn reuse_wrong_length_preserves_valid_blob_and_corrupt_respects_leases_and_retain_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        // 1. Valid blob on disk + wrong ObjectRef.length -> returns Mismatch and NEVER unlinks.
+        let payload = b"valid-leased-blob-payload";
+        let valid = store.put_bytes(payload).unwrap();
+        let wrong_len = ObjectRef {
+            sha256: valid.sha256.clone(),
+            length: valid.length + 1,
+        };
+        let err = store.reuse(&wrong_len).unwrap_err();
+        assert!(
+            matches!(err, Error::Mismatch { ref expected, .. } if *expected == wrong_len),
+            "expected Mismatch for wrong caller length, got {err:?}"
+        );
+        assert!(store.holds(&valid), "valid blob must remain intact on disk");
+        assert_eq!(store.read(&valid).unwrap(), payload);
+
+        // 2. Genuinely corrupt blob on disk while leased -> returns Ok(false) and does NOT unlink.
+        let expected_bytes = b"corrupt-on-disk-blob-expected";
+        let expected_ref = ObjectRef::of(expected_bytes);
+        let corrupt_path = store.path(&expected_ref).unwrap();
+        fs::create_dir_all(corrupt_path.parent().unwrap()).unwrap();
+        fs::write(&corrupt_path, b"truncated").unwrap();
+        let lease = store
+            .acquire_lease(
+                crate::lease::LeaseScope::Objects(std::collections::BTreeSet::from([
+                    expected_ref.sha256.clone(),
+                ])),
+                "test-holder",
+                None,
+            )
+            .unwrap();
+        assert!(!store.reuse(&expected_ref).unwrap());
+        assert!(corrupt_path.exists(), "leased blob must not be unlinked by reuse()");
+        drop(lease);
+
+        // 3. Genuinely corrupt blob under an active shared fence (as in Store::retain) ->
+        // returns Ok(false) cleanly without failing with STORE_BUSY.
+        {
+            let _fence = retention::acquire(&store).unwrap();
+            assert!(!store.reuse(&expected_ref).unwrap());
+            assert!(corrupt_path.exists());
+        }
+
+        // 4. Once unleased and uncontended, reuse() removes the genuinely corrupt blob.
+        assert!(!store.reuse(&expected_ref).unwrap());
+        assert!(!corrupt_path.exists());
     }
 }
 

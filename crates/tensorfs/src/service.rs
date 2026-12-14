@@ -141,19 +141,42 @@ impl ResidencyReport {
 enum FlightError {
     Absent(String),
     Io(String),
+    Failure(crate::Failure),
 }
 
 impl FlightError {
     fn from_store_error(err: &Error) -> Self {
         match err {
             Error::Absent(sha) => Self::Absent(sha.clone()),
-            other => Self::Io(other.to_string()),
+            Error::Io {source, ..} => {
+                if let Some(f) = source.get_ref().and_then(|e| e.downcast_ref::<crate::Failure>()) {
+                    return Self::Failure(f.clone());
+                }
+                if let Some(r) = source.get_ref().and_then(|e| e.downcast_ref::<crate::err::Refusal>()) {
+                    return Self::Failure(r.clone().into());
+                }
+                Self::Io(err.to_string())
+            }
+            Error::Format(f) => Self::Failure(f.clone().into()),
+            other => Self::Failure(crate::Failure {
+                kind: match other {
+                    Error::Full { .. } | Error::Short { .. } => crate::Kind::Full,
+                    Error::Mismatch { .. } => crate::Kind::Integrity,
+                    _ => crate::Kind::Invalid,
+                },
+                detail: other.to_string(),
+            }),
         }
     }
 
     fn into_store_error(self) -> Error {
         match self {
             Self::Absent(sha) => Error::Absent(sha),
+            Self::Failure(failure) => Error::Io {
+                op: "single-flight fetch",
+                path: PathBuf::from("tensorfs-service"),
+                source: io::Error::other(failure),
+            },
             Self::Io(detail) => Error::Io {
                 op: "single-flight fetch",
                 path: PathBuf::from("tensorfs-service"),
@@ -272,6 +295,18 @@ impl std::fmt::Debug for Service {
     }
 }
 
+fn live(lease: StoreLease) -> store::Result<StoreLease> {
+    if lease.is_active() { Ok(lease) } else { Err(expired()) }
+}
+
+fn expired() -> Error {
+    Error::Io {
+        op: "hold model inputs",
+        path: PathBuf::from("tensorfs-service"),
+        source: io::Error::new(io::ErrorKind::TimedOut, "residency lease expired before handoff"),
+    }
+}
+
 impl Service {
     /// Create a new authoritative [`Service`] over `store` using `backend` for origin fetches.
     pub fn new(store: Store, backend: Arc<dyn ServiceBackend>) -> Arc<Self> {
@@ -360,7 +395,44 @@ impl Service {
                 leased_objects: 0,
             });
         };
-        let wanted = store::wanted(&header, components)?;
+        // Legacy empty slices mean the same thing as ensure_components(&[]).
+        let wanted = store::wanted(&header, components.filter(|names| !names.is_empty()))?;
+        Ok(self.residency_report(sha, wanted))
+    }
+
+    /// Inspect local residency for the literal named `components` of `checkpoint_id` (header or
+    /// commit digest) without inferring weightless companion components.
+    ///
+    /// Rejects an empty `components` slice with [`crate::format::Error::Invalid`].
+    pub fn inspect_residency_exact(
+        &self,
+        checkpoint_id: &str,
+        components: &[String],
+    ) -> store::Result<ResidencyReport> {
+        if components.is_empty() {
+            return Err(crate::format::Error::Invalid(
+                "empty list of required components".into(),
+            )
+            .into());
+        }
+        let sha = normalize_digest(checkpoint_id);
+        let Some((_header_ref, header, _tree_files)) = self.store.read_manifest_header(&sha)? else {
+            return Ok(ResidencyReport {
+                checkpoint_id: sha,
+                header_present: false,
+                resident_objects: Vec::new(),
+                missing_objects: Vec::new(),
+                resident_bytes: 0,
+                missing_bytes: 0,
+                total_bytes: 0,
+                leased_objects: 0,
+            });
+        };
+        let wanted = store::wanted_exact(&header, Some(components))?;
+        Ok(self.residency_report(sha, wanted))
+    }
+
+    fn residency_report(&self, checkpoint_id: String, wanted: Vec<ObjectRef>) -> ResidencyReport {
         let leased = self.store.leases().leased_objects();
         let mut resident_objects = Vec::new();
         let mut missing_objects = Vec::new();
@@ -379,8 +451,8 @@ impl Service {
                 missing_objects.push(obj);
             }
         }
-        Ok(ResidencyReport {
-            checkpoint_id: sha,
+        ResidencyReport {
+            checkpoint_id,
             header_present: true,
             resident_objects,
             missing_objects,
@@ -388,7 +460,7 @@ impl Service {
             missing_bytes,
             total_bytes: resident_bytes.saturating_add(missing_bytes),
             leased_objects,
-        })
+        }
     }
 
     /// Ensure a single `object` is resident locally (coalescing concurrent fetches single-flight)
@@ -406,7 +478,7 @@ impl Service {
             ttl,
         )?;
         self.ensure_objects_single_flight(None, None, std::slice::from_ref(object))?;
-        Ok(lease)
+        live(lease)
     }
 
     /// Ensure all `objects` are resident locally (single-flight per object) and return an active
@@ -422,7 +494,7 @@ impl Service {
             .store
             .acquire_lease(LeaseScope::Objects(digests), owner, ttl)?;
         self.ensure_objects_single_flight(None, None, objects)?;
-        Ok(lease)
+        live(lease)
     }
 
     /// Ensure `components` (plus weightless companion tokenizer/processor/scheduler assets) of
@@ -452,13 +524,57 @@ impl Service {
         };
         let query = (!components.is_empty()).then_some(components);
         let wanted = store::wanted(&header, query)?;
-        let _ = lease.extend_objects(wanted.iter().map(|o| o.sha256.clone()));
+        if !lease.extend_objects(wanted.iter().map(|o| o.sha256.clone())) { return Err(expired()); }
         let component_label = match components {
             [one] => Some(one.clone()),
             _ => None,
         };
         self.ensure_objects_single_flight(Some(sha), component_label, &wanted)?;
-        Ok(lease)
+        live(lease)
+    }
+
+    /// Ensure the literal named `components` of `checkpoint_id` are resident locally via
+    /// single-flight coalesced downloads without inferring weightless companion components,
+    /// returning an active [`StoreLease`] acquired before fetching.
+    ///
+    /// Rejects an empty `components` slice with [`crate::format::Error::Invalid`].
+    pub fn ensure_components_exact(
+        &self,
+        checkpoint_id: &str,
+        components: &[String],
+        owner: impl Into<String>,
+        ttl: Option<Duration>,
+    ) -> store::Result<StoreLease> {
+        if components.is_empty() {
+            return Err(crate::format::Error::Invalid(
+                "empty list of required components".into(),
+            )
+            .into());
+        }
+        let sha = normalize_digest(checkpoint_id);
+        // Pin the manifest BEFORE reading its header so GC cannot evict it in between, without
+        // expanding legacy companion components via `LeaseScope::Components`.
+        let lease = self.store.acquire_lease(
+            LeaseScope::Objects(BTreeSet::from([sha.clone()])),
+            owner,
+            ttl,
+        )?;
+        let Some((header_ref, header, tree_files)) = self.store.read_manifest_header(&sha)? else {
+            return Err(Error::Absent(sha));
+        };
+        let wanted = store::wanted_exact(&header, Some(components))?;
+        let pinned = std::iter::once(header_ref.sha256)
+            .chain(tree_files.into_iter().map(|f| f.sha256))
+            .chain(wanted.iter().map(|o| o.sha256.clone()));
+        if !lease.extend_objects(pinned) {
+            return Err(expired());
+        }
+        let component_label = match components {
+            [one] => Some(one.clone()),
+            _ => None,
+        };
+        self.ensure_objects_single_flight(Some(sha), component_label, &wanted)?;
+        live(lease)
     }
 
     /// Ensure `checkpoint_id` (and `components`, or all components when `None`) is resident locally,
@@ -490,7 +606,7 @@ impl Service {
                     return Err(Error::Absent(sha));
                 };
                 let wanted = store::wanted(&header, None)?;
-                let _ = lease.extend_objects(wanted.iter().map(|o| o.sha256.clone()));
+                if !lease.extend_objects(wanted.iter().map(|o| o.sha256.clone())) { return Err(expired()); }
                 self.ensure_objects_single_flight(Some(sha.clone()), None, &wanted)?;
                 lease
             }
@@ -498,7 +614,27 @@ impl Service {
         let checkpoint = self
             .open_checkpoint_by_manifest(&sha)?
             .with_fetcher(self.fetcher_with_owner(owner, ttl));
-        Ok((checkpoint, lease))
+        Ok((checkpoint, live(lease)?))
+    }
+
+    /// Acquire an authorized, length-pinned header before opening it. Digest-only
+    /// opens cannot guess an absent header's length or fetch an arbitrary blob.
+    /// No tensor chunks are downloaded until required.
+    pub fn open_header(
+        self: &Arc<Self>,
+        header: &ObjectRef,
+        owner: impl Into<String>,
+        ttl: Option<Duration>,
+    ) -> store::Result<(Checkpoint, StoreLease)> {
+        let owner = owner.into();
+        let lease = self.store.acquire_lease(
+            LeaseScope::Objects(BTreeSet::from([header.sha256.clone()])),
+            owner.clone(),
+            ttl,
+        )?;
+        self.ensure_objects_single_flight(Some(header.sha256.clone()), None, std::slice::from_ref(header))?;
+        let opened = self.store.checkpoint(header)?.with_fetcher(self.fetcher_with_owner(owner, ttl));
+        Ok((opened, live(lease)?))
     }
 
     /// Open `checkpoint_id` immediately without eagerly downloading missing chunks, pinning its
@@ -518,7 +654,7 @@ impl Service {
         let checkpoint = self
             .open_checkpoint_by_manifest(&sha)?
             .with_fetcher(self.fetcher_with_owner(owner, ttl));
-        Ok((checkpoint, lease))
+        Ok((checkpoint, live(lease)?))
     }
 
     /// Create a [`ServiceFetcher`] implementing [`ObjectFetcher`] for
@@ -595,9 +731,13 @@ impl Service {
         }
         // Fast path: everything is already resident on disk.
         let mut missing = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut seen = HashMap::new();
         for obj in objects {
-            if seen.insert(obj.sha256.clone()) && !self.store.holds(obj) {
+            if let Some(length) = seen.insert(&obj.sha256, obj.length) {
+                if length != obj.length {
+                    return Err(crate::format::Error::Invalid(format!("conflicting lengths for {}", obj.id())).into());
+                }
+            } else if !self.store.holds(obj) {
                 missing.push(obj.clone());
             }
         }
@@ -674,7 +814,15 @@ impl Service {
                     phase: ProgressPhase::Downloading,
                 });
             };
-            match self.backend.fetch(&self.store, &request, &on_progress) {
+            let result = self.backend.fetch(&self.store, &request, &on_progress).and_then(|()| {
+                // Verify before broadcasting Completed or waking followers. A backend
+                // returning Ok has not itself proved which files were admitted.
+                for object in &request.objects {
+                    if !self.store.holds(object) { return Err(Error::Absent(object.sha256.clone())); }
+                }
+                Ok(())
+            });
+            match result {
                 Ok(()) => {
                     self.emit_progress(ProgressEvent {
                         checkpoint_id: checkpoint_id.clone(),
@@ -748,11 +896,11 @@ pub struct ServiceFetcher {
     service: Arc<Service>,
     owner: String,
     ttl: Option<Duration>,
-    /// Retained leases keyed by `(checkpoint_id, component, unowned_object)`:
-    /// - Component-scoped misses key by `(ckpt_sha, Some(comp), None)` so N chunks of one
-    ///   component share a single `StoreLease` + single OS `Hold` FD.
+    /// Retained leases keyed by `(checkpoint_id, components, unowned_object)`:
+    /// - Component-scoped misses key by `(ckpt_sha, Some(sorted_comps), None)` so N chunks of one
+    ///   component (or one batched component set) share a single `StoreLease` + single OS `Hold` FD.
     /// - Unowned-object misses key by `(ckpt_sha, None, Some(obj_sha))`.
-    leases: Mutex<BTreeMap<(String, Option<String>, Option<String>), StoreLease>>,
+    leases: Mutex<BTreeMap<(String, Option<Vec<String>>, Option<String>), StoreLease>>,
 }
 
 impl std::fmt::Debug for ServiceFetcher {
@@ -781,6 +929,29 @@ impl ServiceFetcher {
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
     }
+
+    fn retain_lease(
+        &self,
+        lease_key: (String, Option<Vec<String>>, Option<String>),
+        lease: StoreLease,
+    ) {
+        // Retain one deduplicated active lease per scope key; prune expired entries and replace
+        // any inactive/expired (or TTL-refreshed) entry with the freshly acquired lease.
+        let mut retained = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.ttl.is_some() {
+            retained.retain(|_, existing| existing.is_active());
+        }
+        match retained.entry(lease_key) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(lease);
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                if !slot.get().is_active() || self.ttl.is_some() {
+                    slot.insert(lease);
+                }
+            }
+        }
+    }
 }
 
 impl ObjectFetcher for ServiceFetcher {
@@ -793,12 +964,12 @@ impl ObjectFetcher for ServiceFetcher {
         let ckpt_sha = normalize_digest(checkpoint_id);
         let obj_sha = normalize_digest(object);
         let lease_key = match component {
-            Some(comp) => (ckpt_sha.clone(), Some(comp.to_owned()), None),
+            Some(comp) => (ckpt_sha.clone(), Some(vec![comp.to_owned()]), None),
             None => (ckpt_sha.clone(), None, Some(obj_sha.clone())),
         };
 
         let lease = if let Some(comp) = component {
-            self.service.ensure_components(
+            self.service.ensure_components_exact(
                 &ckpt_sha,
                 &[comp.to_owned()],
                 self.owner.clone(),
@@ -828,22 +999,31 @@ impl ObjectFetcher for ServiceFetcher {
             lease
         };
 
-        // Retain one deduplicated active lease per scope key; prune expired entries and replace
-        // any inactive/expired (or TTL-refreshed) entry with the freshly acquired lease.
-        let mut retained = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.ttl.is_some() {
-            retained.retain(|_, existing| existing.is_active());
-        }
-        match retained.entry(lease_key) {
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert(lease);
+        self.retain_lease(lease_key, live(lease)?);
+        Ok(())
+    }
+
+    fn ensure_components(
+        &self,
+        checkpoint_id: &str,
+        components: &[(String, String)],
+    ) -> store::Result<()> {
+        let ckpt_sha = normalize_digest(checkpoint_id);
+        let mut names = Vec::with_capacity(components.len());
+        let mut seen = BTreeSet::new();
+        for (component, _) in components {
+            if seen.insert(component.clone()) {
+                names.push(component.clone());
             }
-            std::collections::btree_map::Entry::Occupied(mut slot) => {
-                if !slot.get().is_active() || self.ttl.is_some() {
-                    slot.insert(lease);
-                }
-            }
         }
+        let lease = self.service.ensure_components_exact(
+            &ckpt_sha,
+            &names,
+            self.owner.clone(),
+            self.ttl,
+        )?;
+        let lease_key = (ckpt_sha, Some(seen.into_iter().collect()), None);
+        self.retain_lease(lease_key, live(lease)?);
         Ok(())
     }
 }
@@ -1293,6 +1473,44 @@ mod tests {
     }
 
     #[test]
+    fn backend_ack_without_an_object_cannot_report_completed() {
+        struct Missing;
+        impl ServiceBackend for Missing {
+            fn fetch(&self, _: &Store, _: &FetchRequest, _: &dyn Fn(u64, u64)) -> store::Result<()> { Ok(()) }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let svc = Service::new(Store::open(dir.path()).unwrap(), Arc::new(Missing));
+        let phases = Arc::new(Mutex::new(Vec::new()));
+        let recorded = phases.clone();
+        let _sub = svc.subscribe_progress(move |p| recorded.lock().unwrap().push(p.phase));
+        let target = ObjectRef::of(b"no such object");
+        assert!(matches!(svc.ensure_object(&target, "test", None), Err(Error::Absent(id)) if id == target.sha256));
+        assert_eq!(*phases.lock().unwrap(), [ProgressPhase::Started, ProgressPhase::Failed]);
+        assert!(svc.active_leases().is_empty());
+    }
+
+    #[test]
+    fn authorized_header_can_be_fetched_before_any_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let (header, weights, tokenizer) = crate::store::file::tests::fixture();
+        let bytes = header.to_cbor().unwrap();
+        let id = ObjectRef::of(&bytes);
+        let token = ObjectRef::of(&tokenizer);
+        let origin = MockOrigin::new([(id.clone(),bytes), (ObjectRef::of(&weights),weights), (token.clone(),tokenizer.clone())]);
+        let service = Service::new(store.clone(), origin);
+        assert!(!service.inspect_residency(&id.sha256,None).unwrap().header_present);
+        let (opened, lease) = service.open_header(&id, "consumer", None).unwrap();
+        assert!(lease.is_active() && !store.holds(&token));
+        let all = service.inspect_residency(&id.sha256,None).unwrap();
+        assert_eq!(service.inspect_residency(&id.sha256, Some(&[])).unwrap(), all);
+        assert!(!all.is_fully_resident());
+        assert_eq!(opened.asset("model","tokenizer.json").unwrap(),tokenizer);
+        assert!(service.inspect_residency(&id.sha256,None).unwrap().is_fully_resident());
+        assert!(service.ensure_object(&token, "expired", Some(Duration::ZERO)).is_err());
+    }
+
+    #[test]
     fn service_fetcher_dedups_component_chunks_and_replaces_expired_ttl_leases() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
@@ -1422,12 +1640,17 @@ mod tests {
             1,
             "concurrent ReadThrough misses must coalesce via Service single-flight"
         );
+        assert_eq!(fetcher.active_lease_count(), 1, "concurrent reads must deduplicate retained lease");
+        assert!(
+            !store.holds(&a_tok),
+            "exact read-through of transformer_ref must not eagerly download weightless tokenizer"
+        );
         assert_eq!(ck.asset("tokenizer", "tokenizer.json").unwrap(), tok_bytes);
 
-        // Healed chunk & companion asset MUST be actively leased in LeaseTable!
+        // Both explicitly read components MUST be actively leased in LeaseTable!
         assert!(service.is_object_leased(&c_ref2va.sha256));
         assert!(service.is_object_leased(&a_tok.sha256));
-        assert_eq!(fetcher.active_lease_count(), 1, "concurrent reads must deduplicate retained lease");
+        assert_eq!(fetcher.active_lease_count(), 2);
 
         // Backdate uses/blobs and run tight GC -> GC MUST NOT delete pinned blobs!
         let old = Duration::from_secs(7200);
@@ -1458,5 +1681,117 @@ mod tests {
         let after_drop = service.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
         assert_eq!(after_drop.skipped_leased_objects, 0);
         assert!(!store.holds(&c_ref2va), "GC must reclaim chunk after Checkpoint/lease drops");
+    }
+
+    #[test]
+    fn exact_component_selection_never_pulls_weightless_companions_and_rejects_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let dit_bytes = vec![0x51u8; 4096];
+        let te_bytes = vec![0x52u8; 2048];
+        let tok_bytes = br#"{"vocab":{"exact":1}}"#.to_vec();
+        let dit_chunk = ObjectRef::of(&dit_bytes);
+        let te_chunk = ObjectRef::of(&te_bytes);
+        let tok_json = ObjectRef::of(&tok_bytes);
+
+        let header = Header::new(
+            vec![dit_chunk.clone(), te_chunk.clone()],
+            None,
+            vec![
+                Component {
+                    name: "transformer".into(),
+                    class: ClassRef::new("diffusers", "0", "Transformer"),
+                    tensors: vec![Tensor {
+                        key: "block.0.weight".into(),
+                        dtype: Dtype::U8,
+                        shape: vec![dit_bytes.len() as u64],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: 0,
+                            length: dit_bytes.len() as u64,
+                        }),
+                    }],
+                    ..Default::default()
+                },
+                Component {
+                    name: "text_encoder".into(),
+                    class: ClassRef::new("transformers", "5", "TextEncoder"),
+                    tensors: vec![Tensor {
+                        key: "encoder.weight".into(),
+                        dtype: Dtype::U8,
+                        shape: vec![te_bytes.len() as u64],
+                        body: Body::Data(Location {
+                            chunk: 1,
+                            offset: 0,
+                            length: te_bytes.len() as u64,
+                        }),
+                    }],
+                    ..Default::default()
+                },
+                Component {
+                    name: "tokenizer".into(),
+                    class: ClassRef::new("transformers", "5", "Tokenizer"),
+                    assets: BTreeMap::from([("tokenizer.json".into(), tok_json.clone())]),
+                    ..Default::default()
+                },
+            ],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let header_bytes = header.to_cbor().unwrap();
+        let header_ref = ObjectRef::of(&header_bytes);
+
+        let origin = MockOrigin::new([
+            (header_ref.clone(), header_bytes),
+            (dit_chunk.clone(), dit_bytes.clone()),
+            (te_chunk.clone(), te_bytes.clone()),
+            (tok_json.clone(), tok_bytes.clone()),
+        ]);
+        let service = Service::new(store.clone(), origin.clone());
+
+        let (opened, _header_lease) = service.open_header(&header_ref, "consumer", None).unwrap();
+        assert!(!store.holds(&dit_chunk));
+        assert!(!store.holds(&te_chunk));
+        assert!(!store.holds(&tok_json));
+
+        // Exact selection via Checkpoint::ensure_component downloads ONLY dit_chunk.
+        opened.ensure_component("transformer").unwrap();
+        assert!(store.holds(&dit_chunk));
+        assert!(!store.holds(&tok_json), "weightless companion tokenizer must not be pulled");
+        assert!(!store.holds(&te_chunk), "unrequested text_encoder must not be pulled");
+        assert_eq!(origin.objects_fetched.load(Ordering::SeqCst), 2); // header + dit_chunk
+        assert!(service.is_object_leased(&dit_chunk.sha256));
+        assert!(!service.is_object_leased(&tok_json.sha256));
+
+        let exact_report = service
+            .inspect_residency_exact(&header_ref.sha256, &["transformer".to_string()])
+            .unwrap();
+        assert!(exact_report.is_fully_resident());
+        assert_eq!(exact_report.resident_objects, vec![dit_chunk.clone()]);
+
+        // Empty slices are explicitly rejected as Invalid on exact selection APIs.
+        let empty_ensure =
+            service.ensure_components_exact(&header_ref.sha256, &[], "consumer", None);
+        assert!(
+            matches!(empty_ensure, Err(Error::Format(crate::format::Error::Invalid(_)))),
+            "ensure_components_exact(&[]) must fail with Invalid, got {empty_ensure:?}"
+        );
+        let empty_inspect = service.inspect_residency_exact(&header_ref.sha256, &[]);
+        assert!(
+            matches!(empty_inspect, Err(Error::Format(crate::format::Error::Invalid(_)))),
+            "inspect_residency_exact(&[]) must fail with Invalid, got {empty_inspect:?}"
+        );
+
+        // Batched exact ensure_components fetches both remaining components in one backend call.
+        let calls_before = origin.fetch_calls.load(Ordering::SeqCst);
+        opened
+            .ensure_components(&["text_encoder".to_string(), "tokenizer".to_string()])
+            .unwrap();
+        assert_eq!(origin.fetch_calls.load(Ordering::SeqCst), calls_before + 1);
+        assert!(store.holds(&te_chunk));
+        assert!(store.holds(&tok_json));
+        assert_eq!(opened.read("text_encoder", "encoder.weight").unwrap(), te_bytes);
+        assert_eq!(opened.asset("tokenizer", "tokenizer.json").unwrap(), tok_bytes);
     }
 }

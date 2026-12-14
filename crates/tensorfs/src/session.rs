@@ -11,6 +11,8 @@ mod provider;
 #[cfg(feature = "quantize")]
 mod quantize;
 mod remote;
+mod load;
+pub use load::{LoadPlan, LoadTicket, LoadOutcome, LoadPolicy, LoadProgress, Ready};
 mod selection;
 mod writer;
 
@@ -156,7 +158,12 @@ pub type Progress<'a> = dyn Fn(u64, u64) -> Result<()> + Sync + 'a;
 pub enum Selection {
     #[default]
     All,
+    /// Legacy names. Includes automatically inferred companion components.
     Components(Vec<String>),
+    /// All and only these declared components, including explicit tokenizers and processors.
+    ExactComponents(Vec<String>),
+    /// Only the header. No payload is required.
+    MetadataOnly,
     Tensors {
         component: String,
         keys: Vec<String>,
@@ -186,6 +193,7 @@ pub struct Download<'a> {
 pub struct Client {
     store: Store,
     config: Arc<Config>,
+    transfers: remote::Transfers,
 }
 
 impl Client {
@@ -198,12 +206,17 @@ impl Client {
         Ok(Self {
             store,
             config: Arc::new(config),
+            transfers: Default::default(),
         })
     }
 
     /// One path for a plain folder, local identity, digest, or remote model.
     /// Lazy opens return metadata only; eager opens await this checkpoint's bytes.
     pub async fn open(&self, name_or_path: &str, options: &Open) -> Result<Checkpoint> {
+        self.open_with_priority(name_or_path, options, Download::default().priority).await
+    }
+
+    async fn open_with_priority(&self, name_or_path: &str, options: &Open, priority: u64) -> Result<Checkpoint> {
         let path = Path::new(name_or_path);
         let checkpoint = if path.exists() {
             let path = path
@@ -231,11 +244,13 @@ impl Client {
             let source = remote::Remote {
                 store: self.store.clone(),
                 endpoint: Endpoint::with_config(
-                    options.endpoint.as_deref().unwrap_or(&self.config.endpoint),
+                    if options.local_files_only { "local" } else { options.endpoint.as_deref().unwrap_or(&self.config.endpoint) },
                     &self.config,
                 )?,
                 mirror: self.config.mirror.clone(),
                 offline: options.local_files_only,
+                transfers: self.transfers.clone(),
+                origin_key: options.endpoint.clone().unwrap_or_else(|| self.config.endpoint.clone()),
             };
             Checkpoint::local(raw, source, &path)?
         } else {
@@ -249,7 +264,7 @@ impl Client {
                     .0.into_iter().map(|g| g.capability).collect(),
             };
             let source = self.source(&reference, options.local_files_only)?;
-            source.open(reference, &crate::fetch::Hardware { gpus, ..Default::default() }).await?
+            source.open(reference, &crate::fetch::Hardware { gpus, ..Default::default() }, priority).await?
         };
         if !options.lazy {
             checkpoint.download(&Download::default()).await?;
@@ -264,9 +279,11 @@ impl Client {
         let raw = self.store.view(header, own)?;
         let source = remote::Remote {
             store: self.store.clone(),
-            endpoint: Endpoint::with_config(options.endpoint.as_deref().unwrap_or(&self.config.endpoint), &self.config)?,
+            endpoint: Endpoint::with_config(if options.local_files_only { "local" } else { options.endpoint.as_deref().unwrap_or(&self.config.endpoint) }, &self.config)?,
             mirror: self.config.mirror.clone(),
             offline: options.local_files_only,
+            transfers: self.transfers.clone(),
+            origin_key: options.endpoint.clone().unwrap_or_else(|| self.config.endpoint.clone()),
         };
         Ok(Checkpoint::memory(raw, header.to_vec(), source))
     }
@@ -418,7 +435,7 @@ impl Client {
     }
 
     fn source(&self, reference: &Ref, offline: bool) -> Result<remote::Remote> {
-        let url = if reference.model_id.starts_with("local/") {
+        let url = if offline || reference.model_id.starts_with("local/") {
             "local"
         } else {
             reference
@@ -432,6 +449,8 @@ impl Client {
             endpoint,
             mirror: self.config.mirror.clone(),
             offline: offline || reference.model_id.starts_with("local/"),
+            transfers: self.transfers.clone(),
+            origin_key: url.to_owned(),
         })
     }
 }

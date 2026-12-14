@@ -9,7 +9,7 @@ use crate::failure::{Failure, Kind, Result};
 use crate::format::ObjectRef;
 use crate::io::{Copy, Dst, ReadOpts, Src};
 
-use super::{Checkpoint, Download};
+use super::Checkpoint;
 
 /// The checkpoint as one read-only, seekable file: its header, then its chunks and assets in
 /// header order at 4 KiB-aligned offsets, assembled from the store on demand; nothing is
@@ -146,8 +146,7 @@ impl CheckpointFile {
             }
         }
         if !absent.is_empty() {
-            let want = Download::default();
-            crate::raw::runtime()?.block_on(self.checkpoint.fetch_objects_exact(&absent, &want))?;
+            self.checkpoint.fetch_exact_blocking(&absent)?;
         }
         for object in new {
             let file = self.checkpoint.stored().object(&object)?;
