@@ -2449,7 +2449,7 @@ pub fn deterministic_blind_order(
             slot_b: p[1],
             slot_c: Some(p[2]),
         }
-    } else if h % 2 == 0 {
+    } else if h.is_multiple_of(2) {
         BlindSlotMapping {
             slot_a: PromptExpanderArm::Raw,
             slot_b: PromptExpanderArm::UniversalQwen4,
@@ -3054,8 +3054,72 @@ pub fn build_prompt_expander_report(
         PromptExpanderArm::OfficialPe,
         PromptExpanderArm::Raw,
     );
-    let (overall_ordering_verdict, overall_ordering_notes) =
-        evaluate_ordering_verdict(any_arm2, &overall_arm_stats, ov_32, ov_31, ov_21);
+    let (overall_ordering_verdict, overall_ordering_notes) = if any_arm2 {
+        // Evaluate `Arm 3 > Arm 2 > Arm 1` strictly on the matched 3-arm cohort (`has_official_pe`)
+        // to avoid Simpson's paradox when lower-scoring 2-arm models (e.g. SDXL/video) are pooled
+        // into `overall_arm_stats`, while also enforcing `Arm 3 > Arm 1` across ALL records.
+        let pe_records: Vec<&ItemComparisonRecord> =
+            records.iter().filter(|r| r.has_official_pe).collect();
+        let pe_arm1: Vec<&ArmOutcome> = pe_records.iter().map(|r| &r.arm1_raw).collect();
+        let pe_arm2: Vec<&ArmOutcome> = pe_records.iter().map(|r| &r.arm2_official_pe).collect();
+        let pe_arm3: Vec<&ArmOutcome> = pe_records.iter().map(|r| &r.arm3_universal_qwen4).collect();
+        let mut pe_arm_stats = BTreeMap::new();
+        pe_arm_stats.insert(
+            PromptExpanderArm::Raw.as_str().to_owned(),
+            summarize_arm(PromptExpanderArm::Raw, &pe_arm1),
+        );
+        pe_arm_stats.insert(
+            PromptExpanderArm::OfficialPe.as_str().to_owned(),
+            summarize_arm(PromptExpanderArm::OfficialPe, &pe_arm2),
+        );
+        pe_arm_stats.insert(
+            PromptExpanderArm::UniversalQwen4.as_str().to_owned(),
+            summarize_arm(PromptExpanderArm::UniversalQwen4, &pe_arm3),
+        );
+        let pe_matches: Vec<ArenaMatchRecord> = pe_records
+            .iter()
+            .flat_map(|r| r.pairwise_matches.iter().cloned())
+            .collect();
+        let (pe_matrix, _) = build_arm_pairwise_matrix(PromptExpanderArm::all(), &pe_matches)?;
+        let pe_32 = pairwise_win_rate(
+            &pe_matrix,
+            PromptExpanderArm::UniversalQwen4,
+            PromptExpanderArm::OfficialPe,
+        );
+        let pe_31 = pairwise_win_rate(
+            &pe_matrix,
+            PromptExpanderArm::UniversalQwen4,
+            PromptExpanderArm::Raw,
+        );
+        let pe_21 = pairwise_win_rate(
+            &pe_matrix,
+            PromptExpanderArm::OfficialPe,
+            PromptExpanderArm::Raw,
+        );
+        let (pe_verdict, pe_notes) =
+            evaluate_ordering_verdict(true, &pe_arm_stats, pe_32, pe_31, pe_21);
+
+        let has_2arm = records.iter().any(|r| !r.has_official_pe);
+        if has_2arm {
+            let (all_3v1_verdict, all_3v1_notes) =
+                evaluate_ordering_verdict(false, &overall_arm_stats, None, ov_31, None);
+            let combined = match (pe_verdict, all_3v1_verdict) {
+                (OrderingVerdict::Confirmed, OrderingVerdict::Confirmed | OrderingVerdict::Unjudged) => {
+                    OrderingVerdict::Confirmed
+                }
+                (OrderingVerdict::Confirmed, OrderingVerdict::Partial | OrderingVerdict::Failed) => {
+                    OrderingVerdict::Partial
+                }
+                (other, _) => other,
+            };
+            let notes = format!("Matched 3-arm cohort: {pe_notes} All-records check: {all_3v1_notes}");
+            (combined, notes)
+        } else {
+            (pe_verdict, pe_notes)
+        }
+    } else {
+        evaluate_ordering_verdict(false, &overall_arm_stats, ov_32, ov_31, ov_21)
+    };
 
     Ok(PromptExpanderReport {
         schema_version: PROMPT_EXPANDER_SCHEMA_VERSION,
@@ -3219,7 +3283,10 @@ fn execute_render_arm(
         if let Ok(raw_meta) = fs::read_to_string(&meta_path)
             && let Ok(mut cached) = serde_json::from_str::<ArmOutcome>(&raw_meta)
         {
+            let out_str = out_media.to_string_lossy().into_owned();
             cached.status = ArmRunStatus::SkippedExisting;
+            cached.output_image = (!is_video).then(|| out_str.clone());
+            cached.output_video = is_video.then_some(out_str);
             return Ok(cached);
         }
         let out_str = out_media.to_string_lossy().into_owned();
@@ -3872,7 +3939,11 @@ where
                 && let Ok(raw_meta) = fs::read_to_string(&arm3_meta)
                 && let Ok(mut cached) = serde_json::from_str::<ArmOutcome>(&raw_meta)
             {
+                let arm3_is_video = spec.modality == ModelModality::Video;
+                let out_str = arm3_media.to_string_lossy().into_owned();
                 cached.status = ArmRunStatus::SkippedExisting;
+                cached.output_image = (!arm3_is_video).then(|| out_str.clone());
+                cached.output_video = arm3_is_video.then_some(out_str);
                 cached
             } else if cfg.dry_run {
                 let dry_label = format!("rewrite.rs:{}", profile.id);
@@ -4033,7 +4104,8 @@ where
                 {
                     slot_imgs.push(ic);
                 }
-                if slot_imgs.len() >= 2 {
+                let expected = if blind_mapping.slot_c.is_some() { 3 } else { 2 };
+                if slot_imgs.len() == expected {
                     let strip_file = sheets_dir.join(format!("blind_{}_{}.png", spec.name, item.id));
                     let refs: Vec<&RgbImage> = slot_imgs.iter().collect();
                     if render_blind_abc_strip(ref_rgb.as_ref(), &refs, 320, &strip_file).is_ok() {
@@ -5061,5 +5133,186 @@ mod tests {
         assert!(!h3.has_official_pe);
         let pony = report.models.iter().find(|m| m.model == "sdxl-pony").unwrap();
         assert!(!pony.has_official_pe);
+    }
+
+    #[test]
+    fn mixed_three_arm_and_two_arm_overall_verdict_avoids_simpsons_paradox() {
+        let make_arm = |arm: PromptExpanderArm, score: f64| ArmOutcome {
+            arm,
+            status: ArmRunStatus::Ok,
+            prompt_sent: format!("prompt {arm}"),
+            expanded_prompt: None,
+            expander_label: None,
+            rewrite_latency_ms: (arm == PromptExpanderArm::UniversalQwen4).then_some(350),
+            render_elapsed_s: Some(2.5),
+            output_image: Some(format!("out/{}.png", arm.as_str())),
+            output_video: None,
+            output_size: Some([1024, 1024]),
+            contracts: None,
+            signal: None,
+            copy_paste: None,
+            video: None,
+            vlm: Some(VieScore {
+                sc: score,
+                pq: score,
+                overall: score,
+                copy_paste_detected: false,
+                rationale: "ok".to_owned(),
+                raw_response: String::new(),
+            }),
+            ocr: None,
+            error: String::new(),
+        };
+        let make_win = |item_id: &str, a: PromptExpanderArm, b: PromptExpanderArm| ArenaMatchRecord {
+            item_id: item_id.to_owned(),
+            track: EvalTrack::TextToImage,
+            model_a: a.as_str().to_owned(),
+            model_b: b.as_str().to_owned(),
+            forward_choice: PairwiseChoice::First,
+            swapped_choice: Some(PairwiseChoice::Second),
+            outcome: ArenaOutcome::WinA,
+            forward_rationale: String::new(),
+            swapped_rationale: String::new(),
+            strip_path: None,
+        };
+
+        // 3-arm PE model: Arm 3 (8.5) > Arm 2 (8.2) > Arm 1 (7.0)
+        let pe_rec = ItemComparisonRecord {
+            model: "qwen-image-2".to_owned(),
+            target: "qwen-image-2/generate".to_owned(),
+            item_id: "pe_terse_01_ramen_shop".to_owned(),
+            track: EvalTrack::TextToImage,
+            category: "terse_draft".to_owned(),
+            seed: 4201,
+            raw_draft: "rainy tokyo ramen alley".to_owned(),
+            intent_plain: "rainy tokyo ramen alley".to_owned(),
+            reference_image: None,
+            has_official_pe: true,
+            arm1_raw: make_arm(PromptExpanderArm::Raw, 7.0),
+            arm2_official_pe: make_arm(PromptExpanderArm::OfficialPe, 8.2),
+            arm3_universal_qwen4: make_arm(PromptExpanderArm::UniversalQwen4, 8.5),
+            blind_mapping: deterministic_blind_order(
+                4201,
+                "qwen-image-2",
+                "pe_terse_01_ramen_shop",
+                true,
+            ),
+            blind_strip_path: None,
+            pairwise_matches: vec![
+                make_win(
+                    "pe_terse_01_ramen_shop",
+                    PromptExpanderArm::UniversalQwen4,
+                    PromptExpanderArm::OfficialPe,
+                ),
+                make_win(
+                    "pe_terse_01_ramen_shop",
+                    PromptExpanderArm::UniversalQwen4,
+                    PromptExpanderArm::Raw,
+                ),
+                make_win(
+                    "pe_terse_01_ramen_shop",
+                    PromptExpanderArm::OfficialPe,
+                    PromptExpanderArm::Raw,
+                ),
+            ],
+        };
+
+        // 2-arm non-PE model: Arm 3 (6.8) > Arm 1 (5.5).
+        // Naive pooled mean for Arm 3 would be (8.5 + 6.8) / 2 = 7.65 < Arm 2 (8.2)!
+        let two_arm_rec = ItemComparisonRecord {
+            model: "sdxl-pony".to_owned(),
+            target: "sdxl/generate".to_owned(),
+            item_id: "pe_sdxl_01_cyber_samurai".to_owned(),
+            track: EvalTrack::TextToImage,
+            category: "sdxl_dialect".to_owned(),
+            seed: 4219,
+            raw_draft: "cyberpunk fox samurai".to_owned(),
+            intent_plain: "cyberpunk fox samurai".to_owned(),
+            reference_image: None,
+            has_official_pe: false,
+            arm1_raw: make_arm(PromptExpanderArm::Raw, 5.5),
+            arm2_official_pe: ArmOutcome::not_applicable(
+                PromptExpanderArm::OfficialPe,
+                "no official PE",
+            ),
+            arm3_universal_qwen4: make_arm(PromptExpanderArm::UniversalQwen4, 6.8),
+            blind_mapping: deterministic_blind_order(
+                4219,
+                "sdxl-pony",
+                "pe_sdxl_01_cyber_samurai",
+                false,
+            ),
+            blind_strip_path: None,
+            pairwise_matches: vec![make_win(
+                "pe_sdxl_01_cyber_samurai",
+                PromptExpanderArm::UniversalQwen4,
+                PromptExpanderArm::Raw,
+            )],
+        };
+
+        let report = build_prompt_expander_report(
+            "cozy-prompt-expander-bench-v1",
+            "abc1234",
+            "h100-pod",
+            "H100",
+            "cozy-run:qwen4/ask",
+            "cozy-run:qwen4/ask@h100-pod",
+            VlmRubricPreset::VieScore,
+            true,
+            vec![pe_rec.clone(), two_arm_rec],
+        )
+        .unwrap();
+
+        assert_eq!(
+            report.overall_ordering_verdict,
+            OrderingVerdict::Confirmed,
+            "mixed 3-arm (8.5>8.2>7.0) + 2-arm (6.8>5.5) must be CONFIRMED, got notes: {}",
+            report.overall_ordering_notes
+        );
+
+        // Guard: if 2-arm cohort regresses so overall Arm 3 <= Arm 1, overall must NOT be Confirmed.
+        let regressed_2arm = ItemComparisonRecord {
+            model: "sdxl-pony".to_owned(),
+            target: "sdxl/generate".to_owned(),
+            item_id: "pe_sdxl_01_cyber_samurai".to_owned(),
+            track: EvalTrack::TextToImage,
+            category: "sdxl_dialect".to_owned(),
+            seed: 4219,
+            raw_draft: "cyberpunk fox samurai".to_owned(),
+            intent_plain: "cyberpunk fox samurai".to_owned(),
+            reference_image: None,
+            has_official_pe: false,
+            arm1_raw: make_arm(PromptExpanderArm::Raw, 8.0),
+            arm2_official_pe: ArmOutcome::not_applicable(
+                PromptExpanderArm::OfficialPe,
+                "no official PE",
+            ),
+            arm3_universal_qwen4: make_arm(PromptExpanderArm::UniversalQwen4, 4.0),
+            blind_mapping: deterministic_blind_order(
+                4219,
+                "sdxl-pony",
+                "pe_sdxl_01_cyber_samurai",
+                false,
+            ),
+            blind_strip_path: None,
+            pairwise_matches: vec![make_win(
+                "pe_sdxl_01_cyber_samurai",
+                PromptExpanderArm::Raw,
+                PromptExpanderArm::UniversalQwen4,
+            )],
+        };
+        let regressed_report = build_prompt_expander_report(
+            "cozy-prompt-expander-bench-v1",
+            "abc1234",
+            "h100-pod",
+            "H100",
+            "cozy-run:qwen4/ask",
+            "cozy-run:qwen4/ask@h100-pod",
+            VlmRubricPreset::VieScore,
+            true,
+            vec![pe_rec, regressed_2arm],
+        )
+        .unwrap();
+        assert_eq!(regressed_report.overall_ordering_verdict, OrderingVerdict::Partial);
     }
 }
