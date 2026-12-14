@@ -37,6 +37,8 @@ use super::{
 };
 use crate::api::{Api, Refusal, parse};
 
+mod references;
+
 /// What a check says, by where in the file.
 #[derive(Default)]
 struct Told {
@@ -593,6 +595,18 @@ impl Planning<'_> {
             }
         }
         let mut checked = Map::new();
+        // Bind prompts in declaration order, as the render binder does. JSON
+        // map iteration may be lexical or insertion-ordered depending on
+        // enabled features. The second edit target must be the same in both.
+        for field in &tool.fields {
+            if super::binder::retired_option_reason(id, &field.field).is_some() {
+                continue;
+            }
+            let Some(value) = block.get(&field.field) else { continue };
+            if let Some(value) = self.value(&format!("{name}.{}", field.field), field, value, &tags) {
+                checked.insert(field.field.clone(), value);
+            }
+        }
         for (key, value) in block {
             let path = format!("{name}.{key}");
             if let Some(reason) = super::binder::retired_option_reason(id, key) {
@@ -601,10 +615,8 @@ impl Planning<'_> {
                 } else {
                     self.told.error(path, reason);
                 }
-            } else if let Some(field) = tool.fields.iter().find(|field| field.field == *key) {
-                if let Some(value) = self.value(&path, field, value, &tags) {
-                    checked.insert(key.clone(), value);
-                }
+            } else if tool.fields.iter().any(|field| field.field == *key) {
+                continue;
             } else if slots.iter().any(|(slot, _)| slot == key) || (held.contains_key(key) && *key != node::LORAS) {
                 match value {
                     Value::String(_) | Value::Null => drop(checked.insert(key.clone(), value.clone())),
@@ -649,7 +661,13 @@ impl Planning<'_> {
                 }
             }
             FieldType::Slot => {
-                let one = |planning: &mut Self, at: &str, item: &Value| match item.as_str().filter(|said| said.starts_with('<') && said.ends_with('>')) {
+                let one = |planning: &mut Self, at: &str, item: &Value| match item.as_str().filter(|said| {
+                    said.strip_prefix('<')
+                        .and_then(|s| s.strip_suffix('>'))
+                        .and_then(graph::mention)
+                        .filter(|m| m.role.is_reference())
+                        .is_some()
+                }) {
                     Some(said) => {
                         planning.mentions(at, said, tags, false);
                         true
@@ -660,7 +678,13 @@ impl Planning<'_> {
                     }
                 };
                 match (field.multiple, value) {
-                    (true, Value::Array(items)) => items.iter().enumerate().all(|(at, item)| one(self, &format!("{path}.{at}"), item)).then(|| value.clone()),
+                    (true, Value::Array(items)) => {
+                        let mut good = true;
+                        for (at, item) in items.iter().enumerate() {
+                            good &= one(self, &format!("{path}.{at}"), item);
+                        }
+                        good.then(|| value.clone())
+                    }
                     (true, item) => one(self, path, item).then(|| json!([item])),
                     (false, item) => one(self, path, item).then(|| item.clone()),
                 }
@@ -673,7 +697,9 @@ impl Planning<'_> {
                     };
                     let mut checked = Map::new();
                     let mut good = true;
-                    for (key, value) in members {
+                    let mut ordered: Vec<_> = members.iter().collect();
+                    ordered.sort_by_key(|(key, _)| field.members.iter().position(|member| member.field == **key).unwrap_or(usize::MAX));
+                    for (key, value) in ordered {
                         let at = format!("{at}.{key}");
                         match field.members.iter().find(|member| member.field == *key) {
                             Some(member) => match planning.value(&at, member, value, tags) {
@@ -1172,6 +1198,9 @@ fn bases(document: &Document, wrote: &[Wrote], told: &mut Told) -> HashMap<Strin
 /// `POST /v1/projects/{id}/apply`: `nodes` merged into the project as one edit, or with `dry_run` what it would do.
 pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, body: Result<Bytes, BytesRejection>) -> Result<Json<Applied>, Refusal> {
     let asked: Apply = parse(&body?)?;
+    if !asked.dry_run && !asked.preview_media.is_empty() {
+        return Err(Refusal(Error::new(Kind::Validation, "preview_only", "Preview file kinds are valid only in a dry run.")));
+    }
     let project = api.projects.get(&api, &id)?;
     let folder = &project.folder;
     let document = folder.document().map_err(Refusal)?.ok_or_else(|| Refusal(Error::new(Kind::Validation, "project_crdt", "the canonical project document is missing")))?;
@@ -1193,7 +1222,17 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
     let mut fields: HashMap<String, &'static str> = HashMap::new();
     for source in &sources {
         let read = match asked.dry_run {
-            true => held_field(folder, source),
+            true => match source.parse::<api::ids::Digest>().ok().and_then(|digest| asked.preview_media.get(&digest)) {
+                Some(kind) => api::calcifer::tool::MEDIA
+                    .into_iter()
+                    .find(|allowed| *allowed == kind.as_str())
+                    .ok_or_else(|| Error::new(Kind::Validation, "import_failed", "Unknown preview media kind.")),
+                None => held_field(folder, source),
+            },
+            // Digest-backed imports should not leave a file in the project
+            // after a semantic refusal. A legacy direct path still uses the
+            // existing import path to identify its kind.
+            false if source.starts_with("sha256:") => held_field(folder, source),
             false => super::keep_file(folder, source).await.map(|file| {
                 let field = file.field;
                 kept.insert(source.clone(), file);
@@ -1228,7 +1267,9 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
         explicit_slots: HashMap::new(),
     };
     let planned: Vec<Planned> = wrote.iter().filter_map(|wrote| planning.plan(wrote)).collect();
-    let Planning { told, changes, conflicts, kept: stood, .. } = planning;
+    let Planning { mut told, changes, conflicts, kept: stood, .. } = planning;
+    let checks = references::Checks::new(&planned, &tools, &mut told);
+    let pins = checks.validate(&planned, &written, &lock, folder, &fields, &mut told);
     let mut answer = Applied {
         applied: false,
         nodes: planned.iter().map(|planned| Outcome { name: planned.name.clone(), did: planned.did.to_owned(), changed: planned.changed.clone() }).collect(),
@@ -1261,6 +1302,15 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
         };
         readied.push(ready);
     }
+    for source in &sources {
+        if !kept.contains_key(source) {
+            let file = super::keep_file(folder, source).await?;
+            if fields.get(source).copied() != Some(file.field) {
+                return Err(Refusal(Error::new(Kind::Conflict, "apply_raced", "An import changed kind during apply.")));
+            }
+            kept.insert(source.clone(), file);
+        }
+    }
     let approving = writes.iter().any(|planned| matches!(&planned.write, Some(Write::Edit { approved: Some(_), .. })));
     let made: Vec<String> = writes.iter().filter(|planned| planned.did == "created").map(|planned| planned.name.clone()).collect();
     folder.act(|| {
@@ -1269,6 +1319,15 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
             let now = folder.reading_boxes(|written| written.get(&planned.name).cloned())?;
             if now.as_ref().map(|held| (&held.id, &held.fields)) != planned.on.as_ref().map(|held| (&held.id, &held.fields)) {
                 return Err(Error::new(Kind::Conflict, "apply_raced", format!("{} changed while this applied", planned.name)).next("cozy apply again"));
+            }
+        }
+        if !checks.empty() {
+            let mut now = Told::default();
+            let current = checks.validate(&planned, &folder.written()?, &folder.lock()?, folder, &fields, &mut now);
+            if pins != current || !now.errors.is_empty() {
+                return Err(Error::new(Kind::Conflict, "apply_raced", "A referenced take or node changed while this applied.")
+                    .remedy("Review the current takes and retry the edit.")
+                    .next("cozy get --all --takes"));
             }
         }
         for (planned, ready) in writes.iter().zip(&readied) {
@@ -1470,6 +1529,25 @@ mod tests {
         assert!(bad.is_none());
         assert!(told.errors.iter().any(|e| e.path == "shot.instructions" && e.message.contains("only one asset can be edited")));
 
+        // A file may put instructions first. The binder still reads summary
+        // first and diagnoses the conflicting edit at instructions.
+        let (reversed, other) = run(serde_json::from_value(json!({
+            "instructions": "Also edit <edit:hero>",
+            "summary": "Relight <edit:studio>"
+        }))
+        .unwrap());
+        assert!(reversed.is_none());
+        assert_eq!(other.errors, told.errors);
+        assert!(other.errors[0].message.contains("already editing <edit:studio>"));
+
+        // 2b. Role-prefixed mentions are rejected in explicit slot fields
+        let (bad, told) = run(serde_json::from_value(json!({
+            "first_frame": "<edit:studio>"
+        }))
+        .unwrap());
+        assert!(bad.is_none());
+        assert!(told.errors.iter().any(|e| e.path == "shot.first_frame"));
+
         // 3. Malformed `<edit:>` is rejected as an error
         let (bad, told) = run(serde_json::from_value(json!({
             "summary": "Broken <edit:> mention"
@@ -1558,5 +1636,90 @@ mod tests {
         .unwrap());
         assert!(ok.is_some());
         assert!(told.warnings.iter().any(|w| w.message.contains("did you mean <first-frame:studio>?")));
+    }
+
+    #[test]
+    fn checked_block_rejects_retired_option_even_when_declared_in_tool_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::at(dir.path());
+        let lock = Lock::default();
+        let document = Document::new(dir.path());
+        let written = Written {
+            head: vec![],
+            boxes: vec![Boxed {
+                id: "card-1".into(),
+                name: "portrait".into(),
+                fields: vec![
+                    ("tool".into(), json!("qwen-image-2/generate")),
+                    ("keep_unchanged".into(), json!(true)),
+                ],
+                at: None,
+            }],
+        };
+        let tools = HashMap::new();
+        let bases = HashMap::new();
+        let fields = HashMap::new();
+        let names: BTreeSet<String> = ["portrait".to_owned()].into_iter().collect();
+        let tool: Tool = serde_json::from_value(json!({
+            "id": "qwen-image-2/generate",
+            "package": "qwen-image-2",
+            "function": "generate",
+            "release": "1",
+            "label": "Generate",
+            "makes": "image",
+            "fields": [
+                {"field": "prompt", "type": "prompt", "label": "Prompt"},
+                {"field": "keep_unchanged", "type": "toggle", "label": "Keep unchanged"}
+            ]
+        }))
+        .unwrap();
+
+        let run = |block: Map<String, Value>| {
+            let mut planning = Planning {
+                folder: &folder,
+                lock: &lock,
+                written: &written,
+                document: &document,
+                tools: &tools,
+                bases: &bases,
+                names: names.clone(),
+                fields: &fields,
+                force: false,
+                told: Told::default(),
+                changes: vec![],
+                conflicts: vec![],
+                kept: vec![],
+                reads: values::reads_of(""),
+                node_name: String::new(),
+                edit_target: None,
+                tool_slots: vec![],
+                slot_targets: HashMap::new(),
+                explicit_slots: HashMap::new(),
+            };
+            let checked = planning.checked_block("portrait", "qwen-image-2/generate", &tool, &block);
+            (checked, planning.told)
+        };
+
+        // Setting retired `keep_unchanged: true` must still be rejected even when declared in `tool.fields`.
+        let (bad, told) = run(serde_json::from_value(json!({
+            "prompt": "Warm studio lighting",
+            "keep_unchanged": true
+        }))
+        .unwrap());
+        assert!(bad.is_none());
+        assert!(
+            told.errors
+                .iter()
+                .any(|e| e.path == "portrait.keep_unchanged" && e.message.contains("keep_unchanged"))
+        );
+
+        // Clearing a saved card's retired `keep_unchanged` with `null` succeeds cleanly.
+        let (cleared, told) = run(serde_json::from_value(json!({
+            "keep_unchanged": null
+        }))
+        .unwrap());
+        let checked = cleared.expect("clearing held retired option with null should succeed");
+        assert_eq!(checked.get("keep_unchanged"), Some(&Value::Null));
+        assert!(told.errors.is_empty());
     }
 }

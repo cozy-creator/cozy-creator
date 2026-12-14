@@ -2201,6 +2201,9 @@ echo "update: back on ${candidate#cozy }, the project's $(jq length <<< "$after"
 agent_api() {
 ARGV_LOG="$OUT/argv.log" COZY="$COZY" bash "$here/editorial-skill.sh" || check "offline editorial guide"
 [ -n "$LOCAL" ] || return 0
+if [ "${RUNNER_OS:-Linux}" = Linux ]; then
+  COZY="$COZY" bash "$here/validate-node-references.sh" > "$OUT/validate-node-references.log" 2>&1 || check "validate-node-references: $(tail -c 2000 "$OUT/validate-node-references.log")"
+fi
 step "the agent API: nodes listed and read whole, files applied, a conflict with the page's edit settled, undone from the page; explain (cl-956)"
 local json=$OUT/agent.json code=0 folder
 HOLDER=$(web_path "$HOME/.cozy/calcifer/calcifer.lock.holder") COZY=$(web_path "$COZY") ARGV_LOG=$(web_path "$OUT/argv.log") \

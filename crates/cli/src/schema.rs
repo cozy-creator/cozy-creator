@@ -227,6 +227,9 @@ struct CommandSchema {
     cost: Cost,
     requires_project: bool,
     interactive: bool,
+    /// For a valid request these command-specific results take precedence over generic errors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result_codes: Option<&'static [(i32, &'static str)]>,
     args: Vec<ArgSchema>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     subcommands: Vec<CommandSchema>,
@@ -345,6 +348,11 @@ fn build_command(cmd: &clap::Command, parents: &[String]) -> CommandSchema {
         cost: annotation.cost,
         requires_project: annotation.requires_project,
         interactive: annotation.interactive,
+        result_codes: match key.as_str() {
+            "diff" => Some(&[(0, "no changes"), (1, "changes"), (2, "would refuse")]),
+            "apply" => Some(&[(0, "applied"), (1, "refused")]),
+            _ => None,
+        },
         args,
         subcommands,
     }

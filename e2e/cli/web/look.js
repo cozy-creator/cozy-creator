@@ -229,7 +229,7 @@ async function died(why) {
     await post(`${at}/assets`, { tool: shotTool.id, kind: 'video', name: 'empty_shot', exact: true, fields: { summary: '', beats: [{ description: '', duration: 5 }] }, at: { x: 440, y: 1100 } });
     boxes.push('shot', 'empty_shot');
   }
-  await post(`${at}/assets`, { tool: 'cozy/edit', kind: 'video', name: 'edit', exact: true, fields: { timeline: { fps: 24, tracks: [{ clips: [{ clip: '<clip_a>' }, { clip: '<clip_b>' }] }] } }, at: { x: 900, y: 1100 } });
+  await post(`${at}/assets`, { tool: 'cozy/edit', kind: 'video', name: 'edit', exact: true, fields: { fps: 24, timeline: { tracks: [{ clips: [{ clip: '<clip_a>' }, { clip: '<clip_b>' }] }] } }, at: { x: 900, y: 1100 } });
   boxes.push('edit');
   const mine = [
     ['slow', { instructions: 'A still of <amy> by the sea, made slowly so the box is seen rendering: its words over the picture it reads.', pace: 4, steps: 90 }, 0, 540],
