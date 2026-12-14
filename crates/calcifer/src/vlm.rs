@@ -32,8 +32,9 @@ use crate::api::Api;
 
 /// Default model name sent to OpenAI-compatible VLM endpoints (`COZY_VLM_BASE_URL` / `COZY_LLAMA_URL`).
 pub(crate) const DEFAULT_VLM_MODEL: &str = "openuncensored/qwen4-35b-a3b-uncensored";
-/// Default TensorHub checkpoint used when routing through a ready GPU machine's `qwen4/ask` tool.
-pub(crate) const DEFAULT_QWEN4_CHECKPOINT: &str = "openuncensored/qwen4-35b-a3b-uncensored@0.1.0";
+/// Default TensorHub checkpoint used when routing through a ready GPU machine's `qwen4/ask` tool
+/// (`0.2.0` publishes the 4-bit `q4_k_m` GGUF lane + bundled `mmproj`; Owner decision 2026-12-13).
+pub(crate) const DEFAULT_QWEN4_CHECKPOINT: &str = "openuncensored/qwen4-35b-a3b-uncensored@0.2.0";
 /// Default upper bound for a single VLM chat completion or streaming rewrite.
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Maximum error response body bytes captured from a failing HTTP VLM backend.
