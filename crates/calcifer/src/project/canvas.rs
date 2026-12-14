@@ -202,7 +202,8 @@ mod tests {
         let db_path = dir.path().join(db::DB);
         db::create(&db_path, &db::Stored::default(), &[], &[]).unwrap();
         db::set_identity(&mut db::open(&db_path).unwrap(), &db_path, "proj-attach", "Attach", None).unwrap();
-        (dir, Folder::at(dir.path()))
+        let folder = Folder::at(dir.path());
+        (dir, folder)
     }
 
     #[test]
