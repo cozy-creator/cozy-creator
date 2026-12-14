@@ -1361,6 +1361,14 @@ pub(super) enum Made {
     Change(super::history::Change),
 }
 
+/// The committed pieces used by a single node read, even across a concurrent rename.
+pub(super) struct NodeSnapshot {
+    pub written: Arc<Written>,
+    pub heads: Arc<Vec<String>>,
+    pub lock: Arc<Lock>,
+    pub walk: Arc<WalkFile>,
+}
+
 pub(crate) struct Folder {
     pub dir: PathBuf,
     /// cozy's tools folder, where its ffprobe is (else PATH's).
@@ -1998,6 +2006,25 @@ impl Folder {
             (held.stored.written.clone(), held.stored.heads.clone())
         };
         Ok(seen(&written, (*heads).clone()))
+    }
+
+    /// The node file is read outside a write, including the fresh read after apply.
+    /// Hold the cache mutex only while cloning references to the same commit.
+    pub(super) fn node_snapshot(&self) -> Result<NodeSnapshot, Error> {
+        let mut snapshot = {
+            let held = self.held()?;
+            let stored = &held.as_ref().expect("held").stored;
+            NodeSnapshot {
+                written: stored.written.clone(), heads: stored.heads.clone(),
+                lock: stored.lock.clone(), walk: stored.walk.clone(),
+            }
+        };
+        // Lock::asset follows the active walk's old names. An ordinary read
+        // needs no copy of the lock or the requests still awaiting a worker.
+        if !snapshot.walk.walk.renames.is_empty() {
+            Arc::make_mut(&mut snapshot.lock).walk.renames.clone_from(&snapshot.walk.walk.renames);
+        }
+        Ok(snapshot)
     }
 
     /// The project document an act began from: what words typed on an older one merge into (`crdt::Document::typed`).

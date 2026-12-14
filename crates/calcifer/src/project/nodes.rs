@@ -179,7 +179,12 @@ pub(super) fn takes<'a>(name: &str, lock: &'a Lock, dir: &FsPath, going: &'a [Ta
             }
         })
         .collect();
-    let (running, queued): (Vec<&TakeNow>, Vec<&TakeNow>) = going.iter().partition(|take| !take.queued);
+    // A just-landed job can still be present in the live walker. State and
+    // provenance come from the landed row once the project has recorded it.
+    let pending = going.iter().filter(|take| take.id.is_empty() || !held.is_some_and(|asset| {
+        asset.versions.iter().any(|version| version.id == take.id)
+    }));
+    let (running, queued): (Vec<&TakeNow>, Vec<&TakeNow>) = pending.partition(|take| !take.queued);
     takes.extend(running.into_iter().chain(queued).map(|take| Take {
         number: None, state: if take.queued { "queued" } else { "running" }, file: None,
         id: &take.id, run: take.run, landed: None,
@@ -350,15 +355,19 @@ pub(super) async fn nodes_of(api: &Arc<Api>, project: &Arc<super::Project>, name
 
 async fn project_nodes(api: &Arc<Api>, project: &Arc<super::Project>, names: &[String], which: Shown, full: bool) -> Result<Nodes, Error> {
     let folder = &project.folder;
-    let (written, heads) = folder.reading_document(|written, heads| (written.clone(), heads))?;
-    let lock = folder.lock()?;
+    let folder::NodeSnapshot { written, heads, lock, walk } = {
+        let _access = super::vault::admit_root(project.folder_root()).await?;
+        project.require_view()?;
+        folder.node_snapshot()?
+    };
+    let going = super::takes_now(project, &walk);
+    drop(walk);
     let wanted: Vec<(String, Option<u32>)> = match names {
         [] => written.boxes.iter().map(|held| (held.name.clone(), None)).collect(),
         names => names.iter().map(|name| named(&written, name)).collect::<Result<_, _>>()?,
     };
     let views: Vec<(View, Option<u32>)> = wanted.iter().filter_map(|(name, one)| Some((view(written.get(name)?, &lock, folder), *one))).collect();
     let tools = tools(api, views.iter().filter_map(|(view, _)| view.tool.clone()), &folder.dir).await;
-    let going = super::takes_now(project, &folder.walk_now()?);
     let rev = node::rev_of(&heads);
     let mut answer = Nodes { rev: rev.clone(), ..Nodes::default() };
     for (id, read) in &tools {
@@ -399,7 +408,9 @@ mod tests {
         super::super::db::create(&path, &stored, &[], &[]).unwrap();
         let reopened = super::super::db::open(&path).unwrap();
         let loaded = super::super::db::load(&reopened, &path).unwrap();
-        let rows = takes("shot", &loaded.lock, dir.path(), &[]);
+        let going = [TakeNow { id: lock.asset("shot").unwrap().version(3).unwrap().id.clone(), run: Some(41), queued: false }];
+        let rows = takes("shot", &loaded.lock, dir.path(), &going);
+        assert_eq!(rows.len(), 1);
         let (selected, _) = shown(&rows, None, Shown::One(3));
         let take = selected[0].value(false);
         assert_eq!(take["number"], 3);
