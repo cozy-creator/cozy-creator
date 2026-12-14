@@ -1859,7 +1859,7 @@ mod residency_tests {
                 widths: vec![1],
                 running: true,
                 width: 1,
-                gpu_at_unix_ms: 0,
+                gpu_at_unix_ms: 1_000,
                 ..Default::default()
             },
             v1::Queued {
@@ -1878,8 +1878,8 @@ mod residency_tests {
             },
         ]);
 
-        // At now_ms = 10_000, running h3-1 has 30_000ms left.
-        let q = quote(&frame, 10_000, std::slice::from_ref(&job), &refs).remove(0);
+        // At now_ms = 11_000 (with gpu_at_unix_ms = 1_000), running h3-1 has 30_000ms left.
+        let q = quote(&frame, 11_000, std::slice::from_ref(&job), &refs).remove(0);
         assert!(q.fits);
         assert_eq!(q.queue_position, 0, "coalesced H3 job runs ahead of queued Qwen jobs");
         assert_eq!(q.start_ms, Some(30_000));
@@ -1900,7 +1900,7 @@ mod residency_tests {
                 widths: vec![1],
                 running: true,
                 width: 1,
-                gpu_at_unix_ms: 0,
+                gpu_at_unix_ms: 1_000,
                 ..Default::default()
             },
             v1::Queued {
@@ -1932,7 +1932,7 @@ mod residency_tests {
                 ..Default::default()
             },
         ]);
-        let q_capped = quote(&capped, 10_000, std::slice::from_ref(&job), &refs).remove(0);
+        let q_capped = quote(&capped, 11_000, std::slice::from_ref(&job), &refs).remove(0);
         assert!(q_capped.fits);
         assert!(
             q_capped.start_ms.unwrap() >= 30_000 + 3 * 40_000 + 150_000,
