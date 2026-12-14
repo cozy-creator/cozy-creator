@@ -61,6 +61,21 @@ struct Cohort {
     unknown: BTreeMap<String, serde_json::Value>,
 }
 
+impl Cohort {
+    fn validate_source(&self, inputs: &[v1::InputFile], owns: bool, supported: bool) -> Result<(), Error> {
+        if !owns || !supported {
+            return Err(Error::forbidden("dev_build_only", "only the owner can compile source on a machine running a development engine"));
+        }
+        if !matches!(inputs, [file] if file.field == "source" && file.length > 0 && file.length <= v1::DEV_SOURCE_LIMIT)
+            || self.engine.is_some() || self.strassen.is_some() || self.mode.is_some()
+            || self.gpu_memory_limit.is_some() || self.cozy.is_some()
+        {
+            return Err(Error::validation("invalid_source", "a source update needs one source ZIP and no other components or settings"));
+        }
+        Ok(())
+    }
+}
+
 static SUBMITTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Submits update `request` (whether it is new, and its state), or answers the one its id
@@ -199,15 +214,7 @@ fn stage(
         ));
     }
     if cohort.source.is_some() {
-        if !owns || !updates.accepts_source() {
-            return Err(Error::forbidden("dev_build_only", "only the owner can compile source on a machine running a development engine"));
-        }
-        if !matches!(&spec.inputs[..], [file] if file.field == "source" && file.length > 0 && file.length <= v1::DEV_SOURCE_LIMIT)
-            || cohort.engine.is_some() || cohort.strassen.is_some() || cohort.mode.is_some()
-            || cohort.gpu_memory_limit.is_some() || cohort.cozy.is_some()
-        {
-            return Err(Error::validation("invalid_source", "a source update needs one source ZIP and no other components or settings"));
-        }
+        cohort.validate_source(&spec.inputs, owns, updates.accepts_source())?;
     }
     // The file an input binds to `member`, staged as `file` and held to its digest.
     let held = |member: &str, file: &str| -> Result<Option<Choice>, Error> {
@@ -361,6 +368,9 @@ fn step_event(update: &Update, step: &crate::machine::update::Step) -> v1::Event
         let mut result = serde_json::json!({"from": update.from, "to": update.to});
         if let Some(build) = &update.build {
             result["build"] = serde_json::json!(build);
+            if let Some(installed) = update.history.iter().find(|s| s.state == "installing") {
+                result["build"]["activation_ms"] = serde_json::json!(step.at_ms.saturating_sub(installed.at_ms));
+            }
         }
         if !update.notes.is_empty() {
             result["notes"] = serde_json::json!(update.notes);
@@ -403,6 +413,25 @@ fn step_event(update: &Update, step: &crate::machine::update::Step) -> v1::Event
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dev_source_requires_owner_support_and_a_single_bounded_input() {
+        let source: Cohort = serde_json::from_str(r#"{"source":"both"}"#).unwrap();
+        assert_eq!(source.source, Some(v1::DevTarget::Both));
+        let mut file = v1::InputFile { field: "source".into(), length: 1, ..Default::default() };
+        let inputs = std::slice::from_ref(&file);
+        source.validate_source(inputs, true, true).unwrap();
+        for (owner, dev) in [(true, false), (false, true), (false, false)] {
+            assert_eq!(source.validate_source(inputs, owner, dev).unwrap_err().code, "dev_build_only");
+        }
+        let mixed: Cohort = serde_json::from_str(r#"{"source":"engine","strassen":"strassen-v1"}"#).unwrap();
+        assert!(mixed.validate_source(inputs, true, true).is_err());
+        assert!(source.validate_source(&[], true, true).is_err());
+        assert!(source.validate_source(&[file.clone(), file.clone()], true, true).is_err());
+        file.length = v1::DEV_SOURCE_LIMIT + 1;
+        assert!(source.validate_source(&[file], true, true).is_err());
+        assert!(serde_json::from_str::<Cohort>(r#"{"source":"custom"}"#).is_err());
+    }
 
     #[test]
     fn cohort_parses_strassen_tag_and_file_without_unknown_fields() {

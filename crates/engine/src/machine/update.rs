@@ -53,6 +53,10 @@ pub(crate) struct Pair {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct BuildReceipt {
     pub source_sha256: String,
+    #[serde(default)]
+    pub previous_engine_sha256: String,
+    #[serde(default)]
+    pub previous_executor_sha256: String,
     pub engine_sha256: String,
     pub executor_sha256: String,
     pub compile_ms: u64,
@@ -2634,6 +2638,26 @@ mod tests {
         updates.commit().unwrap();
         assert_eq!(read_manual_runtime_override(&paths), Some(stale_rt.clone()));
         assert!(updates.has_manual_strassen_override());
+
+        // A build explicitly targeting Engine alone must leave that same executor selected.
+        let pending_source = Pending {
+            status: Status {
+                operation: "op-source-engine".into(),
+                state: "starting".into(),
+                build: Some(BuildReceipt { source_sha256: "b".repeat(64), ..Default::default() }),
+                ..Default::default()
+            },
+            sdk_before: None,
+            binary: Some(fake_launch.clone()),
+            dev: true,
+            manual_engine: true,
+            strassen: None,
+        };
+        write_json(&paths.update("pending.json"), &pending_source).unwrap();
+        updates.commit().unwrap();
+        assert_eq!(read_manual_runtime_override(&paths), Some(stale_rt.clone()));
+        let committed = updates.update("op-source-engine").unwrap();
+        assert_eq!(committed.build.unwrap().source_sha256, "b".repeat(64));
 
         // 2. Subsequent `--engine <new-cozy>` without `--strassen` clears the runtime override
         //    via an explicit empty marker (never leaving `strassen-runtime-override` absent while

@@ -3391,6 +3391,20 @@ impl Calcifer {
         if run.inputs.is_empty() {
             return Ok(vec![]);
         }
+        // Recheck on the signed link used for delivery. An update can have
+        // waited in the outbox across a restart onto an older Engine.
+        let update = run.kind == ::api::calcifer::Kind::Update;
+        let source = update && run.spec.inputs.iter().any(|i| i.field == "source");
+        if source {
+            let status = link.status().await?;
+            if !status.dev || !status.remote_build || status.phase != "ready" {
+                return Err(Stop::Refused(Reason {
+                    code: "dev_rental_required".into(),
+                    message: format!("{machine} no longer accepts source from this controller. Update its development Engine first."),
+                    ..Default::default()
+                }));
+            }
+        }
         // First on the uplink: what goes ahead of a guess waits (`behind_runs`).
         let _carrying = self.carrying();
         let names: HashMap<&str, &str> = (run.spec.inputs.iter())
@@ -3401,7 +3415,9 @@ impl Calcifer {
         // trip asks what it holds of them, and none writes them.
         let mut carried = vec![];
         let mut inputs: Vec<(Digest, u64)> = vec![];
-        let carries = self.machines().and_then(|machines| machines.live_frame(machine)).is_some_and(|frame| frame.carried_objects);
+        // An update travels alone on link.update, which has no carried-object
+        // field. Even a tiny source archive must land through the object API.
+        let carries = !update && self.machines().and_then(|machines| machines.live_frame(machine)).is_some_and(|frame| frame.carried_objects);
         for (digest, length) in run.inputs.iter().copied() {
             let room = room.saturating_sub(carried.iter().map(|object: &v1::CarriedObject| object.data.len() as u64).sum());
             let read = match carries && length > 0 && length <= CARRIED_EACH.min(room) {
@@ -3448,7 +3464,16 @@ impl Calcifer {
                 Lacking { digest: *digest, length: *length, path: input_root.join(&hex), name, held }
             })
             .collect();
+        let transfer = source.then(|| {
+            let bytes: u64 = lacking.iter().map(|item| item.length.saturating_sub(v1::held_bytes(&item.held))).sum();
+            (bytes, Instant::now())
+        });
         self.lacking_to(link, machine, lacking, run.number, RUN, &|reason| self.waiting(&run.id, reason)).await?;
+        if let Some((bytes, began)) = transfer {
+            let text = format!("source transfer to {machine}: {bytes} bytes in {} ms", began.elapsed().as_millis());
+            let events = self.with_run_store(run.id.as_str(), |store| store.note(run.id.as_str(), "inputs", &text))?;
+            self.publish(&run.id, events);
+        }
         Ok(carried)
     }
 

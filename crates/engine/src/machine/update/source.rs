@@ -7,7 +7,7 @@ use std::{
     collections::BTreeSet,
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
     time::Duration,
 };
@@ -204,7 +204,7 @@ fn product(name: &str, path: &Path) -> io::Result<Choice> {
 /// The selected executable can differ from the last uploaded bundle. In
 /// particular the unified Engine can win over a stale standalone sibling.
 pub(super) struct ExecutorImage {
-    path: PathBuf,
+    id: platform::durable::FileId,
     modified: std::time::SystemTime,
     size: u64,
     sha256: String,
@@ -225,6 +225,9 @@ impl Updates {
             return String::new();
         };
         let path = runtime.binary;
+        let Ok(id) = platform::durable::FileId::at(&path) else {
+            return String::new();
+        };
         let Ok(metadata) = path.metadata() else {
             return String::new();
         };
@@ -234,7 +237,7 @@ impl Updates {
         let size = metadata.len();
         if let Some(previous) = cache
             .as_ref()
-            .filter(|e| e.path == path && e.modified == modified && e.size == size)
+            .filter(|e| e.id == id && e.modified == modified && e.size == size)
         {
             return previous.sha256.clone();
         }
@@ -242,7 +245,7 @@ impl Updates {
             return String::new();
         };
         *cache = Some(ExecutorImage {
-            path,
+            id,
             modified,
             size,
             sha256: sha256.clone(),
@@ -250,9 +253,9 @@ impl Updates {
         sha256
     }
 
-    fn reuse_build(&self, target: DevTarget, archive: &Choice) -> Option<BuildReceipt> {
-        let engine = self.engine_digest();
-        let executor = self.executor_digest();
+    fn reuse_build(&self, target: DevTarget, receipt: &BuildReceipt) -> bool {
+        let engine = &receipt.previous_engine_sha256;
+        let executor = &receipt.previous_executor_sha256;
         self.ended
             .lock()
             .unwrap()
@@ -260,17 +263,12 @@ impl Updates {
             .rev()
             .filter(|previous| previous.state == "succeeded")
             .filter_map(|previous| previous.build.as_ref())
-            .find(|built| {
-                built.source_sha256 == archive.sha256
+            .any(|built| {
+                built.source_sha256 == receipt.source_sha256
                     && (target == DevTarget::Strassen
-                        || !engine.is_empty() && engine == built.engine_sha256)
+                        || !engine.is_empty() && engine == &built.engine_sha256)
                     && (target == DevTarget::Engine
-                        || !executor.is_empty() && executor == built.executor_sha256)
-            })
-            .map(|built| BuildReceipt {
-                reused: true,
-                compile_ms: 0,
-                ..built.clone()
+                        || !executor.is_empty() && executor == &built.executor_sha256)
             })
     }
 
@@ -294,14 +292,23 @@ impl Updates {
         }
         let mut built = request.clone();
         built.source = None;
-        if let Some(receipt) = self.reuse_build(target, archive) {
+        let mut receipt = BuildReceipt {
+            source_sha256: archive.sha256.clone(),
+            previous_engine_sha256: self.engine_digest(),
+            previous_executor_sha256: self.executor_digest(),
+            ..Default::default()
+        };
+        if self.reuse_build(target, &receipt) {
+            receipt.reused = true;
+            if target != DevTarget::Strassen {
+                receipt.engine_sha256 = receipt.previous_engine_sha256.clone();
+            }
+            if target != DevTarget::Engine {
+                receipt.executor_sha256 = receipt.previous_executor_sha256.clone();
+            }
             self.set(|status| status.build = Some(receipt))?;
             return Ok(built);
         }
-        let mut receipt = BuildReceipt {
-            source_sha256: archive.sha256.clone(),
-            ..Default::default()
-        };
         self.set(|s| s.build = Some(receipt.clone()))?;
         // Unlike an automatic release refresh, an explicit compile has a user
         // waiting to run their code. Restart the rental idle clock at completion.
@@ -374,6 +381,7 @@ impl Updates {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use zip::{ZipWriter, write::SimpleFileOptions};
 
     fn snapshot(root: &Path, extra: &[(&str, &str)]) -> PathBuf {

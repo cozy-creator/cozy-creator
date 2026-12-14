@@ -416,12 +416,28 @@ impl Machines {
             return outcome;
         };
         let mut want = wanted(&row.spec);
-        let to = outcome.result.as_ref().and_then(|result| serde_json::from_str::<Value>(result.0.get()).ok()).map(|result| result["to"].clone());
-        let source = row.spec.payload.as_ref().and_then(|p| serde_json::from_str::<Value>(p.0.get()).ok())
+        let result = outcome.result.as_ref().and_then(|result| serde_json::from_str::<Value>(result.get()).ok());
+        let to = result.as_ref().map(|result| result["to"].clone());
+        let source = row.spec.payload.as_ref().and_then(|p| serde_json::from_str::<Value>(p.get()).ok())
             .and_then(|v| serde_json::from_value::<v1::DevTarget>(v["source"].clone()).ok());
         if let Some(target) = source {
-            let receipt = outcome.result.as_ref().and_then(|result| serde_json::from_str::<Value>(result.0.get()).ok());
-            let expected = |key: &str| receipt.as_ref().and_then(|p| p["build"][key].as_str()).unwrap_or_default();
+            let receipt = result.as_ref().map(|r| &r["build"]);
+            let expected = |key: &str| receipt.and_then(|p| p[key].as_str()).unwrap_or_default();
+            let source_sha256 = expected("source_sha256");
+            let digest = |sha: &str| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit());
+            if !digest(source_sha256)
+                || !matches!(&row.spec.inputs[..], [input] if input.field == "source" && input.digest.strip_prefix("sha256:") == Some(source_sha256))
+                || (target != v1::DevTarget::Strassen && !digest(expected("engine_sha256")))
+                || (target != v1::DevTarget::Engine && !digest(expected("executor_sha256")))
+            {
+                outcome.status = "failed".into();
+                outcome.reason = Some(v1::Reason {
+                    code: "update_unapplied".into(),
+                    message: format!("{name} did not return a build receipt for the submitted source and products"),
+                    origin: "machine".into(), ..Default::default()
+                });
+                return outcome;
+            }
             want.push(("remote_build", true.into()));
             if target != v1::DevTarget::Strassen {
                 want.push(("dev", true.into()));

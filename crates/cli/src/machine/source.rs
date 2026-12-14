@@ -293,7 +293,7 @@ fn plan(root: &Path) -> Result<Checkout, Error> {
     }
     if !ROOT_FILES
         .iter()
-        .all(|required| files.iter().any(|(name, _)| name == required))
+        .all(|required| files.iter().any(|(name, _)| name == *required))
     {
         return Err(invalid(
             "The checkout needs Cargo.toml, Cargo.lock and rust-toolchain.toml.",
