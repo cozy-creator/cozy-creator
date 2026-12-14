@@ -1,0 +1,49 @@
+.guidepost {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  pointer-events: auto;
+  background: #fff0bd;
+  color: #42341f;
+  border: 1px solid #c8a967;
+  border-radius: 6px;
+  box-shadow: 0 2px 6px #38260821;
+  font: 15px/1.4 var(--sans, system-ui, sans-serif);
+  isolation: isolate;
+}
+.guidepost[data-host]::before {
+  content: "";
+  position: absolute;
+  background: #ba9350;
+  width: 17px;
+  height: 2px;
+  right: 100%;
+  top: 17px;
+}
+.guidepost[data-dragging] { z-index: 2; box-shadow: 0 10px 20px #38260840; opacity: .90; }
+.guidepost[data-dragging]::before { display: none }
+.guidepost header { display: flex; align-items: center; height: 34px; flex: none; padding: 0 3px; gap: 1px; color: #674914; background: #f6d989; border-radius: 5px 5px 0 0; }
+.guidepost[data-expanded="false"] header { border-radius: 5px; }
+.guidepost button,.guidepost textarea { border: none; border-radius: 4px; background: none; font: inherit; color: inherit; margin: 0; }
+.guidepost button { cursor: pointer; }
+.guidepost button:focus-visible,.guidepost textarea:focus-visible { outline: 2px solid #96601b; outline-offset: -2px; }
+.guidepost header button { display: flex; align-items: center; justify-content: center; padding: 0; width: 28px; height: 28px; flex: none; }
+.guidepost header button:not(:disabled):hover { background: #84520020; }
+.guidepost header .icon { width: 16px; height: 16px; }
+.guidepost header .guidepost-grip { flex: 1; min-width: 0; justify-content: flex-start; gap: 7px; cursor: grab; touch-action: none; padding-left: 5px; font: 600 13px/1.2 system-ui,sans-serif; }
+.guidepost-grip:active { cursor: grabbing; }
+.guidepost-grip span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.guidepost .grip-dots { flex: none; width: 10px; height: 15px; background: radial-gradient(currentColor 1.15px,transparent 1.35px) 0 0/5px 5px; opacity: .72; }
+.guidepost .guidepost-text,.guidepost textarea {
+  box-sizing: border-box; display: block; min-height: 0; flex: 1; resize: none; width: 100%;
+  padding: 10px 13px; vertical-align: top; text-align: left; white-space: pre-wrap; overflow: auto;
+  overflow-wrap: anywhere; overscroll-behavior: contain; touch-action: pan-y; cursor: text; user-select: text;
+}
+.guidepost .guidepost-text { display: flex; align-items: flex-start; }
+.guidepost textarea { background: #fff7d9; }
+.guidepost .guidepost-conflict { padding: 4px 9px; font: 12px/1.3 system-ui,sans-serif; }
+.guidepost .guidepost-conflict button { text-decoration: underline; }
+.tools .guidepost-tool { display: flex; align-items: center; gap: 8px; width: 100%; background: none; color: var(--ink); border: none; cursor: grab; text-align: left; font: inherit; padding: 7px 12px; touch-action: none; }
+.tools .guidepost-tool:hover { background: var(--tint); }
+.guidepost-tool span { width: 15px; height: 13px; border: 1px solid #b9964c; border-top: 4px solid #c9a34b; border-radius: 2px; background: #ffe6a0; }

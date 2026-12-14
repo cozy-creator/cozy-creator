@@ -505,6 +505,32 @@ pub struct Canvas {
     /// The project's revision these rows are of.
     pub seq: u64,
     pub cards: BTreeMap<String, Card>,
+    /// Human annotations by stable id. Their coordinates are also the fallback if their host goes away.
+    #[serde(default)]
+    pub guideposts: BTreeMap<String, Guidepost>,
+    /// The positions, latches and sizes the page placed annotations around.
+    #[serde(default)]
+    pub guidepost_key: String,
+}
+
+/// A canvas annotation. A host is named on the wire and stored by stable box id.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Guidepost {
+    pub text: String,
+    pub expanded: bool,
+    pub x: f64,
+    pub y: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+}
+
+/// A conditional replacement. A missing previous value creates a guidepost. A missing next value deletes one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct GuidepostEdit {
+    pub before: Option<Guidepost>,
+    pub after: Option<Guidepost>,
 }
 
 /// `PATCH /v1/projects/{id}/canvas`: these rows set, a null one gone. Last move wins, but for a name in `placed`, the client's own working:
@@ -512,6 +538,12 @@ pub struct Canvas {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct CanvasPatch {
+    /// The guidepost layout seen before a placement. Text-only changes use the individual post's precondition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidepost_key: Option<String>,
+    /// Changed guideposts and the neighbors they displace commit in the same edit.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub guideposts: BTreeMap<String, GuidepostEdit>,
     pub cards: BTreeMap<String, Option<Card>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub placed: BTreeMap<String, u64>,
@@ -521,6 +553,8 @@ pub struct CanvasPatch {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct CanvasPatched {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidepost_key: Option<String>,
     pub seq: u64,
     /// Each of `placed` another wrote since, left as it is: its row now (null: none).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

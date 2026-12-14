@@ -1,5 +1,6 @@
 /** Drawn, not typed: a font's `✎` is a different picture on every computer, or none. All 20 by 20, in the text's colour. */
 const STROKES = {
+  unlink: "M8 5.5l1.8-1.8a4 4 0 015.7 5.7L14 11M6 9l-1.5 1.5a4 4 0 005.7 5.7L12 14.5M3 3l14 14",
   menu: "M3 6h14M3 10h14M3 14h14",
   close: "M5.5 5.5l9 9M14.5 5.5l-9 9",
   /** Copy, as everywhere: two sheets, one over the other. */

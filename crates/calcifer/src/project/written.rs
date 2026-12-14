@@ -120,7 +120,11 @@ impl Written {
 
     /// The document as a render keeps it while it goes, and the digest it goes by: an edit after it changes nothing of it.
     pub(crate) fn snapshot(&self) -> (String, String) {
-        let json = serde_json::to_string(self).expect("a project serializes");
+        let mut render = Cow::Borrowed(self);
+        if self.head.iter().any(|(section, _)| section == super::guideposts::SECTION) {
+            render.to_mut().head.retain(|(section, _)| section != super::guideposts::SECTION);
+        }
+        let json = serde_json::to_string(render.as_ref()).expect("a project serializes");
         (hex::encode(Sha256::digest(json.as_bytes())), json)
     }
 
@@ -284,7 +288,7 @@ impl Written {
             let (_, stripped) = super::graph::strip_role(name);
             mention_moved(name, from, to).filter(|_| name_key(stripped) == name_key(from) || !held.contains(&name_key(stripped)))
         };
-        for (_, value) in self.boxes.iter_mut().flat_map(|held| held.fields.iter_mut()).chain(self.head.iter_mut()) {
+        for (_, value) in self.boxes.iter_mut().flat_map(|held| held.fields.iter_mut()).chain(self.head.iter_mut().filter(|(section, _)| section != super::guideposts::SECTION)) {
             mentions_renamed(value, &renamed);
         }
         to.clone_into(&mut self.boxes[at].name);

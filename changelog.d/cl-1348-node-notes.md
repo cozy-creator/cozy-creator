@@ -1,1 +1,1 @@
-Add a note to a node in Wander or Focus to explain it to yourself or teammates. The note stays with the project and has no effect on prompts or rendering (cl-1348).
+Drag a Guidepost from Tools to write directions on the canvas. Drop it onto a node to move them together or detach it to leave the text in place. The project remembers which guideposts are expanded (cl-1348).

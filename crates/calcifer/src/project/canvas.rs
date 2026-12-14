@@ -61,8 +61,7 @@ fn set_from(folder: &Folder, id: &str, changed: BTreeMap<String, Option<Card>>, 
         })?;
         super::history::cards(folder, was_there);
         if !applied.is_empty() {
-            let id = id.to_owned();
-            folder.then(move |seq| crate::events::canvas(&id, seq, applied));
+            folder.canvas_event(id, applied);
         }
         Ok(kept)
     })
@@ -91,8 +90,7 @@ pub(super) fn prune(folder: &Folder, id: &str, named: impl Fn(&str) -> bool) -> 
 /// `GET /v1/projects/{id}/canvas`: each row, and the revision they're of.
 pub(super) async fn read(State(api): State<Arc<Api>>, Path(id): Path<String>) -> Result<Json<Canvas>, Refusal> {
     let project = api.projects.get(&api, &id)?;
-    let (seq, rows) = project.folder.canvas_at().map_err(Refusal)?;
-    Ok(Json(Canvas { seq, cards: rows.into_values().map(|row| (row.name, row.card)).collect() }))
+    project.folder.canvas_at().map(Json).map_err(Refusal)
 }
 
 /// `PATCH /v1/projects/{id}/canvas`: last move wins, but for a row the page placed itself, which stands aside for another's newer one.
@@ -103,20 +101,34 @@ pub(super) async fn patch(
 ) -> Result<Json<CanvasPatched>, Refusal> {
     let asked: CanvasPatch = parse(&body?)?;
     // Only rows it placed itself: the page arranging its own, which no one undoes.
-    if asked.cards.keys().all(|name| asked.placed.keys().any(|placed| name_key(placed) == name_key(name))) {
+    if asked.guideposts.is_empty() && asked.cards.keys().all(|name| asked.placed.keys().any(|placed| name_key(placed) == name_key(name))) {
         super::history::quiet();
     }
     let project = api.projects.get(&api, &id)?;
     let id = project.id.clone();
     let folder = &project.folder;
     // Its answer is kept with it, in its transaction, at the revision it commits (cl-885).
-    let kept = folder.act(|| {
+    let (kept, guidepost_key) = folder.act(|| {
+        let mut guidepost_key = None;
+        let annotating = !asked.guideposts.is_empty();
+        if annotating {
+            // The same precondition protects the host and every neighbor, including one deleted since the read.
+            let rows = folder.canvas()?;
+            if asked.cards.iter().any(|(name, card)| card.is_none() || !asked.placed.contains_key(name))
+                || asked.placed.iter().any(|(name, seq)| rows.get(&name_key(name)).is_none_or(|row| row.seq > *seq && row.by != super::history::by_now()))
+            {
+                return Err(super::guideposts::conflict());
+            }
+            guidepost_key = Some(super::guideposts::apply(folder, asked.guideposts, asked.guidepost_key.as_deref())?);
+        }
         let kept = set_from(folder, &id, asked.cards, &asked.placed)?;
+        if annotating && !kept.is_empty() { return Err(super::guideposts::conflict()); }
         let said = kept.clone();
-        super::keyed::answering_at(StatusCode::OK, move |seq, _| CanvasPatched { seq, kept: said.clone() });
-        Ok(kept)
+        let key = guidepost_key.clone();
+        super::keyed::answering_at(StatusCode::OK, move |seq, _| CanvasPatched { seq, kept: said.clone(), guidepost_key: key.clone() });
+        Ok((kept, guidepost_key))
     }).map_err(Refusal)?;
-    Ok(Json(CanvasPatched { seq: folder.seq(), kept }))
+    Ok(Json(CanvasPatched { seq: folder.seq(), kept, guidepost_key }))
 }
 
 /// Rows a request makes beside its box, as one transaction with it: the push-aside of a drop (`moves`, each worked out from its revision in

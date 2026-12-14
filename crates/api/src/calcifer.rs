@@ -1271,7 +1271,14 @@ pub enum StreamEvent {
     Appearance { appearance: Appearance },
     /// The rows of a project's canvas that changed, at revision `seq`; none is a row gone.
     #[serde(rename = "canvas")]
-    Canvas { id: String, seq: u64, cards: BTreeMap<String, Option<crate::calcifer::project::Card>> },
+    Canvas {
+        id: String,
+        seq: u64,
+        cards: BTreeMap<String, Option<crate::calcifer::project::Card>>,
+        /// Read the whole canvas so guideposts and their displaced neighbors arrive together.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        refresh: bool,
+    },
     /// A project's render as it stands now, whole, when more than one job changed: it began or ended, said something, or a machine or
     /// a shot joined it. `GET /v1/projects/{id}` has it as `board`; a client keeps the one with the highest `seq`.
     #[serde(rename = "board.updated")]

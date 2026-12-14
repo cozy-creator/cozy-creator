@@ -1,3 +1,4 @@
+import { Guideposts } from "../Guideposts"
 // Pixi's optional math methods, which its typings declare whether or not they're installed.
 import "pixi.js/math-extras"
 import { Container, Rectangle, type Renderer } from "pixi.js"
@@ -506,6 +507,7 @@ export function Stage(props: StageProps) {
   return <div ref={root} className="canvas-root" tabIndex={0} role="region" aria-label="Project canvas" aria-describedby={helpId}>
     {props.children}
     <div ref={world} className="canvas-world">
+      {!focused && !props.locked && active && <Guideposts />}
       {overlays.map(({ id, name, draft, box }) => <div key={name} className="canvas-over" data-id={id} style={{ left: box.x, top: box.y, width: box.w }}>
         {draft !== undefined && <div className="canvas-name card"><div className="head" style={{ height: HEAD }}>
           <NameField name={name} draft={draft} onCancel={() => { if (store.get(name)?.placing) store.cancel(store.resolveName(name)); else store.patch(name, { draft: undefined }) }} />

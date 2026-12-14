@@ -21,7 +21,7 @@ use axum::{
 };
 use api::{
     error::{Error, Kind},
-    calcifer::project::{By, Card, History, HistoryEntry, HistoryStep, HistoryStepped, Rename, Undone},
+    calcifer::project::{By, Card, Guidepost, History, HistoryEntry, HistoryStep, HistoryStepped, Rename, Undone},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -68,6 +68,7 @@ pub(super) enum Change {
     /// Fields of a box there before and after, each as it was and is; null is none.
     Fields { name: String, fields: BTreeMap<String, (Value, Value)> },
     Card { name: String, before: Option<Card>, after: Option<Card> },
+    Guidepost { id: String, before: Option<Guidepost>, after: Option<Guidepost> },
     Take { name: String, number: u32, noun: String, before: Took, after: Took },
     /// What a version's file `output` says of itself (`orbit`), as it was and is.
     Metadata { name: String, number: u32, noun: String, output: String, before: Map<String, Value>, after: Map<String, Value> },
@@ -79,6 +80,7 @@ impl Change {
         match self {
             Change::Asset { name, .. } | Change::Fields { name, .. } | Change::Card { name, .. } | Change::Take { name, .. } | Change::Metadata { name, .. } => name,
             Change::Renamed { to, .. } => to,
+            Change::Guidepost { id, .. } => id,
         }
     }
 
@@ -87,7 +89,7 @@ impl Change {
         let key = name_key(name);
         match self {
             Change::Renamed { from, to } => name_key(from) == key || name_key(to) == key,
-            Change::Card { .. } => false,
+            Change::Card { .. } | Change::Guidepost { .. } => false,
             other => name_key(other.name()) == key,
         }
     }
@@ -246,6 +248,7 @@ fn push(changes: &mut Vec<Change>, next: Change) {
     let last = |wanted: fn(&Change) -> bool| changes.iter().rposition(|change| wanted(change) && name_key(change.name()) == key);
     let at = match &next {
         Change::Fields { .. } | Change::Asset { .. } => last(|change| matches!(change, Change::Asset { .. } | Change::Fields { .. })),
+        Change::Guidepost { id, .. } => changes.iter().rposition(|c| matches!(c, Change::Guidepost { id: previous, .. } if previous == id)),
         Change::Card { .. } => last(|change| matches!(change, Change::Card { .. })),
         Change::Take { number, .. } => changes.iter().rposition(|change| matches!(change, Change::Take { name, number: n, .. } if name_key(name) == key && n == number)),
         Change::Metadata { number, output, .. } => changes.iter().rposition(|change| matches!(change, Change::Metadata { name, number: n, output: o, .. } if name_key(name) == key && n == number && o == output)),
@@ -279,6 +282,10 @@ fn push(changes: &mut Vec<Change>, next: Change) {
         }
         // Added and gone in one edit: nothing was.
         (Change::Asset { before: None, .. }, Change::Asset { after: None, .. }) => Then::Drop,
+        (Change::Guidepost { before, after: held, .. }, Change::Guidepost { after, .. }) => {
+            *held = after;
+            if before == held { Then::Drop } else { Then::Keep }
+        }
         (Change::Card { before, after: held, .. }, Change::Card { after, .. }) => {
             *held = after;
             if before == held { Then::Drop } else { Then::Keep }
@@ -355,6 +362,17 @@ fn tool_word(tool: &Value) -> String {
 
 /// What `changes` did, in a few words: what matters most of it, as the history says it.
 fn words(changes: &[Change], lock: Option<&Lock>) -> String {
+    if !changes.iter().any(|c| matches!(c, Change::Asset { .. }))
+        && let Some(Change::Guidepost { before, after, .. }) = changes.iter().find(|change| matches!(change, Change::Guidepost { .. })) {
+        return match (before, after) {
+            (None, _) => "Added a guidepost",
+            (_, None) => "Removed a guidepost",
+            (Some(a), Some(b)) if a.text != b.text => "Edited a guidepost",
+            (Some(a), Some(b)) if a.host != b.host => if b.host.is_some() { "Attached a guidepost" } else { "Detached a guidepost" },
+            (Some(a), Some(b)) if a.expanded != b.expanded => if b.expanded { "Expanded a guidepost" } else { "Collapsed a guidepost" },
+            _ => "Moved a guidepost",
+        }.to_owned();
+    }
     if let Some(Change::Renamed { from, to }) = changes.iter().find(|change| matches!(change, Change::Renamed { .. })) {
         return format!("Renamed {from} to {to}");
     }
@@ -825,7 +843,13 @@ fn moved<'a>(project: &Project, entry: &'a Entry, way: Way) -> Option<(&'a Chang
             _ => None,
         })
         .collect();
+    let guidepost = entry.changes.iter().any(|c| matches!(c, Change::Guidepost { .. }));
     entry.changes.iter().find_map(|change| {
+        if guidepost && let Change::Card { name, before, after } = change
+            && canvas::row(&project.folder, name).ok().as_ref() != Some(found(way, before, after))
+        {
+            return Some((change, format!("{name} moved since")));
+        }
         let with_its_box = !matches!(change, Change::Asset { .. } | Change::Card { .. } | Change::Renamed { .. }) && brought.contains(&name_key(change.name()));
         if with_its_box {
             return None;
@@ -852,6 +876,10 @@ fn moved_one(project: &Project, change: &Change, way: Way) -> Option<String> {
             let Some(now) = written.get(name).map(Boxed::map) else { return Some(format!("{name} is gone")) };
             let changed: Vec<&str> = fields.iter().filter(|(field, (before, after))| now.get(*field).unwrap_or(&Value::Null) != found(way, before, after)).map(|(field, _)| field.as_str()).collect();
             (!changed.is_empty()).then(|| format!("{name}'s {} changed since", listing(&changed)))
+        }
+        Change::Guidepost { id, before, after } => {
+            let notes = super::guideposts::stored(&written).ok()?;
+            (notes.get(id) != found(way, before, after).as_ref()).then(|| "the guidepost changed since".to_owned())
         }
         Change::Card { .. } => None,
         Change::Take { name, number, noun, before, after } => {
@@ -932,6 +960,7 @@ fn put(api: &Arc<Api>, project: &Arc<Project>, id: &str, change: &Change, way: W
             folder.edit(|written| written.set(name, &set).map(drop)).map_err(Refusal)
         }
         // Before its asset is back, as a put back writes it: a page that reads the name has somewhere to put it.
+        Change::Guidepost { id: post, before, after } => super::guideposts::restore(folder, post, wanted(way, before, after)).map_err(Refusal),
         Change::Card { name, before, after } => canvas::set(folder, id, BTreeMap::from([(name.clone(), *wanted(way, before, after))])).map(drop).map_err(Refusal),
         Change::Take { name, number, before, after, .. } => {
             let wanted = *wanted(way, before, after);

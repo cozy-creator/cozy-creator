@@ -98,6 +98,7 @@ fn main() {
     v.visit::<project::Import>();
     v.visit::<project::Imported>();
     v.visit::<project::Canvas>();
+    v.visit::<project::CanvasPatch>();
     v.visit::<project::CanvasPatched>();
     v.visit::<project::History>();
     v.visit::<project::HistoryStep>();

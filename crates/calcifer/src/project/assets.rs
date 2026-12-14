@@ -648,7 +648,10 @@ pub(super) fn deleted(api: &Arc<Api>, project: &Arc<Project>, id: &str, name: &s
         let (name, box_id, approved) = held.ok_or_else(unknown)?;
         let pin = folder.reading_lock(|lock| format::approved_file(approved.as_ref(), lock))?;
         let at = canvas::row(folder, &name)?;
-        folder.edit(|written| written.removed(&name).map(drop))?;
+        folder.edit(|written| {
+            super::guideposts::detach_deleted(folder, written, &box_id, at)?;
+            written.removed(&name).map(drop)
+        })?;
         // Gone from the project, what lands of it lands nothing.
         cancelled(api, project, std::slice::from_ref(&name), &[], &deleted_why).map_err(|Refusal(why)| why)?;
         // What it holds, set aside for Undo: a box that never made anything holds nothing.

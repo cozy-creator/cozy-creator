@@ -15,6 +15,7 @@ import type {
   CalciferStatus,
   Canvas,
   CanvasPatched,
+  CanvasPatch,
   Card,
   Code,
   Copied,
@@ -697,6 +698,10 @@ export class Client {
 
   canvas(id: string, signal?: AbortSignal): Promise<Canvas> {
     return this.json(`${project(id)}/canvas`, { signal })
+  }
+
+  changeCanvas(id: string, change: CanvasPatch, write: Write): Promise<CanvasPatched> {
+    return this.write("PATCH", `${project(id)}/canvas`, change, undefined, write)
   }
 
   /** Rows set; one in `placed`, this page's own working, only if no other client wrote it after the revision it was worked out from, else answered in `kept` as it is. */

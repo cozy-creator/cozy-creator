@@ -507,6 +507,7 @@ WEB_1=(
   upload
   mention
   box-actions
+  guideposts
   timeline
   timeline-fields
   open

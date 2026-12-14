@@ -8,6 +8,7 @@
 mod apply;
 mod assets;
 mod canvas;
+mod guideposts;
 pub(crate) mod code;
 mod db;
 mod crdt;

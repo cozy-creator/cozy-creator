@@ -525,12 +525,34 @@ export type Canvas = {
 /**
  * The project's revision these rows are of.
  */
-seq: number, cards: { [key in string]: Card }, };
+seq: number, cards: { [key in string]: Card },
+/**
+ * Human annotations by stable id. Their coordinates are also the fallback if their host goes away.
+ */
+guideposts: { [key in string]: Guidepost },
+/**
+ * The positions, latches and sizes the page placed annotations around.
+ */
+guidepost_key: string, };
+
+/**
+ * `PATCH /v1/projects/{id}/canvas`: these rows set, a null one gone. Last move wins, but for a name in `placed`, the client's own working:
+ * its row is set only if no other client wrote it after the revision it was worked out from, so it can't clobber a newer one (cl-800).
+ */
+export type CanvasPatch = {
+/**
+ * The guidepost layout seen before a placement. Text-only changes use the individual post's precondition.
+ */
+guidepost_key?: string | null,
+/**
+ * Changed guideposts and the neighbors they displace commit in the same edit.
+ */
+guideposts?: { [key in string]: GuidepostEdit }, cards: { [key in string]: Card | null }, placed?: { [key in string]: number }, };
 
 /**
  * What a canvas patch left: the new revision and the `placed` rows it kept.
  */
-export type CanvasPatched = { seq: number,
+export type CanvasPatched = { guidepost_key?: string | null, seq: number,
 /**
  * Each of `placed` another wrote since, left as it is: its row now (null: none).
  */
@@ -990,6 +1012,16 @@ export type GpuUse = { at_unix_ms: number, gpus: Array<GpuReading>, };
  * many, and about how long until they're free, as its machine times it (cl-1187); 0: it can't.
  */
 export type GpuWait = { width: number, left_ms: number, };
+
+/**
+ * A canvas annotation. A host is named on the wire and stored by stable box id.
+ */
+export type Guidepost = { text: string, expanded: boolean, x: number, y: number, host?: string | null, };
+
+/**
+ * A conditional replacement. A missing previous value creates a guidepost. A missing next value deletes one.
+ */
+export type GuidepostEdit = { before: Guidepost | null, after: Guidepost | null, };
 
 /**
  * What the machine holds of each object asked, in the order asked; a stored object is held
@@ -3329,7 +3361,11 @@ gone?: Array<string>,
 /**
  * What's said of the project besides its assets changed: `GET /v1/projects/{id}?assets=false`.
  */
-head?: boolean, cursor?: ProjectEventCursor | null, } | { "type": "project.vault", id: string, state: string, } | { "type": "project.saving", id: string, } | { "type": "project.gone", id: string, path: string, } | { "type": "projects.changed" } | { "type": "tools.changed" } | { "type": "appearance", appearance: Appearance, } | { "type": "canvas", id: string, seq: number, cards: { [key in string]: Card | null }, } | { "type": "board.updated", project: string, board: Board, } | { "type": "job.updated", project: string, job: Job, seq: number, } | { "type": "ahead.updated", project: string, ahead: Ahead, } | { "type": "history", id: string, undo?: HistoryEntry | null, redo?: HistoryEntry | null, } | { "type": "thumb", project: string, sha256: string, } | { "type": "resync" };
+head?: boolean, cursor?: ProjectEventCursor | null, } | { "type": "project.vault", id: string, state: string, } | { "type": "project.saving", id: string, } | { "type": "project.gone", id: string, path: string, } | { "type": "projects.changed" } | { "type": "tools.changed" } | { "type": "appearance", appearance: Appearance, } | { "type": "canvas", id: string, seq: number, cards: { [key in string]: Card | null },
+/**
+ * Read the whole canvas so guideposts and their displaced neighbors arrive together.
+ */
+refresh?: boolean, } | { "type": "board.updated", project: string, board: Board, } | { "type": "job.updated", project: string, job: Job, seq: number, } | { "type": "ahead.updated", project: string, ahead: Ahead, } | { "type": "history", id: string, undo?: HistoryEntry | null, redo?: HistoryEntry | null, } | { "type": "thumb", project: string, sha256: string, } | { "type": "resync" };
 
 /**
  * A killed process in uninterruptible sleep (`D`: a driver after an Xid, a hung network

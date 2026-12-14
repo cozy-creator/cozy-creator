@@ -1,3 +1,4 @@
+import { FREE, freeBox, latched, occupied, postBox, withoutPosts, type Guideposts } from "./guidepostLayout"
 import type { Board, CanvasNode } from "./board/Board"
 import type { Viewport } from "./board/Camera"
 import { ApiError, type Client, type Write } from "../api/client"
@@ -12,6 +13,8 @@ import type {
   NoRoom,
   AssetDeleted,
   AssetPatch,
+  Guidepost,
+  GuidepostEdit,
   AssetPatched,
   Asset,
   BoxEstimate,
@@ -450,6 +453,14 @@ export class CanvasStore {
   private movingEdits = new Map<string, Set<string>>()
   /** The newest revision of the canvas this page has heard, by a read or the stream: what its own placing is worked out from. */
   private canvasSeq = 0
+  readonly guideposts = signal<Guideposts>({})
+  readonly editingGuidepost = signal<string | null>(null)
+  private postsSeq = -1
+  private postsRead: Promise<void> | null = null
+  private refreshThrough = -1
+  private postsKey?: string
+  // Keep in-progress writing in this project only, through tab switches or another person's collapse.
+  readonly guidepostDrafts = new Map<string, { original: Guidepost; text: string }>()
   /** For each row this page worked out itself, the revision of what it was worked out from: another's row written since stands. */
   private movingSince = new Map<string, number>()
   private movesSoon = false
@@ -557,6 +568,9 @@ export class CanvasStore {
     this.ahead.set(new Map())
     this.viewport?.replaceNodes([])
     this.detach()
+    this.guidepostDrafts.clear()
+    this.guideposts.set({})
+    this.editingGuidepost.set(null)
     this.projectId = null
     this.state = null; this.rows = null; this.cardsRead = undefined
     this.typing = null; this.gesture = null; this.pulling = null
@@ -887,6 +901,10 @@ export class CanvasStore {
   /** `GET canvas`: every row, but what this page moved since that read began: it can't know. */
   applyCanvas(cards: Record<string, Card>, began = 0, seq?: number) {
     if (this.retired) return
+    if (seq !== undefined && seq < this.canvasSeq) {
+      if (!this.rows) this.readGuideposts(this.canvasSeq)
+      return
+    }
     this.heard(seq)
     if (cards === this.cardsRead) return
     this.cardsRead = cards
@@ -917,6 +935,142 @@ export class CanvasStore {
     for (const [name, row] of this.rows) {
       if (!this.masks.has(name)) this.applyRow(name, row)
     }
+  }
+
+  applyGuideposts(posts: Guideposts | undefined, seq: number, key?: string | null) {
+    if (this.retired || posts === undefined || seq < this.postsSeq) return
+    this.postsKey = key ?? undefined
+    this.postsSeq = seq
+    this.guideposts.set(posts)
+  }
+
+  /** Read rows and guideposts from one committed revision. A later move may overtake the reply. */
+  readGuideposts(through = this.canvasSeq) {
+    const project = this.projectId
+    if (!project || this.retired) return
+    this.refreshThrough = Math.max(through, this.refreshThrough)
+    if (this.postsRead) return
+    this.postsRead = (async () => {
+      let failures = 0
+      while (!this.retired && this.projectId === project) {
+        const began = performance.now()
+        try {
+          const { guideposts, guidepost_key, cards, seq } = await this.client.canvas(project)
+          if (this.retired || this.projectId !== project) return
+          if (seq < Math.max(this.canvasSeq, this.postsSeq, this.refreshThrough)) continue
+          this.applyGuideposts(guideposts, seq, guidepost_key)
+          this.applyCanvas(cards, began, seq)
+          return
+        } catch (error) {
+          if (this.retired || this.projectId !== project) return
+          if (++failures >= 3 || (error instanceof ApiError && error.status < 500 && !lost(error))) {
+            say("Couldn’t refresh guideposts", error)
+            return
+          }
+          await new Promise(resolve => setTimeout(resolve, 250 * failures))
+        }
+      }
+    })().finally(() => { this.postsRead = null })
+  }
+
+  /** One undoable change for the guidepost and everything that had to move to make room. */
+  changeGuidepost(id: string, before: Guidepost | null, after: Guidepost | null): Promise<boolean> {
+    const project = this.projectId
+    const posts = this.guideposts.get()
+    const guidepost_key = this.postsKey
+    if (!guidepost_key || !project || this.retired) {
+      say("This canvas needs a newer Calcifer to save guideposts.")
+      return Promise.resolve(false)
+    }
+    if (!same(posts[id] ?? null, before)) {
+      say("This guidepost changed in another window. Check the latest text before saving.")
+      return Promise.resolve(false)
+    }
+    const edits: Record<string, GuidepostEdit> = { [id]: { before, after } }
+    const cards: Record<string, Card> = {}
+    const placed: Record<string, number> = {}
+    if (after && (!before || after.host !== before.host || after.expanded !== before.expanded || after.x !== before.x || after.y !== before.y)) {
+      const host = after.host
+      const owner = host ? this.get(host) : null
+      const pose = host ? this.poseOf(host) : null
+      const body = owner && pose ? bodyBox(owner, pose) : null
+      const current = host ? this.boxOf(host) : null
+      if (host && (!body || !owner?.asset)) {
+        say("The node moved or was removed. Try dropping the guidepost again.")
+        return Promise.resolve(false)
+      }
+      const next = { ...posts, [id]: after }
+      const protectedNames = new Set(host ? [host] : [])
+      const field = this.field(protectedNames)
+      field.remove(FREE + id)
+      // The old owner's envelope still contains this note. Recompute it before placing the detached post.
+      if (before?.host && before.host !== host) {
+        const old = this.get(before.host), at = this.poseOf(before.host)
+        if (old && at) {
+          const body = bodyBox(old, at)
+          field.add(before.host, occupied(next, before.host, { ...body, h: body.h + underOf(old) }))
+          if (!host) protectedNames.add(before.host)
+        }
+      }
+      let area = freeBox(after)
+      if (host && body && owner) {
+        area = occupied(next, host, { ...body, h: body.h + underOf(owner) })
+        const point = postBox(next, id, body)
+        edits[id].after = { ...after, x: point.x, y: point.y }
+        placed[host] = this.canvasSeq
+      }
+      // Emptying space does not pull neighbors back over edits made since the previous expansion.
+      if (after.expanded || !before || before.host !== after.host || before.x !== after.x || before.y !== after.y) {
+        const movable = this.pushable(protectedNames)
+        const fitted = fit(area, field, { pushes: name => name.startsWith(FREE) || movable(name), was: current ?? undefined })
+        if (fitted.x !== area.x || fitted.y !== area.y) {
+          if (host) {
+            say("Finish moving the nearby nodes before attaching this guidepost.")
+            return Promise.resolve(false)
+          }
+          edits[id].after = { ...after, x: fitted.x, y: fitted.y }
+        }
+        for (const [name, to] of fitted.pushed) {
+          if (name.startsWith(FREE)) {
+            const key = name.slice(FREE.length), note = posts[key]
+            edits[key] = { before: note, after: { ...note, x: to.x, y: to.y } }
+          } else {
+            const from = this.boxOf(name), row = this.position(name)
+            if (!from || !row) continue
+            cards[name] = { ...row, x: row.x + to.x - from.x, y: row.y + to.y - from.y }
+            placed[name] = this.canvasSeq
+          }
+        }
+      }
+    }
+    const word = !before ? "Added" : after ? "Changed" : "Removed"
+    const edit = this.step(word + " a guidepost", [])
+    return new Promise(resolve => this.outbox.add({
+      send: (once, action) => this.client.changeCanvas(project, { guideposts: edits, guidepost_key, cards, placed }, { once, edit, action }),
+      done: answer => {
+        if (!this.retired && this.projectId === project && this.postsSeq < answer.seq) {
+          const changed = { ...this.guideposts.get() }
+          for (const [key, value] of Object.entries(edits)) {
+            if (value.after) changed[key] = value.after
+            else delete changed[key]
+          }
+          this.applyGuideposts(changed, answer.seq, answer.guidepost_key)
+        }
+        resolve(true)
+      },
+      refused: error => {
+        this.history.forget(edit)
+        this.readGuideposts()
+        say("Couldn’t save the guidepost", error)
+        resolve(false)
+      },
+    }))
+  }
+
+  addGuidepost(x: number, y: number, host?: string) {
+    const id = crypto.randomUUID()
+    void this.changeGuidepost(id, null, { text: "", expanded: true, x, y, ...(host ? { host } : {}) })
+      .then(saved => { if (saved && !this.retired) this.editingGuidepost.set(id) })
   }
 
   /** Heard the canvas at revision `seq`. */
@@ -1285,17 +1439,18 @@ export class CanvasStore {
       const pose = this.poseOf(name)
       if (pose) boxes.set(name, this.laid(name, pose))
     }
+    for (const [id, post] of Object.entries(this.guideposts.get())) if (!post.host) boxes.set(FREE + id, freeBox(post))
     const views = new Map(left.map((element) => [element.name, viewOf(element)]))
     const sizes = new Map(left.map((element) => {
       const view = views.get(element.name)!
       const w = widthFor(view)
-      return [element.name, { w: bodyWidth(view, w), h: heightFor(view, w) + underOf(view) }]
+      return [element.name, occupied(this.guideposts.get(), element.name, { x: 0, y: 0, w: bodyWidth(view, w), h: heightFor(view, w) + underOf(view) })]
     }))
     const names = left.map((element) => element.name)
     const placed = homesFor(names, readsOf(this.state!), boxes, (name) => sizes.get(name)!, boxes.size ? this.onScreen() : undefined)
     return new Map([...placed].map(([name, row]) => {
       const view = views.get(name)!
-      const box = canvasBox(view, { x: row.x, y: row.y, w: row.w ?? sizes.get(name)!.w, h: sizes.get(name)!.h })
+      const box = canvasBox(view, withoutPosts(this.guideposts.get(), name, { x: row.x, y: row.y, w: row.w ?? sizes.get(name)!.w, h: sizes.get(name)!.h }))
       return [name, { x: box.x, y: box.y, w: box.w }]
     }))
   }
@@ -1394,7 +1549,7 @@ export class CanvasStore {
     const view = this.get(name)
     if (!view) return box
     const drawn = bodyBox(view, box)
-    return { ...drawn, h: drawn.h + underOf(view) }
+    return occupied(this.guideposts.get(), name, { ...drawn, h: drawn.h + underOf(view) })
   }
 
   /** Where a block of boxes goes to lie on nothing: there, with what it lies on pushed aside under `edit`, unless something that can't be is in the way. */
@@ -1417,11 +1572,16 @@ export class CanvasStore {
     // A row is what the page last said of it, and a node may not have heard yet.
     const box = this.poseOf(name)
     if (!box) return null
-    return bare ? bodyBox(view, box) : this.laid(name, box)
+    return bare ? occupied(this.guideposts.get(), name, bodyBox(view, box)) : this.laid(name, box)
+  }
+
+  fitBounds(): Box[] {
+    return [...this.field(undefined, true).entries()].map(([, box]) => box)
   }
 
   private field(besides?: Set<string>, bare = false): Field {
     const field = new Field()
+    for (const [id, post] of Object.entries(this.guideposts.get())) if (!post.host) field.add(FREE + id, freeBox(post))
     for (const name of this.ids.keys()) {
       const box = besides?.has(name) ? null : this.boxOf(name, bare)
       if (box) field.add(name, box)
@@ -1435,6 +1595,7 @@ export class CanvasStore {
     const view = this.views.get(name)
     if (!view) return undefined
     const per = bodyWidth(view, 1)
+    if (latched(this.guideposts.get(), name).length) return undefined
     const tall = (w: number) => this.laid(name, { x: 0, y: 0, w: w / per, h: heightFor(view, w / per) }).h
     return tall(NARROWEST) < tall(NARROWEST * 2) ? tall : undefined
   }
@@ -1467,7 +1628,7 @@ export class CanvasStore {
     const id = this.ids.get(name)
     if (!id) return
     const view = this.get(name)
-    const canonical = view ? canvasBox(view, to) : to
+    const canonical = view ? canvasBox(view, withoutPosts(this.guideposts.get(), name, to)) : to
     const row = { x: Math.round(canonical.x), y: Math.round(canonical.y), w: Math.round(canonical.w) }
     const resized = this.poseOf(name)?.w !== row.w
     this.glide(name, resized ? row : { x: row.x, y: row.y })
@@ -1548,8 +1709,8 @@ export class CanvasStore {
       const pose = this.poseOf(name)
       field.remove(name)
       // Keep saved image anchors when reopening a wider selected version whose canonical v1 box is itself clear (fb38c79ff6).
-      const widerImage = Boolean(view?.asset?.kind === "image" && !view.hereWords && shownOf(view) && pose && box.w > pose.w + 0.5)
-      const probe = widerImage && pose ? pose : box
+      const widerImage = Boolean(view?.asset?.kind === "image" && !view.hereWords && shownOf(view) && pose && withoutPosts(this.guideposts.get(), name, box).w > pose.w + 0.5)
+      const probe = widerImage && pose ? occupied(this.guideposts.get(), name, pose) : box
       if ([...field.under(probe).keys()].some((other) => other < name)) field.add(name, this.giveWay(name, field, box, {}))
       else field.add(name, box)
     }
@@ -3487,7 +3648,7 @@ export class CanvasStore {
     this.gesture = edit
     this.push(field, pushed)
     this.gesture = null
-    const canonical = canvasBox(view, fitted)
+    const canonical = canvasBox(view, withoutPosts(this.guideposts.get(), key, fitted))
     return { x: Math.round(canonical.x), y: Math.round(canonical.y), w: Math.round(canonical.w) }
   }
 
@@ -3688,7 +3849,7 @@ export class CanvasStore {
       this.letBack(pushed)
       for (const [other, to] of pushed) {
         const otherView = this.get(other)
-        const canonical = otherView ? canvasBox(otherView, to) : to
+        const canonical = otherView ? canvasBox(otherView, withoutPosts(this.guideposts.get(), other, to)) : to
         this.glide(other, { x: Math.round(canonical.x), y: Math.round(canonical.y) })
       }
       pulling.shown = new Set(pushed.keys())

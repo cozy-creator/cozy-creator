@@ -94,7 +94,11 @@ function ProjectSync({ id }: { id: string }) {
       taken.set(query.queryHash, data)
       try {
         if (query.queryHash === read) store.applyState(data as NonNullable<typeof state>)
-        else { const { cards, began, seq } = data as Canvas & { began: number }; store.applyCanvas(cards, began, seq) }
+        else {
+          const { cards, began, seq, guideposts, guidepost_key } = data as Canvas & { began: number }
+          store.applyGuideposts(guideposts, seq, guidepost_key)
+          store.applyCanvas(cards, began, seq)
+        }
       } catch (error) { reportError(error) }
     }
     for (const hash of [read, placed]) { const query = cache.get(hash); if (query) take(query) }
@@ -123,7 +127,10 @@ function ProjectSync({ id }: { id: string }) {
     const readHistory = () => void stream.whenShown(id, controller.signal).then(() => store.history.read(), () => {})
     readHistory()
     const unsubscribe = stream.subscribe((event) => {
-      if (event.type === "canvas" && event.id === id) store.applyRows(event.cards, event.seq)
+      if (event.type === "canvas" && event.id === id) {
+        if (event.refresh) store.readGuideposts(event.seq)
+        else store.applyRows(event.cards, event.seq)
+      }
       if (event.type === "history" && event.id === id) store.history.read()
       if (event.type === "ahead.updated" && event.project === id) store.applyAhead(event.ahead)
       if (event.type === "resync" || event.type === "hello") {
@@ -205,9 +212,10 @@ function Empty({ choose }: { choose: () => void }) {
   const store = useCanvasStore()
   useSignal(store.names)
   const empty = useNodesValue((nodes) => nodes.length === 0)
+  const posts = useSignal(store.guideposts)
   const home = useMatch({ path: "/", end: true })
   const making = useSignal(asked)
-  if (!empty || (store.projectId && !store.hasRead) || !store.empty) return null
+  if (!empty || Object.keys(posts).length || (store.projectId && !store.hasRead) || !store.empty) return null
   if (home && !store.projectId) return making ? null : <div className="empty-canvas"><p className="home-line">No project is open. Pick one above, or press + to start one.</p></div>
   return (
     <div className="empty-canvas">
@@ -532,12 +540,12 @@ function Canvas({
     let fitted = Boolean(saved)
     const fitOnce = async () => {
       if (fitted || !store.projectId || store.focusedName.get() || openedNow.current) return
-      if (openedOn && !await flow.fitView(fitOver())) return
+      if (openedOn && !await flow.fitView({ ...fitOver(), bounds: store.fitBounds() })) return
       fitted = true
       keepViewport(store.projectId, flow.getViewport())
     }
     store.onFirstRead = async () => {
-      if (flow.getNodes().length || !store.projectId) return fitOnce()
+      if (flow.getNodes().length || Object.keys(store.guideposts.get()).length || !store.projectId) return fitOnce()
     }
     store.onPlaced = fitOnce
     store.askMachine = () => navigate(to("machines"))
@@ -601,7 +609,7 @@ function Canvas({
       return
     }
     aim.current = null
-    glide(flow.fitView({ ...fitOver(), duration: HERE_MS }))
+    glide(flow.fitView({ ...fitOver(), bounds: store.fitBounds(), duration: HERE_MS }))
   }, [flow, store, glide])
   /** What's selected, else the box worked on. */
   const fitSelected = useCallback(() => {
@@ -612,7 +620,7 @@ function Canvas({
     const nodes = flow.getNodes().filter((node) => node.selected)
     if (!nodes.length) return fit()
     aim.current = null
-    glide(flow.fitView({ ...fitOver(), maxZoom: 2.5, bounds: nodes.map((node) => node.bounds), duration: HERE_MS }))
+    glide(flow.fitView({ ...fitOver(), maxZoom: 2.5, bounds: nodes.map((node) => store.boxOf(node.data.name, true) ?? node.bounds), duration: HERE_MS }))
   }, [flow, store, fit, glide])
   const zoomItems = useCallback(
     (): ZoomItem[] => [
@@ -662,6 +670,7 @@ function Canvas({
         store.setHot(null)
         return
       }
+      if (load.guidepost) { store.addGuidepost(Math.round(point.x - 126), Math.round(point.y - 18)); return }
       if (load.tool) placer.addTool(load.tool, point, load.fields)
       if (load.take && !(under && store.takePicture(under, load.take))) placer.addFile(load.take, point)
     },
@@ -1010,6 +1019,10 @@ function Canvas({
           if (store.focusedName.get()) return
           setShut(next)
           saveToolsShut(next)
+        }}
+        onGuidepost={() => {
+          const at = visibleCentre()
+          store.addGuidepost(Math.round(at.x - 126), Math.round(at.y - 81), flow.selected().length === 1 ? flow.selected()[0].data.name : undefined)
         }}
         onPlace={(tool) => {
           if (store.focusedName.get()) return

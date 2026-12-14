@@ -9,6 +9,7 @@ import type { Tool } from "../api/calcifer"
 import { Icon } from "../ui/Icon"
 import { ACCORDION_TRANSITION, EASE } from "../ui/motion"
 import type { Load } from "./carry"
+import type { Carried } from "./checkpoints"
 import { useCanvasStore } from "./context"
 import { modelLabel, paletteEntries, withBuiltIns, type Operation, type PaletteEntry } from "./palette"
 import { useDragScroll } from "./dragScroll"
@@ -25,6 +26,12 @@ export function indefiniteArticle(label: string): "a" | "an" {
 }
 
 /** A tool dragged out or clicked/activated to place on the canvas. */
+const carryPost: Carried = {
+  canvas: true,
+  whyNot: (_name, view) => view?.asset && !view.placing ? null : "Drop a guidepost on a node or on open canvas.",
+  put: (store, name) => store.addGuidepost(0, 0, name),
+}
+
 const toolLoad = (tool: Tool): Load => ({ tool, box: carryingTool(tool) })
 
 /** A tool to drag out or click/activate to place, called `label`; its package, what it does and where it's from on hover. */
@@ -93,7 +100,7 @@ function ToolGroup({ entry, open, toggle, onPlace }: { entry: PaletteEntry; open
 }
 
 /** Drag a tool onto the canvas or a box, or click / press Enter or Space to place it at canvas center. */
-export function ToolPanel({ project, shut, setShut, onPlace }: { project: string | null; shut: boolean; setShut: (shut: boolean) => void; onPlace?: (tool: Tool) => void }) {
+export function ToolPanel({ project, shut, setShut, onPlace, onGuidepost }: { onGuidepost: () => void; project: string | null; shut: boolean; setShut: (shut: boolean) => void; onPlace?: (tool: Tool) => void }) {
   const { client } = useConnection()
   const to = useTo()
   const store = useCanvasStore()
@@ -106,6 +113,8 @@ export function ToolPanel({ project, shut, setShut, onPlace }: { project: string
   const entries = useMemo(() => paletteEntries(tools ?? []), [tools])
   const list = useDragScroll({
     lift(pressed) {
+      const post = pressed.closest<HTMLElement>("[data-add-guidepost]")
+      if (post) return { load: { guidepost: true, box: carryPost }, from: post }
       const from = pressed.closest<HTMLElement>("li[data-implementation]")
       const entry = entries.find((entry) => entry.key === from?.dataset.toolOperation)
       const tool = entry?.variants.find((tool) => tool.id === from?.dataset.tool)
@@ -132,6 +141,9 @@ export function ToolPanel({ project, shut, setShut, onPlace }: { project: string
         <div ref={list} className={`tool-groups ${isPlaceholderData ? "stale" : ""}`}>
           <section data-palette="tools">
             {error ? <p className="warn">{error instanceof Error ? error.message : String(error)}</p> : null}
+            {project && <button className="tool guidepost-tool" type="button" data-add-guidepost="" title="Drag onto a node to attach, or onto the canvas to place" onClick={onGuidepost}>
+              <span aria-hidden="true" /><b>Guidepost</b>
+            </button>}
             <ul>{entries.map((entry) => <ToolGroup key={entry.key} entry={entry} open={open === entry.key} toggle={() => setOpen(open === entry.key ? null : entry.key)} onPlace={onPlace} />)}</ul>
           </section>
         </div>

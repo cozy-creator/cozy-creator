@@ -190,8 +190,8 @@ pub(crate) fn project_opened(dir: &Path) {
 }
 
 /// Tells every stream these rows of project `id`'s canvas changed; none is a row gone.
-pub(crate) fn canvas(id: &str, seq: u64, cards: BTreeMap<String, Option<Card>>) {
-    let event = StreamEvent::Canvas { id: id.to_owned(), seq, cards };
+pub(crate) fn canvas(id: &str, seq: u64, cards: BTreeMap<String, Option<Card>>, refresh: bool) {
+    let event = StreamEvent::Canvas { id: id.to_owned(), seq, cards, refresh };
     let _ = PROJECTS.said.send(event);
 }
 

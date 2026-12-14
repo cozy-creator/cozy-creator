@@ -12,6 +12,7 @@ export const STILL = 6
 /** What's carried, and the ways it lands: on a box that takes it, as a new box of a tool starting with `fields`, as a take's file, or as a mention by name. */
 export interface Load {
   box?: Carried
+  guidepost?: boolean
   tool?: Tool
   fields?: Record<string, unknown>
   take?: CarriedFile

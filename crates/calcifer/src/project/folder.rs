@@ -1276,6 +1276,11 @@ fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
 }
 
+struct CanvasEvent {
+    id: String,
+    cards: BTreeMap<String, Option<api::calcifer::project::Card>>,
+}
+
 /// One act: what it has changed so far of each part, over what was committed when it began. A part it hasn't touched is read from `base`.
 struct Acting {
     id: usize,
@@ -1289,6 +1294,7 @@ struct Acting {
     measured: RefCell<Option<BTreeMap<String, Measured>>>,
     extra: RefCell<Extra>,
     made: RefCell<Vec<Made>>,
+    canvas_event: RefCell<Option<CanvasEvent>>,
     after: RefCell<Vec<Box<dyn FnOnce(u64)>>>,
     /// Writes to its run journal, committed with it (`join_act`).
     joined: RefCell<Vec<db::Joined>>,
@@ -1640,6 +1646,7 @@ impl Folder {
             measured: RefCell::default(),
             extra: RefCell::default(),
             made: RefCell::default(),
+            canvas_event: RefCell::default(),
             after: RefCell::default(),
             joined: RefCell::default(),
         });
@@ -1656,6 +1663,7 @@ impl Folder {
         if let Some(written) = act.written.into_inner() {
             after.written = Arc::new(written);
         }
+        let refresh = changed[0] && super::guideposts::changed(&act.base.written, &after.written);
         if let Some(mut canvas) = act.canvas.into_inner() {
             let seq = act.base.seq + 1;
             canvas.iter_mut().filter(|(key, row)| act.base.canvas.get(*key) != Some(row)).for_each(|(_, row)| row.seq = seq);
@@ -1722,6 +1730,11 @@ impl Folder {
         };
         super::history::committed(self, entry);
         let now = seq.unwrap_or(act.base.seq);
+        if let Some(event) = act.canvas_event.into_inner() {
+            crate::events::canvas(&event.id, now, event.cards, refresh);
+        } else if refresh {
+            crate::events::canvas(&super::project_id(&self.dir), now, BTreeMap::new(), true);
+        }
         for told in act.after.into_inner() {
             told(now);
         }
@@ -1755,6 +1768,14 @@ impl Folder {
         act.joined.borrow_mut().push(write);
         act.after.borrow_mut().push(Box::new(then));
         true
+    }
+
+    /// Publish one coherent canvas revision. In particular, undo can restore the rows before the annotation.
+    pub(super) fn canvas_event(&self, id: &str, cards: BTreeMap<String, Option<api::calcifer::project::Card>>) {
+        let act = acting(self.id()).expect("canvas events are registered in a project transaction");
+        let mut pending = act.canvas_event.borrow_mut();
+        let event = pending.get_or_insert_with(|| CanvasEvent { id: id.to_owned(), cards: BTreeMap::new() });
+        event.cards.extend(cards);
     }
 
     /// Done once the act this is in commits, given the revision it made: what a stream is told.
@@ -2019,10 +2040,15 @@ impl Folder {
     }
 
     /// Its canvas rows and the revision they're of, read at once.
-    pub(crate) fn canvas_at(&self) -> Result<(u64, BTreeMap<String, CardRow>), Error> {
+    pub(crate) fn canvas_at(&self) -> Result<api::calcifer::project::Canvas, Error> {
         let held = self.held()?;
         let stored = &held.as_ref().expect("held").stored;
-        Ok((stored.seq, (*stored.canvas).clone()))
+        Ok(api::calcifer::project::Canvas {
+            seq: stored.seq,
+            cards: stored.canvas.values().map(|row| (row.name.clone(), row.card)).collect(),
+            guideposts: super::guideposts::shown(&stored.written)?,
+            guidepost_key: super::guideposts::key(&stored.written)?,
+        })
     }
 
     pub(crate) fn edit_canvas<R>(&self, change: impl FnOnce(&mut BTreeMap<String, CardRow>) -> Result<R, Error>) -> Result<R, Error> {
