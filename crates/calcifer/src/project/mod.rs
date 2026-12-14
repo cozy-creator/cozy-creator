@@ -254,7 +254,6 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/render-actions", post(actions::submit))
         .route("/v1/projects/{id}/render-actions/{action}", get(actions::read))
         .route("/v1/projects/{id}/render-quotes", post(render_quotes))
-        .route("/v1/projects/{id}/render-plan", get(render_plan::read))
         .route("/v1/projects/{id}/runs/submit", post(crate::runs::submit_project))
         .route("/v1/projects/{id}/runs/{run}", get(crate::api::show))
         .route("/v1/projects/{id}/runs/{run}/cancel", post(crate::api::cancel))
@@ -294,6 +293,8 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route_layer(axum::middleware::from_fn(history::record))
         // Outside the history's: a write answered again is no edit of its own.
         .route_layer(axum::middleware::from_fn_with_state(api.clone(), keyed::answered))
+        // Observing a plan must not attach a journal or resume owed renders (keyed::answered).
+        .route("/v1/projects/{id}/render-plan", get(render_plan::read))
         .route_layer(axum::middleware::from_fn_with_state(api.clone(), vault::privacy))
         .route("/v1/projects/{id}/vault", get(vault::read).post(vault::write))
         .route("/v1/projects/{id}/vault/operations/{operation}", axum::routing::put(vault_operation::write).delete(vault_operation::acknowledge))

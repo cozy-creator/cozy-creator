@@ -25,7 +25,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::{Asking, Doc, Folder, Package, Renderer, Tool, binder, db, format, graph, vault};
+use super::{Asking, Doc, Folder, Package, Renderer, Tool, binder, folder::NodeSnapshot, format, graph, vault};
 use crate::api::{Api, Refusal};
 
 #[derive(Deserialize)]
@@ -44,25 +44,64 @@ pub(super) async fn read(
     Path(id): Path<String>,
     Query(query): Query<QueryPlan>,
 ) -> Result<Json<RenderPlan>, Refusal> {
-    let (root, _access) = vault::admit_project_root(&api, &id).await.map_err(Refusal)?;
-    let view = super::current_view(&root).map_err(Refusal)?;
-    let plan = tokio::task::block_in_place(|| inspect(&api, &view, query)).map_err(Refusal)?;
-    if super::current_view(&root).map_err(Refusal)? != view {
-        return Err(Refusal(Error::new(
-            Kind::Conflict,
-            "project_view_changed",
-            "The project changed while planning. Retry the preview.",
-        )));
-    }
+    let plan = observe(&api, &id, |folder, stored| inspect(&api, folder, stored, query)).await?;
     Ok(Json(plan))
 }
 
-fn inspect(api: &Api, view: &FsPath, query: QueryPlan) -> Result<RenderPlan, Error> {
-    // Project::open can resume owed work and migrate storage. A preview may do neither.
-    let path = view.join(db::DB);
-    let conn = db::connect(&path, true)?;
-    db::require_current(&conn, &path)?;
-    let (_, stored) = db::read(&conn, &path)?;
+/// A project read that cannot attach a walk, start work, migrate storage, or
+/// register a copied folder. Keep vault::privacy around the whole response.
+pub(super) async fn observe<T>(
+    api: &Arc<Api>,
+    named: &str,
+    read: impl FnOnce(&Folder, NodeSnapshot) -> Result<T, Error>,
+) -> Result<T, Refusal> {
+    let (root, _access) = vault::admit_project_root(api, named).await.map_err(Refusal)?;
+    let _activity = api.projects.track_request(api, &root);
+    super::refuse_own_folder(&root).map_err(Refusal)?;
+    let view = super::current_view(&root).map_err(Refusal)?;
+    let file = super::db_file(&view);
+    let mount = vault::mount_identity(&root);
+    let answer = tokio::task::block_in_place(|| {
+        if let Some(open) = api.projects.now_open().into_iter().find(|p| p.root == root) {
+            open.require_view()?;
+            let answer = read(&open.folder, open.folder.node_snapshot()?)?;
+            open.require_view()?;
+            return Ok(answer);
+        }
+        let folder = Folder::at(&view);
+        let (id, snapshot) = folder.inspect_snapshot()?;
+        let owner = api
+            .calcifer
+            .maintenance_store()
+            .known_project(&id)
+            .map_err(|e| Error::internal("calcifer_store", e.to_string()))?;
+        if owner.is_none_or(|owner| owner.path != root)
+            || (vault::encrypted(&root) && vault::project_id(&root).as_ref() != Some(&id))
+        {
+            return Err(Error::new(
+                Kind::Conflict,
+                "project_identity",
+                "Open this project once to establish its identity before previewing it.",
+            )
+            .next("cozy open"));
+        }
+        read(&folder, snapshot)
+    })
+    .map_err(Refusal)?;
+    if super::current_view(&root).map_err(Refusal)? != view
+        || super::db_file(&view) != file
+        || vault::mount_identity(&root) != mount
+    {
+        return Err(Refusal(Error::new(
+            Kind::Conflict,
+            "project_view_changed",
+            "The project changed while reading. Retry the preview.",
+        )));
+    }
+    Ok(answer)
+}
+
+fn inspect(api: &Api, folder: &Folder, stored: NodeSnapshot, query: QueryPlan) -> Result<RenderPlan, Error> {
     let machine = if query.on.is_empty() {
         None
     } else {
@@ -72,11 +111,8 @@ fn inspect(api: &Api, view: &FsPath, query: QueryPlan) -> Result<RenderPlan, Err
         };
         Some(api.calcifer.machine_name_now(name))
     };
-    drop(conn);
-    let folder = Folder::at(view);
-    let mut lock = Arc::unwrap_or_clone(stored.lock);
-    lock.walk.renames.clone_from(&stored.walk.walk.renames);
-    let doc = Doc::of(&folder, &stored.written, &lock)?;
+    let lock = Arc::unwrap_or_clone(stored.lock);
+    let doc = Doc::of(folder, &stored.written, &lock)?;
     let stand = doc.stand(&lock);
     let asking = Asking { doc, lock, stand };
     let names: Vec<usize> = query
@@ -104,9 +140,9 @@ fn inspect(api: &Api, view: &FsPath, query: QueryPlan) -> Result<RenderPlan, Err
     }
     let mut targets = vec![];
     for i in names {
-        let mut target = describe(&asking, &folder, i, &selected);
+        let mut target = describe(&asking, folder, i, &selected);
         if asking.doc.tool(i).is_some() {
-            local(&asking, &folder, i, &mut target, query.full);
+            local(&asking, folder, i, &mut target, query.full);
         } else if !asking.doc.assets[i].hollow {
             let catalog = Catalog {
                 home: api.machines.hubs.home().root(),

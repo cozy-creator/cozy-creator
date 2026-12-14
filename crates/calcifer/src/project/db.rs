@@ -212,13 +212,26 @@ pub(crate) fn connect(path: &Path, read_only: bool) -> Result<Connection, Error>
 /// nothing checked or created, so a read that needs one more pays a file open, not an open's checks (cl-1010). It reads as any reader
 /// does (`query_only`): one opened read-only would rebuild the WAL's index from the WAL itself, a slower read each time.
 pub(crate) fn reader(path: &Path) -> Result<Connection, Error> {
-    let conn = connect(path, false)?;
+    current_reader(path, false)
+}
+
+fn current_reader(path: &Path, read_only: bool) -> Result<Connection, Error> {
+    let conn = connect(path, read_only)?;
     // Only a current one: a project.db not yet migrated is opened as the project's reader opens it, which migrates it.
     require_current(&conn, path)?;
     conn.pragma_update(None, "query_only", "ON").map_err(|error| sql(path, error))?;
     conn.pragma_update(None, "temp_store", "MEMORY").map_err(|error| sql(path, error))?;
     crate::store::register_owner(&conn, path.parent().map(Path::to_owned)).map_err(|error| sql(path, error))?;
     Ok(conn)
+}
+
+/// Inspect a closed project without migration, registration or journal admission.
+/// Its native identity and document are read in the same transaction.
+pub(super) fn inspect(path: &Path) -> Result<(String, Stored), Error> {
+    let conn = current_reader(path, true)?;
+    let tx = conn.unchecked_transaction().map_err(|e| sql(path, e))?;
+    let (id, _) = identity(&tx).ok_or_else(|| Error::new(Kind::Validation, "project_identity", "This project has no native identity."))?;
+    Ok((id, load(&tx, path)?))
 }
 
 /// Temporarily sets `busy_timeout(Duration::ZERO)` on `conn` and unconditionally restores `WAIT`
@@ -507,7 +520,7 @@ fn read_lock(conn: &Connection, at: &Path) -> Result<Lock, Error> {
     Ok(lock)
 }
 
-pub(super) fn require_current(conn: &Connection, path: &Path) -> Result<(), Error> {
+fn require_current(conn: &Connection, path: &Path) -> Result<(), Error> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(|error| sql(path, error))?;
     if !(UNNUMBERED..=VERSION).contains(&version) {
         return Err(Error::new(Kind::Validation, "project_db_version", format!("{} uses schema {version}, which this Cozy can't open (it opens up to schema {VERSION}).", path.display()))
