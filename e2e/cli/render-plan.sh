@@ -37,6 +37,8 @@ with tempfile.TemporaryDirectory(prefix="render-plan-", dir=Path.home()) as tmp:
         clips = [{"clip": src}]
         return {"cozy/edit": {"fps": 24, "resolution": "720p", "timeline": {"tracks": [{"clips": clips}]}}}
 
+    manifest, = cli("schema", "plan")["commands"]
+    assert manifest["mutability"] == "read_only" and manifest["cost"] == "none" and manifest["requires_project"], manifest
     source = work / "still.png"
     source.write_bytes(
         b"\x89PNG\r\n\x1a\n"

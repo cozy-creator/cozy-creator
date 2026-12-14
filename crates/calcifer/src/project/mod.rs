@@ -293,12 +293,13 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route_layer(axum::middleware::from_fn(history::record))
         // Outside the history's: a write answered again is no edit of its own.
         .route_layer(axum::middleware::from_fn_with_state(api.clone(), keyed::answered))
-        // Observing a plan must not attach a journal or resume owed renders (keyed::answered).
-        .route("/v1/projects/{id}/render-plan", get(render_plan::read))
         .route_layer(axum::middleware::from_fn_with_state(api.clone(), vault::privacy))
         .route("/v1/projects/{id}/vault", get(vault::read).post(vault::write))
         .route("/v1/projects/{id}/vault/operations/{operation}", axum::routing::put(vault_operation::write).delete(vault_operation::acknowledge))
         .route("/v1/projects/{id}/address", get(address))
+        // Retain vault protection without attaching a journal and resuming work (keyed::answered).
+        .route("/v1/projects/{id}/render-plan", get(render_plan::read)
+            .route_layer(axum::middleware::from_fn_with_state(api.clone(), vault::privacy)))
         // A project's folder renamed or trashed (cl-1097): outside the layers, as nothing of it may stay open, and a locked one moves too.
         .route("/v1/projects/{id}/name", put(name))
         .route("/v1/projects/{id}", delete(delete_project))
