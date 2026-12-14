@@ -545,7 +545,7 @@ function spanOf(store: CanvasStore, name: string, field: ToolField, mention: str
 
 /** One row of a list, or a block: each member drawn by these same rules. */
 function Members({ name, group, bound, view, place, label, focus = false }: { name: string; group: ToolField; bound: Bound; view: ElementView; place: string; label: string; focus?: boolean }) {
-  const members = group.members ?? []
+  const members = (group.members ?? []).filter((member) => !member.hidden)
   const row = isRow(bound.value) ? bound.value : {}
   const firstText = members.find((member) => member.type === "prompt" || member.type === "words")?.field
   const each = (member: ToolField) => (
@@ -827,8 +827,8 @@ const Sections = createContext<{ row: number | null; setRow: Dispatch<SetStateAc
 export function framedOf(view: ElementView, fields: ToolField[]): ToolField[] {
   // A picture or a video with no tool asks nothing: its words are a tool's to ask for (Paul, 11-12, cl-933).
   if (!view.hereWords || (!view.asset?.tool && view.asset?.kind !== "text")) return []
-  const first = mainText(fields) ?? fields.find((field) => field.type === "slot")
   const rows = fields.find((field) => timedList(field) && field.members?.some((member) => member.type === "prompt"))
+  const first = mainText(fields) ?? (rows ? undefined : fields.find((field) => field.type === "slot" && !field.hidden))
   return [...(first ? [first] : []), ...(rows ? [rows] : [])]
 }
 

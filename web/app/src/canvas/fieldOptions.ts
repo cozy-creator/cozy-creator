@@ -72,12 +72,28 @@ function promptMentions(fields: readonly ToolField[], values: Record<string, unk
   return texts.flatMap(mentionsIn)
 }
 
+function hasPromptField(fields: readonly ToolField[]): boolean {
+  return fields.some(
+    (field) => field.type === "prompt" || (field.type === "group" && Boolean(field.members?.length) && hasPromptField(field.members!)),
+  )
+}
+
 /** Whether a top-level tool field applies to the box's current inputs:
+ *  - Fields declared `hidden` (e.g. `prompt_upsampling` / `magic_prompt` on builtin image models)
+ *    stay out of the Focus UI while remaining callable via API/CLI.
+ *  - Redundant single-asset `slot` drop-boxes on prompt-bearing tools (where inline `<slot-name:asset>`
+ *    mentions work) stay hidden when empty, while remaining visible on promptless tools (e.g. BiRefNet,
+ *    upscalers), on plain-`words` tools without inline slot mentions, or whenever a legacy saved asset
+ *    already stores an explicit non-empty value in that slot field so the user can inspect or clear it.
  *  - Img2img `strength` only applies when a base `image` slot is filled, an `<edit:...>` mention is present,
  *    or the user explicitly set a non-default value (never hides required-media upscale or control-row strength).
  *  - `reference_strength` only applies when a prompt contains at least one plain (non-`edit:`) reference
  *    mention or the user explicitly set a non-default value. */
 export function isFieldRelevant(field: ToolField, fields: readonly ToolField[], values: Record<string, unknown>): boolean {
+  if (field.hidden) return false
+  if (field.type === "slot" && !field.multiple && hasPromptField(fields)) {
+    return hasNonEmptyValue(values[field.field])
+  }
   if (field.field === "strength") {
     const hasOptionalImageSlot = fields.some((f) => f.field === "image" && f.type === "slot" && !f.required)
     const hasRequiredSlot = fields.some((f) => f.type === "slot" && Boolean(f.required))

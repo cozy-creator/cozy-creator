@@ -36,6 +36,8 @@ function loadTs(rel) {
 }
 
 const { sortChoiceOptions, isFieldRelevant } = await loadTs("canvas/fieldOptions.ts")
+const { fieldsOf, heldBeyond } = await loadTs("canvas/controls.ts")
+const { chipWords, slotFieldFor, toolSlotsOf } = await loadTs("canvas/text.ts")
 
 test("sortChoiceOptions sorts numeric and same-unit lists ascending without mutating input", () => {
   const raw = [1, 16, 4, 8]
@@ -161,4 +163,151 @@ test("builtin package manifests declare numeric and semantic option literals in 
   for (const ep of ["ask", "caption", "write"]) {
     assert.deepEqual(findField(qwen3, ep, "reasoning_effort").type.union[1].literal, ["minimal", "low", "medium", "high", "xhigh"])
   }
+})
+
+test("all 8 builtin image manifests mark prompt_upsampling/magic_prompt hidden while keeping API/CLI opt-in intact", () => {
+  const readBuiltin = (name) => JSON.parse(fs.readFileSync(path.join(repoRoot, "crates/api/builtins", name), "utf8"))
+  const expected = [
+    ["qwen-image-2.json", "image", "prompt_upsampling", false],
+    ["minimax-h3-image.json", "generate", "prompt_upsampling", false],
+    ["ideogram-4-6.json", "image", "magic_prompt", false],
+    ["hunyuan-image-3.json", "image", "prompt_upsampling", false],
+    ["flux-2.json", "image", "prompt_upsampling", false],
+    ["flux.3-klein.json", "image", "prompt_upsampling", false],
+    ["p-h3-image.json", "generate", "prompt_upsampling", false],
+    ["fibo-2.json", "image", "prompt_upsampling", true],
+  ]
+
+  for (const [manifest, epName, fieldName, expectedDefault] of expected) {
+    const doc = readBuiltin(manifest)
+    const ep = doc.entrypoints.find((entry) => entry.name === epName)
+    assert.ok(ep, `${manifest} missing entrypoint ${epName}`)
+    const field = ep.request.fields.find((entry) => entry.name === fieldName)
+    assert.ok(field, `${manifest}/${epName} missing field ${fieldName}`)
+    assert.equal(field.default, expectedDefault, `${manifest}/${epName}.${fieldName} default mismatch`)
+    assert.equal(field.extra?.hidden, true, `${manifest}/${epName}.${fieldName} must set extra.hidden = true`)
+    assert.equal(ep.invocable.defaults[`request/${fieldName}`], expectedDefault, `${manifest}/${epName} invocable default mismatch`)
+    assert.ok(ep.invocable.parameters.includes(fieldName), `${manifest}/${epName} must keep ${fieldName} callable via API/CLI`)
+  }
+})
+
+test("isFieldRelevant hides hidden upsampler toggles while keeping non-hidden toggles and preventing HeldLine fallback", () => {
+  const qwenFields = [
+    { field: "instructions", type: "prompt", label: "Instructions", required: false },
+    { field: "megapixels", type: "choice", label: "Megapixels", default: 2, options: [1, 2, 4] },
+    { field: "prompt_upsampling", type: "toggle", label: "Prompt upsampling", default: false, advanced: true, hidden: true },
+  ]
+  const ideogramFields = [
+    { field: "instructions", type: "prompt", label: "Instructions", required: false },
+    { field: "magic_prompt", type: "toggle", label: "Magic prompt", default: false, advanced: true, hidden: true },
+  ]
+  const fiboFields = [
+    { field: "instructions", type: "prompt", label: "Instructions", required: false },
+    { field: "prompt_upsampling", type: "toggle", label: "Prompt upsampling", default: true, advanced: true, hidden: true },
+  ]
+  const whenFixtureFields = [
+    { field: "instructions", type: "prompt", label: "Instructions", required: false },
+    { field: "prompt_upsampling", type: "toggle", label: "Prompt upsampling", default: true, advanced: true },
+  ]
+
+  assert.equal(isFieldRelevant(qwenFields[2], qwenFields, {}), false)
+  assert.equal(isFieldRelevant(qwenFields[2], qwenFields, { prompt_upsampling: true }), false)
+  assert.equal(isFieldRelevant(ideogramFields[1], ideogramFields, {}), false)
+  assert.equal(isFieldRelevant(ideogramFields[1], ideogramFields, { magic_prompt: true }), false)
+  assert.equal(isFieldRelevant(fiboFields[1], fiboFields, {}), false)
+  assert.equal(isFieldRelevant(fiboFields[1], fiboFields, { prompt_upsampling: false }), false)
+  assert.equal(isFieldRelevant(qwenFields[1], qwenFields, {}), true)
+  // Non-hidden `prompt_upsampling` (e.g. local `when.py` fixture) stays visible.
+  assert.equal(isFieldRelevant(whenFixtureFields[1], whenFixtureFields, {}), true)
+
+  // Hidden fields remain declared in `fieldsOf`, so `heldBeyond` never renders a raw HeldLine for them.
+  const tools = new Map([
+    ["qwen-image-2/image", { id: "qwen-image-2/image", package: "qwen-image-2", package_title: "Qwen Image 2", function: "image", release: "1", name: "image_1", label: "Image", makes: "image", fields: qwenFields }],
+  ])
+  const declared = fieldsOf({ name: "still", kind: "image", tool: "qwen-image-2/image", fields: { prompt_upsampling: true } }, tools)
+  assert.ok(declared.some((f) => f.field === "prompt_upsampling" && f.hidden === true))
+  assert.deepEqual(heldBeyond({ prompt_upsampling: true, instructions: "a fox" }, declared), [])
+})
+
+test("isFieldRelevant hides empty single-asset slots on prompt-bearing tools, shows legacy values, and preserves mention chips", () => {
+  const minimaxGenerateFields = [
+    { field: "summary", type: "prompt", label: "Summary" },
+    {
+      field: "beats",
+      type: "group",
+      list: true,
+      label: "Beats",
+      members: [
+        { field: "duration", type: "number", label: "Duration", default: 15, total: true },
+        { field: "description", type: "prompt", label: "Description" },
+      ],
+    },
+    { field: "first_frame", type: "slot", accept: "image", label: "First frame" },
+    { field: "last_frame", type: "slot", accept: "image", label: "Last frame" },
+  ]
+  const firstFrame = minimaxGenerateFields[2]
+  const lastFrame = minimaxGenerateFields[3]
+
+  // Empty slots hidden on MiniMax-H3 Generate (inline `<first-frame:...>` / `<last-frame:...>` replace them).
+  assert.equal(isFieldRelevant(firstFrame, minimaxGenerateFields, { summary: "A harbour at dusk." }), false)
+  assert.equal(isFieldRelevant(lastFrame, minimaxGenerateFields, { summary: "<first-frame:opening> Pan left." }), false)
+
+  // Legacy saved asset with explicit non-empty value still shows that slot so user can inspect or clear it.
+  assert.equal(isFieldRelevant(firstFrame, minimaxGenerateFields, { first_frame: "<opening>" }), true)
+  assert.equal(isFieldRelevant(lastFrame, minimaxGenerateFields, { first_frame: "<opening>" }), false)
+  assert.equal(isFieldRelevant(firstFrame, minimaxGenerateFields, { first_frame: "" }), false)
+  assert.equal(isFieldRelevant(firstFrame, minimaxGenerateFields, { first_frame: null }), false)
+
+  // MiniMax-H3 Edit: required single `plate` slot is hidden when empty, visible when explicitly populated.
+  const minimaxEditFields = [
+    { field: "plate", type: "slot", accept: "video", label: "Plate", required: true, spans: "beats" },
+    { field: "summary", type: "prompt", label: "Summary" },
+  ]
+  assert.equal(isFieldRelevant(minimaxEditFields[0], minimaxEditFields, { summary: "<plate:clip> Turn to rain." }), false)
+  assert.equal(isFieldRelevant(minimaxEditFields[0], minimaxEditFields, { plate: "<clip>" }), true)
+
+  // Group-nested prompt only (no top-level prompt) still counts as prompt-bearing.
+  const beatsOnlyFields = [
+    minimaxGenerateFields[1],
+    firstFrame,
+  ]
+  assert.equal(isFieldRelevant(firstFrame, beatsOnlyFields, {}), false)
+  assert.equal(isFieldRelevant(firstFrame, beatsOnlyFields, { first_frame: "<opening>" }), true)
+
+  // Multi-asset list slots (`multiple: true`) stay visible on prompt-bearing tools.
+  const multiSlot = { field: "references", type: "slot", accept: "image", label: "References", multiple: true }
+  assert.equal(isFieldRelevant(multiSlot, [...minimaxGenerateFields, multiSlot], {}), true)
+
+  // Declared slot fields stay intact in `fieldsOf` / `toolSlotsOf` / `slotFieldFor` / `chipWords` so inline mentions keep working.
+  const tools = new Map([
+    ["minimax-h3/generate", { id: "minimax-h3/generate", package: "minimax-h3", package_title: "MiniMax H3", function: "generate", release: "1", name: "shot_1", label: "Generate", makes: "video", fields: minimaxGenerateFields }],
+  ])
+  const declared = fieldsOf({ name: "shot_1", kind: "video", tool: "minimax-h3/generate", fields: {} }, tools)
+  assert.deepEqual(toolSlotsOf(declared).map((f) => f.field), ["first_frame", "last_frame"])
+  assert.equal(slotFieldFor(declared, "first-frame")?.label, "First frame")
+  assert.equal(chipWords("first-frame:opening", declared), "First frame · Opening")
+  assert.equal(chipWords("last-frame:ending.2", declared), "Last frame · Ending.2")
+})
+
+test("isFieldRelevant keeps slot boxes visible on promptless tools and plain-words tools", () => {
+  const birefnetFields = [
+    { field: "image", type: "slot", accept: "image", label: "Image", required: true },
+  ]
+  const upscaleFields = [
+    { field: "image", type: "slot", accept: "image", label: "Image", required: true },
+    { field: "scale", type: "choice", label: "Scale", default: 2, options: [2, 4] },
+  ]
+  const relayvsrFields = [
+    { field: "video", type: "slot", accept: "video", label: "Video", required: true },
+  ]
+  // Plain `words` (`Type::Str`) tools do not support inline `<slot:name>` mentions in binder/autocomplete.
+  const ltxFields = [
+    { field: "prompt", type: "words", label: "Prompt" },
+    { field: "first_frame", type: "slot", accept: "image", label: "First frame" },
+  ]
+
+  assert.equal(isFieldRelevant(birefnetFields[0], birefnetFields, {}), true)
+  assert.equal(isFieldRelevant(upscaleFields[0], upscaleFields, {}), true)
+  assert.equal(isFieldRelevant(relayvsrFields[0], relayvsrFields, {}), true)
+  assert.equal(isFieldRelevant(ltxFields[1], ltxFields, {}), true)
 })

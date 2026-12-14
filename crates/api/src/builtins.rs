@@ -625,6 +625,33 @@ mod tests {
 
         // Fibo 2.0 requires JSON structured prompts; its VLM upsampler remains default-on.
         check_toggle("fibo-2", "image", "prompt_upsampling", true);
+
+        // Owner decision (2026-12-13): hide `prompt_upsampling` and `magic_prompt` toggles from
+        // the Focus UI across all 8 image models while keeping them callable as opt-in API/CLI
+        // parameters.
+        for (tool_id, field_name, expected_default) in [
+            ("ideogram-4-6/image", "magic_prompt", false),
+            ("minimax-h3-image/generate", "prompt_upsampling", false),
+            ("hunyuan-image-3/image", "prompt_upsampling", false),
+            ("qwen-image-2/image", "prompt_upsampling", false),
+            ("p-h3-image/generate", "prompt_upsampling", false),
+            ("flux-2/image", "prompt_upsampling", false),
+            ("flux.3-klein/image", "prompt_upsampling", false),
+            ("fibo-2/image", "prompt_upsampling", true),
+        ] {
+            let tool = tool_of(tool_id).unwrap_or_else(|| panic!("missing builtin tool {tool_id}"));
+            let field = tool
+                .fields
+                .iter()
+                .find(|f| f.field == field_name)
+                .unwrap_or_else(|| panic!("{tool_id} missing ToolField {field_name}"));
+            assert!(field.hidden, "{tool_id}.{field_name} must be hidden from Focus UI");
+            assert_eq!(
+                field.default,
+                Some(serde_json::Value::Bool(expected_default)),
+                "{tool_id}.{field_name} default mismatch"
+            );
+        }
     }
 
     #[test]
