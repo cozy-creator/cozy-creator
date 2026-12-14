@@ -397,8 +397,123 @@ fn print(lines: &[String]) {
     }
 }
 
-/// A file of nodes, read: its nodes as JSON, each take with only `file:` held for the project and named by its hash.
-async fn read_file(ctx: &Context, project: &Project, file: &Path) -> Result<Map<String, Value>, Error> {
+/// Identify a prospective media file's kind from its header bytes, matching
+/// Calcifer's image/video/audio classification without staging file bytes.
+fn sniff_media_kind(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(b"\x89PNG\r\n\x1a\n")
+        || head.starts_with(b"\xFF\xD8\xFF")
+        || head.starts_with(b"GIF87a")
+        || head.starts_with(b"GIF89a")
+        || head.starts_with(b"II*\0")
+        || head.starts_with(b"MM\0*")
+        || head.starts_with(b"8BPS")
+        || head.starts_with(b"\x00\x00\x01\x00")
+        || head.starts_with(b"\xFF\x0A")
+        || head.starts_with(b"\x00\x00\x00\x0CJXL \r\n\x87\n")
+    {
+        return Some("image");
+    }
+    if head.len() >= 18
+        && head.starts_with(b"BM")
+        && matches!(u32::from_le_bytes([head[14], head[15], head[16], head[17]]), 12 | 40 | 52 | 56 | 108 | 124)
+    {
+        return Some("image");
+    }
+    if head.len() >= 12 && head.starts_with(b"RIFF") {
+        return match &head[8..12] {
+            b"WEBP" => Some("image"),
+            b"AVI " => Some("video"),
+            b"WAVE" => Some("audio"),
+            _ => None,
+        };
+    }
+    if head.len() >= 12 && &head[4..8] == b"ftyp" {
+        let major = &head[8..12];
+        let is_image = |brand: &[u8]| matches!(brand, b"avif" | b"avis" | b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1");
+        let is_audio = |brand: &[u8]| matches!(brand, b"M4A " | b"M4B " | b"M4P " | b"F4A ");
+        let is_video = |brand: &[u8]| {
+            matches!(
+                brand,
+                b"isom"
+                    | b"iso2"
+                    | b"iso3"
+                    | b"iso4"
+                    | b"iso5"
+                    | b"iso6"
+                    | b"mp41"
+                    | b"mp42"
+                    | b"M4V "
+                    | b"qt  "
+                    | b"3gp4"
+                    | b"3gp5"
+                    | b"3gp6"
+                    | b"3g2a"
+                    | b"avc1"
+                    | b"dash"
+                    | b"msnv"
+                    | b"mmp4"
+                    | b"f4v "
+            )
+        };
+        if is_image(major) {
+            return Some("image");
+        }
+        if is_audio(major) {
+            return Some("audio");
+        }
+        let box_end = (u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize).min(head.len());
+        let compat = head.get(16..box_end).unwrap_or_default();
+        if compat.chunks_exact(4).any(is_image) {
+            return Some("image");
+        }
+        if compat.chunks_exact(4).any(is_audio) {
+            return Some("audio");
+        }
+        if is_video(major) || compat.chunks_exact(4).any(is_video) {
+            return Some("video");
+        }
+        return None;
+    }
+    if head.starts_with(b"\x1A\x45\xDF\xA3")
+        || head.starts_with(b"FLV\x01")
+        || head.starts_with(b"\x00\x00\x01\xBA")
+        || head.starts_with(b"\x00\x00\x01\xB3")
+        || head.starts_with(b"\x30\x26\xB2\x75\x8E\x66\xCF\x11\xA6\xD9\x00\xAA\x00\x62\xCE\x6C")
+    {
+        return Some("video");
+    }
+    if head.starts_with(b"fLaC")
+        || head.starts_with(b"ID3")
+        || head.starts_with(b"MThd")
+        || head.starts_with(b"#!AMR")
+        || (head.len() >= 12 && head.starts_with(b"FORM") && matches!(&head[8..12], b"AIFF" | b"AIFC"))
+        || (head.len() >= 2 && head[0] == 0xFF && matches!(head[1], 0xF1 | 0xF9))
+        || (head.len() >= 2 && head[0] == 0xFF && (head[1] & 0xE0) == 0xE0 && (head[1] & 0x18) != 0x08 && (head[1] & 0x06) != 0)
+    {
+        return Some("audio");
+    }
+    if head.starts_with(b"OggS") {
+        return if head.windows(7).any(|w| w == b"\x80theora") { Some("video") } else { Some("audio") };
+    }
+    None
+}
+
+/// Identify a prospective import the same way as Calcifer's Folder::field_of.
+/// Keep the digest local to this request (no global project-path memo).
+fn preview_file(path: &Path) -> Result<(api::ids::Digest, &'static str), Error> {
+    use std::io::Read as _;
+    let mut header = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(8192).read_to_end(&mut header))
+        .map_err(|why| Error::new(Kind::NotFound, "input_file_unreadable", format!("{}: {why}", path.display())))?;
+    let Some(kind) = sniff_media_kind(&header) else {
+        return Err(Error::new(Kind::Validation, "import_failed", format!("{} is not an image, video or sound file", path.display())));
+    };
+    Ok((api::digests::of(None, path)?, kind))
+}
+
+/// A file of nodes as JSON. Only an apply stages file contents.
+async fn read_file(ctx: &Context, project: &Project, file: &Path, dry_run: bool) -> Result<ApplyAsk, Error> {
     let stdin = file == Path::new("-");
     let text = match stdin {
         true => std::io::read_to_string(std::io::stdin()).map_err(|why| Error::new(Kind::Usage, "file_unreadable", format!("stdin: {why}")))?,
@@ -415,37 +530,45 @@ async fn read_file(ctx: &Context, project: &Project, file: &Path) -> Result<Map<
         true => std::env::current_dir().map_err(|why| Error::new(Kind::Unavailable, "cwd", why.to_string()))?,
         false => std::path::absolute(file).ok().and_then(|at| at.parent().map(Path::to_path_buf)).unwrap_or_default(),
     };
-    let mut nodes = nodes;
+    let mut ask = ApplyAsk { nodes, dry_run, ..Default::default() };
     let mut sender = None;
-    for node in nodes.values_mut() {
+    for node in ask.nodes.values_mut() {
         let Some(takes) = node.get_mut("takes").and_then(Value::as_array_mut) else { continue };
         for take in takes.iter_mut() {
             let Some(entry) = take.as_object_mut().filter(|entry| entry.len() == 1) else { continue };
             let Some(written) = entry.get("file").and_then(Value::as_str).filter(|file| !file.starts_with("sha256:")) else { continue };
             let at = api::target::spelled(written, &base, &ctx.user_home);
-            if sender.is_none() {
-                sender = Some(Sender::for_project(ctx, &project.id).await?.quiet());
-            }
-            let digest = sender.as_ref().expect("a sender").file(&at).await?;
+            let digest = if dry_run {
+                let (digest, kind) = tokio::task::spawn_blocking(move || preview_file(&at))
+                    .await
+                    .map_err(|why| Error::internal("digest", why.to_string()))??;
+                ask.preview_media.insert(digest, kind.into());
+                digest
+            } else {
+                if sender.is_none() {
+                    sender = Some(Sender::for_project(ctx, &project.id).await?.quiet());
+                }
+                sender.as_ref().expect("a sender").file(&at).await?
+            };
             entry.insert("file".to_owned(), json!(digest.to_string()));
         }
     }
     if let Some(sent) = sender.as_ref().and_then(Sender::said) {
         output::say(ctx, &sent);
     }
-    Ok(nodes)
+    Ok(ask)
 }
 
 pub(crate) async fn apply(ctx: &Context, args: Apply) -> Result<ExitCode, Error> {
     let project = Project::current(ctx).await?;
-    let nodes = read_file(ctx, &project, &args.file).await?;
-    let ask = ApplyAsk { nodes: nodes.clone(), dry_run: false, force_conflicts: args.force_conflicts };
+    let mut ask = read_file(ctx, &project, &args.file, false).await?;
+    ask.force_conflicts = args.force_conflicts;
     let applied: Applied = project.calcifer.post(&project.at(&["apply"]), &ask, Some(&mint_key())).await?;
     let to_stdout = args.file == Path::new("-");
     if let Some(merged) = applied.merged.as_ref().filter(|_| applied.applied) {
         // Each node of the file as it stands now, with its new rev, in the file's order: applying it again changes nothing.
         let mut file = Map::new();
-        for name in nodes.keys() {
+        for name in ask.nodes.keys() {
             if let Some(node) = merged.nodes.get(name) {
                 file.insert(name.clone(), node.clone());
             }
@@ -497,8 +620,7 @@ pub(crate) async fn apply(ctx: &Context, args: Apply) -> Result<ExitCode, Error>
 
 pub(crate) async fn diff(ctx: &Context, args: Diff) -> Result<ExitCode, Error> {
     let project = Project::current(ctx).await?;
-    let nodes = read_file(ctx, &project, &args.file).await?;
-    let ask = ApplyAsk { nodes, dry_run: true, force_conflicts: false };
+    let ask = read_file(ctx, &project, &args.file, true).await?;
     // Nothing is written, so nothing is kept under a key.
     let applied: Applied = project.calcifer.private_post(&project.at(&["apply"]), &ask).await?;
     let refuses = !applied.errors.is_empty() || !applied.conflicts.is_empty();
@@ -723,5 +845,19 @@ mod tests {
         let next = conflict_next(&applied, Path::new("shot.yaml")).unwrap();
         assert_eq!(next, "cozy apply -f shot.yaml --force-conflicts");
         assert!(next.starts_with("cozy "));
+    }
+
+    #[test]
+    fn sniff_media_kind_recognizes_common_containers_and_rejects_text() {
+        assert_eq!(sniff_media_kind(b"\x89PNG\r\n\x1a\nrest"), Some("image"));
+        assert_eq!(sniff_media_kind(b"\xFF\xD8\xFF\xE0rest"), Some("image"));
+        assert_eq!(sniff_media_kind(b"RIFF\x00\x00\x00\x00WEBPVP8 "), Some("image"));
+        assert_eq!(sniff_media_kind(b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00mif1"), Some("image"));
+        assert_eq!(sniff_media_kind(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2"), Some("video"));
+        assert_eq!(sniff_media_kind(b"\x1A\x45\xDF\xA3\x9F\x42\x86\x81"), Some("video"));
+        assert_eq!(sniff_media_kind(b"RIFF\x00\x00\x00\x00WAVEfmt "), Some("audio"));
+        assert_eq!(sniff_media_kind(b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00isomiso2"), Some("audio"));
+        assert_eq!(sniff_media_kind(b"fLaC\x00\x00\x00\x22"), Some("audio"));
+        assert_eq!(sniff_media_kind(b"plain text file"), None);
     }
 }
