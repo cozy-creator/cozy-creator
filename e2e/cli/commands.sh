@@ -2199,6 +2199,7 @@ echo "update: back on ${candidate#cozy }, the project's $(jq length <<< "$after"
 # The agent API (cl-956, tracker design/agent-api.md): agent.js drives `cozy get`, `apply`, `diff`, `delete` and `explain` as an agent
 # does, with the page's edits (e2e/page.py) between, and renders shots.py's Shot on local.
 agent_api() {
+ARGV_LOG="$OUT/argv.log" COZY="$COZY" bash "$here/editorial-skill.sh" || check "offline editorial guide"
 [ -n "$LOCAL" ] || return 0
 step "the agent API: nodes listed and read whole, files applied, a conflict with the page's edit settled, undone from the page; explain (cl-956)"
 local json=$OUT/agent.json code=0 folder
