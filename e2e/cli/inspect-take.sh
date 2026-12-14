@@ -15,12 +15,15 @@ ffmpeg -nostdin -loglevel error -i clip.mp4 -frames:v 1 -threads 1 still.png
 ffmpeg -nostdin -loglevel error -i clip.mp4 -vn sound.wav
 ffmpeg -nostdin -loglevel error -i sound.wav -t 0.010 click.wav
 python3 - "${COZY:-cozy}" <<'PY'
-import json, subprocess as sp, sys
+import json, os, subprocess as sp, sys
 from pathlib import Path
 binary=sys.argv[1]
 root=Path.cwd()/'film'
 sp.run([binary,'new',str(root),'--unencrypted','--no-open'],check=True)
 def run(*args,stdin=None,ok=True):
+    if path:=os.environ.get("ARGV_LOG"):
+        with open(path,"a",encoding="utf-8") as log:
+            log.write("\x1f".join(("--json",*args))+"\x1f\x1e")
     p=sp.run([binary,'--json',*args],input=stdin,cwd=root,capture_output=True,text=True)
     assert (p.returncode == 0)==ok,(args,p.returncode,p.stderr,p.stdout[:500])
     return json.loads(p.stdout) if ok else p
