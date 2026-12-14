@@ -2626,6 +2626,76 @@ mod model_need_tests {
     use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Tensor};
 
     #[test]
+    fn child_prediction_resolves_h3_edit_slots_without_inheriting_the_plate() {
+        use crate::gpu_service::ModelGrant;
+
+        let package = "_/minimax-h3";
+        let raw = api::builtins::find_by_application("h3:app").unwrap().interface_value();
+        let interface = crate::published::promote_native_parent_entrypoint_models(package, &raw);
+        let installed = Installation {
+            package: package.into(),
+            interface: serde_json::to_vec(&interface).unwrap(),
+            ..Default::default()
+        };
+        let edit = api::interface::entrypoint(&interface, "edit").unwrap();
+        let answers = needs::answers(edit, &json!({"edit": "motion_transfer"}));
+        let wants = needs::wants(&interface, &[], "edit", &answers);
+        let child = "ref2va_segment";
+        assert!(wants.functions().contains(&child));
+        assert!(!wants.functions().contains(&"fl2va_segment"));
+        assert!(wants.needed.iter().any(|p| p == "edit.models.motion_transfer"));
+
+        // The request pins its plate LoRA. The three child slots use their defaults.
+        let choices = [stored::ModelChoice {
+            parameter: "motion_transfer".into(),
+            model: "alissonerdx/minimax-h3-motion-transfer".into(),
+            release: "0.1.1".into(),
+            ..Default::default()
+        }];
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let config = serde_json::from_value(json!({"devices": ""})).unwrap();
+        let pool = Pool::new(&dir.path().join("pool"), config, store.clone()).unwrap();
+        let segment = api::interface::entrypoint(&interface, child).unwrap();
+        let mut grants = vec![];
+        for slot in api::interface::models(segment) {
+            let (model, release) = slot["default"].as_str().unwrap().rsplit_once('@').unwrap();
+            let components: Vec<String> = serde_json::from_value(slot["components"].clone()).unwrap();
+            let parts = components.iter().map(|name| Component {
+                name: name.clone(),
+                class: ClassRef::new("test", "1", "Weights"),
+                ..Default::default()
+            }).collect();
+            let header = Header::new(vec![], None, parts, Default::default()).unwrap();
+            let id = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            grants.push(ModelGrant {
+                package: package.into(),
+                slot: api::interface::slot_path(slot).unwrap().into(),
+                model: model.into(),
+                release: release.into(),
+                lane: "bf16".into(),
+                manifest: id.id(),
+                components,
+                adapted: None,
+            });
+        }
+        let predict = |name: &str, choices: &[stored::ModelChoice]| {
+            let own: Vec<_> = choices.iter().filter(|c| own_choice(c, name)).cloned().collect();
+            pool.prepare_root(&installed, name, &own, &grants, BTreeMap::new(), 1, false, None)
+        };
+        let plan = predict(child, &choices).unwrap();
+        assert_eq!(plan.slots.len(), 3);
+        for grant in &grants {
+            assert_eq!(plan.reads(&grant.slot), Some(vec![(grant.manifest.clone(), grant.components.clone())]));
+        }
+
+        let invalid = [stored::ModelChoice { parameter: "typo".into(), ..Default::default() }];
+        let error = predict("edit", &invalid).unwrap_err();
+        assert_eq!(error.to_string(), "model choice does not name a declared root slot");
+        assert!(predict(child, &[]).is_ok());
+    }
+
+    #[test]
     fn need_wanted_objects_handles_component_object_fallback_and_full_checkpoint() {
         let dir = tempfile::tempdir().unwrap();
         let store = tensorfs::store::Store::open(dir.path()).unwrap();
