@@ -3630,9 +3630,9 @@ impl CublasLt {
             destroy: self.pref_destroy,
         };
         let max_ws = workspace.bytes() as u64;
-        // SAFETY: `max_ws` is a valid u64 workspace byte limit.
         check_cublas(
             "cublasLtMatmulPreferenceSetAttribute(MAX_WORKSPACE_fp8_rowwise)",
+            // SAFETY: `max_ws` is a valid u64 workspace byte limit.
             unsafe {
                 (self.pref_set_attr)(
                     pref_guard.raw,
