@@ -497,6 +497,10 @@ pub type LlmCacheLookup = Arc<dyn Fn(i32) -> SharedLlmClientCache + Send + Sync>
 /// GPU, returning reclaimed VRAM bytes.
 pub type TeUnloadHook = Arc<dyn Fn(i32) -> u64 + Send + Sync>;
 
+/// Optional callback invoked by [`TePlacementRouter::reclaim_gpu`] to cancel any speculative
+/// in-flight `PreEncodeText` RPC currently occupying `gpu_ordinal` before draining.
+pub type PreEncodeCancelHook = Arc<dyn Fn(i32) + Send + Sync>;
+
 #[derive(Debug, Clone, Default)]
 struct PeerGpuTracker {
     /// Warm TE/PE models currently resident on this GPU as `(model_key, model_vram_bytes)`
@@ -513,6 +517,7 @@ struct RouterState {
     gpus: BTreeMap<i32, u64>,
     peers: BTreeMap<i32, PeerGpuTracker>,
     unload_hook: Option<TeUnloadHook>,
+    pre_encode_cancel_hook: Option<PreEncodeCancelHook>,
     stats: TePlacementStats,
 }
 
@@ -616,6 +621,7 @@ impl TePlacementRouter {
                 gpus,
                 peers: BTreeMap::new(),
                 unload_hook: None,
+                pre_encode_cancel_hook: None,
                 stats: TePlacementStats::default(),
             }),
             in_flight_cv: Condvar::new(),
@@ -708,6 +714,16 @@ impl TePlacementRouter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .unload_hook = hook;
+    }
+
+    /// Install a hook invoked by [`Self::reclaim_gpu`] to cancel any speculative in-flight
+    /// `PreEncodeText` RPC occupying `gpu_ordinal` (wired by `NodeDaemonState` to
+    /// `PreEncodeCache::cancel_in_flight_on_gpu`).
+    pub fn set_pre_encode_cancel_hook(&self, hook: Option<PreEncodeCancelHook>) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pre_encode_cancel_hook = hook;
     }
 
     /// Register discovered visible GPUs and their total physical VRAM.
@@ -1252,22 +1268,204 @@ impl TePlacementRouter {
         }
     }
 
+    /// Strictly non-blocking peer/dedicated TE GPU acquisition for pipelined `PreEncodeText`
+    /// overlap (Disaggregated Serving Phase 2b).
+    ///
+    /// Returns `Some(TeRpcGrant)` on an idle peer or dedicated TE GPU `te_gpu != req.dit_gpu`
+    /// ONLY when:
+    /// - `mode == TePlacementMode::Opportunistic` and `!req.explicit_endpoint`,
+    /// - `req.active_dit_gpus.len() == 1` (single-GPU DiT invoke — never delays Ulysses gangs),
+    /// - `req.dit_gpu` is CURRENTLY busy in `GpuLaneScheduler` (running `R_i`) and has no pending
+    ///   Ulysses gang overlapping `req.dit_gpu`, AND
+    /// - an idle peer or dedicated TE GPU is available that passes the heterogeneous VRAM ceiling
+    ///   and would NOT evict an idle warm DiT on a non-dedicated peer.
+    ///
+    /// Returns `None` immediately on single-GPU hosts, idle `dit_gpu`, busy peers, or pending
+    /// Ulysses gangs (zero blocking, zero fallback to `dit_gpu`).
+    pub fn try_acquire_for_pre_encode(
+        self: &Arc<Self>,
+        req: &TePlacementRequest,
+        request_id: &str,
+    ) -> Option<TeRpcGrant> {
+        if req.explicit_endpoint || req.active_dit_gpus.len() != 1 {
+            return None;
+        }
+        if !self.scheduler.is_gpu_busy(req.dit_gpu)
+            || self.scheduler.has_pending_gang_overlapping(&[req.dit_gpu])
+        {
+            return None;
+        }
+
+        let (mode, te_gpu_policy, gpu_totals, peer_snapshots) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.mode == TePlacementMode::Colocated {
+                return None;
+            }
+            (
+                st.mode,
+                st.te_gpu_policy.clone(),
+                st.gpus.clone(),
+                st.peers.clone(),
+            )
+        };
+
+        let mut all_gpus: BTreeSet<i32> = gpu_totals.keys().copied().collect();
+        for g in self.scheduler.managed_gpus() {
+            all_gpus.insert(g);
+        }
+        for ctx in self.vram_authority.device_contexts() {
+            all_gpus.insert(ctx.gpu_id());
+        }
+        let all_gpus_vec: Vec<i32> = all_gpus.iter().copied().collect();
+        let dedicated_set: BTreeSet<i32> =
+            resolve_dedicated_te_gpus(&te_gpu_policy, mode, &all_gpus_vec)
+                .into_iter()
+                .collect();
+
+        let peer_ordinals: Vec<i32> = all_gpus
+            .into_iter()
+            .filter(|&g| g != req.dit_gpu && !req.active_dit_gpus.contains(&g))
+            .collect();
+        if peer_ordinals.is_empty() {
+            return None;
+        }
+
+        let te_needed = req.te_estimated_vram_bytes;
+        let mut scored: Vec<((bool, bool, bool, i32), i32, TePlacementReason)> = Vec::new();
+        for peer in peer_ordinals {
+            if self.scheduler.is_gpu_busy(peer) {
+                continue;
+            }
+            if self.scheduler.has_pending_gang_overlapping(&[peer]) {
+                continue;
+            }
+            let tracker = peer_snapshots.get(&peer);
+            if tracker.is_some_and(|t| t.reclaimed_count > 0 || t.in_flight_rpcs > 0) {
+                continue;
+            }
+            let peer_ctx = self.vram_authority.device(peer);
+            if peer_ctx
+                .as_ref()
+                .is_some_and(|ctx| ctx.has_active_model_leases())
+            {
+                continue;
+            }
+
+            let peer_total = gpu_totals.get(&peer).copied().unwrap_or(0);
+            let peer_usable = self.usable_vram_bytes(peer, peer_total);
+            if peer_usable > 0 && te_needed > 0 {
+                let peer_limit = ((peer_usable as u128) * (HETEROGENEOUS_PEER_CEILING_NUM as u128)
+                    / (HETEROGENEOUS_PEER_CEILING_DEN as u128))
+                    as u64;
+                if te_needed > peer_limit {
+                    continue;
+                }
+            }
+
+            let peer_warm_tes = tracker.map(|t| t.warm_tes.as_slice()).unwrap_or(&[]);
+            let peer_has_warm_te = self.gpu_has_warm_te(peer, peer_warm_tes, &req.te_model);
+            let is_dedicated = dedicated_set.contains(&peer);
+            let (peer_has_warm_dit, would_evict_peer_dit) = match peer_ctx {
+                Some(ref ctx) => {
+                    let snap = ctx.snapshot();
+                    let has_dit = snap.gpu_model_count > 0;
+                    let evicts = has_dit
+                        && !peer_has_warm_te
+                        && te_needed > 0
+                        && snap.accounted_free_vram_bytes < te_needed;
+                    (has_dit, evicts)
+                }
+                None => (false, false),
+            };
+            // Never evict an idle warm DiT on a non-dedicated peer just for speculative pre-encode.
+            if !is_dedicated && would_evict_peer_dit {
+                continue;
+            }
+
+            let reason = if peer_has_warm_te {
+                TePlacementReason::PeerWarmTeHit
+            } else {
+                TePlacementReason::PeerIdleOffload
+            };
+            let rank = (peer_has_warm_te, is_dedicated, !peer_has_warm_dit, peer);
+            scored.push((rank, peer, reason));
+        }
+
+        if scored.is_empty() {
+            return None;
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let stage_job_id = format!("pre_encode:{request_id}");
+        for (_, peer_gpu, reason) in scored {
+            let Some(stage_lease) = self
+                .scheduler
+                .try_acquire_stage_nonblocking(peer_gpu, stage_job_id.clone())
+            else {
+                continue;
+            };
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = st.peers.entry(peer_gpu).or_default();
+            if entry.reclaimed_count > 0 || entry.in_flight_rpcs > 0 {
+                drop(st);
+                drop(stage_lease);
+                continue;
+            }
+            entry.in_flight_rpcs = entry.in_flight_rpcs.saturating_add(1);
+            st.stats.total_requests = st.stats.total_requests.saturating_add(1);
+            match reason {
+                TePlacementReason::PeerWarmTeHit => {
+                    st.stats.peer_warm_hits = st.stats.peer_warm_hits.saturating_add(1);
+                }
+                _ => {
+                    st.stats.peer_idle_offloads = st.stats.peer_idle_offloads.saturating_add(1);
+                }
+            }
+            drop(st);
+            return Some(TeRpcGrant {
+                router: Arc::clone(self),
+                decision: TePlacementDecision {
+                    dit_gpu: req.dit_gpu,
+                    te_gpu: peer_gpu,
+                    reason,
+                },
+                te_model: req.te_model.clone(),
+                te_vram_bytes: req.te_estimated_vram_bytes,
+                _stage_lease: Some(stage_lease),
+                active_peer_rpc: true,
+            });
+        }
+        None
+    }
+
     /// Reclaim `gpu_ordinal` when a DiT or Ulysses gang needs it:
     /// 1. Marks `gpu_ordinal` busy / unavailable for any new opportunistic peer TE placements,
-    /// 2. Drains ONLY any in-flight peer TE RPC on `gpu_ordinal` (zero busy-wait),
+    /// 2. Cancels any speculative in-flight `PreEncodeText` RPC on `gpu_ordinal` (via registered
+    ///    `pre_encode_cancel_hook`) and drains ONLY any in-flight peer TE RPC on `gpu_ordinal`
+    ///    (zero busy-wait),
     /// 3. Unloads `cozy-llama` on `gpu_ordinal` and zeroes its tracked VRAM in
     ///    [`GpuMemoryAuthority`], yielding 100% of VRAM cleanly.
     ///
     /// Call [`Self::release_gpu`] once the DiT/gang finishes (or prefer
     /// [`Self::reclaim_gpu_scoped`] for RAII release).
     pub fn reclaim_gpu(&self, gpu_ordinal: i32) -> ReclaimGpuReport {
-        // 1. Mark GPU reclaimed so no new peer TE RPC can start on `gpu_ordinal`, and drain any
-        //    currently in-flight peer TE RPC via condvar.
-        let (drained_in_flight_rpcs, had_warm_te, tracked_warm_vram, unload_hook) = {
+        // 1a. Mark GPU reclaimed immediately so no new peer TE RPC or pre-encode can start on
+        //     `gpu_ordinal`.
+        let (has_in_flight, cancel_hook) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let entry = st.peers.entry(gpu_ordinal).or_default();
             entry.reclaimed_count = entry.reclaimed_count.saturating_add(1);
-            let mut drained = false;
+            (entry.in_flight_rpcs > 0, st.pre_encode_cancel_hook.clone())
+        };
+        // 1b. Cancel any speculative in-flight pre-encode on `gpu_ordinal` OUTSIDE `self.state`
+        //     (strict lock ordering) so `in_flight_cv` drains in milliseconds!
+        if has_in_flight && let Some(hook) = cancel_hook {
+            hook(gpu_ordinal);
+        }
+        // 1c. Drain any currently in-flight peer TE RPC via condvar.
+        let (drained_in_flight_rpcs, had_warm_te, tracked_warm_vram, unload_hook) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut drained = has_in_flight;
             while st
                 .peers
                 .get(&gpu_ordinal)

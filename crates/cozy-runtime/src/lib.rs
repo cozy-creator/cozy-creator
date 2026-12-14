@@ -38,6 +38,7 @@ pub mod moss_image_app;
 pub mod node_daemon;
 pub mod orbit_app;
 pub mod p_h3_image_app;
+pub mod pre_encode;
 pub mod quantize;
 pub mod qwen_image_2_app;
 pub mod relayvsr_app;
