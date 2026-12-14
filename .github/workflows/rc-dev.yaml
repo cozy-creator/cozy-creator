@@ -64,7 +64,8 @@ jobs:
             ! git diff --quiet "$from" HEAD -- "$@" Cargo.lock Cargo.toml rust-toolchain.toml
           }
           build=
-          if moved cozy $(closure cozy) crates/cozy-runtime crates/strassen crates/models crates/calcifer crates/engine web; then build=cozy; fi
+          deps=$(closure cozy)
+          if moved cozy $deps crates/cozy-runtime crates/strassen crates/models crates/calcifer crates/engine web; then build=cozy; fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
           echo "builds: ${build:-none (nothing in the unified cozy binary changed)}" >> "$GITHUB_STEP_SUMMARY"
 

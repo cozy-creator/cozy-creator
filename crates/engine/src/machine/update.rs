@@ -218,6 +218,9 @@ struct StrassenPending {
     sha256_before: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     runtime_override_before: Option<String>,
+    /// Whether this combined update explicitly swapped standalone `cozy-runtime`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    swapped_runtime: bool,
 }
 
 /// The activation in flight: what a rollback restores.
@@ -854,10 +857,6 @@ impl Updates {
         if !matches!(status.state.as_str(), "starting" | "succeeded") {
             return Err(invalid("cannot commit an update before software publication finished"));
         }
-        status.to = this_binary(Pair::default());
-        status.to.strassen_sha256 = self.strassen_sha256();
-        status.error.clear();
-        status.enter("succeeded");
         if let Some(launch) = &pending.binary {
             let marker = self.paths.engine.join(DEV);
             match pending.dev {
@@ -876,7 +875,35 @@ impl Updates {
                 true => write_marker(&self.paths, MANUAL_ENGINE_OVERRIDE, VERSION)?,
                 false => remove_marker(&self.paths, MANUAL_ENGINE_OVERRIDE)?,
             }
+            let swapped_runtime = pending.strassen.as_ref().is_some_and(|s| {
+                s.swapped_runtime
+                    || s.backups.iter().any(|b| {
+                        b.target.file_name().and_then(|n| n.to_str())
+                            == Some(crate::native_executor::RUNTIME_BIN_NAME)
+                    })
+            });
+            if !swapped_runtime {
+                // Pushing a newer unified `cozy` binary without an accompanying `--strassen`
+                // `cozy-runtime` swap hands execution back to the new binary's embedded
+                // `cozy __cozy_runtime` (#4429 Phase 3). Never leave `strassen-runtime-override`
+                // absent while `strassen-sha256` remains on disk (or legacy fallback would
+                // re-activate a stale standalone `cozy-runtime`).
+                if !pending.manual_engine && pending.strassen.is_none() {
+                    remove_marker(&self.paths, STRASSEN_RUNTIME_OVERRIDE)?;
+                    remove_marker(&self.paths, STRASSEN_SHA256)?;
+                    self.invalidate_strassen_sha256();
+                } else if self.paths.update(STRASSEN_SHA256).is_file() {
+                    write_marker(&self.paths, STRASSEN_RUNTIME_OVERRIDE, "")?;
+                } else {
+                    remove_marker(&self.paths, STRASSEN_RUNTIME_OVERRIDE)?;
+                }
+                sync_manual_runtime_override(&self.paths);
+            }
         }
+        status.to = this_binary(Pair::default());
+        status.to.strassen_sha256 = self.strassen_sha256();
+        status.error.clear();
+        status.enter("succeeded");
         self.commit_status(status)
     }
 
@@ -1295,11 +1322,16 @@ impl Updates {
             Some(ps) => {
                 let sha256_before = read_marker(&self.paths, STRASSEN_SHA256)?;
                 let runtime_override_before = read_marker(&self.paths, STRASSEN_RUNTIME_OVERRIDE)?;
+                let swapped_runtime = ps
+                    .items
+                    .iter()
+                    .any(|item| item.name == crate::native_executor::RUNTIME_BIN_NAME);
                 let backups = backup_strassen_targets(&ps.items)?;
                 Some(StrassenPending {
                     backups,
                     sha256_before,
                     runtime_override_before,
+                    swapped_runtime,
                 })
             }
             None => None,
@@ -2402,6 +2434,7 @@ mod tests {
                 }],
                 sha256_before: Some("a".repeat(64)),
                 runtime_override_before: None,
+                swapped_runtime: true,
             }),
         };
         write_json(&paths.update("pending.json"), &pending).unwrap();
@@ -2469,5 +2502,138 @@ mod tests {
         //    still honors the installed `cozy-runtime` override.
         remove_marker(&paths, STRASSEN_RUNTIME_OVERRIDE).unwrap();
         assert_eq!(read_manual_runtime_override(&paths), Some(stale_rt));
+    }
+
+    #[test]
+    fn commit_pending_engine_update_clears_stale_strassen_runtime_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let store_dir = dir.path().join("store");
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(engine_dir.join("update")).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let fake_launch = bin_dir.join(BINARY);
+        fs::write(&fake_launch, b"fake-cozy").unwrap();
+        let stale_rt = bin_dir.join(crate::native_executor::RUNTIME_BIN_NAME);
+        fs::write(&stale_rt, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&stale_rt, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let store = crate::storage::open(&store_dir).unwrap();
+        let engine = crate::execution::Engine::open(&engine_dir, store).unwrap();
+        let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), bin_dir.clone());
+        let updates = Updates::open(paths.clone(), engine, None, None).unwrap();
+
+        // Seed an active manual `--strassen cozy-runtime` override.
+        let rt_str = stale_rt.to_string_lossy().into_owned();
+        write_marker(&paths, STRASSEN_SHA256, &"a".repeat(64)).unwrap();
+        write_marker(&paths, STRASSEN_RUNTIME_OVERRIDE, &rt_str).unwrap();
+        assert_eq!(read_manual_runtime_override(&paths), Some(stale_rt.clone()));
+
+        // 1. Combined `--engine` + `--strassen cozy-runtime` (`swapped_runtime = true`) keeps
+        //    the explicit runtime override active after commit.
+        let pending_combined = Pending {
+            status: Status {
+                operation: "op-combined-rt".into(),
+                state: "starting".into(),
+                ..Default::default()
+            },
+            sdk_before: None,
+            binary: Some(fake_launch.clone()),
+            dev: true,
+            manual_engine: true,
+            strassen: Some(StrassenPending {
+                backups: vec![StrassenBackup {
+                    target: stale_rt.clone(),
+                    previous: None,
+                }],
+                sha256_before: None,
+                runtime_override_before: None,
+                swapped_runtime: true,
+            }),
+        };
+        write_json(&paths.update("pending.json"), &pending_combined).unwrap();
+        updates.commit().unwrap();
+        assert_eq!(read_manual_runtime_override(&paths), Some(stale_rt.clone()));
+        assert!(updates.has_manual_strassen_override());
+
+        // 2. Subsequent `--engine <new-cozy>` without `--strassen` clears the runtime override
+        //    via an explicit empty marker (never leaving `strassen-runtime-override` absent while
+        //    `strassen-sha256` exists), handing execution back to unified `cozy __cozy_runtime`.
+        let pending_manual_engine = Pending {
+            status: Status {
+                operation: "op-manual-engine".into(),
+                state: "starting".into(),
+                ..Default::default()
+            },
+            sdk_before: None,
+            binary: Some(fake_launch.clone()),
+            dev: true,
+            manual_engine: true,
+            strassen: None,
+        };
+        write_json(&paths.update("pending.json"), &pending_manual_engine).unwrap();
+        updates.commit().unwrap();
+        assert_eq!(read_manual_runtime_override(&paths), None);
+        assert_eq!(read_marker(&paths, STRASSEN_RUNTIME_OVERRIDE).unwrap().as_deref(), Some(""));
+        assert!(updates.has_manual_engine_override());
+
+        // 3. Re-seed `--strassen cozy-runtime`, then commit a combined `--engine` + library-only
+        //    `--strassen libvarena.so` (`swapped_runtime = false`): must keep `strassen-sha256`
+        //    for the library hold while clearing the stale `cozy-runtime` override to `""`.
+        write_marker(&paths, STRASSEN_RUNTIME_OVERRIDE, &rt_str).unwrap();
+        assert_eq!(read_manual_runtime_override(&paths), Some(stale_rt.clone()));
+        let pending_lib_only = Pending {
+            status: Status {
+                operation: "op-engine-plus-lib".into(),
+                state: "starting".into(),
+                ..Default::default()
+            },
+            sdk_before: None,
+            binary: Some(fake_launch.clone()),
+            dev: true,
+            manual_engine: true,
+            strassen: Some(StrassenPending {
+                backups: vec![StrassenBackup {
+                    target: bin_dir.join("libvarena.so"),
+                    previous: None,
+                }],
+                sha256_before: None,
+                runtime_override_before: Some(rt_str.clone()),
+                swapped_runtime: false,
+            }),
+        };
+        write_json(&paths.update("pending.json"), &pending_lib_only).unwrap();
+        updates.commit().unwrap();
+        assert_eq!(read_manual_runtime_override(&paths), None);
+        assert_eq!(read_marker(&paths, STRASSEN_RUNTIME_OVERRIDE).unwrap().as_deref(), Some(""));
+        assert!(updates.has_manual_strassen_override());
+
+        // 4. Release / rc-dev / flagless un-hold (`manual_engine = false`, `strassen = None`)
+        //    clears BOTH `strassen-runtime-override` and `strassen-sha256` cleanly.
+        write_marker(&paths, STRASSEN_RUNTIME_OVERRIDE, &rt_str).unwrap();
+        assert_eq!(read_manual_runtime_override(&paths), Some(stale_rt));
+        let pending_release = Pending {
+            status: Status {
+                operation: "op-release-unhold".into(),
+                state: "starting".into(),
+                ..Default::default()
+            },
+            sdk_before: None,
+            binary: Some(fake_launch),
+            dev: false,
+            manual_engine: false,
+            strassen: None,
+        };
+        write_json(&paths.update("pending.json"), &pending_release).unwrap();
+        updates.commit().unwrap();
+        assert_eq!(read_manual_runtime_override(&paths), None);
+        assert_eq!(read_marker(&paths, STRASSEN_RUNTIME_OVERRIDE).unwrap(), None);
+        assert!(!updates.has_manual_strassen_override());
+        assert!(!updates.has_manual_engine_override());
     }
 }
