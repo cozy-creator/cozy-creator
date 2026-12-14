@@ -249,3 +249,203 @@ fn context(
         "temperature": prepared.profile.temperature, "max_tokens": prepared.max_tokens,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        hub::ModelTags,
+        project::{
+            folder::{Folder, Lock},
+            written::{Boxed, Written},
+        },
+    };
+
+    #[test]
+    fn saved_context_matches_live_messages_before_backend_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::at(dir.path());
+        let cache = ModelTags::load(dir.path());
+        let lock = Lock::default();
+        for (tool, field, draft, profile, rule) in [
+            (
+                "minimax-h3/generate",
+                "summary",
+                "Slow crane up.",
+                "minimax-h3",
+                "pure T2VA",
+            ),
+            (
+                "minimax-h3/generate",
+                "summary",
+                "Follow <hero.2>.",
+                "minimax-h3",
+                "retention_analysis:",
+            ),
+            (
+                "minimax-h3/generate",
+                "beats.0.description",
+                "<first-frame:hero> to <last-frame:end>",
+                "minimax-h3",
+                "role=last_frame",
+            ),
+            (
+                "minimax-h3/edit",
+                "summary",
+                "Follow the plate.",
+                "minimax-h3-edit",
+                "background continuity",
+            ),
+            (
+                "qwen-image-2/image",
+                "instructions",
+                "Relight <edit:hero>.",
+                "qwen-image-2-edit",
+                "preserving all untouched",
+            ),
+            (
+                "sdxl/image",
+                "instructions",
+                "A boat, no rain.",
+                "dialect-pony",
+                "NEGATIVE:",
+            ),
+        ] {
+            let mut fields = vec![
+                ("tool".into(), json!(tool)),
+                ("aspect_ratio".into(), json!("16:9")),
+            ];
+            if field.starts_with("beats.") {
+                fields.push(("beats".into(), json!([{"description": draft}])));
+                fields.push((
+                    "enhanced".into(),
+                    json!({"minimax-h3/generate": {"prompt": "unrelated"}}),
+                ));
+            } else {
+                fields.push((field.into(), json!(draft)));
+            }
+            if tool == "sdxl/image" {
+                fields.push((
+                    "models".into(),
+                    json!({"model": {"ref":"studio/pony-v6@1.2.3"}}),
+                ));
+            }
+            let written = Written {
+                head: vec![],
+                boxes: vec![
+                    Boxed {
+                        id: "id".into(),
+                        name: "shot".into(),
+                        fields,
+                        at: None,
+                    },
+                    Boxed {
+                        id: "hero".into(),
+                        name: "hero".into(),
+                        fields: vec![
+                            ("node_kind".into(), json!("image")),
+                            ("description".into(), json!("Striped jacket.")),
+                        ],
+                        at: None,
+                    },
+                ],
+            };
+            let doc = Doc::of(&folder, &written, &lock).unwrap();
+            let project = RewriteProject {
+                folder: &folder,
+                doc: &doc,
+                lock: &lock,
+                cache: &cache,
+                hub: "https://tensorhub.com".into(),
+            };
+            let schema = ::api::builtins::tool_of(tool).unwrap();
+            let saved = context(
+                &project,
+                &doc.assets[0],
+                Some(&schema),
+                Asked {
+                    field: field.into(),
+                    source: Source::Active,
+                },
+                "rev",
+            )
+            .unwrap();
+            let live = serde_json::from_value(json!({
+                "asset": "shot", "tool": tool, "field": field, "prompt": draft, "aspect_ratio": "16:9", "mode": "auto"
+            })).unwrap();
+            let prepared = project.prepare(live, tool.into(), Some(&schema.fields));
+            assert_eq!(saved["messages"]["system"], prepared.system);
+            assert_eq!(saved["messages"]["user"], prepared.user);
+            assert_eq!(saved["request"], json!(prepared.request));
+            assert_eq!(saved["max_tokens"], prepared.max_tokens);
+            assert_eq!(saved["profile"], profile);
+            assert!(
+                prepared.system.contains(rule),
+                "{tool} {field}: {}",
+                prepared.system
+            );
+            assert!(!saved.to_string().contains("unrelated"));
+        }
+    }
+
+    #[test]
+    fn missing_schema_redacts_provider_and_ignores_inactive_model_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::at(dir.path());
+        let cache = ModelTags::load(dir.path());
+        let lock = Lock::default();
+        let written = Written {
+            head: vec![],
+            boxes: vec![Boxed {
+                id: "id".into(),
+                name: "shot".into(),
+                at: None,
+                fields: vec![
+                    ("tool".into(), json!("sdxl/image")),
+                    ("instructions".into(), json!("")),
+                    (
+                        "models".into(),
+                        json!({"model": {"ref": "https://example.invalid/checkpoint?token=hidden"}}),
+                    ),
+                    ("negative_prompt".into(), json!("fog")),
+                    (
+                        "enhanced".into(),
+                        json!({"sdxl/image": {"prompt": "inactive"}}),
+                    ),
+                ],
+            }],
+        };
+        let doc = Doc::of(&folder, &written, &lock).unwrap();
+        let project = RewriteProject {
+            folder: &folder,
+            doc: &doc,
+            lock: &lock,
+            cache: &cache,
+            hub: "https://tensorhub.com".into(),
+        };
+        let get = |field: &str| {
+            context(
+                &project,
+                &doc.assets[0],
+                None,
+                Asked {
+                    field: field.into(),
+                    source: Source::Active,
+                },
+                "rev",
+            )
+        };
+        let saved = get("instructions").unwrap();
+        assert_eq!(saved["schema_source"], "fallback");
+        assert_eq!(saved["model_redacted"], true);
+        assert!(saved["model_key"].is_null());
+        assert_eq!(saved["source"], "original");
+        assert_eq!(saved["effective"]["negative_prompt"], "fog");
+        assert!(!saved.to_string().contains("hidden"));
+        assert!(!saved.to_string().contains("inactive"));
+        assert_eq!(
+            get("models.model.ref").unwrap_err().code,
+            "prompt_field_invalid"
+        );
+    }
+}
