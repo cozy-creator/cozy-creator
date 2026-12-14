@@ -12,9 +12,10 @@ import type { CanvasStore, ElementView } from "./CanvasStore"
 import { carriedAt, carriedFile, LET_GO } from "./carry"
 import { ClipRange } from "./ClipRange"
 import { useCanvasStore, useElement } from "./context"
-import { atDefault, fieldsOf, fieldWords, fullRows, heldBeyond, mainText, newRow, optionWord, timedList, totalOf, WANTED } from "./controls"
-import { isFieldRelevant, sortChoiceOptions } from "./fieldOptions"
+import { atDefault, fieldsOf, fieldWords, fullRows, mainText, newRow, optionWord, timedList, totalOf, WANTED } from "./controls"
+import { sortChoiceOptions } from "./fieldOptions"
 import { Answer, Spread, Thumb, useWords } from "./Media"
+import { partitionAssetEditFields } from "./megapixelsBar"
 import { MentionText } from "./MentionText"
 import { PromptRewriteField } from "./PromptRewriteBar"
 import { promptPlaceholder, promptStarter } from "./promptTemplates"
@@ -922,9 +923,6 @@ function HeldLine({ field, value }: { field: string; value: unknown }) {
   )
 }
 
-/** What beside Render is only a thing to set: the rest of the face wants a line. */
-const small = (field: ToolField) => field.type === "toggle" || field.type === "number" || (field.type === "choice" && !field.descriptions)
-
 /** What a box asks and holds in Focus, under its frame (what it's written in is in the frame, InFrame), the same for a picture and a video
  *  (cl-938): every field at once, nothing under More or Advanced (cl-934). What's only a thing to set is grouped, named. */
 export function AssetEdit({ name, view, editing, children }: { name: string; view: ElementView; editing: boolean; children?: ReactNode }) {
@@ -935,19 +933,14 @@ export function AssetEdit({ name, view, editing, children }: { name: string; vie
   const inFrame = framedOf(view, fields)
   const first = mainText(fields)
   const values = valuesOf(view)
-  // The box's own shape is its shape: its corner sets it.
-  const rest = fields.filter((field) => !inFrame.includes(field) && field.type !== "timeline" && field.type !== "shape" && isFieldRelevant(field, fields, values))
-  const faced = editing ? rest : []
-  const beyond = heldBeyond(values, fields)
-  const folded = rest.filter((field) => !faced.includes(field))
-  const expert = folded.filter((field) => field.advanced)
-  const parameters = [...faced.filter(small), ...expert.filter(small)]
+  // The box's own shape is its shape: its corner sets it; megapixels lives in the Focus model bar when composing.
+  const { beyond, folded, parameters, shown, hasContent } = partitionAssetEditFields(view, fields, inFrame, values, editing)
+  if (!hasContent && !children) return null
   const row = (field: ToolField) => {
     const control = <ControlRow key={field.field} name={name} field={field} view={view} focus={store.focusing === name && field === first} named={folded.includes(field)} />
     return field.type === "group" && field.list ? <section key={field.field} className="focus-parameter-group"><h3>{field.label}</h3>{control}</section> : control
   }
   const cell = (field: ToolField) => <ControlRow key={field.field} name={name} field={field} view={view} focus={false} named />
-  const shown = faced.filter((field) => !small(field))
   return (
     <div className="edit-face focused">
       {editing && shown.length > 0 && <div className="edit-shown">{shown.map(row)}</div>}

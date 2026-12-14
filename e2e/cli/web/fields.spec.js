@@ -99,6 +99,7 @@ test('fields', async ({ page, project, api, cli, guards }) => {
   const edit = region.getByRole('combobox', { name: 'Edit', exact: true });
   const turbo = region.getByRole('switch', { name: 'Turbo', exact: true });
   const quality = region.getByRole('radiogroup', { name: 'Quality', exact: true });
+  const megapixelsTrigger = region.getByRole('button', { name: /^Megapixels:/ });
   const megapixels = region.getByRole('slider', { name: 'Megapixels', exact: true });
   const negative = region.getByRole('textbox', { name: 'Negative', exact: true });
   const chosen = (select) => select.evaluate((el) => el.selectedOptions[0]?.textContent ?? null);
@@ -109,7 +110,7 @@ test('fields', async ({ page, project, api, cli, guards }) => {
     expect.soft(await chosen(resolution), 'five options: a menu at its default').toBe('720p');
     await expect.soft(turbo, 'a switch, on by default').toBeChecked();
     await expect.soft(quality.getByRole('radio', { name: 'standard', exact: true }), 'three options: segments at the default').toHaveAttribute('aria-checked', 'true');
-    await expect.soft(region.locator('label.slide.auto', { has: page.getByRole('slider', { name: 'Megapixels', exact: true }) }), 'a number unset: Auto').toHaveCount(1);
+    await expect.soft(megapixelsTrigger, 'megapixels promoted to Focus bar, unset: Auto').toContainText('Auto');
     await expect.soft(negative, 'words, empty').toHaveText('');
     expect.soft(await undeclared(region, every), 'controls of no declared field').toEqual([]);
 
@@ -130,9 +131,13 @@ test('fields', async ({ page, project, api, cli, guards }) => {
     await expect.poll(async () => (await fieldsOf('every')).turbo, { message: 'the switch, in the API' }).toBe(false);
     await quality.getByRole('radio', { name: 'full', exact: true }).click();
     await expect.poll(async () => (await fieldsOf('every')).quality, { message: 'the segments, in the API' }).toBe('full');
+    await megapixelsTrigger.click();
+    await expect.soft(region.locator('label.slide.auto', { has: page.getByRole('slider', { name: 'Megapixels', exact: true }) }), 'a number unset: Auto').toHaveCount(1);
     await megapixels.focus();
     await page.keyboard.press('ArrowRight');
     await expect.poll(async () => typeof (await fieldsOf('every')).megapixels, { message: 'the number, in the API' }).toBe('number');
+    await page.keyboard.press('Escape');
+    await expect.soft(megapixels, 'Escape closes the megapixels popover').toHaveCount(0);
     await negative.click();
     await page.keyboard.type('blurry');
     await expect.poll(async () => (await fieldsOf('every')).negative, { message: 'the words, in the API' }).toBe('blurry');

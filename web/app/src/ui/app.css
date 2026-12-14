@@ -1567,6 +1567,9 @@ video.preview.on {
   z-index: 5;
   animation: fade-in 120ms ease-out;
 }
+.here-under:has(> .here-all:empty) {
+  display: none;
+}
 /* A box worked on: its takes in a column beside the picture, the newest on top, the first's top on the picture's and the column as tall
    as it. A take's ring is drawn inside it, so nothing of one rises past the picture or is cut off by the column. */
 .here-side {
