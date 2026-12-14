@@ -14,7 +14,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 VERSION = "Blender 4.5.17"
-TOTAL = 360
+TOTAL = {"flat": 360, "orbit": 360, "minute": 1440}
 
 
 def digest(p: Path) -> str:
@@ -121,23 +121,35 @@ def encode(start: int, end: int, job: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("author", "inspect", "plan", "revise", "render"))
+    parser.add_argument("action", choices=("author", "inspect", "plan", "revise", "render", "export"))
+    parser.add_argument("--preset", choices=tuple(TOTAL), default="flat")
+    parser.add_argument("--view", choices=("A", "B"), help="orbit preview camera (A follows, B watches)")
     parser.add_argument("out", type=Path, help="new results directory")
     parser.add_argument("--source", type=Path, help="trusted Salt Flat .blend file")
     parser.add_argument("--expected-sha256", help="required on revision, from plan receipt")
     parser.add_argument("--start", type=int, default=0)
-    parser.add_argument("--end", type=int, default=TOTAL)
+    parser.add_argument("--end", type=int)
     args = parser.parse_args()
     action = str(args.action)
+    preset = str(args.preset)
+    total = TOTAL[preset]
+    if args.end is None:
+        args.end = total
+    if args.view and (preset != "orbit" or action != "render"):
+        parser.error("--view applies only to render --preset orbit")
+    if action in ("plan", "revise") and preset != "flat":
+        parser.error("the six-frame landing revision targets the flat preset")
+    if action == "export" and preset == "flat":
+        parser.error("the optional browser export requires orbit or minute")
     out = Path(args.out).resolve()
     if args.out.is_symlink() or out.exists():
         parser.error("each invocation needs a fresh directory")
     if (args.source is None) != (action == "author"):
         parser.error("only author creates a scene without a source")
-    if not 0 <= args.start < args.end <= TOTAL or (
-        action != "render" and (args.start, args.end) != (0, TOTAL)
+    if not 0 <= args.start < args.end <= total or (
+        action != "render" and (args.start, args.end) != (0, total)
     ):
-        parser.error("only render accepts a range, within [0,360)")
+        parser.error(f"only render accepts a range, within [0,{total})")
     if action == "revise" and not args.expected_sha256:
         parser.error("revise requires the scene digest from plan")
     blender = shutil.which(os.environ.get("BLENDER", "blender"))
@@ -145,7 +157,7 @@ def main() -> None:
         parser.error("set BLENDER to the Blender 4.5.17 executable")
     blender = str(Path(blender).resolve())
     start = time.monotonic()
-    result: dict[str, object] = {"action": action}
+    result: dict[str, object] = {"action": action, "preset": preset}
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=".blocking-") as d:
         job = Path(d)
@@ -178,12 +190,18 @@ def main() -> None:
                 str(HERE / "adapter.py"),
                 "--",
                 action,
+                preset,
+                args.view or "A",
                 "6" if action in ("plan", "revise") else str(args.start),
                 str(args.end),
             ]
         else:
-            cmd += ["-P", str(HERE / "scene.py"), "--", str(HERE / "shot.json"), "guide.blend"]
-        run(cmd, job)
+            script = "scene" if preset == "flat" else preset
+            cmd += ["-P", str(HERE / f"{script}.py"), "--"]
+            if preset == "flat":
+                cmd.append(str(HERE / "shot.json"))
+            cmd.append("guide.blend")
+        run(cmd, job, seconds=1200 if preset == "minute" else 300)
         if action == "render":
             result.update(
                 range=[args.start, args.end],
@@ -191,11 +209,14 @@ def main() -> None:
                 engine="CYCLES",
                 device="CPU",
             )
+            if preset == "orbit":
+                result["view"] = args.view or "A"
             encode(args.start, args.end, job)
         if action in ("plan", "revise"):
             result["changes"] = json.loads((job / "changes.json").read_text())
         names = {
             "author": ["guide.blend"],
+            "export": ["guide.glb", "motion.json"],
             "inspect": ["motion.json"],
             "plan": ["changes.json"],
             "revise": ["changes.json", "guide.blend"],

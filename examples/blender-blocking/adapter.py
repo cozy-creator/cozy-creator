@@ -11,7 +11,7 @@ view = import_module("bpy_extras.object_utils").world_to_camera_view
 Vector = import_module("mathutils").Vector
 
 
-def validate(scene: SimpleNamespace) -> None:
+def validate(scene: SimpleNamespace, preset: str) -> None:
     if bpy.app.version != (4, 5, 17):
         raise ValueError("this pilot is pinned to Blender 4.5.17")
     if any(bpy.utils.blend_paths(packed=False)) or bpy.data.libraries:
@@ -29,21 +29,38 @@ def validate(scene: SimpleNamespace) -> None:
             raise ValueError(f"unsupported rig on {obj.name}: bake its motion first")
         if obj.animation_data and (obj.animation_data.drivers or obj.animation_data.nla_tracks):
             raise ValueError(f"unsupported animation on {obj.name}: bake its motion first")
-    if scene.get("id") != "salt-flat" or not scene.camera or scene.camera.name != "camera.track":
-        raise ValueError("select the Salt Flat tracking camera")
+    expected = {"flat": "salt-flat", "orbit": "salt-flat-orbit", "minute": "salt-flat-minute"}[preset]
+    if scene.get("id") != expected or not scene.camera:
+        raise ValueError(f"select a {preset} scene and an active camera")
+    total = 1440 if preset == "minute" else 360
     if (
         scene.frame_start != 1
-        or scene.frame_end != 360
+        or scene.frame_end != total
         or scene.render.fps != 24
         or scene.render.fps_base != 1
     ):
-        raise ValueError("expected Blender frames 1..360 at 24 fps")
+        raise ValueError(f"expected Blender frames 1..{total} at 24 fps")
     if (
         scene.render.resolution_x != 672
         or scene.render.resolution_y != 384
         or scene.render.resolution_percentage != 100
     ):
         raise ValueError("expected a 672 x 384 guide")
+    if preset != "flat":
+        for name in [
+            "courier",
+            "manta.gold",
+            "manta.coral",
+            "sole-1",
+            "sole1",
+            "camera.orbit",
+            "camera.witness",
+        ]:
+            if name not in scene.objects:
+                raise ValueError(f"missing perspective anchor {name}")
+        return
+    if scene.camera.name != "camera.track":
+        raise ValueError("select the Salt Flat tracking camera")
     for actor in ["courier", "jump", "splash", "manta.gold", "manta.coral", "pillar.occluder"]:
         if actor not in scene.objects:
             raise ValueError(f"missing object {actor}")
@@ -105,11 +122,14 @@ def encode_transforms(scene: SimpleNamespace) -> None:
 
 
 def dispatch() -> None:
-    op, a, b = sys.argv[sys.argv.index("--") + 1 :]
+    op, preset, camera, a, b = sys.argv[sys.argv.index("--") + 1 :]
     scene = bpy.context.scene
-    validate(scene)
+    validate(scene, preset)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    if op == "export":
+        import_module("export_orbit").export(Path.cwd())
+        return
     if op in {"plan", "revise"}:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
         changes = import_module("revise").move_landing(scene, int(a))
         Path("changes.json").write_text(json.dumps(changes, indent=2) + "\n")
         if op == "revise":
@@ -118,8 +138,8 @@ def dispatch() -> None:
     if op == "render":
         scene.render.engine = "CYCLES"
         scene.cycles.device = "CPU"
-        scene.cycles.samples = 3
-        scene.cycles.max_bounces = 1
+        scene.cycles.samples = 4 if preset == "orbit" else 3
+        scene.cycles.max_bounces = 1 if preset == "flat" else 0
         scene.cycles.use_denoising = False
         scene.render.image_settings.file_format = "PNG"
         scene.render.image_settings.color_mode = "RGB"
@@ -127,10 +147,15 @@ def dispatch() -> None:
         scene.render.frame_map_old = 100
         scene.render.frame_map_new = 100
         scene.frame_step = 1
-    encode_transforms(scene)
+    if preset == "flat":
+        encode_transforms(scene)
+    else:
+        if preset == "orbit":
+            scene.camera = scene.objects["camera.witness" if camera == "B" else "camera.orbit"]
+        import_module("export_orbit").motion(scene, Path.cwd())
     if op == "render":
         start, stop = int(a), int(b)
-        if not (0 <= start < stop <= 360):
+        if not (0 <= start < stop <= scene.frame_end):
             raise ValueError("invalid half-open interval")
         scene.frame_start, scene.frame_end = 1 + start, stop
         bpy.ops.render.render(animation=True)
