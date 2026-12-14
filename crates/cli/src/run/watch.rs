@@ -4,7 +4,7 @@
 //! component's attention and GEMM kernels, every GPU's attention kernels (the one that served,
 //! the others and why not), each GPU's memory (bytes moved by source, per step, and what make
 //! room took), its calls, and its log.
-use std::process::ExitCode;
+use std::{io::Write as _, process::ExitCode};
 
 use api::{
     calcifer::{Event, Run, Status},
@@ -66,7 +66,10 @@ pub(crate) async fn exec(
         if !follow::settled(&run) {
             follow::next(ctx, &run);
         }
-        anstream::println!("its stages, memory, calls and log: cozy run show {} --full", super::handle(&run));
+        let mut out = std::io::stdout().lock();
+        let footer = writeln!(out, "its stages, memory, calls and log: cozy run show {} --full", super::handle(&run));
+        output::stdout_result(footer.and_then(|()| out.flush()))
+            .map_err(|error| Error::internal("stdout_write", format!("Could not write the run summary: {error}")))?;
         return Ok(snapshot_exit_code(&run));
     }
     grid(&["STAGE", "TIME", "DETAIL"], measured, stage_rows).print(ctx, "stages");

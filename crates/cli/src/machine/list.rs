@@ -48,13 +48,10 @@ fn print(ctx: &Context, list: &MachineList, out: &mut impl Write) -> Result<Exit
     } else {
         human(ctx, list, out)
     };
-    match written.and_then(|()| out.flush()) {
-        Ok(()) if !list.unanswered.is_empty() => Ok(ExitCode::FAILURE),
-        Ok(()) => Ok(ExitCode::SUCCESS),
-        // A reader such as head has the rows it wanted.
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(ExitCode::SUCCESS),
-        Err(error) => Err(Error::internal("stdout_write", format!("Could not write the machine list: {error}"))),
-    }
+    output::stdout_result(written.and_then(|()| out.flush()))
+        .map_err(|error| Error::internal("stdout_write", format!("Could not write the machine list: {error}")))?;
+    // A closed reader does not erase an independently unsuccessful lookup.
+    Ok(if list.unanswered.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 /// What the rentals cost, a row per machine, then what to know of them.
@@ -933,6 +930,9 @@ mod tests {
             ctx.json = json;
             let mut bytes = Vec::new();
             assert_eq!(print(&ctx, &list, &mut bytes).unwrap(), ExitCode::FAILURE);
+            let (reader, mut writer) = io::pipe().unwrap();
+            drop(reader);
+            assert_eq!(print(&ctx, &list, &mut writer).unwrap(), ExitCode::FAILURE);
             if !json {
                 let message = String::from_utf8(bytes).unwrap();
                 assert!(message.contains("machines: none"));

@@ -2077,6 +2077,9 @@ if [ -n "$CAND_RT" ] && [ -n "$CAND_TFS" ]; then
     || check "machine update --runtime --tensorfs reported Runtime '$rt', TensorFS '$tfs': the machine reports other versions"
 fi
 cozy --json machine ls > "$OUT/machines.json" && J '.machines | any(.name == "local")' "$OUT/machines.json" || check "machine ls: no local"
+if [ "${RUNNER_OS:-}" = Linux ]; then
+  python3 "$here/short_pipe.py" "$COZY" --machines > "$OUT/short-pipe.log" 2>&1 || check "short output pipe: $(tail -c 1500 "$OUT/short-pipe.log")"
+fi
 cozy --json machine show local > "$OUT/local.json" && J '.state == "ready" and (.address | length > 0)' "$OUT/local.json" || check "machine show local: not ready"
 
 step "this computer's player listens on loopback alone (xs-196)"

@@ -70,6 +70,15 @@ fn hyperlinks() -> bool {
     ["DOMTERM", "WT_SESSION", "KONSOLE_VERSION"].iter().any(|name| var(name).is_some()) || vte || program || term || colorterm
 }
 
+/// A pipeline consumer can finish before the last line. Only use this for
+/// writing stdout, never for a transport error or an incomplete file export.
+pub(crate) fn stdout_result(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        other => other,
+    }
+}
+
 /// Formats one JSON document as compact single-line JSON (never pretty-printed, even on a PTY).
 pub(crate) fn format_json<T: Serialize + ?Sized>(document: &T) -> String {
     serde_json::to_string(document).expect("a document serializes")
