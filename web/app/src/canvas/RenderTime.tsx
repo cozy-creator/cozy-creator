@@ -30,30 +30,38 @@ export function RenderTime({ name, view }: { name: string; view: ElementView }) 
   const machines = useSignal(store.machineSet)
   useSignal(store.ahead)
   const asked = JSON.stringify([view.asset?.tool, view.asset?.fields, view.asset?.prefixes?.length])
+  const initialFor = useRef<string | null>(null)
   // biome-ignore lint/correctness/useExhaustiveDependencies: asked again when what it renders, or where, changes
   useEffect(() => {
+    if (initialFor.current !== name) {
+      initialFor.current = name
+      void store.estimate(name)
+      return
+    }
     const later = setTimeout(() => void store.estimate(name), SETTLE_MS)
     return () => clearTimeout(later)
   }, [store, name, asked, machines])
   const estimate = estimates.get(store.resolveName(name))
   const prepared = store.preparing(name)
   const ready = prepared?.guess && prepared.ready ? (prepared.machine === "local" ? "this computer" : prepared.machine) : undefined
-  if (!estimate && !ready) return null
+  const runMs = estimate?.run_ms != null && estimate.run_ms >= SHOWN_MS ? estimate.run_ms : undefined
+  const faster = Boolean(estimate?.faster)
+  if (!ready && runMs === undefined && !faster) return null
   const machine = estimate?.machine === "local" ? "this computer" : estimate?.machine
   const where = estimate?.card ? `${machine}'s ${estimate.card}` : machine
   return (
-    <>
+    <span className="render-notes">
       {ready && (
         <span className="ready-on" role="note" aria-label="Ready" title={`This box's tool and models are already on ${ready}`}>
           Ready on {ready}
         </span>
       )}
-      {estimate?.run_ms != null && estimate.run_ms >= SHOWN_MS && (
+      {runMs !== undefined && (
         <span className="render-time" role="note" aria-label="Render time" title={`Typical time on ${where}, once it starts`}>
-          {about(estimate.run_ms)}
+          {about(runMs)}
         </span>
       )}
-      {estimate?.faster && (
+      {faster && (
         <button
           type="button"
           className={`slow-here canvas-control ${view.slowOpen ? "on" : ""}`}
@@ -65,7 +73,7 @@ export function RenderTime({ name, view }: { name: string; view: ElementView }) 
           Slow here
         </button>
       )}
-    </>
+    </span>
   )
 }
 

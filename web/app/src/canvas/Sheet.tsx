@@ -14,6 +14,8 @@ import sky from "../../node_modules/@cozy-creator/paper/landscape-sky.webp"
 import clouds from "../../node_modules/@cozy-creator/paper/sky-clouds.webp"
 
 const ART = [clouds, sky, mountains, mountainsFill, hills, hillsFill, meadow, meadowFill]
+/** Once decoded and revealed in this tab, switching projects keeps the landscape drawn instead of blanking back to cream. */
+let artRevealed = false
 
 /** What the paper's tiles all repeat on, so wrapping by it can't be seen. */
 const PERIOD = 2048
@@ -47,12 +49,14 @@ const UNWASHED = 0.3
  */
 function World({ washed }: { washed: boolean }) {
   const viewport = useBoard()
+  const store = useCanvasStore()
   const plain = useRef<HTMLDivElement>(null)
   const sheet = useRef<HTMLDivElement>(null)
   useEffect(() => {
     let [last, held, washing] = [viewport.getViewport(), NaN, -1]
     const place = ({ x, y, zoom }: typeof last) => {
-      const step = stepOf(zoom)
+      const freezeRung = !Number.isNaN(held) && Boolean(store.focusEntering.get() || store.focusedName.get() || store.restZoom !== null)
+      const step = freezeRung ? held : stepOf(zoom)
       const period = PERIOD * zoom
       const wrap = (value: number) => (((value % period) + period) % period) - period
       for (const element of [plain.current, sheet.current]) {
@@ -75,7 +79,7 @@ function World({ washed }: { washed: boolean }) {
       last = view
       place(view)
     })
-  }, [viewport])
+  }, [viewport, store])
   return (
     <>
       {washed && <div ref={plain} className="paper-world paper-world-plain" aria-hidden="true" />}
@@ -118,9 +122,11 @@ function Landscape() {
     }
     const place = () => {
       const eased = vertical - vertical ** 3 / (3 * reach * reach)
+      // Freeze data-rung during Focus enter/stay/exit so the landscape scales on the GPU without CSS height/top layout shifts.
+      const focusTransition = Boolean(store.focusEntering.get() || store.focusedName.get() || store.restZoom !== null)
       layers.forEach((layer, i) => {
         const scale = still.matches ? 1 : zoom ** across[i]
-        const step = sky[i] ? 0 : stepOf(scale)
+        const step = sky[i] ? 0 : focusTransition && !Number.isNaN(steps[i]) ? steps[i] : stepOf(scale)
         if (step !== steps[i]) layer.dataset.rung = String((steps[i] = step))
         const rung = RUNG ** step
         const period = (sky[i] ? PERIOD : widths[i] * size) * scale
@@ -154,7 +160,7 @@ function Landscape() {
       stop()
       resized.disconnect()
     }
-  }, [viewport])
+  }, [viewport, store])
   return (
     <div ref={land} className="paper-landscape" data-art={art || undefined} aria-hidden="true">
       <div className="paper-landscape-sky" />
@@ -171,8 +177,12 @@ function Landscape() {
  * frame back some 90 ms (e2e 43691308549: ~150 ms of decoding and ~150 ms of raster on the raster threads).
  */
 function useArtAfterBoxes(viewport: ReturnType<typeof useBoard>, store: ReturnType<typeof useCanvasStore>): boolean {
-  const [shown, setShown] = useState(false)
+  const [shown, setShown] = useState(artRevealed)
   useEffect(() => {
+    if (artRevealed) {
+      setShown(true)
+      return
+    }
     let [over, frame, waiting] = [false, 0, true]
     // No project, nothing to wait for; else its first read is in and the renderer has presented its boxes, or the project has none.
     const boxesDrawn = () => !store.projectId || (store.hasRead && (store.empty || viewport.hasDrawn))
@@ -190,7 +200,10 @@ function useArtAfterBoxes(viewport: ReturnType<typeof useBoard>, store: ReturnTy
             image.src = src
             return image.decode().catch(() => {})
           })
-          void Promise.all(decoded).then(() => over || setShown(true))
+          void Promise.all(decoded).then(() => {
+            artRevealed = true
+            if (!over) setShown(true)
+          })
         })
       })
     }

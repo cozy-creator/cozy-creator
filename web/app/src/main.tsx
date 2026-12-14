@@ -1,4 +1,3 @@
-import "@openrails/auth-ui/styles.css"
 import "@cozy-creator/paper/paper.css"
 import "./ui/tokens.css"
 import "./ui/app.css"

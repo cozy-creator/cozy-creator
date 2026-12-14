@@ -86,7 +86,7 @@ function ProjectTabs({ id, folder, readable, children }: { id: string | null; fo
   const navigate = useNavigate()
   const { data: heldProject } = useQuery({ ...projectQuery(client, stream, id ?? ""), enabled: Boolean(id) && readable })
   const data = readable ? heldProject : undefined
-  const { data: list } = useQuery(projectsQuery(client))
+  const { data: list, isPending: projectsPending } = useQuery(projectsQuery(client))
   const queries = useQueryClient()
   const making = useSignal(asked)
   const naming = useSignal(newFolder)
@@ -133,7 +133,9 @@ function ProjectTabs({ id, folder, readable, children }: { id: string | null; fo
       return n
     }
   })
-  useLayoutEffect(() => setCount(fit.current()), [named])
+  useLayoutEffect(() => {
+    if (!projectsPending) setCount(fit.current())
+  }, [named, projectsPending])
   // A size changed from outside (the window, the bar, the fonts, a word beside them) refits at the next frame, never inside the observer: a
   // render there takes in whatever else is waiting (a project just listed grows the hidden copy it watches), and WebKit says the loop (cl-973).
   useLayoutEffect(() => {
@@ -151,39 +153,41 @@ function ProjectTabs({ id, folder, readable, children }: { id: string | null; fo
 
   return (
     <div className="ptabs-room" ref={room}>
-      <nav className="ptabs" aria-label="Projects" ref={strip}>
-        {tabs.map((tab) => (
-          // The open project's name opens Projects (web-ui.md §1); + makes a new one (Paul, 11-16).
-          <Link
-            key={tab.id}
-            className={`ptab ${tab.id === id ? "on" : ""}`}
-            to={projectPath(tab)}
-            title={tab.id === id ? `${tab.path}\nClick to see all projects` : tab.path}
-            aria-current={tab.id === id ? "page" : undefined}
-            onClick={(event) => {
-              if (tab.id !== id) return
-              event.preventDefault()
-              navigate(to("projects"))
-            }}
-          >
-            {tab.name}
-          </Link>
-        ))}
-        {lone !== null && <span className="ptab on">{lone}</span>}
-        {hidden.length > 0 && (
-          <Link className="ptab more" to={to("projects")} title="All projects">
-            {hidden.length} more
-          </Link>
-        )}
-        {/* The projects' own +, the strip's end (Paul, 11-16: "connected to the project list"). */}
-        <button type="button" className="ptab add" aria-label="New project" title="New project"
-          onClick={() => {
-            if (asked.get()?.by !== "drop") asked.set({ by: "plus" })
-            if (id || location.pathname !== "/") navigate("/")
-          }}>
-          +
-        </button>
-      </nav>
+      {!projectsPending && (
+        <nav className="ptabs" aria-label="Projects" ref={strip}>
+          {tabs.map((tab) => (
+            // The open project's name opens Projects (web-ui.md §1); + makes a new one (Paul, 11-16).
+            <Link
+              key={tab.id}
+              className={`ptab ${tab.id === id ? "on" : ""}`}
+              to={projectPath(tab)}
+              title={tab.id === id ? `${tab.path}\nClick to see all projects` : tab.path}
+              aria-current={tab.id === id ? "page" : undefined}
+              onClick={(event) => {
+                if (tab.id !== id) return
+                event.preventDefault()
+                navigate(to("projects"))
+              }}
+            >
+              {tab.name}
+            </Link>
+          ))}
+          {lone !== null && <span className="ptab on">{lone}</span>}
+          {hidden.length > 0 && (
+            <Link className="ptab more" to={to("projects")} title="All projects">
+              {hidden.length} more
+            </Link>
+          )}
+          {/* The projects' own +, the strip's end (Paul, 11-16: "connected to the project list"). */}
+          <button type="button" className="ptab add" aria-label="New project" title="New project"
+            onClick={() => {
+              if (asked.get()?.by !== "drop") asked.set({ by: "plus" })
+              if (id || location.pathname !== "/") navigate("/")
+            }}>
+            +
+          </button>
+        </nav>
+      )}
       <span className="ptabs-said" ref={beside}>
         {saidOfFile.length > 0 && (
           <span className="sum ood" title={noHash(saidOfFile.join("\n"))}>
@@ -580,12 +584,22 @@ export function Shell() {
       window.removeEventListener("keydown", key)
     }
   }, [open, navigate, to])
+  const reserveHistory = !revoked && (!id || heldCanvas || Boolean(between) || waiting)
   return (
     <ProjectReadableProvider value={readable}>
     <div className="shell" data-drawer={handle?.drawer ?? "none"}>
       <header className="top">
         <Link className="brand" to="/" title="Cozy Creator" aria-label="Cozy Creator home"><img src={logo} alt="" /></Link>
-        <span className="history-controls" ref={setHistory} />
+        <span className="history-controls">
+          <span className="history-slot" ref={setHistory} />
+          {reserveHistory && (
+            <span className="history-placeholder" aria-hidden="true" inert>
+              <button type="button" className="tb" disabled tabIndex={-1}><Icon name="undo" /></button>
+              <button type="button" className="tb" disabled tabIndex={-1}><Icon name="redo" /></button>
+              <button type="button" className="tb" disabled tabIndex={-1}><Icon name="plus" /></button>
+            </span>
+          )}
+        </span>
         <ProjectTabs id={id} folder={vault.data?.path} readable={readable}>
           <Connectivity />
         </ProjectTabs>

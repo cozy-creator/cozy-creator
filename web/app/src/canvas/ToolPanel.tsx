@@ -92,6 +92,9 @@ function ToolGroup({ entry, open, toggle, onPlace }: { entry: PaletteEntry; open
   )
 }
 
+/** Shared (non-project-local) tools from the last completed fetch, kept across project switches so the panel never flashes disabled. */
+let lastSharedTools: Tool[] | undefined
+
 /** Drag a tool onto the canvas or a box, or click / press Enter or Space to place it at canvas center. */
 export function ToolPanel({ project, shut, setShut, onPlace }: { project: string | null; shut: boolean; setShut: (shut: boolean) => void; onPlace?: (tool: Tool) => void }) {
   const { client } = useConnection()
@@ -100,9 +103,10 @@ export function ToolPanel({ project, shut, setShut, onPlace }: { project: string
   const [open, setOpen] = useState<Operation | null>(null)
   const { data, error, isPlaceholderData } = useQuery(toolsQuery(client, "", project))
   useEffect(() => {
+    if (data && !isPlaceholderData) lastSharedTools = data.tools.filter((tool) => !tool.local)
     store.addTools(withBuiltIns(data && !isPlaceholderData ? data.tools : []))
   }, [store, data, isPlaceholderData])
-  const tools = data?.tools
+  const tools = data?.tools ?? (error ? undefined : lastSharedTools)
   const entries = useMemo(() => paletteEntries(tools ?? []), [tools])
   const list = useDragScroll({
     lift(pressed) {

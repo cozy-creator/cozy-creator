@@ -38,7 +38,7 @@ export default defineConfig(({ command, isPreview }) => ({
     emptyOutDir: true,
     assetsDir: "assets",
     assetsInlineLimit: 0,
-    cssCodeSplit: false,
+    cssCodeSplit: true,
     modulePreload: false,
     chunkSizeWarningLimit: 1024,
   },

@@ -250,7 +250,7 @@ function Activity({ machine, doing, boxes, to, chip, projectId, readable, locked
  *  project that isn't `readable` (`locked`, or being checked) is asked nothing, and what of it is on a machine is its state alone (cl-1099). */
 export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: string) => string; projectId: string | null; readable: boolean; locked: boolean }) {
   const { client, stream } = useConnection()
-  const { data } = useQuery(machinesQuery(client))
+  const { data, isPending } = useQuery(machinesQuery(client))
   const { data: read } = useQuery({ ...projectQuery(client, stream, projectId ?? ""), enabled: Boolean(projectId) && readable })
   const project = readable ? read : undefined
   const doing = (machine: Machine) => doingOf(machine, projectId, !readable)
@@ -288,7 +288,9 @@ export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: s
       return n
     }
   })
-  useLayoutEffect(() => setCount(fit.current()), [named, renting])
+  useLayoutEffect(() => {
+    if (!isPending) setCount(fit.current())
+  }, [named, renting, isPending])
   // Never inside the observer: WebKit says the loop (cl-973). The window's width moves the strip's (40vw); a tab's own, the hidden copy's.
   useLayoutEffect(() => {
     let frame = 0
@@ -310,7 +312,7 @@ export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: s
   const shown = open && tabs.find((machine) => machine.name === open.name)
   return (
     <>
-      {(machines.length > 0 || renting) && (
+      {!isPending && (machines.length > 0 || renting) && (
         <nav className="mtabs" aria-label="Machines" ref={strip}>
           {tabs.map((machine) => (
             <button
