@@ -1,0 +1,1 @@
+MiniMax-H3 edits now apply the selected edit LoRA alongside Turbo and user adapters. The result records the active adapter’s TensorFS header, strength and target count. A missing or incompatible edit adapter stops the render before denoising (xs-241).

@@ -357,7 +357,7 @@ fn load_composed_view_loras(
     Ok(out)
 }
 
-fn load_standalone_transformer_lora(
+pub(crate) fn load_standalone_transformer_lora(
     checkpoint: &Checkpoint,
     model_label: &str,
     adapter_name: &str,
