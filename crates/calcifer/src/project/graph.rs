@@ -21,10 +21,77 @@ pub(crate) fn is_name(text: &str) -> bool {
 /// What a box calls itself in its own text: `<self.2>`, a version of it.
 pub(crate) const SELF: &str = "self";
 
-/// A mention, `<name.2.cleaned:48-120>` or `<edit:name.2.cleaned:48-120>`: an optional edit role, a box, a version of it, an extra of that version, and a part of its video.
+/// The semantic role of a mention: a plain `<name>` reference, an `<edit:name>` edit target,
+/// or an interface-driven `<slot:name>` attachment targeting a tool's declared media slot
+/// (e.g. `<first-frame:hero>`, `<last-frame:end>`, `<plate:clip>`, `<mask:cutout>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MentionRole<'a> {
+    Reference,
+    Edit,
+    /// Raw slot prefix as written before `:` (e.g. `"first-frame"` or `"first_frame"`).
+    Slot(&'a str),
+}
+
+impl MentionRole<'_> {
+    pub(crate) fn is_reference(&self) -> bool {
+        matches!(self, Self::Reference)
+    }
+
+    pub(crate) fn is_edit(&self) -> bool {
+        matches!(self, Self::Edit)
+    }
+
+    /// Normalized snake_case slot field key (`"first-frame"` -> `"first_frame"`), if this is a slot role.
+    pub(crate) fn slot_key(&self) -> Option<String> {
+        match self {
+            Self::Slot(raw) => Some(slot_field_key(raw)),
+            _ => None,
+        }
+    }
+
+    /// Byte length of the leading prefix including `:`, as written in the raw mention.
+    pub(crate) fn raw_prefix_len(&self) -> usize {
+        match self {
+            Self::Reference => 0,
+            Self::Edit => 5,
+            Self::Slot(raw) => raw.len() + 1,
+        }
+    }
+
+    /// The prefix written before the box name, preserving the user's raw slot spelling (`"edit:"`, `"first-frame:"`, `"first_frame:"`, or `""`).
+    pub(crate) fn written_prefix(&self) -> String {
+        match self {
+            Self::Reference => String::new(),
+            Self::Edit => "edit:".to_owned(),
+            Self::Slot(raw) => format!("{raw}:"),
+        }
+    }
+
+    /// Canonical normalized prefix for memo keys and equivalence checks (`"edit:"`, `"first_frame:"`, or `""`).
+    pub(crate) fn canonical_prefix(&self) -> String {
+        match self {
+            Self::Reference => String::new(),
+            Self::Edit => "edit:".to_owned(),
+            Self::Slot(raw) => format!("{}:", slot_field_key(raw)),
+        }
+    }
+}
+
+/// Normalizes a slot prefix or declared slot field name to lowercase snake_case (`first-frame` -> `first_frame`).
+pub(crate) fn slot_field_key(text: &str) -> String {
+    text.replace('-', "_").to_ascii_lowercase()
+}
+
+fn is_role_prefix(text: &str) -> bool {
+    !text.is_empty()
+        && text.as_bytes()[0].is_ascii_alphabetic()
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// A mention, `<name.2.cleaned:48-120>`, `<edit:name.2.cleaned:48-120>`, or `<first-frame:name.2>`: an optional role/slot prefix, a box, a version of it, an extra of that version, and a part of its video.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Mention<'a> {
-    pub edit: bool,
+    pub role: MentionRole<'a>,
     pub name: &'a str,
     pub version: Option<u32>,
     /// An extra output of the version: `<page.cleaned>`.
@@ -62,29 +129,50 @@ impl Mention<'_> {
         out
     }
 
-    /// The normalized prefix written before the box name: `"edit:"` for an edit target, `""` otherwise.
-    pub(crate) fn written_prefix(&self) -> &'static str {
-        if self.edit { "edit:" } else { "" }
+    pub(crate) fn is_edit(&self) -> bool {
+        self.role.is_edit()
+    }
+
+    pub(crate) fn slot_key(&self) -> Option<String> {
+        self.role.slot_key()
+    }
+
+    /// The prefix written before the box name: `"edit:"`, `"<slot>:"`, or `""`.
+    pub(crate) fn written_prefix(&self) -> String {
+        self.role.written_prefix()
+    }
+
+    /// Canonical normalized prefix for memo keys and equality (`"edit:"`, `"first_frame:"`, or `""`).
+    pub(crate) fn canonical_prefix(&self) -> String {
+        self.role.canonical_prefix()
     }
 
     /// Everything after the prefix and box name in `inner` (`.version`, `.part`, `:span`).
     pub(crate) fn suffix<'a>(&self, inner: &'a str) -> &'a str {
-        inner.get(self.written_prefix().len() + self.name.len()..).unwrap_or("")
+        inner.get(self.role.raw_prefix_len() + self.name.len()..).unwrap_or("")
     }
 }
 
-/// Strips a leading case-insensitive `edit:` prefix (requiring `:` immediately after `edit`), returning `(is_edit, rest)`.
-pub(crate) fn strip_edit(inner: &str) -> (bool, &str) {
-    if inner.as_bytes().get(..5).is_some_and(|head| head.eq_ignore_ascii_case(b"edit:")) {
-        (true, &inner[5..])
-    } else {
-        (false, inner)
+/// Strips a leading role/slot prefix (`edit:` or `<slot-name>:`) when present, keeping `<clip:48-120>` and `<orbit:90deg>` spans unambiguous.
+pub(crate) fn strip_role(inner: &str) -> (MentionRole<'_>, &str) {
+    let Some((head, tail)) = inner.split_once(':') else {
+        return (MentionRole::Reference, inner);
+    };
+    if head.eq_ignore_ascii_case("edit") {
+        return (MentionRole::Edit, tail);
     }
+    if is_role_prefix(head) && !tail.starts_with("//") {
+        if !tail.contains(':') && span_of(tail).is_some() {
+            return (MentionRole::Reference, inner);
+        }
+        return (MentionRole::Slot(head), tail);
+    }
+    (MentionRole::Reference, inner)
 }
 
 /// `inner` as a mention, if it is one.
 pub(crate) fn mention(inner: &str) -> Option<Mention<'_>> {
-    let (edit, rest) = strip_edit(inner);
+    let (role, rest) = strip_role(inner);
     let (head, span) = match rest.split_once(':') {
         None => (rest, None),
         Some((head, span)) => (head, Some(span_of(span)?)),
@@ -99,12 +187,19 @@ pub(crate) fn mention(inner: &str) -> Option<Mention<'_>> {
             _ => return None,
         }
     }
-    Some(Mention { edit, name, version, part, span })
+    Some(Mention { role, name, version, part, span })
+}
+
+/// If `inner` carries a role/slot prefix (`edit:` or `<slot>:`) but is not a valid mention, returns that role.
+pub(crate) fn malformed_role(inner: &str) -> Option<MentionRole<'_>> {
+    let (role, _) = strip_role(inner);
+    (!role.is_reference() && mention(inner).is_none()).then_some(role)
 }
 
 /// Whether `inner` starts with `edit:` (any case) but is not a valid mention (e.g. `edit:`, `edit:foo:bar`, `edit: a`).
+#[cfg(test)]
 pub(crate) fn is_malformed_edit(inner: &str) -> bool {
-    strip_edit(inner).0 && mention(inner).is_none()
+    matches!(malformed_role(inner), Some(MentionRole::Edit))
 }
 
 /// `48-120`, `48-`, `120deg` or `90deg-180deg`.
@@ -288,34 +383,117 @@ mod tests {
 
     #[test]
     fn mention_parses_edit_prefix_and_preserves_box_named_edit() {
-        assert_eq!(mention("edit"), Some(Mention { edit: false, name: "edit", version: None, part: None, span: None }));
-        assert_eq!(mention("edit.2"), Some(Mention { edit: false, name: "edit", version: Some(2), part: None, span: None }));
-        assert_eq!(mention("edit:hero"), Some(Mention { edit: true, name: "hero", version: None, part: None, span: None }));
-        assert_eq!(mention("EDIT:hero.2"), Some(Mention { edit: true, name: "hero", version: Some(2), part: None, span: None }));
-        assert_eq!(mention("edit:hero.cleaned"), Some(Mention { edit: true, name: "hero", version: None, part: Some("cleaned"), span: None }));
+        assert_eq!(mention("edit"), Some(Mention { role: MentionRole::Reference, name: "edit", version: None, part: None, span: None }));
+        assert_eq!(mention("edit.2"), Some(Mention { role: MentionRole::Reference, name: "edit", version: Some(2), part: None, span: None }));
+        assert_eq!(mention("edit:hero"), Some(Mention { role: MentionRole::Edit, name: "hero", version: None, part: None, span: None }));
+        assert_eq!(mention("EDIT:hero.2"), Some(Mention { role: MentionRole::Edit, name: "hero", version: Some(2), part: None, span: None }));
+        assert_eq!(mention("edit:hero.cleaned"), Some(Mention { role: MentionRole::Edit, name: "hero", version: None, part: Some("cleaned"), span: None }));
         assert_eq!(
             mention("edit:clip:48-120"),
-            Some(Mention { edit: true, name: "clip", version: None, part: None, span: Some(Span::Frames(48, Some(120))) })
+            Some(Mention { role: MentionRole::Edit, name: "clip", version: None, part: None, span: Some(Span::Frames(48, Some(120))) })
         );
         assert_eq!(
             mention("EDIT:hero.2:48-120"),
-            Some(Mention { edit: true, name: "hero", version: Some(2), part: None, span: Some(Span::Frames(48, Some(120))) })
+            Some(Mention { role: MentionRole::Edit, name: "hero", version: Some(2), part: None, span: Some(Span::Frames(48, Some(120))) })
         );
         assert_eq!(
             mention("edit:orbit:90deg"),
-            Some(Mention { edit: true, name: "orbit", version: None, part: None, span: Some(Span::Angle(90.0)) })
+            Some(Mention { role: MentionRole::Edit, name: "orbit", version: None, part: None, span: Some(Span::Angle(90.0)) })
         );
         assert_eq!(
             mention("edit:orbit:90deg-180deg"),
-            Some(Mention { edit: true, name: "orbit", version: None, part: None, span: Some(Span::Turn(90.0, 180.0)) })
+            Some(Mention { role: MentionRole::Edit, name: "orbit", version: None, part: None, span: Some(Span::Turn(90.0, 180.0)) })
         );
-        assert_eq!(mention("edit:self.1"), Some(Mention { edit: true, name: "self", version: Some(1), part: None, span: None }));
+        assert_eq!(mention("edit:self.1"), Some(Mention { role: MentionRole::Edit, name: "self", version: Some(1), part: None, span: None }));
 
-        // spelled() always returns the bare canonical key without `edit:`
+        // spelled() always returns the bare canonical key without role prefix
         let m = mention("EDIT:hero.2:48-120").unwrap();
         assert_eq!(m.spelled("Hero"), "Hero.2:48-120");
         assert_eq!(m.written_prefix(), "edit:");
+        assert_eq!(m.canonical_prefix(), "edit:");
         assert_eq!(m.suffix("EDIT:hero.2:48-120"), ".2:48-120");
+    }
+
+    #[test]
+    fn mention_parses_generalized_slot_prefixes_and_preserves_spans_and_urls() {
+        assert_eq!(mention("first-frame"), Some(Mention { role: MentionRole::Reference, name: "first-frame", version: None, part: None, span: None }));
+        assert_eq!(mention("last-frame"), Some(Mention { role: MentionRole::Reference, name: "last-frame", version: None, part: None, span: None }));
+
+        let ff = mention("first-frame:hero").unwrap();
+        assert_eq!(ff, Mention { role: MentionRole::Slot("first-frame"), name: "hero", version: None, part: None, span: None });
+        assert_eq!(ff.slot_key().as_deref(), Some("first_frame"));
+        assert_eq!(ff.written_prefix(), "first-frame:");
+        assert_eq!(ff.canonical_prefix(), "first_frame:");
+        assert_eq!(ff.spelled("Hero"), "Hero");
+
+        let ff_snake = mention("FIRST_FRAME:shot.2").unwrap();
+        assert_eq!(ff_snake, Mention { role: MentionRole::Slot("FIRST_FRAME"), name: "shot", version: Some(2), part: None, span: None });
+        assert_eq!(ff_snake.slot_key().as_deref(), Some("first_frame"));
+        assert_eq!(ff_snake.written_prefix(), "FIRST_FRAME:");
+        assert_eq!(ff_snake.canonical_prefix(), "first_frame:");
+        assert_eq!(ff_snake.suffix("FIRST_FRAME:shot.2"), ".2");
+
+        let lf = mention("last-frame:ending.cleaned").unwrap();
+        assert_eq!(lf, Mention { role: MentionRole::Slot("last-frame"), name: "ending", version: None, part: Some("cleaned"), span: None });
+        assert_eq!(lf.slot_key().as_deref(), Some("last_frame"));
+
+        let ff_angle = mention("first-frame:orbit:90deg").unwrap();
+        assert_eq!(
+            ff_angle,
+            Mention { role: MentionRole::Slot("first-frame"), name: "orbit", version: None, part: None, span: Some(Span::Angle(90.0)) }
+        );
+        assert_eq!(ff_angle.suffix("first-frame:orbit:90deg"), ":90deg");
+
+        let plate = mention("plate:clip.2:48-120").unwrap();
+        assert_eq!(
+            plate,
+            Mention { role: MentionRole::Slot("plate"), name: "clip", version: Some(2), part: None, span: Some(Span::Frames(48, Some(120))) }
+        );
+        assert_eq!(plate.slot_key().as_deref(), Some("plate"));
+        assert_eq!(plate.suffix("plate:clip.2:48-120"), ".2:48-120");
+
+        let mask = mention("mask:cutout").unwrap();
+        assert_eq!(mask, Mention { role: MentionRole::Slot("mask"), name: "cutout", version: None, part: None, span: None });
+
+        assert_eq!(
+            mention("first-frame:self.1"),
+            Some(Mention { role: MentionRole::Slot("first-frame"), name: "self", version: Some(1), part: None, span: None })
+        );
+        assert_eq!(
+            mention("first-frame:日本語"),
+            Some(Mention { role: MentionRole::Slot("first-frame"), name: "日本語", version: None, part: None, span: None })
+        );
+
+        // Existing frame/angle spans remain plain references, never mistaken for slot prefixes
+        assert_eq!(
+            mention("clip:48-120"),
+            Some(Mention { role: MentionRole::Reference, name: "clip", version: None, part: None, span: Some(Span::Frames(48, Some(120))) })
+        );
+        assert_eq!(
+            mention("clip:48-"),
+            Some(Mention { role: MentionRole::Reference, name: "clip", version: None, part: None, span: Some(Span::Frames(48, None)) })
+        );
+        assert_eq!(
+            mention("orbit:90deg"),
+            Some(Mention { role: MentionRole::Reference, name: "orbit", version: None, part: None, span: Some(Span::Angle(90.0)) })
+        );
+        assert_eq!(
+            mention("orbit:90deg-180deg"),
+            Some(Mention { role: MentionRole::Reference, name: "orbit", version: None, part: None, span: Some(Span::Turn(90.0, 180.0)) })
+        );
+
+        // Numeric ratios and URLs are not mentions or malformed roles
+        assert_eq!(mention("16:9"), None);
+        assert_eq!(mention("3:00"), None);
+        assert_eq!(mention("https://example.com"), None);
+        assert_eq!(malformed_role("16:9"), None);
+        assert_eq!(malformed_role("https://example.com"), None);
+
+        // Malformed slot mentions are detected
+        assert_eq!(malformed_role("first-frame:"), Some(MentionRole::Slot("first-frame")));
+        assert_eq!(malformed_role("first-frame: a"), Some(MentionRole::Slot("first-frame")));
+        assert_eq!(malformed_role("first-frame:foo:bar"), Some(MentionRole::Slot("first-frame")));
+        assert_eq!(malformed_role("first-frame:edit:hero"), Some(MentionRole::Slot("first-frame")));
     }
 
     #[test]
@@ -331,19 +509,26 @@ mod tests {
         assert!(!is_malformed_edit("edit.2"));
         assert!(!is_malformed_edit("edit:hero"));
         assert!(!is_malformed_edit("edit:clip:48-120"));
+        assert!(!is_malformed_edit("first-frame:"));
         assert!(!is_malformed_edit("hero"));
         assert!(!is_malformed_edit("日本語"));
-        assert_eq!(mention("日本語"), Some(Mention { edit: false, name: "日本語", version: None, part: None, span: None }));
-        assert_eq!(mention("edit:日本語"), Some(Mention { edit: true, name: "日本語", version: None, part: None, span: None }));
+        assert_eq!(mention("日本語"), Some(Mention { role: MentionRole::Reference, name: "日本語", version: None, part: None, span: None }));
+        assert_eq!(mention("edit:日本語"), Some(Mention { role: MentionRole::Edit, name: "日本語", version: None, part: None, span: None }));
     }
 
     #[test]
-    fn mention_moved_preserves_edit_prefix_and_selectors() {
+    fn mention_moved_preserves_role_prefixes_and_selectors() {
         assert_eq!(mention_moved("hero", "hero", "protagonist"), Some("protagonist".into()));
         assert_eq!(mention_moved("edit:hero", "hero", "protagonist"), Some("edit:protagonist".into()));
         assert_eq!(mention_moved("EDIT:hero.2:48-120", "hero", "protagonist"), Some("edit:protagonist.2:48-120".into()));
         assert_eq!(mention_moved("edit:hero.cleaned", "hero", "protagonist"), Some("edit:protagonist.cleaned".into()));
+        assert_eq!(mention_moved("first-frame:hero", "hero", "protagonist"), Some("first-frame:protagonist".into()));
+        assert_eq!(mention_moved("first_frame:hero.2", "hero", "protagonist"), Some("first_frame:protagonist.2".into()));
+        assert_eq!(mention_moved("last-frame:hero.cleaned", "hero", "protagonist"), Some("last-frame:protagonist.cleaned".into()));
+        assert_eq!(mention_moved("plate:hero:48-120", "hero", "protagonist"), Some("plate:protagonist:48-120".into()));
         assert_eq!(mention_moved("edit", "edit", "cut"), Some("cut".into()));
+        assert_eq!(mention_moved("first-frame", "first-frame", "opening"), Some("opening".into()));
         assert_eq!(mention_moved("edit:other", "hero", "protagonist"), None);
+        assert_eq!(mention_moved("first-frame:other", "hero", "protagonist"), None);
     }
 }

@@ -549,7 +549,7 @@ impl Doc {
 
     /// What `mention` in asset `i`'s text names: a box, and a version of it.
     fn mentioned(&self, i: usize, mention: &str) -> Option<(usize, Option<u32>)> {
-        let (_, stripped) = graph::strip_edit(mention);
+        let (_, stripped) = graph::strip_role(mention);
         if let Some(j) = self.dotted_box(stripped) {
             return Some((j, None));
         }
@@ -900,16 +900,16 @@ impl Doc {
                 if is_tag(&tags, inner) {
                     return None;
                 }
-                let (edit, stripped) = graph::strip_edit(inner);
+                let (role, stripped) = graph::strip_role(inner);
                 let (named, prefix, rest) = match (self.mentioned(i, inner), self.dotted_box(stripped)) {
-                    (Some((j, _)), Some(_)) => (Ok(j), if edit { "edit:" } else { "" }, ""),
+                    (Some((j, _)), Some(_)) => (Ok(j), role.canonical_prefix(), ""),
                     (Some((j, _)), None) => {
                         let read = graph::mention(inner)?;
-                        (Ok(j), read.written_prefix(), read.suffix(inner))
+                        (Ok(j), read.canonical_prefix(), read.suffix(inner))
                     }
                     (None, _) => {
                         let read = graph::mention(inner)?;
-                        (Err(name_key(read.name)), read.written_prefix(), read.suffix(inner))
+                        (Err(name_key(read.name)), read.canonical_prefix(), read.suffix(inner))
                     }
                 };
                 let k = order.iter().position(|held| *held == named).unwrap_or_else(|| {
@@ -1054,7 +1054,7 @@ pub(crate) fn new_name(name: &str) -> Result<(), Error> {
 }
 
 fn no_bare_self(said: &str) -> String {
-    let prefix = if graph::strip_edit(said).0 { "edit:" } else { "" };
+    let prefix = graph::strip_role(said).0.written_prefix();
     format!("<{said}> would read its own newest version, which changes with every render. Write <{prefix}self.1> to name the version to start from.")
 }
 
@@ -1377,6 +1377,68 @@ mod tests {
         assert!(doc_edit.not_there("edit:studo.1", &[], &lock).contains("did you mean <edit:studio.1>?"));
         let self_doc = make_doc("studio", "<edit:self> warm sunlight");
         assert!(self_doc.warnings.iter().any(|w| w.message.contains("<edit:self>") && w.message.contains("<edit:self.1>")));
+    }
+
+    #[test]
+    fn slot_mentions_separate_memo_keys_normalize_case_and_preserve_reads_and_typos() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig = format!("sha256:{}", "a".repeat(64));
+        let mut lock = Lock::default();
+        lock.asset_mut("opening", "image").versions.push(Version {
+            number: 1,
+            files: Files::from([("image".to_owned(), orig.clone())]),
+            ..Default::default()
+        });
+
+        let make_doc = |box_name: &str, summary: &str| {
+            let written = Written {
+                head: vec![],
+                boxes: vec![
+                    Boxed { id: "o-id".into(), name: box_name.into(), fields: vec![("node_kind".into(), json!("image"))], at: None },
+                    Boxed {
+                        id: "s-id".into(),
+                        name: "shot".into(),
+                        fields: vec![("tool".into(), json!("minimax-h3/generate")), ("summary".into(), json!(summary))],
+                        at: None,
+                    },
+                ],
+            };
+            Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap()
+        };
+
+        let doc_plain = make_doc("opening", "<opening> camera pans");
+        let doc_ff = make_doc("opening", "<first-frame:opening> camera pans");
+        let doc_ff_snake = make_doc("opening", "<FIRST_FRAME:opening> camera pans");
+        let doc_lf = make_doc("opening", "<last-frame:opening> camera pans");
+
+        let stand_plain = doc_plain.stand(&lock);
+        let stand_ff = doc_ff.stand(&lock);
+        let stand_ff_snake = doc_ff_snake.stand(&lock);
+        let stand_lf = doc_lf.stand(&lock);
+
+        let s_plain = doc_plain.find("shot").unwrap();
+        let s_ff = doc_ff.find("shot").unwrap();
+        let s_ff_snake = doc_ff_snake.find("shot").unwrap();
+        let s_lf = doc_lf.find("shot").unwrap();
+
+        // Plain vs first-frame vs last-frame MUST produce distinct memo keys
+        assert_ne!(stand_plain[s_plain].inputs, stand_ff[s_ff].inputs);
+        assert_ne!(stand_ff[s_ff].inputs, stand_lf[s_lf].inputs);
+        // Kebab-case / snake_case / uppercase slot prefixes normalize to the same memo key
+        assert_eq!(stand_ff[s_ff].inputs, stand_ff_snake[s_ff_snake].inputs);
+
+        // `reads_of` tracks dependency edges cleanly for slot mentions
+        let reads = doc_ff.reads_of(s_ff, &stand_ff[s_ff].reads);
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].name, "opening");
+        assert_eq!(reads[0].at, vec!["summary".to_owned()]);
+        assert_eq!(doc_ff.upstream[s_ff], vec![doc_ff.find("opening").unwrap()]);
+
+        // Typo suggestion and bare `<first-frame:self>` preserve the slot prefix
+        assert!(doc_ff.not_there("first-frame:openng", &[], &lock).contains("did you mean <first-frame:opening>?"));
+        assert!(doc_ff.not_there("last-frame:openng.1", &[], &lock).contains("did you mean <last-frame:opening.1>?"));
+        let self_doc = make_doc("opening", "<first-frame:self> camera pans");
+        assert!(self_doc.warnings.iter().any(|w| w.message.contains("<first-frame:self>") && w.message.contains("<first-frame:self.1>")));
     }
 
     #[test]

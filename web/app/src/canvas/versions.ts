@@ -1,22 +1,22 @@
 import type { Asset, VersionPrefix } from "../api/calcifer"
 import { nameKey } from "./names"
-import { stripEditPrefix } from "./ranges"
+import { stripRolePrefix } from "./ranges"
 
 // How a text says one version, the same rule as `version_of` (`crates/calcifer/src/project/graph.rs`): `<abr>` moves with the box, and `<abr.2>` is that version for good.
 
 /** What a box calls itself in its own text. */
 export const SELF = "self"
 
-/** `abr.2` or `edit:abr.2` as the name it's a version of, and that number. */
+/** `abr.2`, `edit:abr.2`, or `first-frame:abr.2` as the name it's a version of, and that number. */
 export function versionOf(mention: string): { name: string; number: number } | null {
-  const found = /^(.+)\.(\d+)$/.exec(stripEditPrefix(mention))
+  const found = /^(.+)\.(\d+)$/.exec(stripRolePrefix(mention))
   return found ? { name: found[1], number: Number(found[2]) } : null
 }
 
 /** What `<self>` is told. */
 export const NO_BARE_SELF = "<self> on its own would change with every render. Write <self.1> to start from version 1."
 
-export const isSelf = (mention: string) => nameKey(stripEditPrefix(mention)) === SELF
+export const isSelf = (mention: string) => nameKey(stripRolePrefix(mention)) === SELF
 
 /** The versions a box has: a file with none yet would be its first. */
 export function numbersOf(asset: Asset | undefined): number[] {

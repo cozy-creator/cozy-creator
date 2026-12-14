@@ -50,21 +50,64 @@ export function normalizeAngleMention(mention: string): string {
 export const degrees = (angled: Angled) => (angled.to === undefined ? `${angled.from}°` : `${angled.from}°–${angled.to}°`)
 
 const EDIT_PREFIX = /^edit:/i
+const ROLE_PREFIX = /^[a-z][a-z0-9_-]*$/i
+const FRAME_SPAN = /^\d+-\d*$/
+const ANGLE_SPAN = /^\d+(?:\.\d+)?(?:deg|°)(?:-\d+(?:\.\d+)?(?:deg|°))?$/i
+
+export type MentionRole =
+  | { kind: "reference" }
+  | { kind: "edit" }
+  | { kind: "slot"; raw: string; key: string }
+
+/** Normalizes a slot prefix or declared field name to lowercase snake_case (`first-frame` -> `first_frame`). */
+export const slotFieldKey = (name: string): string => name.replace(/-/g, "_").toLowerCase()
+
+/** Formats a declared slot field name as a kebab-case mention prefix (`first_frame` -> `first-frame`). */
+export const slotPrefixOf = (field: string): string => field.replace(/_/g, "-").toLowerCase()
+
+/** Splits a leading role/slot prefix (`edit:` or `<slot-name>:`) from `mention`, keeping `<clip:48-120>` and `<orbit:90deg>` spans unambiguous. */
+export function splitRolePrefix(mention: string): { role: MentionRole; rest: string } {
+  const colon = mention.indexOf(":")
+  if (colon <= 0) return { role: { kind: "reference" }, rest: mention }
+  const head = mention.slice(0, colon)
+  const tail = mention.slice(colon + 1)
+  if (head.toLowerCase() === "edit") return { role: { kind: "edit" }, rest: tail }
+  if (!ROLE_PREFIX.test(head) || tail.startsWith("//")) return { role: { kind: "reference" }, rest: mention }
+  if (!tail.includes(":") && (FRAME_SPAN.test(tail) || ANGLE_SPAN.test(tail))) {
+    return { role: { kind: "reference" }, rest: mention }
+  }
+  return { role: { kind: "slot", raw: head, key: slotFieldKey(head) }, rest: tail }
+}
+
+/** The parsed role of a mention (`reference`, `edit`, or interface-driven `slot`). */
+export const mentionRoleOf = (mention: string): MentionRole => splitRolePrefix(mention).role
 
 /** Whether a mention carries the `<edit:...>` prefix (case-insensitive; colon required so a box named `edit` stays plain). */
 export const isEditMention = (mention: string): boolean => EDIT_PREFIX.test(mention)
 
+/** Whether a mention carries a generalized `<slot:...>` prefix (e.g. `<first-frame:hero>`, `<last-frame:end>`, `<plate:clip>`). */
+export const isSlotMention = (mention: string): boolean => splitRolePrefix(mention).role.kind === "slot"
+
 /** Removes a leading `edit:` prefix when present (`edit:hero.2:0-24` -> `hero.2:0-24`, `edit` -> `edit`). */
 export const stripEditPrefix = (mention: string): string => (EDIT_PREFIX.test(mention) ? mention.slice(5) : mention)
+
+/** Removes any leading role/slot prefix when present (`first-frame:hero.2` -> `hero.2`, `edit:hero` -> `hero`, `first-frame` -> `first-frame`). */
+export const stripRolePrefix = (mention: string): string => splitRolePrefix(mention).rest
 
 /** Returns `"edit:"` (normalized) if `mention` has the edit prefix, otherwise `""`. */
 export const editPrefixOf = (mention: string): string => (EDIT_PREFIX.test(mention) ? "edit:" : "")
 
-/** What a mention names without its range or angle, preserving any `edit:` prefix (`edit:clip:0-24` -> `edit:clip`). */
+/** Returns the leading role/slot prefix including `:` (`"edit:"`, `"first-frame:"`, or `""`). */
+export const rolePrefixOf = (mention: string): string => {
+  const { role } = splitRolePrefix(mention)
+  return role.kind === "edit" ? "edit:" : role.kind === "slot" ? `${role.raw}:` : ""
+}
+
+/** What a mention names without its range or angle, preserving any role/slot prefix (`edit:clip:0-24` -> `edit:clip`, `plate:clip:0-24` -> `plate:clip`). */
 export const rawBaseOf = (mention: string): string => rangeOf(mention)?.base ?? angleOf(mention)?.base ?? mention
 
-/** What a mention names, without its `edit:` prefix, range, or angle (`edit:clip:0-24` -> `clip`). */
-export const baseOf = (mention: string): string => stripEditPrefix(rawBaseOf(mention))
+/** What a mention names, without its role/slot prefix, range, or angle (`first-frame:orbit:90°` -> `orbit`, `edit:clip:0-24` -> `clip`). */
+export const baseOf = (mention: string): string => stripRolePrefix(rawBaseOf(mention))
 
 /** A mention of frames `from` to `to` of a video of `last` frames: the whole of it says no range. */
 export function ranged(base: string, from: number, to: number, last: number): string {

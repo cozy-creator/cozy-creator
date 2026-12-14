@@ -39,11 +39,11 @@ import { carriedFile } from "./carry"
 import { Field, fit, fitGroup, type Give, GLIDE_MS, pushAside } from "./clear"
 import { type Box, homesFor, readsOf, warningsOf } from "./graph"
 import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls"
-import { angleOf, baseOf, editPrefixOf, FPS, framesIn, isEditMention, pickupAt, stripEditPrefix } from "./ranges"
+import { angleOf, baseOf, FPS, framesIn, isEditMention, mentionRoleOf, pickupAt, rolePrefixOf, slotFieldKey, slotPrefixOf, splitRolePrefix, stripRolePrefix } from "./ranges"
 import { orbitOf } from "./Orbit"
 import { asName, freeName, nameKey } from "./names"
 import { bodyBox, bodyWidth, canvasBox, faceOf, heightFor, hexOf, madeHere, makes, NARROWEST, paints, ratioOf, reshapes, selectedOf, sentShape, type Shown, shownOf, toolName, newTakeId, type Taking, takingOf, underOf, valueIn, valuesOf, watched, widthFor } from "./shown"
-import { mentionsIn, rowsIn, textsIn } from "./text"
+import { mentionsIn, rowsIn, slotFieldFor, textsIn, toolSlotsOf } from "./text"
 import { clipOf, wire } from "./timeline/model"
 import { PageHistory, type Target } from "./history"
 import { comingOff, goingOn, holdsPictures, readsBox, readsFrom, startsFrom, type ToolStep, wontGoOn } from "./toolchange"
@@ -668,8 +668,13 @@ export class CanvasStore {
       return read && of?.asset && media.includes(of.asset.kind) ? sentShape(of, read.number) : undefined
     }
     if (kind === "video") {
+      const slotTargets = this.slotTargetsOf(view.name)
       for (const slot of fields.filter((held) => held.type === "slot")) {
-        for (const mention of textsIn(valueIn(view, slot.field)).flatMap(mentionsIn)) {
+        const explicit = textsIn(valueIn(view, slot.field)).flatMap(mentionsIn)
+        const bound = slotTargets.get(slotFieldKey(slot.field))
+        const candidates = explicit.length ? explicit : bound ? [bound] : []
+        for (const mention of candidates) {
+          if (asset.unused?.some((one) => one.mention === mention)) continue
           const ratio = shapeOf(mention, ["image", "video"])
           if (ratio) return { ratio: heldTo(control, ratio), from: slot.label.toLowerCase() }
         }
@@ -696,7 +701,7 @@ export class CanvasStore {
       // The box by its exact name first, as Calcifer reads it: `<kyogre.primordial>` is that box, not a take of `kyogre`.
       const read = this.mentionOf(mention, view.name)
       const of = read ? this.views.get(read.name) : undefined
-      const seenKey = nameKey(stripEditPrefix(mention))
+      const seenKey = nameKey(stripRolePrefix(mention))
       if (!of?.asset || of.asset.kind !== "image" || view.asset?.unused?.some((one) => one.mention === mention) || seen.has(seenKey)) return []
       seen.add(seenKey)
       const file = read?.number !== undefined ? of.asset.prefixes?.find((held) => held.number === read.number)?.main : selectedOf(of)
@@ -760,6 +765,32 @@ export class CanvasStore {
     const view = this.get(name)
     if (!view) return null
     return this.mentionsOf(view).find(isEditMention) ?? null
+  }
+
+  /** Declared fields of `name`'s active tool, or `[]` when the box has no tool. */
+  toolFieldsOf(name: string): BoxField[] {
+    const tool = this.get(name)?.asset?.tool
+    return tool ? (this.tools.get().get(tool)?.fields ?? []) : []
+  }
+
+  /** First `<slot:...>` mention (or explicit non-empty slot field value) bound per normalized slot key on `name`. */
+  slotTargetsOf(name: string): Map<string, string> {
+    const view = this.get(name)
+    const bound = new Map<string, string>()
+    if (!view?.asset?.tool) return bound
+    for (const slot of toolSlotsOf(this.toolFieldsOf(name))) {
+      if (slot.multiple) continue
+      const key = slotFieldKey(slot.field)
+      const val = valueIn(view, slot.field)
+      if (typeof val === "string" && val.trim()) {
+        bound.set(key, mentionsIn(val)[0] ?? val.trim())
+      }
+    }
+    for (const mention of this.mentionsOf(view)) {
+      const role = mentionRoleOf(mention)
+      if (role.kind === "slot" && !bound.has(role.key)) bound.set(role.key, mention)
+    }
+    return bound
   }
 
   /** The field a tool's next take is written in: its main text. */
@@ -1955,7 +1986,7 @@ export class CanvasStore {
     }
     const renamed = (value: unknown, reader: string): unknown =>
       typeof value === "string"
-        ? value.replace(/<([^<>\s]+)>/g, (whole, mention: string) => (named(mention, reader) ? `<${editPrefixOf(mention)}${to}>` : whole))
+        ? value.replace(/<([^<>\s]+)>/g, (whole, mention: string) => (named(mention, reader) ? `<${rolePrefixOf(mention)}${to}>` : whole))
         : Array.isArray(value)
           ? value.map((item) => renamed(item, reader))
           : value && typeof value === "object"
@@ -2842,17 +2873,34 @@ export class CanvasStore {
   }
 
   private mentionable(typed: string, besides: string): string[] {
-    const editMode = isEditMention(typed)
-    const query = editMode ? stripEditPrefix(typed) : typed
-    const prefix = editMode ? "edit:" : ""
+    const slots = toolSlotsOf(this.toolFieldsOf(besides))
+    const { role, rest } = splitRolePrefix(typed)
+    const editMode = role.kind === "edit"
+    const slotMode = role.kind === "slot" ? slotFieldFor(slots, role.key) : undefined
+    const plainOrbit =
+      role.kind === "slot" &&
+      !slotMode &&
+      !rest.includes(":") &&
+      (() => {
+        const file = this.fileOf(role.raw, besides)
+        return Boolean(file?.field === "video" && orbitOf(file))
+      })()
+    if (role.kind === "slot" && !slotMode && !plainOrbit) return []
+    const query = role.kind === "reference" || plainOrbit ? typed : rest
+    const prefix = editMode ? "edit:" : slotMode ? `${slotPrefixOf(slotMode.field)}:` : ""
     const isTextAsset = (name: string) => this.kindOf(name, besides) === "text"
+    const matchesSlot = (slot: BoxField, candidate: string) => {
+      const kind = this.kindOf(candidate, besides)
+      if (!kind || kind === "text") return false
+      return !slot.accept || slot.accept === "file" || kind === slot.accept
+    }
 
     const angle = /^(.+):([^:]*)$/.exec(query)
     if (angle) {
       const base = angle[1]
       const file = this.fileOf(base, besides)
       const orbit = file?.field === "video" ? orbitOf(file) : null
-      if (orbit) {
+      if (orbit && (!slotMode || !slotMode.accept || slotMode.accept === "image" || slotMode.accept === "file")) {
         const suffixPrefix = angle[2].replace(/°/g, "deg").toLowerCase()
         const angles: number[] = []
         for (let deg = 0; deg < orbit.degrees; deg += 45) angles.push(deg)
@@ -2867,15 +2915,26 @@ export class CanvasStore {
     if (version) {
       const of = isSelf(version[1]) ? besides : this.nameOf(version[1])
       if (editMode && of && this.get(of)?.asset?.kind === "text") return []
-      const numbers = numbersOf(this.get(of ?? "")?.asset).filter((number) => String(number).startsWith(version[2]))
+      const numbers = numbersOf(this.get(of ?? "")?.asset)
+        .filter((number) => String(number).startsWith(version[2]))
+        .filter((number) => !slotMode || matchesSlot(slotMode, `${version[1]}.${number}`))
       // A box whose own name has the dot goes first, as an exact name wins.
-      const boxes = this.boxesLike(nameKey(query), besides).filter((name) => !editMode || !isTextAsset(name))
+      const boxes = this.boxesLike(nameKey(query), besides).filter((name) =>
+        slotMode ? matchesSlot(slotMode, name) : !editMode || !isTextAsset(name),
+      )
       return [...boxes.map((name) => `${prefix}${name}`), ...numbers.reverse().map((number) => `${prefix}${version[1]}.${number}`)]
     }
     const key = nameKey(query)
     const selfAsset = this.get(besides)?.asset
     const selfVersions = numbersOf(selfAsset)
     const canEditSelf = selfAsset?.kind !== "text"
+    if (slotMode) {
+      const boxes = this.boxesLike(key, besides).filter((name) => matchesSlot(slotMode, name))
+      const own = (!key || SELF.startsWith(key))
+        ? selfVersions.slice(-1).map((number) => `${SELF}.${number}`).filter((cand) => matchesSlot(slotMode, cand)).map((cand) => `${prefix}${cand}`)
+        : []
+      return [...boxes.map((name) => `${prefix}${name}`), ...own]
+    }
     if (editMode) {
       const boxes = this.boxesLike(key, besides).filter((name) => !isTextAsset(name))
       const own = canEditSelf && (!key || SELF.startsWith(key)) ? selfVersions.slice(-1).map((number) => `edit:${SELF}.${number}`) : []
@@ -2884,17 +2943,36 @@ export class CanvasStore {
     const boxes = this.boxesLike(key, besides)
     const own = key && SELF.startsWith(key) ? selfVersions.slice(-1).map((number) => `${SELF}.${number}`) : []
     const plain = [...boxes, ...own]
-    const editTargets =
-      query && "edit:".startsWith(query.toLowerCase())
-        ? [
-            ...this.boxesLike("", besides).filter((name) => !isTextAsset(name)).map((name) => `edit:${name}`),
-            ...(canEditSelf ? selfVersions.slice(-1).map((number) => `edit:${SELF}.${number}`) : []),
-          ]
-        : [
-            ...boxes.filter((name) => !isTextAsset(name)).map((name) => `edit:${name}`),
-            ...(canEditSelf && own.length ? own.map((name) => `edit:${name}`) : []),
-          ]
-    return [...plain, ...editTargets]
+    const lowered = query.toLowerCase()
+    const allBoxes = lowered ? this.boxesLike("", besides) : boxes
+    const prefixMatched: string[] = []
+    const secondary: string[] = []
+    const editPrefixMatch = Boolean(lowered && "edit:".startsWith(lowered))
+    const editCandidates = editPrefixMatch
+      ? [
+          ...allBoxes.filter((name) => !isTextAsset(name)).map((name) => `edit:${name}`),
+          ...(canEditSelf ? selfVersions.slice(-1).map((number) => `edit:${SELF}.${number}`) : []),
+        ]
+      : [
+          ...boxes.filter((name) => !isTextAsset(name)).map((name) => `edit:${name}`),
+          ...(canEditSelf && own.length ? own.map((name) => `edit:${name}`) : []),
+        ]
+    if (editPrefixMatch) prefixMatched.push(...editCandidates)
+    else secondary.push(...editCandidates)
+
+    for (const slot of slots) {
+      const slotPref = `${slotPrefixOf(slot.field)}:`
+      const snakePref = `${slot.field.toLowerCase()}:`
+      const slotPrefixMatch = Boolean(lowered && (slotPref.startsWith(lowered) || snakePref.startsWith(lowered)))
+      const sourceBoxes = slotPrefixMatch ? allBoxes : boxes
+      const matched = sourceBoxes.filter((name) => matchesSlot(slot, name)).map((name) => `${slotPref}${name}`)
+      const ownMatched = (slotPrefixMatch || own.length > 0)
+        ? selfVersions.slice(-1).map((number) => `${SELF}.${number}`).filter((cand) => matchesSlot(slot, cand)).map((cand) => `${slotPref}${cand}`)
+        : []
+      if (slotPrefixMatch) prefixMatched.push(...matched, ...ownMatched)
+      else secondary.push(...matched, ...ownMatched)
+    }
+    return [...plain, ...prefixMatched, ...secondary]
   }
 
   private boxesLike(key: string, besides: string): string[] {

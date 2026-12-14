@@ -3,7 +3,7 @@
 
 import type { ToolField } from "../api/calcifer"
 import { nameKey } from "./names"
-import { isEditMention, stripEditPrefix } from "./ranges"
+import { slotFieldKey, splitRolePrefix } from "./ranges"
 
 export type Row = Record<string, unknown>
 
@@ -56,11 +56,34 @@ export function withMentions(text: string): { text: string; mention: boolean }[]
   return parts
 }
 
-/** A mention as a chip shows it: `<Self.2>` for references, `Edit · Name` for `<edit:name>` targets. The file keeps the name as typed. */
-export const chipWords = (name: string) => {
-  if (isEditMention(name)) {
-    const inner = stripEditPrefix(name)
-    return `Edit · ${inner.charAt(0).toUpperCase()}${inner.slice(1)}`
+/** Declared media slots of a tool (`type === "slot"`), in interface order. */
+export function toolSlotsOf(fields?: readonly ToolField[]): ToolField[] {
+  return (fields ?? []).filter((field) => field.type === "slot")
+}
+
+/** Finds a tool's declared slot field matching a prefix or field name (`first-frame` or `first_frame`). */
+export function slotFieldFor(fields: readonly ToolField[] | undefined, keyOrPrefix: string): ToolField | undefined {
+  const key = slotFieldKey(keyOrPrefix)
+  return toolSlotsOf(fields).find((field) => slotFieldKey(field.field) === key)
+}
+
+/** Human-readable slot label derived from the tool's declared `ToolField.label`, falling back to title-casing the slot key (`first_frame` -> `First frame`). */
+export function slotDisplayLabel(rawOrKey: string, fields?: readonly ToolField[]): string {
+  const declared = slotFieldFor(fields, rawOrKey)
+  if (declared?.label) return declared.label
+  const words = rawOrKey.replace(/[_-]+/g, " ").trim()
+  return words ? `${words.charAt(0).toUpperCase()}${words.slice(1).toLowerCase()}` : rawOrKey
+}
+
+/** A mention as a chip shows it: `<Self.2>` for references, `Edit · Name` for `<edit:name>`, and `<Slot label> · Name` for interface-driven slot mentions. The file keeps the name as typed. */
+export const chipWords = (name: string, fields?: readonly ToolField[]) => {
+  const { role, rest } = splitRolePrefix(name)
+  if (role.kind === "edit") {
+    return `Edit · ${rest.charAt(0).toUpperCase()}${rest.slice(1)}`
+  }
+  if (role.kind === "slot") {
+    const label = slotDisplayLabel(role.key, fields)
+    return `${label} · ${rest.charAt(0).toUpperCase()}${rest.slice(1)}`
   }
   return `<${name.charAt(0).toUpperCase()}${name.slice(1)}>`
 }
@@ -86,14 +109,19 @@ export function took(ms: number): string {
   return minutes < 90 ? `${minutes} min` : `${(minutes / 60).toFixed(1)} h`
 }
 
-/** `value` with each mention in it of a name `to` holds, by its key, naming what it holds instead: `<hei.2>` is `<hei_2.2>`, `<edit:hei.2>` is `<edit:hei_2.2>`, as Calcifer writes a copy. */
+/** `value` with each mention in it of a name `to` holds, by its key, naming what it holds instead: `<hei.2>` is `<hei_2.2>`, `<edit:hei.2>` is `<edit:hei_2.2>`, `<first-frame:hei.2>` is `<first-frame:hei_2.2>`, as Calcifer writes a copy. */
 export function mentionsMoved(value: unknown, to: Map<string, string>): unknown {
   if (typeof value === "string") {
-    return value.replace(
-      /<(edit:)?([\p{L}\p{N}_-]+)((?:[.:][^<>\s]*)?)>/giu,
-      (said, prefix: string | undefined, name: string, rest: string) =>
-        to.has(nameKey(name)) ? `<${prefix ? "edit:" : ""}${to.get(nameKey(name))}${rest}>` : said,
-    )
+    return value.replace(/<([^<>\s]+)>/g, (said, inner: string) => {
+      const { role, rest } = splitRolePrefix(inner)
+      const match = /^([\p{L}\p{N}_-]+)((?:[.:][^<>\s]*)?)$/u.exec(rest)
+      if (!match) return said
+      const [, name, suffix] = match
+      const next = to.get(nameKey(name))
+      if (!next) return said
+      const prefix = role.kind === "edit" ? "edit:" : role.kind === "slot" ? `${role.raw}:` : ""
+      return `<${prefix}${next}${suffix}>`
+    })
   }
   if (Array.isArray(value)) return value.map((item) => mentionsMoved(item, to))
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([field, item]) => [field, mentionsMoved(item, to)]))

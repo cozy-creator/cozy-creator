@@ -1,4 +1,4 @@
-import type { Machine, Operation, Run, Tool } from "../../api/calcifer"
+import type { Machine, Operation, Run, Tool, ToolField } from "../../api/calcifer"
 import type { CanvasStore, ElementView } from "../CanvasStore"
 import type { Box } from "../graph"
 import { fieldsOf } from "../controls"
@@ -76,6 +76,7 @@ export interface Presentation {
   note: string
   error?: string
   tool: string
+  toolFields?: ToolField[]
   shape: string
   from: string
   /** `settles`: when a phase its face holds back is drawn (RunFace's STEADY_MS). */
@@ -210,6 +211,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
     unused,
     error: view.refused,
     tool: asset?.tool ? tool ? toolName(tool) : asset.tool : "",
+    toolFields: tool?.fields,
     shape: shapeOf(view, tools), from, progress,
     duration: shown?.duration_ms ? clock(shown.duration_ms) : "",
     orbit: shown?.field === "video" && !shown.absent && orbitOf(shown) !== null,

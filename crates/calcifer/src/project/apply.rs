@@ -176,6 +176,13 @@ struct Planned {
     on: Option<Boxed>,
 }
 
+/// One declared media slot of the tool whose block is currently being checked.
+struct ToolSlot {
+    field: String,
+    accept: Option<String>,
+    multiple: bool,
+}
+
 /// What the plan reads, and what it says.
 struct Planning<'a> {
     folder: &'a Folder,
@@ -196,10 +203,16 @@ struct Planning<'a> {
     kept: Vec<Said>,
     /// What reads the presets of the tool whose block is being checked (`values::reads_of`).
     reads: values::Reads,
-    /// Name of the node currently being checked in `checked_block`, so `<edit:self.N>` resolves to `<edit:node.N>`.
+    /// Name of the node currently being checked in `checked_block`, so `<edit:self.N>` / `<first-frame:self.N>` resolve to `node.N`.
     node_name: String,
     /// First canonical `<edit:...>` target seen across the current node's prompt fields (`(canonical_key, written)`).
     edit_target: Option<(String, String)>,
+    /// Declared `FieldType::Slot` fields on the tool currently being checked.
+    tool_slots: Vec<ToolSlot>,
+    /// First canonical `<slot:...>` target seen per single-value slot across the current node's prompt fields.
+    slot_targets: HashMap<String, (String, String)>,
+    /// Explicit non-null single-value slot targets present on the current node (`slot_field -> canonical_key`).
+    explicit_slots: HashMap<String, String>,
 }
 
 impl Planning<'_> {
@@ -556,6 +569,29 @@ impl Planning<'_> {
         self.reads = values::reads_of(id);
         self.node_name = name.to_owned();
         self.edit_target = None;
+        self.tool_slots = tool
+            .fields
+            .iter()
+            .filter(|field| field.ty == FieldType::Slot)
+            .map(|field| ToolSlot { field: field.field.clone(), accept: field.accept.clone(), multiple: field.multiple })
+            .collect();
+        self.slot_targets.clear();
+        self.explicit_slots.clear();
+        for field in tool.fields.iter().filter(|field| field.ty == FieldType::Slot && !field.multiple) {
+            let effective = match block.get(&field.field) {
+                Some(Value::Null) => None,
+                Some(val) => Some(val),
+                None => held.get(&field.field).filter(|val| !val.is_null()),
+            };
+            if let Some(raw) = effective.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                let canonical = graph::mentions(raw)
+                    .first()
+                    .and_then(|inner| graph::mention(inner))
+                    .map(|read| self.canonical_mention_key(&read))
+                    .unwrap_or_else(|| raw.to_owned());
+                self.explicit_slots.insert(field.field.clone(), canonical);
+            }
+        }
         let mut checked = Map::new();
         for (key, value) in block {
             let path = format!("{name}.{key}");
@@ -683,12 +719,35 @@ impl Planning<'_> {
         }
     }
 
+    fn slot_spec(&self, slot_key: &str) -> Option<&ToolSlot> {
+        self.tool_slots.iter().find(|slot| graph::slot_field_key(&slot.field) == slot_key)
+    }
+
+    fn canonical_mention_key(&self, read: &graph::Mention<'_>) -> String {
+        let resolved = if name_key(read.name) == graph::SELF && read.version.is_some() && !self.node_name.is_empty() {
+            name_key(&self.node_name)
+        } else {
+            name_key(read.name)
+        };
+        read.spelled(&resolved)
+    }
+
     /// Each `<name>` in `text` that names nothing: said, and its render refused, free.
     fn mentions(&mut self, path: &str, text: &str, tags: &[String], prompt: bool) {
         for raw in graph::bracketed(text) {
-            if graph::is_malformed_edit(raw) {
-                self.told.error(path, format!("<{raw}> is not a valid edit mention; write <edit:name>."));
-                continue;
+            match graph::malformed_role(raw) {
+                Some(graph::MentionRole::Edit) => {
+                    self.told.error(path, format!("<{raw}> is not a valid edit mention; write <edit:name>."));
+                    continue;
+                }
+                Some(graph::MentionRole::Slot(prefix)) if prompt => {
+                    let slot_key = graph::slot_field_key(prefix);
+                    if self.slot_spec(&slot_key).is_some() || raw.ends_with(':') {
+                        self.told.error(path, format!("<{raw}> is not a valid slot mention; write <{prefix}:name>."));
+                        continue;
+                    }
+                }
+                _ => {}
             }
             if graph::mention(raw).is_some() {
                 self.mention(path, raw, tags, prompt);
@@ -698,25 +757,74 @@ impl Planning<'_> {
 
     fn mention(&mut self, path: &str, mention: &str, tags: &[String], prompt: bool) {
         let Some(read) = graph::mention(mention) else { return };
-        if read.edit && prompt {
-            let resolved = if name_key(read.name) == graph::SELF && read.version.is_some() && !self.node_name.is_empty() {
-                name_key(&self.node_name)
-            } else {
-                name_key(read.name)
-            };
-            let canonical = read.spelled(&resolved);
-            match &self.edit_target {
-                None => self.edit_target = Some((canonical, mention.to_owned())),
-                Some((first_key, first_written)) if *first_key != canonical => {
-                    self.told.error(
-                        path,
-                        format!(
-                            "only one asset can be edited per run (already editing <{first_written}>, cannot also edit <{mention}>); use `<{}>` for additional references",
-                            read.spelled(read.name)
-                        ),
-                    );
+        if prompt {
+            match read.role {
+                graph::MentionRole::Edit => {
+                    let canonical = self.canonical_mention_key(&read);
+                    match &self.edit_target {
+                        None => self.edit_target = Some((canonical, mention.to_owned())),
+                        Some((first_key, first_written)) if *first_key != canonical => {
+                            self.told.error(
+                                path,
+                                format!(
+                                    "only one asset can be edited per run (already editing <{first_written}>, cannot also edit <{mention}>); use `<{}>` for additional references",
+                                    read.spelled(read.name)
+                                ),
+                            );
+                        }
+                        _ => {}
+                    }
                 }
-                _ => {}
+                graph::MentionRole::Slot(raw_prefix) => {
+                    let slot_key = graph::slot_field_key(raw_prefix);
+                    let spec = self.slot_spec(&slot_key).map(|s| (s.field.clone(), s.accept.clone(), s.multiple));
+                    match spec {
+                        None => {
+                            let avail = if self.tool_slots.is_empty() {
+                                String::new()
+                            } else {
+                                let names: Vec<String> = self.tool_slots.iter().map(|s| format!("`{}`", s.field)).collect();
+                                format!(" (available slots: {})", names.join(", "))
+                            };
+                            self.told.error(path, format!("<{mention}> cannot bind here: this tool has no `{slot_key}` slot{avail}"));
+                        }
+                        Some((field, accept, multiple)) => {
+                            let canonical = self.canonical_mention_key(&read);
+                            if !multiple {
+                                match self.slot_targets.get(&field) {
+                                    None => {
+                                        self.slot_targets.insert(field.clone(), (canonical.clone(), mention.to_owned()));
+                                    }
+                                    Some((first_key, first_written)) if *first_key != canonical => {
+                                        self.told.error(
+                                            path,
+                                            format!(
+                                                "only one asset can bind to `{field}` per run (already bound <{first_written}>, cannot also bind <{mention}>)"
+                                            ),
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                                if let Some(explicit_key) = self.explicit_slots.get(&field)
+                                    && *explicit_key != canonical
+                                {
+                                    self.told.error(path, format!("`{field}` is already set explicitly and conflicts with <{mention}>"));
+                                }
+                            }
+                            if read.span.is_none()
+                                && read.part.is_none()
+                                && let Some(expected) = accept.as_deref().filter(|kind| *kind != "file")
+                                && let Some(boxed) = self.written.get(read.name)
+                            {
+                                let actual = nodes::view(boxed, self.lock, self.folder).kind;
+                                if actual != expected {
+                                    self.told.error(path, format!("<{mention}> is {actual}, but `{field}` requires {expected}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                graph::MentionRole::Reference => {}
             }
         }
         let key = name_key(read.name);
@@ -1098,7 +1206,27 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
         }
     }
     let names = written.boxes.iter().map(|held| name_key(&held.name)).chain(asked.nodes.keys().map(|name| name_key(name))).collect();
-    let mut planning = Planning { folder, lock: &lock, written: &written, document: &document, tools: &tools, bases: &bases, names, fields: &fields, force: asked.force_conflicts, told, changes: vec![], conflicts: vec![], kept: vec![], reads: values::reads_of(""), node_name: String::new(), edit_target: None };
+    let mut planning = Planning {
+        folder,
+        lock: &lock,
+        written: &written,
+        document: &document,
+        tools: &tools,
+        bases: &bases,
+        names,
+        fields: &fields,
+        force: asked.force_conflicts,
+        told,
+        changes: vec![],
+        conflicts: vec![],
+        kept: vec![],
+        reads: values::reads_of(""),
+        node_name: String::new(),
+        edit_target: None,
+        tool_slots: vec![],
+        slot_targets: HashMap::new(),
+        explicit_slots: HashMap::new(),
+    };
     let planned: Vec<Planned> = wrote.iter().filter_map(|wrote| planning.plan(wrote)).collect();
     let Planning { told, changes, conflicts, kept: stood, .. } = planning;
     let mut answer = Applied {
@@ -1259,7 +1387,9 @@ mod tests {
             "makes": "image",
             "fields": [
                 {"field": "summary", "type": "prompt", "label": "Summary"},
-                {"field": "instructions", "type": "prompt", "label": "Instructions"}
+                {"field": "instructions", "type": "prompt", "label": "Instructions"},
+                {"field": "first_frame", "type": "slot", "label": "First frame", "accept": "image"},
+                {"field": "last_frame", "type": "slot", "label": "Last frame", "accept": "image"}
             ]
         }))
         .unwrap()
@@ -1274,14 +1404,16 @@ mod tests {
         let written = Written {
             head: vec![],
             boxes: vec![
-                Boxed { id: "a".into(), name: "studio".into(), fields: vec![], at: None },
-                Boxed { id: "b".into(), name: "hero".into(), fields: vec![], at: None },
+                Boxed { id: "a".into(), name: "studio".into(), fields: vec![("node_kind".into(), json!("image"))], at: None },
+                Boxed { id: "b".into(), name: "hero".into(), fields: vec![("node_kind".into(), json!("image"))], at: None },
+                Boxed { id: "c".into(), name: "clip".into(), fields: vec![("node_kind".into(), json!("video"))], at: None },
+                Boxed { id: "d".into(), name: "notes".into(), fields: vec![("text".into(), json!("camera notes"))], at: None },
             ],
         };
         let tools = HashMap::new();
         let bases = HashMap::new();
         let fields = HashMap::new();
-        let names: BTreeSet<String> = ["studio", "hero"].into_iter().map(str::to_owned).collect();
+        let names: BTreeSet<String> = ["studio", "hero", "clip", "notes"].into_iter().map(str::to_owned).collect();
         let tool = test_tool();
 
         let run = |block: Map<String, Value>| {
@@ -1302,6 +1434,9 @@ mod tests {
                 reads: values::reads_of(""),
                 node_name: String::new(),
                 edit_target: None,
+                tool_slots: vec![],
+                slot_targets: HashMap::new(),
+                explicit_slots: HashMap::new(),
             };
             let checked = planning.checked_block("shot", "test/tool", &tool, &block);
             (checked, planning.told)
@@ -1350,5 +1485,78 @@ mod tests {
         .unwrap());
         assert!(ok.is_some());
         assert!(told.warnings.iter().any(|w| w.message.contains("did you mean <edit:studio>?")));
+
+        // 5. Valid `<first-frame:studio>` + `<last-frame:hero>` and idempotent repeat pass
+        let (ok, told) = run(serde_json::from_value(json!({
+            "summary": "<first-frame:studio> <last-frame:hero> Slow pan",
+            "instructions": "Anchor <FIRST_FRAME:studio>"
+        }))
+        .unwrap());
+        assert!(ok.is_some());
+        assert!(told.errors.is_empty());
+        assert!(told.warnings.is_empty());
+
+        // 6. Duplicate distinct `<first-frame:...>` mentions fail
+        let (bad, told) = run(serde_json::from_value(json!({
+            "summary": "<first-frame:studio> Pan",
+            "instructions": "<first-frame:hero> Continue"
+        }))
+        .unwrap());
+        assert!(bad.is_none());
+        assert!(told.errors.iter().any(|e| e.message.contains("only one asset can bind to `first_frame`")));
+
+        // 7. Conflicting explicit `first_frame` + `<first-frame:...>` fails; identical passes
+        let (bad, told) = run(serde_json::from_value(json!({
+            "first_frame": "<hero>",
+            "summary": "<first-frame:studio> Pan"
+        }))
+        .unwrap());
+        assert!(bad.is_none());
+        assert!(told.errors.iter().any(|e| e.message.contains("already set explicitly and conflicts")));
+
+        let (ok, told) = run(serde_json::from_value(json!({
+            "first_frame": "<studio>",
+            "summary": "<first-frame:studio> Pan"
+        }))
+        .unwrap());
+        assert!(ok.is_some());
+        assert!(told.errors.is_empty());
+
+        // 8. Undeclared slot `<mask:studio>`, malformed `<first-frame:>`, and wrong media kinds fail
+        let (bad, told) = run(serde_json::from_value(json!({
+            "summary": "<mask:studio> Pan"
+        }))
+        .unwrap());
+        assert!(bad.is_none());
+        assert!(told.errors.iter().any(|e| e.message.contains("no `mask` slot")));
+
+        let (bad, told) = run(serde_json::from_value(json!({
+            "summary": "<first-frame:> Pan"
+        }))
+        .unwrap());
+        assert!(bad.is_none());
+        assert!(told.errors.iter().any(|e| e.message.contains("not a valid slot mention")));
+
+        let (bad, told) = run(serde_json::from_value(json!({
+            "summary": "<first-frame:clip> Pan"
+        }))
+        .unwrap());
+        assert!(bad.is_none());
+        assert!(told.errors.iter().any(|e| e.message.contains("is video, but `first_frame` requires image")));
+
+        let (bad, told) = run(serde_json::from_value(json!({
+            "summary": "<first-frame:notes> Pan"
+        }))
+        .unwrap());
+        assert!(bad.is_none());
+        assert!(told.errors.iter().any(|e| e.message.contains("is text, but `first_frame` requires image")));
+
+        // 9. Typo `<first-frame:studo>` preserves `first-frame:` in suggestion
+        let (ok, told) = run(serde_json::from_value(json!({
+            "summary": "<first-frame:studo> Pan"
+        }))
+        .unwrap());
+        assert!(ok.is_some());
+        assert!(told.warnings.iter().any(|w| w.message.contains("did you mean <first-frame:studio>?")));
     }
 }

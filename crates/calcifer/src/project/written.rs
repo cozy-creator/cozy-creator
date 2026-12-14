@@ -197,7 +197,7 @@ impl Written {
                 let has_edit = held.values().any(|value| {
                     super::graph::mentions_in(value)
                         .iter()
-                        .any(|inner| mention(inner).is_some_and(|read| read.edit))
+                        .any(|inner| mention(inner).is_some_and(|read| read.is_edit()))
                 });
                 let own = if has_edit { plain.clone() } else { edit.clone() };
                 match start {
@@ -281,7 +281,7 @@ impl Written {
         // `<from.2>` is a version of it, unless something from before names couldn't end so goes by that.
         let held = self.names();
         let renamed = |name: &str| {
-            let (_, stripped) = super::graph::strip_edit(name);
+            let (_, stripped) = super::graph::strip_role(name);
             mention_moved(name, from, to).filter(|_| name_key(stripped) == name_key(from) || !held.contains(&name_key(stripped)))
         };
         for (_, value) in self.boxes.iter_mut().flat_map(|held| held.fields.iter_mut()).chain(self.head.iter_mut()) {
@@ -430,7 +430,10 @@ mod tests {
                 Boxed {
                     id: "b".into(),
                     name: "shot".into(),
-                    fields: vec![("instructions".into(), json!("Edit <edit:hero.3:0-24> with <hero> and legacy <edit:hero.2>"))],
+                    fields: vec![(
+                        "instructions".into(),
+                        json!("Edit <edit:hero.3:0-24> with <hero>, <first-frame:hero.3>, <last_frame:hero> and legacy <edit:hero.2>"),
+                    )],
                     at: None,
                 },
             ],
@@ -438,7 +441,7 @@ mod tests {
         written.renamed("hero", "protagonist").unwrap();
         assert_eq!(
             written.get("shot").unwrap().get("instructions"),
-            Some(&json!("Edit <edit:protagonist.3:0-24> with <protagonist> and legacy <edit:hero.2>"))
+            Some(&json!("Edit <edit:protagonist.3:0-24> with <protagonist>, <first-frame:protagonist.3>, <last_frame:protagonist> and legacy <edit:hero.2>"))
         );
     }
 }

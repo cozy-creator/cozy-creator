@@ -17,7 +17,7 @@ import { fieldsOf } from "./controls"
 import { Icon, type IconName } from "../ui/Icon"
 import { tabShown, useSignal } from "../ui/signal"
 import { aspectOf, faceOf, hexOf, makes, makingRun, sentPictures, type Shown, shownOf, valueIn, valuesOf, watched } from "./shown"
-import { FPS, isEditMention } from "./ranges"
+import { FPS, mentionRoleOf } from "./ranges"
 import { chipWords, lineOf, mentionsIn, withMentions } from "./text"
 import { isSelf } from "./versions"
 import { streamedWords } from "./streamed"
@@ -638,18 +638,24 @@ function FramePicture({ sha256, open, restWidth, onSize, onShown }: { sha256: st
 /** Words as a frame draws them, read only: each mention a chip, struck through when it names nothing or its tool can't use it, saying why. */
 function Said({ words, view, name }: { words: string; view: ElementView; name: string }) {
   const store = useCanvasStore()
+  const toolFields = store.toolFieldsOf(name)
   const chipOf = (mention: string) => {
     const gone = view.asset?.missing?.includes(mention) || (store.mentionOf(mention, name)?.gone ?? isSelf(mention))
     const unused = gone ? undefined : view.asset?.unused?.find((one) => one.mention === mention)?.why
-    const edit = isEditMention(mention) ? " edit" : ""
-    return { className: `chip${edit} ${gone ? "missing" : unused ? UNSUPPORTED : ""}`.trim(), title: unused }
+    const role = mentionRoleOf(mention)
+    const roleClass = role.kind === "edit" ? " edit" : role.kind === "slot" ? " slot" : ""
+    return {
+      className: `chip${roleClass} ${gone ? "missing" : unused ? UNSUPPORTED : ""}`.trim(),
+      title: unused,
+      ...(role.kind === "slot" ? { "data-slot": role.key } : {}),
+    }
   }
   return (
     <p className="words">
       {withMentions(words).map((part, i) =>
         part.mention ? (
           <span key={i} {...chipOf(part.text.slice(1, -1))}>
-            {chipWords(part.text.slice(1, -1))}
+            {chipWords(part.text.slice(1, -1), toolFields)}
           </span>
         ) : (
           part.text
@@ -823,7 +829,13 @@ function Making({ view, name, run, cardWidth }: { view: ElementView; name: strin
           {withMentions(words).map((part, i) => {
             if (!part.mention) return part.text
             const mention = part.text.slice(1, -1)
-            return <span key={i} className={isEditMention(mention) ? "chip edit" : "chip"}>{chipWords(mention)}</span>
+            const role = mentionRoleOf(mention)
+            const cls = role.kind === "edit" ? "chip edit" : role.kind === "slot" ? "chip slot" : "chip"
+            return (
+              <span key={i} className={cls} {...(role.kind === "slot" ? { "data-slot": role.key } : {})}>
+                {chipWords(mention, store.toolFieldsOf(name))}
+              </span>
+            )
           })}
         </p>
       )}
