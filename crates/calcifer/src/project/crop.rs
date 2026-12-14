@@ -63,7 +63,7 @@ struct CropAssetRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct CropAssetResponse {
+pub(super) struct CropAssetResponse {
     version: u32,
     width: u32,
     height: u32,
