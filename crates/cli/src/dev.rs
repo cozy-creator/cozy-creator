@@ -75,6 +75,19 @@ mod tests {
     use clap::CommandFactory as _;
 
     #[test]
+    fn dev_source_switches_are_development_only() {
+        let matches = hide(crate::Cli::command()).try_get_matches_from([
+            "cozy", "machine", "update", "pod", "--remote-build", "--engine", ".", "--strassen", ".", "--list-source",
+        ]).unwrap();
+        assert_eq!(admit(&matches, false).unwrap_err().code, "dev_only");
+        admit(&matches, true).unwrap();
+        let released = hide(crate::Cli::command()).try_get_matches_from([
+            "cozy", "machine", "update", "pod", "--engine", "0.29.0",
+        ]).unwrap();
+        admit(&released, false).unwrap();
+    }
+
+    #[test]
     fn hide_preserves_subcommand_order_while_hiding_dev_only_entries() {
         let mut raw = crate::Cli::command();
         raw.build();

@@ -1607,7 +1607,7 @@ mod tests {
         // `COZY_VLM_API_KEY` must NEVER leak onto the `COZY_LLAMA_URL` fallback branch.
         let llama = VlmBackend::resolve_from_vars(
             Some("   "),
-            Some("sk-byok-secret-must-not-leak"),
+            Some(concat!("sk-", "byok-secret-must-not-leak")),
             None,
             Some("http://127.0.0.1:8080"),
             None,

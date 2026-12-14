@@ -1988,7 +1988,7 @@ pub fn package_source(installed_from: &str, hub: &str) -> String {
 impl Machine {
     /// Missing fields on an older worker or controller fail closed before any source is sent.
     pub fn require_remote_build(&self) -> Result<(), crate::error::Error> {
-        if self.kind != MachineKind::Rental || self.unreachable.is_some()
+        if self.kind != MachineKind::Rental || self.state != MachineState::Ready || self.unreachable.is_some()
             || !self.status.as_ref().is_some_and(|s| s.dev && s.remote_build && s.phase == "ready")
         {
             return Err(crate::error::Error::new(crate::error::Kind::Validation, "dev_rental_required",
@@ -2988,6 +2988,25 @@ mod tests {
             });
         }
         machine
+    }
+
+    #[test]
+    fn dev_source_refuses_stale_or_unsupported_targets_before_transfer() {
+        let mut target = test_rental("dev", "ready", 0, 0, 0);
+        assert!(target.require_remote_build().is_err());
+        target.status.as_mut().unwrap().dev = true;
+        // A dev flag on an older engine does not imply source support.
+        assert!(target.require_remote_build().is_err());
+        target.status.as_mut().unwrap().remote_build = true;
+        target.require_remote_build().unwrap();
+        target.unreachable = Some("disconnected".into());
+        assert!(target.require_remote_build().is_err());
+        target.unreachable = None;
+        target.kind = MachineKind::Added;
+        assert!(target.require_remote_build().is_err());
+        target.kind = MachineKind::Rental;
+        target.state = MachineState::Ended;
+        assert!(target.require_remote_build().is_err());
     }
 
     #[test]

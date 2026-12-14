@@ -291,6 +291,14 @@ fn plan(root: &Path) -> Result<Checkout, Error> {
         }
         files.push((name.to_owned(), mode == Some("100755")));
     }
+    if !ROOT_FILES
+        .iter()
+        .all(|required| files.iter().any(|(name, _)| name == required))
+    {
+        return Err(invalid(
+            "The checkout needs Cargo.toml, Cargo.lock and rust-toolchain.toml.",
+        ));
+    }
     Ok(Checkout {
         root,
         sha: sha.to_owned(),
@@ -557,6 +565,25 @@ mod tests {
         ] {
             assert!(!safe(bad));
         }
+    }
+
+    #[test]
+    fn dev_source_uses_indexed_rename_and_rejects_credential_edits() {
+        let repo = checkout();
+        let root = repo.path();
+        git(root, &["mv", "crates/old.rs", "crates/new.rs"]).unwrap();
+        let file = pack_checkout(root).unwrap();
+        let mut zip = ZipArchive::new(file.as_file()).unwrap();
+        assert!(zip.by_name("crates/new.rs").is_ok());
+        assert!(zip.by_name("crates/old.rs").is_err());
+        fs::write(
+            root.join("crates/new.rs"),
+            concat!("sk-", "refuse-a-credential-in-source"),
+        )
+        .unwrap();
+        let error = pack_checkout(root).unwrap_err();
+        assert_eq!(error.code, "source_archive_invalid");
+        assert!(!error.message.contains("refuse-a-credential-in-source"));
     }
 
     #[test]
