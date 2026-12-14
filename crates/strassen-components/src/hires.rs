@@ -37,7 +37,13 @@ pub fn inverse_exp_shift_schedule(t_start: f64, mu: f64, steps: usize) -> Vec<f6
     } else {
         0.0
     };
-    let denom = mu.exp() * (1.0 - t0) + t0;
+    let e_mu_raw = mu.exp();
+    let (eff_mu, e_mu) = if mu.is_finite() && e_mu_raw.is_finite() && e_mu_raw > 0.0 {
+        (mu, e_mu_raw)
+    } else {
+        (0.0, 1.0)
+    };
+    let denom = e_mu * (1.0 - t0) + t0;
     let u_start = if denom > 0.0 && denom.is_finite() {
         (t0 / denom).clamp(0.0, 1.0)
     } else {
@@ -52,7 +58,7 @@ pub fn inverse_exp_shift_schedule(t_start: f64, mu: f64, steps: usize) -> Vec<f6
             0.0
         } else {
             let u_i = u_start * (1.0 - (i as f64) / (n as f64));
-            exponential_time_shift(mu, u_i).clamp(0.0, t0)
+            exponential_time_shift(eff_mu, u_i).clamp(0.0, t0)
         };
         sigmas.push(s);
     }
@@ -63,7 +69,7 @@ pub fn inverse_exp_shift_schedule(t_start: f64, mu: f64, steps: usize) -> Vec<f6
 /// `t_start` and ending at `0.0`.
 ///
 /// Maps `t_start` through the exact inverse of [`rational_time_shift`]:
-/// `u_start = t_start / (shift - (shift - 1) * t_start)`, linearly spaces
+/// `u_start = t_start / (shift * (1 - t_start) + t_start)`, linearly spaces
 /// `u_i = u_start * (1 - i / steps)` for `i = 0..=steps`, and maps each `u_i` back through
 /// `rational_time_shift(shift, u_i)` so exact step count is preserved even at high `shift`.
 pub fn inverse_rational_shift_schedule(t_start: f64, shift: f64, steps: usize) -> Vec<f64> {
@@ -73,7 +79,12 @@ pub fn inverse_rational_shift_schedule(t_start: f64, shift: f64, steps: usize) -
     } else {
         0.0
     };
-    let denom = shift - (shift - 1.0) * t0;
+    let eff_shift = if shift.is_finite() && shift > 0.0 {
+        shift
+    } else {
+        1.0
+    };
+    let denom = eff_shift * (1.0 - t0) + t0;
     let u_start = if denom > 0.0 && denom.is_finite() {
         (t0 / denom).clamp(0.0, 1.0)
     } else {
@@ -88,7 +99,7 @@ pub fn inverse_rational_shift_schedule(t_start: f64, shift: f64, steps: usize) -
             0.0
         } else {
             let u_i = u_start * (1.0 - (i as f64) / (n as f64));
-            rational_time_shift(shift, u_i).clamp(0.0, t0)
+            rational_time_shift(eff_shift, u_i).clamp(0.0, t0)
         };
         sigmas.push(s);
     }
@@ -439,6 +450,48 @@ mod tests {
                 "idx={i}: got={s} exp={expected}"
             );
         }
+    }
+
+    #[test]
+    fn inverse_shift_schedules_edge_cases_fallback_cleanly() {
+        // Non-positive or non-finite shift falls back to unshifted linear (eff_shift = 1.0).
+        for bad_shift in [0.0, -2.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let sigmas = inverse_rational_shift_schedule(0.6, bad_shift, 6);
+            assert_eq!(sigmas.len(), 7);
+            assert!(sigmas.iter().all(|v| v.is_finite()));
+            for (i, &s) in sigmas.iter().enumerate() {
+                let expected = 0.6 * (1.0 - (i as f64) / 6.0);
+                assert!(
+                    (s - expected).abs() < 1e-12,
+                    "bad_shift={bad_shift} idx={i}: got={s} exp={expected}"
+                );
+            }
+        }
+
+        // Non-finite or overflow/underflow mu falls back to unshifted linear (eff_mu = 0.0).
+        for bad_mu in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 720.0, -800.0] {
+            let sigmas = inverse_exp_shift_schedule(0.6, bad_mu, 6);
+            assert_eq!(sigmas.len(), 7);
+            assert!(sigmas.iter().all(|v| v.is_finite()));
+            for (i, &s) in sigmas.iter().enumerate() {
+                let expected = 0.6 * (1.0 - (i as f64) / 6.0);
+                assert!(
+                    (s - expected).abs() < 1e-12,
+                    "bad_mu={bad_mu} idx={i}: got={s} exp={expected}"
+                );
+            }
+        }
+
+        // steps == 0 clamps to 1 step -> [t_start, 0.0].
+        assert_eq!(inverse_exp_shift_schedule(0.45, 2.0, 0), vec![0.45, 0.0]);
+        assert_eq!(
+            inverse_rational_shift_schedule(0.45, 5.0, 0),
+            vec![0.45, 0.0]
+        );
+
+        // t_start == 0.0 produces exact all-zero schedule without NaN/Inf.
+        assert_eq!(inverse_exp_shift_schedule(0.0, 3.0, 4), vec![0.0; 5]);
+        assert_eq!(inverse_rational_shift_schedule(0.0, 5.0, 4), vec![0.0; 5]);
     }
 
     #[test]
