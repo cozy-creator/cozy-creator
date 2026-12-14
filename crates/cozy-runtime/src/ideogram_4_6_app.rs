@@ -1045,13 +1045,17 @@ pub(crate) fn run_ideogram46_real_gpu_pipeline<W: Write + Send>(
                     .with_optional_vram_budget_bytes(vram_cap_bytes),
             )?;
 
+            let activation_headroom_bytes = ideogram46_activation_headroom_bytes(
+                prepared.effective_width,
+                prepared.effective_height,
+            );
             let dit_loader = WeightLoader::from_checkpoint_live(
                 Arc::clone(&engine),
                 Arc::clone(&dit_checkpoint),
                 "transformer",
                 quant_policy,
             )?
-            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+            .with_vram_budget(engine.vram_budget_bytes(), activation_headroom_bytes);
             let transformer = Ideogram46Transformer::load(&dit_cfg, &dit_loader)?;
 
             let bn_stats = read_flux2_vae_bn_stats(&vae_source)?;
@@ -1112,6 +1116,22 @@ pub(crate) fn run_ideogram46_real_gpu_pipeline<W: Write + Send>(
                 (images, rewritten, cancelled, peak_vram_bytes)
             })
         }
+    }
+}
+
+/// Estimate CUDA activation headroom (`StepCtx` + attention/MLP intermediates) from output
+/// resolution so `WeightLoader::with_vram_budget` switches to VMM block streaming before a
+/// 24 GiB GPU OOMs on `bf16` 4 MP (`2048×2048`, ~2.63 GiB `StepCtx`) generations.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn ideogram46_activation_headroom_bytes(width: u32, height: u32) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    if pixels >= 3_500_000 {
+        3_072 * MIB
+    } else if pixels >= 1_500_000 {
+        1_536 * MIB
+    } else {
+        512 * MIB
     }
 }
 
@@ -1871,5 +1891,27 @@ mod tests {
         assert!(resolve_ideogram_4_6_size(1, 0, 4.0).is_err());
         assert!(resolve_ideogram_4_6_size(1, 1, 0.0).is_err());
         assert!(resolve_ideogram_4_6_size(1, 1, f64::NAN).is_err());
+    }
+
+    #[test]
+    fn ideogram46_activation_headroom_scales_with_resolution() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(ideogram46_activation_headroom_bytes(1024, 1024), 512 * MIB);
+        assert_eq!(
+            ideogram46_activation_headroom_bytes(1456, 1456),
+            1_536 * MIB
+        );
+        assert_eq!(
+            ideogram46_activation_headroom_bytes(1920, 1080),
+            1_536 * MIB
+        );
+        assert_eq!(
+            ideogram46_activation_headroom_bytes(2048, 2048),
+            3_072 * MIB
+        );
+        assert_eq!(
+            ideogram46_activation_headroom_bytes(2736, 1536),
+            3_072 * MIB
+        );
     }
 }
