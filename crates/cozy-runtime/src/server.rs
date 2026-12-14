@@ -3342,10 +3342,18 @@ impl ExecutorSession {
                 tokenizer_2 = Some(Arc::new(tok2));
             }
 
-            if primary.is_none() {
+            let primary_is_face_identity = matches!(
+                primary.as_ref(),
+                Some((_, ResolvedModel::FaceIdentity { .. }))
+            );
+            if primary.is_none() || primary_is_face_identity {
                 match resolve_model(ck.header()) {
                     Ok(model) => {
-                        primary = Some((Arc::clone(&ck), model));
+                        if primary.is_none()
+                            || !matches!(model, ResolvedModel::FaceIdentity { .. })
+                        {
+                            primary = Some((Arc::clone(&ck), model));
+                        }
                     }
                     Err(e) => {
                         if first_arch_err.is_none() {
@@ -17291,6 +17299,153 @@ mod tests {
             Some(&json!("explicit_companion_vae")),
             "explicit `vae` slot must override implicit `vae` component on primary `model` checkpoint"
         );
+    }
+
+    #[test]
+    fn face_identity_companion_slots_do_not_hijack_primary_image_model() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let yunet_manifest = face_detailer::YuNetConfig::yunet_n()
+            .canonical_manifest()
+            .unwrap();
+        let yunet_path = dir.path().join("face-detector.cozytensors");
+        fs::write(
+            &yunet_path,
+            build_header_cbor_for_manifest(
+                face_detailer::YUNET_COMPONENT_NAME,
+                "YuNet",
+                &yunet_manifest,
+            ),
+        )
+        .unwrap();
+
+        let arc_manifest = face_swap::ArcFaceConfig::tiny()
+            .canonical_manifest()
+            .unwrap();
+        let arc_path = dir.path().join("face-embedder.cozytensors");
+        fs::write(
+            &arc_path,
+            build_header_cbor_for_manifest(
+                face_swap::ARCFACE_COMPONENT_NAME,
+                "ArcFaceResNet",
+                &arc_manifest,
+            ),
+        )
+        .unwrap();
+
+        let flux_path = dir.path().join("flux2-klein-4b.cozytensors");
+        fs::write(
+            &flux_path,
+            build_header_cbor_for_dit(&flux_2::Flux2Model::klein_4b()),
+        )
+        .unwrap();
+
+        let mut session = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        });
+        assert!(session.handle_command(Command::Hello).unwrap().ok);
+        assert!(
+            session
+                .handle_command(Command::Start(Start {
+                    devices: "cuda:0".into(),
+                    application: "flux_2:app".into(),
+                    package_interface: Default::default(),
+                    sequence_parallel_degree: 1,
+                    import_only: false,
+                    call_interfaces: vec![],
+                    constructions: vec![],
+                    memo: None,
+                    gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
+                    shared: false,
+                    display_limit: vec![],
+                    display_pace: None,
+                    dev: false,
+                    wasm_module: None,
+                    wasm_sha256: None,
+                }))
+                .unwrap()
+                .ok
+        );
+
+        // 1. Companion `face_detector` sorts alphabetically BEFORE `model`; primary MUST still
+        //    resolve to the image model (`ModelFamily::Flux2`) while retaining face bindings.
+        let load_img = session
+            .handle_command(Command::Load(Box::new(Load {
+                construction: "c-flux2-with-face".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                sequence_parallel_degree: 1,
+                models: vec![
+                    Binding {
+                        model_parameter_name: "face_detector".into(),
+                        model_class: String::new(),
+                        snapshot: yunet_path.to_string_lossy().into_owned(),
+                        store: String::new(),
+                        ..Default::default()
+                    },
+                    Binding {
+                        model_parameter_name: "model".into(),
+                        model_class: String::new(),
+                        snapshot: flux_path.to_string_lossy().into_owned(),
+                        store: String::new(),
+                        ..Default::default()
+                    },
+                ],
+                attention_pin: String::new(),
+            })))
+            .unwrap();
+        assert!(load_img.ok, "image+face load failed: {load_img:?}");
+        let loaded_img = session
+            .constructions
+            .get("c-flux2-with-face")
+            .expect("loaded image construction");
+        assert_eq!(
+            loaded_img.family(),
+            ModelFamily::Flux2,
+            "companion face_detector slot must never hijack primary image model resolution"
+        );
+        assert!(
+            loaded_img.face_identity_bindings.has_detector(),
+            "companion face_detector checkpoint must still populate face_identity_bindings"
+        );
+
+        // 2. Standalone face-identity construction (only face bindings) resolves to `FaceIdentity`.
+        let load_face = session
+            .handle_command(Command::Load(Box::new(Load {
+                construction: "c-face-standalone".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                sequence_parallel_degree: 1,
+                models: vec![
+                    Binding {
+                        model_parameter_name: "face_detector".into(),
+                        model_class: String::new(),
+                        snapshot: yunet_path.to_string_lossy().into_owned(),
+                        store: String::new(),
+                        ..Default::default()
+                    },
+                    Binding {
+                        model_parameter_name: "face_embedder".into(),
+                        model_class: String::new(),
+                        snapshot: arc_path.to_string_lossy().into_owned(),
+                        store: String::new(),
+                        ..Default::default()
+                    },
+                ],
+                attention_pin: String::new(),
+            })))
+            .unwrap();
+        assert!(load_face.ok, "standalone face load failed: {load_face:?}");
+        let loaded_face = session
+            .constructions
+            .get("c-face-standalone")
+            .expect("loaded face construction");
+        assert_eq!(loaded_face.family(), ModelFamily::FaceIdentity);
+        assert!(loaded_face.face_identity_bindings.face_detector.is_some());
+        assert!(loaded_face.face_identity_bindings.face_embedder.is_some());
     }
 
     #[test]

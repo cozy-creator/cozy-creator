@@ -461,9 +461,14 @@ where
         });
     }
 
-    let mut cfg = DetailerConfig::default();
-    cfg.max_faces_to_detail = opts.max_faces.clamp(1, MAX_ALLOWED_FACES);
-    cfg.composite.blend_strength = opts.strength.clamp(0.0, 1.0);
+    let cfg = DetailerConfig {
+        max_faces_to_detail: opts.max_faces.clamp(1, MAX_ALLOWED_FACES),
+        composite: CompositeConfig {
+            blend_strength: opts.strength.clamp(0.0, 1.0),
+            ..CompositeConfig::default()
+        },
+        ..DetailerConfig::default()
+    };
 
     let pipeline = FaceDetailerPipeline::new(BorrowedDetector(detector), BorrowedEmbedder(embedder));
     let out = pipeline
@@ -505,6 +510,23 @@ where
     Ok(sources)
 }
 
+fn build_face_swap_config(opts: &FaceIdentityPostPassOptions) -> FaceSwapConfig {
+    let policy = if opts.allow_non_commercial_research {
+        SwapPolicy::allow_non_commercial_research()
+    } else {
+        SwapPolicy::commercial_only()
+    };
+    FaceSwapConfig {
+        policy,
+        max_faces_to_swap: opts.max_faces.clamp(1, MAX_ALLOWED_FACES),
+        composite: CompositeConfig {
+            blend_strength: opts.strength.clamp(0.0, 1.0),
+            ..CompositeConfig::default()
+        },
+        ..FaceSwapConfig::default()
+    }
+}
+
 /// Phase 2 (`"lock"`): post-gen occluder-aware multi-face swap/lock with commercial-license
 /// provenance gating and bystander protection.
 ///
@@ -531,14 +553,7 @@ where
         });
     }
 
-    let mut cfg = FaceSwapConfig::default();
-    cfg.policy = if opts.allow_non_commercial_research {
-        SwapPolicy::allow_non_commercial_research()
-    } else {
-        SwapPolicy::commercial_only()
-    };
-    cfg.max_faces_to_swap = opts.max_faces.clamp(1, MAX_ALLOWED_FACES);
-    cfg.composite.blend_strength = opts.strength.clamp(0.0, 1.0);
+    let cfg = build_face_swap_config(opts);
     cfg.policy
         .check_backend(&BorrowedSwapBackend(backend))
         .map_err(calm_face_swap_error)?;
@@ -600,14 +615,7 @@ where
             .collect());
     }
 
-    let mut cfg = FaceSwapConfig::default();
-    cfg.policy = if opts.allow_non_commercial_research {
-        SwapPolicy::allow_non_commercial_research()
-    } else {
-        SwapPolicy::commercial_only()
-    };
-    cfg.max_faces_to_swap = opts.max_faces.clamp(1, MAX_ALLOWED_FACES);
-    cfg.composite.blend_strength = opts.strength.clamp(0.0, 1.0);
+    let cfg = build_face_swap_config(opts);
     cfg.policy
         .check_backend(&BorrowedSwapBackend(backend))
         .map_err(calm_face_swap_error)?;
