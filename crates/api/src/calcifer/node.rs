@@ -89,6 +89,10 @@ pub struct Apply {
     /// Work it out and write nothing: `cozy diff`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
+    /// Local file kinds keyed by digest, exclusively for a dry run. No
+    /// paths or file bytes cross this boundary. A write rejects these hints.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub preview_media: BTreeMap<crate::ids::Digest, String>,
     /// Where both sides changed a value, keep the file's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub force_conflicts: bool,

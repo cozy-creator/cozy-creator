@@ -386,8 +386,25 @@ fn print(lines: &[String]) {
     }
 }
 
-/// A file of nodes, read: its nodes as JSON, each take with only `file:` held for the project and named by its hash.
-async fn read_file(ctx: &Context, project: &Project, file: &Path) -> Result<Map<String, Value>, Error> {
+/// Identify a prospective import the same way as Calcifer's Folder::field_of.
+/// Keep the digest local to this request (no global project-path memo).
+fn preview_file(path: &Path) -> Result<(api::ids::Digest, &'static str), Error> {
+    use std::io::Read as _;
+    let mut header = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(8192).read_to_end(&mut header))
+        .map_err(|why| Error::new(Kind::NotFound, "input_file_unreadable", format!("{}: {why}", path.display())))?;
+    let kind = match infer::get(&header).map(|kind| kind.matcher_type()) {
+        Some(infer::MatcherType::Image) => "image",
+        Some(infer::MatcherType::Video) => "video",
+        Some(infer::MatcherType::Audio) => "audio",
+        _ => return Err(Error::new(Kind::Validation, "import_failed", format!("{} is not an image, video or sound file", path.display()))),
+    };
+    Ok((api::digests::of(None, path)?, kind))
+}
+
+/// A file of nodes as JSON. Only an apply stages file contents.
+async fn read_file(ctx: &Context, project: &Project, file: &Path, dry_run: bool) -> Result<ApplyAsk, Error> {
     let stdin = file == Path::new("-");
     let text = match stdin {
         true => std::io::read_to_string(std::io::stdin()).map_err(|why| Error::new(Kind::Usage, "file_unreadable", format!("stdin: {why}")))?,
@@ -404,37 +421,44 @@ async fn read_file(ctx: &Context, project: &Project, file: &Path) -> Result<Map<
         true => std::env::current_dir().map_err(|why| Error::new(Kind::Unavailable, "cwd", why.to_string()))?,
         false => std::path::absolute(file).ok().and_then(|at| at.parent().map(Path::to_path_buf)).unwrap_or_default(),
     };
-    let mut nodes = nodes;
+    let mut ask = ApplyAsk { nodes, dry_run, ..Default::default() };
     let mut sender = None;
-    for node in nodes.values_mut() {
+    for node in ask.nodes.values_mut() {
         let Some(takes) = node.get_mut("takes").and_then(Value::as_array_mut) else { continue };
         for take in takes.iter_mut() {
             let Some(entry) = take.as_object_mut().filter(|entry| entry.len() == 1) else { continue };
             let Some(written) = entry.get("file").and_then(Value::as_str).filter(|file| !file.starts_with("sha256:")) else { continue };
             let at = api::target::spelled(written, &base, &ctx.user_home);
-            if sender.is_none() {
-                sender = Some(Sender::for_project(ctx, &project.id).await?.quiet());
-            }
-            let digest = sender.as_ref().expect("a sender").file(&at).await?;
+            let digest = if dry_run {
+                let (digest, kind) = tokio::task::spawn_blocking(move || preview_file(&at))
+                    .await.map_err(|why| Error::internal("digest", why.to_string()))??;
+                ask.preview_media.insert(digest, kind.into());
+                digest
+            } else {
+                if sender.is_none() {
+                    sender = Some(Sender::for_project(ctx, &project.id).await?.quiet());
+                }
+                sender.as_ref().expect("a sender").file(&at).await?
+            };
             entry.insert("file".to_owned(), json!(digest.to_string()));
         }
     }
     if let Some(sent) = sender.as_ref().and_then(Sender::said) {
         output::say(ctx, &sent);
     }
-    Ok(nodes)
+    Ok(ask)
 }
 
 pub(crate) async fn apply(ctx: &Context, args: Apply) -> Result<ExitCode, Error> {
     let project = Project::current(ctx).await?;
-    let nodes = read_file(ctx, &project, &args.file).await?;
-    let ask = ApplyAsk { nodes: nodes.clone(), dry_run: false, force_conflicts: args.force_conflicts };
+    let mut ask = read_file(ctx, &project, &args.file, false).await?;
+    ask.force_conflicts = args.force_conflicts;
     let applied: Applied = project.calcifer.post(&project.at(&["apply"]), &ask, Some(&mint_key())).await?;
     let to_stdout = args.file == Path::new("-");
     if let Some(merged) = applied.merged.as_ref().filter(|_| applied.applied) {
         // Each node of the file as it stands now, with its new rev, in the file's order: applying it again changes nothing.
         let mut file = Map::new();
-        for name in nodes.keys() {
+        for name in ask.nodes.keys() {
             if let Some(node) = merged.nodes.get(name) {
                 file.insert(name.clone(), node.clone());
             }
@@ -486,8 +510,7 @@ pub(crate) async fn apply(ctx: &Context, args: Apply) -> Result<ExitCode, Error>
 
 pub(crate) async fn diff(ctx: &Context, args: Diff) -> Result<ExitCode, Error> {
     let project = Project::current(ctx).await?;
-    let nodes = read_file(ctx, &project, &args.file).await?;
-    let ask = ApplyAsk { nodes, dry_run: true, force_conflicts: false };
+    let ask = read_file(ctx, &project, &args.file, true).await?;
     // Nothing is written, so nothing is kept under a key.
     let applied: Applied = project.calcifer.private_post(&project.at(&["apply"]), &ask).await?;
     let refuses = !applied.errors.is_empty() || !applied.conflicts.is_empty();

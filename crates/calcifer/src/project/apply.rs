@@ -1060,6 +1060,9 @@ fn bases(document: &Document, wrote: &[Wrote], told: &mut Told) -> HashMap<Strin
 /// `POST /v1/projects/{id}/apply`: `nodes` merged into the project as one edit, or with `dry_run` what it would do.
 pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, body: Result<Bytes, BytesRejection>) -> Result<Json<Applied>, Refusal> {
     let asked: Apply = parse(&body?)?;
+    if !asked.dry_run && !asked.preview_media.is_empty() {
+        return Err(Refusal(Error::new(Kind::Validation, "preview_only", "Preview file kinds are valid only in a dry run.")));
+    }
     let project = api.projects.get(&api, &id)?;
     let folder = &project.folder;
     let document = folder.document().map_err(Refusal)?.ok_or_else(|| Refusal(Error::new(Kind::Validation, "project_crdt", "the canonical project document is missing")))?;
@@ -1081,7 +1084,11 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
     let mut fields: HashMap<String, &'static str> = HashMap::new();
     for source in &sources {
         let read = match asked.dry_run {
-            true => held_field(folder, source),
+            true => match source.parse::<api::ids::Digest>().ok().and_then(|digest| asked.preview_media.get(&digest)) {
+                Some(kind) => api::calcifer::tool::MEDIA.into_iter().find(|allowed| *allowed == kind.as_str())
+                    .ok_or_else(|| Error::new(Kind::Validation, "import_failed", "Unknown preview media kind.")),
+                None => held_field(folder, source),
+            },
             false => super::keep_file(folder, source).await.map(|file| {
                 let field = file.field;
                 kept.insert(source.clone(), file);

@@ -21,6 +21,7 @@ api = { workspace = true, features = ["tools", "update"] }
 futures-util = { workspace = true, features = ["alloc"] }
 getrandom.workspace = true
 hex.workspace = true
+infer.workspace = true
 jiff = { workspace = true, features = ["serde", "tz-system"] }
 ratatui.workspace = true
 reqwest.workspace = true

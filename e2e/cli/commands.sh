@@ -2199,6 +2199,9 @@ echo "update: back on ${candidate#cozy }, the project's $(jq length <<< "$after"
 # does, with the page's edits (e2e/page.py) between, and renders shots.py's Shot on local.
 agent_api() {
 [ -n "$LOCAL" ] || return 0
+if [ "${RUNNER_OS:-Linux}" = Linux ]; then
+  COZY="$COZY" bash "$here/validate-node-references.sh" > "$OUT/cl1333.log" 2>&1 || check "cl-1333: $(tail -c 2000 "$OUT/cl1333.log")"
+fi
 step "the agent API: nodes listed and read whole, files applied, a conflict with the page's edit settled, undone from the page; explain (cl-956)"
 local json=$OUT/agent.json code=0 folder
 HOLDER=$(web_path "$HOME/.cozy/calcifer/calcifer.lock.holder") COZY=$(web_path "$COZY") ARGV_LOG=$(web_path "$OUT/argv.log") \
