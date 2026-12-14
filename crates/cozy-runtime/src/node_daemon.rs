@@ -28,6 +28,7 @@ use strassen::{Error, Result};
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 use crate::llm_client::SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES;
 use crate::llm_client::{PreLlmVramHost, SharedLlmClientCache};
+use crate::pre_encode::{PreEncodeCache, PreEncodeMode};
 use crate::server::{ExecutorSession, ServerConfig, serve_ipc_stream_with_session};
 use crate::te_placement::{
     TeGpuTopologyPolicy, TePlacementMode, TePlacementRouter, VisibleGpuInfo, discover_visible_gpus,
@@ -538,6 +539,8 @@ pub struct NodeDaemonState {
     llm_clients: Arc<Mutex<BTreeMap<i32, SharedLlmClientCache>>>,
     default_pre_llm_vram_host: Arc<dyn PreLlmVramHost>,
     te_placement_router: Arc<TePlacementRouter>,
+    pre_encode_cache: Arc<PreEncodeCache>,
+    pre_encode_mode: PreEncodeMode,
     #[cfg(any(feature = "cuda", feature = "metal"))]
     shared_flux2_vae: SharedFlux2VaeCache,
     next_lane_id: AtomicU64,
@@ -565,8 +568,11 @@ impl NodeDaemonState {
                 Arc::new(DaemonDefaultPreLlmVramHost {
                     node_state: weak_node.clone(),
                 });
+            let pre_encode_cache = PreEncodeCache::new();
+            let pre_encode_mode = PreEncodeMode::from_env();
             let llm_clients_lookup = Arc::clone(&llm_clients);
             let default_host_for_lookup = Arc::clone(&default_pre_llm_vram_host);
+            let pre_encode_for_lookup = Arc::clone(&pre_encode_cache);
             let te_placement_router = TePlacementRouter::with_llm_lookup_and_policy(
                 Arc::clone(&scheduler),
                 Arc::clone(&vram_authority),
@@ -582,17 +588,24 @@ impl NodeDaemonState {
                             cache.set_default_pre_llm_vram_host(Some(Arc::clone(
                                 &default_host_for_lookup,
                             )));
+                            cache.set_pre_encode_cache(Some(Arc::clone(&pre_encode_for_lookup)));
                             cache
                         })
                         .clone()
                 }),
             );
+            let pre_encode_for_reclaim = Arc::clone(&pre_encode_cache);
+            te_placement_router.set_pre_encode_cancel_hook(Some(Arc::new(move |gpu_id| {
+                pre_encode_for_reclaim.cancel_in_flight_on_gpu(gpu_id);
+            })));
             Self {
                 vram_authority,
                 scheduler,
                 llm_clients,
                 default_pre_llm_vram_host,
                 te_placement_router,
+                pre_encode_cache,
+                pre_encode_mode,
                 #[cfg(any(feature = "cuda", feature = "metal"))]
                 shared_flux2_vae: SharedFlux2VaeCache::new(),
                 next_lane_id: AtomicU64::new(1),
@@ -651,6 +664,16 @@ impl NodeDaemonState {
         Arc::clone(&self.te_placement_router)
     }
 
+    /// Shared bounded, TTL-evicted, single-flight in-memory `PreEncodeText` cache.
+    pub fn pre_encode_cache(&self) -> Arc<PreEncodeCache> {
+        Arc::clone(&self.pre_encode_cache)
+    }
+
+    /// Whether pipelined `PreEncodeText` overlap is enabled for this daemon (`COZY_PRE_ENCODE`).
+    pub fn pre_encode_enabled(&self) -> bool {
+        self.pre_encode_mode.is_enabled()
+    }
+
     /// Discover visible CUDA GPUs on this host (respecting `CUDA_VISIBLE_DEVICES`, without
     /// creating primary CUDA contexts), optionally filtered to `filter_ordinals`, and register
     /// their ordinals and real physical VRAM totals in `GpuLaneScheduler`, `GpuMemoryAuthority`,
@@ -698,6 +721,7 @@ impl NodeDaemonState {
                 cache.set_default_pre_llm_vram_host(Some(Arc::clone(
                     &self.default_pre_llm_vram_host,
                 )));
+                cache.set_pre_encode_cache(Some(Arc::clone(&self.pre_encode_cache)));
                 cache
             })
             .clone()
@@ -706,6 +730,7 @@ impl NodeDaemonState {
     /// Drain all per-GPU `cozy-llama` sidecar caches on daemon shutdown so every child process is
     /// terminated and reaped cleanly.
     pub fn shutdown_all_llm_clients(&self) {
+        self.pre_encode_cache.cancel_all();
         let clients: Vec<SharedLlmClientCache> = {
             let mut map = self.llm_clients.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *map).into_values().collect()

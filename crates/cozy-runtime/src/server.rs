@@ -61,7 +61,10 @@ use crate::kandinsky_6_app::{
     Kandinsky6Request, run_kandinsky6_synthetic_pipeline, write_kandinsky6_spool_outputs,
 };
 use crate::krea2_app::Krea2RequestExtras;
-use crate::llm_client::{CancelFlag, LlmClientConfig, ModelNeedRelay, SharedLlmClientCache};
+use crate::llm_client::{
+    CancelFlag, Flux2EncoderProfile, LlmClientConfig, LlmHiddenStateQuery, ModelNeedRelay,
+    Qwen3VlMode, SharedLlmClientCache,
+};
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 use crate::llm_client::{CozyLlamaClient, LlmMemorySnapshot};
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
@@ -86,8 +89,9 @@ use crate::orbit_app::{
     OrbitRequest, is_orbit_request, run_orbit_synthetic_pipeline, write_orbit_spool_outputs,
 };
 use crate::p_h3_image_app::PH3ImageRequest;
+use crate::pre_encode::PreEncodeRequestGuard;
 use crate::quantize::{self, QuantizeRequest};
-use crate::qwen_image_2_app::QwenImage2RequestExtras;
+use crate::qwen_image_2_app::{QwenImage2RequestExtras, format_qwen_image_2_effective_prompt};
 use crate::relayvsr_app::{
     RelayVsrRequest, run_relayvsr_synthetic_pipeline, write_relayvsr_spool_outputs,
 };
@@ -5374,6 +5378,7 @@ impl ExecutorSession {
 
     fn on_cancel(&mut self, request_id: &str) {
         mark_cancelled(&self.cancelled_ids, request_id);
+        self.node_state.pre_encode_cache().cancel_request(request_id);
         self.on_cancel_cleanup(request_id);
     }
 
@@ -6424,6 +6429,85 @@ impl ExecutorSession {
         } else {
             (String::new(), Vec::new())
         };
+
+        // Preempt any speculative `PreEncodeText` currently running on our target GPU(s) so an
+        // arriving DiT or Ulysses gang acquires immediately without waiting behind speculative TE.
+        if !target_devs.is_empty() {
+            let pre_encode_cache = self.node_state.pre_encode_cache();
+            for &d in &target_devs {
+                pre_encode_cache.cancel_in_flight_on_gpu(d);
+            }
+        }
+
+        // RAII guard cleaning up any unconsumed pre-encoded tensor or in-flight pre-encode owned
+        // by `invoke.request_id` if this invoke exits early due to error, cancellation, or panic.
+        let _pre_encode_req_guard = PreEncodeRequestGuard::new(
+            self.node_state.pre_encode_cache(),
+            invoke.request_id.clone(),
+        );
+
+        // Opportunistic pipelined `PreEncodeText` overlap (Disaggregated Serving Phase 2b):
+        // When `R_{i+1}` targets a single `dit_gpu` that is currently busy denoising `R_i` (with
+        // no pending Ulysses gang), run `R_{i+1}`'s text encoding ahead of time on an idle peer or
+        // dedicated TE GPU and stash raw BF16 hidden states in `PreEncodeCache`, so
+        // `resolve_*_hidden_states_cached` gets an instant 0 ms hit once `R_{i+1}` enters `dit_gpu`.
+        if !self.config.cpu_smoke_mode
+            && self.node_state.pre_encode_enabled()
+            && target_devs.len() == 1
+            && !cancel_flag.load(Ordering::Acquire)
+        {
+            let dit_gpu = target_devs[0];
+            let scheduler = self.node_state.scheduler();
+            if scheduler.is_gpu_busy(dit_gpu)
+                && !scheduler.has_pending_gang_overlapping(&[dit_gpu])
+                && let Some(loaded) = self.constructions.get(&invoke.construction)
+            {
+                let app = if loaded.application.is_empty() {
+                    self.application.as_str()
+                } else {
+                    loaded.application.as_str()
+                };
+                if let Some(query) = build_opportunistic_pre_encode_query(
+                    loaded,
+                    prepared.as_ref(),
+                    &invoke.entrypoint,
+                    app,
+                ) {
+                    let mut pre_llm_cfg = resolve_llm_client_config(
+                        &self.config.llm_client,
+                        &devices,
+                        loaded.family(),
+                        loaded.text_encoder_binding.as_ref(),
+                        loaded.text_encoder_weights_fingerprint.as_deref(),
+                    );
+                    if pre_llm_cfg.estimated_weight_bytes.is_none()
+                        && pre_llm_cfg.model_snapshot.as_ref()
+                            == loaded.text_encoder_binding.as_ref().map(|(s, _, _)| s)
+                    {
+                        pre_llm_cfg.estimated_weight_bytes =
+                            loaded.text_encoder_estimated_weight_bytes();
+                    }
+                    let dit_required_vram = loaded.effective_verified_peak_vram();
+                    let dit_warm_vram =
+                        if loaded.warm_runner.residency() == Some(WarmResidency::Gpu) {
+                            loaded.estimated_gpu_weight_bytes()
+                        } else {
+                            0
+                        };
+                    let _ = crate::pre_encode::spawn_opportunistic_pre_encode(
+                        &self.node_state.pre_encode_cache(),
+                        &self.node_state.te_placement_router(),
+                        dit_gpu,
+                        dit_required_vram,
+                        dit_warm_vram,
+                        &invoke.request_id,
+                        &pre_llm_cfg,
+                        query,
+                        Arc::clone(&cancel_flag),
+                    );
+                }
+            }
+        }
 
         // Acquire the in-process lane/gang execution lease from `NodeDaemonState::scheduler()`.
         // Single-GPU lanes on disjoint GPUs ([0] vs [1]) execute genuinely in parallel; multi-GPU
@@ -7899,6 +7983,135 @@ fn llm_construction_name(
         crate::llm_client::llm_construction_key_for_weights(fp, component)
     } else {
         crate::llm_client::llm_construction_key(snapshot, component)
+    }
+}
+
+/// Construct the exact [`LlmHiddenStateQuery`] for an arriving invoke BEFORE acquiring `dit_gpu`
+/// so pipelined `PreEncodeText` overlap can run on an idle peer/dedicated TE GPU while `R_i`
+/// finishes denoising.
+///
+/// Returns `None` whenever pre-encoding cannot deterministically match the consumer's exact query
+/// (e.g. prompt upsamplers enabled, multimodal reference media requiring decode/resize, explicit
+/// precomputed `.safetensors` override, or non-LLM model families).
+fn build_opportunistic_pre_encode_query(
+    loaded: &LoadedConstruction,
+    prepared: Option<&PreparedCall>,
+    invoke_entrypoint: &str,
+    construction_application: &str,
+) -> Option<LlmHiddenStateQuery> {
+    let prep = prepared?;
+    if prep.precomputed_hidden_states.is_some() {
+        return None;
+    }
+    match loaded.family() {
+        ModelFamily::Flux2 => {
+            let profile = Flux2EncoderProfile::from_variant_name(&loaded.variant_name());
+            let effective_prompt = crate::flux2_app::resolve_flux2_effective_prompt(
+                &prep.params.prompt,
+                &prep.flux2_extras,
+            );
+            Some(LlmHiddenStateQuery::flux2(&effective_prompt, profile))
+        }
+        ModelFamily::QwenImage2 => {
+            if !prep.qwen_image_2_extras.reference_images.is_empty() {
+                return None;
+            }
+            let effective_prompt = format_qwen_image_2_effective_prompt(
+                &prep.params.prompt,
+                &prep.qwen_image_2_extras,
+            );
+            Some(LlmHiddenStateQuery::qwen_image_2(
+                &effective_prompt,
+                Vec::new(),
+                prep.qwen_image_2_extras.drop_idx,
+                None,
+            ))
+        }
+        ModelFamily::MinimaxH3Image => {
+            let req = prep.minimax_h3_image.as_ref()?;
+            if req.hidden_states_path.is_some()
+                || req.prompt_upsampling
+                || !req.references.is_empty()
+            {
+                return None;
+            }
+            Some(LlmHiddenStateQuery::minimax_h3_image_qwen3_vl(
+                &req.prompt,
+                Vec::new(),
+                None,
+            ))
+        }
+        ModelFamily::MinimaxH3 => {
+            if prep.orbit.is_some()
+                || prep.minimax_h3_upscale.is_some()
+                || is_orbit_request(construction_application, invoke_entrypoint, &json!({}))
+                || is_minimax_h3_upscale_entrypoint(invoke_entrypoint)
+            {
+                return None;
+            }
+            let req = prep.minimax_h3.as_ref()?;
+            if req.precomputed_hidden_states.is_some()
+                || req.qwen3vl_mode() != Qwen3VlMode::T2va
+                || !req.references.is_empty()
+            {
+                return None;
+            }
+            Some(LlmHiddenStateQuery::minimax_h3_qwen3_vl(
+                &req.effective_prompt,
+                Qwen3VlMode::T2va,
+                Vec::new(),
+                None,
+            ))
+        }
+        ModelFamily::Ideogram46 => {
+            if prep.ideogram46_extras.hidden_states_path.is_some()
+                || prep.ideogram46_extras.magic_prompt
+            {
+                return None;
+            }
+            let has_references = !prep.ideogram46_extras.references.is_empty();
+            Some(LlmHiddenStateQuery::ideogram_4_6(
+                &prep.params.prompt,
+                has_references,
+                None,
+            ))
+        }
+        ModelFamily::Flux3Klein => {
+            if prep.flux3_klein_extras.hidden_states_path.is_some() {
+                return None;
+            }
+            Some(LlmHiddenStateQuery::flux3_klein_qwen3_vl(
+                &prep.params.prompt,
+                None,
+            ))
+        }
+        ModelFamily::PH3Image => {
+            let req = prep.p_h3_image.as_ref()?;
+            if req.hidden_states_path.is_some() || !req.references.is_empty() {
+                return None;
+            }
+            Some(LlmHiddenStateQuery::p_h3_image_qwen3_vl(
+                &req.prompt,
+                Vec::new(),
+                None,
+            ))
+        }
+        ModelFamily::Krea2 => {
+            if prep.krea2_extras.hidden_states_path.is_some()
+                || !prep.krea2_extras.reference_images.is_empty()
+                || prep.krea2_extras.control_image.is_some()
+                || prep.krea2_extras.init_image.is_some()
+            {
+                return None;
+            }
+            Some(LlmHiddenStateQuery::krea2_qwen3_vl_with_pictures(
+                &prep.params.prompt,
+                Vec::new(),
+                false,
+                None,
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -11672,6 +11885,9 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
                     match Command::decode(&raw) {
                         Ok(Command::Cancel(cancel)) => {
                             mark_cancelled(&cancel_reg, &cancel.request_id);
+                            reader_node_state
+                                .pre_encode_cache()
+                                .cancel_request(&cancel.request_id);
                             // Send cleanup-only message so the main thread drops any queued
                             // preparation without re-inserting a stale flag after `on_invoke`
                             // has already observed cancellation and cleared the registry entry.
@@ -11809,6 +12025,9 @@ pub fn serve_stream_split_owned<R: Read + Send + 'static, W: Write + Send + 'sta
                         match Command::decode(&raw) {
                             Ok(Command::Cancel(cancel)) => {
                                 mark_cancelled(&cancel_reg, &cancel.request_id);
+                                reader_node_state
+                                    .pre_encode_cache()
+                                    .cancel_request(&cancel.request_id);
                                 lane_scheduler.notify_all();
                                 if tx.send(ReaderMsg::CancelCleanup(cancel.request_id)).is_err() {
                                     break;

@@ -3116,6 +3116,9 @@ pub struct SharedLlmClientCache {
     pub(crate) default_pre_llm_vram_host: Arc<Mutex<Option<Arc<dyn PreLlmVramHost>>>>,
     /// Optional per-invoke intra-node multi-GPU TE placement routing context.
     pub(crate) te_invoke_route: Arc<Mutex<Option<TeInvokeRouteContext>>>,
+    /// Optional process-wide pipelined `PreEncodeText` cache (wired by `NodeDaemonState`,
+    /// bypassed in 1 atomic load when empty or unset).
+    pub(crate) pre_encode_cache: Arc<Mutex<Option<Arc<crate::pre_encode::PreEncodeCache>>>>,
 }
 
 /// RAII guard returned by [`SharedLlmClientCache::register_incoming_engine_scoped`] that removes
@@ -3159,6 +3162,7 @@ impl SharedLlmClientCache {
             pre_llm_vram_host: Arc::new(Mutex::new(None)),
             default_pre_llm_vram_host: Arc::new(Mutex::new(None)),
             te_invoke_route: Arc::new(Mutex::new(None)),
+            pre_encode_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -3313,6 +3317,23 @@ impl SharedLlmClientCache {
             .te_invoke_route
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = route;
+    }
+
+    /// Attach or detach the daemon-wide pipelined [`crate::pre_encode::PreEncodeCache`].
+    /// Never cleared by [`Self::clear_post_te_headroom_context`].
+    pub fn set_pre_encode_cache(&self, cache: Option<Arc<crate::pre_encode::PreEncodeCache>>) {
+        *self
+            .pre_encode_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = cache;
+    }
+
+    /// Return the attached [`crate::pre_encode::PreEncodeCache`], if any.
+    pub fn pre_encode_cache(&self) -> Option<Arc<crate::pre_encode::PreEncodeCache>> {
+        self.pre_encode_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Block cleanly (zero polling) until all currently in-flight checkouts on this cache return.
@@ -3867,6 +3888,51 @@ impl SharedLlmClientCache {
             peer_cache: &peer_cache,
         };
         peer_cache.with_checked_out_for(&routed_cfg, |slot| f(slot, &routed_cfg))
+    }
+
+    /// Extract BF16 hidden states for `(config, query)`, checking [`crate::pre_encode::PreEncodeCache`]
+    /// FIRST for a 0 ms pipelined hit (or awaiting an in-flight single-flight pre-encode) before
+    /// falling back to [`Self::with_checked_out_routed`] -> [`CozyLlamaClient::extract_reusing`].
+    ///
+    /// Single-GPU hosts and non-pipelined runs bypass key hashing in a single atomic load
+    /// (`PreEncodeCache::is_empty()`).
+    pub fn extract_hidden_states_routed(
+        &self,
+        config: &LlmClientConfig,
+        query: &LlmHiddenStateQuery,
+    ) -> Result<ExtractedHiddenStates> {
+        if let Some(cache) = self.pre_encode_cache()
+            && !cache.is_empty()
+        {
+            let key = crate::pre_encode::PreEncodeKey::from_llm_query(config, query);
+            match cache.take_or_await(key, config.cancel_flag.0.as_deref()) {
+                crate::pre_encode::PreEncodeTakeOutcome::Hit(hs) => {
+                    if let Some(expected) = query.expected_hidden_dim
+                        && hs.hidden_dim != expected
+                    {
+                        return Err(Error::Config(format!(
+                            "pre-encoded hidden_states hidden_dim ({}) != expected ({expected})",
+                            hs.hidden_dim
+                        )));
+                    }
+                    tracing::info!(
+                        key = %key,
+                        seq_len = hs.seq_len,
+                        hidden_dim = hs.hidden_dim,
+                        bytes = hs.hidden_states_bf16.len(),
+                        "PreEncodeCache hit: 0 ms hidden-state reuse; skipping TE RPC"
+                    );
+                    return Ok(hs);
+                }
+                crate::pre_encode::PreEncodeTakeOutcome::Cancelled => {
+                    return Err(Error::Cancelled);
+                }
+                crate::pre_encode::PreEncodeTakeOutcome::Miss => {}
+            }
+        }
+        self.with_checked_out_routed(config, |c, cfg| {
+            CozyLlamaClient::extract_reusing(c, cfg, query)
+        })
     }
 
     /// Ensure GPU VRAM has room for `config` before `cozy-llama` loads it. No-op when:
@@ -5340,9 +5406,7 @@ pub fn resolve_minimax_h3_hidden_states_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
-                CozyLlamaClient::extract_reusing(c, cfg, &query)
-            }),
+            Some(slot) => slot.extract_hidden_states_routed(&eff, &query),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -5398,9 +5462,7 @@ pub fn resolve_flux2_text_embeds_cached(
     if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::flux2(prompt, profile);
         let raw = match client_cache {
-            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
-                CozyLlamaClient::extract_reusing(c, cfg, &query)
-            })?,
+            Some(slot) => slot.extract_hidden_states_routed(&eff, &query)?,
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)?
@@ -5464,9 +5526,7 @@ pub fn resolve_qwen_image_2_hidden_states_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
-                CozyLlamaClient::extract_reusing(c, cfg, &query)
-            }),
+            Some(slot) => slot.extract_hidden_states_routed(&eff, &query),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -5526,11 +5586,7 @@ pub fn resolve_kandinsky6_qwen25vl_hidden_states_cached(
     if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::kandinsky6_qwen25vl(prompt, Some(expected_hidden_dim));
         return match client_cache {
-            Some(slot) => {
-                slot.with_checked_out_routed(&eff, |c, cfg| {
-                    CozyLlamaClient::extract_reusing(c, cfg, &query)
-                })
-            }
+            Some(slot) => slot.extract_hidden_states_routed(&eff, &query),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -5577,9 +5633,7 @@ pub fn resolve_ltx25_gemma_hidden_states_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
-                CozyLlamaClient::extract_reusing(c, cfg, &query)
-            }),
+            Some(slot) => slot.extract_hidden_states_routed(&eff, &query),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -5622,11 +5676,7 @@ pub fn resolve_ideogram46_hidden_states_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => {
-                slot.with_checked_out_routed(&eff, |c, cfg| {
-                    CozyLlamaClient::extract_reusing(c, cfg, &query)
-                })
-            }
+            Some(slot) => slot.extract_hidden_states_routed(&eff, &query),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -5664,11 +5714,7 @@ pub fn resolve_hy_nomas_hidden_states_cached(
     if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::hy_nomas(prompt, turn_index, Some(expected_hidden_dim));
         return match client_cache {
-            Some(slot) => {
-                slot.with_checked_out_routed(&eff, |c, cfg| {
-                    CozyLlamaClient::extract_reusing(c, cfg, &query)
-                })
-            }
+            Some(slot) => slot.extract_hidden_states_routed(&eff, &query),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -5730,9 +5776,7 @@ pub fn resolve_minimax_h3_image_hidden_states_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
-                CozyLlamaClient::extract_reusing(c, cfg, &query)
-            }),
+            Some(slot) => slot.extract_hidden_states_routed(&eff, &query),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -5799,9 +5843,7 @@ pub fn resolve_p_h3_image_hidden_states_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
-                CozyLlamaClient::extract_reusing(c, cfg, &query)
-            }),
+            Some(slot) => slot.extract_hidden_states_routed(&eff, &query),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -5855,9 +5897,7 @@ pub fn resolve_flux3_klein_hidden_states_cached(
     if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::flux3_klein_qwen3_vl(prompt, Some(expected_hidden_dim));
         return match client_cache {
-            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
-                CozyLlamaClient::extract_reusing(c, cfg, &query)
-            }),
+            Some(slot) => slot.extract_hidden_states_routed(&eff, &query),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -5937,9 +5977,7 @@ pub fn resolve_krea2_hidden_states_with_pictures_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
-                CozyLlamaClient::extract_reusing(c, cfg, &query)
-            }),
+            Some(slot) => slot.extract_hidden_states_routed(&eff, &query),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -6028,6 +6066,16 @@ pub fn resolve_moss_image_hidden_states_cached(
             prompt,
             expected_hidden_dim,
         );
+    }
+    if eff.endpoint.is_some() || eff.auto_spawn {
+        let query = LlmHiddenStateQuery::moss_image_qwen35(prompt, Some(expected_hidden_dim));
+        return match client_cache {
+            Some(slot) => slot.extract_hidden_states_routed(&eff, &query),
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.extract_hidden_states(&query)
+            }
+        };
     }
     match client_cache {
         Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
@@ -6758,9 +6806,7 @@ pub fn resolve_anima_hidden_states_cached(
     if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::anima_qwen3(prompt, Some(expected_hidden_dim));
         return match client_cache {
-            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
-                CozyLlamaClient::extract_reusing(c, cfg, &query)
-            }),
+            Some(slot) => slot.extract_hidden_states_routed(&eff, &query),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
