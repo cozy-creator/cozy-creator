@@ -225,6 +225,9 @@ impl Pulse {
 #[derive(Clone)]
 pub struct Client {
     inner: reqwest::Client,
+    /// Dedicated non-pooled HTTP/1.1 client used on retries (`attempt >= 2`) and tail hedges so
+    /// every retry or hedge dials a fresh TCP socket instead of reusing a wedged HTTP/2 stream.
+    fresh: reqwest::Client,
     policy: SourcePolicy,
 }
 
@@ -241,13 +244,21 @@ impl Client {
     }
 
     fn trusting(policy: SourcePolicy, extra: &[&[u8]]) -> Result<Client> {
-        let inner = http(extra)?
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(Checked(policy.clone())))
+        let build = |extra: &[&[u8]], policy: &SourcePolicy| -> Result<reqwest::ClientBuilder> {
+            Ok(http(extra)?
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(Arc::new(Checked(policy.clone()))))
+        };
+        let inner = build(extra, &policy)?
             .build()
             .expect("reqwest builds with a rustls config");
-        Ok(Client { inner, policy })
+        let fresh = build(extra, &policy)?
+            .http1_only()
+            .pool_max_idle_per_host(0)
+            .build()
+            .expect("reqwest builds with a rustls config");
+        Ok(Client { inner, fresh, policy })
     }
 
     pub(crate) fn policy(&self) -> &SourcePolicy {
@@ -256,14 +267,24 @@ impl Client {
 
     /// GET `url`, following the redirects the policy allows. Credentials go only to the origin they
     /// were given for: another origin gets only the `range`.
-    pub(crate) async fn get_authorized(&self, url: &str, headers: &[(String, String)], mut provider: Option<&dyn TokenProvider>) -> std::result::Result<Answer, GetError> {
+    pub(crate) async fn get_authorized(&self, url: &str, headers: &[(String, String)], provider: Option<&dyn TokenProvider>) -> std::result::Result<Answer, GetError> {
+        self.get_authorized_with(&self.inner, url, headers, provider).await
+    }
+
+    /// Like [`Client::get_authorized`], but dials a fresh non-pooled HTTP/1.1 connection so retries
+    /// and tail hedges never multiplex back onto a wedged pooled HTTP/2 socket.
+    pub(crate) async fn get_authorized_fresh(&self, url: &str, headers: &[(String, String)], provider: Option<&dyn TokenProvider>) -> std::result::Result<Answer, GetError> {
+        self.get_authorized_with(&self.fresh, url, headers, provider).await
+    }
+
+    async fn get_authorized_with(&self, http: &reqwest::Client, url: &str, headers: &[(String, String)], mut provider: Option<&dyn TokenProvider>) -> std::result::Result<Answer, GetError> {
         let (mut url, mut headers, mut challenged, mut until) = (url.to_owned(), headers.to_vec(), false, None::<Instant>);
         for _ in 0..=self.policy.max_redirects + 1 {
             let mut presented = headers.clone();
             if let Some(provider) = provider {
                 presented.extend(provider.headers(&Presented { method: "GET", url: &url, headers: &headers, payload: None }).await.map_err(GetError::Caller)?);
             }
-            let mut answer = self.send("GET", &url, &presented, None, None).await?;
+            let mut answer = self.send_with(http, "GET", &url, &presented, None, None).await?;
             let status = answer.status();
             if let Some(provider) = provider {
                 let sent = Presented { method: "GET", url: &url, headers: &presented, payload: None };
@@ -302,6 +323,10 @@ impl Client {
     /// One request, redirects not followed: `body` (none: empty) with `headers`, until its answer's
     /// headers; nothing moved for [`STALL`] under `group` (none: this request alone) fails it.
     pub(crate) async fn send(&self, method: &str, url: &str, headers: &[(String, String)], body: Option<Body>, group: Option<&Arc<Pulse>>) -> Result<Answer> {
+        self.send_with(&self.inner, method, url, headers, body, group).await
+    }
+
+    async fn send_with(&self, http: &reqwest::Client, method: &str, url: &str, headers: &[(String, String)], body: Option<Body>, group: Option<&Arc<Pulse>>) -> Result<Answer> {
         // The scheme, the allowlist and an address literal: a named host is checked as it resolves.
         let (policy, checking) = (self.policy.clone(), url.to_owned());
         tokio::task::spawn_blocking(move || policy.check(&checking))
@@ -309,7 +334,7 @@ impl Client {
             .map_err(|error| Refusal { code: Code::TRANSFER_FAILED, detail: format!("name resolution: {error}") })??;
         let method = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|error| Refusal { code: Code::SOURCE_NOT_ALLOWED, detail: format!("{method}: {error}") })?;
-        let mut request = self.inner.request(method, url).header("accept-encoding", "identity");
+        let mut request = http.request(method, url).header("accept-encoding", "identity");
         for (name, value) in headers {
             request = request.header(name.as_str(), value.as_str());
         }
@@ -324,7 +349,7 @@ impl Client {
         match sent {
             Ok(response) => Ok(Answer { url: url.to_owned(), response, until: None }),
             Err(error) => {
-                if error.is_connect() {
+                if error.is_connect() || error.is_timeout() {
                     // Answers nothing connects to are asked of the resolver again next time.
                     if let Some(host) = Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned)) {
                         self.policy.resolved.forget(&host);

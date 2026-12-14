@@ -49,7 +49,7 @@ use std::time::{Duration, Instant};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::{mpsc, oneshot, watch, Notify, Semaphore};
 
-use super::ask::{self, Backoff, ATTEMPTS};
+use super::ask::{self, Backoff};
 use super::net::{shown, Client, GetError};
 use super::origin::{HttpLocation, Location, Origin};
 use super::volume::{blocking, VolumeOrigin, Wrote, STEP};
@@ -83,8 +83,34 @@ const CHUNK: u64 = 1 << 20;
 const BEHIND: f64 = 2.0;
 const COPIES: u32 = 2;
 const HEDGES: u32 = 4;
-/// The most bytes a download asks for twice (plus one range's): what the end game's races may cost.
+/// The base global duplicate allowance (plus 1/16 of received bytes); every task also gets
+/// at least `TASK_DUPLICATE_FLOOR` (4 MiB) so earlier hedges can never permanently latch off tail hedging.
 const DUPLICATE: u64 = 64 << 20;
+const TASK_DUPLICATE_FLOOR: u64 = 4 << 20;
+/// Minimum streaming body duration before judging a range as a sub-floor slow drip.
+const MIN_DRIP_WINDOW: Duration = Duration::from_secs(30);
+/// Minimum average body throughput (32 KiB/s) once `MIN_DRIP_WINDOW` has elapsed.
+const MIN_DRIP_RATE: f64 = (32 << 10) as f64;
+
+fn can_hedge(task_duplicated: u64, task_length: u64, global_duplicated: u64, global_received: u64) -> bool {
+    let task_cap = (task_length / 4).max(TASK_DUPLICATE_FLOOR);
+    if task_duplicated >= task_cap {
+        return false;
+    }
+    if task_duplicated < TASK_DUPLICATE_FLOOR {
+        return true;
+    }
+    let global_cap = DUPLICATE.saturating_add(global_received / 16);
+    global_duplicated < global_cap
+}
+
+fn slow_drip(elapsed: Duration, bytes: u64) -> bool {
+    elapsed >= MIN_DRIP_WINDOW && (bytes as f64 / elapsed.as_secs_f64()) < MIN_DRIP_RATE
+}
+
+fn use_fresh_connection(attempt: u32, hedged: bool) -> bool {
+    attempt >= 2 || hedged
+}
 /// The medians are of the last `SAMPLES` requests (`Speeds`); before any has said, a first byte and a rate. A first byte
 /// from R2 can take seconds (tfs-141), and through a slow proxy every one does (tfs-149: 78 hedges of 500 first asks).
 const SAMPLES: usize = 64;
@@ -149,6 +175,8 @@ pub(crate) struct Task {
     asked: AtomicU32,
     unanswered: AtomicU32,
     hedged: AtomicU32,
+    /// Duplicate bytes spent hedging this task's slow tails.
+    duplicated: AtomicU64,
     /// Bytes it received that another request had already brought, or past a range's end a cut moved back.
     extra: AtomicU64,
     /// Its slowest range: how long it took, and its bytes.
@@ -1078,6 +1106,8 @@ type Taken = (Arc<Task>, mpsc::UnboundedSender<Take>);
 struct Part<'s> {
     shared: &'s Shared,
     flight: Arc<Flight>,
+    /// True when this part was spawned as a `Take::Hedge` tail race.
+    hedged: bool,
     /// Bytes received; those before `written` are in the store, the rest in `buffer`.
     reached: u64,
     written: u64,
@@ -1090,6 +1120,7 @@ impl<'s> Part<'s> {
     /// `race`, a hedge in that range's race.
     fn new(shared: &'s Shared, admission: &Partial, from: u64, end: u64, taken: Option<Taken>, race: Option<Arc<Race>>) -> Result<Part<'s>> {
         let stealable = taken.is_some();
+        let hedged = race.is_some();
         let race = race.unwrap_or_else(|| Arc::new(Race { front: Mutex::new(from), members: Mutex::default(), done: AtomicBool::new(false) }));
         let flight = Arc::new(Flight {
             span: Mutex::new((from, end)),
@@ -1103,7 +1134,7 @@ impl<'s> Part<'s> {
         if stealable {
             lock(&shared.flights).push(Arc::clone(&flight));
         }
-        Ok(Part { shared, flight, reached: from, written: from, writer: Some(admission.writer()?), buffer: Vec::new() })
+        Ok(Part { shared, flight, hedged, reached: from, written: from, writer: Some(admission.writer()?), buffer: Vec::new() })
     }
 
     fn end(&self) -> u64 {
@@ -1600,7 +1631,8 @@ impl Shared {
     fn help(&self, slot: Slot) -> std::result::Result<(), (Slot, Option<Instant>)> {
         let medians = lock(&self.speeds).medians();
         let (rate, first) = medians;
-        let racing = self.duplicated.load(Ordering::Relaxed) < DUPLICATE;
+        let global_duplicated = self.duplicated.load(Ordering::Relaxed);
+        let global_received = self.stats.received.load(Ordering::Relaxed);
         let now = Instant::now();
         let (mut next, mut give, mut race, mut halve) = (None::<Instant>, None::<(u64, Arc<Flight>)>, None::<(Duration, Arc<Flight>)>, None::<(u64, Arc<Flight>)>);
         for flight in lock(&self.flights).clone() {
@@ -1626,7 +1658,8 @@ impl Shared {
                 }
                 continue;
             }
-            if !racing || judged.hedges >= HEDGES {
+            let task_duplicated = task.duplicated.load(Ordering::Relaxed);
+            if !can_hedge(task_duplicated, task.object.length, global_duplicated, global_received) || judged.hedges >= HEDGES {
                 continue;
             }
             if judged.owed == 0 {
@@ -1681,7 +1714,9 @@ impl Shared {
             (judged.owed, judged.hedges) = (judged.owed.saturating_sub(1), judged.hedges + 1);
             judged.hedges
         };
-        self.duplicated.fetch_add(end.saturating_sub(front), Ordering::Relaxed);
+        let bytes = end.saturating_sub(front);
+        task.duplicated.fetch_add(bytes, Ordering::Relaxed);
+        self.duplicated.fetch_add(bytes, Ordering::Relaxed);
         self.stats.hedges.fetch_add(1, Ordering::Relaxed);
         task.hedged.fetch_add(1, Ordering::Relaxed);
         tracing::info!(object = %task.object.sha256, from = front, end, late_ms = late.as_millis() as u64, median_mb_s = rate / 1e6,
@@ -1695,6 +1730,20 @@ impl Shared {
             let span = lock(&flight.span);
             edge(span.0, span.1).is_some()
         })
+    }
+
+    /// Halves concurrency on a timeout or transport error, except on repeat timeouts (`attempt > 1`)
+    /// of a single isolated range while other streams are actively moving bytes cleanly.
+    fn congested_for_attempt(&self, attempt: u32) {
+        if attempt > 1 {
+            let other_flights = lock(&self.flights).len() > 1;
+            let pace = lock(&self.pace);
+            let flowing = pace.flowing || self.stats.received.load(Ordering::Relaxed) > pace.seen;
+            if flowing && other_flights {
+                return;
+            }
+        }
+        self.congested();
     }
 
     /// An error or a timeout: half the requests go, once a window, never below `START`; the ramp then
@@ -1754,6 +1803,7 @@ impl Shared {
                     asked: AtomicU32::new(0),
                     unanswered: AtomicU32::new(0),
                     hedged: AtomicU32::new(0),
+                    duplicated: AtomicU64::new(0),
                     extra: AtomicU64::new(0),
                     slowest: Mutex::default(),
                     delivery: Mutex::default(),
@@ -2214,10 +2264,22 @@ impl Shared {
         }
     }
 
+    /// Clears `task`'s cached redirect delivery URL and forgets cached DNS for both the redirect
+    /// host and `origin_url`'s host so retries fetch a fresh presigned URL and re-resolve DNS.
+    fn invalidate_route(&self, task: &Task, origin_url: &str) {
+        let delivery_url = lock(&task.delivery).take().map(|(url, _)| url);
+        for url in delivery_url.as_deref().into_iter().chain(std::iter::once(origin_url)) {
+            if let Some(host) = super::net::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned)) {
+                self.client.policy().resolved.forget(&host);
+            }
+        }
+    }
+
     /// One range, asked again by the one rule (`ask`) from the byte reached, to its end. False: it gave its place up
     /// (`Failed::GaveWay`), its bytes so far written.
     async fn range(&self, task: &Task, here: &HttpLocation<'_>, part: &mut Part<'_>, flying: &mut Flying) -> Result<bool> {
-        let (mut backoff, mut attempt, mut still) = (Backoff::transfer(), 0, 0);
+        let remaining = part.end().saturating_sub(part.reached);
+        let (mut backoff, mut attempt, mut still) = (Backoff::range(remaining), 0u32, 0u32);
         let (began, first) = (Instant::now(), part.reached);
         // Judged from its request's start (`due`), not from when it began waiting for a place.
         {
@@ -2229,7 +2291,7 @@ impl Shared {
             attempt += 1;
             let from = part.reached;
             let failed = self.request(task, here, part, flying, attempt).await;
-            let (why, wait, moved) = match failed {
+            let (why, wait, gained) = match failed {
                 Ok(()) => {
                     part.flush().await?;
                     if part.flight.stopped() {
@@ -2254,12 +2316,16 @@ impl Shared {
                     return Ok(false);
                 }
                 Err(Failed::Fatal(refusal)) => return Err(refusal),
-                Err(Failed::Again(why, wait)) => (why, wait, part.reached > from),
+                Err(Failed::Again(why, wait)) => (why, wait, part.reached.saturating_sub(from)),
             };
-            still = if moved { 0 } else { still + 1 };
+            let meaningful = gained >= ask::PROGRESS_FLOOR;
+            still = if meaningful { 0 } else { still + 1 };
             task.unanswered.store(still, Ordering::Release);
+            if still >= 2 {
+                self.invalidate_route(task, here.url);
+            }
             self.stats.retries.fetch_add(1, Ordering::Relaxed);
-            match backoff.after(moved, wait) {
+            match backoff.after(meaningful, wait) {
                 // Its race may end meanwhile: the next request then asks for nothing.
                 Some(pause) => {
                     tokio::select! {
@@ -2268,7 +2334,7 @@ impl Shared {
                     }
                 }
                 None => {
-                    let detail = format!("{}: {ATTEMPTS} attempts in a row moved nothing; the last: {why}", task.object.sha256);
+                    let detail = format!("{}: {}", task.object.sha256, backoff.spent(&why));
                     return refuse(Code::TRANSFER_FAILED, detail);
                 }
             }
@@ -2297,9 +2363,12 @@ impl Shared {
             delivered = current();
         }
         let (sent, mut body) = (Instant::now(), None::<Instant>);
-        let asked = match &delivered {
-            Some((at, _)) => self.client.get_authorized(at, &ranged, None).await,
-            None => self.client.get_authorized(here.url, &[here.headers, &ranged].concat(), here.provider).await,
+        let fresh = use_fresh_connection(attempt, part.hedged);
+        let asked = match (&delivered, fresh) {
+            (Some((at, _)), false) => self.client.get_authorized(at, &ranged, None).await,
+            (Some((at, _)), true) => self.client.get_authorized_fresh(at, &ranged, None).await,
+            (None, false) => self.client.get_authorized(here.url, &[here.headers, &ranged].concat(), here.provider).await,
+            (None, true) => self.client.get_authorized_fresh(here.url, &[here.headers, &ranged].concat(), here.provider).await,
         };
         task.located.send_replace(true);
         let mut answer = match asked {
@@ -2311,7 +2380,7 @@ impl Shared {
             }
             Err(GetError::Exchange(refusal)) if ask::transient(&refusal) => {
                 tracing::info!(object, range = shown_range, attempt, why = %refusal.detail, "request failed");
-                self.congested();
+                self.congested_for_attempt(attempt);
                 return Err(Failed::Again(refusal.detail, None));
             }
             Err(error) => return Err(Failed::Fatal(error.refusal())),
@@ -2396,6 +2465,16 @@ impl Shared {
                     if !part.push(task, &data).await? {
                         break;
                     }
+                    if !paced(order) {
+                        let elapsed = body.expect("body started above").elapsed();
+                        let received = part.reached.saturating_sub(from);
+                        if slow_drip(elapsed, received) {
+                            let at = part.reached;
+                            tracing::info!(object, range = shown_range, attempt, at, received, elapsed_s = elapsed.as_secs_f64(), "body too slow (drip)");
+                            self.congested_for_attempt(attempt);
+                            return Err(Failed::Again(format!("{object}: slow drip ({received} B in {:.1} s) at {at}", elapsed.as_secs_f64()), None));
+                        }
+                    }
                     if self.held(order) || self.slots.outranked(order) {
                         return Err(Failed::GaveWay);
                     }
@@ -2404,7 +2483,7 @@ impl Shared {
                 Err(refusal) => {
                     let at = part.reached;
                     tracing::info!(object, range = shown_range, attempt, at, why = %refusal.detail, "body failed");
-                    self.congested();
+                    self.congested_for_attempt(attempt);
                     return Err(Failed::Again(format!("{object}: {} at {at}", refusal.detail), None));
                 }
             }
@@ -2795,6 +2874,151 @@ mod tests {
             let order = lock(&located).clone();
             assert_eq!(order, vec![a1.sha256, c1.sha256, a2.sha256, b1.sha256],
                 "EMERGENCY c1 must never be demoted, and aged Band-0 seq 101 (a2) must preempt younger Band-0 seq 120 (b1)");
+        });
+    }
+
+    #[test]
+    fn slow_drip_guard_fails_sub_floor_drips_and_allows_healthy_streams() {
+        assert!(!slow_drip(Duration::from_secs(29), 16 << 10));
+        assert!(slow_drip(Duration::from_secs(30), 16 << 10));
+        assert!(slow_drip(Duration::from_secs(60), 64 << 10));
+        assert!(!slow_drip(Duration::from_secs(30), 1 << 20));
+    }
+
+    #[test]
+    fn hedge_budget_stays_available_on_new_tasks_after_64mib_earlier_hedges() {
+        // Even after earlier models exhausted 4x DUPLICATE with zero new global bytes,
+        // a new task can always fire at least 2 (up to 4) hedges on a stalled 1 MiB tail.
+        let one_mib = 1 << 20;
+        for spent in [0, one_mib, 2 * one_mib, 3 * one_mib] {
+            assert!(can_hedge(spent, one_mib, DUPLICATE * 4, 0));
+        }
+        assert!(!can_hedge(4 * one_mib, one_mib, DUPLICATE * 4, 0));
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+            let client = Client::new(super::super::SourcePolicy::default());
+            let shared = Shared::new(store.clone(), client, None, 8);
+            // Simulate earlier downloads having spent 2x DUPLICATE while busy never returned to 0.
+            shared.duplicated.store(DUPLICATE * 2, Ordering::Relaxed);
+            {
+                let mut speeds = lock(&shared.speeds);
+                speeds.first(Duration::ZERO);
+                speeds.rate(1e9);
+            }
+
+            let obj = ObjectRef { sha256: "a".repeat(64), length: one_mib };
+            let origin: Arc<dyn Origin> = Arc::new(BarrierOrigin {
+                files: HashMap::new(),
+                gate_sha: String::new(),
+                entered: watch::channel(false).0,
+                release: watch::channel(false).1,
+                located: Arc::new(Mutex::new(Vec::new())),
+            });
+            let waiter = shared.want(&obj, &origin, SOFTWARE);
+            let task = waiter.task();
+            let admission = store.partial(&obj).unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let _part = Part::new(&shared, &admission, 0, one_mib, Some((Arc::clone(&task), tx)), None).unwrap();
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+
+            let slot1 = shared.slots.take(SOFTWARE).await;
+            assert!(shared.help(slot1).is_ok(), "first tail hedge must fire despite prior global hedges");
+            assert!(matches!(rx.try_recv(), Ok(Take::Hedge(_, 0, len, _)) if len == one_mib));
+
+            let slot2 = shared.slots.take(SOFTWARE).await;
+            assert!(shared.help(slot2).is_ok(), "second tail hedge must also fire");
+            assert!(matches!(rx.try_recv(), Ok(Take::Hedge(_, 0, len, _)) if len == one_mib));
+            assert_eq!(task.hedged.load(Ordering::Relaxed), 2);
+        });
+    }
+
+    #[test]
+    fn fresh_connection_selection_and_route_invalidation_on_retries_and_hedges() {
+        assert!(!use_fresh_connection(1, false));
+        assert!(use_fresh_connection(2, false));
+        assert!(use_fresh_connection(3, false));
+        assert!(use_fresh_connection(1, true));
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+            let client = Client::new(super::super::SourcePolicy::default());
+            let shared = Shared::new(store, client, None, 8);
+            let obj = ObjectRef { sha256: "b".repeat(64), length: 1 << 20 };
+            let origin: Arc<dyn Origin> = Arc::new(BarrierOrigin {
+                files: HashMap::new(),
+                gate_sha: String::new(),
+                entered: watch::channel(false).0,
+                release: watch::channel(false).1,
+                located: Arc::new(Mutex::new(Vec::new())),
+            });
+            let waiter = shared.want(&obj, &origin, SOFTWARE);
+            let task = waiter.task();
+
+            let addr = std::net::SocketAddr::from(([93, 184, 216, 34], 443));
+            shared.client.policy().resolved.seed("r2.example.com", vec![addr]);
+            shared.client.policy().resolved.seed("hub.example.com", vec![addr]);
+            *lock(&task.delivery) = Some(("https://r2.example.com/blob?sig=stale".to_owned(), Instant::now() + Duration::from_secs(300)));
+
+            shared.invalidate_route(&task, "https://hub.example.com/objects/test");
+
+            assert!(lock(&task.delivery).is_none(), "cached 307 delivery URL must be cleared");
+            assert!(!shared.client.policy().resolved.contains("r2.example.com"), "delivery host DNS cache must be forgotten");
+            assert!(!shared.client.policy().resolved.contains("hub.example.com"), "origin host DNS cache must be forgotten");
+        });
+    }
+
+    #[test]
+    fn isolated_repeat_timeout_does_not_halve_global_concurrency_while_other_streams_flow() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+            let client = Client::new(super::super::SourcePolicy::default());
+            let shared = Shared::new(store.clone(), client, None, 32);
+            {
+                let mut pace = lock(&shared.pace);
+                pace.level = 32;
+                pace.max = 32;
+                pace.flowing = true;
+            }
+            let obj = ObjectRef { sha256: "c".repeat(64), length: 2 << 20 };
+            let origin: Arc<dyn Origin> = Arc::new(BarrierOrigin {
+                files: HashMap::new(),
+                gate_sha: String::new(),
+                entered: watch::channel(false).0,
+                release: watch::channel(false).1,
+                located: Arc::new(Mutex::new(Vec::new())),
+            });
+            let waiter = shared.want(&obj, &origin, SOFTWARE);
+            let task = waiter.task();
+            let admission = store.partial(&obj).unwrap();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let _p1 = Part::new(&shared, &admission, 0, 1 << 20, Some((Arc::clone(&task), tx.clone())), None).unwrap();
+            let _p2 = Part::new(&shared, &admission, 1 << 20, 2 << 20, Some((Arc::clone(&task), tx)), None).unwrap();
+
+            // Repeat timeout on one isolated range while other streams flow must not halve concurrency.
+            shared.congested_for_attempt(2);
+            assert_eq!(lock(&shared.pace).level, 32);
+
+            // First-attempt congestion still halves once.
+            shared.congested_for_attempt(1);
+            assert_eq!(lock(&shared.pace).level, 16);
+
+            // Genuine outage (no streams flowing) halves even on repeat attempts.
+            {
+                let mut pace = lock(&shared.pace);
+                pace.halved = None;
+                pace.flowing = false;
+                pace.seen = shared.stats.received.load(Ordering::Relaxed);
+            }
+            shared.congested_for_attempt(2);
+            assert_eq!(lock(&shared.pace).level, 8);
         });
     }
 }

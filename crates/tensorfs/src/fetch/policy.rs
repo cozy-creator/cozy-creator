@@ -236,8 +236,12 @@ impl std::fmt::Debug for Resolved {
 }
 
 impl Resolved {
+    fn key(host: &str) -> String {
+        host.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase()
+    }
+
     fn lookup(&self, host: &str) -> std::io::Result<Vec<SocketAddr>> {
-        let slot = Arc::clone(self.0.lock().unwrap().entry(host.to_string()).or_default());
+        let slot = Arc::clone(self.0.lock().unwrap().entry(Self::key(host)).or_default());
         let mut answer = slot.lock().unwrap();
         if let Some(addrs) = answer.as_ref() {
             return Ok(addrs.clone());
@@ -251,7 +255,18 @@ impl Resolved {
 
     /// Answers no connection could use: the next lookup asks the resolver again.
     pub(crate) fn forget(&self, host: &str) {
-        self.0.lock().unwrap().remove(host);
+        self.0.lock().unwrap().remove(&Self::key(host));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed(&self, host: &str, addrs: Vec<SocketAddr>) {
+        let slot = Arc::clone(self.0.lock().unwrap().entry(Self::key(host)).or_default());
+        *slot.lock().unwrap() = Some(addrs);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, host: &str) -> bool {
+        self.0.lock().unwrap().contains_key(&Self::key(host))
     }
 }
 

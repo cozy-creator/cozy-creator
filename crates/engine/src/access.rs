@@ -355,6 +355,9 @@ pub(crate) struct Fetch {
     arriving: Mutex<Vec<Arriving>>,
     /// What it wants that its run doesn't wait on (`hint`), not all here when it was wanted.
     hinted: Mutex<Vec<Arriving>>,
+    /// Object hashes whose hinted background fetch failed/settled without landing (`hint`), so
+    /// `watch()` drops their `activity::Waiting` guards instead of spinning forever.
+    hint_failed: Mutex<HashSet<String>>,
     guessed: Mutex<Guessed>,
     /// A thread lists what it hinted while any is absent.
     watching: std::sync::atomic::AtomicBool,
@@ -406,6 +409,7 @@ impl Fetch {
             replaced: Mutex::default(),
             arriving: Mutex::default(),
             hinted: Mutex::default(),
+            hint_failed: Mutex::default(),
             guessed: Mutex::default(),
             watching: Default::default(),
             required: Mutex::default(),
@@ -837,7 +841,25 @@ impl Fetch {
             return Ok(());
         }
         for (order, part) in lined.wants.into_iter().filter(|(_, part)| !part.absent.is_empty()) {
-            kept.push(self.machine.want(&part.remote, part.absent.clone(), order).map_err(failed)?);
+            let hashes: Vec<String> = part.absent.iter().map(|o| o.sha256.clone()).collect();
+            {
+                let mut failed_set = self.hint_failed.lock().unwrap();
+                for hash in &hashes {
+                    failed_set.remove(hash);
+                }
+            }
+            let weak = Arc::downgrade(self);
+            kept.push(
+                self.machine
+                    .want_observed(&part.remote, part.absent.clone(), order, move |result| {
+                        if result.is_err() {
+                            if let Some(fetch) = weak.upgrade() {
+                                fetch.hint_failed.lock().unwrap().extend(hashes);
+                            }
+                        }
+                    })
+                    .map_err(failed)?,
+            );
             if caller.is_some() {
                 self.hinted.lock().unwrap().push(part.arriving());
             }
@@ -890,7 +912,7 @@ impl Fetch {
             let mut waits: HashMap<String, crate::activity::Waiting> = HashMap::new();
             loop {
                 let Some(live) = fetch.upgrade().filter(|f| !f.ended()) else { return };
-                let mut each = live.each(&live.hinted);
+                let mut each = live.each_hinted();
                 each.retain(|each| each.absent);
                 if each.is_empty() {
                     live.watching.store(false, Ordering::Release);
@@ -927,9 +949,19 @@ impl Fetch {
         (counted(&waited), waited.into_iter().filter(|each| each.absent).collect())
     }
 
+    /// Hinted objects still absent, excluding any whose background want already failed and stopped fetching.
+    fn each_hinted(&self) -> Vec<ModelTransfer> {
+        let failed_hashes = self.hint_failed.lock().unwrap().clone();
+        self.each_with(&self.hinted, Some(&failed_hashes))
+    }
+
     /// Each of `list`'s repositories, its bytes fetched (an object still arriving counted to the byte it reached) of those it
     /// found absent. An object here stays: its checkpoint is held.
     fn each(&self, list: &Mutex<Vec<Arriving>>) -> Vec<ModelTransfer> {
+        self.each_with(list, None)
+    }
+
+    fn each_with(&self, list: &Mutex<Vec<Arriving>>, failed_hashes: Option<&HashSet<String>>) -> Vec<ModelTransfer> {
         let mut arriving = list.lock().unwrap();
         let mut each: Vec<ModelTransfer> = vec![];
         for Arriving { model, remote, fetch, here, absent, .. } in arriving.iter_mut() {
@@ -937,12 +969,17 @@ impl Fetch {
             let mut states = self.machine.fetching(remote, absent).into_iter();
             let mut missing = 0;
             absent.retain(|object| {
-                let reached = states.next().flatten().map_or(0, |state| state.reached);
+                let state = states.next().flatten();
+                let reached = state.map_or(0, |state| state.reached);
                 let held = self.store().holds(object);
-                if !held {
-                    missing += object.length - reached.min(object.length);
+                if held {
+                    return false;
                 }
-                !held
+                if state.is_none() && failed_hashes.is_some_and(|set| set.contains(&object.sha256)) {
+                    return false;
+                }
+                missing += object.length - reached.min(object.length);
+                true
             });
             let at = match each.iter().position(|seen| seen.model == *model) {
                 Some(at) => at,
@@ -1193,5 +1230,54 @@ mod tests {
             });
         }
         assert!(!started_fetch.promote_if_needed(Some(0), Duration::from_secs(120)));
+    }
+
+    #[test]
+    fn failed_hint_exits_watch_and_drops_activity_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+        let machine = Machine::new(store, None).unwrap();
+        let remote = Remote { origin: Arc::new(DummyOrigin), trust: None };
+        let missing_obj = ObjectRef::of(b"hinted-chunk-that-fails-to-locate");
+        let caller = "run-failed-hint-test";
+
+        let fetch = Fetch::new(machine, None, 202);
+        let lined = Lined {
+            wants: vec![(
+                tensorfs::fetch::SOFTWARE,
+                Lining {
+                    bytes: missing_obj.length,
+                    rank: 0,
+                    remote,
+                    model: "test/failed-hint-model".into(),
+                    release: "main".into(),
+                    component: vec![],
+                    label: "test/failed-hint-model".into(),
+                    objects: vec![missing_obj.clone()],
+                    absent: vec![missing_obj.clone()],
+                },
+            )],
+            ..Lined::default()
+        };
+
+        fetch.hint(lined, Some(caller)).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while fetch.watching.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        assert!(
+            !fetch.watching.load(Ordering::Acquire),
+            "Fetch::watch() must exit once all hinted objects have failed instead of spinning forever"
+        );
+        assert!(
+            fetch.hint_failed.lock().unwrap().contains(&missing_obj.sha256),
+            "failed hinted object hash must be recorded via want_observed"
+        );
+        assert!(
+            !crate::activity::downloading().contains_key(caller),
+            "activity::Waiting guard must be dropped once watch() exits"
+        );
     }
 }

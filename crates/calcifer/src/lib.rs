@@ -1743,7 +1743,7 @@ impl Calcifer {
     /// it never reads stalled.
     pub(crate) fn observe_downloads(&self, machine: &str, activity: &[v1::Operation]) {
         let downloads: Vec<&v1::Operation> = activity.iter().filter(|op| op.kind == "download").collect();
-        let moving = |op: &&v1::Operation| op.bytes_per_s >= 1.0;
+        let moving = |op: &&v1::Operation| download_moving(op);
         let left = |op: &&v1::Operation| op.bytes_total == 0 || op.bytes_done < op.bytes_total;
         let waiting: HashSet<&String> = downloads.iter().flat_map(|op| &op.runs).collect();
         // A run waiting on a download that moves moves with it (cl-1205): it says no bytes of its own, so its progress moves as the
@@ -3850,6 +3850,14 @@ fn megapixels(input: &serde_json::Map<String, serde_json::Value>) -> Option<f64>
     number("megapixels").or_else(|| Some(number("width")? * number("height")? / 1e6))
 }
 
+/// Minimum download throughput (64 KB/s) that counts as active progress in `observe_downloads`:
+/// sub-floor drips (e.g. 64 KiB every few minutes) must not reset `progress.at_ms` and mask stalls.
+const DOWNLOAD_MOVING_BYTES_PER_S: f64 = 64_000.0;
+
+fn download_moving(op: &v1::Operation) -> bool {
+    op.bytes_per_s >= DOWNLOAD_MOVING_BYTES_PER_S
+}
+
 /// How far a run is: its own fraction, else its stage's, else its steps', else its bytes'; within a part of a whole its scope names
 /// (`Segment 2 of 3`), that part's share of the whole. A decode's tokens are no share of their cap. Waiting on downloads, none: it
 /// says it waits, and their share is theirs, shown once (cl-1205).
@@ -3857,7 +3865,12 @@ fn done_fraction(progress: &Progress) -> Option<f64> {
     if !progress.waiting_on.is_empty() {
         return None;
     }
-    let of = |done: u64, total: u64| (total > 0).then(|| done as f64 / total as f64);
+    let of = |done: u64, total: u64| {
+        (total > 0).then(|| {
+            let frac = done as f64 / total as f64;
+            if done < total { frac.min(0.99) } else { frac }
+        })
+    };
     let steps = (!progress.tokens()).then(|| of(progress.completed, progress.total)).flatten();
     let stage = (progress.stage_fraction)
         .or(steps)
@@ -4050,4 +4063,45 @@ pub(crate) fn should_stop_at_machine(state: State) -> bool {
 fn digest_of(submit: &SubmitRun) -> String {
     let asked = SubmitRun { agreed: None, ..submit.clone() };
     format!("sha256:{}", hex::encode(Sha256::digest(serde_json::to_vec(&asked).expect("serializes"))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn done_fraction_caps_incomplete_progress_at_0_99() {
+        // 99.985% bytes downloaded (incomplete) must cap at 0.99, never reporting 1.0 (100%).
+        let near_done = Progress { bytes_done: 999_850, bytes_total: 1_000_000, ..Default::default() };
+        assert_eq!(done_fraction(&near_done), Some(0.99));
+
+        // 199/200 steps (99.5%, incomplete) must also cap at 0.99.
+        let near_steps = Progress { completed: 199, total: 200, ..Default::default() };
+        assert_eq!(done_fraction(&near_steps), Some(0.99));
+
+        // Complete bytes or steps report 1.0 honestly.
+        let complete_bytes = Progress { bytes_done: 1_000_000, bytes_total: 1_000_000, ..Default::default() };
+        assert_eq!(done_fraction(&complete_bytes), Some(1.0));
+
+        let complete_steps = Progress { completed: 200, total: 200, ..Default::default() };
+        assert_eq!(done_fraction(&complete_steps), Some(1.0));
+
+        // Mid-way progress is untouched; zero total or waiting_on returns None.
+        let halfway = Progress { bytes_done: 500, bytes_total: 1_000, ..Default::default() };
+        assert_eq!(done_fraction(&halfway), Some(0.5));
+        assert_eq!(done_fraction(&Progress::default()), None);
+        assert_eq!(done_fraction(&Progress { bytes_done: 500, bytes_total: 1_000, waiting_on: vec!["download foo".into()], ..Default::default() }), None);
+    }
+
+    #[test]
+    fn download_moving_rejects_sub_64kbps_drip() {
+        let drip = v1::Operation { kind: "download".into(), bytes_per_s: 300.0, ..Default::default() };
+        assert!(!download_moving(&drip), "64 KiB / 3.6 min drip must not reset stall timer");
+
+        let just_below = v1::Operation { kind: "download".into(), bytes_per_s: 63_999.9, ..Default::default() };
+        assert!(!download_moving(&just_below));
+
+        let at_floor = v1::Operation { kind: "download".into(), bytes_per_s: 64_000.0, ..Default::default() };
+        assert!(download_moving(&at_floor));
+    }
 }
