@@ -903,7 +903,11 @@ model_kind?: ModelKind | null,
 /**
  * Its labels, sorted; `nsfw` among them marks one that makes sexual or nude images.
  */
-tags?: Array<string>, };
+tags?: Array<string>,
+/**
+ * Optional structured expert knowledge (capabilities, styles, prompting guidance, recommended defaults).
+ */
+expert?: ModelExpert | null, };
 
 /**
  * One package a search found, with its newest release.
@@ -1866,6 +1870,10 @@ triggers?: Array<string>, strength: number | null,
  */
 tags?: Array<string>,
 /**
+ * Optional structured expert knowledge (capabilities, styles, prompting guidance, recommended defaults).
+ */
+expert?: ModelExpert | null,
+/**
  * Newest first.
  */
 releases: Array<ModelRelease>,
@@ -1879,12 +1887,27 @@ checkpoints: Array<ModelCheckpoint>, };
  * clears the label (its weights' family shows then), no triggers clears them, a null strength clears it. `add_tags`
  * are added and `remove_tags` removed.
  */
-export type ModelEdit = { hub?: string | null, family?: string | null, triggers?: Array<string> | null, strength?: number | null | null, add_tags?: Array<string>, remove_tags?: Array<string>, };
+export type ModelEdit = { hub?: string | null, family?: string | null, triggers?: Array<string> | null, strength?: number | null | null, add_tags?: Array<string>, remove_tags?: Array<string>, expert?: ModelExpert | null | null, };
 
 /**
  * What `PATCH /v1/models/{org}/{name}` leaves: the model as `GET` reads it, and what the Hub clamped.
  */
 export type ModelEdited = { model: ModelDetail, warnings?: Array<string>, };
+
+/**
+ * Optional structured expert knowledge for a model repository (capabilities, styles, prompting guidance, and recommended inference defaults).
+ */
+export type ModelExpert = { summary?: string | null, capabilities?: Array<string>, styles?: Array<string>, prompting?: ModelExpertPrompting | null, recommended?: ModelExpertRecommended | null, };
+
+/**
+ * Prompting conventions and guidance for a model.
+ */
+export type ModelExpertPrompting = { dialect?: string | null, rules?: string | null, supports_negative_prompt?: boolean | null, default_negative_prompt?: string | null, avoid?: Array<string>, };
+
+/**
+ * Suggested inference defaults for a model.
+ */
+export type ModelExpertRecommended = { cfg?: number | null, steps?: number | null, megapixels?: number | null, aspect_ratios?: Array<string>, };
 
 /**
  * Whether a named model supplies base weights or an adaptation to another model.

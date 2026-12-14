@@ -7,12 +7,17 @@ use std::{
 };
 
 use api::{
+    builtins,
     calcifer::{
+        hub::{ModelDetail, ModelExpert, ModelExpertPrompting},
         node::{self, Applied, Apply as ApplyAsk, Nodes},
         project::{Asset, AssetDeleted, State},
-        tool::{Tool, Tools},
+        tool::{
+            self, CatalogTool, CatalogToolField, CatalogToolSlot, Tool, ToolCatalog, Tools,
+        },
     },
     error::{Error, Kind},
+    model_ref::ModelRef,
 };
 use serde_json::{Map, Value, json};
 
@@ -30,6 +35,8 @@ const GET: &str = "Examples
 
 const EXPLAIN: &str = "Examples
   cozy explain --guide video-editing    offline editing workflow for people and agents
+  cozy explain --catalog                unified expert catalog of tools, checkpoints, and LoRAs
+  cozy explain --catalog --kind image   image tools, fine-tunes, and LoRAs with expert guidance
   cozy explain                          what a file holds, and the tools a node can be
   cozy explain video                    a video node, and the tools that make one
   cozy explain minimax-h3/generate      a tool's block: each field, model slot and loras
@@ -56,8 +63,14 @@ pub(crate) struct Get {
 #[command(after_help = EXPLAIN)]
 pub(crate) struct Explain {
     /// Print the bundled Markdown guide without starting Calcifer or contacting a Hub.
-    #[arg(long, value_name = "GUIDE", value_parser = ["video-editing"], conflicts_with_all = ["path", "schema"])]
+    #[arg(long, value_name = "GUIDE", value_parser = ["video-editing"], conflicts_with_all = ["path", "schema", "catalog", "kind"])]
     pub(crate) guide: Option<String>,
+    /// Print the unified expert catalog of tools, checkpoints, and LoRAs.
+    #[arg(long, conflicts_with_all = ["path", "schema"])]
+    pub(crate) catalog: bool,
+    /// Filter `--catalog` to one media kind (`image`, `video`, or `audio`).
+    #[arg(long, value_name = "KIND", value_parser = ["image", "video", "audio"], requires = "catalog")]
+    pub(crate) kind: Option<String>,
     /// `image`, `video`, `audio`, `text`, `edit`; a tool's id; or a field of one, `TOOL.FIELD[.MEMBER]`.
     #[arg(value_name = "KIND|TOOL[.FIELD]")]
     path: Option<String>,
@@ -212,6 +225,9 @@ fn latest(asset: &Asset) -> Option<String> {
 pub(crate) const EDITING_GUIDE: &str = include_str!("../../skills/cozy/SKILL.md");
 
 pub(crate) async fn explain(ctx: &Context, args: Explain) -> Result<ExitCode, Error> {
+    if args.catalog {
+        return explain_catalog(ctx, args.kind.as_deref()).await;
+    }
     let calcifer = ctx.calcifer().await?;
     let project = crate::project::address(ctx).await.ok().map(|address| address.id);
     let tools = listed(&calcifer, project.as_deref(), None).await?;
@@ -272,17 +288,459 @@ pub(crate) async fn explain(ctx: &Context, args: Explain) -> Result<ExitCode, Er
         output::json(&schema);
         return Ok(ExitCode::SUCCESS);
     }
+    let expert = if fields.is_empty() {
+        fetch_tool_expert(&calcifer, ctx.hub().as_str(), &tool).await
+    } else {
+        None
+    };
     if ctx.json {
-        let doc = explain_tool_json(&tool, &fields)
+        let doc = explain_tool_json_with_expert(&tool, &fields, expert.as_ref())
             .map_err(|said| Error::new(Kind::NotFound, "explain_unknown", said).next(format!("cozy explain {}", tool.id)))?;
         output::json(&doc);
         return Ok(ExitCode::SUCCESS);
     }
     match node::explain_tool(&tool, &fields) {
-        Ok(lines) => print(&lines),
+        Ok(mut lines) => {
+            if let Some(exp) = expert.as_ref() {
+                lines.extend(render_expert_lines(exp));
+            }
+            print(&lines);
+        }
         Err(said) => return Err(Error::new(Kind::NotFound, "explain_unknown", said).next(format!("cozy explain {}", tool.id))),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+async fn explain_catalog(ctx: &Context, kind: Option<&str>) -> Result<ExitCode, Error> {
+    let catalog = match fetch_live_catalog(ctx, kind).await {
+        Some(live) => live,
+        None => offline_tool_catalog(kind),
+    };
+    if ctx.json {
+        output::json(&catalog);
+        return Ok(ExitCode::SUCCESS);
+    }
+    anstream::print!("{}", render_catalog_markdown(&catalog, kind));
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn fetch_live_catalog(ctx: &Context, kind: Option<&str>) -> Option<ToolCatalog> {
+    let calcifer = ctx.calcifer().await.ok()?;
+    let project = crate::project::address(ctx).await.ok().map(|address| address.id);
+    let mut query: Vec<(&str, String)> = vec![("hub", ctx.hub().to_string())];
+    if let Some(project) = project {
+        query.push(("project", project));
+    }
+    if let Some(kind) = kind {
+        query.push(("kind", kind.to_owned()));
+    }
+    calcifer
+        .get_query(&path(&["v1", "tools", "catalog"]), &query)
+        .await
+        .ok()
+}
+
+async fn fetch_tool_expert(calcifer: &Client, hub: &str, tool: &Tool) -> Option<ModelExpert> {
+    let default_ref = tool
+        .model
+        .as_ref()
+        .and_then(|m| m.default.as_deref())
+        .or_else(|| tool.models.iter().find_map(|m| m.default.as_deref()))?;
+    let (raw, _) = api::model_ref::components(default_ref.trim());
+    let model = match ModelRef::parse(raw).ok()? {
+        ModelRef::Hub { model, .. } | ModelRef::Checkpoint { model, .. } => model,
+        ModelRef::Local(_) | ModelRef::Provider(_) => return None,
+    };
+    let route = path(&["v1", "models", &model.org, &model.name]);
+    let query = [("hub", hub)];
+    let req = calcifer.get_query::<_, ModelDetail>(&route, &query);
+    match tokio::time::timeout(std::time::Duration::from_secs(2), req).await {
+        Ok(Ok(detail)) => detail.expert,
+        _ => None,
+    }
+}
+
+fn offline_builtin_expert(tool_id: &str) -> Option<ModelExpert> {
+    let pkg = node::plain(tool_id).split('/').next().unwrap_or(tool_id);
+    let (summary, caps, dialect, rules, neg) = match pkg {
+        "minimax-h3" => (
+            "Cinematic video + synchronized audio generation and editing",
+            vec!["t2v", "i2v", "ref2v", "edit"],
+            "six_section",
+            "Use vivid cinema prose with concrete camera motion (type, amplitude, speed) and synchronized audio cues; use the 6-section Ref2VA template when <asset> references are present.",
+            false,
+        ),
+        "qwen-image-2" => (
+            "Subject-consistent image generation and targeted in-place editing",
+            vec!["t2i", "i2i", "edit", "text_render"],
+            "natural",
+            "Use <name> for subject reference in a brand-new scene or <edit:name> for in-place edits explicitly naming what changes and what stays preserved.",
+            false,
+        ),
+        "sdxl" => (
+            "SDXL ecosystem base and community fine-tune checkpoints (CFG + LoRAs)",
+            vec!["t2i", "i2i"],
+            "natural",
+            "Keep prompts crisp for CLIP token limits; community Pony/Illustrious/NoobAI checkpoints use Danbooru tag dialect and explicit negative prompts.",
+            true,
+        ),
+        "ideogram-4-6" => (
+            "Graphic design, poster typography, illustration, and photography",
+            vec!["t2i", "edit", "text_render"],
+            "natural",
+            "Specify layout hierarchy, typography style, and keep every quoted text literal (\"...\") verbatim.",
+            false,
+        ),
+        "flux-2" | "flux.3-klein" => (
+            "Modern flow-matching photorealistic and artistic image generation",
+            vec!["t2i", "i2i"],
+            "natural",
+            "Write crisp natural-language visual prose covering subject, materials, composition, lighting, and style; avoid empty buzzwords.",
+            false,
+        ),
+        "moss-image" => (
+            "Detailed descriptive image generation and editing",
+            vec!["t2i", "edit"],
+            "natural",
+            "Explicitly name every subject and object; avoid subjectless edit verbs.",
+            true,
+        ),
+        "fibo-2" => (
+            "Structured visual specification image model",
+            vec!["t2i"],
+            "structured",
+            "Describe subject, materials, spatial framing, environment, lighting, lens, color palette, and style medium concisely.",
+            false,
+        ),
+        _ => return None,
+    };
+    Some(ModelExpert {
+        summary: Some(summary.to_owned()),
+        capabilities: caps.into_iter().map(str::to_owned).collect(),
+        styles: vec![],
+        prompting: Some(ModelExpertPrompting {
+            dialect: Some(dialect.to_owned()),
+            rules: Some(rules.to_owned()),
+            supports_negative_prompt: Some(neg),
+            default_negative_prompt: None,
+            avoid: vec![],
+        }),
+        recommended: None,
+    })
+}
+
+fn offline_tool_catalog(kind: Option<&str>) -> ToolCatalog {
+    let tools = std::iter::once(tool::edit())
+        .chain(builtins::tools())
+        .filter(|t| {
+            kind.is_none_or(|wanted| {
+                node::kind_of(&t.makes, Some(&t.id)).eq_ignore_ascii_case(wanted)
+            })
+        })
+        .map(|t| {
+            let default_model = t
+                .model
+                .as_ref()
+                .and_then(|m| m.default.clone())
+                .or_else(|| t.models.iter().find_map(|m| m.default.clone()));
+            let family = t
+                .model
+                .as_ref()
+                .and_then(|m| m.family.clone())
+                .or_else(|| t.models.iter().find_map(|m| m.family.clone()));
+            let slots = if !t.models.is_empty() {
+                t.models
+                    .iter()
+                    .map(|m| CatalogToolSlot {
+                        slot: m.slot.clone(),
+                        default: m.default.clone(),
+                        family: m.family.clone(),
+                    })
+                    .collect()
+            } else {
+                t.model
+                    .iter()
+                    .map(|m| CatalogToolSlot {
+                        slot: m.slot.clone(),
+                        default: m.default.clone(),
+                        family: m.family.clone(),
+                    })
+                    .collect()
+            };
+            let fields = t
+                .fields
+                .iter()
+                .filter(|f| !f.hidden)
+                .map(|f| CatalogToolField {
+                    field: f.field.clone(),
+                    ty: f.ty,
+                    required: f.required,
+                    default: f.default.clone(),
+                    accept: f.accept.clone(),
+                })
+                .collect();
+            let expert = offline_builtin_expert(&t.id);
+            CatalogTool {
+                id: t.id.clone(),
+                package: t.package.clone(),
+                function: t.function.clone(),
+                label: t.label.clone(),
+                package_title: t.package_title.clone(),
+                makes: node::kind_of(&t.makes, Some(&t.id)).to_owned(),
+                description: t.description.clone(),
+                supports_negative_prompt: t.fields.iter().any(|f| f.field == "negative_prompt"),
+                default_model,
+                family,
+                slots,
+                fields,
+                expert,
+            }
+        })
+        .collect();
+    ToolCatalog {
+        tools,
+        checkpoints: vec![],
+        loras: vec![],
+    }
+}
+
+fn render_expert_lines(expert: &ModelExpert) -> Vec<String> {
+    let mut lines = vec![String::new(), "expert:".to_owned()];
+    if let Some(summary) = expert.summary.as_deref().filter(|s| !s.is_empty()) {
+        lines.push(format!("  summary: {summary}"));
+    }
+    if !expert.capabilities.is_empty() {
+        lines.push(format!("  capabilities: {}", expert.capabilities.join(", ")));
+    }
+    if !expert.styles.is_empty() {
+        lines.push(format!("  styles: {}", expert.styles.join(", ")));
+    }
+    if let Some(p) = &expert.prompting {
+        if let Some(dialect) = p.dialect.as_deref().filter(|s| !s.is_empty()) {
+            lines.push(format!("  prompting.dialect: {dialect}"));
+        }
+        if let Some(rules) = p.rules.as_deref().filter(|s| !s.is_empty()) {
+            lines.push(format!("  prompting.rules: {rules}"));
+        }
+        if let Some(supports_neg) = p.supports_negative_prompt {
+            lines.push(format!(
+                "  prompting.supports_negative_prompt: {supports_neg}"
+            ));
+        }
+        if let Some(neg) = p
+            .default_negative_prompt
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            lines.push(format!("  prompting.default_negative_prompt: {neg}"));
+        }
+        if !p.avoid.is_empty() {
+            lines.push(format!("  prompting.avoid: {}", p.avoid.join(", ")));
+        }
+    }
+    if let Some(r) = &expert.recommended {
+        let mut parts = Vec::new();
+        if let Some(cfg) = r.cfg {
+            parts.push(format!("cfg={cfg}"));
+        }
+        if let Some(steps) = r.steps {
+            parts.push(format!("steps={steps}"));
+        }
+        if let Some(mp) = r.megapixels {
+            parts.push(format!("megapixels={mp}"));
+        }
+        if !r.aspect_ratios.is_empty() {
+            parts.push(format!("aspect_ratios={}", r.aspect_ratios.join("/")));
+        }
+        if !parts.is_empty() {
+            lines.push(format!("  recommended: {}", parts.join(", ")));
+        }
+    }
+    lines
+}
+
+fn md_cell(text: &str) -> String {
+    text.replace('|', "\\|").replace('\n', " ")
+}
+
+fn render_catalog_markdown(catalog: &ToolCatalog, kind: Option<&str>) -> String {
+    let mut out = String::new();
+    match kind {
+        Some(k) => out.push_str(&format!("# Expert Catalog ({k})\n\n")),
+        None => out.push_str("# Expert Catalog\n\n"),
+    }
+
+    out.push_str("## Tools\n\n");
+    if catalog.tools.is_empty() {
+        out.push_str("_No matching tools._\n");
+    } else {
+        out.push_str("| Tool | Makes | Neg | Default Model | Summary / Capabilities |\n");
+        out.push_str("| --- | --- | --- | --- | --- |\n");
+        for t in &catalog.tools {
+            let neg = if t.supports_negative_prompt { "yes" } else { "no" };
+            let default_model = t.default_model.as_deref().unwrap_or("—");
+            let mut summary = t
+                .expert
+                .as_ref()
+                .and_then(|e| e.summary.as_deref())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(t.description.as_str())
+                .to_owned();
+            if let Some(exp) = &t.expert
+                && !exp.capabilities.is_empty()
+            {
+                if !summary.is_empty() {
+                    summary.push(' ');
+                }
+                summary.push_str(&format!("[{}]", exp.capabilities.join(", ")));
+            }
+            out.push_str(&format!(
+                "| `{}` | {} | {} | {} | {} |\n",
+                md_cell(&t.id),
+                md_cell(&t.makes),
+                neg,
+                md_cell(default_model),
+                md_cell(&summary),
+            ));
+        }
+        let with_guidance: Vec<&CatalogTool> = catalog
+            .tools
+            .iter()
+            .filter(|t| {
+                t.expert
+                    .as_ref()
+                    .is_some_and(|e| e.prompting.is_some() || e.recommended.is_some())
+            })
+            .collect();
+        if !with_guidance.is_empty() {
+            out.push_str("\n### Tool Prompting & Defaults\n\n");
+            for t in with_guidance {
+                let Some(exp) = &t.expert else { continue };
+                out.push_str(&format!("- **`{}`**", t.id));
+                if let Some(p) = &exp.prompting {
+                    if let Some(dialect) = p.dialect.as_deref().filter(|s| !s.is_empty()) {
+                        out.push_str(&format!(" (dialect: `{dialect}`)"));
+                    }
+                    if let Some(rules) = p.rules.as_deref().filter(|s| !s.is_empty()) {
+                        out.push_str(&format!(": {rules}"));
+                    }
+                    if let Some(neg) = p
+                        .default_negative_prompt
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                    {
+                        out.push_str(&format!(" Default negative: `{neg}`."));
+                    }
+                    if !p.avoid.is_empty() {
+                        out.push_str(&format!(" Avoid: {}.", p.avoid.join(", ")));
+                    }
+                }
+                if let Some(r) = &exp.recommended {
+                    let mut rec = Vec::new();
+                    if let Some(cfg) = r.cfg {
+                        rec.push(format!("cfg={cfg}"));
+                    }
+                    if let Some(steps) = r.steps {
+                        rec.push(format!("steps={steps}"));
+                    }
+                    if let Some(mp) = r.megapixels {
+                        rec.push(format!("megapixels={mp}"));
+                    }
+                    if !r.aspect_ratios.is_empty() {
+                        rec.push(format!("ratios={}", r.aspect_ratios.join("/")));
+                    }
+                    if !rec.is_empty() {
+                        out.push_str(&format!(" Recommended: {}.", rec.join(", ")));
+                    }
+                }
+                out.push('\n');
+            }
+        }
+    }
+
+    if !catalog.checkpoints.is_empty() {
+        out.push_str("\n## Checkpoints\n\n");
+        out.push_str("| Model | Family | Styles / Tags | Summary & Dialect |\n");
+        out.push_str("| --- | --- | --- | --- |\n");
+        for cp in &catalog.checkpoints {
+            let family = cp.family.as_deref().unwrap_or("—");
+            let styles_or_tags = match cp.expert.as_ref().filter(|e| !e.styles.is_empty()) {
+                Some(exp) => exp.styles.join(", "),
+                None if !cp.tags.is_empty() => cp.tags.join(", "),
+                None => "—".to_owned(),
+            };
+            let mut detail = cp
+                .expert
+                .as_ref()
+                .and_then(|e| e.summary.as_deref())
+                .unwrap_or("—")
+                .to_owned();
+            if let Some(dialect) = cp
+                .expert
+                .as_ref()
+                .and_then(|e| e.prompting.as_ref())
+                .and_then(|p| p.dialect.as_deref())
+                .filter(|d| !d.is_empty())
+            {
+                detail.push_str(&format!(" (dialect: `{dialect}`)"));
+            }
+            out.push_str(&format!(
+                "| `{}` | {} | {} | {} |\n",
+                md_cell(&cp.model),
+                md_cell(family),
+                md_cell(&styles_or_tags),
+                md_cell(&detail),
+            ));
+        }
+    }
+
+    if !catalog.loras.is_empty() {
+        out.push_str("\n## LoRAs\n\n");
+        out.push_str("| LoRA | Family | Triggers | Strength | Summary |\n");
+        out.push_str("| --- | --- | --- | --- | --- |\n");
+        for lora in &catalog.loras {
+            let family = lora.family.as_deref().unwrap_or("—");
+            let triggers = if lora.triggers.is_empty() {
+                "—".to_owned()
+            } else {
+                lora.triggers.join(", ")
+            };
+            let strength = lora
+                .strength
+                .map(|s| format!("{s}"))
+                .unwrap_or_else(|| "1".to_owned());
+            let summary = lora
+                .expert
+                .as_ref()
+                .and_then(|e| e.summary.as_deref())
+                .unwrap_or("—");
+            out.push_str(&format!(
+                "| `{}` | {} | {} | {} | {} |\n",
+                md_cell(&lora.model),
+                md_cell(family),
+                md_cell(&triggers),
+                md_cell(&strength),
+                md_cell(summary),
+            ));
+        }
+    }
+
+    out
+}
+
+fn explain_tool_json_with_expert(
+    tool: &Tool,
+    path: &[&str],
+    expert: Option<&ModelExpert>,
+) -> Result<Value, String> {
+    let mut doc = explain_tool_json(tool, path)?;
+    if path.is_empty()
+        && let Some(exp) = expert
+        && let Some(obj) = doc.as_object_mut()
+    {
+        obj.insert("expert".to_owned(), json!(exp));
+    }
+    Ok(doc)
 }
 
 fn explain_file_json(tools: &[Tool]) -> Value {
@@ -859,5 +1317,107 @@ mod tests {
         assert_eq!(sniff_media_kind(b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00isomiso2"), Some("audio"));
         assert_eq!(sniff_media_kind(b"fLaC\x00\x00\x00\x22"), Some("audio"));
         assert_eq!(sniff_media_kind(b"plain text file"), None);
+    }
+
+    #[test]
+    fn explain_catalog_flags_parse_and_enforce_conflicts() {
+        use clap::Parser as _;
+
+        #[derive(clap::Parser, Debug)]
+        struct ExplainCmd {
+            #[command(flatten)]
+            args: Explain,
+        }
+
+        let plain = ExplainCmd::try_parse_from(["explain", "--catalog"]).unwrap();
+        assert!(plain.args.catalog);
+        assert_eq!(plain.args.kind, None);
+
+        let image = ExplainCmd::try_parse_from(["explain", "--catalog", "--kind", "image"]).unwrap();
+        assert!(image.args.catalog);
+        assert_eq!(image.args.kind.as_deref(), Some("image"));
+
+        // --kind requires --catalog.
+        assert!(ExplainCmd::try_parse_from(["explain", "--kind", "image"]).is_err());
+        // Invalid kind is rejected by clap.
+        assert!(ExplainCmd::try_parse_from(["explain", "--catalog", "--kind", "3d"]).is_err());
+        // --catalog conflicts with positional path, --schema, and --guide.
+        assert!(ExplainCmd::try_parse_from(["explain", "--catalog", "sdxl/image"]).is_err());
+        assert!(ExplainCmd::try_parse_from(["explain", "--catalog", "--schema"]).is_err());
+        assert!(
+            ExplainCmd::try_parse_from(["explain", "--catalog", "--guide", "video-editing"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn offline_catalog_and_markdown_rendering_include_tools_checkpoints_and_loras() {
+        let mut catalog = offline_tool_catalog(Some("image"));
+        assert!(!catalog.tools.is_empty());
+        assert!(catalog.tools.iter().all(|t| t.makes == "image"));
+        assert!(catalog.tools.iter().any(|t| t.id == "sdxl/image"));
+
+        catalog.checkpoints.push(tool::CatalogCheckpoint {
+            model: "crody/nova-anime-xl".into(),
+            family: Some("sdxl".into()),
+            tags: vec!["anime".into()],
+            expert: Some(ModelExpert {
+                summary: Some("Cel-shaded anime fine-tune".into()),
+                styles: vec!["anime".into()],
+                prompting: Some(ModelExpertPrompting {
+                    dialect: Some("illustrious".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        });
+        catalog.loras.push(tool::CatalogLora {
+            model: "studio/ink-lora".into(),
+            family: Some("sdxl".into()),
+            tags: vec!["ink".into()],
+            triggers: vec!["ink_lines".into()],
+            strength: Some(0.8),
+            expert: Some(ModelExpert {
+                summary: Some("Clean ink lineart".into()),
+                ..Default::default()
+            }),
+        });
+
+        let md = render_catalog_markdown(&catalog, Some("image"));
+        assert!(md.contains("# Expert Catalog (image)"));
+        assert!(md.contains("## Tools"));
+        assert!(md.contains("## Checkpoints"));
+        assert!(md.contains("crody/nova-anime-xl"));
+        assert!(md.contains("illustrious"));
+        assert!(md.contains("## LoRAs"));
+        assert!(md.contains("studio/ink-lora"));
+        assert!(md.contains("ink_lines"));
+
+        // explain_tool_json_with_expert enriches tool JSON and render_expert_lines formats text.
+        let edit = tool::edit();
+        let exp = ModelExpert {
+            summary: Some("Fast composition".into()),
+            capabilities: vec!["edit".into()],
+            styles: vec!["cinematic".into()],
+            prompting: Some(ModelExpertPrompting {
+                dialect: Some("natural".into()),
+                rules: Some("Describe cuts clearly.".into()),
+                supports_negative_prompt: Some(false),
+                default_negative_prompt: None,
+                avoid: vec!["buzzwords".into()],
+            }),
+            recommended: Some(api::calcifer::hub::ModelExpertRecommended {
+                cfg: Some(5.0),
+                steps: Some(25),
+                megapixels: Some(1.0),
+                aspect_ratios: vec!["16:9".into()],
+            }),
+        };
+        let enriched = explain_tool_json_with_expert(&edit, &[], Some(&exp)).unwrap();
+        assert_eq!(enriched["expert"]["summary"], "Fast composition");
+        let lines = render_expert_lines(&exp);
+        assert!(lines.iter().any(|l| l.contains("summary: Fast composition")));
+        assert!(lines.iter().any(|l| l.contains("prompting.dialect: natural")));
+        assert!(lines.iter().any(|l| l.contains("recommended: cfg=5, steps=25")));
     }
 }

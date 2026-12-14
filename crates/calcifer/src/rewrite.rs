@@ -39,7 +39,7 @@ pub(crate) struct RewriteMention {
 }
 
 /// Input to the declarative prompt rewriter.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub(crate) struct RewriteRequest {
     /// Tool target (e.g. `"minimax-h3/generate"`, `"qwen-image-2/image"`, `"sdxl/image"`).
     pub(crate) tool: String,
@@ -49,6 +49,9 @@ pub(crate) struct RewriteRequest {
     /// Optional model / checkpoint discovery tags (e.g. `["dialect-pony"]`).
     #[serde(default)]
     pub(crate) model_tags: Vec<String>,
+    /// Optional TensorHub structured expert metadata for the active checkpoint/model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expert: Option<::api::hub::ModelExpert>,
     /// Target prompt field (e.g. `"instructions"`, `"summary"`, `"beats.0.description"`).
     #[serde(default)]
     pub(crate) field: String,
@@ -646,11 +649,64 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         graph::mention(inner).is_none_or(|m| m.role.is_reference() || m.is_edit())
     });
 
-    let profile = profile_for(&req.tool, req.model.as_deref(), &req.model_tags, has_edit);
+    let expert_prompting = req.expert.as_ref().and_then(|e| e.prompting.as_ref());
+    let expert_dialect = expert_prompting
+        .and_then(|p| p.dialect.as_deref())
+        .map(str::trim)
+        .filter(|d| !d.is_empty());
+    let effective_tags: Vec<String> = match expert_dialect {
+        Some(dialect) => {
+            let mut tags = Vec::with_capacity(req.model_tags.len() + 1);
+            let tag = if dialect.to_ascii_lowercase().starts_with("dialect-") {
+                dialect.to_owned()
+            } else {
+                format!("dialect-{dialect}")
+            };
+            tags.push(tag);
+            tags.extend(req.model_tags.iter().cloned());
+            tags
+        }
+        None => req.model_tags.clone(),
+    };
+
+    let profile = profile_for(&req.tool, req.model.as_deref(), &effective_tags, has_edit);
     let (pkg, _) = parse_tool_parts(&req.tool);
 
     let mut system = String::new();
-    system.push_str(profile.rules);
+    let expert_rules = expert_prompting
+        .and_then(|p| p.rules.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(rules) = expert_rules {
+        system.push_str("MODEL EXPERT PROMPTING RULES (from TensorHub):\n");
+        if let Some(dialect) = expert_dialect {
+            system.push_str(&format!("Dialect: {dialect}\n"));
+        }
+        system.push_str(rules);
+        system.push_str("\n\nFALLBACK TOOL PROFILE:\n");
+        system.push_str(profile.rules);
+    } else {
+        system.push_str(profile.rules);
+        if let Some(dialect) = expert_dialect {
+            system.push_str(&format!("\n\nPROMPTING DIALECT: {dialect}"));
+        }
+    }
+    if let Some(avoid) = expert_prompting
+        .map(|p| {
+            p.avoid
+                .iter()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|items| !items.is_empty())
+    {
+        system.push_str("\n\nAVOID (anti-patterns for this model):\n");
+        for item in avoid {
+            system.push_str(&format!("- {item}\n"));
+        }
+    }
 
     // MiniMax-H3 Ref2VA 6-section vs T2VA template (owner decision 2026-12-13).
     // Never append the pure T2VA template when in video-editing mode (`minimax-h3/edit` / `retake`).
@@ -768,10 +824,20 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         system.push_str(
             "- Move any exclusions in the draft (\"no X\", \"without Y\", \"avoid Z\") out of `POSITIVE:` and into `NEGATIVE:`.\n",
         );
-        system.push_str(&format!(
-            "- NEGATIVE guidance: {}\n",
-            negative_prompt_guidance(profile.id)
-        ));
+        let default_neg = expert_prompting
+            .and_then(|p| p.default_negative_prompt.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(neg) = default_neg {
+            system.push_str(&format!(
+                "- NEGATIVE guidance: start from this model's recommended negative prompt (`{neg}`) and add any user-requested exclusions from the draft.\n"
+            ));
+        } else {
+            system.push_str(&format!(
+                "- NEGATIVE guidance: {}\n",
+                negative_prompt_guidance(profile.id)
+            ));
+        }
         system.push_str(
             "- Output ONLY the `POSITIVE:` and `NEGATIVE:` sections with no preamble, no markdown bold (`**`), no headings (`###`), no surrounding quotes, and no markdown code fences.",
         );
@@ -1755,6 +1821,7 @@ mod tests {
             tool: "minimax-h3/generate".into(),
             model: None,
             model_tags: vec![],
+            expert: None,
             field: "summary".into(),
             prompt: "<hero> leaps across <coast> during a storm".into(),
             mentions: vec![
@@ -1871,6 +1938,7 @@ mod tests {
             tool: "qwen-image-2/image".into(),
             model: None,
             model_tags: vec![],
+            expert: None,
             field: "instructions".into(),
             prompt: "Change <edit:hero>'s jacket to crimson while holding <sword>".into(),
             mentions: vec![
@@ -2011,6 +2079,7 @@ mod tests {
             tool: "sdxl/image".into(),
             model: Some("purplesmartai/pony-diffusion-v6-xl".into()),
             model_tags: vec!["dialect-pony".into()],
+            expert: None,
             field: "instructions".into(),
             prompt: "<hero> in a neon alley, no rain, avoid blurry background".into(),
             mentions: vec![],
@@ -2170,5 +2239,62 @@ mod tests {
             assert_eq!(got_pos_c, want_pos, "char-by-char pos mismatch for {raw:?}");
             assert_eq!(got_neg_c, want_neg, "char-by-char neg mismatch for {raw:?}");
         }
+    }
+
+    #[test]
+    fn build_messages_prefers_tensorhub_expert_prompting_and_falls_back_cleanly() {
+        let base_req = RewriteRequest {
+            tool: "sdxl/image".into(),
+            model: Some("studio/custom-xl".into()),
+            model_tags: vec![],
+            expert: None,
+            field: "instructions".into(),
+            prompt: "A crimson lantern in misty bamboo, no blur".into(),
+            mentions: vec![],
+            mode: RewriteMode::Auto,
+            aspect_ratio: Some("3:4".into()),
+            supports_negative: true,
+        };
+
+        // Without TensorHub expert metadata, uses bundled SDXL fallback profile cleanly.
+        let (sys_fallback, _, prof_fallback) = build_messages(&base_req);
+        assert_eq!(prof_fallback.id, "sdxl");
+        assert!(!sys_fallback.contains("MODEL EXPERT PROMPTING RULES"));
+        assert!(sys_fallback.contains("blurry, low quality, deformed"));
+
+        // With TensorHub expert metadata, prefers expert rules, dialect, default negative, and avoid list.
+        let expert_req = RewriteRequest {
+            expert: Some(::api::hub::ModelExpert {
+                summary: Some("Ink-wash Illustrious fine-tune".into()),
+                capabilities: vec!["t2i".into()],
+                styles: vec!["anime".into()],
+                prompting: Some(::api::hub::ModelExpertPrompting {
+                    dialect: Some("illustrious".into()),
+                    rules: Some(
+                        "Start with sumi-e ink tags and explicit brushstroke lighting cues.".into(),
+                    ),
+                    supports_negative_prompt: Some(true),
+                    default_negative_prompt: Some("3d render, plastic skin, watermark".into()),
+                    avoid: vec!["8k buzzwords".into(), "long prose paragraphs".into()],
+                }),
+                recommended: None,
+            }),
+            ..base_req
+        };
+        let (sys_expert, _, prof_expert) = build_messages(&expert_req);
+        assert_eq!(prof_expert.id, "dialect-illustrious");
+        let expert_idx = sys_expert
+            .find("MODEL EXPERT PROMPTING RULES (from TensorHub):")
+            .expect("expert header present");
+        let fallback_idx = sys_expert
+            .find("FALLBACK TOOL PROFILE:")
+            .expect("fallback header present");
+        assert!(expert_idx < fallback_idx);
+        assert!(sys_expert.contains("Dialect: illustrious"));
+        assert!(sys_expert.contains("Start with sumi-e ink tags"));
+        assert!(sys_expert.contains("AVOID (anti-patterns for this model):"));
+        assert!(sys_expert.contains("- 8k buzzwords"));
+        assert!(sys_expert.contains("- long prose paragraphs"));
+        assert!(sys_expert.contains("3d render, plastic skin, watermark"));
     }
 }

@@ -262,6 +262,65 @@ pub struct FoundModel {
     /// Its labels, sorted; `nsfw` among them marks one that makes sexual or nude images.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// Optional structured expert knowledge (capabilities, styles, prompting guidance, recommended defaults).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert: Option<ModelExpert>,
+}
+
+/// A `null` list or map is an empty one: Go writes a nil slice as `null`.
+fn null_is_empty<'de, D: serde::Deserializer<'de>, T: Default + Deserialize<'de>>(
+    d: D,
+) -> Result<T, D::Error> {
+    Option::<T>::deserialize(d).map(Option::unwrap_or_default)
+}
+
+/// Optional structured expert knowledge for a model repository (capabilities, styles, prompting guidance, and recommended inference defaults).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(default)]
+pub struct ModelExpert {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, deserialize_with = "null_is_empty", skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(default, deserialize_with = "null_is_empty", skip_serializing_if = "Vec::is_empty")]
+    pub styles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompting: Option<ModelExpertPrompting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended: Option<ModelExpertRecommended>,
+}
+
+/// Prompting conventions and guidance for a model.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(default)]
+pub struct ModelExpertPrompting {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialect: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_negative_prompt: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_negative_prompt: Option<String>,
+    #[serde(default, deserialize_with = "null_is_empty", skip_serializing_if = "Vec::is_empty")]
+    pub avoid: Vec<String>,
+}
+
+/// Suggested inference defaults for a model.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(default)]
+pub struct ModelExpertRecommended {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cfg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub megapixels: Option<f64>,
+    #[serde(default, deserialize_with = "null_is_empty", skip_serializing_if = "Vec::is_empty")]
+    pub aspect_ratios: Vec<String>,
 }
 
 /// Where a model's family comes from.
@@ -335,6 +394,9 @@ pub struct ModelDetail {
     /// Its labels, sorted: filled once from its source, then its owner's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// Optional structured expert knowledge (capabilities, styles, prompting guidance, recommended defaults).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert: Option<ModelExpert>,
     /// Newest first.
     pub releases: Vec<ModelRelease>,
     /// Newest first; empty to anyone but the model's members.
@@ -508,6 +570,8 @@ pub struct ModelEdit {
     pub add_tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remove_tags: Vec<String>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub expert: Option<Option<ModelExpert>>,
 }
 
 impl ModelEdit {

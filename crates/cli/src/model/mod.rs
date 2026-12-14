@@ -125,6 +125,9 @@ pub(crate) struct Ls {
     /// List cached models on local, a named machine, or all machines.
     #[arg(long, value_name = "MACHINE")]
     on: Option<String>,
+    /// Include TensorHub expert metadata (summary, capabilities, styles, prompting, recommended defaults).
+    #[arg(long)]
+    expert: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -164,6 +167,9 @@ pub(crate) struct Edit {
     /// Remove a tag. Repeat for multiple tags.
     #[arg(long = "untag", value_name = "TAG")]
     untag: Vec<String>,
+    /// Set structured expert metadata from inline JSON, @path/to/file.json, or none to clear.
+    #[arg(long, value_name = "JSON|@FILE|none")]
+    expert: Option<String>,
     #[arg(skip)]
     triggers: Option<Vec<String>>,
     #[arg(skip)]
@@ -353,11 +359,12 @@ pub(crate) struct Delete {
 async fn list(ctx: &Context, mut args: Ls, role: &str) -> Result<ExitCode, Error> {
     match args.on.clone() {
         Some(on) => {
-            if args.family.is_some() || !args.tags.is_empty() || !args.no_tags.is_empty() {
-                output::warn("--family, --tag and --no-tag search the Hub; with --on they are ignored");
+            if args.family.is_some() || !args.tags.is_empty() || !args.no_tags.is_empty() || args.expert {
+                output::warn("--family, --tag, --no-tag and --expert search the Hub; with --on they are ignored");
                 args.family = None;
                 args.tags.clear();
                 args.no_tags.clear();
+                args.expert = false;
             }
             machine::list(ctx, (on != "all").then_some(on), &args.query, role, args.limit, args.offset).await
         }
@@ -499,5 +506,48 @@ mod tests {
             let err = LoraCommand::try_parse_from(["lora", "upload", "file", "org/adapter", "--lane", "bf16", flag, val]).unwrap_err();
             assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
         }
+    }
+
+    #[test]
+    fn expert_flags_parse_on_model_and_lora_ls_and_edit() {
+        let model_ls = ModelCommand::try_parse_from(["model", "ls", "--expert"]).unwrap();
+        let Verb::Ls(ls) = model_ls.args.verb else { panic!("expected ls") };
+        assert!(ls.expert);
+
+        let lora_ls = LoraCommand::try_parse_from(["lora", "ls", "--expert"]).unwrap();
+        let LoraVerb::Ls(lora_ls) = lora_ls.args.verb else { panic!("expected lora ls") };
+        assert!(lora_ls.expert);
+
+        let edit_json = ModelCommand::try_parse_from([
+            "model",
+            "edit",
+            "crody/nova-anime-xl",
+            "--expert",
+            r#"{"summary":"Anime SDXL","capabilities":["t2i"]}"#,
+        ])
+        .unwrap();
+        let Verb::Edit(edit_json) = edit_json.args.verb else { panic!("expected edit") };
+        assert_eq!(edit_json.model, "crody/nova-anime-xl");
+        assert_eq!(
+            edit_json.expert.as_deref(),
+            Some(r#"{"summary":"Anime SDXL","capabilities":["t2i"]}"#)
+        );
+
+        let edit_clear =
+            ModelCommand::try_parse_from(["model", "edit", "crody/nova-anime-xl", "--expert", "none"])
+                .unwrap();
+        let Verb::Edit(edit_clear) = edit_clear.args.verb else { panic!("expected edit") };
+        assert_eq!(edit_clear.expert.as_deref(), Some("none"));
+
+        let lora_edit = LoraCommand::try_parse_from([
+            "lora",
+            "edit",
+            "studio/ink-lora",
+            "--expert",
+            "@expert.json",
+        ])
+        .unwrap();
+        let LoraVerb::Edit(lora_edit) = lora_edit.args.verb else { panic!("expected lora edit") };
+        assert_eq!(lora_edit.edit.expert.as_deref(), Some("@expert.json"));
     }
 }

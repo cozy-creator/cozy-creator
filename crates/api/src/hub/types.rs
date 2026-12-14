@@ -253,8 +253,10 @@ pub struct SearchMeta {
     pub role: Option<String>,
 }
 
+pub use crate::calcifer::hub::{ModelExpert, ModelExpertPrompting, ModelExpertRecommended};
+
 /// A model's row in a search, or the head of its card.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ModelSummary {
     pub org: String,
@@ -277,6 +279,9 @@ pub struct ModelSummary {
     /// Its labels, sorted: filled once from its source, then its owner's. `nsfw` marks one that makes sexual or nude images.
     #[serde(deserialize_with = "null_is_empty")]
     pub tags: Vec<String>,
+    /// Optional structured expert knowledge (present on cards and `GET /v1/models?include=expert`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert: Option<ModelExpert>,
 }
 
 /// The org a model credits or is in, and whether its author has claimed it.
@@ -353,6 +358,8 @@ pub struct OrgProof {
 }
 
 /// `PATCH /v1/models/{org}/{name}`: each field given is set. `tags` replaces them; then `add_tags`, then `remove_tags`.
+/// `expert` is tri-state: `None` omits it (leaves stored value unchanged), `Some(None)` sends explicit `null` to clear,
+/// and `Some(Some(value))` stores the structured expert object.
 #[derive(Debug, Default, Serialize)]
 pub struct ModelUpdate {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -363,6 +370,8 @@ pub struct ModelUpdate {
     pub add_tags: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub remove_tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expert: Option<Option<ModelExpert>>,
 }
 
 /// A model as an edit left it.
@@ -1201,5 +1210,111 @@ mod model_representation_tests {
         assert_eq!(wire_some["image"], "strassen-cu132-linux-x86");
         let parsed_some: RentalRequest = serde_json::from_value(wire_some).unwrap();
         assert_eq!(parsed_some.image.as_deref(), Some("strassen-cu132-linux-x86"));
+    }
+
+    #[test]
+    fn model_expert_round_trip_and_lenient_deserialization() {
+        let expert = ModelExpert {
+            summary: Some("Anime SDXL checkpoint tuned for crisp cel shading".into()),
+            capabilities: vec!["t2i".into(), "i2i".into()],
+            styles: vec!["anime".into(), "illustration".into()],
+            prompting: Some(ModelExpertPrompting {
+                dialect: Some("illustrious".into()),
+                rules: Some("Lead with quality tags then concise Danbooru tags.".into()),
+                supports_negative_prompt: Some(true),
+                default_negative_prompt: Some("worst quality, low quality, blurry".into()),
+                avoid: vec!["verbose prose".into(), "8k buzzwords".into()],
+            }),
+            recommended: Some(ModelExpertRecommended {
+                cfg: Some(6.5),
+                steps: Some(28),
+                megapixels: Some(1.0),
+                aspect_ratios: vec!["3:4".into(), "1:1".into()],
+            }),
+        };
+        let wire = serde_json::to_value(&expert).unwrap();
+        let parsed: ModelExpert = serde_json::from_value(wire).unwrap();
+        assert_eq!(parsed, expert);
+
+        // Lenient forward-compatible parsing: unknown fields ignored, null lists become empty.
+        let lenient: ModelSummary = serde_json::from_value(serde_json::json!({
+            "org": "crody",
+            "name": "nova-anime-xl",
+            "triggers": ["cel_style"],
+            "strength": 0.85,
+            "expert": {
+                "summary": "Cel-shaded anime",
+                "capabilities": null,
+                "styles": ["anime"],
+                "future_field": true,
+                "prompting": {
+                    "dialect": "illustrious",
+                    "avoid": null,
+                    "unknown_nested": 42
+                },
+                "recommended": {
+                    "steps": 24,
+                    "aspect_ratios": null
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(lenient.triggers, vec!["cel_style"]);
+        assert_eq!(lenient.strength, Some(0.85));
+        let exp = lenient.expert.expect("expert present");
+        assert_eq!(exp.summary.as_deref(), Some("Cel-shaded anime"));
+        assert!(exp.capabilities.is_empty());
+        assert_eq!(exp.styles, vec!["anime"]);
+        assert_eq!(
+            exp.prompting.as_ref().and_then(|p| p.dialect.as_deref()),
+            Some("illustrious")
+        );
+        assert!(exp.prompting.as_ref().unwrap().avoid.is_empty());
+        assert_eq!(exp.recommended.as_ref().and_then(|r| r.steps), Some(24));
+        assert!(exp.recommended.as_ref().unwrap().aspect_ratios.is_empty());
+    }
+
+    #[test]
+    fn model_update_and_edit_expert_tristate_omitted_null_and_object() {
+        // 1. Omitted (`None`): key absent on wire.
+        let omitted = ModelUpdate::default();
+        let wire_omitted = serde_json::to_value(&omitted).unwrap();
+        assert!(wire_omitted.get("expert").is_none());
+
+        // 2. Explicit clear (`Some(None)`): `"expert": null`.
+        let cleared = ModelUpdate {
+            expert: Some(None),
+            ..Default::default()
+        };
+        let wire_cleared = serde_json::to_value(&cleared).unwrap();
+        assert!(wire_cleared.get("expert").is_some());
+        assert!(wire_cleared["expert"].is_null());
+
+        // 3. Object (`Some(Some(val))`): serialized structured object.
+        let exp = ModelExpert {
+            summary: Some("Studio portrait model".into()),
+            capabilities: vec!["t2i".into()],
+            ..Default::default()
+        };
+        let set = ModelUpdate {
+            expert: Some(Some(exp.clone())),
+            ..Default::default()
+        };
+        let wire_set = serde_json::to_value(&set).unwrap();
+        assert_eq!(wire_set["expert"]["summary"], "Studio portrait model");
+
+        // Calcifer ModelEdit tri-state deserialization matches all 3 states.
+        let edit_omitted: crate::calcifer::hub::ModelEdit =
+            serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(edit_omitted.expert, None);
+
+        let edit_null: crate::calcifer::hub::ModelEdit =
+            serde_json::from_value(serde_json::json!({"expert": null})).unwrap();
+        assert_eq!(edit_null.expert, Some(None));
+
+        let edit_obj: crate::calcifer::hub::ModelEdit =
+            serde_json::from_value(serde_json::json!({"expert": {"summary": "Studio portrait model", "capabilities": ["t2i"]}}))
+                .unwrap();
+        assert_eq!(edit_obj.expert, Some(Some(exp)));
     }
 }
