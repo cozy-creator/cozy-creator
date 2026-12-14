@@ -28,6 +28,7 @@ const GET: &str = "Examples
   cozy get --all > film.yaml   every node";
 
 const EXPLAIN: &str = "Examples
+  cozy explain --guide video-editing    offline editing workflow for people and agents
   cozy explain                          what a file holds, and the tools a node can be
   cozy explain video                    a video node, and the tools that make one
   cozy explain minimax-h3/generate      a tool's block: each field, model slot and loras
@@ -53,6 +54,9 @@ pub(crate) struct Get {
 #[derive(clap::Args, Debug)]
 #[command(after_help = EXPLAIN)]
 pub(crate) struct Explain {
+    /// Print the bundled Markdown guide without starting Calcifer or contacting a Hub.
+    #[arg(long, value_name = "GUIDE", value_parser = ["video-editing"], conflicts_with_all = ["path", "schema"])]
+    pub(crate) guide: Option<String>,
     /// `image`, `video`, `audio`, `text`, `edit`; a tool's id; or a field of one, `TOOL.FIELD[.MEMBER]`.
     #[arg(value_name = "KIND|TOOL[.FIELD]")]
     path: Option<String>,
@@ -199,6 +203,9 @@ fn latest(asset: &Asset) -> Option<String> {
     }
     asset.prefixes.iter().map(|prefix| prefix.number).max().map(|number| format!("{number} done"))
 }
+
+/// The installable skill and the offline guide share a single source.
+pub(crate) const EDITING_GUIDE: &str = include_str!("../../../../skills/cozy/SKILL.md");
 
 pub(crate) async fn explain(ctx: &Context, args: Explain) -> Result<ExitCode, Error> {
     let calcifer = ctx.calcifer().await?;

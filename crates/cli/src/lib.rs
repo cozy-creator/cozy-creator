@@ -39,7 +39,8 @@ use context::Context;
 
 const NEXT: &str = "next: cozy new \"<directory>\"
 next: cozy open
-next: cozy run --help";
+next: cozy run --help
+next: cozy explain --guide video-editing";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -141,6 +142,18 @@ pub fn main() -> ExitCode {
             Err(error) => output::refuse(cli.json, &Error::new(Kind::Internal, "help", error.to_string())),
         };
     };
+    // This is a local reference like --help. It must work with no home,
+    // login, project, daemon, network, or usable configuration.
+    if let Command::Explain(args) = &command
+        && let Some(guide) = &args.guide
+    {
+        if cli.json {
+            output::json(&serde_json::json!({"guide": guide, "markdown": node::EDITING_GUIDE}));
+        } else {
+            anstream::print!("{}", node::EDITING_GUIDE);
+        }
+        return ExitCode::SUCCESS;
+    }
     let loaded = match config::load() {
         Ok(loaded) => loaded,
         Err(error) => return output::refuse(cli.json, &error),

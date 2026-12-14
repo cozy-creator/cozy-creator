@@ -1,0 +1,43 @@
+---
+name: cozy
+description: Use the installed Cozy Creator CLI to read and edit canvas projects, render selected nodes, review takes, recover interrupted jobs and assemble a video.
+---
+
+# Cozy Creator
+
+Work inside the requested project. Keep the original brief separate from your shot prompts. Preserve human edits, approved takes and earlier candidates.
+
+## Discover the installed interface
+
+- `cozy schema` describes commands and flags. `cozy explain video` lists canvas tools. Check `cozy explain minimax-h3/edit --schema` before writing a tool block. Use `cozy run minimax-h3/edit --describe` for a direct package call.
+- `cozy get` lists nodes. Read the actual fields, revisions and take numbers with `cozy get shot_1 --takes`. A failed attempt can consume a number. Use an explicit reference such as `<shot_1.3>` when the intended take must stay fixed.
+- Check `cozy status` for missing media and warnings. Use `--json` for structured replies. Following commands can emit one JSON event per line.
+
+## Edit one shot
+
+Start from the latest named YAML. Change only the intended fields and keep its revision. For a new node, this example assumes a video take named `blocking.1` and a matching character image named `courier.3`. Substitute real names from this project.
+
+```sh
+cat > shot.yaml <<'YAML'
+leap:
+  minimax-h3/edit:
+    plate: "<blocking.1>"
+    edit: motion_transfer
+    summary: "The courier from <courier.3> follows the guide across a shallow sea."
+    beats:
+      - duration: 5
+        description: "Track right as the courier leaps over the waves."
+YAML
+cozy diff -f shot.yaml
+```
+
+A diff exit of 0 means unchanged, 1 means proposed changes and 2 means refused. Review the proposed change and warnings before `cozy apply -f shot.yaml`. Apply writes back the merged document. On conflict, reread and reconcile the latest revision. Never force a conflicting edit automatically.
+
+## Render, review and revise
+
+1. Confirm the allowed machines and budget. `cozy machine ls` shows active machines. Use `cozy render leap --on local` for local execution when supported. Render only named nodes. An upstream reference needs an existing take. A rental requires separate authorization.
+2. Retain submission IDs and exact take references. If observation stops, check `cozy run ls` and `cozy get leap --takes` before another attempt. Follow an existing run with `cozy run watch RUN` or inspect `cozy run show RUN --full`. Stopping a watcher leaves the work running. Only explicitly cancel work you own.
+3. Inspect the actual output file. Compare matched timestamps and the cuts against the brief and guide. Report uncertainty or unavailable checks. A successful command alone cannot establish a usable result. Reuse a correct guide when revising appearance. Revise the guide when the camera or action is already wrong there.
+4. Keep attempts within the agreed limit. After review, bind exact takes in a `cozy/edit` timeline. Its out frame is exclusive. Check the installed schema, preview the diff, render the cut and verify duration, audio, joins and playback. Return the local file path and project location. End only rentals you started for this work.
+
+Refresh this document with `cozy explain --guide video-editing`. Use current model recipes as advice and validate them against the installed tool schema.
