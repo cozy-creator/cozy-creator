@@ -1506,6 +1506,14 @@ video.preview.on {
 .card.here .in-frame {
   background: var(--card);
 }
+.card.here[data-kind="text"] .in-frame {
+  background: var(--note-bg);
+  border: 1px solid var(--note-edge);
+  border-radius: var(--round);
+}
+.card.here[data-kind="text"][data-attached="true"] .in-frame {
+  border-left: 3px solid var(--note-latch);
+}
 .card.here .media {
   user-select: text;
 }

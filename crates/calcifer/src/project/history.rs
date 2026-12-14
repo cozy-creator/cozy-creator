@@ -428,6 +428,17 @@ fn words(changes: &[Change], lock: Option<&Lock>) -> String {
         Change::Card { name, before, after } => Some((name.as_str(), before, after)),
         _ => None,
     }).collect();
+    if let [(name, Some(before), Some(after))] = cards.as_slice() {
+        if before.attached_to != after.attached_to {
+            return match &after.attached_to {
+                Some(host) => format!("Attached {name} to {host}"),
+                None => format!("Detached {name}"),
+            };
+        }
+        if before.collapsed != after.collapsed {
+            return if after.collapsed { format!("Collapsed {name}") } else { format!("Expanded {name}") };
+        }
+    }
     let resized = cards.iter().all(|(_, before, after)| matches!((before, after), (Some(before), Some(after)) if before.x == after.x && before.y == after.y));
     let boxes: Vec<&str> = cards.iter().map(|(name, ..)| *name).collect();
     match (resized, boxes.len()) {
@@ -932,7 +943,7 @@ fn put(api: &Arc<Api>, project: &Arc<Project>, id: &str, change: &Change, way: W
             folder.edit(|written| written.set(name, &set).map(drop)).map_err(Refusal)
         }
         // Before its asset is back, as a put back writes it: a page that reads the name has somewhere to put it.
-        Change::Card { name, before, after } => canvas::set(folder, id, BTreeMap::from([(name.clone(), *wanted(way, before, after))])).map(drop).map_err(Refusal),
+        Change::Card { name, before, after } => canvas::set(folder, id, BTreeMap::from([(name.clone(), wanted(way, before, after).clone())])).map(drop).map_err(Refusal),
         Change::Take { name, number, before, after, .. } => {
             let wanted = *wanted(way, before, after);
             folder

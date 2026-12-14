@@ -167,7 +167,7 @@ pub(super) fn made(folder: &folder::Folder, id: &str, asked: &NewAsset, ready: &
             folder.update_lock(|lock| drop(lock.makes.insert(plain.clone(), kind.clone())))?;
         }
         // Its row with it: a page that reads the name has somewhere to put it, and places nothing of its own.
-        if let Some(card) = asked.at {
+        if let Some(card) = asked.at.clone() {
             canvas::set(folder, id, BTreeMap::from([(name.clone(), Some(card))]))?;
         }
         let kept = canvas::pushed(folder, id, asked.moves.clone(), &asked.placed)?;
@@ -204,7 +204,7 @@ pub(super) async fn copy(
             // Chosen in the transaction that writes it, past the others it makes.
             let name = folder.reading_lock(|lock| format::free_of(|name| taken.contains(&name_key(name)), lock, &from))?;
             taken.insert(name_key(&name));
-            pairs.push((from, name, copy.at));
+            pairs.push((from, name, copy.at.clone()));
         }
         let copies: BTreeMap<String, String> = pairs.iter().map(|(from, name, _)| (name_key(from), name.clone())).collect();
         let renamed = |inner: &str| {
@@ -212,7 +212,16 @@ pub(super) async fn copy(
                 Some(format!("{}{}{}", read.written_prefix(), copies.get(&name_key(read.name))?, read.suffix(inner)))
             })
         };
-        let rows: BTreeMap<String, Option<api::calcifer::project::Card>> = pairs.iter().filter_map(|(_, name, at)| Some((name.clone(), Some((*at)?)))).collect();
+        let rows: BTreeMap<String, Option<api::calcifer::project::Card>> = pairs
+            .iter()
+            .filter_map(|(_, name, at)| {
+                let mut card = at.clone()?;
+                if let Some(target) = card.attached_to.as_deref() {
+                    card.attached_to = copies.get(&name_key(target)).cloned();
+                }
+                Some((name.clone(), Some(card)))
+            })
+            .collect();
         if !rows.is_empty() {
             canvas::set(folder, &id, rows)?;
         }
@@ -677,7 +686,7 @@ pub(super) fn deleted(api: &Arc<Api>, project: &Arc<Project>, id: &str, name: &s
         if pin.is_some() || folder.reading_lock(|lock| lock.asset(&name).is_some())? {
             folder.update_lock(|lock| lock.set_aside(&name, &box_id, pin.clone()))?;
         }
-        canvas::set(folder, id, BTreeMap::from([(name.clone(), None)]))?;
+        canvas::removed(folder, id, &name)?;
         let gone = AssetDeleted { name, at };
         // Its answer is kept with it, in its transaction (cl-885): an undo that puts a box back this way says its own after.
         super::keyed::answering(StatusCode::OK, &gone);

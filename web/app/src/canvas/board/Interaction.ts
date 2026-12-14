@@ -10,7 +10,7 @@ import type { Board } from "./Board"
 import type { Camera } from "./Camera"
 import type { StageProps } from "./Stage"
 
-export type Part = "body" | "title" | "delete" | "cancel" | "corner" | "untool" | "dot" | "waits"
+export type Part = "body" | "title" | "delete" | "cancel" | "corner" | "untool" | "dot" | "waits" | "collapse" | "detach"
 export interface Hit { name: string; part: Part }
 
 export interface InteractionOptions {
@@ -47,7 +47,7 @@ const DOUBLE_PX = 16
 
 type Point = { x: number; y: number }
 type Press =
-  | { kind: "card"; id: number; hit: Hit; node: ElementNode; at: Point; from: Point; nodes: ElementNode[]; drags: boolean; pans: boolean; begun: boolean }
+  | { kind: "card"; id: number; hit: Hit; node: ElementNode; at: Point; from: Point; nodes: ElementNode[]; followers: ElementNode[]; drags: boolean; pans: boolean; begun: boolean }
   | { kind: "background"; id: number; at: Point; writing: boolean }
   | { kind: "marquee"; id: number; at: Point; from: Point; additive: Set<string> }
   | { kind: "resize"; id: number; name: string; at: Point; zoom: number; w: number; h: number; pulled?: number }
@@ -127,9 +127,11 @@ export function createInteraction(o: InteractionOptions): Interaction {
       const picked = board.getNodes().filter((held) => held.selected)
       // A finger on a card not selected pans; on a selected one it carries it. Returning from Focus, cards don't move.
       const pans = touch && !node.selected
-      const drags = !modified(e) && hit.part !== "delete" && hit.part !== "cancel" && hit.part !== "untool" && hit.part !== "waits" && !locked() && !pans
+      const drags = !modified(e) && hit.part !== "delete" && hit.part !== "cancel" && hit.part !== "untool" && hit.part !== "waits" && hit.part !== "collapse" && hit.part !== "detach" && !locked() && !pans
+      const followers = store.attachedNodesOf(picked)
       press = { kind: "card", id: e.pointerId, hit, node, at, from: camera.screenToWorld(at), drags, pans, begun: false,
-        nodes: picked.map((held) => ({ ...held, position: { ...held.position }, bounds: { ...held.bounds } })) }
+        nodes: picked.map((held) => ({ ...held, position: { ...held.position }, bounds: { ...held.bounds } })),
+        followers: followers.map((held) => ({ ...held, position: { ...held.position }, bounds: { ...held.bounds } })) }
       if (drags) capture(e)
     } else if (e.shiftKey && !locked() && e.pointerType !== "touch") {
       press = { kind: "marquee", id: e.pointerId, at, from: camera.screenToWorld(at), additive: e.ctrlKey || e.metaKey ? selectedIds() : new Set() }
@@ -185,7 +187,7 @@ export function createInteraction(o: InteractionOptions): Interaction {
         if (!press.begun && moved(at, press.at) < DRAG) return
         const props = o.props()
         if (!press.begun) { press.begun = true; props.onDragStart(e, press.nodes[0], press.nodes) }
-        board.upsertNodes(press.nodes.map((node) => ({ ...node, position: { x: node.position.x + dx, y: node.position.y + dy }, bounds: { ...node.bounds, x: node.bounds.x + dx, y: node.bounds.y + dy } })))
+        board.upsertNodes([...press.nodes, ...press.followers].map((node) => ({ ...node, position: { x: node.position.x + dx, y: node.position.y + dy }, bounds: { ...node.bounds, x: node.bounds.x + dx, y: node.bounds.y + dy } })))
         const now = press.nodes.map((node) => board.getNode(node.id)).filter((node): node is ElementNode => Boolean(node))
         props.onDrag(e, now[0], now)
         o.invalidate()
@@ -251,6 +253,8 @@ export function createInteraction(o: InteractionOptions): Interaction {
     props.onNodeClick(event, node)
     if (part === "delete") { store.remove([name]); return }
     if (part === "untool") { store.takeToolOff(name); return }
+    if (part === "collapse") { store.toggleCollapsed(name); return }
+    if (part === "detach") { store.detachNote(name); return }
     // A box waiting on a download or an install: its words lead to it on its machine (cl-1205, cl-1218).
     if (part === "waits") {
       const leads = scene.leadsOf(name)

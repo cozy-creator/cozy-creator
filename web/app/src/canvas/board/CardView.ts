@@ -7,7 +7,7 @@ import { pictureBox, type Presentation, type SceneNode, type ScenePicture } from
 import type { LatentHandle, Media, MediaHandle, MediaSource, VideoHandle } from "./Media"
 import { ellipsis, Label, type LabelStyle, width, wrap } from "./text"
 
-export type Part = "body" | "title" | "delete" | "cancel" | "corner" | "untool" | "dot" | "waits"
+export type Part = "body" | "title" | "delete" | "cancel" | "corner" | "untool" | "dot" | "waits" | "collapse" | "detach"
 export interface Hit { name: string; part: Part }
 
 /** Every colour comes from the page's tokens (tokens.css), read once per theme. */
@@ -16,6 +16,7 @@ export interface Palette {
   queued: number; running: number; unseen: number; failed: number; ember: number; ember2: number; slot: number; check: string; check2: string
   box: number; edge: number; edgeAlpha: number; shade: number; shadeAlpha: number
   line2: number; mark: number; markAlpha: number; mark2: number; mark2Alpha: number
+  noteBg: number; noteEdge: number; noteEdgeAlpha: number; noteLatch: number; noteLatchAlpha: number
 }
 export interface CardState { hover: Part | null; dragging: boolean; offering: boolean; resizing: string | null; dropTarget: boolean; broken: boolean }
 export interface CardEnv {
@@ -69,7 +70,7 @@ export class CardView {
     this.pulse.eventMode = this.ground.eventMode = this.ink.eventMode = this.meterAnim.eventMode = "none"
     this.pixels.eventMode = this.labels.eventMode = "none"
     this.root.addChild(this.pulse, this.ground, this.pixels, this.ink, this.meterAnim, this.labels)
-    for (const part of ["body", "title", "delete", "cancel", "corner", "untool", "dot", "waits"] as Part[]) {
+    for (const part of ["body", "title", "delete", "cancel", "corner", "untool", "dot", "waits", "collapse", "detach"] as Part[]) {
       const area = new Container({ eventMode: "static" })
       area.hitArea = new Rectangle(0, 0, 0, 0)
       area.cursor = part === "corner" ? "nwse-resize" : part === "body" || part === "dot" ? "default" : "pointer"
@@ -143,13 +144,27 @@ export class CardView {
       this.ground.roundRect(0, 0, w, node.box.h, 8).fill(colors.card).stroke({ width: 1, color: colors.line })
       this.entity(show, w, colors, label, pictures, env)
     } else {
-      // A box stands off the sheet: a soft shadow and an edge; one with nothing in it is a lighter sheet, not a hole.
+      // A box stands off the sheet: a soft shadow and an edge; plain text notes use subtle note styling; blank media boxes are a lighter sheet.
       const lift = 1 / Math.max(0.25, env.zoom)
-      if (!far) for (const [grow, alpha] of [[6, 0.25], [3, 0.45], [1, 0.8]]) this.ground.rect(body.x - grow * lift, body.y - grow * lift + 2 * lift, body.w + grow * 2 * lift, body.h + grow * 2 * lift).fill({ color: colors.shade, alpha: colors.shadeAlpha * alpha * 0.35 })
-      const blank = !(show.picture || show.note || show.error || show.references.length)
-      this.ground.rect(body.x, body.y, body.w, body.h).fill(blank ? colors.box : colors.well)
-        .stroke({ width: lift, color: colors.edge, alpha: colors.edgeAlpha, alignment: 1 })
-      // Nothing made yet: a viewfinder's marks, darker under the pointer.
+      const isNote = show.plainNote
+      const radius = isNote ? 6 : 0
+      if (!far) for (const [grow, alpha] of [[6, 0.25], [3, 0.45], [1, 0.8]]) {
+        const sx = body.x - grow * lift, sy = body.y - grow * lift + 2 * lift, sw = body.w + grow * 2 * lift, sh = body.h + grow * 2 * lift
+        if (radius) this.ground.roundRect(sx, sy, sw, sh, radius).fill({ color: colors.shade, alpha: colors.shadeAlpha * alpha * 0.28 })
+        else this.ground.rect(sx, sy, sw, sh).fill({ color: colors.shade, alpha: colors.shadeAlpha * alpha * 0.35 })
+      }
+      const blank = !isNote && !(show.picture || show.note || show.error || show.references.length)
+      if (isNote) {
+        this.ground.roundRect(body.x, body.y, body.w, body.h, radius).fill(colors.noteBg)
+          .stroke({ width: lift, color: colors.noteEdge, alpha: colors.noteEdgeAlpha, alignment: 1 })
+        if (show.attachedTo) {
+          this.ink.roundRect(body.x + 1, body.y + 4, 3, Math.max(4, body.h - 8), 1.5).fill({ color: colors.noteLatch, alpha: Math.min(1, colors.noteLatchAlpha + 0.25) })
+        }
+      } else {
+        this.ground.rect(body.x, body.y, body.w, body.h).fill(blank ? colors.box : colors.well)
+          .stroke({ width: lift, color: colors.edge, alpha: colors.edgeAlpha, alignment: 1 })
+      }
+      // Nothing made yet: a viewfinder's marks, darker under the pointer (not on plain text notes).
       if (blank) this.corners(this.ground, body, state.hover ? colors.mark2 : colors.mark, state.hover ? colors.mark2Alpha : colors.markAlpha)
       this.alphaBacking(show.picture?.alpha ? body : null, env)
       if (show.picture) this.picturePart("main", show.picture, body, true, false, pictures, env)
@@ -158,13 +173,24 @@ export class CardView {
       const unavailable = Boolean(failed?.handle?.failed && !failed.handle.texture)
       const sentence = unavailable ? "This image isn't available" : show.error ?? show.note
       // Far out a box is its picture and its name: words too small to read aren't drawn (look-at-your-own-ui).
-      if (sentence && !far && show.picture && !unavailable && !show.error) {
-        // Over a picture, a note sits on a pill along its foot.
-        const room = Math.min(body.w - 16, width(sentence, SMALL) + 16)
-        this.ink.roundRect(body.x + (body.w - room) / 2, body.y + body.h - SMALL * 1.6 - 8, room, SMALL * 1.6, 5).fill({ color: colors.card, alpha: 0.9 })
-        label("note", ellipsis(sentence, room - 16, SMALL), body.x + (body.w - room) / 2 + 8, body.y + body.h - SMALL * 1.5 - 8, room - 16, { size: SMALL, color: colors.mute })
-      } else if (sentence && !far) label(unavailable ? "unavailable" : "note", sentence, body.x + 12, body.y + Math.max(8, body.h / 2 - BODY * 1.25), body.w - 24, { size: BODY, color: show.error ? colors.failed : colors.mute }, 2)
-      if (!far && show.words && (!show.picture || node.view.asset?.standing === "making")) this.words(show, body, colors, used, env)
+      if (show.collapsed && !far) {
+        const preview = show.words.replace(/\s+/g, " ").trim()
+        const padLeft = show.attachedTo ? 14 : 12
+        const previewText = preview ? ellipsis(preview, body.w - padLeft - 12, SMALL) : "Empty note"
+        label("words", previewText, body.x + padLeft, body.y + Math.max(4, (body.h - SMALL * 1.25) / 2), body.w - padLeft - 12, { size: SMALL, color: preview ? colors.ink : colors.mute })
+      } else {
+        if (sentence && !far && show.picture && !unavailable && !show.error) {
+          // Over a picture, a note sits on a pill along its foot.
+          const room = Math.min(body.w - 16, width(sentence, SMALL) + 16)
+          this.ink.roundRect(body.x + (body.w - room) / 2, body.y + body.h - SMALL * 1.6 - 8, room, SMALL * 1.6, 5).fill({ color: colors.card, alpha: 0.9 })
+          label("note", ellipsis(sentence, room - 16, SMALL), body.x + (body.w - room) / 2 + 8, body.y + body.h - SMALL * 1.5 - 8, room - 16, { size: SMALL, color: colors.mute })
+        } else if (sentence && !far) label(unavailable ? "unavailable" : "note", sentence, body.x + 12, body.y + Math.max(8, body.h / 2 - BODY * 1.25), body.w - 24, { size: BODY, color: show.error ? colors.failed : colors.mute }, 2)
+        if (!far && show.words && (!show.picture || node.view.asset?.standing === "making")) this.words(show, body, colors, used, env)
+        else if (!far && isNote && !show.words && !sentence) {
+          const padLeft = show.attachedTo ? 14 : 12
+          label("note", "Write a note…", body.x + padLeft, body.y + 12, body.w - padLeft - 12, { size: SMALL, color: colors.mute })
+        }
+      }
       if (show.duration && !far) {
         const room = width(show.duration, SMALL, true, true) + 12
         this.ink.roundRect(body.x + body.w - room - 6, body.y + body.h - SMALL * 1.5 - 6, room, SMALL * 1.5, 4).fill({ color: 0x000000, alpha: 0.55 })
@@ -188,7 +214,7 @@ export class CardView {
     this.pin(env.zoom)
     if (state.dropTarget) this.dashed(this.ink, { x: body.x - 4, y: body.y - 4, w: body.w + 8, h: body.h + 8 }, colors.ember, 2 / Math.min(1, env.zoom))
     this.area("body", body)
-    const canResize = Boolean(node.view.asset) && !node.view.placing && !far && !show.entity
+    const canResize = Boolean(node.view.asset) && !node.view.placing && !far && !show.entity && !show.collapsed
     const corner = { x: body.x + body.w - 18, y: body.y + body.h - 18, w: 22, h: 22 }
     if (canResize && (state.hover || node.selected || state.resizing)) {
       const c = corner
@@ -224,8 +250,11 @@ export class CardView {
       left = span + 8
     } else this.area("dot", null)
     const hasControl = !far && !naming && (node.view.asset || node.view.landed || node.view.placing)
+    const hasCollapse = hasControl && node.view.asset?.kind === "text" && !node.view.placing
+    const hasDetach = hasCollapse && Boolean(show.attachedTo) && (Boolean(state.hover) || node.selected)
+    const controlsWidth = (hasControl ? 30 : 0) + (hasCollapse ? 26 : 0) + (hasDetach ? 26 : 0)
     const hasVersion = !far && !naming && show.version ? width(show.version, SMALL) + 10 : 0
-    const room = w - left - (hasControl ? 32 : 0) - hasVersion
+    const room = w - left - controlsWidth - hasVersion
     // A cut name under the pointer is read whole, over its own version and trash.
     const spills = state.hover === "title" && width(show.title, size, true, true) > room
     const control = hasControl && !spills
@@ -237,7 +266,7 @@ export class CardView {
     const title = naming ? null : label("title", whole ? show.title : ellipsis(show.title, room, size, true, true), left, y, whole ? Infinity : room, { size, color: colors.ink, mono: true, bold: true })
     this.drawn.full.set("title", show.title)
     this.area("title", title ? { x: left, y, w: Math.max(16, width(this.texts.get("title")!.value, size, true, true)), h: size * 1.25 } : null)
-    if (version) label("version", show.version!, w - (control ? 32 : 0) - version, HEAD - 10 - SMALL * 1.25, version, { size: SMALL, color: colors.mute })
+    if (version) label("version", show.version!, w - (control ? controlsWidth : 0) - version, HEAD - 10 - SMALL * 1.25, version, { size: SMALL, color: colors.mute })
     if (!control) return
     const x = w - 26, top = TRASH_TOP, hot = state.hover === "delete" || state.hover === "cancel"
     const color = hot ? colors.ink : colors.mute
@@ -249,6 +278,33 @@ export class CardView {
       this.ink.moveTo(x + 6, top + 9).lineTo(x + 20, top + 9).moveTo(x + 10, top + 6).lineTo(x + 16, top + 6)
         .moveTo(x + 8, top + 11).lineTo(x + 9, top + 22).lineTo(x + 17, top + 22).lineTo(x + 18, top + 11).stroke({ width: 1.7, color })
       this.area("delete", { x: x - 2, y: top, w: 28, h: 28 })
+    }
+    if (hasCollapse) {
+      const cx = x - 28
+      const hotCollapse = state.hover === "collapse"
+      const cColor = hotCollapse ? colors.ink : colors.mute
+      if (hotCollapse) this.ink.roundRect(cx - 2, top, 26, 28, 6).fill({ color: colors.ink, alpha: 0.08 })
+      if (show.collapsed) {
+        // Right-pointing chevron (expand)
+        this.ink.moveTo(cx + 8, top + 9).lineTo(cx + 15, top + 14).lineTo(cx + 8, top + 19).stroke({ width: 1.8, color: cColor, cap: "round", join: "round" })
+      } else {
+        // Down-pointing chevron (collapse)
+        this.ink.moveTo(cx + 6, top + 11).lineTo(cx + 11, top + 17).lineTo(cx + 16, top + 11).stroke({ width: 1.8, color: cColor, cap: "round", join: "round" })
+      }
+      this.area("collapse", { x: cx - 2, y: top, w: 26, h: 28 })
+    }
+    if (hasDetach) {
+      const dx = x - 54
+      const hotDetach = state.hover === "detach"
+      const dColor = hotDetach ? colors.ink : colors.mute
+      if (hotDetach) this.ink.roundRect(dx - 2, top, 26, 28, 6).fill({ color: colors.ink, alpha: 0.08 })
+      // Subtle unlatch glyph: two separated link brackets with a tiny slash gap
+      this.ink
+        .moveTo(dx + 8, top + 10).lineTo(dx + 5, top + 14).lineTo(dx + 8, top + 18)
+        .moveTo(dx + 14, top + 10).lineTo(dx + 17, top + 14).lineTo(dx + 14, top + 18)
+        .moveTo(dx + 10, top + 18).lineTo(dx + 12, top + 10)
+        .stroke({ width: 1.6, color: dColor, cap: "round", join: "round" })
+      this.area("detach", { x: dx - 2, y: top, w: 26, h: 28 })
     }
   }
 
@@ -306,7 +362,8 @@ export class CardView {
 
   /** Words with their mentions as chips; a mention the tool can't use, or that's gone, is struck through (Paul, 11-12). */
   private words(show: Presentation, body: Box, colors: Palette, used: Set<string>, env: CardEnv) {
-    const x0 = body.x + 12, y0 = body.y + 12, room = body.w - 24
+    const padLeft = show.plainNote && show.attachedTo ? 14 : 12
+    const x0 = body.x + padLeft, y0 = body.y + 12, room = body.w - padLeft - 12
     // Over a picture, four lines; a box of words is its words, as many lines as it holds (xs-204: an LLM's answer, readable at rest).
     const over = show.picture || show.references.length
     const lines = Math.max(1, Math.floor(Math.min(body.h - 16, over ? BODY * 1.35 * 4 : Infinity) / (BODY * 1.35)))
@@ -655,7 +712,7 @@ export class CardView {
     const rect = area.hitArea as Rectangle
     rect.x = box.x; rect.y = box.y; rect.width = box.w; rect.height = box.h
     this.drawn.parts.set(part, box)
-    if (part === "delete" || part === "cancel" || part === "untool") this.drawn.controls.push({ part, box })
+    if (part === "delete" || part === "cancel" || part === "untool" || part === "collapse" || part === "detach") this.drawn.controls.push({ part, box })
   }
 
   private corners(graphics: Graphics, box: Box, color: number, alpha = 0.65) {

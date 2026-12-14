@@ -15,7 +15,7 @@ pub const KINDS: [&str; 5] = ["image", "video", "audio", "text", "edit"];
 /// Semantic asset categories for reference handling.
 pub const ASSET_TYPES: [&str; 3] = ["character", "prop", "environment"];
 /// A node's own keys, in the file's order; the tool block goes after `text`.
-pub const KEYS: [&str; 7] = ["kind", "asset_type", "description", "text", "approved", "takes", "rev"];
+pub const KEYS: [&str; 9] = ["kind", "asset_type", "description", "text", "attached_to", "collapsed", "approved", "takes", "rev"];
 /// A tool block's LoRAs, beside its fields and model slots.
 pub const LORAS: &str = "loras";
 /// What a take can be.
@@ -227,6 +227,8 @@ pub fn schema(tools: &[Tool]) -> Value {
         ("asset_type".to_owned(), json!({"enum": ["character", "prop", "environment", null], "description": "Semantic asset category for reference handling"})),
         ("description".to_owned(), json!({"type": "string", "description": "What it is, for whatever mentions it"})),
         ("text".to_owned(), json!({"type": "string", "description": "A text node's words: a mention of it reads them in place"})),
+        ("attached_to".to_owned(), json!({"type": ["string", "null"], "description": "Text node only: host node name to attach beside on the canvas (layout metadata only; never a generation input)"})),
+        ("collapsed".to_owned(), json!({"type": "boolean", "description": "Text node only: collapse the note to a compact strip on the canvas"})),
         ("approved".to_owned(), json!({"type": ["integer", "null"], "minimum": 1, "description": "The take it stands on"})),
         ("takes".to_owned(), json!({"type": "array", "items": {"$ref": "#/$defs/take"}})),
         ("rev".to_owned(), json!({"type": "string", "readOnly": true, "description": "The version of it this file was read from: `cozy apply` merges against it"})),
@@ -403,6 +405,8 @@ pub fn explain_file(tools: &[Tool]) -> Vec<String> {
         row("asset_type", "character, prop or environment, or null"),
         row("description", "text, for whatever mentions it"),
         row("text", "a text node's words"),
+        row("attached_to", "text node only: host node name to attach beside on the canvas, or null"),
+        row("collapsed", "text node only: true to collapse on the canvas"),
         row("<tool id>", "its fields, model slots and loras: cozy explain <tool id>"),
         row("approved", "a take number, or null"),
         row("takes", "read-only; an entry with only file: imports that file as the next take"),
@@ -417,7 +421,7 @@ pub fn explain_file(tools: &[Tool]) -> Vec<String> {
 pub fn explain_kind(kind: &str, tools: &[Tool]) -> Vec<String> {
     let making: Vec<&Tool> = tools.iter().filter(|tool| kind_of(&tool.makes, Some(&tool.id)) == kind).collect();
     let mut lines = vec![match kind {
-        "text" => "text: words a mention reads in place; no tool, no takes".to_owned(),
+        "text" => "text: words a mention reads in place, or a standalone note (no tool, no takes; un-mentioned notes never affect renders). Set attached_to: <node> to latch beside a host node's right edge and collapsed: true to compact it on the canvas".to_owned(),
         "edit" => "edit: videos and stills joined into one, by cozy/edit, free, with no machine".to_owned(),
         media => format!("{media}: a {media} file per take, made by its tool, or imported"),
     }];

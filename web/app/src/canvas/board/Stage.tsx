@@ -321,9 +321,14 @@ export function Stage(props: StageProps) {
         scene: {
           setHover: (hit) => {
             scene?.setHover(hit)
-            // A truncated name reads whole on hover (zoom-never-moves-nodes), its dots what they mean: the browser's own tooltip.
-            const view = hit?.part === "title" || hit?.part === "dot" ? store.get(hit.name) : undefined
-            const said = view && (hit?.part === "title" ? view.name : dotsSaid(view))
+            // A truncated name reads whole on hover (zoom-never-moves-nodes), its dots/note controls what they mean: the browser's own tooltip.
+            const view = hit && (hit.part === "title" || hit.part === "dot" || hit.part === "collapse" || hit.part === "detach") ? store.get(hit.name) : undefined
+            const said = view && (
+              hit?.part === "title" ? view.name
+                : hit?.part === "collapse" ? (view.collapsed ? "Expand note" : "Collapse note")
+                  : hit?.part === "detach" ? (view.attachedTo ? `Detach from ${view.attachedTo}` : "Detach note")
+                    : dotsSaid(view)
+            )
             if (said) element.title = said
             else element.removeAttribute("title")
           }, setResize: (name, label) => scene?.setResize(name, label), setMarquee: (box) => scene?.setMarquee(box), leadsOf: (name) => scene?.leadsOf(name) },
@@ -450,7 +455,7 @@ export function Stage(props: StageProps) {
       })(),
       board.camera.subscribeCameraEnd((view) => { latest.current.onMoveEnd(null, view); invalidate() }),
       store.sceneRevision.subscribe(() => { publishOverlays(); scheduleCards(); invalidate() }),
-      store.tools.subscribe(invalidate), store.names.subscribe(invalidate), store.focusedName.subscribe(() => publishOverlays()), theme.subscribe(invalidate), carried.subscribe(invalidate),
+      store.tools.subscribe(invalidate), store.names.subscribe(invalidate), store.snapPreview.subscribe(invalidate), store.focusedName.subscribe(() => publishOverlays()), theme.subscribe(invalidate), carried.subscribe(invalidate),
       tabShown.subscribe(() => { enable(); invalidate() }),
       onFontsLoaded(() => { scene?.redrawAll(); invalidate() }),
       queries.getQueryCache().subscribe((event) => {

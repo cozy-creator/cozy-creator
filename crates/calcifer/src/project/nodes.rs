@@ -217,8 +217,8 @@ fn shown<'a>(takes: &'a [Take<'a>], approved: Option<u32>, which: Shown) -> (Vec
     (shown, older)
 }
 
-/// Its node: `kind`, `description` (and a text node's `text`), its tool block, `approved`, its takes, and `rev`.
-fn node(view: &View, tool: Option<&Tool>, takes: &[Take<'_>], which: Shown, rev: &str, full: bool) -> (Value, usize) {
+/// Its node: `kind`, `description` (and a text node's `text`, `attached_to`, `collapsed`), its tool block, `approved`, its takes, and `rev`.
+fn node(view: &View, card: Option<&api::calcifer::project::Card>, tool: Option<&Tool>, takes: &[Take<'_>], which: Shown, rev: &str, full: bool) -> (Value, usize) {
     let mut node = Map::new();
     node.insert("kind".to_owned(), json!(view.kind));
     if let Some(asset_type) = &view.asset_type {
@@ -227,6 +227,14 @@ fn node(view: &View, tool: Option<&Tool>, takes: &[Take<'_>], which: Shown, rev:
     node.insert("description".to_owned(), json!(view.description));
     if let Some(text) = &view.text {
         node.insert(TEXT.to_owned(), json!(text));
+    }
+    if view.kind == TEXT {
+        if let Some(host) = card.and_then(|card| card.attached_to.as_deref()) {
+            node.insert("attached_to".to_owned(), json!(host));
+        }
+        if card.is_some_and(|card| card.collapsed) {
+            node.insert("collapsed".to_owned(), json!(true));
+        }
     }
     if let Some(id) = &view.tool {
         node.insert(id.clone(), Value::Object(block(&view.fields, tool)));
@@ -355,7 +363,7 @@ pub(super) async fn nodes_of(api: &Arc<Api>, project: &Arc<super::Project>, name
 
 async fn project_nodes(api: &Arc<Api>, project: &Arc<super::Project>, names: &[String], which: Shown, full: bool) -> Result<Nodes, Error> {
     let folder = &project.folder;
-    let folder::NodeSnapshot { written, heads, lock, walk } = {
+    let folder::NodeSnapshot { written, heads, lock, walk, canvas } = {
         let _access = super::vault::admit_root(project.folder_root()).await?;
         project.require_view()?;
         folder.node_snapshot()?
@@ -379,7 +387,8 @@ async fn project_nodes(api: &Arc<Api>, project: &Arc<super::Project>, names: &[S
         let tool = view.tool.as_ref().and_then(|id| tools.get(id)).and_then(|read| read.as_ref().ok());
         let which = one.map_or(which, Shown::One);
         let going = going.get(&name_key(&view.name)).map(Vec::as_slice).unwrap_or_default();
-        let (value, older) = node(view, tool, &takes(&view.name, &lock, &folder.dir, going), which, &rev, full);
+        let card = canvas.get(&name_key(&view.name)).map(|row| &row.card);
+        let (value, older) = node(view, card, tool, &takes(&view.name, &lock, &folder.dir, going), which, &rev, full);
         if older > 0 {
             answer.older.insert(view.name.clone(), older);
         }

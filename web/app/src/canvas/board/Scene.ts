@@ -2,6 +2,7 @@ import { Color, Container, Graphics } from "pixi.js"
 import type { Client } from "../../api/client"
 import type { CanvasStore } from "../CanvasStore"
 import { carried } from "../checkpoints"
+import { connectorSegment } from "../attach"
 import { GLIDE_MS } from "../clear"
 import type { Box } from "../graph"
 import { bandOf, BODY, hexOf, nameZoomOf, TITLE } from "../shown"
@@ -28,6 +29,7 @@ export class Scene {
   private hover: Hit | null = null
   private resize: { name: string; label: string } | null = null
   private marquee = new Graphics()
+  private connectors = new Graphics()
   private rings = new Graphics()
   private ringed = new Map<string, { kind: "selected" | "hovered"; px: number; inside: boolean }>()
   private zoom = 1
@@ -42,8 +44,9 @@ export class Scene {
 
   constructor(private o: { world: Container; overlay: Container; board: Board; store: CanvasStore; client: Client; media: Media; software: boolean; invalidate(): void; contextOf(view: SceneNode["view"]): RunContext | undefined }) {
     this.marquee.eventMode = "none"
+    this.connectors.eventMode = "none"
     this.rings.eventMode = "none"
-    o.world.addChild(this.layer, this.marquee)
+    o.world.addChild(this.connectors, this.layer, this.marquee)
     o.overlay.addChild(this.rings)
   }
 
@@ -117,8 +120,79 @@ export class Scene {
       if (handle?.texture || handle?.failed) pictured++
     }
     this.coverage = { inView: live.size, built: this.held.size, wanting, pictured }
+    this.drawConnectors(frame, zoom)
     this.drawRings(frame, zoom)
     return { animating: animating || this.o.board.fade.moving, wake }
+  }
+
+  /** Subtle latch bridges connecting attached text notes to their host cards, plus live drag-snap preview. */
+  private drawConnectors(frame: Frame, zoom: number) {
+    const g = this.connectors, colors = this.palette?.colors
+    g.clear()
+    if (!colors) return
+    const strokeW = Math.max(1.25, 1.5 / Math.max(0.25, zoom))
+    const dotR = Math.max(2, 2.5 / Math.max(0.25, zoom))
+    const worldBodyOf = (held: Held): Box | null => {
+      const node = held.node, root = held.view.root
+      if (!node || !root.visible) return null
+      const body = pictureBox(node), scale = root.scale.x
+      return {
+        x: root.x + (body.x - node.box.x) * scale,
+        y: root.y + (body.y - node.box.y) * scale,
+        w: body.w * scale,
+        h: body.h * scale,
+      }
+    }
+    for (const held of this.held.values()) {
+      const node = held.node, hostName = held.show?.attachedTo
+      if (!node || !hostName || !held.view.root.visible) continue
+      const hostHeld = this.viewOf(this.o.store.resolveName(hostName))
+      if (!hostHeld?.node || !hostHeld.view.root.visible) continue
+      const hostBody = worldBodyOf(hostHeld), noteBody = worldBodyOf(held)
+      if (!hostBody || !noteBody) continue
+      const faded = Math.min(held.faded ?? 1, hostHeld.faded ?? 1)
+      if (faded <= 0) continue
+      const seg = connectorSegment(hostBody, noteBody)
+      const active = node.selected || hostHeld.node.selected || this.hover?.name === node.name || this.hover?.name === hostHeld.node.name
+      const color = active ? colors.select : colors.noteLatch
+      const alpha = (active ? 0.85 : colors.noteLatchAlpha) * faded
+      if (Math.abs(seg.y1 - seg.y2) < 2) {
+        g.moveTo(seg.x1, seg.y1).lineTo(seg.x2, seg.y2).stroke({ width: strokeW, color, alpha, cap: "round" })
+      } else {
+        const midX = seg.x1 + (seg.x2 - seg.x1) * 0.5
+        g.moveTo(seg.x1, seg.y1).lineTo(midX, seg.y1).lineTo(midX, seg.y2).lineTo(seg.x2, seg.y2).stroke({ width: strokeW, color, alpha, cap: "round", join: "round" })
+      }
+      g.circle(seg.x1, seg.y1, dotR).circle(seg.x2, seg.y2, dotR).fill({ color, alpha })
+    }
+    const snap = this.o.store.snapPreview.get()
+    if (snap && !frame.hidden.has(snap.host)) {
+      const hostHeld = this.viewOf(snap.host)
+      const hostBody = hostHeld ? worldBodyOf(hostHeld) : null
+      const noteView = this.o.store.get(snap.note)
+      const slotBody = noteView
+        ? pictureBox({ id: "snap", name: snap.note, box: snap.slot, view: noteView, selected: false })
+        : snap.slot
+      // Dashed snap ghost rectangle at the target latched slot.
+      const dash = 7 / Math.max(0.25, zoom), gap = 4 / Math.max(0.25, zoom)
+      const drawEdge = (x1: number, y1: number, x2: number, y2: number) => {
+        const len = Math.hypot(x2 - x1, y2 - y1)
+        for (let at = 0; at < len; at += dash + gap) {
+          const a = at / len, b = Math.min(1, (at + dash) / len)
+          g.moveTo(x1 + (x2 - x1) * a, y1 + (y2 - y1) * a).lineTo(x1 + (x2 - x1) * b, y1 + (y2 - y1) * b)
+        }
+      }
+      g.roundRect(slotBody.x, slotBody.y, slotBody.w, slotBody.h, 6).fill({ color: colors.select, alpha: 0.08 })
+      drawEdge(slotBody.x, slotBody.y, slotBody.x + slotBody.w, slotBody.y)
+      drawEdge(slotBody.x + slotBody.w, slotBody.y, slotBody.x + slotBody.w, slotBody.y + slotBody.h)
+      drawEdge(slotBody.x + slotBody.w, slotBody.y + slotBody.h, slotBody.x, slotBody.y + slotBody.h)
+      drawEdge(slotBody.x, slotBody.y + slotBody.h, slotBody.x, slotBody.y)
+      g.stroke({ width: strokeW, color: colors.select, alpha: 0.75 })
+      if (hostBody) {
+        const seg = connectorSegment(hostBody, slotBody)
+        g.moveTo(seg.x1, seg.y1).lineTo(seg.x2, seg.y2).stroke({ width: strokeW * 1.2, color: colors.select, alpha: 0.9, cap: "round" })
+        g.circle(seg.x1, seg.y1, dotR).circle(seg.x2, seg.y2, dotR).fill({ color: colors.select, alpha: 0.9 })
+      }
+    }
   }
 
   /** The selection and the hover as Figma draws them (Paul, 11-16): one line in --select on the box's edge, 2 px selected and 1 px under
@@ -271,6 +345,7 @@ export class Scene {
     for (const view of this.spare) view.destroy()
     this.spare = []
     this.layer.destroy({ children: true })
+    this.connectors.destroy()
     this.marquee.destroy()
     this.rings.destroy()
   }
@@ -283,6 +358,7 @@ function paletteOf(): Palette {
   const num = (name: string, fallback: string) => read(name, fallback).toNumber()
   const edge = read("--box-edge", "#ffffff40"), shade = read("--box-shade", "#0000008c")
   const mark = read("--mark", "#ffffff38"), mark2 = read("--mark2", "#ffffff70")
+  const noteEdge = read("--note-edge", "#756b5699"), noteLatch = read("--note-latch", "#a1927399")
   return {
     card: num("--card", "#17181b"), well: num("--well", "#0a0a0b"), line: num("--line", "#2b2d32"), ink: num("--ink", "#e8e6e1"), mute: num("--mute", "#a3a5ac"),
     select: num("--select", "#0d99ff"),
@@ -290,6 +366,7 @@ function paletteOf(): Palette {
     ember: num("--ember", "#ff8a3d"), ember2: num("--ember2", "#ffb37d"), slot: num("--ood", "#e6c14b"),
     line2: num("--line2", "#3a3d44"), mark: mark.toNumber(), markAlpha: mark.alpha, mark2: mark2.toNumber(), mark2Alpha: mark2.alpha,
     box: num("--box", "#202226"), edge: edge.toNumber(), edgeAlpha: edge.alpha, shade: shade.toNumber(), shadeAlpha: shade.alpha,
+    noteBg: num("--note-bg", "#23221d"), noteEdge: noteEdge.toNumber(), noteEdgeAlpha: noteEdge.alpha, noteLatch: noteLatch.toNumber(), noteLatchAlpha: noteLatch.alpha,
     check: css.getPropertyValue("--check").trim() || "#fbfbfb", check2: css.getPropertyValue("--check2").trim() || "#e8e8e8",
   }
 }

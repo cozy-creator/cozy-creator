@@ -64,6 +64,9 @@
   --box: #f8f1e1;
   --box-edge: #6f5c43bf;
   --box-shade: #4a331a38;
+  --note-bg: #faf2dc;
+  --note-edge: #a68c64b8;
+  --note-latch: #856d49a6;
 
   /* Media reads on neutral grey whatever the theme: warm cream around a picture skews it. */
   --stage: #161616;
@@ -130,6 +133,9 @@
   --box: #202226;
   --box-edge: #ffffff40;
   --box-shade: #0000008c;
+  --note-bg: #23221d;
+  --note-edge: #756b5699;
+  --note-latch: #a1927399;
   --check: #fbfbfb;
   --check2: #e8e8e8;
   color-scheme: dark;

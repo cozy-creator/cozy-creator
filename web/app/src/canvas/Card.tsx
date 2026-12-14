@@ -120,10 +120,24 @@ function FocusActions({ view, name, canCrop, cropping, onToggleCrop }: { view: E
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   const hasTool = Boolean(view.asset?.tool)
-  if (!hasTool && !canCrop) return null
+  const attachedTo = view.attachedTo
+  if (!hasTool && !canCrop && !attachedTo) return null
   const next = hasTool ? nextTake(store, view, name, tools) : null
   return (
     <div className="focus-actions canvas-control">
+      {attachedTo && (
+        <span className="focus-attach-pill">
+          Attached to {attachedTo}
+          <button
+            type="button"
+            className="focus-detach"
+            title={`Detach from ${attachedTo}`}
+            onClick={() => store.detachNote(name)}
+          >
+            Detach
+          </button>
+        </span>
+      )}
       {canCrop && onToggleCrop && (
         <button
           type="button"
@@ -767,6 +781,7 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
       className={`card focus-card ${!hasTakes ? "has-no-takes" : ""} ${view.here && !view.hereWords && view.asset?.pinned && !shownOf(view)?.absent && shownOf(view)?.number === view.asset.approved ? "showing-approved" : ""} ${here ? "here" : ""} ${view.hot ? "hot" : ""} ${cut ? "edits" : ""} ${plays ? "plays" : ""}`}
       data-asset={view.name}
       data-kind={kindOf(view)}
+      data-attached={view.attachedTo ? "true" : undefined}
       style={style}
       onClick={buttonsOnly}
     >
