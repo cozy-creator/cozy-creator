@@ -1185,7 +1185,7 @@ impl GgufMetadataPlan {
             let meta: GgufImportMeta = serde_json::from_slice(&raw).map_err(|e| {
                 LoadError::Metadata(format!("failed to parse {asset_name}: {e}"))
             })?;
-            Self::from_import_meta(ck, meta)?
+            Self::from_import_meta(ck, &component.name, meta)?
         } else if component.config.get("gguf").and_then(Json::as_object).is_some() {
             // Path B1: direct `cozytensors` `ggml.*` / plain component with explicit `config["gguf"]`.
             Self::from_direct_component(component)?
@@ -1206,7 +1206,11 @@ impl GgufMetadataPlan {
         Ok(plan)
     }
 
-    fn from_import_meta(ck: &Checkpoint, meta: GgufImportMeta) -> Result<Self> {
+    fn from_import_meta(
+        ck: &Checkpoint,
+        component_name: &str,
+        meta: GgufImportMeta,
+    ) -> Result<Self> {
         let mut kv = Vec::with_capacity(meta.kv.len());
         for (key, kind, value) in &meta.kv {
             kv.push((key.clone(), GgufValue::from_json_kind(kind, value)?));
@@ -1247,7 +1251,16 @@ impl GgufMetadataPlan {
             let mut sources = Vec::with_capacity(row.from.len());
             let mut found_bytes = 0u64;
             for (comp, key, role) in &row.from {
-                let tensor = ck.tensor(comp, key)?;
+                // When a single-file GGUF component is composed under a new component name
+                // (`cozy model upload <mmproj.gguf> ... --base <ckpt>:mmproj`), its `.gguf.json`
+                // `from` tuples still record the import-time component name (`"model"`). Prefer
+                // `component_name` when `comp` differs, falling back to `comp`.
+                let tensor = if comp == component_name {
+                    ck.tensor(comp, key)?
+                } else {
+                    ck.tensor(component_name, key)
+                        .or_else(|_| ck.tensor(comp, key))?
+                };
                 let loc = match (&tensor.body, role.as_str()) {
                     (Body::Data(at), "") => *at,
                     (Body::Encoded { parts, .. }, wanted) => parts

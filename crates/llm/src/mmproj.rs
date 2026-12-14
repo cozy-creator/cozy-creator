@@ -4337,6 +4337,97 @@ mod tests {
     }
 
     #[test]
+    fn bundled_imported_mmproj_component_resolves_composed_component_rename() {
+        let raw_bytes: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::open(store_dir.path()).unwrap();
+        let chunk_ref = store.put_bytes(&raw_bytes).unwrap();
+
+        // Simulate `cozy model upload <mmproj.gguf> ... --base <ckpt>:mmproj`:
+        // `.gguf.json` still records import-time component name `"model"` even though
+        // the component was composed as `"mmproj"`.
+        let meta_json = serde_json::json!({
+            "version": 3,
+            "kv": [
+                ["general.architecture", "string", "clip"],
+                ["general.type", "string", "mmproj"]
+            ],
+            "tensors": [
+                {
+                    "name": "v.patch_embd.weight",
+                    "type": "f32",
+                    "ne": [4],
+                    "from": [["model", "v.patch_embd.weight", ""]]
+                }
+            ]
+        });
+        let meta_ref = store
+            .put_bytes(&serde_json::to_vec(&meta_json).unwrap())
+            .unwrap();
+
+        let mut model_cfg = serde_json::Map::new();
+        model_cfg.insert(
+            "gguf".to_owned(),
+            serde_json::json!({ "general.architecture": { "type": "string", "value": "qwen4exp" } }),
+        );
+        let mut mmproj_assets = BTreeMap::new();
+        mmproj_assets.insert("mmproj-Qwen4-BF16.gguf.json".to_owned(), meta_ref);
+
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![
+                Component {
+                    name: "model".to_owned(),
+                    class: ClassRef::new("cozy", "0", "ggml"),
+                    config: model_cfg,
+                    tensors: vec![],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "mmproj".to_owned(),
+                    class: ClassRef::new("cozy", "0", "ggml"),
+                    config: serde_json::Map::new(),
+                    tensors: vec![Tensor {
+                        key: "v.patch_embd.weight".to_owned(),
+                        dtype: Dtype::F32,
+                        shape: vec![4],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: 0,
+                            length: raw_bytes.len() as u64,
+                        }),
+                    }],
+                    assets: mmproj_assets,
+                    config_file: None,
+                },
+            ],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let hdr_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&hdr_ref).unwrap();
+
+        assert!(checkpoint_has_bundled_mmproj(&ck, Some("model")));
+        let root = tempfile::tempdir().unwrap();
+        let res = ensure_cached_bundled_mmproj(&ck, Some("model"), root.path()).unwrap();
+        assert!(!res.cache_hit);
+        assert_eq!(res.source_label, "component:mmproj");
+
+        let parsed = parse_gguf_v3(&fs::read(&res.path).unwrap());
+        let written = parsed.tensors.get("v.patch_embd.weight").unwrap();
+        assert_eq!(
+            written.bytes, raw_bytes,
+            "composed mmproj component must resolve tensors under its renamed component"
+        );
+    }
+
+    #[test]
     fn mmproj_cache_lru_pruning_protects_active_entry_touches_mtime_and_cleans_stale_tmps() {
         assert_eq!(
             MmprojCacheConfig::default().max_cache_bytes,
