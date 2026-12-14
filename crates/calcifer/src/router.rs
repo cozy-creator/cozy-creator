@@ -100,8 +100,9 @@ pub(crate) struct RouteInput {
 /// Compact Stage-2 digest passed to Qwen4-35B.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CatalogDigest {
-    pub(crate) candidates: Vec<CatalogTool>,
+    #[cfg(test)]
     pub(crate) checkpoints: Vec<CatalogCheckpoint>,
+    #[cfg(test)]
     pub(crate) loras: Vec<CatalogLora>,
     pub(crate) text: String,
 }
@@ -782,8 +783,9 @@ pub(crate) fn build_catalog_digest(
     }
 
     CatalogDigest {
-        candidates: candidates.to_vec(),
+        #[cfg(test)]
         checkpoints,
+        #[cfg(test)]
         loras,
         text: out,
     }

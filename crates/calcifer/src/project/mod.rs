@@ -6401,17 +6401,6 @@ impl Walk {
                         name: Some(name.clone()),
                     });
                 }
-                // Persist compiled prompt into `#4502`'s per-model Automerge `enhanced[model_key]`
-                // slot without ever overwriting the user's Original prompt.
-                if let Err(err) = vlm_routes::persist_enhanced_prompt(
-                    self.folder(),
-                    &name,
-                    &plan.model_key,
-                    &plan.prompt,
-                    plan.negative_prompt.as_deref(),
-                ) {
-                    warn!("{name}: could not persist Auto enhanced prompt for {}: {}", plan.model_key, err.message);
-                }
                 let routed_tool = plan.tool.clone();
                 auto_original_prompt = original_prompt;
                 auto_plan = Some(plan);
@@ -6540,6 +6529,18 @@ impl Walk {
             unused.iter().for_each(|unused| self.say(Told::Said { message: unused.line(&name), name: Some(name.clone()) }));
             let (effective_made, routed_provenance) = match auto_plan {
                 Some(plan) => {
+                    // Persist compiled prompt into `#4502`'s per-model Automerge `enhanced[model_key]`
+                    // slot only after cancel/digest/machine checks pass, so a canceled render leaves
+                    // zero side effects and the user's Original prompt is never overwritten.
+                    if let Err(err) = vlm_routes::persist_enhanced_prompt(
+                        self.folder(),
+                        &name,
+                        &plan.model_key,
+                        &plan.prompt,
+                        plan.negative_prompt.as_deref(),
+                    ) {
+                        warn!("{name}: could not persist Auto enhanced prompt for {}: {}", plan.model_key, err.message);
+                    }
                     let mut made = Map::new();
                     if let Some(models_val) = plan.models_override {
                         made.insert("models".to_owned(), models_val);

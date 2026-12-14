@@ -155,8 +155,8 @@ pub(super) async fn ready_new(api: &Arc<Api>, folder: &folder::Folder, asked: &m
 /// `fields` as `tool` declares them, checked as `cozy apply` checks them (`values::checked`), each kept as it's fixed, and what was said of
 /// them. Only a tool Calcifer declares itself, read with no package described: a package's is its release's, which `cozy apply` reads
 /// (#4042's review: one rule for the Edit's rate, shape and size on every write).
-fn declared_checked(tool: Option<&str>, fields: &mut Map<String, Value>) -> Result<Vec<String>, Error> {
-    let kind = fields.get(format::NODE_KIND).and_then(Value::as_str);
+fn declared_checked(tool: Option<&str>, kind_hint: Option<&str>, fields: &mut Map<String, Value>) -> Result<Vec<String>, Error> {
+    let kind = fields.get(format::NODE_KIND).and_then(Value::as_str).or(kind_hint);
     let Some(declared) = tool.and_then(|t| crate::toolbox::declared_here_for_kind(t, kind)) else { return Ok(vec![]) };
     let reads = values::reads_of(&declared.id);
     let mut said = vec![];
@@ -202,7 +202,7 @@ pub(super) fn made(folder: &folder::Folder, id: &str, asked: &NewAsset, ready: &
         }
         let kept = canvas::pushed(folder, id, asked.moves.clone(), &asked.placed)?;
         let mut fields = asked.fields.clone();
-        declared_checked(Some(asked.tool.as_str()), &mut fields)?;
+        declared_checked(Some(asked.tool.as_str()), said.as_deref(), &mut fields)?;
         folder.edit(|written| written.added(&name, &asked.tool, &fields).map(drop))?;
         let etag = folder.reading_boxes(|written| written.get(&name).map(Boxed::etag))?.ok_or_else(|| own_lines(&name))?;
         Ok(AssetMade { name, etag, kept })
@@ -634,7 +634,11 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
             Some(tool) => Some(tool.clone()),
             None => written.get(&name).and_then(|held| held.get("tool")).and_then(Value::as_str).map(str::to_owned),
         };
-        let said = declared_checked(tool_now.as_deref(), &mut fields)?;
+        let existing_kind = written
+            .get(&name)
+            .and_then(|held| held.get(format::NODE_KIND))
+            .and_then(Value::as_str);
+        let said = declared_checked(tool_now.as_deref(), existing_kind, &mut fields)?;
         let mut edited = written.clone();
         let mut warnings = edited.set(&name, &fields)?;
         warnings.extend(said);
