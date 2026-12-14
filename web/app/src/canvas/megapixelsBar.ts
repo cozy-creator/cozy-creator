@@ -178,7 +178,7 @@ export function partitionAssetEditFields(
   editing: boolean,
   modelKey?: string,
 ) {
-  const activeModelKey = modelKey ?? enhancedModelKey(view.asset?.tool, values.models)
+  const activeModelKey = modelKey ?? enhancedModelKey(view.asset?.tool, values.models) ?? ""
   const persistedNegative =
     view.sent && "negative_prompt" in view.sent ? view.sent.negative_prompt : view.asset?.fields?.negative_prompt
   const rest = fields.filter(

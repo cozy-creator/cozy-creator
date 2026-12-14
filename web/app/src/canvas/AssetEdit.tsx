@@ -7,6 +7,7 @@ import type { Media } from "../types"
 import { Icon } from "../ui/Icon"
 import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
+import { isAutoTool } from "./autoRoute"
 import { progressOfBeats } from "./beatProgress"
 import type { CanvasStore, ElementView } from "./CanvasStore"
 import { carriedAt, carriedFile, LET_GO } from "./carry"
@@ -111,7 +112,7 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
   const mainField = place === field.field && view.asset ? mainText(allFields)?.field : undefined
   const isPrimaryPrompt = Boolean(mainField && place === mainField)
   const supportsNegative = toolSupportsNegativePrompt(allFields)
-  const rewritable = isRewritablePromptField(field, mainField)
+  const rewritable = !isAutoTool(view.asset?.tool) && isRewritablePromptField(field, mainField)
   const submit = field.type === "prompt" || isPrimaryPrompt ? () => store.run(name) : undefined
   const text = rewritable ? (
     <PromptRewriteField
@@ -871,7 +872,7 @@ export function InFrame({ name, view }: { name: string; view: ElementView }) {
   const values = (field: ToolField) => store.valueOf(name, field.field)
   const rows = list ? rowsIn(values(list)) : []
   const mentionsOf = (texts: string[]) => [...new Set(texts.flatMap(mentionsIn))]
-  const modelKey = enhancedModelKey(view.asset?.tool, store.valueOf(name, "models"))
+  const modelKey = enhancedModelKey(view.asset?.tool, store.valueOf(name, "models")) ?? ""
   const enhancedRaw = store.valueOf(name, "enhanced")
   const firstEffective =
     first && first.type !== "slot"

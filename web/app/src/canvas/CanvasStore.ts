@@ -18,6 +18,7 @@ import type {
   ErrorBody,
   HistoryStepped,
   Job,
+  JsonValue,
   MainFile,
   Pickup,
   RentFor,
@@ -36,6 +37,7 @@ import { dismiss, say } from "../ui/notes"
 import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
+import { autoToolForKind, isAutoTool, type PinSetupPatch } from "./autoRoute"
 import {
   DETACH_NUDGE_X,
   canAttachNode,
@@ -805,8 +807,9 @@ export class CanvasStore {
 
   /** Declared fields of `name`'s active tool, or `[]` when the box has no tool. */
   toolFieldsOf(name: string): BoxField[] {
-    const tool = this.get(name)?.asset?.tool
-    return tool ? (this.tools.get().get(tool)?.fields ?? []) : []
+    const asset = this.get(name)?.asset
+    if (!asset?.tool) return []
+    return isAutoTool(asset.tool) ? autoToolForKind(asset.kind).fields : (this.tools.get().get(asset.tool)?.fields ?? [])
   }
 
   /** First `<slot:...>` mention (or explicit non-empty slot field value) bound per normalized slot key on `name`. */
@@ -3129,12 +3132,47 @@ export class CanvasStore {
   /** What makes it, among those of its kind: its fields stay. */
   setTool(name: string, tool: string) {
     const key = this.resolveName(name)
-    if (this.views.get(key)?.asset?.tool === tool) return
-    const known = this.tools.get().get(tool)
+    const view = this.views.get(key)
+    if (view?.asset?.tool === tool) return
+    void this.save(key)
+    const known = isAutoTool(tool) ? autoToolForKind(view?.asset?.kind) : this.tools.get().get(tool)
     const label = known ? toolName(known) : tool.split(/[/\\]/).at(-1)
     const edit = this.step(`Switched ${key} to ${label}`, [key])
     this.over(key, { tool }, (served, write) => this.client.patchAsset(this.projectId!, served, { tool }, write), "change the tool on", edit, { done: (answer) => answer.warnings?.forEach((line) => say(line)) })
     this.reshape(key)
+  }
+
+  /** Pins an Auto-routed take's concrete tool, checkpoint, LoRAs, and parameters onto the node without touching its Original prompt. */
+  pinAutoSetup(name: string, patch: PinSetupPatch) {
+    const key = this.resolveName(name)
+    const view = this.views.get(key)
+    if (!view?.asset || !patch.tool) return
+    void this.save(key)
+    const known = this.tools.get().get(patch.tool)
+    const label = known ? toolName(known) : patch.tool.split(/[/\\]/).at(-1) ?? patch.tool
+    const edit = this.step(`Pinned ${key} to ${label}`, [key])
+    const currentFields = { ...view.asset.fields, ...view.sent, ...view.drafts }
+    const sendFields: Record<string, JsonValue> = { ...patch.fields }
+    if (!("models" in sendFields) && currentFields.models != null) sendFields.models = null
+    if (!("lora" in sendFields) && currentFields.lora != null) sendFields.lora = null
+    const nextFields: Record<string, JsonValue> = {}
+    for (const [field, value] of Object.entries({ ...currentFields, ...sendFields })) {
+      if (value !== null && value !== undefined) nextFields[field] = value as JsonValue
+    }
+    const body: AssetPatch = {
+      tool: patch.tool,
+      ...(Object.keys(sendFields).length ? { fields: sendFields } : {}),
+    }
+    this.over(
+      key,
+      { tool: patch.tool, fields: nextFields },
+      (served, write) => this.client.patchAsset(this.projectId!, served, body, write),
+      "pin the Auto setup on",
+      edit,
+      { done: (answer) => answer.warnings?.forEach((line) => say(line)) },
+    )
+    this.reshape(key)
+    say(`Pinned ${label} setup`)
   }
 
   // Names in a text

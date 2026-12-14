@@ -1,4 +1,5 @@
 import { useSignal } from "../ui/signal"
+import { autoToolForKind, isAutoTool } from "./autoRoute"
 import type { ElementView } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { fieldsOf } from "./controls"
@@ -25,7 +26,7 @@ export function FaceIdentityControl({ name, view }: { name: string; view: Elemen
   useSignal(store.names)
 
   if (!view.asset?.tool) return null
-  const tool = tools.get(view.asset.tool)
+  const tool = isAutoTool(view.asset.tool) ? autoToolForKind(view.asset.kind) : tools.get(view.asset.tool)
   const fields = fieldsOf(view.asset, tools)
   const values = valuesOf(view)
   const resolveKind = (mention: string) => {
