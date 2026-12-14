@@ -243,6 +243,7 @@ impl InProcessHost {
 
         let loaded = crate::config::for_local(&home, &shared_config)?;
         let home_for_host = home.clone();
+        let runtime_for_sidecars = runtime.clone();
         let booted = tokio::task::spawn_blocking(move || -> io::Result<_> {
             let crate::config::Config {
                 grant,
@@ -399,6 +400,17 @@ impl InProcessHost {
             if let Some(broken) = &broken {
                 lifecycle.broken(&broken.message);
             }
+            let sidecar_env = if !gpus.is_empty() && broken.is_none() {
+                crate::machine::local_sidecars::ensure_on_boot(
+                    &paths,
+                    &grant.home,
+                    &gpus,
+                    &runtime_for_sidecars,
+                    dev,
+                )
+            } else {
+                None
+            };
 
             {
                 let devices: Vec<String> =
@@ -406,6 +418,14 @@ impl InProcessHost {
                 let exec_home = engine.join("executor-home");
                 std::fs::create_dir_all(&exec_home)?;
                 crate::private_io::keep_births_in(engine.join("private-executors"))?;
+                let mut executor_env =
+                    crate::launch_identity::default_executor_environment(&exec_home);
+                if let Some(ref provisioned) = sidecar_env {
+                    crate::machine::local_sidecars::apply_executor_env(
+                        &mut executor_env,
+                        provisioned,
+                    );
+                }
                 let gpu_cfg = serde_json::json!({
                     "devices": devices.join(","),
                     "inventory": gpus,
@@ -413,7 +433,7 @@ impl InProcessHost {
                     "authorized_device_limit_bytes": null,
                     "gpu_memory_limit": gpu_memory_limit,
                     "display_pace": display_pace,
-                    "environment": crate::launch_identity::default_executor_environment(&exec_home),
+                    "environment": executor_env,
                     "host": {"mode": mode.name()},
                     "gpu_samples": gpu_samples,
                     "dev": dev,
