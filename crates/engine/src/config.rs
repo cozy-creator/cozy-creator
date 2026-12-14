@@ -163,6 +163,7 @@ fn known(name: &str) -> bool {
         || PROVIDER.contains(&name)
         || crate::native_executor::KNOWN_ENV_NAMES.contains(&name)
         || crate::machine::rc_autoupdate::KNOWN_ENV_NAMES.contains(&name)
+        || crate::machine::local_sidecars::KNOWN_ENV_NAMES.contains(&name)
 }
 
 /// A load refusal naming a `machine.*` key also names the variable a pod sets it with.

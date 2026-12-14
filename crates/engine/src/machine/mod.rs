@@ -7,6 +7,7 @@ pub(crate) mod grant;
 pub(crate) mod hub;
 pub(crate) mod identity;
 pub(crate) mod lifecycle;
+pub(crate) mod local_sidecars;
 pub(crate) mod net;
 pub(crate) mod player;
 pub(crate) mod probe;

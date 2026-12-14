@@ -281,12 +281,29 @@ fn run_machine(
     if let Some(broken) = &broken {
         lifecycle.broken(&broken.message);
     }
+    let sidecar_env = if !rental && !gpus.is_empty() && broken.is_none() {
+        boot.at("sidecars");
+        crate::machine::local_sidecars::ensure_on_boot(
+            &paths,
+            &grant.home,
+            &updates,
+            &gpus,
+            runtime.handle(),
+            dev,
+        )
+    } else {
+        None
+    };
     boot.at("pool");
     {
         let devices: Vec<String> = gpus.iter().map(|g| g.device_index.to_string()).collect();
         let home = engine.join("executor-home");
         std::fs::create_dir_all(&home)?;
         crate::private_io::keep_births_in(engine.join("private-executors"))?;
+        let mut executor_env = crate::launch_identity::default_executor_environment(&home);
+        if let Some(ref provisioned) = sidecar_env {
+            crate::machine::local_sidecars::apply_executor_env(&mut executor_env, provisioned);
+        }
         let config = serde_json::json!({
             "devices": devices.join(","),
             "inventory": gpus,
@@ -294,7 +311,7 @@ fn run_machine(
             "authorized_device_limit_bytes": null,
             "gpu_memory_limit": gpu_memory_limit,
             "display_pace": display_pace,
-            "environment": crate::launch_identity::default_executor_environment(&home),
+            "environment": executor_env,
             // `machine.mode`, else a rented pod is the machine's alone and anywhere else it is a guest.
             "host": {"mode": mode.name()},
             "gpu_samples": gpu_samples,
