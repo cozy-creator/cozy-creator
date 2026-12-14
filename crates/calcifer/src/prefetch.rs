@@ -420,23 +420,36 @@ impl Lists {
         names.extend(guessed.iter().map(|guess| guess.machine.clone()));
         names.sort();
         names.dedup();
+        lock(&self.pinned).retain(|_, pinned| pinned.since.elapsed() < PINNED);
+        let pinned_snapshot: Vec<((String, String), Pinned)> =
+            lock(&self.pinned).iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let frames: HashMap<String, v1::StatusFrame> = names
+            .iter()
+            .filter_map(|name| Some((name.clone(), machines.frame(name)?)))
+            .collect();
+        let (mut demand_map, withheld_notes) = plan_demand(&planned, &names, &frames, &guessed, &pinned_snapshot, machines);
+        for (folder, asset, machine, why) in withheld_notes {
+            withheld(&folder, &asset, &machine, &why);
+        }
         for name in names {
-            let Some(frame) = machines.frame(&name) else { continue };
-            let planned = if name == "local" { &planned_local } else { &planned };
-            let mut upcoming: Vec<&Listed> = planned.get(&name).into_iter().flat_map(|lists| lists.values().flatten()).collect();
+            let Some(frame) = frames.get(&name) else { continue };
+            let planned_here = if name == "local" { &planned_local } else { &planned };
+            let mut upcoming: Vec<&Listed> = planned_here.get(&name).into_iter().flat_map(|lists| lists.values().flatten()).collect();
             upcoming.sort_by_key(|listed| (listed.start_at_ms.is_none(), listed.start_at_ms));
             // Its list, each item once, in the order its machine makes them ready (cl-1278): what a render named, until the machine
             // answers it (`answered`), the oldest first; its guesses, the box touched last first; then what demand elsewhere asks of
             // it that no guess does: nothing of an encrypted project where its request may not go ahead (`Calcifer::sealed_from`,
             // cl-1123).
             let mut prepare: Vec<(String, String, v1::Predicted)> = vec![];
-            lock(&self.pinned).retain(|_, pinned| pinned.since.elapsed() < PINNED);
-            let mut pinned: Vec<Pinned> = lock(&self.pinned).iter().filter(|((machine, _), _)| *machine == name).map(|(_, pinned)| pinned.clone()).collect();
+            let mut pinned: Vec<Pinned> = pinned_snapshot
+                .iter()
+                .filter(|((machine, _), _)| *machine == name)
+                .map(|(_, pinned)| pinned.clone())
+                .collect();
             pinned.sort_by_key(|pinned| pinned.since);
             let pinned = pinned.into_iter().map(|pinned| (pinned.hub, v1::Predicted { key: String::new(), ..pinned.item }));
-            let sealed = upcoming.is_empty().then(|| machines.calcifer.sealed_from(&name)).flatten();
             let asked = (guessed.iter().filter(|guess| guess.machine == name).map(|guess| (guess.hub.clone(), guess.item.clone())))
-                .chain(demand(&planned, &name, &frame, upcoming.is_empty(), sealed.as_deref()));
+                .chain(demand_map.remove(&name).unwrap_or_default());
             for (hub, item) in pinned.chain(asked) {
                 let made = identity(&item);
                 if !prepare.iter().any(|(held, ..)| *held == made) {
@@ -448,7 +461,7 @@ impl Lists {
             lock(&self.tries).retain(|(machine, made), _| *machine != name || listed.contains(made.as_str()));
             let prepare: Vec<(String, v1::Predicted)> = prepare.into_iter().map(|(_, hub, item)| (hub, v1::Predicted { key: self.key(&name, &item), ..item })).collect();
             let now = Sent {
-                boot: started(&frame),
+                boot: started(frame),
                 upcoming: upcoming.iter().map(|listed| listed.item.clone()).collect(),
                 prepare: prepare.iter().map(|(_, item)| item.clone()).collect(),
             };
@@ -791,33 +804,253 @@ fn line(message: &str) -> String {
     }
 }
 
-/// What `machine` prepares for demand elsewhere: nothing while it has upcoming jobs or a queue; else the published functions planned
-/// on other machines that it can run, the most-asked first, each once. Local code isn't: it is sent to a machine with the job that
-/// runs it there. Nor is an encrypted project's where `sealed` says why nothing of it goes ahead (`Calcifer::sealed_from`; cl-1123,
-/// the release coordinator: "for an encrypted project the request should be on the machine that runs the run and nowhere else").
-fn demand(planned: &HashMap<String, HashMap<String, Vec<Listed>>>, machine: &str, frame: &v1::StatusFrame, idle: bool, sealed: Option<&str>) -> Vec<(String, v1::Predicted)> {
-    let queued = frame.queue.as_ref().is_some_and(|queue| !queue.is_empty());
-    if !idle || queued {
-        return vec![];
+/// Maximum number of idle peer machines that receive speculative walk-demand prefetch for a single
+/// model/request identity so queuing jobs on one pod never broadcasts giant downloads everywhere.
+const MAX_DEMAND_PEERS_PER_ITEM: usize = 1;
+
+struct DemandMachine<'a> {
+    name: &'a str,
+    frame: &'a v1::StatusFrame,
+    live: bool,
+    upcoming_empty: bool,
+    has_explicit_prepare: bool,
+    sealed: Option<&'a str>,
+}
+
+struct DemandSource<'a> {
+    planned_on: &'a str,
+    folder: &'a str,
+    asset: &'a str,
+    encrypted: bool,
+    hub: &'a str,
+    item: &'a v1::Predicted,
+    fits: &'a [String],
+}
+
+fn frame_serving_and_busy(frame: &v1::StatusFrame) -> (u32, u32) {
+    let serving = if frame.serving_gpus > 0 {
+        frame.serving_gpus
+    } else if !frame.gpus.is_empty() && frame.gpus.iter().all(|g| !g.out_of_service.is_empty()) {
+        0
+    } else {
+        frame.gpus.iter().filter(|g| g.out_of_service.is_empty()).count() as u32
+    };
+    let busy = frame
+        .queue
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|root| {
+            if root.width > 0 {
+                root.width
+            } else {
+                root.widths.first().copied().unwrap_or(0)
+            }
+        })
+        .fold(0u32, u32::saturating_add);
+    (serving, busy)
+}
+
+/// Coordinates walk-demand prefetch across all candidate machines in one pass:
+/// - Never broadcasts giant model downloads to every idle machine (`MAX_DEMAND_PEERS_PER_ITEM = 1`).
+/// - Only prefetches on an idle remote peer when a planned model has excess backlog beyond what its
+///   planned machine(s) can absorb (`busy_gpus + planned_count > serving_gpus`).
+/// - Never assigns remote walk-demand to `local`.
+/// - Uses `serving_gpus`-aware free GPU capacity (a 2x H100 with 1 busy GPU still has 1 free GPU)
+///   and excludes broken, booting, VRAM-capped, `serving_gpus == 0`, or zero-disk-room machines.
+/// - Withholds encrypted-project demand from machines `sealed` marks untrusted (`Calcifer::sealed_from`).
+fn plan_demand(
+    planned: &HashMap<String, HashMap<String, Vec<Listed>>>,
+    names: &[String],
+    frames: &HashMap<String, v1::StatusFrame>,
+    guessed: &[Guess],
+    pinned: &[((String, String), Pinned)],
+    machines: &Machines,
+) -> (HashMap<String, Vec<(String, v1::Predicted)>>, Vec<(String, String, String, String)>) {
+    let sealed_by_name: HashMap<&str, String> = names
+        .iter()
+        .filter(|name| planned.get(name.as_str()).is_none_or(|lists| lists.values().all(Vec::is_empty)))
+        .filter_map(|name| Some((name.as_str(), machines.calcifer.sealed_from(name)?)))
+        .collect();
+    let demand_machines: Vec<DemandMachine<'_>> = names
+        .iter()
+        .filter_map(|name| {
+            let frame = frames.get(name)?;
+            let upcoming_empty = planned.get(name.as_str()).is_none_or(|lists| lists.values().all(Vec::is_empty));
+            let has_explicit_prepare = guessed.iter().any(|g| g.machine == *name)
+                || pinned.iter().any(|((machine, _), _)| machine == name);
+            let live = machines.live_frame(name).is_some() && machines.gone(name).is_none();
+            Some(DemandMachine {
+                name: name.as_str(),
+                frame,
+                live,
+                upcoming_empty,
+                has_explicit_prepare,
+                sealed: sealed_by_name.get(name.as_str()).map(String::as_str),
+            })
+        })
+        .collect();
+    let sources: Vec<DemandSource<'_>> = planned
+        .iter()
+        .flat_map(|(planned_on, lists)| {
+            lists.iter().flat_map(move |(folder, items)| {
+                items.iter().map(move |listed| DemandSource {
+                    planned_on: planned_on.as_str(),
+                    folder: folder.as_str(),
+                    asset: listed.asset.as_str(),
+                    encrypted: crate::project::vault::encrypted_within(listed.project.folder_root()),
+                    hub: listed.hub.as_str(),
+                    item: &listed.item,
+                    fits: &listed.fits,
+                })
+            })
+        })
+        .collect();
+    select_demand(&demand_machines, &sources)
+}
+
+fn select_demand(
+    machines: &[DemandMachine<'_>],
+    sources: &[DemandSource<'_>],
+) -> (HashMap<String, Vec<(String, v1::Predicted)>>, Vec<(String, String, String, String)>) {
+    let mut capacity: HashMap<&str, (u32, u32)> = HashMap::new();
+    struct EligiblePeer<'a> {
+        name: &'a str,
+        has_explicit_prepare: bool,
+        sealed: Option<&'a str>,
+        free_gpus: u32,
+        load_per_gpu_milli: u64,
+        disk_room: u64,
     }
-    let mut asked: Vec<(String, usize, String, v1::Predicted)> = vec![];
-    for (folder, listed) in (planned.iter().filter(|(name, _)| name.as_str() != machine))
-        .flat_map(|(_, lists)| lists.iter().flat_map(|(folder, listed)| listed.iter().map(move |listed| (folder, listed))))
-        .filter(|(_, listed)| listed.fits.iter().any(|fits| fits == machine))
-        .filter(|(_, listed)| matches!(listed.item.spec.source, Some(v1::Source::Release(_))))
-    {
-        if let Some(why) = sealed.filter(|_| crate::project::vault::encrypted_within(listed.project.folder_root())) {
-            withheld(folder, &listed.asset, machine, why);
+    let mut eligible_peers: Vec<EligiblePeer<'_>> = vec![];
+    for machine in machines {
+        let (serving, busy) = frame_serving_and_busy(machine.frame);
+        capacity.insert(machine.name, (serving, busy));
+        if !machine.live || machine.name == "local" || !machine.upcoming_empty {
             continue;
         }
-        let key = identity(&listed.item);
-        match asked.iter_mut().find(|(held, ..)| *held == key) {
-            Some((_, count, ..)) => *count += 1,
-            None => asked.push((key, 1, listed.hub.clone(), listed.item.clone())),
+        let healthy = machine.frame.broken.is_none()
+            && machine.frame.booting.is_none()
+            && (machine.frame.phase.is_empty() || machine.frame.phase == "ready")
+            && !machine.frame.gpus.iter().any(|g| g.memory_limit_bytes > 0);
+        if !healthy || serving == 0 || busy >= serving {
+            continue;
+        }
+        let disk_room = machine.frame.disk.as_ref().map_or(u64::MAX, v1::Disk::room);
+        if disk_room == 0 {
+            continue;
+        }
+        eligible_peers.push(EligiblePeer {
+            name: machine.name,
+            has_explicit_prepare: machine.has_explicit_prepare,
+            sealed: machine.sealed,
+            free_gpus: serving.saturating_sub(busy),
+            load_per_gpu_milli: u64::from(busy).saturating_mul(1000) / u64::from(serving.max(1)),
+            disk_room,
+        });
+    }
+    if eligible_peers.is_empty() {
+        return (HashMap::new(), vec![]);
+    }
+
+    struct Group<'s, 'd> {
+        key: String,
+        hub: &'d str,
+        item: &'d v1::Predicted,
+        per_machine: HashMap<&'d str, u32>,
+        entries: Vec<&'s DemandSource<'d>>,
+    }
+    let mut groups: Vec<Group<'_, '_>> = vec![];
+    for src in sources.iter().filter(|src| matches!(src.item.spec.source, Some(v1::Source::Release(_)))) {
+        let key = identity(src.item);
+        match groups.iter_mut().find(|g| g.key == key) {
+            Some(group) => {
+                *group.per_machine.entry(src.planned_on).or_insert(0) += 1;
+                group.entries.push(src);
+            }
+            None => {
+                let mut per_machine = HashMap::new();
+                per_machine.insert(src.planned_on, 1);
+                groups.push(Group {
+                    key,
+                    hub: src.hub,
+                    item: src.item,
+                    per_machine,
+                    entries: vec![src],
+                });
+            }
         }
     }
-    asked.sort_by_key(|(_, count, ..)| std::cmp::Reverse(*count));
-    asked.into_iter().map(|(_, _, hub, item)| (hub, item)).collect()
+
+    let mut ranked_groups: Vec<(u32, usize, Group<'_, '_>)> = groups
+        .into_iter()
+        .filter_map(|group| {
+            let mut excess: u32 = 0;
+            for (&planned_on, &planned_count) in &group.per_machine {
+                let (serving, busy) = capacity.get(planned_on).copied().unwrap_or((1, 0));
+                let total_here = busy.saturating_add(planned_count);
+                excess = excess.saturating_add(total_here.saturating_sub(serving.max(1)));
+            }
+            (excess > 0).then(|| {
+                let total = group.entries.len();
+                (excess, total, group)
+            })
+        })
+        .collect();
+    ranked_groups.sort_by(|a, b| {
+        std::cmp::Reverse(a.0)
+            .cmp(&std::cmp::Reverse(b.0))
+            .then_with(|| std::cmp::Reverse(a.1).cmp(&std::cmp::Reverse(b.1)))
+            .then_with(|| a.2.key.cmp(&b.2.key))
+    });
+
+    let mut assignments: HashMap<String, Vec<(String, v1::Predicted)>> = HashMap::new();
+    let mut assigned_counts: HashMap<&str, usize> = HashMap::new();
+    let mut withheld_notes: Vec<(String, String, String, String)> = vec![];
+
+    for (_excess, _total, group) in ranked_groups {
+        let mut chosen_for_group = 0usize;
+        let mut candidates: Vec<&EligiblePeer<'_>> = vec![];
+        for peer in &eligible_peers {
+            let mut allowed = false;
+            for src in &group.entries {
+                if src.planned_on == peer.name || !src.fits.iter().any(|fit| fit == peer.name) {
+                    continue;
+                }
+                if let Some(why) = peer.sealed.filter(|_| src.encrypted) {
+                    withheld_notes.push((src.folder.to_owned(), src.asset.to_owned(), peer.name.to_owned(), why.to_owned()));
+                    continue;
+                }
+                allowed = true;
+            }
+            if allowed {
+                candidates.push(peer);
+            }
+        }
+        candidates.sort_by_key(|peer| {
+            (
+                assigned_counts.get(peer.name).copied().unwrap_or(0),
+                peer.has_explicit_prepare,
+                peer.load_per_gpu_milli,
+                std::cmp::Reverse(peer.free_gpus),
+                std::cmp::Reverse(peer.disk_room),
+                peer.name,
+            )
+        });
+        for peer in candidates {
+            if chosen_for_group >= MAX_DEMAND_PEERS_PER_ITEM {
+                break;
+            }
+            assignments
+                .entry(peer.name.to_owned())
+                .or_default()
+                .push((group.hub.to_owned(), group.item.clone()));
+            *assigned_counts.entry(peer.name).or_insert(0) += 1;
+            chosen_for_group += 1;
+        }
+    }
+
+    (assignments, withheld_notes)
 }
 
 /// Why each encrypted project's waiting job isn't prepared on a machine, by its folder, box and machine: said once until it changes.
@@ -875,4 +1108,195 @@ async fn put(
     }
     tracing::info!(target: TARGET, "lists put on {machine} in {} ms ({accessed} ms for their access)", began.elapsed().as_millis());
     Ok(())
+}
+
+#[cfg(test)]
+mod demand_tests {
+    use super::*;
+
+    fn ready_frame(gpus: u32, running_widths: &[u32]) -> v1::StatusFrame {
+        let gpu_list: Vec<v1::Gpu> = (0..gpus)
+            .map(|index| v1::Gpu {
+                index,
+                name: "NVIDIA H100".into(),
+                memory_bytes: 80 << 30,
+                ..Default::default()
+            })
+            .collect();
+        let queue: Vec<v1::Queued> = running_widths
+            .iter()
+            .map(|&width| v1::Queued {
+                running: true,
+                width,
+                widths: vec![width],
+                ..Default::default()
+            })
+            .collect();
+        v1::StatusFrame {
+            phase: "ready".into(),
+            gpus: gpu_list,
+            serving_gpus: gpus,
+            queue: Some(queue),
+            ..Default::default()
+        }
+    }
+
+    fn release_item(package: &str, entrypoint: &str) -> v1::Predicted {
+        v1::Predicted {
+            key: String::new(),
+            spec: v1::RunSpec {
+                source: Some(v1::Source::Release(v1::Release {
+                    package: package.into(),
+                    release: "1.0.0".into(),
+                    ..Default::default()
+                })),
+                entrypoint: entrypoint.into(),
+                ..Default::default()
+            },
+            interface: None,
+        }
+    }
+
+    #[test]
+    fn single_planned_job_on_idle_machine_triggers_zero_peer_downloads() {
+        let keena = ready_frame(1, &[]);
+        let zodd = ready_frame(2, &[]);
+        let gremmy = ready_frame(1, &[]);
+        let local = ready_frame(1, &[]);
+        let machines = vec![
+            DemandMachine { name: "keena", frame: &keena, live: true, upcoming_empty: false, has_explicit_prepare: false, sealed: None },
+            DemandMachine { name: "zodd", frame: &zodd, live: true, upcoming_empty: true, has_explicit_prepare: false, sealed: None },
+            DemandMachine { name: "gremmy", frame: &gremmy, live: true, upcoming_empty: true, has_explicit_prepare: false, sealed: None },
+            DemandMachine { name: "local", frame: &local, live: true, upcoming_empty: true, has_explicit_prepare: false, sealed: None },
+        ];
+        let item = release_item("_/minimax-h3", "generate");
+        let fits = vec!["keena".into(), "zodd".into(), "gremmy".into(), "local".into()];
+        let sources = vec![DemandSource {
+            planned_on: "keena",
+            folder: "/proj",
+            asset: "shot_1",
+            encrypted: false,
+            hub: "https://hub",
+            item: &item,
+            fits: &fits,
+        }];
+        let (assigned, withheld_notes) = select_demand(&machines, &sources);
+        assert!(assigned.is_empty(), "1 job on 1 idle GPU needs no peer prefetch");
+        assert!(withheld_notes.is_empty());
+    }
+
+    #[test]
+    fn backlog_fans_out_to_at_most_one_best_remote_peer_and_never_local() {
+        let keena = ready_frame(1, &[]);
+        let zodd = ready_frame(2, &[]);
+        let gremmy = ready_frame(1, &[]);
+        let local = ready_frame(1, &[]);
+        let machines = vec![
+            DemandMachine { name: "keena", frame: &keena, live: true, upcoming_empty: false, has_explicit_prepare: false, sealed: None },
+            DemandMachine { name: "zodd", frame: &zodd, live: true, upcoming_empty: true, has_explicit_prepare: false, sealed: None },
+            DemandMachine { name: "gremmy", frame: &gremmy, live: true, upcoming_empty: true, has_explicit_prepare: false, sealed: None },
+            DemandMachine { name: "local", frame: &local, live: true, upcoming_empty: true, has_explicit_prepare: false, sealed: None },
+        ];
+        let item = release_item("_/minimax-h3", "generate");
+        let fits = vec!["keena".into(), "zodd".into(), "gremmy".into(), "local".into()];
+        let sources = vec![
+            DemandSource { planned_on: "keena", folder: "/proj", asset: "shot_1", encrypted: false, hub: "https://hub", item: &item, fits: &fits },
+            DemandSource { planned_on: "keena", folder: "/proj", asset: "shot_2", encrypted: false, hub: "https://hub", item: &item, fits: &fits },
+            DemandSource { planned_on: "keena", folder: "/proj", asset: "shot_3", encrypted: false, hub: "https://hub", item: &item, fits: &fits },
+        ];
+        let (assigned, _) = select_demand(&machines, &sources);
+        assert_eq!(assigned.len(), 1, "must cap demand fan-out to 1 peer");
+        assert!(assigned.contains_key("zodd"), "2-GPU zodd beats 1-GPU gremmy");
+        assert!(!assigned.contains_key("gremmy"));
+        assert!(!assigned.contains_key("local"));
+    }
+
+    #[test]
+    fn multi_gpu_peer_with_free_gpu_receives_backlog_while_saturated_and_local_do_not() {
+        let keena = ready_frame(1, &[1]);
+        let zodd = ready_frame(2, &[1]); // 1 of 2 GPUs free
+        let gremmy = ready_frame(1, &[1]); // 0 of 1 GPUs free
+        let local = ready_frame(1, &[]);
+        let machines = vec![
+            DemandMachine { name: "keena", frame: &keena, live: true, upcoming_empty: false, has_explicit_prepare: false, sealed: None },
+            DemandMachine { name: "zodd", frame: &zodd, live: true, upcoming_empty: true, has_explicit_prepare: false, sealed: None },
+            DemandMachine { name: "gremmy", frame: &gremmy, live: true, upcoming_empty: true, has_explicit_prepare: false, sealed: None },
+            DemandMachine { name: "local", frame: &local, live: true, upcoming_empty: true, has_explicit_prepare: false, sealed: None },
+        ];
+        let item = release_item("_/minimax-h3", "generate");
+        let fits = vec!["keena".into(), "zodd".into(), "gremmy".into(), "local".into()];
+        let sources = vec![DemandSource {
+            planned_on: "keena",
+            folder: "/proj",
+            asset: "shot_1",
+            encrypted: false,
+            hub: "https://hub",
+            item: &item,
+            fits: &fits,
+        }];
+        let (assigned, _) = select_demand(&machines, &sources);
+        assert_eq!(assigned.len(), 1);
+        assert!(assigned.contains_key("zodd"));
+        assert!(!assigned.contains_key("local"));
+
+        // With only `local` as peer, `local` still receives nothing.
+        let local_only = vec![
+            DemandMachine { name: "keena", frame: &keena, live: true, upcoming_empty: false, has_explicit_prepare: false, sealed: None },
+            DemandMachine { name: "local", frame: &local, live: true, upcoming_empty: true, has_explicit_prepare: false, sealed: None },
+        ];
+        let (assigned_local, _) = select_demand(&local_only, &sources);
+        assert!(assigned_local.is_empty());
+    }
+
+    #[test]
+    fn offline_peer_with_stale_frame_does_not_steal_demand_slot_from_live_peer() {
+        let keena = ready_frame(1, &[1]);
+        let offline_zodd = ready_frame(2, &[]);
+        let live_gremmy = ready_frame(1, &[]);
+        let machines = vec![
+            DemandMachine { name: "keena", frame: &keena, live: true, upcoming_empty: false, has_explicit_prepare: false, sealed: None },
+            DemandMachine { name: "zodd", frame: &offline_zodd, live: false, upcoming_empty: true, has_explicit_prepare: false, sealed: None },
+            DemandMachine { name: "gremmy", frame: &live_gremmy, live: true, upcoming_empty: true, has_explicit_prepare: false, sealed: None },
+        ];
+        let item = release_item("_/minimax-h3", "generate");
+        let fits = vec!["keena".into(), "zodd".into(), "gremmy".into()];
+        let sources = vec![DemandSource {
+            planned_on: "keena",
+            folder: "/proj",
+            asset: "shot_1",
+            encrypted: false,
+            hub: "https://hub",
+            item: &item,
+            fits: &fits,
+        }];
+        let (assigned, _) = select_demand(&machines, &sources);
+        assert_eq!(assigned.len(), 1);
+        assert!(assigned.contains_key("gremmy"), "live 1-GPU gremmy must get slot over offline 2-GPU zodd");
+        assert!(!assigned.contains_key("zodd"));
+    }
+
+    #[test]
+    fn encrypted_demand_is_withheld_from_sealed_added_peer() {
+        let keena = ready_frame(1, &[1]);
+        let added = ready_frame(1, &[]);
+        let machines = vec![
+            DemandMachine { name: "keena", frame: &keena, live: true, upcoming_empty: false, has_explicit_prepare: false, sealed: None },
+            DemandMachine { name: "added-peer", frame: &added, live: true, upcoming_empty: true, has_explicit_prepare: false, sealed: Some("another computer's") },
+        ];
+        let item = release_item("_/minimax-h3", "generate");
+        let fits = vec!["keena".into(), "added-peer".into()];
+        let sources = vec![DemandSource {
+            planned_on: "keena",
+            folder: "/secret",
+            asset: "shot_1",
+            encrypted: true,
+            hub: "https://hub",
+            item: &item,
+            fits: &fits,
+        }];
+        let (assigned, withheld_notes) = select_demand(&machines, &sources);
+        assert!(assigned.is_empty());
+        assert_eq!(withheld_notes.len(), 1);
+        assert_eq!(withheld_notes[0].2, "added-peer");
+    }
 }

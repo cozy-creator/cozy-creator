@@ -2445,6 +2445,19 @@ impl Pool {
         self.allocations.serving()
     }
 
+    /// Why an explicit GPU count (`wanted > 0`) cannot be served on this machine when no GPU is
+    /// transiently out of service: refuses cleanly instead of silently downgrading or queuing
+    /// forever, while letting unsettled out-of-service faults wait for recovery or settle to
+    /// `gpu_lost` via [`Self::unservable`].
+    pub(crate) fn insufficient_gpus(&self, wanted: u32) -> Option<String> {
+        check_insufficient_gpus(
+            wanted,
+            self.serving_width(),
+            self.devices.len(),
+            !self.out_of_service().is_empty(),
+        )
+    }
+
     /// Why `lane` can't run now: a GPU of it out of service, or, unbound, wider than any lane in
     /// service. A run waiting for it fails as the machine's (`gpu_lost`), for its client to place it again.
     pub(crate) fn unservable(&self, lane: Option<std::ops::Range<usize>>, width: usize) -> Option<String> {
@@ -4213,6 +4226,16 @@ impl Pool {
     ) -> io::Result<bool> {
         plan.bind_native_executor(held.record.native_executor.as_ref())?;
         let root = record.root_seq();
+        if record.invocation.parent.is_empty() && record.invocation.gpus > 0 {
+            if let Some(why) = self.unservable(None, record.invocation.gpus as usize) {
+                engine.fail_unstarted(&record.id, "gpu_lost", why)?;
+                return Ok(false);
+            }
+            if let Some(why) = self.insufficient_gpus(record.invocation.gpus) {
+                engine.fail_unstarted(&record.id, ::api::estimate::INSUFFICIENT_GPUS, why)?;
+                return Ok(false);
+            }
+        }
         if plan.degree == 0 {
             if !admit()? { return Ok(false); }
             // Its widest in service, until its first call binds its lane at the width the machine's packing then gives it (cl-1187):
@@ -7630,6 +7653,30 @@ mod zygote_tests {
     }
 }
 
+fn check_insufficient_gpus(
+    wanted: u32,
+    serving: usize,
+    total_devices: usize,
+    has_out_of_service: bool,
+) -> Option<String> {
+    if wanted == 0 || (wanted as usize) <= serving {
+        return None;
+    }
+    if has_out_of_service && (wanted as usize) <= total_devices {
+        return None;
+    }
+    let effective = if has_out_of_service { total_devices } else { serving };
+    let have = match effective {
+        0 => "no GPUs in service".to_owned(),
+        1 => "1 GPU in service".to_owned(),
+        n => format!("{n} GPUs in service"),
+    };
+    let need = if wanted == 1 { "1 GPU".to_owned() } else { format!("{wanted} GPUs") };
+    Some(format!(
+        "This machine has {have}, and this run asked for {need}. Lower --gpus or run on a machine with more GPUs."
+    ))
+}
+
 #[cfg(test)]
 mod gpu_affinity_tests {
     use super::*;
@@ -9898,5 +9945,30 @@ finally:
         }
 
         pool.stop().expect("stop pool");
+    }
+
+    #[test]
+    fn check_insufficient_gpus_refuses_explicit_count_above_serving_width() {
+        assert_eq!(check_insufficient_gpus(0, 0, 0, false), None);
+        assert_eq!(check_insufficient_gpus(0, 1, 1, false), None);
+        assert_eq!(check_insufficient_gpus(1, 1, 1, false), None);
+        assert_eq!(check_insufficient_gpus(2, 2, 2, false), None);
+        assert_eq!(check_insufficient_gpus(2, 8, 8, false), None);
+
+        let one_gpu_msg = check_insufficient_gpus(2, 1, 1, false).expect("2 > 1 must refuse");
+        assert!(one_gpu_msg.contains("1 GPU in service"));
+        assert!(one_gpu_msg.contains("2 GPUs"));
+
+        let cpu_msg = check_insufficient_gpus(1, 0, 0, false).expect("1 > 0 must refuse");
+        assert!(cpu_msg.contains("no GPUs in service"));
+        assert!(cpu_msg.contains("1 GPU"));
+
+        // Transient unsettled out-of-service GPU fault on a 2-GPU host must NOT be misclassified
+        // as permanent `insufficient_gpus` for `--gpus 2`; it waits to recover or settle to `gpu_lost`.
+        assert_eq!(check_insufficient_gpus(2, 1, 2, true), None);
+        // Asking for more GPUs than hardware devices (4 > 2) still refuses cleanly even with a fault.
+        let over_hw = check_insufficient_gpus(4, 1, 2, true).expect("4 > 2 devices must refuse");
+        assert!(over_hw.contains("2 GPUs in service"));
+        assert!(over_hw.contains("4 GPUs"));
     }
 }

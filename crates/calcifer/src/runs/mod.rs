@@ -624,10 +624,10 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             if estimates {
                 notes.extend(said.into_iter().map(|message| Note { level: NoteLevel::Info, message }));
             }
-            // None of them can run it (no room for its weights; no GPU, and nothing measured says it runs without one): refused before
-            // anything downloads, with the rental its asker may choose instead.
+            // None of them can run it (no room for its weights; no GPU, and nothing measured says it runs without one;
+            // or fewer GPUs in service than explicitly asked): refused before anything downloads, with the rental its asker may choose instead.
             if let Err(e) = &chosen
-                && matches!(e.code.as_str(), "machine_disk_full" | "machine_no_gpu")
+                && matches!(e.code.as_str(), "machine_disk_full" | "machine_no_gpu" | api::estimate::INSUFFICIENT_GPUS)
                 && !estimates
                 && !named_gpuless
             {
@@ -780,7 +780,27 @@ pub(crate) async fn unnamed_set(api: &Arc<Api>, project: Option<&str>) -> Result
             return Ok(pinned);
         }
     }
-    Ok(api.machines.list(false).await.map_or_else(|_| vec![On::Machine("local".into())], |list| list.render_set()))
+    let encrypted = project.is_some_and(|named| {
+        crate::project::named(api, named)
+            .ok()
+            .is_some_and(|root| crate::project::vault::encrypted(&root))
+    });
+    let set = api.machines.list(false).await.map_or_else(
+        |_| vec![On::Machine("local".into())],
+        |list| {
+            if encrypted {
+                let allowed: Vec<_> = list
+                    .machines
+                    .into_iter()
+                    .filter(|machine| machine.kind != MachineKind::Added)
+                    .collect();
+                api::calcifer::render_set(&allowed)
+            } else {
+                list.render_set()
+            }
+        },
+    );
+    Ok(set)
 }
 
 /// Where a run that names no machine is resolved and described: this computer's, on an OS that runs models itself; on another, a

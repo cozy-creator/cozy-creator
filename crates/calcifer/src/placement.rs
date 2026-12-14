@@ -72,6 +72,10 @@ pub(crate) struct Offer {
     /// The runs its machine holds now, running or waiting, every client's (and those already sent to one on its way): of machines
     /// that finish it together, the one holding fewest takes it (cl-1224).
     pub load: u32,
+    /// Contiguous GPUs in service on this machine (`frame.serving_gpus`).
+    pub serving_gpus: u32,
+    /// GPU slots currently busy (running + queued + ahead), for multi-GPU load normalization.
+    pub busy_gpus: u32,
     pub basis: Basis,
     /// Its time is its function's warm one there (cl-967).
     pub warm: bool,
@@ -92,10 +96,15 @@ impl Offer {
         self.refusal.as_ref().is_some_and(|reason| reason.code == api::estimate::NO_GPU)
     }
 
+    /// Its machine has fewer GPUs in service than explicitly requested (`api::estimate::INSUFFICIENT_GPUS`).
+    pub(crate) fn insufficient_gpus(&self) -> bool {
+        self.refusal.as_ref().is_some_and(|reason| reason.code == api::estimate::INSUFFICIENT_GPUS)
+    }
+
     /// Its machine can't run it, by what that machine has (cl-1279, Paul 11-18: "why are you trying to place jobs on a machine that
-    /// cannot run them?"): no room on its disk for its weights (cl-1175), or no GPU. Nothing of it is ever sent there.
+    /// cannot run them?"): no room on its disk for its weights (cl-1175), no GPU, or fewer GPUs than requested. Nothing of it is ever sent there.
     pub(crate) fn unable(&self) -> bool {
-        self.short_bytes > 0 || self.no_gpu()
+        self.short_bytes > 0 || self.no_gpu() || self.insufficient_gpus()
     }
 
     /// What a job held for a machine on its way says (cl-915): `waits for pluto, ready in about 2 min`. None for one that serves.
@@ -424,6 +433,27 @@ pub(crate) fn quote(picture: &Picture, jobs: &[v1::EstimateJob], now: i64) -> Ve
         .collect();
     let quotes = api::estimate::quote(&picture.frame, now, &asks, &picture.references);
     let load = (picture.frame.queue.as_ref().map_or(0, Vec::len) + picture.ahead.len()) as u32;
+    let serving_gpus = picture.frame.serving_gpus;
+    let queue_busy_gpus: u32 = picture
+        .frame
+        .queue
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|root| {
+            if root.width > 0 {
+                root.width
+            } else {
+                root.widths.first().copied().unwrap_or(0)
+            }
+        })
+        .fold(0u32, u32::saturating_add);
+    let ahead_busy_gpus: u32 = picture
+        .ahead
+        .iter()
+        .map(|job| if job.gpus > 0 { job.gpus } else { u32::from(job.gpu) })
+        .fold(0u32, u32::saturating_add);
+    let busy_gpus = queue_busy_gpus.saturating_add(ahead_busy_gpus);
     let at = |ms: u64| now + ms as i64;
     (quotes.into_iter().skip(picture.ahead.len()).take(jobs.len()).zip(jobs))
         .map(|(quote, job)| Offer {
@@ -437,6 +467,8 @@ pub(crate) fn quote(picture: &Picture, jobs: &[v1::EstimateJob], now: i64) -> Ve
             prepare_ms: quote.prepare_ms,
             queue_position: quote.queue_position,
             load,
+            serving_gpus,
+            busy_gpus,
             basis: quote.basis,
             warm: quote.warm,
             fetch_bytes: quote.fetch_bytes,
@@ -548,7 +580,8 @@ async fn offered(api: &Arc<Api>, jobs: &[Job], machines: &[On], pictured: &[Resu
 
 /// The soonest finish of `offers` that can run there at all (release owner, 11-09: one that can't has no finish); of those within a tie
 /// of it, a machine that serves before one on its way, one on its own measured runs before one that isn't, a rental before this
-/// computer, the one holding fewest runs (every client's, cl-1224), then the sooner: never the first listed for being first (cl-1073).
+/// computer, one with the model warm in VRAM or already cached on disk before a cold download, one with free GPUs and the lowest
+/// GPU-normalized load (every client's, cl-1224), then the sooner: never the first listed for being first (cl-1073).
 /// A finish unknown never competes with a known one (Paul, 11-19: no made-up number): only where no machine's finish is known, the
 /// soonest start of those, tied as finishes are (fit, free soonest, rentals before local), else the first that can run it.
 pub(crate) fn soonest(offers: &[Offer], now: i64) -> Option<&Offer> {
@@ -558,7 +591,25 @@ pub(crate) fn soonest(offers: &[Offer], now: i64) -> Option<&Offer> {
         false => (timed, |offer| offer.finish_at_ms),
         true => (fits().collect(), |offer| offer.start_at_ms),
     };
-    let rank = |offer: &&Offer| (offer.ready_at_ms.is_some(), offer.basis != Basis::Measured, offer.machine.is_local(), offer.load);
+    let rank = |offer: &&Offer| {
+        let gpus = offer.serving_gpus;
+        let effective_busy = if offer.busy_gpus > 0 { offer.busy_gpus } else { offer.load };
+        let saturated = gpus == 0 || effective_busy >= gpus;
+        let load_per_gpu_milli = u64::from(effective_busy).saturating_mul(1000) / u64::from(gpus.max(1));
+        let free_gpus = gpus.saturating_sub(effective_busy);
+        (
+            offer.ready_at_ms.is_some(),
+            offer.basis != Basis::Measured,
+            offer.machine.is_local(),
+            !offer.warm,
+            offer.fetch_bytes > 0,
+            saturated,
+            load_per_gpu_milli,
+            std::cmp::Reverse(free_gpus),
+            offer.fetch_bytes,
+            offer.load,
+        )
+    };
     let Some(first) = pool.iter().filter_map(|offer| when(offer)).min() else { return pool.into_iter().min_by_key(rank) };
     let tie = (((first - now).max(0) as f64 * TIE) as i64).max(1000);
     pool.into_iter().filter(|offer| when(offer).is_some_and(|at| at <= first + tie)).min_by_key(|offer| (rank(offer), when(offer)))
@@ -709,20 +760,40 @@ pub(crate) fn no_gpu_line(offer: &Offer, verb: &str) -> String {
     format!("{here} has no GPU, and nothing measured says this runs without one: {verb} it on a new rental.")
 }
 
-/// What a job none of whose machines can run it says, once (`Offer::unable`): `no_gpu_line`, else `no_room_line`.
+/// What a job says that asked for more GPUs than a machine has in service.
+pub(crate) fn insufficient_gpus_line(offer: &Offer, verb: &str) -> String {
+    let here = if offer.machine.is_local() { "This computer".to_owned() } else { offer.machine.to_string() };
+    let detail = offer
+        .refusal
+        .as_ref()
+        .map(|reason| reason.message.as_str())
+        .filter(|message| !message.is_empty())
+        .map(|message| message.strip_prefix("it ").unwrap_or(message))
+        .unwrap_or("has fewer GPUs in service than requested");
+    format!("{here} {detail}: lower --gpus, or {verb} it on a machine with more GPUs.")
+}
+
+/// What a job none of whose machines can run it says, once (`Offer::unable`): `no_gpu_line`, `insufficient_gpus_line`, else `no_room_line`.
 pub(crate) fn unable_line(offer: &Offer, verb: &str) -> String {
-    match offer.no_gpu() {
-        true => no_gpu_line(offer, verb),
-        false => no_room_line(offer, verb),
+    if offer.no_gpu() {
+        no_gpu_line(offer, verb)
+    } else if offer.insufficient_gpus() {
+        insufficient_gpus_line(offer, verb)
+    } else {
+        no_room_line(offer, verb)
     }
 }
 
 /// `unable_line` as a refusal, for what isn't held to wait: nothing of it downloaded anywhere. None: each of `offers` can run it.
 pub(crate) fn cant(offers: &[Offer]) -> Option<Error> {
     let offer = unable(offers)?;
-    Some(match offer.no_gpu() {
-        true => Error::new(Kind::Unavailable, "machine_no_gpu", no_gpu_line(offer, "run")).remedy("Run it on a machine with a GPU, or a new rental with --on new."),
-        false => Error::new(Kind::Unavailable, "machine_disk_full", no_room_line(offer, "run")).remedy("Free up disk space, or run it on a new rental with --on new."),
+    Some(if offer.no_gpu() {
+        Error::new(Kind::Unavailable, "machine_no_gpu", no_gpu_line(offer, "run")).remedy("Run it on a machine with a GPU, or a new rental with --on new.")
+    } else if offer.insufficient_gpus() {
+        Error::new(Kind::Unavailable, api::estimate::INSUFFICIENT_GPUS, insufficient_gpus_line(offer, "run"))
+            .remedy("Lower --gpus, pick a machine with more GPUs, or rent a multi-GPU machine with --on new.")
+    } else {
+        Error::new(Kind::Unavailable, "machine_disk_full", no_room_line(offer, "run")).remedy("Free up disk space, or run it on a new rental with --on new.")
     })
 }
 
@@ -732,5 +803,101 @@ pub(crate) fn elsewhere_line(short: &Offer, to: &On, verb: &str) -> String {
     match short.machine.is_local() {
         true => format!("This computer's disk is {lacks} short for its models, so it {verb}s on {to}."),
         false => format!("{}'s disk is {lacks} short for its models, so it {verb}s on {to}.", short.machine),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offer(machine: &str) -> Offer {
+        Offer {
+            machine: On::Machine(machine.into()),
+            fits: true,
+            refusal: None,
+            short_bytes: 0,
+            width: 1,
+            start_at_ms: Some(1_000),
+            finish_at_ms: Some(11_000),
+            prepare_ms: 0,
+            queue_position: 0,
+            load: 0,
+            serving_gpus: 1,
+            busy_gpus: 0,
+            basis: Basis::Measured,
+            warm: false,
+            fetch_bytes: 0,
+            quoted_at_ms: 1_000,
+            size: JobSize::default(),
+            formula_ms: None,
+            ready_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn soonest_normalizes_load_by_serving_gpus_on_tie() {
+        // 1-GPU pod `gremmy` (1/1 saturated) vs 8-GPU pod `omega` (1/8 busy) and 2-GPU `zodd` (1/2 busy).
+        let mut gremmy = offer("gremmy");
+        gremmy.serving_gpus = 1;
+        gremmy.load = 1;
+        gremmy.busy_gpus = 1;
+
+        let mut zodd = offer("zodd");
+        zodd.serving_gpus = 2;
+        zodd.load = 1;
+        zodd.busy_gpus = 1;
+
+        let mut omega = offer("omega");
+        omega.serving_gpus = 8;
+        omega.load = 1;
+        omega.busy_gpus = 1;
+
+        let picked = soonest(&[gremmy.clone(), zodd.clone(), omega], 1_000).expect("picked");
+        assert_eq!(picked.machine, On::Machine("omega".into()));
+
+        let picked_two = soonest(&[gremmy, zodd], 1_000).expect("picked");
+        assert_eq!(picked_two.machine, On::Machine("zodd".into()));
+    }
+
+    #[test]
+    fn soonest_prefers_warm_and_cached_and_more_free_gpus_over_alphabetical_order() {
+        // Warm pod beats alphabetically earlier cold pod within tie window.
+        let cold_alpha = offer("alpha");
+        let mut warm_zodd = offer("zodd");
+        warm_zodd.warm = true;
+        let picked = soonest(&[cold_alpha.clone(), warm_zodd], 1_000).expect("picked");
+        assert_eq!(picked.machine, On::Machine("zodd".into()));
+
+        // On-disk (fetch_bytes == 0) beats downloading pod on untimed/tie quote.
+        let mut needs_download = offer("alpha");
+        needs_download.fetch_bytes = 20 << 30;
+        let cached = offer("zodd");
+        let picked_cached = soonest(&[needs_download, cached], 1_000).expect("picked");
+        assert_eq!(picked_cached.machine, On::Machine("zodd".into()));
+
+        // Between equally idle cold pods, multi-GPU pod beats alphabetically earlier 1-GPU pod.
+        let mut idle_2 = offer("zodd");
+        idle_2.serving_gpus = 2;
+        let picked_wide = soonest(&[cold_alpha, idle_2], 1_000).expect("picked");
+        assert_eq!(picked_wide.machine, On::Machine("zodd".into()));
+    }
+
+    #[test]
+    fn insufficient_gpus_is_unable_and_produces_actionable_refusal() {
+        let mut refused = offer("keena");
+        refused.fits = false;
+        refused.refusal = Some(v1::Reason {
+            code: api::estimate::INSUFFICIENT_GPUS.into(),
+            message: "it has 1 GPU in service, and this run asked for 4 GPUs".into(),
+            origin: "machine".into(),
+            ..Default::default()
+        });
+        assert!(refused.insufficient_gpus());
+        assert!(refused.unable());
+        let line = unable_line(&refused, "run");
+        assert!(line.contains("keena has 1 GPU in service, and this run asked for 4 GPUs"));
+        assert!(line.contains("lower --gpus"));
+        let err = cant(&[refused]).expect("cant error");
+        assert_eq!(err.code, api::estimate::INSUFFICIENT_GPUS);
     }
 }
