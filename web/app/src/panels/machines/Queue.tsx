@@ -63,18 +63,23 @@ function RunRow({ held, activity, project, boxes, now }: { held: LiveRun; activi
   const waited = namedOf(activity, run, on)
   const fraction = run.progress?.done_fraction
   const waiting = held.waiting || run.waiting
-  const said = waited.length
-    ? waitingWords(waited)
-    : going || downloadWait(run)
-      ? workWords(run, now) || waitWords(waiting) || "Running"
-      : state === "queued"
-        ? run.queue_position
-          ? `Queued, ${ordinal(run.queue_position)} in line`
-          : waitWords(waiting) || "Queued"
-        : waitWords(waiting) || "Getting ready"
+  const canceling = Boolean(run.cancel_requested && !settled(run))
+  const said = run.status === "canceled"
+    ? "Canceled"
+    : canceling
+      ? "Canceling…"
+      : waited.length
+        ? waitingWords(waited)
+        : going || downloadWait(run)
+          ? workWords(run, now) || waitWords(waiting) || "Running"
+          : state === "queued"
+            ? run.queue_position
+              ? `Queued, ${ordinal(run.queue_position)} in line`
+              : waitWords(waiting) || "Queued"
+            : waitWords(waiting) || "Getting ready"
   return (
     <li className="qrow" data-queue="run" data-run={run.number} data-state={state}>
-      <span className={`dot ${going && !on ? "work" : "idle"}`} />
+      <span className={`dot ${going && !on && !canceling ? "work" : "idle"}`} />
       {run.project_id ? (
         <Link to={to(`runs/${run.number}`)} title={`Run ${runLabel(run)}: ${run.target}`}>
           <b>{runName(run, boxes)}</b>
@@ -83,8 +88,8 @@ function RunRow({ held, activity, project, boxes, now }: { held: LiveRun; activi
         <b title={run.target}>{runName(run, boxes)}</b>
       )}
       <span className="kind">{run.project_id ? `Run ${runLabel(run)}` : "Job"}</span>
-      {going && !on && fraction != null && <Bar fraction={fraction} />}
-      {waited.length ? (
+      {going && !on && !canceling && fraction != null && <Bar fraction={fraction} />}
+      {!canceling && run.status !== "canceled" && waited.length ? (
         <a className="said waits" href={`#${anchorOf(waited[0].id)}`} title={waited.map(fetchesWords).join("; ")} onClick={(event) => { event.preventDefault(); showRow(event.currentTarget, waited[0].id) }}>
           {said}
         </a>

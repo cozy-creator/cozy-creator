@@ -52,6 +52,7 @@ import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./ve
 import { endTrimmed, mergeValue, same, spliceOf, wordsChanged } from "./words"
 import { chose } from "./triggers"
 import { plainProject } from "../app/view"
+import { settled } from "../panels/runs/words"
 
 /** The body width in this geometry publication; the node width may be an opened envelope. */
 export type ElementData = { name: string; width: number }
@@ -973,15 +974,23 @@ export class CanvasStore {
     const view = this.get(owner)
     // Once a run leaves `making`, keep its glimpse only while its absent version is actively arriving;
     // when completed with no owed outputs (e.g. a `stays` remote output), clear it so Stage never stays rendering.
-    if (!making.length && view?.glimpse?.number === run.number) {
-      if (run.status === "completed" && !this.hasArrivingOutput(run) && shownOf(view)?.absent) {
-        this.patch(owner, { run: undefined, glimpse: undefined })
-      } else if (this.hasArrivingOutput(run)) {
-        const shown = [...(run.output ?? [])].reverse().find((item) => Boolean(item.url) && /^(image|video)\//.test(item.media_type))
-        const glimpse = shown && { run: run.id, number: run.number, output: shown.name, index: shown.index, rev: shown.rev, media: shown.media_type.split("/")[0], label: shown.label, sha256: shown.sha256 ?? undefined }
-        this.patch(owner, glimpse && JSON.stringify(glimpse) !== JSON.stringify(view.glimpse) ? { run, glimpse } : { run })
+    if (!making.length) {
+      if (view?.glimpse?.number === run.number) {
+        if (run.status === "completed" && !this.hasArrivingOutput(run) && shownOf(view)?.absent) {
+          this.patch(owner, { run: undefined, glimpse: undefined })
+        } else if (this.hasArrivingOutput(run)) {
+          const shown = [...(run.output ?? [])].reverse().find((item) => Boolean(item.url) && /^(image|video)\//.test(item.media_type))
+          const glimpse = shown && { run: run.id, number: run.number, output: shown.name, index: shown.index, rev: shown.rev, media: shown.media_type.split("/")[0], label: shown.label, sha256: shown.sha256 ?? undefined }
+          this.patch(owner, glimpse && JSON.stringify(glimpse) !== JSON.stringify(view.glimpse) ? { run, glimpse } : { run })
+        } else if (run.status === "canceled" || run.status === "failed") {
+          this.patch(owner, { run, canceling: undefined, glimpse: undefined })
+        }
+        return
       }
-      return
+      if (view?.run?.number === run.number && (run.status === "canceled" || run.status === "failed")) {
+        this.patch(owner, { run, canceling: undefined, glimpse: undefined })
+        return
+      }
     }
     if (run.number !== ((view && watched(view)?.run) ?? Math.min(...making))) return
     // Only what's here: an output of a run on another machine, or a revision that hasn't landed, has nothing yet to show. A preview published
@@ -2233,31 +2242,106 @@ export class CanvasStore {
 
   /** Stops one of its takes, by its id (cl-945), gone from the box at once, and its others go on: one sent, its run; one queued, that take. */
   cancelTake(name: string, take: Taking) {
-    const view = this.get(name)
+    const key = this.resolveName(name)
+    const view = this.get(key)
     const asset = view?.asset
     const project = this.projectId
     if (!view || !asset || !project) return
-    if (watched(view)?.id === take.id) this.patch(name, { watch: undefined })
+    if (take.id && view.gone?.includes(take.id)) return
+    const run = take.run
+    const priorRun = run !== undefined ? (this.runs.get(run) ?? (view.run?.number === run ? view.run : undefined)) : undefined
+    if (priorRun && (priorRun.cancel_requested || settled(priorRun))) return
+    const wasWatch = watched(view)?.id === take.id ? view.watch : undefined
+    const priorTaking = view.taking
+    const priorCanceling = view.canceling
+    if (wasWatch !== undefined) this.patch(key, { watch: undefined })
     const taking = view.taking?.filter((held) => held.id !== take.id)
-    if (taking?.length !== view.taking?.length) this.patch(name, { taking: taking?.length ? taking : undefined })
-    if (take.id) this.patch(name, { gone: [...(view.gone ?? []), take.id] })
+    if (taking?.length !== view.taking?.length) this.patch(key, { taking: taking?.length ? taking : undefined })
+    if (take.id) this.patch(key, { gone: [...(view.gone ?? []), take.id] })
+    const otherTakes = (asset.takes ?? []).some((held) => held.id !== take.id && !view.gone?.includes(held.id))
+    const isSoleWork = run !== undefined
+      ? (asset.making ?? []).every((number) => number === run) && !otherTakes
+      : !asset.making?.length && !otherTakes
+    if (run !== undefined && priorRun) {
+      const optimistic: Run = { ...priorRun, cancel_requested: true }
+      this.runs.set(run, optimistic)
+      const patch: Partial<ElementView> = {}
+      if (view.run?.number === run) patch.run = optimistic
+      if (isSoleWork) patch.canceling = true
+      if (Object.keys(patch).length) this.patch(key, patch)
+    } else if (isSoleWork) {
+      this.patch(key, { canceling: true })
+    }
     // One with an id is off by it (`gone`), and what's listed after stays as read; a run no take names is off its runs until a read.
     const making = take.id ? {} : { making: asset.making?.filter((number) => number !== take.run) }
-    const run = take.run
-    const send = run !== undefined ? (_: string, write: Write) => this.client.cancelRun({ project, run }, write.once).then(() => ({})) : (_: string, write: Write) => this.client.cancelTakes(project, [take.id], write.once).then(() => ({}))
-    this.over(name, making, send, run !== undefined ? `cancel run ${this.runName(run)} of` : "cancel a take of", undefined)
+    const send = run !== undefined
+      ? (_: string, write: Write) => this.client.cancelRun({ project, run }, write.once)
+      : (_: string, write: Write) => this.client.cancelTakes(project, [take.id], write.once).then((): Partial<Run> => ({}))
+    this.over<Partial<Run>>(
+      key,
+      making,
+      send,
+      run !== undefined ? `cancel run ${this.runName(run)} of` : "cancel a take of",
+      undefined,
+      {
+        done: (answer) => {
+          if (answer.id && typeof answer.number === "number" && answer.status) this.applyRun(answer as Run)
+        },
+        refused: () => {
+          const current = this.get(key)
+          if (!current) return
+          const revert: Partial<ElementView> = {}
+          if (wasWatch !== undefined && current.watch === undefined) revert.watch = wasWatch
+          if (take.id && current.gone?.includes(take.id)) {
+            const nextGone = current.gone.filter((id) => id !== take.id)
+            revert.gone = nextGone.length ? nextGone : undefined
+          }
+          if (priorTaking !== undefined && current.taking !== priorTaking) revert.taking = priorTaking
+          if (!priorCanceling && current.canceling) revert.canceling = undefined
+          if (run !== undefined && priorRun && !priorRun.cancel_requested) {
+            this.runs.set(run, priorRun)
+            if (current.run?.number === run) revert.run = priorRun
+          }
+          if (Object.keys(revert).length) this.patch(key, revert)
+        },
+      },
+    )
   }
 
   /** Its render stops, wherever it is: what's queued leaves, its runs are canceled (as `cozy run cancel`), and it says Cancelling… until
    *  they end. No question is asked: Undo renders it again. */
   cancelRender(name: string) {
-    const busy = Boolean(this.get(name)?.asset?.making?.length || this.get(name)?.queued)
-    this.patch(name, { asked: undefined, taking: undefined, canceling: busy || undefined, ...(this.get(name)?.asset?.kind === "image" ? { watch: undefined } : {}) })
-    this.act(name, {
+    const key = this.resolveName(name)
+    const view = this.get(key)
+    if (!view || view.canceling) return
+    const busy = Boolean(
+      view.asset?.making?.length
+      || view.asset?.takes?.length
+      || view.asset?.standing === "making"
+      || view.queued
+      || view.asked !== undefined
+      || (view.run && !settled(view.run))
+    )
+    const priorRun = view.run && !settled(view.run) && !view.run.cancel_requested ? view.run : undefined
+    const optimisticRun = priorRun ? { ...priorRun, cancel_requested: true } : undefined
+    if (optimisticRun) this.runs.set(optimisticRun.number, optimisticRun)
+    this.patch(key, {
+      asked: undefined,
+      taking: undefined,
+      canceling: busy || undefined,
+      ...(optimisticRun ? { run: optimisticRun } : {}),
+      ...(view.asset?.kind === "image" ? { watch: undefined } : {}),
+    })
+    this.act(key, {
       send: (served, write) => this.client.cancelRender(this.projectId!, [served], write.once),
       done: () => say(`Canceled ${name}'s render`, undefined, { action: { label: "Undo", run: () => this.run(name) } }),
       refused: (error) => {
-        this.patch(name, { canceling: undefined })
+        const revert: Partial<ElementView> = { canceling: undefined }
+        if (priorRun) {
+          this.runs.set(priorRun.number, priorRun)
+          if (this.get(key)?.run?.number === priorRun.number) revert.run = priorRun
+        }
+        this.patch(key, revert)
         say(`Couldn't cancel ${name}`, error)
       },
     })

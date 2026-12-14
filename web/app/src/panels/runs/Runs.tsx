@@ -27,7 +27,13 @@ function boxesOf(project: Project | undefined): Map<number, string> {
 function RunRow({ run, now, box }: { run: Run; now: number; box?: string }) {
   const to = useTo()
   const live = !settled(run)
-  const line = run.status === "failed" || run.status === "canceled" ? run.reason?.message : live ? progressWords(run) : ""
+  const line = run.status === "failed"
+    ? run.reason?.message
+    : run.status === "canceled"
+      ? run.reason?.message || "Canceled"
+      : live
+        ? progressWords(run, { now })
+        : ""
   return (
     <li className={`runrow ${run.stalled ? "stalled" : ""}`}>
       <Link to={to(`runs/${run.number}`)}>
@@ -44,7 +50,7 @@ function RunRow({ run, now, box }: { run: Run; now: number; box?: string }) {
         {box && <small className="under fn">{target(run)}</small>}
         {line && <small className="under">{line}</small>}
         {run.stalled && <small className="under warn">{stalledWords(run.stalled, now)}</small>}
-        {live && <Bar fraction={run.progress?.done_fraction} />}
+        {live && !run.cancel_requested && <Bar fraction={run.progress?.done_fraction} />}
       </Link>
     </li>
   )

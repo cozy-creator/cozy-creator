@@ -18,6 +18,7 @@ const share = (done: number, total: number) => (total > 0 ? Math.min(1, Math.max
 
 export function takeNow(run: Run | undefined, on: Operation | undefined, machine: Machine | undefined): TakePhase {
   if (!run) return { phase: "Queued" }
+  if (run.status === "canceled") return { phase: "Canceled" }
   if (run.cancel_requested) return { phase: "Canceling" }
   if (run.status === "completed") return { phase: "Saving", share: run.arriving ? share(run.arriving.bytes_done, run.arriving.bytes_total) : undefined }
   if (machine?.state === "booting") return { phase: "Starting up" }

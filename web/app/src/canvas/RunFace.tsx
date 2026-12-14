@@ -24,7 +24,7 @@ import { shownOf, watched } from "./shown"
  * that (step, frame, tokens, bytes), then its rate where there is one. No box, panel or bar. Cancel is a small control beside them.
  */
 export interface Face {
-  /** `queued`, `renting`, `install`, `download`, `work`, `result`, `canceling`, `failed`. */
+  /** `queued`, `renting`, `install`, `download`, `work`, `result`, `canceling`, `canceled`, `failed`. */
   phase: string
   /** The machine, or what it's waiting to be placed on. */
   machine: string
@@ -101,7 +101,7 @@ export interface Seen {
  *  held back: React reveals a fallback no sooner than 300 ms after the last (FALLBACK_THROTTLE_MS), and NN/g puts under a second as one
  *  moment, no indicator owed. A real download or install still shows, with its progress, within half a second. */
 export const STEADY_MS = 400
-const ENDS = ["canceling", "failed", "result"]
+const ENDS = ["canceling", "canceled", "failed", "result"]
 /** What each face shows now, scoped by project and slot (`project\0slot`): the run it's of, and what would replace it once it has lasted. */
 const steady = new Map<string, { face: Face; key: string; run?: number; next?: { key: string; since: number } }>()
 const steadyKey = (slot: string, project?: string | null) => `${project ?? ""}\0${slot}`
@@ -164,6 +164,7 @@ function faceNow(seen: Seen): Face {
   // where its words lead (cl-1205, cl-1218; Paul: "the 3 jobs that are like 'waiting for download...'"). Which package or models, its
   // machine's rows say: a box's line has no room for them.
   const waitingOn = (kind: string, at: string, id: string, line = where): Face => ({ ...face(kind, boxWaitWords(kind), line), leads: { machine: at, on: id } })
+  if (run?.status === "canceled") return face("canceled", "Canceled")
   if (seen.canceling || run?.cancel_requested) return face("canceling", "Canceling…")
   if (run?.status === "failed") return face("failed", `Failed: ${run.reason?.message ?? "the run failed"}`)
   if (waits && !on) return prepared(`Waiting for <${waits}>`, preparing)
@@ -274,12 +275,12 @@ export function RunFace({ view, name, number, above = false }: { view: ElementVi
   }, [settles])
   const since = run ? Math.max(0, (now - run.created_at_ms) / 1000) : undefined
   const left = run ? leftOf(run) : undefined
-  const active = Boolean(run && !["canceling", "failed"].includes(face.phase) && (!settled(run) || face.phase === "result"))
+  const active = Boolean(run && !["canceling", "canceled", "failed"].includes(face.phase) && (!settled(run) || face.phase === "result"))
   const began = run ? (run.started_at_ms ?? run.accepted_at_ms ?? run.created_at_ms) : undefined
   const elapsed = active && began != null ? Math.max(0, (now - began) / 1000) : undefined
-  const time = since !== undefined && left != null ? ` · ${short(since)} of ${short(since + left)}` : elapsed !== undefined ? ` · ${short(elapsed)}` : ""
-  const cancel = !["canceling", "failed", "result"].includes(face.phase)
-  const indeterminate = active && left == null
+  const time = active && since !== undefined && left != null && left > 0 ? ` · ${short(since)} of ${short(since + left)}` : elapsed !== undefined ? ` · ${short(elapsed)}` : ""
+  const cancel = !["canceling", "canceled", "failed", "result"].includes(face.phase)
+  const indeterminate = active && (left == null || left <= 0)
   return (
     <div className={`prog run-face ${above ? "above" : "lines"} ${face.phase} ${indeterminate ? "indeterminate" : ""}`} role="status" aria-label={`${name}'s render`} data-phase={face.phase} data-run={number}>
       {/* Its words give way to a narrow box; its numbers never do (cl-953). */}
@@ -355,7 +356,7 @@ export function RunMeter({ view, number }: { view: ElementView; number?: number 
   const now = useNow(run !== undefined && leftOf(run) !== undefined)
   const since = run ? (now - run.created_at_ms) / 1000 : undefined
   const whole = useWhole(run, since, run ? leftOf(run) : undefined)
-  if (view.canceling || run?.cancel_requested || run?.status === "failed") return null
+  if (view.canceling || run?.cancel_requested || run?.status === "canceled" || run?.status === "failed") return null
   if (whole === undefined) {
     if (!run || settled(run)) return null
     return (
