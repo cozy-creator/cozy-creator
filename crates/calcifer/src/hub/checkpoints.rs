@@ -152,23 +152,23 @@ fn keep_families(api: &Api) {
     let _ = platform::durable::replace(&kept_families(api), &serde_json::to_vec(&kept).expect("serializes"), 0o600);
 }
 
-/// A declared default: its family label or header, and its real checkpoint kind.
-async fn named(api: &Api, client: &Client, endpoint: &Endpoint, hub: &Origin, default: &str) -> Option<DefaultModel> {
+/// A declared default: its family label or header, its real checkpoint kind, and its card for tag caching.
+async fn named(client: &Client, endpoint: &Endpoint, hub: &Origin, default: &str) -> Option<(DefaultModel, types::ModelCard)> {
     let reference = ModelRef::parse(default).ok()?;
     let model_id = match &reference {
         ModelRef::Hub { model, .. } | ModelRef::Checkpoint { model, .. } => model,
         _ => return None,
     };
     let card = (client.get_model(&model_id.org, &model_id.name).await).inspect_err(|why| tracing::debug!("{default}: {why}")).ok()?;
-    api.model_tags.record_card(hub.as_str(), &card);
     let facts = match reference_header(&card, &reference) {
         Some(header) => read(endpoint, hub, header).await,
         None => None,
     };
-    Some(DefaultModel {
+    let model = DefaultModel {
         family: family(card.model.family.clone(), facts.as_ref().and_then(|facts| facts.family.as_deref())).0,
         kind: known_kind(&card, facts.as_ref()),
-    })
+    };
+    Some((model, card))
 }
 
 fn known_kind(card: &types::ModelCard, facts: Option<&Facts>) -> Option<ModelKind> {
@@ -317,19 +317,30 @@ pub(crate) fn families(api: &std::sync::Arc<Api>, hub: &str, tools: &mut [Tool])
                 let Ok(endpoint) = distribution(&client, &origin).await else { return };
                 let (api, client, endpoint, origin) = (&api, &client, &endpoint, &origin);
                 let reads = unread.into_iter().map(|default| async move {
-                    let model = named(api, client, endpoint, origin, &default).await.unwrap_or_default();
-                    (default, model)
+                    let read = named(client, endpoint, origin, &default).await;
+                    (default, read)
                 });
-                let reads: Vec<(String, DefaultModel)> = stream::iter(reads).buffered(READS).collect().await;
+                let reads: Vec<(String, Option<(DefaultModel, types::ModelCard)>)> = stream::iter(reads).buffered(READS).collect().await;
+                let mut cards = Vec::new();
                 let changed = {
                     let mut held = named_so_far(api).lock().expect("named lock");
                     let mut changed = false;
-                    for (default, model) in reads {
+                    for (default, read) in reads {
+                        let model = match read {
+                            Some((model, card)) => {
+                                cards.push(card);
+                                model
+                            }
+                            None => DefaultModel::default(),
+                        };
                         let was = held.insert(format!("{origin} {default}"), (Instant::now(), model.clone()));
                         changed |= was.is_none_or(|(_, was)| was != model);
                     }
                     changed
                 };
+                if !cards.is_empty() {
+                    api.model_tags.record_cards(origin.as_str(), &cards);
+                }
                 keep_families(api);
                 if changed {
                     crate::events::tools_changed();

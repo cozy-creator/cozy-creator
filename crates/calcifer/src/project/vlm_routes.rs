@@ -194,6 +194,17 @@ fn asset_image_file(
 }
 
 const PRIMARY_MODEL_SLOTS: &[&str] = &["checkpoint", "model", "base", "unet", "dit", "transformer"];
+const AUXILIARY_MODEL_SLOTS: &[&str] = &[
+    "lora",
+    "adapter",
+    "controlnet",
+    "vae",
+    "clip",
+    "text_encoder",
+    "encoder",
+    "upscaler",
+    "refiner",
+];
 
 fn model_ref_of(entry: &Value) -> Option<String> {
     match entry {
@@ -227,8 +238,8 @@ fn infer_asset_model(asset: &format::Asset) -> Option<String> {
             }
             map.iter()
                 .filter(|(slot, _)| {
-                    let lower = slot.to_ascii_lowercase();
-                    !lower.contains("lora") && !lower.contains("adapter")
+                    let lower = slot.to_ascii_lowercase().replace('-', "_");
+                    !AUXILIARY_MODEL_SLOTS.iter().any(|aux| lower.contains(aux))
                 })
                 .find_map(|(_, entry)| model_ref_of(entry))
         }
@@ -869,6 +880,39 @@ mod tests {
                     ],
                     at: None,
                 },
+                Boxed {
+                    id: "aux-only-id".into(),
+                    name: "aux_only".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        (
+                            "models".into(),
+                            json!({
+                                "controlnet": { "ref": "author/controlnet-depth@0.1.0" },
+                                "vae": { "ref": "author/sdxl-vae@0.1.0" },
+                                "text-encoder": { "ref": "author/clip-l@0.1.0" },
+                                "upscaler": { "ref": "author/dat2@0.1.0" },
+                                "refiner": { "ref": "author/sdxl-refiner@0.1.0" }
+                            }),
+                        ),
+                    ],
+                    at: None,
+                },
+                Boxed {
+                    id: "string-slot-id".into(),
+                    name: "string_slot".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        (
+                            "models".into(),
+                            json!({
+                                "controlnet": { "ref": "author/controlnet-canny@0.1.0" },
+                                "model": "cyberdelia/cyberrealistic-pony"
+                            }),
+                        ),
+                    ],
+                    at: None,
+                },
             ],
         };
         let doc = Doc::of(&folder, &written, &lock).unwrap();
@@ -880,6 +924,11 @@ mod tests {
         assert_eq!(
             infer_asset_model(&doc.assets[2]).as_deref(),
             Some("purplesmartai/pony-diffusion-v6-xl")
+        );
+        assert_eq!(infer_asset_model(&doc.assets[3]), None);
+        assert_eq!(
+            infer_asset_model(&doc.assets[4]).as_deref(),
+            Some("cyberdelia/cyberrealistic-pony")
         );
     }
 

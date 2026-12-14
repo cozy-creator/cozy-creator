@@ -323,7 +323,7 @@ fn has_general_dialect_tag(model_tags: &[String], needle: &str) -> bool {
         let norm = normalize_tag(tag);
         norm == needle
             || norm.ends_with(&suffix)
-            || (needle == "pony" && norm == "pony-xl")
+            || (needle == "pony" && matches!(norm.as_str(), "pony-xl" | "ponyxl"))
             || (needle == "illustrious"
                 && matches!(norm.as_str(), "illustriousxl" | "illustrious-xl"))
             || (needle == "noobai"
@@ -369,10 +369,10 @@ fn slug_dialect_profile(model: &str) -> Option<&'static PromptProfile> {
 
     if contains_pony_token(base) {
         Some(&PROFILE_DIALECT_PONY)
-    } else if lower.contains("illustrious") || lower.contains("nova-anime-xl") {
-        Some(&PROFILE_DIALECT_ILLUSTRIOUS)
     } else if lower.contains("noobai") || lower.contains("noob-ai") {
         Some(&PROFILE_DIALECT_NOOBAI)
+    } else if lower.contains("illustrious") || lower.contains("nova-anime-xl") {
+        Some(&PROFILE_DIALECT_ILLUSTRIOUS)
     } else {
         None
     }
@@ -399,11 +399,11 @@ fn sdxl_dialect_profile(
     if has_general_dialect_tag(model_tags, "pony") {
         return Some(&PROFILE_DIALECT_PONY);
     }
-    if has_general_dialect_tag(model_tags, "illustrious") {
-        return Some(&PROFILE_DIALECT_ILLUSTRIOUS);
-    }
     if has_general_dialect_tag(model_tags, "noobai") {
         return Some(&PROFILE_DIALECT_NOOBAI);
+    }
+    if has_general_dialect_tag(model_tags, "illustrious") {
+        return Some(&PROFILE_DIALECT_ILLUSTRIOUS);
     }
 
     model.and_then(slug_dialect_profile)
@@ -962,6 +962,26 @@ mod tests {
             )
             .id,
             "dialect-noobai"
+        );
+
+        // Illustrious-derived NoobAI checkpoints prefer `dialect-noobai` over `dialect-illustrious`.
+        assert_eq!(
+            profile_for(
+                "sdxl/image",
+                None,
+                &["illustrious".into(), "noobai".into()],
+                false
+            )
+            .id,
+            "dialect-noobai"
+        );
+        assert_eq!(
+            profile_for("sdxl/image", Some("org/noobai-illustrious-xl"), &[], false).id,
+            "dialect-noobai"
+        );
+        assert_eq!(
+            profile_for("sdxl/image", None, &["ponyxl".into()], false).id,
+            "dialect-pony"
         );
 
         // Innocent words containing `pony` (e.g. `ponytail`) never false-match Pony dialect.
