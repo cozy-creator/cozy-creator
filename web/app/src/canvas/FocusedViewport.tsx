@@ -57,12 +57,23 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
   }, [shown])
   // Hidden while it enters, nothing in it can take the caret: once shown, its words do, typing going on from what they say (a prompt is
   // MentionText's `plaintext-only`).
+  const hereWords = Boolean(view?.hereWords)
   useEffect(() => {
-    if (entering || !store.get(name)?.hereWords) return
-    const words = element.current?.querySelector<HTMLElement>(".focus-body [contenteditable]:not([contenteditable='false']), .focus-body textarea")
-    words?.focus({ preventScroll: true })
-    if (words?.isContentEditable) caretToEnd(words)
-  }, [entering, name, store])
+    if (entering || !shown || !hereWords || store.get(name)?.draft !== undefined) return
+    let frame = 0
+    const place = () => {
+      if (store.focusEntering.get() || !store.get(name)?.hereWords || store.get(name)?.draft !== undefined) return true
+      const active = document.activeElement
+      if (active instanceof HTMLElement && element.current?.contains(active) && (active.isContentEditable || ["INPUT", "TEXTAREA"].includes(active.tagName))) return true
+      const words = element.current?.querySelector<HTMLElement>(".focus-body [contenteditable]:not([contenteditable='false']), .focus-body textarea")
+      if (!words) return false
+      words.focus({ preventScroll: true })
+      if (words.isContentEditable) caretToEnd(words)
+      return document.activeElement === words
+    }
+    if (!place()) frame = requestAnimationFrame(() => { place() })
+    return () => cancelAnimationFrame(frame)
+  }, [entering, shown, hereWords, name, store])
   useEffect(() => {
     const held = element.current
     if (!held) return

@@ -17,6 +17,133 @@ const same = (a: Viewport, b: Viewport) => a.x === b.x && a.y === b.y && a.zoom 
 const valid = (view: Viewport) => Number.isFinite(view.x) && Number.isFinite(view.y) && Number.isFinite(view.zoom) && view.zoom > 0
 const GESTURES = ["drag", "pinch", "wheel", "decelerate"] as const
 
+interface FitBox { left: number; top: number; right: number; bottom: number; cx: number; cy: number }
+interface FitCluster { count: number; left: number; top: number; right: number; bottom: number; spanRatio: number; centerX: number; centerY: number; medianDistSq: number; originDistSq: number }
+
+const medianOf = (sorted: readonly number[]): number => {
+  const mid = sorted.length >> 1
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
+}
+
+const isBetterCluster = (cand: FitCluster, best: FitCluster): boolean => {
+  if (cand.count !== best.count) return cand.count > best.count
+  if (Math.abs(cand.spanRatio - best.spanRatio) > 1e-6) return cand.spanRatio < best.spanRatio
+  if (Math.abs(cand.medianDistSq - best.medianDistSq) > 1e-6) return cand.medianDistSq < best.medianDistSq
+  if (Math.abs(cand.originDistSq - best.originDistSq) > 1e-6) return cand.originDistSq < best.originDistSq
+  if (cand.centerX !== best.centerX) return cand.centerX < best.centerX
+  return cand.centerY < best.centerY
+}
+
+/**
+ * Compute the target viewport that frames `bounds` inside a `rectWidth × rectHeight` pane.
+ * When every box fits at or above `minZoom`, frames the full union. When outliers push the full
+ * union below `minZoom`, picks the densest cluster that fits inside one `(width / minZoom) × (height / minZoom)`
+ * viewport and fits that cluster cleanly instead of centering on an empty midpoint at `minZoom`.
+ */
+export function computeFitViewport({
+  bounds,
+  rectWidth,
+  rectHeight,
+  padding = {},
+  minZoom = MIN_ZOOM,
+  maxZoom = MAX_ZOOM,
+}: {
+  bounds: readonly Box[]
+  rectWidth: number
+  rectHeight: number
+  padding?: Padding
+  minZoom?: number
+  maxZoom?: number
+}): Viewport | null {
+  if (!Number.isFinite(rectWidth) || !Number.isFinite(rectHeight) || rectWidth <= 0 || rectHeight <= 0) return null
+  const floorZoom = Number.isFinite(minZoom) && minZoom > 0 ? minZoom : MIN_ZOOM
+  const ceilZoom = Number.isFinite(maxZoom) && maxZoom > 0 ? maxZoom : MAX_ZOOM
+  const boxes: FitBox[] = []
+  for (const box of bounds) {
+    if (![box.x, box.y, box.w, box.h].every(Number.isFinite)) continue
+    const left = Math.min(box.x, box.x + box.w), right = Math.max(box.x, box.x + box.w)
+    const top = Math.min(box.y, box.y + box.h), bottom = Math.max(box.y, box.y + box.h)
+    const cx = (left + right) / 2, cy = (top + bottom) / 2
+    if (![left, top, right, bottom, cx, cy].every(Number.isFinite)) continue
+    boxes.push({ left, top, right, bottom, cx, cy })
+  }
+  if (!boxes.length) return null
+  const room = (value = 0) => Math.max(0, Number.isFinite(value) ? value : 0)
+  const [pl, pt, pr, pb] = [room(padding.left), room(padding.top), room(padding.right), room(padding.bottom)]
+  const width = Math.max(1, rectWidth - pl - pr), height = Math.max(1, rectHeight - pt - pb)
+
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
+  for (const box of boxes) {
+    if (box.left < left) left = box.left
+    if (box.top < top) top = box.top
+    if (box.right > right) right = box.right
+    if (box.bottom > bottom) bottom = box.bottom
+  }
+  const rawUnionZoom = Math.min(width / Math.max(1, right - left), height / Math.max(1, bottom - top))
+  if (rawUnionZoom >= floorZoom || boxes.length === 1) {
+    const zoom = Math.max(floorZoom, Math.min(ceilZoom, rawUnionZoom))
+    return { x: pl + width / 2 - ((left + right) / 2) * zoom, y: pt + height / 2 - ((top + bottom) / 2) * zoom, zoom }
+  }
+
+  const winW = width / floorZoom
+  const winH = height / floorZoom
+  const byX = boxes
+    .map((box, index) => ({ ...box, xRank: index }))
+    .sort((a, b) => a.cx - b.cx || a.cy - b.cy || a.left - b.left || a.top - b.top)
+  for (let i = 0; i < byX.length; i++) byX[i].xRank = i
+  const byY = [...byX].sort((a, b) => a.cy - b.cy || a.cx - b.cx || a.top - b.top || a.left - b.left)
+  const medianX = medianOf(byX.map((box) => box.cx))
+  const medianY = medianOf(byY.map((box) => box.cy))
+
+  let best: FitCluster | null = null
+  let prevJ = -1
+  let j = 0
+  for (let i = 0; i < byX.length; i++) {
+    while (j + 1 < byX.length && byX[j + 1].cx - byX[i].cx <= winW + 1e-6) j++
+    if (j === prevJ) continue
+    prevJ = j
+    if (best && j - i + 1 < best.count) continue
+
+    const slab = byY.filter((box) => box.xRank >= i && box.xRank <= j)
+    let prevYl = -1
+    let yl = 0
+    for (let yk = 0; yk < slab.length; yk++) {
+      while (yl + 1 < slab.length && slab[yl + 1].cy - slab[yk].cy <= winH + 1e-6) yl++
+      if (yl === prevYl) continue
+      prevYl = yl
+      const count = yl - yk + 1
+      if (best && count < best.count) continue
+
+      let cl = Infinity, ct = Infinity, cr = -Infinity, cb = -Infinity
+      for (let k = yk; k <= yl; k++) {
+        const box = slab[k]
+        if (box.left < cl) cl = box.left
+        if (box.top < ct) ct = box.top
+        if (box.right > cr) cr = box.right
+        if (box.bottom > cb) cb = box.bottom
+      }
+      const centerX = (cl + cr) / 2, centerY = (ct + cb) / 2
+      const cand: FitCluster = {
+        count,
+        left: cl,
+        top: ct,
+        right: cr,
+        bottom: cb,
+        spanRatio: Math.max(Math.max(1, cr - cl) / width, Math.max(1, cb - ct) / height),
+        centerX,
+        centerY,
+        medianDistSq: (centerX - medianX) ** 2 + (centerY - medianY) ** 2,
+        originDistSq: centerX ** 2 + centerY ** 2,
+      }
+      if (!best || isBetterCluster(cand, best)) best = cand
+    }
+  }
+
+  const target = best ?? { left, top, right, bottom }
+  const zoom = Math.max(floorZoom, Math.min(ceilZoom, width / Math.max(1, target.right - target.left), height / Math.max(1, target.bottom - target.top)))
+  return { x: pl + width / 2 - ((target.left + target.right) / 2) * zoom, y: pt + height / 2 - ((target.top + target.bottom) / 2) * zoom, zoom }
+}
+
 /** The one camera: pixi-viewport, read once per tick after its update. Until a renderer binds it, it holds the saved view. */
 export class Camera {
   private view: Viewport
@@ -133,15 +260,10 @@ export class Camera {
   fitView({ bounds, padding = {}, minZoom = MIN_ZOOM, maxZoom = MAX_ZOOM, duration }: Fit): Promise<boolean> {
     this.measure()
     const rect = this.rect
-    const boxes = bounds.filter((box) => [box.x, box.y, box.w, box.h].every(Number.isFinite))
-    if (!rect || rect.width <= 0 || rect.height <= 0 || !boxes.length) return Promise.resolve(false)
-    const left = Math.min(...boxes.map((box) => box.x)), top = Math.min(...boxes.map((box) => box.y))
-    const right = Math.max(...boxes.map((box) => box.x + box.w)), bottom = Math.max(...boxes.map((box) => box.y + box.h))
-    const room = (value = 0) => Math.max(0, Number.isFinite(value) ? value : 0)
-    const [pl, pt, pr, pb] = [room(padding.left), room(padding.top), room(padding.right), room(padding.bottom)]
-    const width = Math.max(1, rect.width - pl - pr), height = Math.max(1, rect.height - pt - pb)
-    const zoom = Math.max(minZoom, Math.min(maxZoom, width / Math.max(1, right - left), height / Math.max(1, bottom - top)))
-    return this.setViewport({ x: pl + width / 2 - (left + right) / 2 * zoom, y: pt + height / 2 - (top + bottom) / 2 * zoom, zoom }, { duration })
+    if (!rect || rect.width <= 0 || rect.height <= 0) return Promise.resolve(false)
+    const target = computeFitViewport({ bounds, rectWidth: rect.width, rectHeight: rect.height, padding, minZoom, maxZoom })
+    if (!target) return Promise.resolve(false)
+    return this.setViewport(target, { duration })
   }
 
   setInteractionEnabled(enabled: boolean) {
