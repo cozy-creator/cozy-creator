@@ -11514,8 +11514,8 @@ pub(crate) mod tests {
                 None,
             );
             cancel_client.loaded = false;
-            let cancel_flag = CancelFlag::new();
-            let cancel_peer = cancel_flag.clone();
+            let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancel_peer = Arc::clone(&cancel_flag);
             let peer_thread = std::thread::spawn(move || {
                 let raw = read_frame(&mut b_cancel).expect("read hello").expect("frame");
                 let cmd = Command::decode(&raw).expect("decode hello");
@@ -11527,13 +11527,13 @@ pub(crate) mod tests {
                         "ok": true,
                     }),
                 );
-                cancel_peer.cancel();
+                cancel_peer.store(true, std::sync::atomic::Ordering::Release);
                 // Keep peer stream open until the client finishes cancelling and drops `slot`.
                 let _ = read_frame(&mut b_cancel);
             });
             let cancelled_multi_te_cfg = LlmClientConfig {
                 auto_spawn: false,
-                cancel_flag,
+                cancel_flag: CancelFlag(Some(cancel_flag)),
                 ..multi_te_diff_cfg.clone()
             };
             let mut slot = Some(cancel_client);

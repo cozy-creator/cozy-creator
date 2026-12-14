@@ -8425,7 +8425,9 @@ mod tests {
         //    loading incoming B (10 MiB > 8 MiB live free) evicts idle warm A so `plan_n_gpu_layers`
         //    doesn't silently spill layers to CPU!
         let bridge = AllocatorBridge::new(Arc::new(AccountingBackend::new()), Some(24 * MIB));
-        let held_ptr = bridge.alloc(0, 16 * MIB).expect("simulate 16 MiB live VRAM");
+        let held_ptr = bridge
+            .alloc(0, (16 * MIB) as usize)
+            .expect("simulate 16 MiB live VRAM");
         let mut server = ExecutorServer::new(dir.path().to_path_buf(), Arc::clone(&bridge));
         server.set_max_vram_bytes(Some(64 * MIB));
         server.set_test_vram_footprint_override("live-a", 6 * MIB);
@@ -8470,7 +8472,7 @@ mod tests {
             vec!["live-b"],
             "idle warm model live-a must be evicted when live free VRAM (8 MiB) < incoming (10 MiB)"
         );
-        assert!(bridge.free(0, held_ptr, 16 * MIB));
+        assert!(bridge.free(0, held_ptr, (16 * MIB) as usize));
 
         // 3. Lazy `mmproj` attachment updates resident slot `vram_bytes` by projector size.
         let mmproj_file = dir.path().join("fake-mmproj.gguf");
