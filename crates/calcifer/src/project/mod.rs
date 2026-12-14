@@ -5,6 +5,7 @@
 //! `project.db` (cl-803), which holds all a project says and has made, one transaction per action. The reserved package `cozy` runs
 //! here, free. One walker per project takes every render asked of it, and what it owes is kept in `project.db` too, so a restarted
 //! Calcifer goes on with it. Its clients ask and watch; the runs go on without them.
+mod actions;
 mod apply;
 mod assets;
 mod canvas;
@@ -249,6 +250,8 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/view", get(view::read).patch(view::patch))
         .route("/v1/projects/{id}/thumbs/{sha256}", get(thumbs::thumb))
         .route("/v1/projects/{id}/runs", post(runs).get(crate::api::project_list))
+        .route("/v1/projects/{id}/render-actions", post(actions::submit))
+        .route("/v1/projects/{id}/render-actions/{action}", get(actions::read))
         .route("/v1/projects/{id}/render-quotes", post(render_quotes))
         .route("/v1/projects/{id}/runs/submit", post(crate::runs::submit_project))
         .route("/v1/projects/{id}/runs/{run}", get(crate::api::show))
@@ -462,9 +465,16 @@ impl Projects {
 
     /// Project `id` held open by a stream that shows it, until the stream lets it go.
     pub(crate) fn reader(&self, api: &Arc<Api>, id: &str) -> Result<Reader, Refusal> {
+        self.event_reader(api, id, false)
+    }
+
+    pub(crate) fn event_reader(&self, api: &Arc<Api>, id: &str, observe_only: bool) -> Result<Reader, Refusal> {
         let project = self.get(api, id)?;
-        // A page shows it: what its boxes would run is guessed, and their machines made ready, while it stays open (cl-1104).
-        guess::keep(api, &project);
+        // Pages prepare likely tools (cl-1104). A terminal following a
+        // receipt must never warm unrelated drafts.
+        if !observe_only {
+            guess::keep(api, &project);
+        }
         Ok(Reader(project))
     }
 
@@ -1824,7 +1834,9 @@ impl Project {
             }
         })?;
         drop(walker);
-        self.jobs.renamed(from, to);
+        for job in self.jobs.renamed(from, to) {
+            keep_job(&self.folder, Some(job));
+        }
         self.asked.notify_one();
         Ok(())
     }
@@ -3215,7 +3227,7 @@ async fn render_quotes(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<Option<RunQuote>>, Refusal> {
     let asked: Runs = parse(&body?)?;
-    let plan = planned(&api, &id, asked).await?;
+    let plan = planned(&api, &id, asked, false).await?;
     let [On::New(sku)] = plan.ask.target.on.as_slice() else { return Ok(Json(None)) };
     let jobs = plan.jobs(&api).await.map_err(Refusal)?;
     if jobs.is_empty() {
@@ -3230,9 +3242,13 @@ async fn render_quotes(
 /// `new[:sku]` at the price its asker agreed (`render_quotes`), the one rental for all it sends is kept with its ask as its quote placed
 /// it, and its walk orders it once the ask is committed (cl-1066): nothing is bought for a render that never begins.
 async fn render(api: &Arc<Api>, id: &str, asked: Runs) -> Result<Asked, Refusal> {
+    render_scoped(api, id, asked, false).await
+}
+
+async fn render_scoped(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result<Asked, Refusal> {
     Box::pin(async move {
         let (agreed, names) = (asked.agreed, asked.names.join(" "));
-        let mut plan = planned(api, id, asked).await?;
+        let mut plan = planned(api, id, asked, receipt).await?;
         if let [On::New(sku)] = plan.ask.target.on.clone().as_slice() {
             let jobs = plan.jobs(api).await.map_err(Refusal)?;
             if jobs.is_empty() {
@@ -3250,7 +3266,7 @@ async fn render(api: &Arc<Api>, id: &str, asked: Runs) -> Result<Asked, Refusal>
                 plan.ask.order = Some(order);
             }
         }
-        begin(api, plan)
+        begin(api, plan, receipt)
     }).await
 }
 
@@ -3301,7 +3317,7 @@ impl Plan {
 }
 
 /// `asked` of project `id`, planned as `render` takes it: refused, or its ask of the walk.
-async fn planned(api: &Arc<Api>, id: &str, mut asked: Runs) -> Result<Plan, Refusal> {
+async fn planned(api: &Arc<Api>, id: &str, mut asked: Runs, receipt: bool) -> Result<Plan, Refusal> {
     let (api, id) = (api.clone(), id.to_owned());
     api::calcifer::machine_set(&asked.on).map_err(Refusal)?;
     if asked.approve && asked.n > 1 {
@@ -3398,7 +3414,7 @@ async fn planned(api: &Arc<Api>, id: &str, mut asked: Runs) -> Result<Plan, Refu
         let take = |_| Take { key: new_key(), asset: name.clone(), target: target.clone(), approve, pickup: pickup.clone() };
         takes.extend((0..n).map(take));
     }
-    if let (Some(error), true) = (first, takes.is_empty()) {
+    if let (Some(error), true) = (first, receipt || takes.is_empty()) {
         return Err(Refusal(error));
     }
     // The ids its asker made, one a take (cl-945): asked again with one it holds, that take isn't asked twice.
@@ -3421,8 +3437,8 @@ async fn planned(api: &Arc<Api>, id: &str, mut asked: Runs) -> Result<Plan, Refu
 }
 
 /// `plan` added to its project's walk, which takes it from here.
-fn begin(api: &Arc<Api>, plan: Plan) -> Result<Asked, Refusal> {
-    let Plan { project, doc, lock, snapshot, ask, added, resent, lines } = plan;
+fn begin(api: &Arc<Api>, plan: Plan, receipt: bool) -> Result<Asked, Refusal> {
+    let Plan { project, doc, lock, snapshot, mut ask, mut added, resent, mut lines } = plan;
     let (id, digest) = (project.id.clone(), ask.digest.clone());
     project.unsent.lock().expect("unsent lock").clear();
     // Hold admission through the commit and its board. The previous walk
@@ -3431,11 +3447,26 @@ fn begin(api: &Arc<Api>, plan: Plan) -> Result<Asked, Refusal> {
     let _read = vault::read_gate_blocking(&project.root).map_err(Refusal)?;
     let mut walking = project.walking.lock().expect("walking lock");
     let joined = *walking;
+    // Bind the receipt to concrete jobs under the admission lock. A new
+    // same-name job on a later board must never be silently adopted.
+    project.require_view().map_err(Refusal)?;
+    let ids = if receipt {
+        let walk = project.folder.walk_now().map_err(Refusal)?;
+        Some(actions::bind(&mut ask, &project.jobs.board(), &walk.walk.asks, &mut lines).map_err(Refusal)?)
+    } else {
+        None
+    };
+    if receipt {
+        added = ask.takes.len() as u32;
+    }
     // One transaction: its snapshot, the ask, and its key, so a retry however late runs nothing twice. What the project has lost is set aside,
     // and what's asked again fails no more.
     let lost = std::cell::Cell::new(false);
     let begun = ((!joined || added > 0) && !resent).then(|| ask.id.clone());
     (project.folder.act(|| {
+        if receipt && project.folder.written()?.snapshot().0 != digest {
+            return Err(Error::new(Kind::Conflict, "render_plan_changed", "The project changed during planning. Review it and retry.").next("cozy get"));
+        }
         project.folder.keep_snapshot(&digest, &snapshot)?;
         project.folder.update_walk(|walk| {
             if begun.is_some() {
@@ -3460,6 +3491,7 @@ fn begin(api: &Arc<Api>, plan: Plan) -> Result<Asked, Refusal> {
             })
             .collect();
         board.jobs.extend(next);
+        actions::scope(&mut board, ids.as_deref());
         let path = project.folder.dir.clone();
         let next = vec!["cozy status".into()];
         let said = lines.clone();
@@ -3474,7 +3506,8 @@ fn begin(api: &Arc<Api>, plan: Plan) -> Result<Asked, Refusal> {
     let queued = queued_now(&project, &ask.id);
     walk_under(api, &project, &mut walking);
     sync_jobs(&project, numbered(api, &project.id)).map_err(Refusal)?;
-    let board = project.jobs.board();
+    let mut board = project.jobs.board();
+    actions::scope(&mut board, ids.as_deref());
     drop(walking);
     Ok(Asked { id, ask: begun, path: project.folder.dir.clone(), joined, added, queued, said: lines, next: vec!["cozy status".into()], board })
 }
@@ -3643,7 +3676,16 @@ fn stop_jobs(api: &Api, project: &Project, wanted: &dyn Fn(&str, &str) -> bool, 
         api.machines.stop_render_order(key)?;
     }
     for job in &dropped {
-        project.jobs.ended(Job { id: job.key.clone(), asset: job.asset.clone(), state: JobState::Canceled, why: Some(why(&job.asset)), ..Job::default() });
+        keep_job(
+            &project.folder,
+            project.jobs.ended(Job {
+                id: job.key.clone(),
+                asset: job.asset.clone(),
+                state: JobState::Canceled,
+                why: Some(why(&job.asset)),
+                ..Job::default()
+            }),
+        );
     }
     // What they waited on to be made ready ends with them, unless something else waits on it.
     project.installs.cancel(api, &dropped.iter().map(|job| job.key.clone()).collect::<Vec<_>>());
@@ -4503,7 +4545,7 @@ impl Walk {
         let mut missed = self.missed.lock().expect("missed lock");
         missed.unsent += 1;
         missed.names.insert(name.to_owned());
-        self.project.jobs.ended(Job { asset: name.to_owned(), state: JobState::NotSent, ..Job::default() });
+        keep_job(self.folder(), self.project.jobs.ended(Job { asset: name.to_owned(), state: JobState::NotSent, ..Job::default() }));
     }
 
     /// A run failed `code`, saying `why`, on `machine`. The second alike stops what this walk's renders send there and cancels
@@ -4647,7 +4689,7 @@ impl Walk {
         tokio::spawn(async move {
             match Host::new(&api).ffmpeg().await {
                 Ok(_) => project.asked.notify_one(),
-                Err(error) => project.jobs.told(Told::Warning { message: format!("Cozy has no ffprobe, so tools can't see the sizes of this project's files: {}. Run `cozy doctor --fix`.", inner(&error.message)), name: None }),
+                Err(error) => drop(project.jobs.told(Told::Warning { message: format!("Cozy has no ffprobe, so tools can't see the sizes of this project's files: {}. Run `cozy doctor --fix`.", inner(&error.message)), name: None })),
             }
         });
     }
@@ -4789,7 +4831,7 @@ impl Walk {
     }
 
     fn say(&self, told: Told) {
-        self.project.jobs.told(told);
+        keep_job(self.folder(), self.project.jobs.told(told));
     }
 
     /// The board as the lock stands now, with the times last quoted.
@@ -4806,7 +4848,18 @@ impl Walk {
     /// `name` stands as it is: no new version comes of its render.
     fn stands(&self, name: &str, noun: &str, number: u32, why: String) {
         let path = self.folder().lock().ok().and_then(|lock| main_path(&lock, &lock.asset(name)?.version(number)?.files));
-        self.project.jobs.ended(Job { asset: name.to_owned(), state: JobState::Done, noun: noun.to_owned(), number: Some(number), why: Some(why), path, ..Job::default() });
+        keep_job(
+            self.folder(),
+            self.project.jobs.ended(Job {
+                asset: name.to_owned(),
+                state: JobState::Done,
+                noun: noun.to_owned(),
+                number: Some(number),
+                why: Some(why),
+                path,
+                ..Job::default()
+            }),
+        );
     }
 
     /// Gives each ready job its turn as it comes up, each sending, making or following on its own so none holds up another, and goes on
@@ -5605,7 +5658,16 @@ impl Walk {
     /// A job's asset was deleted, and it ended with nothing made: its row, and a line, say so.
     fn deleted(&self, job: &str, name: &str) {
         self.say(Told::Said { message: deleted_why(name), name: Some(name.to_owned()) });
-        self.project.jobs.ended(Job { id: job.to_owned(), asset: name.to_owned(), state: JobState::Canceled, why: Some(deleted_why(name)), ..Job::default() });
+        keep_job(
+            self.folder(),
+            self.project.jobs.ended(Job {
+                id: job.to_owned(),
+                asset: name.to_owned(),
+                state: JobState::Canceled,
+                why: Some(deleted_why(name)),
+                ..Job::default()
+            }),
+        );
     }
 
     /// The ready jobs, as many as there is room for, each given its turn; whether there were any.
@@ -5773,7 +5835,17 @@ impl Walk {
                 self.settled(&ask, &asset, &key)?;
                 match number {
                     Some(number) => self.stands(&asset, noun, number, jobs::STANDS.into()),
-                    None => self.project.jobs.ended(Job { id: key, asset, state: JobState::Done, noun: noun.into(), why: Some("nothing to do".into()), ..Job::default() }),
+                    None => keep_job(
+                        self.folder(),
+                        self.project.jobs.ended(Job {
+                            id: key,
+                            asset,
+                            state: JobState::Done,
+                            noun: noun.into(),
+                            why: Some("nothing to do".into()),
+                            ..Job::default()
+                        }),
+                    ),
                 }
                 end(id, End::Stands);
             }
@@ -5867,7 +5939,7 @@ impl Walk {
                             ended(id, End::Done, &name);
                             match self.gone(&name) {
                                 true => self.deleted(&key, &name),
-                                false => self.project.jobs.ended_if_open(&key, &name),
+                                false => keep_job(self.folder(), self.project.jobs.ended_if_open(&key, &name)),
                             }
                         }
                     }
@@ -5897,7 +5969,7 @@ impl Walk {
                 match result {
                     Ok(()) => {
                         ended(id, End::Done, &name);
-                        self.project.jobs.ended_if_open(&job, &name);
+                        keep_job(self.folder(), self.project.jobs.ended_if_open(&job, &name));
                     }
                     Err(error) => {
                         self.failed_of(&name, &kind, inputs, None, error, first);
@@ -7263,15 +7335,34 @@ impl Walk {
         })?;
         let Some(Coming { name, number, take }) = version else { return Ok(()) };
         self.project.walker.lock().expect("walker lock").arrived.insert(run.number);
-        self.project.jobs.arrived(&name, number, lost.is_none());
-        let Some(output) = lost else { return Ok(()) };
+        let jobs = self.project.jobs.arrived(&name, number, lost.is_none());
+        let Some(output) = lost else {
+            for job in jobs {
+                keep_job(self.folder(), Some(job));
+            }
+            return Ok(());
+        };
         let mut tally = self.tally.lock().expect("tally lock");
         match take {
             true => tally.takes = tally.takes.saturating_sub(1),
             false => tally.versions = tally.versions.saturating_sub(1),
         }
         let said = format!("{name}: run {} made its file, but Cozy couldn't download it: {}.", run.number, inner(&output.export_error.clone().unwrap_or_default()));
-        Err(Error::new(Kind::Unavailable, "version_unsaved", said).next(format!("cozy run watch {}", run.number)))
+        let err = Error::new(Kind::Unavailable, "version_unsaved", said).next(format!("cozy run watch {}", run.number));
+        for job in jobs {
+            keep_job(
+                self.folder(),
+                Some(Job {
+                    state: JobState::Failed,
+                    number: None,
+                    path: None,
+                    why: None,
+                    error: Some(err.clone()),
+                    ..job
+                }),
+            );
+        }
+        Err(err)
     }
 
     /// The run sent under `key`, once it ended on its machine, into the project: its outputs listed as its asset's newest version in
@@ -7405,7 +7496,7 @@ impl Walk {
         let selected = format::KINDS.contains(&kind.as_str()).then(|| version.main().cloned()).flatten();
         self.record(Some(&key), &name, &kind, version, noun, pending.approve, list_away)?;
         if coming {
-            self.project.jobs.why(&name, number, "its file is on its way here".into());
+            keep_job(self.folder(), self.project.jobs.why(&name, number, "its file is on its way here".into()));
         }
         if let Some(sha256) = selected {
             self.select_asked(&pending.ask, &name, number, &sha256)?;
@@ -7800,9 +7891,17 @@ impl Walk {
         self.say(Told::Landed { name: name.into(), noun: noun.into(), number, path, execution_ms });
         if let Some(pickup) = &version.pickup {
             self.say(Told::Said { message: pickup.said(name, number), name: Some(name.to_owned()) });
-            self.project.jobs.why(name, number, format!("picks up {} at frame {}", pickup.take, pickup.out_frame));
+            keep_job(self.folder(), self.project.jobs.why(name, number, format!("picks up {} at frame {}", pickup.take, pickup.out_frame)));
         }
         Ok(())
+    }
+}
+
+fn keep_job(folder: &Folder, job: Option<Job>) {
+    if let Some(job) = job
+        && let Err(error) = folder.keep_action_job(&job)
+    {
+        warn!("keeping render action job {}: {}", job.id, error.message);
     }
 }
 

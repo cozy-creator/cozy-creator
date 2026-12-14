@@ -500,7 +500,7 @@ pub(crate) async fn show(
     let mut readers = Vec::new();
     let mut reply = ProjectShowReply::default();
     for id in ids.iter().take(SHOWN_MOST) {
-        match api.projects.reader(&api, id) {
+        match api.projects.event_reader(&api, id, shown.observe_only) {
             Ok(reader) => {
                 readers.push(reader);
                 reply.held.push(id.clone());
@@ -522,7 +522,7 @@ pub(crate) async fn show(
     match was {
         Some(was) => {
             // A project this page shows now and didn't is used now: the index lists by it (Paul, 11-16: most recently used first).
-            for id in reply.held.iter().filter(|id| !was.readers.iter().any(|reader| reader.id() == id.as_str())) {
+            for id in reply.held.iter().filter(|id| !shown.observe_only && !was.readers.iter().any(|reader| reader.id() == id.as_str())) {
                 project::used_now(&api, id);
             }
             drop(was);
