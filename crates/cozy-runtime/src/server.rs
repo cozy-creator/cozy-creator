@@ -10061,7 +10061,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     })
                     .map(|(k, s)| (k.as_str(), &s.checkpoint)),
             );
-            let active_expander = loaded
+            let mut active_expander = loaded
                 .expander_binding
                 .as_ref()
                 .filter(|_| {
@@ -10086,6 +10086,62 @@ fn run_gpu_pipeline<W: Write + Send>(
                         }
                     }
                 });
+            if active_expander.is_none() && req_ref.prompt_upsampling {
+                match open_invoke_source_checkpoints(
+                    invoke,
+                    &loaded.slots,
+                    loaded.store_root.as_deref(),
+                ) {
+                    Ok(source_slots) => {
+                        for (param, ck) in source_slots {
+                            if slot_leaf_name(&param) != "expander" {
+                                continue;
+                            }
+                            let Some(manifest) = invoke.sources.get(&param) else {
+                                continue;
+                            };
+                            let Some(comp) = ck
+                                .header()
+                                .component("model")
+                                .or_else(|| ck.header().components().first())
+                            else {
+                                continue;
+                            };
+                            let store = invoke
+                                .store
+                                .clone()
+                                .or_else(|| {
+                                    loaded
+                                        .slots
+                                        .values()
+                                        .find_map(|s| s.store_path.clone())
+                                })
+                                .or_else(|| loaded.store_root.clone());
+                            match crate::minimax_h3_image_app::H3ImageExpanderSlot::from_checkpoint(
+                                PathBuf::from(manifest.trim()),
+                                store,
+                                comp.name.clone(),
+                                &ck,
+                            ) {
+                                Ok(slot) => {
+                                    active_expander = Some(slot);
+                                    break;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "minimax-h3-image on_demand expander asset load failed ({err}); rendering prompt as written"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "minimax-h3-image on_demand expander open failed ({err}); rendering prompt as written"
+                        );
+                    }
+                }
+            }
             let (images, rewritten_prompt, cancelled, peak_vram_bytes) =
                 crate::minimax_h3_image_app::run_minimax_h3_image_real_gpu_pipeline(
                     &invoke.request_id,

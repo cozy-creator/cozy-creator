@@ -1197,4 +1197,87 @@ mod tests {
         let huge = format!("request.turbo{}", " && true".repeat(200));
         assert!(check(&huge, &req).unwrap_err().contains("longer than"));
     }
+
+    #[test]
+    fn builtin_hidden_prompt_upsamplers_not_needed_by_default_and_opt_in_cleanly() {
+        for (pkg, ep_name, field, slots, opt_in_slots) in [
+            ("ideogram-4-6", "generate", "magic_prompt", &["magic_prompt_lora"][..], &["magic_prompt_lora"][..]),
+            ("ideogram-4-6", "image", "magic_prompt", &["magic_prompt_lora"][..], &["magic_prompt_lora"][..]),
+            ("minimax-h3-image", "generate", "prompt_upsampling", &["expander"][..], &["expander"][..]),
+            ("p-h3-image", "generate", "prompt_upsampling", &["upsampler"][..], &["upsampler"][..]),
+            ("qwen-image-2", "generate", "prompt_upsampling", &["expander_t2i", "expander_i2i"][..], &["expander_t2i"][..]),
+            (
+                "qwen-image-2",
+                "generate_turbo",
+                "prompt_upsampling",
+                &["expander_t2i", "expander_i2i"][..],
+                &["expander_t2i"][..],
+            ),
+            ("qwen-image-2", "image", "prompt_upsampling", &["expander_t2i", "expander_i2i"][..], &["expander_t2i"][..]),
+            ("flux-2", "generate", "prompt_upsampling", &["upsampler"][..], &["upsampler"][..]),
+            ("flux-2", "generate_turbo", "prompt_upsampling", &["upsampler"][..], &["upsampler"][..]),
+            ("flux-2", "image", "prompt_upsampling", &["upsampler"][..], &["upsampler"][..]),
+            ("flux.3-klein", "generate", "prompt_upsampling", &["upsampler", "drafter"][..], &["upsampler", "drafter"][..]),
+            (
+                "flux.3-klein",
+                "generate_turbo",
+                "prompt_upsampling",
+                &["upsampler", "drafter"][..],
+                &["upsampler", "drafter"][..],
+            ),
+            ("flux.3-klein", "image", "prompt_upsampling", &["upsampler", "drafter"][..], &["upsampler", "drafter"][..]),
+        ] {
+            let doc = api::builtins::find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}")).interface_value();
+            assert_eq!(faults(&doc), Vec::<String>::new(), "{pkg} has needs rule faults");
+            let entry = api::interface::entrypoint(&doc, ep_name).unwrap_or_else(|| panic!("{pkg} missing {ep_name}"));
+
+            let omitted = answers(entry, &json!({}));
+            assert!(omitted.unanswered.is_empty(), "{pkg}/{ep_name} omitted unanswered: {:?}", omitted.unanswered);
+            for slot in slots {
+                assert!(
+                    omitted.unneeded.contains(*slot),
+                    "{pkg}/{ep_name} should not need `{slot}` by default (needed={:?})",
+                    omitted.needed
+                );
+            }
+
+            let explicit_off = answers(entry, &json!({ field: false }));
+            assert!(explicit_off.unanswered.is_empty());
+            for slot in slots {
+                assert!(explicit_off.unneeded.contains(*slot), "{pkg}/{ep_name} explicit false should skip `{slot}`");
+            }
+
+            let explicit_on = answers(entry, &json!({ field: true }));
+            assert!(explicit_on.unanswered.is_empty(), "{pkg}/{ep_name} opt-in unanswered: {:?}", explicit_on.unanswered);
+            for slot in opt_in_slots {
+                assert!(explicit_on.needed.contains(*slot), "{pkg}/{ep_name} explicit true should need `{slot}`");
+            }
+        }
+
+        // Explicit null on `== true` rules must also resolve to unneeded with zero unanswered rules.
+        for (pkg, ep_name, field, slot) in [
+            ("ideogram-4-6", "generate", "magic_prompt", "magic_prompt_lora"),
+            ("ideogram-4-6", "image", "magic_prompt", "magic_prompt_lora"),
+            ("minimax-h3-image", "generate", "prompt_upsampling", "expander"),
+            ("flux.3-klein", "generate", "prompt_upsampling", "upsampler"),
+        ] {
+            let doc = api::builtins::find(pkg).unwrap().interface_value();
+            let entry = api::interface::entrypoint(&doc, ep_name).unwrap();
+            let null_ans = answers(entry, &json!({ field: Value::Null }));
+            assert!(null_ans.unanswered.is_empty(), "{pkg}/{ep_name} null unanswered: {:?}", null_ans.unanswered);
+            assert!(null_ans.unneeded.contains(slot), "{pkg}/{ep_name} null must not need `{slot}`");
+        }
+
+        // Fibo 2.0 requires VLM JSON conversion; its upsampler remains needed by default.
+        let fibo = api::builtins::find("fibo-2").unwrap().interface_value();
+        assert_eq!(faults(&fibo), Vec::<String>::new());
+        for ep_name in ["generate", "generate_turbo", "image"] {
+            let entry = api::interface::entrypoint(&fibo, ep_name).unwrap();
+            let omitted = answers(entry, &json!({}));
+            assert!(omitted.unanswered.is_empty());
+            assert!(omitted.needed.contains("upsampler"), "fibo-2/{ep_name} must keep default-on upsampler");
+            let off = answers(entry, &json!({"prompt_upsampling": false}));
+            assert!(off.unneeded.contains("upsampler"), "fibo-2/{ep_name} explicit false must disable upsampler");
+        }
+    }
 }

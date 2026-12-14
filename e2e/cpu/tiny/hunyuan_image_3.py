@@ -166,7 +166,8 @@ _DIRECT: dict[str, Json] = {"seed": 7, "aspect_ratio": "1:1", "prompt_upsampling
 CELLS: list[Cell] = [
     {"entry": "generate_turbo", "name": "text", "payload": {"prompt": _prompt("a red fox in fresh snow"), **_DIRECT},
      "check": size(1024, 1024)},
-    {"entry": "generate_turbo", "name": "thinking", "payload": {"prompt": _prompt("a red fox"), "seed": 7},
+    {"entry": "generate_turbo", "name": "thinking",
+     "payload": {"prompt": _prompt("a red fox"), "seed": 7, "prompt_upsampling": True},
      "models": {"generate_turbo.models.model": TERSE}},
     {"entry": "generate_turbo", "name": "edit", "payload": {"prompt": _prompt("give <fox> a hat", "fox"), **_DIRECT},
      "files": {"prompt.references.0.file": fox}},

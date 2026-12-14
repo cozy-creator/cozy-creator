@@ -444,7 +444,7 @@ impl MinimaxH3ImageRequest {
             crate::p_h3_image_app::rewrite_picture_mentions(&raw_prompt, &reference_keys);
 
         let prompt_upsampling = match obj.get("prompt_upsampling").filter(|v| !v.is_null()) {
-            None => true,
+            None => false,
             Some(v) => v
                 .as_bool()
                 .ok_or_else(|| "`prompt_upsampling` must be a boolean".to_owned())?,
@@ -1676,8 +1676,8 @@ mod tests {
             resolve_minimax_h3_image_target_canvas(&req_square, Some((1080, 1920)), H3_IMAGE_GRID)
                 .unwrap();
         assert_eq!(sw, sh);
-        assert!(req.prompt_upsampling);
-        assert!(req_square.prompt_upsampling);
+        assert!(!req.prompt_upsampling);
+        assert!(!req_square.prompt_upsampling);
 
         // Expander-recommended aspect ratio overrides Picture 1's aspect ratio when user left
         // `aspect_ratio` unset, while explicit user `aspect_ratio` still wins.
@@ -1707,6 +1707,14 @@ mod tests {
         assert!(!req_no_up.prompt_upsampling);
         assert_eq!(req_no_up.megapixels, 4.0);
         assert_eq!((req_no_up.width, req_no_up.height), (2048, 2048));
+
+        let req_up = MinimaxH3ImageRequest::from_payload(
+            &json!({"prompt": "opt-in edit", "prompt_upsampling": true}),
+            "generate",
+            &inputs,
+        )
+        .unwrap();
+        assert!(req_up.prompt_upsampling);
     }
 
     #[test]
