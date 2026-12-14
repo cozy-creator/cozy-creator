@@ -30,7 +30,7 @@ use crate::llm_client::SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES;
 use crate::llm_client::{PreLlmVramHost, SharedLlmClientCache};
 use crate::server::{ExecutorSession, ServerConfig, serve_ipc_stream_with_session};
 use crate::te_placement::{
-    TePlacementMode, TePlacementRouter, VisibleGpuInfo, discover_visible_gpus,
+    TeGpuTopologyPolicy, TePlacementMode, TePlacementRouter, VisibleGpuInfo, discover_visible_gpus,
 };
 use crate::vram_authority::{GpuMemoryAuthority, ModelResidencyTier};
 
@@ -567,10 +567,11 @@ impl NodeDaemonState {
                 });
             let llm_clients_lookup = Arc::clone(&llm_clients);
             let default_host_for_lookup = Arc::clone(&default_pre_llm_vram_host);
-            let te_placement_router = TePlacementRouter::with_llm_lookup(
+            let te_placement_router = TePlacementRouter::with_llm_lookup_and_policy(
                 Arc::clone(&scheduler),
                 Arc::clone(&vram_authority),
                 TePlacementMode::from_env(),
+                TeGpuTopologyPolicy::from_env(),
                 Arc::new(move |gpu_id| {
                     let mut map = llm_clients_lookup
                         .lock()
