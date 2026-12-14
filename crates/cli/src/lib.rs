@@ -11,6 +11,7 @@ use api::{
 
 mod account;
 mod calcifer_client;
+mod compare;
 mod completion;
 mod context;
 mod daemon;
@@ -71,6 +72,8 @@ enum Command {
     New(project::New),
     /// Open the current project in your browser.
     Open(open::Args),
+    /// Compare two or three pinned local image or video takes at the same source time.
+    Compare(compare::Args),
     /// Run a function in the current project.
     Run(run::Args),
     /// List the current project's nodes, or print named ones whole as a file.
@@ -254,6 +257,7 @@ async fn dispatch(ctx: &Context, command: Command) -> Result<ExitCode, Error> {
         Command::Key(args) => project::key(ctx, args).await,
         Command::Vault(args) => project::vault::exec(ctx, args).await,
         Command::Open(args) => open::exec(ctx, args).await,
+        Command::Compare(args) => compare::exec(ctx, args).await,
         Command::Login(args) => account::login(ctx, args).await,
         Command::Logout(args) => account::logout(ctx, args).await,
         Command::Whoami(args) => account::whoami(ctx, args).await,
