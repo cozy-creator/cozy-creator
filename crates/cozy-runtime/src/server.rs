@@ -11354,7 +11354,8 @@ fn parse_generation_params(
             }
             None => 1.0,
         };
-        let area = (mp * 1_048_576.0).round() as u32;
+        let clamped_mp = mp.clamp(fibo_2::FIBO2_MIN_MEGAPIXELS, fibo_2::FIBO2_MAX_MEGAPIXELS);
+        let area = (clamped_mp * 1_048_576.0).round() as u32;
         fibo_2::BriaFibo2ImageProcessor::default().get_image_size(aspect, area)
     } else if family == ModelFamily::Anima {
         crate::anima_app::resolve_anima_size(aspect_ratio.as_deref(), explicit_megapixels)?
@@ -15901,6 +15902,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!((p_max.width, p_max.height), (8192, 1024));
+
+        // `fibo-2/image` honors `megapixels` (1, 2, 4) and clamps out-of-range values to 0.25..=4.0.
+        let p_img_1 = parse_generation_params(
+            &json!({ "instructions": "a portrait", "megapixels": 1 }),
+            "image",
+            ModelFamily::Fibo2,
+            "fibo-2",
+        )
+        .unwrap();
+        assert_eq!((p_img_1.width, p_img_1.height), (1024, 1024));
+
+        let p_img_2 = parse_generation_params(
+            &json!({ "instructions": "a portrait", "megapixels": 2 }),
+            "image",
+            ModelFamily::Fibo2,
+            "fibo-2",
+        )
+        .unwrap();
+        assert_eq!((p_img_2.width, p_img_2.height), (1456, 1456));
+
+        let p_img_4 = parse_generation_params(
+            &json!({ "instructions": "a portrait", "megapixels": 4 }),
+            "image",
+            ModelFamily::Fibo2,
+            "fibo-2",
+        )
+        .unwrap();
+        assert_eq!((p_img_4.width, p_img_4.height), (2048, 2048));
+
+        let p_clamped_hi = parse_generation_params(
+            &json!({ "prompt": "a mural", "megapixels": 9.0 }),
+            "generate",
+            ModelFamily::Fibo2,
+            "fibo-2",
+        )
+        .unwrap();
+        assert_eq!((p_clamped_hi.width, p_clamped_hi.height), (2048, 2048));
+
+        let p_clamped_lo = parse_generation_params(
+            &json!({ "prompt": "a thumbnail", "megapixels": 0.05 }),
+            "generate",
+            ModelFamily::Fibo2,
+            "fibo-2",
+        )
+        .unwrap();
+        assert_eq!((p_clamped_lo.width, p_clamped_lo.height), (512, 512));
     }
 
     #[cfg(not(any(feature = "cuda", feature = "metal")))]

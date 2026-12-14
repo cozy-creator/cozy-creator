@@ -126,8 +126,18 @@ pub const FIBO2_MAX_SIDE: u32 = 8192;
 /// Minimum allowed image area in megapixels (`0.25 MP`).
 pub const FIBO2_MIN_MEGAPIXELS: f64 = 0.25;
 
-/// Maximum allowed image area in megapixels (`1.0 MP`).
-pub const FIBO2_MAX_MEGAPIXELS: f64 = 1.0;
+/// Pass-1 native training area cap in binary megapixels (`1.0 MP`, `1024×1024`).
+///
+/// Requests exceeding [`FIBO2_HIRES_TRIGGER_PIXELS`] (`1.25 MiP`) automatically route through the
+/// native training-free two-stage hires pipeline (1 MP Pass 1 -> Lanczos-3 -> 2–4 MP Pass 2).
+pub const FIBO2_NATIVE_MAX_MEGAPIXELS: f64 = 1.0;
+
+/// Pixel-area threshold (`1.25 MiP = 1_310_720` px) above which Fibo 2.0 automatically routes
+/// through its native training-free two-stage hires-fix pipeline.
+pub const FIBO2_HIRES_TRIGGER_PIXELS: u64 = 1_310_720;
+
+/// Maximum allowed image area in megapixels (`4.0 MP`, via native two-stage hires refinement).
+pub const FIBO2_MAX_MEGAPIXELS: f64 = 4.0;
 
 /// Default step count for Fibo 2.0 Dev (`generate`).
 pub const FIBO2_DEV_DEFAULT_STEPS: usize = 50;
@@ -551,17 +561,33 @@ pub fn fibo2_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
     }
 }
 
+/// Resolution-aware exponential shift `mu` for Fibo 2.0's `FlowMatchEulerDiscreteScheduler`.
+///
+/// - For `image_seq_len <= 4096` (≤1 MP): exact existing linear shift
+///   `linear_seq_shift(seq, 256, 4096, 0.5, 1.15)` (zero regression on native 1 MP).
+/// - For `image_seq_len > 4096` (>1 MP): Esser log-SNR scaling
+///   `1.15 + 0.5 * ln(seq / 4096.0)` so 2 MP (`8100`) -> `~1.491` and 4 MP (`16384`) -> `~1.843`
+///   instead of unbounded linear extrapolation (`3.23`, `exp(mu) = 25.28`).
+pub fn fibo2_resolution_mu(image_seq_len: usize) -> f64 {
+    if image_seq_len <= FIBO2_SCHEDULER_MAX_IMAGE_SEQ_LEN {
+        linear_seq_shift(
+            image_seq_len,
+            FIBO2_SCHEDULER_BASE_IMAGE_SEQ_LEN,
+            FIBO2_SCHEDULER_MAX_IMAGE_SEQ_LEN,
+            FIBO2_SCHEDULER_BASE_SHIFT,
+            FIBO2_SCHEDULER_MAX_SHIFT,
+        )
+    } else {
+        FIBO2_SCHEDULER_MAX_SHIFT
+            + 0.5 * ((image_seq_len as f64) / (FIBO2_SCHEDULER_MAX_IMAGE_SEQ_LEN as f64)).ln()
+    }
+}
+
 /// FlowMatchEulerDiscreteScheduler shifted sigma schedule for Fibo 2.0 (`steps` descending sigmas
 /// in `(0, 1]`, plus optional trailing `0.0` via [`fibo2_sigmas_with_terminal`]).
 pub fn fibo2_sigmas(steps: usize, image_seq_len: usize) -> Vec<f64> {
     let steps = steps.max(1);
-    let mu = linear_seq_shift(
-        image_seq_len,
-        FIBO2_SCHEDULER_BASE_IMAGE_SEQ_LEN,
-        FIBO2_SCHEDULER_MAX_IMAGE_SEQ_LEN,
-        FIBO2_SCHEDULER_BASE_SHIFT,
-        FIBO2_SCHEDULER_MAX_SHIFT,
-    );
+    let mu = fibo2_resolution_mu(image_seq_len);
     let exp_mu = mu.exp();
     let end = 1.0 / (steps as f64);
     let mut out = Vec::with_capacity(steps);
