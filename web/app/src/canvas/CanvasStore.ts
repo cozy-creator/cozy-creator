@@ -4016,7 +4016,7 @@ export class CanvasStore {
       },
       done: (answer) => {
         if (pushes) this.pushesSent(pushes, answer.kept)
-        placed.forEach(({ name, at, node }, i) => {
+        placed.forEach(({ at, node }, i) => {
           // Sent again after Calcifer stopped between doing it and answering, it's answered only that it was done (`{}`): the box keeps
           // the name it asked for, and the read after it says the rest.
           const made: Partial<T> | undefined = answer.made ? answer.made[i] : {}
