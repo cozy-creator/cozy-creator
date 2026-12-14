@@ -817,6 +817,20 @@ impl TePlacementRouter {
             .is_some_and(|ctx| ctx.has_active_model_leases())
     }
 
+    /// Returns `true` when `gpu_ordinal` is currently reclaimed by an arriving DiT / Ulysses gang
+    /// or has a pending multi-GPU Ulysses gang overlapping it.
+    pub fn is_gpu_reclaimed(&self, gpu_ordinal: i32) -> bool {
+        if self.scheduler.has_pending_gang_overlapping(&[gpu_ordinal]) {
+            return true;
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peers
+            .get(&gpu_ordinal)
+            .is_some_and(|p| p.reclaimed_count > 0)
+    }
+
     /// Returns `true` when `gpu_ordinal` currently holds an opportunistically offloaded peer TE
     /// (warm or in-flight).
     pub fn has_opportunistic_te_on(&self, gpu_ordinal: i32) -> bool {
@@ -1371,8 +1385,7 @@ impl TePlacementRouter {
                     let has_dit = snap.gpu_model_count > 0;
                     let evicts = has_dit
                         && !peer_has_warm_te
-                        && te_needed > 0
-                        && snap.accounted_free_vram_bytes < te_needed;
+                        && (te_needed == 0 || snap.accounted_free_vram_bytes < te_needed);
                     (has_dit, evicts)
                 }
                 None => (false, false),

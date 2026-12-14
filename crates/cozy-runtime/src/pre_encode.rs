@@ -125,13 +125,13 @@ impl Default for PreEncodeCacheConfig {
 
 /// Canonical 256-bit SHA-256 digest keying a pre-encoded hidden-state tensor in [`PreEncodeCache`].
 ///
-/// Deterministically commits to the exact TE model identity (`model_snapshot`, `model_component`,
-/// `weights_fingerprint`, `lora_snapshot`, `lora_component`, `construction`, `endpoint`) AND
-/// every wire parameter of [`LlmHiddenStateQuery`] (prompt, layers, packing, flags, mode,
-/// reference images/videos/audio bytes, inline images, `max_length`, `drop_idx`, `dtype`, etc.),
-/// while strictly excluding placement/transport fields (`devices`, `shared_daemon_*`, `cancel_flag`,
-/// `expected_hidden_dim`) so pre-encode on `te_gpu` and consumption on `dit_gpu` always produce
-/// bit-identical keys.
+/// Deterministically commits to the exact TE model identity (`model_snapshot`, `model_store`,
+/// `model_component`, `weights_fingerprint`, `lora_snapshot`, `lora_store`, `lora_component`,
+/// `construction`, `endpoint`) AND every wire parameter of [`LlmHiddenStateQuery`] (prompt,
+/// layers, packing, flags, mode, reference images/videos/audio bytes, inline images, `max_length`,
+/// `drop_idx`, `dtype`, etc.), while strictly excluding placement/transport fields (`devices`,
+/// `shared_daemon_*`, `cancel_flag`, `expected_hidden_dim`) so pre-encode on `te_gpu` and
+/// consumption on `dit_gpu` always produce bit-identical keys.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PreEncodeKey([u8; 32]);
 
@@ -151,12 +151,28 @@ impl PreEncodeKey {
                 .map(|p| p.to_string_lossy())
                 .as_deref(),
         );
+        hash_opt_str(
+            &mut h,
+            config
+                .model_store
+                .as_ref()
+                .map(|p| p.to_string_lossy())
+                .as_deref(),
+        );
         hash_opt_str(&mut h, config.model_component.as_deref());
         hash_opt_str(&mut h, config.weights_fingerprint.as_deref());
         hash_opt_str(
             &mut h,
             config
                 .lora_snapshot
+                .as_ref()
+                .map(|p| p.to_string_lossy())
+                .as_deref(),
+        );
+        hash_opt_str(
+            &mut h,
+            config
+                .lora_store
                 .as_ref()
                 .map(|p| p.to_string_lossy())
                 .as_deref(),
@@ -1055,7 +1071,9 @@ where
             return PreEncodeAttempt::AlreadyInFlight { key };
         }
     };
-    if request_cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+    if request_cancel_flag.is_some_and(|f| f.load(Ordering::Acquire))
+        || router.is_gpu_reclaimed(te_gpu)
+    {
         flight_guard.finish_cancelled();
         drop(grant);
         return PreEncodeAttempt::Skipped;
@@ -1146,7 +1164,7 @@ pub fn spawn_opportunistic_pre_encode(
             return PreEncodeAttempt::AlreadyInFlight { key };
         }
     };
-    if request_cancel_flag.load(Ordering::Acquire) {
+    if request_cancel_flag.load(Ordering::Acquire) || router.is_gpu_reclaimed(te_gpu) {
         flight_guard.finish_cancelled();
         drop(grant);
         return PreEncodeAttempt::Skipped;
@@ -1881,6 +1899,23 @@ mod tests {
             PreEncodeKey::from_llm_query(&cfg_gpu0, &q_a),
             PreEncodeKey::from_llm_query(&cfg_gpu1, &q_a)
         );
+        // Different `model_store` or `lora_store` paths MUST produce different keys!
+        let mut cfg_store_a = cfg_gpu1.clone();
+        cfg_store_a.model_store = Some(PathBuf::from("/store-a"));
+        let mut cfg_store_b = cfg_gpu1.clone();
+        cfg_store_b.model_store = Some(PathBuf::from("/store-b"));
+        assert_ne!(
+            PreEncodeKey::from_llm_query(&cfg_store_a, &q_a),
+            PreEncodeKey::from_llm_query(&cfg_store_b, &q_a)
+        );
+        let mut cfg_lora_a = cfg_store_a.clone();
+        cfg_lora_a.lora_store = Some(PathBuf::from("/lora-store-a"));
+        let mut cfg_lora_b = cfg_store_a.clone();
+        cfg_lora_b.lora_store = Some(PathBuf::from("/lora-store-b"));
+        assert_ne!(
+            PreEncodeKey::from_llm_query(&cfg_lora_a, &q_a),
+            PreEncodeKey::from_llm_query(&cfg_lora_b, &q_a)
+        );
 
         // `from_request_digest` distinguishes model, prompt, seed, and refs.
         let k_base = PreEncodeKey::from_request_digest("flux2", "cat", Some(1), &[b"refA"]);
@@ -1927,5 +1962,41 @@ mod tests {
             PreEncodeMode::from_env_str(Some("bogus")),
             PreEncodeMode::Enabled
         );
+    }
+
+    #[test]
+    fn unknown_te_footprint_protects_warm_dit_on_non_dedicated_peer_and_reclaim_check_works() {
+        let node = make_two_gpu_node();
+        seed_warm_dit(&node, 0, "flux2-dev", 18);
+        seed_warm_dit(&node, 1, "qwen-image-2", 18);
+
+        let scheduler = node.scheduler();
+        let router = node.te_placement_router();
+        let _r1 = scheduler.acquire(&[0], "r1-dit");
+
+        // Unknown TE footprint (`te_estimated_vram_bytes = 0`) MUST conservatively protect the
+        // warm DiT on non-dedicated peer GPU 1 rather than risking eviction.
+        let unknown_te_req = TePlacementRequest {
+            dit_gpu: 0,
+            active_dit_gpus: vec![0],
+            dit_required_vram_bytes: 20 * GIB,
+            dit_warm_vram_bytes: 18 * GIB,
+            te_estimated_vram_bytes: 0,
+            te_model: TeModelKey::named("unknown-te"),
+            explicit_endpoint: false,
+        };
+        assert!(
+            router
+                .try_acquire_for_pre_encode(&unknown_te_req, "req-unknown")
+                .is_none()
+        );
+
+        // `is_gpu_reclaimed` accurately tracks `reclaim_gpu_scoped` reservations.
+        assert!(!router.is_gpu_reclaimed(1));
+        {
+            let (_rep, _guard) = router.reclaim_gpu_scoped(1);
+            assert!(router.is_gpu_reclaimed(1));
+        }
+        assert!(!router.is_gpu_reclaimed(1));
     }
 }

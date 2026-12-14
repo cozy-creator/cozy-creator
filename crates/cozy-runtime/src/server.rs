@@ -8006,7 +8006,11 @@ fn build_opportunistic_pre_encode_query(
     match loaded.family() {
         ModelFamily::Flux2 => {
             let profile = Flux2EncoderProfile::from_variant_name(&loaded.variant_name());
-            Some(LlmHiddenStateQuery::flux2(&prep.params.prompt, profile))
+            let effective_prompt = crate::flux2_app::resolve_flux2_effective_prompt(
+                &prep.params.prompt,
+                &prep.flux2_extras,
+            );
+            Some(LlmHiddenStateQuery::flux2(&effective_prompt, profile))
         }
         ModelFamily::QwenImage2 => {
             if !prep.qwen_image_2_extras.reference_images.is_empty() {
