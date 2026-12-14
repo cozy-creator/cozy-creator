@@ -3062,15 +3062,21 @@ fn renamed_under(project: &Arc<Project>, id: &str, asked: Rename, follows: bool)
             return Err(refuse(Kind::Conflict, "rename_taken", format!("{to} already has versions of its own.")));
         }
         let (from, versions) = (asked.from.clone(), old.map_or(0, |old| old.versions.len() as u32));
+        let from_key = name_key(&from);
+        let has_lock_row = back.assets.contains_key(&from_key)
+            || lock.pending.values().any(|pending| name_key(&pending.asset) == from_key)
+            || lock.walk.numbered.contains_key(&from_key);
         let saved_reads = lock.assets.values().flat_map(|held| held.on_record())
             .chain(lock.pending.values().map(|pending| &pending.version)).filter_map(|version| version.fields.as_ref())
             .any(|fields| fields.values().any(|value| graph::mentions_in(value).iter().any(|name| graph::mention_moved(name, &from, &to).is_some())));
         let stamps = restamps(folder, &doc, &back, &from, &to, &said);
         canvas::moved(folder, id, &from, &to)?;
-        if follows || old.is_some() || !stamps.is_empty() || saved_reads {
+        if follows || old.is_some() || has_lock_row || !stamps.is_empty() || saved_reads {
             folder.update_lock(|lock| {
                 renamed(lock, &from, &to);
-                lock.called(&from, &to);
+                if follows {
+                    lock.called(&from, &to);
+                }
                 stamps.iter().for_each(|stamp| stamp.written(lock));
             })?;
         }
@@ -3753,6 +3759,7 @@ fn element(project: &Project, id: &str, wanted: &str, at: Option<api::calcifer::
         // Imported media starts at v1. Its file and numbered version are committed with the box.
         let number = std::cell::Cell::new(0);
         folder.update_lock(|lock| {
+            lock.claim(&name);
             let row = lock.files.entry(file.file.sha256.clone()).or_default();
             (row.sha256, row.path, row.here) = (file.file.sha256.clone(), file.file.path.clone(), true);
             number.set(lock.joined(&name, file.field, Files::from([(file.field.to_owned(), file.file.sha256.clone())])).0);

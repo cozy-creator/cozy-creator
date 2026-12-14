@@ -49,7 +49,7 @@ import { PageHistory, type Target } from "./history"
 import { comingOff, goingOn, holdsPictures, readsBox, readsFrom, startsFrom, type ToolStep, wontGoOn } from "./toolchange"
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
 import { endTrimmed, mergeValue, same, spliceOf, wordsChanged } from "./words"
-import { chose } from "./triggers"
+import { chose, forgetTriggers, renameTriggers } from "./triggers"
 import { plainProject } from "../app/view"
 import { settled } from "../panels/runs/words"
 
@@ -350,8 +350,8 @@ export class CanvasStore {
   readonly dropTargets = new Map<Element, DropTarget>()
   /** Each open text's way to take a name at its caret, by `<node>:<place>`. */
   private carets = new Map<string, (name: string) => void>()
-  /** Has these assets, and what's said of the project, read. */
-  readAgain: (names: string[]) => void = () => {}
+  /** Has these assets, and what's said of the project, read. `fresh`: created or restored here, so any prior `gone` mark is cleared. */
+  readAgain: (names: string[], fresh?: boolean) => void = () => {}
   /** Has the project read whole. */
   readWhole: () => void = () => {}
   /** These boxes are off this page: no read asks for them. */
@@ -563,8 +563,9 @@ export class CanvasStore {
     this.history.retire()
     this.views.clear(); this.aliases.clear(); this.shapes.clear(); this.asked.clear(); this.unsentSaid.clear(); this.runs.clear()
     this.early.clear(); this.offers.clear(); this.dropTargets.clear(); this.carets.clear(); this.ids.clear(); this.namesById.clear(); this.served.clear()
-    this.poses.clear(); this.owners.clear(); this.deleting.clear(); this.own.clear(); this.landings.clear(); this.masks.clear(); this.unsettled.clear()
+    this.poses.clear(); this.owners.clear(); this.deleting.clear(); this.deletingFrom.clear(); this.heldBack.clear(); this.own.clear(); this.landings.clear(); this.masks.clear(); this.unsettled.clear()
     this.movedAt.clear(); this.moving.clear(); this.movingFrom.clear(); this.movingEdits.clear(); this.movingSince.clear(); this.renames.clear(); this.renamedAt.clear()
+    this.estimating.clear(); this.estimates.set(new Map()); this.typedFrom.clear(); this.lastWords.clear(); this.aims.clear()
     this.selected.clear(); this.tools.set(new Map())
     for (const listeners of this.subscribers.values()) for (const listener of listeners) listener()
     for (const told of [...this.hearing]) told()
@@ -825,6 +826,11 @@ export class CanvasStore {
     return this.ids.get(this.resolveName(name))
   }
 
+  /** Current display name of a node by its stable id, or undefined if removed. */
+  nameOfId(id: string): string | undefined {
+    return this.namesById.get(id)
+  }
+
   position(name: string): Card | null {
     const key = this.resolveName(name)
     const row = this.poses.get(key) ?? this.masks.get(key) ?? this.rows?.get(key)
@@ -893,7 +899,12 @@ export class CanvasStore {
     const first = !this.rows
     const rows = new Map(Object.entries(cards))
     // A rename on its way: Calcifer's row under the old name is this box's, and one under the new name is another's.
+    // Once a new box has reused `from` on this page, keep `from` for that new box instead of redirecting it onto `to`.
     for (const [from, to] of this.renames) {
+      if (this.views.has(from)) {
+        if (!rows.has(to) && this.rows?.has(to)) rows.set(to, this.rows.get(to)!)
+        continue
+      }
       const ours = rows.get(from) ?? rows.get(to) ?? this.rows?.get(to)
       rows.delete(from)
       if (ours) rows.set(to, ours)
@@ -932,9 +943,12 @@ export class CanvasStore {
     const becoming = new Set(this.renames.values())
     for (const [served, row] of Object.entries(cards)) {
       // A rename on its way: Calcifer's row under the old name is this box's, and one under the new name is another's. Gone from the old
-      // name, it's landed or the box went, as the next read says.
-      const name = this.renames.get(served) ?? served
-      if (becoming.has(served) && !this.renames.has(served)) continue
+      // name, it's landed or the box went, as the next read says. Once a new box has reused `served` locally, treat `served` as that new
+      // box and allow answered updates for `to`.
+      const reused = this.renames.has(served) && this.views.has(served)
+      const name = reused ? served : (this.renames.get(served) ?? served)
+      const becomingReused = becoming.has(served) && [...this.renames].some(([from, to]) => to === served && this.views.has(from) && this.renamedAt.has(from))
+      if (becoming.has(served) && !this.renames.has(served) && !becomingReused) continue
       if (row) {
         const mask = this.masks.get(name)
         if (mask) {
@@ -948,7 +962,7 @@ export class CanvasStore {
         this.rows.set(name, row)
         this.applyRow(name, row)
         this.unsettle(name, "placed")
-      } else if (name === served) {
+      } else if (name === served && !(reused && this.views.get(served)?.pending !== undefined)) {
         this.rows.delete(name)
       }
     }
@@ -1063,11 +1077,14 @@ export class CanvasStore {
     for (const name of this.deleting.keys()) present.delete(name)
     if (again) this.readWhole()
     // A rename on its way has landed once a read of the whole project began after Calcifer answered it, or the project has the new name and
-    // not the old. With both, another writer took the name meanwhile: that box isn't this one, and the answer says what becomes of this one.
+    // not the old, or (when a new box locally reused the old name) a read begun after both the rename and the new box's creation has both.
     // A read of some boxes alone, begun after the answer, says nothing of this one: it stays where it is, Focus, typing and what's on its way
     // to it included (offline, e2e 44082601717: read without it, it went, and a picture dropped on it found no box).
     for (const [from, to] of this.renames) {
-      if ((this.renamedAt.get(from) ?? Infinity) < this.wholeBegan || (present.has(to) && !present.has(from))) {
+      const at = this.renamedAt.get(from) ?? Infinity
+      const reused = this.views.get(from)
+      const reusedSettled = Boolean(reused && (reused.pending === undefined || reused.pending < this.began))
+      if (at < this.wholeBegan || (present.has(to) && (!present.has(from) || (at < this.began && reusedSettled)))) {
         this.renames.delete(from)
         this.renamedAt.delete(from)
       }
@@ -1108,12 +1125,25 @@ export class CanvasStore {
       return (view.warnings ?? []).join("\n") === (now ?? []).join("\n") ? {} : { warnings: now }
     }
     for (const asset of state.assets) {
+      const existing = this.views.get(asset.name)
+      // A read begun at or before a newly created/restored box's `pending` order cannot know about
+      // this box yet — any row in `state.assets` under its name belongs to a prior renamed/deleted box.
+      const stalePending = Boolean(existing && existing.pending !== undefined && this.began <= existing.pending)
+      if (this.renames.has(asset.name) || becoming.has(asset.name) || this.deleting.has(asset.name) || stalePending) {
+        if (!this.deleting.has(asset.name)) {
+          const owner = this.renames.get(asset.name) ?? asset.name
+          for (const number of asset.making ?? []) {
+            if (!stalePending || this.renames.has(asset.name)) this.owners.set(number, owner)
+            this.askRun(number)
+          }
+        }
+        continue
+      }
       for (const number of asset.making ?? []) {
         this.owners.set(number, asset.name)
         this.askRun(number)
       }
-      if (this.renames.has(asset.name) || becoming.has(asset.name) || this.deleting.has(asset.name)) continue
-      const view = this.views.get(asset.name)
+      const view = existing
       if (view) {
         const change: Partial<ElementView> = { ...said(view, asset.name) }
         // What a take's run warned of, once it made the take, is the box's to show (its Warnings), never a note: a handled fallback
@@ -1315,6 +1345,14 @@ export class CanvasStore {
       const making = element.asset?.making ?? []
       // A name a box had before it was renamed, now another's.
       this.aliases.delete(element.name)
+      this.told.delete(element.name)
+      this.own.delete(element.name)
+      if (this.estimates.get().has(element.name)) {
+        const next = new Map(this.estimates.get())
+        next.delete(element.name)
+        this.estimates.set(next)
+      }
+      forgetTriggers(this, element.name)
       // Its card may be placed after what its run said came back.
       this.views.set(element.name, { ...viewOf(element), landing: this.landings.delete(element.name) || undefined, run: making.length ? this.runs.get(Math.min(...making)) : undefined })
       for (const number of making) this.owners.set(number, element.name)
@@ -1836,14 +1874,15 @@ export class CanvasStore {
     const id = this.ids.get(key)
     const project = this.projectId
     if (!id || !project) return
-    const asked = (this.estimating.get(key) ?? 0) + 1
-    this.estimating.set(key, asked)
+    const asked = (this.estimating.get(id) ?? 0) + 1
+    this.estimating.set(id, asked)
     const fit = await this.client.fit(project, [this.served.get(id) ?? key]).catch(() => null)
-    if (this.estimating.get(key) !== asked || this.projectId !== project) return
+    const current = this.namesById.get(id)
+    if (!current || this.estimating.get(id) !== asked || this.projectId !== project) return
     const found = fit?.estimates?.[0]
     const next = new Map(this.estimates.get())
-    if (found) next.set(key, found)
-    else next.delete(key)
+    if (found) next.set(current, found)
+    else next.delete(current)
     this.estimates.set(next)
   }
 
@@ -1865,10 +1904,10 @@ export class CanvasStore {
    * What holds a box's look until a read begun after the answer has to get that read: the write's own event can reach a read that began first, and then there's no
    * other. One read of these, whatever else is said.
    */
-  private readAfter(boxes: (string | undefined)[]) {
+  private readAfter(boxes: (string | undefined)[], fresh = false) {
     // Not one this page has deleted: it's gone, and a read could only 404.
-    const names = boxes.flatMap((id) => this.served.get(id ?? "") ?? []).filter((name) => !this.deleting.has(name))
-    if (names.length) this.readAgain(names)
+    const names = [...new Set(boxes.flatMap((id) => this.served.get(id ?? "") ?? []).filter((name) => !this.deleting.has(name)))]
+    if (names.length) this.readAgain(names, fresh)
   }
 
   private patchId(id: string | undefined, change: Partial<ElementView>) {
@@ -2436,6 +2475,35 @@ export class CanvasStore {
     return at < 0 ? undefined : queue.slice(0, at).map((item) => item.name)
   }
 
+  /** Scrubs all per-name caches before a brand-new optimistic box takes `name`. */
+  private clearNameCaches(name: string) {
+    this.aliases.delete(name)
+    this.deleting.delete(name)
+    this.deletingFrom.delete(name)
+    this.heldBack.delete(name)
+    this.own.delete(name)
+    this.told.delete(name)
+    this.movedAt.delete(name)
+    this.unsettled.delete(name)
+    this.dragging.delete(name)
+    this.dragFrom.delete(name)
+    this.selected.delete(name)
+    this.shapes.delete(name)
+    this.poses.delete(name)
+    this.masks.delete(name)
+    clearTimeout(this.pauses.get(name))
+    this.pauses.delete(name)
+    this.playbacks.get(name)?.attach(null)
+    this.playbacks.delete(name)
+    for (const [run, owner] of [...this.owners]) if (owner === name) this.owners.delete(run)
+    if (this.estimates.get().has(name)) {
+      const next = new Map(this.estimates.get())
+      next.delete(name)
+      this.estimates.set(next)
+    }
+    forgetTriggers(this, name)
+  }
+
   private removeNode(name: string) {
     const id = this.ids.get(name)
     const focused = this.inPlace?.name === name || this.focusedName.get() === name
@@ -2449,10 +2517,35 @@ export class CanvasStore {
       this.movingFrom.delete(id)
       this.movingSince.delete(id)
       this.movingEdits.delete(id)
+      this.estimating.delete(id)
+      this.typedFrom.delete(id)
+      this.aims.delete(id)
+      clearTimeout(this.gliding.get(id))
+      this.gliding.delete(id)
+      const word = this.lastWords.get(id)
+      if (word) {
+        this.lastWords.delete(id)
+        if (this.projectId) keepLastWord(this.projectId, null, word.action)
+      }
     }
     this.own.delete(name)
     this.movedAt.delete(name)
     this.told.delete(name)
+    this.dragging.delete(name)
+    this.dragFrom.delete(name)
+    this.landings.delete(name)
+    this.selected.delete(name)
+    this.pulling?.shown.delete(name)
+    for (const [run, owner] of [...this.owners]) if (owner === name) this.owners.delete(run)
+    if (this.estimates.get().has(name)) {
+      const next = new Map(this.estimates.get())
+      next.delete(name)
+      this.estimates.set(next)
+    }
+    forgetTriggers(this, name)
+    if (this.menu.get()?.name === name) this.menu.set(null)
+    if (this.viewing.get() === name) this.viewing.set(null)
+    if (this.landedNow.length) this.landedNow = this.landedNow.filter((item) => item.name !== name)
     if (this.typing?.name === name) this.typing = null
     if (this.focusing === name) this.focusing = null
     if (this.writeOnOpen === name) this.writeOnOpen = null
@@ -2487,6 +2580,28 @@ export class CanvasStore {
     this.views.delete(from)
     this.ids.delete(from)
     if (this.dragging.delete(from)) this.dragging.add(to)
+    const dragFrom = this.dragFrom.get(from)
+    if (dragFrom) {
+      this.dragFrom.delete(from)
+      this.dragFrom.set(to, dragFrom)
+    }
+    if (this.landings.delete(from)) this.landings.add(to)
+    if (this.selected.delete(from)) this.selected.add(to)
+    if (this.pulling?.shown.delete(from)) this.pulling.shown.add(to)
+    for (const [run, owner] of this.owners) if (owner === from) this.owners.set(run, to)
+    const est = this.estimates.get()
+    if (est.has(from)) {
+      const next = new Map(est)
+      const held = next.get(from)!
+      next.delete(from)
+      next.set(to, held)
+      this.estimates.set(next)
+    }
+    renameTriggers(this, from, to)
+    const menu = this.menu.get()
+    if (menu?.name === from) this.menu.set({ ...menu, name: to })
+    if (this.viewing.get() === from) this.viewing.set(to)
+    for (const item of this.landedNow) if (item.name === from) item.name = to
     const unsettled = this.unsettled.get(from)
     if (unsettled) {
       this.unsettled.delete(from)
@@ -2514,7 +2629,9 @@ export class CanvasStore {
     }
     if (this.hot === from) this.hot = to
     if (this.pulling?.name === from) this.pulling.name = to
-    this.views.set(to, { ...view, name: to })
+    const asset = view.asset ? { ...view.asset, name: to } : undefined
+    const entity = view.entity ? { ...view.entity, name: to } : undefined
+    this.views.set(to, { ...view, name: to, ...(asset ? { asset } : {}), ...(entity ? { entity } : {}) })
     this.ids.set(to, id)
     this.namesById.set(id, to)
     const pose = this.poses.get(from)
@@ -3190,8 +3307,8 @@ export class CanvasStore {
           this.deleting.delete(name)
           this.deletingFrom.delete(name)
           this.heldBack.delete(name)
-          this.bringBack(box)
-          this.readAgain([name])
+          if (!this.views.has(name)) this.bringBack(box)
+          this.readAgain([name], true)
           this.history.forget(edit)
           dismiss(note)
           say(`Couldn't delete ${name}`, error)
@@ -3432,7 +3549,7 @@ export class CanvasStore {
         }
         for (const { from } of renamed) if (this.renames.has(from)) this.renamedAt.set(from, at)
         const there = names.filter((name) => !hidden.includes(name))
-        if (there.length) this.readAgain(there)
+        if (there.length) this.readAgain(there, back.length > 0)
       },
       release: () => {
         for (const { drop } of overlays) drop()
@@ -3469,7 +3586,7 @@ export class CanvasStore {
 
   /** A file being placed has a row of its own, under its key, until it lands: its canvas drawn again finds it there. What it pushes aside is part of `edit`. */
   addPlacing(key: string, name: string, placing: Placing, at: Card, opts: { naming: boolean; preview?: string; aspect?: number }, edit: string) {
-    this.aliases.delete(key)
+    this.clearNameCaches(key)
     this.views.set(key, { name, placing, draft: opts.naming ? name : undefined, preview: opts.preview ? { url: opts.preview } : undefined, aspect: opts.aspect })
     const row = this.clearOf(key, at, edit)
     this.rows?.set(key, row)
@@ -3864,12 +3981,18 @@ export class CanvasStore {
   ): string[] {
     const by = edit ?? this.step(`Added ${this.nameFor(boxes[0].wanted)}`, [])
     this.adding += boxes.length
+    const reusedTargetIds: string[] = []
     const placed = boxes.map(({ wanted, view, dropped }) => {
       const name = this.nameFor(wanted)
       const asset = view.asset && { ...view.asset, name }
-      // Clear any stale rename alias that previously pointed away from `name` (e.g. `image_1` -> `fibo2`),
-      // so the new box owns `name` instead of resolving to the previously renamed box.
-      this.aliases.delete(name)
+      // If `name` was recently renamed away to `target`, also read that box once creation answers so
+      // `reconcile` receives both boxes post-rename and retires the pending `renames` entry cleanly.
+      const target = this.renames.get(name)
+      const targetId = target ? this.ids.get(target) : undefined
+      if (targetId) reusedTargetIds.push(targetId)
+      // Clear any stale rename alias and per-name caches (e.g. `image_3` -> `person_1`),
+      // so the new box owns `name` cleanly and inherits zero state from any prior box of that name.
+      this.clearNameCaches(name)
       this.views.set(name, { ...view, name, asset, pending: NOT_YET, landing: true })
       this.reauto(name, this.views.get(name)!)
       const at = this.clearOf(name, dropped, by)
@@ -3912,7 +4035,7 @@ export class CanvasStore {
           if (this.pushedFor(by)) this.move(now, this.rows?.get(now) ?? at, undefined, by)
           done?.(now, made, by)
         })
-        this.readAfter(placed.map(({ node }) => node.id))
+        this.readAfter([...placed.map(({ node }) => node.id), ...reusedTargetIds], true)
         left()
         this.sendMoves()
       },
@@ -4170,7 +4293,13 @@ export class CanvasStore {
           }
         }
         const now = this.namesById.get(id)
-        if (now) this.moveName(now, from, true)
+        if (now) {
+          // If a new box optimistically reused `from` while this rename was in flight, move it out of the way before reverting.
+          if (now !== from && this.views.has(from) && this.ids.get(from) !== id) {
+            this.moveName(from, this.nameFor(from), true)
+          }
+          this.moveName(now, from, true)
+        }
         // What took the name meanwhile, another writer's, shows now as Calcifer has it.
         if (this.state && this.rows && this.viewport) this.reconcile()
       },
