@@ -96,17 +96,28 @@ pub(crate) struct Api {
     pub(crate) started_ms: i64,
 }
 
-/// Nothing Calcifer answers is kept by a browser, and no /v1 answer (every project's data and files) is used by any page but its own: a
-/// page on another port of this computer is the same site, and with no resource policy a picture its tab once read could be drawn there
-/// without asking Calcifer (web-access, coordinator 11-17). Nothing of ours loads them from another origin: the hosted player streams from
-/// the machine, and in dev mode Vite's code comes through Calcifer's own origin. The page's own files carry no data and no policy: an SVG
-/// opened as its own sandboxed document is no origin's, and its browser's ask for /favicon.ico was refused out loud (web-svg, e2e
-/// 44082601717).
+/// Calcifer's HTML documents and every `/v1/*` answer (projects, vaults, files, API) are never kept by a browser (`private, no-store`,
+/// `Pragma: no-cache`), and no `/v1/*` answer is used by any page but its own: a page on another port of this computer is the same site,
+/// and with no resource policy a picture its tab once read could be drawn there without asking Calcifer (web-access, coordinator 11-17).
+/// Nothing of ours loads them from another origin: the hosted player streams from the machine, and in dev mode Vite's code comes through
+/// Calcifer's own origin. The page's own files carry no data and no policy: an SVG opened as its own sandboxed document is no origin's,
+/// and its browser's ask for /favicon.ico was refused out loud (web-svg, e2e 44082601717). Content-hashed built page assets under
+/// `/assets/*` already carry `files::IMMUTABLE` from `page::asset` so browsers keep them and their V8 bytecode cache across reloads.
 async fn no_store(request: Request, next: Next) -> Response {
-    let data = request.uri().path().starts_with("/v1/");
+    let path = request.uri().path();
+    let data = path.starts_with("/v1/");
+    let page_asset = path.starts_with("/assets/");
     let mut response = next.run(request).await;
-    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-    response.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    let immutable_asset = page_asset
+        && response.status().is_success()
+        && response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .is_some_and(|value| value.as_bytes() == crate::files::IMMUTABLE.as_bytes());
+    if !immutable_asset {
+        response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+        response.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    }
     if data {
         response.headers_mut().insert(header::HeaderName::from_static("cross-origin-resource-policy"), HeaderValue::from_static("same-origin"));
     }
@@ -1058,5 +1069,82 @@ impl Follow {
                 _ = self.stop.wait_for(|stop| *stop) => return None,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod no_store_tests {
+    use super::*;
+
+    fn header_str<'a>(response: &'a reqwest::Response, name: &str) -> Option<&'a str> {
+        response.headers().get(name).and_then(|value| value.to_str().ok())
+    }
+
+    #[tokio::test]
+    async fn preserves_immutable_built_assets_while_forcing_no_store_on_html_and_v1() {
+        let app = Router::new()
+            .route("/", get(|| async { "<!doctype html>" }))
+            .route(
+                "/assets/index-abc123.js",
+                get(|| async {
+                    ([(header::CACHE_CONTROL, crate::files::IMMUTABLE)], "console.log(1)")
+                }),
+            )
+            .route(
+                "/assets/dev.js",
+                get(|| async { ([(header::CACHE_CONTROL, "no-store")], "dev") }),
+            )
+            .route("/assets/missing.js", get(|| async { StatusCode::NOT_FOUND }))
+            .route("/v1/status", get(|| async { "{}" }))
+            .route(
+                "/v1/projects/p1/files/abc",
+                get(|| async { ([(header::CACHE_CONTROL, crate::files::IMMUTABLE)], "secret") }),
+            )
+            .layer(middleware::from_fn(no_store));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{address}");
+
+        // Built hashed page asset keeps IMMUTABLE and gets no Pragma or CORP.
+        let asset = client.get(format!("{base}/assets/index-abc123.js")).send().await.unwrap();
+        assert_eq!(asset.status(), StatusCode::OK);
+        let asset_cc = header_str(&asset, "cache-control").unwrap();
+        assert_eq!(asset_cc, crate::files::IMMUTABLE);
+        assert!(asset_cc.contains("immutable"));
+        assert!(!asset_cc.contains("no-store"));
+        assert_eq!(header_str(&asset, "pragma"), None);
+        assert_eq!(header_str(&asset, "cross-origin-resource-policy"), None);
+
+        // Dev-proxied /assets/* (marked no-store) and missing /assets/* stay private, no-store.
+        for (path, expected_status) in [
+            ("/assets/dev.js", StatusCode::OK),
+            ("/assets/missing.js", StatusCode::NOT_FOUND),
+        ] {
+            let res = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(res.status(), expected_status, "{path}");
+            assert_eq!(header_str(&res, "cache-control"), Some("private, no-store"));
+            assert_eq!(header_str(&res, "pragma"), Some("no-cache"));
+        }
+
+        // Root HTML stays private, no-store with no CORP.
+        let index = client.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(index.status(), StatusCode::OK);
+        assert_eq!(header_str(&index, "cache-control"), Some("private, no-store"));
+        assert_eq!(header_str(&index, "pragma"), Some("no-cache"));
+        assert_eq!(header_str(&index, "cross-origin-resource-policy"), None);
+
+        // Every /v1/* route (including project files that set IMMUTABLE) stays private, no-store + CORP same-origin.
+        for path in ["/v1/status", "/v1/projects/p1/files/abc"] {
+            let res = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{path}");
+            assert_eq!(header_str(&res, "cache-control"), Some("private, no-store"));
+            assert_eq!(header_str(&res, "pragma"), Some("no-cache"));
+            assert_eq!(header_str(&res, "cross-origin-resource-policy"), Some("same-origin"));
+        }
+
+        server.abort();
     }
 }

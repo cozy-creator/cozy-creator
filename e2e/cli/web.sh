@@ -180,7 +180,7 @@ J ".document.csp // \"\" | contains(\"'unsafe-eval'\") | not" "$OUT/web.json" ||
 J '(.violations | length) == 0 and (.page_errors | length) == 0' "$OUT/web.json" || check "web-serves: the page broke under its CSP: $(jq -c '{violations, page_errors}' "$OUT/web.json")"
 J '.console_errors | length == 0' "$OUT/web.json" || check "web-serves: the page's console has errors, such as a route Calcifer lacks: $(jq -c .console_errors "$OUT/web.json")"
 J '.document.set_cookie == null and (.cookies | length) == 0 and (.stored | length) == 0' "$OUT/web.json" || check "web-serves: the browser keeps something of Calcifer's: $(jq -c '{document, cookies, stored}' "$OUT/web.json")"
-J '(.assets | length) > 0 and (.assets | all(.status == 200 and (.cache_control // "" | contains("no-store"))))' "$OUT/web.json" || check "web-serves: /assets/* is not 200 and no-store: $(jq -c .assets "$OUT/web.json")"
+J '(.assets | length) > 0 and (.assets | all(.status == 200 and (.cache_control // "" | contains("immutable") and (contains("no-store") | not))))' "$OUT/web.json" || check "web-serves: /assets/* is not 200 and immutable: $(jq -c .assets "$OUT/web.json")"
 J '.page_stream.status == 200 and (.page_stream.content_type // "" | startswith("text/event-stream")) and .page_stream.authorization == null and .page_stream.site == "same-origin"' "$OUT/web.json" \
   || check "web-serves: the page did not open GET /v1/events as its own page: $(jq -c .page_stream "$OUT/web.json")"
 J --arg id "$id" '.stream_status == 200 and .streamed[0].type == "hello" and (.streamed | any(.type == "project.changed" and .id == $id))' "$OUT/web.json" \
