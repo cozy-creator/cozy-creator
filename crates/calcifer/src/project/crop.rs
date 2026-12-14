@@ -177,7 +177,7 @@ fn resolve_source_image(
                 asset
                     .pin
                     .as_ref()
-                    .map(|pin| folder::Files::from([("image".to_owned(), pin.clone())]))
+                    .map(|pin| folder::Files::from([(asset.kind.clone(), pin.clone())]))
             })
             .ok_or_else(|| {
                 Error::new(
@@ -486,6 +486,8 @@ fn crop_via_ffmpeg(
             "1",
             "-vf",
             &filter,
+            "-pix_fmt",
+            "bgra",
             "-c:v",
             "libwebp",
             "-lossless",

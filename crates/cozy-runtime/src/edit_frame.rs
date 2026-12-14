@@ -405,7 +405,7 @@ fn fill_outpaint_margins(
         let dy = f64::from(y.abs_diff(cy));
         let row_base = (y as usize) * w_usize;
         for x in 0..width {
-            if x >= ox && x < ox_end && y >= oy && y < oy_end {
+            if (ox..ox_end).contains(&x) && (oy..oy_end).contains(&y) {
                 continue;
             }
             let cx = x.clamp(ox, max_ox);
