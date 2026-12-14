@@ -277,7 +277,7 @@ fn describe(asking: &Asking, folder: &Folder, i: usize, selected: &BTreeSet<usiz
     if asset.hollow {
         out.blockers.push(doc.nothing_to_make(i));
     }
-    let mentions: Vec<_> = asset.inputs.values().flat_map(graph::mentions_in).collect();
+    let mentions = asset.effective_mentions();
     let gone = doc.versions_missing(i, lock);
     for read in &asset.reads {
         let j = read.asset;
@@ -458,7 +458,16 @@ fn preview(
                 out.warnings
                     .push("A render may clean references first. This plan uses only existing files.".into());
             }
-            binder::bind(&call)
+            let bound = binder::bind(&call)?;
+            out.enhanced_fields = call
+                .callable
+                .request
+                .fields
+                .iter()
+                .filter(|field| call.enhanced_value(field).is_some() && bound.payload.contains_key(&field.name))
+                .map(|field| field.name.clone())
+                .collect();
+            Ok::<_, Error>(bound)
         })
         .ok_or_else(missing)??;
     out.warnings.extend(bound.warnings);
@@ -705,7 +714,11 @@ mod tests {
                     name: "shot".into(),
                     fields: vec![
                         ("tool".into(), json!(tool)),
-                        ("summary".into(), json!("Walk with <hero.1>")),
+                        ("summary".into(), json!("Original text")),
+                        (
+                            "enhanced".into(),
+                            json!({ "minimax-h3/generate": { "prompt": "Walk with <hero.1>" } }),
+                        ),
                         ("beats".into(), json!([{"duration": 5,"description":"The camera moves."}])),
                         ("turbo".into(), json!(true)),
                         ("seed".into(), json!(7)),
@@ -730,6 +743,8 @@ mod tests {
         preview(&asking, 1, &package, &card, None, true, &mut target).unwrap();
         assert!(target.blockers.is_empty(), "{target:?}");
         assert_eq!(target.inputs[0].take, Some(1));
+        assert_eq!(target.inputs[0].roles, ["reference"]);
+        assert_eq!(target.enhanced_fields, ["summary"]);
         assert_eq!(target.inputs[0].files.as_ref().unwrap()["image"], sha);
         assert_eq!(target.request, asking.request("shot", &package, "generate"));
         assert_eq!(target.seed_policy.as_deref(), Some("fixed"));

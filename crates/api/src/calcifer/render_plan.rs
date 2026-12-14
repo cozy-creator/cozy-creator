@@ -37,6 +37,8 @@ pub struct Target {
     pub tool: String,
     pub inputs: Vec<Input>,
     pub settings: Map<String, Value>,
+    /// Fields that will take their model-specific Enhanced text. Full text requires --full.
+    pub enhanced_fields: Vec<String>,
     pub seed_policy: Option<String>,
     pub reuse_take: Option<u32>,
     pub package: Option<Package>,

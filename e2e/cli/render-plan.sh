@@ -61,6 +61,13 @@ with tempfile.TemporaryDirectory(prefix="render-plan-", dir=Path.home()) as tmp:
         "next_shot": shot("Different angle on <source>."),
         "text_only": shot("A hillside."),
         "combined": edit("<shot>"),
+        "portrait": {
+            "sdxl/image": {"instructions": "Original view of <source.1>.", "negative_prompt": "Manual exclusion."},
+            "enhanced": {
+                "sdxl/image": {"prompt": "Private portrait of <edit:source.1>.", "negative_prompt": "No haze."},
+                "flux-2/image": {"prompt": "Inactive view of <draft>."},
+            },
+        },
     })
     before = cli("get", "--all", "--takes", "--full")
     runs = cli("run", "ls")
@@ -95,6 +102,15 @@ with tempfile.TemporaryDirectory(prefix="render-plan-", dir=Path.home()) as tmp:
     upstream, downstream = cli("plan", "shot", "combined", "--offline")["targets"]
     assert downstream["inputs"][0]["selection"] == "pending_target", downstream
     assert downstream["inputs"][0]["take"] is None and downstream["inputs"][0]["files"] is None
+    portrait, = cli("plan", "portrait", "--offline")["targets"]
+    assert set(portrait["enhanced_fields"]) == {"instructions", "negative_prompt"}, portrait
+    assert "Private portrait" not in json.dumps(portrait) and "No haze" not in json.dumps(portrait)
+    active, = portrait["inputs"]
+    assert active["name"] == "source" and active["take"] == 1 and active["roles"] == ["edit"], active
+    full, = cli("plan", "portrait", "--full", "--offline")["targets"]
+    request = full["request"]
+    assert request["instructions"]["text"].startswith("Private portrait") and request["negative_prompt"] == "No haze.", request
+    assert request["instructions"]["references"][0]["role"] == "edit"
     blocked = cli("plan", "blocked", "--offline", status=1)
     assert blocked["targets"][0]["blockers"], blocked
     assert cli("get", "--all", "--takes", "--full") == before
