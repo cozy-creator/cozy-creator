@@ -156,7 +156,7 @@ CELLS: list[Cell] = [
      "files": {"prompt.references.0.file": _FOX}},
     # The page's default path: the image tool, Turbo, with its own enhancer rule (`_BOX_NEEDS`) and upsampling on.
     {"entry": "image", "name": "edit-upsampled",
-     "payload": {"instructions": _prompt("the fox in <fox> wears a hat", "fox"), "seed": 7, "megapixels": 1},
+     "payload": {"instructions": _prompt("the fox in <fox> wears a hat", "fox"), "seed": 7, "megapixels": 1, "prompt_upsampling": True},
      "files": {"instructions.references.0.file": _FOX}},
     {"entry": "image", "name": "full", "payload": {"instructions": _prompt("a red fox in fresh snow"), "seed": 7, "turbo": False,
                                                   "megapixels": 1, "prompt_upsampling": False}},
