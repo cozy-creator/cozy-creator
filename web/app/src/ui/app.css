@@ -2213,7 +2213,7 @@ video.preview.on {
   padding: 4px 8px;
   overflow: hidden;
 }
-.slot {
+.slots > .slot {
   flex: none;
   width: 66px;
   min-width: 0;
@@ -3688,10 +3688,15 @@ a.tab:hover {
   color: var(--ood);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ood) 38%, transparent);
 }
-/* In a frame at rest a chip is words among words: it wraps with them, so a long one is never cut off at the box's edge. */
-.words .chip {
+/* In prose (frames at rest, rendering previews, and editable text boxes) a chip is words among words: it wraps with them so a long one is never cut off at a narrow box's edge. */
+.words .chip,
+.making-words .chip,
+.mention-text .chip {
   display: inline;
+  padding: 1px 5px;
   white-space: normal;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 /* What's dragged over a box that can't take it, and why. */
 .card.hot:has(> .refused-line) .media {
