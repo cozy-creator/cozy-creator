@@ -40,9 +40,9 @@ const { fieldsOf, heldBeyond } = await loadTs("canvas/controls.ts")
 const { chipWords, slotFieldFor, toolSlotsOf } = await loadTs("canvas/text.ts")
 
 test("sortChoiceOptions sorts numeric and same-unit lists ascending without mutating input", () => {
-  const raw = [1, 16, 4, 8]
-  assert.deepEqual(sortChoiceOptions(raw), [1, 4, 8, 16])
-  assert.deepEqual(raw, [1, 16, 4, 8])
+  const raw = [1, 16, 4, 2, 8]
+  assert.deepEqual(sortChoiceOptions(raw), [1, 2, 4, 8, 16])
+  assert.deepEqual(raw, [1, 16, 4, 2, 8])
 
   assert.deepEqual(sortChoiceOptions(["1080p", "720p"]), ["720p", "1080p"])
   assert.deepEqual(sortChoiceOptions(["1080p", "1440p", "2160p", "768p"]), ["768p", "1080p", "1440p", "2160p"])
@@ -65,7 +65,7 @@ const sdxlFields = [
   { field: "image", type: "slot", accept: "image", label: "Image", required: false },
   { field: "strength", type: "number", label: "Strength", default: 0.9, advanced: true, min: 0, max: 1 },
   { field: "reference_strength", type: "number", label: "Reference strength", default: 0.4, advanced: true, min: 0, max: 2 },
-  { field: "megapixels", type: "choice", label: "Megapixels", default: 4, options: [1, 4, 8, 16] },
+  { field: "megapixels", type: "choice", label: "Megapixels", default: 4, options: [1, 2, 4, 8, 16] },
 ]
 
 const strengthField = sdxlFields.find((f) => f.field === "strength")
@@ -144,7 +144,8 @@ test("builtin package manifests declare numeric and semantic option literals in 
     doc.entrypoints.find((e) => e.name === epName).request.fields.find((f) => f.name === fieldName)
 
   const sdxl = readBuiltin("sdxl.json")
-  assert.deepEqual(findField(sdxl, "image", "megapixels").type.literal, [1, 4, 8, 16])
+  assert.deepEqual(findField(sdxl, "image", "megapixels").type.literal, [1, 2, 4, 8, 16])
+  assert.equal(findField(sdxl, "image", "megapixels").default, 4)
 
   const ltx = readBuiltin("ltx-2.5.json")
   assert.deepEqual(findField(ltx, "generate", "resolution").type.literal, ["720p", "1080p"])
