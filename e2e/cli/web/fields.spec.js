@@ -10,7 +10,7 @@
 // (project/rounded.py sizes as H3: 16:9 at 1344x768, 1.37:1 at 1024x768, which is 4:3 in pixels), still once its box's shape is cleared;
 // a file its pixels' nearest standard ratio within about 2%, else the simplest whole one; a corner pulled near 4:3 sets 4:3, and far from
 // any sets the ratio as pulled and says it. Dark says the same.
-const { test, expect, themed, canvasCard, canvasIdle, cornerPoint, focus, liveRatio, middle, newCanvas, fixtureTool, MP4, png, canvasVisible, canvasLabel, hoverBox, zoomOf } = require('./fixtures');
+const { test, expect, themed, canvasCard, canvasIdle, cornerPoint, focus, liveRatio, middle, newCanvas, fixtureTool, MP4, png, canvasVisible, canvasLabel, zoomOf } = require('./fixtures');
 const { carry } = require('./geometry');
 const { fit, leave } = require('./hands');
 const { mkdirSync, readFileSync, writeFileSync } = require('fs');
@@ -381,40 +381,58 @@ test('fields', async ({ page, project, api, cli, guards }) => {
     await expect.poll(async () => (await fieldsOf('academy')).aspect_ratio ?? null, { message: 'academy cleared' }).toBe(null);
     await expect.configure({ soft: true }).poll(() => says('academy'), { message: 'its take says what it asked, once its box is cleared' }).toBe('1.37:1');
 
-    /** `pulled`'s corner pulled until its picture is `ratio` wide to 1 tall: what it said as it was held, and what it saved. */
-    const pull = async (ratio) => {
-      // Its corner and picture: the old canvas's hover card's, the new canvas's drawn ones.
-      let from, media;
-      if (await newCanvas(page)) {
-        from = await cornerPoint(page, 'pulled');
-        media = (await canvasCard(page, 'pulled')).body;
-      } else {
-        const node = await hoverBox(page, 'pulled');
-        const corner = await node.locator('.corner').first().boundingBox();
-        media = await node.locator('.media').first().boundingBox();
-        from = { x: corner.x + corner.width / 2, y: corner.y + corner.height / 2 };
-      }
-      const before = (await fieldsOf('pulled')).aspect_ratio;
-      const by = 80;
+    // Owner decision (2026-12-13): Canvas-mode corner resize always scales proportionally (fixed aspect ratio,
+    // never mutating output aspect_ratio or showing the live ratio pill). Verify that first on `pulled`.
+    if (await newCanvas(page)) {
+      const from = await cornerPoint(page, 'pulled');
+      const beforeCard = (await canvasCard(page, 'pulled')).body;
+      const beforeAspect = beforeCard.width / beforeCard.height;
       await page.mouse.move(from.x, from.y);
       await page.mouse.down();
-      await page.mouse.move(from.x + by, from.y + ((media.width + by) / ratio - media.height), { steps: 20 });
-      await expect.configure({ soft: true }).poll(() => liveRatio(page), { message: `its shape said as it's pulled to ${ratio}` }).not.toBeNull();
-      const live = await liveRatio(page);
+      await page.mouse.move(from.x + 80, from.y - 30, { steps: 10 });
+      expect.soft(await liveRatio(page), 'Canvas-mode corner drag shows no live aspect-ratio pill').toBeNull();
+      await page.mouse.up();
+      await canvasIdle(page);
+      const afterCard = (await canvasCard(page, 'pulled')).body;
+      expect.soft(afterCard.width, 'Canvas-mode corner drag scales card width').toBeGreaterThan(beforeCard.width + 10);
+      expect.soft(Math.abs(afterCard.width / afterCard.height - beforeAspect), 'Canvas-mode corner drag preserves fixed aspect ratio').toBeLessThan(0.05);
+      expect.soft((await fieldsOf('pulled')).aspect_ratio, 'Canvas-mode corner drag never mutates aspect_ratio').toBe('1:1');
+    }
+
+    // Owner decision (2026-12-13): Variable aspect ratio corner resizing is Focus-mode only (when composing
+    // an image/video to generate). Open `pulled` in Focus to verify continuous ratio snapping and free ratios.
+    await focus(page, 'pulled');
+    const badge = region.locator('[data-output-aspect]').first();
+    /** `pulled`'s Focus corner pulled until its frame is `ratio` wide to 1 tall: what the badge said as it was held, and what it saved. */
+    const pull = async (ratio) => {
+      await expect(region.locator('.focus-viewer[data-settling]')).toHaveCount(0);
+      const media = await region.locator('.focus-image-transform > .media').first().boundingBox();
+      const grip = await region.locator('.corner').first().boundingBox();
+      const from = { x: grip.x + grip.width / 2, y: grip.y + grip.height / 2 };
+      const before = (await fieldsOf('pulled')).aspect_ratio;
+      // Focus drag is center-anchored: rawW = media.width + 2*dx, rawH = media.height + 2*dy.
+      const dx = 40;
+      const dy = ((media.width + 2 * dx) / ratio - media.height) / 2;
+      await page.mouse.move(from.x, from.y);
+      await page.mouse.down();
+      await page.mouse.move(from.x + dx, from.y + dy, { steps: 20 });
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      await expect.configure({ soft: true }).poll(() => badge.getAttribute('data-output-aspect'), { message: `its shape said as it's pulled to ${ratio}` }).not.toBe(before);
+      const live = await badge.getAttribute('data-output-aspect');
       await page.mouse.up();
       let saved;
       await expect.poll(async () => (saved = (await fieldsOf('pulled')).aspect_ratio) !== before, { message: `its shape saved, pulled to ${ratio}` }).toBe(true);
-      await canvasIdle(page);
+      await expect.soft(badge, `its badge after release at ${ratio}`).toHaveAttribute('data-output-aspect', saved);
       return { live, saved };
     };
     const near = await pull(1.32);
-    expect.soft(near, 'pulled near 4:3, it sets 4:3').toEqual({ live: '4:3', saved: '4:3' });
-    await expect.configure({ soft: true }).poll(() => says('pulled'), { message: 'and says it' }).toBe('4:3');
+    expect.soft(near, 'pulled near 4:3 in Focus, it sets 4:3').toEqual({ live: '4:3', saved: '4:3' });
     const free = await pull(1.6);
     const off = (a, b) => Math.abs(Math.log(ratioOf(a) / (typeof b === 'number' ? b : ratioOf(b))));
     const as = free.saved;
-    expect.soft(typeof as === 'string' && !STANDARD.includes(as) && off(as, 1.6) < 0.03 && !STANDARD.some((shape) => off(as, shape) <= 0.02), `pulled far from any, it stays as pulled: ${JSON.stringify(free)}`).toBe(true);
+    expect.soft(typeof as === 'string' && !STANDARD.includes(as) && off(as, 1.6) < 0.03 && !STANDARD.some((shape) => off(as, shape) <= 0.02), `pulled far from any in Focus, it stays as pulled: ${JSON.stringify(free)}`).toBe(true);
     expect.soft(free.live, 'said as pulled').toBe(as);
+    await leave(page);
     await expect.configure({ soft: true }).poll(() => says('pulled'), { message: 'and says it' }).toBe(String(as));
 
     await project.look('dark');

@@ -3,12 +3,9 @@
 import type { Container, FederatedPointerEvent } from "pixi.js"
 import { takesKeys } from "../../ui/press"
 import type { Viewport as PixiViewport } from "pixi-viewport"
-import type { ToolField } from "../../api/calcifer"
 import type { CanvasStore, ElementNode } from "../CanvasStore"
-import { fieldsOf, shapeNear } from "../controls"
 import type { Box } from "../graph"
-import { ratioWords } from "../ratios"
-import { aspectOf, bodyBox, bodyWidth, LOWEST, NARROWEST, reshapes, watched, WIDEST } from "../shown"
+import { aspectOf, bodyBox, bodyWidth, NARROWEST, watched, WIDEST } from "../shown"
 import type { Board } from "./Board"
 import type { Camera } from "./Camera"
 import type { StageProps } from "./Stage"
@@ -53,7 +50,7 @@ type Press =
   | { kind: "card"; id: number; hit: Hit; node: ElementNode; at: Point; from: Point; nodes: ElementNode[]; drags: boolean; pans: boolean; begun: boolean }
   | { kind: "background"; id: number; at: Point; writing: boolean }
   | { kind: "marquee"; id: number; at: Point; from: Point; additive: Set<string> }
-  | { kind: "resize"; id: number; name: string; at: Point; zoom: number; w: number; h: number; control?: ToolField; pulled?: { w: number; h: number; shape?: string } }
+  | { kind: "resize"; id: number; name: string; at: Point; zoom: number; w: number; h: number; pulled?: number }
   | { kind: "pan"; id: number; at: Point; camera: { x: number; y: number; zoom: number } }
 
 export function createInteraction(o: InteractionOptions): Interaction {
@@ -153,11 +150,10 @@ export function createInteraction(o: InteractionOptions): Interaction {
     const view = store.get(name)
     const pose = store.poseOf(name)
     if (!view || !pose) return null
-    const control = view.asset && reshapes(view) ? fieldsOf(view.asset, store.tools.get()).find((field) => field.type === "shape") : undefined
     capture(e)
     if (store.inPlace) store.inPlace.pulled = true
-    scene.setResize(name, control ? ratioWords(aspectOf(view)) : undefined)
-    return { kind: "resize", id: e.pointerId, name, at, zoom: camera.getViewport().zoom, w: pose.w, h: bodyBox(view, pose).w / aspectOf(view), control }
+    scene.setResize(name)
+    return { kind: "resize", id: e.pointerId, name, at, zoom: camera.getViewport().zoom, w: pose.w, h: bodyBox(view, pose).w / aspectOf(view) }
   }
 
   // Moves are the window's own, heard only while a press is held: past the canvas and the window edge too, and nothing walks the
@@ -198,26 +194,16 @@ export function createInteraction(o: InteractionOptions): Interaction {
     }
   }
 
-  /** The corner under the pointer: free within its tool's bounds, snapped to the nearest ratio it makes, drawn at once and kept on release. */
+  /** Canvas-mode corner resize always scales proportionally (fixed aspect ratio), updating only card width on the canvas. */
   const pull = (held: Extract<Press, { kind: "resize" }>, at: Point) => {
     const view = store.get(held.name)
     if (!view) return
     const dx = (at.x - held.at.x) / held.zoom, dy = (at.y - held.at.y) / held.zoom
     const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value))
-    if (!held.control) {
-      const w = clamp(held.w * Math.max(1 + dx / bodyWidth(view, held.w), 1 + dy / held.h), NARROWEST, WIDEST)
-      held.pulled = { w, h: w / aspectOf(view) }
-      store.setWidth(held.name, w, false)
-      scene.setResize(held.name)
-    } else {
-      const w = clamp(held.w + dx, NARROWEST, WIDEST)
-      const shape = shapeNear(held.control, w / clamp(held.h + dy, LOWEST, WIDEST))
-      const [across, down] = shape.split(":").map(Number)
-      const h = (w * down) / across
-      held.pulled = { w, h, shape }
-      store.drawShape(held.name, w, h)
-      scene.setResize(held.name, ratioWords(shape))
-    }
+    const w = clamp(held.w * Math.max(1 + dx / bodyWidth(view, held.w), 1 + dy / held.h), NARROWEST, WIDEST)
+    held.pulled = w
+    store.setWidth(held.name, w, false)
+    scene.setResize(held.name)
     o.invalidate()
   }
 
@@ -232,9 +218,7 @@ export function createInteraction(o: InteractionOptions): Interaction {
     const props = o.props()
     switch (held.kind) {
       case "resize": {
-        const size = held.pulled
-        if (size && held.control) store.setShape(held.name, held.control, size.w, size.shape ?? shapeNear(held.control, size.w / size.h))
-        else if (size) store.setWidth(held.name, size.w)
+        if (held.pulled !== undefined) store.setWidth(held.name, held.pulled)
         scene.setResize(null)
         refit()
         break
