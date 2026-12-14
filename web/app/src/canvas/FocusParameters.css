@@ -893,7 +893,7 @@
   color: var(--ember);
   font-weight: var(--w-heading);
 }
-.image-tool-auto-chip .icon {
+.focus-card .image-tool .image-tool-auto-chip .icon {
   width: 15px;
   height: 15px;
   flex: none;
@@ -974,7 +974,7 @@
 .tool-switcher-option.is-auto .tool-switcher-option-label {
   color: var(--ember);
 }
-.tool-switcher-option-label .icon {
+.focus-card .image-tool .tool-switcher-option-label .icon {
   width: 15px;
   height: 15px;
   flex: none;
@@ -989,7 +989,7 @@
   color: var(--ember);
   flex: none;
 }
-.tool-switcher-option-check .icon {
+.focus-card .image-tool .tool-switcher-option-check .icon {
   width: 15px;
   height: 15px;
 }

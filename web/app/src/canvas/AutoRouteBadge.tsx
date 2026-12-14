@@ -38,6 +38,7 @@ export function AutoRouteBadge({ name, view }: { name: string; view: ElementView
       servedName,
       view.asset?.versions ?? 0,
       view.asset?.version ?? 0,
+      shown?.sha256 ?? "",
     ],
     queryFn: ({ signal }) => client.asset(store.projectId!, servedName, signal),
     enabled,

@@ -45,7 +45,8 @@ function ToolName({ name }: { name: string }) {
 
   const selectTool = (nextToolId: string) => {
     setOpen(false)
-    if (nextToolId !== asset.tool) store.setTool(name, nextToolId)
+    if ((isAutoTool(nextToolId) && auto) || nextToolId === asset.tool) return
+    store.setTool(name, nextToolId)
   }
 
   return (

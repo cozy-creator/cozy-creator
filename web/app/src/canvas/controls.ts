@@ -61,7 +61,7 @@ export const OWN = ["description", "models", "lora", "node_kind", "selected_vers
 /** What a box asks for: its tool's fields, or what its fields hold. Nothing here knows any function. */
 export function fieldsOf(asset: Asset, tools: Map<string, Tool>): ToolField[] {
   const tool = asset.tool ? (isAutoTool(asset.tool) ? autoToolForKind(asset.kind) : tools.get(asset.tool)) : undefined
-  const visible = (fields: ToolField[]): ToolField[] => fields.filter((field) => field.type !== "seed" && field.field !== "seed").map((field) => {
+  const visible = (fields: ToolField[]): ToolField[] => fields.filter((field) => field.type !== "seed" && field.field !== "seed" && field.field !== "face_identity").map((field) => {
     const single = field.type === "shape" && field.ratios?.length === 1 ? field.ratios[0] : field.options?.length === 1 ? field.options[0] : field.type === "number" && field.min != null && field.min === field.max ? field.min : undefined
     const value = field.default ?? single
     const fixed = value != null && !(typeof value === "string" && value.toLowerCase() === "auto")

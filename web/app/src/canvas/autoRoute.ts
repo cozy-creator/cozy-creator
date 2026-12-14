@@ -233,10 +233,13 @@ export interface PinSetupPatch {
 }
 
 /**
- * Builds an atomic patch to pin an Auto-routed take's concrete setup onto the node:
+ * Builds an atomic patch to pin an Auto-routed take's concrete setup onto the node,
+ * mirroring Rust `crates/calcifer/src/router.rs`:
  * - switches `tool` to the concrete `routed.tool`
- * - sets `models[primarySlot] = { ref: routed.checkpoint }` when `routed.checkpoint` is present
- * - sets `lora = [{ ref, strength? }, ...]` matching Calcifer's `lora` field format when `routed.loras` is non-empty
+ * - when a primary model slot exists on the concrete tool, places `ref` (checkpoint) and/or `lora`
+ *   inside `fields.models[primarySlot]` and omits top-level `fields.lora`
+ * - when no primary model slot exists, places checkpoint under `fields.models.model` and LoRAs under
+ *   top-level `fields.lora`
  * - copies safe non-prompt parameters from `routed.params`
  * Never touches the user's Original `instructions` / `prompt` fields.
  */
@@ -257,11 +260,8 @@ export function buildPinSetupPatch(
     }
   }
 
-  const checkpoint = routed.checkpoint?.trim()
-  if (checkpoint) {
-    const slot = resolvePrimaryModelSlot(matched) ?? "model"
-    fields.models = { [slot]: { ref: checkpoint } }
-  }
+  const checkpoint = routed.checkpoint?.trim() || ""
+  const primarySlot = resolvePrimaryModelSlot(matched)
 
   const loraEntries: Array<Record<string, JsonValue>> = []
   for (const lora of routed.loras ?? []) {
@@ -273,8 +273,21 @@ export function buildPinSetupPatch(
     }
     loraEntries.push(entry)
   }
-  if (loraEntries.length > 0) {
-    fields.lora = loraEntries
+
+  if (primarySlot) {
+    if (checkpoint || loraEntries.length > 0) {
+      const slotEntry: Record<string, JsonValue> = {}
+      if (checkpoint) slotEntry.ref = checkpoint
+      if (loraEntries.length > 0) slotEntry.lora = loraEntries
+      fields.models = { [primarySlot]: slotEntry }
+    }
+  } else {
+    if (checkpoint) {
+      fields.models = { model: { ref: checkpoint } }
+    }
+    if (loraEntries.length > 0) {
+      fields.lora = loraEntries
+    }
   }
 
   return { tool, fields }

@@ -186,6 +186,7 @@ export function partitionAssetEditFields(
       !inFrame.includes(field) &&
       field.type !== "timeline" &&
       field.type !== "shape" &&
+      field.field !== "face_identity" &&
       isFieldRelevant(field, fields, values) &&
       !shouldPromoteMegapixels(view, field) &&
       !shouldHideStandaloneNegativePrompt(field, fields, values, activeModelKey, persistedNegative),

@@ -9,11 +9,57 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 if (typeof globalThis.document === "undefined") {
   globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} }
 }
+if (typeof globalThis.window === "undefined") {
+  globalThis.window = {
+    addEventListener() {},
+    removeEventListener() {},
+    location: { origin: "http://127.0.0.1" },
+  }
+}
+if (typeof globalThis.addEventListener === "undefined") {
+  globalThis.addEventListener = () => {}
+  globalThis.removeEventListener = () => {}
+}
+if (typeof globalThis.requestAnimationFrame === "undefined") {
+  globalThis.requestAnimationFrame = (cb) => setTimeout(cb, 0)
+  globalThis.cancelAnimationFrame = (id) => clearTimeout(id)
+}
+if (typeof globalThis.localStorage === "undefined") {
+  globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
+}
 
 const testsDir = path.dirname(fileURLToPath(import.meta.url))
 const srcDir = path.join(path.dirname(testsDir), "src")
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cozy-web-auto-route-"))
 test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+
+const saidNotes = []
+globalThis.__cozyAutoTestNotes = saidNotes
+
+const stubs = new Map([
+  [
+    path.join(srcDir, "ui/notes.ts"),
+    [
+      "let nextId = 1;",
+      "export const say = (text, err) => { globalThis.__cozyAutoTestNotes.push({ kind: 'say', text, err }); return nextId++; };",
+      "export const dismiss = () => {};",
+      "export const offer = (_text, _label, _fn) => { globalThis.__cozyAutoTestNotes.push({ kind: 'offer', text: _text }); return nextId++; };",
+      "export const tell = (text) => { globalThis.__cozyAutoTestNotes.push({ kind: 'tell', text }); return nextId++; };",
+    ].join("\n") + "\n",
+  ],
+  [
+    path.join(srcDir, "ui/Tags.tsx"),
+    "export const isNsfw = () => false; export const NSFW = 'nsfw'; export const useShowNsfw = () => [false, () => {}];\n",
+  ],
+  [
+    path.join(srcDir, "canvas/ModelPicker.tsx"),
+    "export const slotsOf = () => []; export const chooseModel = () => ({}); export const fitsSlot = () => false; export const withTriggers = () => ({});\n",
+  ],
+  [
+    path.join(srcDir, "canvas/timeline/Player.tsx"),
+    "export class VideoPlayback { static for() { return new VideoPlayback() } attach() {} detach() {} seek() {} }\n",
+  ],
+])
 
 const reactStub = path.join(tmpDir, "__react_stub.mjs")
 fs.writeFileSync(reactStub, "export const useSyncExternalStore = (_sub, get) => get();\n")
@@ -36,30 +82,40 @@ function loadTs(rel) {
     const relPath = path.relative(srcDir, file)
     const target = path.join(tmpDir, relPath.replace(/\.tsx?$/, ".mjs"))
     compiled.set(file, target)
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    if (stubs.has(file)) {
+      fs.writeFileSync(target, stubs.get(file))
+      return target
+    }
     if (file.endsWith(".tsx")) {
       const src = fs.readFileSync(file, "utf8")
       const names = [...src.matchAll(/^export\s+(?:async\s+)?(?:const|let|function|class)\s+([A-Za-z_$][\w$]*)/gm)].map(
         (m) => m[1],
       )
-      fs.mkdirSync(path.dirname(target), { recursive: true })
       fs.writeFileSync(target, names.map((n) => `export const ${n} = () => undefined;`).join("\n") + "\n")
       return target
     }
-    let js = stripTypeScriptTypes(fs.readFileSync(file, "utf8"), { mode: "strip" })
-    js = js.replace(/^(\s*import\b[^;\n]*?\bfrom\s+)(["'])([^"']+)\2/gm, (whole, head, quote, specifier) => {
-      if (specifier === "react") return `${head}${quote}${pathToFileURL(reactStub).href}${quote}`
+    let js = stripTypeScriptTypes(fs.readFileSync(file, "utf8"), { mode: "transform" })
+    js = js.replace(/\b(import|export)\b([^;]*?)\bfrom\s+(["'])([^"']+)\3/g, (whole, kw, mid, quote, specifier) => {
+      if (specifier.endsWith(".css")) return whole
+      if (specifier === "react") return `${kw}${mid}from ${quote}${pathToFileURL(reactStub).href}${quote}`
       if (!specifier.startsWith(".") && !specifier.startsWith("node:"))
-        return `${head}${quote}${pathToFileURL(stubFor(head)).href}${quote}`
+        return `${kw}${mid}from ${quote}${pathToFileURL(stubFor(mid)).href}${quote}`
       if (!specifier.startsWith(".")) return whole
       const base = path.resolve(path.dirname(file), specifier)
+      if (base.endsWith(".json") && fs.existsSync(base)) {
+        const jsonTarget = path.join(tmpDir, path.relative(srcDir, base) + ".mjs")
+        fs.mkdirSync(path.dirname(jsonTarget), { recursive: true })
+        fs.writeFileSync(jsonTarget, `export default ${fs.readFileSync(base, "utf8")};\n`)
+        return `${kw}${mid}from ${quote}${pathToFileURL(jsonTarget).href}${quote}`
+      }
       const found = [base, `${base}.ts`, `${base}.tsx`, `${base}.js`].find(
         (c) => fs.existsSync(c) && fs.statSync(c).isFile(),
       )
       if (!found) return whole
-      return `${head}${quote}${pathToFileURL(compile(found)).href}${quote}`
+      return `${kw}${mid}from ${quote}${pathToFileURL(compile(found)).href}${quote}`
     })
     js = js.replace(/^\s*import\s+["'][^"']+\.css["'];?\s*$/gm, "")
-    fs.mkdirSync(path.dirname(target), { recursive: true })
     fs.writeFileSync(target, js)
     return target
   }
@@ -92,6 +148,8 @@ const {
   resolveMegapixelsBarSpec,
   shouldPromoteMegapixels,
 } = await loadTs("canvas/megapixelsBar.ts")
+const { migratePromptField } = await loadTs("canvas/toolchange.ts")
+const { CanvasStore } = await loadTs("canvas/CanvasStore.ts")
 
 const fluxTool = {
   id: "flux-2/image",
@@ -141,7 +199,20 @@ const videoTool = {
   label: "Video",
   makes: "video",
   models: [{ slot: "segment.models.base_model", default: "minimax/h3-base", family: "minimax-h3", kind: "base" }],
-  fields: [{ field: "instructions", type: "prompt", label: "Instructions", required: true }],
+  fields: [
+    { field: "summary", type: "prompt", label: "Summary", required: true },
+    {
+      field: "beats",
+      type: "group",
+      list: true,
+      label: "Beats",
+      min_items: 1,
+      members: [
+        { field: "description", type: "prompt", label: "Description" },
+        { field: "duration", type: "number", label: "Duration", default: 5, total: true, unit: "s" },
+      ],
+    },
+  ],
 }
 
 const audioTool = {
@@ -188,6 +259,53 @@ const allTools = new Map(
   [autoImageTool, editTool, fluxTool, sdxlTool, videoTool, audioTool, llmTool].map((t) => [t.id, t]),
 )
 
+function makeSerialOutbox() {
+  let chain = Promise.resolve()
+  return {
+    owed: { get: () => ({ count: 0, slow: false }), set() {}, subscribe: () => () => {} },
+    add(action) {
+      chain = chain.then(async () => {
+        try {
+          const answer = await action.send(new AbortController().signal, `act-${Math.random()}`)
+          action.done?.(answer)
+        } catch (error) {
+          action.refused?.(error)
+        }
+      })
+    },
+    owing: () => () => {},
+    back() {},
+    wait: () => chain,
+  }
+}
+
+function makeFakeBoard() {
+  const nodes = new Map()
+  return {
+    fade: { of: () => 1, hide() {}, show() {}, moving: false },
+    getNodes: () => [...nodes.values()],
+    getNode: (id) => nodes.get(id),
+    byName: (name) => [...nodes.values()].find((n) => n.data.name === name),
+    upsertNodes(input) {
+      for (const n of Array.isArray(input) ? input : [input]) nodes.set(n.id, n)
+    },
+    updateNode(id, patch) {
+      const cur = nodes.get(id)
+      if (!cur) return
+      const upd = typeof patch === "function" ? patch(cur) : patch
+      nodes.set(id, { ...cur, ...upd, id })
+    },
+    replaceNodes(list) {
+      nodes.clear()
+      for (const n of list) nodes.set(n.id, n)
+    },
+    removeNodes(ids) {
+      for (const id of ids) nodes.delete(id)
+    },
+    getViewport: () => ({ x: 0, y: 0, zoom: 1 }),
+  }
+}
+
 // ─── 1. isAutoTool & enhancedModelKey parity with Rust ──────────────────────
 
 test("isAutoTool matches cozy/auto variants and rejects explicit or local-edit tools", () => {
@@ -221,6 +339,7 @@ test("enhancedModelKey returns undefined for cozy/auto (matching Rust active_mod
   // Concrete and empty keys remain intact
   assert.equal(enhancedModelKey("sdxl/image"), "sdxl/image")
   assert.equal(enhancedModelKey("sdxl/image", { checkpoint: { ref: "crody/nova-anime-xl" } }), "sdxl/image@crody/nova-anime-xl")
+  assert.equal(enhancedModelKey("flux-2/image", { model: { lora: [{ ref: "org/grain", strength: 0.7 }] } }), "flux-2/image")
   assert.equal(enhancedModelKey(""), "")
   assert.equal(enhancedModelKey(undefined), "")
 })
@@ -381,14 +500,16 @@ test("formatAutoRouteSummary formats default checkpoint, custom checkpoint, and 
   assert.equal(formatParamValue("16:9"), "16:9")
 })
 
-// ─── 5. buildPinSetupPatch ──────────────────────────────────────────────────
+// ─── 5. buildPinSetupPatch (models[primarySlot].lora parity with Rust) ──────
 
-test("buildPinSetupPatch produces exact concrete tool, primary-slot models, Calcifer lora array, and params without touching Original prompt", () => {
+test("buildPinSetupPatch nests LoRAs inside models[primarySlot].lora (with & without checkpoint), falls back to top-level lora when no slot exists, and never overwrites Original prompt", () => {
   assert.equal(resolvePrimaryModelSlot(sdxlTool), "checkpoint")
   assert.equal(resolvePrimaryModelSlot(fluxTool), "model")
   assert.equal(resolvePrimaryModelSlot(videoTool), "base_model")
+  assert.equal(resolvePrimaryModelSlot(audioTool), undefined)
 
-  const patch = buildPinSetupPatch(
+  // Case 1: primary slot + checkpoint + LoRAs -> nested inside models[primarySlot], no top-level lora
+  const patchWithCkptAndLoras = buildPinSetupPatch(
     {
       router_model: "qwen4-35b",
       tool: "_/sdxl/image@0.4.0",
@@ -415,26 +536,57 @@ test("buildPinSetupPatch produces exact concrete tool, primary-slot models, Calc
     allTools,
   )
 
-  assert.equal(patch.tool, "sdxl/image")
-  assert.deepEqual(patch.fields, {
+  assert.equal(patchWithCkptAndLoras.tool, "sdxl/image")
+  assert.deepEqual(patchWithCkptAndLoras.fields, {
     steps: 28,
     cfg: 6.5,
     aspect_ratio: "16:9",
-    models: { checkpoint: { ref: "crody/nova-anime-xl" } },
-    lora: [
-      { ref: "org/anime-lineart", strength: 0.85 },
-      { ref: "org/soft-bloom" },
-    ],
+    models: {
+      checkpoint: {
+        ref: "crody/nova-anime-xl",
+        lora: [
+          { ref: "org/anime-lineart", strength: 0.85 },
+          { ref: "org/soft-bloom" },
+        ],
+      },
+    },
   })
-  assert.equal("instructions" in patch.fields, false)
-  assert.equal("prompt" in patch.fields, false)
-  assert.equal("negative_prompt" in patch.fields, false)
-  assert.equal("enhanced" in patch.fields, false)
+  assert.equal("lora" in patchWithCkptAndLoras.fields, false)
+  assert.equal("instructions" in patchWithCkptAndLoras.fields, false)
+  assert.equal("prompt" in patchWithCkptAndLoras.fields, false)
+  assert.equal("negative_prompt" in patchWithCkptAndLoras.fields, false)
+  assert.equal("enhanced" in patchWithCkptAndLoras.fields, false)
 
   // Pinning must match #4502's enhanced[model_key] slot computed by Rust PR 3
-  assert.equal(enhancedModelKey(patch.tool, patch.fields.models), "sdxl/image@crody/nova-anime-xl")
+  assert.equal(
+    enhancedModelKey(patchWithCkptAndLoras.tool, patchWithCkptAndLoras.fields.models),
+    "sdxl/image@crody/nova-anime-xl",
+  )
 
-  // Default checkpoint & no LoRAs: omits models and lora cleanly
+  // Case 2: primary slot + default checkpoint (null) + LoRAs -> models[primarySlot] = { lora: [...] }, no top-level lora
+  const lorasOnlyWithSlot = buildPinSetupPatch(
+    {
+      tool: "flux-2/image",
+      checkpoint: null,
+      loras: [{ model: "org/film-grain", strength: 0.6 }],
+      params: { megapixels: 2 },
+      prompt: "cinematic portrait",
+    },
+    allTools,
+  )
+  assert.equal(lorasOnlyWithSlot.tool, "flux-2/image")
+  assert.deepEqual(lorasOnlyWithSlot.fields, {
+    megapixels: 2,
+    models: {
+      model: {
+        lora: [{ ref: "org/film-grain", strength: 0.6 }],
+      },
+    },
+  })
+  assert.equal("lora" in lorasOnlyWithSlot.fields, false)
+  assert.equal(enhancedModelKey(lorasOnlyWithSlot.tool, lorasOnlyWithSlot.fields.models), "flux-2/image")
+
+  // Case 3: default checkpoint & no LoRAs -> omits models and lora cleanly
   const defaultPatch = buildPinSetupPatch(
     {
       tool: "flux-2/image",
@@ -450,24 +602,43 @@ test("buildPinSetupPatch produces exact concrete tool, primary-slot models, Calc
   assert.equal("models" in defaultPatch.fields, false)
   assert.equal("lora" in defaultPatch.fields, false)
 
-  // Unknown tool falls back to primary slot "model" when checkpoint is set
-  const fallbackSlotPatch = buildPinSetupPatch(
+  // Case 4: no primary slot (unknown/slot-less tool) -> models.model + top-level lora fallback
+  const fallbackSlotBoth = buildPinSetupPatch(
     {
       tool: "uninstalled/gen",
       checkpoint: "org/custom-ckpt",
-      loras: [],
+      loras: [{ model: "org/extra-lora", strength: 0.7 }],
       params: {},
       prompt: "hello",
     },
     allTools,
   )
-  assert.equal(fallbackSlotPatch.tool, "uninstalled/gen")
-  assert.deepEqual(fallbackSlotPatch.fields, { models: { model: { ref: "org/custom-ckpt" } } })
+  assert.equal(fallbackSlotBoth.tool, "uninstalled/gen")
+  assert.deepEqual(fallbackSlotBoth.fields, {
+    models: { model: { ref: "org/custom-ckpt" } },
+    lora: [{ ref: "org/extra-lora", strength: 0.7 }],
+  })
+
+  const fallbackLorasOnly = buildPinSetupPatch(
+    {
+      tool: "ace-step/audio",
+      checkpoint: null,
+      loras: [{ model: "org/synth-lora", strength: 0.5 }],
+      params: {},
+      prompt: "ambient synthwave",
+    },
+    allTools,
+  )
+  assert.equal(fallbackLorasOnly.tool, "ace-step/audio")
+  assert.deepEqual(fallbackLorasOnly.fields, {
+    lora: [{ ref: "org/synth-lora", strength: 0.5 }],
+  })
+  assert.equal("models" in fallbackLorasOnly.fields, false)
 })
 
 // ─── 6. FaceIdentityControl & MegapixelsBarControl on cozy/auto ─────────────
 
-test("cozy/auto image cards support MegapixelsBarControl and FaceIdentityControl while video/audio get their own fields", () => {
+test("cozy/auto image cards support MegapixelsBarControl and FaceIdentityControl without leaking raw face_identity into AssetEdit footer", () => {
   const imageAsset = { name: "scene_1", kind: "image", tool: "cozy/auto", fields: {} }
   const videoAsset = { name: "shot_1", kind: "video", tool: "cozy/auto", fields: {} }
   const audioAsset = { name: "sfx_1", kind: "audio", tool: "cozy/auto", fields: {} }
@@ -478,7 +649,9 @@ test("cozy/auto image cards support MegapixelsBarControl and FaceIdentityControl
 
   assert.ok(imgFields.some((f) => f.field === "megapixels"))
   assert.ok(imgFields.some((f) => f.field === "aspect_ratio"))
-  assert.ok(imgFields.some((f) => f.field === FACE_IDENTITY_FIELD))
+  // face_identity must NEVER leak into visible fieldsOf or AssetEdit footer (FaceIdentityControl is sole UI)
+  assert.equal(imgFields.some((f) => f.field === FACE_IDENTITY_FIELD), false)
+  assert.equal(vidFields.some((f) => f.field === FACE_IDENTITY_FIELD), false)
   assert.equal(vidFields.some((f) => f.field === "megapixels"), false)
   assert.ok(vidFields.some((f) => f.field === "duration"))
   assert.ok(audFields.some((f) => f.field === "duration"))
@@ -486,17 +659,55 @@ test("cozy/auto image cards support MegapixelsBarControl and FaceIdentityControl
 
   // MegapixelsBarControl promotion on cozy/auto image card
   const focusComposing = { here: true, hereWords: true, placing: false, asset: imageAsset }
+  const focusVideoComposing = { here: true, hereWords: true, placing: false, asset: videoAsset }
   const mpField = megapixelsFieldOf(imgFields)
   assert.ok(mpField, "cozy/auto image exposes promotable megapixels field")
   assert.equal(shouldPromoteMegapixels(focusComposing, mpField), true)
   const mpSpec = resolveMegapixelsBarSpec(mpField, undefined)
   assert.equal(mpSpec?.mode, "continuous")
   assert.equal(mpSpec?.isAuto, true)
-  const partitioned = partitionAssetEditFields(focusComposing, imgFields, [imgFields[0]], {}, true)
+
+  // Even when raw autoToolForKind("image" | "video").fields (which include face_identity) are passed directly,
+  // partitionAssetEditFields must never emit face_identity in .shown or .parameters!
+  const imgPartitioned = partitionAssetEditFields(
+    focusComposing,
+    autoImageTool.fields,
+    [autoImageTool.fields[0]],
+    {},
+    true,
+  )
   assert.equal(
-    partitioned.parameters.some((f) => f.field === "megapixels"),
+    imgPartitioned.parameters.some((f) => f.field === "megapixels"),
     false,
     "promoted megapixels is not duplicated in bottom AssetEdit parameters",
+  )
+  assert.equal(
+    imgPartitioned.shown.some((f) => f.field === FACE_IDENTITY_FIELD),
+    false,
+    "face_identity never appears in AssetEdit shown on cozy/auto image",
+  )
+  assert.equal(
+    imgPartitioned.parameters.some((f) => f.field === FACE_IDENTITY_FIELD),
+    false,
+    "face_identity never appears in AssetEdit parameters on cozy/auto image",
+  )
+
+  const vidPartitioned = partitionAssetEditFields(
+    focusVideoComposing,
+    autoVideoTool.fields,
+    [autoVideoTool.fields[0]],
+    {},
+    true,
+  )
+  assert.equal(
+    vidPartitioned.shown.some((f) => f.field === FACE_IDENTITY_FIELD),
+    false,
+    "face_identity never appears in AssetEdit shown on cozy/auto video",
+  )
+  assert.equal(
+    vidPartitioned.parameters.some((f) => f.field === FACE_IDENTITY_FIELD),
+    false,
+    "face_identity never appears in AssetEdit parameters on cozy/auto video",
   )
 
   // FaceIdentityControl compatibility on cozy/auto image vs video cards
@@ -541,7 +752,7 @@ test("cozy/auto image cards support MegapixelsBarControl and FaceIdentityControl
   )
   assert.equal(
     shouldShowFaceIdentity({
-      view: focusComposing,
+      view: focusVideoComposing,
       tool: autoVideoTool,
       fields: vidFields,
       values: { instructions: "<hero> walks down the street" },
@@ -552,7 +763,241 @@ test("cozy/auto image cards support MegapixelsBarControl and FaceIdentityControl
   )
 })
 
-// ─── 7. UI Component, CSS, Case-Safety, & Copy Hygiene Invariants ───────────
+// ─── 7. Prompt Migration & Live CanvasStore setTool / pinAutoSetup / takeToolOff ─
+
+test("migratePromptField moves Original prompt across instructions <-> prompt <-> summary cleanly without touching enhanced", () => {
+  assert.deepEqual(
+    migratePromptField(
+      { instructions: "A cybernetic fox in rain", enhanced: { "sdxl/image": { prompt: "compiled" } } },
+      autoImageTool,
+      sdxlTool,
+    ),
+    { prompt: "A cybernetic fox in rain", instructions: null },
+  )
+  assert.deepEqual(
+    migratePromptField({ prompt: "A cybernetic fox in rain" }, sdxlTool, autoImageTool),
+    { instructions: "A cybernetic fox in rain", prompt: null },
+  )
+  assert.deepEqual(
+    migratePromptField({ instructions: "Aerial drone flyover" }, autoVideoTool, videoTool),
+    { summary: "Aerial drone flyover", instructions: null },
+  )
+  // Never overwrites an already-populated target prompt field
+  assert.deepEqual(
+    migratePromptField({ instructions: "Old text", prompt: "Existing prompt" }, autoImageTool, sdxlTool),
+    {},
+  )
+  // Same prompt field name -> no-op
+  assert.deepEqual(migratePromptField({ instructions: "Same field" }, autoImageTool, fluxTool), {})
+})
+
+test("CanvasStore.pinAutoSetup migrates Original prompt on versioned nodes, prunes view.sent/typedFrom, clears stale top-level lora, and toasts only on ack", async () => {
+  saidNotes.length = 0
+  const patches = []
+  let shouldReject = false
+  const client = {
+    patchAsset: async (_projectId, name, body) => {
+      patches.push({ name, body })
+      if (shouldReject) throw new Error("server refused pin")
+      return { name, etag: `etag-${patches.length}`, was: "etag-0", warnings: [] }
+    },
+  }
+  const outbox = makeSerialOutbox()
+  const store = new CanvasStore(client, outbox, "proj-1", [])
+  store.addTools([autoImageTool, sdxlTool, fluxTool, videoTool])
+  store.attach(makeFakeBoard())
+  store.applyCanvas({ scene_1: { x: 100, y: 100, w: 300 } }, 1, 1)
+  store.applyState({
+    id: "proj-1",
+    path: "/tmp/p",
+    busy: false,
+    began: 2,
+    assets: [
+      {
+        name: "scene_1",
+        standing: "current",
+        kind: "image",
+        noun: "version",
+        tool: "cozy/auto",
+        versions: 1,
+        version: 1,
+        prefixes: [{ number: 1, prefix: "aaa", main: { output: "image", path: "v1.png", sha256: "a".repeat(64), field: "image", width: 1024, height: 1024 } }],
+        status: "version 1",
+        etag: "etag-0",
+        fields: {
+          instructions: "Original anime swordswoman under neon rain",
+          lora: [{ ref: "stale/old-lora", strength: 0.5 }],
+          enhanced: { "sdxl/image@crody/nova-anime-xl": { prompt: "1girl, katana, neon rain, masterpiece" } },
+        },
+      },
+    ],
+  })
+  // Seed stale optimistic sent state to prove pinAutoSetup prunes it
+  store.patch("scene_1", { sent: { instructions: "Original anime swordswoman under neon rain", steps: 20 } })
+
+  const patch = buildPinSetupPatch(
+    {
+      tool: "sdxl/image",
+      checkpoint: "crody/nova-anime-xl",
+      loras: [{ model: "org/cel-shading", strength: 0.8 }],
+      params: { steps: 28, cfg: 6.5 },
+      prompt: "1girl, katana, neon rain, masterpiece",
+    },
+    store.tools.get(),
+  )
+
+  // First test refusal: must NOT toast "Pinned SDXL · Image setup"
+  shouldReject = true
+  store.pinAutoSetup("scene_1", patch)
+  await outbox.wait()
+  assert.equal(
+    saidNotes.some((n) => typeof n.text === "string" && n.text.startsWith("Pinned ")),
+    false,
+    "refused pinAutoSetup must not emit false success toast",
+  )
+
+  // Now test success
+  saidNotes.length = 0
+  patches.length = 0
+  shouldReject = false
+  store.pinAutoSetup("scene_1", patch)
+  await outbox.wait()
+
+  assert.equal(patches.length, 1)
+  assert.equal(patches[0].body.tool, "sdxl/image")
+  assert.deepEqual(patches[0].body.fields, {
+    prompt: "Original anime swordswoman under neon rain",
+    instructions: null,
+    steps: 28,
+    cfg: 6.5,
+    models: {
+      checkpoint: {
+        ref: "crody/nova-anime-xl",
+        lora: [{ ref: "org/cel-shading", strength: 0.8 }],
+      },
+    },
+    lora: null,
+  })
+  // Original prompt migrated, enhanced preserved untouched, stale sent pruned
+  const view = store.get("scene_1")
+  assert.equal(view.asset.tool, "sdxl/image")
+  assert.equal(view.asset.fields.prompt, "Original anime swordswoman under neon rain")
+  assert.equal("instructions" in view.asset.fields, false)
+  assert.deepEqual(view.asset.fields.enhanced, {
+    "sdxl/image@crody/nova-anime-xl": { prompt: "1girl, katana, neon rain, masterpiece" },
+  })
+  assert.equal(view.sent, undefined)
+  assert.ok(
+    saidNotes.some((n) => n.text === "Pinned SDXL · Image setup"),
+    "confirmed pinAutoSetup emits success toast after server ack",
+  )
+})
+
+test("CanvasStore.setTool migrates Original prompt, initializes startingFields, clears incompatible overrides without resetting hereWords, and takeToolOff labels Auto", async () => {
+  saidNotes.length = 0
+  const patches = []
+  const client = {
+    patchAsset: async (_projectId, name, body) => {
+      patches.push({ name, body })
+      return { name, etag: `etag-${patches.length}`, was: "etag-0", warnings: [] }
+    },
+  }
+  const outbox = makeSerialOutbox()
+  const store = new CanvasStore(client, outbox, "proj-1", [])
+  store.addTools([autoImageTool, sdxlTool, fluxTool, videoTool])
+  store.attach(makeFakeBoard())
+  store.applyCanvas({ img_1: { x: 0, y: 0, w: 300 }, vid_1: { x: 400, y: 0, w: 360 } }, 1, 1)
+  store.applyState({
+    id: "proj-1",
+    path: "/tmp/p",
+    busy: false,
+    began: 2,
+    assets: [
+      {
+        name: "img_1",
+        standing: "current",
+        kind: "image",
+        noun: "version",
+        tool: "sdxl/image",
+        versions: 1,
+        status: "version 1",
+        etag: "etag-0",
+        fields: {
+          prompt: "Moody studio portrait",
+          models: { checkpoint: { ref: "crody/nova-anime-xl" } },
+          lora: [{ ref: "org/sdxl-lora", strength: 0.7 }],
+        },
+      },
+      {
+        name: "vid_1",
+        standing: "missing",
+        kind: "video",
+        noun: "take",
+        tool: "cozy/auto",
+        versions: 0,
+        status: "",
+        etag: "etag-v0",
+        fields: { instructions: "Drone sweeps over misty mountain ridge" },
+      },
+    ],
+  })
+  store.patch("img_1", { here: true, hereWords: true })
+  store.patch("vid_1", { here: true, hereWords: true })
+
+  // 1. Concrete SDXL -> FLUX.2: migrates prompt -> instructions, clears incompatible SDXL models & lora, keeps hereWords=true
+  store.setTool("img_1", "flux-2/image")
+  await outbox.wait()
+  assert.equal(patches[0].body.tool, "flux-2/image")
+  assert.deepEqual(patches[0].body.fields, {
+    instructions: "Moody studio portrait",
+    prompt: null,
+    models: null,
+    lora: null,
+  })
+  assert.equal(store.get("img_1").hereWords, true, "setTool must not reset hereWords")
+
+  // 2. cozy/auto video -> MiniMax H3: migrates instructions -> summary AND initializes startingFields (beats)
+  store.setTool("vid_1", "minimax-h3/generate")
+  await outbox.wait()
+  assert.equal(patches[1].body.tool, "minimax-h3/generate")
+  assert.equal(patches[1].body.fields.summary, "Drone sweeps over misty mountain ridge")
+  assert.equal(patches[1].body.fields.instructions, null)
+  assert.deepEqual(patches[1].body.fields.beats, [{ duration: 5 }])
+  assert.equal(store.get("vid_1").hereWords, true)
+
+  // 3. takeToolOff on cozy/auto with empty tools map still toasts "Took Auto off ..."
+  const coldStore = new CanvasStore(client, outbox, "proj-1", [])
+  coldStore.attach(makeFakeBoard())
+  coldStore.applyCanvas({ auto_1: { x: 0, y: 0, w: 300 } }, 1, 1)
+  coldStore.applyState({
+    id: "proj-1",
+    path: "/tmp/p",
+    busy: false,
+    began: 2,
+    assets: [
+      {
+        name: "auto_1",
+        standing: "missing",
+        kind: "image",
+        noun: "version",
+        tool: "cozy/auto",
+        versions: 0,
+        status: "",
+        etag: "etag-a0",
+        fields: { instructions: "Keep my prompt" },
+      },
+    ],
+  })
+  saidNotes.length = 0
+  coldStore.takeToolOff("auto_1")
+  await outbox.wait()
+  assert.ok(
+    saidNotes.some((n) => typeof n.text === "string" && n.text.startsWith("Took Auto off auto_1.")),
+    `Expected "Took Auto off auto_1." toast, got: ${JSON.stringify(saidNotes)}`,
+  )
+})
+
+// ─── 8. UI Component, CSS, Case-Safety, & Copy Hygiene Invariants ───────────
 
 test("ToolLine, AutoRouteBadge, PromptRewriteBar, AssetEdit, CanvasStore, and CSS wire Auto UI cleanly", () => {
   const toolLineSrc = fs.readFileSync(path.join(srcDir, "canvas/ToolLine.tsx"), "utf8")
@@ -565,12 +1010,17 @@ test("ToolLine, AutoRouteBadge, PromptRewriteBar, AssetEdit, CanvasStore, and CS
   // ToolLine invariants
   assert.ok(toolLineSrc.includes("AUTO_TOOL_TOOLTIP"), "ToolLine uses Auto (Qwen4-35B) tooltip")
   assert.ok(AUTO_TOOL_TOOLTIP.includes("Auto (Qwen4-35B)"), "AUTO_TOOL_TOOLTIP includes Auto (Qwen4-35B)")
+  assert.ok(
+    toolLineSrc.includes("if ((isAutoTool(nextToolId) && auto) || nextToolId === asset.tool) return"),
+    "ToolLine guards non-canonical cozy/auto re-selection",
+  )
   assert.ok(toolLineSrc.includes("store.setTool(name, nextToolId)"), "ToolLine switches models via store.setTool")
   assert.ok(toolLineSrc.includes("!auto && <ModelsButton"), "ToolLine hides Overrides button for cozy/auto")
   assert.ok(toolLineSrc.includes("!auto && <ModelConfig"), "ToolLine hides manual ModelConfig for cozy/auto")
   assert.ok(toolLineSrc.includes("<AutoRouteBadge name={name} view={view} />"), "ToolLine mounts AutoRouteBadge")
 
   // AutoRouteBadge invariants
+  assert.ok(badgeSrc.includes("shown?.sha256 ?? \"\""), "AutoRouteBadge includes shown.sha256 in queryKey")
   assert.ok(badgeSrc.includes("formatAutoRouteSummary"), "AutoRouteBadge formats collapsed summary pill")
   assert.ok(badgeSrc.includes("buildPinSetupPatch"), "AutoRouteBadge builds pin setup patch")
   assert.ok(badgeSrc.includes("store.pinAutoSetup(name, patch)"), "AutoRouteBadge applies pin patch via CanvasStore")
@@ -584,10 +1034,13 @@ test("ToolLine, AutoRouteBadge, PromptRewriteBar, AssetEdit, CanvasStore, and CS
   assert.ok(rewriteBarSrc.includes("const autoTool = isAutoTool(view.asset?.tool)"), "PromptRewriteBar guards cozy/auto")
   assert.ok(storeSrc.includes("pinAutoSetup("), "CanvasStore exposes pinAutoSetup")
 
-  // CSS light + dark theme tokens and reduced motion
+  // CSS light + dark theme tokens, icon-size specificity, and reduced motion
   for (const selector of [
     ".tool-switcher-menu",
     ".image-tool-auto-chip",
+    ".focus-card .image-tool .image-tool-auto-chip .icon",
+    ".focus-card .image-tool .tool-switcher-option-label .icon",
+    ".focus-card .image-tool .tool-switcher-option-check .icon",
     ".auto-route-pill",
     ".auto-route-drawer",
     ".auto-route-pin",
