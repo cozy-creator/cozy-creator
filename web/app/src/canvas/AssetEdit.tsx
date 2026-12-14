@@ -16,7 +16,9 @@ import { atDefault, fieldsOf, fieldWords, fullRows, heldBeyond, mainText, newRow
 import { isFieldRelevant, sortChoiceOptions } from "./fieldOptions"
 import { Answer, Spread, Thumb, useWords } from "./Media"
 import { MentionText } from "./MentionText"
+import { PromptRewriteField } from "./PromptRewriteBar"
 import { promptPlaceholder } from "./promptTemplates"
+import { isRewritablePromptField } from "./rewrite"
 import { angleOf, baseOf, degrees, FPS, framesIn, rangeOf, ranged, timecode } from "./ranges"
 import { RenderTime } from "./RenderTime"
 import { makes, makingRun, valuesOf, watched } from "./shown"
@@ -93,22 +95,59 @@ function Reset({ field, bound }: { field: ToolField; bound: Bound }) {
 /** Words, or a prompt: chips for what it mentions, and what its tool can't use there struck through, never sent (cl-944). */
 function TextField({ name, field, bound, view, place, label, focus, named, block, framed }: Drawn) {
   const store = useCanvasStore()
+  const tools = useSignal(store.tools)
   // In the frame its pictures are the frame's (Backdrop); elsewhere, small beside it.
-  const inFrame = Boolean(useContext(Sections)) || Boolean(framed)
-  const text = (
+  const sections = Boolean(useContext(Sections))
+  const inFrame = sections || Boolean(framed)
+  const value = said(bound.value)
+  const placeholder = promptPlaceholder(view.asset?.tool, place, field.placeholder) ?? (named ? "" : undefined)
+  const missing = view.asset?.missing ?? []
+  const mainField = place === field.field && view.asset ? mainText(fieldsOf(view.asset, tools))?.field : undefined
+  const rewritable = isRewritablePromptField(field, mainField)
+  const submit = field.type === "prompt" ? () => store.run(name) : undefined
+  const text = rewritable ? (
+    <PromptRewriteField
+      name={name}
+      place={place}
+      label={label}
+      view={view}
+      value={value}
+      framed={Boolean(framed) && !sections}
+      onDraft={bound.draft}
+      onSave={bound.save}
+      onSubmit={submit}
+    >
+      {({ onUserDraft, onUserSubmit }) => (
+        <MentionText
+          asset={name}
+          place={place}
+          field={field}
+          value={value}
+          label={label}
+          placeholder={placeholder}
+          missing={missing}
+          focus={focus}
+          thumbs={!inFrame}
+          onDraft={onUserDraft}
+          onSave={bound.save}
+          onSubmit={onUserSubmit}
+        />
+      )}
+    </PromptRewriteField>
+  ) : (
     <MentionText
       asset={name}
       place={place}
       field={field}
-      value={said(bound.value)}
+      value={value}
       label={label}
-      placeholder={promptPlaceholder(view.asset?.tool, place, field.placeholder) ?? (named ? "" : undefined)}
-      missing={view.asset?.missing ?? []}
+      placeholder={placeholder}
+      missing={missing}
       focus={focus}
       thumbs={!inFrame}
       onDraft={bound.draft}
       onSave={bound.save}
-      onSubmit={field.type === "prompt" ? () => store.run(name) : undefined}
+      onSubmit={submit}
     />
   )
   if (named)
