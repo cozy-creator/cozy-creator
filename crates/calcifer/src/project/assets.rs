@@ -44,6 +44,9 @@ fn own_lines(name: &str) -> Error {
 /// What `tool` makes, as the project last read it, else as reading it now says: none when it can't be read, which refuses nothing.
 async fn made_by(api: &Arc<Api>, folder: &folder::Folder, tool: &str) -> Option<String> {
     let plain = format::plain_tool(tool, folder);
+    if tool::is_auto(&plain) {
+        return None;
+    }
     if let Some(kind) = format::kind_made_here(&plain) {
         return Some(kind.to_owned());
     }
@@ -106,9 +109,24 @@ pub(super) async fn ready_new(api: &Arc<Api>, folder: &folder::Folder, asked: &m
     }
     let plain = (!no_tool).then(|| format::plain_tool(&asked.tool, folder));
     let intrinsic_edit = plain.as_deref() == Some(tool::EDIT);
-    let said = if intrinsic_edit { Some(tool::edit().makes) } else { declared };
+    let intrinsic_auto = plain.as_deref().is_some_and(tool::is_auto);
+    if intrinsic_auto && declared.as_deref() == Some(format::TEXT) {
+        return Err(Error::new(
+            Kind::Validation,
+            "asset_tool_kind",
+            "This text box can't use cozy/auto.",
+        )
+        .remedy("Use cozy/auto on an image, video, or audio box."));
+    }
+    let said = if intrinsic_edit {
+        Some(tool::edit().makes)
+    } else if intrinsic_auto {
+        Some(declared.unwrap_or_else(|| "image".to_owned()))
+    } else {
+        declared
+    };
     let unsaid = said.is_none() && !plain.as_ref().is_some_and(|plain| folder.reading_lock(|lock| lock.makes.contains_key(plain)).unwrap_or(false));
-    let read = if plain.is_some() && (unsaid || asked.name.is_none()) {
+    let read = if plain.is_some() && !intrinsic_auto && (unsaid || asked.name.is_none()) {
         match crate::toolbox::read(api, &asked.tool, &folder.dir).await {
             Ok(read) => Some(read),
             Err(why) if unsaid && matches!(why.kind, Kind::NotFound | Kind::Usage | Kind::Validation) => return Err(why),
@@ -117,7 +135,12 @@ pub(super) async fn ready_new(api: &Arc<Api>, folder: &folder::Folder, asked: &m
     } else {
         None
     };
-    let (read_kind, read_name) = read.unzip();
+    let (read_kind, read_name) = if intrinsic_auto {
+        let auto = tool::auto_tool(said.as_deref().unwrap_or("image"));
+        (Some(auto.makes), Some(auto.name))
+    } else {
+        read.unzip()
+    };
     let said = said.or(read_kind).or_else(|| plain.as_ref().and_then(|plain| folder.reading_lock(|lock| lock.makes.get(plain).cloned()).ok().flatten()));
     let kind = if intrinsic_edit { Some("video") } else if text_asset { Some(format::TEXT) } else { said.as_deref() };
     if let Some(kind) = kind { asked.fields.insert(format::NODE_KIND.to_owned(), Value::String(kind.to_owned())); }
@@ -132,8 +155,9 @@ pub(super) async fn ready_new(api: &Arc<Api>, folder: &folder::Folder, asked: &m
 /// `fields` as `tool` declares them, checked as `cozy apply` checks them (`values::checked`), each kept as it's fixed, and what was said of
 /// them. Only a tool Calcifer declares itself, read with no package described: a package's is its release's, which `cozy apply` reads
 /// (#4042's review: one rule for the Edit's rate, shape and size on every write).
-fn declared_checked(tool: Option<&str>, fields: &mut Map<String, Value>) -> Result<Vec<String>, Error> {
-    let Some(declared) = tool.and_then(crate::toolbox::declared_here) else { return Ok(vec![]) };
+fn declared_checked(tool: Option<&str>, kind_hint: Option<&str>, fields: &mut Map<String, Value>) -> Result<Vec<String>, Error> {
+    let kind = fields.get(format::NODE_KIND).and_then(Value::as_str).or(kind_hint);
+    let Some(declared) = tool.and_then(|t| crate::toolbox::declared_here_for_kind(t, kind)) else { return Ok(vec![]) };
     let reads = values::reads_of(&declared.id);
     let mut said = vec![];
     for field in &declared.fields {
@@ -163,8 +187,13 @@ pub(super) fn made(folder: &folder::Folder, id: &str, asked: &NewAsset, ready: &
         if folder.reading_lock(|lock| lock.has_stale_claim(&name))? {
             folder.update_lock(|lock| lock.claim(&name))?;
         }
-        // What it outputs: what `defaults` fill of it before it has a version.
-        if let Some((plain, kind)) = plain.as_ref().zip(said.as_ref()).filter(|(plain, kind)| folder.reading_lock(|lock| lock.makes.get(*plain) != Some(*kind)).unwrap_or(true)) {
+        // What it outputs: what `defaults` fill of it before it has a version. Never pin multi-kind `cozy/auto` to a single kind.
+        if let Some((plain, kind)) = plain
+            .as_ref()
+            .filter(|plain| !tool::is_auto(plain))
+            .zip(said.as_ref())
+            .filter(|(plain, kind)| folder.reading_lock(|lock| lock.makes.get(*plain) != Some(*kind)).unwrap_or(true))
+        {
             folder.update_lock(|lock| drop(lock.makes.insert(plain.clone(), kind.clone())))?;
         }
         // Its row with it: a page that reads the name has somewhere to put it, and places nothing of its own.
@@ -173,7 +202,7 @@ pub(super) fn made(folder: &folder::Folder, id: &str, asked: &NewAsset, ready: &
         }
         let kept = canvas::pushed(folder, id, asked.moves.clone(), &asked.placed)?;
         let mut fields = asked.fields.clone();
-        declared_checked(Some(asked.tool.as_str()), &mut fields)?;
+        declared_checked(Some(asked.tool.as_str()), said.as_deref(), &mut fields)?;
         folder.edit(|written| written.added(&name, &asked.tool, &fields).map(drop))?;
         let etag = folder.reading_boxes(|written| written.get(&name).map(Boxed::etag))?.ok_or_else(|| own_lines(&name))?;
         Ok(AssetMade { name, etag, kept })
@@ -287,11 +316,16 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
                 text: lock.asset(&asset.name).and_then(|held| held.text_of(version.number)).map(str::to_owned),
                 fields: version.fields.clone().or_else(|| recovered.get(&version.inputs).cloned()),
                 execution_ms: (version.execution_ms > 0).then_some(version.execution_ms),
+                routed: version.routed.clone(),
             })
             .collect();
         let discarded = lock.asset(&asset.name).into_iter().flat_map(|held| &held.discarded).map(|version| version.number).collect();
         // What can't make the call, a package the Hub doesn't have among them, is said with no call: the asset and its versions still answer.
         let (call, call_warnings) = match asked.call && doc.makes(i) && doc.tool(i).is_none() {
+            true if tool::is_auto(&doc.target(i)) => (
+                None,
+                vec!["cozy/auto selects its concrete tool, checkpoint, LoRAs, and prompt at render time.".to_owned()],
+            ),
             true => {
                 let bound = async {
                     let hub = api.machines.hubs.default_origin();
@@ -573,6 +607,14 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
             // a model preserves the current container, including when its output is not cached yet.
             let next = format::node_kind(asked.fields.get(format::NODE_KIND))?.unwrap_or(&current);
             let plain = format::plain_tool(tool, folder);
+            if tool::is_auto(&plain) && next == format::TEXT {
+                return Err(Error::new(
+                    Kind::Validation,
+                    "asset_tool_kind",
+                    "This text box can't use cozy/auto.",
+                )
+                .remedy("Use cozy/auto on an image, video, or audio box."));
+            }
             if let Some(makes) = incoming.as_deref().filter(|kind| *kind != next) {
                 let mut refused = Error::new(Kind::Validation, "asset_tool_kind", format!("This {next} box can't use a model that makes {makes}."))
                     .remedy(format!("Choose a model that makes {next}, or put {tool} on a new {makes} box that mentions <{name}>."));
@@ -592,7 +634,11 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
             Some(tool) => Some(tool.clone()),
             None => written.get(&name).and_then(|held| held.get("tool")).and_then(Value::as_str).map(str::to_owned),
         };
-        let said = declared_checked(tool_now.as_deref(), &mut fields)?;
+        let existing_kind = written
+            .get(&name)
+            .and_then(|held| held.get(format::NODE_KIND))
+            .and_then(Value::as_str);
+        let said = declared_checked(tool_now.as_deref(), existing_kind, &mut fields)?;
         let mut edited = written.clone();
         let mut warnings = edited.set(&name, &fields)?;
         warnings.extend(said);

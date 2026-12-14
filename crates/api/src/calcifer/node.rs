@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
-use super::tool::{EDIT, FieldType, Tool, ToolField};
+use super::tool::{AUTO, EDIT, FieldType, Tool, ToolField};
 
 /// What a node is: the page's node types.
 pub const KINDS: [&str; 5] = ["image", "video", "audio", "text", "edit"];
@@ -254,7 +254,11 @@ pub fn schema(tools: &[Tool]) -> Value {
         properties.insert(tool.id.clone(), json!({"$ref": format!("#/$defs/{def}")}));
         patterns.insert(format!("^{}@[^/@]+$", regex_escaped(&tool.id)), json!({"$ref": format!("#/$defs/{def}")}));
         let others: Vec<Value> = ids.iter().filter(|id| **id != tool.id).map(|id| json!({"required": [id]})).collect();
-        let mut tie = json!({"properties": {"kind": {"const": kind_of(&tool.makes, Some(&tool.id))}}});
+        let mut tie = if tool.id == AUTO {
+            json!({"properties": {"kind": {"enum": ["image", "video", "audio"]}}})
+        } else {
+            json!({"properties": {"kind": {"const": kind_of(&tool.makes, Some(&tool.id))}}})
+        };
         if !others.is_empty() {
             tie["not"] = json!({"anyOf": others});
         }
@@ -282,6 +286,7 @@ pub fn schema(tools: &[Tool]) -> Value {
             "sample_rate": {"type": "integer", "readOnly": true},
             "seed": {"type": "integer", "readOnly": true},
             "tool": {"type": "string", "readOnly": true},
+            "routed": {"type": "object", "readOnly": true, "description": "Auto-routing provenance when generated via cozy/auto"},
             "warnings": {"type": "array", "items": {"type": "string"}, "readOnly": true},
             "seams": {"type": "array", "items": {"type": "integer"}, "readOnly": true},
             "latents": {"type": "object", "readOnly": true},

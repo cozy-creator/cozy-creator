@@ -362,6 +362,16 @@ export type Attempt = { number: number, state: string, started_at_ms?: number | 
 replaced?: Replaced | null, };
 
 /**
+ * One LoRA selected by the `cozy/auto` router for a take.
+ */
+export type AutoRouteLora = { model: string, strength?: number | null, };
+
+/**
+ * Full routing provenance recorded on a take generated via `cozy/auto`.
+ */
+export type AutoRouteProvenance = { router_model?: string | null, tool: string, checkpoint?: string | null, loras?: Array<AutoRouteLora>, params?: { [key in string]: JsonValue }, prompt: string, negative_prompt?: string | null, rationale?: string | null, warnings?: Array<string>, };
+
+/**
  * What a quote's run time stands on.
  */
 export type Basis = "measured" | "prior" | "reference" | "scaled" | "none";
@@ -3860,7 +3870,11 @@ text?: string | null,
 /**
  * Its saved editable inputs, before prompt binding, including model choices; absent when unknown.
  */
-fields?: { [key in string]: JsonValue } | null, };
+fields?: { [key in string]: JsonValue } | null,
+/**
+ * Auto-routing provenance when this version was generated via `cozy/auto`.
+ */
+routed?: AutoRouteProvenance | null, };
 
 /**
  * `DELETE /v1/projects/{id}/assets/{name}/versions/{number}` and `POST …/versions`: a version discarded, or joined.

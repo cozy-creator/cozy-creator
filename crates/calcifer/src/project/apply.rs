@@ -388,11 +388,24 @@ impl Planning<'_> {
                 return None;
             }
             Some((id, Some(block))) => {
-                let tool = self.tool(&format!("{name}.{id}"), id)?;
-                let kind = node::kind_of(&tool.makes, Some(id)).to_owned();
-                if let Some(said) = wrote.kind.as_ref().filter(|said| **said != kind) {
-                    self.told.error(format!("{name}.kind"), format!("{id} makes {kind}, not {said}"));
-                }
+                let (tool, kind) = if api::calcifer::tool::is_auto(id) {
+                    let kind = match wrote.kind.as_deref() {
+                        None => "image".to_owned(),
+                        Some(k) if format::KINDS.contains(&k) => k.to_owned(),
+                        Some(other) => {
+                            self.told.error(format!("{name}.kind"), format!("{id} makes image, video or audio, not {other}"));
+                            return None;
+                        }
+                    };
+                    (api::calcifer::tool::auto_tool(&kind), kind)
+                } else {
+                    let tool = self.tool(&format!("{name}.{id}"), id)?;
+                    let kind = node::kind_of(&tool.makes, Some(id)).to_owned();
+                    if let Some(said) = wrote.kind.as_ref().filter(|said| **said != kind) {
+                        self.told.error(format!("{name}.kind"), format!("{id} makes {kind}, not {said}"));
+                    }
+                    (tool, kind)
+                };
                 let empty = nodes::block(&Map::new(), Some(&tool));
                 let asked = self.checked_block(name, id, &tool, block)?;
                 let mut merged = empty.clone();
@@ -483,7 +496,13 @@ impl Planning<'_> {
     fn existing(&mut self, wrote: &Wrote, boxed: Boxed) -> Option<Planned> {
         let name = boxed.name.clone();
         let now = nodes::view(&boxed, self.lock, self.folder);
-        let tool_now = now.tool.as_ref().and_then(|id| self.tools.get(id)).and_then(|read| read.as_ref().ok()).cloned();
+        let tool_now = now.tool.as_ref().and_then(|id| {
+            if api::calcifer::tool::is_auto(id) {
+                Some(api::calcifer::tool::auto_tool(&now.kind))
+            } else {
+                self.tools.get(id).and_then(|read| read.as_ref().ok()).cloned()
+            }
+        });
         let Some(rev) = &wrote.rev else {
             if wrote.says() && !self.same_as(wrote, &now, tool_now.as_ref()) {
                 self.told.error(name.as_str(), format!("no rev; run `cozy get {name}` first"));
@@ -743,7 +762,12 @@ impl Planning<'_> {
                 return;
             }
         }
-        let Some(tool) = self.tool(&path, id) else { return };
+        let Some(tool) = (if api::calcifer::tool::is_auto(id) {
+            let kind = if format::KINDS.contains(&now.kind.as_str()) { now.kind.as_str() } else { "image" };
+            Some(api::calcifer::tool::auto_tool(kind))
+        } else {
+            self.tool(&path, id)
+        }) else { return };
         let mine_tool = !same_tool(was.tool.as_ref());
         let theirs_tool = was.tool != now.tool;
         if !mine_tool && theirs_tool {
@@ -760,10 +784,17 @@ impl Planning<'_> {
                 self.told.error(path, format!("its tool is {} since its rev {rev}: run `cozy get {name}` and edit that", now.tool.as_deref().unwrap_or("none")));
                 return;
             }
-            let kind = node::kind_of(&tool.makes, Some(id));
-            if kind != now.kind && !(now.kind == TEXT && now.tool.is_none()) {
-                self.told.error(path, format!("{id} makes {kind}: {name} is {}; put it on a new node that mentions <{name}>", now.kind));
-                return;
+            if api::calcifer::tool::is_auto(id) {
+                if !format::KINDS.contains(&now.kind.as_str()) && !(now.kind == TEXT && now.tool.is_none()) {
+                    self.told.error(path, format!("{id} makes image, video or audio: {name} is {}; put it on a new node that mentions <{name}>", now.kind));
+                    return;
+                }
+            } else {
+                let kind = node::kind_of(&tool.makes, Some(id));
+                if kind != now.kind && !(now.kind == TEXT && now.tool.is_none()) {
+                    self.told.error(path, format!("{id} makes {kind}: {name} is {}; put it on a new node that mentions <{name}>", now.kind));
+                    return;
+                }
             }
             // A new tool: its block as written, over its defaults.
             let Some(asked) = self.checked_block(name, id, &tool, block) else { return };

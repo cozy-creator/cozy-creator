@@ -234,9 +234,15 @@ async fn faster(api: &Arc<Api>, hub: &str, job: &placement::Job, machine: &On, g
     Some(Faster { run_ms: away as u64, line, rent })
 }
 
-/// What a render of `asked` makes, as the render reads it. Nothing Calcifer makes itself needs a machine.
+/// What a render of `asked` makes, as the render reads it. Nothing Calcifer makes itself needs a machine,
+/// and `cozy/auto` chooses its concrete tool at render time.
 fn rendered(doc: &Doc, asked: &FitAsk) -> Vec<usize> {
-    asked.names.iter().filter_map(|name| find(doc, name).ok()).filter(|&i| doc.makes(i) && doc.tool(i).is_none()).collect()
+    asked
+        .names
+        .iter()
+        .filter_map(|name| find(doc, name).ok())
+        .filter(|&i| doc.makes(i) && doc.tool(i).is_none() && !tool::is_auto(&doc.target(i)))
+        .collect()
 }
 
 /// This computer's GPUs as its machine last said: each one's name, the memory it may use, and whether it draws a screen. None: it hasn't

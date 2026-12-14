@@ -94,6 +94,26 @@ pub(crate) async fn listed(api: &Arc<Api>) -> Result<Vec<Tool>, Refusal> {
     Ok(list_tools(api, Asked::default()).await?.0.tools)
 }
 
+/// Installed tools visible to an optional `project` and `hub`, with checkpoint families populated.
+pub(crate) async fn listed_for(
+    api: &Arc<Api>,
+    project: Option<&str>,
+    hub: Option<&str>,
+) -> Result<Vec<Tool>, Error> {
+    let asked = Asked {
+        q: None,
+        hub: hub
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        project: project.map(str::to_owned),
+    };
+    list_tools(api, asked)
+        .await
+        .map(|Json(Tools { tools })| tools)
+        .map_err(|refusal| refusal.0)
+}
+
 async fn list_tools(api: &Arc<Api>, asked: Asked) -> Result<Json<Tools>, Refusal> {
     let hub = runs::hub(api, asked.hub.as_deref().unwrap_or_default());
     let q = asked.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
@@ -127,7 +147,8 @@ async fn list_tools(api: &Arc<Api>, asked: Asked) -> Result<Json<Tools>, Refusal
         .filter(|tool| !seen_packages.contains(&tool.package))
         .collect();
 
-    let mut tools: Vec<Tool> = std::iter::once(tool::edit())
+    let mut tools: Vec<Tool> = [tool::edit(), tool::auto_tool("image")]
+        .into_iter()
         .chain(local)
         .chain(source)
         .chain(built_in)
@@ -257,10 +278,11 @@ pub(crate) fn build_tool_catalog(
     let filtered_tools: Vec<&Tool> = tools
         .iter()
         .filter(|tool| {
-            kind.is_none_or(|wanted| {
-                api::calcifer::node::kind_of(&tool.makes, Some(&tool.id))
-                    .eq_ignore_ascii_case(wanted)
-            })
+            !tool::is_auto(&tool.id)
+                && kind.is_none_or(|wanted| {
+                    api::calcifer::node::kind_of(&tool.makes, Some(&tool.id))
+                        .eq_ignore_ascii_case(wanted)
+                })
         })
         .collect();
 
@@ -1015,9 +1037,21 @@ pub(crate) async fn fields_of(api: &Arc<Api>, tool: &str, dir: &Path) -> Option<
     tool_of(api, tool, dir).await.ok().map(|held| held.fields)
 }
 
-/// `tool` as Calcifer declares it itself, with no package read: the Edit. None: its package declares it.
+/// `tool` as Calcifer declares it itself, with no package read: the Edit or Auto. None: its package declares it.
 pub(crate) fn declared_here(tool: &str) -> Option<Tool> {
-    (api::calcifer::node::plain(tool.trim()).trim_start_matches("_/") == tool::EDIT).then(tool::edit)
+    declared_here_for_kind(tool, None)
+}
+
+/// `tool` as Calcifer declares it itself, specializing `cozy/auto` to `kind` (`"image"`, `"video"`, or `"audio"`).
+pub(crate) fn declared_here_for_kind(tool: &str, kind: Option<&str>) -> Option<Tool> {
+    let plain = api::calcifer::node::plain(tool.trim()).trim_start_matches("_/");
+    if plain == tool::EDIT {
+        return Some(tool::edit());
+    }
+    if plain == tool::AUTO {
+        return Some(tool::auto_tool(kind.unwrap_or("image")));
+    }
+    None
 }
 
 /// `tool` as `GET /v1/tools` lists it, resolved from `cozy/edit`, installed `.wasm` packages,
@@ -1082,6 +1116,9 @@ pub(crate) async fn validate_models(
     dir: &Path,
     fields: &Map<String, Value>,
 ) -> Result<(), Error> {
+    if tool::is_auto(target) {
+        return Ok(());
+    }
     let hub = api.machines.hubs.default_origin();
     let resolved = if let Ok(parsed) = Published::parse(api::calcifer::node::plain(target.trim()))
         && let Some((_, interface)) = api.packages.interface_of(&parsed.package)
@@ -1135,9 +1172,8 @@ pub(crate) async fn validate_models(
 
 /// What `tool` makes (`image`, `video`, `audio` or `text`) and what a new box of it is called.
 pub(crate) async fn read(api: &Arc<Api>, tool: &str, dir: &Path) -> Result<(String, String), Error> {
-    if tool == tool::EDIT {
-        let edit = tool::edit();
-        return Ok((edit.makes, edit.name));
+    if let Some(own) = declared_here(tool) {
+        return Ok((own.makes, own.name));
     }
     if let Some(wasm) = api.packages.tool_of(tool) {
         return Ok((wasm.makes, wasm.name));

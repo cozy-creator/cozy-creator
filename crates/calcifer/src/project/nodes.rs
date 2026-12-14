@@ -136,6 +136,7 @@ impl Take<'_> {
         take.insert("origin".to_owned(), json!(origin));
         if let Some(id) = &version.run_id { take.insert("run_id".to_owned(), json!(id)); }
         if let Some(tool) = &version.tool { take.insert("tool".to_owned(), json!(tool)); }
+        if let Some(routed) = &version.routed { take.insert("routed".to_owned(), json!(routed)); }
         if let Some(seed) = version.seed { take.insert("seed".to_owned(), json!(seed)); }
         if let Some(seams) = version.seams.as_deref().filter(|seams| !seams.is_empty()) { take.insert("seams".to_owned(), json!(seams)); }
         if !version.warnings.is_empty() { take.insert("warnings".to_owned(), json!(version.warnings)); }
@@ -390,7 +391,14 @@ async fn project_nodes(api: &Arc<Api>, project: &Arc<super::Project>, names: &[S
         }
     }
     for (view, one) in &views {
-        let tool = view.tool.as_ref().and_then(|id| tools.get(id)).and_then(|read| read.as_ref().ok());
+        let auto_desc = view
+            .tool
+            .as_deref()
+            .filter(|id| api::calcifer::tool::is_auto(id))
+            .map(|_| api::calcifer::tool::auto_tool(&view.kind));
+        let tool = auto_desc
+            .as_ref()
+            .or_else(|| view.tool.as_ref().and_then(|id| tools.get(id)).and_then(|read| read.as_ref().ok()));
         let which = one.map_or(which, Shown::One);
         let going = going.get(&name_key(&view.name)).map(Vec::as_slice).unwrap_or_default();
         let card = canvas.get(&name_key(&view.name)).map(|row| &row.card);
@@ -627,5 +635,60 @@ mod tests {
         let v_plain = view(&without_enh, &lock, &folder);
         let (rendered_plain, _) = node(&v_plain, None, None, &[], Shown::Some, "deadbeef", false);
         assert!(rendered_plain.get("enhanced").is_none());
+    }
+
+    #[test]
+    fn take_emits_routed_provenance_when_present_and_omits_when_none() {
+        let mut lock = Lock::default();
+        let hash = api::ids::Digest::of(b"auto-img").to_string();
+        let files = folder::Files::from([("image".to_owned(), hash)]);
+        let routed = api::calcifer::project::AutoRouteProvenance {
+            router_model: Some("openuncensored/qwen4-35b-a3b-uncensored@0.2.0".into()),
+            tool: "sdxl/image".into(),
+            checkpoint: Some("crody/nova-anime-xl".into()),
+            loras: vec![api::calcifer::project::AutoRouteLora {
+                model: "studio/ink-lora".into(),
+                strength: Some(0.85),
+            }],
+            params: BTreeMap::from([("aspect_ratio".into(), json!("3:4"))]),
+            prompt: "masterpiece, best quality, hero portrait".into(),
+            negative_prompt: Some("worst quality, blurry".into()),
+            rationale: Some("Anime checkpoint matches stylized illustration request.".into()),
+            warnings: vec![],
+        };
+        let asset = lock.asset_mut("hero", "image");
+        asset.list(Version {
+            number: 1,
+            run: Some(10),
+            tool: Some("flux-2/image@0.1.0".into()),
+            files: files.clone(),
+            ..Default::default()
+        });
+        asset.list(Version {
+            number: 2,
+            run: Some(11),
+            tool: Some("_/sdxl/image@0.5.0".into()),
+            files,
+            routed: Some(routed),
+            ..Default::default()
+        });
+
+        let rows = takes("hero", &lock, FsPath::new("project"), &[]);
+        assert_eq!(rows.len(), 2);
+
+        let plain = rows[0].value(false);
+        assert!(plain.get("routed").is_none());
+
+        let auto_take = rows[1].value(false);
+        assert_eq!(auto_take["tool"], "_/sdxl/image@0.5.0");
+        assert_eq!(auto_take["routed"]["tool"], "sdxl/image");
+        assert_eq!(auto_take["routed"]["checkpoint"], "crody/nova-anime-xl");
+        assert_eq!(auto_take["routed"]["loras"][0]["model"], "studio/ink-lora");
+        assert_eq!(auto_take["routed"]["loras"][0]["strength"], 0.85);
+        assert_eq!(auto_take["routed"]["prompt"], "masterpiece, best quality, hero portrait");
+        assert_eq!(auto_take["routed"]["negative_prompt"], "worst quality, blurry");
+
+        let schema = node::schema(&[]);
+        assert_eq!(schema["$defs"]["take"]["properties"]["routed"]["readOnly"], true);
     }
 }
