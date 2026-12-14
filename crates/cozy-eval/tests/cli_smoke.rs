@@ -1251,3 +1251,72 @@ fn cli_distribution_fid_and_score_dinov2_weights_roundtrip() {
         "{scorecard_md}"
     );
 }
+
+#[test]
+fn cli_prompt_expander_dump_corpus_and_dry_run_smoke() {
+    let bin = env!("CARGO_BIN_EXE_cozy-eval");
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Export curated 21-item corpus JSON and verify schema
+    let corpus_path = dir.path().join("corpus.json");
+    let dump = Command::new(bin)
+        .current_dir(dir.path())
+        .args([
+            "prompt-expander",
+            "--dump-corpus",
+            corpus_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run cozy-eval prompt-expander --dump-corpus");
+    assert!(
+        dump.status.success(),
+        "prompt-expander --dump-corpus failed: {}",
+        String::from_utf8_lossy(&dump.stderr)
+    );
+    let corpus_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&corpus_path).unwrap()).unwrap();
+    assert_eq!(corpus_json["items"].as_array().unwrap().len(), 21);
+
+    // 2. Offline `--dry-run` across 3-arm official-PE models, video, and SDXL dialect
+    let out_dir = dir.path().join("pe_report");
+    let dry = Command::new(bin)
+        .current_dir(dir.path())
+        .args([
+            "prompt-expander",
+            "--corpus",
+            corpus_path.to_str().unwrap(),
+            "--models",
+            "qwen-image-2,ideogram-4-6,fibo-2,minimax-h3,sdxl-pony",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .expect("run cozy-eval prompt-expander --dry-run");
+    assert!(
+        dry.status.success(),
+        "prompt-expander --dry-run failed: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+
+    let report_json_path = out_dir.join("prompt_expander_report.json");
+    let report_html_path = out_dir.join("prompt_expander_report.html");
+    let report_md_path = out_dir.join("prompt_expander_report.md");
+    assert!(report_json_path.is_file());
+    assert!(report_html_path.is_file());
+    assert!(report_md_path.is_file());
+
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report_json_path).unwrap()).unwrap();
+    assert_eq!(report["models"].as_array().unwrap().len(), 5);
+    assert_eq!(report["overall_ordering_verdict"], "unjudged");
+
+    let html = std::fs::read_to_string(&report_html_path).unwrap();
+    assert!(html.contains("Enter Blind A/B/C Mode"));
+    assert!(html.contains("qwen-image-2"));
+    assert!(html.contains("minimax-h3"));
+    assert!(html.contains("sdxl-pony"));
+
+    let md = std::fs::read_to_string(&report_md_path).unwrap();
+    assert!(md.contains("Prompt-Expander 3-Arm Benchmark Scorecard"));
+}

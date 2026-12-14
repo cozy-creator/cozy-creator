@@ -19,6 +19,7 @@
 pub mod arena;
 pub mod manifest;
 pub mod metrics;
+pub mod prompt_expander;
 pub mod protocols;
 pub mod report;
 pub mod runner;
@@ -163,6 +164,21 @@ pub use metrics::vlm_judge::{
 };
 pub use metrics::{
     Metric, MetricCostClass, MetricInput, MetricOutput, MetricRegistry, MetricScope, MetricSpec,
+};
+pub use prompt_expander::{
+    ArmOutcome, ArmRunStatus, ArmSummaryStats, BlindSlotMapping, CalciferRewriteHttpClient,
+    CozyRunRewriter, DEFAULT_REWRITER_MODEL, DEFAULT_REWRITER_TARGET, ItemComparisonRecord,
+    ModelComparisonSummary, OfficialPeConfig, OpenAiHttpRewriter, OrderingVerdict,
+    PROMPT_EXPANDER_SCHEMA_VERSION, PromptContractChecks, PromptExpanderArm, PromptExpanderConfig,
+    PromptExpanderCorpus, PromptExpanderItem, PromptExpanderReport, PromptRewriterBackend,
+    RewriteCallOutput, RewriteCallRequest, RewriteProfileSpec, build_arm_request_payload,
+    build_prompt_expander_report, build_rewrite_messages, check_prompt_contracts,
+    clean_rewritten_prompt, default_prompt_expander_corpus, deterministic_blind_order,
+    evaluate_ordering_verdict, extract_cozy_run_result_prompt, extract_mention_tokens,
+    official_pe_for_model, parse_calcifer_rewrite_sse, parse_minimax_h3_rewritten_prompt,
+    prompt_expander_model_catalog, render_blind_abc_strip, render_prompt_expander_html,
+    render_prompt_expander_markdown, resolve_prompt_expander_models, resolve_rewrite_profile,
+    run_prompt_expander_benchmark, save_prompt_expander_json, verify_preserved_mentions,
 };
 pub use protocols::{
     DpgItemResult, DpgNodeResult, DpgProtocolSummary, EvalProtocolMode, GEditCategoryScore,
