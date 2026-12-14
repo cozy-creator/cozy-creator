@@ -1233,6 +1233,8 @@ pub struct MinimaxH3Output {
     pub av_context_provenance: Option<String>,
     pub effective_prompt: String,
     pub plate_mode: Option<PlateMode>,
+    /// Bound TensorFS plate adapter present in the actual denoising stack.
+    pub plate_adapter: Option<Value>,
     pub turbo: bool,
     pub steps: usize,
     pub seed: u64,
@@ -1252,6 +1254,8 @@ pub struct MinimaxH3Output {
 #[derive(Clone, Default)]
 pub struct MinimaxH3Checkpoints {
     pub primary: Option<Arc<Checkpoint>>,
+    /// Selected edit-mode Weights parameter from this invoke only.
+    pub plate_lora: Option<Arc<Checkpoint>>,
     pub video_vae: Option<Arc<Checkpoint>>,
     pub audio_vae: Option<Arc<Checkpoint>>,
     pub pdd8_overlay_bytes: Option<Vec<u8>>,
@@ -1717,7 +1721,88 @@ pub fn build_h3_adapter_stack_with_checkpoint(
         pdd8_overlay_bytes,
         pdd8_checkpoint,
         adaln_layout,
+        None,
     )
+}
+
+/// The public edit slot stores a standalone PEFT adapter under `transformer`.
+/// Its targets are layers of the active Ref2VA trunk (`transformer_ref`).
+#[derive(Clone, Copy)]
+struct BoundH3Plate<'a> {
+    mode: PlateMode,
+    checkpoint: &'a Checkpoint,
+    primary: &'a Checkpoint,
+}
+
+impl BoundH3Plate<'_> {
+    fn name(self) -> String {
+        format!(
+            "{}:sha256:{}",
+            self.mode.as_str(),
+            self.checkpoint.id().sha256
+        )
+    }
+
+    #[cfg(any(feature = "cuda", test))]
+    fn warm_key(self) -> WarmAdapterKey {
+        WarmAdapterKey::new(
+            self.mode.as_str(),
+            self.checkpoint.id().sha256.clone(),
+            "plate_lora",
+            self.mode.default_strength(),
+        )
+    }
+
+    fn push(self, stack: &mut H3AdapterStack) -> Result<()> {
+        let adapter = crate::lora_slots::load_standalone_transformer_lora(
+            self.checkpoint,
+            "H3 edit",
+            &self.name(),
+            self.mode.default_strength(),
+        )?;
+        // A valid PEFT pair for the wrong model otherwise silently matches no linears.
+        for target in adapter.target_modules() {
+            let layer = adapter.get(target).ok_or_else(|| {
+                Error::Weights(format!("invalid H3 edit adapter target {target:?}"))
+            })?;
+            let base = self
+                .primary
+                .tensor("transformer_ref", &format!("{target}.weight"))
+                .map_err(|e| {
+                    Error::Weights(format!(
+                        "H3 edit adapter {} target {target:?} missing from transformer_ref: {e}",
+                        self.mode.as_str()
+                    ))
+                })?;
+            if base.shape != [layer.out_features as u64, layer.in_features as u64] {
+                return Err(Error::Weights(format!(
+                    "H3 edit adapter {} target {target:?} expects [{}, {}], got {:?}",
+                    self.mode.as_str(),
+                    layer.out_features,
+                    layer.in_features,
+                    base.shape
+                )));
+            }
+        }
+        stack.push_lora_adapter(H3AdapterKind::Plate(self.mode), adapter);
+        Ok(())
+    }
+
+    #[cfg(any(feature = "cuda", test))]
+    fn receipt(self, set: Option<&LoraSet>) -> Result<Value> {
+        let name = self.name();
+        let adapter = set
+            .and_then(|set| set.adapters().iter().find(|a| a.name == name))
+            .ok_or_else(|| {
+                Error::Weights(format!("H3 edit adapter {name} absent from active stack"))
+            })?;
+        Ok(json!({
+            "slot": self.mode.as_str(),
+            "header": format!("sha256:{}", self.checkpoint.id().sha256),
+            "strength": adapter.strength,
+            "targets": adapter.len(),
+        }))
+    }
 }
 
 fn build_h3_adapter_stack_for_trunk(
@@ -1727,6 +1812,7 @@ fn build_h3_adapter_stack_for_trunk(
     pdd8_overlay_bytes: Option<&[u8]>,
     pdd8_checkpoint: Option<&Checkpoint>,
     adaln_layout: Option<AdalnTableLayout>,
+    plate: Option<BoundH3Plate<'_>>,
 ) -> Result<BuiltH3Adapters> {
     let mut stack = H3AdapterStack::new();
     let mut applied_names = Vec::new();
@@ -1790,6 +1876,16 @@ fn build_h3_adapter_stack_for_trunk(
             pdd8_manifest_sha256 = Some(format!("sha256:{digest}"));
             stack = overlay.compose_with_stack(&stack);
         }
+    }
+
+    if let Some(plate) = plate {
+        if trunk != MinimaxH3Variant::Ref2va || req.plate != Some(plate.mode) {
+            return Err(Error::Config(
+                "H3 edit adapter requires the matching Ref2VA mode".into(),
+            ));
+        }
+        plate.push(&mut stack)?;
+        applied_names.push(plate.mode.as_str().to_owned());
     }
 
     for lora in &req.loras {
@@ -2777,6 +2873,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
         av_context_provenance,
         effective_prompt: req.effective_prompt.clone(),
         plate_mode: req.plate,
+        plate_adapter: None,
         turbo: req.turbo,
         steps: schedule.num_evaluations(),
         seed: req.seed,
@@ -3164,12 +3261,29 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
         .pdd8_checkpoint
         .as_ref()
         .map(|ck| ck.id().sha256.as_str());
-    let requested_adapters = minimax_h3_adapter_keys(
+    let plate = req
+        .plate
+        .map(|mode| {
+            let checkpoint = checkpoints.plate_lora.as_deref().ok_or_else(|| {
+                Error::Weights(format!("missing H3 edit adapter for {}", mode.as_str()))
+            })?;
+            Ok::<_, Error>(BoundH3Plate {
+                mode,
+                checkpoint,
+                primary: primary_ck,
+            })
+        })
+        .transpose()?;
+
+    let mut requested_adapters = minimax_h3_adapter_keys(
         effective_trunk,
         pdd8_sha,
         checkpoints.pdd8_overlay_bytes.as_deref(),
         req,
     );
+    if let Some(plate) = plate {
+        requested_adapters.push(plate.warm_key());
+    }
     let warm_key = build_minimax_h3_warm_key(
         device,
         vram_budget_bytes,
@@ -3214,6 +3328,7 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
             effective_pdd8_bytes,
             None,
             extracted_adaln_layout,
+            plate,
         )?;
         if !req.turbo && built.adaln_tables.is_none() {
             built.adaln_tables =
@@ -3343,6 +3458,10 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
         }
     };
 
+    let plate_adapter = plate
+        .map(|plate| plate.receipt(warm.adapters.lora_set.as_deref()))
+        .transpose()?;
+
     // Lazily load `H3VaeEncoder` ONLY when the request supplies visual conditioning inputs.
     if minimax_h3_request_needs_video_encoder(req) && warm.video_encoder.is_none() {
         let v_enc_loader = WeightLoader::from_checkpoint_live(
@@ -3431,6 +3550,9 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
         writer,
     )
     .map(|mut out| {
+        if !out.cancelled {
+            out.plate_adapter = plate_adapter;
+        }
         if let Some((used, _)) = warm.engine.mem_info() {
             out.peak_vram_bytes = out.peak_vram_bytes.max(used);
         }
@@ -4727,6 +4849,7 @@ fn cancelled_h3_output(req: &MinimaxH3Request) -> MinimaxH3Output {
         av_context_provenance: None,
         effective_prompt: req.effective_prompt.clone(),
         plate_mode: req.plate,
+        plate_adapter: None,
         turbo: req.turbo,
         steps: req.steps,
         seed: req.seed,
@@ -4838,6 +4961,9 @@ pub fn write_minimax_h3_spool_outputs(
     doc.insert("seed".into(), json!(out.seed));
     if let Some(mode) = out.plate_mode {
         doc.insert("plate".into(), json!(mode));
+    }
+    if let Some(receipt) = &out.plate_adapter {
+        doc.insert("plate_adapter".into(), receipt.clone());
     }
     if !out.adapter_names.is_empty() {
         doc.insert("adapters".into(), json!(out.adapter_names));
@@ -5551,6 +5677,7 @@ fn cancelled_h3_upscale_output(req: &MinimaxH3UpscaleRequest) -> MinimaxH3Output
         av_context_provenance: None,
         effective_prompt: req.prompt.clone(),
         plate_mode: None,
+        plate_adapter: None,
         turbo: false,
         steps: 0,
         seed: req.effective_seed(),
@@ -5637,6 +5764,7 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
             av_context_provenance: None,
             effective_prompt: req.prompt.clone(),
             plate_mode: None,
+            plate_adapter: None,
             turbo: false,
             steps: 0,
             seed,
@@ -6130,6 +6258,7 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
         av_context_provenance: None,
         effective_prompt,
         plate_mode: None,
+        plate_adapter: None,
         turbo: false,
         steps: plan.num_steps(),
         seed,
@@ -7395,7 +7524,7 @@ mod tests {
         assert_eq!(resolved_name, "transformer_ref");
         assert_eq!(resolved_trunk, MinimaxH3Variant::Ref2va);
         let single_trunk_built =
-            build_h3_adapter_stack_for_trunk(&fl_req, resolved_trunk, None, None, Some(&ck), None)
+            build_h3_adapter_stack_for_trunk(&fl_req, resolved_trunk, None, None, Some(&ck), None, None)
                 .unwrap();
         assert_eq!(single_trunk_built.applied_names, vec!["transformer_ref_turbo"]);
         assert!((single_trunk_built.pdd8_heads.unwrap().video.bias[0] - 2.5).abs() < 1e-6);
@@ -7554,6 +7683,7 @@ mod tests {
             None,
             Some(&ck),
             None,
+            None,
         )
         .unwrap();
         let turbo_tables = built
@@ -7616,6 +7746,7 @@ mod tests {
             Some(&prefixed_st),
             None,
             Some(layout),
+            None,
         )
         .unwrap();
         let raw_tables = raw_built

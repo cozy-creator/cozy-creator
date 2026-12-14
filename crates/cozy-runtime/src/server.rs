@@ -6861,6 +6861,7 @@ impl ExecutorSession {
                 run_minimax_h3_gpu_dispatch(
                     loaded,
                     &invoke,
+                    self.active_fetcher.clone(),
                     &devices,
                     vram_budget_bytes,
                     vram_cap_bytes,
@@ -8665,6 +8666,7 @@ fn probe_cuda_runtime_ready(
 fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
     loaded: &mut LoadedConstruction,
     _invoke: &executor_api::Invoke,
+    _fetcher: Arc<dyn ObjectFetcher>,
     _devices: &str,
     _vram_budget_bytes: u64,
     _vram_cap_bytes: Option<u64>,
@@ -8687,6 +8689,59 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
         "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} ({} blocks verified)",
         minimax_h3_active_variant_name(&loaded.variant_name(), _req.target_trunk()),
         loaded.block_count(),
+    )))
+}
+
+/// H3 edit modes are per-invoke Weights parameters, not persistent construction slots.
+/// Only the requested parameter may supply the adapter, even on a warm construction.
+#[cfg(any(feature = "cuda", test))]
+fn resolve_h3_plate_lora(
+    invoke: &executor_api::Invoke,
+    loaded_slots: &BTreeMap<String, LoadedSlot>,
+    store_root: Option<&Path>,
+    mode: Option<minimax_h3::plates::PlateMode>,
+    fetcher: Arc<dyn ObjectFetcher>,
+) -> Result<Option<Arc<Checkpoint>>> {
+    let Some(mode) = mode else { return Ok(None) };
+    let slot = mode.as_str();
+    let full = format!("edit.models.{slot}");
+    if let Some((code, reason)) = invoke
+        .unbound
+        .get(slot)
+        .or_else(|| invoke.unbound.get(&full))
+    {
+        return Err(Error::Weights(format!(
+            "H3 edit adapter {slot:?} is unbound ({code}): {reason}"
+        )));
+    }
+    let manifest = match (invoke.sources.get(slot), invoke.sources.get(&full)) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(Error::Weights(format!(
+                "conflicting H3 edit adapter sources for {slot:?}"
+            )));
+        }
+        (Some(m), _) | (_, Some(m)) => m,
+        _ => {
+            return Err(Error::Weights(format!(
+                "missing H3 edit adapter source {slot:?}"
+            )));
+        }
+    };
+    let digest = manifest.strip_prefix("sha256:").unwrap_or(manifest);
+    if !tensorfs::format::is_digest(digest) {
+        return Err(Error::Weights(format!(
+            "invalid H3 edit adapter digest for {slot:?}"
+        )));
+    }
+    let mut last_error = "no TensorFS store available".to_owned();
+    for path in invoke_source_stores(invoke, loaded_slots, store_root) {
+        match Store::open(&path).and_then(|store| store.checkpoint_by_digest(digest)) {
+            Ok(ck) => return Ok(Some(Arc::new(ck.with_fetcher(fetcher)))),
+            Err(err) => last_error = err.to_string(),
+        }
+    }
+    Err(Error::Weights(format!(
+        "could not open H3 edit adapter {slot:?} (sha256:{digest}): {last_error}"
     )))
 }
 
@@ -8746,6 +8801,7 @@ fn select_minimax_h3_checkpoints(
     };
     crate::minimax_h3_app::MinimaxH3Checkpoints {
         primary: Some(primary),
+        plate_lora: None,
         video_vae,
         audio_vae,
         pdd8_overlay_bytes: None,
@@ -8760,6 +8816,7 @@ fn select_minimax_h3_checkpoints(
 fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
     loaded: &mut LoadedConstruction,
     invoke: &executor_api::Invoke,
+    fetcher: Arc<dyn ObjectFetcher>,
     devices: &str,
     vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
@@ -8780,7 +8837,15 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
         target_arch_explicit,
         sidecar_override,
     )?;
-    let checkpoints = select_minimax_h3_checkpoints(loaded, invoke, req.target_trunk());
+    let mut checkpoints = select_minimax_h3_checkpoints(loaded, invoke, req.target_trunk());
+    checkpoints.plate_lora = resolve_h3_plate_lora(
+        invoke,
+        &loaded.slots,
+        loaded.store_root.as_deref(),
+        req.plate,
+        fetcher,
+    )
+    .map_err(map_strassen_invoke_err)?;
     crate::minimax_h3_app::run_minimax_h3_gpu_pipeline_cached(
         &invoke.request_id,
         req,
@@ -8856,6 +8921,7 @@ fn run_minimax_h3_upscale_gpu_dispatch<W: Write + Send>(
         sidecar_override,
     )?;
     let checkpoints = crate::minimax_h3_app::MinimaxH3Checkpoints {
+        plate_lora: None,
         primary: Some(Arc::clone(&loaded.primary_checkpoint)),
         video_vae: loaded.vae_checkpoint.clone(),
         audio_vae: loaded.audio_vae_checkpoint.clone(),
@@ -12004,18 +12070,11 @@ fn binding_slot_name(binding: &executor_api::Binding, idx: usize) -> String {
     }
 }
 
-/// Open any bound per-invoke `weights: true` (`Weights[M]`) checkpoints delivered in
-/// `Invoke.sources` (such as `moss-image`'s `edit_lora = chinoll/moss-image-edit@0.1.0`),
-/// skipping slots already present in `loaded_slots` or marked unbound in `invoke.unbound`.
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
-fn open_invoke_source_checkpoints(
+fn invoke_source_stores(
     invoke: &executor_api::Invoke,
     loaded_slots: &BTreeMap<String, LoadedSlot>,
     store_root: Option<&Path>,
-) -> Result<Vec<(String, Arc<Checkpoint>)>> {
-    if invoke.sources.is_empty() {
-        return Ok(Vec::new());
-    }
+) -> Vec<PathBuf> {
     let mut candidate_stores: Vec<PathBuf> = Vec::new();
     let mut push_store = |p: &Path| {
         if !p.as_os_str().is_empty()
@@ -12037,7 +12096,22 @@ fn open_invoke_source_checkpoints(
     if let Some(root) = store_root {
         push_store(root);
     }
+    candidate_stores
+}
 
+/// Open any bound per-invoke `weights: true` (`Weights[M]`) checkpoints delivered in
+/// `Invoke.sources` (such as `moss-image`'s `edit_lora = chinoll/moss-image-edit@0.1.0`),
+/// skipping slots already present in `loaded_slots` or marked unbound in `invoke.unbound`.
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+fn open_invoke_source_checkpoints(
+    invoke: &executor_api::Invoke,
+    loaded_slots: &BTreeMap<String, LoadedSlot>,
+    store_root: Option<&Path>,
+) -> Result<Vec<(String, Arc<Checkpoint>)>> {
+    if invoke.sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let candidate_stores = invoke_source_stores(invoke, loaded_slots, store_root);
     let mut opened = Vec::new();
     for (param, manifest) in &invoke.sources {
         let trimmed = manifest.trim();
