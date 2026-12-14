@@ -1,5 +1,6 @@
 //! Project HTTP endpoints backed by the shared fast VLM client (`crate::vlm`):
 //! - `POST /v1/projects/{id}/rewrite` (SSE streaming Universal Live Prompt Rewriter, `#4406` Phase 1)
+//! - `POST /v1/projects/{id}/route` (Qwen4-35B `cozy/auto` Expert Router preview/dry-run, `#4504` PR 3)
 //! - `POST /v1/projects/{id}/assets/{name}/caption` (per-asset VLM auto-description, `#4408` Phase 3)
 use std::{
     collections::{HashSet, VecDeque},
@@ -20,7 +21,7 @@ use axum::{
     },
 };
 use futures_util::{StreamExt as _, stream};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
@@ -42,7 +43,7 @@ const CAPTION_MAX_TOKENS: u32 = 160;
 
 /// Returns a cancellation signal that fires on Calcifer shutdown OR when an encrypted project's
 /// vault locks while a long-running VLM call is in flight.
-fn project_cancel_signal(api: &Api, root: &FsPath) -> watch::Receiver<bool> {
+pub(super) fn project_cancel_signal(api: &Api, root: &FsPath) -> watch::Receiver<bool> {
     let mut stop = api.stop_signal();
     if !vault::encrypted(root) {
         return stop;
@@ -243,8 +244,8 @@ fn resolve_model_expert(api: &Api, model: Option<&str>) -> Option<::api::hub::Mo
     resolve_model_expert_from(&api.model_tags, &hub, model)
 }
 
-/// Resolves mentions and optional reference image paths for a rewrite request from project state.
-fn collect_rewrite_context(
+/// Resolves mentions and optional reference image paths for a rewrite or Auto routing request from project state.
+pub(super) fn collect_rewrite_context(
     folder: &folder::Folder,
     doc: &Doc,
     lock: &folder::Lock,
@@ -402,36 +403,7 @@ pub(super) async fn rewrite_prompt(
         asked.include_images,
     );
 
-    let images = if image_targets.is_empty() {
-        Vec::new()
-    } else if matches!(backend, VlmBackend::CalciferRun { .. }) {
-        // Calcifer machine runs reference project CAS digests directly — no disk read or base64 needed.
-        image_targets
-            .into_iter()
-            .map(|(sha, _)| VlmImage::from_sha256(sha))
-            .collect()
-    } else {
-        tokio::task::spawn_blocking(move || {
-            let mut loaded = Vec::with_capacity(image_targets.len());
-            for (sha, path) in image_targets {
-                if let Ok(bytes) = std::fs::read(&path)
-                    && !bytes.is_empty()
-                    && (bytes.len() as u64) <= MAX_VLM_IMAGE_BYTES
-                {
-                    loaded.push(VlmImage::from_bytes(&bytes, Some(sha)));
-                }
-            }
-            loaded
-        })
-        .await
-        .map_err(|e| {
-            Refusal(Error::new(
-                Kind::Internal,
-                "rewrite_image_read",
-                e.to_string(),
-            ))
-        })?
-    };
+    let images = load_vlm_images(&backend, image_targets).await.map_err(Refusal)?;
 
     let resolved_tool = crate::toolbox::tool_of(&api, &tool, &project.folder.dir)
         .await
@@ -724,6 +696,261 @@ pub(super) async fn caption_asset(
     }
 
     Ok(Json(payload))
+}
+
+/// Loads bounded multimodal [`VlmImage`] thumbnails for `image_targets` (using digest-only
+/// references for `VlmBackend::CalciferRun` and bounded disk reads for `VlmBackend::OpenAi`).
+pub(super) async fn load_vlm_images(
+    backend: &VlmBackend,
+    image_targets: Vec<(String, PathBuf)>,
+) -> Result<Vec<VlmImage>, Error> {
+    if image_targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    if matches!(backend, VlmBackend::CalciferRun { .. }) {
+        return Ok(image_targets
+            .into_iter()
+            .map(|(sha, _)| VlmImage::from_sha256(sha))
+            .collect());
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut loaded = Vec::with_capacity(image_targets.len());
+        for (sha, path) in image_targets {
+            if let Ok(bytes) = std::fs::read(&path)
+                && !bytes.is_empty()
+                && (bytes.len() as u64) <= MAX_VLM_IMAGE_BYTES
+            {
+                loaded.push(VlmImage::from_bytes(&bytes, Some(sha)));
+            }
+        }
+        loaded
+    })
+    .await
+    .map_err(|e| Error::new(Kind::Internal, "vlm_image_read", e.to_string()))
+}
+
+/// Persists a compiled `{ prompt, negative_prompt }` into the node's per-model Automerge CRDT
+/// `enhanced[model_key]` slot without ever overwriting the user's Original prompt.
+pub(super) fn persist_enhanced_prompt(
+    folder: &folder::Folder,
+    name: &str,
+    model_key: &str,
+    prompt: &str,
+    negative_prompt: Option<&str>,
+) -> Result<(), Error> {
+    let key = model_key.trim();
+    if key.is_empty() || prompt.trim().is_empty() {
+        return Ok(());
+    }
+    let next_entry = format::EnhancedPrompt {
+        prompt: Some(prompt.trim_end().to_owned()),
+        negative_prompt: negative_prompt
+            .map(str::trim_end)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    };
+    folder.act(|| {
+        folder.edit(|written| {
+            let Some(boxed) = written.get(name) else {
+                return Ok(());
+            };
+            let mut map = format::enhanced_map(boxed.get(format::ENHANCED))?;
+            map.insert(key.to_owned(), next_entry.clone());
+            let val = format::enhanced_to_value(&map);
+            written
+                .set(name, &Map::from_iter([(format::ENHANCED.to_owned(), val)]))
+                .map(drop)
+        })
+    })
+}
+
+/// Extracts a box's Original prompt text from its inputs (`instructions`, `prompt`, or `summary`).
+pub(super) fn original_prompt_of(inputs: &Map<String, Value>) -> Option<String> {
+    for field in [format::INSTRUCTIONS, "prompt", "summary"] {
+        if let Some(text) = inputs
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(text.to_owned());
+        }
+    }
+    None
+}
+
+/// Extracts non-prompt user-set node parameters (`aspect_ratio`, `megapixels`, `duration`,
+/// `face_identity`, `seed`, etc.) so the Auto router preserves user intent.
+pub(super) fn user_params_of(inputs: &Map<String, Value>) -> Map<String, Value> {
+    inputs
+        .iter()
+        .filter(|(k, v)| {
+            !v.is_null()
+                && !matches!(
+                    k.as_str(),
+                    "instructions" | "prompt" | "summary" | "negative_prompt"
+                )
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+#[derive(Default, Deserialize)]
+struct RouteHttpRequest {
+    /// Optional asset name in the project to infer `kind`, `prompt`, and user-set `params`.
+    #[serde(default)]
+    asset: Option<String>,
+    /// Target media kind (`"image"`, `"video"`, or `"audio"`). Optional when `asset` is supplied.
+    #[serde(default)]
+    kind: Option<String>,
+    /// Raw Original prompt intent. Optional when `asset` is supplied.
+    #[serde(default)]
+    prompt: Option<String>,
+    /// Optional explicit user-set parameters (`aspect_ratio`, `megapixels`, `duration`, `face_identity`).
+    #[serde(default)]
+    params: Map<String, Value>,
+    /// Whether to attach referenced image assets as VLM vision context (default: true).
+    #[serde(default = "default_true")]
+    include_images: bool,
+    /// Force a fresh TensorHub expert catalog sync before routing (default: false; uses short TTL cache).
+    #[serde(default)]
+    refresh_catalog: bool,
+    /// When true (default), dry-runs without persisting `enhanced[model_key]` onto the asset.
+    #[serde(default = "default_true")]
+    dry_run: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(super) struct RouteHttpResponse {
+    model_key: String,
+    #[serde(flatten)]
+    provenance: ::api::calcifer::project::AutoRouteProvenance,
+}
+
+/// `POST /v1/projects/{id}/route`: runs the Qwen4-35B `cozy/auto` expert router against a project
+/// node or draft prompt and returns the validated `AutoRouteProvenance` + `model_key`.
+pub(super) async fn route_prompt(
+    State(api): State<Arc<Api>>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<RouteHttpResponse>, Refusal> {
+    let asked: RouteHttpRequest = parse(&body?)?;
+    let project = api.projects.get(&api, &id)?;
+    let backend = VlmBackend::resolve(Some((&api, &project.id))).map_err(Refusal)?;
+    let doc = Doc::load(&project.folder).map_err(Refusal)?;
+    let lock = project.folder.lock().map_err(Refusal)?;
+    let stand = doc.stand(&lock);
+
+    let asset_idx = match asked.asset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => Some(doc.find(name).ok_or_else(|| {
+            Refusal(Error::new(
+                Kind::NotFound,
+                "asset_unknown",
+                format!("There's no box called {name} in this project."),
+            ))
+        })?),
+        None => None,
+    };
+
+    let node_kind = asked
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .or_else(|| asset_idx.map(|i| doc.assets[i].kind.clone()))
+        .unwrap_or_else(|| "image".to_owned());
+    if !format::KINDS.contains(&node_kind.as_str()) {
+        return Err(Refusal(Error::new(
+            Kind::Validation,
+            "auto_kind_invalid",
+            "Auto routing supports image, video, or audio boxes.",
+        )));
+    }
+
+    let prompt = asked
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| asset_idx.and_then(|i| original_prompt_of(&doc.inputs_of(i))))
+        .ok_or_else(|| {
+            Refusal(Error::new(
+                Kind::Validation,
+                "auto_prompt_empty",
+                "Write a prompt before routing with cozy/auto.",
+            ))
+        })?;
+    if prompt.len() > MAX_REWRITE_PROMPT_BYTES {
+        return Err(Refusal(Error::new(
+            Kind::Validation,
+            "auto_prompt_too_long",
+            format!("Prompt exceeds the {MAX_REWRITE_PROMPT_BYTES}-byte limit for Auto routing."),
+        )));
+    }
+
+    let mut user_params = asset_idx
+        .map(|i| user_params_of(&doc.inputs_of(i)))
+        .unwrap_or_default();
+    for (k, v) in asked.params {
+        if v.is_null() {
+            user_params.remove(&k);
+        } else {
+            user_params.insert(k, v);
+        }
+    }
+
+    let (mentions, image_targets) = collect_rewrite_context(
+        &project.folder,
+        &doc,
+        &lock,
+        &stand,
+        &prompt,
+        asked.include_images,
+    );
+    let images = load_vlm_images(&backend, image_targets)
+        .await
+        .map_err(Refusal)?;
+
+    let route_input = crate::router::RouteInput {
+        node_kind,
+        original_prompt: prompt,
+        mentions,
+        user_params,
+        images,
+    };
+    let cancel = Some(project_cancel_signal(&api, &project.root));
+    let plan = crate::router::route_with_api(
+        &api,
+        &backend,
+        &project.id,
+        "",
+        route_input,
+        asked.refresh_catalog,
+        cancel,
+    )
+    .await
+    .map_err(Refusal)?;
+
+    if !asked.dry_run
+        && let Some(i) = asset_idx
+    {
+        let canonical_name = doc.assets[i].name.clone();
+        persist_enhanced_prompt(
+            &project.folder,
+            &canonical_name,
+            &plan.model_key,
+            &plan.prompt,
+            plan.negative_prompt.as_deref(),
+        )
+        .map_err(Refusal)?;
+    }
+
+    Ok(Json(RouteHttpResponse {
+        model_key: plan.model_key,
+        provenance: plan.provenance,
+    }))
 }
 
 #[cfg(test)]

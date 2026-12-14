@@ -196,9 +196,13 @@ pub(super) const LEADS: [&str; 2] = ["summary", INSTRUCTIONS];
 /// What `cozy` reads of an edit or a frame.
 const TOOL_INPUTS: [&str; 6] = ["tracks", "fps", "aspect_ratio", "resolution", "video", "at"];
 
-/// Whether `tool` names what Calcifer makes itself: a function of the package `cozy`.
+/// Whether `tool` names what Calcifer makes itself: a function of the package `cozy`
+/// (excluding `cozy/auto`, which routes to a concrete generative tool at render time).
 pub(crate) fn made_here(tool: &str) -> bool {
     let tool = tool.trim();
+    if api::calcifer::tool::is_auto(tool) {
+        return false;
+    }
     let path = api::target::written_as_path(tool) || tool.ends_with(".py");
     !path && tool.split(['@', '/']).find(|part| *part != "_") == Some(COZY)
 }
@@ -295,7 +299,7 @@ impl Asset {
     /// Deterministic per-model key for this asset's currently selected tool and primary checkpoint.
     pub(crate) fn active_model_key(&self) -> Option<String> {
         let tool = self.tool.as_deref()?;
-        if made_here(tool) {
+        if made_here(tool) || api::calcifer::tool::is_auto(tool) {
             return None;
         }
         let key = crate::rewrite::model_key(tool, self.made.get("models"));
@@ -1896,5 +1900,44 @@ mod tests {
         assert!(enhanced_map(Some(&json!("not-an-object"))).is_err());
         assert!(enhanced_map(Some(&json!({"sdxl/image": {"prompt": 42}}))).is_err());
         assert!(enhanced_map(Some(&json!({"sdxl/image": {"bogus": "x"}}))).is_err());
+    }
+
+    #[test]
+    fn cozy_auto_is_not_made_here_and_doc_makes_returns_true() {
+        assert!(!made_here("cozy/auto"));
+        assert!(!made_here("_/cozy/auto"));
+        assert!(made_here("cozy/edit"));
+        assert!(made_here("cozy/frame"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::at(dir.path());
+        let lock = Lock::default();
+        let written = Written {
+            head: vec![],
+            boxes: vec![
+                super::super::written::Boxed {
+                    id: "style-id".into(),
+                    name: "style".into(),
+                    fields: vec![("text".into(), json!("cinematic lighting"))],
+                    at: None,
+                },
+                super::super::written::Boxed {
+                    id: "auto-id".into(),
+                    name: "hero".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        ("tool".into(), json!("cozy/auto")),
+                        ("instructions".into(), json!("<style> portrait of a ranger")),
+                    ],
+                    at: None,
+                },
+            ],
+        };
+        let doc = Doc::of(&folder, &written, &lock).unwrap();
+        let idx = doc.find("hero").unwrap();
+        assert!(doc.makes(idx));
+        assert!(doc.tool(idx).is_none());
+        assert_eq!(doc.assets[idx].kind, "image");
+        assert_eq!(doc.assets[idx].inputs["instructions"], json!("cinematic lighting portrait of a ranger"));
     }
 }

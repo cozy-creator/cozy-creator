@@ -310,6 +310,9 @@ pub(crate) struct Version {
     /// The actual structured generation request, retained independently of its run's history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Auto-routing provenance when this version was generated via `cozy/auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routed: Option<api::calcifer::project::AutoRouteProvenance>,
 }
 
 impl Version {
@@ -3470,5 +3473,40 @@ mod audit_tests {
         assert!(!stale_part.exists(), "stale .part must be pruned by apply_sweep");
         assert!(active_import.exists(), "active .import-*.part must not be pruned");
         assert!(used_path.exists());
+    }
+
+    #[test]
+    fn version_routed_provenance_round_trips_and_omits_when_none() {
+        let plain = Version {
+            number: 1,
+            tool: Some("flux-2/image@0.1.0".into()),
+            ..Default::default()
+        };
+        let plain_json: serde_json::Value = serde_json::to_value(&plain).unwrap();
+        assert!(plain_json.get("routed").is_none());
+
+        let routed = api::calcifer::project::AutoRouteProvenance {
+            router_model: Some("openuncensored/qwen4-35b-a3b-uncensored@0.2.0".into()),
+            tool: "sdxl/image".into(),
+            checkpoint: Some("crody/nova-anime-xl".into()),
+            loras: vec![api::calcifer::project::AutoRouteLora {
+                model: "studio/ink-lora".into(),
+                strength: Some(0.8),
+            }],
+            params: BTreeMap::from([("aspect_ratio".into(), serde_json::json!("16:9"))]),
+            prompt: "masterpiece, best quality, ranger, ink_lines".into(),
+            negative_prompt: Some("worst quality, blurry".into()),
+            rationale: Some("Selected anime SDXL checkpoint with ink LoRA.".into()),
+            warnings: vec![],
+        };
+        let auto_ver = Version {
+            number: 2,
+            tool: Some("_/sdxl/image@0.5.0".into()),
+            routed: Some(routed.clone()),
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec(&auto_ver).unwrap();
+        let decoded: Version = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.routed, Some(routed));
     }
 }

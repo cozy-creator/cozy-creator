@@ -277,6 +277,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}/caption", post(vlm_routes::caption_asset))
         .route("/v1/projects/{id}/assets/{name}/crop", post(crop::crop_asset))
         .route("/v1/projects/{id}/rewrite", post(vlm_routes::rewrite_prompt))
+        .route("/v1/projects/{id}/route", post(vlm_routes::route_prompt))
         .route("/v1/projects/{id}/read", post(assets::read_many))
         .route("/v1/projects/{id}/assets/{name}/versions", post(assets::join))
         .route("/v1/projects/{id}/assets/{name}/versions/{number}", delete(assets::discard).patch(assets::patch_version))
@@ -2287,7 +2288,7 @@ type HeardOf = HashMap<String, HeardPackage>;
 
 fn known_packages(api: &Arc<Api>, doc: &Doc, dir: &FsPath) -> HeardOf {
     let targets: BTreeSet<String> = (0..doc.assets.len()).filter(|&i| doc.makes(i) && doc.tool(i).is_none()).map(|i| doc.target(i)).collect();
-    (targets.into_iter().filter(|with| !with.is_empty()))
+    (targets.into_iter().filter(|with| !with.is_empty() && !api::calcifer::tool::is_auto(with)))
         .filter_map(|with| {
             let package = heard_of(api, &with, dir)?;
             let callable = package.named.as_deref().and_then(|function| package.callable(function));
@@ -3300,7 +3301,16 @@ impl Plan {
         let host = Host::new(api);
         let mut jobs = vec![];
         for job in made.into_iter().map(|id| &graph.jobs[id]).filter(|job| !matches!(job.kind, JobKind::Free)) {
-            if let Some(placing) = host.placing(&self.ask.target.hub, &self.doc.target(job.node), &self.project.folder.dir).await?
+            let with = self.doc.target(job.node);
+            if api::calcifer::tool::is_auto(&with) {
+                if let Some(placing) = auto_placing(&host, &self.ask.target.hub, &self.doc.assets[job.node].kind, &self.project.folder.dir).await
+                    && !jobs.contains(&placing)
+                {
+                    jobs.push(placing);
+                }
+                continue;
+            }
+            if let Some(placing) = host.placing(&self.ask.target.hub, &with, &self.project.folder.dir).await?
                 && !jobs.contains(&placing)
             {
                 jobs.push(placing);
@@ -3314,6 +3324,97 @@ impl Plan {
         self.ask.takes.iter_mut().for_each(|take| take.target.on.clone_from(&on));
         self.ask.target.on = on;
     }
+}
+
+/// Representative placement for a `cozy/auto` box during `render-quotes` / `--on new`
+/// (before Qwen4-35B chooses the concrete tool at render time).
+async fn auto_placing(host: &Host, hub: &str, kind: &str, folder: &FsPath) -> Option<Placing> {
+    let default_target = match kind {
+        "video" => "minimax-h3/generate",
+        "audio" => return Some(Placing::default()),
+        _ => "flux-2/image",
+    };
+    match host.placing(hub, default_target, folder).await {
+        Ok(Some(placing)) => Some(placing),
+        _ => Some(Placing::default()),
+    }
+}
+
+/// Builds the effective field map for a `cozy/auto`-routed call: keeps only fields declared by
+/// `callable` (plus universal `face_identity`), overlays router-validated `plan.params` (which
+/// already preserves explicit user-set framing params), and fills required `beats` or primary
+/// media slots (`plate` / `image` / `video`) when a specialized concrete tool requires them.
+fn build_auto_effective_fields(
+    user_inputs: &Map<String, Value>,
+    callable: &api::interface::Callable,
+    plan: &crate::router::AutoRoutePlan,
+    original_prompt: &str,
+) -> Map<String, Value> {
+    let declared: HashSet<&str> = callable
+        .request
+        .fields
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    let mut fields = Map::new();
+    for (k, v) in user_inputs {
+        if v.is_null() {
+            continue;
+        }
+        if declared.contains(k.as_str()) || k == "face_identity" {
+            fields.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in &plan.params {
+        if declared.contains(k.as_str()) || k == "face_identity" {
+            fields.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(beats_field) = callable
+        .request
+        .fields
+        .iter()
+        .find(|f| f.name == "beats" && f.wire == api::interface::Wire::Required)
+        && !fields.contains_key(&beats_field.name)
+    {
+        let dur = user_inputs
+            .get("duration")
+            .or_else(|| plan.params.get("duration"))
+            .or_else(|| plan.params.get("duration_s"))
+            .and_then(Value::as_f64)
+            .map(|d| (d.round() as i64).clamp(1, 15))
+            .unwrap_or(6);
+        fields.insert(
+            "beats".to_owned(),
+            json!([{ "duration": dur, "description": plan.prompt }]),
+        );
+    }
+    for req_slot in callable.request.fields.iter().filter(|f| {
+        f.wire == api::interface::Wire::Required
+            && matches!(f.name.as_str(), "image" | "video" | "plate")
+            && !fields.contains_key(&f.name)
+    }) {
+        let preferred_edit = graph::mentions(original_prompt)
+            .into_iter()
+            .find_map(|inner| {
+                let parsed = graph::mention(inner)?;
+                parsed
+                    .is_edit()
+                    .then(|| format!("<{}>", parsed.spelled(parsed.name)))
+            });
+        let first_ref = preferred_edit.or_else(|| {
+            graph::mentions(original_prompt)
+                .into_iter()
+                .find_map(|inner| {
+                    let parsed = graph::mention(inner)?;
+                    Some(format!("<{}>", parsed.spelled(parsed.name)))
+                })
+        });
+        if let Some(mention_tok) = first_ref {
+            fields.insert(req_slot.name.clone(), Value::String(mention_tok));
+        }
+    }
+    fields
 }
 
 /// `asked` of project `id`, planned as `render` takes it: refused, or its ask of the walk.
@@ -5036,7 +5137,11 @@ impl Walk {
             };
             // With `any`, or none placed yet, where isn't known.
             let Some(machine @ On::Machine(_)) = machine else { continue };
-            let wanted = Wanted { machine, hub: target.hub.clone(), with: reading.doc.target(job.node), kind: asset.kind.clone(), made: asset.made.clone(), asset: asset.name.clone() };
+            let with = reading.doc.target(job.node);
+            if api::calcifer::tool::is_auto(&with) {
+                continue;
+            }
+            let wanted = Wanted { machine, hub: target.hub.clone(), with, kind: asset.kind.clone(), made: asset.made.clone(), asset: asset.name.clone() };
             jobs.push((job.key.clone(), job.asset.clone(), wanted));
         }
         jobs
@@ -5286,6 +5391,9 @@ impl Walk {
                     let reading = walker.readings.get(&ask.digest)?;
                     let asset = reading.doc.assets.get(job.node)?;
                     let (with, made) = (reading.doc.target(job.node), asset.made.clone());
+                    if api::calcifer::tool::is_auto(&with) {
+                        return None;
+                    }
                     Some(Unsent { id, key: job.key.clone(), asset: job.asset.clone(), ask: ask.id.clone(), target: target.clone(), with, made, needs: job.needs.clone(), ready: ready.contains(&id) })
                 })
                 .take(plan::PLANNED)
@@ -5551,16 +5659,17 @@ impl Walk {
     }
 
     /// Of `on`, where job `job` goes, as the last plan placed it (`pick`).
-    async fn chosen(&self, job: &str, on: &[On], hub: &str, package: &Package, renderer: &Renderer, asset: &format::Asset) -> Result<(On, Option<Offer>), Error> {
+    #[allow(clippy::too_many_arguments)]
+    async fn chosen(&self, job: &str, on: &[On], hub: &str, package: &Package, renderer: &Renderer, asset_name: &str, made: &Map<String, Value>) -> Result<(On, Option<Offer>), Error> {
         let (placed, quotable) = {
             let walker = self.project.walker.lock().expect("walker lock");
             (walker.placed.get(job).cloned(), walker.quotables.get(job).cloned())
         };
         let planned = placed.as_ref().map(|placed| placed.soonest.clone()).filter(|offer| on.contains(&offer.machine));
         let offers: Vec<Offer> = placed.map(|placed| placed.offers).unwrap_or_default().into_iter().filter(|offer| on.contains(&offer.machine)).collect();
-        let (chosen, offer, said) = pick(&self.host.api(), on, &offers, planned.as_ref(), quotable.as_ref(), hub, Some(package), &renderer.function, &asset.made).await?;
+        let (chosen, offer, said) = pick(&self.host.api(), on, &offers, planned.as_ref(), quotable.as_ref(), hub, Some(package), &renderer.function, made).await?;
         if let Some(message) = said {
-            self.say(Told::Warning { message, name: Some(asset.name.clone()) });
+            self.say(Told::Warning { message, name: Some(asset_name.to_owned()) });
         }
         Ok((chosen, offer))
     }
@@ -6225,9 +6334,94 @@ impl Walk {
                 }
             }
             let with = doc.target(i);
+            let is_auto = api::calcifer::tool::is_auto(&with);
+            let mut auto_plan: Option<crate::router::AutoRoutePlan> = None;
+            let mut auto_original_prompt = String::new();
+            let effective_with = if is_auto {
+                let raw_inputs = doc.inputs_of(i);
+                let original_prompt = vlm_routes::original_prompt_of(&raw_inputs).ok_or_else(|| {
+                    Error::new(
+                        Kind::Validation,
+                        "auto_prompt_empty",
+                        format!("{name}: write a prompt before rendering with cozy/auto."),
+                    )
+                })?;
+                let api = self.host.api();
+                let backend = crate::vlm::VlmBackend::resolve(Some((&api, &self.project.id)))?;
+                let (mentions, image_targets) = vlm_routes::collect_rewrite_context(
+                    self.folder(),
+                    doc,
+                    lock,
+                    stand,
+                    &original_prompt,
+                    true,
+                );
+                let images = vlm_routes::load_vlm_images(&backend, image_targets).await?;
+                let user_params = vlm_routes::user_params_of(&raw_inputs);
+                let route_input = crate::router::RouteInput {
+                    node_kind: asset.kind.clone(),
+                    original_prompt: original_prompt.clone(),
+                    mentions,
+                    user_params,
+                    images,
+                };
+                let cancel = Some(vlm_routes::project_cancel_signal(&api, &self.project.root));
+                member.leave();
+                let plan = crate::router::route_with_api(
+                    &api,
+                    &backend,
+                    &self.project.id,
+                    &target.hub,
+                    route_input,
+                    false,
+                    cancel,
+                )
+                .await?;
+                // Say what Auto chose on the render log.
+                let mut picked_summary = plan.tool.clone();
+                if let Some(ckpt) = plan.provenance.checkpoint.as_deref() {
+                    picked_summary.push_str(&format!(" ({ckpt})"));
+                }
+                if !plan.provenance.loras.is_empty() {
+                    let lora_names: Vec<&str> = plan
+                        .provenance
+                        .loras
+                        .iter()
+                        .map(|l| l.model.as_str())
+                        .collect();
+                    picked_summary.push_str(&format!(" + LoRAs [{}]", lora_names.join(", ")));
+                }
+                self.say(Told::Said {
+                    message: format!("{name}: Auto routed to {picked_summary}."),
+                    name: Some(name.clone()),
+                });
+                for w in &plan.provenance.warnings {
+                    self.say(Told::Warning {
+                        message: format!("{name}: {w}"),
+                        name: Some(name.clone()),
+                    });
+                }
+                // Persist compiled prompt into `#4502`'s per-model Automerge `enhanced[model_key]`
+                // slot without ever overwriting the user's Original prompt.
+                if let Err(err) = vlm_routes::persist_enhanced_prompt(
+                    self.folder(),
+                    &name,
+                    &plan.model_key,
+                    &plan.prompt,
+                    plan.negative_prompt.as_deref(),
+                ) {
+                    warn!("{name}: could not persist Auto enhanced prompt for {}: {}", plan.model_key, err.message);
+                }
+                let routed_tool = plan.tool.clone();
+                auto_original_prompt = original_prompt;
+                auto_plan = Some(plan);
+                routed_tool
+            } else {
+                with.clone()
+            };
             // Read for the machine its plan sends it to: its code is made ready there, never first on another of its machines (cl-1115).
             let planned = member.on().filter(|on| target.on.contains(on)).map_or_else(|| target.on.clone(), |on| vec![on]);
-            let package = self.again(|| self.host.package(&target.hub, &with, &self.folder().dir, &planned, &key, Some(&member))).await?;
+            let package = self.again(|| self.host.package(&target.hub, &effective_with, &self.folder().dir, &planned, &key, Some(&member))).await?;
             if let Some(moved) = &package.moved {
                 self.say(match moved.level {
                     api::calcifer::NoteLevel::Warning => Told::Warning { message: moved.message.clone(), name: None },
@@ -6235,7 +6429,8 @@ impl Walk {
                 });
             }
             // What it outputs says what `defaults` fill, and so its key: planned again knowing that.
-            if read_tags(doc, self.folder(), lock, i, &package) {
+            // Never record a concrete routed tool's tags/makes under multi-kind `cozy/auto`.
+            if !is_auto && read_tags(doc, self.folder(), lock, i, &package) {
                 self.project.walker.lock().expect("walker lock").again.insert(key.clone());
                 return Ok(());
             }
@@ -6263,15 +6458,26 @@ impl Walk {
             }
             let unknown = || Error::new(Kind::NotFound, "callable_unknown", format!("{} has no function called {}.", package.name, maker.function));
             let callable = package.callable(&maker.function).ok_or_else(unknown)?;
-            let fields = doc.inputs_of(i);
+            let base_fields = doc.inputs_of(i);
+            let (fields, routed_enhanced) = match &auto_plan {
+                Some(plan) => (
+                    build_auto_effective_fields(&base_fields, &callable, plan, &auto_original_prompt),
+                    Some(format::EnhancedPrompt {
+                        prompt: Some(plan.prompt.clone()),
+                        negative_prompt: plan.negative_prompt.clone(),
+                    }),
+                ),
+                None => (base_fields, None),
+            };
+            let effective_enhanced = routed_enhanced.as_ref().or_else(|| doc.active_enhanced(i));
             let (reserved, title) = (package.reserved(), package.title());
             let prefer_cleaned = prefers_cleaned_refs(&package.name, &maker.function);
             let (mut bind_lock, mut bind_stand) = (None, None);
             if prefer_cleaned {
                 let probe = binder::Call {
-                    name: &name, tool: &doc.target(i), package: &package.name, title: &title, callable: &callable,
+                    name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable,
                     fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone,
-                    pickup: pickup.as_ref(), inline: &[], prefer_cleaned: true, enhanced: doc.active_enhanced(i),
+                    pickup: pickup.as_ref(), inline: &[], prefer_cleaned: true, enhanced: effective_enhanced,
                 };
                 let candidates = binder::cleanable_refs(&probe);
                 let take_key = next.take.as_ref().map(|take| take.key.as_str());
@@ -6288,7 +6494,7 @@ impl Walk {
             }
             let lock_for_bind = bind_lock.as_ref().unwrap_or(lock);
             let stand_for_bind = bind_stand.as_deref().unwrap_or(stand);
-            let call = binder::Call { name: &name, tool: &doc.target(i), package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock: lock_for_bind, stand: stand_for_bind, gone: &gone, pickup: pickup.as_ref(), inline: &[], prefer_cleaned, enhanced: doc.active_enhanced(i) };
+            let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock: lock_for_bind, stand: stand_for_bind, gone: &gone, pickup: pickup.as_ref(), inline: &[], prefer_cleaned, enhanced: effective_enhanced };
             let mut bound = binder::bind(&call)?;
             self.cut(&mut bound, lock_for_bind).await.map_err(|why| cannot(&name, why))?;
             let (input, mut warnings, unused) = (bound.payload, bound.warnings, bound.unused);
@@ -6332,8 +6538,21 @@ impl Walk {
             warnings.iter().for_each(|message| self.say(Told::Warning { message: message.clone(), name: None }));
             // What it can't use is struck through on its box, and said once here: a note, not a warning.
             unused.iter().for_each(|unused| self.say(Told::Said { message: unused.line(&name), name: Some(name.clone()) }));
+            let (effective_made, routed_provenance) = match auto_plan {
+                Some(plan) => {
+                    let mut made = Map::new();
+                    if let Some(models_val) = plan.models_override {
+                        made.insert("models".to_owned(), models_val);
+                    }
+                    if let Some(lora_val) = plan.lora_override {
+                        made.insert("lora".to_owned(), lora_val);
+                    }
+                    (Some(made), Some(plan.provenance))
+                }
+                None => (None, None),
+            };
             // Its id is its take's, from the render that asked it (cl-945).
-            let mut version = Version { id: key.clone(), inputs: inputs.clone(), warnings, text: doc.text(i), fields: Some(doc.authoring_fields(i)), ..Default::default() };
+            let mut version = Version { id: key.clone(), inputs: inputs.clone(), warnings, text: doc.text(i), fields: Some(doc.authoring_fields(i)), routed: routed_provenance, ..Default::default() };
             if seeded {
                 // A failed run's seed is kept for the next try on these inputs, so finished segments aren't paid twice.
                 // Try again is a render of what failed on these inputs: the same seed, so its finished calls come from the memo.
@@ -6356,7 +6575,8 @@ impl Walk {
                     }
                 })?;
             }
-            self.submit(&key, input, &package, asset, pending, &settling, &stands, member, &unused).await
+            let made_for_submit = effective_made.as_ref().unwrap_or(&asset.made);
+            self.submit(&key, input, &package, asset, made_for_submit, pending, &settling, &stands, member, &unused).await
         };
         let sent = sent.await;
         match &sent {
@@ -6960,8 +7180,7 @@ impl Walk {
     /// (with `settle`: what it settles of the walk) in one write before it is sent. The seed and the asset's `models` and `lora`, as
     /// `cozy run --input` takes them, go on top.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
-    async fn submit(&self, key: &str, mut payload: Map<String, Value>, package: &Package, asset: &format::Asset, mut pending: Pending, settle: &impl Fn(&mut folder::WalkFile), stands: &impl Fn(&folder::Owed) -> bool, member: host::Member, unused: &[Unused]) -> Result<(), Error> {
+    async fn submit(&self, key: &str, mut payload: Map<String, Value>, package: &Package, asset: &format::Asset, made: &Map<String, Value>, mut pending: Pending, settle: &impl Fn(&mut folder::WalkFile), stands: &impl Fn(&folder::Owed) -> bool, member: host::Member, unused: &[Unused]) -> Result<(), Error> {
         let renderer = package.maker()?.ok_or_else(|| cannot(&asset.name, "its tool has no function to run".into()))?;
         let (on, hub) = (pending.target.on.clone(), pending.target.hub.clone());
         let name = asset.name.clone();
@@ -6973,7 +7192,7 @@ impl Walk {
             payload.insert("seed".into(), json!(seed));
         }
         for field in ["models", "lora"] {
-            if let Some(value) = asset.made.get(field) {
+            if let Some(value) = made.get(field) {
                 payload.insert(field.into(), value.clone());
             }
         }
@@ -7045,7 +7264,7 @@ impl Walk {
         }
         // Where it finishes soonest, as its machines quoted, which has its weights coming; a machine holding a file it reads, else.
         let job = pending.job_of(key).to_owned();
-        let (soonest, mut offer) = self.chosen(&job, &on, &hub, package, &renderer, asset).await.map_err(named)?;
+        let (soonest, mut offer) = self.chosen(&job, &on, &hub, package, &renderer, &name, made).await.map_err(named)?;
         let placed = match holder {
             Some(holder) if holder != soonest => {
                 let placed = self.project.walker.lock().expect("walker lock").placed.get(&job).cloned();
@@ -7056,7 +7275,7 @@ impl Walk {
         };
         // Sent here alone, which asks nothing (cl-1066): said once, as the box's render goes (cl-897).
         if placed.is_local() && on.len() == 1 {
-            if let Some(line) = fit::told_here(&self.host.api(), &hub, package, &renderer.function, &asset.made) {
+            if let Some(line) = fit::told_here(&self.host.api(), &hub, package, &renderer.function, made) {
                 self.say(Told::Said { message: format!("{name}: {line}"), name: Some(name.clone()) });
             }
         }

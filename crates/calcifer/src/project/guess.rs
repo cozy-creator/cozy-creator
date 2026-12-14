@@ -235,6 +235,9 @@ fn no_model_tool(asking: &Asking, i: usize) -> Option<&'static str> {
     if doc.tool(i).is_some() {
         return Some("Cozy makes it itself, with no model");
     }
+    if api::calcifer::tool::is_auto(&doc.target(i)) {
+        return Some("cozy/auto chooses its model at render time");
+    }
     None
 }
 

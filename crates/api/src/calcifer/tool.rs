@@ -19,6 +19,14 @@ pub const PLATFORM: [&str; 11] = ["tool", "approved", "description", "models", "
 
 /// The Edit: what Calcifer makes itself, free, with no machine.
 pub const EDIT: &str = "cozy/edit";
+/// Auto: Qwen4-35B expert router that chooses the best concrete tool, checkpoint, LoRAs,
+/// parameters, and compiled model-native prompt at render time.
+pub const AUTO: &str = "cozy/auto";
+
+/// Whether `tool` names the built-in opt-in Auto router (`cozy/auto`).
+pub fn is_auto(tool: &str) -> bool {
+    super::node::plain(tool.trim()).trim_start_matches("_/") == AUTO
+}
 
 /// `GET /v1/tools`: the same for every machine, and told changed on `/v1/events` (`tools.changed`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -512,6 +520,127 @@ pub fn edit() -> Tool {
     }
 }
 
+/// Synthetic descriptor for the opt-in `cozy/auto` expert router (`"image"`, `"video"`, or `"audio"`).
+pub fn auto_tool(kind: &str) -> Tool {
+    let makes = match kind.trim().to_ascii_lowercase().as_str() {
+        "video" => "video",
+        "audio" => "audio",
+        _ => "image",
+    };
+    let name = first_of(match makes {
+        "video" => "shot",
+        "audio" => "audio",
+        _ => "image",
+    });
+    let mut fields = vec![ToolField {
+        field: "instructions".to_owned(),
+        ty: FieldType::Prompt,
+        label: "Prompt".to_owned(),
+        required: true,
+        placeholder: Some("Describe what you want to create...".to_owned()),
+        ..ToolField::default()
+    }];
+    match makes {
+        "image" => {
+            fields.push(ToolField {
+                field: "aspect_ratio".to_owned(),
+                ty: FieldType::Shape,
+                label: "Aspect ratio".to_owned(),
+                auto: true,
+                ..ToolField::default()
+            });
+            fields.push(ToolField {
+                field: "megapixels".to_owned(),
+                ty: FieldType::Number,
+                label: "Megapixels".to_owned(),
+                auto: true,
+                min: Some(0.25),
+                max: Some(4.0),
+                step: Some(0.25),
+                ..ToolField::default()
+            });
+            fields.push(ToolField {
+                field: "face_identity".to_owned(),
+                ty: FieldType::Choice,
+                label: "Face identity".to_owned(),
+                auto: true,
+                advanced: true,
+                options: Some(vec![Value::from("off"), Value::from("refine"), Value::from("lock")]),
+                ..ToolField::default()
+            });
+        }
+        "video" => {
+            fields.push(ToolField {
+                field: "aspect_ratio".to_owned(),
+                ty: FieldType::Shape,
+                label: "Aspect ratio".to_owned(),
+                auto: true,
+                ..ToolField::default()
+            });
+            fields.push(ToolField {
+                field: "duration".to_owned(),
+                ty: FieldType::Number,
+                label: "Duration".to_owned(),
+                auto: true,
+                min: Some(1.0),
+                max: Some(20.0),
+                step: Some(1.0),
+                unit: Some("s".to_owned()),
+                ..ToolField::default()
+            });
+            fields.push(ToolField {
+                field: "face_identity".to_owned(),
+                ty: FieldType::Choice,
+                label: "Face identity".to_owned(),
+                auto: true,
+                advanced: true,
+                options: Some(vec![Value::from("off"), Value::from("refine"), Value::from("lock")]),
+                ..ToolField::default()
+            });
+        }
+        "audio" => {
+            fields.push(ToolField {
+                field: "duration".to_owned(),
+                ty: FieldType::Number,
+                label: "Duration".to_owned(),
+                auto: true,
+                min: Some(1.0),
+                max: Some(120.0),
+                step: Some(1.0),
+                unit: Some("s".to_owned()),
+                ..ToolField::default()
+            });
+        }
+        _ => {}
+    }
+    fields.push(ToolField {
+        field: "seed".to_owned(),
+        ty: FieldType::Seed,
+        label: "Seed".to_owned(),
+        auto: true,
+        advanced: true,
+        ..ToolField::default()
+    });
+    Tool {
+        id: AUTO.to_owned(),
+        package: "cozy".to_owned(),
+        function: "auto".to_owned(),
+        release: String::new(),
+        name,
+        label: "Auto".to_owned(),
+        package_title: "Cozy".to_owned(),
+        makes: makes.to_owned(),
+        description: "Automatically choose the best model, checkpoint, LoRAs, and prompt for your intent at render time.".to_owned(),
+        local: false,
+        installs: None,
+        source: None,
+        pickup: None,
+        model: None,
+        models: vec![],
+        fields,
+    }
+}
+
 /// What `callable` makes: the first field of its output that is a picture, a video or a sound, by its type, or a plain file by its name, as a
 /// version takes it. None: it makes no media.
 pub fn output_kind(callable: &Callable) -> Option<&str> {
@@ -950,5 +1079,37 @@ mod tests {
         assert!(reason.contains("<edit:name>"));
         assert!(!reason.contains("Owner decision"));
         assert!(!reason.contains("2026-"));
+    }
+
+    #[test]
+    fn auto_tool_descriptors_cover_image_video_and_audio() {
+        assert!(is_auto("cozy/auto"));
+        assert!(is_auto("_/cozy/auto"));
+        assert!(is_auto("cozy/auto@1.0.0"));
+        assert!(!is_auto("cozy/edit"));
+        assert!(!is_auto("flux-2/image"));
+
+        let img = auto_tool("image");
+        assert_eq!(img.id, AUTO);
+        assert_eq!(img.makes, "image");
+        assert_eq!(img.label, "Auto");
+        assert_eq!(main_text(&img.fields).map(|f| f.field.as_str()), Some("instructions"));
+        assert!(img.fields.iter().any(|f| f.field == "aspect_ratio" && f.ty == FieldType::Shape));
+        assert!(img.fields.iter().any(|f| f.field == "megapixels" && f.ty == FieldType::Number));
+        assert!(img.fields.iter().any(|f| f.field == "face_identity"));
+
+        let vid = auto_tool("video");
+        assert_eq!(vid.id, AUTO);
+        assert_eq!(vid.makes, "video");
+        assert_eq!(main_text(&vid.fields).map(|f| f.field.as_str()), Some("instructions"));
+        assert!(vid.fields.iter().any(|f| f.field == "aspect_ratio"));
+        assert!(vid.fields.iter().any(|f| f.field == "duration"));
+        assert!(!vid.fields.iter().any(|f| f.field == "megapixels"));
+
+        let aud = auto_tool("audio");
+        assert_eq!(aud.id, AUTO);
+        assert_eq!(aud.makes, "audio");
+        assert!(aud.fields.iter().any(|f| f.field == "duration"));
+        assert!(!aud.fields.iter().any(|f| f.field == "aspect_ratio"));
     }
 }
