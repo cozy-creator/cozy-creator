@@ -2199,6 +2199,8 @@ echo "update: back on ${candidate#cozy }, the project's $(jq length <<< "$after"
 # does, with the page's edits (e2e/page.py) between, and renders shots.py's Shot on local.
 agent_api() {
 [ -n "$LOCAL" ] || return 0
+step "take identity and media facts across import, edit, reuse and YAML (cl-1336)"
+COZY="$COZY" bash "$here/take-provenance.sh" "$OUT" || check "take provenance: public API check failed"
 step "the agent API: nodes listed and read whole, files applied, a conflict with the page's edit settled, undone from the page; explain (cl-956)"
 local json=$OUT/agent.json code=0 folder
 HOLDER=$(web_path "$HOME/.cozy/calcifer/calcifer.lock.holder") COZY=$(web_path "$COZY") ARGV_LOG=$(web_path "$OUT/argv.log") \

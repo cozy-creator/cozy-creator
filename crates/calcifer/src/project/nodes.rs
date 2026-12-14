@@ -389,11 +389,17 @@ mod tests {
         let mut lock = Lock::default();
         lock.asset_mut("shot", "video").list(Version {
             number: 3, run: Some(41), run_id: Some(api::ids::RunId::mint([5; 12])),
-            files: std::collections::BTreeMap::from([("video".into(), "sha256:clip".into())]),
+            files: folder::Files::from([("video".into(), api::ids::Digest::of(b"clip").to_string())]),
             ..Default::default()
         });
-        let loaded: Lock = serde_json::from_slice(&serde_json::to_vec(&lock).unwrap()).unwrap();
-        let rows = takes("shot", &loaded, FsPath::new("project"), &[]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(super::super::db::DB);
+        let mut stored = super::super::db::Stored::default();
+        stored.lock = Arc::new(lock.clone());
+        super::super::db::create(&path, &stored, &[], &[]).unwrap();
+        let reopened = super::super::db::open(&path).unwrap();
+        let loaded = super::super::db::load(&reopened, &path).unwrap();
+        let rows = takes("shot", &loaded.lock, dir.path(), &[]);
         let (selected, _) = shown(&rows, None, Shown::One(3));
         let take = selected[0].value(false);
         assert_eq!(take["number"], 3);

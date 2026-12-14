@@ -1,1 +1,1 @@
-`cozy get NAME --takes` and `cozy get NAME.N` keep a completed take’s recorded run number, so you can return to its run after the render stream ends.
+`cozy get NAME --takes` and `cozy get NAME.N` keep a completed take's run number and stable IDs. Reads also show its file digest, availability and measured media details when known. Add `--full` to see the take's saved inputs and output digests. Only an entry with `file` alone imports a new take.
