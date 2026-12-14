@@ -80,16 +80,20 @@ function BoxMenu({ name, x, y, number }: { name: string; x: number; y: number; n
         Rename
       </button>
       {asset && (
-        <button
-          type="button"
-          role="menuitem"
-          onClick={() => {
-            store.remove([name])
-            close()
-          }}
-        >
-          Delete
-        </button>
+        <>
+          <hr className="asset-menu-sep" role="separator" />
+          <button
+            type="button"
+            role="menuitem"
+            className="danger"
+            onClick={() => {
+              store.remove([name])
+              close()
+            }}
+          >
+            Delete
+          </button>
+        </>
       )}
     </Menu>
   )

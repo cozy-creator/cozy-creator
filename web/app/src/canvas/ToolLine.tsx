@@ -32,7 +32,7 @@ function ModelsButton({ name, open, onToggle }: { name: string; open: boolean; o
   const tools = useSignal(store.tools)
   const tool = tools.get(view?.asset?.tool ?? "")
   if (!slotsOf(tool).length) return null
-  const count = activeModelRows(store, name, view, tool).length
+  const count = activeModelRows(store, name, view, tool).filter((row) => !row.ruled).length
   return (
     <button
       type="button"

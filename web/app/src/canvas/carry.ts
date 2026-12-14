@@ -85,7 +85,23 @@ export function lift(event: PointerEvent, load: Load, from: HTMLElement, press: 
   }
   const end = (ended: PointerEvent | KeyboardEvent) => {
     if ("pointerId" in ended ? ended.pointerId !== id : ended.key !== "Escape") return
-    if (!("pointerId" in ended)) ended.stopPropagation()
+    if (!("pointerId" in ended)) {
+      ended.stopPropagation()
+      noClick()
+      const cleanUp = () => {
+        window.removeEventListener("pointerup", dropUp, true)
+        window.removeEventListener("pointercancel", dropUp, true)
+        window.removeEventListener("pointerdown", cleanUp, true)
+      }
+      const dropUp = (up: PointerEvent) => {
+        if (up.pointerId !== id) return
+        cleanUp()
+        noClick()
+      }
+      window.addEventListener("pointerup", dropUp, true)
+      window.addEventListener("pointercancel", dropUp, true)
+      window.addEventListener("pointerdown", cleanUp, true)
+    }
     window.removeEventListener("pointermove", move, true)
     window.removeEventListener("pointerup", end, true)
     window.removeEventListener("pointercancel", end, true)

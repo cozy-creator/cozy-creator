@@ -1,7 +1,6 @@
 import type { Asset, Tool, ToolField } from "../api/calcifer"
 import { addOnsOf, type Carried, modelsOf, takenOff, wordOf } from "./checkpoints"
 import { fromFields, mainText, OWN, startingFields, TEXT_TOOL } from "./controls"
-import { emptyStarterPromptFields } from "./promptTemplates"
 import { isEditMention } from "./ranges"
 import { madeHere, toolName } from "./shown"
 import { mentionsIn, textsIn } from "./text"
@@ -96,9 +95,8 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
   if (!asset.tool && !holdsPictures(asset)) {
     // Its words are the prompt.
     const words = wordsTo(fields, undefined, tool)
-    const starters = emptyStarterPromptFields(tool, { ...fields, ...initial, ...words }, Object.keys(words).length === 0)
-    const sentFields = { ...initial, ...starters, ...words, node_kind: tool.makes }
-    back.fields = { ...back.fields, ...Object.fromEntries(Object.keys({ ...starters, ...words }).map((field) => [field, fields[field] ?? null])) }
+    const sentFields = { ...initial, ...words, node_kind: tool.makes }
+    back.fields = { ...back.fields, ...Object.fromEntries(Object.keys(words).map((field) => [field, fields[field] ?? null])) }
     const shown = Object.fromEntries(Object.entries({ ...fields, ...sentFields }).filter(([, value]) => value !== null))
     return { row: { ...row, standing: "missing", fields: shown }, tool: tool.id, fields: sentFields, back, lost: [] }
   }
@@ -112,9 +110,8 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
     const hasEdit = textsIn(fields).flatMap(mentionsIn).some(isEditMention)
     const own = target?.type === "slot" || hasEdit ? `<self.${number}>` : `<edit:self.${number}>`
     const words = startsFrom(tool, asset.kind, fields, own)
-    const starters = emptyStarterPromptFields(tool, { ...fields, ...initial, ...words })
-    back.fields = { ...back.fields, ...Object.fromEntries(Object.keys({ ...starters, ...words }).map((field) => [field, fields[field] ?? null])) }
-    return { row: { ...row, ...numbered, fields: { ...fields, ...initial, ...starters, ...words, node_kind: tool.makes } }, tool: tool.id, fields: { ...initial, ...starters, node_kind: tool.makes }, back, lost: [] }
+    back.fields = { ...back.fields, ...Object.fromEntries(Object.keys(words).map((field) => [field, fields[field] ?? null])) }
+    return { row: { ...row, ...numbered, fields: { ...fields, ...initial, ...words, node_kind: tool.makes } }, tool: tool.id, fields: { ...initial, node_kind: tool.makes }, back, lost: [] }
   }
   // A swap: what the new tool asks of keeps, and so do its words, in the field it reads them from.
   const asks = new Set(tool.fields.map((field) => field.field))
@@ -122,8 +119,6 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
   const send: Fields = { ...initial, node_kind: tool.makes }
   for (const field of Object.keys(fields)) if (!asks.has(field) && !OWN.includes(field) && field !== "instructions") send[field] = null
   Object.assign(send, wordsTo(fields, from, tool))
-  const effective = Object.fromEntries(Object.entries({ ...fields, ...send }).filter(([, value]) => value !== null))
-  Object.assign(send, emptyStarterPromptFields(tool, effective))
   if (JSON.stringify(addOns.lora ?? undefined) !== JSON.stringify(fields.lora)) send.lora = addOns.lora
   if (JSON.stringify(addOns.models ?? undefined) !== JSON.stringify(fields.models)) send.models = addOns.models
   const shown = Object.fromEntries(Object.entries({ ...fields, ...send }).filter(([, value]) => value !== null))

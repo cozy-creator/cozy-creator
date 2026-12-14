@@ -1,6 +1,6 @@
 .focus-viewport {
   position: fixed;
-  inset: 60px 20px 20px 36px;
+  inset: 60px 20px 20px calc(var(--zoom-h) + 20px);
   z-index: 15;
   display: flex;
   flex-direction: column;
@@ -144,6 +144,9 @@
   border-image-source: none;
   box-shadow: none;
   --here: 1;
+}
+.card.focus-card.has-no-takes {
+  grid-template-columns: minmax(0, 1fr);
 }
 .focus-card > .head,
 .focus-card > .ratio-rest {
@@ -313,9 +316,28 @@
 }
 /* Its warnings, beside its name, big enough to see and hit. */
 .focus-heading .iconb.warned {
-  width: 32px;
-  height: 32px;
-  font-size: 20px;
+  width: auto;
+  height: 30px;
+  padding: 0 10px;
+  gap: 6px;
+  border: 1px solid color-mix(in srgb, var(--ood) 42%, var(--line));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ood) 12%, var(--float));
+  color: var(--ood);
+  font: 600 14px / 1 var(--sans);
+  white-space: nowrap;
+  text-shadow: none;
+}
+.focus-heading .iconb.warned:hover,
+.focus-heading .iconb.warned[aria-expanded="true"] {
+  background: color-mix(in srgb, var(--ood) 20%, var(--float));
+  border-color: color-mix(in srgb, var(--ood) 65%, var(--line));
+  color: var(--ood);
+}
+.focus-heading .iconb.warned .icon {
+  width: 15px;
+  height: 15px;
+  flex: none;
 }
 body:has(.focus-viewport) .tools,
 body:has(.focus-viewport) .zoom {
@@ -411,6 +433,9 @@ body:has(.focus-viewport) .zoom {
 .focus-card .media .ratio-rest {
   font-size: 18px;
 }
+.focus-card .media:has(> .ratio-rest) .in-frame {
+  padding-bottom: 48px;
+}
 .media > .ratio-rest {
   position: absolute;
   top: auto;
@@ -490,6 +515,7 @@ body:has(.focus-viewport) .zoom {
 @media (max-width: 760px) {
   .focus-viewport { inset: 58px 6px 6px; }
   .card.focus-card { grid-template-columns: minmax(0, 1fr) min(25vw, 150px); gap: 8px; }
+  .card.focus-card.has-no-takes { grid-template-columns: minmax(0, 1fr); }
   .focus-heading { gap: 8px; }
 }
 /* New and Render on the title row, above the frame's right edge, the same for every tool, never hidden while a take renders (Paul, 11-12). */
@@ -502,6 +528,9 @@ body:has(.focus-viewport) .zoom {
   align-items: center;
   gap: 12px;
   transform: translateY(-100%);
+}
+.focus-card.has-no-takes > .focus-actions {
+  right: 60px;
 }
 /* A render's lines under the title push the card down by their 56px and the gap after them; they stay on the title row (cl-958). Not
    fixed to the window: the minifier makes the card's transform a translate, which would hold them to the card anyway. */
@@ -582,6 +611,7 @@ body:has(.focus-viewport) .zoom {
 }
 @media (max-width: 760px) {
   .focus-card > .focus-actions { right: calc(min(25vw, 150px) + 8px); }
+  .focus-card.has-no-takes > .focus-actions { right: 52px; }
   .focus-viewport:has(.focus-actions) .focus-title { padding-right: 260px; }
 }
 /* A video in Focus is its own frames at their own size (cl-1080, cl-1214): until its first is decoded the frame shows nothing, never a

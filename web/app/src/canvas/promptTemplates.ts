@@ -242,6 +242,22 @@ export function emptyStarterPromptFields(
   return out
 }
 
+/** On-demand starter example text for one prompt/words field (e.g. `instructions`, `beats.0.description`, `soundscape`). */
+export function promptStarter(toolId: string | null | undefined, place: string): string | undefined {
+  const starter = PROMPT_TEMPLATES[canonicalToolId(toolId)]?.starter
+  if (!starter) return undefined
+  const direct = starter[place]
+  if (typeof direct === "string") return direct
+  const normalized = templatePlace(place)
+  const dot = normalized.indexOf(".")
+  if (dot < 0) return undefined
+  const group = starter[normalized.slice(0, dot)]
+  const member = normalized.slice(dot + 1)
+  if (!Array.isArray(group) || !group.length) return undefined
+  const value = group[0]?.[member]
+  return typeof value === "string" ? value : undefined
+}
+
 /** Placeholder text for a prompt/words field, preferring the model's template hint over a plain label. */
 export function promptPlaceholder(toolId: string | null | undefined, place: string, fallback?: string | null): string | undefined {
   const spec = PROMPT_TEMPLATES[canonicalToolId(toolId)]

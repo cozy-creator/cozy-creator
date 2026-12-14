@@ -9,11 +9,12 @@
   z-index: 1;
   display: flex;
   flex-direction: column;
+  flex: 1;
   gap: 10px;
   height: 100%;
   min-height: 0;
-  /* Room under the last section to scroll it clear of the shape's label in the corner. */
-  padding: 12px 12px 52px;
+  /* .in-frame clears the bottom-right aspect pill; keep modest bottom breathing room. */
+  padding: 12px 12px 16px;
   overflow: hidden auto;
   overscroll-behavior: contain;
 }
@@ -130,6 +131,11 @@
 .focus-card .edit-face.focused .focus-parameter-group > h3 {
   margin: 0;
   font: var(--w-heading) 22px / 1.25 var(--sans);
+}
+.focus-card .slot-control {
+  gap: 8px 12px;
+  padding: 10px 12px;
+  min-height: 44px;
 }
 .beat.beat-accordion {
   display: block;

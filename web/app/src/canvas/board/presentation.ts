@@ -8,6 +8,7 @@ import { settled } from "../../panels/runs/words"
 import { orbitOf } from "../Orbit"
 import { type NodeState, viewState } from "../StateDot"
 import { aspectOf, displayAspect, HEAD, hexOf, isPicture, makes, ratioOf, sentPictures, shownOf, toolName, valueIn, valuesOf } from "../shown"
+import { stripRolePrefix } from "../ranges"
 import { streamedWords } from "../streamed"
 import { clock, lineAt, mentionsIn } from "../text"
 
@@ -111,6 +112,11 @@ function pictureOf(view: ElementView, arriving = false): ScenePicture | undefine
   return undefined
 }
 
+/** Compact auto-from label for the narrow canvas card footer: `<edit:image_1>` / `<plate:image_1>` -> `image_1`. */
+export function compactAutoFrom(autoFrom: string): string {
+  return stripRolePrefix(autoFrom.replace(/^<|>$/g, ""))
+}
+
 function shapeOf(view: ElementView, tools: Map<string, Tool>): string {
   const asset = view.asset
   if (!asset || view.shape) return view.shape ? ratioWords(view.shape) : ""
@@ -123,7 +129,7 @@ function shapeOf(view: ElementView, tools: Map<string, Tool>): string {
   const measured = displayAspect(shown)
   if (measured) return ratioWords(measured)
   if (!field) return ""
-  if (field.auto) return view.auto ? `Auto · ${ratioWords(view.auto)}${view.autoFrom ? ` from ${view.autoFrom}` : ""}` : "Auto"
+  if (field.auto) return view.auto ? `Auto · ${ratioWords(view.auto)}${view.autoFrom ? ` · ${compactAutoFrom(view.autoFrom)}` : ""}` : "Auto"
   return ratioWords(typeof field.default === "string" && ratioOf(field.default) ? field.default : String(field.ratios?.[0] ?? "1:1"))
 }
 
