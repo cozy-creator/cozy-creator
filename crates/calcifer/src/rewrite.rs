@@ -933,7 +933,7 @@ fn strip_outer_quotes(text: &str) -> &str {
     trimmed
 }
 
-fn strip_leading_headers(mut text: &str, headers: &[&str]) -> &str {
+fn strip_leading_headers<'a>(mut text: &'a str, headers: &[&str]) -> &'a str {
     loop {
         let trimmed = text.trim_start();
         let (first_line, rest) = match trimmed.find('\n') {
