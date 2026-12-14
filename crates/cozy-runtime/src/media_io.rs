@@ -952,6 +952,69 @@ pub fn maybe_preserve_edit_rgb8(
     Ok(preserved)
 }
 
+/// Blend `preserved_rgb` (inside original overlap, `mask == 0`) with freshly generated
+/// `generated_rgb` (in outpaint margins, `mask == 255`) so pixel preservation never overwrites
+/// newly outpainted margins with synthetic edge fill.
+pub fn blend_outpaint_mask_rgb8(
+    preserved_rgb: &[u8],
+    generated_rgb: &[u8],
+    outpaint_mask: &[u8],
+) -> Result<Vec<u8>> {
+    let expected = outpaint_mask
+        .len()
+        .checked_mul(3)
+        .ok_or_else(|| Error::Media("outpaint mask RGB byte length overflow".into()))?;
+    if preserved_rgb.len() != expected || generated_rgb.len() != expected {
+        return Err(Error::Media(format!(
+            "outpaint mask length ({} pixels -> {expected} RGB bytes) does not match buffers ({} / {})",
+            outpaint_mask.len(),
+            preserved_rgb.len(),
+            generated_rgb.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(expected);
+    for (idx, &m) in outpaint_mask.iter().enumerate() {
+        let base = idx * 3;
+        if m == 0 {
+            out.extend_from_slice(&preserved_rgb[base..base + 3]);
+        } else if m == 255 {
+            out.extend_from_slice(&generated_rgb[base..base + 3]);
+        } else {
+            let keep = u16::from(255 - m);
+            let gen_w = u16::from(m);
+            for c in 0..3 {
+                let blended = (keep * u16::from(preserved_rgb[base + c])
+                    + gen_w * u16::from(generated_rgb[base + c])
+                    + 127)
+                    / 255;
+                out.push(blended as u8);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Apply shared smart non-fighting RGB8 pixel preservation scoped strictly to the original overlap
+/// when `outpaint_mask` (`0` = keep original overlap, `255` = outpaint margin) is present.
+pub fn maybe_preserve_edit_rgb8_masked(
+    edit_source: Option<&qwen_image_2::SourceImage>,
+    outpaint_mask: Option<&[u8]>,
+    output_rgb: Vec<u8>,
+    width: u32,
+    height: u32,
+    model_label: &str,
+) -> Result<Vec<u8>> {
+    let Some(mask) = outpaint_mask else {
+        return maybe_preserve_edit_rgb8(edit_source, output_rgb, width, height, model_label);
+    };
+    if edit_source.is_none() {
+        return Ok(output_rgb);
+    }
+    let generated_rgb = output_rgb.clone();
+    let preserved = maybe_preserve_edit_rgb8(edit_source, output_rgb, width, height, model_label)?;
+    blend_outpaint_mask_rgb8(&preserved, &generated_rgb, mask)
+}
+
 /// Bridge `strassen::model::RunCallbacks` to TensorD `Event::Progress` IPC frames + cooperative
 /// cancellation.
 pub(crate) struct IpcStepCallbacks<'a, W: Write + Send> {
@@ -1373,5 +1436,28 @@ mod tests {
         let raw = vec![10u8, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
         let untouched = maybe_preserve_edit_rgb8(None, raw.clone(), 2, 2, "test").unwrap();
         assert_eq!(untouched, raw);
+
+        // 6. `blend_outpaint_mask_rgb8` keeps `preserved` at mask=0, `generated` at mask=255,
+        //    and blends smoothly at intermediate feather values.
+        let preserved = vec![10u8, 20, 30, 100, 100, 100, 200, 200, 200];
+        let generated = vec![250u8, 240, 230, 0, 0, 0, 50, 60, 70];
+        let mask = vec![0u8, 128u8, 255u8];
+        let blended = blend_outpaint_mask_rgb8(&preserved, &generated, &mask).unwrap();
+        assert_eq!(&blended[0..3], &[10, 20, 30]);
+        assert!((i16::from(blended[3]) - 50).abs() <= 1);
+        assert_eq!(&blended[6..9], &[50, 60, 70]);
+        assert!(blend_outpaint_mask_rgb8(&preserved, &generated, &[0u8, 255u8]).is_err());
+
+        // 7. `maybe_preserve_edit_rgb8_masked` returns output untouched when `edit_source == None`.
+        let untouched_masked = maybe_preserve_edit_rgb8_masked(
+            None,
+            Some(&[0u8, 255, 255, 0]),
+            raw.clone(),
+            2,
+            2,
+            "test",
+        )
+        .unwrap();
+        assert_eq!(untouched_masked, raw);
     }
 }

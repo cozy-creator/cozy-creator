@@ -767,6 +767,21 @@ export class CanvasStore {
     return this.mentionsOf(view).find(isEditMention) ?? null
   }
 
+  /** Resolves the loaded image referenced by `<edit:...>` on `name`, or null when unavailable. */
+  editTargetImage(name: string): { targetName: string; version?: number; sha256: string; width: number; height: number } | null {
+    const view = this.get(name)
+    if (!view?.asset?.tool) return null
+    const mention = this.editTargetOf(name)
+    if (!mention) return null
+    const read = this.mentionOf(mention, view.name)
+    const of = read ? this.views.get(read.name) : undefined
+    if (!of?.asset || of.asset.kind !== "image") return null
+    const file = read?.number !== undefined ? of.asset.prefixes?.find((held) => held.number === read.number)?.main : selectedOf(of)
+    if (!file || file.absent || file.field !== "image" || !file.width || !file.height) return null
+    const version = read?.number ?? of.asset.prefixes?.find((held) => held.main?.sha256 === file.sha256)?.number
+    return { targetName: of.name, version, sha256: file.sha256, width: file.width, height: file.height }
+  }
+
   /** Declared fields of `name`'s active tool, or `[]` when the box has no tool. */
   toolFieldsOf(name: string): BoxField[] {
     const tool = this.get(name)?.asset?.tool

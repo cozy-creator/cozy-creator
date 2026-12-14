@@ -22,6 +22,9 @@ use strassen_media::{RoundingMode, resize_lanczos3_rgb8};
 const FRAME_EPS: f64 = 1e-6;
 /// Maximum allowed normalized frame width or height (`8x` original dimension).
 const MAX_FRAME_SPAN: f64 = 8.0;
+/// Aspect-ratio mismatch threshold (`5%`) above which an unframed edit target falls back to
+/// centered letterbox/outpaint framing instead of cropping or stretching source pixels.
+const ASPECT_MISMATCH_TOLERANCE: f64 = 0.05;
 /// Default internal-boundary mask feather width in pixels for outpaint seams.
 pub const DEFAULT_EDIT_FRAME_FEATHER_PX: u32 = 4;
 /// Soft relaxation distance (in pixels) for edge-extended outpaint margin fill.
@@ -44,6 +47,19 @@ impl EditFrame {
         w: 1.0,
         h: 1.0,
     };
+
+    /// Returns the identity frame `(0, 0, 1, 1)`.
+    pub const fn identity() -> Self {
+        Self::IDENTITY
+    }
+
+    /// Parse an optional top-level `"edit_frame"` field from a JSON request object.
+    pub fn parse_field(obj: &serde_json::Map<String, Value>) -> Result<Option<Self>, String> {
+        match obj.get("edit_frame") {
+            None | Some(Value::Null) => Ok(None),
+            Some(val) => Self::from_value(val),
+        }
+    }
 
     /// Parse and validate an optional `edit_frame` JSON value (`null` -> `Ok(None)`).
     pub fn from_value(val: &Value) -> Result<Option<Self>, String> {
@@ -127,6 +143,74 @@ impl EditFrame {
             return 1.0;
         }
         (self.w * f64::from(src_w)) / (self.h * f64::from(src_h))
+    }
+
+    /// Framed pixel dimensions `(framed_w, framed_h)` for a source image of `(src_w, src_h)`.
+    pub fn framed_dimensions(&self, src_w: u32, src_h: u32) -> (u32, u32) {
+        if src_w == 0 || src_h == 0 {
+            return (src_w, src_h);
+        }
+        let w = (self.w * f64::from(src_w))
+            .round()
+            .clamp(1.0, f64::from(u32::MAX)) as u32;
+        let h = (self.h * f64::from(src_h))
+            .round()
+            .clamp(1.0, f64::from(u32::MAX)) as u32;
+        (w, h)
+    }
+}
+
+/// Returns `true` when `(src_w, src_h)` and `(dst_w, dst_h)` differ in aspect ratio by more than
+/// the grid-snapping tolerance (`5%`).
+pub fn aspect_ratio_mismatches(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> bool {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return false;
+    }
+    let src_ar = f64::from(src_w) / f64::from(src_h);
+    let dst_ar = f64::from(dst_w) / f64::from(dst_h);
+    let ratio = (src_ar / dst_ar).max(dst_ar / src_ar);
+    ratio - 1.0 > ASPECT_MISMATCH_TOLERANCE
+}
+
+/// Resolve the effective [`EditFrame`] for an edit/conditioning image of `(src_w, src_h)` targeting
+/// `(target_w, target_h)`:
+/// - Honors any explicit `edit_frame` verbatim (pure crop, outpaint, or combined crop + outpaint).
+/// - When `explicit` is `None` and target aspect ratio matches `(src_w, src_h)` within grid-snapping
+///   tolerance (`<= 5%`), returns [`EditFrame::identity()`] (zero outpaint mask).
+/// - When `explicit` is `None` and target aspect ratio differs by `> 5%`, synthesizes a centered
+///   contain/outpaint frame so the entire source subject fits unstretched with clean outpaint
+///   margins and `mask_gray` instead of stretching or cropping off subjects.
+pub fn resolve_effective_edit_frame(
+    explicit: Option<EditFrame>,
+    src_w: u32,
+    src_h: u32,
+    target_w: u32,
+    target_h: u32,
+) -> EditFrame {
+    if let Some(frame) = explicit {
+        return frame;
+    }
+    if !aspect_ratio_mismatches(src_w, src_h, target_w, target_h) {
+        return EditFrame::identity();
+    }
+    let src_ar = f64::from(src_w) / f64::from(src_h);
+    let dst_ar = f64::from(target_w) / f64::from(target_h);
+    if dst_ar > src_ar {
+        let w = (dst_ar / src_ar).clamp(1.0, MAX_FRAME_SPAN);
+        EditFrame {
+            x: (1.0 - w) * 0.5,
+            y: 0.0,
+            w,
+            h: 1.0,
+        }
+    } else {
+        let h = (src_ar / dst_ar).clamp(1.0, MAX_FRAME_SPAN);
+        EditFrame {
+            x: 0.0,
+            y: (1.0 - h) * 0.5,
+            w: 1.0,
+            h,
+        }
     }
 }
 
@@ -733,5 +817,77 @@ mod tests {
             ((dst_ratio / src_ratio) - 1.0).abs() < 0.02,
             "outpaint overlap ratio {dst_ratio} drifted from source ratio {src_ratio}"
         );
+    }
+
+    #[test]
+    fn resolve_effective_edit_frame_handles_explicit_snapped_and_mismatched_ratios() {
+        // Explicit frame is always honored verbatim.
+        let crop = EditFrame {
+            x: 0.1,
+            y: 0.2,
+            w: 0.5,
+            h: 0.5,
+        };
+        assert_eq!(
+            resolve_effective_edit_frame(Some(crop), 1000, 1000, 1024, 1024),
+            crop
+        );
+
+        // Within 5% grid-snapping tolerance (1920x1080 -> 1344x768, ~1.6% delta) stays identity.
+        let snapped = resolve_effective_edit_frame(None, 1920, 1080, 1344, 768);
+        assert_eq!(snapped, EditFrame::identity());
+        assert!(!snapped.has_outpaint());
+
+        // 3:4 portrait forced to 16:9 landscape -> centered horizontal outpaint preserving full subject.
+        let wide = resolve_effective_edit_frame(None, 768, 1024, 1344, 768);
+        assert!(wide.has_outpaint());
+        assert!(wide.validate().is_ok());
+        assert!((wide.y).abs() < 1e-9 && (wide.h - 1.0).abs() < 1e-9);
+        assert!(wide.x < 0.0 && wide.x + wide.w > 1.0);
+        let prepared_wide =
+            prepare_edit_frame(&make_rgb_gradient(72, 96), 72, 96, &wide, 168, 96).unwrap();
+        let (_, _, ow, oh) = prepared_wide.overlap_rect;
+        assert_eq!(oh, 96);
+        assert_eq!(ow, 72);
+        assert!(prepared_wide.mask_gray.is_some());
+
+        // 16:9 landscape forced to 3:4 portrait -> centered vertical outpaint preserving full subject.
+        let tall = resolve_effective_edit_frame(None, 1344, 768, 768, 1024);
+        assert!(tall.has_outpaint());
+        assert!(tall.validate().is_ok());
+        assert!((tall.x).abs() < 1e-9 && (tall.w - 1.0).abs() < 1e-9);
+        assert!(tall.y < 0.0 && tall.y + tall.h > 1.0);
+
+        // Extreme aspect mismatch clamps cleanly to MAX_FRAME_SPAN so validate() always succeeds.
+        let extreme = resolve_effective_edit_frame(None, 100, 1000, 1000, 50);
+        assert!(extreme.validate().is_ok());
+        assert!((extreme.w - MAX_FRAME_SPAN).abs() < 1e-9);
+
+        // `framed_dimensions` and `parse_field` helpers.
+        assert_eq!(
+            EditFrame {
+                x: -0.5,
+                y: 0.0,
+                w: 2.0,
+                h: 0.5,
+            }
+            .framed_dimensions(100, 200),
+            (200, 100)
+        );
+        let map = json!({"edit_frame": {"x": -0.25, "y": 0.0, "w": 1.5, "h": 1.0}})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            EditFrame::parse_field(&map).unwrap(),
+            Some(EditFrame {
+                x: -0.25,
+                y: 0.0,
+                w: 1.5,
+                h: 1.0,
+            })
+        );
+        let empty = serde_json::Map::new();
+        assert_eq!(EditFrame::parse_field(&empty).unwrap(), None);
     }
 }

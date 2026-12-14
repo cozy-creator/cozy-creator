@@ -205,6 +205,51 @@ pub(crate) fn retired_option_reason(package_or_tool: &str, field: &str) -> Optio
     api::calcifer::tool::retired_option_reason(package_or_tool, field)
 }
 
+/// Universal normalized crop/outpaint framing field forwarded across image edit tools.
+const EDIT_FRAME_FIELD: &str = "edit_frame";
+const EDIT_FRAME_MAX_SPAN: f64 = 8.0;
+const EDIT_FRAME_EPS: f64 = 1e-6;
+
+/// Validate a normalized `edit_frame` object (`{ x, y, w, h }`) before forwarding it to runtime.
+fn validate_edit_frame_value(call_name: &str, value: &Value) -> Result<Value, Error> {
+    let invalid = |msg: String| {
+        Error::new(Kind::Validation, "invalid_edit_frame", msg)
+            .remedy("Adjust the crop/outpaint frame so it overlaps the source image, or reset it.")
+    };
+    let Some(obj) = value.as_object() else {
+        return Err(invalid(format!(
+            "{call_name}: `edit_frame` must be an object with numeric `x`, `y`, `w`, and `h` fields."
+        )));
+    };
+    let read_num = |key: &str| -> Result<f64, Error> {
+        let Some(v) = obj.get(key).and_then(Value::as_f64).filter(|n| n.is_finite()) else {
+            return Err(invalid(format!(
+                "{call_name}: `edit_frame.{key}` must be a finite number."
+            )));
+        };
+        Ok(v)
+    };
+    let x = read_num("x")?;
+    let y = read_num("y")?;
+    let w = read_num("w")?;
+    let h = read_num("h")?;
+    if w <= 0.0 || h <= 0.0 || w > EDIT_FRAME_MAX_SPAN || h > EDIT_FRAME_MAX_SPAN {
+        return Err(invalid(format!(
+            "{call_name}: `edit_frame` `w` and `h` must be greater than 0 and at most {EDIT_FRAME_MAX_SPAN:.0}."
+        )));
+    }
+    let ox0 = x.max(0.0);
+    let oy0 = y.max(0.0);
+    let ox1 = (x + w).min(1.0);
+    let oy1 = (y + h).min(1.0);
+    if ox1 - ox0 <= EDIT_FRAME_EPS || oy1 - oy0 <= EDIT_FRAME_EPS {
+        return Err(invalid(format!(
+            "{call_name}: `edit_frame` must overlap the source image."
+        )));
+    }
+    Ok(json!({ "x": x, "y": y, "w": w, "h": h }))
+}
+
 /// `call` bound. Err: nothing sensible can be sent, said free before any machine is involved.
 pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
     let mut binder = Binder::new(call, false);
@@ -215,7 +260,11 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
     if call.pickup.is_some() && !declared.fields.iter().any(|field| matches!(field.ty.plain(), Type::Pickup(_))) {
         binder.warn(format!("{}: {} can't pick up from a take, so it renders the whole thing.", call.name, call.tool));
     }
-    for written in call.fields.keys().filter(|written| !PLATFORM.contains(&written.as_str())) {
+    for written in call
+        .fields
+        .keys()
+        .filter(|written| !PLATFORM.contains(&written.as_str()) && written.as_str() != EDIT_FRAME_FIELD)
+    {
         if let Some(reason) = retired_option_reason(call.package, written) {
             if call.own.is_none() {
                 return Err(Error::new(Kind::Usage, "option_retired", format!("{}: {reason}", call.name))
@@ -624,6 +673,12 @@ impl<'a> Binder<'a> {
             if let Some(value) = self.typed(at, &ptr, &field.ty, value)? {
                 self.bound.payload.insert(at.to_owned(), value);
             }
+        }
+        if !self.bound.payload.contains_key(EDIT_FRAME_FIELD)
+            && let Some(value) = call.fields.get(EDIT_FRAME_FIELD).filter(|v| !v.is_null())
+        {
+            let normalized = validate_edit_frame_value(call.name, value)?;
+            self.bound.payload.insert(EDIT_FRAME_FIELD.to_owned(), normalized);
         }
         Ok(())
     }
@@ -2976,5 +3031,31 @@ mod tests {
         let foreseen_payload = foreseen(&h3_call!(&fields_foreseen));
         assert_eq!(foreseen_payload["first_frame"], json!(""));
         assert_eq!(foreseen_payload["summary"]["text"], json!("Slowly pull back."));
+
+        // 12. `edit_frame` passes through cleanly without unknown-input warnings and rejects invalid frames.
+        let fields_outpaint: Map<String, Value> = serde_json::from_value(json!({
+            "summary": "<edit:opening> Extend the cliffside into a widescreen panorama.",
+            "edit_frame": { "x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0 }
+        }))
+        .unwrap();
+        let bound_outpaint = bind(&h3_call!(&fields_outpaint)).unwrap();
+        assert_eq!(
+            bound_outpaint.payload["edit_frame"],
+            json!({ "x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0 })
+        );
+        assert!(
+            bound_outpaint.warnings.iter().all(|w| !w.contains("edit_frame")),
+            "edit_frame must not emit an unknown-input warning: {:?}",
+            bound_outpaint.warnings
+        );
+
+        let fields_bad_frame: Map<String, Value> = serde_json::from_value(json!({
+            "summary": "<edit:opening> Bad frame.",
+            "edit_frame": { "x": 1.5, "y": 0.0, "w": 1.0, "h": 1.0 }
+        }))
+        .unwrap();
+        let err_bad_frame = bind(&h3_call!(&fields_bad_frame)).unwrap_err();
+        assert_eq!(err_bad_frame.kind, Kind::Validation);
+        assert_eq!(err_bad_frame.code, "invalid_edit_frame");
     }
 }

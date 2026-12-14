@@ -39,6 +39,9 @@ use strassen_media::image::RgbImage;
 #[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
 
+use crate::edit_frame::{
+    EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
+};
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, SharedLlmClientCache,
     resolve_ideogram46_hidden_states_cached, resolve_ideogram46_magic_prompt_caption,
@@ -131,6 +134,8 @@ pub struct Ideogram46RequestExtras {
     pub mask: Option<ImageInputSource>,
     /// `true` strictly when an `<edit:name>` (`role == "edit"`) image reference is present.
     pub has_edit_target: bool,
+    /// Optional normalized crop/outpaint framing rectangle in source image coordinates.
+    pub edit_frame: Option<EditFrame>,
     /// Optional target output area in binary megapixels (`1024²`).
     pub megapixels: Option<f64>,
     /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
@@ -155,6 +160,7 @@ impl Default for Ideogram46RequestExtras {
             references: Vec::new(),
             mask: None,
             has_edit_target: false,
+            edit_frame: None,
             megapixels: None,
             explicit_dimensions: true,
             magic_prompt: false,
@@ -293,11 +299,13 @@ impl Ideogram46RequestExtras {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let edit_frame = EditFrame::parse_field(obj)?;
 
         Ok(Self {
             references,
             mask,
             has_edit_target,
+            edit_frame,
             megapixels,
             explicit_dimensions,
             magic_prompt,
@@ -578,6 +586,55 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send>(
                 .map_err(|e| Error::Media(format!("reference image: {e}")))?,
         );
     }
+    let (effective_width, effective_height) = if !extras.explicit_dimensions
+        && (extras.has_edit_target || extras.edit_frame.is_some())
+        && let Some(edit_img) = ref_images.first()
+    {
+        let (fw, fh) = extras.edit_frame.map_or(
+            (edit_img.width as u32, edit_img.height as u32),
+            |f| f.framed_dimensions(edit_img.width as u32, edit_img.height as u32),
+        );
+        let target_mp = extras.megapixels.unwrap_or_else(|| {
+            (f64::from(fw) * f64::from(fh) / 1_048_576.0).clamp(0.25, 16.0)
+        });
+        resolve_ideogram_4_6_size(fw, fh, target_mp).map_err(Error::Config)?
+    } else {
+        (params.width, params.height)
+    };
+    let mut effective_params = params.clone();
+    effective_params.width = effective_width;
+    effective_params.height = effective_height;
+
+    let mut outpaint_mask: Option<Vec<u8>> = None;
+    if (extras.has_edit_target || extras.edit_frame.is_some())
+        && let Some(ref0) = ref_images.first_mut()
+    {
+        let rw = ref0.width as u32;
+        let rh = ref0.height as u32;
+        let effective_frame =
+            resolve_effective_edit_frame(extras.edit_frame, rw, rh, effective_width, effective_height);
+        if !effective_frame.is_identity()
+            || aspect_ratio_mismatches(rw, rh, effective_width, effective_height)
+        {
+            let prepared = prepare_edit_frame(
+                &ref0.data,
+                rw,
+                rh,
+                &effective_frame,
+                effective_width,
+                effective_height,
+            )
+            .map_err(Error::Config)?;
+            outpaint_mask = prepared.mask_gray;
+            *ref0 = RgbImage::new(
+                prepared.width as usize,
+                prepared.height as usize,
+                prepared.rgb,
+            )
+            .map_err(|e| Error::Media(format!("reference image: {e}")))?;
+        }
+    }
+
     let raw_edit_source = if extras.has_edit_target {
         ref_images
             .first()
@@ -589,30 +646,33 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send>(
     } else {
         None
     };
-    let (effective_width, effective_height) = if !extras.explicit_dimensions
-        && extras.has_edit_target
-        && let Some(edit_img) = ref_images.first()
-    {
-        let target_mp = extras.megapixels.unwrap_or_else(|| {
-            (f64::from(edit_img.width as u32) * f64::from(edit_img.height as u32) / 1_048_576.0)
-                .clamp(0.25, 16.0)
-        });
-        resolve_ideogram_4_6_size(edit_img.width as u32, edit_img.height as u32, target_mp)
-            .map_err(Error::Config)?
-    } else {
-        (params.width, params.height)
-    };
-    let mut effective_params = params.clone();
-    effective_params.width = effective_width;
-    effective_params.height = effective_height;
 
-    let mask_gray: Option<(Vec<u8>, usize, usize)> = match extras.mask.as_ref() {
-        Some(m) => {
+    let mask_gray: Option<(Vec<u8>, usize, usize)> = match (extras.mask.as_ref(), outpaint_mask) {
+        (Some(m), Some(om)) => {
+            let (w, h, rgb) = m.decode_rgb()?;
+            let user_gray: Vec<u8> = rgb.chunks_exact(3).map(|px| px[0]).collect();
+            let ew = effective_width as usize;
+            let eh = effective_height as usize;
+            let mw = (w as usize).max(1);
+            let mh = (h as usize).max(1);
+            let mut merged = om;
+            for y in 0..eh {
+                let sy = (y * mh) / eh;
+                for x in 0..ew {
+                    let sx = (x * mw) / ew;
+                    let idx = y * ew + x;
+                    merged[idx] = merged[idx].max(user_gray[sy * mw + sx]);
+                }
+            }
+            Some((merged, ew, eh))
+        }
+        (Some(m), None) => {
             let (w, h, rgb) = m.decode_rgb()?;
             let gray: Vec<u8> = rgb.chunks_exact(3).map(|px| px[0]).collect();
             Some((gray, w as usize, h as usize))
         }
-        None => None,
+        (None, Some(om)) => Some((om, effective_width as usize, effective_height as usize)),
+        (None, None) => None,
     };
 
     let has_references = !ref_images.is_empty();
@@ -1927,6 +1987,45 @@ mod tests {
         assert_eq!(
             ideogram46_activation_headroom_bytes(2736, 1536),
             3_072 * MIB
+        );
+    }
+
+    #[test]
+    fn ideogram46_parses_and_validates_edit_frame() {
+        let mut inputs = BTreeMap::new();
+        inputs.insert("in0".into(), PathBuf::from("/tmp/portrait.png"));
+
+        let parsed = Ideogram46RequestExtras::from_payload(
+            &serde_json::json!({
+                "prompt": {
+                    "text": "extend scene around <hero>",
+                    "references": [{"key": "hero", "type": "image", "file": "in0", "role": "edit"}]
+                },
+                "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}
+            }),
+            &inputs,
+        )
+        .unwrap();
+        assert!(parsed.has_edit_target);
+        assert_eq!(
+            parsed.edit_frame,
+            Some(EditFrame {
+                x: -0.5,
+                y: 0.0,
+                w: 2.0,
+                h: 1.0,
+            })
+        );
+        let (fw, fh) = parsed.edit_frame.unwrap().framed_dimensions(768, 1024);
+        let (out_w, out_h) = resolve_ideogram_4_6_size(fw, fh, 1.0).unwrap();
+        assert!(out_w > out_h, "2x outpaint of 3:4 must be landscape, got {out_w}x{out_h}");
+
+        assert!(
+            Ideogram46RequestExtras::from_payload(
+                &serde_json::json!({"edit_frame": {"x": 1.5, "y": 0.0, "w": 1.0, "h": 1.0}}),
+                &inputs,
+            )
+            .is_err()
         );
     }
 }

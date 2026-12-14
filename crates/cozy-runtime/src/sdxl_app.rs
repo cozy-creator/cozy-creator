@@ -36,10 +36,11 @@ use sdxl::hidiffusion::{
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::hidiffusion::{HiDiffusionConfig, HiDiffusionStep};
 use sdxl::inpaint::composite_inpaint_rgb_u8;
+#[cfg(any(feature = "cuda", feature = "metal", test))]
+use sdxl::inpaint::{PreparedInpaintMasks, SdxlInpaintConfig, prepare_inpaint_masks};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::inpaint::{
-    PreparedInpaintMasks, SdxlInpaintConfig, blend_inpaint_latents_f32,
-    inpaint_blend_dpmpp_step_f32, inpaint_blend_euler_step_f32, prepare_inpaint_masks,
+    blend_inpaint_latents_f32, inpaint_blend_dpmpp_step_f32, inpaint_blend_euler_step_f32,
 };
 use sdxl::ip_adapter::{looks_like_clip_vision_vit_h, reject_unsupported_ip_adapter_component};
 #[cfg(any(feature = "cuda", feature = "metal", test))]
@@ -84,6 +85,9 @@ use strassen::v1::weights::WeightLoader;
 use strassen::{Error, Result};
 use tensorfs::store::Checkpoint;
 
+use crate::edit_frame::EditFrame;
+#[cfg(any(feature = "cuda", feature = "metal"))]
+use crate::edit_frame::{PreparedEditFrame, prepare_edit_frame, resolve_effective_edit_frame};
 use crate::media_io::{
     ImageFormat, ImageInputSource, encode_rgb_with_format, maybe_preserve_edit_rgb8,
     parse_reference_role_field, record_edit_reference_index,
@@ -395,6 +399,8 @@ pub struct SdxlRequestExtras {
     /// non-`upscale` run. Routes into `init_image` when no explicit `init_image` was supplied and
     /// applies shared smart pixel preservation when no explicit inpaint mask was supplied.
     pub has_edit_target: bool,
+    /// Optional normalized crop/outpaint framing rectangle in source image coordinates.
+    pub edit_frame: Option<EditFrame>,
     pub strength: f64,
     pub reference_images: Vec<ImageInputSource>,
     pub reference_keys: Vec<String>,
@@ -425,6 +431,7 @@ impl Default for SdxlRequestExtras {
             scheduler: SdxlSchedulerKind::Dpmpp2mKarras,
             init_image: None,
             has_edit_target: false,
+            edit_frame: None,
             strength: SDXL_DEFAULT_STRENGTH,
             reference_images: Vec::new(),
             reference_keys: Vec::new(),
@@ -528,8 +535,15 @@ pub fn resolve_sdxl_input_dimensions(
     if !extras.explicit_dimensions
         && let Some((sw, sh)) = src_dims
     {
+        let (fw, fh) = if extras.upscale {
+            (sw, sh)
+        } else {
+            extras
+                .edit_frame
+                .map_or((sw, sh), |f| f.framed_dimensions(sw, sh))
+        };
         let default_mp = if extras.upscale { 8.0 } else { 4.0 };
-        return resolve_sdxl_size(sw, sh, extras.megapixels.unwrap_or(default_mp));
+        return resolve_sdxl_size(fw, fh, extras.megapixels.unwrap_or(default_mp));
     }
     Ok((params_w, params_h))
 }
@@ -801,11 +815,13 @@ impl SdxlRequestExtras {
             Some(s) => ImageFormat::parse(s)?,
             None => ImageFormat::Webp,
         };
+        let edit_frame = EditFrame::parse_field(obj)?;
 
         Ok(Self {
             scheduler,
             init_image,
             has_edit_target,
+            edit_frame,
             strength,
             reference_images,
             reference_keys,
@@ -1374,6 +1390,37 @@ pub fn prepare_sdxl_img2img_latent(
     let start_step = sched.img2img_start_step(strength);
     let noisy = sched.add_noise(&clean_f32, noise_f32, start_step);
     Ok((noisy, start_step))
+}
+
+/// Convert an `edit_frame` grayscale outpaint mask (`0` = keep original overlap, `255` = generate
+/// outpaint margin, already feathered along internal seams) into SDXL [`PreparedInpaintMasks`].
+#[cfg(any(feature = "cuda", feature = "metal", test))]
+pub(crate) fn build_sdxl_outpaint_inpaint_masks(
+    mask_gray: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<PreparedInpaintMasks> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| Error::Config("SDXL outpaint mask dimensions overflow".into()))?;
+    if mask_gray.len() != expected {
+        return Err(Error::Config(format!(
+            "SDXL outpaint mask length {} != {width}x{height} ({expected})",
+            mask_gray.len()
+        )));
+    }
+    let raw_redraw: Vec<f32> = mask_gray.iter().map(|&v| f32::from(v) / 255.0).collect();
+    prepare_inpaint_masks(
+        &raw_redraw,
+        width as usize,
+        height as usize,
+        &SdxlInpaintConfig {
+            grow_px: 0,
+            mask_blur: 0.0,
+            ..SdxlInpaintConfig::default()
+        },
+    )
+    .map_err(|e| Error::Config(format!("SDXL outpaint mask prep failed: {e}")))
 }
 
 /// Convert a prompt-extracted [`ImageInputSource`] (`<edit:name>`) into SDXL's [`MediaSource`].
@@ -2343,22 +2390,9 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
         Some(src) => Some(decode_sdxl_media_rgb(src)?),
         None => None,
     };
-    let raw_edit_source: Option<qwen_image_2::SourceImage> = if extras.has_edit_target
-        && !extras.upscale
-    {
-        decoded_init_image
-            .as_ref()
-            .map(|(w, h, rgb)| {
-                qwen_image_2::SourceImage::from_rgb8(*w as usize, *h as usize, rgb.clone())
-            })
-            .transpose()
-            .map_err(|e| Error::Config(e.to_string()))?
-    } else {
-        None
-    };
     if !extras.explicit_dimensions {
-        let first_dims: Option<(u32, u32)> = if let Some((sw, sh, _)) = decoded_init_image {
-            Some((sw, sh))
+        let first_dims: Option<(u32, u32)> = if let Some((sw, sh, _)) = decoded_init_image.as_ref() {
+            Some((*sw, *sh))
         } else if let Some(ctrl) = extras.controls.iter().find(|c| c.strength > 0.0) {
             let (cw, ch, _) = ctrl.image.decode_rgb()?;
             Some((cw, ch))
@@ -2377,6 +2411,46 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
             effective_params.height = eff_h;
         }
     }
+    let prepared_init: Option<PreparedEditFrame> = match decoded_init_image.as_ref() {
+        Some((iw, ih, irgb)) => {
+            let effective_frame = resolve_effective_edit_frame(
+                extras.edit_frame,
+                *iw,
+                *ih,
+                effective_params.width,
+                effective_params.height,
+            );
+            Some(
+                prepare_edit_frame(
+                    irgb,
+                    *iw,
+                    *ih,
+                    &effective_frame,
+                    effective_params.width,
+                    effective_params.height,
+                )
+                .map_err(Error::Config)?,
+            )
+        }
+        None => None,
+    };
+    let raw_edit_source: Option<qwen_image_2::SourceImage> = if extras.has_edit_target
+        && !extras.upscale
+    {
+        prepared_init
+            .as_ref()
+            .map(|p| {
+                qwen_image_2::SourceImage::from_rgb8(
+                    p.width as usize,
+                    p.height as usize,
+                    p.rgb.clone(),
+                )
+            })
+            .transpose()
+            .map_err(|e| Error::Config(e.to_string()))?
+    } else {
+        None
+    };
     let (effective_prompt, base_negative_prompt) = resolve_sdxl_effective_prompts(
         &effective_params.prompt,
         &effective_params.negative_prompt,
@@ -2670,8 +2744,8 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
             };
 
             let img2img_clean_latent: Option<Vec<f32>> =
-                if let Some((iw, ih, ref irgb)) = decoded_init_image {
-                    Some(encode_clean_rgb(irgb, iw, ih)?)
+                if let Some(pinit) = prepared_init.as_ref() {
+                    Some(encode_clean_rgb(&pinit.rgb, pinit.width, pinit.height)?)
                 } else {
                     None
                 };
@@ -2689,6 +2763,17 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                     orig_rgb_u8: orig_rgb,
                     masks,
                     clean_latent_f32,
+                })
+            } else if let Some(pinit) = prepared_init.as_ref()
+                && let Some(mask_gray) = pinit.mask_gray.as_deref()
+                && let Some(clean_latent_f32) = img2img_clean_latent.as_ref()
+            {
+                let masks =
+                    build_sdxl_outpaint_inpaint_masks(mask_gray, pinit.width, pinit.height)?;
+                Some(PreparedSdxlInpaint {
+                    orig_rgb_u8: pinit.rgb.clone(),
+                    masks,
+                    clean_latent_f32: clean_latent_f32.clone(),
                 })
             } else {
                 None
@@ -2999,8 +3084,8 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                 validate_and_log_encoded_latent(&clean_f32, params.width, params.height)?;
                 Ok(clean_f32)
             };
-            let img2img_lat = if let Some((iw, ih, ref irgb)) = decoded_init_image {
-                Some(encode_one(irgb, iw, ih)?)
+            let img2img_lat = if let Some(pinit) = prepared_init.as_ref() {
+                Some(encode_one(&pinit.rgb, pinit.width, pinit.height)?)
             } else {
                 None
             };
@@ -3016,6 +3101,17 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                     orig_rgb_u8: orig_rgb,
                     masks,
                     clean_latent_f32: clean_lat,
+                })
+            } else if let Some(pinit) = prepared_init.as_ref()
+                && let Some(mask_gray) = pinit.mask_gray.as_deref()
+                && let Some(clean_lat) = img2img_lat.as_ref()
+            {
+                let masks =
+                    build_sdxl_outpaint_inpaint_masks(mask_gray, pinit.width, pinit.height)?;
+                Some(PreparedSdxlInpaint {
+                    orig_rgb_u8: pinit.rgb.clone(),
+                    masks,
+                    clean_latent_f32: clean_lat.clone(),
                 })
             } else {
                 None
@@ -4150,6 +4246,56 @@ mod tests {
             matches!(extras_both.init_image, Some(MediaSource::Path(ref p)) if p == std::path::Path::new("/tmp/explicit.png")),
             "expected explicit `image` preserved in init_image, got {:?}",
             extras_both.init_image
+        );
+    }
+
+    #[test]
+    fn sdxl_edit_frame_parses_drives_dimensions_and_builds_outpaint_masks() {
+        let payload = serde_json::json!({
+            "prompt": {
+                "text": "extend <scene> into widescreen",
+                "references": [
+                    { "key": "scene", "type": "image", "file": "/tmp/scene.png", "role": "edit" }
+                ]
+            },
+            "edit_frame": { "x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0 }
+        });
+        let extras = SdxlRequestExtras::from_payload(&payload, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            extras.edit_frame,
+            Some(EditFrame {
+                x: -0.5,
+                y: 0.0,
+                w: 2.0,
+                h: 1.0,
+            })
+        );
+        let (w, h) = resolve_sdxl_input_dimensions(1024, 1024, &extras, Some((768, 1024))).unwrap();
+        assert!(w > h, "2x horizontal outpaint of 3:4 must stay landscape, got {w}x{h}");
+        assert_eq!(w % SDXL_LATENT_SCALE, 0);
+        assert_eq!(h % SDXL_LATENT_SCALE, 0);
+
+        // Verify outpaint mask conversion preserves 0=keep, 1=outpaint polarity and H/8 x W/8 grid.
+        let mut mask_gray = vec![255u8; 64 * 32];
+        for y in 0..32 {
+            for x in 16..48 {
+                mask_gray[y * 64 + x] = 0;
+            }
+        }
+        let masks = build_sdxl_outpaint_inpaint_masks(&mask_gray, 64, 32).unwrap();
+        assert_eq!(masks.lat_width, 8);
+        assert_eq!(masks.lat_height, 4);
+        assert_eq!(masks.pixel_mask[16 * 64 + 4], 1.0);
+        assert_eq!(masks.pixel_mask[16 * 64 + 32], 0.0);
+        assert_eq!(masks.latent_mask[2 * 8], 1.0);
+        assert_eq!(masks.latent_mask[2 * 8 + 4], 0.0);
+
+        assert!(
+            SdxlRequestExtras::from_payload(
+                &serde_json::json!({"edit_frame": {"x": 2.0, "y": 0.0, "w": 1.0, "h": 1.0}}),
+                &BTreeMap::new(),
+            )
+            .is_err()
         );
     }
 }

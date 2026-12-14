@@ -24,6 +24,11 @@ use strassen::{Error, Result};
 use serde_json::Value;
 use tensorfs::store::Checkpoint;
 
+use crate::edit_frame::EditFrame;
+#[cfg(any(feature = "cuda", feature = "metal"))]
+use crate::edit_frame::{
+    aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
+};
 use crate::llm_client::{
     SharedLlmClientCache, ExtractedHiddenStates, Flux2EncoderProfile, LlmClientConfig,
     resolve_flux2_text_embeds_cached,
@@ -32,7 +37,7 @@ use crate::media_io::{
     ImageFormat, ImageInputSource, parse_reference_role_field, record_edit_reference_index,
 };
 #[cfg(any(feature = "cuda", feature = "metal"))]
-use crate::media_io::{encode_rgb_with_format, maybe_preserve_edit_rgb8};
+use crate::media_io::{encode_rgb_with_format, maybe_preserve_edit_rgb8_masked};
 use crate::sdxl_app::upload_nchw_for_vae;
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
 
@@ -121,6 +126,8 @@ pub struct Flux2RequestExtras {
     /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
     pub explicit_dimensions: bool,
     pub output_format: ImageFormat,
+    /// Optional normalized crop/outpaint framing rectangle in source image coordinates.
+    pub edit_frame: Option<EditFrame>,
 }
 
 impl Default for Flux2RequestExtras {
@@ -135,14 +142,16 @@ impl Default for Flux2RequestExtras {
             megapixels: None,
             explicit_dimensions: true,
             output_format: ImageFormat::Webp,
+            edit_frame: None,
         }
     }
 }
 
 /// Preserve the input image's aspect ratio when `width`, `height`, and `aspect_ratio` were omitted:
 /// - On `flux-2/upscale`, fits `megapixels` (default `4.0` MP).
-/// - On `<edit:name>` edits (`has_edit_target == true`), fits `megapixels` (defaulting to the edit
-///   target's native binary megapixels clamped to `0.25..=4.0` MP).
+/// - On `<edit:name>` edits (`has_edit_target == true`) or explicit `edit_frame`, fits the framed
+///   aspect ratio at `megapixels` (defaulting to the framed target's binary megapixels clamped to
+///   `0.25..=4.0` MP).
 pub fn resolve_flux2_upscale_dimensions(
     params_w: u32,
     params_h: u32,
@@ -157,12 +166,15 @@ pub fn resolve_flux2_upscale_dimensions(
                 .map_err(|e| e.to_string())?;
             return Ok((w, h));
         }
-        if extras.has_edit_target {
+        if extras.has_edit_target || extras.edit_frame.is_some() {
+            let (fw, fh) = extras
+                .edit_frame
+                .map_or((sw, sh), |f| f.framed_dimensions(sw, sh));
             let target_mp = extras.megapixels.unwrap_or_else(|| {
-                (f64::from(sw) * f64::from(sh) / (1024.0 * 1024.0)).clamp(0.25, 4.0)
+                (f64::from(fw) * f64::from(fh) / (1024.0 * 1024.0)).clamp(0.25, 4.0)
             });
             let (w, h, _warns) =
-                flux_2::fit_canvas_size(sw, sh, target_mp).map_err(|e| e.to_string())?;
+                flux_2::fit_canvas_size(fw, fh, target_mp).map_err(|e| e.to_string())?;
             return Ok((w, h));
         }
     }
@@ -351,6 +363,7 @@ impl Flux2RequestExtras {
             None => ImageFormat::Webp,
         };
         let hidden_states_path = parse_flux2_precomputed_path(payload);
+        let edit_frame = EditFrame::parse_field(obj)?;
         Ok(Self {
             references,
             reference_keys,
@@ -361,6 +374,7 @@ impl Flux2RequestExtras {
             megapixels,
             explicit_dimensions,
             output_format,
+            edit_frame,
         })
     }
 
@@ -670,17 +684,6 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     for src in &extras.references {
         decoded_refs.push(src.decode_rgb()?);
     }
-    let raw_edit_source = if extras.has_edit_target && !extras.upscale {
-        decoded_refs
-            .first()
-            .map(|(w, h, rgb)| {
-                qwen_image_2::SourceImage::from_rgb8(*w as usize, *h as usize, rgb.clone())
-            })
-            .transpose()
-            .map_err(|e| Error::Config(e.to_string()))?
-    } else {
-        None
-    };
     let mut effective_params = params.clone();
     let (eff_w, eff_h) = resolve_flux2_upscale_dimensions(
         params.width,
@@ -692,6 +695,37 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     effective_params.width = eff_w;
     effective_params.height = eff_h;
     let params = &effective_params;
+
+    let mut outpaint_mask: Option<Vec<u8>> = None;
+    if !extras.upscale
+        && (extras.has_edit_target || extras.edit_frame.is_some())
+        && let Some((w0, h0, rgb0)) = decoded_refs.first_mut()
+    {
+        let effective_frame =
+            resolve_effective_edit_frame(extras.edit_frame, *w0, *h0, params.width, params.height);
+        if !effective_frame.is_identity()
+            || aspect_ratio_mismatches(*w0, *h0, params.width, params.height)
+        {
+            let prepared =
+                prepare_edit_frame(rgb0, *w0, *h0, &effective_frame, params.width, params.height)
+                    .map_err(Error::Config)?;
+            outpaint_mask = prepared.mask_gray;
+            *w0 = prepared.width;
+            *h0 = prepared.height;
+            *rgb0 = prepared.rgb;
+        }
+    }
+    let raw_edit_source = if extras.has_edit_target && !extras.upscale {
+        decoded_refs
+            .first()
+            .map(|(w, h, rgb)| {
+                qwen_image_2::SourceImage::from_rgb8(*w as usize, *h as usize, rgb.clone())
+            })
+            .transpose()
+            .map_err(|e| Error::Config(e.to_string()))?
+    } else {
+        None
+    };
 
     let mut peak_vram_bytes = 0u64;
     let num_images = params.num_images.max(1);
@@ -775,7 +809,23 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             let canvas_rgb = if *rw == params.width && *rh == params.height {
                 ref0_rgb.clone()
             } else {
-                crate::minimax_h3_app::resize_rgb8(ref0_rgb, *rw, *rh, params.width, params.height)
+                let effective_frame = resolve_effective_edit_frame(
+                    extras.edit_frame,
+                    *rw,
+                    *rh,
+                    params.width,
+                    params.height,
+                );
+                prepare_edit_frame(
+                    ref0_rgb,
+                    *rw,
+                    *rh,
+                    &effective_frame,
+                    params.width,
+                    params.height,
+                )
+                .map_err(Error::Config)?
+                .rgb
             };
             enc_ctx.begin_step();
             let (toks, _, _) = flux2_vae
@@ -914,8 +964,9 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
                 .map_err(|e| Error::Config(format!("FLUX.2 VAE decode: {e}")))?;
             *peak = (*peak).max(vrep.peak_vram_bytes);
 
-            let rgb = maybe_preserve_edit_rgb8(
+            let rgb = maybe_preserve_edit_rgb8_masked(
                 raw_edit_source.as_ref(),
+                outpaint_mask.as_deref(),
                 rgb,
                 params.width,
                 params.height,
@@ -1684,6 +1735,40 @@ mod tests {
         assert_eq!(
             resolve_flux2_upscale_dimensions(2048, 2048, &up_explicit, Some((1280, 720))).unwrap(),
             (2048, 2048)
+        );
+
+        // 5. `edit_frame` parses cleanly, validates bounds, and derives framed output aspect ratio.
+        let framed = Flux2RequestExtras::from_payload(
+            &json!({
+                "prompt": {
+                    "text": "extend <hero> left and right",
+                    "references": [{"key": "hero", "type": "image", "file": "in0", "role": "edit"}]
+                },
+                "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}
+            }),
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(
+            framed.edit_frame,
+            Some(EditFrame {
+                x: -0.5,
+                y: 0.0,
+                w: 2.0,
+                h: 1.0,
+            })
+        );
+        let (fw, fh) =
+            resolve_flux2_upscale_dimensions(1024, 1024, &framed, Some((768, 1024))).unwrap();
+        assert!(fw > fh, "2x horizontal outpaint of 3:4 must be landscape, got {fw}x{fh}");
+        assert_eq!(fw % flux_2::FLUX2_PATCH_PX, 0);
+        assert_eq!(fh % flux_2::FLUX2_PATCH_PX, 0);
+        assert!(
+            Flux2RequestExtras::from_payload(
+                &json!({"edit_frame": {"x": 0.0, "y": 0.0, "w": 0.0, "h": 1.0}}),
+                &inputs,
+            )
+            .is_err()
         );
     }
 
