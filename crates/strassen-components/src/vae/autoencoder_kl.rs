@@ -394,7 +394,8 @@ pub struct VaeExpectedTensor {
     pub optional: bool,
 }
 
-/// Spatial tiling configuration for [`VaeDecoder::decode_tiled`].
+/// Spatial tiling configuration for [`VaeDecoder::decode_tiled`] and
+/// [`VaeEncoder::encode_tiled_to_host_f32`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaeTileConfig {
     /// Tile width/height in latent pixels (default: `64` latents = `512` px at 8× scale).
@@ -965,6 +966,43 @@ impl VaeEncoder {
             .map(|t| t.with_layout(Layout::Nchw))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn encode_nchw_inner(
+        config: &VaeConfig,
+        enc: &VaeEncoderInner,
+        ctx: &StepCtx,
+        rgb_nchw: &Tensor,
+        n: usize,
+        out_h: usize,
+        out_w: usize,
+        apply_scaling_factor: bool,
+    ) -> strassen::Result<Tensor> {
+        let z = config.latent_channels as usize;
+        let two_z = 2 * z;
+        let hw = out_h * out_w;
+
+        ctx.scoped_out([n, z, out_h, out_w], rgb_nchw.dtype(), |s, out| {
+            let moments = Self::forward_moments_inner(enc, s, rgb_nchw)?;
+            if n == 1 {
+                let mean = moments.narrow(1, 0, z)?.with_layout(Layout::Nchw);
+                nn::copy_into(s, &mean, out)?;
+            } else {
+                let mean = moments
+                    .view([n, two_z * hw])?
+                    .narrow(1, 0, z * hw)?
+                    .contiguous(s)?
+                    .view([n, z, out_h, out_w])?
+                    .with_layout(Layout::Nchw);
+                nn::copy_into(s, &mean, out)?;
+            }
+            if apply_scaling_factor && (config.scaling_factor - 1.0).abs() > 1e-9 {
+                nn::scale_in_place(s, out, config.scaling_factor as f32)?;
+            }
+            Ok(())
+        })
+        .map(|t| t.with_layout(Layout::Nchw))
+    }
+
     /// Encode `[N, 3, H, W]` NCHW pixels in `[-1, 1]` into the posterior **mode**
     /// (`mean = moments[:, :z_channels]`, shape `[N, z_channels, H/scale, W/scale]`).
     ///
@@ -979,34 +1017,203 @@ impl VaeEncoder {
         apply_scaling_factor: bool,
     ) -> strassen::Result<Tensor> {
         let (n, out_h, out_w) = self.validate_input_rgb(rgb_nchw)?;
-        let z = self.config.latent_channels as usize;
-        let two_z = 2 * z;
-        let hw = out_h * out_w;
-
-        self.inner
-            .with_pinned(ctx, |enc| {
-                ctx.scoped_out([n, z, out_h, out_w], rgb_nchw.dtype(), |s, out| {
-                    let moments = Self::forward_moments_inner(enc, s, rgb_nchw)?;
-                    if n == 1 {
-                        let mean = moments.narrow(1, 0, z)?.with_layout(Layout::Nchw);
-                        nn::copy_into(s, &mean, out)?;
-                    } else {
-                        let mean = moments
-                            .view([n, two_z * hw])?
-                            .narrow(1, 0, z * hw)?
-                            .contiguous(s)?
-                            .view([n, z, out_h, out_w])?
-                            .with_layout(Layout::Nchw);
-                        nn::copy_into(s, &mean, out)?;
-                    }
-                    if apply_scaling_factor && (self.config.scaling_factor - 1.0).abs() > 1e-9 {
-                        nn::scale_in_place(s, out, self.config.scaling_factor as f32)?;
-                    }
-                    Ok(())
-                })
-            })
-            .map(|t| t.with_layout(Layout::Nchw))
+        self.inner.with_pinned(ctx, |enc| {
+            Self::encode_nchw_inner(
+                &self.config,
+                enc,
+                ctx,
+                rgb_nchw,
+                n,
+                out_h,
+                out_w,
+                apply_scaling_factor,
+            )
+        })
     }
+
+    /// Direct host-output spatial overlap-tiled VAE encode returning verified
+    /// `[N, z_channels, H/scale, W/scale]` F32 posterior mode latents directly on host with
+    /// C1-smooth raised-cosine overlap blending in latent space.
+    ///
+    /// Takes the untiled fast path whenever
+    /// `H/scale <= tile.tile_latent_size && W/scale <= tile.tile_latent_size`.
+    pub fn encode_tiled_to_host_f32(
+        &self,
+        ctx: &StepCtx,
+        rgb_nchw: &Tensor,
+        apply_scaling_factor: bool,
+        tile: VaeTileConfig,
+    ) -> strassen::Result<Vec<f32>> {
+        if tile.tile_latent_size == 0 || tile.overlap_latents >= tile.tile_latent_size {
+            return Err(strassen::Error::Config(format!(
+                "invalid VaeTileConfig: tile_latent_size={}, overlap_latents={}",
+                tile.tile_latent_size, tile.overlap_latents
+            )));
+        }
+        let (n, h_lat, w_lat) = self.validate_input_rgb(rgb_nchw)?;
+
+        // Fast path: image fits inside a single tile — stays 100% on GPU until a single final D2H!
+        if h_lat <= tile.tile_latent_size && w_lat <= tile.tile_latent_size {
+            let host_f32 = ctx.scope(|s| {
+                let encoded = self.encode_nchw(s, rgb_nchw, apply_scaling_factor)?;
+                s.to_host_f32(&encoded)
+            })?;
+            check_finite_latents(&host_f32)?;
+            return Ok(host_f32);
+        }
+
+        let dtype = rgb_nchw.dtype();
+        let in_c = self.config.in_channels as usize;
+        let z_c = self.config.latent_channels as usize;
+        let scale = self.config.spatial_scale_factor() as usize;
+        let in_h = h_lat * scale;
+        let in_w = w_lat * scale;
+
+        let rgb_host = ctx.to_host_f32(rgb_nchw)?;
+        let y_ranges = compute_tile_ranges(h_lat, tile.tile_latent_size, tile.overlap_latents);
+        let x_ranges = compute_tile_ranges(w_lat, tile.tile_latent_size, tile.overlap_latents);
+
+        let mut acc = vec![0.0_f64; n * z_c * h_lat * w_lat];
+        let mut wsum = vec![0.0_f64; h_lat * w_lat];
+
+        self.inner.with_pinned(ctx, |enc| {
+            for (yi, &(y0, y1)) in y_ranges.iter().enumerate() {
+                let th = y1 - y0;
+                let py0 = y0 * scale;
+                let tile_ph = th * scale;
+                let top_ov = if yi > 0 {
+                    y_ranges[yi - 1].1.saturating_sub(y0)
+                } else {
+                    0
+                };
+                let bot_ov = if yi + 1 < y_ranges.len() {
+                    y1.saturating_sub(y_ranges[yi + 1].0)
+                } else {
+                    0
+                };
+                let wy_vec = crate::hires::raised_cosine_tile_weight_1d(th, top_ov, bot_ov);
+
+                for (xi, &(x0, x1)) in x_ranges.iter().enumerate() {
+                    let tw = x1 - x0;
+                    let px0 = x0 * scale;
+                    let tile_pw = tw * scale;
+                    let left_ov = if xi > 0 {
+                        x_ranges[xi - 1].1.saturating_sub(x0)
+                    } else {
+                        0
+                    };
+                    let right_ov = if xi + 1 < x_ranges.len() {
+                        x1.saturating_sub(x_ranges[xi + 1].0)
+                    } else {
+                        0
+                    };
+                    let wx_vec = crate::hires::raised_cosine_tile_weight_1d(tw, left_ov, right_ov);
+
+                    debug_assert!(py0 + tile_ph <= in_h);
+                    debug_assert!(px0 + tile_pw <= in_w);
+                    let mut tile_rgb_host = vec![0.0_f32; n * in_c * tile_ph * tile_pw];
+                    for bi in 0..n {
+                        for ci in 0..in_c {
+                            let src_plane = (bi * in_c + ci) * in_h;
+                            let dst_plane = (bi * in_c + ci) * tile_ph;
+                            for py in 0..tile_ph {
+                                let src_row = (src_plane + (py0 + py)) * in_w + px0;
+                                let dst_row = (dst_plane + py) * tile_pw;
+                                tile_rgb_host[dst_row..dst_row + tile_pw]
+                                    .copy_from_slice(&rgb_host[src_row..src_row + tile_pw]);
+                            }
+                        }
+                    }
+
+                    let tile_lat_host = ctx.scope(|s| {
+                        let tile_rgb = match dtype {
+                            DType::Bf16 => s.from_host_f32_as_bf16(
+                                &tile_rgb_host,
+                                [n, in_c, tile_ph, tile_pw],
+                            )?,
+                            DType::F32 => {
+                                s.from_host_f32(&tile_rgb_host, [n, in_c, tile_ph, tile_pw])?
+                            }
+                            other => {
+                                return Err(strassen::Error::Unsupported(format!(
+                                    "VaeEncoder::encode_tiled_to_host_f32 requires BF16 or F32 pixels, got {other}"
+                                )));
+                            }
+                        }
+                        .with_layout(Layout::Nchw);
+                        let tile_lat = Self::encode_nchw_inner(
+                            &self.config,
+                            enc,
+                            s,
+                            &tile_rgb,
+                            n,
+                            th,
+                            tw,
+                            apply_scaling_factor,
+                        )?;
+                        s.to_host_f32(&tile_lat)
+                    })?;
+
+                    check_finite_latents(&tile_lat_host)?;
+
+                    for ty in 0..th {
+                        let gy = y0 + ty;
+                        let wy = f64::from(wy_vec[ty]);
+                        for tx in 0..tw {
+                            let gx = x0 + tx;
+                            let wx = f64::from(wx_vec[tx]);
+                            let wt = wy * wx;
+                            wsum[gy * w_lat + gx] += wt;
+                            for bi in 0..n {
+                                for ci in 0..z_c {
+                                    let src_idx = ((bi * z_c + ci) * th + ty) * tw + tx;
+                                    let dst_idx = ((bi * z_c + ci) * h_lat + gy) * w_lat + gx;
+                                    acc[dst_idx] += f64::from(tile_lat_host[src_idx]) * wt;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+
+        let mut out_f32 = vec![0.0_f32; n * z_c * h_lat * w_lat];
+        for bi in 0..n {
+            for ci in 0..z_c {
+                for gy in 0..h_lat {
+                    for gx in 0..w_lat {
+                        let idx = ((bi * z_c + ci) * h_lat + gy) * w_lat + gx;
+                        let denom = wsum[gy * w_lat + gx];
+                        out_f32[idx] = (acc[idx] / denom) as f32;
+                    }
+                }
+            }
+        }
+
+        check_finite_latents(&out_f32)?;
+        Ok(out_f32)
+    }
+}
+
+fn check_finite_latents(values: &[f32]) -> strassen::Result<()> {
+    let mut non_finite_count = 0usize;
+    let mut first_bad: Option<(usize, f32)> = None;
+    for (idx, &v) in values.iter().enumerate() {
+        if !v.is_finite() {
+            if first_bad.is_none() {
+                first_bad = Some((idx, v));
+            }
+            non_finite_count += 1;
+        }
+    }
+    if let Some((first_idx, first_val)) = first_bad {
+        return Err(strassen::Error::Kernel(format!(
+            "VAE encoder output integrity failure: encoded latent contains {non_finite_count}/{} non-finite values (first at index {first_idx}: {first_val})",
+            values.len()
+        )));
+    }
+    Ok(())
 }
 
 /// Topology manifest for the shared 108-tensor `AutoencoderKL` / `AutoencoderKLFlux2` encoder.
@@ -2027,15 +2234,13 @@ impl Flux2Vae {
         self.decoder.is_some()
     }
 
-    /// Encode one interleaved RGB8 image (`[height, width, 3]`) through `AutoencoderKLFlux2`
-    /// posterior mode + 2×2 patchify + BatchNorm normalization into packed BF16 tokens
-    /// (`[rows * cols, z_channels * 4]`). Returns `(tokens_bf16, rows, cols)`.
-    pub fn encode_rgb8_to_tokens(
+    fn encode_rgb8_to_tokens_inner(
         &self,
         ctx: &StepCtx,
         rgb8: &[u8],
         width: u32,
         height: u32,
+        tile: Option<VaeTileConfig>,
     ) -> Result<(Vec<u8>, u32, u32)> {
         let encoder = self.encoder.as_ref().ok_or_else(|| {
             Error::Unsupported("Flux2Vae was loaded without an encoder".into())
@@ -2071,8 +2276,12 @@ impl Flux2Vae {
             let rgb_t = s
                 .from_host_f32_as_bf16(&chw, [1, 3, height as usize, width as usize])?
                 .with_layout(Layout::Nchw);
-            let lat_t = encoder.encode_nchw(s, &rgb_t, false)?;
-            s.to_host_f32(&lat_t)
+            if let Some(tile_cfg) = tile {
+                encoder.encode_tiled_to_host_f32(s, &rgb_t, false, tile_cfg)
+            } else {
+                let lat_t = encoder.encode_nchw(s, &rgb_t, false)?;
+                s.to_host_f32(&lat_t)
+            }
         })?;
 
         let rows = height / patch_px;
@@ -2091,6 +2300,33 @@ impl Flux2Vae {
             tokens_bf16.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
         }
         Ok((tokens_bf16, rows, cols))
+    }
+
+    /// Encode one interleaved RGB8 image (`[height, width, 3]`) through `AutoencoderKLFlux2`
+    /// posterior mode + 2×2 patchify + BatchNorm normalization into packed BF16 tokens
+    /// (`[rows * cols, z_channels * 4]`). Returns `(tokens_bf16, rows, cols)`.
+    pub fn encode_rgb8_to_tokens(
+        &self,
+        ctx: &StepCtx,
+        rgb8: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(Vec<u8>, u32, u32)> {
+        self.encode_rgb8_to_tokens_inner(ctx, rgb8, width, height, None)
+    }
+
+    /// Spatial overlap-tiled variant of [`Self::encode_rgb8_to_tokens`] using
+    /// [`VaeEncoder::encode_tiled_to_host_f32`] so 2–4 MP images encode within bounded GPU scratch
+    /// memory (automatically taking the untiled fast path when the image fits inside one tile).
+    pub fn encode_rgb8_to_tokens_tiled(
+        &self,
+        ctx: &StepCtx,
+        rgb8: &[u8],
+        width: u32,
+        height: u32,
+        tile: VaeTileConfig,
+    ) -> Result<(Vec<u8>, u32, u32)> {
+        self.encode_rgb8_to_tokens_inner(ctx, rgb8, width, height, Some(tile))
     }
 
     /// Encode up to 10 RGB8 reference images into one concatenated BF16 token sequence with 4D
@@ -3228,6 +3464,184 @@ mod tests {
             let cfg = VaeTileConfig::for_vram(b);
             assert_eq!(cfg.tile_latent_size, 256, "budget={b}");
             assert_eq!(cfg.overlap_latents, 32, "budget={b}");
+        }
+    }
+
+    #[test]
+    fn encode_tiled_parity_constant_invariance_and_flux2_tiled_tokens() {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 512 * 1024).unwrap();
+        ctx.begin_step();
+
+        let mini_vae = VaeConfig {
+            block_out_channels: vec![4, 8],
+            layers_per_block: 1,
+            norm_num_groups: 2,
+            ..VaeConfig::sdxl()
+        };
+        let enc = VaeEncoder::load(
+            mini_vae,
+            &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 47),
+        )
+        .unwrap();
+
+        // 1. Single-tile fast path matches untiled encode_nchw bit-exact.
+        let rgb_small = ctx
+            .from_host_f32_as_bf16(&vec![0.25_f32; 3 * 8 * 8], [1, 3, 8, 8])
+            .unwrap()
+            .with_layout(Layout::Nchw);
+        let untiled_small = ctx
+            .to_host_f32(&enc.encode_nchw(&ctx, &rgb_small, true).unwrap())
+            .unwrap();
+        let tiled_small = enc
+            .encode_tiled_to_host_f32(&ctx, &rgb_small, true, VaeTileConfig::new(4, 2).unwrap())
+            .unwrap();
+        assert_eq!(tiled_small.len(), 4 * 4 * 4);
+        assert_eq!(tiled_small, untiled_small);
+
+        // 2. Multi-tile (3x3 overlapping tiles over 8x8 latents = 16x16 px): exact length, finite,
+        //    and deterministic across repeated calls.
+        let rgb_16 = ctx
+            .from_host_f32_as_bf16(&vec![0.25_f32; 3 * 16 * 16], [1, 3, 16, 16])
+            .unwrap()
+            .with_layout(Layout::Nchw);
+        let tile_cfg = VaeTileConfig::new(4, 2).unwrap();
+        let tiled_16 = enc
+            .encode_tiled_to_host_f32(&ctx, &rgb_16, true, tile_cfg)
+            .unwrap();
+        let tiled_16_repeat = enc
+            .encode_tiled_to_host_f32(&ctx, &rgb_16, true, tile_cfg)
+            .unwrap();
+        assert_eq!(tiled_16.len(), 4 * 8 * 8);
+        assert!(tiled_16.iter().all(|v| v.is_finite()));
+        assert_eq!(tiled_16, tiled_16_repeat);
+
+        // 3. Constant-field invariance through live VaeEncoder::encode_tiled_to_host_f32:
+        //    zero encoder.conv_out.weight + exact bias=[0.25, -0.5, 0.75, -0.125, ...] matches
+        //    untiled encode_nchw within < 1e-6 everywhere across multi-tile overlaps (both 8x8
+        //    and non-divisible 7x9 latent canvases).
+        let mini_const_vae = VaeConfig {
+            block_out_channels: vec![4, 8],
+            layers_per_block: 1,
+            norm_num_groups: 2,
+            has_quant_conv: false,
+            ..VaeConfig::sdxl()
+        };
+        let mut const_weights = BTreeMap::new();
+        const_weights.insert(
+            "encoder.conv_out.weight".to_owned(),
+            vec![0u8; 8 * 8 * 3 * 3 * 2],
+        );
+        let bias_bytes: Vec<u8> = [0.25_f32, -0.5, 0.75, -0.125, 0.0, 0.0, 0.0, 0.0]
+            .into_iter()
+            .flat_map(|v| f32_to_bf16_bits(v).to_le_bytes())
+            .collect();
+        const_weights.insert("encoder.conv_out.bias".to_owned(), bias_bytes);
+        let const_enc = VaeEncoder::load(
+            mini_const_vae,
+            &WeightLoader::from_host_bytes_map(const_weights, 101),
+        )
+        .unwrap();
+
+        for (h_px, w_px) in [(16usize, 16usize), (14, 18)] {
+            let rgb = ctx
+                .from_host_f32_as_bf16(&vec![0.1_f32; 3 * h_px * w_px], [1, 3, h_px, w_px])
+                .unwrap()
+                .with_layout(Layout::Nchw);
+            let untiled = ctx
+                .to_host_f32(&const_enc.encode_nchw(&ctx, &rgb, false).unwrap())
+                .unwrap();
+            let tiled = const_enc
+                .encode_tiled_to_host_f32(&ctx, &rgb, false, tile_cfg)
+                .unwrap();
+            assert_eq!(tiled.len(), untiled.len());
+            for (i, (&got, &exp)) in tiled.iter().zip(untiled.iter()).enumerate() {
+                assert!(
+                    (got - exp).abs() < 1e-6,
+                    "const encoder tiled/untiled mismatch for {h_px}x{w_px} at {i}: got={got} exp={exp}"
+                );
+            }
+        }
+
+        // 4. NaN refusal in encode_tiled_to_host_f32.
+        let mut rgb_bad = vec![0.1_f32; 3 * 12 * 12];
+        rgb_bad[0] = f32::NAN;
+        let rgb_bad_t = ctx
+            .from_host_f32(&rgb_bad, [1, 3, 12, 12])
+            .unwrap()
+            .with_layout(Layout::Nchw);
+        let err = enc
+            .encode_tiled_to_host_f32(&ctx, &rgb_bad_t, false, tile_cfg)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("non-finite"),
+            "encode_tiled_to_host_f32 must refuse NaN loudly, got: {err}"
+        );
+
+        // 5. Flux2Vae::encode_rgb8_to_tokens_tiled: single-tile bit-exact parity with
+        //    encode_rgb8_to_tokens and multi-tile parity on constant-field FLUX.2 encoder.
+        let mini_flux2 = VaeConfig {
+            block_out_channels: vec![4, 8],
+            layers_per_block: 1,
+            norm_num_groups: 2,
+            has_quant_conv: false,
+            ..VaeConfig::flux2()
+        };
+        let mut flux2_weights = BTreeMap::new();
+        flux2_weights.insert(
+            "encoder.conv_out.weight".to_owned(),
+            vec![0u8; 64 * 8 * 3 * 3 * 2],
+        );
+        let flux2_bias: Vec<u8> = (0..64)
+            .map(|i| ((i % 4) as f32) * 0.25 - 0.25)
+            .flat_map(|v| f32_to_bf16_bits(v).to_le_bytes())
+            .collect();
+        flux2_weights.insert("encoder.conv_out.bias".to_owned(), flux2_bias);
+        let flux2_enc = VaeEncoder::load(
+            mini_flux2.clone(),
+            &WeightLoader::from_host_bytes_map(flux2_weights, 107),
+        )
+        .unwrap();
+        let flux2_vae = Flux2Vae::new(
+            mini_flux2,
+            Some(flux2_enc),
+            None,
+            Some(vec![0.0_f32; 128]),
+            Some(vec![1.0_f32; 128]),
+        )
+        .unwrap();
+
+        let rgb8 = vec![128u8; 16 * 16 * 3];
+        let (untiled_toks, rows_u, cols_u) = flux2_vae
+            .encode_rgb8_to_tokens(&ctx, &rgb8, 16, 16)
+            .unwrap();
+        assert_eq!((rows_u, cols_u), (4, 4));
+        assert_eq!(untiled_toks.len(), 4 * 4 * 128 * 2);
+
+        let (fast_toks, rows_f, cols_f) = flux2_vae
+            .encode_rgb8_to_tokens_tiled(&ctx, &rgb8, 16, 16, VaeTileConfig::new(8, 2).unwrap())
+            .unwrap();
+        assert_eq!((rows_f, cols_f), (rows_u, cols_u));
+        assert_eq!(fast_toks, untiled_toks);
+
+        let (tiled_toks, rows_t, cols_t) = flux2_vae
+            .encode_rgb8_to_tokens_tiled(&ctx, &rgb8, 16, 16, VaeTileConfig::new(4, 2).unwrap())
+            .unwrap();
+        assert_eq!((rows_t, cols_t), (rows_u, cols_u));
+        assert_eq!(tiled_toks.len(), untiled_toks.len());
+        for (i, (a, b)) in tiled_toks
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(untiled_toks.as_chunks::<2>().0.iter())
+            .enumerate()
+        {
+            let va = bf16_bits_to_f32(u16::from_le_bytes(*a));
+            let vb = bf16_bits_to_f32(u16::from_le_bytes(*b));
+            assert!(
+                (va - vb).abs() < 1e-3,
+                "Flux2Vae tiled/untiled token mismatch at {i}: got={va} exp={vb}"
+            );
         }
     }
 }
