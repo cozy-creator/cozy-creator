@@ -852,8 +852,9 @@ impl PreEncodeCache {
                 if let Some(slot) = st.in_flight.get(&key)
                     && awaited_flight_id != Some(slot.flight_id)
                 {
+                    let awaited = (slot.flight_id, Arc::clone(&slot.done));
                     st.stats.in_flight_awaits = st.stats.in_flight_awaits.saturating_add(1);
-                    (slot.flight_id, Arc::clone(&slot.done))
+                    awaited
                 } else {
                     st.stats.misses = st.stats.misses.saturating_add(1);
                     self.sync_active_count(&st);
