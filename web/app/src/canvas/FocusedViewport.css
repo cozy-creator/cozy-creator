@@ -293,9 +293,10 @@
   padding: 6px 12px;
   font-size: 18px;
 }
-/* Models & LoRAs in Focus opens in front of the picture, rising from its button, so the picture keeps its size (Paul, 11-15). */
-/* Open, the tool line and its picker lie over the frame's own corner controls (zoom, shape: z-index 8-10), so every row takes its click. */
-.focus-card > .image-controls:has(> .model-picker) {
+/* Models & LoRAs and Megapixels popovers in Focus open in front of the picture, rising from their bar, so the picture keeps its size (Paul, 11-15). */
+/* Open, the tool line and its popover lie over the frame's own corner controls (zoom, shape: z-index 8-10), so every row takes its click. */
+.focus-card > .image-controls:has(> .model-picker),
+.focus-card > .image-controls:has(.mp-popover) {
   z-index: 12;
 }
 .focus-card > .image-controls > .model-picker {
@@ -310,7 +311,13 @@
   box-shadow: 0 10px 40px var(--shadow);
 }
 /* What makes it reads as its name, not a field being typed in: a plain edge, as tall as Models & LoRAs beside it. */
+.focus-card .image-version-row {
+  flex-wrap: wrap;
+  gap: 6px;
+}
 .focus-card .image-tool {
+  flex: 1 1 180px;
+  min-width: 0;
   min-height: 40px;
   border-color: var(--line2);
 }

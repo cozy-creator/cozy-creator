@@ -4,6 +4,7 @@ import { type CSSProperties, useState } from "react"
 import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore, useElement } from "./context"
+import { MegapixelsBarControl } from "./MegapixelsControl"
 import { ModelPicker, slotsOf } from "./ModelPicker"
 import { ModelConfig, activeModelRows } from "./ModelConfig"
 import { toolName } from "./shown"
@@ -55,6 +56,7 @@ export function ToolLine({ name, view, width }: { name: string; view: ElementVie
     <div className="image-controls tool-line canvas-control" style={{ "--image-control-width": `${width}px` } as CSSProperties}>
       <div className="image-version-row">
         <ToolName name={name} />
+        <MegapixelsBarControl name={name} view={view} />
         <ModelsButton name={name} open={picking} onToggle={() => setPicking((now) => !now)} />
       </div>
       <AnimatePresence>
