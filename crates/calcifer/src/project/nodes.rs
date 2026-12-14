@@ -93,37 +93,97 @@ pub(super) fn view(boxed: &Boxed, lock: &Lock, folder: &Folder) -> View {
 
 /// One take as a node lists it: a version that landed, or one asked and not landed.
 #[derive(Clone, Debug)]
-pub(super) struct Take {
+pub(super) struct Take<'a> {
     pub number: Option<u32>,
     pub state: &'static str,
     pub file: Option<String>,
-    pub run: Option<u64>,
+    id: &'a str,
+    run: Option<u64>,
+    // Borrow the record so an ordinary read of just the latest take doesn't
+    // clone the entire history's prompts, cuts and measurement details.
+    landed: Option<(&'a folder::Version, &'a Lock)>,
 }
 
-impl Take {
-    fn value(&self) -> Value {
+/// A remote location is a record of custody, not a fresh liveness check.
+fn availability(file: Option<&folder::File>) -> &'static str {
+    match file {
+        Some(file) if file.here => "local",
+        Some(file) if file.stays() => "remote",
+        Some(_) => "missing",
+        None => "unknown",
+    }
+}
+
+impl Take<'_> {
+    fn value(&self, full: bool) -> Value {
         let mut take = Map::new();
         if let Some(number) = self.number { take.insert("number".to_owned(), json!(number)); }
         take.insert("state".to_owned(), json!(self.state));
         if let Some(file) = &self.file { take.insert("file".to_owned(), json!(file)); }
         if let Some(run) = self.run { take.insert("run".to_owned(), json!(run)); }
+        if !self.id.is_empty() { take.insert("id".to_owned(), json!(self.id)); }
+        let Some((version, lock)) = self.landed else { return Value::Object(take) };
+
+        // Only facts retained with this version. The node's current tool,
+        // defaults and selected take may differ from the ones that made it.
+        let origin = if version.imported { "imported" }
+            else if version.run_id.is_some() || version.run.is_some() { "generated" }
+            else if !version.clips.is_empty() { "composed" }
+            else { "unknown" };
+        take.insert("origin".to_owned(), json!(origin));
+        if let Some(id) = &version.run_id { take.insert("run_id".to_owned(), json!(id)); }
+        if let Some(tool) = &version.tool { take.insert("tool".to_owned(), json!(tool)); }
+        if let Some(seed) = version.seed { take.insert("seed".to_owned(), json!(seed)); }
+        if let Some(seams) = &version.seams { take.insert("seams".to_owned(), json!(seams)); }
+        if !version.warnings.is_empty() { take.insert("warnings".to_owned(), json!(version.warnings)); }
+
+        let file = version.main().and_then(|sha| lock.files.get(sha));
+        take.insert("availability".to_owned(), json!(availability(file)));
+        if let Some(hash) = version.main() { take.insert("sha256".to_owned(), json!(hash)); }
+        if let Some(file) = file {
+            if let Some(media) = file.media() { take.insert("media".to_owned(), json!(media)); }
+            for (key, value) in [("width", file.width), ("height", file.height), ("frames", file.frames), ("duration_ms", file.lasts_ms())] {
+                if value > 0 { take.insert(key.to_owned(), json!(value)); }
+            }
+            if file.fps.is_finite() && file.fps > 0.0 { take.insert("fps".to_owned(), json!(file.fps)); }
+            if let Some(hz) = file.sample_rate { take.insert("sample_rate".to_owned(), json!(hz)); }
+        }
+        if let Some(hash) = version.files.get("latents") {
+            let location = availability(lock.files.get(hash));
+            take.insert("latents".to_owned(), json!({"sha256": hash, "availability": location}));
+        }
+        if full {
+            // A stored authoring snapshot is different from a resolved executor request.
+            take.insert("fields".to_owned(), json!(version.fields));
+            take.insert("outputs".to_owned(), json!(version.files));
+            if version.execution_ms > 0 { take.insert("execution_ms".to_owned(), json!(version.execution_ms)); }
+            if let Some(pickup) = &version.pickup { take.insert("pickup".to_owned(), json!(pickup)); }
+            if !version.clips.is_empty() { take.insert("clips".to_owned(), json!(version.clips)); }
+        }
         Value::Object(take)
     }
 }
 
-/// Asset `name`'s takes: each version that landed, its main file whole, then what runs and what waits.
-pub(super) fn takes(name: &str, lock: &Lock, dir: &FsPath, going: &[TakeNow]) -> Vec<Take> {
+/// Asset `name`'s takes: each version that landed, then what runs and what waits.
+pub(super) fn takes<'a>(name: &str, lock: &'a Lock, dir: &FsPath, going: &'a [TakeNow]) -> Vec<Take<'a>> {
     let held = lock.asset(name);
-    let file = |sha256: &String| lock.files.get(sha256).map(|file| {
-        let path = FsPath::new(&file.path);
-        if path.is_absolute() { file.path.clone() } else { dir.join(path).to_string_lossy().into_owned() }
-    });
-    let mut takes: Vec<Take> = held.into_iter().flat_map(|held| &held.versions)
-        .map(|version| Take { number: Some(version.number), state: "done", file: version.main().and_then(file), run: version.run })
+    let mut takes: Vec<Take<'_>> = held.into_iter().flat_map(|held| &held.versions)
+        .map(|version| {
+            let file = version.main().and_then(|hash| lock.files.get(hash))
+                .filter(|file| file.here)
+                .and_then(|file| folder::safe_file_path(dir, &file.path))
+                .map(|path| path.to_string_lossy().into_owned());
+            Take {
+                number: Some(version.number), state: "done", file, id: &version.id,
+                run: version.run, landed: Some((version, lock)),
+            }
+        })
         .collect();
     let (running, queued): (Vec<&TakeNow>, Vec<&TakeNow>) = going.iter().partition(|take| !take.queued);
-    takes.extend(running.into_iter().map(|take| Take { number: None, state: "running", file: None, run: take.run }));
-    takes.extend(queued.into_iter().map(|_| Take { number: None, state: "queued", file: None, run: None }));
+    takes.extend(running.into_iter().chain(queued).map(|take| Take {
+        number: None, state: if take.queued { "queued" } else { "running" }, file: None,
+        id: &take.id, run: take.run, landed: None,
+    }));
     takes
 }
 
@@ -137,7 +197,7 @@ pub(super) enum Shown {
 }
 
 /// What `takes` the file shows, and how many of the rest it counts in its comment.
-fn shown(takes: &[Take], approved: Option<u32>, which: Shown) -> (Vec<&Take>, usize) {
+fn shown<'a>(takes: &'a [Take<'a>], approved: Option<u32>, which: Shown) -> (Vec<&'a Take<'a>>, usize) {
     let newest = takes.iter().filter_map(|take| take.number).max();
     let kept = |take: &&Take| match which {
         Shown::All => true,
@@ -153,7 +213,7 @@ fn shown(takes: &[Take], approved: Option<u32>, which: Shown) -> (Vec<&Take>, us
 }
 
 /// Its node: `kind`, `description` (and a text node's `text`), its tool block, `approved`, its takes, and `rev`.
-pub(super) fn node(view: &View, tool: Option<&Tool>, takes: &[Take], which: Shown, rev: &str) -> (Value, usize) {
+fn node(view: &View, tool: Option<&Tool>, takes: &[Take<'_>], which: Shown, rev: &str, full: bool) -> (Value, usize) {
     let mut node = Map::new();
     node.insert("kind".to_owned(), json!(view.kind));
     if let Some(asset_type) = &view.asset_type {
@@ -171,7 +231,7 @@ pub(super) fn node(view: &View, tool: Option<&Tool>, takes: &[Take], which: Show
         node.insert("approved".to_owned(), json!(view.approved));
         let (listed, counted) = shown(takes, view.approved, which);
         older = counted;
-        node.insert("takes".to_owned(), Value::Array(listed.into_iter().map(Take::value).collect()));
+        node.insert("takes".to_owned(), Value::Array(listed.into_iter().map(|take| take.value(full)).collect()));
     }
     node.insert("rev".to_owned(), json!(rev));
     (Value::Object(node), older)
@@ -267,6 +327,9 @@ pub(super) struct Asked {
     /// Every take of each, not only the approved, the newest and what's going.
     #[serde(default)]
     takes: bool,
+    /// Include the stored fields and output digest map for the selected takes.
+    #[serde(default)]
+    full: bool,
 }
 
 /// `GET /v1/projects/{id}/nodes?names=&takes=`: the nodes named, or every node, each as the file holds it with every field, defaults
@@ -275,11 +338,17 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path(id): Path<String>, Qu
     let project = api.projects.get(&api, &id)?;
     let names: Vec<String> = asked.names.as_deref().unwrap_or_default().split(',').map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned).collect();
     let which = if asked.takes { Shown::All } else { Shown::Some };
-    Ok(Json(nodes_of(&api, &project, &names, which).await.map_err(Refusal)?))
+    let answer = project_nodes(&api, &project, &names, which, asked.full).await.map_err(Refusal)?;
+    project.require_view().map_err(Refusal)?;
+    Ok(Json(answer))
 }
 
 /// `names` (each a node, or `name.N` for one take of it; none, every node) as the file holds them, each showing `which` takes.
 pub(super) async fn nodes_of(api: &Arc<Api>, project: &Arc<super::Project>, names: &[String], which: Shown) -> Result<Nodes, Error> {
+    project_nodes(api, project, names, which, false).await
+}
+
+async fn project_nodes(api: &Arc<Api>, project: &Arc<super::Project>, names: &[String], which: Shown, full: bool) -> Result<Nodes, Error> {
     let folder = &project.folder;
     let (written, heads) = folder.reading_document(|written, heads| (written.clone(), heads))?;
     let lock = folder.lock()?;
@@ -301,7 +370,7 @@ pub(super) async fn nodes_of(api: &Arc<Api>, project: &Arc<super::Project>, name
         let tool = view.tool.as_ref().and_then(|id| tools.get(id)).and_then(|read| read.as_ref().ok());
         let which = one.map_or(which, Shown::One);
         let going = going.get(&name_key(&view.name)).map(Vec::as_slice).unwrap_or_default();
-        let (value, older) = node(view, tool, &takes(&view.name, &lock, &folder.dir, going), which, &rev);
+        let (value, older) = node(view, tool, &takes(&view.name, &lock, &folder.dir, going), which, &rev, full);
         if older > 0 {
             answer.older.insert(view.name.clone(), older);
         }
@@ -326,9 +395,89 @@ mod tests {
         let loaded: Lock = serde_json::from_slice(&serde_json::to_vec(&lock).unwrap()).unwrap();
         let rows = takes("shot", &loaded, FsPath::new("project"), &[]);
         let (selected, _) = shown(&rows, None, Shown::One(3));
-        let take = selected[0].value();
+        let take = selected[0].value(false);
         assert_eq!(take["number"], 3);
         assert_eq!(take["run"], 41);
+        assert_eq!(take["run_id"], api::ids::RunId::mint([5; 12]).as_str());
+        assert_eq!(take["id"], lock.asset("shot").unwrap().version(3).unwrap().id);
         assert_eq!(take["state"], "done");
+        assert_eq!(take["origin"], "generated");
+        assert_eq!(take["availability"], "unknown");
+        assert!(take.get("file").is_none());
+        assert!(shown(&rows, None, Shown::One(1)).0.is_empty());
+    }
+
+    #[test]
+    fn imported_media_and_legacy_versions_never_inherit_another_takes_run() {
+        let mut lock = Lock::default();
+        let hash = api::ids::Digest::of(b"file").to_string();
+        let clip = folder::Files::from([("video".to_owned(), hash.clone())]);
+        let asset = lock.asset_mut("shot", "video");
+        asset.list(Version { number: 3, run: Some(14), files: clip.clone(), ..Default::default() });
+        asset.list(Version { number: 4, files: clip.clone(), ..Default::default() });
+        lock.joined("import", "video", clip);
+        let path = format!("files/{}.mp4", folder::hex_of(&hash));
+        lock.files.insert(hash.clone(), folder::File {
+            here: true, path, width: 1344, height: 768, frames: 362, fps: 24.0, sample_rate: Some(32_000), ..Default::default()
+        });
+        let dir = FsPath::new("project");
+        let take = takes("import", &lock, dir, &[])[0].value(false);
+        assert_eq!(take["origin"], "imported");
+        assert_eq!(take["availability"], "local");
+        assert_eq!(take["sha256"], hash);
+        assert_eq!(take["media"], "video");
+        assert_eq!(take["frames"], 362);
+        assert_eq!(take["fps"], 24.0);
+        assert_eq!(take["duration_ms"], 15_083);
+        assert_eq!(take["sample_rate"], 32_000);
+        assert!(take["file"].as_str().unwrap().ends_with(".mp4"));
+        assert!(take.get("run").is_none() && take.get("run_id").is_none());
+        let rows = takes("shot", &lock, dir, &[]);
+        let first = rows[0].value(false);
+        let legacy = rows[1].value(true);
+        assert_eq!(first["run"], 14);
+        assert_eq!(legacy["origin"], "unknown");
+        assert!(legacy.get("run").is_none() && legacy.get("run_id").is_none());
+        assert!(legacy["fields"].is_null());
+        assert_ne!(first["id"], legacy["id"]);
+        assert_ne!(first["id"], take["id"]);
+    }
+
+    #[test]
+    fn take_details_come_from_the_selected_version_and_avoid_unavailable_paths() {
+        let mut lock = Lock::default();
+        let main = api::ids::Digest::of(b"movie").to_string();
+        let latents = api::ids::Digest::of(b"latents").to_string();
+        lock.files.insert(main.clone(), folder::File { path: "files/movie.mp4".into(), ..Default::default() });
+        lock.files.insert(latents.clone(), folder::File { machine: "rental".into(), ..Default::default() });
+        lock.asset_mut("shot", "video").list(Version {
+            number: 3, run: Some(41), execution_ms: 127,
+            tool: Some("studio/movie@1.2.3".to_owned()), seed: Some(0),
+            fields: Some(Map::from_iter([("summary".into(), json!("original brief"))])),
+            files: folder::Files::from([("video".into(), main.clone()), ("latents".into(), latents.clone())]),
+            seams: Some(vec![6]), warnings: vec!["seam moved".to_owned()], ..Default::default()
+        });
+        let loaded: Lock = serde_json::from_slice(&serde_json::to_vec(&lock).unwrap()).unwrap();
+        let pending = [TakeNow { id: "later".to_owned(), run: Some(99), queued: false }];
+        let rows = takes("shot", &loaded, FsPath::new("project"), &pending);
+        let summary = rows[0].value(false);
+        assert_eq!(summary["availability"], "missing");
+        assert!(summary.get("file").is_none() && summary.get("frames").is_none());
+        assert!(summary.get("fields").is_none() && summary.get("outputs").is_none());
+        assert_eq!(summary["latents"], json!({"availability":"remote","sha256":latents}));
+        let details = rows[0].value(true);
+        assert_eq!(details["fields"]["summary"], "original brief");
+        assert_eq!(details["outputs"]["video"], main);
+        assert_eq!(details["seed"], 0);
+        assert_eq!(details["tool"], "studio/movie@1.2.3");
+        assert_eq!(details["execution_ms"], 127);
+        assert_eq!(details["warnings"], json!(["seam moved"]));
+        assert_eq!(details["seams"], json!([6]));
+        assert_eq!(rows[1].value(true), json!({"id":"later","run":99,"state":"running"}));
+
+        let schema = node::schema(&[]);
+        for name in details.as_object().unwrap().keys() {
+            assert_eq!(schema["$defs"]["take"]["properties"][name]["readOnly"], true, "{name}");
+        }
     }
 }

@@ -7166,6 +7166,8 @@ impl Walk {
         let mut version = pending.version.clone();
         version.run = Some(run.number);
         version.run_id = Some(run.id.clone());
+        version.seams = run.result.as_ref().and_then(|result| result.get("seams")?.as_array())
+            .and_then(|rows| rows.iter().map(|row| u32::try_from(row.as_u64()?).ok()).collect());
         version.execution_ms += run.execution_ms.unwrap_or(0);
         for said in said_by(run) {
             let message = format!("{name}: {said}");

@@ -25,6 +25,7 @@ const GET: &str = "Examples
   cozy get shot_1 shot_2       each node's every field, as a file apply takes
   cozy get shot_1 --takes      every take, not only the approved, the newest and what's going
   cozy get shot_1.12           take 12 of it
+  cozy get shot_1.12 --full --json   include its saved fields and output digests
   cozy get --all > film.yaml   every node";
 
 const EXPLAIN: &str = "Examples
@@ -135,6 +136,9 @@ pub(crate) async fn get(ctx: &Context, args: Get) -> Result<ExitCode, Error> {
     }
     if args.takes {
         query.push(("takes", "true".to_owned()));
+    }
+    if ctx.full {
+        query.push(("full", "true".to_owned()));
     }
     let nodes: Nodes = project.calcifer.get_query(&project.at(&["nodes"]), &query).await?;
     if ctx.json {
