@@ -292,6 +292,175 @@
   height: 12px;
 }
 
+/* Original <-> Enhanced prompt accordion (#4502): single active editor view with collapsed toggle bar. */
+.prompt-accordion-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: none;
+  min-width: 0;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  background: color-mix(in srgb, var(--float) 88%, transparent);
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.prompt-accordion-bar:hover {
+  border-color: var(--line2);
+  background: var(--float);
+}
+.prompt-field.framed .prompt-accordion-bar {
+  border-radius: 0;
+  border-inline: 0;
+  padding: 6px 12px;
+  background: color-mix(in srgb, var(--card) 82%, transparent);
+}
+.prompt-field.framed .prompt-accordion-bar.prompt-accordion-top {
+  border-top: 0;
+}
+.prompt-field.framed .prompt-accordion-bar.prompt-accordion-bottom {
+  border-bottom: 0;
+  padding-right: min(140px, 34%);
+}
+.prompt-accordion-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: var(--tiny) / 1.3 var(--sans);
+  text-align: left;
+  cursor: pointer;
+}
+.prompt-accordion-toggle:focus-visible {
+  outline: 2px solid var(--ember);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.prompt-accordion-toggle > .icon {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: var(--mute);
+}
+.prompt-accordion-label {
+  flex: none;
+  font-weight: var(--w-heading);
+  color: var(--ink);
+  white-space: nowrap;
+}
+.prompt-accordion-preview {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mute);
+  font-weight: 400;
+}
+.prompt-accordion-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.prompt-active-badge {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 2px 7px;
+  border: 1px solid color-mix(in srgb, var(--ember) 40%, var(--line));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ember) 14%, var(--card));
+  color: var(--ember);
+  font: var(--w-heading) var(--tiny) / 1.25 var(--sans);
+  white-space: nowrap;
+}
+.prompt-active-badge.inactive {
+  border-color: var(--line);
+  background: var(--tint);
+  color: var(--mute);
+}
+.prompt-neg-tag {
+  flex: none;
+  color: var(--mute);
+  font: 500 var(--tiny) / 1.25 var(--mono);
+  white-space: nowrap;
+}
+.prompt-fallback-cue {
+  flex: none;
+  padding: 4px 12px;
+  color: var(--ood);
+  font: 500 var(--tiny) / 1.35 var(--sans);
+}
+.prompt-field:not(.framed) .prompt-fallback-cue {
+  padding: 0 2px;
+}
+.prompt-negative-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: none;
+  min-width: 0;
+}
+.prompt-field.framed .prompt-negative-wrap {
+  padding: 6px 12px 4px;
+  border-top: 1px solid var(--line);
+  background: color-mix(in srgb, var(--card) 72%, transparent);
+}
+.prompt-negative-label {
+  color: var(--mute);
+  font: var(--w-heading) var(--tiny) / 1.2 var(--sans);
+}
+.prompt-negative-input {
+  width: 100%;
+  min-height: 44px;
+  max-height: 112px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  background: color-mix(in srgb, var(--field) 90%, transparent);
+  color: var(--ink);
+  font: var(--small) / 1.4 var(--sans);
+  resize: vertical;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+.prompt-negative-input::placeholder {
+  color: var(--hint);
+}
+.prompt-negative-input:focus {
+  outline: none;
+  border-color: var(--ember);
+  background: var(--field);
+}
+:root[data-theme="dark"] .prompt-accordion-bar {
+  background: color-mix(in srgb, var(--card2) 86%, transparent);
+}
+:root[data-theme="dark"] .prompt-accordion-bar:hover {
+  background: var(--card2);
+}
+:root[data-theme="dark"] .prompt-field.framed .prompt-accordion-bar {
+  background: color-mix(in srgb, var(--card) 86%, transparent);
+}
+:root[data-theme="dark"] .prompt-active-badge {
+  border-color: color-mix(in srgb, var(--ember) 48%, var(--line2));
+  background: color-mix(in srgb, var(--ember) 18%, var(--card2));
+  color: var(--ember2);
+}
+:root[data-theme="dark"] .prompt-active-badge.inactive {
+  border-color: var(--line2);
+  background: var(--tint2);
+  color: var(--mute);
+}
+:root[data-theme="dark"] .prompt-field.framed .prompt-negative-wrap {
+  background: color-mix(in srgb, var(--card) 78%, transparent);
+}
+
 /* Editable & auto-generated Asset Description (#4408 Phase 3). */
 .asset-description {
   display: flex;
@@ -675,6 +844,7 @@
   .frame-sections .beat, .backdrop { transition: none; animation: none; }
   .beat-panel, .beat-toggle > .icon, .beat-progress > span { transition: none; }
   .prompt-rewrite-btn, .desc-auto, .desc-done, .asset-description .desc-line { transition: none; }
+  .prompt-accordion-bar, .prompt-negative-input { transition: none; }
   .mp-seg, .mp-bar-trigger, .mp-bar-trigger .mp-caret { transition: none; }
   .face-id-bar, .face-id-toggle, .face-id-lock, .face-id-check { transition: none; }
   .desc-spinner { animation: none; border-right-color: currentColor; opacity: 0.7; }

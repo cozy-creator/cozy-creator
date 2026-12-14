@@ -19,10 +19,21 @@ export interface RewritePromptRequest {
   include_images?: boolean
 }
 
+export interface EnhancedEntry {
+  prompt?: string
+  negative_prompt?: string
+}
+
+export type EnhancedMap = Record<string, EnhancedEntry>
+
 export interface RewriteDoneEvent {
   text: string
+  prompt?: string
+  negative_prompt?: string | null
   profile: string
   profile_label: string
+  model_key?: string
+  supports_negative?: boolean
   warnings: string[]
 }
 
@@ -33,6 +44,7 @@ export interface RewriteErrorEvent {
 
 export type RewriteSseEvent =
   | { type: "delta"; text: string }
+  | { type: "negative_delta"; text: string }
   | { type: "done"; done: RewriteDoneEvent }
   | { type: "error"; error: RewriteErrorEvent }
 
@@ -44,6 +56,7 @@ export interface RewriteSseState {
 
 export interface RewriteStreamHandlers {
   onDelta?: (text: string) => void
+  onNegativeDelta?: (text: string) => void
   onDone?: (done: RewriteDoneEvent) => void
   onError?: (error: RewriteErrorEvent) => void
   signal?: AbortSignal
@@ -88,19 +101,47 @@ function dispatchFrame(eventName: string, dataLines: string[]): RewriteSseEvent 
   }
   const obj = parsed as Record<string, unknown>
 
-  if (eventName === "delta" || (eventName === "" && typeof obj.delta === "string")) {
+  if (eventName === "negative_delta") {
+    const text =
+      typeof obj.negative_delta === "string"
+        ? obj.negative_delta
+        : typeof obj.delta === "string"
+          ? obj.delta
+          : typeof obj.text === "string"
+            ? obj.text
+            : null
+    return text !== null ? { type: "negative_delta", text } : null
+  }
+
+  if (
+    eventName === "delta" ||
+    (eventName === "" && (typeof obj.delta === "string" || typeof obj.negative_delta === "string"))
+  ) {
+    if (typeof obj.negative_delta === "string") {
+      return { type: "negative_delta", text: obj.negative_delta }
+    }
     const text = typeof obj.delta === "string" ? obj.delta : typeof obj.text === "string" ? obj.text : null
     return text !== null ? { type: "delta", text } : null
   }
 
-  if (eventName === "done" || (eventName === "" && typeof obj.text === "string" && typeof obj.profile === "string")) {
-    const text = typeof obj.text === "string" ? obj.text : ""
+  if (
+    eventName === "done" ||
+    (eventName === "" && (typeof obj.text === "string" || typeof obj.prompt === "string") && typeof obj.profile === "string")
+  ) {
+    const text = typeof obj.text === "string" ? obj.text : typeof obj.prompt === "string" ? obj.prompt : ""
     const profile = typeof obj.profile === "string" ? obj.profile : ""
     const profile_label = typeof obj.profile_label === "string" && obj.profile_label ? obj.profile_label : profile
     const warnings = Array.isArray(obj.warnings)
       ? obj.warnings.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
       : []
-    return { type: "done", done: { text, profile, profile_label, warnings } }
+    const done: RewriteDoneEvent = { text, profile, profile_label, warnings }
+    if (typeof obj.prompt === "string") done.prompt = obj.prompt
+    if (typeof obj.negative_prompt === "string" || obj.negative_prompt === null) {
+      done.negative_prompt = obj.negative_prompt
+    }
+    if (typeof obj.model_key === "string") done.model_key = obj.model_key
+    if (typeof obj.supports_negative === "boolean") done.supports_negative = obj.supports_negative
+    return { type: "done", done }
   }
 
   if (eventName === "error") {
@@ -178,6 +219,8 @@ export async function consumeRewriteStream(
       if (handlers.signal?.aborted) return
       if (event.type === "delta") {
         handlers.onDelta?.(event.text)
+      } else if (event.type === "negative_delta") {
+        handlers.onNegativeDelta?.(event.text)
       } else if (event.type === "done") {
         doneEvent = event.done
         handlers.onDone?.(event.done)
@@ -229,19 +272,63 @@ export async function consumeRewriteStream(
 
 const PRIMARY_MODEL_SLOTS = ["checkpoint", "model", "base", "unet", "dit", "transformer"]
 
+function stripRelease(raw: string): string {
+  const trimmed = raw.trim()
+  const at = trimmed.indexOf("@")
+  return (at >= 0 ? trimmed.slice(0, at) : trimmed).trim()
+}
+
 function modelRefOf(entry: unknown): string | undefined {
   if (typeof entry === "string") {
     const trimmed = entry.trim()
     return trimmed || undefined
   }
   if (typeof entry === "object" && entry !== null && !Array.isArray(entry)) {
-    const ref = (entry as Record<string, unknown>).ref
-    if (typeof ref === "string") {
-      const trimmed = ref.trim()
-      return trimmed || undefined
+    const obj = entry as Record<string, unknown>
+    for (const key of ["ref", "model", "id"]) {
+      const value = obj[key]
+      if (typeof value === "string") {
+        const trimmed = value.trim()
+        if (trimmed) return trimmed
+      }
     }
   }
   return undefined
+}
+
+/**
+ * Deterministic CRDT map key for `fields.enhanced`, matching Rust `rewrite::model_key` character-for-character:
+ * 1. Strip `@release` and leading `_/` or `local/` from `tool` -> `plainTool`.
+ * 2. Inspect only explicit primary checkpoint overrides in `modelsField` across `PRIMARY_MODEL_SLOTS`
+ *    (ignoring auxiliary slots such as `vae`, `lora`, `controlnet`, `text_encoder`, `clip`, `mmproj`),
+ *    stripping `@release` -> `checkpointSlug`.
+ * 3. Return `checkpointSlug ? `${plainTool}@${checkpointSlug}` : plainTool`.
+ */
+export function enhancedModelKey(tool: string | null | undefined, modelsField?: unknown): string {
+  if (typeof tool !== "string") return ""
+  let plainTool = stripRelease(tool)
+  if (plainTool.startsWith("_/")) plainTool = plainTool.slice(2)
+  else if (plainTool.startsWith("local/")) plainTool = plainTool.slice(6)
+  plainTool = plainTool.trim()
+  if (!plainTool) return ""
+
+  let checkpointSlug: string | undefined
+  if (typeof modelsField === "object" && modelsField !== null && !Array.isArray(modelsField)) {
+    const entries = Object.entries(modelsField as Record<string, unknown>)
+    for (const preferred of PRIMARY_MODEL_SLOTS) {
+      const match = entries.find(([slot]) => slot.toLowerCase() === preferred)
+      const raw = match ? modelRefOf(match[1]) : undefined
+      if (raw) {
+        const slug = stripRelease(raw)
+        if (slug) {
+          checkpointSlug = slug
+          break
+        }
+      }
+    }
+  }
+
+  return checkpointSlug ? `${plainTool}@${checkpointSlug}` : plainTool
 }
 
 /**
