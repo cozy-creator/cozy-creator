@@ -795,6 +795,29 @@ impl Lock {
         self.walk.renames.push((from.to_owned(), to.to_owned()));
     }
 
+    /// Whether `claim(name)` has stale rename aliases or non-versioned remnants to clear.
+    pub(crate) fn has_stale_claim(&self, name: &str) -> bool {
+        let key = name_key(name);
+        self.walk.renames.iter().any(|(was, _)| name_key(was) == key)
+            || self.assets.get(&key).is_some_and(|held| held.on_record().next().is_none())
+            || self.walk.numbered.contains_key(&key)
+    }
+
+    /// A new box takes `name`: drop any stale rename alias from `name` and any non-versioned remnant
+    /// left under `name` so the new box never inherits a prior box's versions, failures, or retry seeds.
+    pub(crate) fn claim(&mut self, name: &str) {
+        let key = name_key(name);
+        self.walk.renames.retain(|(was, _)| name_key(was) != key);
+        if self.assets.get(&key).is_some_and(|held| held.on_record().next().is_none()) {
+            self.assets.remove(&key);
+        }
+        let active = self.pending.values().any(|pending| name_key(&pending.asset) == key)
+            || self.walk.asks.iter().any(|ask| ask.takes.iter().any(|take| name_key(&take.asset) == key));
+        if !active {
+            self.walk.numbered.remove(&key);
+        }
+    }
+
     pub(crate) fn asset_mut(&mut self, name: &str, kind: &str) -> &mut Asset {
         let key = self.row_of(name);
         let own = key == name_key(name);

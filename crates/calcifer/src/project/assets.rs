@@ -159,6 +159,9 @@ pub(super) fn made(folder: &folder::Folder, id: &str, asked: &NewAsset, ready: &
             return Err(format::name_taken(&Doc::load(folder)?, wanted));
         }
         let name = free;
+        if folder.reading_lock(|lock| lock.has_stale_claim(&name))? {
+            folder.update_lock(|lock| lock.claim(&name))?;
+        }
         // What it outputs: what `defaults` fill of it before it has a version.
         if let Some((plain, kind)) = plain.as_ref().zip(said.as_ref()).filter(|(plain, kind)| folder.reading_lock(|lock| lock.makes.get(*plain) != Some(*kind)).unwrap_or(true)) {
             folder.update_lock(|lock| drop(lock.makes.insert(plain.clone(), kind.clone())))?;
@@ -217,7 +220,9 @@ pub(super) async fn copy(
         folder.edit(|written| pairs.iter().try_for_each(|(from, name, _)| written.copied(from, name, &renamed)))?;
         folder.update_lock(|lock| {
             for (from, name, _) in &pairs {
-                let Some(held) = lock.asset(from).cloned() else { continue };
+                let held = lock.asset(from).cloned();
+                lock.claim(name);
+                let Some(held) = held else { continue };
                 let key = name_key(name);
                 // What waits under its name for a rename or `reclaim` stays an orphan's, its files purged when its window ends.
                 if lock.bury(&key) {
@@ -860,6 +865,7 @@ pub(super) fn put_back_box(project: &Project, id: &str, back: Boxed, at: Option<
             canvas::set(folder, id, BTreeMap::from([(name.clone(), Some(card))]))?;
         }
         folder.update_lock(|lock| {
+            lock.claim(&name);
             lock.restore(&name, &back.id);
         })?;
         folder.edit(|written| written.restored(back))?;

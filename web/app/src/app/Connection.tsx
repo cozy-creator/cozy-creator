@@ -131,11 +131,14 @@ class Bridge {
     this.go(id, slot)
   }
 
-  /** What this page wants read again of a project, as the stream would say it changed: never a box the stream has said is gone. One this
-   *  page took off and now asks for is back. */
-  readAgain(id: string, names: string[]) {
+  /** What this page wants read again of a project, as the stream would say it changed: never a box the stream has said is gone,
+   *  unless `fresh` says this page just created or restored it. One this page took off and now asks for is back. */
+  readAgain(id: string, names: string[], fresh = false) {
     const [gone, taken] = [this.gone.get(id), this.taken.get(id)]
-    for (const name of names) taken?.delete(name)
+    for (const name of names) {
+      taken?.delete(name)
+      if (fresh) gone?.delete(name)
+    }
     this.changed(id, { assets: names.filter((name) => !gone?.has(name)), head: true })
   }
 

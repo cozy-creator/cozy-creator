@@ -3062,15 +3062,21 @@ fn renamed_under(project: &Arc<Project>, id: &str, asked: Rename, follows: bool)
             return Err(refuse(Kind::Conflict, "rename_taken", format!("{to} already has versions of its own.")));
         }
         let (from, versions) = (asked.from.clone(), old.map_or(0, |old| old.versions.len() as u32));
+        let from_key = name_key(&from);
+        let has_lock_row = back.assets.contains_key(&from_key)
+            || lock.pending.values().any(|pending| name_key(&pending.asset) == from_key)
+            || lock.walk.numbered.contains_key(&from_key);
         let saved_reads = lock.assets.values().flat_map(|held| held.on_record())
             .chain(lock.pending.values().map(|pending| &pending.version)).filter_map(|version| version.fields.as_ref())
             .any(|fields| fields.values().any(|value| graph::mentions_in(value).iter().any(|name| graph::mention_moved(name, &from, &to).is_some())));
         let stamps = restamps(folder, &doc, &back, &from, &to, &said);
         canvas::moved(folder, id, &from, &to)?;
-        if follows || old.is_some() || !stamps.is_empty() || saved_reads {
+        if follows || old.is_some() || has_lock_row || !stamps.is_empty() || saved_reads {
             folder.update_lock(|lock| {
                 renamed(lock, &from, &to);
-                lock.called(&from, &to);
+                if follows {
+                    lock.called(&from, &to);
+                }
                 stamps.iter().for_each(|stamp| stamp.written(lock));
             })?;
         }
@@ -3753,6 +3759,7 @@ fn element(project: &Project, id: &str, wanted: &str, at: Option<api::calcifer::
         // Imported media starts at v1. Its file and numbered version are committed with the box.
         let number = std::cell::Cell::new(0);
         folder.update_lock(|lock| {
+            lock.claim(&name);
             let row = lock.files.entry(file.file.sha256.clone()).or_default();
             (row.sha256, row.path, row.here) = (file.file.sha256.clone(), file.file.path.clone(), true);
             number.set(lock.joined(&name, file.field, Files::from([(file.field.to_owned(), file.file.sha256.clone())])).0);
@@ -5840,42 +5847,50 @@ impl Walk {
                 }
                 Err(Unquoted { why, .. }) => crate::private_io::diagnose(&self.folder().dir, || format!("{key} isn't fetched ahead: {why}")),
             },
-            Done::Sent { id, key, ask, name, kind, inputs, result } => match result {
-                Ok(()) => {
-                    let mut walker = self.project.walker.lock().expect("walker lock");
-                    if walker.again.remove(&key) {
-                        walker.graph.put_back(id);
-                        return Ok(());
-                    }
-                    drop(walker);
-                    // No run came of it: it stands, it had no adapter, or it was canceled while being sent.
-                    if !self.folder().walk_now()?.pending.iter().any(|(sent, pending)| pending.job_of(sent) == key) {
-                        ended(id, End::Done, &name);
-                        match self.gone(&name) {
-                            true => self.deleted(&key, &name),
-                            false => self.project.jobs.ended_if_open(&key, &name),
+            Done::Sent { id, key, ask, name, kind, inputs, result } => {
+                // Refresh from the live job table: a rename during `.await` moves `jobs[id].asset`
+                // while a new box claiming the old name drops `lock.walk.renames`.
+                let name = self.project.walker.lock().expect("walker lock").graph.jobs.get(id).map_or(name, |job| job.asset.clone());
+                match result {
+                    Ok(()) => {
+                        let mut walker = self.project.walker.lock().expect("walker lock");
+                        if walker.again.remove(&key) {
+                            walker.graph.put_back(id);
+                            return Ok(());
+                        }
+                        drop(walker);
+                        // No run came of it: it stands, it had no adapter, or it was canceled while being sent.
+                        if !self.folder().walk_now()?.pending.iter().any(|(sent, pending)| pending.job_of(sent) == key) {
+                            ended(id, End::Done, &name);
+                            match self.gone(&name) {
+                                true => self.deleted(&key, &name),
+                                false => self.project.jobs.ended_if_open(&key, &name),
+                            }
                         }
                     }
+                    // Its machine went as it was sent (a pod releasing itself that second, cl-920): placed again, never failed.
+                    Err(error) if GONE.contains(&error.code.as_str()) && self.place_again(&key) => {
+                        self.say(Told::Said { message: format!("{name}: {}. Cozy is sending it to another machine.", inner(&error.message)), name: Some(name.clone()) });
+                        self.project.walker.lock().expect("walker lock").graph.put_back(id);
+                    }
+                    Err(error) => {
+                        self.send_failed(&ask, &name, &error)?;
+                        self.failed_of(&name, &kind, inputs, None, error, first);
+                        ended(id, End::Failed, &name);
+                    }
                 }
-                // Its machine went as it was sent (a pod releasing itself that second, cl-920): placed again, never failed.
-                Err(error) if GONE.contains(&error.code.as_str()) && self.place_again(&key) => {
-                    self.say(Told::Said { message: format!("{name}: {}. Cozy is sending it to another machine.", inner(&error.message)), name: Some(name.clone()) });
-                    self.project.walker.lock().expect("walker lock").graph.put_back(id);
-                }
-                Err(error) => {
-                    self.send_failed(&ask, &name, &error)?;
-                    self.failed_of(&name, &kind, inputs, None, error, first);
-                    ended(id, End::Failed, &name);
-                }
-            },
+            }
             Done::Made { id, ask, name, kind, inputs, result } => {
+                let (job, name) = {
+                    let walker = self.project.walker.lock().expect("walker lock");
+                    (walker.graph.jobs[id].key.clone(), walker.graph.jobs.get(id).map_or(name, |held| held.asset.clone()))
+                };
                 let key = name_key(&name);
                 self.folder().update_walk(|walk| {
                     for mine in walk.walk.asks.iter_mut().filter(|mine| mine.id == ask) {
                         mine.takes.retain(|take| name_key(&take.asset) != key);
                     }
                 })?;
-                let job = self.project.walker.lock().expect("walker lock").graph.jobs[id].key.clone();
                 match result {
                     Ok(()) => {
                         ended(id, End::Done, &name);
@@ -5899,16 +5914,26 @@ impl Walk {
                     }
                 }
             }
-            Done::Landed { job, landed } => {
+            Done::Landed { job, mut landed } => {
                 let failed = landed.landed.as_ref().is_ok_and(Result::is_err);
-                let asset = landed.name.clone();
-                {
+                let live = {
                     let mut walker = self.project.walker.lock().expect("walker lock");
                     walker.sent.remove(&job);
                     walker.left.remove(&job);
+                    walker.graph.id(&job).and_then(|id| walker.graph.jobs.get(id)).map(|held| held.asset.clone())
+                };
+                if live.is_some() {
+                    landed.name.clone_from(&live);
                 }
-                if let Some((id, version)) = self.landed(landed, followed, first)? {
-                    let name = asset.clone();
+                let mut asset = landed.name.clone();
+                if let Some((id, mut version)) = self.landed(landed, followed, first)? {
+                    if let (Some(current), Some(coming)) = (&live, &mut version) {
+                        coming.name.clone_from(current);
+                    }
+                    let name = live.or_else(|| version.as_ref().map(|coming| coming.name.clone())).or_else(|| asset.clone());
+                    if name.is_some() {
+                        asset.clone_from(&name);
+                    }
                     work.push(async move { Done::Arrived { name, result: self.arrived_owed(&id, version).await } }.boxed());
                 }
                 // Its next call, if its operation has one, goes on under its own key.
@@ -7063,7 +7088,7 @@ impl Walk {
     /// won't take it (`owed`).
     async fn follow(&self, key: String) -> Followed {
         let owed = self.folder().walk_now().ok().and_then(|walk| walk.pending.get(&key).map(|pending| (pending.asset.clone(), pending.version.inputs.clone(), pending.run)));
-        let (name, inputs, run) = match owed {
+        let (mut name, mut inputs, mut run_number) = match owed {
             Some((name, inputs, run)) => (Some(name), Some(inputs), Some(run)),
             None => (None, None, None),
         };
@@ -7073,14 +7098,20 @@ impl Walk {
             // Listed now, on any machine: until its bytes are here (`arrived_owed`) its take is pending, its file absent and unsized, never
             // done (Paul, 11-12). What reads it goes now, on its machine, and the walk isn't over until the bytes are here.
             Ok(Some((run.id, self.land_owed(&key, &ended).await?)))
-        };
-        let landed = landed.await;
-        let landed = match self.folder().update_walk(|walk| drop(walk.pending.remove(&key))) {
+        }
+        .await;
+        let mut removed = None;
+        let landed = match self.folder().update_walk(|walk| removed = walk.pending.remove(&key)) {
             Ok(()) => Ok(landed),
             Err(error) => Err(error),
         };
+        // Refresh after awaiting: a rename during execution updates `walk.pending`,
+        // while a new box claiming the old name drops `lock.walk.renames`.
+        if let Some(pending) = removed.or_else(|| self.folder().walk_now().ok().and_then(|mut walk| walk.pending.remove(&key))) {
+            (name, inputs, run_number) = (Some(pending.asset), Some(pending.version.inputs), Some(pending.run));
+        }
         crate::events::project_settled(&self.folder().dir);
-        Followed { key, name, inputs, run: run.filter(|run| *run > 0), landed }
+        Followed { key, name, inputs, run: run_number.filter(|run| *run > 0), landed }
     }
 
     /// Run `run` has nothing more on its way here. What landed after its version was listed is that version's, no loose file of the

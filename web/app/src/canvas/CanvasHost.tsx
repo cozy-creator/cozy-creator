@@ -135,7 +135,7 @@ function ProjectSync({ id }: { id: string }) {
   }, [stream, store, id])
   useEffect(() => bridge.onRun((run) => store.applyRun(run)), [bridge, store])
   useEffect(() => {
-    store.readAgain = (names) => bridge.readAgain(id, names)
+    store.readAgain = (names, fresh) => bridge.readAgain(id, names, fresh)
     store.forget = (names) => bridge.forget(id, names)
     store.forgotten = (names) => bridge.forgotten(id, names)
     store.readWhole = () => bridge.changed(id, {})

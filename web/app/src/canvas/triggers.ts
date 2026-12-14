@@ -101,25 +101,54 @@ export function chose(store: CanvasStore, name: string, was: Chosen[] | null | u
   const brought = after.filter((model) => !before.includes(model))
   const left = before.filter((model) => !after.includes(model))
   if (!brought.length && !left.length) return
+  const id = store.idOf(name)
+  const turnKey = id ?? name
   let queue = turns.get(store)
   if (!queue) turns.set(store, (queue = new Map()))
-  queue.set(name, (queue.get(name) ?? Promise.resolve()).then(() => retrigger(store, name, brought, left)).catch(() => undefined))
+  queue.set(turnKey, (queue.get(turnKey) ?? Promise.resolve()).then(() => retrigger(store, id, name, brought, left)).catch(() => undefined))
 }
 
-async function retrigger(store: CanvasStore, name: string, brought: string[], left: string[]) {
+/** Migrates per-name trigger state when a box is renamed so a new box reusing `from` starts fresh. */
+export function renameTriggers(store: CanvasStore, from: string, to: string) {
+  const held = seen.get(store)
+  if (held) {
+    const fromKey = `${store.projectId}\u0000${from}`
+    const toKey = `${store.projectId}\u0000${to}`
+    const prev = held.get(fromKey)
+    held.delete(fromKey)
+    if (prev !== undefined) held.set(toKey, prev)
+  }
+  const place = lastTyped.get(from)
+  if (place !== undefined) {
+    lastTyped.delete(from)
+    lastTyped.set(to, place)
+  }
+}
+
+/** Clears per-name trigger state when a box is removed or a fresh box claims `name`. */
+export function forgetTriggers(store: CanvasStore, name: string) {
+  seen.get(store)?.delete(`${store.projectId}\u0000${name}`)
+  lastTyped.delete(name)
+}
+
+async function retrigger(store: CanvasStore, id: string | undefined, name: string, brought: string[], left: string[]) {
+  const before = id ? store.nameOfId(id) : store.resolveName(name)
+  if (!before) return
   const triggersOf = async (models: string[]) => (await Promise.all(models.map((model) => store.modelDetail(model).then((card) => card.kind === "lora" ? card.triggers ?? [] : [], () => [])))).flat()
-  const [cards, staying] = await Promise.all([Promise.all([...brought, ...left].map(async (model) => [model, await triggersOf([model])] as const)), triggersOf(lorasOn(store, name))])
+  const [cards, staying] = await Promise.all([Promise.all([...brought, ...left].map(async (model) => [model, await triggersOf([model])] as const)), triggersOf(lorasOn(store, before))])
+  const current = id ? store.nameOfId(id) : store.resolveName(name)
+  if (!current) return
   // As the box stands once its cards are read: it may have moved on, and the next change says the rest.
-  const now = chosenOf(store.get(name)?.asset?.chosen ?? [])
+  const now = chosenOf(store.get(current)?.asset?.chosen ?? [])
   const adding = cards.filter(([model]) => brought.includes(model) && now.includes(model)).flatMap(([, words]) => added(words))
   const removing = cards.filter(([model]) => left.includes(model) && !now.includes(model)).flatMap(([, words]) => words)
-  const field = promptOf(store.tools.get().get(store.get(name)?.asset?.tool ?? ""))
+  const field = promptOf(store.tools.get().get(store.get(current)?.asset?.tool ?? ""))
   if (!field) return
-  const said = store.valueOf(name, field)
+  const said = store.valueOf(current, field)
   const text = typeof said === "string" ? said : ""
   const without = unappended(text, removing.filter((word) => !adding.includes(word) && !staying.includes(word))) ?? text
   const next = appended(without, adding) ?? without
-  if (next !== text) store.putOn(name, { [field]: next })
+  if (next !== text) store.putOn(current, { [field]: next })
 }
 
 // The highlight: ranges over each prompt's own text nodes (never its chips), one CSS highlight for the page, so nothing a person types moves.

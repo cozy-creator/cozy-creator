@@ -82,6 +82,42 @@ fn copy_and_rename_preserve_edit_mention_prefix_and_suffix() {
     );
 }
 
+#[test]
+fn rename_then_recreate_name_does_not_inherit_lock_state() {
+    let mut lock = folder::Lock::default();
+    let version = folder::Version {
+        number: 1,
+        files: folder::Files::from([("image".to_owned(), "sha256:abc".to_owned())]),
+        ..Default::default()
+    };
+    lock.asset_mut("image_3", "image").versions.push(version);
+    super::super::renamed(&mut lock, "image_3", "person_1");
+    // Simulate an active walk retaining ("image_3", "person_1") in lock.walk.renames.
+    lock.called("image_3", "person_1");
+    assert_eq!(
+        format::free_of(|name| name_key(name) == name_key("person_1"), &lock, "image_3"),
+        "image_3",
+        "renamed-away name must be free for a new box"
+    );
+    assert!(lock.has_stale_claim("image_3"));
+    lock.claim("image_3");
+    assert!(lock.asset("image_3").is_none(), "newly claimed image_3 must not alias person_1's lock asset");
+    assert_eq!(lock.asset("person_1").unwrap().versions.len(), 1, "person_1 keeps its versions intact");
+
+    // Non-versioned remnant (failed/tried/numbered) left under image_3 must also be cleared on claim.
+    let remnant = lock.asset_mut("image_3", "image");
+    remnant.failed = Some(folder::Failed {
+        inputs: Some("in1".into()),
+        error: Error::new(Kind::Unavailable, "render_failed", "old failure"),
+        run: Some(3),
+    });
+    remnant.tried = Some(folder::Tried { inputs: "in1".into(), seed: 42 });
+    remnant.numbered = 2;
+    assert!(lock.has_stale_claim("image_3"));
+    lock.claim("image_3");
+    assert!(lock.asset("image_3").is_none(), "claim clears stale non-versioned remnants");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn typed_nodes_fixture() {
     let Some(root) = std::env::var_os("COZY_TYPED_NODE_ROOT").map(std::path::PathBuf::from) else { return };
@@ -373,4 +409,32 @@ async fn typed_nodes_fixture() {
     assert!(reader_job.needs.is_empty(), "{reader_job:?}");
     let waiting_job = asked.board.jobs.iter().find(|job| job.asset == waiting).unwrap();
     assert_eq!(waiting_job.needs, vec![empty], "{waiting_job:?}");
+
+    // Renaming a box with non-versioned lock state (failed/tried/numbered) and recreating its old name
+    // must move the lock state to the renamed box and leave the recreated box completely fresh.
+    let reused = make(&api, &series.id, json!({"name":"image_3","exact":true,"tool":"fixture/image","kind":"image","fields":{"instructions":"old prompt"}})).await;
+    series.folder.update_lock(|lock| {
+        let held = lock.asset_mut(&reused, "image");
+        held.failed = Some(folder::Failed {
+            inputs: Some("deadbeef".into()),
+            error: Error::new(Kind::Unavailable, "render_failed", "old failure"),
+            run: Some(9),
+        });
+        held.tried = Some(folder::Tried { inputs: "deadbeef".into(), seed: 777 });
+        held.numbered = 1;
+    }).unwrap();
+    super::super::rename_now(&series, &series.id, api::calcifer::project::Rename { from: reused, to: "person_1".into() }).unwrap();
+    let fresh = make(&api, &series.id, json!({"name":"image_3","exact":true,"tool":"fixture/image","kind":"image","fields":{}})).await;
+    assert_eq!(fresh, "image_3");
+    let lock = series.folder.lock().unwrap();
+    assert!(lock.asset("image_3").is_none(), "fresh image_3 must not inherit old lock state");
+    assert_eq!(lock.asset("person_1").and_then(|held| held.failed.as_ref()).map(|f| f.error.message.as_str()), Some("old failure"));
+    assert_eq!(lock.asset("person_1").and_then(|held| held.tried.as_ref()).map(|t| t.seed), Some(777));
+    drop(lock);
+    let Json(fresh_read) = read(State(api.clone()), Path((series.id.clone(), "image_3".into())), Query(Asked { call: false })).await.unwrap();
+    let Json(person_read) = read(State(api.clone()), Path((series.id.clone(), "person_1".into())), Query(Asked { call: false })).await.unwrap();
+    assert!(fresh_read.asset.failure.is_none());
+    assert!(fresh_read.versions.is_empty());
+    assert!(fresh_read.asset.fields.get("instructions").is_none());
+    assert_eq!(person_read.asset.fields.get("instructions"), Some(&json!("old prompt")));
 }

@@ -1105,7 +1105,11 @@ pub(crate) fn free_name(doc: &Doc, lock: &Lock, wanted: &str) -> String {
 
 /// `free_name`, of what `holds` says the project goes by.
 pub(super) fn free_of(holds: impl Fn(&str) -> bool, lock: &Lock, wanted: &str) -> String {
-    let taken = |name: &str| [ALL, SELF].contains(&name_key(name).as_str()) || holds(name) || lock.asset(name).is_some_and(|held| !held.versions.is_empty());
+    let taken = |name: &str| {
+        [ALL, SELF].contains(&name_key(name).as_str())
+            || holds(name)
+            || lock.assets.get(&name_key(name)).is_some_and(|held| !held.versions.is_empty())
+    };
     if !taken(wanted) {
         return wanted.to_owned();
     }
