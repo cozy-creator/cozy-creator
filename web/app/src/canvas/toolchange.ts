@@ -37,6 +37,24 @@ function wordsTo(fields: Fields, from: Tool | undefined, tool: Tool): Fields {
   const reads = mainText(tool.fields)?.field ?? "instructions"
   return held && held !== reads ? { [held]: null, [reads]: fields[held] } : {}
 }
+
+/**
+ * Migrates the Original prompt across primary prompt field names (`instructions` <-> `prompt` <-> `summary`)
+ * whenever `fromField !== toField`, `fromVal` is a non-empty string, and `toVal` is empty/unset.
+ * Clears `[fromField]: null` so it never lingers as a read-only `HeldLine`, and never touches `enhanced`.
+ */
+export function migratePromptField(fields: Fields, from: Tool | undefined, to: Tool | undefined): Fields {
+  if (!to) return {}
+  const fromField = mainText(from ? from.fields : fromFields(fields))?.field
+  const toField = mainText(to.fields)?.field
+  if (!fromField || !toField || fromField === toField) return {}
+  const fromVal = fields[fromField]
+  const toVal = fields[toField]
+  if (said(fromVal) && !said(toVal)) {
+    return { [toField]: fromVal, [fromField]: null }
+  }
+  return {}
+}
 const nounOf = (kind: string) => (kind === "video" ? "take" : "version")
 
 /** Whether the container already holds a file or a version. A box of words is its words, whatever versions a tool wrote on it (xs-204). */
@@ -48,7 +66,7 @@ function rowBack(asset: Asset): Partial<Asset> {
 }
 
 /** What `lora` and `models` keep on `next`, and what they lose: a LoRA is for a family, and a slot of `models` for a tool. */
-function addOnsOn(fields: Fields, from: Tool | undefined, next: Tool): { kept: Fields; lost: string[] } {
+export function addOnsOn(fields: Fields, from: Tool | undefined, next: Tool): { kept: Fields; lost: string[] } {
   const runs = modelsOf(next)
   const same = modelsOf(from).some((held) => held.family && runs.some((model) => model.family === held.family))
   let [lora, models] = [fields.lora, fields.models]

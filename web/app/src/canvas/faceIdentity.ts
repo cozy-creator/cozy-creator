@@ -1,4 +1,5 @@
 import type { Tool, ToolField } from "../api/calcifer"
+import { isAutoTool } from "./autoRoute"
 import { operationOf } from "./palette"
 import { splitRolePrefix } from "./ranges"
 import { madeHere } from "./shown"
@@ -64,6 +65,7 @@ function hasImagePromptField(fields: readonly ToolField[]): boolean {
  *  Excludes non-image tools, upscalers, background removal (`birefnet`), and standalone face-identity post-processors (`refine_faces`, `swap_face`). */
 export function supportsFaceIdentity(tool: Tool | undefined): boolean {
   if (!tool) return false
+  if (isAutoTool(tool.id)) return tool.makes === "image"
   if (tool.makes !== "image" || madeHere(tool.id)) return false
   if (operationOf(tool) !== "image") return false
   if (EXCLUDED_PACKAGES.test(tool.package) || EXCLUDED_FUNCTIONS.test(tool.id) || EXCLUDED_FUNCTIONS.test(tool.function)) {

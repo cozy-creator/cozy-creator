@@ -1,4 +1,5 @@
 import type { Asset, Tool, ToolField } from "../api/calcifer"
+import { AUTO_TOOL, AUTO_TOOL_HINT, AUTO_TOOL_LABEL, autoToolForKind, isAutoEligibleKind, isAutoTool } from "./autoRoute"
 import { EDIT, TEXT_TOOL } from "./controls"
 import { madeHere, namesItsPackage } from "./shown"
 
@@ -44,6 +45,7 @@ const changes = (tool: Tool) => /edit|inpaint|outpaint|vid2vid/.test(nameOf(tool
 export function operationOf(tool: Tool): Operation | null {
   if (tool.id === EDIT) return "timeline"
   if (tool.id === TEXT_TOOL.id) return "text"
+  if (isAutoTool(tool.id)) return null
   if (madeHere(tool.id)) return null
   if (tool.makes === "text") return "llm"
   if (tool.makes !== "image" && tool.makes !== "video") return null
@@ -57,6 +59,7 @@ const FACE_IDENTITY_TOOL = /^(?:_\/)?face-identity(?:\/|$)/i
  *  and for a video edit what it does too, its model said once: MiniMax H3 Edit beside MiniMax H3. */
 export const modelLabel = (tool: Tool) => {
   if (tool.id === EDIT) return "Video Timeline"
+  if (isAutoTool(tool.id)) return AUTO_TOOL_LABEL
   if ((FACE_IDENTITY_TOOL.test(tool.package) || FACE_IDENTITY_TOOL.test(tool.id)) && tool.label) return tool.label
   const title = tool.package_title || tool.label
   if (operationOf(tool) !== "video" || !changes(tool) || !tool.label || title.toLowerCase().endsWith(tool.label.toLowerCase())) return title
@@ -98,7 +101,59 @@ export function paletteEntries(tools: Tool[]): PaletteEntry[] {
 
 export const isVideoEdit = (asset: Asset) => asset.tool === EDIT
 
-/** A tool attaches to the kind it produces. Timeline is a removable video tool. */
-export function toolFitsNode(tool: Tool, asset: Asset): boolean {
-  return tool.id !== "text" && (!madeHere(tool.id) || tool.id === EDIT) && tool.makes === asset.kind
+/** A tool attaches to the kind it produces. Timeline is a removable video tool; `cozy/auto` fits image, video, and audio nodes. */
+export function toolFitsNode(tool: Tool, asset: Pick<Asset, "kind">): boolean {
+  if (tool.id === "text") return false
+  if (isAutoTool(tool.id)) return isAutoEligibleKind(asset.kind)
+  return (!madeHere(tool.id) || tool.id === EDIT) && tool.makes === asset.kind
+}
+
+export interface ModelSwitcherOption {
+  id: string
+  label: string
+  hint?: string
+  isAuto: boolean
+  tool: Tool
+}
+
+/**
+ * Ordered choices for the Focus/node model selector dropdown:
+ * - Exposes `"Auto"` (`cozy/auto`) as the top opt-in choice on generative image, video, and audio nodes
+ *   (excluding Video Timeline editors and text/LLM nodes).
+ * - Lists every fitting concrete tool for `asset.kind` underneath, sorted cleanly without duplicate `cozy/auto` rows.
+ */
+export function modelSwitcherOptions(
+  asset: Pick<Asset, "kind" | "tool" | "timeline">,
+  tools: Map<string, Tool> | Iterable<Tool>,
+): ModelSwitcherOption[] {
+  const list = tools instanceof Map ? [...tools.values()] : [...tools]
+  const seen = new Set<string>()
+  const concrete: Tool[] = []
+  for (const tool of list) {
+    if (seen.has(tool.id)) continue
+    seen.add(tool.id)
+    if (isAutoTool(tool.id) || tool.id === EDIT) continue
+    if (toolFitsNode(tool, asset)) concrete.push(tool)
+  }
+  const { variants, labels } = inGroup(concrete)
+  const options: ModelSwitcherOption[] = []
+  if (isAutoEligibleKind(asset.kind) && !asset.timeline) {
+    options.push({
+      id: AUTO_TOOL,
+      label: AUTO_TOOL_LABEL,
+      hint: AUTO_TOOL_HINT,
+      isAuto: true,
+      tool: autoToolForKind(asset.kind),
+    })
+  }
+  for (const tool of variants) {
+    options.push({
+      id: tool.id,
+      label: labels.get(tool.id) ?? modelLabel(tool),
+      hint: tool.description || undefined,
+      isAuto: false,
+      tool,
+    })
+  }
+  return options
 }

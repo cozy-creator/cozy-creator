@@ -18,6 +18,7 @@ import type {
   ErrorBody,
   HistoryStepped,
   Job,
+  JsonValue,
   MainFile,
   Pickup,
   RentFor,
@@ -36,6 +37,7 @@ import { dismiss, say } from "../ui/notes"
 import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
+import { autoToolForKind, isAutoTool, type PinSetupPatch } from "./autoRoute"
 import {
   DETACH_NUDGE_X,
   canAttachNode,
@@ -55,7 +57,7 @@ import { bodyBox, bodyWidth, canvasBox, faceOf, heightFor, hexOf, madeHere, make
 import { mentionsIn, rowsIn, slotFieldFor, textsIn, toolSlotsOf } from "./text"
 import { clipOf, wire } from "./timeline/model"
 import { PageHistory, type Target } from "./history"
-import { comingOff, goingOn, holdsPictures, readsBox, readsFrom, startsFrom, type ToolStep, wontGoOn } from "./toolchange"
+import { addOnsOn, comingOff, goingOn, holdsPictures, migratePromptField, readsBox, readsFrom, startsFrom, type ToolStep, wontGoOn } from "./toolchange"
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
 import { endTrimmed, mergeValue, same, spliceOf, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
@@ -805,8 +807,9 @@ export class CanvasStore {
 
   /** Declared fields of `name`'s active tool, or `[]` when the box has no tool. */
   toolFieldsOf(name: string): BoxField[] {
-    const tool = this.get(name)?.asset?.tool
-    return tool ? (this.tools.get().get(tool)?.fields ?? []) : []
+    const asset = this.get(name)?.asset
+    if (!asset?.tool) return []
+    return isAutoTool(asset.tool) ? autoToolForKind(asset.kind).fields : (this.tools.get().get(asset.tool)?.fields ?? [])
   }
 
   /** First `<slot:...>` mention (or explicit non-empty slot field value) bound per normalized slot key on `name`. */
@@ -2327,8 +2330,9 @@ export class CanvasStore {
     const view = this.views.get(key)
     if (!view?.asset) return
     void this.save(key)
-    const known = this.tools.get().get(view.asset.tool ?? "")
-    const word = known ? toolName(known) : "the tool"
+    const before = view.asset.tool ?? ""
+    const known = isAutoTool(before) ? autoToolForKind(view.asset.kind) : this.tools.get().get(before)
+    const word = known ? toolName(known) : isAutoTool(before) ? "Auto" : "the tool"
     const words = holdsPictures(view.asset) ? "Its images stay." : `It's still ${an(view.asset.kind)} ${view.asset.kind} box.`
     this.retool(key, comingOff(view.asset, { ...view.asset.fields, ...view.sent, ...view.drafts }, known), `Took ${word} off ${name}. ${words}`)
   }
@@ -3126,14 +3130,132 @@ export class CanvasStore {
     this.keepWords(this.ids.get(this.resolveName(name)))
   }
 
-  /** What makes it, among those of its kind: its fields stay. */
+  /** Prunes `view.sent` and `typedFrom` for fields touched by a tool switch or pin so stale optimistic entries never mask the write. */
+  private pruneTouchedFields(key: string, touched: Set<string>): () => void {
+    const view = this.views.get(key)
+    if (view?.sent && touched.size) {
+      const left = Object.fromEntries(Object.entries(view.sent).filter(([field]) => !touched.has(field)))
+      const nextSent = Object.keys(left).length ? left : undefined
+      this.patch(key, { sent: nextSent, ...(nextSent ? {} : { sentUntil: view.writing ? view.sentUntil : undefined }) })
+    }
+    const id = this.ids.get(key)
+    const pruneTyped = () => {
+      const from = id ? this.typedFrom.get(id) : undefined
+      if (!from) return
+      for (const field of touched) from.delete(field)
+      if (!from.size) this.typedFrom.delete(id!)
+    }
+    pruneTyped()
+    return pruneTyped
+  }
+
+  /** What makes it, among those of its kind: migrates Original prompt across field names, initializes required starting rows, and clears incompatible overrides without resetting `hereWords`. */
   setTool(name: string, tool: string) {
     const key = this.resolveName(name)
-    if (this.views.get(key)?.asset?.tool === tool) return
-    const known = this.tools.get().get(tool)
-    const label = known ? toolName(known) : tool.split(/[/\\]/).at(-1)
+    const view = this.views.get(key)
+    if (!view?.asset) return
+    if (view.asset.tool === tool || (isAutoTool(tool) && isAutoTool(view.asset.tool))) return
+    void this.save(key)
+    const fromTool = isAutoTool(view.asset.tool)
+      ? autoToolForKind(view.asset.kind)
+      : this.tools.get().get(view.asset.tool ?? "")
+    const toTool = isAutoTool(tool) ? autoToolForKind(view.asset.kind) : this.tools.get().get(tool)
+    const label = toTool ? toolName(toTool) : isAutoTool(tool) ? "Auto" : tool.split(/[/\\]/).at(-1)
     const edit = this.step(`Switched ${key} to ${label}`, [key])
-    this.over(key, { tool }, (served, write) => this.client.patchAsset(this.projectId!, served, { tool }, write), "change the tool on", edit, { done: (answer) => answer.warnings?.forEach((line) => say(line)) })
+    const currentFields: Record<string, unknown> = { ...view.asset.fields, ...view.sent, ...view.drafts }
+    const sendFields: Record<string, JsonValue> = {}
+    if (toTool) {
+      for (const [field, value] of Object.entries(startingFields(toTool))) {
+        if (currentFields[field] == null) sendFields[field] = value as JsonValue
+      }
+      for (const [field, value] of Object.entries(migratePromptField(currentFields, fromTool, toTool))) {
+        sendFields[field] = value as JsonValue
+      }
+      if (!isAutoTool(tool)) {
+        const { kept: addOns } = addOnsOn(currentFields, fromTool, toTool)
+        if (JSON.stringify(addOns.lora ?? undefined) !== JSON.stringify(currentFields.lora)) {
+          sendFields.lora = (addOns.lora ?? null) as JsonValue
+        }
+        if (JSON.stringify(addOns.models ?? undefined) !== JSON.stringify(currentFields.models)) {
+          sendFields.models = (addOns.models ?? null) as JsonValue
+        }
+      }
+    }
+    const nextFields: Record<string, JsonValue> = {}
+    for (const [field, value] of Object.entries({ ...currentFields, ...sendFields })) {
+      if (value !== null && value !== undefined) nextFields[field] = value as JsonValue
+    }
+    const touched = new Set(Object.keys(sendFields))
+    const pruneTyped = this.pruneTouchedFields(key, touched)
+    const body: AssetPatch = {
+      tool,
+      ...(Object.keys(sendFields).length ? { fields: sendFields } : {}),
+    }
+    this.over(
+      key,
+      { tool, ...(Object.keys(sendFields).length ? { fields: nextFields } : {}) },
+      (served, write) => this.client.patchAsset(this.projectId!, served, body, write),
+      "change the tool on",
+      edit,
+      {
+        done: (answer) => {
+          pruneTyped()
+          answer.warnings?.forEach((line) => say(line))
+        },
+      },
+    )
+    this.reshape(key)
+  }
+
+  /** Pins an Auto-routed take's concrete tool, checkpoint, LoRAs, and parameters onto the node without touching its Original prompt. */
+  pinAutoSetup(name: string, patch: PinSetupPatch) {
+    const key = this.resolveName(name)
+    const view = this.views.get(key)
+    if (!view?.asset || !patch.tool) return
+    void this.save(key)
+    const fromTool = isAutoTool(view.asset.tool)
+      ? autoToolForKind(view.asset.kind)
+      : this.tools.get().get(view.asset.tool ?? "")
+    const toTool = this.tools.get().get(patch.tool)
+    const label = toTool ? toolName(toTool) : patch.tool.split(/[/\\]/).at(-1) ?? patch.tool
+    const edit = this.step(`Pinned ${key} to ${label}`, [key])
+    const currentFields: Record<string, unknown> = { ...view.asset.fields, ...view.sent, ...view.drafts }
+    const sendFields: Record<string, JsonValue> = {}
+    if (toTool) {
+      for (const [field, value] of Object.entries(startingFields(toTool))) {
+        if (currentFields[field] == null && !(field in patch.fields)) sendFields[field] = value as JsonValue
+      }
+      for (const [field, value] of Object.entries(migratePromptField(currentFields, fromTool, toTool))) {
+        sendFields[field] = value as JsonValue
+      }
+    }
+    Object.assign(sendFields, patch.fields)
+    if (!("models" in sendFields) && currentFields.models != null) sendFields.models = null
+    if (!("lora" in sendFields) && currentFields.lora != null) sendFields.lora = null
+    const nextFields: Record<string, JsonValue> = {}
+    for (const [field, value] of Object.entries({ ...currentFields, ...sendFields })) {
+      if (value !== null && value !== undefined) nextFields[field] = value as JsonValue
+    }
+    const touched = new Set(Object.keys(sendFields))
+    const pruneTyped = this.pruneTouchedFields(key, touched)
+    const body: AssetPatch = {
+      tool: patch.tool,
+      ...(Object.keys(sendFields).length ? { fields: sendFields } : {}),
+    }
+    this.over(
+      key,
+      { tool: patch.tool, fields: nextFields },
+      (served, write) => this.client.patchAsset(this.projectId!, served, body, write),
+      "pin the Auto setup on",
+      edit,
+      {
+        done: (answer) => {
+          pruneTyped()
+          answer.warnings?.forEach((line) => say(line))
+          say(`Pinned ${label} setup`)
+        },
+      },
+    )
     this.reshape(key)
   }
 

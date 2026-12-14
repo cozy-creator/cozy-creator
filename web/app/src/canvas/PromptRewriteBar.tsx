@@ -2,6 +2,7 @@ import { type ReactNode, useEffect, useId, useRef, useState } from "react"
 import { ApiError } from "../api/client"
 import { useConnection } from "../app/Connection"
 import { Icon } from "../ui/Icon"
+import { isAutoTool } from "./autoRoute"
 import type { ElementView } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { fieldsOf } from "./controls"
@@ -85,7 +86,8 @@ export function PromptRewriteField({
   const negativeInputId = useId()
 
   const modelsField = store.valueOf(name, "models")
-  const modelKey = isPrimary ? enhancedModelKey(view.asset?.tool, modelsField) : ""
+  const autoTool = isAutoTool(view.asset?.tool)
+  const modelKey = isPrimary && !autoTool ? (enhancedModelKey(view.asset?.tool, modelsField) ?? "") : ""
   const accordionEnabled = Boolean(isPrimary && modelKey)
   const enhancedRaw = accordionEnabled ? store.valueOf(name, "enhanced") : undefined
   const savedEntry = accordionEnabled ? getEnhancedEntry(enhancedRaw, modelKey) : undefined
@@ -478,6 +480,21 @@ export function PromptRewriteField({
 
   const empty = !value.trim()
   const profileLabel = done ? done.profile_label || done.profile : ""
+
+  if (autoTool) {
+    return (
+      <div className={`prompt-field ${framed ? "framed" : ""}`}>
+        {children({
+          editorKey: "original",
+          value,
+          label,
+          onUserDraft: onOriginalAccordionDraft,
+          onUserSave: onSave,
+          onUserSubmit,
+        })}
+      </div>
+    )
+  }
 
   if (accordionEnabled) {
     // State 2: Viewing Enhanced (positive + optional negative), Original collapsed at top.

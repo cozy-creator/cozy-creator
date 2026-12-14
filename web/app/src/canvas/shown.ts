@@ -1,5 +1,6 @@
 import type { MainFile, Tool } from "../api/calcifer"
 import { COLLAPSED_BODY_HEIGHT } from "./attach"
+import { AUTO_TOOL_LABEL, isAutoTool } from "./autoRoute"
 import type { ElementView } from "./CanvasStore"
 import type { Box } from "./graph"
 
@@ -111,10 +112,10 @@ export const namesItsPackage = (tool: Tool) => Boolean(tool.package_title) && to
 
 /** A tool named away from its package's heading: `Qwen-Image-2.1 · Image`, and its label alone where that names its package already,
  *  `MiniMax H3 Edit`, never `MiniMax H3 · MiniMax H3 Edit`. */
-export const toolName = (tool: Tool) => (namesItsPackage(tool) || !tool.package_title ? tool.label : `${tool.package_title} · ${tool.label}`)
+export const toolName = (tool: Tool) => (isAutoTool(tool.id) ? AUTO_TOOL_LABEL : namesItsPackage(tool) || !tool.package_title ? tool.label : `${tool.package_title} · ${tool.label}`)
 
-/** What Calcifer makes itself, free, with no machine. */
-export const madeHere = (tool?: string | null) => tool === "cozy" || Boolean(tool?.startsWith("cozy/"))
+/** What Calcifer makes itself, free, with no machine. `cozy/auto` routes to a real generative model, so it is NOT made here. */
+export const madeHere = (tool?: string | null) => !isAutoTool(tool) && (tool === "cozy" || Boolean(tool?.startsWith("cozy/")))
 
 /** A box that makes something is what it's asked for; approved, it's that file, until its words are asked for. */
 export const faceOf = (view: ElementView): "edit" | "media" => view.asset?.kind === "image" ? (view.hereWords ? "edit" : "media") : (makes(view) && (view.hereWords || !view.asset?.pinned) ? "edit" : "media")
@@ -203,7 +204,11 @@ export function makingRun(view: ElementView): number | undefined {
 }
 
 /** A box an image tool makes: open, its takes have a + beside them, which writes the next one in its frame. */
-export const paints = (view: ElementView, tools: Map<string, Tool>) => makes(view) && !view.asset?.timeline && tools.get(view.asset?.tool ?? "")?.makes === "image"
+export const paints = (view: ElementView, tools: Map<string, Tool>) => {
+  if (!makes(view) || view.asset?.timeline) return false
+  if (isAutoTool(view.asset?.tool)) return view.asset?.kind === "image"
+  return tools.get(view.asset?.tool ?? "")?.makes === "image"
+}
 
 /** Showing no picture, or its words, a box is the shape it will make, which its corner changes; showing one, it's that picture's. */
 export const reshapes = (view: ElementView) => makes(view) && (Boolean(view.hereWords) || !shownOf(view))
