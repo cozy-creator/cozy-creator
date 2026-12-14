@@ -3688,8 +3688,12 @@ mod tests {
         ])
         .unwrap_err();
         assert!(
-            err.to_string().contains("2026-12-07") || err.to_string().contains("FaceID"),
-            "expected explicit FaceID refusal citing Owner decision, got: {err}"
+            err.to_string().contains("FaceID") && err.to_string().contains("IP-Adapter Plus"),
+            "expected explicit FaceID refusal pointing to IP-Adapter Plus, got: {err}"
+        );
+        assert!(
+            !err.to_string().contains("Owner decision") && !err.to_string().contains("2026-"),
+            "FaceID refusal must not leak internal metadata, got: {err}"
         );
     }
 
@@ -3833,7 +3837,8 @@ mod tests {
             &empty,
         )
         .unwrap_err();
-        assert!(err_face.contains("face_adapter") && err_face.contains("Owner decision (2026-12-07)"));
+        assert!(err_face.contains("face_adapter") && err_face.contains("FaceID"));
+        assert!(!err_face.contains("Owner decision") && !err_face.contains("2026-"));
 
         // 2b. HiDiffusion auto-enable & override resolution:
         //     - Auto-enables > 1.5 MP (e.g. 4 MP default 2048×2048): DDIM, 30 steps, CFG 7.5, negative appended.

@@ -45,7 +45,7 @@ pub use crate::hidiffusion::{
     SDXL_HIDIFFUSION_NATIVE_PIXELS, SDXL_HIDIFFUSION_NEGATIVE,
 };
 pub use crate::options::{
-    SDXL_OWNER_DECISION_TAG, SDXL_RETIRED_FACEID_KEYS, parse_sdxl_quant_policy,
+    SDXL_RETIRED_FACEID_KEYS, parse_sdxl_quant_policy,
     sdxl_clip_safe_quant_policy, sdxl_unet_default_quant_policy, sdxl_vae_safe_quant_policy,
     validate_sdxl_option_keys, validate_sdxl_request_map, validate_sdxl_request_options,
 };

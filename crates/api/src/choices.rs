@@ -163,7 +163,7 @@ impl<'a> Choices<'a> {
         {
             let (param, default) = (own.param.clone(), own.default.clone().unwrap_or_default());
             self.choose(&param, reference.to_owned())?;
-            let strength = if scale.is_empty() { String::new() } else { format!(" at its release's strength, not {scale} (a slot's LoRA takes none yet, cl-1320)") };
+            let strength = if scale.is_empty() { String::new() } else { format!(" at its default strength (custom strength {scale} is not supported for this LoRA slot yet)") };
             self.replaced.push(format!("--lora {written}: {reference} is the model of LoRA slot {param}, in place of {default}{strength}"));
             return Ok(());
         }

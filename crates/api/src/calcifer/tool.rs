@@ -466,6 +466,42 @@ pub fn reads_kind<'a>(fields: &'a [ToolField], kind: &str, able: bool) -> Option
     slot.or_else(|| fields.iter().filter(|field| field.ty == FieldType::Prompt).find(takes))
 }
 
+/// Retired per-model pixel-preservation toggle keys that are no longer exposed or accepted
+/// (smart pixel preservation is driven automatically by `<edit:name>` in the prompt).
+pub fn retired_option_reason(package_or_tool: &str, field: &str) -> Option<String> {
+    let trimmed = package_or_tool.trim();
+    let without_version = trimmed.split('@').next().unwrap_or(trimmed);
+    let without_scope = without_version
+        .strip_prefix("_/")
+        .or_else(|| without_version.strip_prefix("local/"))
+        .unwrap_or(without_version);
+    let pkg = without_scope.split('/').next().unwrap_or(without_scope);
+    if matches!(
+        pkg.to_ascii_lowercase().as_str(),
+        "qwen-image-2" | "qwen_image_2" | "qwen-image-2-turbo" | "qwen_image_2_turbo"
+    ) && field == "keep_unchanged"
+    {
+        return Some(
+            "The `keep_unchanged` option is no longer needed on Qwen-Image 2.1. \
+             Use `<edit:name>` in your prompt to edit an image in place with automatic detail \
+             preservation, or `<name>` to use it as a reference."
+                .to_owned(),
+        );
+    }
+    if matches!(
+        pkg.to_ascii_lowercase().as_str(),
+        "ideogram-4-6" | "ideogram-4.6" | "ideogram_4_6"
+    ) && matches!(field, "snapback" | "diff_snapback")
+    {
+        return Some(format!(
+            "The `{field}` option is no longer needed on Ideogram 4.6. \
+             Use `<edit:name>` in your prompt to edit an image in place with automatic detail \
+             preservation, or `<name>` to use it as a reference."
+        ));
+    }
+    None
+}
+
 /// Every tool of a package's interface: each public function that declares `@app.tool`. `summary` is what the package does in a line, its
 /// pyproject's description, which spells its name (`title`).
 pub fn tools_of(package: &str, release: &str, interface: &Interface, summary: &str) -> Vec<Tool> {
@@ -478,7 +514,13 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
     let makes = makes(callable)?;
     let package = shown(package);
     let default = |field: &Field| callable.invocable.defaults.get(&format!("request/{}", field.name)).cloned().or_else(|| field.default.clone());
-    let drawn = callable.request.fields.iter().filter(|field| !PLATFORM.contains(&field.name.as_str()));
+    let fields: Vec<ToolField> = callable
+        .request
+        .fields
+        .iter()
+        .filter(|field| !PLATFORM.contains(&field.name.as_str()) && retired_option_reason(&package, &field.name).is_none())
+        .filter_map(|field| field_of(field, default(field)))
+        .collect();
     let called = interface.call_slots(callable);
     let mut seen = std::collections::BTreeSet::new();
     let models = callable.models.iter().map(|slot| (&slot.param, slot))
@@ -498,7 +540,7 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
         local: false,
         installs: None,
         source: None,
-        fields: drawn.filter_map(|field| field_of(field, default(field))).collect(),
+        fields,
         pickup: pickup(&callable.request),
         model: choices::main_model(&callable.models, &called).map(|slot| model_slot(&slot.param, slot)),
         models,
@@ -776,4 +818,48 @@ fn bounds(field: &Field) -> Option<(f64, f64)> {
 
 fn number(field: &Field, hint: &str) -> Option<f64> {
     field.extra.get(hint).and_then(Value::as_f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tools_of_hides_retired_preserve_toggles_from_older_hub_manifests() {
+        let doc = json!({
+            "format": "cozy.package.interface/1",
+            "entrypoints": [{
+                "name": "image",
+                "tool": {"label": "Image", "named": "image"},
+                "invocable": {
+                    "module": "qwen_image_2",
+                    "export": "image",
+                    "defaults": {"request/keep_unchanged": true},
+                    "parameters": ["instructions", "keep_unchanged"]
+                },
+                "request": {
+                    "fields": [
+                        {"name": "instructions", "type": {"prompt": ["image"]}, "wire": "optional"},
+                        {"name": "keep_unchanged", "type": "bool", "wire": "optional", "default": true}
+                    ]
+                },
+                "result": {
+                    "fields": [{"name": "image", "type": {"asset": "image"}}]
+                }
+            }]
+        });
+        let iface = Interface::parse(&doc).expect("valid interface");
+        let tools = tools_of("_/qwen-image-2", "0.17.0", &iface, "Qwen-Image 2.1");
+        assert_eq!(tools.len(), 1);
+        assert!(
+            tools[0].fields.iter().all(|f| f.field != "keep_unchanged"),
+            "older Hub manifest must not expose retired keep_unchanged toggle: {:?}",
+            tools[0].fields
+        );
+        let reason = retired_option_reason("_/qwen-image-2@0.17.0", "keep_unchanged").unwrap();
+        assert!(reason.contains("<edit:name>"));
+        assert!(!reason.contains("Owner decision"));
+        assert!(!reason.contains("2026-"));
+    }
 }

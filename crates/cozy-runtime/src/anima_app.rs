@@ -254,7 +254,7 @@ impl AnimaRequestExtras {
                     }
                 } else if strength > 0.0 {
                     return Err(format!(
-                        "Anima `control[{idx}].kind` = {kind:?} (strength={strength}) is not supported yet (only `inpaint` is supported in Phase 1; depth/pose/lineart/sketch control adapters require Phase 2)"
+                        "Anima does not support `{kind}` control inputs yet (at `control[{idx}]`). Currently only `inpaint` is supported."
                     ));
                 }
             }
@@ -1387,8 +1387,8 @@ mod tests {
             )
             .unwrap_err();
             assert!(
-                err.contains(kind) && err.contains("Phase 2"),
-                "expected explicit refusal for {kind}, got: {err}"
+                err.contains(kind) && err.contains("inpaint") && !err.contains("Phase"),
+                "expected clean explicit refusal for {kind}, got: {err}"
             );
             // Explicitly disabled (strength == 0.0) is allowed.
             assert!(

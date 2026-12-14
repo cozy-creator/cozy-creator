@@ -185,9 +185,9 @@ impl Ideogram46RequestExtras {
         for retired in ["snapback", "diff_snapback"] {
             if obj.contains_key(retired) {
                 return Err(format!(
-                    "`{retired}` on ideogram-4-6 has been retired (Owner decision 2026-12-13): \
-                     smart pixel preservation is now automatic when editing an image via \
-                     `<edit:name>` and disabled for plain `<name>` references."
+                    "The `{retired}` option is no longer needed on Ideogram 4.6. \
+                     Use `<edit:name>` in your prompt to edit an image in place with automatic \
+                     detail preservation, or `<name>` to use it as a reference."
                 ));
             }
         }
@@ -1193,8 +1193,9 @@ mod tests {
                 )
                 .unwrap_err();
                 assert!(err.contains(retired_key), "{err}");
-                assert!(err.contains("(Owner decision 2026-12-13)"), "{err}");
                 assert!(err.contains("<edit:name>"), "{err}");
+                assert!(!err.contains("Owner decision"), "{err}");
+                assert!(!err.contains("2026-"), "{err}");
             }
         }
     }
