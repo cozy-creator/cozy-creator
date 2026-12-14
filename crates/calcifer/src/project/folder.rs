@@ -1549,7 +1549,54 @@ impl Folder {
     /// Keeps the board a render ended on, for a read after this project has closed and opened again.
     pub(crate) fn keep_board(&self, board: &api::calcifer::project::Board) -> Result<(), Error> {
         let kept = KeptBoard { bound: self.bound(), board: board.clone() };
-        self.write_past(|conn| db::set_meta(conn, &self.db(), BOARD, Some(&serde_json::to_string(&kept).expect("a board serializes"))))
+        self.write_past(|conn| {
+            let failed = |e: rusqlite::Error| Error::new(Kind::Unavailable, "project_db", e.to_string());
+            let tx = conn.unchecked_transaction().map_err(failed)?;
+            for job in &board.jobs {
+                if job.id.is_empty()
+                    || matches!(
+                        job.state,
+                        api::calcifer::project::JobState::Waiting | api::calcifer::project::JobState::Running
+                    )
+                {
+                    continue;
+                }
+                let k = format!("render-job:{}", job.id);
+                if db::meta(&tx, &k).is_some() {
+                    db::set_meta(&tx, &self.db(), &k, Some(&serde_json::to_string(job).expect("board job serializes")))?;
+                }
+            }
+            db::set_meta(&tx, &self.db(), BOARD, Some(&serde_json::to_string(&kept).expect("a board serializes")))?;
+            tx.commit().map_err(failed)
+        })
+    }
+
+    /// Persist a terminal job's outcome immediately when tracked by an explicit render action (`render-job:<id>`).
+    pub(crate) fn keep_action_job(&self, job: &api::calcifer::project::Job) -> Result<(), Error> {
+        if job.id.is_empty()
+            || matches!(
+                job.state,
+                api::calcifer::project::JobState::Waiting | api::calcifer::project::JobState::Running
+            )
+        {
+            return Ok(());
+        }
+        let k = format!("render-job:{}", job.id);
+        let tracked = self.reading_db(|conn| db::meta(conn, &k).is_some())?;
+        if !tracked {
+            return Ok(());
+        }
+        let json = serde_json::to_string(job).expect("board job serializes");
+        if let Some(act) = acting(self.id()) {
+            act.extra.borrow_mut().meta.push((k, Some(json)));
+            return Ok(());
+        }
+        self.write_past(|conn| {
+            if db::meta(conn, &k).is_some() {
+                db::set_meta(conn, &self.db(), &k, Some(&json))?;
+            }
+            Ok(())
+        })
     }
 
     /// The machines its runs go to (cl-873), each by name; none: any machine. A local setting, as its route code is: not the
@@ -1563,7 +1610,7 @@ impl Folder {
     pub(crate) fn set_machines(&self, machines: &[String]) -> Result<(), Error> {
         let kept = (!machines.is_empty()).then(|| serde_json::to_string(machines).expect("names serialize"));
         self.act(|| {
-            acting(self.id()).expect("in its act").extra.borrow_mut().meta.push((MACHINES, kept));
+            acting(self.id()).expect("in its act").extra.borrow_mut().meta.push((MACHINES.to_owned(), kept));
             Ok(())
         })
     }
@@ -1577,7 +1624,7 @@ impl Folder {
     pub(crate) fn set_appearance(&self, appearance: Option<&api::calcifer::Appearance>) -> Result<(), Error> {
         let kept = appearance.map(|appearance| serde_json::to_string(appearance).expect("an appearance serializes"));
         self.act(|| {
-            acting(self.id()).expect("in its act").extra.borrow_mut().meta.push((APPEARANCE, kept));
+            acting(self.id()).expect("in its act").extra.borrow_mut().meta.push((APPEARANCE.to_owned(), kept));
             Ok(())
         })
     }
@@ -1948,8 +1995,68 @@ impl Folder {
     }
 
     /// What the request under `key` asked and answered here, if it was kept.
-    pub(super) fn keyed(&self, key: &str) -> Option<db::Keyed> {
-        self.reading_db(|conn| db::keyed(conn, key)).ok().flatten()
+    pub(super) fn keyed(&self, key: &str) -> Result<Option<db::Keyed>, Error> {
+        self.reading_db(|conn| db::keyed(conn, key))?.map_err(|e| Error::new(Kind::Unavailable, "project_db", e.to_string()))
+    }
+
+    /// Reconcile a render action's job rows with persisted terminal records and durable lock versions across all asset names.
+    pub(super) fn resolve_action_jobs(&self, jobs: &mut [api::calcifer::project::Job]) -> Result<(), Error> {
+        self.reading_db(|conn| {
+            for job in jobs.iter_mut() {
+                let Some(value) = db::meta(conn, &format!("render-job:{}", job.id)).filter(|s| !s.is_empty()) else { continue };
+                let saved: api::calcifer::project::Job = serde_json::from_str(&value)
+                    .map_err(|e| Error::new(Kind::Unavailable, "render_outcome_invalid", e.to_string()))?;
+                if saved.id == job.id {
+                    *job = saved;
+                }
+            }
+            Ok::<(), Error>(())
+        })??;
+        let lock = self.lock()?;
+        for job in jobs.iter_mut() {
+            if job.id.is_empty() {
+                continue;
+            }
+            let mut matched = None;
+            for asset in lock.assets.values() {
+                if let Some(version) = asset.versions.iter().find(|v| v.id == job.id) {
+                    matched = Some((asset, version, false));
+                    break;
+                }
+                if let Some(version) = asset.discarded.iter().find(|v| v.id == job.id) {
+                    matched = Some((asset, version, true));
+                    break;
+                }
+            }
+            if let Some((asset, version, discarded)) = matched {
+                if !asset.name.is_empty() {
+                    job.asset.clone_from(&asset.name);
+                }
+                if matches!(
+                    job.state,
+                    api::calcifer::project::JobState::Waiting | api::calcifer::project::JobState::Running
+                ) {
+                    job.state = api::calcifer::project::JobState::Done;
+                    job.number = Some(version.number);
+                    job.run = version.run.or(job.run);
+                    job.took_ms = (version.execution_ms > 0).then_some(version.execution_ms).or(job.took_ms);
+                    job.path = if discarded {
+                        None
+                    } else {
+                        version.main().and_then(|sha| lock.files.get(sha)).map(|f| f.path.clone()).filter(|p| !p.is_empty())
+                    };
+                    job.why = None;
+                }
+            } else if let Some((_, pending)) = lock.pending.iter().find(|(k, p)| p.job_of(k) == job.id.as_str()) {
+                if !pending.asset.is_empty() {
+                    job.asset.clone_from(&pending.asset);
+                }
+                if pending.run > 0 {
+                    job.run = Some(pending.run);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The answer the request under `key` gave, kept on its row.

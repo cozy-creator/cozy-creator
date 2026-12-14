@@ -149,13 +149,11 @@ async fn keyed(api: Arc<Api>, key: String, request: Request, next: Next) -> Resp
     let Ok(bytes) = to_bytes(body, MOST).await else {
         return Refusal(Error::new(Kind::Validation, "body_too_large", format!("A write can be at most {MOST} bytes."))).into_response();
     };
-    let mut hasher = Sha256::new();
-    hasher.update(parts.method.as_str());
-    hasher.update(b" ");
-    hasher.update(parts.uri.path_and_query().map_or("", |p| p.as_str()));
-    hasher.update(b"\n");
-    hasher.update(&bytes);
-    let digest = hex::encode(hasher.finalize());
+    let receipt = parts.method == Method::POST && is_render_actions_path(parts.uri.path());
+    if key.starts_with("render:") != receipt {
+        return Refusal(Error::new(Kind::Usage, "render_action_key", "The render: prefix is reserved for render actions.")).into_response();
+    }
+    let digest = request_digest(&parts.method, parts.uri.path_and_query().map_or("", |p| p.as_str()), &bytes, receipt);
     let one = Arc::clone(GOING.lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()).or_default());
     let held = one.lock().await;
     let project = match project_of(&api, &mut parts).await { Ok(project) => project, Err(refusal) => return refusal.into_response() };
@@ -163,9 +161,10 @@ async fn keyed(api: Arc<Api>, key: String, request: Request, next: Next) -> Resp
         Some(project) => {
             let folder = &project.folder;
             match folder.keyed(&key) {
-                Some(kept) if kept.digest != digest => conflict(&key),
-                Some(kept) => replay(kept.answer),
-                None => {
+                Err(error) => Refusal(error).into_response(),
+                Ok(Some(kept)) if kept.digest != digest => conflict(&key),
+                Ok(Some(kept)) => replay(kept.answer),
+                Ok(None) => {
                     let request = Request::from_parts(parts, Body::from(bytes));
                     let claim = Claim { key: Some((key.clone(), digest.clone())), ..Claim::default() };
                     let response = CLAIM.scope(RefCell::new(claim), next.run(request)).await;
@@ -224,7 +223,29 @@ fn conflict(key: &str) -> Response {
 
 /// A project write's answer, kept on its key's row: when it succeeded, or when its effect committed under the key whatever it answered.
 async fn keep_here(folder: &super::Folder, key: &str, digest: String, response: Response) -> Response {
-    let committed = folder.keyed(key).is_some();
+    let recorded = match folder.keyed(key) {
+        Ok(recorded) => recorded,
+        Err(error) => return Refusal(error).into_response(),
+    };
+    if key.starts_with("render:") {
+        // The transaction's membership is definitive, even if a later
+        // snapshot of the live board has already lost these jobs.
+        return match recorded.and_then(|kept| kept.answer) {
+            Some(answer) => {
+                let mut canonical = replay(Some(answer));
+                canonical.headers_mut().remove(REPLAYED);
+                canonical
+            }
+            None if !response.status().is_success() => response,
+            None => Refusal(Error::new(
+                Kind::Unavailable,
+                "render_receipt_unavailable",
+                "The render could not be confirmed. Inspect the project before submitting more.",
+            ))
+            .into_response(),
+        };
+    }
+    let committed = recorded.is_some();
     if !response.status().is_success() && !committed {
         return response;
     }
@@ -264,6 +285,33 @@ async fn keep_created(api: &Arc<Api>, key: &str, digest: String, response: Respo
     Response::from_parts(parts, Body::from(bytes))
 }
 
+fn is_render_actions_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/v1/projects/") else {
+        return false;
+    };
+    let Some((id, tail)) = rest.split_once('/') else {
+        return false;
+    };
+    !id.is_empty() && tail == "render-actions"
+}
+
+fn request_digest(method: &Method, path_and_query: &str, bytes: &[u8], receipt: bool) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(method.as_str());
+    hasher.update(b" ");
+    hasher.update(path_and_query);
+    hasher.update(b"\n");
+    if receipt && let Ok(mut runs) = serde_json::from_slice::<api::calcifer::project::Runs>(bytes) {
+        runs.agreed = None;
+        if let Ok(normalized) = serde_json::to_vec(&runs) {
+            hasher.update(&normalized);
+            return hex::encode(hasher.finalize());
+        }
+    }
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
 fn replay(kept: Option<(u16, String, Vec<u8>)>) -> Response {
     let (status, content_type, body) = kept.unwrap_or_else(|| (200, "application/json".to_owned(), b"{}".to_vec()));
     let mut response = Response::new(Body::from(body));
@@ -279,6 +327,54 @@ fn replay(kept: Option<(u16, String, Vec<u8>)>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_actions_path_matches_only_project_collection_route() {
+        assert!(is_render_actions_path("/v1/projects/proj-1/render-actions"));
+        assert!(is_render_actions_path("/v1/projects/%2Ftmp%2Fcut/render-actions"));
+        assert!(!is_render_actions_path("/v1/projects//render-actions"));
+        assert!(!is_render_actions_path("/v1/projects/proj-1/assets/render-actions"));
+        assert!(!is_render_actions_path("/v1/projects/proj-1/render-actions/cut1"));
+        assert!(!is_render_actions_path("/v1/render-actions"));
+    }
+
+    #[test]
+    fn render_action_digest_ignores_live_rental_agreed_price_shift() {
+        let path = "/v1/projects/proj-1/render-actions";
+        let first = serde_json::to_vec(&serde_json::json!({
+            "names": ["shot_1"],
+            "n": 1,
+            "on": ["new:rtx5090"],
+            "agreed": { "usd_micros_per_hour": 500_000 }
+        }))
+        .unwrap();
+        let shifted = serde_json::to_vec(&serde_json::json!({
+            "names": ["shot_1"],
+            "n": 1,
+            "on": ["new:rtx5090"],
+            "agreed": { "usd_micros_per_hour": 650_000 }
+        }))
+        .unwrap();
+        let unquoted = serde_json::to_vec(&serde_json::json!({
+            "names": ["shot_1"],
+            "n": 1,
+            "on": ["new:rtx5090"]
+        }))
+        .unwrap();
+        let different_target = serde_json::to_vec(&serde_json::json!({
+            "names": ["shot_2"],
+            "n": 1,
+            "on": ["new:rtx5090"]
+        }))
+        .unwrap();
+        let d1 = request_digest(&Method::POST, path, &first, true);
+        let d2 = request_digest(&Method::POST, path, &shifted, true);
+        let d3 = request_digest(&Method::POST, path, &unquoted, true);
+        let d4 = request_digest(&Method::POST, path, &different_target, true);
+        assert_eq!(d1, d2);
+        assert_eq!(d1, d3);
+        assert_ne!(d1, d4);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn blocking_preserves_keyed_claim_task_local() {

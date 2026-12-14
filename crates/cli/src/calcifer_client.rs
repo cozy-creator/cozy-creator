@@ -191,6 +191,23 @@ impl Client {
         Self::new(ctx)
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(dir: &Path, address: std::net::SocketAddr) -> Self {
+        Self(Arc::new(Inner {
+            http: tensorfs::fetch::http(&[]).unwrap().no_proxy().build().unwrap(),
+            home: Home::under(dir),
+            user_home: dir.to_owned(),
+            json: true,
+            holder: Mutex::new(Some(Holder {
+                address,
+                token: "fixture-token".into(),
+                pid: std::process::id(),
+                version: ::api::VERSION.into(),
+                started_at_ms: 0,
+            })),
+        }))
+    }
+
     /// What this home's lock says of its Calcifer, starting nothing.
     pub(crate) fn lock_state(&self) -> Lock {
         let free = self.lock_free();

@@ -1,6 +1,8 @@
 //! `cozy render`: the page's Render, on its route (`POST /v1/projects/{id}/runs`), followed on `GET /v1/events` until what it asked
 //! lands (cl-956). It renders the named nodes and nothing else (cl-1192): each reads what it reads has now. A node already rendering is
 //! joined, so running it again never pays twice, and killing it never cancels the render.
+pub(crate) mod action;
+
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -10,7 +12,7 @@ use std::{
 use api::{
     calcifer::{
         NoteLevel, On, ProjectShowReply, RunQuote, Shown, StreamEvent,
-        project::{Asked, AssetVersions, Board, Job, JobState, Pickup, Runs, Said, State},
+        project::{Asked, AssetVersions, Board, Job, JobState, Pickup, Runs, Said, State, TakeNow, VersionPrefix},
         tool::Tools,
     },
     error::{Error, Kind},
@@ -38,6 +40,8 @@ fn stood(job: &Job) -> Option<&str> {
 }
 
 const EXAMPLES: &str = "Examples
+  cozy render shot_1 --detach --action-id cut1
+  cozy run wait render:cut1 --timeout 30s
   cozy render film                    a new take of film, from what it reads now
   cozy render shot_1 shot_2 film      each in turn: film reads the takes shot_1 and shot_2 make here
   cozy render shot_2 -n 3             three takes of shot_2
@@ -53,6 +57,12 @@ cancel <run> does), and running it again joins it.";
 #[derive(clap::Args, Debug)]
 #[command(after_help = EXAMPLES)]
 pub(crate) struct Args {
+    /// Return a durable project receipt immediately after admission.
+    #[arg(short = 'd', long)]
+    detach: bool,
+    /// Reuse this project-scoped key to recover the same request, even after it finishes.
+    #[arg(long, value_name = "ID")]
+    action_id: Option<String>,
     /// The nodes to render.
     #[arg(required = true, value_name = "NAME")]
     names: Vec<String>,
@@ -89,6 +99,19 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         // Where Calcifer places it, this computer's alone too: a render there that may be slow says so as it goes (cl-1066).
         None => vec![],
     };
+    if args.detach || args.action_id.is_some() {
+        let runs = Runs {
+            names: args.names.clone(),
+            n,
+            on,
+            hub: ctx.hub().to_string(),
+            approve: false,
+            pickup,
+            takes: vec![],
+            agreed: None,
+        };
+        return action::submit(ctx, &project, &args, runs).await;
+    }
     // The page's stream, showing this project, from before the board is read: no change falls between.
     let watch = project.watch().await?;
     let head: State = project.calcifer.get(&format!("{}?assets=false", project.at(&[]))).await?;
@@ -124,27 +147,81 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         return Ok(follow.nothing(&said));
     }
     follow.begin(&said);
-    landed(follow, &project, watch, ask.as_deref()).await
+    landed(follow, &project, watch, ask.as_deref(), None).await
+}
+
+/// Reconnect to Calcifer's event stream and read the project board with bounded
+/// backoff (~10s total, capped by any caller wait deadline).
+async fn reconnect(
+    project: &Project,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<(Watch<StreamEvent>, Option<Board>), Error> {
+    const RECONNECT_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+    const DELAYS_MS: [u64; 6] = [250, 500, 1000, 2000, 3000, 3250];
+    let stop = match deadline {
+        Some(limit) => limit.min(tokio::time::Instant::now() + RECONNECT_BUDGET),
+        None => tokio::time::Instant::now() + RECONNECT_BUDGET,
+    };
+    let mut last_err = None;
+    for &delay_ms in &DELAYS_MS {
+        let now = tokio::time::Instant::now();
+        if now >= stop {
+            break;
+        }
+        let wait = std::time::Duration::from_millis(delay_ms).min(stop.saturating_duration_since(now));
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+        match project.watch().await {
+            Ok(watch) => match project.calcifer.get::<State>(&format!("{}?assets=false", project.at(&[]))).await {
+                Ok(head) => return Ok((watch, head.board)),
+                Err(err) => last_err = Some(err),
+            },
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        Error::new(Kind::Unavailable, "events_unanswered", "Calcifer's event stream disconnected")
+    }))
 }
 
 /// Until what `follow` follows has landed, as the project's stream says: then its answer.
-async fn landed(mut follow: Follow<'_>, project: &Project, mut watch: Watch<StreamEvent>, ask: Option<&str>) -> Result<ExitCode, Error> {
+async fn landed(
+    mut follow: Follow<'_>,
+    project: &Project,
+    mut watch: Watch<StreamEvent>,
+    ask: Option<&str>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<ExitCode, Error> {
+    // A restarted walker publishes an empty board before restoring its jobs. Check durable
+    // take identities only while a followed job is missing, even if unrelated events keep arriving.
+    let mut check = tokio::time::Instant::now();
     loop {
-        follow.land(project).await?;
-        if follow.done(ask) {
+        if !follow.missing.is_empty() && tokio::time::Instant::now() >= check {
+            follow.recover(project).await?;
+            check = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        }
+        follow.land(project, ask).await?;
+        if follow.done() {
             break;
         }
-        match watch.change().await {
+        let change = tokio::select! {
+            event = watch.change() => event,
+            _ = tokio::time::sleep_until(check), if !follow.missing.is_empty() => continue,
+        };
+        match change {
             Some(StreamEvent::BoardUpdated { project: of, board }) if of == project.id => follow.board(*board),
             Some(StreamEvent::JobUpdated { project: of, job, seq }) if of == project.id => follow.job(*job, seq),
             Some(_) => {}
             // Behind or closed, Calcifer restarting too: a new stream first, then the board as it stands, so nothing falls between.
             None => {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                watch = project.watch().await?;
-                let head: State = project.calcifer.get(&format!("{}?assets=false", project.at(&[]))).await?;
-                if let Some(board) = head.board {
-                    follow.board(board);
+                let (reconnected, board) = reconnect(project, deadline)
+                    .await
+                    .map_err(|err| follow.interrupted(err))?;
+                watch = reconnected;
+                match board {
+                    Some(board) if board.seq >= follow.seq => follow.board(board),
+                    _ => follow.board(Board { seq: follow.seq, ..Board::default() }),
                 }
             }
         }
@@ -186,7 +263,7 @@ impl<'a> Watching<'a> {
             return Ok(follow.nothing(&asked.said));
         }
         follow.begin(&asked.said);
-        landed(follow, &self.project, self.watch, asked.ask.as_deref()).await
+        landed(follow, &self.project, self.watch, asked.ask.as_deref(), None).await
     }
 }
 
@@ -208,7 +285,7 @@ impl Project {
         let Some(StreamEvent::Hello { stream, .. }) = watch.change().await else {
             return Err(Error::new(Kind::Unavailable, "events_unanswered", "Calcifer's event stream ended before it began").next("cozy doctor"));
         };
-        let shown: ProjectShowReply = self.calcifer.put(&path(&["v1", "events", &stream]), &Shown { projects: vec![self.id.clone()], ..Shown::default() }).await?;
+        let shown: ProjectShowReply = self.calcifer.put(&path(&["v1", "events", &stream]), &Shown { projects: vec![self.id.clone()], observe_only: true, ..Shown::default() }).await?;
         match shown.refused.into_values().next() {
             Some(refused) => Err(refused.error),
             None => Ok(watch),
@@ -266,6 +343,10 @@ struct Follow<'a> {
     before: HashSet<String>,
     /// The jobs it follows, in the order it found them.
     mine: Vec<String>,
+    /// Last known rows of jobs missing from a newer board. Disappearing is not a terminal event.
+    missing: Vec<Job>,
+    /// Jobs recovered from durable terminal storage after leaving the live board.
+    settled: HashSet<String>,
     /// Each one's line, said once.
     said: HashSet<String>,
     /// What a person on a terminal was last told of each.
@@ -274,6 +355,9 @@ struct Follow<'a> {
     /// When the walk its board is of began: another's says its lines from the first.
     began: i64,
     ended: Option<api::calcifer::project::Ended>,
+    /// Some for receipt-bound observers. Membership is frozen at acceptance.
+    action: Option<String>,
+    outcomes: Vec<Value>,
     takes: Vec<Value>,
     failed: Vec<Job>,
     /// The widest `name take N`, so lines line up.
@@ -290,11 +374,15 @@ impl<'a> Follow<'a> {
             seq: board.seq,
             before,
             mine: vec![],
+            missing: vec![],
+            settled: HashSet::new(),
             said: HashSet::new(),
             told: HashMap::new(),
             lines: board.said.len(),
             began: board.began_at_ms,
             ended: board.ended.clone(),
+            action: None,
+            outcomes: vec![],
             takes: vec![],
             failed: vec![],
             width: 0,
@@ -314,6 +402,13 @@ impl<'a> Follow<'a> {
         if board.began_at_ms != self.began {
             (self.began, self.lines) = (board.began_at_ms, 0);
         }
+        let current: HashSet<_> = board.jobs.iter().map(|job| &job.id).collect();
+        self.missing.retain(|old| !current.contains(&old.id));
+        for old in &self.jobs {
+            if self.mine.contains(&old.id) && !self.said.contains(&old.id) && !current.contains(&old.id) {
+                self.missing.push(old.clone());
+            }
+        }
         self.jobs = board.jobs;
         self.ended = board.ended;
         for said in board.said.iter().skip(self.lines) {
@@ -332,6 +427,7 @@ impl<'a> Follow<'a> {
             return;
         }
         self.seq = seq;
+        self.missing.retain(|old| old.id != job.id);
         match self.jobs.iter_mut().find(|held| held.id == job.id) {
             Some(held) => *held = job,
             None => self.jobs.push(job),
@@ -341,7 +437,7 @@ impl<'a> Follow<'a> {
 
     /// The jobs of the named nodes, and of what those wait for, all the way up: each is followed from when it's first seen.
     fn adopt(&mut self) {
-        loop {
+        while self.action.is_none() {
             let mine: HashSet<&str> = self.mine.iter().map(String::as_str).collect();
             let wanted: HashSet<String> = (self.jobs.iter().filter(|job| mine.contains(job.id.as_str())))
                 .flat_map(|job| job.needs.iter().map(|name| key(name)))
@@ -365,7 +461,7 @@ impl<'a> Follow<'a> {
     /// What the render said of the named nodes: warnings, and why one renders nothing or was joined.
     fn begin(&self, said: &[Said]) {
         if self.ctx.json {
-            output::ndjson(&json!({"type": "asked", "jobs": self.mine_jobs().map(|job| json!({"name": job.asset, "state": job.state})).collect::<Vec<_>>(), "said": said}));
+            output::ndjson(&json!({"type": "asked", "jobs": self.mine_jobs().map(|job| json!({"job_id": job.id, "name": job.asset, "state": job.state, "run": job.run})).collect::<Vec<_>>(), "said": said}));
             return;
         }
         for said in said.iter().filter(|said| said.level == NoteLevel::Warning) {
@@ -395,27 +491,77 @@ impl<'a> Follow<'a> {
             false => format!("nothing to render: {}", why.join("; ")),
         };
         if self.ctx.json {
-            output::ndjson(&json!({"type": "rendered", "takes": [], "nothing": line}));
+            output::ndjson(&json!({"type": "rendered", "takes": [], "outcomes": [], "handle": self.action, "nothing": line, "said": said}));
         }
         output::nothing(self.ctx, &line);
         ExitCode::SUCCESS
     }
 
-    /// Whether everything it follows ended, and each take it made is here: else, once the walk that made it ends. One gone from the board
-    /// went with a walk that ended.
-    fn done(&self, ask: Option<&str>) -> bool {
-        let walked = self.ended.as_ref().is_some_and(|ended| ask.is_none_or(|ask| ended.asks.iter().any(|held| held == ask)));
-        let gone = |id: &String| !self.jobs.iter().any(|job| &job.id == id);
-        self.mine_jobs().all(|job| ended(job.state)) && (walked || self.mine.iter().all(|id| self.said.contains(id) || gone(id)))
+    /// Every adopted job needs a terminal observation, including joins and jobs from an earlier walk.
+    fn done(&self) -> bool {
+        self.mine.iter().all(|id| self.said.contains(id))
+    }
+
+    fn interrupted(&self, err: Error) -> Error {
+        let outstanding = self.missing.iter().chain(self.mine_jobs()).find(|job| !self.said.contains(&job.id));
+        match outstanding {
+            Some(job) => unknown(job).cause(err.code.clone()),
+            None => err,
+        }
+    }
+
+    /// Look up only missing jobs. A take keeps its id from the request through the committed version.
+    async fn recover(&mut self, project: &Project) -> Result<(), Error> {
+        // Completion can race a new walk. A failed or reused job need not
+        // produce a new version, so check the action's terminal record too.
+        let outcomes = match self.action.as_deref().and_then(|key| key.strip_prefix("render:")) {
+            Some(id) => {
+                let answer: Asked = project.calcifer.get(&project.at(&["render-actions", id])).await?;
+                answer.board.jobs
+            }
+            None => vec![],
+        };
+        let mut assets = HashMap::new();
+        for mut job in std::mem::take(&mut self.missing) {
+            if let Some(saved) = outcomes.iter().find(|saved| saved.id == job.id) {
+                if ended(saved.state) {
+                    self.settled.insert(saved.id.clone());
+                    self.jobs.push(saved.clone());
+                    continue;
+                }
+                if !saved.asset.is_empty() {
+                    job.asset.clone_from(&saved.asset);
+                }
+                job.run = saved.run.or(job.run);
+            }
+            if !assets.contains_key(&job.asset) {
+                let held = project.versions(&job.asset).await.map_err(|err| unknown(&job).cause(err.code.clone()))?;
+                assets.insert(job.asset.clone(), held.asset);
+            }
+            let asset = &assets[&job.asset];
+            if recovered(&mut job, &asset.takes, &asset.prefixes)? {
+                if let Some(file) = job_file(&project.dir, job.path.as_deref())
+                    && !file.is_file()
+                {
+                    return Err(output_unavailable(&job, &format!("its local file is missing at {}", file.display())));
+                }
+                self.settled.insert(job.id.clone());
+                self.jobs.push(job);
+            } else {
+                self.missing.push(job);
+            }
+        }
+        Ok(())
     }
 
     /// Each job it follows that ended, said once: a take, once its file is here.
-    async fn land(&mut self, project: &Project) -> Result<(), Error> {
-        let walked = self.ended.is_some();
+    async fn land(&mut self, project: &Project, ask: Option<&str>) -> Result<(), Error> {
+        let walked = self.ended.as_ref().is_some_and(|ended| ask.is_none_or(|ask| ended.asks.iter().any(|held| held == ask)));
         let ended: Vec<Job> = self.mine_jobs().filter(|job| ended(job.state) && !self.said.contains(&job.id)).cloned().collect();
         for job in ended {
-            let file = job.path.as_deref().map(|at| project.dir.join(at));
-            if job.state == JobState::Done && file.as_ref().is_some_and(|file| !file.exists()) && !walked {
+            let file = job_file(&project.dir, job.path.as_deref());
+            let settled = walked || self.settled.contains(&job.id);
+            if job.state == JobState::Done && file.as_ref().is_some_and(|file| !file.is_file()) && !settled {
                 continue;
             }
             self.said.insert(job.id.clone());
@@ -430,22 +576,26 @@ impl<'a> Follow<'a> {
     async fn landed(&mut self, project: &Project, job: &Job, file: Option<&Path>) -> Result<(), Error> {
         let label = label(job);
         let Some(number) = job.number else {
-            self.line(&label, job.why.as_deref().unwrap_or("done"), json!({"name": job.asset, "state": job.state}));
+            self.line(&label, job.why.as_deref().unwrap_or("done"), json!({"name": job.asset, "job_id": job.id, "state": job.state}));
             return Ok(());
         };
+        let held = project.versions(&job.asset).await.ok();
+        let prefix = held.as_ref().and_then(|h| h.asset.prefixes.iter().find(|prefix| prefix.number == number));
+        let main = prefix.and_then(|prefix| prefix.main.clone());
+        let reused = job.why.as_deref().is_some_and(|why| MADE_NOTHING.contains(&why)) || stood(job).is_some();
+        let resolved_file = resolve_landed_file(&project.dir, job, number, held.as_ref(), file, reused, self.action.is_some())?;
+        let file = resolved_file.as_deref();
         if job.why.as_deref().is_some_and(|why| MADE_NOTHING.contains(&why)) {
             let why = job.why.clone().unwrap_or_default();
-            self.line(&label, &why, json!({"name": job.asset, "number": number, "state": "stands", "why": why}));
+            self.line(&label, &why, json!({"name": job.asset, "job_id": job.id, "id": prefix.map(|v| &v.id), "number": number, "state": "stands", "why": why, "file": file}));
             return Ok(());
         }
         // No run made it: a tool that takes no seed, or a box at a fixed seed, on inputs one of its takes already holds (Calcifer's
         // `Project::stands`). That take stands, and why is said in place of a time (cl-1271).
         if let Some(why) = stood(job) {
-            self.line(&label, &format!("nothing new to render: {why}"), json!({"name": job.asset, "number": number, "state": "stands", "why": why}));
+            self.line(&label, &format!("nothing new to render: {why}"), json!({"name": job.asset, "job_id": job.id, "id": prefix.map(|v| &v.id), "number": number, "state": "stands", "why": why, "file": file}));
             return Ok(());
         }
-        let held = project.versions(&job.asset).await.ok();
-        let main = held.as_ref().and_then(|held| held.asset.prefixes.iter().find(|prefix| prefix.number == number)).and_then(|prefix| prefix.main.clone());
         let version = held.as_ref().and_then(|held| held.versions.iter().find(|version| version.number == number));
         let seconds = job.seconds.or_else(|| main.as_ref().and_then(|main| main.duration_ms).filter(|ms| *ms > 0).map(|ms| ms as f64 / 1000.0));
         let seams = match (job.run, main.as_ref().is_some_and(|main| main.field == "video")) {
@@ -474,7 +624,8 @@ impl<'a> Follow<'a> {
         }
         let warnings = version.map(|version| version.warnings.clone()).unwrap_or_default();
         let take = json!({
-            "name": job.asset, "number": number, "state": "done", "file": file, "run": job.run, "took_ms": took, "seconds": seconds,
+            "name": job.asset, "job_id": job.id, "id": prefix.map(|v| &v.id),
+            "number": number, "state": "done", "file": file, "run": job.run, "took_ms": took, "seconds": seconds,
             "seams": seams, "warnings": warnings,
         });
         self.line(&label, &what.join("  "), take.clone());
@@ -493,11 +644,12 @@ impl<'a> Follow<'a> {
             Some(why) => format!("{state}: {why}"),
             None => state,
         };
-        self.line(&label, &what, json!({"name": job.asset, "number": job.number, "state": job.state, "run": job.run, "error": job.error, "why": job.why}));
+        self.line(&label, &what, json!({"name": job.asset, "job_id": job.id, "number": job.number, "state": job.state, "run": job.run, "error": job.error, "why": job.why}));
         self.failed.push(job);
     }
 
-    fn line(&self, label: &str, what: &str, take: Value) {
+    fn line(&mut self, label: &str, what: &str, take: Value) {
+        self.outcomes.push(take.clone());
         match self.ctx.json {
             true => output::ndjson(&json!({"type": "take", "take": take})),
             false => anstream::println!("{label:<width$}  {what}", width = self.width),
@@ -534,6 +686,9 @@ impl<'a> Follow<'a> {
     /// Its answer: the next step once every take landed, else the first thing that failed.
     fn end(self) -> Result<ExitCode, Error> {
         if let Some(job) = self.failed.first() {
+            if self.ctx.json {
+                output::ndjson(&json!({"type": "render_failed", "outcomes": self.outcomes, "takes": self.takes, "handle": self.action}));
+            }
             let names: Vec<&str> = self.failed.iter().map(|job| job.asset.as_str()).collect();
             let mut error = job.error.clone().unwrap_or_else(|| Error::new(Kind::Unavailable, "render_stopped", format!("{} {}", job.asset, job.why.clone().unwrap_or_else(|| "stopped".into()))));
             error.message = format!("{} did not render: {}", and(&names), own(&job.asset, &error.message));
@@ -542,10 +697,10 @@ impl<'a> Follow<'a> {
             }
             return Err(error);
         }
-        let last = self.takes.iter().rev().find(|take| take["name"].as_str().is_some_and(|name| self.names.contains(&key(name)))).or(self.takes.last());
+        let last = self.outcomes.iter().rev().find(|take| take["name"].as_str().is_some_and(|name| self.names.contains(&key(name)))).or(self.takes.last());
         let next = last.and_then(render_next);
         match self.ctx.json {
-            true => output::ndjson(&json!({"type": "rendered", "takes": self.takes, "next": next})),
+            true => output::ndjson(&json!({"type": "rendered", "takes": self.takes, "outcomes": self.outcomes, "handle": self.action, "next": next})),
             false => {
                 if let Some(next) = &next {
                     output::next(self.ctx, &[next.as_str()]);
@@ -554,6 +709,111 @@ impl<'a> Follow<'a> {
         }
         Ok(ExitCode::SUCCESS)
     }
+}
+
+fn job_file(dir: &Path, path: Option<&str>) -> Option<PathBuf> {
+    path.filter(|at| !at.is_empty()).map(|at| dir.join(at))
+}
+
+fn resolve_landed_file(
+    dir: &Path,
+    job: &Job,
+    number: u32,
+    held: Option<&AssetVersions>,
+    file: Option<&Path>,
+    reused: bool,
+    receipt: bool,
+) -> Result<Option<PathBuf>, Error> {
+    let prefix = held.and_then(|h| h.asset.prefixes.iter().find(|p| p.number == number));
+    let matched = prefix.filter(|v| reused || v.id == job.id);
+    let discarded = held.is_some_and(|h| h.discarded.contains(&number));
+    if receipt {
+        let Some(version) = matched else {
+            if discarded {
+                return Err(output_unavailable(job, "its take was discarded"));
+            }
+            return Err(unknown(job));
+        };
+        return match version.main.as_ref() {
+            None => Ok(None),
+            Some(media) if media.absent => Err(output_unavailable(job, "its file is not stored on this computer")),
+            Some(media) if media.path.is_empty() => Ok(None),
+            Some(media) => {
+                let path = dir.join(&media.path);
+                if path.is_file() {
+                    Ok(Some(path))
+                } else {
+                    Err(output_unavailable(job, &format!("its local file is missing at {}", path.display())))
+                }
+            }
+        };
+    }
+    if reused {
+        return Ok(file.map(Path::to_path_buf));
+    }
+    if let Some(path) = file
+        && !path.is_file()
+    {
+        if discarded {
+            return Err(output_unavailable(job, "its take was discarded"));
+        }
+        if matched.is_some_and(|v| v.main.as_ref().is_some_and(|m| m.absent)) {
+            return Err(output_unavailable(job, "its file is not stored on this computer"));
+        }
+        if matched.is_some() {
+            return Err(output_unavailable(job, &format!("its local file is missing at {}", path.display())));
+        }
+        return Err(unknown(job));
+    }
+    Ok(file.map(Path::to_path_buf))
+}
+
+/// A different or newer take of the same asset can never establish this one's outcome.
+fn recovered(job: &mut Job, pending: &[TakeNow], versions: &[VersionPrefix]) -> Result<bool, Error> {
+    if let Some(take) = pending.iter().find(|take| take.id == job.id) {
+        job.run = take.run.or(job.run);
+        return Ok(false);
+    }
+    if let Some(version) = versions.iter().find(|version| version.id == job.id) {
+        job.number = Some(version.number);
+        job.run = version.run.or(job.run);
+        match version.main.as_ref() {
+            Some(main) if main.absent => {
+                return Err(output_unavailable(job, "its file is not stored on this computer"));
+            }
+            Some(main) if !main.path.is_empty() => {
+                job.path = Some(main.path.clone());
+            }
+            _ => {
+                job.path = None;
+            }
+        }
+        job.took_ms = version.execution_ms;
+        job.state = JobState::Done;
+        job.why = None;
+        return Ok(true);
+    }
+    Err(unknown(job))
+}
+
+fn output_unavailable(job: &Job, reason: &str) -> Error {
+    Error::new(
+        Kind::Unavailable,
+        "render_output_unavailable",
+        format!("{} finished, but {reason}.", label(job)),
+    )
+    .next(format!("cozy get {} --takes", job.asset))
+}
+
+fn unknown(job: &Job) -> Error {
+    let next = job.run.map_or_else(|| "cozy run ls".to_owned(), |run| format!("cozy run watch {run}"));
+    Error::new(
+        Kind::Unavailable,
+        "render_status_unknown",
+        format!("Lost the status of {}. The render may still be running. Do not resubmit it.", label(job)),
+    )
+    .next(next)
+    .next(format!("cozy get {} --takes", job.asset))
 }
 
 fn render_next(take: &Value) -> Option<String> {
@@ -615,6 +875,257 @@ fn usage(code: &str, message: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn context() -> Context {
+        let user_home = PathBuf::from(".");
+        let loaded = api::config::Loaded {
+            config: Default::default(),
+            home: platform::paths::Home::under(&user_home),
+            user_home,
+            warnings: vec![],
+        };
+        Context::new(true, false, false, loaded, output::Term::detect())
+    }
+
+    fn shot(id: &str, run: Option<u64>) -> Job {
+        Job { id: id.into(), asset: "crosscurrent".into(), run, ..Job::default() }
+    }
+
+    #[test]
+    fn restarted_walker_cannot_finish_a_join_with_an_empty_board() {
+        let ctx = context();
+        let job = shot("take-a", Some(9));
+        let board = Board { seq: 4, jobs: vec![job.clone()], ..Board::default() };
+        let mut follow = Follow::new(&ctx, std::slice::from_ref(&job.asset), &board);
+        follow.adopt();
+        assert!(follow.rendering(&board, "crosscurrent"));
+        follow.board(Board { seq: 5, began_at_ms: 12, ..Board::default() });
+        follow.board(Board { seq: 6, ended: Some(Default::default()), ..Board::default() });
+        assert!(!follow.done());
+        assert_eq!(follow.missing.as_slice(), std::slice::from_ref(&job));
+        follow.job(job.clone(), 4); // a late event cannot repair the gap
+        assert_eq!(follow.missing.len(), 1);
+        follow.job(job, 7);
+        assert!(follow.missing.is_empty());
+        assert!(!follow.done());
+        assert_eq!(follow.mine.len(), 1);
+    }
+
+    #[test]
+    fn dropped_job_cannot_hide_behind_another_completed_take() {
+        let ctx = context();
+        let mut follow = Follow::new(&ctx, &["crosscurrent".into()], &Board::default());
+        follow.board(Board { seq: 1, jobs: vec![shot("a", Some(9)), shot("b", Some(10))], ..Board::default() });
+        follow.said.insert("a".into());
+        follow.board(Board { seq: 2, ..Board::default() });
+        assert!(!follow.done());
+        assert_eq!(follow.missing, [shot("b", Some(10))]);
+        let err = follow.interrupted(Error::new(Kind::Unavailable, "events_unanswered", "offline"));
+        assert_eq!(err.code, "render_status_unknown");
+        assert_eq!(err.next, ["cozy run watch 10", "cozy get crosscurrent --takes"]);
+        assert!(!err.next.iter().any(|s| s.starts_with("cozy render")));
+        follow.board(Board { seq: 3, jobs: vec![shot("b", Some(10))], ..Board::default() });
+        assert!(follow.missing.is_empty());
+        assert!(!follow.done());
+    }
+
+    #[test]
+    fn durable_recovery_requires_the_same_take() {
+        let mut job = shot("requested", None);
+        let pending = TakeNow { id: job.id.clone(), run: Some(9), queued: true };
+        assert!(!recovered(&mut job, &[pending], &[]).unwrap());
+        assert_eq!(job.run, Some(9));
+        let mut version: VersionPrefix = serde_json::from_value(json!({
+            "id": "not-ours", "number": 3, "run": 15, "prefix": "aabb", "execution_ms": 876,
+            "main": { "output": "video", "path": "files/shot.mp4", "sha256": "aabb", "field": "video" }
+        })).unwrap();
+        let err = recovered(&mut job, &[], std::slice::from_ref(&version)).unwrap_err();
+        assert_eq!(err.code, "render_status_unknown");
+        assert_eq!(job.state, JobState::Waiting);
+        version.id = job.id.clone();
+        version.run = Some(9);
+        assert!(recovered(&mut job, &[], &[version]).unwrap());
+        assert_eq!((job.state, job.number, job.run, job.took_ms), (JobState::Done, Some(3), Some(9), Some(876)));
+        assert_eq!(job.path.as_deref(), Some("files/shot.mp4"));
+    }
+
+    #[test]
+    fn completed_no_op_needs_no_new_file_or_take() {
+        let ctx = context();
+        let mut follow = Follow::new(&ctx, &["crosscurrent".into()], &Board::default());
+        follow.adopt();
+        assert!(follow.mine.is_empty());
+        assert!(follow.done());
+        let job = Job { state: JobState::Done, why: Some("nothing to do".into()), ..shot("a", None) };
+        follow.job(job, 1);
+        assert!(!follow.done());
+        follow.said.insert("a".into());
+        follow.board(Board { seq: 2, ..Board::default() });
+        assert!(follow.done());
+        assert!(follow.missing.is_empty());
+    }
+
+    #[test]
+    fn empty_job_path_is_normalized_to_none() {
+        let dir = Path::new("/tmp/project");
+        assert_eq!(job_file(dir, None), None);
+        assert_eq!(job_file(dir, Some("")), None);
+        assert_eq!(job_file(dir, Some("files/out.png")), Some(dir.join("files/out.png")));
+    }
+
+    #[tokio::test]
+    async fn empty_path_and_early_done_in_receipt_mode_handle_file_readiness() {
+        use std::{io::Write as _, net::TcpListener};
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut sock, &mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("/assets/notes") {
+                    serde_json::to_vec(&json!({
+                        "asset": {
+                            "name": "notes",
+                            "kind": "text",
+                            "noun": "version",
+                            "versions": 1,
+                            "status": "version 1",
+                            "prefixes": [{
+                                "id": "job-text",
+                                "number": 1,
+                                "prefix": "aa",
+                                "main": { "output": "text", "path": "", "sha256": "aa", "field": "text", "text": "hello" }
+                            }]
+                        },
+                        "versions": [{ "number": 1, "files": {}, "warnings": [] }]
+                    }))
+                    .unwrap()
+                } else {
+                    serde_json::to_vec(&json!({
+                        "asset": {
+                            "name": "shot",
+                            "kind": "image",
+                            "noun": "version",
+                            "versions": 1,
+                            "status": "version 1",
+                            "prefixes": [{
+                                "id": "job-img",
+                                "number": 1,
+                                "prefix": "bb",
+                                "main": { "output": "image", "path": "files/shot.png", "sha256": "bb", "field": "image" }
+                            }]
+                        },
+                        "versions": [{ "number": 1, "files": {}, "warnings": [] }]
+                    }))
+                    .unwrap()
+                };
+                write!(
+                    sock,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                sock.write_all(&body).unwrap();
+            }
+        });
+
+        let ctx = context();
+        let project = Project {
+            id: "proj-1".into(),
+            dir: dir.path().to_path_buf(),
+            calcifer: Client::for_test(dir.path(), addr),
+        };
+
+        // 1. Text-only output with path: Some("") lands immediately without treating project.dir as a missing file.
+        let mut text_follow = Follow::new(&ctx, &["notes".into()], &Board::default());
+        text_follow.action = Some("render:txt".into());
+        text_follow.mine = vec!["job-text".into()];
+        text_follow.jobs = vec![Job {
+            id: "job-text".into(),
+            asset: "notes".into(),
+            state: JobState::Done,
+            number: Some(1),
+            path: Some(String::new()),
+            ..Job::default()
+        }];
+        text_follow.land(&project, None).await.unwrap();
+        assert!(text_follow.done());
+        assert_eq!(text_follow.takes.len(), 1);
+        assert!(text_follow.takes[0]["file"].is_null());
+
+        // 2. Early Done in receipt mode waits while !walked until local bytes exist on disk.
+        let mut img_follow = Follow::new(&ctx, &["shot".into()], &Board::default());
+        img_follow.action = Some("render:img".into());
+        img_follow.mine = vec!["job-img".into()];
+        img_follow.jobs = vec![Job {
+            id: "job-img".into(),
+            asset: "shot".into(),
+            state: JobState::Done,
+            number: Some(1),
+            path: Some("files/shot.png".into()),
+            ..Job::default()
+        }];
+        img_follow.land(&project, None).await.unwrap();
+        assert!(!img_follow.done(), "receipt mode must wait for local bytes while !walked");
+
+        std::fs::create_dir_all(dir.path().join("files")).unwrap();
+        std::fs::write(dir.path().join("files/shot.png"), b"png").unwrap();
+        img_follow.land(&project, None).await.unwrap();
+        assert!(img_follow.done());
+        assert_eq!(img_follow.takes.len(), 1);
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn landed_distinguishes_remote_and_discarded_versions_from_unknown_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = Job { id: "job-1".into(), asset: "shot".into(), state: JobState::Done, number: Some(1), ..Job::default() };
+
+        // Remote-only version (`absent: true`) -> render_output_unavailable, NOT render_status_unknown.
+        let remote: AssetVersions = serde_json::from_value(json!({
+            "asset": {
+                "name": "shot",
+                "kind": "video",
+                "noun": "take",
+                "versions": 1,
+                "status": "take 1",
+                "prefixes": [{
+                    "id": "job-1",
+                    "number": 1,
+                    "prefix": "aa",
+                    "main": { "output": "video", "path": "files/shot.mp4", "sha256": "aa", "field": "video", "absent": true }
+                }]
+            },
+            "versions": []
+        }))
+        .unwrap();
+        let err = resolve_landed_file(dir.path(), &job, 1, Some(&remote), None, false, true).unwrap_err();
+        assert_eq!(err.code, "render_output_unavailable");
+
+        // Discarded version -> render_output_unavailable, NOT render_status_unknown.
+        let discarded: AssetVersions = serde_json::from_value(json!({
+            "asset": { "name": "shot", "kind": "video", "noun": "take", "versions": 0, "status": "no take yet", "prefixes": [] },
+            "versions": [],
+            "discarded": [1]
+        }))
+        .unwrap();
+        let err = resolve_landed_file(dir.path(), &job, 1, Some(&discarded), None, false, true).unwrap_err();
+        assert_eq!(err.code, "render_output_unavailable");
+
+        // Unknown / unrecorded version -> render_status_unknown.
+        let empty: AssetVersions = serde_json::from_value(json!({
+            "asset": { "name": "shot", "kind": "video", "noun": "take", "versions": 0, "status": "no take yet", "prefixes": [] },
+            "versions": []
+        }))
+        .unwrap();
+        let err = resolve_landed_file(dir.path(), &job, 1, Some(&empty), None, false, true).unwrap_err();
+        assert_eq!(err.code, "render_status_unknown");
+    }
 
     #[test]
     fn render_next_is_a_runnable_cozy_command() {

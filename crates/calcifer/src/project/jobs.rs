@@ -238,24 +238,25 @@ impl Jobs {
         self.publish(&mut held);
     }
 
-    /// What the walk said.
-    pub(crate) fn told(&self, told: Told) {
+    /// What the walk said. Returns the finalized job when this event terminates a job.
+    pub(crate) fn told(&self, told: Told) -> Option<Job> {
         let mut held = self.held.lock().expect("jobs lock");
+        let mut terminal = None;
         match told {
             Told::Said { message, name } => {
                 if held.said.iter().any(|said| said.message == message) {
-                    return;
+                    return None;
                 }
                 held.said.push(Said { level: NoteLevel::Info, message, names: name.into_iter().collect() });
             }
             Told::Warning { message, name } => {
                 if !held.warn(message, name) {
-                    return;
+                    return None;
                 }
             }
             Told::Failed { error, name: None, .. } => {
                 if held.errors.iter().any(|told| told.message == error.message) {
-                    return;
+                    return None;
                 }
                 held.errors.push(error);
             }
@@ -266,6 +267,7 @@ impl Jobs {
                     let cut = held.cuts.remove(at);
                     job = Job { path: cut.path, seconds: cut.seconds, why: cut.why, took_ms: cut.took_ms, ..job };
                 }
+                terminal = Some(job.clone());
                 held.ended.push(job);
             }
             Told::Failed { error, name: Some(name), run } => {
@@ -273,6 +275,7 @@ impl Jobs {
                 let job = held.take(&name, None, run).unwrap_or_default();
                 let state = if canceled { JobState::Canceled } else { JobState::Failed };
                 let job = Job { id: job.id, asset: name, state, noun: job.noun, number: job.number, shot: job.shot, run: job.run, machine: job.machine, took_ms: job.took_ms, error: Some(error), ..Job::default() };
+                terminal = Some(job.clone());
                 held.ended.push(job);
             }
             Told::Cut { name, cut, frames, fps, retimed, took_s, unchanged, without } => {
@@ -300,60 +303,89 @@ impl Jobs {
             }
         }
         self.publish(&mut held);
+        terminal
     }
 
     /// What ended with no file of its own: `name` stands as it is, it came with another's take, or it was never sent.
-    pub(crate) fn ended(&self, job: Job) {
+    pub(crate) fn ended(&self, job: Job) -> Option<Job> {
         let mut held = self.held.lock().expect("jobs lock");
         if job.state == JobState::NotSent && held.ended.iter().any(|ended| ended.state == JobState::NotSent && ended.asset == job.asset) {
-            return;
+            return None;
         }
         let was = held.take(&job.asset, job.number, None).unwrap_or_default();
         let noun = if job.noun.is_empty() { was.noun } else { job.noun.clone() };
         let id = if job.id.is_empty() { was.id } else { job.id.clone() };
-        held.ended.push(Job { id, noun, number: job.number.or(was.number), shot: job.shot.or(was.shot), ..job });
+        let ended_job = Job { id, noun, number: job.number.or(was.number), shot: job.shot.or(was.shot), ..job };
+        held.ended.push(ended_job.clone());
         self.publish(&mut held);
+        Some(ended_job)
     }
 
     /// Job `id` of `asset` ended with no version: done, if nothing else was said of it.
-    pub(crate) fn ended_if_open(&self, id: &str, asset: &str) {
+    pub(crate) fn ended_if_open(&self, id: &str, asset: &str) -> Option<Job> {
         let mut held = self.held.lock().expect("jobs lock");
         if !held.coming.iter().any(|job| job.id == id) {
-            return;
+            return None;
         }
         // A cut said what it made, or that it holds what stood: that is what it ended on.
         if let Some(at) = held.cuts.iter().position(|cut| cut.asset == asset) {
             let cut = held.cuts.remove(at);
             held.take(asset, None, None);
-            held.ended.push(Job { id: id.to_owned(), ..cut });
-            return self.publish(&mut held);
+            let ended_job = Job { id: id.to_owned(), ..cut };
+            held.ended.push(ended_job.clone());
+            self.publish(&mut held);
+            return Some(ended_job);
         }
         drop(held);
-        self.ended(Job { id: id.to_owned(), asset: asset.to_owned(), state: JobState::Done, noun: "version".into(), why: Some("nothing to do".into()), ..Job::default() });
+        self.ended(Job { id: id.to_owned(), asset: asset.to_owned(), state: JobState::Done, noun: "version".into(), why: Some("nothing to do".into()), ..Job::default() })
     }
 
     /// Says what came of a version already landed.
-    pub(crate) fn why(&self, asset: &str, number: u32, why: String) {
+    pub(crate) fn why(&self, asset: &str, number: u32, why: String) -> Option<Job> {
         let mut held = self.held.lock().expect("jobs lock");
-        if let Some(job) = held.ended.iter_mut().find(|job| job.asset == asset && job.number == Some(number)) {
+        let updated = if let Some(job) = held.ended.iter_mut().find(|job| job.asset == asset && job.number == Some(number)) {
             job.why = Some(why);
-        }
+            Some(job.clone())
+        } else {
+            None
+        };
         self.publish(&mut held);
+        updated
     }
 
     /// The files of a version listed before they landed came, or never will: it's no version then, and its failure says so.
-    pub(crate) fn arrived(&self, asset: &str, number: u32, came: bool) {
+    pub(crate) fn arrived(&self, asset: &str, number: u32, came: bool) -> Vec<Job> {
         let mut held = self.held.lock().expect("jobs lock");
         let mine = |job: &Job| job.asset == asset && job.number == Some(number);
-        match came {
-            true => held.ended.iter_mut().filter(|job| mine(job)).for_each(|job| job.why = None),
-            false => held.ended.retain(|job| !mine(job)),
-        }
+        let updated = match came {
+            true => held
+                .ended
+                .iter_mut()
+                .filter(|job| mine(job))
+                .map(|job| {
+                    job.why = None;
+                    job.clone()
+                })
+                .collect(),
+            false => {
+                let mut removed = vec![];
+                let mut i = 0;
+                while i < held.ended.len() {
+                    if mine(&held.ended[i]) {
+                        removed.push(held.ended.remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                removed
+            }
+        };
         self.publish(&mut held);
+        updated
     }
 
     /// `from` is called `to` now: the board says so, of what's going and what has ended.
-    pub(crate) fn renamed(&self, from: &str, to: &str) {
+    pub(crate) fn renamed(&self, from: &str, to: &str) -> Vec<Job> {
         let mut held = self.held.lock().expect("jobs lock");
         let held = &mut *held;
         let key = name_key(from);
@@ -366,6 +398,7 @@ impl Jobs {
         held.live.iter_mut().for_each(|live| called(&mut live.job));
         held.shots.iter_mut().filter(|shot| **shot == key).for_each(|shot| *shot = name_key(to));
         held.warned = std::mem::take(&mut held.warned).into_iter().map(|(asset, said)| (if name_key(&asset) == key { to.to_owned() } else { asset }, said)).collect();
+        held.ended.iter().filter(|job| name_key(&job.asset) == name_key(to)).cloned().collect()
     }
 
     /// Whether `asset` has said `message` already; it has now.
@@ -465,14 +498,12 @@ impl Jobs {
             }
         }
         let changed: Vec<&Job> = jobs.iter().filter(|job| held.told.get(&job.id) != Some(job)).collect();
-        // What left the board with no end of its own was dropped.
-        let left: Vec<Job> = (held.told.values())
-            .filter(|was| !jobs.iter().any(|job| job.id == was.id))
-            .map(|was| Job { state: JobState::Canceled, ..was.clone() })
-            .collect();
+        // Removing a row cannot establish cancellation. Send the full
+        // snapshot so clients can reconcile it against durable outcomes.
+        let removed = held.told.keys().any(|id| !jobs.iter().any(|job| &job.id == id));
         let shots = held.shots.len() as u32;
         let stands = &held.board;
-        let same_head = stands.seq > 0
+        let same_head = !removed && stands.seq > 0
             && stands.shots == shots
             && stands.on == held.on
             && stands.elapsed_ms == held.elapsed_ms
@@ -480,13 +511,13 @@ impl Jobs {
             && stands.said == held.said
             && stands.errors == held.errors
             && stands.ended == held.end;
-        if same_head && changed.is_empty() && left.is_empty() {
+        if same_head && changed.is_empty() {
             return;
         }
         held.seq = (held.seq + 1).max(crate::store::now_ms() as u64);
         let seq = held.seq;
         if same_head {
-            for job in changed.iter().copied().chain(&left) {
+            for job in changed.iter().copied() {
                 crate::events::job_updated(&self.project, job, seq);
             }
         }
