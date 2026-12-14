@@ -3600,7 +3600,6 @@ impl SharedLlmClientCache {
         !self.is_some()
     }
 
-    #[cfg(test)]
     pub(crate) fn shared_daemon_target(&self) -> Option<(PathBuf, u32)> {
         self.shared_daemon
             .lock()
