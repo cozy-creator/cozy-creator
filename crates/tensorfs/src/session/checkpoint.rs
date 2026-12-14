@@ -28,6 +28,80 @@ struct Data {
     _extra: Option<Arc<Hold>>,
 }
 
+// Scope a synchronous miss to a driver independent of the blocked caller.
+// A Tokio worker may itself belong to TensorFS's two-worker runtime. Joining
+// work on that same runtime can park its last worker. A LocalSet can also
+// forbid block_in_place even when the enclosing runtime is multithreaded.
+fn blocking_fetch<F, T>(remote: Option<&Remote>, work: F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>> + Send,
+    T: Send,
+{
+    use tokio::runtime::{Builder, Handle, RuntimeFlavor};
+    let Ok(caller) = Handle::try_current() else {
+        return crate::raw::block_on(work);
+    };
+    if caller.runtime_flavor() == RuntimeFlavor::CurrentThread
+        && remote.is_some_and(|source| {
+            !source.offline && source.mirror.is_none()
+                && ["http://", "https://", "s3://"].iter()
+                    .any(|scheme| source.endpoint.inner.url().starts_with(*scheme))
+        })
+    {
+        return fail(Kind::Unsupported,
+            "a synchronous network read would block the current-thread runtime; await checkpoint.ensure(&[selection]) before reading");
+    }
+    let driver = crate::raw::runtime()?;
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new().name("tensorfs-read".into())
+            .spawn_scoped(scope, move || {
+                if driver.handle().id() == caller.id() {
+                    // A private event loop drives both the transfer and its
+                    // spawned I/O tasks, even if every process worker is parked.
+                    let runtime = Builder::new_current_thread().enable_all().build()
+                        .map_err(|e| super::io_failure("starting model fetch runtime", e))?;
+                    runtime.block_on(work)
+                } else {
+                    driver.block_on(work)
+                }
+            })
+            .map_err(|e| super::io_failure("starting model fetch", e))?;
+        handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+impl Data {
+    /// Only a missing *declared* object authorizes recovery. Missing keys,
+    /// corrupt bytes, and I/O failures keep their original error.
+    fn read_or_fetch<T>(
+        &self,
+        mut read: impl FnMut() -> crate::store::Result<T>,
+        selection: impl FnOnce() -> Selection,
+    ) -> Result<T> {
+        match read() {
+            Ok(data) => Ok(data),
+            Err(crate::store::Error::Absent(sha)) => {
+                let Some(remote) = self.remote.as_ref().filter(|r| !r.offline || r.mirror.is_some()) else {
+                    return Err(crate::store::Error::Absent(sha).into());
+                };
+                let required = super::selection::objects(&self.raw, &selection())?;
+                if !required.iter().any(|obj| obj.sha256 == sha) {
+                    return Err(crate::store::Error::Absent(sha).into());
+                }
+                let mut missing = vec![];
+                for obj in required {
+                    if !self.raw.holds(&obj)? { missing.push(obj); }
+                }
+                if !missing.is_empty() {
+                    blocking_fetch(Some(remote), remote.fetch(&missing, &Download::default()))?;
+                }
+                Ok(read()?)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
 /// An owned source. A cloned component keeps this data alive after its parent drops.
 #[derive(Clone)]
 pub struct Checkpoint {
@@ -174,11 +248,19 @@ impl Checkpoint {
     }
 
     pub fn missing(&self, selection: &Selection) -> Result<Vec<ObjectRef>> {
-        self.wanted(selection)?
-            .into_iter()
-            .filter_map(|object| match self.data.raw.holds(&object) {
+        self.absent(&self.wanted(selection)?)
+    }
+
+    pub(super) fn lease_selection(&self, objects: &[ObjectRef]) -> Result<crate::StoreLease> {
+        let digests = std::iter::once(self.id()).chain(objects).map(|o| o.sha256.clone()).collect();
+        Ok(self.data.store.acquire_lease(crate::LeaseScope::Objects(digests), "load", None)?)
+    }
+
+    pub(super) fn absent(&self, objects: &[ObjectRef]) -> Result<Vec<ObjectRef>> {
+        objects.iter()
+            .filter_map(|object| match self.data.raw.holds(object) {
                 Ok(true) => None,
-                Ok(false) => Some(Ok(object)),
+                Ok(false) => Some(Ok(object.clone())),
                 Err(error) => Some(Err(error.into())),
             })
             .collect()
@@ -189,7 +271,7 @@ impl Checkpoint {
         self.fetch_list(objects, want).await
     }
 
-    async fn fetch_list(&self, objects: Vec<ObjectRef>, want: &Download<'_>) -> Result<Fetched> {
+    pub(super) async fn fetch_list(&self, objects: Vec<ObjectRef>, want: &Download<'_>) -> Result<Fetched> {
         let total = objects.iter().map(|o| o.length).sum();
         let mut local = 0;
         let mut missing = Vec::new();
@@ -325,6 +407,11 @@ impl Checkpoint {
         crate::export::safetensors(&self.data.raw, &repo, dir, decode)
     }
 
+    pub(super) fn fetch_exact_blocking(&self, objects: &[ObjectRef]) -> Result<()> {
+        let want = Download::default();
+        blocking_fetch(self.data.remote.as_ref(), self.fetch_objects_exact(objects, &want)).map(drop)
+    }
+
     pub(crate) async fn fetch_objects_exact(
         &self,
         objects: &[ObjectRef],
@@ -446,8 +533,7 @@ impl Checkpoint {
     fn view(&self) -> crate::io::view::View {
         let checkpoint = self.clone();
         crate::io::view::View::from(&self.data.raw).with_fetch(move |objects| {
-            let want = Download::default();
-            crate::raw::runtime()?.block_on(checkpoint.fetch_objects_exact(objects, &want)).map(drop)
+            checkpoint.fetch_exact_blocking(objects)
         })
     }
 }
@@ -522,7 +608,7 @@ impl Component {
     }
 
     /// A tensor's stored bytes, as Python's `read(decode=False)`: a plain tensor's data, or an
-    /// encoded tensor's parts by role with its encoding. Download the payload first.
+    /// encoded tensor's parts by role with its encoding. For remote sources, missing bytes are fetched on demand.
     pub fn read(&self, key: &str) -> Result<Read> {
         let tensor = self.data.raw.tensor(&self.name, key)?;
         let part = |role: &str, length: u64| {
@@ -570,7 +656,7 @@ impl Component {
 
     /// `out.len()` bytes of `key` from `offset`, as Python's `read_into`: a plain tensor's data,
     /// one stored part (`role`), or with `decode` an encoded tensor's logical bytes. An encoded
-    /// tensor with neither is `Invalid`, naming its roles. Download the payload first.
+    /// tensor with neither is `Invalid`, naming its roles. For remote sources, missing bytes are fetched on demand.
     pub fn read_into(&self, key: &str, out: &mut [u8], options: &ReadInto<'_>) -> Result<()> {
         let tensor = self.data.raw.tensor(&self.name, key)?;
         let role = match (options.role, &tensor.body) {
@@ -617,11 +703,18 @@ impl Component {
                 len: buf.len(),
             },
         };
-        // SAFETY: buf is exclusively borrowed and remains alive until read_into
-        // completes. The engine validates the part/range; the owned source keeps
-        // every file/retention owner alive. No new chunk copy path is introduced.
-        unsafe { self.data.raw.read_into(&[target], &ReadOpts::default()) }?;
-        Ok(())
+        let end = offset.checked_add(buf.len() as u64).ok_or_else(|| crate::Failure {
+            kind: Kind::Invalid, detail: "tensor read range overflow".into(),
+        })?;
+        self.data.read_or_fetch(
+            // SAFETY: the target borrows buf exclusively until both synchronous
+            // attempts finish. Each read validates the entire range before I/O.
+            || unsafe { self.data.raw.read_into(std::slice::from_ref(&target), &ReadOpts::default()) },
+            || Selection::Part {
+                component: self.name.clone(), key: key.to_owned(), role: Some(role.to_owned()),
+                range: Some(offset..end),
+            },
+        ).map(drop)
     }
 
     pub fn assets(&self) -> &BTreeMap<String, ObjectRef> {
@@ -629,7 +722,10 @@ impl Component {
     }
 
     pub fn asset(&self, name: &str) -> Result<Vec<u8>> {
-        Ok(self.data.raw.asset(&self.name, name)?)
+        self.data.read_or_fetch(
+            || self.data.raw.asset(&self.name, name),
+            || Selection::Assets { component: self.name.clone(), names: Some(vec![name.to_owned()]) },
+        )
     }
     /// Write config and support files, never weights, into `dir`; with `None`, into a folder
     /// the cache manages and evicts like its other entries. Download Selection::Assets first;
@@ -703,4 +799,56 @@ fn local_header_bytes(raw: &Stored, path: &Path) -> Result<Vec<u8>> {
         if &ObjectRef::of(&bytes) == raw.id() { return Ok(bytes); }
     }
     fail(Kind::Integrity, "the header changed during open")
+}
+
+#[cfg(test)]
+mod blocking_tests {
+    use super::*;
+    use tokio::runtime::Handle;
+
+    #[test]
+    fn sync_miss_uses_an_independent_driver_inside_the_tensorfs_runtime() {
+        let driver = crate::raw::runtime().unwrap();
+        let caller = driver.handle().id();
+        let actual = driver.block_on(async {
+            blocking_fetch(None, async {
+                let id = Handle::current().id();
+                // Check the driver first so a regression cannot wedge the test.
+                assert_ne!(id, caller);
+                Ok(tokio::spawn(async { Handle::current().id() }).await.unwrap())
+            })
+        }).unwrap();
+        assert_ne!(actual, caller);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn local_set_can_drive_a_synchronous_fetch_without_nested_block_on() {
+        let caller = Handle::current().id();
+        let id = tokio::task::LocalSet::new().run_until(async {
+            blocking_fetch(None, async { Ok(Handle::current().id()) })
+        }).await.unwrap();
+        assert_ne!(id, caller);
+    }
+
+    #[tokio::test]
+    async fn current_thread_network_miss_requires_async_ensure_but_resident_reads_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = super::super::Config {
+            cache_dir: dir.path().into(),
+            endpoint: "https://example.invalid".into(),
+            mirror: None,
+            ca_der: None,
+            token: None,
+        };
+        let client = super::super::Client::new(config).unwrap();
+        let (header, weights, token) = crate::store::file::tests::fixture();
+        let ck = client.view(&header.to_cbor().unwrap(), &[token.clone()], &super::super::Open::default()).unwrap();
+        let model = ck.component("model").unwrap();
+        assert_eq!(model.asset("tokenizer.json").unwrap(), token);
+        let error = model.read_decoded("weight").unwrap_err();
+        assert_eq!(error.kind, Kind::Unsupported);
+        assert!(error.detail.contains("ensure"));
+        client.store.put_bytes(&weights).unwrap();
+        assert_eq!(model.read_decoded("weight").unwrap(), weights);
+    }
 }

@@ -197,6 +197,10 @@ pub(crate) fn try_collect(store: &Store) -> Result<Option<Fence>> {
 /// The fence for a collection that bytes wait on: its readers let go within moments, so it waits for them, up to
 /// `FENCE_WAIT`, and says how long it waited; never on a fence this thread holds itself. None: still held then.
 pub(crate) fn collect_fence(store: &Store) -> Result<Option<Fence>> {
+    wait_for_fence(store, FENCE_WAIT)
+}
+
+fn wait_for_fence(store: &Store, budget: Duration) -> Result<Option<Fence>> {
     let file = fence_file(store)?;
     let (began, mut pause) = (Instant::now(), Duration::from_millis(1));
     loop {
@@ -213,25 +217,25 @@ pub(crate) fn collect_fence(store: &Store) -> Result<Option<Fence>> {
         if held_count(&store.root) > 0 {
             return Ok(None);
         }
-        if began.elapsed() >= FENCE_WAIT {
-            tracing::warn!("tensorfs: {}'s readers held it {} s: its room isn't made", store.root.display(), FENCE_WAIT.as_secs());
+        let remaining = budget.saturating_sub(began.elapsed());
+        if remaining.is_zero() {
+            tracing::warn!("tensorfs: readers of {} still hold the store after {} ms", store.root.display(), budget.as_millis());
             return Ok(None);
         }
-        thread::sleep(pause);
+        thread::sleep(pause.min(remaining));
         pause = (pause * 2).min(Duration::from_millis(100));
     }
 }
 
-/// Destructive cache operations do not wait for a project reader's entire lifetime.
+/// A concurrent inventory refresh can momentarily hold a shared fence right
+/// after an uninstall. Allow it to finish. A long-lived reader or a fence
+/// held by this thread still yields STORE_BUSY before any metadata is changed.
 pub(super) fn exclusive(store: &Store) -> Result<Fence> {
-    let file = fence_file(store)?;
-    match file.try_lock() {
-        Ok(()) => Ok(Fence::new(&store.root, file)),
-        Err(TryLockError::WouldBlock) => Err(fail("modify", store.root())(io::Error::new(
+    wait_for_fence(store, Duration::from_millis(500))?.ok_or_else(|| {
+        fail("modify", store.root())(io::Error::new(
             io::ErrorKind::WouldBlock, "model data is in use; retry after current work finishes",
-        ))),
-        Err(TryLockError::Error(error)) => Err(fail("lock", store.root())(error)),
-    }
+        ))
+    })
 }
 
 /// `files/<id>`: a header file outside the store's own data.
@@ -765,6 +769,27 @@ mod tests {
         let gc = collect_fence(&store).unwrap();
         assert!(gc.is_some(), "collect_fence must acquire exclusive GC fence once worker releases");
         drop(gc);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn removal_waits_for_a_brief_reader_but_never_for_its_own_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let reader = acquire(&store).unwrap();
+        assert!(matches!(store.remove_cached_model("org/absent"),
+            Err(super::super::Error::Io { source, .. }) if source.kind() == io::ErrorKind::WouldBlock));
+        drop(reader);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = store.clone();
+        let worker = thread::spawn(move || {
+            let _reader = acquire(&other).unwrap();
+            tx.send(()).unwrap();
+            thread::sleep(Duration::from_millis(30));
+        });
+        rx.recv().unwrap();
+        assert!(!store.remove_cached_model("org/absent").unwrap().removed);
         worker.join().unwrap();
     }
 

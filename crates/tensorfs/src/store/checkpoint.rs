@@ -229,7 +229,7 @@ impl Checkpoint {
         }
     }
 
-    /// Ensure every chunk and asset belonging to `component` is present locally.
+    /// Ensure the literal named component, as in an explicit dependency plan.
     ///
     /// Returns `Ok(())` immediately if every object is already held locally. Otherwise, if a
     /// [`ResidencyPolicy::ReadThrough`] fetcher is attached, issues a single component-scoped
@@ -237,8 +237,7 @@ impl Checkpoint {
     /// 1 check, never looping). In [`ResidencyPolicy::StrictOffline`] mode, returns
     /// [`Error::Absent`] for the first missing object.
     pub fn ensure_component(&self, component: &str) -> Result<()> {
-        let comp = self.component(component)?;
-        let required = component_objects(&self.header, comp);
+        let required = wanted_exact(&self.header, Some(&[component.to_owned()]))?;
         let mut first_absent: Option<&ObjectRef> = None;
         for object in &required {
             if !self.holds(object)? {
@@ -254,12 +253,23 @@ impl Checkpoint {
         };
         fetcher
             .0
-            .ensure_component(&self.id.sha256, Some(&comp.name), &missing.sha256)?;
+            .ensure_component(&self.id.sha256, Some(component), &missing.sha256)?;
         for object in &required {
             if !self.holds(object)? {
                 return Err(Error::Absent(object.sha256.clone()));
             }
         }
+        Ok(())
+    }
+
+    /// Validate the full declaration before requesting any missing data. A read-through
+    /// miss asks for the named owner once and then checks the complete component.
+    pub fn ensure_components(&self, components: &[String]) -> Result<()> {
+        if components.is_empty() {
+            return Err(format::Error::Invalid("empty list of required components".into()).into());
+        }
+        for name in components { self.component(name)?; }
+        for name in components { self.ensure_component(name)?; }
         Ok(())
     }
 
@@ -947,28 +957,20 @@ fn is_companion_asset_component(name: &str) -> bool {
         || lower.ends_with("_processor")
 }
 
-/// The chunks and assets belonging strictly to a single `Component` (without expanding sibling
-/// weightless companion components as [`wanted`] does for pull/prefetch selections).
-fn component_objects(header: &Header, component: &Component) -> Vec<ObjectRef> {
-    let mut chunks = std::collections::BTreeSet::new();
-    for t in &component.tensors {
-        for (_, at) in t.locations() {
-            chunks.extend(header.spans(&at).into_iter().map(|s| s.chunk));
-        }
-    }
-    let mut out: Vec<ObjectRef> = chunks.into_iter().map(|i| header.chunks[i].clone()).collect();
-    for a in component.assets.values() {
-        if !out.contains(a) {
-            out.push(a.clone());
-        }
-    }
-    out
-}
-
 /// The chunks the tensors of `components` (every component when `None`) live in, then their
 /// assets — plus sibling weightless companion tokenizer/processor/scheduler assets when specific
 /// components are selected; each once.
 pub fn wanted(header: &Header, components: Option<&[String]>) -> Result<Vec<ObjectRef>> {
+    select_objects(header, components, true)
+}
+
+/// Resolve a consumer's complete declaration, including any named asset components.
+/// No inference by filename or sibling name. None selects the full header, Some(&[]) only metadata.
+pub fn wanted_exact(header: &Header, components: Option<&[String]>) -> Result<Vec<ObjectRef>> {
+    select_objects(header, components, false)
+}
+
+fn select_objects(header: &Header, components: Option<&[String]>, legacy_companions: bool) -> Result<Vec<ObjectRef>> {
     let picked: Vec<&Component> = match components {
         None => header.components().iter().collect(),
         Some(names) => {
@@ -983,7 +985,7 @@ pub fn wanted(header: &Header, components: Option<&[String]>) -> Result<Vec<Obje
                     }
                 }
             }
-            if !out.is_empty() {
+            if legacy_companions && !out.is_empty() {
                 for c in header.components() {
                     if c.tensors.is_empty()
                         && !c.assets.is_empty()
@@ -1008,12 +1010,19 @@ pub fn wanted(header: &Header, components: Option<&[String]>) -> Result<Vec<Obje
         assets.extend(c.assets.values().cloned());
     }
     let mut out: Vec<ObjectRef> = chunks.into_iter().map(|i| header.chunks[i].clone()).collect();
-    for a in assets {
-        if !out.contains(&a) {
-            out.push(a);
+    out.extend(assets);
+    let mut seen = std::collections::HashMap::with_capacity(out.len());
+    let mut unique = Vec::with_capacity(out.len());
+    for object in out {
+        match seen.insert(object.sha256.clone(), object.length) {
+            Some(prior) if prior != object.length => {
+                return Err(format::Error::Invalid(format!("conflicting lengths for {}", object.id())).into());
+            }
+            None => unique.push(object),
+            Some(_) => {}
         }
     }
-    Ok(out)
+    Ok(unique)
 }
 
 #[cfg(test)]
@@ -1437,6 +1446,13 @@ mod tests {
         assert!(dit_only.contains(&tok_json), "companion tokenizer asset must be included");
         assert!(dit_only.contains(&sched_cfg), "companion scheduler asset must be included");
         assert!(!dit_only.contains(&te_chunk), "unselected text_encoder must be excluded");
+
+        // Consumer-owned declarations keep unrelated assets out of the working set.
+        assert_eq!(wanted_exact(&header, Some(&["transformer".into()])).unwrap(), [dit_chunk]);
+        let explicit = wanted_exact(&header, Some(&["text_encoder".into(), "tokenizer".into(), "tokenizer".into()])).unwrap();
+        assert_eq!(explicit, [te_chunk, tok_json]);
+        assert!(wanted_exact(&header, Some(&["text_encoder".into(), "missing".into()])).is_err());
+        assert!(wanted_exact(&header, Some(&[])).unwrap().is_empty());
 
         // Explicit empty selection stays empty; absent component still errors.
         assert!(wanted(&header, Some(&[])).unwrap().is_empty());

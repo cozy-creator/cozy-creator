@@ -31,7 +31,7 @@ mod records;
 pub mod retention;
 
 pub use checkpoint::{
-    component_weights_fingerprint, wanted, Checkpoint, ObjectFetcher, ResidencyPolicy,
+    component_weights_fingerprint, wanted, wanted_exact, Checkpoint, ObjectFetcher, ResidencyPolicy,
 };
 pub(crate) use records::is_name;
 
@@ -591,7 +591,15 @@ impl Store {
         if length == object.length {
             return Ok(true);
         }
+        drop(file);
         let _fence = retention::exclusive(self)?;
+        // An admission can replace the damaged instance while this reader waits for GC.
+        match fs::metadata(&path) {
+            Ok(meta) if meta.len() == object.length => return Ok(true),
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(fail("stat", &path)(err)),
+        }
         match fs::remove_file(&path) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(fail("remove", &path)(error)),
             _ => self.stamp_eviction().map(|()| false),
@@ -1581,7 +1589,9 @@ mod tests {
     #[test]
     fn admission_write_after_sync_data_clears_synced_flag_before_finish() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        // This test exercises fdatasync, even on an ephemeral build worker.
+        let mut store = Store::open(dir.path()).unwrap();
+        store.durability = Durability::Durable;
         let mut admit = store.admit(None).unwrap();
         assert!(!admit.synced);
 

@@ -385,7 +385,7 @@ impl Fetcher {
             if let Some(progress) = want.progress {
                 progress.total.fetch_add(object.length, Ordering::Relaxed);
             }
-            match self.shared.store.reuse(object).unwrap_or(false) {
+            match self.shared.store.reuse(object).map_err(crate::store::Error::refusal)? {
                 true => {
                     landed.add(Tier::Local, object.length, 0);
                     if let Some(progress) = want.progress {
