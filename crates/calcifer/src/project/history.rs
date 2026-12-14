@@ -502,7 +502,7 @@ fn kept(method: &Method, path: &str) -> bool {
     let ["v1", "projects", _, rest @ ..] = parts.as_slice() else { return false };
     match (method.as_str(), rest) {
         ("POST", ["imports" | "assets" | "copies" | "approve" | "unpin" | "rename" | "apply"]) => true,
-        ("POST", ["assets", _, "versions" | "caption"]) => true,
+        ("POST", ["assets", _, "versions" | "caption" | "crop"]) => true,
         ("PATCH" | "DELETE", ["assets", _]) => true,
         ("PATCH" | "DELETE", ["assets", _, "versions", _]) => true,
         ("PATCH", ["canvas"]) => true,

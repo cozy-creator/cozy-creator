@@ -18,6 +18,7 @@ pub mod anima_app;
 pub mod birefnet_app;
 mod cli;
 pub mod dispatch;
+pub mod edit_frame;
 pub mod fibo2_app;
 pub mod flux2_app;
 pub mod flux3_klein_app;

@@ -1,0 +1,737 @@
+//! Shared zero-stretch `EditFrame` crop & outpaint geometry helper (`#4465` Phase 1,
+//! Owner decision 2026-12-13).
+//!
+//! `EditFrame` expresses a normalized output framing rectangle `(x, y, w, h)` in original source
+//! image coordinates (`[0, 1] x [0, 1]`):
+//! - `(0, 0, 1, 1)` is the identity frame (full source image).
+//! - Any rectangle strictly contained in `[0, 1]^2` is a pure crop.
+//! - Any rectangle extending outside `[0, 1]^2` on one or more sides is an outpaint or combined
+//!   crop + outpaint.
+//!
+//! [`prepare_edit_frame`] NEVER stretches source pixels: it uniformly scales the overlap region
+//! into its exact unstretched destination `overlap_rect` inside `(target_w, target_h)`, fills
+//! outpaint margins cleanly with edge-extended pixels softly relaxed toward the perimeter tone,
+//! and produces an exact `mask_gray` (`0` inside original overlap, `255` in outpaint margins,
+//! with a smooth 4px internal-boundary feather by default) whenever outpainting is needed.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use strassen_media::{RoundingMode, resize_lanczos3_rgb8};
+
+/// Floating-point tolerance used for identity, crop/outpaint boundary, and overlap checks.
+const FRAME_EPS: f64 = 1e-6;
+/// Maximum allowed normalized frame width or height (`8x` original dimension).
+const MAX_FRAME_SPAN: f64 = 8.0;
+/// Default internal-boundary mask feather width in pixels for outpaint seams.
+pub const DEFAULT_EDIT_FRAME_FEATHER_PX: u32 = 4;
+/// Soft relaxation distance (in pixels) for edge-extended outpaint margin fill.
+const OUTPAINT_FILL_RELAX_PX: f64 = 32.0;
+
+/// Normalized framing rectangle in original source image coordinates (`[0, 1] x [0, 1]`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EditFrame {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl EditFrame {
+    /// Identity frame covering the entire source image (`x=0, y=0, w=1, h=1`).
+    pub const IDENTITY: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        w: 1.0,
+        h: 1.0,
+    };
+
+    /// Parse and validate an optional `edit_frame` JSON value (`null` -> `Ok(None)`).
+    pub fn from_value(val: &Value) -> Result<Option<Self>, String> {
+        if val.is_null() {
+            return Ok(None);
+        }
+        let obj = val.as_object().ok_or_else(|| {
+            "`edit_frame` must be a JSON object with numeric `x`, `y`, `w`, and `h` fields"
+                .to_owned()
+        })?;
+        let read_num = |field: &str| -> Result<f64, String> {
+            obj.get(field)
+                .and_then(Value::as_f64)
+                .ok_or_else(|| format!("`edit_frame.{field}` must be a finite number"))
+        };
+        let frame = Self {
+            x: read_num("x")?,
+            y: read_num("y")?,
+            w: read_num("w")?,
+            h: read_num("h")?,
+        };
+        frame.validate()?;
+        Ok(Some(frame))
+    }
+
+    /// Validate that all coordinates are finite, dimensions are in `(0, 8.0]`, and the frame has
+    /// strictly positive overlap with `[0, 1] x [0, 1]`.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.x.is_finite() || !self.y.is_finite() || !self.w.is_finite() || !self.h.is_finite()
+        {
+            return Err("`edit_frame` coordinates (`x`, `y`, `w`, `h`) must be finite".to_owned());
+        }
+        if self.w <= 0.0 || self.h <= 0.0 {
+            return Err("`edit_frame` `w` and `h` must be strictly greater than 0".to_owned());
+        }
+        if self.w > MAX_FRAME_SPAN || self.h > MAX_FRAME_SPAN {
+            return Err(format!(
+                "`edit_frame` `w` and `h` must not exceed {MAX_FRAME_SPAN:.1}"
+            ));
+        }
+        let ox0 = self.x.max(0.0);
+        let oy0 = self.y.max(0.0);
+        let ox1 = (self.x + self.w).min(1.0);
+        let oy1 = (self.y + self.h).min(1.0);
+        if ox1 - ox0 <= FRAME_EPS || oy1 - oy0 <= FRAME_EPS {
+            return Err("`edit_frame` must overlap the source image `[0, 1] x [0, 1]`".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when this frame is the full uncropped, unpadded source image `(0, 0, 1, 1)`.
+    pub fn is_identity(&self) -> bool {
+        self.x.abs() <= FRAME_EPS
+            && self.y.abs() <= FRAME_EPS
+            && (self.w - 1.0).abs() <= FRAME_EPS
+            && (self.h - 1.0).abs() <= FRAME_EPS
+    }
+
+    /// Returns `true` when any side extends outside `[0, 1] x [0, 1]`, requiring outpainting.
+    pub fn has_outpaint(&self) -> bool {
+        self.x < -FRAME_EPS
+            || self.y < -FRAME_EPS
+            || (self.x + self.w) > 1.0 + FRAME_EPS
+            || (self.y + self.h) > 1.0 + FRAME_EPS
+    }
+
+    /// Returns `true` when this frame strictly crops inside `[0, 1] x [0, 1]` with no outpaint.
+    pub fn is_pure_crop(&self) -> bool {
+        !self.has_outpaint() && !self.is_identity()
+    }
+
+    /// Exact unstretched output width / height aspect ratio for a source image of `(src_w, src_h)`.
+    pub fn output_aspect_ratio(&self, src_w: u32, src_h: u32) -> f64 {
+        if src_w == 0
+            || src_h == 0
+            || !self.w.is_finite()
+            || !self.h.is_finite()
+            || self.w <= 0.0
+            || self.h <= 0.0
+        {
+            return 1.0;
+        }
+        (self.w * f64::from(src_w)) / (self.h * f64::from(src_h))
+    }
+}
+
+/// Result of preparing a source RGB8 image for crop / outpaint conditioning at `(width, height)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedEditFrame {
+    /// Prepared interleaved RGB8 canvas (`width * height * 3` bytes).
+    pub rgb: Vec<u8>,
+    /// Optional outpaint mask (`width * height` bytes, `0` = keep original overlap, `255` = generate
+    /// outpaint margin), present whenever `frame.has_outpaint()` is `true`.
+    pub mask_gray: Option<Vec<u8>>,
+    /// Output canvas width in pixels (`== target_w`).
+    pub width: u32,
+    /// Output canvas height in pixels (`== target_h`).
+    pub height: u32,
+    /// Exact `(x, y, w, h)` pixel rectangle inside `(width, height)` occupied by the uniformly
+    /// scaled source overlap.
+    pub overlap_rect: (u32, u32, u32, u32),
+}
+
+/// Prepare `src_rgb` (`src_w x src_h`, interleaved RGB8) for `frame` at `(target_w, target_h)`
+/// with zero aspect distortion and the default 4px internal-boundary feather when outpainting.
+pub fn prepare_edit_frame(
+    src_rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    frame: &EditFrame,
+    target_w: u32,
+    target_h: u32,
+) -> Result<PreparedEditFrame, String> {
+    prepare_edit_frame_with_feather(
+        src_rgb,
+        src_w,
+        src_h,
+        frame,
+        target_w,
+        target_h,
+        DEFAULT_EDIT_FRAME_FEATHER_PX,
+    )
+}
+
+/// Prepare `src_rgb` (`src_w x src_h`, interleaved RGB8) for `frame` at `(target_w, target_h)`
+/// with zero aspect distortion and an explicit `feather_px` internal-boundary mask feather (`0` for
+/// a hard binary mask).
+pub fn prepare_edit_frame_with_feather(
+    src_rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    frame: &EditFrame,
+    target_w: u32,
+    target_h: u32,
+    feather_px: u32,
+) -> Result<PreparedEditFrame, String> {
+    if src_w == 0 || src_h == 0 {
+        return Err("source image dimensions must be positive".to_owned());
+    }
+    if target_w == 0 || target_h == 0 {
+        return Err("target image dimensions must be positive".to_owned());
+    }
+    let expected_src = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| "source RGB buffer dimensions overflow".to_owned())?;
+    if src_rgb.len() != expected_src {
+        return Err(format!(
+            "source RGB buffer length {} does not match {src_w}x{src_h}x3 ({expected_src})",
+            src_rgb.len()
+        ));
+    }
+    let out_pixels = (target_w as usize)
+        .checked_mul(target_h as usize)
+        .ok_or_else(|| "target image dimensions overflow".to_owned())?;
+    let out_bytes = out_pixels
+        .checked_mul(3)
+        .ok_or_else(|| "target RGB byte count overflow".to_owned())?;
+
+    frame.validate()?;
+
+    let src_wf = f64::from(src_w);
+    let src_hf = f64::from(src_h);
+    let frame_x0 = frame.x * src_wf;
+    let frame_y0 = frame.y * src_hf;
+    let frame_w_px = frame.w * src_wf;
+    let frame_h_px = frame.h * src_hf;
+
+    if !frame.has_outpaint() {
+        // Pure crop or identity: cover-fit at a single uniform scale `s` so pixels are NEVER
+        // stretched even if `(target_w, target_h)` was snapped to a model grid multiple.
+        let sx = f64::from(target_w) / frame_w_px;
+        let sy = f64::from(target_h) / frame_h_px;
+        let s = sx.max(sy);
+
+        let vis_w = (f64::from(target_w) / s).min(src_wf);
+        let vis_h = (f64::from(target_h) / s).min(src_hf);
+        let center_x = frame_x0 + frame_w_px * 0.5;
+        let center_y = frame_y0 + frame_h_px * 0.5;
+        let vx0 = (center_x - vis_w * 0.5).clamp(0.0, (src_wf - vis_w).max(0.0));
+        let vy0 = (center_y - vis_h * 0.5).clamp(0.0, (src_hf - vis_h).max(0.0));
+
+        let crop_x = vx0.round().clamp(0.0, f64::from(src_w - 1)) as u32;
+        let crop_y = vy0.round().clamp(0.0, f64::from(src_h - 1)) as u32;
+        let crop_w = vis_w.round().clamp(1.0, f64::from(src_w - crop_x)) as u32;
+        let crop_h = vis_h.round().clamp(1.0, f64::from(src_h - crop_y)) as u32;
+
+        let cropped = crop_rgb_slice(src_rgb, src_w, src_h, crop_x, crop_y, crop_w, crop_h);
+        let resized = resize_lanczos3_rgb8(
+            &cropped,
+            crop_w as usize,
+            crop_h as usize,
+            target_w as usize,
+            target_h as usize,
+            RoundingMode::HalfAwayFromZero,
+        )
+        .map_err(|e| e.to_string())?;
+
+        return Ok(PreparedEditFrame {
+            rgb: resized,
+            mask_gray: None,
+            width: target_w,
+            height: target_h,
+            overlap_rect: (0, 0, target_w, target_h),
+        });
+    }
+
+    // Outpaint or combined crop + outpaint: fit the entire frame inside `(target_w, target_h)` at
+    // a single uniform scale `s = min(sx, sy)` so the source overlap has ZERO aspect distortion.
+    let ov_x0 = frame_x0.max(0.0);
+    let ov_y0 = frame_y0.max(0.0);
+    let ov_x1 = (frame_x0 + frame_w_px).min(src_wf);
+    let ov_y1 = (frame_y0 + frame_h_px).min(src_hf);
+
+    let crop_x = ov_x0.round().clamp(0.0, f64::from(src_w - 1)) as u32;
+    let crop_y = ov_y0.round().clamp(0.0, f64::from(src_h - 1)) as u32;
+    let crop_x1 = ov_x1.round().clamp(f64::from(crop_x + 1), src_wf) as u32;
+    let crop_y1 = ov_y1.round().clamp(f64::from(crop_y + 1), src_hf) as u32;
+    let crop_w = crop_x1 - crop_x;
+    let crop_h = crop_y1 - crop_y;
+
+    let sx = f64::from(target_w) / frame_w_px;
+    let sy = f64::from(target_h) / frame_h_px;
+    let s = sx.min(sy);
+    let origin_x = (f64::from(target_w) - frame_w_px * s) * 0.5;
+    let origin_y = (f64::from(target_h) - frame_h_px * s) * 0.5;
+
+    let dst_w = (f64::from(crop_w) * s)
+        .round()
+        .clamp(1.0, f64::from(target_w)) as u32;
+    let dst_h = (f64::from(crop_h) * s)
+        .round()
+        .clamp(1.0, f64::from(target_h)) as u32;
+    let dst_x = (origin_x + (f64::from(crop_x) - frame_x0) * s)
+        .round()
+        .clamp(0.0, f64::from(target_w - dst_w)) as u32;
+    let dst_y = (origin_y + (f64::from(crop_y) - frame_y0) * s)
+        .round()
+        .clamp(0.0, f64::from(target_h - dst_h)) as u32;
+
+    let cropped = crop_rgb_slice(src_rgb, src_w, src_h, crop_x, crop_y, crop_w, crop_h);
+    let overlap_rgb = resize_lanczos3_rgb8(
+        &cropped,
+        crop_w as usize,
+        crop_h as usize,
+        dst_w as usize,
+        dst_h as usize,
+        RoundingMode::HalfAwayFromZero,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut out_rgb = vec![128u8; out_bytes];
+    let dst_stride = (target_w as usize) * 3;
+    let ov_stride = (dst_w as usize) * 3;
+    let x_off = (dst_x as usize) * 3;
+    for row in 0..(dst_h as usize) {
+        let dst_start = ((dst_y as usize) + row) * dst_stride + x_off;
+        let src_start = row * ov_stride;
+        out_rgb[dst_start..dst_start + ov_stride]
+            .copy_from_slice(&overlap_rgb[src_start..src_start + ov_stride]);
+    }
+
+    fill_outpaint_margins(
+        &mut out_rgb,
+        target_w,
+        target_h,
+        (dst_x, dst_y, dst_w, dst_h),
+    );
+    let mask_gray =
+        build_outpaint_mask(target_w, target_h, (dst_x, dst_y, dst_w, dst_h), feather_px);
+
+    Ok(PreparedEditFrame {
+        rgb: out_rgb,
+        mask_gray: Some(mask_gray),
+        width: target_w,
+        height: target_h,
+        overlap_rect: (dst_x, dst_y, dst_w, dst_h),
+    })
+}
+
+fn crop_rgb_slice(
+    src_rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    px_x: u32,
+    px_y: u32,
+    px_w: u32,
+    px_h: u32,
+) -> Vec<u8> {
+    debug_assert_eq!(src_rgb.len(), (src_w as usize) * (src_h as usize) * 3);
+    debug_assert!(px_x + px_w <= src_w && px_y + px_h <= src_h);
+    if px_x == 0 && px_y == 0 && px_w == src_w && px_h == src_h {
+        return src_rgb.to_vec();
+    }
+    let src_stride = (src_w as usize) * 3;
+    let dst_stride = (px_w as usize) * 3;
+    let x_off = (px_x as usize) * 3;
+    let mut out = Vec::with_capacity(dst_stride * (px_h as usize));
+    for row in 0..(px_h as usize) {
+        let start = ((px_y as usize) + row) * src_stride + x_off;
+        out.extend_from_slice(&src_rgb[start..start + dst_stride]);
+    }
+    out
+}
+
+/// Fills pixels outside `overlap_rect` with nearest-edge pixels softly relaxed toward a blended
+/// perimeter/neutral tone so VAE encoding sees no hard seams or extreme black/white borders.
+fn fill_outpaint_margins(
+    rgb: &mut [u8],
+    width: u32,
+    height: u32,
+    overlap_rect: (u32, u32, u32, u32),
+) {
+    let (ox, oy, ow, oh) = overlap_rect;
+    let ox_end = ox + ow;
+    let oy_end = oy + oh;
+    if ox == 0 && oy == 0 && ox_end == width && oy_end == height {
+        return;
+    }
+
+    let w_usize = width as usize;
+    let mut sum = [0.0_f64; 3];
+    let mut count = 0u64;
+    let mut sample = |x: u32, y: u32| {
+        let base = ((y as usize) * w_usize + (x as usize)) * 3;
+        sum[0] += f64::from(rgb[base]);
+        sum[1] += f64::from(rgb[base + 1]);
+        sum[2] += f64::from(rgb[base + 2]);
+        count += 1;
+    };
+    for x in ox..ox_end {
+        sample(x, oy);
+        if oh > 1 {
+            sample(x, oy_end - 1);
+        }
+    }
+    if oh > 2 {
+        for y in (oy + 1)..(oy_end - 1) {
+            sample(ox, y);
+            if ow > 1 {
+                sample(ox_end - 1, y);
+            }
+        }
+    }
+    let ambient = if count > 0 {
+        [
+            (sum[0] / count as f64) * 0.7 + 128.0 * 0.3,
+            (sum[1] / count as f64) * 0.7 + 128.0 * 0.3,
+            (sum[2] / count as f64) * 0.7 + 128.0 * 0.3,
+        ]
+    } else {
+        [128.0, 128.0, 128.0]
+    };
+
+    let max_ox = ox_end - 1;
+    let max_oy = oy_end - 1;
+    for y in 0..height {
+        let cy = y.clamp(oy, max_oy);
+        let dy = f64::from(y.abs_diff(cy));
+        let row_base = (y as usize) * w_usize;
+        for x in 0..width {
+            if (ox..ox_end).contains(&x) && (oy..oy_end).contains(&y) {
+                continue;
+            }
+            let cx = x.clamp(ox, max_ox);
+            let dx = f64::from(x.abs_diff(cx));
+            let dist = dx.hypot(dy);
+            let relax = (dist / OUTPAINT_FILL_RELAX_PX).min(1.0) * 0.35;
+            let keep = 1.0 - relax;
+
+            let edge_base = ((cy as usize) * w_usize + (cx as usize)) * 3;
+            let dst_base = (row_base + (x as usize)) * 3;
+            for c in 0..3 {
+                let v = f64::from(rgb[edge_base + c]) * keep + ambient[c] * relax;
+                rgb[dst_base + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// Generates an outpaint mask (`0` inside original overlap, `255` in outpaint margins), applying
+/// a smooth linear feather of up to `feather_px` pixels along internal boundaries only (never on
+/// outer target canvas edges where no outpaint margin exists).
+fn build_outpaint_mask(
+    width: u32,
+    height: u32,
+    overlap_rect: (u32, u32, u32, u32),
+    feather_px: u32,
+) -> Vec<u8> {
+    let (ox, oy, ow, oh) = overlap_rect;
+    let ox_end = ox + ow;
+    let oy_end = oy + oh;
+    let has_left = ox > 0;
+    let has_right = ox_end < width;
+    let has_top = oy > 0;
+    let has_bottom = oy_end < height;
+
+    // Cap effective feather per axis so small overlap regions always keep a clean 0-valued core.
+    let eff_fx = feather_px.min(ow / 4);
+    let eff_fy = feather_px.min(oh / 4);
+
+    let w_usize = width as usize;
+    let mut mask = vec![255u8; w_usize * (height as usize)];
+
+    for y in oy..oy_end {
+        let row_base = (y as usize) * w_usize;
+        let dy_int = {
+            let mut d = u32::MAX;
+            if has_top {
+                d = d.min(y - oy);
+            }
+            if has_bottom {
+                d = d.min((oy_end - 1) - y);
+            }
+            d
+        };
+        let fy_weight = if eff_fy > 0 && dy_int < eff_fy {
+            1.0 - (f64::from(dy_int + 1) / f64::from(eff_fy + 1))
+        } else {
+            0.0
+        };
+
+        for x in ox..ox_end {
+            let dx_int = {
+                let mut d = u32::MAX;
+                if has_left {
+                    d = d.min(x - ox);
+                }
+                if has_right {
+                    d = d.min((ox_end - 1) - x);
+                }
+                d
+            };
+            let fx_weight = if eff_fx > 0 && dx_int < eff_fx {
+                1.0 - (f64::from(dx_int + 1) / f64::from(eff_fx + 1))
+            } else {
+                0.0
+            };
+            let weight = fx_weight.max(fy_weight);
+            mask[row_base + (x as usize)] = (weight * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    mask
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn make_rgb_gradient(w: u32, h: u32) -> Vec<u8> {
+        let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 255) / w.max(1)) as u8;
+                let g = ((y * 255) / h.max(1)) as u8;
+                let b = (((x + y) * 127) / (w + h).max(1)) as u8;
+                rgb.extend_from_slice(&[r, g, b]);
+            }
+        }
+        rgb
+    }
+
+    #[test]
+    fn from_value_parses_and_validates_edit_frames() {
+        assert_eq!(EditFrame::from_value(&Value::Null).unwrap(), None);
+
+        let id = EditFrame::from_value(&json!({"x": 0, "y": 0, "w": 1, "h": 1}))
+            .unwrap()
+            .unwrap();
+        assert!(id.is_identity());
+        assert!(!id.is_pure_crop());
+        assert!(!id.has_outpaint());
+
+        let crop = EditFrame::from_value(&json!({"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.6}))
+            .unwrap()
+            .unwrap();
+        assert!(!crop.is_identity());
+        assert!(crop.is_pure_crop());
+        assert!(!crop.has_outpaint());
+
+        let outpaint = EditFrame::from_value(&json!({"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}))
+            .unwrap()
+            .unwrap();
+        assert!(!outpaint.is_identity());
+        assert!(!outpaint.is_pure_crop());
+        assert!(outpaint.has_outpaint());
+
+        // Reject invalid payloads.
+        for bad in [
+            json!("not-an-object"),
+            json!({"x": 0, "y": 0, "w": 1}),
+            json!({"x": 0, "y": 0, "w": 0, "h": 1}),
+            json!({"x": 0, "y": 0, "w": -0.5, "h": 1}),
+            json!({"x": 0, "y": 0, "w": 8.5, "h": 1}),
+            json!({"x": 1.0, "y": 0.0, "w": 0.5, "h": 1.0}), // zero overlap on right
+            json!({"x": -1.0, "y": 0.0, "w": 1.0, "h": 1.0}), // zero overlap on left
+            json!({"x": 0.0, "y": 1.2, "w": 1.0, "h": 0.5}), // zero overlap below
+        ] {
+            assert!(
+                EditFrame::from_value(&bad).is_err(),
+                "expected invalid edit_frame to fail: {bad}"
+            );
+        }
+        assert!(
+            EditFrame {
+                x: f64::NAN,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn identity_preserves_pixels_without_mask() {
+        let src = make_rgb_gradient(64, 48);
+        let prepared = prepare_edit_frame(&src, 64, 48, &EditFrame::IDENTITY, 64, 48).unwrap();
+        assert_eq!(prepared.width, 64);
+        assert_eq!(prepared.height, 48);
+        assert_eq!(prepared.overlap_rect, (0, 0, 64, 48));
+        assert!(prepared.mask_gray.is_none());
+        assert_eq!(prepared.rgb, src);
+    }
+
+    #[test]
+    fn pure_crop_extracts_exact_subregion_without_mask() {
+        let src = make_rgb_gradient(64, 64);
+        let frame = EditFrame {
+            x: 0.25,
+            y: 0.25,
+            w: 0.5,
+            h: 0.5,
+        };
+        assert!(frame.is_pure_crop());
+        let prepared = prepare_edit_frame(&src, 64, 64, &frame, 32, 32).unwrap();
+        assert_eq!(prepared.width, 32);
+        assert_eq!(prepared.height, 32);
+        assert_eq!(prepared.overlap_rect, (0, 0, 32, 32));
+        assert!(prepared.mask_gray.is_none());
+
+        let expected = crop_rgb_slice(&src, 64, 64, 16, 16, 32, 32);
+        assert_eq!(prepared.rgb, expected);
+    }
+
+    #[test]
+    fn outpaint_right_preserves_left_half_and_feathers_only_internal_seam() {
+        let src = make_rgb_gradient(64, 64);
+        let frame = EditFrame {
+            x: 0.0,
+            y: 0.0,
+            w: 2.0,
+            h: 1.0,
+        };
+        assert!(frame.has_outpaint());
+        assert!((frame.output_aspect_ratio(64, 64) - 2.0).abs() < 1e-9);
+
+        let prepared = prepare_edit_frame(&src, 64, 64, &frame, 128, 64).unwrap();
+        assert_eq!(prepared.overlap_rect, (0, 0, 64, 64));
+        let mask = prepared.mask_gray.as_ref().expect("outpaint mask expected");
+        assert_eq!(mask.len(), 128 * 64);
+
+        // Left, top, and bottom outer canvas edges must stay 0 (NOT feathered!).
+        for y in 0..64 {
+            assert_eq!(mask[y * 128], 0, "left outer edge must stay 0 at y={y}");
+        }
+        for x in 0..60 {
+            assert_eq!(mask[x], 0, "top outer edge must stay 0 at x={x}");
+            assert_eq!(
+                mask[63 * 128 + x],
+                0,
+                "bottom outer edge must stay 0 at x={x}"
+            );
+        }
+        // Right outpaint margin [64..128) must be strictly 255 everywhere.
+        for y in 0..64 {
+            for x in 64..128 {
+                assert_eq!(
+                    mask[y * 128 + x],
+                    255,
+                    "outpaint margin must be 255 at ({x}, {y})"
+                );
+            }
+        }
+        // Internal seam at x in 60..64 must ramp monotonically from 0 toward 255.
+        let row = 32 * 128;
+        assert_eq!(mask[row + 59], 0);
+        assert!(mask[row + 60] > 0 && mask[row + 60] < mask[row + 61]);
+        assert!(mask[row + 61] < mask[row + 62]);
+        assert!(mask[row + 62] < mask[row + 63]);
+        assert!(mask[row + 63] < 255);
+        assert_eq!(mask[row + 64], 255);
+
+        // Original overlap RGB pixels must be preserved bit-for-bit at 1:1 scale.
+        for y in 0..64usize {
+            let src_row = &src[y * 64 * 3..(y + 1) * 64 * 3];
+            let dst_row = &prepared.rgb[y * 128 * 3..y * 128 * 3 + 64 * 3];
+            assert_eq!(dst_row, src_row);
+        }
+    }
+
+    #[test]
+    fn outpaint_all_sides_centers_overlap_and_sets_mask_polarity() {
+        let src = make_rgb_gradient(64, 64);
+        let frame = EditFrame {
+            x: -0.5,
+            y: -0.5,
+            w: 2.0,
+            h: 2.0,
+        };
+        let prepared = prepare_edit_frame_with_feather(&src, 64, 64, &frame, 128, 128, 0).unwrap();
+        assert_eq!(prepared.overlap_rect, (32, 32, 64, 64));
+        let mask = prepared.mask_gray.as_ref().expect("outpaint mask expected");
+
+        for y in 0..128usize {
+            for x in 0..128usize {
+                let inside = (32..96).contains(&x) && (32..96).contains(&y);
+                let expected = if inside { 0u8 } else { 255u8 };
+                assert_eq!(
+                    mask[y * 128 + x],
+                    expected,
+                    "hard mask polarity mismatch at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn combined_crop_and_outpaint_3_4_to_16_9_preserves_exact_uniform_scale() {
+        // 3:4 portrait source (96x128) reframed to 16:9 landscape via vertical crop + horizontal outpaint.
+        // frame_w_px = 2.0 * 96 = 192, frame_h_px = 0.84375 * 128 = 108 -> 192 / 108 = 16 / 9!
+        let src_w = 96u32;
+        let src_h = 128u32;
+        let src = make_rgb_gradient(src_w, src_h);
+        let frame = EditFrame {
+            x: -0.5,
+            y: 0.078_125, // top crop = 10px, bottom crop = 10px (10 + 108 = 118 <= 128)
+            w: 2.0,
+            h: 0.843_75,
+        };
+        assert!(frame.has_outpaint());
+        assert!((frame.output_aspect_ratio(src_w, src_h) - (16.0 / 9.0)).abs() < 1e-9);
+
+        // Exact 16:9 target (192x108): overlap should be 96x108 centered horizontally at x=48..144.
+        let exact = prepare_edit_frame(&src, src_w, src_h, &frame, 192, 108).unwrap();
+        assert_eq!(exact.overlap_rect, (48, 0, 96, 108));
+        let mask = exact.mask_gray.as_ref().unwrap();
+        assert_eq!(mask[54 * 192 + 10], 255); // left outpaint margin
+        assert_eq!(mask[54 * 192 + 96], 0); // overlap interior
+        assert_eq!(mask[54 * 192 + 180], 255); // right outpaint margin
+        // Top & bottom touch canvas edge -> no vertical feather!
+        assert_eq!(mask[96], 0);
+        assert_eq!(mask[107 * 192 + 96], 0);
+
+        // Bucket-snapped target (168x96, aspect 1.75 instead of 1.7778): MUST NOT stretch!
+        let snapped = prepare_edit_frame(&src, src_w, src_h, &frame, 168, 96).unwrap();
+        let (ox, oy, ow, oh) = snapped.overlap_rect;
+        let scale_x = f64::from(ow) / f64::from(src_w);
+        let scale_y = f64::from(oh) / 108.0;
+        assert!(
+            ((scale_x / scale_y) - 1.0).abs() < 0.015,
+            "overlap must scale uniformly without aspect distortion: scale_x={scale_x}, scale_y={scale_y}, overlap_rect={:?}",
+            snapped.overlap_rect
+        );
+        assert!(ox + ow <= 168 && oy + oh <= 96);
+    }
+
+    #[test]
+    fn mismatched_target_aspect_never_stretches_source_pixels() {
+        let src = make_rgb_gradient(80, 120); // 2:3 portrait
+        let frame = EditFrame {
+            x: -0.25,
+            y: 0.0,
+            w: 1.5,
+            h: 1.0,
+        };
+        // Even with a wildly different square 120x120 target, overlap stays 2:3 (80x120 scaled uniformly).
+        let prepared = prepare_edit_frame(&src, 80, 120, &frame, 120, 120).unwrap();
+        let (_, _, ow, oh) = prepared.overlap_rect;
+        let src_ratio = 80.0 / 120.0;
+        let dst_ratio = f64::from(ow) / f64::from(oh);
+        assert!(
+            ((dst_ratio / src_ratio) - 1.0).abs() < 0.02,
+            "outpaint overlap ratio {dst_ratio} drifted from source ratio {src_ratio}"
+        );
+    }
+}
