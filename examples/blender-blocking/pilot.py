@@ -48,7 +48,7 @@ def run(cmd: list[str], cwd: Path, seconds: int = 300) -> str:
     return child.stdout
 
 
-def encode(start: int, end: int, job: Path) -> None:
+def encode(start: int, end: int, job: Path, preset: str) -> None:
     first, last = inclusive(1, start, end)
     count = last - first + 1
     out = job / "guide.mp4"
@@ -82,7 +82,7 @@ def encode(start: int, end: int, job: Path) -> None:
             "-preset",
             "veryfast",
             "-crf",
-            "12",
+            "12" if preset == "flat" else "13",
             "-movflags",
             "+faststart",
             str(out),
@@ -121,7 +121,9 @@ def encode(start: int, end: int, job: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("author", "inspect", "plan", "revise", "render", "export"))
+    parser.add_argument(
+        "action", choices=("author", "inspect", "plan", "revise", "render", "export", "standin")
+    )
     parser.add_argument("--preset", choices=tuple(TOTAL), default="flat")
     parser.add_argument("--view", choices=("A", "B"), help="orbit preview camera (A follows, B watches)")
     parser.add_argument("out", type=Path, help="new results directory")
@@ -139,8 +141,8 @@ def main() -> None:
         parser.error("--view applies only to render --preset orbit")
     if action in ("plan", "revise") and preset != "flat":
         parser.error("the six-frame landing revision targets the flat preset")
-    if action == "export" and preset == "flat":
-        parser.error("the optional browser export requires orbit or minute")
+    if action in ("export", "standin") and preset == "flat":
+        parser.error(f"{action} requires orbit or minute")
     out = Path(args.out).resolve()
     if args.out.is_symlink() or out.exists():
         parser.error("each invocation needs a fresh directory")
@@ -211,11 +213,12 @@ def main() -> None:
             )
             if preset == "orbit":
                 result["view"] = args.view or "A"
-            encode(args.start, args.end, job)
+            encode(args.start, args.end, job, preset)
         if action in ("plan", "revise"):
             result["changes"] = json.loads((job / "changes.json").read_text())
         names = {
             "author": ["guide.blend"],
+            "standin": ["guide.blend"],
             "export": ["guide.glb", "motion.json"],
             "inspect": ["motion.json"],
             "plan": ["changes.json"],

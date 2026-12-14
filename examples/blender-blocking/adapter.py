@@ -47,12 +47,13 @@ def validate(scene: SimpleNamespace, preset: str) -> None:
     ):
         raise ValueError("expected a 672 x 384 guide")
     if preset != "flat":
+        sparse = scene.get("courier_variant") == "standin"
+        anchors = ["standin.body", "standin.head"] if sparse else ["sole-1", "sole1"]
         for name in [
             "courier",
             "manta.gold",
             "manta.coral",
-            "sole-1",
-            "sole1",
+            *anchors,
             "camera.orbit",
             "camera.witness",
         ]:
@@ -126,6 +127,10 @@ def dispatch() -> None:
     scene = bpy.context.scene
     validate(scene, preset)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    if op == "standin":
+        import_module("standin").marker(scene)
+        bpy.ops.wm.save_as_mainfile(filepath=str(Path("guide.blend").resolve()))
+        return
     if op == "export":
         import_module("export_orbit").export(Path.cwd())
         return

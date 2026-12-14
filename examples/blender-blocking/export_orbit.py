@@ -24,7 +24,8 @@ def lens(camera: Block) -> dict[str, object]:
 
 def motion(scene: Block, folder: Path) -> None:
     names = ["courier", "manta.gold", "manta.coral"]
-    foot = [scene.objects[f"sole{s}"] for s in [-1, 1]]
+    marker = scene.get("courier_variant") == "standin"
+    foot = [scene.objects["standin.body"]] if marker else [scene.objects[f"sole{s}"] for s in [-1, 1]]
     witness = scene.objects["camera.witness"]
     rows = []
     for frame in range(scene.frame_start, scene.frame_end + 1):
@@ -40,7 +41,7 @@ def motion(scene: Block, folder: Path) -> None:
                 "camera_world": [list(row) for row in mat],
                 "camera_direction": list(mat.to_quaternion() @ Vector((0, 0, -1))),
                 "witness_world": [list(row) for row in witness.matrix_world],
-                "sole_z": soles,
+                **({"base_z": soles[0]} if marker else {"sole_z": soles}),
             }
         )
     payload = {
@@ -53,6 +54,8 @@ def motion(scene: Block, folder: Path) -> None:
         "cameras": {"A": lens(scene.objects["camera.orbit"]), "B": lens(witness)},
         "camera_by_id": {o.name: lens(o) for o in scene.objects if o.type == "CAMERA"},
     }
+    if marker:
+        payload["courier_variant"] = "standin"
     (folder / "motion.json").write_text(json.dumps(payload, allow_nan=False) + "\n")
 
 

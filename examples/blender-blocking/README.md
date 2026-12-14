@@ -51,6 +51,23 @@ python3 -I "$pilot" export out/web --source "$scene" --preset orbit
 
 These two 120-frame views come from one scene. Camera A follows the courier from behind through a low orbit and reveals the touchdown from the front. Camera B stays elevated and still. The full 15-second version uses A. The later minute refines the planted feet, ray paths and set, so compare the pair from the same orbit source when isolating camera changes.
 
+## Leave the gait to the video model
+
+Use `standin` on a copy of either perspective scene above. It replaces **all** descendants of the courier with a tapered orange body and a dark sphere offset toward the direction of travel. Save any custom props outside that hierarchy first. The animated root, rays, set, lights and cameras remain in place. The marker shows position, scale, facing and ground contact. It leaves out limbs, walking cycles, gestures, facial features and clothing.
+
+```sh
+pilot=examples/blender-blocking/pilot.py
+python3 -I "$pilot" standin out/marker --preset orbit --source out/orbit/guide.blend
+python3 -I "$pilot" render out/marker-A --preset orbit --view A --source out/marker/guide.blend --start 156 --end 276
+python3 -I "$pilot" standin out/marker-minute --preset minute --source out/minute/guide.blend
+python3 -I "$pilot" render out/marker-film --preset minute --source out/marker-minute/guide.blend
+python3 -I "$pilot" export out/marker-model --preset minute --source out/marker-minute/guide.blend
+```
+
+The crown sits 0.847 m above the original pelvis, roughly 1.71 m above the deck when upright. The bottom follows the two ballistic arcs during flight. Otherwise it stays on the deck as the top follows the original rise and crouch. The motion sidecar uses `courier_variant: "standin"` and a single `base_z` height in meters in place of `sole_z`. The first takeoff and landing occur at offsets 12 and 96 in the five-second camera A clip. The original event markers remain even for gestures the marker cannot perform.
+
+To compare the two guides in inference, fix the source scene, camera, range, prompt, seed, model and settings. Check the output against the same jump, contact and occlusion times. The simpler input is a hypothesis about gait quality.
+
 ## Revise the orthographic timing exercise
 
 ```sh
@@ -101,6 +118,12 @@ The additional perspective cell exercises both camera views, a 96-frame excerpt 
 
 ```sh
 bash e2e/cli/blender-orbit.sh /path/to/another/fresh/results
+```
+
+The stand-in cell reuses those two authored scenes. It checks all 1,800 camera and actor samples, marker heights, two-mesh topology, source digests, refusal of a repeat conversion and a real 120-frame render.
+
+```sh
+bash e2e/cli/blender-standin.sh /path/to/another/fresh/results /path/to/new/marker/results
 ```
 
 The [geometric audit](audit_minute.py) samples integer frames. It checks leg lengths, planted ankle movement, sole height, wing clearance, close actor pairs for triangle overlap, and whether a post hides the pelvis. It cannot establish continuous collision freedom between samples, style quality or model adherence.
