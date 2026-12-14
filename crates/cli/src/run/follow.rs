@@ -1001,18 +1001,19 @@ pub(crate) fn said(progress: &Progress) -> String {
 }
 
 /// How long the run has left, as Calcifer estimates it: `41s left`, `about 3m10s left` while that is
-/// little trusted, `(estimated)` when it stands on another card's runs, or that nothing like it has run to tell yet.
+/// little trusted, `(estimated)` when it stands on another card's runs, or `estimating (first run)`
+/// before its first step. Non-positive ETAs are omitted.
 pub(crate) fn left(progress: &Progress) -> Option<String> {
     match (progress.eta_s, progress.eta_basis) {
         // Only the bytes it moves are known: at least that.
-        (Some(left), Some(EtaBasis::Bytes)) => Some(format!("at least {} left", output::span(left))),
-        (Some(left), Some(EtaBasis::Card)) => Some(format!("about {} left (estimated)", output::span(left))),
-        (Some(left), _) => {
+        (Some(left), Some(EtaBasis::Bytes)) if left > 0 => Some(format!("at least {} left", output::span(left))),
+        (Some(left), Some(EtaBasis::Card)) if left > 0 => Some(format!("about {} left (estimated)", output::span(left))),
+        (Some(left), _) if left > 0 => {
             let about = if progress.eta_confidence.is_some_and(|c| c < 0.5) { "about " } else { "" };
             Some(format!("{about}{} left", output::span(left)))
         }
-        (None, Some(EtaBasis::FirstRun)) => Some("time left not known yet: nothing like it has run".into()),
-        (None, _) => None,
+        (None, Some(EtaBasis::FirstRun)) => Some("estimating (first run)".into()),
+        _ => None,
     }
 }
 
@@ -1087,5 +1088,43 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(exit_code(&owed_run), ExitCode::from(UNFOLLOWED));
+    }
+
+    #[test]
+    fn left_omits_non_positive_eta_and_avoids_time_left_unknown_copy() {
+        let first_run = Progress {
+            stage: "expanding prompt".into(),
+            eta_s: None,
+            eta_basis: Some(EtaBasis::FirstRun),
+            ..Progress::default()
+        };
+        let first_run_msg = left(&first_run).expect("first_run should return concise hint");
+        assert_eq!(first_run_msg, "estimating (first run)");
+        assert!(!first_run_msg.to_lowercase().contains("time left"));
+
+        let zero_eta = Progress {
+            stage: "denoising".into(),
+            eta_s: Some(0),
+            eta_basis: Some(EtaBasis::Steps),
+            ..Progress::default()
+        };
+        assert_eq!(left(&zero_eta), None);
+
+        let neg_eta = Progress {
+            stage: "denoising".into(),
+            eta_s: Some(-5),
+            eta_basis: Some(EtaBasis::Steps),
+            ..Progress::default()
+        };
+        assert_eq!(left(&neg_eta), None);
+
+        let pos_eta = Progress {
+            stage: "denoising".into(),
+            eta_s: Some(14),
+            eta_confidence: Some(0.9),
+            eta_basis: Some(EtaBasis::Steps),
+            ..Progress::default()
+        };
+        assert_eq!(left(&pos_eta).as_deref(), Some("14s left"));
     }
 }

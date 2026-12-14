@@ -10,7 +10,7 @@ import { Icon } from "../../ui/Icon"
 import { POPOVER_TRANSITION } from "../../ui/motion"
 import { Bar, useNow } from "../common"
 import { ordinal } from "../format"
-import { downloadWait, runName as runLabel, waitWords, workWords } from "../runs/words"
+import { downloadWait, runName as runLabel, settled, waitWords, workWords } from "../runs/words"
 import { Checks, Spec } from "./RenderHere"
 import { anchorOf, byRelation, clientFraction, clientFrom, clientFunction, clientWords, type Doing, doingOf, fetchedWords, fetchesWords, fractionOf, namedOf, operationName, ownActivity, runName, showRow, waitersWords, waitingWords, waits, working } from "./activity"
 import type { MachinesAsk } from "./Machines"
@@ -132,14 +132,19 @@ function Row({ doing, boxes, to, activity, now }: { doing: Doing; boxes: Map<num
   const going = working(run, on)
   // Waiting on an install or downloads, it says so and leads there, which alone shows how far it is (cl-1205, cl-1218).
   const waited = namedOf(activity, run, on)
-  const said = waited.length
-    ? waitingWords(waited)
-    : waits(run) && !downloadWait(run)
-      ? waitWords(run.waiting) || (run.queue_position ? `Queued, ${ordinal(run.queue_position)} in line` : "Queued")
-      : workWords(run, now)
+  const canceling = Boolean(run.cancel_requested && !settled(run))
+  const said = run.status === "canceled"
+    ? "Canceled"
+    : canceling
+      ? "Canceling…"
+      : waited.length
+        ? waitingWords(waited)
+        : waits(run) && !downloadWait(run)
+          ? waitWords(run.waiting) || (run.queue_position ? `Queued, ${ordinal(run.queue_position)} in line` : "Queued")
+          : workWords(run, now)
   return (
     <li className="doing" data-doing="run" data-run={run.number}>
-      <MarkOf mark={going ? "work" : "idle"} />
+      <MarkOf mark={going && !canceling ? "work" : "idle"} />
       <Link
         to={run.project_id ? to(`runs/${run.number}`) : run.machine ? to(`machines/${encodeURIComponent(run.machine)}`) : to("machines")}
         title={run.project_id ? `Run ${runLabel(run)}: ${run.target}` : run.target}
@@ -147,8 +152,8 @@ function Row({ doing, boxes, to, activity, now }: { doing: Doing; boxes: Map<num
         <b>{runName(run, boxes)}</b>
       </Link>
       <span className="kind">{run.project_id ? `Run ${runLabel(run)}` : "Job"}</span>
-      {going && fraction != null && <Bar fraction={fraction} />}
-      {waited.length ? (
+      {going && !canceling && fraction != null && <Bar fraction={fraction} />}
+      {!canceling && run.status !== "canceled" && waited.length ? (
         <a className="said waits" href={`#${anchorOf(waited[0].id)}`} title={waited.map(fetchesWords).join("; ")} onClick={(event) => { event.preventDefault(); showRow(event.currentTarget, waited[0].id) }}>
           {said}
         </a>

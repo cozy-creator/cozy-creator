@@ -15,8 +15,8 @@ export const attemptWords = (retry: Retry) => `attempt ${retry.attempt} of ${ret
 
 /** `Canceling` once a cancel is asked; a waiting run's place in its line. */
 export function statusWord(run: Run): string {
-  if (run.queue_position != null) return `Queued, ${ordinal(run.queue_position)} in line`
   if (run.cancel_requested && !settled(run)) return "Canceling"
+  if (run.queue_position != null) return `Queued, ${ordinal(run.queue_position)} in line`
   const word = run.status === "in_progress" ? "running" : run.status
   return word.charAt(0).toUpperCase() + word.slice(1)
 }
@@ -32,17 +32,22 @@ export function stalledWords(stalled: Stalled, now: number): string {
   return `No progress for ${span(minutes * 60)} on ${stalled.machine}${cost}`
 }
 
-/** The seconds the run has left, as Calcifer estimates them for every client. */
-export const secondsLeft = (run: Run): number | undefined => run.progress?.eta_s ?? undefined
+/** The positive seconds the run has left, as Calcifer estimates them for every client. */
+export const secondsLeft = (run: Run): number | undefined => {
+  if (settled(run) || run.cancel_requested) return undefined
+  const left = run.progress?.eta_s
+  return left != null && left > 0 ? left : undefined
+}
 
 /** That nothing like it has run anywhere this computer knows, and it has no step of its own yet, to tell how long it takes. */
-const firstRun = (run: Run) => run.progress?.eta_s == null && run.progress?.eta_basis === "first_run"
+const firstRun = (run: Run) => !settled(run) && !run.cancel_requested && run.progress?.eta_s == null && run.progress?.eta_basis === "first_run"
 
 /** How long is left: `41s left`, `about 3m 10s left` while that's little trusted; or `estimating (first run)` before its first step. */
 export function eta(run: Run): string | null {
+  if (settled(run) || run.cancel_requested) return null
   const progress = run.progress
   if (firstRun(run)) return "estimating (first run)"
-  if (progress?.eta_s == null) return null
+  if (progress?.eta_s == null || progress.eta_s <= 0) return null
   // Only the bytes it moves are known: at least that.
   if (progress.eta_basis === "bytes") return `at least ${span(progress.eta_s)} left`
   return `${(progress.eta_confidence ?? 1) < 0.5 ? "about " : ""}${span(progress.eta_s)} left`
@@ -208,6 +213,8 @@ export function waitLine(run: Run): string {
  *  prompt, 65 tokens`. When no time left is known yet (e.g. a first run before its first step), show first-run context and live
  *  elapsed time rather than "time left unknown". */
 export function workWords(run: Run, now?: number): string {
+  if (run.status === "canceled") return "Canceled"
+  if (run.cancel_requested && !settled(run)) return "Canceling…"
   const wait = downloadWait(run) ? "" : waitWords(run.waiting)
   if (wait) return wait
   const progress = run.progress
@@ -232,6 +239,8 @@ export function long(run: Run, now: number): boolean {
 
 /** Its stage, how far, and how fast bytes move; what it waits on says first, a download wait by its stage alone (`downloadWait`). */
 export function progressWords(run: Run, options?: { includeEta?: boolean; now?: number }): string {
+  if (run.status === "canceled") return run.reason?.message || "Canceled"
+  if (run.cancel_requested && !settled(run)) return "Canceling…"
   const includeEta = options?.includeEta ?? true
   const now = options?.now
   const progress = run.progress
@@ -245,9 +254,16 @@ export function progressWords(run: Run, options?: { includeEta?: boolean; now?: 
   const parts = [stageWords(progress)]
   parts.push(countWords(progress))
   if (progress.bytes_per_s) parts.push(rateWords(progress.bytes_per_s))
-  const left = includeEta ? eta(run) : null
-  if (left) parts.push(left)
-  else if (includeEta && elapsed) parts.push(elapsed)
+  if (includeEta) {
+    const left = secondsLeft(run) !== undefined ? eta(run) : null
+    if (left) parts.push(left)
+    else if (elapsed && firstRun(run)) parts.push(`${elapsed} (first run)`)
+    else if (elapsed) parts.push(elapsed)
+    else {
+      const fallback = eta(run)
+      if (fallback) parts.push(fallback)
+    }
+  }
   const line = parts.filter(Boolean).join(" · ")
   return wait ? `${wait} · ${line}` : line
 }

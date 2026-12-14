@@ -18,6 +18,7 @@ const share = (done: number, total: number) => (total > 0 ? Math.min(1, Math.max
 
 export function takeNow(run: Run | undefined, on: Operation | undefined, machine: Machine | undefined): TakePhase {
   if (!run) return { phase: "Queued" }
+  if (run.status === "canceled") return { phase: "Canceled" }
   if (run.cancel_requested) return { phase: "Canceling" }
   if (run.status === "completed") return { phase: "Saving", share: run.arriving ? share(run.arriving.bytes_done, run.arriving.bytes_total) : undefined }
   if (machine?.state === "booting") return { phase: "Starting up" }
@@ -54,7 +55,8 @@ export function TakeProgress({ view, run }: { view: ElementView; run?: number })
   const { data: machines } = useQuery(machinesQuery(client))
   const machine = mine?.machine ? machines?.machines.find((held) => held.name === mine.machine) : undefined
   const now = takeNow(mine, on, machine)
-  const queued = now.phase === "Queued" || now.phase === boxWaitWords("download") || now.phase === boxWaitWords("install")
+  const stopped = now.phase === "Canceled" || now.phase === "Canceling"
+  const queued = stopped || now.phase === "Queued" || now.phase === boxWaitWords("download") || now.phase === boxWaitWords("install")
   const where = machine ? called(machine) : (mine?.machine ?? undefined)
   // What it has made so far plays on its tile, silent (cl-907): a pick of the tile plays it with its sound.
   const glimpse = run !== undefined && view.glimpse?.media === "video" && view.glimpse.number === run ? view.glimpse : undefined

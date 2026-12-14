@@ -1348,7 +1348,13 @@ impl Calcifer {
         let events = self.with_run_store(id.as_str(), |store| store.request_cancel(id.as_str()))?;
         self.publish(id, events);
         self.wake(id);
-        Ok(match self.with_run_store(id.as_str(), |store| store.run(id.as_str()))? {
+        let row = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?;
+        // Tell the machine immediately in parallel with waking the driver, so a run whose driver is
+        // blocked on attach/send/retry (or a repeated cancel request) still delivers cancel promptly.
+        if row.as_ref().is_some_and(|row| should_stop_at_machine(row.state)) {
+            self.stop_at_machine(id);
+        }
+        Ok(match row {
             Some(row) => Some(self.record(&row)?),
             None => None,
         })
@@ -1416,7 +1422,7 @@ impl Calcifer {
     /// Asks run `id`'s machine to cancel it, by the link its driver uses; what it answers is the driver's to record.
     async fn tell_cancel(self: &Arc<Self>, id: &RunId) {
         let Ok(Some(row)) = self.with_run_store(id.as_str(), |store| store.run(id.as_str())) else { return };
-        let (Some(machine), true) = (row.machine.clone(), matches!(row.state, State::Sent | State::Accepted)) else { return };
+        let (Some(machine), true) = (row.machine.clone(), should_stop_at_machine(row.state)) else { return };
         let machine = self.machine_name_now(&machine);
         let Ok(Some(link)) = self.link(&machine) else { return };
         let scope = match self.run_store(id.as_str()) {
@@ -4033,6 +4039,11 @@ fn random() -> [u8; 12] {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether a run in `state` may already live on its machine and needs a direct machine cancel RPC.
+pub(crate) fn should_stop_at_machine(state: State) -> bool {
+    matches!(state, State::Sent | State::Accepted)
 }
 
 /// The ask `submit` is: the same run asked again is the same submission whatever price it was quoted since.

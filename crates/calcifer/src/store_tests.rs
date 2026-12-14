@@ -143,3 +143,95 @@ fn cancel_unsent_settles_canceled_sent_run_and_ignores_uncanceled() {
     let record = store.record(&row).unwrap();
     assert_eq!(record.status, Status::Canceled);
 }
+
+#[test]
+fn request_cancel_emits_lifecycle_events_and_machine_stop_eligibility() {
+    assert!(!crate::should_stop_at_machine(State::Queued));
+    assert!(crate::should_stop_at_machine(State::Sent));
+    assert!(crate::should_stop_at_machine(State::Accepted));
+    assert!(!crate::should_stop_at_machine(State::Settled));
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("state.db")).unwrap();
+
+    // Queued run settles immediately on cancel with a Canceled lifecycle event.
+    let queued_id = RunId::mint([8u8; 12]);
+    store
+        .submit(
+            "key-queued-cancel",
+            "digest-queued",
+            NewRun {
+                project: None,
+                id: queued_id.clone(),
+                kind: Kind::Call,
+                target: "test/fn".into(),
+                hub: None,
+                machine: None,
+                pinned: false,
+                spec: v1::RunSpec::default(),
+                out_dir: dir.path().join("out-queued"),
+                warnings: vec![],
+                inputs: vec![],
+                wants: None,
+                agreed: None,
+                stays: vec![],
+                batch: String::new(),
+                job: None,
+                task: Task::None,
+            },
+        )
+        .unwrap();
+    let queued_events = store.request_cancel(queued_id.as_str()).unwrap();
+    assert!(queued_events.iter().any(|event| matches!(event, Event::Canceled { run, .. } if run.status == Status::Canceled && run.cancel_requested)));
+    let queued_row = store.run(queued_id.as_str()).unwrap().unwrap();
+    assert_eq!(queued_row.state, State::Settled);
+    assert!(queued_row.cancel_requested);
+
+    // Sent run marks cancel_requested and emits a lifecycle event carrying cancel_requested == true.
+    let sent_id = RunId::mint([9u8; 12]);
+    store
+        .put_machine(&MachineRow {
+            name: "pod-2".into(),
+            kind: MachineKind::Rental,
+            hub: String::new(),
+            rental_id: None,
+            endpoint: None,
+            key: dir.path().join("pod-2.key"),
+            state: MachineState::Ready,
+            served: true,
+            reason: None,
+        })
+        .unwrap();
+    store
+        .submit(
+            "key-sent-lifecycle",
+            "digest-sent",
+            NewRun {
+                project: None,
+                id: sent_id.clone(),
+                kind: Kind::Call,
+                target: "test/fn".into(),
+                hub: None,
+                machine: None,
+                pinned: false,
+                spec: v1::RunSpec::default(),
+                out_dir: dir.path().join("out-sent"),
+                warnings: vec![],
+                inputs: vec![],
+                wants: None,
+                agreed: None,
+                stays: vec![],
+                batch: String::new(),
+                job: None,
+                task: Task::None,
+            },
+        )
+        .unwrap();
+    assert!(store.place(sent_id.as_str(), "pod-2").unwrap());
+    assert!(store.mark_sent(sent_id.as_str(), "pod-2").unwrap());
+    let sent_events = store.request_cancel(sent_id.as_str()).unwrap();
+    assert!(sent_events.iter().any(|event| matches!(
+        event,
+        Event::Queued { run, .. } | Event::InProgress { run, .. } if run.cancel_requested
+    )));
+}

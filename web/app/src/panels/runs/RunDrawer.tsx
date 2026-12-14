@@ -1,7 +1,9 @@
-import { useQuery } from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
+import type { RunList } from "../../api/calcifer"
+import type { RunFilter } from "../../api/client"
 import { CopyError, runText } from "../../ui/CopyError"
 import { Link, Navigate, useParams } from "react-router-dom"
-import { runFullQuery, runQuery } from "../../api/queries"
+import { runFullQuery, runQuery, runsAfter } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useTo } from "../../app/Shell"
 import { useProjectHref, useProjectId } from "../../app/project"
@@ -39,6 +41,7 @@ function NamedRun({ name }: { name: string }) {
 /** One run: its state, progress, log, outputs, report, cancel, and running it again. */
 function NumberedRun() {
   const { client } = useConnection()
+  const queries = useQueryClient()
   const to = useTo()
   const number = Number(useParams().number)
   const project = useProjectId()
@@ -59,7 +62,7 @@ function NumberedRun() {
   }
 
   const asked = full?.request
-  const cancelled = run.cancel_requested
+  const canceling = Boolean(live && (run.cancel_requested || cancel.busy))
   const wait = waitLine(run)
   return (
     <DrawerFrame
@@ -69,11 +72,22 @@ function NumberedRun() {
         <>
           {live && (
             <Confirm
-              label={cancelled ? "Canceling…" : "Cancel"}
-              disabled={cancelled || cancel.busy}
+              label={canceling ? "Canceling…" : "Cancel"}
+              disabled={canceling}
               says={`Cancel run ${runName(run)}? Any unfinished work is lost. The machine keeps running.`}
               yes="Cancel run"
-              onYes={() => void cancel.run(async () => project && client.cancelRun({ project, run: run.id }))}
+              onYes={() =>
+                void cancel.run(async () => {
+                  if (!project) return
+                  const updated = await client.cancelRun({ project, run: run.id })
+                  queries.setQueryData(["project-run", project, updated.number], updated)
+                  for (const [key, list] of queries.getQueriesData<RunList>({ queryKey: ["project-runs"] })) {
+                    if (!list || key[1] !== project) continue
+                    queries.setQueryData<RunList>(key, runsAfter(list, key[2] as RunFilter, [updated]).list)
+                  }
+                  return updated
+                })
+              }
             />
           )}
           {again && asked && (
@@ -88,9 +102,10 @@ function NumberedRun() {
         <span className={`dot ${statusClass(run)}`} />
         <b className="nm">{target(run)}</b>
         <span className="sp" />
-        <small>{statusWord(run)}</small>
+        <small>{canceling ? "Canceling" : statusWord(run)}</small>
       </div>
       <Failure error={cancel.error} lead="Couldn't cancel the run" />
+      {run.status === "canceled" && !run.reason && <p className="muted">This run was canceled.</p>}
       {run.stalled && (
         <p className="failure" role="alert">
           {stalledWords(run.stalled, now)}. Cozy won't cancel it on its own.
@@ -109,14 +124,14 @@ function NumberedRun() {
           )}
         </div>
       )}
-      {live && <Bar fraction={run.progress?.done_fraction} />}
-      {live && <p className="muted">{progressWords(run, { includeEta: false })}</p>}
+      {live && !canceling && <Bar fraction={run.progress?.done_fraction} />}
+      {live && <p className="muted">{canceling ? "Canceling…" : progressWords(run, { includeEta: false })}</p>}
       <KV
         rows={[
           ["Machine", run.machine && <Link className="more" to={to(`machines/${encodeURIComponent(run.machine)}`)}>{run.machine}</Link>],
           ["Attempt", run.retry && attemptWords(run.retry).replace(/^attempt /, "")],
           ["Waiting", run.queue_position == null ? wait : `${run.queue_position === 1 ? "Next in line" : `${run.queue_position - 1} ahead of it`}${wait ? ` (${wait.charAt(0).toLowerCase()}${wait.slice(1)})` : ""}`],
-          ["Time left", live ? eta(run) : null],
+          ["Time left", live && !canceling ? eta(run) : null],
           ["Run time", runTime(run, now)],
           ["Requested", when(run.created_at_ms)],
         ]}

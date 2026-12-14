@@ -178,7 +178,7 @@ export class CardView {
       this.header(show, node, state, w, far, colors, label, env)
       if (!far) this.under(show, body, w, colors, label, env.zoom)
     }
-    if (show.progress?.fraction !== undefined && !node.view.canceling) {
+    if (show.progress?.fraction !== undefined && !node.view.canceling && !["canceling", "canceled", "failed"].includes(show.progress.phase)) {
       const meter = { x: body.x, y: body.y, w: body.w * Math.min(0.99, show.progress.fraction), h: Math.min(body.h, 3 / env.zoom) }
       this.ink.rect(meter.x, meter.y, meter.w, meter.h).fill(colors.running)
       this.drawn.meter = meter
@@ -587,7 +587,7 @@ export class CardView {
     const loading = Boolean(main && !main.handle?.texture && main.next && !main.next.failed && !main.local)
     const indeterminate = Boolean(
       !view.here && show.progress && show.progress.fraction === undefined && !view.canceling
-      && !["canceling", "failed", "local"].includes(show.progress.phase),
+      && !["canceling", "canceled", "failed", "local"].includes(show.progress.phase),
     )
     const still = env.reduced || env.software
     this.pulsing = loading || rendering || indeterminate

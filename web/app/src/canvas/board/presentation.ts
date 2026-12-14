@@ -181,13 +181,13 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
     })
     const left = run?.status === "completed" ? run.arriving?.eta_s : run?.progress?.eta_s
     const since = run ? Math.max(0, (now - run.created_at_ms) / 1000) : undefined
-    const active = Boolean(run && !["canceling", "failed"].includes(face.phase) && (!settled(run) || face.phase === "result"))
+    const active = Boolean(run && !["canceling", "canceled", "failed"].includes(face.phase) && (!settled(run) || face.phase === "result"))
     const began = run ? (run.started_at_ms ?? run.accepted_at_ms ?? run.created_at_ms) : undefined
     const elapsed = active && began != null ? Math.max(0, (now - began) / 1000) : undefined
-    const time = since !== undefined && left != null ? `${short(since)} of ${short(since + left)}` : elapsed !== undefined ? short(elapsed) : ""
+    const time = active && since !== undefined && left != null && left > 0 ? `${short(since)} of ${short(since + left)}` : elapsed !== undefined ? short(elapsed) : ""
     progress = {
-      ...face, time, cancel: !["canceling", "failed", "result"].includes(face.phase), settles: faceSettles(name, store.projectId) ?? undefined,
-      fraction: since !== undefined && left != null && left > 0 ? Math.min(0.99, since / (since + left)) : undefined,
+      ...face, time, cancel: !["canceling", "canceled", "failed", "result"].includes(face.phase), settles: faceSettles(name, store.projectId) ?? undefined,
+      fraction: active && since !== undefined && left != null && left > 0 ? Math.min(0.99, since / (since + left)) : undefined,
     }
   } else if (asset?.rendering != null) {
     progress = { phase: "local", machine: "", state: `Rendering ${Math.round(asset.rendering * 100)}%`, time: "", fraction: asset.rendering, cancel: false }
