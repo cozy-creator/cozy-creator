@@ -25,6 +25,24 @@ async fn edit(api: &Arc<Api>, id: &str, name: &str, value: Value) {
 }
 
 #[test]
+fn unavailable_tool_recovers_only_prompt_words_and_known_tools_keep_their_schema() {
+    let held = Boxed { fields: vec![
+        ("description".into(), json!("Leave this metadata alone.")),
+        ("negative_prompt".into(), json!("Do not copy this.")),
+        ("aspect_ratio".into(), json!("16:9")),
+        ("prompt".into(), json!("A street at dawn.")),
+    ], ..Default::default() };
+    assert_eq!(prompt_field(None, Some(&held)).as_deref(), Some("prompt"));
+    assert_eq!(prompt_field(None, None).as_deref(), Some("instructions"));
+    assert_eq!(prompt_field(Some(tool::edit().fields), Some(&held)), None);
+    let custom = tool::ToolField { field: "story".into(), ty: FieldType::Prompt, ..Default::default() };
+    assert_eq!(prompt_field(Some(vec![custom]), Some(&held)).as_deref(), Some("story"));
+    let mut no_prompt = held;
+    no_prompt.set("prompt", Value::Null);
+    assert!(prompt_field(None, Some(&no_prompt)).is_none());
+}
+
+#[test]
 fn rename_updates_saved_and_pending_authoring_references() {
     let fields: Map<String, Value> = serde_json::from_value(json!({
         "summary":"Use <image.5> and <image>",
