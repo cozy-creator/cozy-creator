@@ -5,6 +5,7 @@ set -euo pipefail
 python3 - "$COZY" <<'PY'
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -17,8 +18,12 @@ with tempfile.TemporaryDirectory(prefix="prompt-context-", dir=Path.home()) as r
     project = Path(root) / "canvas"
 
     def cli(*args, data=None, plain=False, refuse=False):
+        words = list(args) if plain else ["--json", *args]
+        if log := os.environ.get("ARGV_LOG"):
+            with open(log, "a", encoding="utf-8") as stream:
+                stream.write("\x1f".join(words) + "\x1f\x1e")
         result = subprocess.run(
-            [binary, *([] if plain else ["--json"]), *args],
+            [binary, *words],
             cwd=project if project.exists() else root, capture_output=True, text=True,
             input=None if data is None else json.dumps(data), timeout=90,
         )

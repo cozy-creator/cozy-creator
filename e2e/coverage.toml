@@ -243,6 +243,8 @@ test = "pr: agent_render, only the named render (cl-1192): one with no take read
 test = "pr: agent (commands), 0 nodes, one line per node, and named nodes whole with every default, their takes and rev; a typo refused"
 "--all" = "pr: agent, every node whole, in the project's order"
 "--takes" = "pr: agent, every take of a node; alone, refused"
+"--prompt-context" = "pr: prompt-context, saved field messages and ordered references without inference"
+"--prompt-source" = "pr: prompt-context, Original and current-model Enhanced drafts"
 [apply]
 test = "pr: agent, the design's session: a typo refused with its fix, nodes made from a file, rewritten, applied again unchanged; a conflict with the page's edit, settled; words apart merged; a take from a file; approved; no rev refused; undone from the page"
 "--filename" = "pr: agent, a file, and - for stdin with the merged nodes on stdout"
