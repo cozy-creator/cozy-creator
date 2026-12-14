@@ -88,6 +88,9 @@ use tensorfs::store::Checkpoint;
 use crate::edit_frame::EditFrame;
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::edit_frame::{PreparedEditFrame, prepare_edit_frame, resolve_effective_edit_frame};
+use crate::face_identity_app::{
+    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass,
+};
 use crate::media_io::{
     ImageFormat, ImageInputSource, encode_rgb_with_format, maybe_preserve_edit_rgb8,
     parse_reference_role_field, record_edit_reference_index,
@@ -401,6 +404,8 @@ pub struct SdxlRequestExtras {
     pub has_edit_target: bool,
     /// Optional normalized crop/outpaint framing rectangle in source image coordinates.
     pub edit_frame: Option<EditFrame>,
+    /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
+    pub face_identity: FaceIdentityMode,
     pub strength: f64,
     pub reference_images: Vec<ImageInputSource>,
     pub reference_keys: Vec<String>,
@@ -432,6 +437,7 @@ impl Default for SdxlRequestExtras {
             init_image: None,
             has_edit_target: false,
             edit_frame: None,
+            face_identity: FaceIdentityMode::Off,
             strength: SDXL_DEFAULT_STRENGTH,
             reference_images: Vec::new(),
             reference_keys: Vec::new(),
@@ -816,12 +822,14 @@ impl SdxlRequestExtras {
             None => ImageFormat::Webp,
         };
         let edit_frame = EditFrame::parse_field(obj)?;
+        let face_identity = FaceIdentityMode::parse_field(obj)?;
 
         Ok(Self {
             scheduler,
             init_image,
             has_edit_target,
             edit_frame,
+            face_identity,
             strength,
             reference_images,
             reference_keys,
@@ -1459,6 +1467,11 @@ fn decode_sdxl_latent_tiled_to_png_with_inpaint(
     tile: VaeTileConfig,
     inpaint_composite: Option<(&[u8], &[f32])>,
     edit_source: Option<&qwen_image_2::SourceImage>,
+    face_identity: Option<(
+        FaceIdentityMode,
+        &[(u32, u32, Vec<u8>)],
+        &FaceIdentityBindings,
+    )>,
     output_format: ImageFormat,
 ) -> Result<Vec<u8>> {
     let h_lat = (height / SDXL_LATENT_SCALE) as usize;
@@ -1478,6 +1491,18 @@ fn decode_sdxl_latent_tiled_to_png_with_inpaint(
         .map_err(|e| Error::Config(e.to_string()))?;
     } else if edit_source.is_some() {
         rgb_u8 = maybe_preserve_edit_rgb8(edit_source, rgb_u8, width, height, "sdxl")?;
+    }
+    if let Some((mode, refs, bindings)) = face_identity {
+        rgb_u8 = apply_image_face_identity_post_pass(
+            mode,
+            rgb_u8,
+            width,
+            height,
+            refs,
+            bindings,
+            Some(Arc::clone(ctx.engine())),
+            "sdxl",
+        )?;
     }
     encode_rgb_with_format(&rgb_u8, width, height, output_format)
 }
@@ -1499,6 +1524,7 @@ pub fn decode_sdxl_latent_tiled_to_png(
         width,
         height,
         tile,
+        None,
         None,
         None,
         ImageFormat::Png,
@@ -2355,6 +2381,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
     sidecar_path: &Path,
     params: &GenerationParams,
     extras: &SdxlRequestExtras,
+    face_identity_bindings: &FaceIdentityBindings,
     allow_synthetic_conditioning: bool,
     cancel_flag: &AtomicBool,
     writer: &mut W,
@@ -2383,6 +2410,22 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
         })?;
 
     let mut effective_params = params.clone();
+    let face_ref_images: Vec<(u32, u32, Vec<u8>)> =
+        if extras.face_identity.is_enabled() && !extras.reference_images.is_empty() {
+            let mut decoded = Vec::with_capacity(extras.reference_images.len());
+            for src in &extras.reference_images {
+                decoded.push(src.decode_rgb()?);
+            }
+            decoded
+        } else {
+            Vec::new()
+        };
+    let sdxl_face_identity = (extras.face_identity.is_enabled() && !face_ref_images.is_empty())
+        .then_some((
+            extras.face_identity,
+            face_ref_images.as_slice(),
+            face_identity_bindings,
+        ));
     // Decode `init_image` once upfront so we can preserve its aspect ratio when `aspect_ratio` /
     // `width` / `height` are omitted (on `generate`, `image`, AND `upscale`) and reuse the decoded
     // RGB buffer in Phase 2 without reading from disk twice.
@@ -2914,6 +2957,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                     tile_cfg,
                     inpaint_comp,
                     raw_edit_source.as_ref(),
+                    sdxl_face_identity,
                     extras.output_format,
                 )?;
                 if !warm.vae_decoder_primed {
@@ -3276,6 +3320,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
             VaeTileConfig::for_vram(engine.vram_budget_bytes()),
             inpaint_comp,
             raw_edit_source.as_ref(),
+            sdxl_face_identity,
             extras.output_format,
         )?;
         if let Some((used, _)) = engine.mem_info() {

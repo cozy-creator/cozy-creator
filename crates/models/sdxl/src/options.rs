@@ -8,6 +8,11 @@
 //! **Owner decision (2026-12-13):** Restore pure-Rust HiDiffusion (RAU-Net + MSW-MSA + DDIM
 //! `eta = 1.0`) in zero-Python Rust SDXL, superseding the 2026-12-07 HiDiffusion retirement while
 //! keeping FaceID / FaceLoRA retired.
+//!
+//! **Owner decision (2026-12-14):** Wire universal `face_identity` (`"off" | "refine" | "lock"`,
+//! `#4347`) across image models including SDXL, superseding the 2026-12-07 `"face_identity"`
+//! retirement entry while keeping legacy FaceID / FaceLoRA keys (`faceid`, `face_id`,
+//! `ip_adapter_faceid`, `face_adapter`, `face_lora`, `faceid_scale`, `faceid_plus_v2`) retired.
 
 use serde_json::{Map, Value};
 use strassen::v1::adapter::QuantPolicy;
@@ -23,7 +28,6 @@ pub const SDXL_RETIRED_FACEID_KEYS: &[&str] = &[
     "ip_adapter_faceid",
     "face_adapter",
     "face_lora",
-    "face_identity",
     "faceid_scale",
     "faceid_plus_v2",
 ];
@@ -152,7 +156,6 @@ mod tests {
             "face_adapter",
             "face_lora",
             "face-lora",
-            "face_identity",
             "faceid_scale",
             "faceid_plus_v2",
         ];
@@ -216,6 +219,7 @@ mod tests {
             "steps": 30,
             "guidance": 7.5,
             "hidiffusion": true,
+            "face_identity": "refine",
             "strength": 0.9,
             "mask_blur": 8.0,
             "padding_mask_crop": 32,
@@ -230,9 +234,12 @@ mod tests {
         validate_sdxl_request_options(&req).unwrap();
         validate_sdxl_request_options(&json!({ "hidiffusion": false })).unwrap();
         validate_sdxl_request_options(&json!({ "hidiffusion": null })).unwrap();
+        validate_sdxl_request_options(&json!({ "face_identity": "off" })).unwrap();
+        validate_sdxl_request_options(&json!({ "face_identity": "lock" })).unwrap();
         validate_sdxl_option_keys([
             "prompt",
             "hidiffusion",
+            "face_identity",
             "surface_detail",
             "interface_id",
             "diffusion_steps",

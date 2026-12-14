@@ -43,6 +43,9 @@ use strassen_media::image::RgbImage;
 #[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
 
+use crate::face_identity_app::{
+    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass_rgb_images,
+};
 use crate::llm_client::{
     SharedLlmClientCache, LlmClientConfig, LlmRgbImage, resolve_fibo2_bundles_cached,
     resolve_fibo2_upsampler_caption,
@@ -93,6 +96,8 @@ pub struct Fibo2RequestExtras {
     pub megapixels: Option<f64>,
     /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
     pub explicit_dimensions: bool,
+    /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
+    pub face_identity: FaceIdentityMode,
 }
 
 impl Default for Fibo2RequestExtras {
@@ -110,6 +115,7 @@ impl Default for Fibo2RequestExtras {
             negative_hidden_states_path: None,
             megapixels: None,
             explicit_dimensions: true,
+            face_identity: FaceIdentityMode::Off,
         }
     }
 }
@@ -274,6 +280,7 @@ impl Fibo2RequestExtras {
                 .get("aspect_ratio")
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
+        let face_identity = FaceIdentityMode::parse_field(obj)?;
 
         Ok(Self {
             images,
@@ -288,6 +295,7 @@ impl Fibo2RequestExtras {
             negative_hidden_states_path,
             megapixels,
             explicit_dimensions,
+            face_identity,
         })
     }
 
@@ -487,6 +495,8 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
     pipeline: &mut Fibo2Pipeline,
     params: &GenerationParams,
     extras: &Fibo2RequestExtras,
+    face_identity_bindings: &FaceIdentityBindings,
+    face_identity_engine: Option<Arc<strassen::engine::Engine>>,
     llm_cfg: &LlmClientConfig,
     upsampler_binding: Option<&UpsamplerSlotBinding>,
     edit_upsampler_binding: Option<&UpsamplerSlotBinding>,
@@ -783,15 +793,32 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
 
         let out_w = out.image.width;
         let out_h = out.image.height;
-        let encoded = if raw_edit_source.is_some() {
-            let preserved = maybe_preserve_edit_rgb8(
-                raw_edit_source.as_ref(),
-                out.image.rgb8,
-                out_w,
-                out_h,
-                "fibo-2",
-            )?;
-            encode_rgb_with_format(&preserved, out_w, out_h, extras.output_format)?
+        let apply_face_pass = extras.face_identity.is_enabled() && !edit_images.is_empty();
+        let encoded = if raw_edit_source.is_some() || apply_face_pass {
+            let mut rgb = if raw_edit_source.is_some() {
+                maybe_preserve_edit_rgb8(
+                    raw_edit_source.as_ref(),
+                    out.image.rgb8,
+                    out_w,
+                    out_h,
+                    "fibo-2",
+                )?
+            } else {
+                out.image.rgb8
+            };
+            if apply_face_pass {
+                rgb = apply_image_face_identity_post_pass_rgb_images(
+                    extras.face_identity,
+                    rgb,
+                    out_w,
+                    out_h,
+                    &edit_images,
+                    face_identity_bindings,
+                    face_identity_engine.clone(),
+                    "fibo-2",
+                )?;
+            }
+            encode_rgb_with_format(&rgb, out_w, out_h, extras.output_format)?
         } else {
             match extras.output_format {
                 ImageFormat::Png => out.png_bytes,
@@ -905,6 +932,7 @@ pub(crate) fn run_fibo2_real_gpu_pipeline<W: Write + Send>(
     sidecar_path: &Path,
     params: &GenerationParams,
     extras: &Fibo2RequestExtras,
+    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     upsampler_binding: Option<&UpsamplerSlotBinding>,
     edit_upsampler_binding: Option<&UpsamplerSlotBinding>,
@@ -1035,6 +1063,8 @@ pub(crate) fn run_fibo2_real_gpu_pipeline<W: Write + Send>(
         &mut warm.pipeline,
         params,
         extras,
+        face_identity_bindings,
+        Some(Arc::clone(&warm.engine)),
         llm_cfg,
         upsampler_binding,
         edit_upsampler_binding,
@@ -1429,6 +1459,8 @@ mod tests {
             &mut pipe,
             &params,
             &t2i_extras,
+            &FaceIdentityBindings::default(),
+            None,
             &llm_cfg,
             Some(&upsampler_slot),
             None,

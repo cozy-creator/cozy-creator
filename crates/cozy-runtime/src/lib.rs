@@ -19,6 +19,7 @@ pub mod birefnet_app;
 mod cli;
 pub mod dispatch;
 pub mod edit_frame;
+pub mod face_identity_app;
 pub mod fibo2_app;
 pub mod flux2_app;
 pub mod flux3_klein_app;

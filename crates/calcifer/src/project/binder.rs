@@ -164,6 +164,8 @@ struct Binder<'a> {
     edited_versions: BTreeSet<(String, u32)>,
     /// Bound before it's sent (`foreseen`): a mention of a box with no file yet goes as its kind, with no file.
     foreseen: bool,
+    /// True once at least one usable `<name>` image reference has been bound in any prompt field.
+    has_prompt_image_ref: bool,
 }
 
 impl<'a> Binder<'a> {
@@ -187,6 +189,7 @@ impl<'a> Binder<'a> {
             edited_keys: BTreeSet::new(),
             edited_versions: BTreeSet::new(),
             foreseen,
+            has_prompt_image_ref: false,
         }
     }
 }
@@ -209,6 +212,29 @@ pub(crate) fn retired_option_reason(package_or_tool: &str, field: &str) -> Optio
 const EDIT_FRAME_FIELD: &str = "edit_frame";
 const EDIT_FRAME_MAX_SPAN: f64 = 8.0;
 const EDIT_FRAME_EPS: f64 = 1e-6;
+/// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
+const FACE_IDENTITY_FIELD: &str = "face_identity";
+
+/// Validate a universal `face_identity` option (`"off" | "refine" | "lock"`) before forwarding it to runtime.
+fn validate_face_identity_value(call_name: &str, value: &Value) -> Result<&'static str, Error> {
+    let invalid = || {
+        Error::new(
+            Kind::Validation,
+            "invalid_face_identity",
+            format!("{call_name}: `face_identity` must be `off`, `refine`, or `lock`."),
+        )
+        .remedy("Choose `off`, `refine`, or `lock` for face identity preservation, or leave it unset to default to `off`.")
+    };
+    let Some(raw) = value.as_str() else {
+        return Err(invalid());
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok("off"),
+        "refine" => Ok("refine"),
+        "lock" => Ok("lock"),
+        _ => Err(invalid()),
+    }
+}
 
 /// Validate a normalized `edit_frame` object (`{ x, y, w, h }`) before forwarding it to runtime.
 fn validate_edit_frame_value(call_name: &str, value: &Value) -> Result<Value, Error> {
@@ -260,11 +286,11 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
     if call.pickup.is_some() && !declared.fields.iter().any(|field| matches!(field.ty.plain(), Type::Pickup(_))) {
         binder.warn(format!("{}: {} can't pick up from a take, so it renders the whole thing.", call.name, call.tool));
     }
-    for written in call
-        .fields
-        .keys()
-        .filter(|written| !PLATFORM.contains(&written.as_str()) && written.as_str() != EDIT_FRAME_FIELD)
-    {
+    for written in call.fields.keys().filter(|written| {
+        !PLATFORM.contains(&written.as_str())
+            && written.as_str() != EDIT_FRAME_FIELD
+            && written.as_str() != FACE_IDENTITY_FIELD
+    }) {
         if let Some(reason) = retired_option_reason(call.package, written) {
             if call.own.is_none() {
                 return Err(Error::new(Kind::Usage, "option_retired", format!("{}: {reason}", call.name))
@@ -680,6 +706,14 @@ impl<'a> Binder<'a> {
             let normalized = validate_edit_frame_value(call.name, value)?;
             self.bound.payload.insert(EDIT_FRAME_FIELD.to_owned(), normalized);
         }
+        if !self.bound.payload.contains_key(FACE_IDENTITY_FIELD)
+            && let Some(value) = call.fields.get(FACE_IDENTITY_FIELD).filter(|v| !v.is_null())
+        {
+            let normalized = validate_face_identity_value(call.name, value)?;
+            if normalized != "off" && self.has_prompt_image_ref {
+                self.bound.payload.insert(FACE_IDENTITY_FIELD.to_owned(), json!(normalized));
+            }
+        }
         Ok(())
     }
 
@@ -726,7 +760,16 @@ impl<'a> Binder<'a> {
         Ok(Some(match (ty.plain(), value) {
             (Type::Str, Value::String(text)) => json!(self.words(at, text)),
             (Type::Prompt(kinds), Value::String(text)) => self.prompt(at, ptr, kinds, text),
-            (Type::Prompt(_), Value::Object(_)) => value.clone(),
+            (Type::Prompt(_), Value::Object(obj)) => {
+                if obj
+                    .get("references")
+                    .and_then(Value::as_array)
+                    .is_some_and(|refs| refs.iter().any(|r| r.get("type").and_then(Value::as_str) == Some("image")))
+                {
+                    self.has_prompt_image_ref = true;
+                }
+                value.clone()
+            }
             (Type::Asset(kind), _) if is_file(kind) => match self.slot(at, kind, value, false)?.into_iter().next() {
                 Some(named) => {
                     self.record_cut_slot(ptr, &named.file);
@@ -1105,6 +1148,12 @@ impl<'a> Binder<'a> {
             }
             PromptAction::Words(format!("<{}>", named.key))
         });
+        if references
+            .iter()
+            .any(|r| r.get("type").and_then(Value::as_str) == Some("image"))
+        {
+            self.has_prompt_image_ref = true;
+        }
         said.into_iter().for_each(|line| self.warn(line));
         self.nothing.extend(nothing);
         json!({"text": text, "references": references})
@@ -3057,5 +3106,73 @@ mod tests {
         let err_bad_frame = bind(&h3_call!(&fields_bad_frame)).unwrap_err();
         assert_eq!(err_bad_frame.kind, Kind::Validation);
         assert_eq!(err_bad_frame.code, "invalid_edit_frame");
+
+        // 13. Universal `face_identity` ("off" | "refine" | "lock"):
+        //     - forwarded when "refine" or "lock" and a `<name>` image reference exists,
+        //     - no-op (omitted) when "off" or when no `<name>` image references exist,
+        //     - never triggers unknown-input warnings,
+        //     - rejects invalid values with calm `invalid_face_identity` validation error.
+        let fields_face_refine: Map<String, Value> = serde_json::from_value(json!({
+            "summary": "<opening> Portrait in golden hour.",
+            "face_identity": "Refine"
+        }))
+        .unwrap();
+        let bound_face_refine = bind(&h3_call!(&fields_face_refine)).unwrap();
+        assert_eq!(bound_face_refine.payload["face_identity"], json!("refine"));
+        assert!(
+            bound_face_refine.warnings.iter().all(|w| !w.contains("face_identity")),
+            "face_identity must not emit an unknown-input warning: {:?}",
+            bound_face_refine.warnings
+        );
+
+        let fields_face_lock: Map<String, Value> = serde_json::from_value(json!({
+            "summary": "<opening> Close-up portrait.",
+            "face_identity": "lock"
+        }))
+        .unwrap();
+        let bound_face_lock = bind(&h3_call!(&fields_face_lock)).unwrap();
+        assert_eq!(bound_face_lock.payload["face_identity"], json!("lock"));
+        assert!(bound_face_lock.warnings.iter().all(|w| !w.contains("face_identity")));
+
+        let fields_face_off: Map<String, Value> = serde_json::from_value(json!({
+            "summary": "<opening> Portrait with face identity disabled.",
+            "face_identity": "off"
+        }))
+        .unwrap();
+        let bound_face_off = bind(&h3_call!(&fields_face_off)).unwrap();
+        assert!(
+            !bound_face_off.payload.contains_key("face_identity"),
+            "face_identity=off must be a no-op and omitted from payload"
+        );
+        assert!(bound_face_off.warnings.iter().all(|w| !w.contains("face_identity")));
+
+        let fields_face_no_refs: Map<String, Value> = serde_json::from_value(json!({
+            "summary": "A wide mountain landscape with no portrait mentions.",
+            "face_identity": "refine"
+        }))
+        .unwrap();
+        let bound_face_no_refs = bind(&h3_call!(&fields_face_no_refs)).unwrap();
+        assert!(
+            !bound_face_no_refs.payload.contains_key("face_identity"),
+            "face_identity must be a no-op when no <name> image references exist"
+        );
+        assert!(bound_face_no_refs.warnings.iter().all(|w| !w.contains("face_identity")));
+
+        for bad_val in [json!("extreme"), json!(""), json!(true), json!(2)] {
+            let fields_bad_face: Map<String, Value> = serde_json::from_value(json!({
+                "summary": "<opening> Portrait.",
+                "face_identity": bad_val
+            }))
+            .unwrap();
+            let err_bad_face = bind(&h3_call!(&fields_bad_face)).unwrap_err();
+            assert_eq!(err_bad_face.kind, Kind::Validation);
+            assert_eq!(err_bad_face.code, "invalid_face_identity");
+            assert!(
+                !err_bad_face.message.contains("#4347")
+                    && !err_bad_face.message.to_ascii_lowercase().contains("owner decision"),
+                "error copy must stay calm and user-facing: {}",
+                err_bad_face.message
+            );
+        }
     }
 }

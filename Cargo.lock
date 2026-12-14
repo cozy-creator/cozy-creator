@@ -871,6 +871,8 @@ dependencies = [
  "birefnet",
  "clap",
  "executor-api",
+ "face-detailer",
+ "face-swap",
  "fibo-2",
  "flux-2",
  "flux-3-klein",

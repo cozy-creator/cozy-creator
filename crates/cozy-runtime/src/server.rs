@@ -38,6 +38,10 @@ use crate::birefnet_app::{
     BiRefNetRequest, run_birefnet_synthetic_pipeline, write_birefnet_spool_outputs,
 };
 use crate::dispatch::{ResolvedModel, resolve_model};
+use crate::face_identity_app::{
+    FaceIdentityBindings, FaceIdentityRequest, extract_face_identity_bindings,
+    run_face_identity_synthetic_pipeline, write_face_identity_spool_outputs,
+};
 use crate::fibo2_app::Fibo2RequestExtras;
 #[cfg(feature = "cuda")]
 use crate::fibo2_app::extract_fibo2_lora_slots;
@@ -328,6 +332,8 @@ struct LoadedConstruction {
     tokenizer_2: Option<Arc<Tokenizer>>,
     #[allow(dead_code)]
     slots: BTreeMap<String, LoadedSlot>,
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    face_identity_bindings: FaceIdentityBindings,
     /// Fallback TensorFS store root (`ServerConfig.root`) used when opening per-invoke
     /// `weights: true` checkpoints delivered in `Invoke.sources` (such as `moss-image`'s
     /// `edit_lora` slot).
@@ -722,6 +728,7 @@ struct PreparedCall {
     relayvsr: Option<RelayVsrRequest>,
     upscale_dat2: Option<UpscaleDat2Request>,
     birefnet: Option<BiRefNetRequest>,
+    face_identity: Option<FaceIdentityRequest>,
     flux2_extras: Flux2RequestExtras,
     sdxl_extras: SdxlRequestExtras,
     precomputed_hidden_states: Option<PathBuf>,
@@ -3335,10 +3342,18 @@ impl ExecutorSession {
                 tokenizer_2 = Some(Arc::new(tok2));
             }
 
-            if primary.is_none() {
+            let primary_is_face_identity = matches!(
+                primary.as_ref(),
+                Some((_, ResolvedModel::FaceIdentity { .. }))
+            );
+            if primary.is_none() || primary_is_face_identity {
                 match resolve_model(ck.header()) {
                     Ok(model) => {
-                        primary = Some((Arc::clone(&ck), model));
+                        if primary.is_none()
+                            || !matches!(model, ResolvedModel::FaceIdentity { .. })
+                        {
+                            primary = Some((Arc::clone(&ck), model));
+                        }
                     }
                     Err(e) => {
                         if first_arch_err.is_none() {
@@ -3516,6 +3531,10 @@ impl ExecutorSession {
                 estimated_vram_bytes: stored_bytes,
             }),
         );
+        let face_identity_bindings = extract_face_identity_bindings(
+            &primary_checkpoint,
+            slots.iter().map(|(k, s)| (k.as_str(), &s.checkpoint)),
+        );
         self.constructions.insert(
             load.construction.clone(),
             LoadedConstruction {
@@ -3543,6 +3562,7 @@ impl ExecutorSession {
                 tokenizer,
                 tokenizer_2,
                 slots,
+                face_identity_bindings,
                 store_root: self.config.root.clone(),
                 warm_level: None,
                 warm_runner,
@@ -3868,6 +3888,7 @@ impl ExecutorSession {
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
+                    face_identity: None,
                     flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
@@ -3943,6 +3964,7 @@ impl ExecutorSession {
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
+                    face_identity: None,
                     flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
@@ -4021,6 +4043,7 @@ impl ExecutorSession {
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
+                    face_identity: None,
                     flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
@@ -4097,6 +4120,7 @@ impl ExecutorSession {
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
+                    face_identity: None,
                     flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
@@ -4173,6 +4197,7 @@ impl ExecutorSession {
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
+                    face_identity: None,
                     flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
@@ -4251,6 +4276,7 @@ impl ExecutorSession {
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
+                    face_identity: None,
                     flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
@@ -4331,6 +4357,7 @@ impl ExecutorSession {
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
+                    face_identity: None,
                     flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
@@ -4409,6 +4436,7 @@ impl ExecutorSession {
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
+                    face_identity: None,
                     flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
@@ -4473,6 +4501,7 @@ impl ExecutorSession {
                     relayvsr: Some(rvsr_req),
                     upscale_dat2: None,
                     birefnet: None,
+                    face_identity: None,
                     flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
@@ -4533,6 +4562,7 @@ impl ExecutorSession {
                     relayvsr: None,
                     upscale_dat2: Some(dat2_req),
                     birefnet: None,
+                    face_identity: None,
                     flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
@@ -4593,6 +4623,68 @@ impl ExecutorSession {
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: Some(biref_req),
+                    face_identity: None,
+                    flux2_extras: Flux2RequestExtras::default(),
+                    sdxl_extras: SdxlRequestExtras::default(),
+                    precomputed_hidden_states: None,
+                    cancelled,
+                },
+            );
+            return make_prepare_ok(prep.request_id, features);
+        }
+
+        if family == ModelFamily::FaceIdentity {
+            let face_req = match FaceIdentityRequest::from_payload(
+                &prep.payload.0,
+                &prep.entrypoint,
+                &BTreeMap::new(),
+            ) {
+                Ok(r) => r,
+                Err(detail) => return make_prepare_err(prep.request_id, detail),
+            };
+            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
+            let features = face_req.summary_features();
+            self.prepared.insert(
+                prep.request_id.clone(),
+                PreparedCall {
+                    construction: prep.construction,
+                    params: GenerationParams {
+                        prompt: String::new(),
+                        negative_prompt: String::new(),
+                        width: 0,
+                        height: 0,
+                        steps: 1,
+                        guidance_scale: 1.0,
+                        seed: 0,
+                        num_images: 1,
+                        turbo: false,
+                        aspect_ratio: None,
+                    },
+                    geometry: DenoiseGeometry::image_1024(),
+                    timesteps: Vec::new(),
+                    prompt_tokens: None,
+                    negative_tokens: None,
+                    minimax_h3: None,
+                    minimax_h3_upscale: None,
+                    orbit: None,
+                    minimax_h3_image: None,
+                    p_h3_image: None,
+                    ltx25: None,
+                    kandinsky6: None,
+                    hy_nomas: None,
+                    qwen_image_2_extras: QwenImage2RequestExtras::default(),
+                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
+                    krea2_extras: Krea2RequestExtras::default(),
+                    moss_image_extras: MossImageRequestExtras::default(),
+                    fibo2_extras: Fibo2RequestExtras::default(),
+                    ideogram46_extras: Ideogram46RequestExtras::default(),
+                    anima_extras: AnimaRequestExtras::default(),
+                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
+                    hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
+                    relayvsr: None,
+                    upscale_dat2: None,
+                    birefnet: None,
+                    face_identity: Some(face_req),
                     flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
@@ -5057,6 +5149,7 @@ impl ExecutorSession {
                 relayvsr: None,
                 upscale_dat2: None,
                 birefnet: None,
+                face_identity: None,
                 flux2_extras,
                 sdxl_extras,
                 precomputed_hidden_states,
@@ -7693,6 +7786,71 @@ impl ExecutorSession {
             ));
         }
 
+        if family == ModelFamily::FaceIdentity {
+            let mut face_req = match prepared.and_then(|p| p.face_identity) {
+                Some(r) => r,
+                None => match FaceIdentityRequest::from_payload(
+                    &json!({}),
+                    &invoke.entrypoint,
+                    &input_paths,
+                ) {
+                    Ok(r) => r,
+                    Err(detail) => {
+                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                        return Ok(refusal("invoke", "invalid_request", &detail));
+                    }
+                },
+            };
+            face_req.resolve_inputs(&input_paths);
+            let face_res = if cpu_smoke_mode {
+                run_face_identity_synthetic_pipeline(
+                    &invoke.request_id,
+                    &face_req,
+                    &cancel_flag,
+                    writer,
+                )
+                .map_err(map_strassen_invoke_err)
+            } else {
+                run_face_identity_gpu_dispatch(
+                    loaded,
+                    &invoke,
+                    &devices,
+                    vram_budget_bytes,
+                    vram_cap_bytes,
+                    target_arch,
+                    target_arch_explicit,
+                    sidecar_override.as_deref(),
+                    &face_req,
+                    &cancel_flag,
+                    writer,
+                )
+            };
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            let face_out = match face_res {
+                Ok(out) => out,
+                Err(err) => {
+                    return invoke_error_to_frame(
+                        err,
+                        invoke.request_id,
+                        &variant_name,
+                        block_count,
+                        verified_peak_vram,
+                        t0,
+                    );
+                }
+            };
+            if face_out.cancelled {
+                return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
+            }
+            return Ok(finalize_spool_result(
+                write_face_identity_spool_outputs(&invoke, &variant_name, &face_req, &face_out),
+                &invoke,
+                face_out.peak_vram_bytes.max(verified_peak_vram),
+                !cpu_smoke_mode && !devices.is_empty(),
+                t0,
+            ));
+        }
+
         if family == ModelFamily::RelayVsr {
             let mut rvsr_req = match prepared.and_then(|p| p.relayvsr) {
                 Some(r) => r,
@@ -10083,6 +10241,75 @@ fn run_birefnet_gpu_dispatch<W: Write>(
     .map_err(map_strassen_invoke_err)
 }
 
+#[cfg(not(feature = "cuda"))]
+#[allow(clippy::too_many_arguments)]
+fn run_face_identity_gpu_dispatch<W: Write>(
+    loaded: &LoadedConstruction,
+    _invoke: &executor_api::Invoke,
+    _devices: &str,
+    _vram_budget_bytes: u64,
+    _vram_cap_bytes: Option<u64>,
+    _target_arch: SmArch,
+    _target_arch_explicit: bool,
+    _sidecar_override: Option<&Path>,
+    _req: &FaceIdentityRequest,
+    _cancel_flag: &AtomicBool,
+    _writer: &mut W,
+) -> std::result::Result<crate::face_identity_app::FaceIdentityOutput, InvokeError> {
+    #[cfg(feature = "metal")]
+    {
+        Err(unsupported_on_metal_err(loaded.family()))
+    }
+    #[cfg(not(feature = "metal"))]
+    Err(InvokeError::CudaUnavailable(format!(
+        "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {}",
+        loaded.variant_name(),
+    )))
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn run_face_identity_gpu_dispatch<W: Write>(
+    loaded: &LoadedConstruction,
+    invoke: &executor_api::Invoke,
+    devices: &str,
+    vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
+    target_arch: SmArch,
+    target_arch_explicit: bool,
+    sidecar_override: Option<&Path>,
+    req: &FaceIdentityRequest,
+    cancel_flag: &AtomicBool,
+    writer: &mut W,
+) -> std::result::Result<crate::face_identity_app::FaceIdentityOutput, InvokeError> {
+    let (device_ordinal, sidecar_path) = probe_cuda_runtime_ready(
+        loaded,
+        devices,
+        target_arch,
+        target_arch_explicit,
+        sidecar_override,
+    )?;
+    let ResolvedModel::FaceIdentity { .. } = &loaded.model else {
+        return Err(InvokeError::ExecutionFailed(
+            "expected ResolvedModel::FaceIdentity".into(),
+        ));
+    };
+    crate::face_identity_app::run_face_identity_real_gpu_pipeline(
+        &invoke.request_id,
+        req,
+        &loaded.primary_checkpoint.id().sha256,
+        &loaded.face_identity_bindings,
+        &loaded.warm_runner,
+        device_ordinal,
+        vram_budget_bytes,
+        vram_cap_bytes,
+        &sidecar_path,
+        cancel_flag,
+        writer,
+    )
+    .map_err(map_strassen_invoke_err)
+}
+
 /// Emit a stage-only `Event::Progress` (`Kind::Progress`) frame with no step count or fraction,
 /// used to surface GPU weight loading, prompt encoding, and reference encoding sub-stages cleanly.
 pub fn send_stage_frame<W: Write>(
@@ -10358,6 +10585,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 &metallib_path,
                 params,
                 flux2_extras,
+                &loaded.face_identity_bindings,
                 llm_cfg,
                 llm_cache,
                 precomputed_override,
@@ -10394,6 +10622,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 &metallib_path,
                 params,
                 sdxl_extras,
+                &loaded.face_identity_bindings,
                 false,
                 &cancel_flag,
                 writer,
@@ -10479,6 +10708,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 &sidecar_path,
                 params,
                 flux2_extras,
+                &loaded.face_identity_bindings,
                 llm_cfg,
                 llm_cache,
                 precomputed_override,
@@ -10514,6 +10744,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 &sidecar_path,
                 params,
                 sdxl_extras,
+                &loaded.face_identity_bindings,
                 false,
                 &cancel_flag,
                 writer,
@@ -10553,6 +10784,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     &sidecar_path,
                     params,
                     qwen2_extras,
+                    &loaded.face_identity_bindings,
                     llm_cfg,
                     llm_cache,
                     cancel_flag,
@@ -10684,6 +10916,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     vram_budget_bytes,
                     vram_cap_bytes,
                     &sidecar_path,
+                    &loaded.face_identity_bindings,
                     llm_cfg,
                     active_expander.as_ref(),
                     llm_cache,
@@ -10948,6 +11181,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     &sidecar_path,
                     params,
                     fibo2_extras,
+                    &loaded.face_identity_bindings,
                     llm_cfg,
                     active_upsampler,
                     active_edit_upsampler,
@@ -11056,6 +11290,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     &sidecar_path,
                     params,
                     ideogram46_extras,
+                    &loaded.face_identity_bindings,
                     llm_cfg,
                     active_magic_prompt.as_ref(),
                     llm_cache,
@@ -12539,6 +12774,9 @@ pub(crate) fn is_optional_companion_slot(slot_name: &str) -> bool {
             | "faceid"
             | "faces"
             | "face_identity"
+            | "face_detector"
+            | "face_embedder"
+            | "face_swapper"
             | "face_adapter"
             | "face_lora"
             | "buffalo"
@@ -17064,6 +17302,153 @@ mod tests {
     }
 
     #[test]
+    fn face_identity_companion_slots_do_not_hijack_primary_image_model() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let yunet_manifest = face_detailer::YuNetConfig::yunet_n()
+            .canonical_manifest()
+            .unwrap();
+        let yunet_path = dir.path().join("face-detector.cozytensors");
+        fs::write(
+            &yunet_path,
+            build_header_cbor_for_manifest(
+                face_detailer::YUNET_COMPONENT_NAME,
+                "YuNet",
+                &yunet_manifest,
+            ),
+        )
+        .unwrap();
+
+        let arc_manifest = face_swap::ArcFaceConfig::tiny()
+            .canonical_manifest()
+            .unwrap();
+        let arc_path = dir.path().join("face-embedder.cozytensors");
+        fs::write(
+            &arc_path,
+            build_header_cbor_for_manifest(
+                face_swap::ARCFACE_COMPONENT_NAME,
+                "ArcFaceResNet",
+                &arc_manifest,
+            ),
+        )
+        .unwrap();
+
+        let flux_path = dir.path().join("flux2-klein-4b.cozytensors");
+        fs::write(
+            &flux_path,
+            build_header_cbor_for_dit(&flux_2::Flux2Model::klein_4b()),
+        )
+        .unwrap();
+
+        let mut session = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        });
+        assert!(session.handle_command(Command::Hello).unwrap().ok);
+        assert!(
+            session
+                .handle_command(Command::Start(Start {
+                    devices: "cuda:0".into(),
+                    application: "flux_2:app".into(),
+                    package_interface: Default::default(),
+                    sequence_parallel_degree: 1,
+                    import_only: false,
+                    call_interfaces: vec![],
+                    constructions: vec![],
+                    memo: None,
+                    gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
+                    shared: false,
+                    display_limit: vec![],
+                    display_pace: None,
+                    dev: false,
+                    wasm_module: None,
+                    wasm_sha256: None,
+                }))
+                .unwrap()
+                .ok
+        );
+
+        // 1. Companion `face_detector` sorts alphabetically BEFORE `model`; primary MUST still
+        //    resolve to the image model (`ModelFamily::Flux2`) while retaining face bindings.
+        let load_img = session
+            .handle_command(Command::Load(Box::new(Load {
+                construction: "c-flux2-with-face".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                sequence_parallel_degree: 1,
+                models: vec![
+                    Binding {
+                        model_parameter_name: "face_detector".into(),
+                        model_class: String::new(),
+                        snapshot: yunet_path.to_string_lossy().into_owned(),
+                        store: String::new(),
+                        ..Default::default()
+                    },
+                    Binding {
+                        model_parameter_name: "model".into(),
+                        model_class: String::new(),
+                        snapshot: flux_path.to_string_lossy().into_owned(),
+                        store: String::new(),
+                        ..Default::default()
+                    },
+                ],
+                attention_pin: String::new(),
+            })))
+            .unwrap();
+        assert!(load_img.ok, "image+face load failed: {load_img:?}");
+        let loaded_img = session
+            .constructions
+            .get("c-flux2-with-face")
+            .expect("loaded image construction");
+        assert_eq!(
+            loaded_img.family(),
+            ModelFamily::Flux2,
+            "companion face_detector slot must never hijack primary image model resolution"
+        );
+        assert!(
+            loaded_img.face_identity_bindings.has_detector(),
+            "companion face_detector checkpoint must still populate face_identity_bindings"
+        );
+
+        // 2. Standalone face-identity construction (only face bindings) resolves to `FaceIdentity`.
+        let load_face = session
+            .handle_command(Command::Load(Box::new(Load {
+                construction: "c-face-standalone".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                sequence_parallel_degree: 1,
+                models: vec![
+                    Binding {
+                        model_parameter_name: "face_detector".into(),
+                        model_class: String::new(),
+                        snapshot: yunet_path.to_string_lossy().into_owned(),
+                        store: String::new(),
+                        ..Default::default()
+                    },
+                    Binding {
+                        model_parameter_name: "face_embedder".into(),
+                        model_class: String::new(),
+                        snapshot: arc_path.to_string_lossy().into_owned(),
+                        store: String::new(),
+                        ..Default::default()
+                    },
+                ],
+                attention_pin: String::new(),
+            })))
+            .unwrap();
+        assert!(load_face.ok, "standalone face load failed: {load_face:?}");
+        let loaded_face = session
+            .constructions
+            .get("c-face-standalone")
+            .expect("loaded face construction");
+        assert_eq!(loaded_face.family(), ModelFamily::FaceIdentity);
+        assert!(loaded_face.face_identity_bindings.face_detector.is_some());
+        assert!(loaded_face.face_identity_bindings.face_embedder.is_some());
+    }
+
+    #[test]
     fn embedded_builtin_manifests_match_every_strassen_model_family_one_to_one() {
         // Exhaustively cover every `ModelFamily` supported by `cozy-runtime` so adding a new
         // native family without embedding its `cozy.package.interface/1` manifest fails to compile.
@@ -17084,6 +17469,7 @@ mod tests {
             ModelFamily::Ideogram46,
             ModelFamily::RelayVsr,
             ModelFamily::BiRefNet,
+            ModelFamily::FaceIdentity,
             ModelFamily::UpscaleDat2,
             ModelFamily::Anima,
             ModelFamily::HiDreamO1,
@@ -17107,6 +17493,7 @@ mod tests {
                 ModelFamily::Ideogram46 => "ideogram-4-6",
                 ModelFamily::RelayVsr => "relay-vsr",
                 ModelFamily::BiRefNet => "bi-ref-net",
+                ModelFamily::FaceIdentity => "face-identity",
                 ModelFamily::UpscaleDat2 => "upscale-dat2",
                 ModelFamily::Anima => "anima",
                 ModelFamily::HiDreamO1 => "hidream-o1",

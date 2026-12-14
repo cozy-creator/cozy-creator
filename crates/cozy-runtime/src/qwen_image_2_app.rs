@@ -35,6 +35,9 @@ use tensorfs::store::Checkpoint;
 use crate::edit_frame::{
     EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
 };
+use crate::face_identity_app::{
+    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass,
+};
 use crate::llm_client::{
     SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig, LlmRefMedia, LlmRgbImage,
     resolve_qwen_image_2_hidden_states_cached,
@@ -136,6 +139,8 @@ pub struct QwenImage2RequestExtras {
     pub explicit_dimensions: bool,
     /// Optional normalized crop/outpaint framing rectangle in source image coordinates.
     pub edit_frame: Option<EditFrame>,
+    /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
+    pub face_identity: FaceIdentityMode,
 }
 
 impl Default for QwenImage2RequestExtras {
@@ -157,6 +162,7 @@ impl Default for QwenImage2RequestExtras {
             megapixels: None,
             explicit_dimensions: true,
             edit_frame: None,
+            face_identity: FaceIdentityMode::Off,
         }
     }
 }
@@ -513,6 +519,7 @@ impl QwenImage2RequestExtras {
                 .is_some_and(|s| !s.trim().is_empty());
 
         let edit_frame = EditFrame::parse_field(obj)?;
+        let face_identity = FaceIdentityMode::parse_field(obj)?;
         let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
 
         Ok(Self {
@@ -532,6 +539,7 @@ impl QwenImage2RequestExtras {
             megapixels,
             explicit_dimensions,
             edit_frame,
+            face_identity,
         })
     }
 
@@ -757,6 +765,7 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
     pipeline: &mut QwenImage2Pipeline,
     params: &GenerationParams,
     extras: &QwenImage2RequestExtras,
+    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
@@ -1138,6 +1147,50 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
             );
         }
 
+        if extras.face_identity.is_enabled() && !ref_rgb_for_llm.is_empty() {
+            match decoded.format {
+                PixelFormat::Rgb8 => {
+                    decoded.data = apply_image_face_identity_post_pass(
+                        extras.face_identity,
+                        decoded.data,
+                        decoded.width,
+                        decoded.height,
+                        &ref_rgb_for_llm,
+                        face_identity_bindings,
+                        Some(Arc::clone(pipeline.engine())),
+                        "qwen-image-2",
+                    )?;
+                }
+                PixelFormat::Rgba8 => {
+                    let mut rgb = Vec::with_capacity((decoded.data.len() / 4) * 3);
+                    for px in decoded.data.as_chunks::<4>().0 {
+                        rgb.extend_from_slice(&px[..3]);
+                    }
+                    let refined = apply_image_face_identity_post_pass(
+                        extras.face_identity,
+                        rgb,
+                        decoded.width,
+                        decoded.height,
+                        &ref_rgb_for_llm,
+                        face_identity_bindings,
+                        Some(Arc::clone(pipeline.engine())),
+                        "qwen-image-2",
+                    )?;
+                    for (dst, src_px) in decoded
+                        .data
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(refined.as_chunks::<3>().0)
+                    {
+                        dst[0] = src_px[0];
+                        dst[1] = src_px[1];
+                        dst[2] = src_px[2];
+                    }
+                }
+            }
+        }
+
         let encoded_bytes = match decoded.format {
             PixelFormat::Rgb8 => encode_rgb_with_format(
                 &decoded.data,
@@ -1360,6 +1413,7 @@ pub(crate) fn run_qwen_image_2_real_gpu_pipeline<W: Write + Send>(
     sidecar_path: &Path,
     params: &GenerationParams,
     extras: &QwenImage2RequestExtras,
+    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
@@ -1481,6 +1535,7 @@ pub(crate) fn run_qwen_image_2_real_gpu_pipeline<W: Write + Send>(
         &mut warm.pipeline,
         params,
         extras,
+        face_identity_bindings,
         llm_cfg,
         llm_cache,
         cancel_flag,
@@ -1705,6 +1760,7 @@ mod tests {
             &mut pipeline,
             &params,
             &extras,
+            &FaceIdentityBindings::default(),
             &llm_cfg,
             None,
             cancel,

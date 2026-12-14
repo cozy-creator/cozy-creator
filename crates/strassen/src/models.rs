@@ -42,6 +42,8 @@ pub enum ModelFamily {
     HunyuanImage3,
     #[serde(rename = "hy-nomas")]
     HyNomas,
+    #[serde(rename = "face-identity")]
+    FaceIdentity,
 }
 
 /// Geometry of a denoising request used to size activations, schedules, and block graphs.
