@@ -560,10 +560,122 @@
   background: var(--tint);
 }
 
+/* Compact universal Face Identity toggle in the Focus model bar beside Megapixels / Overrides. */
+.face-id-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  max-width: 100%;
+  min-height: 40px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  background: var(--float);
+  white-space: nowrap;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+.face-id-bar.is-on {
+  border-color: color-mix(in srgb, var(--ember) 45%, var(--line));
+  background: var(--tint);
+}
+.face-id-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: calc(var(--round) - 2px);
+  background: transparent;
+  color: var(--mute);
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.face-id-toggle:hover:not(.on) {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--card) 55%, transparent);
+}
+.face-id-toggle.on {
+  color: var(--ink);
+  font-weight: var(--w-heading);
+}
+.face-id-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  flex: none;
+  border: 1.5px solid var(--line2);
+  border-radius: 4px;
+  background: var(--field);
+  color: var(--on-ember);
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.face-id-check.checked {
+  border-color: var(--ember);
+  background: var(--ember);
+}
+.face-id-lock {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: calc(var(--round) - 2px);
+  background: var(--card);
+  color: var(--mute);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+}
+.face-id-lock:hover:not(.on) {
+  color: var(--ink);
+  border-color: var(--line2);
+}
+.face-id-lock.on {
+  background: var(--ember);
+  border-color: var(--ember);
+  color: var(--on-ember);
+  font-weight: var(--w-heading);
+  box-shadow: 0 1px 2px var(--shadow);
+}
+.face-id-toggle:focus-visible,
+.face-id-lock:focus-visible {
+  outline: 2px solid var(--ember);
+  outline-offset: -2px;
+}
+:root[data-theme="dark"] .face-id-bar.is-on {
+  background: var(--well);
+  border-color: color-mix(in srgb, var(--ember) 50%, var(--line));
+}
+:root[data-theme="dark"] .face-id-toggle:hover:not(.on) {
+  color: var(--ink);
+  background: var(--tint2);
+}
+:root[data-theme="dark"] .face-id-lock:not(.on) {
+  background: var(--card2);
+  border-color: var(--line2);
+  color: var(--mute);
+}
+:root[data-theme="dark"] .face-id-lock:not(.on):hover {
+  color: var(--ink);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .frame-sections .beat, .backdrop { transition: none; animation: none; }
   .beat-panel, .beat-toggle > .icon, .beat-progress > span { transition: none; }
   .prompt-rewrite-btn, .desc-auto, .desc-done, .asset-description .desc-line { transition: none; }
   .mp-seg, .mp-bar-trigger, .mp-bar-trigger .mp-caret { transition: none; }
+  .face-id-bar, .face-id-toggle, .face-id-lock, .face-id-check { transition: none; }
   .desc-spinner { animation: none; border-right-color: currentColor; opacity: 0.7; }
 }
