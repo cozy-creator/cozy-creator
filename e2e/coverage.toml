@@ -255,6 +255,7 @@ test = "pr: agent, two nodes deleted as one edit and brought back by the page's 
 [explain]
 test = "pr: agent, the file, a kind, a tool's block and one field of it in words; a field's typo refused with its fix"
 "--schema" = "pr: agent, JSON Schema 2020-12 of the file and of a tool's block"
+"--guide" = "pr: editorial-skill, the bundled offline editing guide as Markdown and JSON without config or Calcifer"
 
 # Hidden (`hide = true`, in no --help): probed in the binary; `coverage.py --source` finds any not listed here.
 [hidden]

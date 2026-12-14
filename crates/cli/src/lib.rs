@@ -39,7 +39,8 @@ use context::Context;
 
 const NEXT: &str = "next: cozy new \"<directory>\"
 next: cozy open
-next: cozy run --help";
+next: cozy run --help
+next: cozy explain --guide video-editing";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -141,6 +142,13 @@ pub fn main() -> ExitCode {
             Err(error) => output::refuse(cli.json, &Error::new(Kind::Internal, "help", error.to_string())),
         };
     };
+    // This is a local reference like --help. It must work with no home,
+    // login, project, daemon, network, or usable configuration.
+    if let Command::Explain(args) = &command
+        && let Some(guide) = &args.guide
+    {
+        return write_guide(cli.json, guide, node::EDITING_GUIDE, &mut anstream::stdout().lock());
+    }
     let loaded = match config::load() {
         Ok(loaded) => loaded,
         Err(error) => return output::refuse(cli.json, &error),
@@ -175,6 +183,23 @@ pub fn main() -> ExitCode {
     match runtime.block_on(run) {
         Ok(code) => code,
         Err(error) => output::refusal(&ctx, &error),
+    }
+}
+
+fn write_guide(json: bool, guide: &str, markdown: &str, out: &mut impl std::io::Write) -> ExitCode {
+    let written = if json {
+        let document = output::format_json(&serde_json::json!({"guide": guide, "markdown": markdown}));
+        writeln!(out, "{document}")
+    } else {
+        write!(out, "{markdown}")
+    };
+    match written.and_then(|()| out.flush()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(error) => {
+            let refusal = Error::internal("stdout_write", format!("Could not write the guide: {error}"));
+            output::refuse(false, &refusal)
+        }
     }
 }
 
@@ -271,5 +296,55 @@ mod error_tests {
         let body = usage_error(&error, &arguments);
         assert!(body.message.contains("<NAME>"));
         assert_eq!(body.remedy.as_deref(), Some("cozy machine show --help"));
+    }
+}
+
+#[cfg(test)]
+mod guide_tests {
+    use super::*;
+
+    #[test]
+    fn editorial_guide_examples_parse_with_this_cli() {
+        // Inline commands and standalone shell examples. Package names in
+        // YAML are checked by the live tool schema, never by clap.
+        let guide = node::EDITING_GUIDE;
+        let commands = guide.lines().flat_map(|line| {
+            line.split('`').enumerate().filter_map(move |(index, text)| {
+                ((index % 2 == 1 || text == line) && text.starts_with("cozy ")).then_some(text)
+            })
+        });
+        let mut checked = 0;
+        for command in commands {
+            if let Err(e) = Cli::try_parse_from(command.split_whitespace()) {
+                assert_eq!(e.kind(), clap::error::ErrorKind::DisplayHelp, "{command}: {e}");
+            }
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn editorial_guide_handles_closed_pipe_and_other_write_errors() {
+        let mut markdown_bytes = Vec::new();
+        assert_eq!(write_guide(false, "video-editing", node::EDITING_GUIDE, &mut markdown_bytes), ExitCode::SUCCESS);
+        assert_eq!(String::from_utf8(markdown_bytes).unwrap(), node::EDITING_GUIDE);
+
+        let mut json_bytes = Vec::new();
+        assert_eq!(write_guide(true, "video-editing", node::EDITING_GUIDE, &mut json_bytes), ExitCode::SUCCESS);
+        let parsed: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
+        assert_eq!(parsed["guide"], "video-editing");
+        assert_eq!(parsed["markdown"], node::EDITING_GUIDE);
+
+        for json in [false, true] {
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            drop(reader);
+            assert_eq!(write_guide(json, "video-editing", node::EDITING_GUIDE, &mut writer), ExitCode::SUCCESS);
+
+            let mut buffered = std::io::BufWriter::with_capacity(65536, writer);
+            assert_eq!(write_guide(json, "video-editing", node::EDITING_GUIDE, &mut buffered), ExitCode::SUCCESS);
+
+            let mut full_device = &mut [][..];
+            assert_eq!(write_guide(json, "video-editing", node::EDITING_GUIDE, &mut full_device), ExitCode::FAILURE);
+        }
     }
 }
