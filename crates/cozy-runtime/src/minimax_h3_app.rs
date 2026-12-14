@@ -3650,6 +3650,10 @@ fn parse_story_reference_entry(
         .get("follow")
         .and_then(Value::as_str)
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("loose"));
+    let is_edit_role = obj
+        .get("role")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("edit"));
     let asset_type = obj
         .get("asset_type")
         .or_else(|| obj.get("metadata").and_then(|m| m.get("asset_type")))
@@ -3713,7 +3717,15 @@ fn parse_story_reference_entry(
                 StoryReferenceKind::from_image_asset_type(asset_type, follow_loose),
                 MediaKindHint::Image,
             ),
-            "video" | "clip" => (RefKind::Video, StoryReferenceKind::Video, MediaKindHint::Video),
+            "video" | "clip" => (
+                RefKind::Video,
+                if is_edit_role {
+                    StoryReferenceKind::AnchorVideo
+                } else {
+                    StoryReferenceKind::Video
+                },
+                MediaKindHint::Video,
+            ),
             "anchor_video" | "plate" => (
                 RefKind::Video,
                 StoryReferenceKind::AnchorVideo,
@@ -3727,7 +3739,15 @@ fn parse_story_reference_entry(
             }
         }
     } else if has_video_field {
-        (RefKind::Video, StoryReferenceKind::Video, MediaKindHint::Video)
+        (
+            RefKind::Video,
+            if is_edit_role {
+                StoryReferenceKind::AnchorVideo
+            } else {
+                StoryReferenceKind::Video
+            },
+            MediaKindHint::Video,
+        )
     } else if has_image_field {
         (
             RefKind::Image,
@@ -9697,5 +9717,27 @@ mod tests {
                 "guide frame {f}: top/bottom strips must be cropped"
             );
         }
+    }
+
+    #[test]
+    fn minimax_h3_video_edit_role_classifies_as_anchor_video_plate_and_excludes_from_qwen_refs() {
+        let payload = serde_json::json!({
+            "summary": {
+                "text": "Turn <clip> into twilight with <hero>",
+                "references": [
+                    { "key": "clip", "type": "video", "file": "/tmp/plate.mp4", "role": "edit" },
+                    { "key": "hero", "type": "image", "file": "/tmp/hero.png", "role": "reference" }
+                ]
+            },
+            "duration": 5.0
+        });
+        let req = MinimaxH3Request::from_payload(&payload, "generate", &BTreeMap::new()).unwrap();
+        assert!(
+            matches!(req.guide_video, Some(MediaSource::Path(ref p)) if p == Path::new("/tmp/plate.mp4")),
+            "expected `<edit:clip>` video wired into guide_video, got {:?}",
+            req.guide_video
+        );
+        assert_eq!(req.references.len(), 1, "anchor video must be excluded from Qwen3-VL references");
+        assert_eq!(req.references[0].kind, RefKind::Image);
     }
 }

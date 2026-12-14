@@ -527,7 +527,7 @@ pub struct ModelSpec {
     /// Static extra JSON keys merged into every request payload.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_inputs: BTreeMap<String, serde_json::Value>,
-    /// Per-track extra JSON keys (e.g. `keep_unchanged=false` on `ref`, `true` on `edit`).
+    /// Per-track extra JSON keys applied when building payloads for a specific [`EvalTrack`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub track_overrides: BTreeMap<EvalTrack, BTreeMap<String, serde_json::Value>>,
     /// Whether Track 3 (`edit`) should also populate img2img `image` + `strength`.
@@ -954,18 +954,9 @@ pub fn resolve_hub_dataset(
 /// Canonical catalog of Cozy image models (12 primary + turbo/base & 80 GB class variants) and
 /// all 6 Cozy video / AV / world / VSR models, verified against `crates/api/builtins/*.json`.
 pub fn default_model_catalog() -> Vec<ModelSpec> {
-    let mut qwen_tracks = BTreeMap::new();
-    qwen_tracks.insert(
-        EvalTrack::ReferenceIdentity,
-        BTreeMap::from([("keep_unchanged".to_owned(), serde_json::json!(false))]),
-    );
-    qwen_tracks.insert(
-        EvalTrack::ImageEdit,
-        BTreeMap::from([("keep_unchanged".to_owned(), serde_json::json!(true))]),
-    );
-
+    // Owner decision (2026-12-13): `keep_unchanged` is retired; `EvalTrack::ImageEdit` drives
+    // automatic smart pixel preservation via `<edit:ref1>` + `"role": "edit"`.
     let mut qwen = ModelSpec::standard("qwen-image-2", "qwen-image-2/generate");
-    qwen.track_overrides = qwen_tracks.clone();
     qwen.megapixels_min = Some(1.0);
     qwen.megapixels_max = Some(4.0);
     qwen.notes = "Qwen-Image-2.1 40-step base; megapixels in {1,2,4}".to_owned();
@@ -1044,7 +1035,6 @@ pub fn default_model_catalog() -> Vec<ModelSpec> {
 
     let mut qwen_turbo = ModelSpec::standard("qwen-image-2-turbo", "qwen-image-2/generate_turbo");
     qwen_turbo.primary = false;
-    qwen_turbo.track_overrides = qwen_tracks;
     qwen_turbo.megapixels_min = Some(1.0);
     qwen_turbo.megapixels_max = Some(4.0);
     qwen_turbo.notes = "Qwen-Image-2.1 4-step Fun Acc Turbo".to_owned();

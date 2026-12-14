@@ -7,7 +7,7 @@
 //!   `add_generation_prompt = !has_references`, or precomputed `.safetensors` override.
 //! - [`ideogram_4_6::Ideogram46Pipeline`] (529-tensor Diffusers split or 461-tensor Comfy fused
 //!   34-layer single-stream DiT, 12-step CFG-free `V4_6_TURBO_12` logit-normal Euler loop,
-//!   4×4 reference image encoding, optional pixel-space `diff_snapback` editing).
+//!   4×4 reference image encoding, and automatic `<edit:name>` smart pixel preservation).
 //! - Process-wide [`SharedFlux2VaeCache`] + [`SharedLlmClientCache`] reuse across model swaps.
 
 use std::collections::BTreeMap;
@@ -43,7 +43,10 @@ use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, SharedLlmClientCache,
     resolve_ideogram46_hidden_states_cached, resolve_ideogram46_magic_prompt_caption,
 };
-use crate::media_io::{ImageFormat, ImageInputSource, encode_rgb_with_format};
+use crate::media_io::{
+    ImageFormat, ImageInputSource, encode_rgb_with_format, maybe_preserve_edit_rgb8,
+    parse_reference_role_field, record_edit_reference_index,
+};
 use crate::sdxl_app::deterministic_gaussian_f32;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
@@ -121,12 +124,17 @@ pub fn resolve_ideogram_4_6_size(
 /// Ideogram 4.6 dev request extensions parsed alongside [`GenerationParams`].
 #[derive(Debug, Clone)]
 pub struct Ideogram46RequestExtras {
-    /// Ordered reference images for multi-ref / multi-turn editing.
+    /// Ordered reference images for multi-ref / multi-turn editing (with any `<edit:name>` target
+    /// promoted to index `0`).
     pub references: Vec<ImageInputSource>,
-    /// Optional binary snapback edit mask.
+    /// Optional binary inpaint edit mask.
     pub mask: Option<ImageInputSource>,
-    /// Whether pixel-space `diff_snapback` is enabled on same-size edits (default `true`).
-    pub snapback: bool,
+    /// `true` strictly when an `<edit:name>` (`role == "edit"`) image reference is present.
+    pub has_edit_target: bool,
+    /// Optional target output area in binary megapixels (`1024²`).
+    pub megapixels: Option<f64>,
+    /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
+    pub explicit_dimensions: bool,
     /// Whether Magic Prompt expansion via `magic_prompt_lora` is enabled (default `true`).
     /// When `false`, bypasses expansion so callers can pass raw JSON or direct prompts verbatim.
     pub magic_prompt: bool,
@@ -145,7 +153,9 @@ impl Default for Ideogram46RequestExtras {
         Self {
             references: Vec::new(),
             mask: None,
-            snapback: true,
+            has_edit_target: false,
+            megapixels: None,
+            explicit_dimensions: true,
             magic_prompt: true,
             mu: IDEOGRAM46_DEFAULT_MU,
             std: IDEOGRAM46_DEFAULT_STD,
@@ -163,92 +173,31 @@ impl Ideogram46RequestExtras {
         inputs_map: &BTreeMap<String, PathBuf>,
     ) -> std::result::Result<Self, String> {
         let Some(obj) = payload.as_object() else {
-            return Ok(Self::default());
+            return Ok(Self {
+                explicit_dimensions: false,
+                ..Self::default()
+            });
         };
+
+        // Rule 2 & Owner decision (2026-12-13): hard-cut raw `snapback` / `diff_snapback` toggles
+        // with loud refusal pointing users to `<edit:name>`.
+        for retired in ["snapback", "diff_snapback"] {
+            if obj.contains_key(retired) {
+                return Err(format!(
+                    "`{retired}` on ideogram-4-6 has been retired (Owner decision 2026-12-13): \
+                     smart pixel preservation is now automatic when editing an image via \
+                     `<edit:name>` and disabled for plain `<name>` references."
+                ));
+            }
+        }
 
         let mut references = Vec::new();
-        let (field_prefix, prompt_val) = if let Some(v) = obj.get("prompt") {
-            ("prompt", Some(v))
-        } else if let Some(v) = obj.get("instructions") {
-            ("instructions", Some(v))
-        } else {
-            ("prompt", None)
-        };
-        let has_image_locator = |m: &serde_json::Map<String, Value>| -> bool {
-            [
-                "path",
-                "asset_ref",
-                "rgb_base64",
-                "rgba_base64",
-                "base64",
-                "image_base64",
-                "data_uri",
-                "url",
-            ]
-            .iter()
-            .any(|k| m.get(*k).is_some_and(|v| !v.is_null()))
-        };
-
-        if let Some(p_obj) = prompt_val.and_then(Value::as_object)
-            && let Some(refs_val) = p_obj.get("references").filter(|v| !v.is_null())
-        {
-            match refs_val {
-                Value::Array(arr) => {
-                    for (i, item) in arr.iter().enumerate() {
-                        let Some(item_obj) = item.as_object() else {
-                            continue;
-                        };
-                        if let Some(ty) = item_obj.get("type").and_then(Value::as_str)
-                            && ty != "image"
-                        {
-                            continue;
-                        }
-                        let placeholder_key = format!("{field_prefix}.references.{i}.file");
-                        let source = if let Some(file_val) =
-                            item_obj.get("file").filter(|v| !v.is_null())
-                        {
-                            ImageInputSource::from_json(file_val, inputs_map, &placeholder_key)?
-                        } else if has_image_locator(item_obj) {
-                            ImageInputSource::from_json(item, inputs_map, &placeholder_key)?
-                        } else if let Some(mapped) = inputs_map.get(&placeholder_key) {
-                            ImageInputSource::Path(mapped.clone())
-                        } else {
-                            ImageInputSource::Path(PathBuf::from(placeholder_key))
-                        };
-                        references.push(source);
-                    }
-                }
-                Value::Object(refs_obj) => {
-                    for (key, item) in refs_obj {
-                        if item.is_null() {
-                            continue;
-                        }
-                        if let Some(ty) = item.get("type").and_then(Value::as_str)
-                            && ty != "image"
-                        {
-                            continue;
-                        }
-                        let placeholder_key = format!("{field_prefix}.references.{key}.file");
-                        let source = if let Some(file_val) =
-                            item.get("file").filter(|v| !v.is_null())
-                        {
-                            ImageInputSource::from_json(file_val, inputs_map, &placeholder_key)?
-                        } else if item.as_object().is_some_and(has_image_locator) || item.is_string()
-                        {
-                            ImageInputSource::from_json(item, inputs_map, &placeholder_key)?
-                        } else if let Some(mapped) = inputs_map.get(&placeholder_key) {
-                            ImageInputSource::Path(mapped.clone())
-                        } else {
-                            ImageInputSource::Path(PathBuf::from(placeholder_key))
-                        };
-                        references.push(source);
-                    }
-                }
-                _ => {
-                    return Err(format!(
-                        "`{field_prefix}.references` must be a JSON array or object"
-                    ));
-                }
+        let mut has_edit_target = false;
+        let mut extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+        if !extracted.image_references.is_empty() {
+            has_edit_target = extracted.promote_edit_to_front();
+            for (_, src) in extracted.image_references {
+                references.push(src);
             }
         }
 
@@ -262,14 +211,27 @@ impl Ideogram46RequestExtras {
                 let arr = arr_val
                     .as_array()
                     .ok_or_else(|| "`reference_images` must be a JSON array".to_owned())?;
+                let mut edit_idx: Option<usize> = None;
                 for (i, item) in arr.iter().enumerate() {
+                    let role = parse_reference_role_field(item)?;
+                    let idx = references.len();
+                    record_edit_reference_index(&mut edit_idx, idx, role)?;
                     references.push(ImageInputSource::from_json(
                         item,
                         inputs_map,
                         &format!("reference_images[{i}]"),
                     )?);
                 }
+                if let Some(idx) = edit_idx {
+                    if idx > 0 {
+                        let edit_src = references.remove(idx);
+                        references.insert(0, edit_src);
+                    }
+                    has_edit_target = true;
+                }
             } else if let Some(single) = obj.get("image").filter(|v| !v.is_null()) {
+                let role = parse_reference_role_field(single)?;
+                has_edit_target = role == crate::media_io::ReferenceRole::Edit;
                 references.push(ImageInputSource::from_json(single, inputs_map, "image")?);
             }
         }
@@ -281,10 +243,6 @@ impl Ideogram46RequestExtras {
             .map(|v| ImageInputSource::from_json(v, inputs_map, "mask"))
             .transpose()?;
 
-        let snapback = obj
-            .get("snapback")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
         let magic_prompt = obj
             .get("magic_prompt")
             .and_then(Value::as_bool)
@@ -305,6 +263,26 @@ impl Ideogram46RequestExtras {
             .filter(|v| v.is_finite())
             .unwrap_or(IDEOGRAM46_DEFAULT_ALPHA);
 
+        let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let mp = v
+                    .as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                    .ok_or_else(|| "`megapixels` must be a positive number".to_owned())?;
+                if !mp.is_finite() || mp <= 0.0 {
+                    return Err(format!("`megapixels` ({mp}) must be finite and positive"));
+                }
+                Some(mp)
+            }
+        };
+        let explicit_dimensions = obj.get("width").is_some_and(|v| !v.is_null())
+            || obj.get("height").is_some_and(|v| !v.is_null())
+            || obj
+                .get("aspect_ratio")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+
         let output_format = match obj.get("output_format").and_then(Value::as_str) {
             Some(s) => ImageFormat::parse(s)?,
             None => ImageFormat::Webp,
@@ -318,7 +296,9 @@ impl Ideogram46RequestExtras {
         Ok(Self {
             references,
             mask,
-            snapback,
+            has_edit_target,
+            megapixels,
+            explicit_dimensions,
             magic_prompt,
             mu,
             std,
@@ -568,6 +548,9 @@ fn maybe_expand_ideogram46_prompt(
 /// blocking behind cold DiT weight loading.
 pub(crate) struct PreparedIdeogram46Inputs {
     ref_images: Vec<RgbImage>,
+    raw_edit_source: Option<qwen_image_2::SourceImage>,
+    effective_width: u32,
+    effective_height: u32,
     mask_gray: Option<(Vec<u8>, usize, usize)>,
     hs: ExtractedHiddenStates,
 }
@@ -594,6 +577,34 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send>(
                 .map_err(|e| Error::Media(format!("reference image: {e}")))?,
         );
     }
+    let raw_edit_source = if extras.has_edit_target {
+        ref_images
+            .first()
+            .map(|img| {
+                qwen_image_2::SourceImage::from_rgb8(img.width, img.height, img.data.clone())
+            })
+            .transpose()
+            .map_err(|e| Error::Config(e.to_string()))?
+    } else {
+        None
+    };
+    let (effective_width, effective_height) = if !extras.explicit_dimensions
+        && extras.has_edit_target
+        && let Some(edit_img) = ref_images.first()
+    {
+        let target_mp = extras.megapixels.unwrap_or_else(|| {
+            (f64::from(edit_img.width as u32) * f64::from(edit_img.height as u32) / 1_048_576.0)
+                .clamp(0.25, 16.0)
+        });
+        resolve_ideogram_4_6_size(edit_img.width as u32, edit_img.height as u32, target_mp)
+            .map_err(Error::Config)?
+    } else {
+        (params.width, params.height)
+    };
+    let mut effective_params = params.clone();
+    effective_params.width = effective_width;
+    effective_params.height = effective_height;
+
     let mask_gray: Option<(Vec<u8>, usize, usize)> = match extras.mask.as_ref() {
         Some(m) => {
             let (w, h, rgb) = m.decode_rgb()?;
@@ -609,14 +620,14 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send>(
     //     Emit a stage-only frame (zero `step_ms`, no synthetic `position` counts) so pre-DiT
     //     prompt expansion never prematurely triggers `pool.stepped()` or misreports token counts.
     if extras.magic_prompt
-        && !params.prompt.trim().is_empty()
+        && !effective_params.prompt.trim().is_empty()
         && extras.hidden_states_path.is_none()
         && magic_prompt_slot.is_some()
     {
         let _ = send_stage_frame(writer, request_id, "expanding prompt");
     }
     let rewritten_prompt = maybe_expand_ideogram46_prompt(
-        params,
+        &effective_params,
         extras,
         &ref_images,
         llm_cfg,
@@ -625,7 +636,7 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send>(
     )?;
     let effective_prompt = rewritten_prompt
         .as_deref()
-        .unwrap_or(params.prompt.as_str());
+        .unwrap_or(effective_params.prompt.as_str());
 
     if cancel_flag.load(Ordering::Acquire) {
         return Ok((None, rewritten_prompt, true));
@@ -650,6 +661,9 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send>(
     Ok((
         Some(PreparedIdeogram46Inputs {
             ref_images,
+            raw_edit_source,
+            effective_width,
+            effective_height,
             mask_gray,
             hs,
         }),
@@ -677,6 +691,9 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send>(
 
     let PreparedIdeogram46Inputs {
         ref_images,
+        raw_edit_source,
+        effective_width,
+        effective_height,
         mask_gray,
         hs,
     } = prepared;
@@ -692,10 +709,11 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send>(
         reference_latents,
     };
 
-    let grid_h = (params.height / IDEOGRAM46_PIXEL_STRIDE) as usize;
-    let grid_w = (params.width / IDEOGRAM46_PIXEL_STRIDE) as usize;
+    let grid_h = (effective_height / IDEOGRAM46_PIXEL_STRIDE) as usize;
+    let grid_w = (effective_width / IDEOGRAM46_PIXEL_STRIDE) as usize;
     let latent_elems = grid_h * grid_w * IDEOGRAM46_IN_CHANNELS;
 
+    let use_shared_edit_preserve = mask_gray.is_none() && raw_edit_source.is_some();
     let num_images = params.num_images.max(1);
     let mut images = Vec::with_capacity(num_images as usize);
     for img_idx in 0..num_images {
@@ -703,14 +721,16 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send>(
         let init_latents = deterministic_gaussian_f32(img_seed, latent_elems);
 
         let gen_params = Ideogram46GenerateParams {
-            width: params.width,
-            height: params.height,
+            width: effective_width,
+            height: effective_height,
             steps: params.steps,
             mu: extras.mu,
             std: extras.std,
             alpha: extras.alpha,
             seed: img_seed,
-            snapback: extras.snapback,
+            // Only invoke Ideogram's legacy `diff_snapback` when an explicit inpaint mask was
+            // supplied; `<edit:name>` runs use shared smart non-fighting pixel preservation below.
+            snapback: mask_gray.is_some(),
             snapback_params: SnapbackParams::default(),
         };
 
@@ -758,30 +778,38 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send>(
             return Ok((Vec::new(), rewritten_prompt, true, 0));
         }
 
-        let encoded = match extras.output_format {
-            ImageFormat::Png => out.png_bytes,
-            other => encode_rgb_with_format(
-                &out.image.rgb8,
-                out.image.width,
-                out.image.height,
-                other,
-            )?,
+        let out_w = out.image.width;
+        let out_h = out.image.height;
+        let encoded = if use_shared_edit_preserve {
+            let preserved = maybe_preserve_edit_rgb8(
+                raw_edit_source.as_ref(),
+                out.image.rgb8,
+                out_w,
+                out_h,
+                "ideogram-4-6",
+            )?;
+            encode_rgb_with_format(&preserved, out_w, out_h, extras.output_format)?
+        } else {
+            match extras.output_format {
+                ImageFormat::Png => out.png_bytes,
+                other => encode_rgb_with_format(&out.image.rgb8, out_w, out_h, other)?,
+            }
         };
         images.push(GeneratedImage {
             png_bytes: encoded,
-            width: out.image.width,
-            height: out.image.height,
+            width: out_w,
+            height: out_h,
             seed: img_seed,
         });
     }
 
     tracing::info!(
         request_id,
-        width = params.width,
-        height = params.height,
+        width = effective_width,
+        height = effective_height,
         steps = params.steps,
         refs = ref_images.len(),
-        snapback = extras.snapback,
+        edit_preserve = use_shared_edit_preserve,
         elapsed_ms = t_start.elapsed().as_millis() as u64,
         "ideogram-4-6 generation complete"
     );
@@ -1095,7 +1123,8 @@ mod tests {
     use crate::llm_client::LlmHiddenStateQuery;
 
     #[test]
-    fn ideogram46_extras_parses_structured_prompt_and_snapback() {
+    fn ideogram46_extras_parses_structured_prompt_edit_role_and_refuses_retired_snapback() {
+        // 1. Plain `<name>` reference -> `has_edit_target == false`
         let payload = json!({
             "prompt": {
                 "text": "change the teapot to emerald ceramic",
@@ -1103,7 +1132,6 @@ mod tests {
                     { "type": "image", "key": "teapot", "file": { "path": "/tmp/a.png" } }
                 ]
             },
-            "snapback": false,
             "mu": 1.3,
             "std": 2.0,
             "alpha": 0.2,
@@ -1111,11 +1139,43 @@ mod tests {
         });
         let extras = Ideogram46RequestExtras::from_payload(&payload, &BTreeMap::new()).unwrap();
         assert_eq!(extras.references.len(), 1);
-        assert!(!extras.snapback);
+        assert!(!extras.has_edit_target);
         assert!((extras.mu - 1.3).abs() < 1e-12);
         assert!((extras.std - 2.0).abs() < 1e-12);
         assert!((extras.alpha - 0.2).abs() < 1e-12);
         assert_eq!(extras.output_format, ImageFormat::Webp);
+
+        // 2. `<edit:name>` (`role == "edit"`) at index 1 promotes to front and sets `has_edit_target = true`.
+        let edit_payload = json!({
+            "prompt": {
+                "text": "put <hat> on <scene>",
+                "references": [
+                    { "type": "image", "key": "hat", "file": { "path": "/tmp/hat.png" }, "role": "reference" },
+                    { "type": "image", "key": "scene", "file": { "path": "/tmp/scene.png" }, "role": "edit" }
+                ]
+            }
+        });
+        let edit_extras =
+            Ideogram46RequestExtras::from_payload(&edit_payload, &BTreeMap::new()).unwrap();
+        assert!(edit_extras.has_edit_target);
+        assert_eq!(
+            edit_extras.references[0],
+            ImageInputSource::Path(PathBuf::from("/tmp/scene.png"))
+        );
+
+        // 3. Rule-2 retired-key refusal: `snapback` and `diff_snapback` fail loudly even when false/null!
+        for retired_key in ["snapback", "diff_snapback"] {
+            for val in [json!(true), json!(false), Value::Null] {
+                let err = Ideogram46RequestExtras::from_payload(
+                    &json!({ retired_key: val }),
+                    &BTreeMap::new(),
+                )
+                .unwrap_err();
+                assert!(err.contains(retired_key), "{err}");
+                assert!(err.contains("(Owner decision 2026-12-13)"), "{err}");
+                assert!(err.contains("<edit:name>"), "{err}");
+            }
+        }
     }
 
     #[test]

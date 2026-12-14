@@ -35,6 +35,7 @@ use crate::llm_client::{
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, encode_rgb_with_format,
+    maybe_preserve_edit_rgb8, parse_reference_role_field, record_edit_reference_index,
 };
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
 use crate::warm_cache::WarmRunnerKey;
@@ -57,6 +58,9 @@ use tensorfs::store::Checkpoint;
 #[derive(Debug, Clone)]
 pub struct Flux3KleinRequestExtras {
     pub references: Vec<ImageInputSource>,
+    /// `true` strictly when an `<edit:name>` (`role == "edit"`) reference is present on a
+    /// non-`upscale` run.
+    pub has_edit_target: bool,
     pub init_image: Option<ImageInputSource>,
     pub denoise: f64,
     pub upscale: bool,
@@ -75,6 +79,7 @@ impl Default for Flux3KleinRequestExtras {
     fn default() -> Self {
         Self {
             references: Vec::new(),
+            has_edit_target: false,
             init_image: None,
             denoise: 1.0,
             upscale: false,
@@ -176,7 +181,10 @@ pub fn resolve_flux3_klein_canvas_dimensions(
     let Some((ref_w, ref_h)) = first_media_dims else {
         return Ok((params_w, params_h));
     };
-    if total_media_count == 1 && !extras.upscale && extras.megapixels.is_none() {
+    if (total_media_count == 1 || extras.has_edit_target)
+        && !extras.upscale
+        && extras.megapixels.is_none()
+    {
         Ok(flux3_klein_reference_canvas(ref_w, ref_h).1)
     } else {
         let target_mp = extras.megapixels.unwrap_or(4.0);
@@ -212,6 +220,7 @@ impl Flux3KleinRequestExtras {
         };
 
         let mut references = Vec::new();
+        let mut edit_ref_index: Option<usize> = None;
         if let Some(arr_val) = obj
             .get("references")
             .or_else(|| obj.get("reference_images"))
@@ -228,25 +237,39 @@ impl Flux3KleinRequestExtras {
                 ));
             }
             for (i, item) in arr.iter().enumerate() {
+                let role = parse_reference_role_field(item)?;
+                let idx = references.len();
+                record_edit_reference_index(&mut edit_ref_index, idx, role)?;
                 references.push(ImageInputSource::from_json(
                     item,
                     inputs_map,
                     &format!("references[{i}]"),
                 )?);
             }
+            if let Some(idx) = edit_ref_index
+                && idx > 0
+            {
+                let img = references.remove(idx);
+                references.insert(0, img);
+                edit_ref_index = Some(0);
+            }
         }
         if references.is_empty() {
-            let extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+            let mut extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
             if extracted.image_references.len() > FLUX3_MAX_REFERENCES {
                 return Err(format!(
                     "FLUX.3 Klein supports at most {FLUX3_MAX_REFERENCES} reference images (got {})",
                     extracted.image_references.len()
                 ));
             }
+            if extracted.promote_edit_to_front() {
+                edit_ref_index = Some(0);
+            }
             for (_, src) in extracted.image_references {
                 references.push(src);
             }
         }
+        let has_edit_target = !upscale && edit_ref_index.is_some();
 
         let init_image = obj
             .get("init_image")
@@ -318,6 +341,7 @@ impl Flux3KleinRequestExtras {
 
         Ok(Self {
             references,
+            has_edit_target,
             init_image,
             denoise,
             upscale,
@@ -425,6 +449,7 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
         extras.references.len() + usize::from(extras.init_image.is_some()),
     );
     let mut first_media_dims: Option<(u32, u32)> = None;
+    let mut raw_edit_source: Option<qwen_image_2::SourceImage> = None;
     if let Some(ref init_src) = extras.init_image {
         let (w, h, rgb) = init_src.decode_rgb()?;
         if first_media_dims.is_none() {
@@ -434,10 +459,16 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
         media.weight = extras.denoise as f32;
         ref_media.push(media);
     }
-    for src in &extras.references {
+    for (idx, src) in extras.references.iter().enumerate() {
         let (w, h, rgb) = src.decode_rgb()?;
         if first_media_dims.is_none() {
             first_media_dims = Some((w, h));
+        }
+        if idx == 0 && extras.has_edit_target && !extras.upscale {
+            raw_edit_source = Some(
+                qwen_image_2::SourceImage::from_rgb8(w as usize, h as usize, rgb.clone())
+                    .map_err(|e| Error::Config(e.to_string()))?,
+            );
         }
         ref_media.push(ReferenceMedia::image(ReferenceRole::Subject, rgb, w, h));
     }
@@ -545,6 +576,13 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
         let rgb = io_ctx.to_host_bytes(img)?;
         let out_h = shape[0] as u32;
         let out_w = shape[1] as u32;
+        let rgb = maybe_preserve_edit_rgb8(
+            raw_edit_source.as_ref(),
+            rgb,
+            out_w,
+            out_h,
+            "flux-3-klein",
+        )?;
         let encoded = encode_rgb_with_format(&rgb, out_w, out_h, extras.output_format)?;
         let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
         send_progress_frame(

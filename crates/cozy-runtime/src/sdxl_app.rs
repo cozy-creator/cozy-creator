@@ -84,7 +84,10 @@ use strassen::v1::weights::WeightLoader;
 use strassen::{Error, Result};
 use tensorfs::store::Checkpoint;
 
-use crate::media_io::{ImageFormat, ImageInputSource, encode_rgb_with_format};
+use crate::media_io::{
+    ImageFormat, ImageInputSource, encode_rgb_with_format, maybe_preserve_edit_rgb8,
+    parse_reference_role_field, record_edit_reference_index,
+};
 use crate::minimax_h3_app::MediaSource;
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
@@ -388,6 +391,10 @@ pub struct SdxlControlInput {
 pub struct SdxlRequestExtras {
     pub scheduler: SdxlSchedulerKind,
     pub init_image: Option<MediaSource>,
+    /// `true` strictly when an `<edit:name>` (`role == "edit"`) reference is present on a
+    /// non-`upscale` run. Routes into `init_image` when no explicit `init_image` was supplied and
+    /// applies shared smart pixel preservation when no explicit inpaint mask was supplied.
+    pub has_edit_target: bool,
     pub strength: f64,
     pub reference_images: Vec<ImageInputSource>,
     pub reference_keys: Vec<String>,
@@ -417,6 +424,7 @@ impl Default for SdxlRequestExtras {
         Self {
             scheduler: SdxlSchedulerKind::Dpmpp2mKarras,
             init_image: None,
+            has_edit_target: false,
             strength: SDXL_DEFAULT_STRENGTH,
             reference_images: Vec::new(),
             reference_keys: Vec::new(),
@@ -636,7 +644,7 @@ impl SdxlRequestExtras {
                 s
             }
         };
-        let init_image = obj
+        let mut init_image = obj
             .get("init_image")
             .or_else(|| obj.get("image"))
             .filter(|v| !v.is_null())
@@ -645,13 +653,27 @@ impl SdxlRequestExtras {
 
         let mut reference_images = Vec::new();
         let mut reference_keys = Vec::new();
+        let mut found_edit_target = false;
         let extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
         let mut reference_descriptions = extracted.reference_descriptions;
-        for (key, src) in extracted.image_references {
+        let edit_idx = extracted.edit_reference_index;
+        for (idx, (key, src)) in extracted.image_references.into_iter().enumerate() {
             reference_keys.push(key);
+            if edit_idx == Some(idx) {
+                found_edit_target = true;
+                // Route `<edit:name>` directly into `init_image` when none was supplied, and
+                // unconditionally keep it out of IP-Adapter `reference_images` (even when `image`/
+                // `init_image` was also provided, e.g. `cozy-eval` Track 3) while keeping its key
+                // in `reference_keys` so `<name>` is still stripped before CLIP text encoding.
+                if init_image.is_none() {
+                    init_image = Some(image_input_source_to_media_source(src));
+                }
+                continue;
+            }
             reference_images.push(src);
         }
         if reference_images.is_empty()
+            && !found_edit_target
             && let Some(arr_val) = obj
                 .get("reference_images")
                 .or_else(|| obj.get("references"))
@@ -661,7 +683,11 @@ impl SdxlRequestExtras {
             let arr = arr_val
                 .as_array()
                 .ok_or_else(|| "SDXL `reference_images` must be a JSON array".to_owned())?;
+            let mut top_edit_idx: Option<usize> = None;
+            let mut top_items = Vec::with_capacity(arr.len());
             for (i, item) in arr.iter().enumerate() {
+                let role = parse_reference_role_field(item)?;
+                record_edit_reference_index(&mut top_edit_idx, i, role)?;
                 let key = item
                     .as_object()
                     .and_then(|m| {
@@ -678,14 +704,26 @@ impl SdxlRequestExtras {
                 {
                     reference_descriptions.insert(key.clone(), desc.to_owned());
                 }
-                reference_images.push(ImageInputSource::from_json(
+                let src = ImageInputSource::from_json(
                     item,
                     inputs_map,
                     &format!("reference_images[{i}]"),
-                )?);
+                )?;
+                top_items.push((key, src));
+            }
+            for (idx, (key, src)) in top_items.into_iter().enumerate() {
                 reference_keys.push(key);
+                if top_edit_idx == Some(idx) {
+                    found_edit_target = true;
+                    if init_image.is_none() {
+                        init_image = Some(image_input_source_to_media_source(src));
+                    }
+                    continue;
+                }
+                reference_images.push(src);
             }
         }
+        let has_edit_target = !upscale && found_edit_target;
         if reference_images.len() > SDXL_MAX_REFERENCES {
             return Err(format!(
                 "SDXL supports at most {SDXL_MAX_REFERENCES} reference images (got {})",
@@ -767,6 +805,7 @@ impl SdxlRequestExtras {
         Ok(Self {
             scheduler,
             init_image,
+            has_edit_target,
             strength,
             reference_images,
             reference_keys,
@@ -1337,8 +1376,31 @@ pub fn prepare_sdxl_img2img_latent(
     Ok((noisy, start_step))
 }
 
+/// Convert a prompt-extracted [`ImageInputSource`] (`<edit:name>`) into SDXL's [`MediaSource`].
+fn image_input_source_to_media_source(src: ImageInputSource) -> MediaSource {
+    match src {
+        ImageInputSource::Path(p) => MediaSource::Path(p),
+        ImageInputSource::InlineRgb { width, height, rgb } => {
+            MediaSource::InlineRgb { width, height, rgb }
+        }
+        ImageInputSource::InlineRgba {
+            width,
+            height,
+            rgba,
+        } => {
+            let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
+            for px in rgba.as_chunks::<4>().0 {
+                rgb.extend_from_slice(&px[..3]);
+            }
+            MediaSource::InlineRgb { width, height, rgb }
+        }
+        ImageInputSource::InlineEncoded(bytes) => MediaSource::InlineBytes(bytes),
+    }
+}
+
 /// Decode `[1, 4, H/8, W/8]` SDXL latents via [`VaeDecoder::decode_tiled`], run [`check_finite_rgb`],
-/// optionally apply pixel-space feathered inpaint compositing, and encode RGB bytes in `output_format`!
+/// optionally apply pixel-space feathered inpaint compositing or shared `<edit:name>` pixel
+/// preservation, and encode RGB bytes in `output_format`!
 #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn decode_sdxl_latent_tiled_to_png_with_inpaint(
@@ -1349,6 +1411,7 @@ fn decode_sdxl_latent_tiled_to_png_with_inpaint(
     height: u32,
     tile: VaeTileConfig,
     inpaint_composite: Option<(&[u8], &[f32])>,
+    edit_source: Option<&qwen_image_2::SourceImage>,
     output_format: ImageFormat,
 ) -> Result<Vec<u8>> {
     let h_lat = (height / SDXL_LATENT_SCALE) as usize;
@@ -1366,6 +1429,8 @@ fn decode_sdxl_latent_tiled_to_png_with_inpaint(
             height as usize,
         )
         .map_err(|e| Error::Config(e.to_string()))?;
+    } else if edit_source.is_some() {
+        rgb_u8 = maybe_preserve_edit_rgb8(edit_source, rgb_u8, width, height, "sdxl")?;
     }
     encode_rgb_with_format(&rgb_u8, width, height, output_format)
 }
@@ -1387,6 +1452,7 @@ pub fn decode_sdxl_latent_tiled_to_png(
         width,
         height,
         tile,
+        None,
         None,
         ImageFormat::Png,
     )
@@ -2277,6 +2343,19 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
         Some(src) => Some(decode_sdxl_media_rgb(src)?),
         None => None,
     };
+    let raw_edit_source: Option<qwen_image_2::SourceImage> = if extras.has_edit_target
+        && !extras.upscale
+    {
+        decoded_init_image
+            .as_ref()
+            .map(|(w, h, rgb)| {
+                qwen_image_2::SourceImage::from_rgb8(*w as usize, *h as usize, rgb.clone())
+            })
+            .transpose()
+            .map_err(|e| Error::Config(e.to_string()))?
+    } else {
+        None
+    };
     if !extras.explicit_dimensions {
         let first_dims: Option<(u32, u32)> = if let Some((sw, sh, _)) = decoded_init_image {
             Some((sw, sh))
@@ -2749,6 +2828,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                     params.height,
                     tile_cfg,
                     inpaint_comp,
+                    raw_edit_source.as_ref(),
                     extras.output_format,
                 )?;
                 if !warm.vae_decoder_primed {
@@ -3099,6 +3179,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
             params.height,
             VaeTileConfig::for_vram(engine.vram_budget_bytes()),
             inpaint_comp,
+            raw_edit_source.as_ref(),
             extras.output_format,
         )?;
         if let Some((used, _)) = engine.mem_info() {
@@ -3143,6 +3224,9 @@ fn decode_sdxl_media_rgb(src: &MediaSource) -> Result<(u32, u32, Vec<u8>)> {
         }
         MediaSource::Path(path) => strassen_media::image::decode_image_file_rgb(path)
             .map_err(|e| Error::Config(format!("SDXL init_image decode failed: {e}"))),
+        MediaSource::InlineBytes(bytes) => ImageInputSource::InlineEncoded(bytes.clone())
+            .decode_rgb()
+            .map_err(|e| Error::Config(format!("SDXL inline init_image decode failed: {e}"))),
         _ => Err(Error::Config(
             "SDXL `init_image` must be a file path or inline RGB buffer".into(),
         )),
@@ -4009,6 +4093,58 @@ mod tests {
         assert_eq!(
             detect_sdxl_prediction_type(&ck_empty, &[]),
             PredictionType::Epsilon
+        );
+    }
+
+    #[test]
+    fn sdxl_edit_role_routes_to_init_image_and_excludes_from_ip_adapter_refs() {
+        let payload = serde_json::json!({
+            "prompt": {
+                "text": "add <hat> to <scene>",
+                "references": [
+                    { "key": "hat", "type": "image", "file": "/tmp/hat.png", "role": "reference", "description": "red hat" },
+                    { "key": "scene", "type": "image", "file": "/tmp/scene.png", "role": "edit" }
+                ]
+            }
+        });
+        let extras = SdxlRequestExtras::from_payload(&payload, &BTreeMap::new()).unwrap();
+        assert!(extras.has_edit_target);
+        assert!(
+            matches!(extras.init_image, Some(MediaSource::Path(ref p)) if p == std::path::Path::new("/tmp/scene.png")),
+            "expected `<edit:scene>` routed into init_image, got {:?}",
+            extras.init_image
+        );
+        assert_eq!(extras.reference_images.len(), 1);
+        assert_eq!(
+            extras.reference_images[0],
+            ImageInputSource::Path(PathBuf::from("/tmp/hat.png"))
+        );
+        // Mention key `"scene"` stays in `reference_keys` so CLIP prompt still strips `<scene>`!
+        let (pos, _) = resolve_sdxl_effective_prompts("add <hat> to <scene>", "", &extras);
+        assert_eq!(pos, "add red hat to");
+
+        // When BOTH top-level `image` and an `<edit:ref>` reference are supplied (e.g. `cozy-eval`
+        // Track 3 `ImageEdit`), `reference_images` must still stay empty and `has_edit_target == true`!
+        let payload_both = serde_json::json!({
+            "image": "/tmp/explicit.png",
+            "prompt": {
+                "text": "add a hat to <ref1>",
+                "references": [
+                    { "key": "ref1", "type": "image", "file": "/tmp/explicit.png", "role": "edit" }
+                ]
+            }
+        });
+        let extras_both = SdxlRequestExtras::from_payload(&payload_both, &BTreeMap::new()).unwrap();
+        assert!(extras_both.has_edit_target);
+        assert!(
+            extras_both.reference_images.is_empty(),
+            "edit reference must stay out of IP-Adapter refs even when `image` is also provided: {:?}",
+            extras_both.reference_images
+        );
+        assert!(
+            matches!(extras_both.init_image, Some(MediaSource::Path(ref p)) if p == std::path::Path::new("/tmp/explicit.png")),
+            "expected explicit `image` preserved in init_image, got {:?}",
+            extras_both.init_image
         );
     }
 }

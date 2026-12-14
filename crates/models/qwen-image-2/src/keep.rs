@@ -100,6 +100,14 @@ impl SourceImage {
         })
     }
 
+    pub fn from_rgb8(width: usize, height: usize, pixels: Vec<u8>) -> Result<Self> {
+        Self::rgb8(width, height, pixels)
+    }
+
+    pub fn from_rgba8(width: usize, height: usize, pixels: Vec<u8>) -> Result<Self> {
+        Self::rgba8(width, height, pixels)
+    }
+
     pub fn from_decoded_image(img: &DecodedImage) -> Result<Self> {
         match img.format {
             PixelFormat::Rgb8 => Self::rgb8(img.width as usize, img.height as usize, img.data.clone()),
@@ -190,15 +198,24 @@ pub fn keep_unchanged(
     )
 }
 
-/// Preserve unchanged pixels with an explicit [`KeepUnchangedConfig`].
-pub fn keep_unchanged_with_config(
-    picture: &SourceImage,
-    decoded_chw: &[f32],
-    channels: usize,
-    height: usize,
-    width: usize,
-    cfg: &KeepUnchangedConfig,
-) -> Result<(Vec<f32>, Kept)> {
+enum KeepPlan {
+    Bypass {
+        reason: String,
+        scale: f64,
+        shift: (f64, f64),
+    },
+    Blend {
+        source: Vec<f32>,
+        warped_full: Vec<f32>,
+        mask_full: Vec<f32>,
+        scale: f64,
+        shift: (f64, f64),
+        aligned_identity: bool,
+        fraction: f64,
+    },
+}
+
+fn validate_source_image(picture: &SourceImage) -> Result<()> {
     if picture.width == 0
         || picture.height == 0
         || (picture.channels != 3 && picture.channels != 4)
@@ -216,41 +233,18 @@ pub fn keep_unchanged_with_config(
             picture.pixels.len()
         )));
     }
-    if channels != 3 && channels != 4 {
-        return Err(QwenImage2Error::Config(format!(
-            "keep_unchanged expects 3 or 4 channels, got {channels}"
-        )));
-    }
-    if height == 0 || width == 0 {
-        return Err(QwenImage2Error::Config(format!(
-            "keep_unchanged expects non-zero canvas, got {width}x{height}"
-        )));
-    }
-    let expected = channels
-        .checked_mul(height)
-        .and_then(|v| v.checked_mul(width))
-        .ok_or_else(|| QwenImage2Error::Config("keep_unchanged canvas size overflow".into()))?;
-    if decoded_chw.len() != expected {
-        return Err(QwenImage2Error::Config(format!(
-            "keep_unchanged decoded len {} != [{channels}, {height}, {width}] ({expected})",
-            decoded_chw.len()
-        )));
-    }
+    Ok(())
+}
 
+fn compute_keep_plan(
+    picture: &SourceImage,
+    output: &[f32],
+    height: usize,
+    width: usize,
+    cfg: &KeepUnchangedConfig,
+) -> Result<KeepPlan> {
     let hw = height * width;
-    let skip = |reason: String, scale: f64, shift: (f64, f64)| {
-        Ok((
-            decoded_chw.to_vec(),
-            Kept {
-                fraction: 0.0,
-                scale,
-                shift,
-                skipped: Some(reason),
-            },
-        ))
-    };
-
-    // 1. Opaque-only guards.
+    // 1. Opaque-only source guard.
     if picture.channels == 4 {
         let alpha_under = picture
             .pixels
@@ -262,21 +256,11 @@ pub fn keep_unchanged_with_config(
         if (alpha_under as f64 / (picture.width * picture.height) as f64)
             > cfg.transparent_threshold
         {
-            return skip("the picture has transparency".into(), 1.0, (0.0, 0.0));
-        }
-    }
-    if channels > 3 {
-        let dec_alpha = &decoded_chw[3 * hw..4 * hw];
-        let alpha_under = dec_alpha
-            .iter()
-            .filter(|&&v| (v * 0.5 + 0.5) < 0.5)
-            .count();
-        if (alpha_under as f64 / hw as f64) > cfg.transparent_threshold {
-            return skip(
-                "the edit made the picture transparent".into(),
-                1.0,
-                (0.0, 0.0),
-            );
+            return Ok(KeepPlan::Bypass {
+                reason: "the picture has transparency".into(),
+                scale: 1.0,
+                shift: (0.0, 0.0),
+            });
         }
     }
 
@@ -284,16 +268,20 @@ pub fn keep_unchanged_with_config(
     let pic_ratio = picture.width as f64 / picture.height as f64;
     let out_ratio = width as f64 / height as f64;
     if (pic_ratio / out_ratio - 1.0).abs() > cfg.ratio_tolerance {
-        return skip("the framing changed".into(), 1.0, (0.0, 0.0));
+        return Ok(KeepPlan::Bypass {
+            reason: "the framing changed".into(),
+            scale: 1.0,
+            shift: (0.0, 0.0),
+        });
     }
     let area_scale =
         ((width as f64 * height as f64) / (picture.width as f64 * picture.height as f64)).sqrt();
     if area_scale > cfg.max_upscale {
-        return skip(
-            "the picture is smaller than the canvas".into(),
-            1.0,
-            (0.0, 0.0),
-        );
+        return Ok(KeepPlan::Bypass {
+            reason: "the picture is smaller than the canvas".into(),
+            scale: 1.0,
+            shift: (0.0, 0.0),
+        });
     }
 
     // 3. Composite source over white -> Lanczos-3 resize to (width, height) -> [3, H, W] in [0, 1].
@@ -311,17 +299,15 @@ pub fn keep_unchanged_with_config(
         )
         .map_err(|e| QwenImage2Error::Config(e.to_string()))?
     };
-    let mut output = vec![0.0_f32; 3 * hw];
-    for i in 0..(3 * hw) {
-        output[i] = (decoded_chw[i] * 0.5 + 0.5).clamp(0.0, 1.0);
-    }
 
     // 4. Downsample to measurement resolution (max side = cfg.measure_side).
     let (sh, sw) = measurement_dims(height, width, cfg.measure_side);
-    let small_source = strassen_media::resize::resize_area_chw_f32(&source, 3, height, width, sh, sw)
-        .map_err(|e| QwenImage2Error::Config(e.to_string()))?;
-    let small_output = strassen_media::resize::resize_area_chw_f32(&output, 3, height, width, sh, sw)
-        .map_err(|e| QwenImage2Error::Config(e.to_string()))?;
+    let small_source =
+        strassen_media::resize::resize_area_chw_f32(&source, 3, height, width, sh, sw)
+            .map_err(|e| QwenImage2Error::Config(e.to_string()))?;
+    let small_output =
+        strassen_media::resize::resize_area_chw_f32(output, 3, height, width, sh, sw)
+            .map_err(|e| QwenImage2Error::Config(e.to_string()))?;
 
     // 5. Phase-correlation alignment over isotropic & per-axis scale candidates.
     let (mut sx, mut sy, mut tx, mut ty, closer) = align_edges(&small_source, &small_output, sh, sw);
@@ -331,13 +317,32 @@ pub fn keep_unchanged_with_config(
         tx = 0.0;
         ty = 0.0;
     }
+    let aligned_identity = sx == 1.0 && sy == 1.0 && tx == 0.0 && ty == 0.0;
     let scale = (sx * sy).sqrt();
     let shift = (tx * (width as f64) * 0.5, ty * (height as f64) * 0.5);
 
     // 6. CIE76 Lab ΔE on Gaussian-blurred measurement images + channel gain/offset fit.
-    let lab_source = rgb_to_lab_chw(&gaussian_blur_chw(&small_source, 3, sh, sw, cfg.blur_sigma)?, sh, sw);
-    let moved = warp_chw(&small_output, 3, sh, sw, sx, sy, tx, ty, WarpMode::Bilinear);
-    let lab_moved = rgb_to_lab_chw(&gaussian_blur_chw(&moved, 3, sh, sw, cfg.blur_sigma)?, sh, sw);
+    let lab_source = rgb_to_lab_chw(
+        &gaussian_blur_chw(&small_source, 3, sh, sw, cfg.blur_sigma)?,
+        sh,
+        sw,
+    );
+    let moved = warp_chw(
+        &small_output,
+        3,
+        sh,
+        sw,
+        sx,
+        sy,
+        tx,
+        ty,
+        WarpMode::Bilinear,
+    );
+    let lab_moved = rgb_to_lab_chw(
+        &gaussian_blur_chw(&moved, 3, sh, sw, cfg.blur_sigma)?,
+        sh,
+        sw,
+    );
     let shw = sh * sw;
 
     let mut still_indices = Vec::with_capacity(shw);
@@ -351,7 +356,11 @@ pub fn keep_unchanged_with_config(
         }
     }
     if (still_indices.len() as f64 / shw as f64) < cfg.min_still {
-        return skip("the edit changed most of the picture".into(), scale, shift);
+        return Ok(KeepPlan::Bypass {
+            reason: "the edit changed most of the picture".into(),
+            scale,
+            shift,
+        });
     }
 
     let n_still = still_indices.len() as f64;
@@ -417,14 +426,18 @@ pub fn keep_unchanged_with_config(
         (dl * dl + da * da + db * db).sqrt()
     };
     if drift > cfg.global_shift {
-        return skip(
-            format!("the colour moved by {drift:.0} ΔE, a relight"),
+        return Ok(KeepPlan::Bypass {
+            reason: format!("the colour moved by {drift:.0} ΔE, a relight"),
             scale,
             shift,
-        );
+        });
     }
 
-    let lab_corr = rgb_to_lab_chw(&gaussian_blur_chw(&corrected, 3, sh, sw, cfg.blur_sigma)?, sh, sw);
+    let lab_corr = rgb_to_lab_chw(
+        &gaussian_blur_chw(&corrected, 3, sh, sw, cfg.blur_sigma)?,
+        sh,
+        sw,
+    );
     let mut changed_small = vec![0.0_f32; shw];
     let mut changed_count = 0usize;
     for i in 0..shw {
@@ -437,7 +450,11 @@ pub fn keep_unchanged_with_config(
         }
     }
     if (changed_count as f64 / shw as f64) > cfg.global_fraction {
-        return skip("the edit changed most of the picture".into(), scale, shift);
+        return Ok(KeepPlan::Bypass {
+            reason: "the edit changed most of the picture".into(),
+            scale,
+            shift,
+        });
     }
 
     // 7. Dilate (`GROW * measure_side`), Gaussian feather (`grow / 2`), bilinear upsample, bicubic warp blend.
@@ -445,34 +462,243 @@ pub fn keep_unchanged_with_config(
     let dilated = strassen_media::mask::dilate_mask_separable_f32(&changed_small, sw, sh, grow)
         .map_err(|e| QwenImage2Error::Config(e.to_string()))?;
     let feathered = gaussian_blur_chw(&dilated, 1, sh, sw, grow as f32 * 0.5)?;
-    let mask_full =
-        strassen_media::resize::bilinear_interpolate_planes_f32(&feathered, 1, sh, sw, height, width, false)
-            .map_err(|e| QwenImage2Error::Config(e.to_string()))?;
+    let mask_full = strassen_media::resize::bilinear_interpolate_planes_f32(
+        &feathered, 1, sh, sw, height, width, false,
+    )
+    .map_err(|e| QwenImage2Error::Config(e.to_string()))?;
 
-    let warped_full = warp_chw(&output, 3, height, width, sx, sy, tx, ty, WarpMode::Bicubic);
-    let mut out_decoded = vec![0.0_f32; channels * hw];
-    for c in 0..3 {
-        let base = c * hw;
-        for i in 0..hw {
-            let m = mask_full[i].clamp(0.0, 1.0);
-            let wv = warped_full[base + i].clamp(0.0, 1.0);
-            let blended = source[base + i] * (1.0 - m) + wv * m;
-            out_decoded[base + i] = blended * 2.0 - 1.0;
+    let warped_full = warp_chw(
+        output,
+        3,
+        height,
+        width,
+        sx,
+        sy,
+        tx,
+        ty,
+        WarpMode::Bicubic,
+    );
+    let mean_changed: f64 = mask_full.iter().map(|&v| f64::from(v)).sum::<f64>() / hw as f64;
+    Ok(KeepPlan::Blend {
+        source,
+        warped_full,
+        mask_full,
+        scale,
+        shift,
+        aligned_identity,
+        fraction: (1.0 - mean_changed).clamp(0.0, 1.0),
+    })
+}
+
+/// Preserve unchanged pixels with an explicit [`KeepUnchangedConfig`].
+pub fn keep_unchanged_with_config(
+    picture: &SourceImage,
+    decoded_chw: &[f32],
+    channels: usize,
+    height: usize,
+    width: usize,
+    cfg: &KeepUnchangedConfig,
+) -> Result<(Vec<f32>, Kept)> {
+    validate_source_image(picture)?;
+    if channels != 3 && channels != 4 {
+        return Err(QwenImage2Error::Config(format!(
+            "keep_unchanged expects 3 or 4 channels, got {channels}"
+        )));
+    }
+    if height == 0 || width == 0 {
+        return Err(QwenImage2Error::Config(format!(
+            "keep_unchanged expects non-zero canvas, got {width}x{height}"
+        )));
+    }
+    let expected = channels
+        .checked_mul(height)
+        .and_then(|v| v.checked_mul(width))
+        .ok_or_else(|| QwenImage2Error::Config("keep_unchanged canvas size overflow".into()))?;
+    if decoded_chw.len() != expected {
+        return Err(QwenImage2Error::Config(format!(
+            "keep_unchanged decoded len {} != [{channels}, {height}, {width}] ({expected})",
+            decoded_chw.len()
+        )));
+    }
+
+    let hw = height * width;
+    if channels > 3 {
+        let dec_alpha = &decoded_chw[3 * hw..4 * hw];
+        let alpha_under = dec_alpha
+            .iter()
+            .filter(|&&v| (v * 0.5 + 0.5) < 0.5)
+            .count();
+        if (alpha_under as f64 / hw as f64) > cfg.transparent_threshold {
+            return Ok((
+                decoded_chw.to_vec(),
+                Kept {
+                    fraction: 0.0,
+                    scale: 1.0,
+                    shift: (0.0, 0.0),
+                    skipped: Some("the edit made the picture transparent".into()),
+                },
+            ));
         }
     }
-    if channels > 3 {
-        out_decoded[3 * hw..4 * hw].copy_from_slice(&decoded_chw[3 * hw..4 * hw]);
+
+    let mut output = vec![0.0_f32; 3 * hw];
+    for i in 0..(3 * hw) {
+        output[i] = (decoded_chw[i] * 0.5 + 0.5).clamp(0.0, 1.0);
     }
-    let mean_changed: f64 = mask_full.iter().map(|&v| f64::from(v)).sum::<f64>() / hw as f64;
-    Ok((
-        out_decoded,
-        Kept {
-            fraction: (1.0 - mean_changed).clamp(0.0, 1.0),
+
+    match compute_keep_plan(picture, &output, height, width, cfg)? {
+        KeepPlan::Bypass {
+            reason,
             scale,
             shift,
-            skipped: None,
-        },
-    ))
+        } => Ok((
+            decoded_chw.to_vec(),
+            Kept {
+                fraction: 0.0,
+                scale,
+                shift,
+                skipped: Some(reason),
+            },
+        )),
+        KeepPlan::Blend {
+            source,
+            warped_full,
+            mask_full,
+            scale,
+            shift,
+            aligned_identity: _,
+            fraction,
+        } => {
+            let mut out_decoded = vec![0.0_f32; channels * hw];
+            for c in 0..3 {
+                let base = c * hw;
+                for i in 0..hw {
+                    let m = mask_full[i].clamp(0.0, 1.0);
+                    let wv = warped_full[base + i].clamp(0.0, 1.0);
+                    let blended = source[base + i] * (1.0 - m) + wv * m;
+                    out_decoded[base + i] = blended * 2.0 - 1.0;
+                }
+            }
+            if channels > 3 {
+                out_decoded[3 * hw..4 * hw].copy_from_slice(&decoded_chw[3 * hw..4 * hw]);
+            }
+            Ok((
+                out_decoded,
+                Kept {
+                    fraction,
+                    scale,
+                    shift,
+                    skipped: None,
+                },
+            ))
+        }
+    }
+}
+
+/// Shared smart non-fighting RGB8 pixel preservation for `<edit:name>` runs across all image
+/// edit models.
+///
+/// Mirrors [`keep_unchanged_with_config`] with identical alignment, CIE76 Lab ΔE, colour-drift
+/// relight guard, and global-edit auto-bypass gates (`> 85%` changed, `> 8.0` mean Lab ΔE relight,
+/// `> 4%` aspect delta, `> 1.25×` upscale, `> 0.1%` alpha), while copying `picture.pixels`
+/// **bit-exact** (zero ±1 float-roundtrip drift) wherever `mask == 0.0` and dimensions match.
+pub fn preserve_unchanged_rgb8(
+    picture: &SourceImage,
+    output_rgb: &[u8],
+    width: usize,
+    height: usize,
+    cfg: &KeepUnchangedConfig,
+) -> Result<(Vec<u8>, Kept)> {
+    validate_source_image(picture)?;
+    if height == 0 || width == 0 {
+        return Err(QwenImage2Error::Config(format!(
+            "preserve_unchanged_rgb8 expects non-zero canvas, got {width}x{height}"
+        )));
+    }
+    let hw = width
+        .checked_mul(height)
+        .ok_or_else(|| QwenImage2Error::Config("preserve_unchanged_rgb8 canvas size overflow".into()))?;
+    let expected = hw
+        .checked_mul(3)
+        .ok_or_else(|| QwenImage2Error::Config("preserve_unchanged_rgb8 RGB8 size overflow".into()))?;
+    if output_rgb.len() != expected {
+        return Err(QwenImage2Error::Config(format!(
+            "preserve_unchanged_rgb8 output len {} != {width}x{height}x3 ({expected})",
+            output_rgb.len()
+        )));
+    }
+
+    let mut output_chw = vec![0.0_f32; 3 * hw];
+    for (i, px) in output_rgb.as_chunks::<3>().0.iter().enumerate() {
+        output_chw[i] = f32::from(px[0]) / 255.0;
+        output_chw[hw + i] = f32::from(px[1]) / 255.0;
+        output_chw[2 * hw + i] = f32::from(px[2]) / 255.0;
+    }
+
+    match compute_keep_plan(picture, &output_chw, height, width, cfg)? {
+        KeepPlan::Bypass {
+            reason,
+            scale,
+            shift,
+        } => Ok((
+            output_rgb.to_vec(),
+            Kept {
+                fraction: 0.0,
+                scale,
+                shift,
+                skipped: Some(reason),
+            },
+        )),
+        KeepPlan::Blend {
+            source,
+            warped_full,
+            mask_full,
+            scale,
+            shift,
+            aligned_identity,
+            fraction,
+        } => {
+            let same_dims = picture.width == width && picture.height == height;
+            let mut out = vec![0u8; expected];
+            for i in 0..hw {
+                let m = mask_full[i].clamp(0.0, 1.0);
+                let dst = &mut out[i * 3..i * 3 + 3];
+                if m == 0.0 && same_dims {
+                    if picture.channels == 3 {
+                        dst.copy_from_slice(&picture.pixels[i * 3..i * 3 + 3]);
+                    } else {
+                        let px = &picture.pixels[i * 4..i * 4 + 4];
+                        let a = u16::from(px[3]);
+                        if a == 255 {
+                            dst.copy_from_slice(&px[..3]);
+                        } else {
+                            let inv = 255 - a;
+                            dst[0] = ((u16::from(px[0]) * a + 255 * inv + 127) / 255) as u8;
+                            dst[1] = ((u16::from(px[1]) * a + 255 * inv + 127) / 255) as u8;
+                            dst[2] = ((u16::from(px[2]) * a + 255 * inv + 127) / 255) as u8;
+                        }
+                    }
+                } else if m >= 1.0 && aligned_identity {
+                    dst.copy_from_slice(&output_rgb[i * 3..i * 3 + 3]);
+                } else {
+                    for c in 0..3 {
+                        let wv = warped_full[c * hw + i].clamp(0.0, 1.0);
+                        let blended = (source[c * hw + i] * (1.0 - m) + wv * m).clamp(0.0, 1.0);
+                        dst[c] = (blended * 255.0).round() as u8;
+                    }
+                }
+            }
+            Ok((
+                out,
+                Kept {
+                    fraction,
+                    scale,
+                    shift,
+                    skipped: None,
+                },
+            ))
+        }
+    }
 }
 
 /// Apply [`keep_unchanged`] to a raw decoded `[C, H, W]` F32 canvas and run Qwen-Image 2.1's
@@ -1892,5 +2118,114 @@ mod tests {
                 "non-pow2 {h}x{w}: ref=({ref_dy:.4},{ref_dx:.4}) vs fast=({fast_dy:.4},{fast_dx:.4})"
             );
         }
+    }
+
+    #[test]
+    fn preserve_unchanged_rgb8_bit_exact_on_local_edit_and_bypasses_global_edits() {
+        let (w, h) = (96usize, 96usize);
+        let pic = synthetic_textured_picture(w, h);
+        let pic_from_rgb8 = SourceImage::from_rgb8(w, h, pic.pixels.clone()).unwrap();
+        assert_eq!(pic_from_rgb8, pic);
+
+        // 1. Local edit with subtle background drift (+2/-2 per channel):
+        //    far untouched pixels MUST be restored BIT-EXACT (zero ±1 rounding drift) while the
+        //    edited bright-red patch in [36..60, 36..60] is preserved!
+        let mut local_edit = pic.pixels.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 3;
+                if (36..60).contains(&y) && (36..60).contains(&x) {
+                    local_edit[off] = 255;
+                    local_edit[off + 1] = 0;
+                    local_edit[off + 2] = 0;
+                } else {
+                    local_edit[off] = local_edit[off].saturating_add(2);
+                    local_edit[off + 1] = local_edit[off + 1].saturating_sub(2);
+                }
+            }
+        }
+        let cfg = KeepUnchangedConfig {
+            measure_side: 96,
+            ..KeepUnchangedConfig::default()
+        };
+        let (preserved, kept) =
+            preserve_unchanged_rgb8(&pic_from_rgb8, &local_edit, w, h, &cfg).unwrap();
+        assert!(kept.skipped.is_none(), "unexpected skip: {:?}", kept.skipped);
+        assert!(kept.fraction > 0.55 && kept.fraction < 0.95);
+        // Far untouched corners must match source pixels bit-for-bit!
+        for &(tx, ty) in &[(2, 2), (4, 8), (w - 3, 3), (3, h - 3), (w - 4, h - 4)] {
+            let off = (ty * w + tx) * 3;
+            assert_eq!(
+                &preserved[off..off + 3],
+                &pic.pixels[off..off + 3],
+                "untouched pixel ({tx},{ty}) drifted from source"
+            );
+        }
+        // Center of edited patch stays edited bright red!
+        let fg_off = (48 * w + 48) * 3;
+        assert_eq!(&preserved[fg_off..fg_off + 3], &[255, 0, 0]);
+
+        // 2. Day -> night global darkening shift: auto-bypasses and returns output_rgb bit-exact!
+        let night_rgb: Vec<u8> = pic
+            .pixels
+            .chunks_exact(3)
+            .flat_map(|px| [px[0] / 4, px[1] / 4, (px[2] / 2).saturating_add(15)])
+            .collect();
+        let (out_night, kept_night) =
+            preserve_unchanged_rgb8(&pic, &night_rgb, w, h, &fast_test_cfg()).unwrap();
+        assert_eq!(out_night, night_rgb);
+        assert!(
+            kept_night.skipped.is_some(),
+            "day->night edit must auto-bypass, got {kept_night:?}"
+        );
+
+        // 3. Global warm relight (> 8.0 mean Lab ΔE): auto-bypasses cleanly.
+        let relit_rgb: Vec<u8> = pic
+            .pixels
+            .chunks_exact(3)
+            .flat_map(|px| {
+                [
+                    px[0].saturating_add(70),
+                    px[1].saturating_sub(50),
+                    px[2].saturating_sub(60),
+                ]
+            })
+            .collect();
+        let (out_relit, kept_relit) =
+            preserve_unchanged_rgb8(&pic, &relit_rgb, w, h, &fast_test_cfg()).unwrap();
+        assert_eq!(out_relit, relit_rgb);
+        assert!(kept_relit.skipped.is_some());
+
+        // 4. Aspect-ratio crop (> 4%): auto-bypasses cleanly.
+        let cropped_rgb = vec![128u8; 96 * 64 * 3];
+        let (out_crop, kept_crop) =
+            preserve_unchanged_rgb8(&pic, &cropped_rgb, 96, 64, &fast_test_cfg()).unwrap();
+        assert_eq!(out_crop, cropped_rgb);
+        assert_eq!(kept_crop.skipped.as_deref(), Some("the framing changed"));
+
+        // 5. Upscale (> 1.25x): auto-bypasses cleanly.
+        let upscaled_rgb = vec![128u8; 144 * 144 * 3];
+        let (out_up, kept_up) =
+            preserve_unchanged_rgb8(&pic, &upscaled_rgb, 144, 144, &fast_test_cfg()).unwrap();
+        assert_eq!(out_up, upscaled_rgb);
+        assert_eq!(
+            kept_up.skipped.as_deref(),
+            Some("the picture is smaller than the canvas")
+        );
+
+        // 6. Transparent source picture (> 0.1% alpha < 0.5): auto-bypasses cleanly.
+        let mut rgba = vec![180u8; 64 * 64 * 4];
+        for px in rgba.as_chunks_mut::<4>().0.iter_mut().take(32) {
+            px[3] = 0;
+        }
+        let pic_alpha = SourceImage::from_rgba8(64, 64, rgba).unwrap();
+        let out_in = vec![90u8; 64 * 64 * 3];
+        let (out_a, kept_a) =
+            preserve_unchanged_rgb8(&pic_alpha, &out_in, 64, 64, &fast_test_cfg()).unwrap();
+        assert_eq!(out_a, out_in);
+        assert_eq!(
+            kept_a.skipped.as_deref(),
+            Some("the picture has transparency")
+        );
     }
 }

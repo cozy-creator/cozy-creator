@@ -571,7 +571,13 @@ impl Planning<'_> {
         for (key, value) in block {
             if tool.fields.iter().any(|field| field.field == *key) { continue; }
             let path = format!("{name}.{key}");
-            if slots.iter().any(|(slot, _)| slot == key) || (held.contains_key(key) && *key != node::LORAS) {
+            if let Some(reason) = super::binder::retired_option_reason(id, key) {
+                if value.is_null() && held.contains_key(key) {
+                    checked.insert(key.clone(), Value::Null);
+                } else {
+                    self.told.error(path, reason);
+                }
+            } else if slots.iter().any(|(slot, _)| slot == key) || (held.contains_key(key) && *key != node::LORAS) {
                 match value {
                     Value::String(_) | Value::Null => drop(checked.insert(key.clone(), value.clone())),
                     Value::Object(slot) if slot.get("ref").is_some_and(Value::is_string) => drop(checked.insert(key.clone(), value.clone())),

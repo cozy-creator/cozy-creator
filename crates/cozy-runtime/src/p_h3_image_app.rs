@@ -45,7 +45,8 @@ use crate::llm_client::{
     resolve_p_h3_image_hidden_states_cached,
 };
 use crate::media_io::{
-    ImageFormat, ImageInputSource, IpcStepCallbacks, encode_rgb_with_format,
+    ImageFormat, ImageInputSource, IpcStepCallbacks, ReferenceRole, encode_rgb_with_format,
+    maybe_preserve_edit_rgb8, parse_reference_role_field, record_edit_reference_index,
 };
 use crate::minimax_h3_app::resize_rgb8;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
@@ -80,6 +81,9 @@ pub struct PH3ImageRequest {
     pub megapixels: f64,
     pub aspect_ratio: Option<String>,
     pub references: Vec<ImageInputSource>,
+    /// `true` strictly when an `<edit:name>` (`role == "edit"`) reference is present on a
+    /// non-`upscale` run.
+    pub has_edit_target: bool,
     pub upscale: bool,
     pub denoise: f64,
     pub seed: u64,
@@ -169,11 +173,11 @@ impl PH3ImageRequest {
         let upscale = entrypoint.to_ascii_lowercase().contains("upscale")
             || obj.get("upscale").and_then(Value::as_bool).unwrap_or(false);
 
-        let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+        let mut extracted_prompt = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
         let raw_prompt = if upscale && extracted_prompt.text.trim().is_empty() {
             PH3_IMAGE_UPSCALE_PROMPT.to_owned()
         } else {
-            extracted_prompt.text
+            extracted_prompt.text.clone()
         };
 
         let denoise = match obj
@@ -273,6 +277,7 @@ impl PH3ImageRequest {
 
         let mut references = Vec::new();
         let mut reference_keys = Vec::new();
+        let mut found_edit_target = false;
         if let Some(arr_val) = obj
             .get("pictures")
             .or_else(|| obj.get("references"))
@@ -288,7 +293,9 @@ impl PH3ImageRequest {
                     arr.len()
                 ));
             }
+            let mut edit_idx: Option<usize> = None;
             for (i, item) in arr.iter().enumerate() {
+                let role = parse_reference_role_field(item)?;
                 let key = item
                     .as_object()
                     .and_then(|m| {
@@ -298,6 +305,8 @@ impl PH3ImageRequest {
                     })
                     .unwrap_or("")
                     .to_owned();
+                let idx = references.len();
+                record_edit_reference_index(&mut edit_idx, idx, role)?;
                 references.push(ImageInputSource::from_json(
                     item,
                     inputs_map,
@@ -305,11 +314,22 @@ impl PH3ImageRequest {
                 )?);
                 reference_keys.push(key);
             }
+            if let Some(idx) = edit_idx {
+                if idx > 0 {
+                    let img = references.remove(idx);
+                    let key = reference_keys.remove(idx);
+                    references.insert(0, img);
+                    reference_keys.insert(0, key);
+                }
+                found_edit_target = true;
+            }
         } else if let Some(single) = obj
             .get("image")
             .or_else(|| obj.get("picture"))
             .filter(|v| !v.is_null())
         {
+            let role = parse_reference_role_field(single)?;
+            found_edit_target = role == ReferenceRole::Edit;
             references.push(ImageInputSource::from_json(single, inputs_map, "image")?);
         } else if !extracted_prompt.image_references.is_empty() {
             if extracted_prompt.image_references.len() > PH3_IMAGE_MAX_PICTURES {
@@ -318,11 +338,13 @@ impl PH3ImageRequest {
                     extracted_prompt.image_references.len()
                 ));
             }
+            found_edit_target = extracted_prompt.promote_edit_to_front();
             for (key, src) in extracted_prompt.image_references {
                 reference_keys.push(key);
                 references.push(src);
             }
         }
+        let has_edit_target = !upscale && found_edit_target;
 
         let prompt = rewrite_picture_mentions(&raw_prompt, &reference_keys);
 
@@ -370,6 +392,7 @@ impl PH3ImageRequest {
             megapixels,
             aspect_ratio,
             references,
+            has_edit_target,
             upscale,
             denoise,
             seed,
@@ -420,6 +443,9 @@ impl PH3ImageRequest {
         f.insert("seed".into(), Value::from(self.seed));
         f.insert("num_images".into(), Value::from(self.num_images));
         f.insert("reference_count".into(), Value::from(self.references.len()));
+        if self.has_edit_target {
+            f.insert("edit_preserve".into(), Value::from(true));
+        }
         f.insert("output_format".into(), Value::from(self.output_format.as_str()));
         if let Some(ref ar) = self.aspect_ratio {
             f.insert("aspect_ratio".into(), Value::from(ar.as_str()));
@@ -675,6 +701,17 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
     for src in &req.references {
         ref_decoded.push(src.decode_rgb()?);
     }
+    let raw_edit_source = if req.has_edit_target && !req.upscale {
+        ref_decoded
+            .first()
+            .map(|(w, h, rgb)| {
+                qwen_image_2::SourceImage::from_rgb8(*w as usize, *h as usize, rgb.clone())
+            })
+            .transpose()
+            .map_err(|e| Error::Config(e.to_string()))?
+    } else {
+        None
+    };
 
     let (target_width, target_height) = resolve_ph3_target_canvas(
         req,
@@ -939,8 +976,15 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
         let chunk = vae_bridge
             .decode_image_rgb8(&mut vae_ctx, &z_5d, true)
             .map_err(|e| Error::Kernel(format!("p-h3-image VAE decode: {e}")))?;
+        let rgb = maybe_preserve_edit_rgb8(
+            raw_edit_source.as_ref(),
+            chunk.data,
+            chunk.width as u32,
+            chunk.height as u32,
+            "p-h3-image",
+        )?;
         let encoded = encode_rgb_with_format(
-            &chunk.data,
+            &rgb,
             chunk.width as u32,
             chunk.height as u32,
             req.output_format,
@@ -1395,6 +1439,7 @@ mod tests {
             megapixels: 8.0,
             aspect_ratio: Some("1:1".into()),
             references: Vec::new(),
+            has_edit_target: false,
             upscale: false,
             denoise: PH3_IMAGE_DEFAULT_UPSCALE_DENOISE,
             seed: 11,
@@ -1622,6 +1667,7 @@ mod tests {
             megapixels: 16.0,
             aspect_ratio: Some("1:1".into()),
             references: vec![ImageInputSource::Path(src_webp_path)],
+            has_edit_target: false,
             upscale: true,
             denoise: PH3_IMAGE_DEFAULT_UPSCALE_DENOISE,
             seed: 19,
@@ -1762,6 +1808,7 @@ mod tests {
             megapixels: 1.0,
             aspect_ratio: Some("1:1".into()),
             references: Vec::new(),
+            has_edit_target: false,
             upscale: false,
             denoise: PH3_IMAGE_DEFAULT_UPSCALE_DENOISE,
             seed: 23,
