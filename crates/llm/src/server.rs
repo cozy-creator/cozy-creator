@@ -718,6 +718,18 @@ pub const fn compute_multi_te_vram_budget(total_vram_bytes: u64) -> u64 {
         / (MULTI_TE_VRAM_BUDGET_DEN as u128)) as u64
 }
 
+/// Estimate total GPU VRAM needed to load `plan` at context window `n_ctx`:
+/// GPU-resident weights (`total_weight_bytes - ple_cpu_resident_bytes`) + F16 KV cache + compute
+/// scratch reserve (`DEFAULT_COMPUTE_SCRATCH_RESERVE_BYTES`).
+pub fn estimate_incoming_gpu_vram_bytes(plan: &GgufMetadataPlan, n_ctx: u32) -> u64 {
+    let gpu_weights = plan
+        .total_weight_bytes()
+        .saturating_sub(crate::engine::ple_cpu_resident_bytes(plan));
+    gpu_weights
+        .saturating_add(crate::engine::estimate_kv_cache_bytes(plan, n_ctx))
+        .saturating_add(crate::engine::DEFAULT_COMPUTE_SCRATCH_RESERVE_BYTES)
+}
+
 /// Parse `COZY_LLAMA_MAX_VRAM_BYTES` into an optional positive byte budget (`None` when unset,
 /// empty, `"0"`, or invalid — logging a warning on invalid non-empty values).
 pub fn parse_max_vram_bytes_env(raw: Option<&str>) -> Option<u64> {
@@ -1381,11 +1393,14 @@ impl ExecutorServer {
     }
 
     /// Evict only the least-recently-used resident weight set(s) needed BEFORE loading an incoming
-    /// model of estimated size `incoming_bytes`:
+    /// model of estimated GPU VRAM size `incoming_bytes`:
     /// 1. Enforces explicit `--max-loaded <N>` count cap when set (`> 0`).
     /// 2. Enforces `--max-vram-bytes <BYTES>` VRAM budget when set (`> 0`), evicting oldest LRU
     ///    models until `sum(resident) + incoming_bytes <= max_vram_bytes` (preserving at least the
     ///    incoming model if it alone exceeds budget).
+    /// 3. Evicts idle LRU models while live free GPU VRAM (`initial_available_vram_bytes`, when
+    ///    available) is below `incoming_bytes`, preventing silent partial CPU layer offload when an
+    ///    idle warm TE occupies needed VRAM.
     fn evict_lru_for_incoming(&mut self, incoming_bytes: u64) -> Vec<String> {
         let mut evicted = Vec::new();
         if let Some(cap) = self.max_loaded_constructions {
@@ -1410,6 +1425,22 @@ impl ExecutorServer {
             }
         }
         if !evicted.is_empty() {
+            self.reclaim_varena_idle();
+        }
+        while !self.resident_weights.is_empty() {
+            let Some(avail) = crate::engine::initial_available_vram_bytes(
+                Some(self.allocator.as_ref()),
+                self.engine_config.main_gpu,
+            ) else {
+                break;
+            };
+            if avail >= incoming_bytes {
+                break;
+            }
+            let Some((fp, _)) = self.evict_one_lru_weight("live_free_vram") else {
+                break;
+            };
+            evicted.push(fp);
             self.reclaim_varena_idle();
         }
         evicted
@@ -2396,14 +2427,18 @@ impl ExecutorServer {
             TokenizerAssets::from_checkpoint(&binding.snapshot, &checkpoint, component);
 
         let weight_bytes = plan.total_weight_bytes();
+        let gpu_weight_bytes =
+            weight_bytes.saturating_sub(crate::engine::ple_cpu_resident_bytes(&plan));
+        let estimated_gpu_vram_bytes =
+            estimate_incoming_gpu_vram_bytes(&plan, self.engine_config.n_ctx);
         #[cfg(test)]
         let incoming_vram_bytes = self
             .test_vram_footprint_overrides
             .get(&load.construction)
             .copied()
-            .unwrap_or(weight_bytes);
+            .unwrap_or(estimated_gpu_vram_bytes);
         #[cfg(not(test))]
-        let incoming_vram_bytes = weight_bytes;
+        let incoming_vram_bytes = estimated_gpu_vram_bytes;
 
         // If `load.construction` is being rebound to different weights, drop the old binding first
         // so its freed VRAM is credited before evaluating multi-TE LRU headroom.
@@ -2860,12 +2895,19 @@ impl ExecutorServer {
         };
 
         #[cfg(feature = "llama")]
-        let slot_vram_bytes = snap
-            .live_bytes
-            .saturating_sub(alloc_before_load)
-            .max(incoming_vram_bytes);
+        let slot_vram_bytes = {
+            let alloc_delta = snap.live_bytes.saturating_sub(alloc_before_load);
+            if alloc_delta > 0 {
+                alloc_delta.max(gpu_weight_bytes)
+            } else {
+                incoming_vram_bytes
+            }
+        };
         #[cfg(not(feature = "llama"))]
-        let slot_vram_bytes = incoming_vram_bytes;
+        let slot_vram_bytes = {
+            let _ = gpu_weight_bytes;
+            incoming_vram_bytes
+        };
 
         let construction_name = load.construction;
         let mmproj_attached = Arc::new(AtomicBool::new(false));
@@ -3105,33 +3147,68 @@ impl ExecutorServer {
     }
 
     /// Lazily attach the construction's deferred `mmproj` vision projector (`mtmd_context`) on
-    /// the first `Invoke` that carries actual visual inputs (images/videos).
+    /// the first `Invoke` that carries actual visual inputs (images/videos), updating the
+    /// resident slot's accounted `vram_bytes` so multi-TE LRU reflects the attached ViT projector.
     ///
     /// Text-only requests never call this, keeping `mmproj` unloaded on T2I loads (0 mmproj VRAM
     /// reservation, 0 ViT warmup latency).
-    fn ensure_construction_mmproj_attached(&self, construction: &str) -> Result<(), String> {
-        let Some(loaded) = self.constructions.get(construction) else {
-            return Err(format!("construction `{construction}` is not loaded"));
-        };
-        if loaded.mmproj_attached.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let Some(mmproj_path) = loaded.mmproj_path.as_deref() else {
-            return Ok(());
+    fn ensure_construction_mmproj_attached(&mut self, construction: &str) -> Result<(), String> {
+        let (mmproj_path, weights_fp, mmproj_flag, engine_handle) = {
+            let Some(loaded) = self.constructions.get(construction) else {
+                return Err(format!("construction `{construction}` is not loaded"));
+            };
+            if loaded.mmproj_attached.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let Some(mmproj_path) = loaded.mmproj_path.clone() else {
+                return Ok(());
+            };
+            #[cfg(feature = "llama")]
+            let engine_handle = Arc::clone(&loaded.engine);
+            #[cfg(not(feature = "llama"))]
+            let engine_handle = ();
+            (
+                mmproj_path,
+                loaded.weights_fingerprint.clone(),
+                Arc::clone(&loaded.mmproj_attached),
+                engine_handle,
+            )
         };
         #[cfg(feature = "llama")]
+        let alloc_before = self.allocator.snapshot().live_bytes;
+        #[cfg(feature = "llama")]
         {
-            let mut engine = loaded.engine.lock().unwrap_or_else(|e| e.into_inner());
+            let mut engine = engine_handle.lock().unwrap_or_else(|e| e.into_inner());
             engine
-                .load_mmproj(mmproj_path)
+                .load_mmproj(&mmproj_path)
                 .map_err(|err| format!("lazy mmproj attach failed: {err}"))?;
         }
         #[cfg(not(feature = "llama"))]
         {
-            crate::vision::MtmdVisionContext::validate_mmproj_path(mmproj_path)
+            let _ = engine_handle;
+            crate::vision::MtmdVisionContext::validate_mmproj_path(&mmproj_path)
                 .map_err(|err| format!("lazy mmproj validation failed: {err}"))?;
         }
-        loaded.mmproj_attached.store(true, Ordering::Release);
+        let file_bytes = fs::metadata(&mmproj_path).map_or(0, |m| m.len());
+        #[cfg(feature = "llama")]
+        let added_vram = {
+            let alloc_delta = self
+                .allocator
+                .snapshot()
+                .live_bytes
+                .saturating_sub(alloc_before);
+            if alloc_delta > 0 {
+                alloc_delta
+            } else {
+                file_bytes
+            }
+        };
+        #[cfg(not(feature = "llama"))]
+        let added_vram = file_bytes;
+        if let Some(slot) = self.resident_weights.get_mut(&weights_fp) {
+            slot.vram_bytes = slot.vram_bytes.saturating_add(added_vram);
+        }
+        mmproj_flag.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -8319,5 +8396,104 @@ mod tests {
         assert_eq!(server.resident_weight_count(), 1);
         assert_eq!(server.loaded_constructions_lru(), vec!["small-b"]);
         assert_eq!(server.resident_vram_bytes(), 4 * GIB);
+    }
+
+    #[cfg(not(feature = "llama"))]
+    #[test]
+    fn incoming_gpu_vram_estimate_live_free_eviction_and_lazy_mmproj_accounting() {
+        use executor_api::Binding;
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        let snap_a = write_minimal_q8_checkpoint(&store, 0xD1);
+        let snap_b = write_minimal_q8_checkpoint(&store, 0xD2);
+
+        // 1. `estimate_incoming_gpu_vram_bytes` includes KV cache + compute scratch reserve.
+        let ck_a = open_checkpoint_by_id(&store, &snap_a).expect("open ck");
+        let plan_a = GgufMetadataPlan::from_checkpoint(&ck_a, Some("text_encoder")).expect("plan");
+        let est = estimate_incoming_gpu_vram_bytes(&plan_a, 4096);
+        assert!(
+            est >= plan_a.total_weight_bytes()
+                + crate::engine::DEFAULT_COMPUTE_SCRATCH_RESERVE_BYTES,
+            "incoming GPU VRAM estimate must include KV cache and compute scratch reserve"
+        );
+
+        // 2. Live free VRAM eviction: allocator has a 24 MiB hard cap with 16 MiB already in use
+        //    (`avail == 8 MiB`). Even when `max_vram_bytes` is 64 MiB (well above sum=16 MiB),
+        //    loading incoming B (10 MiB > 8 MiB live free) evicts idle warm A so `plan_n_gpu_layers`
+        //    doesn't silently spill layers to CPU!
+        let bridge = AllocatorBridge::new(Arc::new(AccountingBackend::new()), Some(24 * MIB));
+        let held_ptr = bridge.alloc(0, 16 * MIB).expect("simulate 16 MiB live VRAM");
+        let mut server = ExecutorServer::new(dir.path().to_path_buf(), Arc::clone(&bridge));
+        server.set_max_vram_bytes(Some(64 * MIB));
+        server.set_test_vram_footprint_override("live-a", 6 * MIB);
+        server.set_test_vram_footprint_override("live-b", 10 * MIB);
+
+        let mut sink = Vec::new();
+        let make_load = |construction: &str, snap: &str| {
+            Command::Load(Box::new(Load {
+                construction: construction.into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: String::new(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    store: dir.path().to_string_lossy().into_owned(),
+                    snapshot: snap.into(),
+                    components: vec!["text_encoder".into()],
+                    ..Binding::default()
+                }],
+                attention_pin: String::new(),
+            }))
+        };
+
+        assert_eq!(
+            server
+                .handle(make_load("live-a", &snap_a), &mut sink)
+                .unwrap()
+                .unwrap()["ok"],
+            true
+        );
+        assert_eq!(server.resident_weight_count(), 1);
+
+        assert_eq!(
+            server
+                .handle(make_load("live-b", &snap_b), &mut sink)
+                .unwrap()
+                .unwrap()["ok"],
+            true
+        );
+        assert_eq!(
+            server.loaded_constructions_lru(),
+            vec!["live-b"],
+            "idle warm model live-a must be evicted when live free VRAM (8 MiB) < incoming (10 MiB)"
+        );
+        assert!(bridge.free(0, held_ptr, 16 * MIB));
+
+        // 3. Lazy `mmproj` attachment updates resident slot `vram_bytes` by projector size.
+        let mmproj_file = dir.path().join("fake-mmproj.gguf");
+        fs::write(&mmproj_file, vec![0xABu8; 4096]).expect("write fake mmproj");
+        server
+            .constructions
+            .get_mut("live-b")
+            .expect("live-b loaded")
+            .mmproj_path = Some(mmproj_file);
+        let before_vram = server.resident_vram_bytes();
+        server
+            .ensure_construction_mmproj_attached("live-b")
+            .expect("lazy mmproj attach");
+        assert_eq!(
+            server.resident_vram_bytes(),
+            before_vram + 4096,
+            "lazy mmproj attachment must add projector size to resident slot vram_bytes"
+        );
+        // Second call is an idempotent no-op (must not double-count!).
+        server
+            .ensure_construction_mmproj_attached("live-b")
+            .expect("idempotent mmproj attach");
+        assert_eq!(server.resident_vram_bytes(), before_vram + 4096);
+        let _ = GIB;
     }
 }

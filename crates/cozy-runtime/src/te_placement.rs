@@ -217,16 +217,21 @@ impl TeGpuTopologyPolicy {
 }
 
 /// Resolve the effective sorted list of dedicated/preferred TE GPU ordinals for `(policy, mode,
-/// known_gpus)`. Out-of-range ordinals in `TeGpuTopologyPolicy::Explicit` are safely ignored.
+/// known_gpus)`. Single-GPU hosts (`unique_known.len() < 2`) are never marked dedicated even if
+/// `COZY_TE_GPUS=0` is set, and out-of-range ordinals in `TeGpuTopologyPolicy::Explicit` are
+/// safely ignored.
 pub fn resolve_dedicated_te_gpus(
     policy: &TeGpuTopologyPolicy,
     mode: TePlacementMode,
     known_gpus: &[i32],
 ) -> Vec<i32> {
-    if mode == TePlacementMode::Colocated || known_gpus.is_empty() {
+    if mode == TePlacementMode::Colocated {
         return Vec::new();
     }
     let unique_known: BTreeSet<i32> = known_gpus.iter().copied().collect();
+    if unique_known.len() < 2 {
+        return Vec::new();
+    }
     match policy {
         TeGpuTopologyPolicy::None => Vec::new(),
         TeGpuTopologyPolicy::Auto => {
@@ -494,8 +499,9 @@ pub type TeUnloadHook = Arc<dyn Fn(i32) -> u64 + Send + Sync>;
 
 #[derive(Debug, Clone, Default)]
 struct PeerGpuTracker {
-    /// Warm TE/PE models currently resident on this GPU (oldest first, most recently used last).
-    warm_tes: Vec<TeModelKey>,
+    /// Warm TE/PE models currently resident on this GPU as `(model_key, model_vram_bytes)`
+    /// in LRU order (oldest first, most recently used last).
+    warm_tes: Vec<(TeModelKey, u64)>,
     warm_te_vram_bytes: u64,
     in_flight_rpcs: u32,
     reclaimed_count: u32,
@@ -813,7 +819,7 @@ impl TePlacementRouter {
             .unwrap_or_else(|e| e.into_inner())
             .peers
             .get(&gpu_ordinal)
-            .and_then(|p| p.warm_tes.last().cloned())
+            .and_then(|p| p.warm_tes.last().map(|(k, _)| k.clone()))
     }
 
     /// Return all warm TE models currently tracked as resident on `gpu_ordinal` (oldest first).
@@ -823,15 +829,28 @@ impl TePlacementRouter {
             .unwrap_or_else(|e| e.into_inner())
             .peers
             .get(&gpu_ordinal)
-            .map(|p| p.warm_tes.clone())
+            .map(|p| p.warm_tes.iter().map(|(k, _)| k.clone()).collect())
             .unwrap_or_default()
     }
 
-    /// Record that `gpu_ordinal` now holds `model` warm in `cozy-llama` VRAM.
+    /// Record that `gpu_ordinal` now holds `model` warm in `cozy-llama` VRAM (`vram_bytes` is the
+    /// per-model estimated VRAM footprint).
     ///
-    /// On multi-TE GPUs (dedicated TE GPUs or `>= 40 GiB` peers), preserves prior warm models up
-    /// to `policy.max_loaded` in LRU order; on single-TE GPUs, tracks only the latest model.
+    /// On multi-TE GPUs (dedicated TE GPUs or `>= 40 GiB` peers), preserves prior warm models in
+    /// LRU order up to BOTH `policy.max_loaded` and `policy.max_vram_bytes` (evicting oldest
+    /// entries when cumulative tracked VRAM exceeds budget); on single-TE GPUs, tracks only the
+    /// latest model.
     pub fn record_warm_te(&self, gpu_ordinal: i32, model: TeModelKey, vram_bytes: u64) {
+        self.record_warm_te_with_total_vram(gpu_ordinal, model, vram_bytes, vram_bytes);
+    }
+
+    fn record_warm_te_with_total_vram(
+        &self,
+        gpu_ordinal: i32,
+        model: TeModelKey,
+        model_vram_bytes: u64,
+        total_gpu_vram_bytes: u64,
+    ) {
         let policy = self.sidecar_residency_policy(gpu_ordinal, true);
         let max_tracked = if policy.is_multi_te() {
             policy.max_loaded.max(1)
@@ -840,12 +859,42 @@ impl TePlacementRouter {
         };
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = st.peers.entry(gpu_ordinal).or_default();
-        entry.warm_tes.retain(|k| !k.matches(&model));
-        entry.warm_tes.push(model);
+        entry.warm_tes.retain(|(k, _)| !k.matches(&model));
+        entry.warm_tes.push((model, model_vram_bytes));
         while entry.warm_tes.len() > max_tracked {
             entry.warm_tes.remove(0);
         }
-        entry.warm_te_vram_bytes = vram_bytes;
+        if let Some(budget) = policy.max_vram_bytes.filter(|&b| b > 0) {
+            while entry.warm_tes.len() > 1 {
+                let tracked_sum: u64 = entry
+                    .warm_tes
+                    .iter()
+                    .map(|(_, b)| *b)
+                    .fold(0u64, u64::saturating_add);
+                if tracked_sum <= budget {
+                    break;
+                }
+                entry.warm_tes.remove(0);
+            }
+        }
+        let tracked_sum: u64 = entry
+            .warm_tes
+            .iter()
+            .map(|(_, b)| *b)
+            .fold(0u64, u64::saturating_add);
+        entry.warm_te_vram_bytes = total_gpu_vram_bytes.max(tracked_sum);
+    }
+
+    /// Trim oldest tracked warm TE entries on `gpu_ordinal` whenever an authoritative
+    /// `cozy-llama` `LlmMemorySnapshot` reports fewer resident constructions than tracked locally
+    /// (preventing stale `PeerWarmTeHit` decisions after in-daemon LRU evictions).
+    fn sync_warm_te_count(&self, gpu_ordinal: i32, live_loaded_constructions: usize) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = st.peers.get_mut(&gpu_ordinal) {
+            while entry.warm_tes.len() > live_loaded_constructions {
+                entry.warm_tes.remove(0);
+            }
+        }
     }
 
     /// Cumulative placement and reclaim statistics.
@@ -870,10 +919,10 @@ impl TePlacementRouter {
     fn gpu_has_warm_te(
         &self,
         gpu_ordinal: i32,
-        tracker_warm: &[TeModelKey],
+        tracker_warm: &[(TeModelKey, u64)],
         target: &TeModelKey,
     ) -> bool {
-        if tracker_warm.iter().any(|k| k.matches(target)) {
+        if tracker_warm.iter().any(|(k, _)| k.matches(target)) {
             return true;
         }
         if let Some(ref lookup) = self.llm_lookup
@@ -1402,8 +1451,23 @@ impl TeRpcGrant {
             .and_then(LlmMemorySnapshot::authoritative_vram_bytes)
             .unwrap_or(live_vram_bytes)
             .max(self.te_vram_bytes);
-        self.router
-            .record_warm_te(te_gpu, self.te_model.clone(), effective_vram);
+        let model_vram = if self.te_vram_bytes > 0 {
+            self.te_vram_bytes
+        } else {
+            effective_vram
+        };
+        self.router.record_warm_te_with_total_vram(
+            te_gpu,
+            self.te_model.clone(),
+            model_vram,
+            effective_vram,
+        );
+        if let Some(ref snap) = snapshot {
+            let live_count = usize::try_from(snap.loaded_constructions).unwrap_or(usize::MAX);
+            if live_count > 0 || snap.authoritative_vram_bytes().unwrap_or(0) == 0 {
+                self.router.sync_warm_te_count(te_gpu, live_count);
+            }
+        }
         if let Some(ctx) = self.router.vram_authority.device(te_gpu) {
             if let Some(ref snap) = snapshot {
                 ctx.update_llm_from_rpc_snapshot(snap, false);
@@ -2184,6 +2248,15 @@ mod tests {
             ),
             Vec::<i32>::new()
         );
+        // Single-GPU host is NEVER marked dedicated even with explicit `COZY_TE_GPUS=0`.
+        assert_eq!(
+            resolve_dedicated_te_gpus(
+                &TeGpuTopologyPolicy::Explicit(BTreeSet::from([0])),
+                TePlacementMode::Opportunistic,
+                &[0]
+            ),
+            Vec::<i32>::new()
+        );
         // Colocated mode always yields no dedicated TE GPUs.
         assert_eq!(
             resolve_dedicated_te_gpus(
@@ -2307,6 +2380,7 @@ mod tests {
         let cfg = LlmClientConfig {
             devices: "cuda:0".into(),
             construction: "qwen3-vl-32b".into(),
+            shared_daemon: true,
             estimated_weight_bytes: Some(32 * GIB),
             ..LlmClientConfig::default()
         };
@@ -2319,6 +2393,48 @@ mod tests {
             Some(expected_80g_budget)
         );
         assert!(captured_cfg.is_multi_te_lru());
+
+        // With `shared_daemon: false` (`COZY_LLAMA_SHARED=0`), routed config MUST NOT set
+        // multi-TE LRU fields so private companion children never skip `Command::Release`.
+        let private_cfg = LlmClientConfig {
+            shared_daemon: false,
+            ..cfg.clone()
+        };
+        let captured_private =
+            gpu0_cache.with_checked_out_routed(&private_cfg, |_slot, active_cfg| active_cfg.clone());
+        assert_eq!(captured_private.devices, "cuda:3");
+        assert_eq!(captured_private.shared_daemon_max_loaded, None);
+        assert_eq!(captured_private.shared_daemon_max_vram_bytes, None);
+        assert!(!captured_private.is_multi_te_lru());
+
+        // Colocated first-spawn on dedicated TE GPU 3 (`dit_gpu == 3`, `!is_offloaded()`) MUST
+        // still pass `--max-loaded 8 --max-vram-bytes <68 GiB>` when `shared_daemon == true` so
+        // GPU 3's daemon is never permanently spawned with `--max-loaded 1`!
+        let gpu3_cache = node4.llm_client_for_gpu(3);
+        gpu3_cache.set_te_invoke_route(Some(TeInvokeRouteContext {
+            dit_gpu: 3,
+            active_dit_gpus: vec![3],
+            dit_required_vram_bytes: 10 * GIB,
+            dit_warm_vram_bytes: 10 * GIB,
+            request_id: "req-h100-colocated-on-dedicated".into(),
+            router: Arc::clone(&router4),
+        }));
+        let gpu3_cfg = LlmClientConfig {
+            devices: "cuda:3".into(),
+            construction: "qwen3-vl-8b".into(),
+            shared_daemon: true,
+            estimated_weight_bytes: Some(16 * GIB),
+            ..LlmClientConfig::default()
+        };
+        let captured_gpu3 =
+            gpu3_cache.with_checked_out_routed(&gpu3_cfg, |_slot, active_cfg| active_cfg.clone());
+        assert_eq!(captured_gpu3.devices, "cuda:3");
+        assert_eq!(captured_gpu3.shared_daemon_max_loaded, Some(8));
+        assert_eq!(
+            captured_gpu3.shared_daemon_max_vram_bytes,
+            Some(expected_80g_budget)
+        );
+        gpu3_cache.clear_post_te_headroom_context();
 
         let args = shared_daemon_spawn_args(
             std::path::Path::new("/tmp/cozy-llama.sock"),
@@ -2490,5 +2606,70 @@ mod tests {
         let restored = router.plan_placement(&heavy_te_req(0, "qwen3-vl-32b", 32, 30));
         assert_eq!(restored.te_gpu, 7);
         assert_eq!(restored.reason, TePlacementReason::PeerIdleOffload);
+    }
+
+    #[test]
+    fn peer_gpu_tracker_trims_warm_tes_by_vram_budget_and_authoritative_snapshot_count() {
+        use crate::llm_client::LlmMemorySnapshot;
+
+        // 4x 80 GiB H100: dedicated GPU 3 has 85% = 68 GiB multi-TE VRAM budget.
+        let (_sched, _auth, router) = make_router(
+            &[(0, 80), (1, 80), (2, 80), (3, 80)],
+            TePlacementMode::Opportunistic,
+        );
+        assert_eq!(router.dedicated_te_gpus(), vec![3]);
+
+        // Load 4 TEs totaling 32 + 14 + 12 + 6 = 64 GiB <= 68 GiB -> all 4 remain tracked.
+        for (name, gib) in [
+            ("qwen3-vl-32b", 32u64),
+            ("h3-image-pe", 14),
+            ("qwen-image-2.1", 12),
+            ("qwen3-vl-4b", 6),
+        ] {
+            router.record_warm_te(3, TeModelKey::named(name), gib * GIB);
+        }
+        assert_eq!(router.warm_tes_on_gpu(3).len(), 4);
+
+        // Recording 5th TE `mistral-24b` (24 GiB) pushes tracked sum to 88 GiB > 68 GiB:
+        // trims oldest `qwen3-vl-32b` (32 GiB) -> remaining 14+12+6+24 = 56 GiB <= 68 GiB!
+        router.record_warm_te(3, TeModelKey::named("mistral-24b"), 24 * GIB);
+        let names: Vec<String> = router
+            .warm_tes_on_gpu(3)
+            .into_iter()
+            .map(|k| k.construction)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["h3-image-pe", "qwen-image-2.1", "qwen3-vl-4b", "mistral-24b"]
+        );
+        // Evicted `qwen3-vl-32b` must NOT produce a stale `PeerWarmTeHit`!
+        let stale_check = router.plan_placement(&heavy_te_req(0, "qwen3-vl-32b", 32, 30));
+        assert_eq!(stale_check.reason, TePlacementReason::PeerIdleOffload);
+
+        // Authoritative `LlmMemorySnapshot::loaded_constructions` smaller than tracked list trims
+        // oldest entries immediately (e.g. when `cozy-llama` evicted extras due to KV growth).
+        let req_new = heavy_te_req(0, "gemma-4-27b", 20, 30);
+        let grant = router.acquire_for_te_rpc(&req_new, "req-sync-snap");
+        assert_eq!(grant.decision().te_gpu, 3);
+        grant.record_post_rpc_state(
+            44 * GIB,
+            Some(LlmMemorySnapshot {
+                vram_live_bytes: Some(44 * GIB),
+                resident_weight_bytes: 44 * GIB,
+                loaded_constructions: 2,
+                device: Some(3),
+                ..LlmMemorySnapshot::default()
+            }),
+        );
+        let synced_names: Vec<String> = router
+            .warm_tes_on_gpu(3)
+            .into_iter()
+            .map(|k| k.construction)
+            .collect();
+        assert_eq!(
+            synced_names,
+            vec!["mistral-24b", "gemma-4-27b"],
+            "authoritative snapshot loaded_constructions=2 must trim oldest tracked warm TEs"
+        );
     }
 }
