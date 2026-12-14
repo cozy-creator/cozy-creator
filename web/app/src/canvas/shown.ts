@@ -1,4 +1,5 @@
 import type { MainFile, Tool } from "../api/calcifer"
+import { COLLAPSED_BODY_HEIGHT } from "./attach"
 import type { ElementView } from "./CanvasStore"
 import type { Box } from "./graph"
 
@@ -275,6 +276,9 @@ export function heightFor(view: ElementView, width: number): number {
   if (view.entity) {
     const subs = view.entity.subs ?? []
     return HEAD + ENTITY_DESC + (hasSlots(view.entity.links) ? ENTITY_SLOTS : 0) + subs.length * SUB_ROW
+  }
+  if (view.collapsed && view.asset?.kind === "text") {
+    return HEAD + COLLAPSED_BODY_HEIGHT
   }
   return HEAD + Math.round(imageViewHeight(view, width) ?? width / aspectOf(view))
 }

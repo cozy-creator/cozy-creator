@@ -539,7 +539,7 @@ kept?: { [key in string]: Card | null }, };
 /**
  * Where a card sits on a project's canvas: one row of its canvas.
  */
-export type Card = { x: number, y: number, w?: number | null, };
+export type Card = { x: number, y: number, w?: number | null, attached_to?: string | null, collapsed?: boolean, };
 
 /**
  * One checkpoint of a held model: its release, lane, precision and header.

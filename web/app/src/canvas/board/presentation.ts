@@ -1,4 +1,5 @@
 import type { Machine, Operation, Run, Tool, ToolField } from "../../api/calcifer"
+import { COLLAPSED_BODY_HEIGHT, isPlainTextNode } from "../attach"
 import type { CanvasStore, ElementView } from "../CanvasStore"
 import type { Box } from "../graph"
 import { fieldsOf } from "../controls"
@@ -86,6 +87,12 @@ export interface Presentation {
   duration: string
   /** Its file says it turns, not plays (xs-180): marked at rest, as before the board (cl-1131). */
   orbit: boolean
+  /** Plain un-tooled Text note: receives subtle note styling on canvas. */
+  plainNote: boolean
+  /** Host node name when attached to another node's right edge. */
+  attachedTo?: string
+  /** Compact collapsed note strip on the canvas. */
+  collapsed: boolean
   entity?: { kind: string; description: string; slots: EntitySlot[]; rows: EntityRow[] }
 }
 
@@ -93,6 +100,7 @@ export interface Presentation {
 export function pictureBox(node: SceneNode): Box {
   const { box, view } = node
   if (view.entity) return { ...box }
+  if (view.collapsed && view.asset?.kind === "text") return { x: box.x, y: box.y + HEAD, w: box.w, h: COLLAPSED_BODY_HEIGHT }
   return { x: box.x, y: box.y + HEAD, w: box.w, h: Math.max(1, box.w / aspectOf(view)) }
 }
 
@@ -222,6 +230,9 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
     shape: shapeOf(view, tools), from, progress,
     duration: shown?.duration_ms ? clock(shown.duration_ms) : "",
     orbit: shown?.field === "video" && !shown.absent && orbitOf(shown) !== null,
+    plainNote: isPlainTextNode(asset),
+    attachedTo: view.attachedTo,
+    collapsed: Boolean(view.collapsed && asset?.kind === "text"),
     entity: view.entity ? {
       kind: view.entity.kind, description: view.entity.description ?? "", slots: slotsOf(store, view.entity.links),
       rows: (view.entity.subs ?? []).map((sub) => ({ name: sub.name, description: sub.description ?? "", slots: slotsOf(store, sub.links) })),

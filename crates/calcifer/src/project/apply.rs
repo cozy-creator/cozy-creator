@@ -5,14 +5,14 @@
 //! error writes nothing. The writes are the page's own (`assets::made`, `assets::patched`, an import's element, a version joined), in one
 //! transaction and one history entry, which the page's Undo takes back whole.
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 
 use api::{
     calcifer::{
         node::{self, Applied, Apply, Changed, Conflict, Outcome, Said},
-        project::{AssetPatch, NewAsset, Splice},
+        project::{AssetPatch, Card, NewAsset, Splice},
         tool::{FieldType, Tool, ToolField},
     },
     error::{Error, Kind},
@@ -25,8 +25,9 @@ use axum::{
 use serde_json::{Map, Value, json};
 
 use super::{
-    Doc, Project, assets,
+    Doc, Project, assets, canvas,
     crdt::Document,
+    db::CardRow,
     folder::{self, Folder, Lock},
     format::{self, ASSET_TYPE, NODE_KIND, TEXT, canonical},
     graph::{self, name_key},
@@ -65,6 +66,10 @@ struct Wrote {
     asset_type: Option<Option<String>>,
     description: Option<String>,
     text: Option<String>,
+    /// Canvas attachment target (text node only): `Some(Some(host))` attaches, `Some(None)` detaches.
+    attached_to: Option<Option<String>>,
+    /// Canvas collapsed state (text node only).
+    collapsed: Option<bool>,
     /// Its tool block, by the tool as written; a null block takes the tool off.
     tool: Option<(String, Option<Map<String, Value>>)>,
     approved: Option<Option<u32>>,
@@ -77,7 +82,15 @@ struct Wrote {
 impl Wrote {
     /// Whether it says anything but its rev.
     fn says(&self) -> bool {
-        self.kind.is_some() || self.asset_type.is_some() || self.description.is_some() || self.text.is_some() || self.tool.is_some() || self.approved.is_some() || !self.files.is_empty()
+        self.kind.is_some()
+            || self.asset_type.is_some()
+            || self.description.is_some()
+            || self.text.is_some()
+            || self.attached_to.is_some()
+            || self.collapsed.is_some()
+            || self.tool.is_some()
+            || self.approved.is_some()
+            || !self.files.is_empty()
     }
 }
 
@@ -87,7 +100,20 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
         told.error(name, "a node is a mapping of its fields: kind, its tool's id, approved…");
         return None;
     };
-    let mut wrote = Wrote { name: name.to_owned(), rev: None, kind: None, asset_type: None, description: None, text: None, tool: None, approved: None, files: vec![], takes: vec![] };
+    let mut wrote = Wrote {
+        name: name.to_owned(),
+        rev: None,
+        kind: None,
+        asset_type: None,
+        description: None,
+        text: None,
+        attached_to: None,
+        collapsed: None,
+        tool: None,
+        approved: None,
+        files: vec![],
+        takes: vec![],
+    };
     let words = |key: &str, value: &Value, told: &mut Told| match value {
         Value::String(text) => Some(text.clone()),
         Value::Null => Some(String::new()),
@@ -114,6 +140,19 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
             },
             "description" => wrote.description = words(key, value, told),
             "text" => wrote.text = words(key, value, told),
+            "attached_to" => match value {
+                Value::Null => wrote.attached_to = Some(None),
+                Value::String(target) => {
+                    let trimmed = target.trim();
+                    wrote.attached_to = Some((!trimmed.is_empty()).then(|| trimmed.to_owned()));
+                }
+                other => told.error(path, format!("attached_to is a host node's name or null, not {other}")),
+            },
+            "collapsed" => match value {
+                Value::Null => wrote.collapsed = Some(false),
+                Value::Bool(flag) => wrote.collapsed = Some(*flag),
+                other => told.error(path, format!("collapsed is true or false, not {other}")),
+            },
             "rev" => match value {
                 Value::String(rev) => wrote.rev = Some(rev.clone()),
                 Value::Null => {}
@@ -160,12 +199,25 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
     Some(wrote)
 }
 
+/// Canvas layout changes (`attached_to`, `collapsed`) for an existing node.
+#[derive(Clone, Debug, Default)]
+struct CardChange {
+    attached_to: Option<Option<String>>,
+    collapsed: Option<bool>,
+}
+
+impl CardChange {
+    fn is_empty(&self) -> bool {
+        self.attached_to.is_none() && self.collapsed.is_none()
+    }
+}
+
 /// What a node of the plan writes.
 enum Write {
     /// A box made, as a drop of its tool, or of its first file (`element`), then each other file a take of it.
     New { ask: NewAsset, element: bool, files: Vec<String>, approved: Option<u32> },
-    /// A box changed: its fields and tool as the page's controls set them, its approval, and each file a take of it.
-    Edit { ask: AssetPatch, approved: Option<Option<u32>>, files: Vec<String> },
+    /// A box changed: its fields and tool as the page's controls set them, its approval, its canvas attachment/collapse, and each file a take of it.
+    Edit { ask: AssetPatch, approved: Option<Option<u32>>, files: Vec<String>, card: Option<CardChange> },
 }
 
 /// One node of the file, worked out.
@@ -190,12 +242,19 @@ struct Planning<'a> {
     folder: &'a Folder,
     lock: &'a Lock,
     written: &'a Written,
+    canvas: &'a BTreeMap<String, CardRow>,
     document: &'a Document,
     tools: &'a HashMap<String, Result<Tool, Error>>,
     /// Each rev of the file: the heads it stands for, and the boxes then.
     bases: &'a HashMap<String, (Vec<String>, Written)>,
     /// Every name the project and the file have, by key: what a mention can name.
     names: BTreeSet<String>,
+    /// Canonical spelling for every name in the project and the file, by key.
+    canonical_names: HashMap<String, String>,
+    /// Nodes being attached in this apply batch (`node_key -> target_host_key`), preventing 2-hop chains within one batch.
+    batch_attached: HashMap<String, String>,
+    /// Name keys of nodes explicitly detached in this apply batch.
+    batch_detached: BTreeSet<String>,
     /// What a file take imports, by its source: the field its bytes are.
     fields: &'a HashMap<String, &'static str>,
     force: bool,
@@ -229,6 +288,47 @@ impl Planning<'_> {
             }
             None => None,
         }
+    }
+
+    fn resolve_attached_to(&mut self, name: &str, kind: &str, mine: &Option<Option<String>>) -> Option<Option<String>> {
+        let Some(mine) = mine else { return None };
+        let Some(raw_host) = mine else { return Some(None) };
+        let path = format!("{name}.attached_to");
+        if kind != TEXT {
+            self.told.error(path, "only a text node can attach to another node");
+            return None;
+        }
+        let self_key = name_key(name);
+        let host_key = name_key(raw_host);
+        if host_key == self_key {
+            self.told.error(path, "a text node can't attach to itself");
+            return None;
+        }
+        let Some(canonical_host) = self.canonical_names.get(&host_key).cloned() else {
+            let fix = node::near(raw_host, self.canonical_names.values().map(String::as_str))
+                .map_or_else(String::new, |near| format!(": did you mean {near}?"));
+            self.told.error(path, format!("there's no node called {raw_host} to attach to{fix}"));
+            return None;
+        };
+        let host_is_attached = self.batch_attached.contains_key(&host_key)
+            || (!self.batch_detached.contains(&host_key)
+                && self.canvas.get(&host_key).is_some_and(|row| row.card.attached_to.is_some()));
+        if host_is_attached {
+            self.told.error(path, format!("{canonical_host} is already attached to another node; attach to its host instead"));
+            return None;
+        }
+        let has_batch_child = self.batch_attached.iter().any(|(child, target)| child != &self_key && target == &self_key);
+        let has_existing_child = self.canvas.iter().any(|(child, row)| {
+            child != &self_key
+                && row.card.attached_to.as_deref().is_some_and(|target| name_key(target) == self_key)
+                && !self.batch_detached.contains(child)
+                && !self.batch_attached.get(child).is_some_and(|new_target| new_target != &self_key)
+        });
+        if has_batch_child || has_existing_child {
+            self.told.error(path, format!("{name} already has attached notes; detach them before attaching {name} to another node"));
+            return None;
+        }
+        Some(Some(canonical_host))
     }
 
     fn plan(&mut self, wrote: &Wrote) -> Option<Planned> {
@@ -267,7 +367,7 @@ impl Planning<'_> {
             ("description", wrote.description.is_some()),
             (TEXT, wrote.text.is_some()),
         ].into_iter().filter(|(_, said)| *said).map(|(key, _)| key.to_owned()).collect();
-        let (ask, element, kind) = match &wrote.tool {
+        let (mut ask, element, kind) = match &wrote.tool {
             Some((id, None)) => {
                 self.told.error(format!("{name}.{id}"), "null takes a tool off; a new node has none");
                 return None;
@@ -319,7 +419,31 @@ impl Planning<'_> {
                 }
             },
         };
+        let resolved_attach = self.resolve_attached_to(name, &kind, &wrote.attached_to).flatten();
+        if wrote.collapsed == Some(true) && kind != TEXT {
+            self.told.error(format!("{name}.collapsed"), "only a text node can be collapsed");
+        }
+        let collapsed = wrote.collapsed.unwrap_or(false) && kind == TEXT;
+        if resolved_attach.is_some() || collapsed {
+            let (x, y) = resolved_attach
+                .as_deref()
+                .and_then(|host| self.canvas.get(&name_key(host)))
+                .map_or((0.0, 0.0), |row| (row.card.x + row.card.w.unwrap_or(240.0) + 16.0, row.card.y));
+            ask.at = Some(Card {
+                x,
+                y,
+                w: Some(240.0),
+                attached_to: resolved_attach.clone(),
+                collapsed,
+            });
+        }
         changed.extend((1..=wrote.files.len()).map(|number| format!("take {number}")));
+        if resolved_attach.is_some() {
+            changed.push("attached_to".to_owned());
+        }
+        if collapsed {
+            changed.push("collapsed".to_owned());
+        }
         // As kubectl diff shows an object made: its name and kind, then each field it sets on a line of its own.
         self.changes.push(Changed { path: name.clone(), before: Value::Null, after: json!({"kind": kind}) });
         if !ask.tool.is_empty() {
@@ -327,6 +451,12 @@ impl Planning<'_> {
         }
         for (field, value) in ask.fields.iter().filter(|(field, _)| *field != NODE_KIND) {
             self.changes.push(Changed { path: format!("{name}.{field}"), before: Value::Null, after: value.clone() });
+        }
+        if let Some(host) = &resolved_attach {
+            self.changes.push(Changed { path: format!("{name}.attached_to"), before: Value::Null, after: json!(host) });
+        }
+        if collapsed {
+            self.changes.push(Changed { path: format!("{name}.collapsed"), before: Value::Null, after: json!(true) });
         }
         for number in 1..=wrote.files.len() {
             self.changes.push(Changed { path: format!("{name}.takes.{}", number - 1), before: Value::Null, after: json!(format!("take {number}, from its file")) });
@@ -454,8 +584,29 @@ impl Planning<'_> {
                 self.told.notes.push(Said::new(path("takes"), "a take's own fields are read-only, and leaving one out deletes nothing: left as they are"));
             }
         }
-        let write = (!ask.fields.is_empty() || ask.tool.is_some() || approved.is_some() || !wrote.files.is_empty())
-            .then(|| Write::Edit { ask, approved, files: wrote.files.clone() });
+        let mut card_change = CardChange::default();
+        let current_card = self.canvas.get(&name_key(&name)).map(|row| &row.card);
+        let now_attached = current_card.and_then(|card| card.attached_to.clone());
+        let now_collapsed = current_card.is_some_and(|card| card.collapsed);
+        if let Some(next_attached) = self.resolve_attached_to(&name, &now.kind, &wrote.attached_to)
+            && next_attached != now_attached
+        {
+            card_change.attached_to = Some(next_attached.clone());
+            self.change(&path("attached_to"), json!(now_attached), json!(next_attached));
+            changed.push("attached_to".to_owned());
+        }
+        if let Some(next_collapsed) = wrote.collapsed {
+            if next_collapsed && now.kind != TEXT {
+                self.told.error(path("collapsed"), "only a text node can be collapsed");
+            } else if next_collapsed != now_collapsed {
+                card_change.collapsed = Some(next_collapsed);
+                self.change(&path("collapsed"), json!(now_collapsed), json!(next_collapsed));
+                changed.push("collapsed".to_owned());
+            }
+        }
+        let card = (!card_change.is_empty()).then_some(card_change);
+        let write = (!ask.fields.is_empty() || ask.tool.is_some() || approved.is_some() || card.is_some() || !wrote.files.is_empty())
+            .then(|| Write::Edit { ask, approved, files: wrote.files.clone(), card });
         let did = if write.is_some() { "configured" } else { "unchanged" };
         Some(Planned { name, did, changed, write, on: Some(boxed) })
     }
@@ -471,10 +622,21 @@ impl Planning<'_> {
             }
             Some(_) => false,
         };
+        let current_card = self.canvas.get(&name_key(&now.name)).map(|row| &row.card);
+        let now_attached = current_card.and_then(|card| card.attached_to.as_deref());
+        let now_collapsed = current_card.is_some_and(|card| card.collapsed);
+        let same_attached = wrote.attached_to.as_ref().is_none_or(|mine| match (mine.as_deref(), now_attached) {
+            (Some(a), Some(b)) => name_key(a) == name_key(b),
+            (None, None) => true,
+            _ => false,
+        });
+        let same_collapsed = wrote.collapsed.is_none_or(|flag| flag == now_collapsed);
         wrote.kind.as_ref().is_none_or(|kind| *kind == now.kind)
             && wrote.asset_type.as_ref().is_none_or(|asset_type| *asset_type == now.asset_type)
             && words(&wrote.description, &now.description)
             && words(&wrote.text, now.text.as_deref().unwrap_or_default())
+            && same_attached
+            && same_collapsed
             && block
             && wrote.approved.is_none_or(|approved| approved == now.approved)
             && wrote.files.is_empty()
@@ -1206,6 +1368,7 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
     let document = folder.document().map_err(Refusal)?.ok_or_else(|| Refusal(Error::new(Kind::Validation, "project_crdt", "the canonical project document is missing")))?;
     let written = folder.written().map_err(Refusal)?;
     let lock = folder.lock().map_err(Refusal)?;
+    let canvas_rows = folder.canvas().map_err(Refusal)?;
     let mut told = Told::default();
     let wrote: Vec<Wrote> = asked.nodes.iter().filter_map(|(name, value)| wrote(name, value, &mut told)).collect();
     let bases = bases(&document, &wrote, &mut told);
@@ -1245,14 +1408,30 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
         }
     }
     let names = written.boxes.iter().map(|held| name_key(&held.name)).chain(asked.nodes.keys().map(|name| name_key(name))).collect();
+    let mut canonical_names: HashMap<String, String> = asked.nodes.keys().map(|name| (name_key(name), name.clone())).collect();
+    for held in &written.boxes {
+        canonical_names.insert(name_key(&held.name), held.name.clone());
+    }
+    let batch_attached: HashMap<String, String> = wrote
+        .iter()
+        .filter_map(|item| {
+            let Some(Some(target)) = &item.attached_to else { return None };
+            Some((name_key(&item.name), name_key(target)))
+        })
+        .collect();
+    let batch_detached: BTreeSet<String> = wrote.iter().filter(|item| matches!(item.attached_to, Some(None))).map(|item| name_key(&item.name)).collect();
     let mut planning = Planning {
         folder,
         lock: &lock,
         written: &written,
+        canvas: &canvas_rows,
         document: &document,
         tools: &tools,
         bases: &bases,
         names,
+        canonical_names,
+        batch_attached,
+        batch_detached,
         fields: &fields,
         force: asked.force_conflicts,
         told,
@@ -1379,9 +1558,31 @@ fn write(project: &Arc<Project>, folder: &Folder, name: &str, write: &Write, rea
             assets::made(folder, &project.id, &readied.1, &readied.0)?;
             (files.clone(), approved.map(Some))
         }
-        (Write::Edit { ask, approved, files }, Ready::Edit(ready)) => {
+        (Write::Edit { ask, approved, files, card }, Ready::Edit(ready)) => {
             if let Some(ready) = ready {
                 assets::patched(folder, name, ask, ready)?;
+            }
+            if let Some(card_change) = card {
+                let mut next_card = canvas::row(folder, name)?.unwrap_or(Card {
+                    x: 0.0,
+                    y: 0.0,
+                    w: Some(240.0),
+                    attached_to: None,
+                    collapsed: false,
+                });
+                if let Some(attached_to) = &card_change.attached_to {
+                    if let Some(host) = attached_to
+                        && let Some(host_card) = canvas::row(folder, host)?
+                    {
+                        next_card.x = host_card.x + host_card.w.unwrap_or(240.0) + 16.0;
+                        next_card.y = host_card.y;
+                    }
+                    next_card.attached_to = attached_to.clone();
+                }
+                if let Some(collapsed) = card_change.collapsed {
+                    next_card.collapsed = collapsed;
+                }
+                canvas::set(folder, &project.id, BTreeMap::from([(name.to_owned(), Some(next_card))]))?;
             }
             (files.clone(), *approved)
         }
@@ -1421,8 +1622,17 @@ fn held_field(folder: &Folder, source: &str) -> Result<&'static str, Error> {
 
 /// `cozy render` of each node whose own inputs this changed and that renders: what was edited, and nothing that reads it (cl-1192).
 fn next(folder: &Folder, planned: &[Planned]) -> Result<Vec<String>, Error> {
-    let changed: BTreeSet<String> = planned.iter().filter(|planned| planned.changed.iter().any(|said| !said.starts_with("approved") && said != "unapproved" && !said.starts_with("take ")))
-        .map(|planned| name_key(&planned.name)).collect();
+    let changed: BTreeSet<String> = planned
+        .iter()
+        .filter(|planned| {
+            planned.changed.iter().any(|said| {
+                !said.starts_with("approved")
+                    && !matches!(said.as_str(), "unapproved" | "attached_to" | "collapsed")
+                    && !said.starts_with("take ")
+            })
+        })
+        .map(|planned| name_key(&planned.name))
+        .collect();
     if changed.is_empty() {
         return Ok(vec![]);
     }
@@ -1472,7 +1682,9 @@ mod tests {
         let tools = HashMap::new();
         let bases = HashMap::new();
         let fields = HashMap::new();
+        let canvas_rows = BTreeMap::new();
         let names: BTreeSet<String> = ["studio", "hero", "clip", "notes"].into_iter().map(str::to_owned).collect();
+        let canonical_names: HashMap<String, String> = ["studio", "hero", "clip", "notes"].into_iter().map(|n| (n.to_owned(), n.to_owned())).collect();
         let tool = test_tool();
 
         let run = |block: Map<String, Value>| {
@@ -1480,10 +1692,14 @@ mod tests {
                 folder: &folder,
                 lock: &lock,
                 written: &written,
+                canvas: &canvas_rows,
                 document: &document,
                 tools: &tools,
                 bases: &bases,
                 names: names.clone(),
+                canonical_names: canonical_names.clone(),
+                batch_attached: HashMap::new(),
+                batch_detached: BTreeSet::new(),
                 fields: &fields,
                 force: false,
                 told: Told::default(),
@@ -1659,7 +1875,9 @@ mod tests {
         let tools = HashMap::new();
         let bases = HashMap::new();
         let fields = HashMap::new();
+        let canvas_rows = BTreeMap::new();
         let names: BTreeSet<String> = ["portrait".to_owned()].into_iter().collect();
+        let canonical_names: HashMap<String, String> = [("portrait".to_owned(), "portrait".to_owned())].into_iter().collect();
         let tool: Tool = serde_json::from_value(json!({
             "id": "qwen-image-2/generate",
             "package": "qwen-image-2",
@@ -1679,10 +1897,14 @@ mod tests {
                 folder: &folder,
                 lock: &lock,
                 written: &written,
+                canvas: &canvas_rows,
                 document: &document,
                 tools: &tools,
                 bases: &bases,
                 names: names.clone(),
+                canonical_names: canonical_names.clone(),
+                batch_attached: HashMap::new(),
+                batch_detached: BTreeSet::new(),
                 fields: &fields,
                 force: false,
                 told: Told::default(),
@@ -1721,5 +1943,150 @@ mod tests {
         let checked = cleared.expect("clearing held retired option with null should succeed");
         assert_eq!(checked.get("keep_unchanged"), Some(&Value::Null));
         assert!(told.errors.is_empty());
+    }
+
+    #[test]
+    fn apply_validates_attach_and_collapse_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::at(dir.path());
+        let lock = Lock::default();
+        let document = Document::new(dir.path());
+        let written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed { id: "a".into(), name: "studio".into(), fields: vec![("node_kind".into(), json!("image"))], at: None },
+                Boxed { id: "b".into(), name: "note_attached".into(), fields: vec![("text".into(), json!("existing note"))], at: None },
+                Boxed { id: "c".into(), name: "note_host".into(), fields: vec![("text".into(), json!("host note"))], at: None },
+                Boxed { id: "d".into(), name: "note_child".into(), fields: vec![("text".into(), json!("child note"))], at: None },
+            ],
+        };
+        let mut canvas_rows = BTreeMap::new();
+        canvas_rows.insert(
+            name_key("studio"),
+            CardRow {
+                name: "studio".into(),
+                card: Card { x: 100.0, y: 50.0, w: Some(300.0), attached_to: None, collapsed: false },
+                seq: 1,
+                by: "page".into(),
+            },
+        );
+        canvas_rows.insert(
+            name_key("note_attached"),
+            CardRow {
+                name: "note_attached".into(),
+                card: Card { x: 416.0, y: 50.0, w: Some(240.0), attached_to: Some("studio".into()), collapsed: false },
+                seq: 1,
+                by: "page".into(),
+            },
+        );
+        canvas_rows.insert(
+            name_key("note_host"),
+            CardRow {
+                name: "note_host".into(),
+                card: Card { x: 100.0, y: 400.0, w: Some(240.0), attached_to: None, collapsed: false },
+                seq: 1,
+                by: "page".into(),
+            },
+        );
+        canvas_rows.insert(
+            name_key("note_child"),
+            CardRow {
+                name: "note_child".into(),
+                card: Card { x: 356.0, y: 400.0, w: Some(240.0), attached_to: Some("note_host".into()), collapsed: false },
+                seq: 1,
+                by: "page".into(),
+            },
+        );
+        let tools = HashMap::new();
+        let bases = HashMap::new();
+        let fields = HashMap::new();
+
+        let plan_batch = |entries: &[(&str, Value)]| {
+            let mut told = Told::default();
+            let parsed: Vec<Wrote> = entries.iter().filter_map(|(name, value)| wrote(name, value, &mut told)).collect();
+            let mut names: BTreeSet<String> = written.boxes.iter().map(|b| name_key(&b.name)).collect();
+            let mut canonical_names: HashMap<String, String> = written.boxes.iter().map(|b| (name_key(&b.name), b.name.clone())).collect();
+            for (name, _) in entries {
+                names.insert(name_key(name));
+                canonical_names.entry(name_key(name)).or_insert_with(|| (*name).to_owned());
+            }
+            let batch_attached: HashMap<String, String> = parsed
+                .iter()
+                .filter_map(|item| {
+                    let Some(Some(target)) = &item.attached_to else { return None };
+                    Some((name_key(&item.name), name_key(target)))
+                })
+                .collect();
+            let batch_detached: BTreeSet<String> = parsed.iter().filter(|item| matches!(item.attached_to, Some(None))).map(|item| name_key(&item.name)).collect();
+            let mut planning = Planning {
+                folder: &folder,
+                lock: &lock,
+                written: &written,
+                canvas: &canvas_rows,
+                document: &document,
+                tools: &tools,
+                bases: &bases,
+                names,
+                canonical_names,
+                batch_attached,
+                batch_detached,
+                fields: &fields,
+                force: false,
+                told,
+                changes: vec![],
+                conflicts: vec![],
+                kept: vec![],
+                reads: values::reads_of(""),
+                node_name: String::new(),
+                edit_target: None,
+                tool_slots: vec![],
+                slot_targets: HashMap::new(),
+                explicit_slots: HashMap::new(),
+            };
+            let planned: Vec<Planned> = parsed.iter().filter_map(|item| planning.plan(item)).collect();
+            (planned, planning.told)
+        };
+        let plan_one = |name: &str, value: Value| {
+            let (mut planned, told) = plan_batch(&[(name, value)]);
+            (planned.pop(), told)
+        };
+
+        // 1. Valid new text note attached to host + collapsed places beside host's right edge
+        let (planned, told) = plan_one("shot_note", json!({ "kind": "text", "text": "Rim light", "attached_to": "STUDIO", "collapsed": true }));
+        assert!(told.errors.is_empty(), "unexpected errors: {:?}", told.errors);
+        let Some(Write::New { ask, .. }) = planned.and_then(|p| p.write) else { panic!("expected Write::New") };
+        let at = ask.at.expect("initial card");
+        assert_eq!(at.attached_to.as_deref(), Some("studio"));
+        assert!(at.collapsed);
+        assert_eq!(at.x, 416.0);
+        assert_eq!(at.y, 50.0);
+
+        // 2. Non-text node cannot attach or collapse
+        let (_, told) = plan_one("img_bad", json!({ "kind": "image", "attached_to": "studio", "collapsed": true }));
+        assert!(told.errors.iter().any(|e| e.path == "img_bad.attached_to" && e.message.contains("only a text node")));
+        assert!(told.errors.iter().any(|e| e.path == "img_bad.collapsed" && e.message.contains("only a text node")));
+
+        // 3. Self-attach is refused
+        let (_, told) = plan_one("self_note", json!({ "kind": "text", "text": "hi", "attached_to": "self_note" }));
+        assert!(told.errors.iter().any(|e| e.path == "self_note.attached_to" && e.message.contains("can't attach to itself")));
+
+        // 4. Unknown host gives typo suggestion
+        let (_, told) = plan_one("typo_note", json!({ "kind": "text", "text": "hi", "attached_to": "studo" }));
+        assert!(told.errors.iter().any(|e| e.path == "typo_note.attached_to" && e.message.contains("did you mean studio?")));
+
+        // 5. Attaching to an already-attached note is refused
+        let (_, told) = plan_one("chain_note", json!({ "kind": "text", "text": "hi", "attached_to": "note_attached" }));
+        assert!(told.errors.iter().any(|e| e.path == "chain_note.attached_to" && e.message.contains("already attached")));
+
+        // 6. Attaching a note that already hosts attached children is refused (prevents 2-hop chains from the parent side)
+        let (_, told) = plan_one("note_host", json!({ "attached_to": "studio" }));
+        assert!(told.errors.iter().any(|e| e.path == "note_host.attached_to" && e.message.contains("already has attached notes")));
+
+        // 7. Detaching the child in the same batch allows attaching the former parent note cleanly
+        let (_, told) = plan_batch(&[
+            ("note_child", json!({ "attached_to": null })),
+            ("note_host", json!({ "attached_to": "studio" })),
+        ]);
+        assert!(told.errors.is_empty(), "unexpected errors when detaching child in same batch: {:?}", told.errors);
     }
 }

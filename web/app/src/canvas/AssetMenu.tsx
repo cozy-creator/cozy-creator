@@ -45,6 +45,32 @@ function BoxMenu({ name, x, y, number }: { name: string; x: number; y: number; n
   return (
     <Menu x={x} y={y} label={`${name}'s menu`} close={close}>
       {download}
+      {asset && asset.kind === "text" && (
+        <>
+          {view?.attachedTo && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                store.detachNote(name)
+                close()
+              }}
+            >
+              Detach from {view.attachedTo}
+            </button>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              store.toggleCollapsed(name)
+              close()
+            }}
+          >
+            {view?.collapsed ? "Expand" : "Collapse"}
+          </button>
+        </>
+      )}
       {asset && (
         <button
           type="button"

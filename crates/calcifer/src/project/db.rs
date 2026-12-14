@@ -50,7 +50,7 @@ const SCHEMA: &str = "
         value TEXT NOT NULL,
         PRIMARY KEY (box, field)
     ) STRICT, WITHOUT ROWID;
-    CREATE TABLE canvas (key TEXT PRIMARY KEY, name TEXT NOT NULL, x REAL NOT NULL, y REAL NOT NULL, w REAL, seq INTEGER NOT NULL, by TEXT NOT NULL) STRICT;
+    CREATE TABLE canvas (key TEXT PRIMARY KEY, name TEXT NOT NULL, x REAL NOT NULL, y REAL NOT NULL, w REAL, seq INTEGER NOT NULL, by TEXT NOT NULL, attached_to TEXT, collapsed INTEGER NOT NULL DEFAULT 0) STRICT;
     CREATE TABLE lock_assets (key TEXT PRIMARY KEY, record TEXT NOT NULL) STRICT;
     CREATE TABLE versions (
         key TEXT NOT NULL,
@@ -265,9 +265,9 @@ pub(crate) fn open(path: &Path) -> Result<Connection, Error> {
     require_readable(&checked, path)?;
     drop(checked);
     migrate(path)?;
-    let conn = connect(path, false)?;
+    let mut conn = connect(path, false)?;
     require_current(&conn, path)?;
-    configure(&conn, path)?;
+    configure(&mut conn, path)?;
     Ok(conn)
 }
 
@@ -282,6 +282,32 @@ fn require_readable(conn: &Connection, path: &Path) -> Result<(), Error> {
 
 fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)", [name], |row| row.get(0))
+}
+
+fn has_canvas_column(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('canvas') WHERE name = ?1)", [name], |row| row.get(0))
+}
+
+fn has_canvas_attach_columns(conn: &Connection) -> rusqlite::Result<bool> {
+    Ok(has_canvas_column(conn, "attached_to")? && has_canvas_column(conn, "collapsed")?)
+}
+
+fn ensure_canvas_columns(conn: &mut Connection, path: &Path) -> Result<(), Error> {
+    let e = |error| sql(path, error);
+    if !has_table(conn, "canvas").map_err(e)? || has_canvas_attach_columns(conn).map_err(e)? {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(e)?;
+    // Another connection may have added either column while this waited.
+    if has_table(&tx, "canvas").map_err(e)? {
+        if !has_canvas_column(&tx, "attached_to").map_err(e)? {
+            tx.execute_batch("ALTER TABLE canvas ADD COLUMN attached_to TEXT;").map_err(e)?;
+        }
+        if !has_canvas_column(&tx, "collapsed").map_err(e)? {
+            tx.execute_batch("ALTER TABLE canvas ADD COLUMN collapsed INTEGER NOT NULL DEFAULT 0;").map_err(e)?;
+        }
+    }
+    tx.commit().map_err(e)
 }
 
 /// Schema 2 kept a project's files, versions and runs in its Automerge document as well as in rows. Schema 3 keeps them in rows
@@ -494,13 +520,14 @@ fn require_current(conn: &Connection, path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-fn configure(conn: &Connection, path: &Path) -> Result<(), Error> {
+fn configure(conn: &mut Connection, path: &Path) -> Result<(), Error> {
     let e = |error| sql(path, error);
     conn.pragma_update(None, "journal_mode", "WAL").map_err(e)?;
     conn.pragma_update(None, "synchronous", "FULL").map_err(e)?;
     conn.execute_batch(super::journal::UNSEEN_SCHEMA).map_err(e)?;
     conn.execute_batch(super::journal::PLACEMENTS).map_err(e)?;
     conn.execute_batch(super::journal::RETRIES).map_err(e)?;
+    ensure_canvas_columns(conn, path)?;
     conn.pragma_update(None, "foreign_keys", "ON").map_err(e)?;
     conn.pragma_update(None, "temp_store", "MEMORY").map_err(e)?;
     crate::store::register_owner(conn,path.parent().map(Path::to_owned)).map_err(e)?;
@@ -659,6 +686,7 @@ struct Digest([u8; 32]);
 
 impl Digest {
     fn flip(&mut self, table: &str, row: &[Sql]) {
+        let row = digest_slice(table, row);
         let mut hash = Sha256::new();
         hash.update(table.as_bytes());
         for value in row {
@@ -689,6 +717,15 @@ impl Digest {
 
     fn hex(&self) -> String {
         hex::encode(self.0)
+    }
+}
+
+/// Canvas rows with default attachment/collapse hash identically to 7-column legacy rows so existing schema-7 digests stay valid.
+fn digest_slice<'a>(table: &str, row: &'a [Sql]) -> &'a [Sql] {
+    if table == CANVAS && row.len() == 9 && matches!((&row[7], &row[8]), (Sql::Null, Sql::Integer(0))) {
+        &row[..7]
+    } else {
+        row
     }
 }
 
@@ -772,11 +809,20 @@ fn all_rows(tx: &Transaction, at: &Path, stored: &Stored) -> Result<Digest, Erro
     Ok(digest)
 }
 
-const CANVAS_IN: &str = "INSERT INTO canvas (key, name, x, y, w, seq, by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+const CANVAS_IN: &str = "INSERT INTO canvas (key, name, x, y, w, seq, by, attached_to, collapsed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
 
-fn canvas_row(key: &str, row: &CardRow) -> [Sql; 7] {
-    [Sql::Text(key.to_owned()), Sql::Text(row.name.clone()), Sql::Real(row.card.x), Sql::Real(row.card.y), row.card.w.map_or(Sql::Null, Sql::Real),
-        Sql::Integer(row.seq as i64), Sql::Text(row.by.clone())]
+fn canvas_row(key: &str, row: &CardRow) -> [Sql; 9] {
+    [
+        Sql::Text(key.to_owned()),
+        Sql::Text(row.name.clone()),
+        Sql::Real(row.card.x),
+        Sql::Real(row.card.y),
+        row.card.w.map_or(Sql::Null, Sql::Real),
+        Sql::Integer(row.seq as i64),
+        Sql::Text(row.by.clone()),
+        row.card.attached_to.clone().map_or(Sql::Null, Sql::Text),
+        Sql::Integer(i64::from(row.card.collapsed)),
+    ]
 }
 
 /// The alternatives' row, written over what it was, which `counted` says `digest` holds.
@@ -831,10 +877,20 @@ fn read_rows(conn: &Connection, at: &Path) -> Result<(Stored, Digest), Error> {
         Sql::Real(x) => Ok(*x),
         other => Err(err(at, format!("a canvas row has {other:?} where a number belongs"))),
     };
-    for row in read(CANVAS, "SELECT key, name, x, y, w, seq, by FROM canvas")? {
+    let canvas_query = if has_canvas_attach_columns(conn).map_err(e)? {
+        "SELECT key, name, x, y, w, seq, by, attached_to, collapsed FROM canvas"
+    } else {
+        "SELECT key, name, x, y, w, seq, by FROM canvas"
+    };
+    for row in read(CANVAS, canvas_query)? {
         let w = match &row[4] { Sql::Null => None, w => Some(number(w)?) };
         let seq = match row[5] { Sql::Integer(seq) => seq as u64, _ => 0 };
-        let card = api::calcifer::project::Card { x: number(&row[2])?, y: number(&row[3])?, w };
+        let attached_to = match row.get(7) {
+            None | Some(Sql::Null) => None,
+            Some(value) => Some(text(value)?),
+        };
+        let collapsed = matches!(row.get(8), Some(Sql::Integer(flag)) if *flag != 0);
+        let card = api::calcifer::project::Card { x: number(&row[2])?, y: number(&row[3])?, w, attached_to, collapsed };
         canvas.insert(text(&row[0])?, CardRow { name: text(&row[1])?, card, seq, by: text(&row[6])? });
     }
     let kept = meta(conn, CONFLICTS);
@@ -1069,7 +1125,7 @@ fn write(tx: &Transaction, before: &Stored, after: &Stored, extra: &Extra, diges
         written_rows(tx, &before.written, &after.written, digest)?;
     }
     if !Arc::ptr_eq(&before.canvas, &after.canvas) {
-        const OUT: &str = "DELETE FROM canvas WHERE key = ?1 RETURNING key, name, x, y, w, seq, by";
+        const OUT: &str = "DELETE FROM canvas WHERE key = ?1 RETURNING key, name, x, y, w, seq, by, attached_to, collapsed";
         for key in before.canvas.keys().filter(|key| !after.canvas.contains_key(*key)) {
             gone(tx, digest, CANVAS, OUT, params![key])?;
         }
@@ -1301,7 +1357,7 @@ pub(super) fn create_with_key(path:&Path,stored:&Stored,ops:&[OpRow],asked:&[(St
         } else { err(path, error) }
     })?;
     let mut conn = connect(path, false)?;
-    configure(&conn, path)?;
+    configure(&mut conn, path)?;
     initialize_current(&mut conn, path,key)?;
     let mut fresh = stored.clone();
     crdt::identify(&Stored::default(), &mut fresh);

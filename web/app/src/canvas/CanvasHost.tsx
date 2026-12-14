@@ -771,12 +771,15 @@ function Canvas({
       stage.current?.toggleAttribute("data-copying", copying)
       if (copying) {
         stage.current?.removeAttribute("data-offering")
+        store.updateDragSnap(nodes, true)
         return store.setHot(null)
       }
       const names = nodes.map((node) => node.data.name)
       const { target, why } = store.offered(clientX, clientY, names, draggedEls(nodes))
       if (!why) target?.over(names, clientX, clientY)
-      stage.current?.toggleAttribute("data-offering", Boolean(target) && !why)
+      const offering = Boolean(target) && !why
+      stage.current?.toggleAttribute("data-offering", offering)
+      store.updateDragSnap(nodes, offering)
     },
     [store],
   )
@@ -785,6 +788,7 @@ function Canvas({
     stage.current?.removeAttribute("data-offering")
     stage.current?.removeAttribute("data-copying")
     store.refusing.set(null)
+    store.snapPreview.set(null)
     store.setHot(null)
   }, [store])
   const dragCancel = useCallback((nodes: ElementNode[]) => {

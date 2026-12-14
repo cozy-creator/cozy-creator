@@ -1399,6 +1399,7 @@ pub(super) struct NodeSnapshot {
     pub heads: Arc<Vec<String>>,
     pub lock: Arc<Lock>,
     pub walk: Arc<WalkFile>,
+    pub canvas: Arc<BTreeMap<String, CardRow>>,
 }
 
 pub(crate) struct Folder {
@@ -2156,6 +2157,7 @@ impl Folder {
             NodeSnapshot {
                 written: stored.written.clone(), heads: stored.heads.clone(),
                 lock: stored.lock.clone(), walk: stored.walk.clone(),
+                canvas: stored.canvas.clone(),
             }
         };
         // Lock::asset follows the active walk's old names. An ordinary read

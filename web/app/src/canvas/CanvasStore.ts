@@ -36,6 +36,15 @@ import { dismiss, say } from "../ui/notes"
 import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
+import {
+  DETACH_NUDGE_X,
+  canAttachNode,
+  canHostNode,
+  computeAttachedLayouts,
+  findAttachTarget,
+  shouldDetachOnDrag,
+  type HostCandidate,
+} from "./attach"
 import { Field, fit, fitGroup, type Give, GLIDE_MS, pushAside } from "./clear"
 import { type Box, homesFor, readsOf, warningsOf } from "./graph"
 import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls"
@@ -165,6 +174,10 @@ export interface ElementView {
   glimpse?: { run: string; number: number; output: string; index: number; rev: number; media: string; label?: string; sha256?: string }
   /** The take that just landed, sliding in beside the last. */
   slid?: number
+  /** Host node name when this Text node is attached to its right side. */
+  attachedTo?: string
+  /** Compact collapsed strip on the canvas (Text node only). */
+  collapsed?: boolean
 }
 
 /** One thing asked of a box's row: shown over what's read until a read begun after its answer, `until`, as `pending`. */
@@ -256,7 +269,11 @@ export interface Ghost {
 const SHAPING = ["asset", "drafts", "sent", "aspect"] as const
 
 const samePlace = (a: { x: number; y: number }, b: { x: number; y: number }) => Math.abs(a.x - b.x) < 0.01 && Math.abs(a.y - b.y) < 0.01
-const sameCard = (a: Card, b: Card) => samePlace(a, b) && (a.w == null || b.w == null || Math.abs(a.w - b.w) < 0.01)
+const sameCard = (a: Card, b: Card) =>
+  samePlace(a, b) &&
+  (a.w == null || b.w == null || Math.abs(a.w - b.w) < 0.01) &&
+  (a.attached_to ?? null) === (b.attached_to ?? null) &&
+  Boolean(a.collapsed) === Boolean(b.collapsed)
 
 /** What an Undo or Redo brought back without its files, as Calcifer says it (cl-919). */
 const lostSaid = (lost: string[]) => lost.map((said) => `${said}.`).join(" ")
@@ -334,6 +351,8 @@ export class CanvasStore {
   readonly viewing = signal<string | null>(null)
   /** The one asset shown in the viewport-sized Focus surface. */
   readonly focusedName = signal<string | null>(null)
+  /** Live snap preview while dragging a Text note near an eligible host's right edge. */
+  readonly snapPreview = signal<{ note: string; host: string; slot: Box } | null>(null)
   /** Bumped whenever Calcifer's known (`served`) name for any box changes, e.g. when a rename lands. */
   readonly servedRevision = signal(0)
   readonly focusEntering = signal(false)
@@ -515,6 +534,7 @@ export class CanvasStore {
     this.focusedName.set(null)
     this.dragging.clear()
     this.dragFrom.clear()
+    this.snapPreview.set(null)
     this.setHot(null)
     this.menu.set(null)
     this.viewing.set(null)
@@ -572,6 +592,7 @@ export class CanvasStore {
     this.subscribers.clear(); this.named.clear(); this.hearing.clear()
     this.menu.set(null)
     this.viewing.set(null)
+    this.snapPreview.set(null)
     if (this.inPlace) this.patch(this.inPlace.name, { here: undefined, hereWords: undefined })
     this.inPlace = null
     this.restZoom = null
@@ -852,11 +873,46 @@ export class CanvasStore {
     return row ? { ...row } : null
   }
 
+  private withMeta(base: { x: number; y: number; w?: number | null }, meta?: Partial<Pick<Card, "attached_to" | "collapsed">> | null): Card {
+    const attached_to = meta?.attached_to?.trim() || undefined
+    const collapsed = Boolean(meta?.collapsed)
+    return {
+      x: base.x,
+      y: base.y,
+      ...(base.w != null ? { w: base.w } : {}),
+      ...(attached_to ? { attached_to } : {}),
+      ...(collapsed ? { collapsed: true } : {}),
+    }
+  }
+
+  private remapIncomingRow(row: Card): Card {
+    const target = row.attached_to?.trim()
+    if (!target) return row
+    for (const [from, to] of this.renames) {
+      if (nameKey(from) === nameKey(target) && !this.views.has(from)) {
+        return { ...row, attached_to: to }
+      }
+    }
+    return row
+  }
+
   private rememberPose(name: string, row: Card) {
     const view = this.get(name)
     const w = row.w ?? this.poses.get(name)?.w ?? (view ? widthFor(view) : CARD_WIDTH)
-    const pose = { x: row.x, y: row.y, w }
+    const attached_to = row.attached_to?.trim() || undefined
+    const collapsed = Boolean(row.collapsed && (!view?.asset || view.asset.kind === "text"))
+    const pose: Card = {
+      x: row.x,
+      y: row.y,
+      w,
+      ...(attached_to ? { attached_to } : {}),
+      ...(collapsed ? { collapsed: true } : {}),
+    }
     this.poses.set(name, pose)
+    if (view && (view.attachedTo !== attached_to || Boolean(view.collapsed) !== collapsed)) {
+      this.views.set(name, { ...view, attachedTo: attached_to, collapsed: collapsed || undefined })
+      this.notify(name)
+    }
     return pose
   }
 
@@ -875,7 +931,7 @@ export class CanvasStore {
   /** Position is the canonical anchor; bounds hold the displayed body's offset. */
   private draggedRow(node: ElementNode): Card {
     const row = this.position(node.data.name)
-    return { x: Math.round(node.position.x), y: Math.round(node.position.y), w: row?.w ?? this.poseOf(node.data.name)?.w ?? CARD_WIDTH }
+    return this.withMeta({ x: Math.round(node.position.x), y: Math.round(node.position.y), w: row?.w ?? this.poseOf(node.data.name)?.w ?? CARD_WIDTH }, row)
   }
 
   private paintPose(name: string) {
@@ -912,7 +968,7 @@ export class CanvasStore {
     if (cards === this.cardsRead) return
     this.cardsRead = cards
     const first = !this.rows
-    const rows = new Map(Object.entries(cards))
+    const rows = new Map(Object.entries(cards).map(([name, card]) => [name, this.remapIncomingRow(card)]))
     // A rename on its way: Calcifer's row under the old name is this box's, and one under the new name is another's.
     // Once a new box has reused `from` on this page, keep `from` for that new box instead of redirecting it onto `to`.
     for (const [from, to] of this.renames) {
@@ -965,18 +1021,19 @@ export class CanvasStore {
       const becomingReused = becoming.has(served) && [...this.renames].some(([from, to]) => to === served && this.views.has(from) && this.renamedAt.has(from))
       if (becoming.has(served) && !this.renames.has(served) && !becomingReused) continue
       if (row) {
+        const mapped = this.remapIncomingRow(row)
         const mask = this.masks.get(name)
         if (mask) {
-          if (sameCard(mask, row)) {
+          if (sameCard(mask, mapped)) {
             this.masks.delete(name)
-            this.rows.set(name, row)
+            this.rows.set(name, mapped)
           }
           // Our own echo (mask cleared) or an older echo superseded by a newer local move: never re-settle.
           continue
         }
-        this.rows.set(name, row)
-        this.applyRow(name, row)
-        this.unsettle(name, "placed")
+        this.rows.set(name, mapped)
+        this.applyRow(name, mapped)
+        if (!mapped.attached_to) this.unsettle(name, "placed")
       } else if (name === served && !(reused && this.views.get(served)?.pending !== undefined)) {
         this.rows.delete(name)
       }
@@ -990,10 +1047,15 @@ export class CanvasStore {
       if (sameCard(mask, row)) this.masks.delete(name)
       return
     }
+    const wasCollapsed = Boolean(this.views.get(name)?.collapsed)
+    const wasAttached = this.views.get(name)?.attachedTo
     this.rememberPose(name, row)
     const id = this.ids.get(name)
     if (id) this.paintPose(name)
-    if (row.w) this.reshape(name)
+    if (row.w || wasCollapsed !== Boolean(row.collapsed)) this.reshape(name, true)
+    if (this.attachedTo(name).length) this.syncAttached(name, { auto: true })
+    if (row.attached_to) this.syncAttached(row.attached_to, { auto: true })
+    else if (wasAttached) this.syncAttached(wasAttached, { auto: true })
   }
 
   /** Fell behind: what the stream would have told us is about to be read again, and what a run says now is asked again. */
@@ -1375,6 +1437,13 @@ export class CanvasStore {
     })
     this.viewport?.upsertNodes(nodes)
     this.followAll()
+    // Snap notes attached to newly placed hosts (including hosts whose canvas row hadn't flushed yet) and newly added attached notes.
+    const hostsToSync = new Set<string>()
+    for (const { element, row } of items) {
+      if (this.attachedTo(element.name).length) hostsToSync.add(element.name)
+      if (row.attached_to && this.views.has(this.resolveName(row.attached_to))) hostsToSync.add(this.resolveName(row.attached_to))
+    }
+    for (const host of hostsToSync) this.syncAttached(host, { auto: true })
     // What watches a name hears it's here: one placed after its read (no row yet, `findHomes`) came after `names` last moved.
     for (const { element } of items) this.notify(element.name)
     this.names.set(this.names.get() + 1)
@@ -1385,7 +1454,13 @@ export class CanvasStore {
     this.namesById.set(id, name)
     // Drawn again, a box keeps what Calcifer calls it: a rename on its way hasn't reached it.
     if (!this.served.has(id)) this.setServed(id, name)
-    const view = this.views.get(name)!
+    const existing = this.views.get(name)!
+    const attachedTo = row.attached_to?.trim() || undefined
+    const collapsed = Boolean(row.collapsed && existing.asset?.kind === "text") || undefined
+    const view = existing.attachedTo !== attachedTo || existing.collapsed !== collapsed
+      ? { ...existing, attachedTo, collapsed }
+      : existing
+    if (view !== existing) this.views.set(name, view)
     const width = row.w ?? widthFor(view)
     this.rememberPose(name, { ...row, w: width })
     const height = heightFor(view, width)
@@ -1426,6 +1501,8 @@ export class CanvasStore {
     if (before === shape) return
     this.shapes.set(key, shape)
     this.paintPose(key)
+    if (this.attachedTo(key).length) this.syncAttached(key, { auto: true })
+    if (view.attachedTo) this.syncAttached(view.attachedTo, { auto: true })
     if (quiet) return
     // Looking at another version of a picture only widens it about its middle, its height being v1's: that moves nothing. A new height does,
     // as any box's: a picture placed before it was measured (16:9 until then) pushes aside what it now lies on (cl-885).
@@ -1492,20 +1569,24 @@ export class CanvasStore {
     return tall(NARROWEST) < tall(NARROWEST * 2) ? tall : undefined
   }
 
-  /** What may be pushed aside: not what settles with it, what a hand holds, the box open where it stands, nor what's still being made. */
+  /** What may be pushed aside: not what settles with it, what a hand holds, the box open where it stands, attached notes (owned by their host), nor what's still being made. */
   private pushable(besides: Set<string>) {
     return (name: string) => {
       const view = this.views.get(name)
-      return Boolean(view && this.ids.has(name)) && !besides.has(name) && !this.dragging.has(name) && name !== this.pulling?.name && name !== this.inPlace?.name && !view!.placing && view!.pending !== NOT_YET
+      return Boolean(view && this.ids.has(name)) && !besides.has(name) && !this.dragging.has(name) && name !== this.pulling?.name && name !== this.inPlace?.name && !view!.placing && view!.pending !== NOT_YET && !view!.attachedTo
     }
   }
 
   /** Slides there, briefly. */
-  private glide(name: string, at: { x: number; y: number; w?: number | null }) {
+  private glide(name: string, at: { x: number; y: number; w?: number | null; attached_to?: string | null; collapsed?: boolean }) {
     const id = this.ids.get(name)
     if (!id) return
     const was = this.position(name)
-    const next: Card = { ...was, x: at.x, y: at.y, ...(at.w == null ? {} : { w: at.w }) }
+    const meta = {
+      attached_to: "attached_to" in at ? at.attached_to : was?.attached_to,
+      collapsed: "collapsed" in at ? at.collapsed : was?.collapsed,
+    }
+    const next: Card = this.withMeta({ x: at.x, y: at.y, w: at.w ?? was?.w }, meta)
     const nodePos = this.viewport?.getNode(id)?.position
     if (was && sameCard(was, next) && (!nodePos || samePlace(nodePos, next))) return
     this.rememberPose(name, next)
@@ -1521,12 +1602,14 @@ export class CanvasStore {
     if (!id) return
     const view = this.get(name)
     const canonical = view ? canvasBox(view, to) : to
-    const row = { x: Math.round(canonical.x), y: Math.round(canonical.y), w: Math.round(canonical.w) }
+    const before = this.position(name)
+    const row = this.withMeta({ x: Math.round(canonical.x), y: Math.round(canonical.y), w: Math.round(canonical.w) }, before)
     const resized = this.poseOf(name)?.w !== row.w
     this.glide(name, resized ? row : { x: row.x, y: row.y })
     if (resized) this.reshape(name, true)
     if (this.views.get(name)?.placing) this.rows?.set(name, row)
     else this.move(name, row, this.rows?.get(name) ?? null)
+    if (this.attachedTo(name).length) this.syncAttached(name, { auto: true })
   }
 
   /** Each slides where it's pushed, its row the page's own doing, from where it was. */
@@ -1570,7 +1653,7 @@ export class CanvasStore {
    */
   private settle() {
     const batch = [...this.unsettled]
-      .filter(([name]) => this.ids.has(name) && !this.dragging.has(name) && name !== this.pulling?.name)
+      .filter(([name]) => this.ids.has(name) && !this.dragging.has(name) && name !== this.pulling?.name && !this.views.get(name)?.attachedTo)
       .sort(([a, why], [b, other]) => (why === other ? (a < b ? -1 : 1) : why === "placed" ? -1 : 1))
       .map(([name]) => name)
     this.unsettled.clear()
@@ -1579,12 +1662,26 @@ export class CanvasStore {
     for (const name of batch) {
       const box = this.boxOf(name)
       if (!box) continue
+      const followers = this.attachedTo(name)
       field.remove(name)
       bare.remove(name)
-      const placed = this.giveWay(name, field, box, { pushes: this.pushable(new Set([name])) }, bare)
+      for (const note of followers) {
+        field.remove(note)
+        bare.remove(note)
+      }
+      const placed = this.giveWay(name, field, box, { pushes: this.pushable(new Set([name, ...followers])) }, bare)
       field.add(name, placed)
       const itself = this.boxOf(name, true)
       if (itself) bare.add(name, itself)
+      if (followers.length) {
+        this.syncAttached(name, { auto: true })
+        for (const note of followers) {
+          const noteBox = this.boxOf(note)
+          if (noteBox) field.add(note, noteBox)
+          const noteBare = this.boxOf(note, true)
+          if (noteBare) bare.add(note, noteBare)
+        }
+      }
     }
   }
 
@@ -1594,18 +1691,27 @@ export class CanvasStore {
    */
   private separate() {
     const field = this.field(undefined, true)
+    const syncedHosts = new Set<string>()
     for (const name of [...this.ids.keys()].sort()) {
+      const view = this.get(name)
+      if (view?.attachedTo) {
+        syncedHosts.add(this.resolveName(view.attachedTo))
+        continue
+      }
       const box = this.boxOf(name, true)
       if (!box) continue
-      const view = this.get(name)
       const pose = this.poseOf(name)
+      const followers = this.attachedTo(name)
       field.remove(name)
+      for (const note of followers) field.remove(note)
       // Keep saved image anchors when reopening a wider selected version whose canonical v1 box is itself clear (fb38c79ff6).
       const widerImage = Boolean(view?.asset?.kind === "image" && !view.hereWords && shownOf(view) && pose && box.w > pose.w + 0.5)
       const probe = widerImage && pose ? pose : box
       if ([...field.under(probe).keys()].some((other) => other < name)) field.add(name, this.giveWay(name, field, box, {}))
       else field.add(name, box)
+      if (followers.length) syncedHosts.add(name)
     }
+    for (const host of syncedHosts) this.syncAttached(host, { auto: true })
   }
 
   /** What's selected now. */
@@ -2681,6 +2787,42 @@ export class CanvasStore {
       this.rows!.delete(from)
       this.rows!.set(to, row)
     }
+    // Retarget any text notes attached to `from` so renames never leave stale host names or let a reused `from` steal them (#4473).
+    const fromKey = nameKey(from)
+    const retarget = (card: Card): Card => (card.attached_to && nameKey(card.attached_to) === fromKey ? { ...card, attached_to: to } : card)
+    const retargeted = new Set<string>()
+    if (this.rows) {
+      for (const [noteName, noteRow] of this.rows) {
+        if (noteRow.attached_to && nameKey(noteRow.attached_to) === fromKey) {
+          this.rows.set(noteName, retarget(noteRow))
+          retargeted.add(noteName)
+        }
+      }
+    }
+    for (const [noteName, notePose] of this.poses) {
+      if (notePose.attached_to && nameKey(notePose.attached_to) === fromKey) {
+        this.poses.set(noteName, retarget(notePose))
+        retargeted.add(noteName)
+      }
+    }
+    for (const [noteName, noteMask] of this.masks) {
+      if (noteMask.attached_to && nameKey(noteMask.attached_to) === fromKey) {
+        this.masks.set(noteName, retarget(noteMask))
+        retargeted.add(noteName)
+      }
+    }
+    for (const [noteId, noteMoving] of this.moving) {
+      if (noteMoving.attached_to && nameKey(noteMoving.attached_to) === fromKey) {
+        this.moving.set(noteId, retarget(noteMoving))
+      }
+    }
+    for (const [noteName, noteView] of this.views) {
+      if (noteView.attachedTo && nameKey(noteView.attachedTo) === fromKey) {
+        this.views.set(noteName, { ...noteView, attachedTo: to })
+        retargeted.add(noteName)
+      }
+    }
+    for (const noteName of retargeted) this.notify(noteName)
     if (this.inPlace?.name === from) {
       this.inPlace.name = to
       this.hereRenamed(to)
@@ -3298,8 +3440,32 @@ export class CanvasStore {
     const going = names.map((name) => this.resolveName(name)).filter((name) => (this.views.get(name)?.asset || this.views.get(name)?.landed) && !this.views.get(name)?.placing)
     if (!going.length) return
     const readers = this.readers(going)
+    const goingKeys = new Set(going.map(nameKey))
+    const detachedByHost = new Map<string, { note: string; prev: Card }[]>()
+    const detachedNotes: string[] = []
+    for (const host of going) {
+      const notes = this.attachedTo(host).filter((note) => !goingKeys.has(nameKey(note)))
+      if (!notes.length) continue
+      const saved: { note: string; prev: Card }[] = []
+      for (const note of notes) {
+        const prev = this.position(note) ?? this.rows?.get(note)
+        if (!prev) continue
+        saved.push({ note, prev })
+        detachedNotes.push(note)
+      }
+      if (saved.length) detachedByHost.set(host, saved)
+    }
     const what = going.length === 1 ? going[0] : `${going.length} boxes`
-    const edit = merged?.edit ?? this.step(`Deleted ${what}`, going)
+    const edit = merged?.edit ?? this.step(`Deleted ${what}`, [...going, ...detachedNotes])
+    // Detach any notes attached to deleted hosts cleanly in place (never deleting the note).
+    for (const saved of detachedByHost.values()) {
+      for (const { note, prev } of saved) {
+        const detached = this.withMeta(prev, { attached_to: null, collapsed: prev.collapsed })
+        this.masks.set(note, detached)
+        this.rows?.set(note, detached)
+        this.rememberPose(note, detached)
+      }
+    }
     let note = 0
     for (const name of going) {
       const id = this.ids.get(name)!
@@ -3323,6 +3489,12 @@ export class CanvasStore {
           this.deletingFrom.delete(name)
           this.heldBack.delete(name)
           if (!this.views.has(name)) this.bringBack(box)
+          for (const { note: attachedName, prev } of detachedByHost.get(name) ?? []) {
+            if (!this.views.has(attachedName)) continue
+            this.masks.delete(attachedName)
+            this.rows?.set(attachedName, prev)
+            this.rememberPose(attachedName, prev)
+          }
           this.readAgain([name], true)
           this.history.forget(edit)
           dismiss(note)
@@ -3546,6 +3718,7 @@ export class CanvasStore {
         this.masks.set(snap.name, snap.row)
         this.rows?.set(snap.name, snap.row)
         this.glide(snap.name, snap.row)
+        this.reshape(snap.name, true)
         moved.push(snap.name)
       }
     }
@@ -3717,10 +3890,226 @@ export class CanvasStore {
     this.patch(name, { preview: undefined })
   }
 
+  // Attachments
+
+  /** All text node names currently attached to `hostName`, ordered top-to-bottom. */
+  attachedTo(hostName: string): string[] {
+    const hostKey = nameKey(this.resolveName(hostName))
+    const found: { name: string; y: number }[] = []
+    for (const [name, view] of this.views) {
+      if (!view.attachedTo || nameKey(view.attachedTo) !== hostKey) continue
+      const y = this.poses.get(name)?.y ?? this.rows?.get(name)?.y ?? 0
+      found.push({ name, y })
+    }
+    found.sort((a, b) => a.y - b.y || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    return found.map((entry) => entry.name)
+  }
+
+  /** Board nodes attached to any node in `picked` that are not themselves already in `picked`. */
+  attachedNodesOf(picked: readonly ElementNode[]): ElementNode[] {
+    if (!this.viewport) return []
+    const pickedKeys = new Set(picked.map((node) => nameKey(node.data.name)))
+    const followers: ElementNode[] = []
+    const seen = new Set<string>()
+    for (const node of picked) {
+      for (const noteName of this.attachedTo(node.data.name)) {
+        const key = nameKey(noteName)
+        if (pickedKeys.has(key) || seen.has(key)) continue
+        seen.add(key)
+        const id = this.ids.get(noteName)
+        const follower = id ? this.viewport.getNode(id) : undefined
+        if (follower) followers.push(follower)
+      }
+    }
+    return followers
+  }
+
+  /** Resolved host name for `noteName` if attached to an existing live node on the canvas. */
+  attachedHostOf(noteName: string): string | null {
+    const view = this.get(noteName)
+    if (!view?.attachedTo) return null
+    const host = this.resolveName(view.attachedTo)
+    return this.views.has(host) ? host : null
+  }
+
+  private hostCandidates(noteName: string, exclude = new Set<string>()): HostCandidate[] {
+    const candidates: HostCandidate[] = []
+    for (const hostName of this.ids.keys()) {
+      if (exclude.has(hostName)) continue
+      const hostView = this.views.get(hostName)
+      if (!canHostNode(hostName, noteName, { placing: Boolean(hostView?.placing), attachedTo: hostView?.attachedTo })) continue
+      const hostBox = this.boxOf(hostName, true)
+      if (!hostBox) continue
+      const existing = this.attachedTo(hostName)
+        .filter((other) => nameKey(other) !== nameKey(noteName))
+        .flatMap((other) => {
+          const otherView = this.views.get(other)
+          const pose = this.poseOf(other)
+          return otherView && pose ? [{ name: other, w: pose.w, h: pose.h, y: pose.y }] : []
+        })
+      const slots = computeAttachedLayouts(hostBox, existing)
+      let stackBottom = hostBox.y + hostBox.h
+      let nextY = hostBox.y
+      for (const slot of slots.values()) {
+        stackBottom = Math.max(stackBottom, slot.y + slot.h)
+        nextY = Math.max(nextY, slot.y + slot.h + 12)
+      }
+      candidates.push({ name: hostName, box: hostBox, stackBottom, nextY })
+    }
+    return candidates
+  }
+
+  private latchedSlotOf(noteName: string, hostName: string) {
+    const hostBox = this.boxOf(hostName, true)
+    if (!hostBox) return undefined
+    const inputs = this.attachedTo(hostName).flatMap((other) => {
+      const otherView = this.views.get(other)
+      const pose = this.poseOf(other)
+      const saved = this.rows?.get(other) ?? this.poses.get(other)
+      return otherView && pose ? [{ name: other, w: pose.w, h: heightFor(otherView, pose.w), y: saved?.y ?? pose.y }] : []
+    })
+    return computeAttachedLayouts(hostBox, inputs).get(noteName)
+  }
+
+  /** Live snap preview while dragging a single attachable Text node near a host's right edge. */
+  updateDragSnap(nodes: readonly ElementNode[], copying: boolean) {
+    if (copying || nodes.length !== 1) {
+      if (this.snapPreview.get()) this.snapPreview.set(null)
+      return
+    }
+    const node = nodes[0]
+    const name = this.resolveName(node.data.name)
+    const view = this.views.get(name)
+    if (!view || !canAttachNode({ kind: view.asset?.kind, placing: Boolean(view.placing), hasChildren: this.attachedTo(name).length > 0 })) {
+      if (this.snapPreview.get()) this.snapPreview.set(null)
+      return
+    }
+    const width = node.data.width || this.poseOf(name)?.w || CARD_WIDTH
+    const noteBox: Box = { x: node.position.x, y: node.position.y, w: width, h: heightFor(view, width) }
+    const currentHost = this.attachedHostOf(name)
+    if (currentHost) {
+      const latched = this.latchedSlotOf(name, currentHost)
+      if (latched && !shouldDetachOnDrag(node.position, latched)) {
+        if (this.snapPreview.get()) this.snapPreview.set(null)
+        return
+      }
+    }
+    const target = findAttachTarget(name, noteBox, this.hostCandidates(name, new Set([name])))
+    const prev = this.snapPreview.get()
+    if (!target) {
+      if (prev) this.snapPreview.set(null)
+      return
+    }
+    if (!prev || prev.host !== target.host || prev.note !== name || !samePlace(prev.slot, target.slot)) {
+      this.snapPreview.set({ note: name, host: target.host, slot: target.slot })
+    }
+  }
+
+  /** Keeps all text notes attached to `hostName` cleanly stacked beside its right edge without overlap. */
+  private syncAttached(hostName: string, options: { liveOnly?: boolean; auto?: boolean; edit?: string | null } = {}) {
+    const host = this.resolveName(hostName)
+    const hostBox = this.boxOf(host, true)
+    const attached = this.attachedTo(host)
+    if (!hostBox || !attached.length) return
+    const inputs = attached.flatMap((noteName) => {
+      const noteView = this.views.get(noteName)
+      const pose = this.poseOf(noteName)
+      return noteView && pose ? [{ name: noteName, w: pose.w, h: heightFor(noteView, pose.w), y: pose.y }] : []
+    })
+    const slots = computeAttachedLayouts(hostBox, inputs)
+    for (const [noteName, slot] of slots) {
+      if (this.dragging.has(noteName)) continue
+      const before = this.position(noteName)
+      const committed = this.rows?.get(noteName)
+      const nextRow = this.withMeta({ x: slot.x, y: slot.y, w: slot.w }, { attached_to: host, collapsed: before?.collapsed })
+      if (options.liveOnly) {
+        this.rememberPose(noteName, nextRow)
+        this.paintPose(noteName)
+        continue
+      }
+      if (before && sameCard(before, nextRow) && committed && sameCard(committed, nextRow)) continue
+      if (!before || !sameCard(before, nextRow)) this.glide(noteName, nextRow)
+      if (!this.views.get(noteName)?.placing) {
+        if (options.auto) this.move(noteName, nextRow, committed ?? null, null)
+        else this.move(noteName, nextRow, undefined, options.edit ?? this.gesture)
+      }
+    }
+  }
+
+  /** Attaches a Text node to `hostName`'s right edge as one undoable canvas edit. */
+  attachNote(noteName: string, hostName: string, edit?: string) {
+    const note = this.resolveName(noteName)
+    const host = this.resolveName(hostName)
+    const noteView = this.views.get(note)
+    const hostView = this.views.get(host)
+    if (!noteView || !hostView) return
+    if (!canAttachNode({ kind: noteView.asset?.kind, placing: Boolean(noteView.placing), hasChildren: this.attachedTo(note).length > 0 })) return
+    if (!canHostNode(host, note, { placing: Boolean(hostView.placing), attachedTo: hostView.attachedTo })) return
+    const oldHost = this.attachedHostOf(note)
+    const affected = [...new Set([note, ...this.attachedTo(host), ...(oldHost ? this.attachedTo(oldHost) : [])])]
+    const stepEdit = edit ?? this.step(`Attached ${note} to ${host}`, affected)
+    const hostBox = this.boxOf(host, true)
+    const before = this.position(note) ?? { x: 0, y: 0, w: widthFor(noteView) }
+    const w = before.w ?? widthFor(noteView)
+    const h = heightFor(noteView, w)
+    const existing = this.attachedTo(host)
+      .filter((other) => other !== note)
+      .flatMap((other) => {
+        const v = this.views.get(other), p = this.poseOf(other)
+        return v && p ? [{ name: other, w: p.w, h: heightFor(v, p.w), y: p.y }] : []
+      })
+    const appendedY = existing.reduce((max, item) => Math.max(max, item.y + item.h + 12), hostBox ? hostBox.y : before.y)
+    const slot = hostBox
+      ? computeAttachedLayouts(hostBox, [...existing, { name: note, w, h, y: appendedY }]).get(note)
+      : undefined
+    const nextRow = this.withMeta({ x: slot?.x ?? before.x, y: slot?.y ?? before.y, w }, { attached_to: host, collapsed: before.collapsed })
+    this.glide(note, nextRow)
+    this.move(note, nextRow, undefined, stepEdit)
+    if (hostBox) this.syncAttached(host, { edit: stepEdit })
+    if (oldHost && oldHost !== host) this.syncAttached(oldHost, { edit: stepEdit })
+  }
+
+  /** Detaches an attached Text node cleanly in place (with a small rightward nudge) as one undoable edit. */
+  detachNote(noteName: string) {
+    const note = this.resolveName(noteName)
+    const view = this.views.get(note)
+    if (!view?.attachedTo) return
+    const oldHost = this.attachedHostOf(note)
+    const before = this.position(note)
+    if (!before) return
+    const affected = [...new Set([note, ...(oldHost ? this.attachedTo(oldHost) : [])])]
+    const edit = this.step(`Detached ${note}`, affected)
+    const nextRow = this.withMeta({ x: Math.round(before.x + DETACH_NUDGE_X), y: Math.round(before.y), w: before.w }, { attached_to: null, collapsed: before.collapsed })
+    this.glide(note, nextRow)
+    this.move(note, nextRow, undefined, edit)
+    if (oldHost) this.syncAttached(oldHost, { edit })
+  }
+
+  /** Collapses or expands a Text node on the canvas as one undoable edit, reflowing any attached siblings. */
+  toggleCollapsed(noteName: string) {
+    const note = this.resolveName(noteName)
+    const view = this.views.get(note)
+    if (!view || view.asset?.kind !== "text" || view.placing) return
+    const before = this.position(note)
+    if (!before) return
+    const nextCollapsed = !view.collapsed
+    const host = this.attachedHostOf(note)
+    const affected = [...new Set([note, ...(host ? this.attachedTo(host) : [])])]
+    const edit = this.step(`${nextCollapsed ? "Collapsed" : "Expanded"} ${note}`, affected)
+    const nextRow = this.withMeta(before, { attached_to: before.attached_to, collapsed: nextCollapsed })
+    this.rememberPose(note, nextRow)
+    this.paintPose(note)
+    this.move(note, nextRow, undefined, edit)
+    this.reshape(note, true)
+    if (host) this.syncAttached(host, { edit })
+  }
+
   // Moving
 
   dragStarted(nodes: ElementNode[]) {
-    for (const node of nodes) {
+    this.snapPreview.set(null)
+    const all = [...nodes, ...this.attachedNodesOf(nodes)]
+    for (const node of all) {
       this.dragging.add(node.data.name)
       this.dragFrom.set(node.data.name, { ...node.position })
     }
@@ -3732,17 +4121,90 @@ export class CanvasStore {
 
   /** Let go: each lands where it was let go, a little smaller at most, and what it lies on is pushed aside, in the same step. Only with something that can't be pushed in the way does it move off. */
   dragStopped(nodes: ElementNode[]) {
+    this.snapPreview.set(null)
     const ordered = [...nodes].sort((a, b) => (a.data.name < b.data.name ? -1 : 1))
     const names = ordered.map((node) => node.data.name)
-    const held = new Set(names)
-    const field = this.field(held)
+    const followers = this.attachedNodesOf(ordered)
+    const followerNames = followers.map((node) => node.data.name)
+    const held = new Set([...names, ...followerNames])
     const moved = new Map(ordered.map((node) => [node.data.name, this.draggedRow(node)]))
-    const boxes = names.filter((name) => this.views.get(name) && !this.views.get(name)?.placing && !samePlace(moved.get(name)!, this.rows?.get(name) ?? moved.get(name)!))
-    this.gesture = boxes.length ? this.step(`Moved ${boxes.length > 3 ? `${boxes.length} boxes` : boxes.join(", ")}`, boxes) : null
-    for (const name of names) {
+    for (const name of [...names, ...followerNames]) {
       this.dragging.delete(name)
       this.dragFrom.delete(name)
     }
+
+    // Single attachable Text node drag: snap-attach near a host's right edge, or cleanly detach when pulled away.
+    if (ordered.length === 1) {
+      const name = ordered[0].data.name
+      const view = this.views.get(name)
+      if (view && !view.placing && canAttachNode({ kind: view.asset?.kind, placing: false, hasChildren: this.attachedTo(name).length > 0 })) {
+        const row = moved.get(name)!
+        const w = row.w ?? widthFor(view)
+        const noteBox: Box = { x: row.x, y: row.y, w, h: heightFor(view, w) }
+        const currentHost = this.attachedHostOf(name)
+        if (currentHost) {
+          const latched = this.latchedSlotOf(name, currentHost)
+          if (latched && !shouldDetachOnDrag(row, latched)) {
+            this.glide(name, this.withMeta({ x: latched.x, y: latched.y, w }, { attached_to: currentHost, collapsed: row.collapsed }))
+            return
+          }
+        }
+        const target = findAttachTarget(name, noteBox, this.hostCandidates(name, new Set([name])))
+        if (target) {
+          this.attachNote(name, target.host)
+          return
+        }
+        if (currentHost) {
+          const oldSiblings = this.attachedTo(currentHost)
+          const edit = this.step(`Detached ${name}`, [...new Set([name, ...oldSiblings])])
+          this.gesture = edit
+          const detached = this.withMeta({ x: row.x, y: row.y, w }, { attached_to: null, collapsed: row.collapsed })
+          const field = this.field(new Set([name]))
+          const box = this.laid(name, { x: detached.x, y: detached.y, w, h: heightFor(view, w) })
+          this.rememberPose(name, detached)
+          this.paintPose(name)
+          this.move(name, detached)
+          field.add(name, this.giveWay(name, field, box, { tall: this.tallOf(name), pushes: this.pushable(new Set([name])) }))
+          this.syncAttached(currentHost, { edit })
+          this.gesture = null
+          return
+        }
+      }
+    }
+
+    // Multi-select drag: any attached note dragged WITHOUT its host either snaps back (< DETACH_DISTANCE) or cleanly detaches.
+    const snappedBack = new Set<string>()
+    const detachedHosts = new Set<string>()
+    if (ordered.length > 1) {
+      const draggedKeys = new Set(names.map((name) => nameKey(name)))
+      for (const name of names) {
+        const view = this.views.get(name)
+        if (!view || view.placing) continue
+        const currentHost = this.attachedHostOf(name)
+        if (!currentHost || draggedKeys.has(nameKey(currentHost))) continue
+        const row = moved.get(name)!
+        const latched = this.latchedSlotOf(name, currentHost)
+        if (latched && !shouldDetachOnDrag(row, latched)) {
+          snappedBack.add(name)
+          this.glide(name, this.withMeta({ x: latched.x, y: latched.y, w: row.w }, { attached_to: currentHost, collapsed: row.collapsed }))
+        } else {
+          moved.set(name, this.withMeta({ x: row.x, y: row.y, w: row.w }, { attached_to: null, collapsed: row.collapsed }))
+          detachedHosts.add(currentHost)
+        }
+      }
+    }
+
+    const activeNames = names.filter((name) => !snappedBack.has(name))
+    const field = this.field(new Set([...activeNames, ...followerNames]))
+    const boxes = activeNames.filter((name) => {
+      const view = this.views.get(name)
+      const next = moved.get(name)!
+      const prev = this.rows?.get(name)
+      return Boolean(view && !view.placing && (!prev || !sameCard(next, prev)))
+    })
+    const detachedSiblings = [...detachedHosts].flatMap((host) => this.attachedTo(host))
+    const stepNames = boxes.length ? [...new Set([...boxes, ...followerNames, ...detachedSiblings])] : []
+    this.gesture = boxes.length ? this.step(`Moved ${boxes.length > 3 ? `${boxes.length} boxes` : boxes.join(", ")}`, stepNames) : null
     if (ordered.length === 1) {
       const name = ordered[0].data.name
       const view = this.views.get(name)
@@ -3754,31 +4216,41 @@ export class CanvasStore {
         if (view.placing) this.rows?.set(name, row)
         else this.move(name, row)
         field.add(name, this.giveWay(name, field, box, { tall: this.tallOf(name), pushes: this.pushable(held) }))
+        if (this.attachedTo(name).length) this.syncAttached(name, { edit: this.gesture })
       }
     } else if (ordered.length > 1) {
       const anchors = new Map<string, Box>()
-      for (const name of names) {
+      for (const name of activeNames) {
         const view = this.views.get(name)
         if (!view) continue
         const row = moved.get(name)!
         anchors.set(name, this.laid(name, { x: row.x, y: row.y, w: row.w ?? CARD_WIDTH, h: heightFor(view, row.w ?? CARD_WIDTH) }))
       }
-      const fitted = fitGroup(anchors, field, this.pushable(held))
-      this.push(field, fitted.pushed)
-      for (const [name, box] of fitted.anchors) {
-        const view = this.views.get(name)
-        if (!view) continue
-        const orig = anchors.get(name)!
-        const row = moved.get(name)!
-        if (box.x === orig.x && box.y === orig.y && box.w === orig.w) {
-          this.rememberPose(name, row)
-          this.paintPose(name)
-          if (view.placing) this.rows?.set(name, row)
-          else this.move(name, row)
-        } else {
-          this.slide(name, box)
+      if (anchors.size) {
+        const fitted = fitGroup(anchors, field, this.pushable(new Set([...activeNames, ...followerNames])))
+        this.push(field, fitted.pushed)
+        for (const [name, box] of fitted.anchors) {
+          const view = this.views.get(name)
+          if (!view) continue
+          const orig = anchors.get(name)!
+          const row = moved.get(name)!
+          if (box.x === orig.x && box.y === orig.y && box.w === orig.w) {
+            this.rememberPose(name, row)
+            this.paintPose(name)
+            if (view.placing) this.rows?.set(name, row)
+            else this.move(name, row)
+          } else {
+            this.rememberPose(name, row)
+            this.slide(name, box)
+          }
+          field.add(name, this.boxOf(name) ?? box)
         }
-        field.add(name, this.boxOf(name) ?? box)
+      }
+      for (const name of activeNames) {
+        if (this.attachedTo(name).length) this.syncAttached(name, { edit: this.gesture })
+      }
+      for (const host of detachedHosts) {
+        this.syncAttached(host, { edit: this.gesture })
       }
     }
     this.gesture = null
@@ -3786,7 +4258,9 @@ export class CanvasStore {
 
   /** They were dropped into a box: each goes back where it started, and no move is saved. */
   dragDropped(nodes: ElementNode[]) {
-    for (const node of nodes) {
+    this.snapPreview.set(null)
+    const all = [...nodes, ...this.attachedNodesOf(nodes)]
+    for (const node of all) {
       const name = node.data.name
       const from = this.dragFrom.get(name)
       const id = this.ids.get(name)
@@ -3810,12 +4284,14 @@ export class CanvasStore {
     const before = this.position(key)!
     this.rememberPose(key, { ...before, w: width })
     this.paintPose(key)
-    const row = { x: Math.round(before.x), y: Math.round(before.y), w: Math.round(width) }
+    const row = this.withMeta({ x: Math.round(before.x), y: Math.round(before.y), w: Math.round(width) }, before)
     const view = this.views.get(key)
-    const box = view && this.laid(key, { ...row, h: heightFor(view, row.w) })
-    const may = this.pushable(new Set([key]))
+    const box = view && this.laid(key, { x: row.x, y: row.y, w: row.w!, h: heightFor(view, row.w!) })
+    const followers = this.attachedTo(key)
+    const beside = new Set([key, ...followers])
+    const may = this.pushable(beside)
     if (!keep) {
-      pulling.field ??= this.field(new Set([key]))
+      pulling.field ??= this.field(beside)
       const pushed = box ? pushAside(box, pulling.field, may, pulling.was) : new Map<string, Box>()
       this.letBack(pushed)
       for (const [other, to] of pushed) {
@@ -3824,22 +4300,26 @@ export class CanvasStore {
         this.glide(other, { x: Math.round(canonical.x), y: Math.round(canonical.y) })
       }
       pulling.shown = new Set(pushed.keys())
+      if (followers.length) this.syncAttached(key, { liveOnly: true })
+      if (view?.attachedTo) this.syncAttached(view.attachedTo, { liveOnly: true })
       return
     }
     // Let go: where things are now, as any act begins from.
     // Rebuild from committed neighbors, not their live preview, so every push joins this resize edit.
     this.letBack(new Map())
-    const field = this.field(new Set([key]))
+    const field = this.field(beside)
     const fitted = box && fit(box, field, { pushes: may, was: pulling.was })
     this.letBack(fitted?.pushed ?? new Map())
     this.pulling = null
-    this.gesture = edit ?? this.step(`Resized ${key}`, [key])
+    this.gesture = edit ?? this.step(`Resized ${key}`, [key, ...followers, ...(view?.attachedTo ? this.attachedTo(view.attachedTo) : [])])
     this.move(key, row)
     if (box && fitted) {
       this.push(field, fitted.pushed)
       // Only with something that can't be pushed in the way does it move off.
       if (fitted.x !== box.x || fitted.y !== box.y || fitted.w !== box.w) this.slide(key, fitted)
     }
+    if (followers.length) this.syncAttached(key, { edit: this.gesture })
+    if (view?.attachedTo) this.syncAttached(view.attachedTo, { edit: this.gesture })
     this.gesture = null
     this.reshape(key, true)
   }
@@ -3852,6 +4332,9 @@ export class CanvasStore {
     if (before) { this.rememberPose(key, { ...before, w: width }); this.paintPose(key) }
     this.letBack(new Map())
     if (this.pulling?.name === key) this.pulling = null
+    if (this.attachedTo(key).length) this.syncAttached(key, { liveOnly: true })
+    const host = this.attachedHostOf(key)
+    if (host) this.syncAttached(host, { liveOnly: true })
     this.reshape(key)
   }
 
@@ -4196,6 +4679,7 @@ export class CanvasStore {
       },
       done: (answer) => {
         this.movesOwed = false
+        if (answer?.seq !== undefined) this.heard(answer.seq)
         const at = performance.now()
         const kept = answer?.kept ?? {}
         for (const [id, row] of sent) {
