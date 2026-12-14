@@ -40,6 +40,11 @@ body:has(.compare-takes) :is(.focus-viewport, .tools, .zoom, .canvas-root) {
   flex-wrap: wrap;
   min-width: 0;
 }
+/* Leave the bottom-left notification bell and its unread badge beside the transport
+   and the source marks, including when controls wrap or the marks scroll sideways. */
+.compare-stage ~ .compare-bar {
+  margin-inline-start: calc(var(--zoom-h) + 16px);
+}
 .compare-bar h2 {
   margin: 0 8px 0 0;
   font-size: var(--title);

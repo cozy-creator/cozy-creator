@@ -24,6 +24,10 @@ test('compare-takes', async ({ page, project, api, cli }) => {
   const review = page.getByRole('dialog', { name: 'Compare takes' });
   const button = (name) => review.getByRole('button', { name, exact: true });
   const time = review.getByLabel('Source time');
+  const unobstructed = (control) => control.evaluate((element) => {
+    const box = element.getBoundingClientRect();
+    return element.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+  });
   const videoTimes = () => review.locator('video').evaluateAll((elements) =>
     elements.map((video) => video.seeking || video.readyState < 2 ? null : Math.round(video.currentTime * 1000)));
 
@@ -53,6 +57,7 @@ test('compare-takes', async ({ page, project, api, cli }) => {
   await button('Split').click();
   await review.getByLabel('Audio').selectOption(second.id);
   await expect.poll(() => review.locator('video').evaluateAll((els) => els.map((video) => video.muted))).toEqual([true, false]);
+  await expect.poll(() => unobstructed(button('Play')), { message: 'Play clears the notification bell' }).toBe(true);
   await button('Play').click();
   await expect.poll(() => review.locator('video').evaluateAll((els) => els.every((v) => !v.paused && v.currentTime > 0.1))).toBe(true);
   await button('Pause').click();
@@ -93,6 +98,7 @@ test('compare-takes', async ({ page, project, api, cli }) => {
   await expect.poll(async () => (await videoTimes())[0]).toBe(7920);
   await button('Show shot.2 alone').click();
   await expect(time).toHaveText('7.920 s');
+  await expect.poll(() => unobstructed(button('1 s')), { message: 'The first time mark remains clickable' }).toBe(true);
   await button('1 s').click();
   await expect.poll(videoTimes).toEqual([1000, 1000]);
   await button('Close comparison').click();
