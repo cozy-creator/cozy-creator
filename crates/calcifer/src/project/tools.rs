@@ -23,7 +23,7 @@ use crate::tools::Media;
 use super::{
     folder::{self, Folder, Lock},
     format::ReadNow,
-    graph::{mentions_in, name_key},
+    graph::{mention, mentions_in, name_key},
 };
 
 /// A video's width and height, frame rate and frame count.
@@ -376,38 +376,122 @@ pub(crate) fn retimed_timeline(held: &Map<String, Value>, fields: &Map<String, V
     Some(serde_json::to_value(Timeline { tracks: vec![Track { clips }] }).expect("clips serialize"))
 }
 
-/// `fields` as the file writes them, the wire's `timeline` as `tracks`. What can be fixed is, and said.
-pub(crate) fn in_the_file(fields: &Map<String, Value>) -> Result<(Map<String, Value>, Vec<String>), Error> {
-    let mut written = fields.clone();
-    let mut said = vec![];
-    let Some(value) = written.remove("timeline") else { return Ok((written, said)) };
-    if value.is_null() {
-        written.insert("tracks".to_owned(), Value::Null);
-        return Ok((written, said));
+/// Validate the wire form before translating it. Serde alone would silently
+/// ignore unknown keys and a first-track projection would lose other clips.
+pub(super) fn checked_timeline(value: &Value, path: &str) -> Result<Timeline, Vec<node::Said>> {
+    let mut errors = vec![];
+    let mut reject = |path: String, code: &str, message: String| {
+        errors.push(node::Said {
+            code: code.to_owned(),
+            remedy: "Use one track of video or still clips with supported frame fields.".into(),
+            next: "cozy explain --schema cozy/edit.timeline".into(),
+            ..node::Said::new(path, message)
+        });
+    };
+    let mut keys = |object: &Value, at: &str, allowed: &[&str]| {
+        for key in object.as_object().into_iter().flat_map(|map| map.keys()) {
+            if !allowed.contains(&key.as_str()) {
+                reject(format!("{at}.{key}"), "timeline_field_unknown", format!("unsupported timeline field {key}"));
+            }
+        }
+    };
+    keys(value, path, &["tracks"]);
+    for (i, track) in value["tracks"].as_array().into_iter().flatten().enumerate() {
+        let at = format!("{path}.tracks.{i}");
+        keys(track, &at, &["clips"]);
+        for (j, clip) in track["clips"].as_array().into_iter().flatten().enumerate() {
+            keys(clip, &format!("{at}.clips.{j}"), &["clip", "in", "out", "frames"]);
+        }
     }
-    let timeline: Timeline = serde_json::from_value(value).map_err(|why| Error::new(Kind::Validation, "timeline_invalid", format!("The timeline isn't valid: {why}.")))?;
-    if timeline.tracks.len() > 1 {
-        said.push(format!("An edit uses only one track for now, so Cozy left out the other {}.", timeline.tracks.len() - 1));
+    let timeline = match serde_json::from_value::<Timeline>(value.clone()) {
+        Ok(timeline) => timeline,
+        Err(why) => {
+            reject(path.to_owned(), "timeline_invalid", format!("invalid timeline: {why}"));
+            return Err(errors);
+        }
+    };
+    for (i, track) in timeline.tracks.iter().enumerate() {
+        let at = format!("{path}.tracks.{i}");
+        if i > 0 {
+            reject(at.clone(), "timeline_track_unsupported", "this editor supports only one track".into());
+        }
+        for (j, clip) in track.clips.iter().enumerate() {
+            let at = format!("{at}.clips.{j}");
+            let name = clip.clip.strip_prefix('<').and_then(|s| s.strip_suffix('>')).and_then(mention);
+            if name.is_none() {
+                reject(format!("{at}.clip"), "timeline_clip_invalid", "a clip must name exactly one <node> or <node.N>".into());
+            }
+            if clip.frames.is_some() && (clip.first.is_some() || clip.out.is_some()) {
+                reject(format!("{at}.frames"), "timeline_clip_invalid", "a still's frames cannot be combined with video in or out points".into());
+            }
+            if clip.frames == Some(0) {
+                reject(format!("{at}.frames"), "timeline_clip_invalid", "a still needs at least one frame".into());
+            }
+            if clip.out.is_some_and(|end| end <= clip.first.unwrap_or_default()) {
+                reject(format!("{at}.out"), "timeline_clip_invalid", "a video's out point must be later than its in point".into());
+            }
+        }
     }
-    let clips: Vec<Value> = timeline.tracks.first().into_iter().flat_map(|track| &track.clips).filter_map(clip_in_the_file).collect();
-    written.insert("tracks".to_owned(), json!([{"clips": clips}]));
-    Ok((written, said))
+    if errors.is_empty() { Ok(timeline) } else { Err(errors) }
 }
 
-/// A clip as `tracks` writes it. A clip's points can't cross: its out point is at least a frame past its in point.
-fn clip_in_the_file(clip: &Clip) -> Option<Value> {
-    let name = mentions_in(&json!(clip.clip)).into_iter().next().or_else(|| Some(clip.clip.trim().to_owned()).filter(|name| !name.is_empty()))?;
-    let name = format!("<{name}>");
-    if let Some(frames) = clip.frames {
-        return Some(json!({"image": name, "frames": frames.max(1)}));
+/// `fields` as the file writes them, the wire's `timeline` as `tracks`.
+pub(crate) fn in_the_file(fields: &Map<String, Value>) -> Result<(Map<String, Value>, Vec<String>), Error> {
+    let mut written = fields.clone();
+    let Some(value) = written.remove("timeline") else { return Ok((written, vec![])) };
+    if value.is_null() {
+        written.insert("tracks".to_owned(), Value::Null);
+        return Ok((written, vec![]));
     }
-    let first = clip.first.unwrap_or(0);
-    Some(match (first, clip.out) {
+    let timeline = checked_timeline(&value, "timeline").map_err(|errors| {
+        let why = &errors[0];
+        Error::new(Kind::Validation, "timeline_invalid", format!("{}: {}", why.path, why.message)).next(why.next.clone())
+    })?;
+    let clips: Vec<Value> = timeline.tracks.iter().flat_map(|track| &track.clips).map(clip_in_the_file).collect();
+    written.insert("tracks".to_owned(), json!([{"clips": clips}]));
+    Ok((written, vec![]))
+}
+
+/// A previously validated clip, preserving every point explicitly supplied.
+fn clip_in_the_file(clip: &Clip) -> Value {
+    let name = &clip.clip;
+    if let Some(frames) = clip.frames {
+        return json!({"image": name, "frames": frames});
+    }
+    match (clip.first.unwrap_or_default(), clip.out) {
         (0, None) => json!(name),
         (first, None) => json!({"video": name, "in": first}),
-        (0, Some(out)) => json!({"video": name, "out": out.max(1)}),
-        (first, Some(out)) => json!({"video": name, "in": first, "out": out.max(first + 1)}),
-    })
+        (0, Some(out)) => json!({"video": name, "out": out}),
+        (first, Some(out)) => json!({"video": name, "in": first, "out": out}),
+    }
+}
+
+#[cfg(test)]
+mod timeline_tests {
+    use super::*;
+
+    #[test]
+    fn timeline_rejects_track_loss_and_unknown_fields_before_translation() {
+        let input = json!({"tracks":[{"clips":[{"clip":"<a>", "gain":0.3}]},{"role":"music","clips":[]}]});
+        let errors = checked_timeline(&input, "cut.timeline").unwrap_err();
+        assert_eq!(errors.len(), 3);
+        assert!(errors.iter().any(|e| e.path == "cut.timeline.tracks.0.clips.0.gain"));
+        assert!(errors.iter().any(|e| e.path == "cut.timeline.tracks.1.role"));
+        assert!(errors.iter().any(|e| e.code == "timeline_track_unsupported"));
+        assert!(in_the_file(&Map::from_iter([("timeline".into(), input)])).is_err());
+    }
+
+    #[test]
+    fn timeline_keeps_empty_drafts_and_valid_pins_but_refuses_ambiguous_clips() {
+        for clip in [json!({"clip":"<a> <b>"}), json!({"clip":"<a>", "frames":2,"in":3}), json!({"clip":"<a>", "in":3,"out":3})] {
+            assert!(checked_timeline(&json!({"tracks":[{"clips":[clip]}]}), "timeline").is_err());
+        }
+        assert!(checked_timeline(&json!({"tracks":[]}), "timeline").is_ok());
+        let timeline = json!({"tracks":[{"clips":[{"clip":"<a.3>", "in":4,"out":33}]}]});
+        let (fields, warnings) = in_the_file(&Map::from_iter([("timeline".into(), timeline)])).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(fields["tracks"][0]["clips"][0], json!({"video":"<a.3>", "in":4,"out":33}));
+    }
 }
 
 /// `clips` and what each reads, at `fps`: `files` answers a name's files, or why it has none.

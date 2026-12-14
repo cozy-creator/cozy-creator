@@ -669,6 +669,10 @@ impl Planning<'_> {
                 }
             }
             FieldType::Timeline => {
+                if let Err(errors) = super::tools::checked_timeline(value, path) {
+                    self.told.errors.extend(errors);
+                    return None;
+                }
                 for mention in graph::mentions_in(value) {
                     self.mention(path, &mention, tags, false);
                 }
