@@ -149,10 +149,11 @@ pub(crate) async fn get(ctx: &Context, args: Get) -> Result<ExitCode, Error> {
             output::view(ctx, &context, &[
                 "name", "rev", "model_key", "profile_label", "schema_source", "source", "request.tool",
                 "request.field", "request.prompt", "request.mode", "request.aspect_ratio", "request.supports_negative",
-                "effective.negative_prompt", "preserve",
+                "effective.negative_prompt", "preserve", "workflow",
             ])?;
             if !ctx.full {
-                output::next(ctx, &[&format!("cozy get {name} --prompt-context {field} --full --json")]);
+                let option = args.prompt_source.map_or_else(String::new, |source| format!(" --prompt-source {source}"));
+                output::next(ctx, &[&format!("cozy get {name} --prompt-context {field}{option} --full --json")]);
             }
         }
         return Ok(ExitCode::SUCCESS);

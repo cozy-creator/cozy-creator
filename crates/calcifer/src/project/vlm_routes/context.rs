@@ -23,7 +23,7 @@ use crate::{
     project::{
         Doc,
         format::{Asset, PRIMARY_PROMPT_FIELDS},
-        vault,
+        graph, nodes, vault,
     },
     rewrite::{self, RewriteMode},
     toolbox,
@@ -157,6 +157,60 @@ fn saved_field<'a>(
     Ok((text, is_primary))
 }
 
+/// Model references can also be provider URLs, which may contain credentials.
+fn public_reference(model: &str) -> bool {
+    let (reference, _) = ::api::model_ref::components(model);
+    matches!(
+        ModelRef::parse(reference),
+        Ok(ModelRef::Hub { .. } | ModelRef::Checkpoint { .. } | ModelRef::Local(_))
+    )
+}
+
+/// Media slots and the H3 edit selector are saved separately from the draft. Show them
+/// as authoring facts, never as extra mentions or images in the writer's messages.
+fn workflow(asset: &Asset, schema: &Tool) -> Value {
+    let mut media = Map::new();
+    for slot in schema
+        .fields
+        .iter()
+        .filter(|field| field.ty == FieldType::Slot)
+    {
+        if let Some(value) = asset.inputs.get(&slot.field) {
+            let mentions: Vec<_> = graph::mentions_in(value)
+                .into_iter()
+                .map(|key| format!("<{key}>"))
+                .collect();
+            if !mentions.is_empty() {
+                media.insert(slot.field.clone(), json!(mentions));
+            }
+        }
+    }
+    let mut facts = json!({"media_slots": media});
+    if schema.id == "minimax-h3/edit" {
+        let block = nodes::block(&asset.made, Some(schema));
+        // This tool's edit mode selects the model slot of the same name.
+        if let Some(edit) = asset
+            .inputs
+            .get("edit")
+            .or_else(|| block.get("edit"))
+            .and_then(Value::as_str)
+            && schema.models.iter().any(|model| model.slot == edit)
+        {
+            facts["edit"] = json!(edit);
+            if let Some(choice) = block.get(edit)
+                && let Some(model) = choice
+                    .get("ref")
+                    .unwrap_or(choice)
+                    .as_str()
+                    .filter(|m| public_reference(m))
+            {
+                facts["edit_adapter"] = json!(model);
+            }
+        }
+    }
+    facts
+}
+
 fn context(
     inputs: &RewriteProject<'_>,
     asset: &Asset,
@@ -215,13 +269,12 @@ fn context(
     };
     let tool = inputs.tool(&request);
     let mut prepared = inputs.prepare(request, tool, fields);
-    // A provider URL may contain credentials. It can also appear inside the CRDT key.
-    let private_model = prepared.request.model.as_deref().is_some_and(|model| {
-        !matches!(
-            ModelRef::parse(model),
-            Ok(ModelRef::Hub { .. } | ModelRef::Checkpoint { .. } | ModelRef::Local(_))
-        )
-    });
+    // Redact the CRDT key as well as the request when it embeds a provider URL.
+    let private_model = prepared
+        .request
+        .model
+        .as_deref()
+        .is_some_and(|model| !public_reference(model));
     if private_model {
         prepared.request.model = None;
     }
@@ -238,6 +291,8 @@ fn context(
         },
         "model_key": (!private_model).then_some(prepared.model_key),
         "model_redacted": private_model,
+        "workflow": schema.map(|schema| workflow(asset, schema)),
+        "default_model": schema.and_then(|schema| schema.model.as_ref()?.default.as_deref()).filter(|m| public_reference(m)),
         "schema_source": if schema.is_some() { "installed" } else { "fallback" },
         "profile": prepared.profile.id,
         "profile_label": prepared.profile.label,
@@ -324,6 +379,10 @@ mod tests {
             } else {
                 fields.push((field.into(), json!(draft)));
             }
+            if tool == "minimax-h3/edit" {
+                fields.push(("plate".into(), json!("<guide.1>")));
+                fields.push(("edit".into(), json!("motion_transfer")));
+            }
             if tool == "sdxl/image" {
                 fields.push((
                     "models".into(),
@@ -385,6 +444,19 @@ mod tests {
                 prepared.system
             );
             assert!(!saved.to_string().contains("unrelated"));
+            if tool == "minimax-h3/edit" {
+                let workflow = &saved["workflow"];
+                assert_eq!(workflow["media_slots"]["plate"], json!(["<guide.1>"]));
+                assert_eq!(workflow["edit"], "motion_transfer");
+                assert!(
+                    workflow["edit_adapter"]
+                        .as_str()
+                        .unwrap()
+                        .contains("motion-transfer")
+                );
+                assert_eq!(saved["image_digests"], json!([]));
+                assert!(!prepared.system.contains("<guide.1>"));
+            }
         }
     }
 
