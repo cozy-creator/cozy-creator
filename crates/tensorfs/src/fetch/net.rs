@@ -344,7 +344,12 @@ impl Client {
         }
         let sent = tokio::select! {
             sent = request.send() => sent,
-            () = pulse.stalled(began) => return refuse(Code::TRANSFER_FAILED, format!("{}: nothing moved for {} s", shown(url), STALL.as_secs())),
+            () = pulse.stalled(began) => {
+                if let Some(host) = Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned)) {
+                    self.policy.resolved.forget(&host);
+                }
+                return refuse(Code::TRANSFER_FAILED, format!("{}: nothing moved for {} s", shown(url), STALL.as_secs()));
+            }
         };
         match sent {
             Ok(response) => Ok(Answer { url: url.to_owned(), response, until: None }),

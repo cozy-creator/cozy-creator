@@ -915,6 +915,7 @@ impl Fetch {
                 let mut each = live.each_hinted();
                 each.retain(|each| each.absent);
                 if each.is_empty() {
+                    waits.clear();
                     live.watching.store(false, Ordering::Release);
                     return;
                 }
