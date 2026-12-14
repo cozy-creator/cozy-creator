@@ -10,7 +10,7 @@ use std::{
 use api::{
     calcifer::{
         NoteLevel, On, ProjectShowReply, RunQuote, Shown, StreamEvent,
-        project::{Asked, AssetVersions, Board, Job, JobState, Pickup, Runs, Said, State},
+        project::{Asked, AssetVersions, Board, Job, JobState, Pickup, Runs, Said, State, TakeNow, VersionPrefix},
         tool::Tools,
     },
     error::{Error, Kind},
@@ -129,22 +129,35 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
 
 /// Until what `follow` follows has landed, as the project's stream says: then its answer.
 async fn landed(mut follow: Follow<'_>, project: &Project, mut watch: Watch<StreamEvent>, ask: Option<&str>) -> Result<ExitCode, Error> {
+    // A restarted walker publishes an empty board before restoring its jobs. Check durable
+    // take identities only while a followed job is missing, even if unrelated events keep arriving.
+    let mut check = tokio::time::Instant::now();
     loop {
-        follow.land(project).await?;
-        if follow.done(ask) {
+        if !follow.missing.is_empty() && tokio::time::Instant::now() >= check {
+            follow.recover(project).await?;
+            check = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        }
+        follow.land(project, ask).await?;
+        if follow.done() {
             break;
         }
-        match watch.change().await {
+        let change = tokio::select! {
+            event = watch.change() => event,
+            _ = tokio::time::sleep_until(check), if !follow.missing.is_empty() => continue,
+        };
+        match change {
             Some(StreamEvent::BoardUpdated { project: of, board }) if of == project.id => follow.board(*board),
             Some(StreamEvent::JobUpdated { project: of, job, seq }) if of == project.id => follow.job(*job, seq),
             Some(_) => {}
             // Behind or closed, Calcifer restarting too: a new stream first, then the board as it stands, so nothing falls between.
             None => {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                watch = project.watch().await?;
-                let head: State = project.calcifer.get(&format!("{}?assets=false", project.at(&[]))).await?;
-                if let Some(board) = head.board {
-                    follow.board(board);
+                watch = project.watch().await.map_err(|err| follow.interrupted(err))?;
+                let head: State = project.calcifer.get(&format!("{}?assets=false", project.at(&[]))).await
+                    .map_err(|err| follow.interrupted(err))?;
+                match head.board {
+                    Some(board) if board.seq >= follow.seq => follow.board(board),
+                    _ => follow.board(Board { seq: follow.seq, ..Board::default() }),
                 }
             }
         }
@@ -266,6 +279,8 @@ struct Follow<'a> {
     before: HashSet<String>,
     /// The jobs it follows, in the order it found them.
     mine: Vec<String>,
+    /// Last known rows of jobs missing from a newer board. Disappearing is not a terminal event.
+    missing: Vec<Job>,
     /// Each one's line, said once.
     said: HashSet<String>,
     /// What a person on a terminal was last told of each.
@@ -290,6 +305,7 @@ impl<'a> Follow<'a> {
             seq: board.seq,
             before,
             mine: vec![],
+            missing: vec![],
             said: HashSet::new(),
             told: HashMap::new(),
             lines: board.said.len(),
@@ -314,6 +330,13 @@ impl<'a> Follow<'a> {
         if board.began_at_ms != self.began {
             (self.began, self.lines) = (board.began_at_ms, 0);
         }
+        let current: HashSet<_> = board.jobs.iter().map(|job| &job.id).collect();
+        self.missing.retain(|old| !current.contains(&old.id));
+        for old in &self.jobs {
+            if self.mine.contains(&old.id) && !self.said.contains(&old.id) && !current.contains(&old.id) {
+                self.missing.push(old.clone());
+            }
+        }
         self.jobs = board.jobs;
         self.ended = board.ended;
         for said in board.said.iter().skip(self.lines) {
@@ -332,6 +355,7 @@ impl<'a> Follow<'a> {
             return;
         }
         self.seq = seq;
+        self.missing.retain(|old| old.id != job.id);
         match self.jobs.iter_mut().find(|held| held.id == job.id) {
             Some(held) => *held = job,
             None => self.jobs.push(job),
@@ -401,17 +425,43 @@ impl<'a> Follow<'a> {
         ExitCode::SUCCESS
     }
 
-    /// Whether everything it follows ended, and each take it made is here: else, once the walk that made it ends. One gone from the board
-    /// went with a walk that ended.
-    fn done(&self, ask: Option<&str>) -> bool {
-        let walked = self.ended.as_ref().is_some_and(|ended| ask.is_none_or(|ask| ended.asks.iter().any(|held| held == ask)));
-        let gone = |id: &String| !self.jobs.iter().any(|job| &job.id == id);
-        self.mine_jobs().all(|job| ended(job.state)) && (walked || self.mine.iter().all(|id| self.said.contains(id) || gone(id)))
+    /// Every adopted job needs a terminal observation, including joins and jobs from an earlier walk.
+    fn done(&self) -> bool {
+        self.mine.iter().all(|id| self.said.contains(id))
+    }
+
+    fn interrupted(&self, err: Error) -> Error {
+        let outstanding = self.missing.iter().chain(self.mine_jobs()).find(|job| !self.said.contains(&job.id));
+        match outstanding {
+            Some(job) => unknown(job).cause(err.code.clone()),
+            None => err,
+        }
+    }
+
+    /// Look up only missing jobs. A take keeps its id from the request through the committed version.
+    async fn recover(&mut self, project: &Project) -> Result<(), Error> {
+        let mut assets = HashMap::new();
+        for mut job in std::mem::take(&mut self.missing) {
+            if !assets.contains_key(&job.asset) {
+                let held = project.versions(&job.asset).await.map_err(|err| unknown(&job).cause(err.code.clone()))?;
+                assets.insert(job.asset.clone(), held.asset);
+            }
+            let asset = &assets[&job.asset];
+            if recovered(&mut job, &asset.takes, &asset.prefixes)? {
+                if !job.path.as_deref().is_some_and(|at| project.dir.join(at).is_file()) {
+                    return Err(unknown(&job));
+                }
+                self.jobs.push(job);
+            } else {
+                self.missing.push(job);
+            }
+        }
+        Ok(())
     }
 
     /// Each job it follows that ended, said once: a take, once its file is here.
-    async fn land(&mut self, project: &Project) -> Result<(), Error> {
-        let walked = self.ended.is_some();
+    async fn land(&mut self, project: &Project, ask: Option<&str>) -> Result<(), Error> {
+        let walked = self.ended.as_ref().is_some_and(|ended| ask.is_none_or(|ask| ended.asks.iter().any(|held| held == ask)));
         let ended: Vec<Job> = self.mine_jobs().filter(|job| ended(job.state) && !self.said.contains(&job.id)).cloned().collect();
         for job in ended {
             let file = job.path.as_deref().map(|at| project.dir.join(at));
@@ -556,6 +606,33 @@ impl<'a> Follow<'a> {
     }
 }
 
+/// A different or newer take of the same asset can never establish this one's outcome.
+fn recovered(job: &mut Job, pending: &[TakeNow], versions: &[VersionPrefix]) -> Result<bool, Error> {
+    if let Some(version) = versions.iter().find(|version| version.id == job.id) {
+        job.number = Some(version.number);
+        job.run = version.run.or(job.run);
+        let main = version.main.as_ref().filter(|file| !file.path.is_empty() && !file.absent).ok_or_else(|| unknown(job))?;
+        job.path = Some(main.path.clone());
+        job.took_ms = version.execution_ms;
+        job.state = JobState::Done;
+        job.why = None;
+        return Ok(true);
+    }
+    if let Some(take) = pending.iter().find(|take| take.id == job.id) {
+        job.run = take.run.or(job.run);
+        return Ok(false);
+    }
+    Err(unknown(job))
+}
+
+fn unknown(job: &Job) -> Error {
+    let next = job.run.map_or_else(|| "cozy run ls".to_owned(), |run| format!("cozy run watch {run}"));
+    Error::new(Kind::Unavailable, "render_status_unknown",
+        format!("Lost the status of {}. The render may still be running. Do not resubmit it.", label(job)))
+        .next(next)
+        .next(format!("cozy get {} --takes", job.asset))
+}
+
 fn render_next(take: &Value) -> Option<String> {
     take["name"].as_str().map(|name| format!("cozy get {name}"))
 }
@@ -615,6 +692,95 @@ fn usage(code: &str, message: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn context() -> Context {
+        let user_home = PathBuf::from(".");
+        let loaded = api::config::Loaded {
+            config: Default::default(),
+            home: platform::paths::Home::under(&user_home),
+            user_home,
+            warnings: vec![],
+        };
+        Context::new(true, false, false, loaded, output::Term::detect())
+    }
+
+    fn shot(id: &str, run: Option<u64>) -> Job {
+        Job { id: id.into(), asset: "crosscurrent".into(), run, ..Job::default() }
+    }
+
+    #[test]
+    fn restarted_walker_cannot_finish_a_join_with_an_empty_board() {
+        let ctx = context();
+        let job = shot("take-a", Some(9));
+        let board = Board { seq: 4, jobs: vec![job.clone()], ..Board::default() };
+        let mut follow = Follow::new(&ctx, std::slice::from_ref(&job.asset), &board);
+        follow.adopt();
+        assert!(follow.rendering(&board, "crosscurrent"));
+        follow.board(Board { seq: 5, began_at_ms: 12, ..Board::default() });
+        follow.board(Board { seq: 6, ended: Some(Default::default()), ..Board::default() });
+        assert!(!follow.done());
+        assert_eq!(follow.missing.as_slice(), std::slice::from_ref(&job));
+        follow.job(job.clone(), 4); // a late event cannot repair the gap
+        assert_eq!(follow.missing.len(), 1);
+        follow.job(job, 7);
+        assert!(follow.missing.is_empty());
+        assert!(!follow.done());
+        assert_eq!(follow.mine.len(), 1);
+    }
+
+    #[test]
+    fn dropped_job_cannot_hide_behind_another_completed_take() {
+        let ctx = context();
+        let mut follow = Follow::new(&ctx, &["crosscurrent".into()], &Board::default());
+        follow.board(Board { seq: 1, jobs: vec![shot("a", Some(9)), shot("b", Some(10))], ..Board::default() });
+        follow.said.insert("a".into());
+        follow.board(Board { seq: 2, ..Board::default() });
+        assert!(!follow.done());
+        assert_eq!(follow.missing, [shot("b", Some(10))]);
+        let err = follow.interrupted(Error::new(Kind::Unavailable, "events_unanswered", "offline"));
+        assert_eq!(err.code, "render_status_unknown");
+        assert_eq!(err.next, ["cozy run watch 10", "cozy get crosscurrent --takes"]);
+        assert!(!err.next.iter().any(|s| s.starts_with("cozy render")));
+        follow.board(Board { seq: 3, jobs: vec![shot("b", Some(10))], ..Board::default() });
+        assert!(follow.missing.is_empty());
+        assert!(!follow.done());
+    }
+
+    #[test]
+    fn durable_recovery_requires_the_same_take() {
+        let mut job = shot("requested", None);
+        let pending = TakeNow { id: job.id.clone(), run: Some(9), queued: true };
+        assert!(!recovered(&mut job, &[pending], &[]).unwrap());
+        assert_eq!(job.run, Some(9));
+        let mut version: VersionPrefix = serde_json::from_value(json!({
+            "id": "not-ours", "number": 3, "run": 15, "prefix": "aabb", "execution_ms": 876,
+            "main": { "output": "video", "path": "files/shot.mp4", "sha256": "aabb", "field": "video" }
+        })).unwrap();
+        let err = recovered(&mut job, &[], std::slice::from_ref(&version)).unwrap_err();
+        assert_eq!(err.code, "render_status_unknown");
+        assert_eq!(job.state, JobState::Waiting);
+        version.id = job.id.clone();
+        version.run = Some(9);
+        assert!(recovered(&mut job, &[], &[version]).unwrap());
+        assert_eq!((job.state, job.number, job.run, job.took_ms), (JobState::Done, Some(3), Some(9), Some(876)));
+        assert_eq!(job.path.as_deref(), Some("files/shot.mp4"));
+    }
+
+    #[test]
+    fn completed_no_op_needs_no_new_file_or_take() {
+        let ctx = context();
+        let mut follow = Follow::new(&ctx, &["crosscurrent".into()], &Board::default());
+        follow.adopt();
+        assert!(follow.mine.is_empty());
+        assert!(follow.done());
+        let job = Job { state: JobState::Done, why: Some("nothing to do".into()), ..shot("a", None) };
+        follow.job(job, 1);
+        assert!(!follow.done());
+        follow.said.insert("a".into());
+        follow.board(Board { seq: 2, ..Board::default() });
+        assert!(follow.done());
+        assert!(follow.missing.is_empty());
+    }
 
     #[test]
     fn render_next_is_a_runnable_cozy_command() {
