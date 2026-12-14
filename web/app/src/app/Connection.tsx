@@ -4,7 +4,7 @@ import { Client, type RunFilter } from "../api/client"
 import { EventStream } from "../api/events"
 import { Outbox } from "../api/outbox"
 import { nextProjectOrder } from "../api/projectOrder"
-import { runsAfter, withAssets } from "../api/queries"
+import { machinesQuery, projectsQuery, runsAfter, withAssets } from "../api/queries"
 import { heardThumb } from "../api/thumbs"
 import { sameOrigin } from "../api/transport"
 import type { Machine, MachineList, Run, RunList, StreamEvent, CalciferStatus, ProjectEventCursor } from "../api/calcifer"
@@ -55,6 +55,8 @@ class Bridge {
   private taken = new Map<string, Map<string, boolean>>()
   /** Absent newest-version tokens that already used their one-shot `READ_GAP_MS` bypass, by project id. */
   private fastRead = new Map<string, Set<string>>()
+  /** True only while waiting for the first `hello` of a fresh boot before any live stream or reconnect, so cold boot doesn't refetch what just resolved. */
+  private awaitingInitialHello: boolean
 
   allowProject(id: string) { this.privateBlocked.delete(id); this.client.allowProject(id) }
 
@@ -72,9 +74,20 @@ class Bridge {
     for (const [number, run] of this.runs) if (run.project_id === id) this.runs.delete(number)
   }
 
-  constructor(queries: QueryClient, client: Client, private vaultChanged: (id: string, state: string) => void) {
+  constructor(
+    queries: QueryClient,
+    client: Client,
+    private vaultChanged: (id: string, state: string) => void,
+    awaitingInitialHello = false,
+  ) {
     this.queries = queries
     this.client = client
+    this.awaitingInitialHello = awaitingInitialHello
+  }
+
+  /** Called when the stream reconnects or joins an already-live follower session before any `hello` arrives. */
+  noteStreamEstablished() {
+    this.awaitingInitialHello = false
   }
 
   projectEpoch(id: string) { return this.privacyEpoch.get(id) ?? 0 }
@@ -302,10 +315,14 @@ class Bridge {
   handle = (event: StreamEvent) => {
     switch (event.type) {
       case "hello":
+        if (this.version && event.version !== this.version) this.newVersion.set(event.version)
+        if (this.awaitingInitialHello) {
+          this.awaitingInitialHello = false
+          break
+        }
         this.runs.clear()
         for (const [id, epoch] of this.privacyEpoch) this.privacyEpoch.set(id, epoch + 1)
         this.vaultChanged("", "recheck")
-        if (this.version && event.version !== this.version) this.newVersion.set(event.version)
         this.readAll(false)
         break
       case "resync":
@@ -446,7 +463,7 @@ export async function connect(): Promise<Boot> {
     if (state === "unlocked") { outbox.allowProject(id); return }
     if (id) retireProject(id)
     else privateViewEpoch.set(privateViewEpoch.get() + 1)
-  })
+  }, true)
   // Before a lock, a storage change or a stop closes a project, Calcifer asks for what its pages typed of it: this tab writes its own now
   // and, once each is answered, says so. One that can't be written says why in its box; the project closes all the same.
   const save = async (id: string) => {
@@ -472,7 +489,21 @@ export async function connect(): Promise<Boot> {
     if (event.type === "hello") outbox.back()
     if (event.type === "project.saving") void save(event.id)
   })
+  stream.health.subscribe(() => {
+    const { state } = stream.health.get()
+    if (state === "reconnecting") {
+      bridge.noteStreamEstablished()
+    } else if (state === "live") {
+      // Defer past a synchronous `hello` emitted right after `say({ state: "live" })` on the holding tab;
+      // a follower tab receiving `{ health: "live" }` via BroadcastChannel gets no `hello`, so any later
+      // `hello` after a failover or reconnect still triggers a full refresh.
+      queueMicrotask(() => bridge.noteStreamEstablished())
+    }
+  })
   stream.start()
+  // Warm topbar tab queries as soon as the connection opens, in parallel with route/vault reads.
+  void queries.prefetchQuery(projectsQuery(client))
+  void queries.prefetchQuery(machinesQuery(client))
   return { connection: { client, queries, stream, bridge, outbox, canvases, retireProject, privateViewEpoch, attempt, signedOut, status } }
 }
 

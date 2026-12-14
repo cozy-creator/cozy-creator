@@ -98,16 +98,21 @@ export function sameOrigin(): Transport {
     const epoch = state.epoch
     return { signal: state.active.signal, check: () => { if (state!.blocked || state!.epoch !== epoch) throw new DOMException("Project view retired", "AbortError") } }
   }
+  const readOsUser = (status: unknown) => {
+    const osUser = (status as { os_user?: unknown } | null)?.os_user
+    return typeof osUser === "string" && osUser ? osUser : null
+  }
   // The OS account Calcifer runs as, read as the page opens: a passphrase or recovery secret goes only to that account's Calcifer, read
   // again right before it leaves (cl-1066). Another account's process at this address may refuse it, but it would have it by then.
   // Nothing answering throws, as the request itself would.
   const account = async (signal?: AbortSignal | null) => {
     const answer = await fetch(resolve("/v1/status"), { signal, cache: "no-store" })
     const status = answer.ok ? await answer.json().catch(() => null) : null
-    return typeof status?.os_user === "string" && status.os_user ? status.os_user : null
+    return readOsUser(status)
   }
-  // Captured once when the page opens; a secret-carrying request waits for it and fails closed if it never resolved to an account.
-  const opened = account().catch(() => null)
+  // Captured once from the page's opening `/v1/status` read (avoiding a duplicate boot request); a secret-carrying request waits for it
+  // and fails closed if it never resolved to an account.
+  let opened: Promise<string | null> | null = null
   const carriesSecret = (path: string, method = "GET", body?: RequestInit["body"]) => {
     if (body == null) return false
     const { pathname } = resolve(path), segments = pathname.split("/")
@@ -141,8 +146,10 @@ export function sameOrigin(): Transport {
     async fetch(path, init = {}) {
       const project = guard(path, init.method)
       const signal = project ? (init.signal ? AbortSignal.any([init.signal, project.signal]) : project.signal) : init.signal
+      const url = resolve(path)
+      const isInitialStatus = !opened && (init.method ?? "GET").toUpperCase() === "GET" && url.pathname === "/v1/status"
       if (carriesSecret(path, init.method, init.body)) {
-        const expected = await opened
+        const expected = await (opened ??= Promise.resolve(null))
         const now = expected ? await account(signal) : null
         if (!expected || !now || now !== expected) {
           return refusal(403, "forbidden", "secret_other_account", "The Cozy answering this page runs as another account on this computer, so nothing secret was sent to it.")
@@ -150,7 +157,29 @@ export function sameOrigin(): Transport {
       }
       const headers = new Headers(init.headers)
       headers.set("Cozy-Client", `page ${TAB}`)
-      const response = await fetch(resolve(path), { ...init, signal, headers })
+      let resolveOpened: ((user: string | null) => void) | undefined
+      if (isInitialStatus) {
+        opened = new Promise<string | null>((resolve) => { resolveOpened = resolve })
+      }
+      const captured = opened
+      let response: Response
+      try {
+        response = await fetch(url, isInitialStatus ? { ...init, signal, headers, cache: "no-store" } : { ...init, signal, headers })
+      } catch (error) {
+        if (isInitialStatus) {
+          if (opened === captured) opened = null
+          resolveOpened?.(null)
+        }
+        throw error
+      }
+      if (isInitialStatus) {
+        if (response.ok) {
+          void response.clone().json().then(readOsUser).catch(() => null).then((user) => resolveOpened?.(user))
+        } else {
+          if (opened === captured) opened = null
+          resolveOpened?.(null)
+        }
+      }
       try { project?.check() } catch (error) { void response.body?.cancel(); throw error }
       return response
     },
