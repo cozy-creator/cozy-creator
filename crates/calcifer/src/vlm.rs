@@ -14,7 +14,7 @@
 use std::{collections::VecDeque, fmt, sync::Arc, time::Duration};
 
 use ::api::{
-    calcifer::{Event, MachineKind, MachineState, On, RunRequest, Status},
+    calcifer::{Event, GpuWait, MachineKind, MachineState, On, Progress, Run, RunRequest, Status},
     error::{Error, Kind},
     ids::RunId,
     machine as v1,
@@ -41,8 +41,12 @@ pub(crate) const DEFAULT_QWEN4_CHECKPOINT: &str = "openuncensored/qwen4-35b-a3b-
 /// Minimum GPU VRAM required to auto-select a cold machine for the default 4-bit Qwen4-35B
 /// checkpoint unless the model is already cached/warm there or `COZY_VLM_MODEL` is overridden.
 const DEFAULT_VLM_MIN_VRAM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-/// Default upper bound for a single VLM chat completion or streaming rewrite.
+/// Default upper bound for a single VLM chat completion or active generation stall timeout.
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
+/// Maximum cumulative cold-start budget while a remote GPU run is queued, downloading weights
+/// (such as the 36.9 GB `qwen4-35b-a3b-uncensored@0.2.0` checkpoint on a fresh pod), or
+/// starting its executor before emitting its first output token.
+pub(crate) const COLD_START_TIMEOUT: Duration = Duration::from_secs(600);
 /// Maximum error response body bytes captured from a failing HTTP VLM backend.
 const MAX_ERROR_BODY: usize = 4096;
 /// Maximum buffered length of a single SSE line from an upstream VLM stream (1 MiB).
@@ -1295,12 +1299,183 @@ impl Drop for CalciferRunGuard {
     }
 }
 
+/// Tracks the furthest real forward progress observed on a remote Calcifer VLM run so pure
+/// local ETA countdown ticks (`Event::Progress` with unchanged stage/bytes/steps/timestamp)
+/// cannot mask a genuinely stalled download or generation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ProgressWatermark {
+    stage: String,
+    bytes_done: u64,
+    completed: u64,
+    at_ms: i64,
+}
+
+impl ProgressWatermark {
+    fn advance(&mut self, progress: &Progress) -> bool {
+        if self.stage != progress.stage {
+            self.stage.clone_from(&progress.stage);
+            self.bytes_done = progress.bytes_done;
+            self.completed = progress.completed;
+            self.at_ms = self.at_ms.max(progress.at_ms);
+            return true;
+        }
+        let moved = progress.bytes_done > self.bytes_done
+            || progress.completed > self.completed
+            || (progress.at_ms > 0 && progress.at_ms > self.at_ms);
+        if moved {
+            self.bytes_done = self.bytes_done.max(progress.bytes_done);
+            self.completed = self.completed.max(progress.completed);
+            self.at_ms = self.at_ms.max(progress.at_ms);
+        }
+        moved
+    }
+}
+
+fn is_healthy_wait_reason(reason: &str) -> bool {
+    let lower = reason.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    !(lower.contains("hasn't answered")
+        || lower.contains("has been failing")
+        || lower.contains("is ending")
+        || lower.contains("shut itself down")
+        || lower.contains("can't start"))
+}
+
+/// Two-phase timeout tracker for remote Calcifer `qwen4/ask` runs:
+/// - **Cold-start phase** (before the first output token): starts with an idle stall window of
+///   `stall_timeout` (default 90s) and resets that window whenever real forward progress arrives
+///   (lifecycle transitions, advancing download/load progress, healthy queue/GPU wait updates, or
+///   startup logs), bounded by a hard `cold_start_timeout` ceiling (default 600s).
+/// - **Active generation phase** (after the first output token): resets the `stall_timeout`
+///   window on every non-empty token delta or advancing progress event, bounded by a hard
+///   `generation_ceiling` from the first token so a stalled generator still fails after 90s.
+#[derive(Clone, Debug)]
+struct CalciferRunTimeout {
+    stall_timeout: Duration,
+    generation_ceiling: Duration,
+    cold_start_deadline: Instant,
+    generation_deadline: Option<Instant>,
+    stall_deadline: Instant,
+    saw_output: bool,
+    watermark: ProgressWatermark,
+    last_lifecycle: Option<(Status, Option<String>)>,
+    last_waiting: Option<(String, Option<GpuWait>)>,
+}
+
+impl CalciferRunTimeout {
+    fn new(now: Instant, stall_timeout: Duration, cold_start_timeout: Duration) -> Self {
+        let cold_cap = cold_start_timeout.max(stall_timeout);
+        Self {
+            stall_timeout,
+            generation_ceiling: cold_cap,
+            cold_start_deadline: now + cold_cap,
+            generation_deadline: None,
+            stall_deadline: now + stall_timeout,
+            saw_output: false,
+            watermark: ProgressWatermark::default(),
+            last_lifecycle: None,
+            last_waiting: None,
+        }
+    }
+
+    fn seed_from_run(&mut self, run: &Run) {
+        self.last_lifecycle = Some((run.status, run.machine_state.clone()));
+        if let Some(progress) = run.progress.as_ref() {
+            let _ = self.watermark.advance(progress);
+        }
+        if let Some(waiting) = run.waiting.as_ref() {
+            self.last_waiting = Some((waiting.clone(), None));
+        }
+    }
+
+    fn deadline(&self) -> Instant {
+        match self.generation_deadline {
+            Some(gen_cap) => self.stall_deadline.min(gen_cap),
+            None => self.stall_deadline.min(self.cold_start_deadline),
+        }
+    }
+
+    fn in_cold_start(&self) -> bool {
+        !self.saw_output
+    }
+
+    fn on_output_delta(&mut self, now: Instant) {
+        if !self.saw_output {
+            self.saw_output = true;
+            self.generation_deadline = Some(now + self.generation_ceiling);
+        }
+        self.stall_deadline = now + self.stall_timeout;
+    }
+
+    fn on_run_snapshot(&mut self, run: &Run, now: Instant) {
+        let state_key = (run.status, run.machine_state.clone());
+        let state_changed = self.last_lifecycle.as_ref() != Some(&state_key);
+        if state_changed {
+            self.last_lifecycle = Some(state_key);
+        }
+        let progress_moved = run
+            .progress
+            .as_ref()
+            .is_some_and(|progress| self.watermark.advance(progress));
+        if progress_moved || (state_changed && !self.saw_output) {
+            self.stall_deadline = now + self.stall_timeout;
+        }
+    }
+
+    fn on_event(&mut self, event: &Event, now: Instant) {
+        match event {
+            Event::OutputTextDelta { delta, .. } => {
+                if !delta.is_empty() {
+                    self.on_output_delta(now);
+                }
+            }
+            Event::Progress { progress } => {
+                if self.watermark.advance(progress) {
+                    self.stall_deadline = now + self.stall_timeout;
+                }
+            }
+            Event::Created { run, .. }
+            | Event::Queued { run, .. }
+            | Event::InProgress { run, .. } => {
+                self.on_run_snapshot(run, now);
+            }
+            Event::Waiting { reason, gpus } => {
+                if !self.saw_output {
+                    let wait_key = (reason.clone(), *gpus);
+                    let changed = self.last_waiting.as_ref() != Some(&wait_key);
+                    self.last_waiting = Some(wait_key);
+                    if changed && is_healthy_wait_reason(reason) {
+                        self.stall_deadline = now + self.stall_timeout;
+                    }
+                }
+            }
+            Event::Log { text, .. } => {
+                if !self.saw_output && !text.trim().is_empty() {
+                    self.stall_deadline = now + self.stall_timeout;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn timeout_error(&self) -> Error {
+        let message = if self.in_cold_start() {
+            "Timed out waiting for VLM model download or startup on GPU machine."
+        } else {
+            "Timed out waiting for VLM tokens from GPU machine."
+        };
+        Error::new(Kind::Unavailable, "vlm_timeout", message)
+    }
+}
+
 struct CalciferRunStreamState {
     guard: CalciferRunGuard,
     tail: broadcast::Receiver<(RunId, Event)>,
     stop: watch::Receiver<bool>,
     cancel: Option<watch::Receiver<bool>>,
-    deadline: Instant,
+    timeout: CalciferRunTimeout,
     stripper: ThinkStripper,
     emitted_raw: String,
     pending: VecDeque<Result<String, Error>>,
@@ -1324,7 +1499,7 @@ async fn stream_calcifer_run(
     checkpoint: &str,
     req: ChatRequest,
 ) -> Result<BoxStream<'static, Result<String, Error>>, Error> {
-    let deadline = Instant::now() + req.timeout;
+    let mut timeout = CalciferRunTimeout::new(Instant::now(), req.timeout, COLD_START_TIMEOUT);
     let mut image_digests = Vec::with_capacity(req.images.len());
     for img in &req.images {
         if let Some(sha) = &img.file_sha256 {
@@ -1394,6 +1569,8 @@ async fn stream_calcifer_run(
         .remedy("Wait for machine preparation to complete and retry."));
     }
 
+    timeout.seed_from_run(&submitted.run);
+
     let mut pending = VecDeque::new();
     let mut stripper = ThinkStripper::default();
     let mut ended = false;
@@ -1433,7 +1610,7 @@ async fn stream_calcifer_run(
         tail,
         stop: api.stop_signal(),
         cancel: req.cancel,
-        deadline,
+        timeout,
         stripper,
         emitted_raw: String::new(),
         pending,
@@ -1453,9 +1630,9 @@ async fn stream_calcifer_run(
             }
             let received = tokio::select! {
                 ev = st.tail.recv() => ev,
-                () = tokio::time::sleep_until(st.deadline) => {
+                () = tokio::time::sleep_until(st.timeout.deadline()) => {
                     st.done = true;
-                    return Some((Err(Error::new(Kind::Unavailable, "vlm_timeout", "Timed out waiting for VLM machine run.")), st));
+                    return Some((Err(st.timeout.timeout_error()), st));
                 }
                 () = wait_canceled(Some(&mut st.stop)) => {
                     st.done = true;
@@ -1468,52 +1645,55 @@ async fn stream_calcifer_run(
             };
 
             match received {
-                Ok((id, event)) if id == st.guard.id => match event {
-                    Event::OutputTextDelta { delta, .. } => {
-                        if !delta.is_empty() {
-                            st.emitted_raw.push_str(&delta);
-                            let visible = st.stripper.push(&delta);
-                            if !visible.is_empty() {
-                                st.pending.push_back(Ok(visible));
+                Ok((id, event)) if id == st.guard.id => {
+                    st.timeout.on_event(&event, Instant::now());
+                    match event {
+                        Event::OutputTextDelta { delta, .. } => {
+                            if !delta.is_empty() {
+                                st.emitted_raw.push_str(&delta);
+                                let visible = st.stripper.push(&delta);
+                                if !visible.is_empty() {
+                                    st.pending.push_back(Ok(visible));
+                                }
                             }
                         }
-                    }
-                    Event::Completed { run, .. } => {
-                        st.guard.ended = true;
-                        st.done = true;
-                        if let Some(full) = extract_qwen_result_text(run.result.as_ref())
-                            && let Some(rest) = full.strip_prefix(st.emitted_raw.as_str())
-                            && !rest.is_empty()
-                        {
-                            let visible = st.stripper.push(rest);
-                            if !visible.is_empty() {
-                                st.pending.push_back(Ok(visible));
+                        Event::Completed { run, .. } => {
+                            st.guard.ended = true;
+                            st.done = true;
+                            if let Some(full) = extract_qwen_result_text(run.result.as_ref())
+                                && let Some(rest) = full.strip_prefix(st.emitted_raw.as_str())
+                                && !rest.is_empty()
+                            {
+                                let visible = st.stripper.push(rest);
+                                if !visible.is_empty() {
+                                    st.pending.push_back(Ok(visible));
+                                }
+                            }
+                            let tail = st.stripper.finish();
+                            if !tail.is_empty() {
+                                st.pending.push_back(Ok(tail));
                             }
                         }
-                        let tail = st.stripper.finish();
-                        if !tail.is_empty() {
-                            st.pending.push_back(Ok(tail));
+                        Event::Failed { run, .. } | Event::Canceled { run, .. } => {
+                            st.guard.ended = true;
+                            st.done = true;
+                            let msg = run
+                                .reason
+                                .as_ref()
+                                .map(|r| r.message.clone())
+                                .unwrap_or_else(|| "VLM machine run did not complete.".to_owned());
+                            st.pending.push_back(Err(Error::new(
+                                Kind::Unavailable,
+                                "vlm_run_failed",
+                                msg,
+                            )));
                         }
+                        _ => {}
                     }
-                    Event::Failed { run, .. } | Event::Canceled { run, .. } => {
-                        st.guard.ended = true;
-                        st.done = true;
-                        let msg = run
-                            .reason
-                            .as_ref()
-                            .map(|r| r.message.clone())
-                            .unwrap_or_else(|| "VLM machine run did not complete.".to_owned());
-                        st.pending.push_back(Err(Error::new(
-                            Kind::Unavailable,
-                            "vlm_run_failed",
-                            msg,
-                        )));
-                    }
-                    _ => {}
-                },
+                }
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    // Recover any missed deltas or terminal state from the run record.
+                    // Recover any missed deltas, progress, or terminal state from the run record.
                     if let Ok(Some(row)) = st
                         .guard
                         .api
@@ -1522,11 +1702,14 @@ async fn stream_calcifer_run(
                         .and_then(|store| store.run(st.guard.id.as_str()))
                         && let Ok(run) = st.guard.api.calcifer.record(&row)
                     {
+                        let now = Instant::now();
+                        st.timeout.on_run_snapshot(&run, now);
                         if let Some(first_text) = run.text.first()
                             && let Some(rest) =
                                 first_text.text.strip_prefix(st.emitted_raw.as_str())
                             && !rest.is_empty()
                         {
+                            st.timeout.on_output_delta(now);
                             st.emitted_raw.push_str(rest);
                             let visible = st.stripper.push(rest);
                             if !visible.is_empty() {
@@ -2257,5 +2440,171 @@ mod tests {
             ),
             Some("local")
         );
+    }
+
+    fn test_run_snapshot(status: &str, machine_state: Option<&str>) -> Run {
+        serde_json::from_value(json!({
+            "id": "run-vlm-cold-1",
+            "number": 1,
+            "kind": "call",
+            "target": "qwen4/ask",
+            "hub": "https://tensorhub.com",
+            "machine": "kanao",
+            "status": status,
+            "machine_state": machine_state,
+            "created_at_ms": 1_000,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn calcifer_run_timeout_extends_through_cold_download_and_enforces_stall_and_cap() {
+        let t0 = Instant::now();
+        let mut tracker = CalciferRunTimeout::new(t0, DEFAULT_TIMEOUT, COLD_START_TIMEOUT);
+        assert!(tracker.in_cold_start());
+        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(90));
+
+        // Seed queued state; duplicate queued event does not extend the deadline.
+        tracker.seed_from_run(&test_run_snapshot("queued", Some("queued")));
+        tracker.on_event(
+            &Event::Queued {
+                sequence_number: 1,
+                run: test_run_snapshot("queued", Some("queued")),
+            },
+            t0 + Duration::from_secs(30),
+        );
+        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(90));
+
+        // Transition into downloading + advancing bytes pushes the 90s stall window past 90s!
+        tracker.on_event(
+            &Event::InProgress {
+                sequence_number: 2,
+                run: test_run_snapshot("in_progress", Some("downloading")),
+            },
+            t0 + Duration::from_secs(40),
+        );
+        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(130));
+
+        // Actively downloading 36.9 GB across 240s succeeds without hitting the 90s timeout.
+        tracker.on_event(
+            &Event::Progress {
+                progress: Progress {
+                    stage: "downloading weights".into(),
+                    bytes_done: 10 * GIB,
+                    bytes_total: 37 * GIB,
+                    at_ms: 100_000,
+                    ..Default::default()
+                },
+            },
+            t0 + Duration::from_secs(100),
+        );
+        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(190));
+
+        // Pure local ETA countdown ticks with unchanged stage/bytes/steps/at_ms must NOT extend!
+        tracker.on_event(
+            &Event::Progress {
+                progress: Progress {
+                    stage: "downloading weights".into(),
+                    bytes_done: 10 * GIB,
+                    bytes_total: 37 * GIB,
+                    at_ms: 100_000,
+                    eta_s: Some(120),
+                    ..Default::default()
+                },
+            },
+            t0 + Duration::from_secs(150),
+        );
+        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(190));
+
+        // Unhealthy machine wait ("hasn't answered") must NOT extend the stall window.
+        tracker.on_event(
+            &Event::Waiting {
+                reason: "kanao hasn't answered for 30s".into(),
+                gpus: None,
+            },
+            t0 + Duration::from_secs(170),
+        );
+        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(190));
+
+        // Advancing bytes again extends the stall window cleanly.
+        tracker.on_event(
+            &Event::Progress {
+                progress: Progress {
+                    stage: "downloading weights".into(),
+                    bytes_done: 37 * GIB,
+                    bytes_total: 37 * GIB,
+                    at_ms: 180_000,
+                    ..Default::default()
+                },
+            },
+            t0 + Duration::from_secs(180),
+        );
+        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(270));
+
+        // Stage change into startup resets per-stage byte counters so later progress still counts.
+        tracker.on_event(
+            &Event::Progress {
+                progress: Progress {
+                    stage: "starting the executor".into(),
+                    at_ms: 240_000,
+                    ..Default::default()
+                },
+            },
+            t0 + Duration::from_secs(240),
+        );
+        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(330));
+
+        // Cold-start cumulative budget is still hard-capped at COLD_START_TIMEOUT (600s).
+        tracker.on_event(
+            &Event::Log {
+                sequence_number: 3,
+                at_ms: 560_000,
+                level: "info".into(),
+                text: "loading model shards".into(),
+            },
+            t0 + Duration::from_secs(560),
+        );
+        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(600));
+        let cold_err = tracker.timeout_error();
+        assert_eq!(cold_err.kind, Kind::Unavailable);
+        assert_eq!(cold_err.code, "vlm_timeout");
+
+        // Once the first output token arrives, active generation gets a fresh 90s stall window,
+        // and idle logs no longer extend it.
+        tracker.on_event(
+            &Event::OutputTextDelta {
+                output_index: 0,
+                item_id: "text".into(),
+                delta: "A cinematic".into(),
+            },
+            t0 + Duration::from_secs(570),
+        );
+        assert!(!tracker.in_cold_start());
+        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(660));
+
+        tracker.on_event(
+            &Event::Log {
+                sequence_number: 4,
+                at_ms: 600_000,
+                level: "info".into(),
+                text: "debug noise".into(),
+            },
+            t0 + Duration::from_secs(600),
+        );
+        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(660));
+
+        // Another token resets the active generation 90s stall timer.
+        tracker.on_event(
+            &Event::OutputTextDelta {
+                output_index: 0,
+                item_id: "text".into(),
+                delta: " shot".into(),
+            },
+            t0 + Duration::from_secs(610),
+        );
+        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(700));
+        let gen_err = tracker.timeout_error();
+        assert_eq!(gen_err.kind, Kind::Unavailable);
+        assert_eq!(gen_err.code, "vlm_timeout");
     }
 }

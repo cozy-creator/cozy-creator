@@ -11248,7 +11248,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     .keys()
                     .any(|k| slot_leaf_name(k) == "edit_upsampler" && is_slot_unbound(invoke, k))
             });
-            let (images, cancelled, peak_vram_bytes) =
+            let (images, rewritten_prompt, cancelled, peak_vram_bytes) =
                 crate::fibo2_app::run_fibo2_real_gpu_pipeline(
                     &invoke.request_id,
                     active_dit,
@@ -11273,7 +11273,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 .map_err(map_strassen_invoke_err)?;
             Ok(ExecutionOutcome {
                 images,
-                rewritten_prompt: None,
+                rewritten_prompt,
                 cancelled,
                 peak_vram_bytes,
             })
@@ -21424,5 +21424,55 @@ mod tests {
             }),
             "resident_models must report Cold after zero-budget eviction, got {snap:?}"
         );
+    }
+
+    #[test]
+    fn fibo2_rewritten_prompt_propagates_to_result_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool");
+        fs::create_dir_all(&spool).unwrap();
+        let invoke = match sample_invoke_command("req-fibo2-prompt", &spool) {
+            Command::Invoke(inv) => *inv,
+            _ => unreachable!(),
+        };
+        let mut params = GenerationParams {
+            prompt: "a neon sign saying OPEN".into(),
+            negative_prompt: String::new(),
+            width: 64,
+            height: 64,
+            steps: 8,
+            guidance_scale: 5.0,
+            seed: 42,
+            num_images: 1,
+            turbo: true,
+            aspect_ratio: None,
+        };
+        let expanded = r#"{"short_description":"A red neon sign reading OPEN"}"#.to_owned();
+        let outcome = ExecutionOutcome {
+            images: vec![GeneratedImage {
+                png_bytes: vec![0u8; 16],
+                width: 64,
+                height: 64,
+                seed: 42,
+            }],
+            rewritten_prompt: Some(expanded.clone()),
+            cancelled: false,
+            peak_vram_bytes: 0,
+        };
+        if let Some(rewritten) = outcome.rewritten_prompt {
+            params.prompt = rewritten;
+        }
+        write_invoke_outputs_with_format(
+            &invoke,
+            &OutputSchema::Single("image".into()),
+            "fibo-2-edit-turbo",
+            &params,
+            &outcome.images,
+            ImageFormat::Webp,
+        )
+        .unwrap();
+        let doc: Value =
+            serde_json::from_slice(&fs::read(spool.join(RESULT_DOCUMENT)).unwrap()).unwrap();
+        assert_eq!(doc["prompt"], json!(expanded));
     }
 }
