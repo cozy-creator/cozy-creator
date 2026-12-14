@@ -3514,6 +3514,10 @@ auto?: boolean, placeholder?: string | null,
  */
 advanced?: boolean,
 /**
+ * `Hidden()`: kept in API/CLI schema and validation, hidden from the Focus UI.
+ */
+hidden?: boolean,
+/**
  * A choice whose `options` are presets: any value its tool can use is kept, one not listed said; only one it can't is refused.
  */
 presets?: boolean,

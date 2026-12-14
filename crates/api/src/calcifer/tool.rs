@@ -305,6 +305,9 @@ pub struct ToolField {
     /// `Advanced()`: drawn in a collapsed Advanced section under More.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub advanced: bool,
+    /// `Hidden()`: kept in API/CLI schema and validation, hidden from the Focus UI.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
     /// A choice whose `options` are presets: any value its tool can use is kept, one not listed said; only one it can't is refused.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub presets: bool,
@@ -645,6 +648,7 @@ fn field_of(field: &Field, default: Option<Value>) -> Option<ToolField> {
         auto: field.ty.optional(),
         placeholder: text("placeholder"),
         advanced: extra("advanced").and_then(Value::as_bool) == Some(true),
+        hidden: extra("hidden").and_then(Value::as_bool) == Some(true),
         when: field.when(),
         ..ToolField::default()
     };

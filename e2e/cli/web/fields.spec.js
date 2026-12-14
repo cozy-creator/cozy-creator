@@ -179,12 +179,15 @@ test('fields', async ({ page, project, api, cli, guards }) => {
     // is a take from the box's own column: played's video, while its next take is written.
     await focus(page, 'played');
     await region.getByRole('button', { name: 'New video', exact: true }).click();
-    const slot = region.locator('.slot-control[data-field="first_frame"]');
+    // Single-asset slots (first_frame) are hidden on prompt-bearing tools when empty (inline `<first-frame:...>` mentions replace them);
+    // test video refusal on the visible multi-image `references` slot on the same box.
+    await expect.soft(region.locator('.slot-control[data-field="first_frame"]'), 'empty single slot hidden on prompt-bearing tool').toHaveCount(0);
+    const slot = region.locator('.slot-control[data-field="references"]');
     await slot.scrollIntoViewIfNeeded();
     const said = await carry(page, region.locator('.here-side .take[data-take="1"]'), await middle(slot), async () => ({ refuses: /\brefuses\b/.test(await slot.getAttribute('class')), why: await slot.locator('.refusal').textContent() }));
     expect.soft(said, 'said as it is carried over').toMatchObject({ refuses: true, why: expect.stringContaining('takes an image') });
     await expect.soft(page.locator('.notes .note .line', { hasText: 'takes an image' }), 'and said once let go').toHaveCount(1);
-    expect.soft(await fieldsOf('played'), 'refused').not.toHaveProperty('first_frame');
+    expect.soft(await fieldsOf('played'), 'refused').not.toHaveProperty('references');
     await leave(page);
     await focus(page, 'every');
 
