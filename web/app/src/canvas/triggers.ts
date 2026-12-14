@@ -101,9 +101,11 @@ export function chose(store: CanvasStore, name: string, was: Chosen[] | null | u
   const brought = after.filter((model) => !before.includes(model))
   const left = before.filter((model) => !after.includes(model))
   if (!brought.length && !left.length) return
+  const id = store.idOf(name)
+  const turnKey = id ?? name
   let queue = turns.get(store)
   if (!queue) turns.set(store, (queue = new Map()))
-  queue.set(name, (queue.get(name) ?? Promise.resolve()).then(() => retrigger(store, name, brought, left)).catch(() => undefined))
+  queue.set(turnKey, (queue.get(turnKey) ?? Promise.resolve()).then(() => retrigger(store, id, name, brought, left)).catch(() => undefined))
 }
 
 /** Migrates per-name trigger state when a box is renamed so a new box reusing `from` starts fresh. */
@@ -129,10 +131,11 @@ export function forgetTriggers(store: CanvasStore, name: string) {
   lastTyped.delete(name)
 }
 
-async function retrigger(store: CanvasStore, name: string, brought: string[], left: string[]) {
-  const id = store.idOf(name)
+async function retrigger(store: CanvasStore, id: string | undefined, name: string, brought: string[], left: string[]) {
+  const before = id ? store.nameOfId(id) : store.resolveName(name)
+  if (!before) return
   const triggersOf = async (models: string[]) => (await Promise.all(models.map((model) => store.modelDetail(model).then((card) => card.kind === "lora" ? card.triggers ?? [] : [], () => [])))).flat()
-  const [cards, staying] = await Promise.all([Promise.all([...brought, ...left].map(async (model) => [model, await triggersOf([model])] as const)), triggersOf(lorasOn(store, name))])
+  const [cards, staying] = await Promise.all([Promise.all([...brought, ...left].map(async (model) => [model, await triggersOf([model])] as const)), triggersOf(lorasOn(store, before))])
   const current = id ? store.nameOfId(id) : store.resolveName(name)
   if (!current) return
   // As the box stands once its cards are read: it may have moved on, and the next change says the rest.

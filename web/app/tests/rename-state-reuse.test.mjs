@@ -767,3 +767,219 @@ test("chained (A -> B -> C) and round-trip (C -> D -> C) renames still collapse 
   const notes = await loadTs("ui/notes.ts")
   notes.clearHistory()
 })
+
+test("chained rename refusal after name reuse restores renamedAt so renames retires on the next partial read", async () => {
+  const { CanvasStore } = await loadTs("canvas/CanvasStore.ts")
+  const { Board } = await loadTs("canvas/board/Board.ts")
+  const { nextProjectOrder } = await loadTs("api/projectOrder.ts")
+  const { ApiError } = await loadTs("api/client.ts")
+
+  const renameQueue = []
+  let resolveNewAsset
+  const client = {
+    rename(_project, from, to) {
+      return new Promise((res, rej) => renameQueue.push({ from, to, res, rej }))
+    },
+    newAsset() {
+      return new Promise((res) => { resolveNewAsset = () => res({ name: "image_3", etag: "etag-new-img3", kept: {} }) })
+    },
+    async moveCards() { return { seq: 5, kept: {} } },
+    async history() { return { entries: [] } },
+  }
+
+  const store = new CanvasStore(client, makeSerialOutbox(), "proj-chained-refusal", [])
+  store.addTools([IMAGE_TOOL])
+  const board = new Board()
+  store.attach(board)
+
+  const b0 = nextProjectOrder()
+  const origImage3 = makeAsset("image_3", { etag: "etag-orig-3", fields: { node_kind: "image", instructions: "original person" } })
+  store.applyCanvas({ image: { x: 0, y: 0, w: 240 }, image_2: { x: 300, y: 0, w: 240 }, image_3: { x: 600, y: 0, w: 240 } }, 0, 1)
+  store.applyState({
+    id: "proj-chained-refusal",
+    assets: [makeAsset("image"), makeAsset("image_2"), origImage3],
+    entities: [],
+    heads: ["h0"],
+    began: b0,
+    wholeBegan: b0,
+  })
+
+  // 1. Rename 1 (image_3 -> person_1) settles on server before SSE arrives.
+  store.openName("image_3")
+  store.acceptName("image_3", "person_1")
+  await tick()
+  renameQueue.shift().res({ from: "image_3", to: "person_1", versions: 0 })
+  await tick(5)
+
+  // 2. Rename 2 (person_1 -> hero) is queued AND a new tool reuses image_3.
+  store.openName("person_1")
+  store.acceptName("person_1", "hero")
+  const placed = store.place("image", { asset: makeAsset("", { fields: { node_kind: "image" } }) }, { x: 900, y: 0, w: 240 }, () => client.newAsset(), () => {})
+  assert.equal(placed, "image_3")
+  await tick()
+
+  // 3. Rename 2 is refused; newAsset completes as image_3.
+  renameQueue.shift().rej(new ApiError(409, { kind: "conflict", code: "rename_taken", message: "Taken" }))
+  await tick(10)
+  resolveNewAsset()
+  await tick(10)
+
+  // 4. Partial read (wholeBegan stays b0) containing both person_1 and fresh image_3 must retire renames cleanly!
+  const b1 = nextProjectOrder()
+  store.applyState({
+    id: "proj-chained-refusal",
+    assets: [
+      makeAsset("image"),
+      makeAsset("image_2"),
+      makeAsset("person_1", { etag: "etag-p1-1", fields: { node_kind: "image", instructions: "original person" } }),
+      makeAsset("image_3", { etag: "etag-new-img3", fields: { node_kind: "image" } }),
+    ],
+    entities: [],
+    heads: ["h1"],
+    began: b1,
+    wholeBegan: b0,
+  })
+
+  // 5. Subsequent updates to BOTH person_1 and image_3 must reconcile (proving renames did NOT wedge!).
+  const b2 = nextProjectOrder()
+  store.applyState({
+    id: "proj-chained-refusal",
+    assets: [
+      makeAsset("image"),
+      makeAsset("image_2"),
+      makeAsset("person_1", { etag: "etag-p1-2", fields: { node_kind: "image", instructions: "person updated" } }),
+      makeAsset("image_3", { etag: "etag-new-img3-2", fields: { node_kind: "image", instructions: "fresh image updated" } }),
+    ],
+    entities: [],
+    heads: ["h2"],
+    began: b2,
+    wholeBegan: b0,
+  })
+  assert.equal(store.valueOf("person_1", "instructions"), "person updated", "person_1 must not be wedged after chained rename refusal")
+  assert.equal(store.valueOf("image_3", "instructions"), "fresh image updated", "new image_3 must not be wedged after chained rename refusal")
+
+  store.retire()
+  const notes = await loadTs("ui/notes.ts")
+  notes.clearHistory()
+})
+
+test("chose captures node id synchronously so queued LoRA retrigger updates person_1 and never new image_3", async () => {
+  const { CanvasStore } = await loadTs("canvas/CanvasStore.ts")
+  const { Board } = await loadTs("canvas/board/Board.ts")
+  const { nextProjectOrder } = await loadTs("api/projectOrder.ts")
+  const { chose } = await loadTs("canvas/triggers.ts")
+
+  const patches = []
+  const client = {
+    async rename(_project, from, to) { return { from, to, versions: 0 } },
+    async newAsset() { return { name: "image_3", etag: "etag-fresh-3", kept: {} } },
+    async model() { return { kind: "lora", triggers: ["cyberpunk_style"] } },
+    async patchAsset(_project, name, body) {
+      patches.push({ name, fields: body.fields })
+      return { etag: "etag-patched", fields: body.fields ?? {}, heads: ["h1"] }
+    },
+    async moveCards() { return { seq: 5, kept: {} } },
+    async history() { return { entries: [] } },
+  }
+
+  const store = new CanvasStore(client, makeSerialOutbox(), "proj-trigger-sync-id", [])
+  store.addTools([IMAGE_TOOL])
+  const board = new Board()
+  store.attach(board)
+
+  const b0 = nextProjectOrder()
+  const richImage3 = makeAsset("image_3", {
+    etag: "etag-old-3",
+    chosen: [{ model: "org/cyberpunk-lora@1" }],
+    fields: { node_kind: "image", instructions: "neon warrior" },
+  })
+  store.applyCanvas({ image: { x: 0, y: 0, w: 240 }, image_2: { x: 300, y: 0, w: 240 }, image_3: { x: 600, y: 0, w: 240 } }, 0, 1)
+  store.applyState({
+    id: "proj-trigger-sync-id",
+    assets: [makeAsset("image"), makeAsset("image_2"), richImage3],
+    entities: [],
+    heads: ["h0"],
+    began: b0,
+    wholeBegan: b0,
+  })
+
+  // Queue LoRA retrigger on image_3, then IMMEDIATELY in the same tick rename image_3 -> person_1 and create a new image_3!
+  chose(store, "image_3", [], [{ model: "org/cyberpunk-lora@1" }], true)
+  store.openName("image_3")
+  store.acceptName("image_3", "person_1")
+  const placed = store.place("image", { asset: makeAsset("", { fields: { node_kind: "image" } }) }, { x: 900, y: 0, w: 240 }, () => client.newAsset(), () => {})
+  assert.equal(placed, "image_3")
+
+  await tick(15)
+
+  assert.equal(store.valueOf("person_1", "instructions"), "neon warrior, cyberpunk_style", "retrigger must append trigger to renamed person_1")
+  assert.equal(store.valueOf("image_3", "instructions"), undefined, "retrigger must NEVER write trigger onto fresh image_3")
+  assert.ok(!patches.some((p) => p.name === "image_3"), "no patch should target fresh image_3")
+
+  store.retire()
+  const notes = await loadTs("ui/notes.ts")
+  notes.clearHistory()
+})
+
+test("placeAll.done adopts server-assigned name even if an earlier rename refusal shifted the pending box aside", async () => {
+  const { CanvasStore } = await loadTs("canvas/CanvasStore.ts")
+  const { Board } = await loadTs("canvas/board/Board.ts")
+  const { nextProjectOrder } = await loadTs("api/projectOrder.ts")
+  const { ApiError } = await loadTs("api/client.ts")
+
+  let rejectRename
+  let resolveNewAsset
+  const client = {
+    rename() {
+      return new Promise((_, rej) => { rejectRename = () => rej(new ApiError(409, { kind: "conflict", code: "rename_taken", message: "Taken" })) })
+    },
+    newAsset() {
+      return new Promise((res) => { resolveNewAsset = () => res({ name: "image_5", etag: "etag-img5", kept: {} }) })
+    },
+    async moveCards() { return { seq: 5, kept: {} } },
+    async history() { return { entries: [] } },
+  }
+
+  const store = new CanvasStore(client, makeSerialOutbox(), "proj-shift-adopt", [])
+  store.addTools([IMAGE_TOOL])
+  const board = new Board()
+  store.attach(board)
+
+  const b0 = nextProjectOrder()
+  store.applyCanvas({ image: { x: 0, y: 0, w: 240 }, image_2: { x: 300, y: 0, w: 240 }, image_3: { x: 600, y: 0, w: 240 } }, 0, 1)
+  store.applyState({
+    id: "proj-shift-adopt",
+    assets: [
+      makeAsset("image"),
+      makeAsset("image_2"),
+      makeAsset("image_3", { fields: { node_kind: "image", instructions: "original image_3" } }),
+    ],
+    entities: [],
+    heads: ["h0"],
+    began: b0,
+    wholeBegan: b0,
+  })
+
+  store.openName("image_3")
+  store.acceptName("image_3", "person_1")
+  store.place("image", { asset: makeAsset("", { fields: { node_kind: "image" } }) }, { x: 900, y: 0, w: 240 }, () => client.newAsset(), () => {})
+  await tick()
+
+  // Rename refused -> shifts pending box from image_3 to image_4.
+  rejectRename()
+  await tick(10)
+  assert.equal(store.get("image_4")?.name, "image_4")
+
+  // Server answers newAsset with image_5 -> shifted box adopts image_5 cleanly!
+  resolveNewAsset()
+  await tick(10)
+
+  assert.equal(store.get("image_5")?.name, "image_5")
+  assert.equal(board.byName("image_4"), undefined)
+  assert.equal(store.valueOf("image_3", "instructions"), "original image_3")
+  assert.equal(store.valueOf("image_5", "instructions"), undefined)
+
+  store.retire()
+  const notes = await loadTs("ui/notes.ts")
+  notes.clearHistory()
+})

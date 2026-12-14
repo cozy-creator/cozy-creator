@@ -4023,8 +4023,10 @@ export class CanvasStore {
           if (!made) return
           if (made.name) {
             this.setServed(node.id, made.name)
-            // Another writer took the name, unless a rename has moved it on since.
-            if (made.name !== name && this.namesById.get(node.id) === name) this.moveName(name, made.name)
+            // Another writer took the name (or a rename refusal shifted it aside), unless a user rename moved it on since.
+            const local = this.namesById.get(node.id)
+            const userRenamed = local !== undefined && [...this.renames.values()].includes(local)
+            if (local && made.name !== local && !userRenamed) this.moveName(local, made.name)
           }
           const now = this.namesById.get(node.id)
           if (!now) return
@@ -4289,7 +4291,8 @@ export class CanvasStore {
             this.renamedAt.delete(orig)
           } else {
             this.renames.set(orig, from)
-            this.renamedAt.delete(orig)
+            if (this.served.get(id) === from) this.renamedAt.set(orig, nextProjectOrder())
+            else this.renamedAt.delete(orig)
           }
         }
         const now = this.namesById.get(id)
