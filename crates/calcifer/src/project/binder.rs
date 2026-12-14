@@ -4,6 +4,7 @@
 //! written in it; a box's pickup comes only from the gesture, a run's as it writes it. What's past a bound is clamped and said. It knows
 //! no model. A mention its tool can't use where it's written is never sent: `unusable` is the one rule, and the page strikes it through
 //! with the same reason (cl-944).
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use api::{
@@ -16,7 +17,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     folder::{self, Files, Lock},
-    format::{Doc, Standing, TEXT},
+    format::{Doc, EnhancedPrompt, Standing, TEXT},
     graph::{self, MentionRole, SELF, Span, mentions, mentions_replaced, name_key},
 };
 use crate::runs::clip::Range;
@@ -60,6 +61,8 @@ pub(crate) struct Call<'a> {
     pub inline: &'a [Inline],
     /// When true, `Binder::prompt` prefers a cached `"cleaned"` image file for non-`environment` image references.
     pub prefer_cleaned: bool,
+    /// Active per-model enhanced prompt pair for this call (non-empty prompt / negative_prompt always override Original).
+    pub enhanced: Option<&'a EnhancedPrompt>,
 }
 
 /// An image asset version referenced in a prompt field that is eligible for automatic `.cleaned` background removal.
@@ -442,13 +445,48 @@ pub(crate) fn cleanable_refs(call: &Call) -> Vec<CleanCandidate> {
     let mut out = vec![];
     let mut seen = BTreeSet::new();
     for field in &call.callable.request.fields {
-        let Some(value) = call.fields.get(&field.name) else { continue };
-        binder.collect_cleanable(&field.ty, value, &mut seen, &mut out);
+        let Some(value) = binder.effective_value(field) else { continue };
+        binder.collect_cleanable(&field.ty, &value, &mut seen, &mut out);
     }
     out
 }
 
+/// Identifies a tool's declared primary positive prompt field: first non-negative `Type::Prompt(_)`,
+/// else first `Type::Str` matching `instructions`, `prompt`, or `summary`.
+fn primary_prompt_field(callable: &Callable) -> Option<&str> {
+    let fields = &callable.request.fields;
+    fields
+        .iter()
+        .find(|f| f.name != "negative_prompt" && matches!(f.ty.plain(), Type::Prompt(_)))
+        .or_else(|| {
+            fields.iter().find(|f| {
+                *f.ty.plain() == Type::Str
+                    && matches!(f.name.as_str(), "instructions" | "prompt" | "summary")
+            })
+        })
+        .map(|f| f.name.as_str())
+}
+
 impl<'a> Binder<'a> {
+    /// Resolves the effective authored value for `field`, honoring the deterministic precedence
+    /// rule: when `enhanced` has a non-empty `prompt`, it overrides the tool's primary positive
+    /// prompt field; when it has a non-empty `negative_prompt`, it overrides `"negative_prompt"`.
+    /// Blank/deleted enhanced entries fall back cleanly to Original (`call.fields`).
+    fn effective_value(&self, field: &Field) -> Option<Cow<'a, Value>> {
+        if let Some(enhanced) = self.call.enhanced {
+            if primary_prompt_field(self.call.callable) == Some(field.name.as_str())
+                && let Some(prompt) = enhanced.prompt_non_empty()
+            {
+                return Some(Cow::Owned(Value::String(prompt.to_owned())));
+            }
+            if field.name == "negative_prompt"
+                && let Some(neg) = enhanced.negative_non_empty()
+            {
+                return Some(Cow::Owned(Value::String(neg.to_owned())));
+            }
+        }
+        self.call.fields.get(&field.name).map(Cow::Borrowed)
+    }
     fn declared_slot(&self, slot_key: &str) -> Option<DeclaredSlot<'a>> {
         let field = self
             .call
@@ -540,8 +578,8 @@ impl<'a> Binder<'a> {
     fn scan_edited(&mut self) {
         let (mut keys, mut versions) = (BTreeSet::new(), BTreeSet::new());
         for field in &self.call.callable.request.fields {
-            let Some(value) = self.call.fields.get(&field.name) else { continue };
-            self.collect_edited(&field.ty, value, &mut keys, &mut versions);
+            let Some(value) = self.effective_value(field) else { continue };
+            self.collect_edited(&field.ty, &value, &mut keys, &mut versions);
         }
         self.edited_keys = keys;
         self.edited_versions = versions;
@@ -695,8 +733,8 @@ impl<'a> Binder<'a> {
                 }
                 continue;
             }
-            let Some(value) = call.fields.get(at) else { continue };
-            if let Some(value) = self.typed(at, &ptr, &field.ty, value)? {
+            let Some(value) = self.effective_value(field) else { continue };
+            if let Some(value) = self.typed(at, &ptr, &field.ty, &value)? {
                 self.bound.payload.insert(at.to_owned(), value);
             }
         }
@@ -1928,6 +1966,7 @@ mod tests {
             pickup: None,
             inline: &[],
             prefer_cleaned: false,
+            enhanced: None,
         };
 
         // Start within EVEN * degrees / frames of 360° must wrap start to 0.0 -> frames 0..4, not 0..48.
@@ -1962,6 +2001,7 @@ mod tests {
             pickup: None,
             inline: &[],
             prefer_cleaned: false,
+            enhanced: None,
         };
 
         let (mut binder, named) = orbit_binder(&call, false);
@@ -2064,6 +2104,7 @@ mod tests {
             pickup: None,
             inline: &[],
             prefer_cleaned: false,
+            enhanced: None,
         };
         let mut bound = bind(&call).unwrap();
         assert_eq!(bound.cuts.len(), 1);
@@ -2213,6 +2254,7 @@ mod tests {
             pickup: None,
             inline: &[],
             prefer_cleaned: true,
+            enhanced: None,
         };
 
         let bound = bind(&call_cleaned).unwrap();
@@ -2388,6 +2430,7 @@ mod tests {
                     pickup: None,
                     inline: &[],
                     prefer_cleaned: true,
+                    enhanced: None,
                 }
             };
         }
@@ -2591,6 +2634,7 @@ mod tests {
             pickup: None,
             inline: &[],
             prefer_cleaned: false,
+            enhanced: None,
         };
         let bound = bind(&call).unwrap();
         let refs = bound.payload["summary"]["references"].as_array().unwrap();
@@ -2668,6 +2712,7 @@ mod tests {
             pickup: None,
             inline: &[],
             prefer_cleaned: true,
+            enhanced: None,
         };
         let err_qwen = bind(&direct_qwen).unwrap_err();
         assert_eq!(err_qwen.kind, Kind::Usage);
@@ -2696,6 +2741,7 @@ mod tests {
                 pickup: None,
                 inline: &[],
                 prefer_cleaned: false,
+                enhanced: None,
             };
             let err_ideo = bind(&direct_ideo).unwrap_err();
             assert_eq!(err_ideo.kind, Kind::Usage);
@@ -2909,6 +2955,7 @@ mod tests {
                     pickup: None,
                     inline: &[],
                     prefer_cleaned: true,
+                    enhanced: None,
                 }
             };
         }
@@ -3174,5 +3221,200 @@ mod tests {
                 err_bad_face.message
             );
         }
+    }
+
+    #[test]
+    fn enhanced_prompt_always_runs_over_original_and_falls_back_when_blank() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let (hero_orig, hero_clean) = (sha('1'), sha('2'));
+        let raw_orig = sha('3');
+        let mut lock = Lock::default();
+        for (digest, ext) in [(&hero_orig, "png"), (&hero_clean, "webp"), (&raw_orig, "png")] {
+            lock.files.insert(
+                digest.clone(),
+                folder::File {
+                    sha256: digest.clone(),
+                    path: format!("files/{}.{ext}", digest.trim_start_matches("sha256:")),
+                    here: true,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed {
+                    id: "hero-id".into(),
+                    name: "hero".into(),
+                    fields: vec![("node_kind".into(), json!("image")), ("asset_type".into(), json!("character"))],
+                    at: None,
+                },
+                Boxed {
+                    id: "raw-id".into(),
+                    name: "raw".into(),
+                    fields: vec![("node_kind".into(), json!("image")), ("asset_type".into(), json!("character"))],
+                    at: None,
+                },
+                Boxed {
+                    id: "shot-id".into(),
+                    name: "shot".into(),
+                    fields: vec![("node_kind".into(), json!("image"))],
+                    at: None,
+                },
+            ],
+        };
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let stand = vec![
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), hero_orig.clone()), ("cleaned".into(), hero_clean.clone())])),
+                inputs: None,
+                reads: vec![],
+            },
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), raw_orig.clone())])),
+                inputs: None,
+                reads: vec![],
+            },
+            Standing::default(),
+        ];
+
+        // 1. Model with `negative_prompt` (e.g., SDXL): both positive and negative override Original.
+        let sdxl_callable: Callable = serde_json::from_value(json!({
+            "name": "image",
+            "request": {
+                "fields": [
+                    {"name": "instructions", "type": {"prompt": ["image"]}, "wire": "required"},
+                    {"name": "negative_prompt", "type": {"union": ["null", "str"]}, "wire": "optional"}
+                ]
+            }
+        }))
+        .unwrap();
+        let fields: Map<String, Value> = serde_json::from_value(json!({
+            "instructions": "original prompt with <hero>",
+            "negative_prompt": "original manual negative",
+            "face_identity": "refine"
+        }))
+        .unwrap();
+        let gone = BTreeSet::new();
+        let enhanced_full = EnhancedPrompt {
+            prompt: Some("score_9, <edit:hero>, <raw> under moonlight".into()),
+            negative_prompt: Some("score_4, blurry, watermark".into()),
+        };
+        let call = Call {
+            name: "shot",
+            tool: "sdxl/image",
+            package: "_/sdxl",
+            title: "SDXL",
+            callable: &sdxl_callable,
+            fields: &fields,
+            reserved: &[],
+            doc: &doc,
+            own: Some(2),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            prefer_cleaned: true,
+            enhanced: Some(&enhanced_full),
+        };
+        let bound = bind(&call).unwrap();
+        assert_eq!(bound.payload["instructions"]["text"], json!("score_9, <hero>, <raw> under moonlight"));
+        assert_eq!(bound.payload["negative_prompt"], json!("score_4, blurry, watermark"));
+        assert_eq!(bound.payload["face_identity"], json!("refine"));
+        let refs = bound.payload["instructions"]["references"].as_array().unwrap();
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0]["key"], json!("hero"));
+        assert_eq!(refs[0]["role"], json!("edit"));
+        assert_eq!(refs[0]["file"], json!(hero_orig));
+        assert_eq!(refs[1]["key"], json!("raw"));
+        assert_eq!(refs[1]["role"], json!("reference"));
+        // `cleanable_refs` reads `<raw>` from the active enhanced prompt (and skips `<edit:hero>`).
+        assert_eq!(
+            cleanable_refs(&call),
+            vec![CleanCandidate { asset_name: "raw".into(), version: 1, sha256: raw_orig }]
+        );
+        // `foreseen` also uses the active enhanced prompt + negative_prompt.
+        let prev = foreseen(&call);
+        assert_eq!(prev["instructions"]["text"], json!("score_9, <hero>, <raw> under moonlight"));
+        assert_eq!(prev["negative_prompt"], json!("score_4, blurry, watermark"));
+
+        // 2. Blank/whitespace enhanced falls back cleanly to Original prompt and manual negative_prompt.
+        let enhanced_blank = EnhancedPrompt {
+            prompt: Some("   ".into()),
+            negative_prompt: None,
+        };
+        let call_blank = Call { enhanced: Some(&enhanced_blank), ..call };
+        let bound_blank = bind(&call_blank).unwrap();
+        assert_eq!(bound_blank.payload["instructions"]["text"], json!("original prompt with <hero>"));
+        assert_eq!(bound_blank.payload["negative_prompt"], json!("original manual negative"));
+
+        // 3. Model WITHOUT `negative_prompt` (e.g., FLUX / Qwen): overrides positive cleanly and omits negative_prompt.
+        let flux_callable: Callable = serde_json::from_value(json!({
+            "name": "image",
+            "request": {
+                "fields": [
+                    {"name": "instructions", "type": {"prompt": ["image"]}, "wire": "required"}
+                ]
+            }
+        }))
+        .unwrap();
+        let flux_fields: Map<String, Value> = serde_json::from_value(json!({
+            "instructions": "original prompt with <hero>",
+            "face_identity": "lock"
+        }))
+        .unwrap();
+        let enhanced_no_refs = EnhancedPrompt {
+            prompt: Some("Pure landscape with zero mentions".into()),
+            negative_prompt: Some("ignored negative".into()),
+        };
+        let flux_call = Call {
+            tool: "flux-2/image",
+            package: "_/flux-2",
+            title: "FLUX.2",
+            callable: &flux_callable,
+            fields: &flux_fields,
+            enhanced: Some(&enhanced_no_refs),
+            ..call
+        };
+        let bound_flux = bind(&flux_call).unwrap();
+        assert_eq!(bound_flux.payload["instructions"]["text"], json!("Pure landscape with zero mentions"));
+        assert!(!bound_flux.payload.contains_key("negative_prompt"));
+        // Because the effective enhanced prompt has no image refs, `face_identity` is gated off!
+        assert!(!bound_flux.payload.contains_key("face_identity"));
+        assert!(bound_flux.warnings.is_empty());
+
+        // 4. Plain `Type::Str` primary prompt tool (e.g., Kandinsky-6) also honors enhanced positive + negative.
+        let str_callable: Callable = serde_json::from_value(json!({
+            "name": "generate",
+            "request": {
+                "fields": [
+                    {"name": "prompt", "type": "str", "wire": "required"},
+                    {"name": "negative_prompt", "type": "str", "wire": "optional"}
+                ]
+            }
+        }))
+        .unwrap();
+        let str_fields: Map<String, Value> = serde_json::from_value(json!({ "prompt": "orig" })).unwrap();
+        let str_enh = EnhancedPrompt {
+            prompt: Some("Enhanced prose".into()),
+            negative_prompt: Some("blurry".into()),
+        };
+        let str_call = Call {
+            tool: "kandinsky-6/generate",
+            package: "_/kandinsky-6",
+            title: "Kandinsky 6",
+            callable: &str_callable,
+            fields: &str_fields,
+            enhanced: Some(&str_enh),
+            ..call
+        };
+        let bound_str = bind(&str_call).unwrap();
+        assert_eq!(bound_str.payload["prompt"], json!("Enhanced prose"));
+        assert_eq!(bound_str.payload["negative_prompt"], json!("blurry"));
     }
 }

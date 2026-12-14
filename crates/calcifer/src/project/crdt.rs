@@ -348,7 +348,7 @@ impl Document {
     /// The words at `path` of box `id`, as the projection holds them: "" for none or for what isn't words.
     fn projected_words(&self, id: &str, path: &str) -> String {
         let Some(Group::Records(boxes)) = self.projection.get("boxes") else { return String::new() };
-        let found = boxes.get(id).and_then(|held| path.split('.').try_fold(held.get("fields")?, |at, step| match at {
+        let found = boxes.get(id).and_then(|held| split_field_path(path).into_iter().try_fold(held.get("fields")?, |at, step| match at {
             Value::Array(items) => items.get(step.parse::<usize>().ok()?),
             _ => at.get(step),
         }));
@@ -939,6 +939,24 @@ fn splice_between<'a>(from: &str, to: &'a str) -> (usize, usize, &'a str) {
     (prefix, from_rest - suffix, &to[start..end])
 }
 
+/// Splits a dotted box-field path into traversal steps.
+///
+/// For `enhanced.<model_key>.<field>` paths (e.g. `enhanced.flux.3-klein/image.prompt` or
+/// `enhanced.ltx-2.5/generate@org/v1.5.negative_prompt`), `<model_key>` itself may contain dots,
+/// so we split on the first `.` and the last `.` to keep the model key intact.
+pub(super) fn split_field_path(path: &str) -> Vec<&str> {
+    if let Some(rest) = path.strip_prefix("enhanced.") {
+        if let Some((model_key, leaf)) = rest.rsplit_once('.')
+            && !model_key.is_empty()
+            && !leaf.is_empty()
+        {
+            return vec!["enhanced", model_key, leaf];
+        }
+        return vec!["enhanced", rest];
+    }
+    path.split('.').collect()
+}
+
 /// What's at `path` in box `id`'s fields: a field, then `.`, and the keys and list indexes in it.
 fn node_at(doc: &AutoCommit, id: &str, path: &str) -> Option<(AmValue<'static>, ObjId)> {
     let get = |parent: &ObjId, prop: Prop| doc.get(parent, prop).ok().flatten().map(|(value, id)| (value.to_owned(), id));
@@ -948,7 +966,7 @@ fn node_at(doc: &AutoCommit, id: &str, path: &str) -> Option<(AmValue<'static>, 
         at = next;
     }
     let mut found = None;
-    for step in path.split('.') {
+    for step in split_field_path(path) {
         if let Some((value, next)) = found.take() {
             let AmValue::Object(_) = value else { return None };
             at = next;
@@ -1083,4 +1101,105 @@ fn put_changed(doc: &mut AutoCommit, parent: &ObjId, prop: Prop, before: Option<
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_field_path_preserves_dot_containing_enhanced_model_keys() {
+        assert_eq!(
+            split_field_path("enhanced.flux.3-klein/image.prompt"),
+            vec!["enhanced", "flux.3-klein/image", "prompt"]
+        );
+        assert_eq!(
+            split_field_path("enhanced.ltx-2.5/generate@org/model.v1.5.negative_prompt"),
+            vec!["enhanced", "ltx-2.5/generate@org/model.v1.5", "negative_prompt"]
+        );
+        assert_eq!(
+            split_field_path("enhanced.sdxl/image.prompt"),
+            vec!["enhanced", "sdxl/image", "prompt"]
+        );
+        assert_eq!(
+            split_field_path("beats.0.description"),
+            vec!["beats", "0", "description"]
+        );
+        assert_eq!(split_field_path("instructions"), vec!["instructions"]);
+    }
+
+    #[test]
+    fn typed_merges_dot_containing_enhanced_model_key_in_automerge_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_stored = |prompt: &str, neg: &str| Stored {
+            written: Arc::new(Written {
+                head: vec![],
+                boxes: vec![Boxed {
+                    id: "shot-id".into(),
+                    name: "shot".into(),
+                    fields: vec![
+                        ("tool".into(), json!("flux.3-klein/image")),
+                        ("instructions".into(), json!("a fox")),
+                        (
+                            "enhanced".into(),
+                            json!({
+                                "flux.3-klein/image": {
+                                    "prompt": prompt,
+                                    "negative_prompt": neg
+                                }
+                            }),
+                        ),
+                    ],
+                    at: None,
+                }],
+            }),
+            ..Default::default()
+        };
+
+        let stored_v1 = make_stored("a red fox in snow", "blurry");
+        let mut doc = Document::new(dir.path());
+        doc.initialize(value(
+            &stored_v1,
+            &[],
+            &Value::Null,
+            Some(("proj-1".into(), "Test".into())),
+        ))
+        .unwrap();
+        let heads_v1 = doc.heads();
+
+        // Fast path (current heads): splice on dot-containing model_key path.
+        let fast = doc
+            .typed(
+                "shot-id",
+                "enhanced.flux.3-klein/image.prompt",
+                &heads_v1,
+                &[Splice { at: 2, delete: 3, insert: "silver".into() }],
+            )
+            .unwrap();
+        assert_eq!(fast, "a silver fox in snow");
+
+        // Concurrent merge path (stale heads): peer appends " at dusk" while local replaces "red" -> "silver".
+        let stored_v2 = make_stored("a red fox in snow at dusk", "blurry, lowres");
+        doc.update_stored(&stored_v1, &stored_v2, &[]).unwrap();
+
+        let merged_pos = doc
+            .typed(
+                "shot-id",
+                "enhanced.flux.3-klein/image.prompt",
+                &heads_v1,
+                &[Splice { at: 2, delete: 3, insert: "silver".into() }],
+            )
+            .unwrap();
+        assert_eq!(merged_pos, "a silver fox in snow at dusk");
+
+        let merged_neg = doc
+            .typed(
+                "shot-id",
+                "enhanced.flux.3-klein/image.negative_prompt",
+                &heads_v1,
+                &[Splice { at: 0, delete: 0, insert: "watermark, ".into() }],
+            )
+            .unwrap();
+        assert_eq!(merged_neg, "watermark, blurry, lowres");
+    }
 }

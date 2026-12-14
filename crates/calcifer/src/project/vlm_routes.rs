@@ -2,7 +2,7 @@
 //! - `POST /v1/projects/{id}/rewrite` (SSE streaming Universal Live Prompt Rewriter, `#4406` Phase 1)
 //! - `POST /v1/projects/{id}/assets/{name}/caption` (per-asset VLM auto-description, `#4408` Phase 3)
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     convert::Infallible,
     path::{Path as FsPath, PathBuf},
     sync::Arc,
@@ -27,7 +27,7 @@ use tokio::sync::watch;
 use super::{Doc, folder, format, graph, thumbs, vault};
 use crate::{
     api::{Api, Refusal, parse},
-    rewrite::{self, RewriteMention, RewriteMode, RewriteRequest},
+    rewrite::{self, RewriteMention, RewriteMode, RewriteRequest, SplitStreamParser, StreamChunk},
     vlm::{self, ChatRequest, VlmBackend, VlmImage},
 };
 
@@ -109,6 +109,10 @@ struct RewriteHttpRequest {
     /// Whether to attach referenced image assets as vision inputs (default: true).
     #[serde(default = "default_true")]
     include_images: bool,
+    /// Optional explicit override for whether the target tool supports a separate `negative_prompt`.
+    /// When omitted, Calcifer inspects the tool's declared fields authoritatively.
+    #[serde(default)]
+    supports_negative: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -193,58 +197,8 @@ fn asset_image_file(
     Some((main.clone(), path))
 }
 
-const PRIMARY_MODEL_SLOTS: &[&str] = &["checkpoint", "model", "base", "unet", "dit", "transformer"];
-const AUXILIARY_MODEL_SLOTS: &[&str] = &[
-    "lora",
-    "adapter",
-    "controlnet",
-    "vae",
-    "clip",
-    "text_encoder",
-    "encoder",
-    "upscaler",
-    "refiner",
-];
-
-fn model_ref_of(entry: &Value) -> Option<String> {
-    match entry {
-        Value::String(s) => {
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        }
-        Value::Object(obj) => obj
-            .get("ref")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        _ => None,
-    }
-}
-
 fn infer_asset_model(asset: &format::Asset) -> Option<String> {
-    let models = asset.made.get("models")?;
-    match models {
-        Value::String(_) => model_ref_of(models),
-        Value::Object(map) => {
-            for preferred in PRIMARY_MODEL_SLOTS {
-                if let Some(found) = map
-                    .iter()
-                    .find(|(slot, _)| slot.eq_ignore_ascii_case(preferred))
-                    .and_then(|(_, entry)| model_ref_of(entry))
-                {
-                    return Some(found);
-                }
-            }
-            map.iter()
-                .filter(|(slot, _)| {
-                    let lower = slot.to_ascii_lowercase().replace('-', "_");
-                    !AUXILIARY_MODEL_SLOTS.iter().any(|aux| lower.contains(aux))
-                })
-                .find_map(|(_, entry)| model_ref_of(entry))
-        }
-        _ => None,
-    }
+    rewrite::primary_model_ref(asset.made.get("models"))
 }
 
 /// Resolves checkpoint discovery tags for a rewrite request without any blocking network call:
@@ -464,6 +418,14 @@ pub(super) async fn rewrite_prompt(
         })?
     };
 
+    let supports_negative = match asked.supports_negative {
+        Some(flag) => flag,
+        None => match crate::toolbox::fields_of(&api, &tool, &project.folder.dir).await {
+            Some(fields) => fields.iter().any(|f| f.field == "negative_prompt"),
+            None => rewrite::supports_negative_fallback(&tool),
+        },
+    };
+    let model_key = rewrite::model_key(&tool, model.as_deref().map(|m| json!(m)).as_ref());
     let model_tags = resolve_model_tags(&api, model.as_deref(), asked.model_tags);
     let rewrite_req = RewriteRequest {
         tool,
@@ -474,6 +436,7 @@ pub(super) async fn rewrite_prompt(
         mentions,
         mode: asked.mode,
         aspect_ratio,
+        supports_negative,
     };
     let (system, user, profile) = rewrite::build_messages(&rewrite_req);
 
@@ -481,7 +444,7 @@ pub(super) async fn rewrite_prompt(
         system,
         user,
         images,
-        max_tokens: profile.max_tokens,
+        max_tokens: rewrite::max_tokens_for(profile, supports_negative),
         temperature: profile.temperature,
         timeout: vlm::DEFAULT_TIMEOUT,
         cancel: Some(project_cancel_signal(&api, &project.root)),
@@ -495,6 +458,10 @@ pub(super) async fn rewrite_prompt(
         original_prompt: String,
         profile_id: &'static str,
         profile_label: &'static str,
+        model_key: String,
+        supports_negative: bool,
+        parser: SplitStreamParser,
+        pending_events: VecDeque<sse::Event>,
         accumulated: String,
         finished: bool,
     }
@@ -504,52 +471,55 @@ pub(super) async fn rewrite_prompt(
         original_prompt: asked.prompt,
         profile_id: profile.id,
         profile_label: profile.label,
+        model_key,
+        supports_negative,
+        parser: SplitStreamParser::new(supports_negative),
+        pending_events: VecDeque::new(),
         accumulated: String::new(),
         finished: false,
     };
 
     let sse_stream = stream::unfold(state, |mut st| async move {
-        if st.finished {
-            return None;
-        }
-        match st.inner.next().await {
-            Some(Ok(delta)) => {
-                st.accumulated.push_str(&delta);
-                let data = json!({ "delta": delta }).to_string();
-                let ev = sse::Event::default().event("delta").data(data);
-                Some((Ok::<_, Infallible>(ev), st))
+        loop {
+            if let Some(ev) = st.pending_events.pop_front() {
+                return Some((Ok::<_, Infallible>(ev), st));
             }
-            Some(Err(err)) => {
-                st.finished = true;
-                let data = json!({
-                    "code": err.code,
-                    "message": err.message,
-                })
-                .to_string();
-                let ev = sse::Event::default().event("error").data(data);
-                Some((Ok::<_, Infallible>(ev), st))
+            if st.finished {
+                return None;
             }
-            None => {
-                st.finished = true;
-                let text = st.accumulated.trim().to_owned();
-                let missing = rewrite::verify_preserved_mentions(&st.original_prompt, &text);
-                let warnings: Vec<String> = if missing.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![format!(
-                        "Rewriter omitted original mention(s): {}",
-                        missing.join(", ")
-                    )]
-                };
-                let data = json!({
-                    "text": text,
-                    "profile": st.profile_id,
-                    "profile_label": st.profile_label,
-                    "warnings": warnings,
-                })
-                .to_string();
-                let ev = sse::Event::default().event("done").data(data);
-                Some((Ok::<_, Infallible>(ev), st))
+            match st.inner.next().await {
+                Some(Ok(delta)) => {
+                    st.accumulated.push_str(&delta);
+                    for chunk in st.parser.push(&delta) {
+                        st.pending_events.push_back(sse_delta_event(chunk));
+                    }
+                }
+                Some(Err(err)) => {
+                    st.finished = true;
+                    let data = json!({
+                        "code": err.code,
+                        "message": err.message,
+                    })
+                    .to_string();
+                    st.pending_events
+                        .push_back(sse::Event::default().event("error").data(data));
+                }
+                None => {
+                    st.finished = true;
+                    for chunk in st.parser.finish() {
+                        st.pending_events.push_back(sse_delta_event(chunk));
+                    }
+                    let done = rewrite_done_payload(
+                        &st.original_prompt,
+                        &st.accumulated,
+                        st.profile_id,
+                        st.profile_label,
+                        &st.model_key,
+                        st.supports_negative,
+                    );
+                    st.pending_events
+                        .push_back(sse::Event::default().event("done").data(done.to_string()));
+                }
             }
         }
     });
@@ -557,6 +527,49 @@ pub(super) async fn rewrite_prompt(
     Ok(Sse::new(sse_stream)
         .keep_alive(KeepAlive::default())
         .into_response())
+}
+
+fn sse_delta_payload(chunk: StreamChunk) -> Value {
+    match chunk {
+        StreamChunk::Positive(delta) => json!({ "delta": delta }),
+        StreamChunk::Negative(negative_delta) => json!({ "negative_delta": negative_delta }),
+    }
+}
+
+fn sse_delta_event(chunk: StreamChunk) -> sse::Event {
+    sse::Event::default()
+        .event("delta")
+        .data(sse_delta_payload(chunk).to_string())
+}
+
+fn rewrite_done_payload(
+    original_prompt: &str,
+    accumulated: &str,
+    profile_id: &str,
+    profile_label: &str,
+    model_key: &str,
+    supports_negative: bool,
+) -> Value {
+    let (pos, neg) = rewrite::parse_split_output(accumulated, supports_negative);
+    let missing = rewrite::verify_preserved_mentions(original_prompt, &pos);
+    let warnings: Vec<String> = if missing.is_empty() {
+        Vec::new()
+    } else {
+        vec![format!(
+            "Rewriter omitted original mention(s): {}",
+            missing.join(", ")
+        )]
+    };
+    json!({
+        "text": pos,
+        "prompt": pos,
+        "negative_prompt": neg,
+        "profile": profile_id,
+        "profile_label": profile_label,
+        "model_key": model_key,
+        "supports_negative": supports_negative,
+        "warnings": warnings,
+    })
 }
 
 /// `POST /v1/projects/{id}/assets/{name}/caption`: auto-describes an image asset via VLM,
@@ -993,5 +1006,58 @@ mod tests {
             rewrite::profile_for("sdxl/image", Some("crody/nova-anime-xl@0.1.0"), &cold, false).id,
             "dialect-illustrious"
         );
+    }
+
+    #[test]
+    fn rewrite_sse_delta_and_done_payloads_emit_positive_and_negative_cleanly() {
+        let mut parser = SplitStreamParser::new(true);
+        let mut events = Vec::new();
+        for piece in ["POS", "ITIVE:\n", "score_9, <hero>, ", "moonlight\n", "NEG", "ATIVE:\n", "score_4, ", "blurry"] {
+            for chunk in parser.push(piece) {
+                events.push(sse_delta_payload(chunk));
+            }
+        }
+        for chunk in parser.finish() {
+            events.push(sse_delta_payload(chunk));
+        }
+        let pos_stream: String = events
+            .iter()
+            .filter_map(|v| v.get("delta").and_then(Value::as_str))
+            .collect();
+        let neg_stream: String = events
+            .iter()
+            .filter_map(|v| v.get("negative_delta").and_then(Value::as_str))
+            .collect();
+        assert_eq!(pos_stream, "score_9, <hero>, moonlight");
+        assert_eq!(neg_stream, "score_4, blurry");
+
+        let done = rewrite_done_payload(
+            "<hero> under moonlight, no blur",
+            "POSITIVE:\nscore_9, <hero>, moonlight\nNEGATIVE:\nscore_4, blurry",
+            "dialect-pony",
+            "SDXL (Pony v6)",
+            "sdxl/image@purplesmartai/pony-diffusion-v6-xl",
+            true,
+        );
+        assert_eq!(done["text"], json!("score_9, <hero>, moonlight"));
+        assert_eq!(done["prompt"], json!("score_9, <hero>, moonlight"));
+        assert_eq!(done["negative_prompt"], json!("score_4, blurry"));
+        assert_eq!(done["model_key"], json!("sdxl/image@purplesmartai/pony-diffusion-v6-xl"));
+        assert_eq!(done["supports_negative"], json!(true));
+        assert_eq!(done["warnings"], json!([]));
+
+        let done_single = rewrite_done_payload(
+            "a fox",
+            "**Prompt:** A red fox in winter snow",
+            "flux-2",
+            "Natural Visual",
+            "flux.3-klein/image",
+            false,
+        );
+        assert_eq!(done_single["text"], json!("A red fox in winter snow"));
+        assert_eq!(done_single["prompt"], json!("A red fox in winter snow"));
+        assert!(done_single["negative_prompt"].is_null());
+        assert_eq!(done_single["model_key"], json!("flux.3-klein/image"));
+        assert_eq!(done_single["supports_negative"], json!(false));
     }
 }

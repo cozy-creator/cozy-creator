@@ -61,6 +61,7 @@ export function wordsChanged(from: unknown, to: unknown, at = ""): { path: strin
   }
   if (isMap(from) && isMap(to)) {
     if (!same(Object.keys(from).sort(), Object.keys(to).sort())) return null
+    if (Object.keys(from).some((key) => key.includes("."))) return null
     const each = Object.keys(from).map((key) => wordsChanged(from[key], to[key], under(key)))
     return each.some((one) => one === null) ? null : each.flatMap((one) => one!)
   }
