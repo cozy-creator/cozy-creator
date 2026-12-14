@@ -37,7 +37,7 @@ mod nodes;
 pub(crate) mod numbers;
 mod remote;
 mod thumbs;
-mod binder;
+pub(crate) mod binder;
 pub(crate) use binder::Inline;
 mod tools;
 mod unseen;
