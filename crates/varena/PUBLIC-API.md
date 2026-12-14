@@ -112,8 +112,7 @@ rounding, so it isn't `working_live`.
 
 `varena` emits both `dylib` and `rlib`: the TensorFS wheel links the shared `libvarena.so` (`-C prefer-dynamic`) so every GPU frontend in one process shares
 one device table, while standalone CPU-only binaries (`cozy`, `tfs`) statically link only pure-CPU `varena::ledger` (`default-features = false`, zero CUDA/NVML/VMM).
-C and Rust clients link the wheel's `libvarena.so`, installed at `<prefix>/lib/varena-v1` with the header at `<prefix>/include/varena/v1/varena.h`. Python checks
-the loaded core's identity against the bundled one before importing `_ext`, and refuses a second allocator. Build the SDK with `crates/varena/bundle.py`, as `prove-host.sh` does.
+C and Rust clients link the shared `libvarena.so` with the header at [include/varena.h](include/varena.h).
 
 ## Examples
 
@@ -124,15 +123,3 @@ Each needs a CUDA GPU, and passes or asserts.
 | [examples/native_engine.c](examples/native_engine.c) | a C engine loading a PTX kernel: Region, Plan, Use, scratch, no Python |
 | `crates/varena-client/examples/engine.rs` | the same in Rust, with scoped ownership, `room`, `split` and priority |
 | `crates/varena-client/examples/parts.rs`, `source.rs` | one Region from many parts; a Rust Source |
-| [examples/python_client.py](examples/python_client.py) | Python reading a Region's exact bytes back, on a split level |
-| [examples/cache_application.py](examples/cache_application.py) | interior holes and recommit in a Cache, and a shrink it declines |
-
-```sh
-bash release-gate/suites/varena/public-api/prove-host.sh OUT    # builds the SDK and C engine
-export PYTHONPATH=OUT/sdk/python LD_LIBRARY_PATH=OUT/sdk/python/tensorfs/.native
-OUT/native-engine
-target/debug/examples/engine
-python crates/varena/examples/python_client.py
-```
-
-`release-gate/suites/varena/public-api/sized_engine.c` is a C engine sizing a real job with `room` and `split`.

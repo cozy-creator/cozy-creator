@@ -41,7 +41,6 @@ mypy_path() {
     e2e/cli) path=$top/e2e/cli/containment:$path ;;  # project_traces.py puts containment (scan) on sys.path
     release-gate) path=$top/release-gate/suites:$top/release-gate/suites/bench:$path ;;  # analyze.py's suites (its `tensorfs` is the suite), bench.py's media and comfy
     release-gate/suites/varena/core/faults) path=$top/release-gate/suites/varena/native-tensor-export:$top/release-gate/suites/varena/ledger:$path ;;
-    release-gate/suites/varena/public-api) path=$top/crates/varena/examples:$path ;;
     e2e/cli/project/probe) path=$top/e2e/cli/project/probe-callee:$path ;;
     release-gate/suites/progress) path=$top/e2e/cli:$path ;;  # its check reads the page's map through e2e/cli/stages.py
     release-gate/sessions/fixtures/user-flow) path=$top/e2e/cli:$path ;;  # its judge reads the page's map through e2e/cli/stages.py
