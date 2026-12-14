@@ -23,6 +23,8 @@ mod yaml;
 const GET: &str = "Examples
   cozy get                     one line per node
   cozy get shot_1 shot_2       each node's every field, as a file apply takes
+  cozy get shot_1 --prompt-context summary   inspect the saved rewrite input without running a model
+  cozy get shot_1 --prompt-context beats.0.description --full --json   exact messages for a beat
   cozy get shot_1 --takes      every take, not only the approved, the newest and what's going
   cozy get shot_1.12           take 12 of it
   cozy get shot_1.12 --full --json   include its saved fields and output digests
@@ -49,6 +51,12 @@ pub(crate) struct Get {
     /// Every take of each node.
     #[arg(long)]
     takes: bool,
+    /// Read one saved prompt's rewrite context without inference. --full or --json includes exact messages.
+    #[arg(long, value_name = "FIELD", requires = "names", conflicts_with_all = ["takes", "all"])]
+    prompt_context: Option<String>,
+    /// Inspect the Original draft or the current model's Enhanced draft. Defaults to Enhanced when nonblank.
+    #[arg(long, value_name = "SOURCE", requires = "prompt_context", value_parser = ["original", "enhanced"])]
+    prompt_source: Option<String>,
 }
 
 /// What a file of nodes can hold: a kind, a tool's block, a field of it.
@@ -127,6 +135,28 @@ impl Project {
 }
 
 pub(crate) async fn get(ctx: &Context, args: Get) -> Result<ExitCode, Error> {
+    if let Some(field) = args.prompt_context {
+        let [name] = args.names.as_slice() else {
+            return Err(Error::new(Kind::Usage, "prompt_context_node", "--prompt-context needs exactly one node").next("cozy get NAME --prompt-context FIELD"));
+        };
+        let project = Project::current(ctx).await?;
+        let path = project.at(&["assets", name, "prompt-context"]);
+        let source = args.prompt_source.as_deref().unwrap_or("active");
+        let context: Value = project.calcifer.get_query(&path, &[("field", field.as_str()), ("source", source)]).await?;
+        if ctx.json {
+            output::json(&context);
+        } else {
+            output::view(ctx, &context, &[
+                "name", "rev", "model_key", "profile_label", "schema_source", "source", "request.tool",
+                "request.field", "request.prompt", "request.mode", "request.aspect_ratio", "request.supports_negative",
+                "effective.negative_prompt", "preserve",
+            ])?;
+            if !ctx.full {
+                output::next(ctx, &[&format!("cozy get {name} --prompt-context {field} --full --json")]);
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let project = Project::current(ctx).await?;
     if args.names.is_empty() && !args.all {
         if args.takes {

@@ -1,4 +1,5 @@
 //! Project HTTP endpoints backed by the shared fast VLM client (`crate::vlm`):
+//! - `GET /v1/projects/{id}/assets/{name}/prompt-context` (saved rewrite inputs, no VLM)
 //! - `POST /v1/projects/{id}/rewrite` (SSE streaming Universal Live Prompt Rewriter, `#4406` Phase 1)
 //! - `POST /v1/projects/{id}/assets/{name}/caption` (per-asset VLM auto-description, `#4408` Phase 3)
 use std::{
@@ -8,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-use ::api::error::{Error, Kind};
+use ::api::{calcifer::tool::ToolField, error::{Error, Kind}};
 use axum::{
     Json,
     body::Bytes,
@@ -223,11 +224,6 @@ fn resolve_model_tags_from(
     cache.tags_for(hub, model)
 }
 
-fn resolve_model_tags(api: &Api, model: Option<&str>, asked_tags: Vec<String>) -> Vec<String> {
-    let hub = api.machines.hubs.default_origin();
-    resolve_model_tags_from(&api.model_tags, &hub, model, asked_tags)
-}
-
 /// Resolves mentions and optional reference image paths for a rewrite request from project state.
 fn collect_rewrite_context(
     folder: &folder::Folder,
@@ -313,6 +309,131 @@ fn collect_rewrite_context(
     (mentions, image_targets)
 }
 
+/// One project's inputs to the enhancer, without a backend, account or network client.
+struct RewriteProject<'a> {
+    folder: &'a folder::Folder,
+    doc: &'a Doc,
+    lock: &'a folder::Lock,
+    cache: &'a crate::hub::ModelTags,
+    hub: String,
+}
+
+struct PreparedRewrite {
+    request: RewriteRequest,
+    model_key: String,
+    profile: &'static rewrite::PromptProfile,
+    system: String,
+    user: String,
+    max_tokens: u32,
+    image_targets: Vec<(String, PathBuf)>,
+}
+
+impl<'a> RewriteProject<'a> {
+    fn new(api: &'a Api, folder: &'a folder::Folder, doc: &'a Doc, lock: &'a folder::Lock) -> Self {
+        Self {
+            folder,
+            doc,
+            lock,
+            cache: &api.model_tags,
+            hub: api.machines.hubs.default_origin(),
+        }
+    }
+
+    fn tool(&self, asked: &RewriteHttpRequest) -> String {
+        asked
+            .tool
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                asked
+                    .asset
+                    .as_deref()
+                    .and_then(|name| self.doc.find(name))
+                    .and_then(|i| self.doc.assets[i].tool.clone())
+            })
+            .unwrap_or_default()
+    }
+
+    // Only the live route may fetch missing tool metadata. Both consumers use the
+    // same fallback when no schema is available and the same ordered image selection.
+    fn prepare(
+        &self,
+        asked: RewriteHttpRequest,
+        tool: String,
+        fields: Option<&[ToolField]>,
+    ) -> PreparedRewrite {
+        let doc = self.doc;
+        let asset_idx = asked.asset.as_deref().and_then(|name| doc.find(name));
+        let model = asked
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| asset_idx.and_then(|i| infer_asset_model(&doc.assets[i])));
+        let aspect_ratio = asked
+            .aspect_ratio
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                asset_idx.and_then(|i| {
+                    doc.assets[i]
+                        .inputs
+                        .get("aspect_ratio")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+            });
+
+        let (mentions, image_targets) = collect_rewrite_context(
+            self.folder,
+            doc,
+            self.lock,
+            &doc.stand(self.lock),
+            &asked.prompt,
+            asked.include_images,
+        );
+
+        let supports_negative = asked.supports_negative.unwrap_or_else(|| match fields {
+            Some(fields) => fields.iter().any(|f| f.field == "negative_prompt"),
+            None => rewrite::supports_negative_fallback(&tool),
+        });
+        let model_key = rewrite::model_key(&tool, model.as_deref().map(|m| json!(m)).as_ref());
+        let model_tags =
+            resolve_model_tags_from(self.cache, &self.hub, model.as_deref(), asked.model_tags);
+        let rewrite_req = RewriteRequest {
+            tool,
+            model,
+            model_tags,
+            field: asked.field,
+            prompt: asked.prompt,
+            mentions,
+            mode: asked.mode,
+            aspect_ratio,
+            supports_negative,
+        };
+        let (system, user, profile) = rewrite::build_messages(&rewrite_req);
+
+        PreparedRewrite {
+            request: rewrite_req,
+            model_key,
+            profile,
+            system,
+            user,
+            image_targets,
+            max_tokens: rewrite::max_tokens_for(profile, supports_negative),
+        }
+    }
+}
+
+pub(super) mod context;
+
 /// `POST /v1/projects/{id}/rewrite`: streams SSE events (`event: delta`, `event: done`, `event: error`)
 /// rewriting a draft prompt using the declarative per-tool/per-checkpoint Prompt Profile.
 pub(super) async fn rewrite_prompt(
@@ -342,50 +463,23 @@ pub(super) async fn rewrite_prompt(
     let backend = VlmBackend::resolve(Some((&api, &project.id))).map_err(Refusal)?;
     let doc = Doc::load(&project.folder).map_err(Refusal)?;
     let lock = project.folder.lock().map_err(Refusal)?;
-    let stand = doc.stand(&lock);
-
-    let asset_idx = asked.asset.as_deref().and_then(|name| doc.find(name));
-    let tool = asked
-        .tool
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| asset_idx.and_then(|i| doc.assets[i].tool.clone()))
-        .unwrap_or_default();
-    let model = asked
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| asset_idx.and_then(|i| infer_asset_model(&doc.assets[i])));
-    let aspect_ratio = asked
-        .aspect_ratio
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            asset_idx.and_then(|i| {
-                doc.assets[i]
-                    .inputs
-                    .get("aspect_ratio")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            })
-        });
-
-    let (mentions, image_targets) = collect_rewrite_context(
-        &project.folder,
-        &doc,
-        &lock,
-        &stand,
-        &asked.prompt,
-        asked.include_images,
-    );
+    let inputs = RewriteProject::new(&api, &project.folder, &doc, &lock);
+    let tool = inputs.tool(&asked);
+    let fields = if asked.supports_negative.is_none() {
+        crate::toolbox::fields_of(&api, &tool, &project.folder.dir).await
+    } else {
+        None
+    };
+    let PreparedRewrite {
+        request,
+        model_key,
+        profile,
+        system,
+        user,
+        max_tokens,
+        image_targets,
+    } = inputs.prepare(asked, tool, fields.as_deref());
+    let supports_negative = request.supports_negative;
 
     let images = if image_targets.is_empty() {
         Vec::new()
@@ -418,33 +512,11 @@ pub(super) async fn rewrite_prompt(
         })?
     };
 
-    let supports_negative = match asked.supports_negative {
-        Some(flag) => flag,
-        None => match crate::toolbox::fields_of(&api, &tool, &project.folder.dir).await {
-            Some(fields) => fields.iter().any(|f| f.field == "negative_prompt"),
-            None => rewrite::supports_negative_fallback(&tool),
-        },
-    };
-    let model_key = rewrite::model_key(&tool, model.as_deref().map(|m| json!(m)).as_ref());
-    let model_tags = resolve_model_tags(&api, model.as_deref(), asked.model_tags);
-    let rewrite_req = RewriteRequest {
-        tool,
-        model,
-        model_tags,
-        field: asked.field,
-        prompt: asked.prompt.clone(),
-        mentions,
-        mode: asked.mode,
-        aspect_ratio,
-        supports_negative,
-    };
-    let (system, user, profile) = rewrite::build_messages(&rewrite_req);
-
     let chat_req = ChatRequest {
         system,
         user,
         images,
-        max_tokens: rewrite::max_tokens_for(profile, supports_negative),
+        max_tokens,
         temperature: profile.temperature,
         timeout: vlm::DEFAULT_TIMEOUT,
         cancel: Some(project_cancel_signal(&api, &project.root)),
@@ -468,7 +540,7 @@ pub(super) async fn rewrite_prompt(
 
     let state = SseState {
         inner: vlm_stream,
-        original_prompt: asked.prompt,
+        original_prompt: request.prompt,
         profile_id: profile.id,
         profile_label: profile.label,
         model_key,
