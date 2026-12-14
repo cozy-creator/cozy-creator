@@ -238,6 +238,13 @@ pub(super) fn exclusive(store: &Store) -> Result<Fence> {
     })
 }
 
+/// Non-failing variant of [`exclusive`]: waits briefly for concurrent readers, returning
+/// `Ok(None)` immediately when this thread already holds a shared fence (such as `Store::retain`)
+/// or when the fence remains contended.
+pub(super) fn try_exclusive(store: &Store) -> Result<Option<Fence>> {
+    wait_for_fence(store, Duration::from_millis(500))
+}
+
 /// `files/<id>`: a header file outside the store's own data.
 #[derive(Serialize, Deserialize)]
 struct FileRoot {

@@ -33,6 +33,20 @@ pub trait ObjectFetcher: Send + Sync {
         component: Option<&str>,
         object: &str,
     ) -> Result<()>;
+
+    /// Ensure the literal named `components` (each paired with its first missing object digest)
+    /// of `checkpoint_id` are downloaded locally into the store. Implementors backed by a
+    /// batching service can override this to coalesce all missing components into one batch.
+    fn ensure_components(
+        &self,
+        checkpoint_id: &str,
+        components: &[(String, String)],
+    ) -> Result<()> {
+        for (component, object) in components {
+            self.ensure_component(checkpoint_id, Some(component.as_str()), object)?;
+        }
+        Ok(())
+    }
 }
 
 /// Controls how [`Checkpoint`] reacts when a local object read encounters [`Error::Absent`].
@@ -263,13 +277,51 @@ impl Checkpoint {
     }
 
     /// Validate the full declaration before requesting any missing data. A read-through
-    /// miss asks for the named owner once and then checks the complete component.
+    /// miss asks for the missing literal components once (batched when multiple components
+    /// are absent) and then checks every required object.
     pub fn ensure_components(&self, components: &[String]) -> Result<()> {
         if components.is_empty() {
             return Err(format::Error::Invalid("empty list of required components".into()).into());
         }
-        for name in components { self.component(name)?; }
-        for name in components { self.ensure_component(name)?; }
+        for name in components {
+            self.component(name)?;
+        }
+        let all_required = wanted_exact(&self.header, Some(components))?;
+        let mut missing_components: Vec<(String, String)> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for name in components {
+            if !seen.insert(name.as_str()) {
+                continue;
+            }
+            let required = wanted_exact(&self.header, Some(std::slice::from_ref(name)))?;
+            for object in &required {
+                if !self.holds(object)? {
+                    missing_components.push((name.clone(), object.sha256.clone()));
+                    break;
+                }
+            }
+        }
+        if missing_components.is_empty() {
+            return Ok(());
+        }
+        let Some(fetcher) = &self.fetcher else {
+            return Err(Error::Absent(missing_components[0].1.clone()));
+        };
+        match missing_components.as_slice() {
+            [(component, object)] => {
+                fetcher
+                    .0
+                    .ensure_component(&self.id.sha256, Some(component.as_str()), object)?;
+            }
+            many => {
+                fetcher.0.ensure_components(&self.id.sha256, many)?;
+            }
+        }
+        for object in &all_required {
+            if !self.holds(object)? {
+                return Err(Error::Absent(object.sha256.clone()));
+            }
+        }
         Ok(())
     }
 

@@ -23,7 +23,21 @@ struct Root {
 /// and runtime. The last handle dropping closes it. Never keep a stopped runtime alive.
 type TransferKey = (String, bool, tokio::runtime::Id);
 #[derive(Clone, Default)]
-pub(super) struct Transfers(Arc<Mutex<std::collections::HashMap<TransferKey, Weak<Fetcher>>>>);
+pub(super) struct Transfers {
+    pool: Arc<Mutex<std::collections::HashMap<TransferKey, Weak<Fetcher>>>>,
+    #[cfg(test)]
+    write_back_gate: Arc<Mutex<Option<tokio::sync::watch::Receiver<bool>>>>,
+}
+
+#[cfg(test)]
+impl Transfers {
+    pub(super) fn set_write_back_gate(&self, gate: tokio::sync::watch::Receiver<bool>) {
+        *self
+            .write_back_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gate);
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Remote {
@@ -75,12 +89,22 @@ impl Remote {
         // another operation has promoted the same transfer.
         let key = (self.origin_key.clone(), self.offline, tokio::runtime::Handle::current().id());
         let fetcher = {
-            let mut pool = self.transfers.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut pool = self.transfers.pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             pool.retain(|_, f| f.strong_count() > 0);
             match pool.get(&key).and_then(Weak::upgrade) {
                 Some(in_flight) => in_flight,
                 None => {
                     let new = Arc::new(Fetcher::new(store, self.endpoint.transport.clone(), volume, fetch::Config::default()));
+                    #[cfg(test)]
+                    if let Some(gate) = self
+                        .transfers
+                        .write_back_gate
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                    {
+                        new.set_write_back_gate(gate);
+                    }
                     pool.insert(key.clone(), Arc::downgrade(&new));
                     new
                 }
@@ -105,10 +129,10 @@ impl Remote {
                 }
             }
         };
-        // Only the last owner waits for volume write-back. A small request
-        // must not be blocked by other transfers sharing this downloader.
+        // Detach background write-back settlement so a slow volume write-back
+        // from another transfer never blocks a foreground request.
         let last = {
-            let mut pool = self.transfers.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut pool = self.transfers.pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if Arc::strong_count(&fetcher) == 1 {
                 pool.remove(&key);
                 true
@@ -116,7 +140,11 @@ impl Remote {
                 false
             }
         };
-        if last { fetcher.settled().await; }
+        if last && !fetcher.is_settled() {
+            tokio::spawn(async move {
+                fetcher.settled().await;
+            });
+        }
         for object in &objects {
             if !self.store.reuse(object)? {
                 return fail(Kind::NotFound, format!("{} still absent after fetch", object.id()));
@@ -144,26 +172,27 @@ impl Remote {
             let Some(model) = self.store.get_ref(&reference.model_id)? else { return Ok(None) };
             Ok(model.resolve(release, lane).ok().map(|(release, lane, object)| Root { object, release, lane: lane.unwrap_or_default() }))
         };
-        let local;
-        let endpoint = match self.offline {
-            false => &self.endpoint,
-            true if self.mirror.is_none() => {
-                return recorded()?.ok_or_else(|| Failure { kind: Kind::NotFound, detail: format!("{} is not cached", reference.model_id) });
+        if self.offline {
+            // Local models always live in this store; offline mode checks the local cache's
+            // recorded ref first before falling back to read-only inspection of any mirror.
+            if let Some(found) = recorded()? {
+                return Ok(found);
             }
-            true => {
-                // An absolute directory cannot be interpreted as an HTTP endpoint, and carries no
-                // provider even if Config supplies one for the Hub.
-                let mirror = self.mirror.as_ref().expect("a mirror");
-                let path = std::path::absolute(mirror).map_err(|error| io_failure(mirror.display(), error))?;
-                let path = path.to_str().ok_or_else(|| Failure { kind: Kind::Invalid, detail: "mirror path is not UTF-8".into() })?;
-                local = Endpoint {
-                    inner: Arc::new(fetch::Endpoint::new(&self.endpoint.transport, path, None).map_err(from_native)?),
-                    transport: self.endpoint.transport.clone(),
-                };
-                &local
+            if reference.model_id.starts_with("local/") {
+                return fail(Kind::NotFound, format!("{} is not cached", reference.model_id));
             }
-        };
-        match endpoint.inner.resolve(&reference.model_id, release, lane, hardware).await.map_err(from_native) {
+            let Some(mirror) = &self.mirror else {
+                return fail(Kind::NotFound, format!("{} is not cached", reference.model_id));
+            };
+            let Some(model) = Store::read_ref_in(mirror, &reference.model_id)? else {
+                return fail(Kind::NotFound, format!("{} is not cached", reference.model_id));
+            };
+            let (release, lane, object) = model
+                .resolve(release, lane)
+                .map_err(|e| Failure { kind: Kind::NotFound, detail: e.to_string() })?;
+            return Ok(Root { object, release, lane: lane.unwrap_or_default() });
+        }
+        match self.endpoint.inner.resolve(&reference.model_id, release, lane, hardware).await.map_err(from_native) {
             Ok(resolved) => {
                 for reason in &resolved.reasons {
                     tracing::warn!("{reason}");

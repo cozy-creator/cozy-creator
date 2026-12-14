@@ -43,7 +43,7 @@ where
     };
     if caller.runtime_flavor() == RuntimeFlavor::CurrentThread
         && remote.is_some_and(|source| {
-            !source.offline && source.mirror.is_none()
+            !source.offline
                 && ["http://", "https://", "s3://"].iter()
                     .any(|scheme| source.endpoint.inner.url().starts_with(*scheme))
         })
@@ -848,6 +848,28 @@ mod blocking_tests {
         let error = model.read_decoded("weight").unwrap_err();
         assert_eq!(error.kind, Kind::Unsupported);
         assert!(error.detail.contains("ensure"));
+        // A non-offline network endpoint with a configured mirror can still hit the network on a
+        // mirror miss, so CurrentThread must refuse synchronous misses there too.
+        let empty_mirror = dir.path().join("empty-mirror");
+        fs::create_dir_all(&empty_mirror).unwrap();
+        let mirrored_client = super::super::Client::new(super::super::Config {
+            cache_dir: dir.path().join("mirrored-cache"),
+            endpoint: "https://example.invalid".into(),
+            mirror: Some(empty_mirror),
+            ca_der: None,
+            token: None,
+        })
+        .unwrap();
+        let mirrored_ck = mirrored_client
+            .view(&header.to_cbor().unwrap(), &[token.clone()], &super::super::Open::default())
+            .unwrap();
+        let mirrored_err = mirrored_ck
+            .component("model")
+            .unwrap()
+            .read_decoded("weight")
+            .unwrap_err();
+        assert_eq!(mirrored_err.kind, Kind::Unsupported);
+        assert!(mirrored_err.detail.contains("ensure"));
         client.store.put_bytes(&weights).unwrap();
         assert_eq!(model.read_decoded("weight").unwrap(), weights);
     }

@@ -630,4 +630,284 @@ mod tests {
         assert!(!f.client.store.holds(&ObjectRef::of(&f.tokenizer)));
         assert!(!f.client.store.holds(&ObjectRef::of(&f.weights)));
     }
+
+    #[tokio::test]
+    async fn offline_wrong_length_header_fails_integrity_without_unlinking_leased_blob() {
+        let f = fixture();
+        let x = ObjectRef::of(&f.weights);
+
+        // Caller A loads and pins valid blob X via Ready.
+        let LoadOutcome::Ready(ready) = f
+            .client
+            .load(
+                LoadPlan::new(
+                    &f.name,
+                    Selection::Tensors {
+                        component: "model".into(),
+                        keys: vec!["weight".into()],
+                    },
+                ),
+                LoadPolicy::Wait,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Ready for valid blob")
+        };
+        assert!(f.client.store.holds(&x));
+        assert!(f.client.store.leases().is_object_leased(&x.sha256));
+
+        // Caller B presents a bad header citing (X.sha256, L + 1) in offline mode.
+        let (mut bad_header, _, _) = crate::store::file::tests::fixture();
+        bad_header.chunks[0].length = x.length + 1;
+        let bad_path = f._dir.path().join("bad-length.cozytensors");
+        std::fs::write(&bad_path, bad_header.to_cbor().unwrap()).unwrap();
+
+        let err = f
+            .client
+            .load(
+                LoadPlan::new(
+                    bad_path.to_string_lossy(),
+                    Selection::Tensors {
+                        component: "model".into(),
+                        keys: vec!["weight".into()],
+                    },
+                ),
+                LoadPolicy::Offline,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, Kind::Integrity);
+        assert!(f.client.store.holds(&x), "valid leased blob X must remain intact");
+        assert_eq!(
+            ready
+                .checkpoint()
+                .component("model")
+                .unwrap()
+                .read_decoded("weight")
+                .unwrap(),
+            f.weights
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_cached_named_model_and_local_ref_work_with_readonly_blob_only_mirror() {
+        #[cfg(unix)]
+        struct RestorePerms(Vec<std::path::PathBuf>);
+        #[cfg(unix)]
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                for path in self.0.iter().rev() {
+                    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (header, weights, tokenizer) = crate::store::file::tests::fixture();
+        let weights_ref = ObjectRef::of(&weights);
+
+        let seed_cache = |cache_dir: &Path| {
+            let store = Store::open(cache_dir).unwrap();
+            let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            store.put_bytes(&tokenizer).unwrap();
+            let tree_doc =
+                crate::format::Tree::of("f32", header_ref, &std::collections::BTreeMap::new())
+                    .unwrap();
+            let tree_ref = store.put_tree(&tree_doc).unwrap();
+            store
+                .update_ref("org/model", |_| {
+                    let mut model = crate::format::Model::new("org/model");
+                    model.set_lane("1.0.0", "f32", tree_ref.clone());
+                    Some(model)
+                })
+                .unwrap();
+            store
+                .update_ref("local/my-model", |_| {
+                    let mut model = crate::format::Model::new("local/my-model");
+                    model.add_checkpoint(tree_ref.clone());
+                    Some(model)
+                })
+                .unwrap();
+        };
+
+        // Case 1: blob-only read-only mirror containing ONLY blobs/<weights> (no refs/, no format).
+        let cache_1 = dir.path().join("cache-1");
+        seed_cache(&cache_1);
+        let mirror_dir = dir.path().join("mirror");
+        let mirror_blob = mirror_dir.join(weights_ref.key());
+        std::fs::create_dir_all(mirror_blob.parent().unwrap()).unwrap();
+        std::fs::write(&mirror_blob, &weights).unwrap();
+
+        #[cfg(unix)]
+        let _restore_mirror = {
+            use std::os::unix::fs::PermissionsExt;
+            let shard_b = mirror_blob.parent().unwrap().to_path_buf();
+            let shard_a = shard_b.parent().unwrap().to_path_buf();
+            let blobs_dir = shard_a.parent().unwrap().to_path_buf();
+            std::fs::set_permissions(&mirror_blob, std::fs::Permissions::from_mode(0o444))
+                .unwrap();
+            let dirs = vec![shard_b, shard_a, blobs_dir, mirror_dir.clone()];
+            for d in &dirs {
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o555)).unwrap();
+            }
+            RestorePerms(dirs)
+        };
+
+        let client_1 = Client::new(Config {
+            cache_dir: cache_1,
+            endpoint: "https://example.invalid".into(),
+            mirror: Some(mirror_dir.clone()),
+            token: None,
+            ca_der: None,
+        })
+        .unwrap();
+
+        let LoadOutcome::Ready(ready) = client_1
+            .load(LoadPlan::new("org/model@1.0.0", Selection::All), LoadPolicy::Offline)
+            .await
+            .unwrap()
+        else {
+            panic!("expected Ready from cached ref + read-only blob mirror")
+        };
+        assert_eq!(
+            ready
+                .checkpoint()
+                .component("model")
+                .unwrap()
+                .read_decoded("weight")
+                .unwrap(),
+            weights
+        );
+        assert!(!mirror_dir.join("format").exists(), "mirror must not be mutated");
+        assert!(!mirror_dir.join("refs").exists(), "mirror must not be mutated");
+
+        // local/ models also resolve from the local store even when a read-only mirror is set.
+        let LoadOutcome::Ready(local_ready) = client_1
+            .load(LoadPlan::new("local/my-model", Selection::All), LoadPolicy::Offline)
+            .await
+            .unwrap()
+        else {
+            panic!("expected Ready for local/ model with read-only mirror")
+        };
+        assert_eq!(
+            local_ready
+                .checkpoint()
+                .component("model")
+                .unwrap()
+                .asset("tokenizer.json")
+                .unwrap(),
+            tokenizer
+        );
+
+        // Case 2: empty read-only mirror returns Missing { objects: [weights] } with zero writes.
+        let cache_2 = dir.path().join("cache-2");
+        seed_cache(&cache_2);
+        let empty_mirror = dir.path().join("empty-mirror");
+        std::fs::create_dir_all(&empty_mirror).unwrap();
+        #[cfg(unix)]
+        let _restore_empty = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&empty_mirror, std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+            RestorePerms(vec![empty_mirror.clone()])
+        };
+
+        let client_2 = Client::new(Config {
+            cache_dir: cache_2,
+            endpoint: "https://example.invalid".into(),
+            mirror: Some(empty_mirror.clone()),
+            token: None,
+            ca_der: None,
+        })
+        .unwrap();
+
+        let LoadOutcome::Missing { objects, .. } = client_2
+            .load(LoadPlan::new("org/model@1.0.0", Selection::All), LoadPolicy::Offline)
+            .await
+            .unwrap()
+        else {
+            panic!("expected Missing when weights are absent from both cache and mirror")
+        };
+        assert_eq!(objects, vec![weights_ref]);
+        assert!(!empty_mirror.join("format").exists());
+        assert!(!empty_mirror.join("refs").exists());
+    }
+
+    #[tokio::test]
+    async fn foreground_deadline_load_does_not_block_on_slow_volume_write_back() {
+        let f = fixture();
+        let mirror_dir = f._dir.path().join("mirror");
+        std::fs::create_dir_all(&mirror_dir).unwrap();
+        let client = Client::new(Config {
+            cache_dir: f._dir.path().join("wb-cache"),
+            endpoint: f.client.config.endpoint.clone(),
+            mirror: Some(mirror_dir),
+            token: None,
+            ca_der: None,
+        })
+        .unwrap();
+
+        // Hold all volume write-backs open so any synchronous `settled().await` would block
+        // past the foreground deadline.
+        let (release_wb, wb_gate) = tokio::sync::watch::channel(false);
+        client.transfers.set_write_back_gate(wb_gate);
+
+        // Background Prefetch downloads weights and leaves a slow write-back in flight.
+        let prefetch_plan = LoadPlan::new(
+            &f.name,
+            Selection::Tensors {
+                component: "model".into(),
+                keys: vec!["weight".into()],
+            },
+        );
+        let LoadOutcome::Pending(prefetch_ticket) = client
+            .load(prefetch_plan, LoadPolicy::Prefetch)
+            .await
+            .unwrap()
+        else {
+            panic!("expected Pending ticket from Prefetch")
+        };
+        let _prefetched = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            prefetch_ticket.wait(),
+        )
+        .await
+        .expect("prefetch must not block on slow volume write-back")
+        .unwrap();
+
+        // Small foreground Deadline request must complete Ready immediately while write-back is
+        // still blocked on `release_wb`.
+        let deadline = Instant::now() + std::time::Duration::from_millis(500);
+        let LoadOutcome::Ready(ready) = client
+            .load(LoadPlan::new(&f.name, token()), LoadPolicy::Deadline(deadline))
+            .await
+            .unwrap()
+        else {
+            panic!("foreground Deadline load blocked on slow volume write-back")
+        };
+        assert_eq!(
+            ready
+                .checkpoint()
+                .component("model")
+                .unwrap()
+                .asset("tokenizer.json")
+                .unwrap(),
+            f.tokenizer
+        );
+        assert!(
+            release_wb.receiver_count() > 1,
+            "detached write-back settlement must still be pending before gate release"
+        );
+
+        // Release the write-back gate and verify all detached background tasks settle cleanly.
+        let _ = release_wb.send(true);
+        drop(ready);
+        drop(_prefetched);
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(2), release_wb.closed())
+            .await
+            .expect("detached background write-back settlement must finish cleanly");
+    }
 }

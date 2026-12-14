@@ -180,9 +180,10 @@ impl Endpoint {
         check_model_name(name)?;
         let base = match &self.at {
             At::Http(base) => base,
-            At::Dir(..) => {
-                // The store's own record of the model: the one way refs are read and written.
-                let Some(model) = self.store()?.get_ref(name).map_err(crate::store::Error::refusal)? else {
+            At::Dir(root, _) => {
+                // Read refs directly from `root/refs/...` without calling `Store::open` so a
+                // read-only or blob-only directory endpoint / mirror is never mutated.
+                let Some(model) = Store::read_ref_in(root, name).map_err(crate::store::Error::refusal)? else {
                     return refuse(Code::REF_NOT_FOUND, format!("no model {name} at {}", self.url));
                 };
                 let unread = |e: crate::format::Error| Refusal { code: Code::UNKNOWN_FORMAT, detail: format!("{name}: {e}") };

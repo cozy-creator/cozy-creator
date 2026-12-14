@@ -868,6 +868,8 @@ pub(crate) struct Shared {
     started: Notify,
     volume_reads: Semaphore,
     write_backs: Semaphore,
+    #[cfg(test)]
+    write_back_gate: Mutex<Option<watch::Receiver<bool>>>,
     pub stats: Counters,
 }
 
@@ -1365,8 +1367,15 @@ impl Shared {
             started: Notify::new(),
             volume_reads: Semaphore::new(VOLUME_READS),
             write_backs: Semaphore::new(WRITE_BACKS),
+            #[cfg(test)]
+            write_back_gate: Mutex::new(None),
             stats: Counters::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_write_back_gate(&self, gate: watch::Receiver<bool>) {
+        *lock(&self.write_back_gate) = Some(gate);
     }
 
     /// Stops the dispatcher and every transfer.
@@ -1386,6 +1395,11 @@ impl Shared {
             }
             notified.await;
         }
+    }
+
+    /// Whether no task or write-back is currently in flight.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.busy.load(Ordering::Acquire) == 0
     }
 
     /// Resolves once no task or write-back is left.
@@ -2012,6 +2026,35 @@ impl Shared {
             let priority = task.priority.load(Ordering::Acquire);
             let shared = Arc::clone(&self);
             tokio::spawn(async move {
+                // Ensure a panicking origin/token provider or cancelled task always finishes
+                // `task`, notifies waiters, and decrements `shared.busy` so `settled()` never
+                // wedges.
+                struct FinishGuard {
+                    shared: Arc<Shared>,
+                    task: Arc<Task>,
+                    finished: bool,
+                }
+                impl FinishGuard {
+                    fn finish(mut self, outcome: Result<Tier>) {
+                        self.finished = true;
+                        self.shared.finish(&self.task, outcome);
+                    }
+                }
+                impl Drop for FinishGuard {
+                    fn drop(&mut self) {
+                        if !self.finished {
+                            self.shared.finish(
+                                &self.task,
+                                refuse(Code::TRANSFER_FAILED, "fetch task terminated unexpectedly"),
+                            );
+                        }
+                    }
+                }
+                let guard = FinishGuard {
+                    shared: Arc::clone(&shared),
+                    task: Arc::clone(&task),
+                    finished: false,
+                };
                 let began = Instant::now();
                 let outcome = tokio::select! {
                     outcome = shared.fetch(&task, permit) => outcome,
@@ -2029,7 +2072,7 @@ impl Shared {
                         tracing::info!(object = %task.object.sha256, bytes, kept, ?tier, seconds = began.elapsed().as_secs_f64(), requests, hedged, extra, slowest_range_s, slowest_range_kbps, priority, "landed");
                     }
                 }
-                shared.finish(&task, outcome);
+                guard.finish(outcome);
             });
         }
     }
@@ -2494,6 +2537,20 @@ impl Shared {
         self.busy_one();
         let shared = Arc::clone(self);
         tokio::spawn(async move {
+            struct BusyGuard(Arc<Shared>);
+            impl Drop for BusyGuard {
+                fn drop(&mut self) {
+                    self.0.unbusy();
+                }
+            }
+            let _busy = BusyGuard(Arc::clone(&shared));
+            #[cfg(test)]
+            {
+                let gate = lock(&shared.write_back_gate).clone();
+                if let Some(mut gate) = gate {
+                    let _ = gate.wait_for(|released| *released).await;
+                }
+            }
             if let Ok(_writing) = shared.write_backs.acquire().await {
                 if volume.answering() {
                     let store = Arc::clone(&shared.store);
@@ -2505,7 +2562,6 @@ impl Shared {
                     };
                 }
             }
-            shared.unbusy();
         });
     }
 }
@@ -2795,6 +2851,48 @@ mod tests {
             let order = lock(&located).clone();
             assert_eq!(order, vec![a1.sha256, c1.sha256, a2.sha256, b1.sha256],
                 "EMERGENCY c1 must never be demoted, and aged Band-0 seq 101 (a2) must preempt younger Band-0 seq 120 (b1)");
+        });
+    }
+
+    #[test]
+    fn panicking_origin_decrements_busy_and_unblocks_settled_and_waiters() {
+        struct PanickingOrigin;
+        impl Origin for PanickingOrigin {
+            fn locate<'a>(&'a self, _objects: &'a [ObjectRef]) -> super::super::Boxed<'a, Result<Vec<Location>>> {
+                Box::pin(async {
+                    panic!("simulated token provider / origin panic");
+                })
+            }
+            fn public(&self) -> bool {
+                false
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(Store::open(dir.path().join("store")).unwrap());
+            let client = Client::new(super::super::SourcePolicy::default());
+            let fetcher = super::super::Fetcher::new(
+                store,
+                client,
+                None,
+                super::super::Config { requests: 1 },
+            );
+            let origin: Arc<dyn Origin> = Arc::new(PanickingOrigin);
+            let target = ObjectRef::of(b"panic-target-object");
+            let err = tokio::time::timeout(
+                Duration::from_secs(2),
+                fetcher.objects(&origin, std::slice::from_ref(&target), &super::super::Want::default()),
+            )
+            .await
+            .expect("waiter must not hang when fetch task panics")
+            .unwrap_err();
+            assert_eq!(err.code, Code::TRANSFER_FAILED);
+            tokio::time::timeout(Duration::from_secs(2), fetcher.settled())
+                .await
+                .expect("settled() must not wedge after a panicking fetch task");
+            assert!(fetcher.is_settled());
         });
     }
 }

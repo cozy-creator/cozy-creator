@@ -67,19 +67,27 @@ impl Store {
 
     /// Case-folded local filenames; a nonportable segment is its hash, prefixed `%`.
     pub(super) fn ref_path(&self, name: &str) -> Result<PathBuf> {
+        Self::ref_path_under(&self.root, name)
+    }
+
+    pub(crate) fn ref_path_under(root: &Path, name: &str) -> Result<PathBuf> {
         // The format's repository name, as the public Ref takes it; is_name remains the
         // stricter grammar for writer keys.
         match name.split_once('/') {
-            Some((org, model)) if model_name(name) => Ok(self
-                .root
+            Some((org, model)) if model_name(name) => Ok(root
                 .join("refs")
                 .join(ref_segment(org))
                 .join(format!("{}.json", ref_segment(model)))),
             _ => Err(invalid(
-                self.root.join("refs"),
+                root.join("refs"),
                 format!("{name:?} is not org/name"),
             )),
         }
+    }
+
+    /// Read a model ref directly under `root/refs/...` without opening or writing `root`.
+    pub(crate) fn read_ref_in(root: &Path, name: &str) -> Result<Option<Model>> {
+        Self::canonical_ref(&Self::ref_path_under(root, name)?, name)
     }
 
     fn canonical_ref(path: &Path, name: &str) -> Result<Option<Model>> {
@@ -104,7 +112,7 @@ impl Store {
     }
 
     pub fn get_ref(&self, name: &str) -> Result<Option<Model>> {
-        Self::canonical_ref(&self.ref_path(name)?, name)
+        Self::read_ref_in(&self.root, name)
     }
 
     /// Changes ref `name` to what `change` makes of it; `None` removes it. Naming a commit is a

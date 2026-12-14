@@ -334,9 +334,19 @@ impl Fetcher {
         self.shared.promote(objects, priority);
     }
 
+    /// Whether nothing is queued, downloading or being written back to the volume.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.shared.is_settled()
+    }
+
     /// Resolves once nothing is queued, downloading or being written back to the volume.
     pub(crate) async fn settled(&self) {
         self.shared.settled().await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_write_back_gate(&self, gate: tokio::sync::watch::Receiver<bool>) {
+        self.shared.set_write_back_gate(gate);
     }
 
     /// The commit `tree`: its repo files, and its header with the components `want` selects.
