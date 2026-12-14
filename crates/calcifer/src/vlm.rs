@@ -7,8 +7,9 @@
 //! 1. Explicit OpenAI-compatible BYOK endpoint (`COZY_VLM_BASE_URL`, optional `COZY_VLM_API_KEY`,
 //!    `COZY_VLM_MODEL` defaulting to `"openuncensored/qwen4-35b-a3b-uncensored"`).
 //! 2. Local `cozy-llama` HTTP server (`COZY_LLAMA_URL`).
-//! 3. Ready GPU machine via Calcifer `qwen4/ask` run (Tier 1 remote warm GPU machine, else Tier 2
-//!    local GPU machine), pinned strictly to an already-ready machine so it never triggers a rental.
+//! 3. Ready GPU machine via Calcifer `qwen4/ask` run (respecting the project's pinned machines
+//!    first, then ranking by VLM checkpoint warmth in VRAM, on-disk cache, and remote-before-local
+//!    load), pinned strictly to an already-ready machine so it never triggers a rental.
 //! 4. Actionable `Kind::Unavailable` (`vlm_unavailable`) refusal when no backend is available.
 use std::{collections::VecDeque, fmt, sync::Arc, time::Duration};
 
@@ -16,6 +17,8 @@ use ::api::{
     calcifer::{Event, MachineKind, MachineState, On, RunRequest, Status},
     error::{Error, Kind},
     ids::RunId,
+    machine as v1,
+    model_ref::ModelRef,
 };
 use base64::Engine as _;
 use futures_util::{
@@ -35,6 +38,9 @@ pub(crate) const DEFAULT_VLM_MODEL: &str = "openuncensored/qwen4-35b-a3b-uncenso
 /// Default TensorHub checkpoint used when routing through a ready GPU machine's `qwen4/ask` tool
 /// (`0.2.0` publishes the 4-bit `q4_k_m` GGUF lane + bundled `mmproj`; Owner decision 2026-12-13).
 pub(crate) const DEFAULT_QWEN4_CHECKPOINT: &str = "openuncensored/qwen4-35b-a3b-uncensored@0.2.0";
+/// Minimum GPU VRAM required to auto-select a cold machine for the default 4-bit Qwen4-35B
+/// checkpoint unless the model is already cached/warm there or `COZY_VLM_MODEL` is overridden.
+const DEFAULT_VLM_MIN_VRAM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Default upper bound for a single VLM chat completion or streaming rewrite.
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Maximum error response body bytes captured from a failing HTTP VLM backend.
@@ -162,7 +168,9 @@ impl VlmBackend {
     /// Order:
     /// 1. `COZY_VLM_BASE_URL` (explicit BYOK OpenAI-compatible VLM).
     /// 2. `COZY_LLAMA_URL` (local `cozy-llama` OpenAI-compatible HTTP server).
-    /// 3. Ready GPU machine via Calcifer (`qwen4/ask`), preferring remote warm machines over local.
+    /// 3. Ready GPU machine via Calcifer (`qwen4/ask`), respecting project-pinned machines first,
+    ///    then preferring machines with the target VLM checkpoint warm in VRAM or cached on disk,
+    ///    then least-busy remote GPUs before local.
     /// 4. Actionable `vlm_unavailable` refusal.
     pub(crate) fn resolve(calcifer_ctx: Option<(&Arc<Api>, &str)>) -> Result<Self, Error> {
         if let Some(env_backend) = Self::resolve_from_env() {
@@ -239,39 +247,408 @@ impl VlmBackend {
         None
     }
 
-    /// Selects an already-ready GPU machine reachable via Calcifer (`qwen4/ask`), preferring
-    /// Tier 1 remote warm machines (`Rental` / `Added`) over Tier 2 `Local`.
+    /// Selects an already-ready GPU machine reachable via Calcifer (`qwen4/ask`), strictly never
+    /// triggering a rental.
+    ///
+    /// Respects the project's pinned machine(s) (`project::machines_of`) before falling back to
+    /// other ready GPUs, and ranks eligible candidates by VLM checkpoint warmth in VRAM,
+    /// on-disk cache status, remote-before-local locality, and current load.
     fn resolve_machine(api: &Arc<Api>, project_id: &str) -> Option<Self> {
         let rows = api.calcifer.store().live_machines().ok()?;
-        let is_ready_gpu = |row: &crate::store::MachineRow| -> bool {
-            row.state == MachineState::Ready
-                && row.endpoint.is_some()
-                && api.machines.closing(&row.name).is_none()
-                && api
-                    .machines
-                    .live_frame(&row.name)
-                    .is_some_and(|frame| !frame.gpus.is_empty())
-        };
+        let local_ok = platform::Os::CURRENT.local_inference();
+        let candidates: Vec<VlmMachineCandidate> = rows
+            .into_iter()
+            .filter(|row| {
+                row.state == MachineState::Ready
+                    && row.endpoint.is_some()
+                    && (row.kind != MachineKind::Local || local_ok)
+                    && api.machines.closing(&row.name).is_none()
+                    && api.machines.gone(&row.name).is_none()
+            })
+            .filter_map(|row| {
+                let frame = api.machines.live_frame(&row.name)?;
+                Some(VlmMachineCandidate {
+                    name: row.name,
+                    kind: row.kind,
+                    frame,
+                })
+            })
+            .collect();
 
-        let remote = rows.iter().find(|row| {
-            matches!(row.kind, MachineKind::Rental | MachineKind::Added) && is_ready_gpu(row)
-        });
-        let local = rows.iter().find(|row| {
-            row.kind == MachineKind::Local
-                && platform::Os::CURRENT.local_inference()
-                && is_ready_gpu(row)
-        });
-        let chosen = remote.or(local)?;
-        let checkpoint =
-            env_non_empty("COZY_VLM_MODEL").unwrap_or_else(|| DEFAULT_QWEN4_CHECKPOINT.to_owned());
+        let pinned: Vec<String> = crate::project::machines_of(api, project_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|on| match on {
+                On::Machine(name) => Some(name),
+                _ => None,
+            })
+            .collect();
+
+        let project_encrypted = crate::project::named(api, project_id)
+            .ok()
+            .is_some_and(|root| crate::project::vault::encrypted(&root));
+        let explicit_model = env_non_empty("COZY_VLM_MODEL");
+        let model_overridden = explicit_model.is_some();
+        let checkpoint = explicit_model.unwrap_or_else(|| DEFAULT_QWEN4_CHECKPOINT.to_owned());
+        let machine = select_vlm_machine(
+            &candidates,
+            &pinned,
+            &checkpoint,
+            VlmSelectionOptions {
+                project_encrypted,
+                model_overridden,
+            },
+        )?
+        .to_owned();
 
         Some(Self::CalciferRun {
             api: api.clone(),
             project_id: project_id.to_owned(),
-            machine: chosen.name.clone(),
+            machine,
             checkpoint,
         })
     }
+}
+
+/// Snapshot of a ready GPU machine considered when routing Calcifer VLM runs (`qwen4/ask`).
+#[derive(Clone, Debug)]
+pub(crate) struct VlmMachineCandidate {
+    pub(crate) name: String,
+    pub(crate) kind: MachineKind,
+    pub(crate) frame: v1::StatusFrame,
+}
+
+/// Additional routing constraints derived from the project and environment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VlmSelectionOptions {
+    /// When `true`, the project is encrypted and must never route onto `MachineKind::Added`
+    /// machines (which may belong to another user/host).
+    pub(crate) project_encrypted: bool,
+    /// When `true`, `COZY_VLM_MODEL` was explicitly overridden, bypassing the default 16 GiB
+    /// cold-GPU VRAM floor for Qwen4-35B.
+    pub(crate) model_overridden: bool,
+}
+
+/// Parsed target checkpoint used to match `StatusFrame::{warm, resident, models}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TargetCheckpoint {
+    /// Lowercased repository (`org/name` or `local/<alias>`), empty for hash-only refs.
+    model: String,
+    /// Optional release label (e.g. `"0.2.0"`). `None` matches any release.
+    release: Option<String>,
+    /// Optional explicit checkpoint/manifest digest (`sha256:<hex>`).
+    digest: Option<String>,
+}
+
+impl TargetCheckpoint {
+    fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("sha256:") {
+            return Self {
+                model: String::new(),
+                release: None,
+                digest: Some(trimmed.to_ascii_lowercase()),
+            };
+        }
+        match ModelRef::parse(trimmed) {
+            Ok(ModelRef::Hub { model, release }) => Self {
+                model: model.to_string(),
+                release,
+                digest: None,
+            },
+            Ok(ModelRef::Checkpoint { model, checkpoint }) => Self {
+                model: model.to_string(),
+                release: None,
+                digest: Some(checkpoint.to_string()),
+            },
+            Ok(ModelRef::Local(alias)) => Self {
+                model: format!("local/{alias}"),
+                release: None,
+                digest: None,
+            },
+            Ok(ModelRef::Provider(_)) | Err(_) => {
+                let (model, pin) = match trimmed.split_once('@') {
+                    Some((m, p)) => (m.trim(), Some(p.trim())),
+                    None => (trimmed, None),
+                };
+                if let Some(pin) = pin.filter(|p| p.starts_with("sha256:")) {
+                    Self {
+                        model: model.to_ascii_lowercase(),
+                        release: None,
+                        digest: Some(pin.to_ascii_lowercase()),
+                    }
+                } else {
+                    let release = pin
+                        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("latest"))
+                        .map(str::to_owned);
+                    Self {
+                        model: model.to_ascii_lowercase(),
+                        release,
+                        digest: None,
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_default_qwen4(&self) -> bool {
+        let default_release = DEFAULT_QWEN4_CHECKPOINT
+            .split_once('@')
+            .map(|(_, release)| release);
+        self.digest.is_none()
+            && self.model.eq_ignore_ascii_case(DEFAULT_VLM_MODEL)
+            && self
+                .release
+                .as_deref()
+                .is_none_or(|r| Some(r) == default_release)
+    }
+
+    fn matches_model_choice(&self, choice: &v1::ModelChoice) -> bool {
+        if let Some(digest) = &self.digest {
+            return choice.manifest.eq_ignore_ascii_case(digest)
+                && (self.model.is_empty()
+                    || choice.model.is_empty()
+                    || choice.model.eq_ignore_ascii_case(&self.model));
+        }
+        if self.model.is_empty() || !choice.model.eq_ignore_ascii_case(&self.model) {
+            return false;
+        }
+        match &self.release {
+            Some(release) => choice.release.is_empty() || choice.release == *release,
+            None => true,
+        }
+    }
+
+    fn matches_warm_item(&self, item: &v1::WarmItem) -> bool {
+        if !item.models.is_empty() {
+            return item
+                .models
+                .iter()
+                .any(|choice| self.matches_model_choice(choice));
+        }
+        if !self.is_default_qwen4() {
+            return false;
+        }
+        let is_qwen4_pkg = matches!(
+            &item.source,
+            Some(v1::WarmSource::Release(release))
+                if release.package.eq_ignore_ascii_case("qwen4")
+                    || release
+                        .package
+                        .rsplit_once('/')
+                        .is_some_and(|(_, name)| name.eq_ignore_ascii_case("qwen4"))
+        );
+        is_qwen4_pkg
+            && (item.entrypoint.eq_ignore_ascii_case("ask")
+                || item.entrypoint.eq_ignore_ascii_case("caption")
+                || item.entrypoint.eq_ignore_ascii_case("write"))
+    }
+
+    fn matches_model_checkpoint(&self, model: &v1::Model, ckpt: &v1::Checkpoint) -> bool {
+        if let Some(digest) = &self.digest {
+            return (ckpt.manifest.eq_ignore_ascii_case(digest)
+                || ckpt.tree.eq_ignore_ascii_case(digest))
+                && (self.model.is_empty() || model.model.eq_ignore_ascii_case(&self.model));
+        }
+        if self.model.is_empty() || !model.model.eq_ignore_ascii_case(&self.model) {
+            return false;
+        }
+        if ckpt.role.eq_ignore_ascii_case("lora") {
+            return false;
+        }
+        match &self.release {
+            Some(release) => ckpt.release == *release,
+            None => true,
+        }
+    }
+
+    fn is_warm_in_vram(&self, frame: &v1::StatusFrame) -> bool {
+        if frame
+            .warm
+            .iter()
+            .any(|item| item.holds.eq_ignore_ascii_case("gpu") && self.matches_warm_item(item))
+        {
+            return true;
+        }
+        frame.resident.iter().any(|resident| {
+            resident.level.eq_ignore_ascii_case("gpu")
+                && resident.checkpoints.iter().any(|digest| {
+                    self.digest
+                        .as_deref()
+                        .is_some_and(|target| digest.eq_ignore_ascii_case(target))
+                        || frame.models.iter().any(|model| {
+                            model.checkpoints.iter().any(|ckpt| {
+                                self.matches_model_checkpoint(model, ckpt)
+                                    && (ckpt.manifest.eq_ignore_ascii_case(digest)
+                                        || ckpt.tree.eq_ignore_ascii_case(digest))
+                            })
+                        })
+                })
+        })
+    }
+
+    fn is_cached_on_disk(&self, frame: &v1::StatusFrame) -> bool {
+        let complete_in_models = frame.models.iter().any(|model| {
+            model.checkpoints.iter().any(|ckpt| {
+                self.matches_model_checkpoint(model, ckpt) && checkpoint_is_complete(ckpt)
+            })
+        });
+        if complete_in_models {
+            return true;
+        }
+        frame.warm.iter().any(|item| {
+            (item.holds.eq_ignore_ascii_case("gpu")
+                || item.holds.eq_ignore_ascii_case("host")
+                || item.holds.eq_ignore_ascii_case("imported")
+                || item.holds.eq_ignore_ascii_case("downloaded"))
+                && self.matches_warm_item(item)
+        })
+    }
+}
+
+fn checkpoint_is_complete(ckpt: &v1::Checkpoint) -> bool {
+    match ckpt.complete {
+        Some(complete) => complete,
+        None => ckpt.bytes > 0 && ckpt.held_bytes >= ckpt.bytes,
+    }
+}
+
+/// Summarizes GPU occupancy normalized by `frame.serving_gpus`:
+/// `(saturated_tier, load_per_gpu_milli, active_runs)` where `saturated_tier` is `0` when the
+/// machine has at least one free in-service GPU (`busy_gpus < serving_gpus`), else `1`.
+fn gpu_load(frame: &v1::StatusFrame) -> (u8, u64, usize) {
+    let serving = frame.serving_gpus as usize;
+    let active_runs = frame
+        .queue
+        .as_ref()
+        .map_or(0, Vec::len)
+        .max(frame.runs.len());
+    let busy_gpus: usize = match &frame.queue {
+        Some(queue) => queue
+            .iter()
+            .map(|root| {
+                if root.width > 0 {
+                    root.width as usize
+                } else if let Some(&width) = root.widths.first() {
+                    width as usize
+                } else {
+                    0
+                }
+            })
+            .sum(),
+        None => frame.runs.len(),
+    };
+    let saturated_tier = u8::from(serving == 0 || busy_gpus >= serving);
+    let load_per_gpu_milli = (busy_gpus as u64).saturating_mul(1000) / (serving.max(1) as u64);
+    (saturated_tier, load_per_gpu_milli, active_runs)
+}
+
+/// Pure, deterministic machine selector for Calcifer VLM routing (`qwen4/ask`).
+///
+/// Only selects among already-ready GPU candidates (never triggers a rental):
+/// 1. Safety filters: excludes broken, non-ready, `serving_gpus == 0`, out-of-service, and
+///    VRAM-capped test pods (`memory_limit_bytes > 0`); skips `MachineKind::Added` for encrypted
+///    projects; and enforces a 16 GiB VRAM floor on cold GPUs for the default Qwen4-35B
+///    checkpoint unless already warm/cached there or `COZY_VLM_MODEL` is overridden.
+/// 2. Scope filter: when `pinned` (from the project's configured machines) is non-empty,
+///    restricts candidates to matching pinned machines first. If none of the pinned machines
+///    are currently ready, falls back to ready non-`Added` GPU machines (`Rental` / `Local`),
+///    matching `project::machines_of` / `machines::fallback` (cl-1066).
+/// 3. Within eligible ready GPU candidates, ranks by:
+///    - Tier 0: target VLM checkpoint already warm in VRAM (`frame.warm` / `frame.resident`)
+///    - Tier 1: target VLM checkpoint already downloaded/complete on disk (`frame.models`)
+///    - Tier 2: all other ready GPUs
+///    Within each tier: remote ready GPU (`Rental` / `Added`) before `Local`, preferring
+///    machines with free GPUs (`free_gpus > 0`) and lowest GPU-normalized load, with
+///    deterministic tie-break by machine name.
+pub(crate) fn select_vlm_machine<'a>(
+    candidates: &'a [VlmMachineCandidate],
+    pinned: &[String],
+    checkpoint: &str,
+    options: VlmSelectionOptions,
+) -> Option<&'a str> {
+    let target = TargetCheckpoint::parse(checkpoint);
+    let enforce_vram_floor = !options.model_overridden && target.is_default_qwen4();
+
+    let ready_gpus: Vec<&VlmMachineCandidate> = candidates
+        .iter()
+        .filter(|c| {
+            if c.frame.broken.is_some()
+                || !(c.frame.phase.is_empty() || c.frame.phase == "ready")
+                || c.frame.serving_gpus == 0
+                || !c.frame.gpus.iter().any(|gpu| gpu.out_of_service.is_empty())
+                || c.frame.gpus.iter().any(|gpu| gpu.memory_limit_bytes > 0)
+            {
+                return false;
+            }
+            if options.project_encrypted && c.kind == MachineKind::Added {
+                return false;
+            }
+            if enforce_vram_floor
+                && !target.is_warm_in_vram(&c.frame)
+                && !target.is_cached_on_disk(&c.frame)
+            {
+                let total_vram: u64 = c
+                    .frame
+                    .gpus
+                    .iter()
+                    .filter(|gpu| gpu.out_of_service.is_empty())
+                    .map(|gpu| gpu.memory_bytes)
+                    .fold(0u64, u64::saturating_add);
+                if total_vram > 0 && total_vram < DEFAULT_VLM_MIN_VRAM_BYTES {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    if ready_gpus.is_empty() {
+        return None;
+    }
+
+    let eligible: Vec<&VlmMachineCandidate> = if pinned.is_empty() {
+        ready_gpus
+    } else {
+        let matched: Vec<&VlmMachineCandidate> = ready_gpus
+            .iter()
+            .copied()
+            .filter(|c| pinned.iter().any(|name| name.eq_ignore_ascii_case(&c.name)))
+            .collect();
+        if !matched.is_empty() {
+            matched
+        } else {
+            ready_gpus
+                .into_iter()
+                .filter(|c| c.kind != MachineKind::Added)
+                .collect()
+        }
+    };
+
+    eligible
+        .into_iter()
+        .min_by_key(|&c| {
+            let cache_tier: u8 = if target.is_warm_in_vram(&c.frame) {
+                0
+            } else if target.is_cached_on_disk(&c.frame) {
+                1
+            } else {
+                2
+            };
+            let locality_tier: u8 = match c.kind {
+                MachineKind::Rental | MachineKind::Added => 0,
+                MachineKind::Local => 1,
+            };
+            let (saturated_tier, load_per_gpu_milli, active_runs) = gpu_load(&c.frame);
+            (
+                cache_tier,
+                locality_tier,
+                saturated_tier,
+                load_per_gpu_milli,
+                active_runs,
+                c.name.as_str(),
+            )
+        })
+        .map(|c| c.name.as_str())
 }
 
 fn env_non_empty(name: &str) -> Option<String> {
@@ -1430,5 +1807,455 @@ mod tests {
         let rendered = format!("{backend:?}");
         assert!(!rendered.contains("super-secret-token"));
         assert!(rendered.contains("[redacted]"));
+    }
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    fn ready_gpu_candidate(name: &str, kind: MachineKind) -> VlmMachineCandidate {
+        ready_multi_gpu_candidate(name, kind, 1, 80 * GIB)
+    }
+
+    fn ready_multi_gpu_candidate(
+        name: &str,
+        kind: MachineKind,
+        gpu_count: u32,
+        vram_per_gpu_bytes: u64,
+    ) -> VlmMachineCandidate {
+        let gpus = (0..gpu_count)
+            .map(|index| v1::Gpu {
+                index,
+                name: "NVIDIA H100".into(),
+                memory_bytes: vram_per_gpu_bytes,
+                ..Default::default()
+            })
+            .collect();
+        VlmMachineCandidate {
+            name: name.to_owned(),
+            kind,
+            frame: v1::StatusFrame {
+                phase: "ready".into(),
+                gpus,
+                serving_gpus: gpu_count,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn warm_vlm_item(model: &str, release: &str, holds: &str) -> v1::WarmItem {
+        v1::WarmItem {
+            source: Some(v1::WarmSource::Release(v1::Release {
+                package: "cozy/qwen4".into(),
+                ..Default::default()
+            })),
+            entrypoint: "ask".into(),
+            models: vec![v1::ModelChoice {
+                parameter: "model".into(),
+                model: model.to_owned(),
+                release: release.to_owned(),
+                ..Default::default()
+            }],
+            level: v1::WarmLevel::Gpu,
+            holds: holds.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    fn cached_vlm_model(
+        model: &str,
+        release: &str,
+        manifest: &str,
+        complete: Option<bool>,
+    ) -> v1::Model {
+        v1::Model {
+            model: model.to_owned(),
+            checkpoints: vec![v1::Checkpoint {
+                release: release.to_owned(),
+                manifest: manifest.to_owned(),
+                role: "model".into(),
+                complete,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn select_vlm_machine_respects_project_pinned_machine_over_alphabetical_order() {
+        let opts = VlmSelectionOptions::default();
+        let mut gremmy = ready_gpu_candidate("gremmy", MachineKind::Rental);
+        gremmy
+            .frame
+            .warm
+            .push(warm_vlm_item(DEFAULT_VLM_MODEL, "0.2.0", "gpu"));
+        let zodd = ready_gpu_candidate("zodd", MachineKind::Rental);
+        let candidates = vec![gremmy, zodd];
+
+        // Project explicitly pinned to `zodd` must pick `zodd`, never `gremmy`.
+        assert_eq!(
+            select_vlm_machine(
+                &candidates,
+                &["zodd".to_owned()],
+                DEFAULT_QWEN4_CHECKPOINT,
+                opts,
+            ),
+            Some("zodd")
+        );
+
+        // Multiple pinned machines restrict scope to pinned candidates and still rank within them.
+        let mut kuro = ready_gpu_candidate("kuro", MachineKind::Rental);
+        kuro.frame.models.push(cached_vlm_model(
+            DEFAULT_VLM_MODEL,
+            "0.2.0",
+            "sha256:kuro",
+            Some(true),
+        ));
+        let mut three = candidates.clone();
+        three.push(kuro);
+        assert_eq!(
+            select_vlm_machine(
+                &three,
+                &["zodd".to_owned(), "kuro".to_owned()],
+                DEFAULT_QWEN4_CHECKPOINT,
+                opts,
+            ),
+            Some("kuro")
+        );
+
+        // When none of the pinned machines are currently ready, fall back to a ready rental
+        // (and never to an unnamed Added machine).
+        let stranger = ready_gpu_candidate("alpha-added", MachineKind::Added);
+        let rental = ready_gpu_candidate("gremmy", MachineKind::Rental);
+        assert_eq!(
+            select_vlm_machine(
+                &[stranger.clone(), rental],
+                &["offline-pod".to_owned()],
+                DEFAULT_QWEN4_CHECKPOINT,
+                opts,
+            ),
+            Some("gremmy")
+        );
+        assert_eq!(
+            select_vlm_machine(
+                &[stranger],
+                &["offline-pod".to_owned()],
+                DEFAULT_QWEN4_CHECKPOINT,
+                opts,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn select_vlm_machine_prefers_warm_then_cached_on_disk_for_target_checkpoint() {
+        let opts = VlmSelectionOptions::default();
+
+        // Warm in VRAM (`frame.warm`) beats cold alphabetically earlier `gremmy`.
+        let gremmy_cold = ready_gpu_candidate("gremmy", MachineKind::Rental);
+        let mut zodd_warm = ready_gpu_candidate("zodd", MachineKind::Rental);
+        zodd_warm
+            .frame
+            .warm
+            .push(warm_vlm_item(DEFAULT_VLM_MODEL, "0.2.0", "gpu"));
+        assert_eq!(
+            select_vlm_machine(
+                &[gremmy_cold.clone(), zodd_warm],
+                &[],
+                DEFAULT_QWEN4_CHECKPOINT,
+                opts,
+            ),
+            Some("zodd")
+        );
+
+        // Warm via idle executor residency (`frame.resident` + `frame.models`) also wins.
+        let mut zodd_resident = ready_gpu_candidate("zodd", MachineKind::Rental);
+        zodd_resident.frame.models.push(cached_vlm_model(
+            DEFAULT_VLM_MODEL,
+            "0.2.0",
+            "sha256:qwen4v02",
+            Some(true),
+        ));
+        zodd_resident.frame.resident.push(v1::Resident {
+            checkpoints: vec!["sha256:qwen4v02".into()],
+            gpus: vec![0],
+            level: "gpu".into(),
+        });
+        assert_eq!(
+            select_vlm_machine(
+                &[gremmy_cold.clone(), zodd_resident.clone()],
+                &[],
+                DEFAULT_QWEN4_CHECKPOINT,
+                opts,
+            ),
+            Some("zodd")
+        );
+
+        // Warm in VRAM beats merely cached on disk.
+        let mut gremmy_cached = ready_gpu_candidate("gremmy", MachineKind::Rental);
+        gremmy_cached.frame.models.push(cached_vlm_model(
+            DEFAULT_VLM_MODEL,
+            "0.2.0",
+            "sha256:qwen4v02",
+            Some(true),
+        ));
+        assert_eq!(
+            select_vlm_machine(
+                &[gremmy_cached, zodd_resident],
+                &[],
+                DEFAULT_QWEN4_CHECKPOINT,
+                opts,
+            ),
+            Some("zodd")
+        );
+
+        // Complete on disk (`frame.models`) beats partial download and wrong release.
+        let mut gremmy_partial = ready_gpu_candidate("gremmy", MachineKind::Rental);
+        gremmy_partial.frame.models.push(cached_vlm_model(
+            DEFAULT_VLM_MODEL,
+            "0.2.0",
+            "sha256:partial",
+            Some(false),
+        ));
+        gremmy_partial.frame.models.push(cached_vlm_model(
+            DEFAULT_VLM_MODEL,
+            "0.1.0",
+            "sha256:old",
+            Some(true),
+        ));
+        let mut zodd_cached = ready_gpu_candidate("zodd", MachineKind::Rental);
+        zodd_cached.frame.models.push(cached_vlm_model(
+            DEFAULT_VLM_MODEL,
+            "0.2.0",
+            "sha256:qwen4v02",
+            Some(true),
+        ));
+        assert_eq!(
+            select_vlm_machine(
+                &[gremmy_partial, zodd_cached.clone()],
+                &[],
+                DEFAULT_QWEN4_CHECKPOINT,
+                opts,
+            ),
+            Some("zodd")
+        );
+
+        // Unpinned checkpoint ref without `@release` still matches cached checkpoint of the repo.
+        assert_eq!(
+            select_vlm_machine(&[gremmy_cold, zodd_cached], &[], DEFAULT_VLM_MODEL, opts),
+            Some("zodd")
+        );
+    }
+
+    #[test]
+    fn select_vlm_machine_normalizes_load_by_serving_gpus_and_prefers_remote_before_local() {
+        let opts = VlmSelectionOptions::default();
+
+        // 2x H100 `zodd` with 1 active 1-GPU job still has 1 free GPU and beats saturated 1x H100 `gremmy`.
+        let mut gremmy_saturated =
+            ready_multi_gpu_candidate("gremmy", MachineKind::Rental, 1, 80 * GIB);
+        gremmy_saturated.frame.queue = Some(vec![v1::Queued {
+            running: true,
+            width: 1,
+            widths: vec![1],
+            ..Default::default()
+        }]);
+        let mut zodd_two_gpu = ready_multi_gpu_candidate("zodd", MachineKind::Rental, 2, 80 * GIB);
+        zodd_two_gpu.frame.queue = Some(vec![v1::Queued {
+            running: true,
+            width: 1,
+            widths: vec![1],
+            ..Default::default()
+        }]);
+        assert_eq!(
+            select_vlm_machine(
+                &[gremmy_saturated.clone(), zodd_two_gpu.clone()],
+                &[],
+                DEFAULT_QWEN4_CHECKPOINT,
+                opts,
+            ),
+            Some("zodd")
+        );
+
+        // Completely idle 1x GPU remote beats half-busy 2x GPU remote.
+        let gremmy_idle = ready_gpu_candidate("gremmy", MachineKind::Rental);
+        assert_eq!(
+            select_vlm_machine(
+                &[zodd_two_gpu, gremmy_idle.clone()],
+                &[],
+                DEFAULT_QWEN4_CHECKPOINT,
+                opts,
+            ),
+            Some("gremmy")
+        );
+
+        // Saturated remote still beats idle local GPU.
+        let local_idle = ready_multi_gpu_candidate("local", MachineKind::Local, 1, 24 * GIB);
+        assert_eq!(
+            select_vlm_machine(
+                &[local_idle.clone(), gremmy_saturated],
+                &[],
+                DEFAULT_QWEN4_CHECKPOINT,
+                opts,
+            ),
+            Some("gremmy")
+        );
+
+        // When `frame.queue` is absent, `frame.runs.len()` still prefers the least busy remote.
+        let mut gremmy_busy_runs = ready_gpu_candidate("gremmy", MachineKind::Rental);
+        gremmy_busy_runs.frame.runs.push(v1::RunState::default());
+        let zodd_idle = ready_gpu_candidate("zodd", MachineKind::Rental);
+        assert_eq!(
+            select_vlm_machine(
+                &[gremmy_busy_runs, zodd_idle.clone()],
+                &[],
+                DEFAULT_QWEN4_CHECKPOINT,
+                opts,
+            ),
+            Some("zodd")
+        );
+
+        // Equal idle remotes tie-break deterministically by machine name.
+        assert_eq!(
+            select_vlm_machine(
+                &[zodd_idle, gremmy_idle],
+                &[],
+                DEFAULT_QWEN4_CHECKPOINT,
+                opts,
+            ),
+            Some("gremmy")
+        );
+
+        // Local GPU with sufficient VRAM is used when no remote GPU is ready.
+        assert_eq!(
+            select_vlm_machine(&[local_idle], &[], DEFAULT_QWEN4_CHECKPOINT, opts),
+            Some("local")
+        );
+    }
+
+    #[test]
+    fn select_vlm_machine_enforces_safety_filters_and_never_triggers_rental() {
+        let opts = VlmSelectionOptions::default();
+
+        // Empty candidate list never triggers a rental.
+        assert_eq!(
+            select_vlm_machine(&[], &[], DEFAULT_QWEN4_CHECKPOINT, opts),
+            None
+        );
+
+        let cpu_only = VlmMachineCandidate {
+            name: "cpu-box".into(),
+            kind: MachineKind::Rental,
+            frame: v1::StatusFrame {
+                phase: "ready".into(),
+                ..Default::default()
+            },
+        };
+        let mut zero_serving = ready_gpu_candidate("zero-serving", MachineKind::Rental);
+        zero_serving.frame.serving_gpus = 0;
+        let mut booting = ready_gpu_candidate("booting-pod", MachineKind::Rental);
+        booting.frame.phase = "booting".into();
+        let mut broken = ready_gpu_candidate("broken-pod", MachineKind::Rental);
+        broken.frame.broken = Some(v1::Broken {
+            code: "stuck_in_driver".into(),
+            message: "GPU hung".into(),
+        });
+        let mut out_of_service = ready_gpu_candidate("oos-pod", MachineKind::Rental);
+        out_of_service.frame.gpus[0].out_of_service = "held by another process".into();
+        let mut capped_test_pod = ready_gpu_candidate("capped-pod", MachineKind::Rental);
+        capped_test_pod.frame.gpus[0].memory_limit_bytes = 24 * GIB;
+
+        assert_eq!(
+            select_vlm_machine(
+                &[
+                    cpu_only,
+                    zero_serving,
+                    booting,
+                    broken,
+                    out_of_service,
+                    capped_test_pod,
+                ],
+                &[],
+                DEFAULT_QWEN4_CHECKPOINT,
+                opts,
+            ),
+            None
+        );
+
+        // Encrypted projects must never route onto `MachineKind::Added` machines.
+        let added = ready_gpu_candidate("alpha-added", MachineKind::Added);
+        let rental = ready_gpu_candidate("zodd", MachineKind::Rental);
+        let encrypted_opts = VlmSelectionOptions {
+            project_encrypted: true,
+            model_overridden: false,
+        };
+        assert_eq!(
+            select_vlm_machine(
+                &[added.clone(), rental],
+                &[],
+                DEFAULT_QWEN4_CHECKPOINT,
+                encrypted_opts,
+            ),
+            Some("zodd")
+        );
+        assert_eq!(
+            select_vlm_machine(
+                &[added.clone()],
+                &[],
+                DEFAULT_QWEN4_CHECKPOINT,
+                encrypted_opts
+            ),
+            None
+        );
+        // Plaintext unpinned project may use a ready `Added` machine.
+        assert_eq!(
+            select_vlm_machine(&[added], &[], DEFAULT_QWEN4_CHECKPOINT, opts),
+            Some("alpha-added")
+        );
+    }
+
+    #[test]
+    fn select_vlm_machine_enforces_vram_floor_for_default_qwen4_unless_cached_or_overridden() {
+        let opts = VlmSelectionOptions::default();
+
+        // Cold 8 GiB local laptop GPU must be skipped for default 4-bit Qwen4-35B.
+        let local_8gb = ready_multi_gpu_candidate("local", MachineKind::Local, 1, 8 * GIB);
+        assert_eq!(
+            select_vlm_machine(&[local_8gb.clone()], &[], DEFAULT_QWEN4_CHECKPOINT, opts),
+            None
+        );
+
+        // 16 GiB+ cold GPU passes the VRAM floor.
+        let local_16gb = ready_multi_gpu_candidate("local", MachineKind::Local, 1, 16 * GIB);
+        assert_eq!(
+            select_vlm_machine(&[local_16gb], &[], DEFAULT_QWEN4_CHECKPOINT, opts),
+            Some("local")
+        );
+
+        // 8 GiB GPU is allowed when the checkpoint is already downloaded/complete on disk.
+        let mut local_8gb_cached = local_8gb.clone();
+        local_8gb_cached.frame.models.push(cached_vlm_model(
+            DEFAULT_VLM_MODEL,
+            "0.2.0",
+            "sha256:qwen4v02",
+            Some(true),
+        ));
+        assert_eq!(
+            select_vlm_machine(&[local_8gb_cached], &[], DEFAULT_QWEN4_CHECKPOINT, opts),
+            Some("local")
+        );
+
+        // 8 GiB GPU is allowed when `COZY_VLM_MODEL` is explicitly overridden.
+        let override_opts = VlmSelectionOptions {
+            project_encrypted: false,
+            model_overridden: true,
+        };
+        assert_eq!(
+            select_vlm_machine(
+                &[local_8gb],
+                &[],
+                "custom/small-vlm-4b@0.1.0",
+                override_opts,
+            ),
+            Some("local")
+        );
     }
 }
