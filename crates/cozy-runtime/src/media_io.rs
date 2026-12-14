@@ -143,14 +143,99 @@ fn resolve_media_input_path_with_env(
     path.to_path_buf()
 }
 
+/// Semantic role of a prompt-referenced image (`<name>` = `Reference`, `<edit:name>` = `Edit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReferenceRole {
+    #[default]
+    Reference,
+    Edit,
+}
+
+/// Parse an optional `"role"` field (`"reference"` | `"ref"` | `"edit"`) on a JSON reference entry.
+/// Bare strings and objects without `"role"` default to [`ReferenceRole::Reference`].
+pub fn parse_reference_role_field(item: &Value) -> std::result::Result<ReferenceRole, String> {
+    let Some(obj) = item.as_object() else {
+        return Ok(ReferenceRole::Reference);
+    };
+    parse_reference_role_map(obj)
+}
+
+fn parse_reference_role_map(
+    obj: &serde_json::Map<String, Value>,
+) -> std::result::Result<ReferenceRole, String> {
+    match obj.get("role") {
+        None | Some(Value::Null) => Ok(ReferenceRole::Reference),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "" | "reference" | "ref" => Ok(ReferenceRole::Reference),
+            "edit" => Ok(ReferenceRole::Edit),
+            other => Err(format!(
+                "unsupported reference `role` {other:?} (expected `reference` or `edit`)"
+            )),
+        },
+        Some(_) => Err("reference `role` must be a string (`reference` or `edit`)".to_owned()),
+    }
+}
+
+/// Record a single `"role": "edit"` index in a reference list, failing loudly if a second
+/// reference also specifies `"role": "edit"`.
+pub fn record_edit_reference_index(
+    slot: &mut Option<usize>,
+    idx: usize,
+    role: ReferenceRole,
+) -> std::result::Result<(), String> {
+    if role == ReferenceRole::Edit {
+        if slot.is_some() {
+            return Err(
+                "only one image reference may have `role: \"edit\"` per run; use plain `<name>` for additional references"
+                    .to_owned(),
+            );
+        }
+        *slot = Some(idx);
+    }
+    Ok(())
+}
+
 /// Extracted text and image references from a Calcifer `prompt` or `instructions` field.
 #[derive(Debug, Clone, Default)]
 pub struct ExtractedPrompt {
     pub text: String,
     pub field_prefix: String,
     pub image_references: Vec<(String, ImageInputSource)>,
+    /// Semantic role of each entry in `image_references` (same length & order).
+    pub reference_roles: Vec<ReferenceRole>,
+    /// Index in `image_references` of the single `<edit:name>` target (`role == "edit"`), if any.
+    pub edit_reference_index: Option<usize>,
     /// Optional per-reference text descriptions (`reference.description`), keyed by reference key.
     pub reference_descriptions: BTreeMap<String, String>,
+}
+
+impl ExtractedPrompt {
+    /// When `edit_reference_index == Some(idx)` and `idx > 0`, move `image_references[idx]` and
+    /// `reference_roles[idx]` to index `0` and set `edit_reference_index = Some(0)` BEFORE
+    /// downstream mention rewriting (`reference_descriptions` is keyed by reference key, so keys
+    /// stay synced automatically).
+    ///
+    /// Returns `true` when an edit target is present (at index `0` after promotion).
+    pub fn promote_edit_to_front(&mut self) -> bool {
+        let Some(idx) = self.edit_reference_index else {
+            return false;
+        };
+        if idx > 0 && idx < self.image_references.len() {
+            let entry = self.image_references.remove(idx);
+            self.image_references.insert(0, entry);
+            if idx < self.reference_roles.len() {
+                let role = self.reference_roles.remove(idx);
+                self.reference_roles.insert(0, role);
+            }
+            self.edit_reference_index = Some(0);
+        }
+        true
+    }
+
+    /// Returns `true` when an image reference has `role == ReferenceRole::Edit`.
+    pub fn has_edit_target(&self) -> bool {
+        self.edit_reference_index.is_some()
+    }
 }
 
 /// Extract text from a single prompt-like JSON value: accepts `null` (empty), a plain string, or
@@ -195,12 +280,16 @@ pub fn extract_prompt_and_references(
             text: String::new(),
             field_prefix: "prompt".to_owned(),
             image_references: Vec::new(),
+            reference_roles: Vec::new(),
+            edit_reference_index: None,
             reference_descriptions: BTreeMap::new(),
         });
     };
 
     let text = extract_prompt_value_text(val, field_prefix)?;
     let mut image_references = Vec::new();
+    let mut reference_roles = Vec::new();
+    let mut edit_reference_index = None;
     let mut reference_descriptions = BTreeMap::new();
 
     let has_image_locator = |m: &serde_json::Map<String, Value>| -> bool {
@@ -231,6 +320,7 @@ pub fn extract_prompt_and_references(
                         if !s.trim().is_empty() {
                             let src = ImageInputSource::from_json(item, inputs_map, &placeholder_key)?;
                             image_references.push((format!("image_{}", i + 1), src));
+                            reference_roles.push(ReferenceRole::Reference);
                         }
                         continue;
                     }
@@ -242,6 +332,7 @@ pub fn extract_prompt_and_references(
                     {
                         continue;
                     }
+                    let role = parse_reference_role_map(item_obj)?;
                     let key = item_obj
                         .get("key")
                         .or_else(|| item_obj.get("name"))
@@ -265,7 +356,10 @@ pub fn extract_prompt_and_references(
                     } else {
                         ImageInputSource::Path(PathBuf::from(placeholder_key))
                     };
+                    let idx = image_references.len();
+                    record_edit_reference_index(&mut edit_reference_index, idx, role)?;
                     image_references.push((key, source));
+                    reference_roles.push(role);
                 }
             }
             Value::Object(refs_obj) => {
@@ -274,16 +368,17 @@ pub fn extract_prompt_and_references(
                         continue;
                     }
                     let placeholder_key = format!("{field_prefix}.references.{key}.file");
-                    let source = if let Some(item_obj) = item.as_object() {
+                    let (role, source) = if let Some(item_obj) = item.as_object() {
                         if let Some(ty) = item_obj.get("type").and_then(Value::as_str)
                             && !ty.eq_ignore_ascii_case("image")
                         {
                             continue;
                         }
+                        let role = parse_reference_role_map(item_obj)?;
                         if let Some(desc) = item_obj.get("description").and_then(Value::as_str) {
                             reference_descriptions.insert(key.clone(), desc.to_owned());
                         }
-                        if let Some(file_val) = item_obj
+                        let src = if let Some(file_val) = item_obj
                             .get("file")
                             .or_else(|| item_obj.get("image"))
                             .filter(|v| !v.is_null())
@@ -295,11 +390,18 @@ pub fn extract_prompt_and_references(
                             ImageInputSource::Path(mapped.clone())
                         } else {
                             ImageInputSource::Path(PathBuf::from(placeholder_key))
-                        }
+                        };
+                        (role, src)
                     } else {
-                        ImageInputSource::from_json(item, inputs_map, &placeholder_key)?
+                        (
+                            ReferenceRole::Reference,
+                            ImageInputSource::from_json(item, inputs_map, &placeholder_key)?,
+                        )
                     };
+                    let idx = image_references.len();
+                    record_edit_reference_index(&mut edit_reference_index, idx, role)?;
                     image_references.push((key.clone(), source));
+                    reference_roles.push(role);
                 }
             }
             _ => {
@@ -314,6 +416,8 @@ pub fn extract_prompt_and_references(
         text,
         field_prefix: field_prefix.to_owned(),
         image_references,
+        reference_roles,
+        edit_reference_index,
         reference_descriptions,
     })
 }
@@ -810,6 +914,44 @@ pub fn encode_rgba_with_format(
     }
 }
 
+/// Apply shared smart non-fighting RGB8 pixel preservation (`qwen_image_2::preserve_unchanged_rgb8`)
+/// strictly when an `<edit:name>` target image (`edit_source.is_some()`) is present.
+///
+/// When `edit_source` is `None` (pure T2I, plain `<name>` references, or `upscale`), returns
+/// `output_rgb` untouched with zero overhead.
+pub fn maybe_preserve_edit_rgb8(
+    edit_source: Option<&qwen_image_2::SourceImage>,
+    output_rgb: Vec<u8>,
+    width: u32,
+    height: u32,
+    model_label: &str,
+) -> Result<Vec<u8>> {
+    let Some(source) = edit_source else {
+        return Ok(output_rgb);
+    };
+    let cfg = qwen_image_2::KeepUnchangedConfig::default();
+    let (preserved, kept) = qwen_image_2::preserve_unchanged_rgb8(
+        source,
+        &output_rgb,
+        width as usize,
+        height as usize,
+        &cfg,
+    )
+    .map_err(|e| Error::Media(format!("{model_label} edit pixel preservation failed: {e}")))?;
+    tracing::info!(
+        model = model_label,
+        width,
+        height,
+        kept_fraction = kept.fraction,
+        scale = kept.scale,
+        shift_x = kept.shift.0,
+        shift_y = kept.shift.1,
+        skipped = kept.skipped.as_deref(),
+        "edit_preserve post-processing complete"
+    );
+    Ok(preserved)
+}
+
 /// Bridge `strassen::model::RunCallbacks` to TensorD `Event::Progress` IPC frames + cooperative
 /// cancellation.
 pub(crate) struct IpcStepCallbacks<'a, W: Write + Send> {
@@ -1159,5 +1301,77 @@ mod tests {
             bad_fmt.to_string().contains("unsupported or corrupted"),
             "{bad_fmt}"
         );
+    }
+
+    #[test]
+    fn extract_prompt_parses_edit_role_promotes_to_front_and_rejects_multiple_edits() {
+        let inputs = BTreeMap::new();
+
+        // 1. Array form: `role: "edit"` at index 1 promotes to index 0 while preserving roles & descriptions.
+        let arr_payload = serde_json::json!({
+            "prompt": {
+                "text": "put <hat> on <scene>",
+                "references": [
+                    { "key": "hat", "type": "image", "file": "/tmp/hat.png", "role": "reference", "description": "red velvet top hat" },
+                    { "key": "scene", "type": "image", "file": "/tmp/scene.png", "role": "edit", "description": "rainy street" }
+                ]
+            }
+        });
+        let mut ext = extract_prompt_and_references(arr_payload.as_object().unwrap(), &inputs).unwrap();
+        assert_eq!(ext.edit_reference_index, Some(1));
+        assert_eq!(ext.reference_roles, vec![ReferenceRole::Reference, ReferenceRole::Edit]);
+        assert!(ext.promote_edit_to_front());
+        assert_eq!(ext.edit_reference_index, Some(0));
+        assert_eq!(ext.image_references[0].0, "scene");
+        assert_eq!(ext.image_references[1].0, "hat");
+        assert_eq!(ext.reference_roles, vec![ReferenceRole::Edit, ReferenceRole::Reference]);
+        assert_eq!(ext.reference_descriptions.get("hat").map(String::as_str), Some("red velvet top hat"));
+        assert_eq!(ext.reference_descriptions.get("scene").map(String::as_str), Some("rainy street"));
+
+        // 2. Object form: `role: "edit"` is parsed and promoted cleanly.
+        let obj_payload = serde_json::json!({
+            "instructions": {
+                "text": "edit <b_scene> using <a_ref>",
+                "references": {
+                    "a_ref": { "type": "image", "file": "/tmp/ref.png" },
+                    "b_scene": { "type": "image", "file": "/tmp/scene.png", "role": "edit" }
+                }
+            }
+        });
+        let mut ext_obj = extract_prompt_and_references(obj_payload.as_object().unwrap(), &inputs).unwrap();
+        assert_eq!(ext_obj.edit_reference_index, Some(1));
+        assert!(ext_obj.promote_edit_to_front());
+        assert_eq!(ext_obj.edit_reference_index, Some(0));
+        assert_eq!(ext_obj.image_references[0].0, "b_scene");
+        assert_eq!(ext_obj.reference_roles[0], ReferenceRole::Edit);
+
+        // 3. Plain `<name>` references default to ReferenceRole::Reference and `promote_edit_to_front` returns false.
+        let ref_only = serde_json::json!({
+            "prompt": {
+                "text": "draw <hero>",
+                "references": [{ "key": "hero", "type": "image", "file": "/tmp/hero.png" }]
+            }
+        });
+        let mut ext_ref = extract_prompt_and_references(ref_only.as_object().unwrap(), &inputs).unwrap();
+        assert_eq!(ext_ref.edit_reference_index, None);
+        assert!(!ext_ref.promote_edit_to_front());
+        assert_eq!(ext_ref.reference_roles, vec![ReferenceRole::Reference]);
+
+        // 4. More than one `role: "edit"` fails loudly!
+        let dup_edit = serde_json::json!({
+            "prompt": {
+                "text": "edit <a> and <b>",
+                "references": [
+                    { "key": "a", "type": "image", "file": "/tmp/a.png", "role": "edit" },
+                    { "key": "b", "type": "image", "file": "/tmp/b.png", "role": "edit" }
+                ]
+            }
+        });
+        assert!(extract_prompt_and_references(dup_edit.as_object().unwrap(), &inputs).is_err());
+
+        // 5. `maybe_preserve_edit_rgb8` returns output untouched when `edit_source == None`.
+        let raw = vec![10u8, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+        let untouched = maybe_preserve_edit_rgb8(None, raw.clone(), 2, 2, "test").unwrap();
+        assert_eq!(untouched, raw);
     }
 }

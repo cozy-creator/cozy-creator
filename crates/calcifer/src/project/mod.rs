@@ -37,7 +37,7 @@ mod nodes;
 pub(crate) mod numbers;
 mod remote;
 mod thumbs;
-mod binder;
+pub(crate) mod binder;
 pub(crate) use binder::Inline;
 mod tools;
 mod unseen;
@@ -625,7 +625,9 @@ const BIREFNET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180
 pub(super) fn prefers_cleaned_refs(package: &str, function: &str) -> bool {
     let pkg = package.split('@').next().unwrap_or(package).trim();
     let pkg = pkg.strip_prefix("_/").or_else(|| pkg.strip_prefix("local/")).unwrap_or(pkg);
-    pkg.eq_ignore_ascii_case("minimax-h3") && matches!(function, "generate" | "edit")
+    (pkg.eq_ignore_ascii_case("minimax-h3") && matches!(function, "generate" | "edit"))
+        || (pkg.eq_ignore_ascii_case("qwen-image-2")
+            && matches!(function, "image" | "generate" | "generate_turbo"))
 }
 
 /// The folder of the project a request names (`api::calcifer::project::NAMED_BY`): its id, public code or name in the index, or the project holding
@@ -8137,14 +8139,19 @@ mod audit_tests {
     }
 
     #[test]
-    fn prefers_cleaned_refs_matches_minimax_h3_generate_and_edit_only() {
+    fn prefers_cleaned_refs_matches_minimax_h3_and_qwen_image_2_ref_entrypoints() {
         assert!(prefers_cleaned_refs("_/minimax-h3", "generate"));
         assert!(prefers_cleaned_refs("minimax-h3", "generate"));
         assert!(prefers_cleaned_refs("_/minimax-h3@0.12.0", "edit"));
         assert!(prefers_cleaned_refs("local/minimax-h3", "edit"));
         assert!(!prefers_cleaned_refs("_/minimax-h3", "upscale"));
         assert!(!prefers_cleaned_refs("_/minimax-h3", "retake"));
-        assert!(!prefers_cleaned_refs("_/qwen-image-2", "image"));
+        assert!(prefers_cleaned_refs("_/qwen-image-2", "image"));
+        assert!(prefers_cleaned_refs("qwen-image-2", "generate"));
+        assert!(prefers_cleaned_refs("_/qwen-image-2@0.12.0", "generate_turbo"));
+        assert!(prefers_cleaned_refs("local/qwen-image-2", "image"));
+        assert!(!prefers_cleaned_refs("_/qwen-image-2", "upscale"));
+        assert!(!prefers_cleaned_refs("acme/qwen-image-2", "image"));
         assert!(!prefers_cleaned_refs("acme/minimax-h3", "generate"));
     }
 }

@@ -1624,6 +1624,20 @@ fn validate(
     let mut ignored = Vec::new();
     let mut problems = Vec::new();
     let mut missing = Vec::new();
+    let package = target
+        .rsplit_once('/')
+        .map_or(target, |(package, _)| package);
+    for name in document.keys() {
+        if callable.field(name).is_none()
+            && let Some(reason) = crate::project::binder::retired_option_reason(package, name)
+        {
+            return Err(
+                Error::new(Kind::Usage, "option_retired", format!("{target}: {reason}")).remedy(
+                    "Remove the retired option and use `<edit:name>` in the prompt to edit an image in place, or `<name>` for reference-only images.",
+                ),
+            );
+        }
+    }
     document.retain(|name, value| {
         if callable.field(name).is_some() {
             return true;
@@ -1654,9 +1668,6 @@ fn validate(
     if problems.is_empty() {
         return Ok(ignored);
     }
-    let package = target
-        .rsplit_once('/')
-        .map_or(target, |(package, _)| package);
     let mut lines = vec![match release {
         Some(release) => {
             format!("{target} can't take these inputs (checked against {package} {release}):")

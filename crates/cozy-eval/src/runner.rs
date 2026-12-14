@@ -366,6 +366,8 @@ pub fn build_request_payload(
         }
         ReferenceStyle::Pictures => {
             if let Some(ref_rel) = item.reference_path() {
+                // `hunyuan-image-3` declares `prompt` as plain `Type::Str` and uses `pictures`
+                // without `<edit:...>` or `"role": "edit"` parsing; keep `<ref1>` intact.
                 let abs_str = resolve_media_path(ref_rel, datasets_dir);
                 payload.insert(
                     "pictures".to_owned(),
@@ -388,18 +390,41 @@ pub fn build_request_payload(
         ReferenceStyle::InlineReferences => {
             if let Some(ref_rel) = item.reference_path() {
                 let abs_str = resolve_media_path(ref_rel, datasets_dir);
-                if spec.prompt_style == PromptStyle::Field
-                    && !spec.prompt_field.is_empty()
-                    && !item.prompt.contains("<ref1>")
-                {
-                    let bound_prompt = format!("<ref1> {}", item.prompt);
-                    payload.insert(spec.prompt_field.clone(), Value::String(bound_prompt));
+                let is_edit_track = item.track == EvalTrack::ImageEdit;
+                let target_no_scope = spec
+                    .target
+                    .strip_prefix("_/")
+                    .or_else(|| spec.target.strip_prefix("local/"))
+                    .unwrap_or(spec.target.as_str());
+                let tool_pkg = target_no_scope.split('/').next().unwrap_or(target_no_scope);
+                // Only models whose prompt field is `Type::Prompt` and whose runtime parses
+                // `<edit:name>` / `"role": "edit"` should receive `<edit:ref1>` + `"role": "edit"`.
+                // `hidream-o1` (and `hunyuan-image-3` above) declare `prompt` as plain `Type::Str`.
+                let emit_edit_role = is_edit_track
+                    && !tool_pkg.eq_ignore_ascii_case("hidream-o1")
+                    && !tool_pkg.eq_ignore_ascii_case("hunyuan-image-3");
+                if spec.prompt_style == PromptStyle::Field && !spec.prompt_field.is_empty() {
+                    if emit_edit_role {
+                        let bound_prompt = if item.prompt.contains("<edit:ref1>") {
+                            item.prompt.clone()
+                        } else if item.prompt.contains("<ref1>") {
+                            item.prompt.replace("<ref1>", "<edit:ref1>")
+                        } else {
+                            format!("<edit:ref1> {}", item.prompt)
+                        };
+                        payload.insert(spec.prompt_field.clone(), Value::String(bound_prompt));
+                    } else if !item.prompt.contains("<ref1>") {
+                        let bound_prompt = format!("<ref1> {}", item.prompt);
+                        payload.insert(spec.prompt_field.clone(), Value::String(bound_prompt));
+                    }
                 }
-                payload.insert(
-                    "references".to_owned(),
-                    json!([{ "name": "ref1", "image": abs_str }]),
-                );
-                if item.track == EvalTrack::ImageEdit && spec.edit_use_img2img {
+                let ref_entry = if emit_edit_role {
+                    json!([{ "name": "ref1", "image": abs_str, "role": "edit" }])
+                } else {
+                    json!([{ "name": "ref1", "image": abs_str }])
+                };
+                payload.insert("references".to_owned(), ref_entry);
+                if is_edit_track && spec.edit_use_img2img {
                     payload.insert("image".to_owned(), Value::String(abs_str));
                     payload.insert("strength".to_owned(), json!(spec.edit_strength));
                 }

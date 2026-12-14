@@ -221,18 +221,16 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
     assert_eq!(minimax.prompt_field, "instructions");
     assert_eq!(minimax.megapixels_min, Some(4.0));
 
-    let qwen = catalog
-        .iter()
-        .find(|m| m.name == "qwen-image-2")
-        .expect("qwen-image-2 in catalog");
-    assert_eq!(
-        qwen.track_overrides[&EvalTrack::ReferenceIdentity]["keep_unchanged"],
-        json!(false)
-    );
-    assert_eq!(
-        qwen.track_overrides[&EvalTrack::ImageEdit]["keep_unchanged"],
-        json!(true)
-    );
+    for qwen_name in ["qwen-image-2", "qwen-image-2-turbo"] {
+        let qwen = catalog
+            .iter()
+            .find(|m| m.name == qwen_name)
+            .unwrap_or_else(|| panic!("{qwen_name} in catalog"));
+        assert!(
+            qwen.track_overrides.is_empty(),
+            "{qwen_name} must not emit retired keep_unchanged track_overrides"
+        );
+    }
 
     let suite = default_benchmark_suite();
     suite.validate().expect("built-in suite validates cleanly");
@@ -306,19 +304,49 @@ fn runner_enforces_isolated_project_builds_payloads_and_dry_runs() {
         .unwrap();
     let catalog = default_model_catalog();
 
-    // MiniMax uses `instructions` and clamps megapixels to >= 4
+    // MiniMax uses `instructions` and clamps megapixels to >= 4; ReferenceIdentity keeps plain `<ref1>`
     let minimax = catalog.iter().find(|m| m.name == "minimax-h3-image").unwrap();
     let payload = build_request_payload(minimax, ref_item, dir.path(), 42, Some(1.0)).unwrap();
     assert!(payload.get("instructions").is_some());
     assert!(payload.get("prompt").is_none());
     assert_eq!(payload["megapixels"], json!(4.0));
     assert_eq!(payload["references"][0]["name"], json!("ref1"));
+    assert!(payload["references"][0].get("role").is_none());
 
-    // SDXL edit adds img2img `image` + `strength`
+    // Qwen-Image 2.1: ReferenceIdentity emits plain `<ref1>` (no retired `keep_unchanged`), while
+    // ImageEdit emits `<edit:ref1>` + `"role": "edit"`.
+    let qwen = catalog.iter().find(|m| m.name == "qwen-image-2").unwrap();
+    let qwen_ref = build_request_payload(qwen, ref_item, dir.path(), 42, Some(2.0)).unwrap();
+    assert!(qwen_ref.get("keep_unchanged").is_none());
+    assert!(qwen_ref["prompt"].as_str().unwrap().contains("<ref1>"));
+    assert!(!qwen_ref["prompt"].as_str().unwrap().contains("<edit:ref1>"));
+    assert!(qwen_ref["references"][0].get("role").is_none());
+
+    let qwen_edit = build_request_payload(qwen, edit_item, dir.path(), 42, Some(2.0)).unwrap();
+    assert!(qwen_edit.get("keep_unchanged").is_none());
+    assert!(qwen_edit["prompt"].as_str().unwrap().contains("<edit:ref1>"));
+    assert_eq!(qwen_edit["references"][0]["role"], json!("edit"));
+
+    // SDXL edit adds img2img `image` + `strength` and emits `<edit:ref1>` + `"role": "edit"`
     let sdxl = catalog.iter().find(|m| m.name == "sdxl").unwrap();
     let edit_payload = build_request_payload(sdxl, edit_item, dir.path(), 99, None).unwrap();
     assert!(edit_payload.get("image").is_some());
     assert_eq!(edit_payload["strength"], json!(0.75));
+    assert!(edit_payload["prompt"].as_str().unwrap().contains("<edit:ref1>"));
+    assert_eq!(edit_payload["references"][0]["role"], json!("edit"));
+
+    // Plain `Type::Str` models (`hunyuan-image-3`, `hidream-o1`) do NOT parse `<edit:...>` or
+    // `"role": "edit"`, so Track 3 ImageEdit must leave `<ref1>` intact without injecting `role`.
+    let hy3 = catalog.iter().find(|m| m.name == "hunyuan-image-3").unwrap();
+    let hy3_edit = build_request_payload(hy3, edit_item, dir.path(), 99, None).unwrap();
+    assert!(!hy3_edit["prompt"].as_str().unwrap().contains("<edit:ref1>"));
+    assert!(hy3_edit["pictures"][0].get("role").is_none());
+
+    let hidream = catalog.iter().find(|m| m.name == "hidream-o1").unwrap();
+    let hidream_edit = build_request_payload(hidream, edit_item, dir.path(), 99, None).unwrap();
+    assert!(hidream_edit["prompt"].as_str().unwrap().contains("<ref1>"));
+    assert!(!hidream_edit["prompt"].as_str().unwrap().contains("<edit:ref1>"));
+    assert!(hidream_edit["references"][0].get("role").is_none());
 
     // Command building with --on, --lane, --model, and --lora overrides
     let extra_models = BTreeMap::from([("vae".to_owned(), "org/custom-vae@1.0".to_owned())]);

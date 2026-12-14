@@ -46,7 +46,10 @@ use crate::llm_client::{
     SharedLlmClientCache, LlmClientConfig, LlmRgbImage, resolve_fibo2_bundles_cached,
     resolve_fibo2_upsampler_caption,
 };
-use crate::media_io::{ImageFormat, ImageInputSource, encode_rgb_with_format};
+use crate::media_io::{
+    ImageFormat, ImageInputSource, ReferenceRole, encode_rgb_with_format,
+    maybe_preserve_edit_rgb8, parse_reference_role_field, record_edit_reference_index,
+};
 use crate::sdxl_app::deterministic_gaussian_f32;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
@@ -71,6 +74,8 @@ pub struct Fibo2RequestExtras {
     /// Optional ordered reference keys from a structured `Prompt[Image]` payload (for `<key>` ->
     /// `<image_N>` / `key.replace('.', " ")` rewriting).
     pub reference_keys: Vec<String>,
+    /// `true` strictly when an `<edit:name>` (`role == "edit"`) reference is present.
+    pub has_edit_target: bool,
     /// Optional binary inpaint/edit mask (only valid with exactly 1 edit image).
     pub mask: Option<ImageInputSource>,
     /// Whether to run optional `fibo-vlm` / `fibo-edit-vlm` prompt-to-JSON upsampling when bound.
@@ -94,6 +99,7 @@ impl Default for Fibo2RequestExtras {
         Self {
             images: Vec::new(),
             reference_keys: Vec::new(),
+            has_edit_target: false,
             mask: None,
             prompt_upsampling: true,
             render_text_images: true,
@@ -139,95 +145,17 @@ impl Fibo2RequestExtras {
 
         let mut images = Vec::new();
         let mut reference_keys = Vec::new();
+        let mut has_edit_target = false;
 
         // 1. Structured `Prompt[Image]` object on `prompt` or `instructions`:
-        //    supports BOTH array form (`[{"key": "fox", "type": "image", "file": ...}, ...]`,
-        //    matching `e2e/cpu/tiny/fibo_2.py`) and object form (`{"key": <ImageInput>, ...}`).
-        //    When `"file"` is omitted during `PrepareRequest`, binds a placeholder path
-        //    `"{field_prefix}.references.{i}.file"` (or `.{key}.file`) that `resolve_inputs`
-        //    resolves from `Invoke.inputs` at invoke time.
-        let (field_prefix, prompt_val) = if let Some(v) = obj.get("prompt") {
-            ("prompt", Some(v))
-        } else if let Some(v) = obj.get("instructions") {
-            ("instructions", Some(v))
-        } else {
-            ("prompt", None)
-        };
-        let has_image_locator = |m: &serde_json::Map<String, Value>| -> bool {
-            ["path", "asset_ref", "rgb_base64", "rgba_base64", "base64", "image_base64", "data_uri", "url"]
-                .iter()
-                .any(|k| m.get(*k).is_some_and(|v| !v.is_null()))
-        };
-        if let Some(p_obj) = prompt_val.and_then(Value::as_object)
-            && let Some(refs_val) = p_obj.get("references").filter(|v| !v.is_null())
-        {
-            match refs_val {
-                Value::Array(arr) => {
-                    for (i, item) in arr.iter().enumerate() {
-                        let Some(item_obj) = item.as_object() else {
-                            continue;
-                        };
-                        if let Some(ty) = item_obj.get("type").and_then(Value::as_str)
-                            && ty != "image"
-                        {
-                            continue;
-                        }
-                        let key = item_obj
-                            .get("key")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("image_{}", i + 1));
-                        let placeholder_key = format!("{field_prefix}.references.{i}.file");
-                        let source = if let Some(file_val) =
-                            item_obj.get("file").filter(|v| !v.is_null())
-                        {
-                            ImageInputSource::from_json(file_val, inputs_map, &placeholder_key)?
-                        } else if has_image_locator(item_obj) {
-                            ImageInputSource::from_json(item, inputs_map, &placeholder_key)?
-                        } else if let Some(mapped) = inputs_map.get(&placeholder_key) {
-                            ImageInputSource::Path(mapped.clone())
-                        } else {
-                            ImageInputSource::Path(PathBuf::from(placeholder_key))
-                        };
-                        images.push(source);
-                        reference_keys.push(key);
-                    }
-                }
-                Value::Object(refs_obj) => {
-                    for (key, item) in refs_obj {
-                        if item.is_null() {
-                            continue;
-                        }
-                        if let Some(ty) = item.get("type").and_then(Value::as_str)
-                            && ty != "image"
-                        {
-                            continue;
-                        }
-                        let placeholder_key = format!("{field_prefix}.references.{key}.file");
-                        let source = if let Some(file_val) =
-                            item.get("file").filter(|v| !v.is_null())
-                        {
-                            ImageInputSource::from_json(file_val, inputs_map, &placeholder_key)?
-                        } else if item
-                            .as_object()
-                            .is_some_and(has_image_locator)
-                            || item.is_string()
-                        {
-                            ImageInputSource::from_json(item, inputs_map, &placeholder_key)?
-                        } else if let Some(mapped) = inputs_map.get(&placeholder_key) {
-                            ImageInputSource::Path(mapped.clone())
-                        } else {
-                            ImageInputSource::Path(PathBuf::from(placeholder_key))
-                        };
-                        images.push(source);
-                        reference_keys.push(key.clone());
-                    }
-                }
-                _ => {
-                    return Err(format!(
-                        "`{field_prefix}.references` must be a JSON array or object"
-                    ));
-                }
+        //    promotes `<edit:name>` (`role == "edit"`) to index `0` BEFORE mention rewriting and
+        //    before truncating to `FIBO2_MAX_EDIT_PICTURES` (4).
+        let mut extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+        if !extracted.image_references.is_empty() {
+            has_edit_target = extracted.promote_edit_to_front();
+            for (key, src) in extracted.image_references {
+                reference_keys.push(key);
+                images.push(src);
             }
         }
 
@@ -242,14 +170,39 @@ impl Fibo2RequestExtras {
                 let arr = arr_val
                     .as_array()
                     .ok_or_else(|| "`images` must be a JSON array".to_owned())?;
+                let mut edit_idx: Option<usize> = None;
                 for (i, item) in arr.iter().enumerate() {
+                    let role = parse_reference_role_field(item)?;
+                    let idx = images.len();
+                    record_edit_reference_index(&mut edit_idx, idx, role)?;
+                    let key = item
+                        .as_object()
+                        .and_then(|m| {
+                            m.get("key")
+                                .or_else(|| m.get("name"))
+                                .and_then(Value::as_str)
+                        })
+                        .unwrap_or("")
+                        .to_owned();
                     images.push(ImageInputSource::from_json(
                         item,
                         inputs_map,
                         &format!("images[{i}]"),
                     )?);
+                    reference_keys.push(key);
+                }
+                if let Some(idx) = edit_idx {
+                    if idx > 0 {
+                        let img = images.remove(idx);
+                        let key = reference_keys.remove(idx);
+                        images.insert(0, img);
+                        reference_keys.insert(0, key);
+                    }
+                    has_edit_target = true;
                 }
             } else if let Some(single) = obj.get("image").filter(|v| !v.is_null()) {
+                let role = parse_reference_role_field(single)?;
+                has_edit_target = role == ReferenceRole::Edit;
                 images.push(ImageInputSource::from_json(single, inputs_map, "image")?);
             }
         }
@@ -322,6 +275,7 @@ impl Fibo2RequestExtras {
         Ok(Self {
             images,
             reference_keys,
+            has_edit_target,
             mask,
             prompt_upsampling,
             render_text_images,
@@ -555,6 +509,17 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
                 .map_err(|e| Error::Media(format!("edit image: {e}")))?,
         );
     }
+    let raw_edit_source = if extras.has_edit_target {
+        edit_images
+            .first()
+            .map(|img| {
+                qwen_image_2::SourceImage::from_rgb8(img.width, img.height, img.data.clone())
+            })
+            .transpose()
+            .map_err(|e| Error::Config(e.to_string()))?
+    } else {
+        None
+    };
     let mask_image = match extras.mask {
         Some(ref m) => {
             let (w, h, rgb) = m.decode_rgb()?;
@@ -766,19 +731,27 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
             return Ok((images, true, 0));
         }
 
-        let encoded = match extras.output_format {
-            ImageFormat::Png => out.png_bytes,
-            other => encode_rgb_with_format(
-                &out.image.rgb8,
-                out.image.width,
-                out.image.height,
-                other,
-            )?,
+        let out_w = out.image.width;
+        let out_h = out.image.height;
+        let encoded = if raw_edit_source.is_some() {
+            let preserved = maybe_preserve_edit_rgb8(
+                raw_edit_source.as_ref(),
+                out.image.rgb8,
+                out_w,
+                out_h,
+                "fibo-2",
+            )?;
+            encode_rgb_with_format(&preserved, out_w, out_h, extras.output_format)?
+        } else {
+            match extras.output_format {
+                ImageFormat::Png => out.png_bytes,
+                other => encode_rgb_with_format(&out.image.rgb8, out_w, out_h, other)?,
+            }
         };
         images.push(GeneratedImage {
             png_bytes: encoded,
-            width: out.image.width,
-            height: out.image.height,
+            width: out_w,
+            height: out_h,
             seed: img_seed,
         });
     }
