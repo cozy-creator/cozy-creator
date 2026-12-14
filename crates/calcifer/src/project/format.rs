@@ -22,7 +22,7 @@ use super::{
 /// The name that cancels every asset's work.
 pub(crate) const ALL: &str = "all";
 /// What the platform reads of an asset. Any other key is an input.
-const PLATFORM: [&str; 9] = ["tool", "approved", "description", "models", "lora", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, STARRED];
+const PLATFORM: [&str; 10] = ["tool", "approved", "description", "models", "lora", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, STARRED, ENHANCED];
 /// What goes on a function's first call, beside its input.
 const MADE: [&str; 2] = ["models", "lora"];
 pub(super) const KINDS: [&str; 3] = ["image", "video", "audio"];
@@ -38,6 +38,124 @@ pub(super) const CLEANED: &str = "cleaned";
 pub(super) const SELECTED_VERSION: &str = "selected_version";
 /// A person's star on an asset, to find it again (cl-892): no input, so it's in no key.
 pub(super) const STARRED: &str = "starred";
+/// Per-model enhanced prompt map (`enhanced[model_key] -> { prompt, negative_prompt }`).
+pub(super) const ENHANCED: &str = "enhanced";
+/// Primary positive prompt field names recognized by `Doc` without a loaded tool schema.
+const PRIMARY_PROMPT_FIELDS: [&str; 3] = ["summary", INSTRUCTIONS, "prompt"];
+/// Negative prompt field name recognized by `Doc` and `Binder`.
+const NEGATIVE_PROMPT_FIELD: &str = "negative_prompt";
+
+/// Per-model enhanced prompt pair stored under `enhanced[model_key]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EnhancedPrompt {
+    pub prompt: Option<String>,
+    pub negative_prompt: Option<String>,
+}
+
+impl EnhancedPrompt {
+    pub(crate) fn prompt_non_empty(&self) -> Option<&str> {
+        self.prompt.as_deref().filter(|s| !s.trim().is_empty())
+    }
+
+    pub(crate) fn negative_non_empty(&self) -> Option<&str> {
+        self.negative_prompt.as_deref().filter(|s| !s.trim().is_empty())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.prompt_non_empty().is_none() && self.negative_non_empty().is_none()
+    }
+
+    pub(crate) fn to_value(&self) -> Value {
+        let mut map = Map::new();
+        if let Some(prompt) = self.prompt_non_empty() {
+            map.insert("prompt".to_owned(), json!(prompt.trim_end()));
+        }
+        if let Some(neg) = self.negative_non_empty() {
+            map.insert(NEGATIVE_PROMPT_FIELD.to_owned(), json!(neg.trim_end()));
+        }
+        Value::Object(map)
+    }
+}
+
+pub(super) fn enhanced_map(value: Option<&Value>) -> Result<BTreeMap<String, EnhancedPrompt>, Error> {
+    let mut out = BTreeMap::new();
+    let Some(value) = value else { return Ok(out) };
+    if value.is_null() {
+        return Ok(out);
+    }
+    let Some(entries) = value.as_object() else {
+        return Err(invalid(
+            ENHANCED,
+            "enhanced must be an object mapping model keys to { prompt, negative_prompt }.".into(),
+        ));
+    };
+    for (model_key, entry) in entries {
+        if model_key.trim().is_empty() {
+            return Err(invalid(ENHANCED, "enhanced model keys must be non-empty strings.".into()));
+        }
+        if entry.is_null() {
+            continue;
+        }
+        let Some(fields) = entry.as_object() else {
+            return Err(invalid(
+                ENHANCED,
+                format!("enhanced.{model_key} must be an object with optional prompt and negative_prompt strings."),
+            ));
+        };
+        let mut ep = EnhancedPrompt::default();
+        for (k, v) in fields {
+            match k.as_str() {
+                "prompt" => match v {
+                    Value::Null => {}
+                    Value::String(s) => {
+                        if !s.trim().is_empty() {
+                            ep.prompt = Some(s.trim_end().to_owned());
+                        }
+                    }
+                    _ => {
+                        return Err(invalid(
+                            ENHANCED,
+                            format!("enhanced.{model_key}.prompt must be a string or null."),
+                        ));
+                    }
+                },
+                "negative_prompt" => match v {
+                    Value::Null => {}
+                    Value::String(s) => {
+                        if !s.trim().is_empty() {
+                            ep.negative_prompt = Some(s.trim_end().to_owned());
+                        }
+                    }
+                    _ => {
+                        return Err(invalid(
+                            ENHANCED,
+                            format!("enhanced.{model_key}.negative_prompt must be a string or null."),
+                        ));
+                    }
+                },
+                other => {
+                    return Err(invalid(
+                        ENHANCED,
+                        format!("enhanced.{model_key} has unknown field `{other}`; only `prompt` and `negative_prompt` are allowed."),
+                    ));
+                }
+            }
+        }
+        if !ep.is_empty() {
+            out.insert(model_key.clone(), ep);
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn enhanced_to_value(map: &BTreeMap<String, EnhancedPrompt>) -> Value {
+    let obj: Map<String, Value> = map
+        .iter()
+        .filter(|(_, ep)| !ep.is_empty())
+        .map(|(k, ep)| (k.clone(), ep.to_value()))
+        .collect();
+    Value::Object(obj)
+}
 
 pub(super) fn node_kind(value: Option<&Value>) -> Result<Option<&str>, Error> {
     match value {
@@ -151,6 +269,10 @@ pub(crate) struct Asset {
     pub inputs: Map<String, Value>,
     /// Its inputs as its box says them, when that isn't `inputs`: what the page shows, and what its key holds.
     pub written: Option<Map<String, Value>>,
+    /// Per-model enhanced prompts (`enhanced[model_key] -> { prompt, negative_prompt }`), as authored.
+    pub enhanced: BTreeMap<String, EnhancedPrompt>,
+    /// Active model's enhanced prompt after `<text_box>` mention inlining, when it differs from `active_enhanced()`.
+    pub active_enhanced_inlined: Option<EnhancedPrompt>,
     /// The text assets `inputs` took in, those they mention too: each is a part of its key, as a read is.
     pub inlined: Vec<usize>,
     /// A text asset's words: what a mention of it says, in place.
@@ -167,6 +289,29 @@ pub(crate) struct Asset {
     pub hollow: bool,
     /// What it reads, in the order its text mentions them.
     pub reads: Vec<Reading>,
+}
+
+impl Asset {
+    /// Deterministic per-model key for this asset's currently selected tool and primary checkpoint.
+    pub(crate) fn active_model_key(&self) -> Option<String> {
+        let tool = self.tool.as_deref()?;
+        if made_here(tool) {
+            return None;
+        }
+        let key = crate::rewrite::model_key(tool, self.made.get("models"));
+        (!key.is_empty()).then_some(key)
+    }
+
+    /// Raw (un-inlined) non-empty `EnhancedPrompt` for this asset's active model, if any.
+    pub(crate) fn active_enhanced(&self) -> Option<&EnhancedPrompt> {
+        let key = self.active_model_key()?;
+        self.enhanced.get(&key).filter(|ep| !ep.is_empty())
+    }
+
+    /// Active model's `EnhancedPrompt` with `<text_box>` mentions inlined, if non-empty.
+    pub(crate) fn active_enhanced_effective(&self) -> Option<&EnhancedPrompt> {
+        self.active_enhanced_inlined.as_ref().or_else(|| self.active_enhanced())
+    }
 }
 
 /// One thing a text reads.
@@ -291,6 +436,7 @@ impl Doc {
         for body in declared.values().filter_map(Value::as_object) {
             node_kind(body.get(NODE_KIND))?;
             asset_type(body.get(ASSET_TYPE))?;
+            enhanced_map(body.get(ENHANCED))?;
         }
         // A name holds no `.` (decision 4): one written with one reads as its `_` form, said.
         let read_as = |name: &String| if name.contains('.') { name.replace('.', "_") } else { name.clone() };
@@ -404,7 +550,8 @@ impl Doc {
         let hollow = body.is_empty() || tool.as_deref().is_none_or(|tool| made_here(tool) && kind_made_here(tool).is_none());
         self.index.insert(key, self.assets.len());
         let starred = body.get(STARRED).and_then(Value::as_bool).unwrap_or(false);
-        self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, asset_type, selected_version, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, inlined: vec![], text, own, description, pin, starred, hollow, reads: vec![] });
+        let enhanced = enhanced_map(body.get(ENHANCED)).expect("enhanced was validated");
+        self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, asset_type, selected_version, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, enhanced, active_enhanced_inlined: None, inlined: vec![], text, own, description, pin, starred, hollow, reads: vec![] });
     }
 
     /// Each mention of a text asset in what a tool is given replaced by its words, and theirs in turn. Only here: what's read, what's sent and
@@ -420,11 +567,45 @@ impl Doc {
                 continue;
             }
             let tags = self.tags(i).cloned().unwrap_or_default();
+            let active_enh = self.assets[i].active_enhanced().cloned();
+            let override_pos = active_enh.as_ref().is_some_and(|ep| ep.prompt_non_empty().is_some());
+            let override_neg = active_enh.as_ref().is_some_and(|ep| ep.negative_non_empty().is_some());
             let (mut inputs, mut took) = (self.assets[i].inputs.clone(), vec![]);
-            inputs.values_mut().for_each(|value| self.inline_in(value, &tags, &texts, &mut took, &mut said));
+            for (field, value) in &mut inputs {
+                if (override_pos && PRIMARY_PROMPT_FIELDS.contains(&field.as_str()))
+                    || (override_neg && field == NEGATIVE_PROMPT_FIELD)
+                {
+                    continue;
+                }
+                self.inline_in(value, &tags, &texts, &mut took, &mut said);
+            }
+            let mut inlined_enh = None;
+            if let Some(mut ep) = active_enh {
+                let mut enh_changed = false;
+                if let Some(prompt) = ep.prompt.as_mut().filter(|s| !s.trim().is_empty()) {
+                    let next = self.with_words(prompt, &tags, &texts, &mut vec![], &mut took, &mut said);
+                    if next != *prompt {
+                        *prompt = next;
+                        enh_changed = true;
+                    }
+                }
+                if let Some(neg) = ep.negative_prompt.as_mut().filter(|s| !s.trim().is_empty()) {
+                    let next = self.with_words(neg, &tags, &texts, &mut vec![], &mut took, &mut said);
+                    if next != *neg {
+                        *neg = next;
+                        enh_changed = true;
+                    }
+                }
+                if enh_changed {
+                    inlined_enh = Some(ep);
+                }
+            }
             if !took.is_empty() {
                 let asset = &mut self.assets[i];
-                asset.written = Some(std::mem::replace(&mut asset.inputs, inputs));
+                if inputs != asset.inputs {
+                    asset.written = Some(std::mem::replace(&mut asset.inputs, inputs));
+                }
+                asset.active_enhanced_inlined = inlined_enh;
                 asset.inlined = took;
             }
         }
@@ -488,7 +669,27 @@ impl Doc {
                     said.push(line);
                 }
             }
-            for mention in mentions_in(&Value::Object(asset.inputs.clone())) {
+            let active_enh = asset.active_enhanced_effective();
+            let override_pos = active_enh.is_some_and(|ep| ep.prompt_non_empty().is_some());
+            let override_neg = active_enh.is_some_and(|ep| ep.negative_non_empty().is_some());
+            let mut effective_mentions = vec![];
+            for (field, value) in &asset.inputs {
+                if (override_pos && PRIMARY_PROMPT_FIELDS.contains(&field.as_str()))
+                    || (override_neg && field == NEGATIVE_PROMPT_FIELD)
+                {
+                    continue;
+                }
+                effective_mentions.extend(mentions_in(value));
+            }
+            if let Some(ep) = active_enh {
+                if let Some(prompt) = ep.prompt_non_empty() {
+                    effective_mentions.extend(mentions(prompt).into_iter().map(str::to_owned));
+                }
+                if let Some(neg) = ep.negative_non_empty() {
+                    effective_mentions.extend(mentions(neg).into_iter().map(str::to_owned));
+                }
+            }
+            for mention in effective_mentions {
                 // A tag of its package, in any case, stays text as written, whatever the project names.
                 if tags.is_some_and(|tags| is_tag(tags, &mention)) {
                     continue;
@@ -569,12 +770,20 @@ impl Doc {
         inputs
     }
 
+    /// Active model's enhanced prompt for asset `i` (with `<text_box>` mentions inlined), if non-empty.
+    pub(crate) fn active_enhanced(&self, i: usize) -> Option<&EnhancedPrompt> {
+        self.assets[i].active_enhanced_effective()
+    }
+
     /// Editable inputs from this frozen document, before binding or text-asset expansion.
     pub(crate) fn authoring_fields(&self, i: usize) -> Map<String, Value> {
         let asset = &self.assets[i];
         let mut fields = asset.written.clone().unwrap_or_else(|| self.inputs_of(i));
         fields.values_mut().for_each(end_trimmed);
         fields.extend(asset.made.iter().map(|(field, value)| (field.clone(), value.clone())));
+        if !asset.enhanced.is_empty() {
+            fields.insert(ENHANCED.to_owned(), enhanced_to_value(&asset.enhanced));
+        }
         fields
     }
 
@@ -590,6 +799,9 @@ impl Doc {
         if !asset.description.is_empty() {
             flat.insert("description".to_owned(), json!(asset.description));
         }
+        if !asset.enhanced.is_empty() {
+            flat.insert(ENHANCED.to_owned(), enhanced_to_value(&asset.enhanced));
+        }
         if let Some(tracks) = flat.remove("tracks") {
             let timeline = Timeline { tracks: vec![Track { clips: super::tools::clips_of(&tracks) }] };
             flat.insert("timeline".to_owned(), serde_json::to_value(timeline).expect("clips serialize"));
@@ -601,8 +813,27 @@ impl Doc {
     pub(crate) fn reads_of(&self, i: usize, now: &[ReadNow]) -> Vec<Read> {
         let asset = &self.assets[i];
         let mut said = vec![];
+        let active_enh_eff = asset.active_enhanced_effective();
+        let active_enh_raw = asset.active_enhanced();
+        let override_pos = active_enh_eff.is_some_and(|ep| ep.prompt_non_empty().is_some());
+        let override_neg = active_enh_eff.is_some_and(|ep| ep.negative_non_empty().is_some());
         for (field, value) in asset.inputs.iter().chain(asset.written.iter().flatten()) {
+            if (override_pos && PRIMARY_PROMPT_FIELDS.contains(&field.as_str()))
+                || (override_neg && field == NEGATIVE_PROMPT_FIELD)
+            {
+                continue;
+            }
             said_in(value, field.clone(), &mut said);
+        }
+        if let Some(model_key) = asset.active_model_key() {
+            for ep in active_enh_eff.into_iter().chain(active_enh_raw) {
+                if let Some(prompt) = ep.prompt_non_empty() {
+                    said_in(&Value::String(prompt.to_owned()), format!("{ENHANCED}.{model_key}.prompt"), &mut said);
+                }
+                if let Some(neg) = ep.negative_non_empty() {
+                    said_in(&Value::String(neg.to_owned()), format!("{ENHANCED}.{model_key}.negative_prompt"), &mut said);
+                }
+            }
         }
         said.sort();
         said.dedup();
@@ -878,15 +1109,25 @@ impl Doc {
         }
         // A tool's key holds what it reads of its inputs.
         let tool = self.tool(i).is_some();
+        let active_enh = (!tool).then(|| asset.active_enhanced()).flatten();
+        let override_pos = active_enh.is_some_and(|ep| ep.prompt_non_empty().is_some());
+        let override_neg = active_enh.is_some_and(|ep| ep.negative_non_empty().is_some());
         let mut inputs: Value = Value::Object(
             (asset.written.as_ref().unwrap_or(&asset.inputs).iter())
                 .filter(|(field, _)| !tool || TOOL_INPUTS.contains(&field.as_str()))
+                .filter(|(field, _)| !(override_pos && PRIMARY_PROMPT_FIELDS.contains(&field.as_str())))
+                .filter(|(field, _)| !(override_neg && field.as_str() == NEGATIVE_PROMPT_FIELD))
                 .map(|(field, value)| (field.clone(), value.clone()))
                 .collect(),
         );
         let mut order = vec![];
         self.numbered(i, &mut inputs, &mut order);
         own.insert("inputs".into(), inputs);
+        if let Some(ep) = active_enh {
+            let mut enhanced_val = ep.to_value();
+            self.numbered(i, &mut enhanced_val, &mut order);
+            own.insert(ENHANCED.into(), enhanced_val);
+        }
         let parts: String = self.parts(i, reads, &mut order).into_iter().map(|(_, part)| part).collect();
         format!("{}{parts}", &digest(&Value::Object(own))[..OWN_PART])
     }
@@ -964,11 +1205,42 @@ impl Doc {
         if self.tool(i).is_some() {
             return None;
         }
-        let inputs = &self.assets[i].inputs;
-        let lead = LEADS.iter().filter_map(|field| inputs.get(*field));
-        let rest = inputs.iter().filter(|(field, _)| !LEADS.contains(&field.as_str())).map(|(_, value)| value);
+        let asset = &self.assets[i];
+        let active_enh = asset.active_enhanced_effective();
+        let override_pos = active_enh.is_some_and(|ep| ep.prompt_non_empty().is_some());
+        let override_neg = active_enh.is_some_and(|ep| ep.negative_non_empty().is_some());
+        let inputs = &asset.inputs;
         let mut words = vec![];
-        lead.chain(rest).for_each(|value| words_in(value, &mut words));
+        if let Some(prompt) = active_enh.and_then(EnhancedPrompt::prompt_non_empty) {
+            let trimmed = prompt.trim();
+            if trimmed.contains(char::is_whitespace) {
+                words.push(trimmed);
+            }
+        } else {
+            for field in LEADS {
+                if let Some(value) = inputs.get(field) {
+                    words_in(value, &mut words);
+                }
+            }
+        }
+        for (field, value) in inputs {
+            if LEADS.contains(&field.as_str()) {
+                continue;
+            }
+            if override_pos && field == "prompt" {
+                continue;
+            }
+            if override_neg && field == NEGATIVE_PROMPT_FIELD {
+                continue;
+            }
+            words_in(value, &mut words);
+        }
+        if let Some(neg) = active_enh.and_then(EnhancedPrompt::negative_non_empty) {
+            let trimmed = neg.trim();
+            if trimmed.contains(char::is_whitespace) {
+                words.push(trimmed);
+            }
+        }
         (!words.is_empty()).then(|| words.join("\n\n"))
     }
 
@@ -1500,5 +1772,129 @@ mod tests {
             doc_empty.reads_of(shot_empty, &stand_empty[shot_empty].reads),
             doc_desc1.reads_of(shot_desc1, &stand_desc1[shot_desc1].reads),
         );
+    }
+
+    #[test]
+    fn enhanced_prompts_scope_by_model_key_inline_text_resolve_mentions_and_isolate_memo_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig_a = format!("sha256:{}", "a".repeat(64));
+        let orig_b = format!("sha256:{}", "b".repeat(64));
+        let mut lock = Lock::default();
+        lock.asset_mut("hero", "image").versions.push(Version {
+            number: 1,
+            files: Files::from([("image".to_owned(), orig_a)]),
+            ..Default::default()
+        });
+        lock.asset_mut("other", "image").versions.push(Version {
+            number: 1,
+            files: Files::from([("image".to_owned(), orig_b)]),
+            ..Default::default()
+        });
+
+        let build = |tool: &str, models: Option<Value>, enhanced: Value, original: &str| {
+            let mut fields = vec![
+                ("tool".into(), json!(tool)),
+                ("instructions".into(), json!(original)),
+                ("enhanced".into(), enhanced),
+            ];
+            if let Some(m) = models {
+                fields.push(("models".into(), m));
+            }
+            let written = Written {
+                head: vec![],
+                boxes: vec![
+                    Boxed { id: "style-id".into(), name: "style".into(), fields: vec![("text".into(), json!("cinematic 35mm grain"))], at: None },
+                    Boxed { id: "hero-id".into(), name: "hero".into(), fields: vec![("node_kind".into(), json!("image"))], at: None },
+                    Boxed { id: "other-id".into(), name: "other".into(), fields: vec![("node_kind".into(), json!("image"))], at: None },
+                    Boxed { id: "shot-id".into(), name: "shot".into(), fields, at: None },
+                ],
+            };
+            Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap()
+        };
+
+        let pony_models = json!({ "model": { "ref": "purplesmartai/pony-diffusion-v6-xl@0.1.0" } });
+        let doc1 = build(
+            "sdxl/image",
+            Some(pony_models.clone()),
+            json!({
+                "sdxl/image@purplesmartai/pony-diffusion-v6-xl": {
+                    "prompt": "score_9, <style>, <edit:hero> in moonlight",
+                    "negative_prompt": "score_4, blurry"
+                },
+                "flux.3-klein/image": {
+                    "prompt": "Natural photo of <other> at noon"
+                }
+            }),
+            "Original intent referencing <other>",
+        );
+        let shot1 = doc1.find("shot").unwrap();
+        let active = doc1.active_enhanced(shot1).expect("active enhanced for Pony");
+        assert_eq!(active.prompt.as_deref(), Some("score_9, cinematic 35mm grain, <edit:hero> in moonlight"));
+        assert_eq!(active.negative_prompt.as_deref(), Some("score_4, blurry"));
+        assert!(!doc1.inputs_of(shot1).contains_key(ENHANCED));
+        assert!(doc1.flat_fields(shot1).contains_key(ENHANCED));
+        assert!(doc1.authoring_fields(shot1).contains_key(ENHANCED));
+        // Active enhanced resolves `<edit:hero>` (not overridden Original `<other>`), and inlines `<style>`.
+        let hero_idx = doc1.find("hero").unwrap();
+        let style_idx = doc1.find("style").unwrap();
+        assert_eq!(doc1.upstream[shot1], vec![hero_idx]);
+        assert_eq!(doc1.assets[shot1].inlined, vec![style_idx]);
+        assert!(doc1.text(shot1).unwrap().contains("score_9, cinematic 35mm grain"));
+        assert!(!doc1.text(shot1).unwrap().contains("Original intent"));
+
+        // Editing an INACTIVE model slot (`flux.3-klein/image`) must NOT bust the active memo key!
+        let doc2 = build(
+            "sdxl/image",
+            Some(pony_models.clone()),
+            json!({
+                "sdxl/image@purplesmartai/pony-diffusion-v6-xl": {
+                    "prompt": "score_9, <style>, <edit:hero> in moonlight",
+                    "negative_prompt": "score_4, blurry"
+                },
+                "flux.3-klein/image": {
+                    "prompt": "COMPLETELY DIFFERENT INACTIVE PROMPT"
+                }
+            }),
+            "Original intent referencing <other>",
+        );
+        let stand1 = doc1.stand(&lock);
+        let stand2 = doc2.stand(&lock);
+        assert_eq!(stand1[shot1].inputs, stand2[doc2.find("shot").unwrap()].inputs);
+
+        // Editing the ACTIVE model's negative_prompt DOES change the memo key.
+        let doc3 = build(
+            "sdxl/image",
+            Some(pony_models),
+            json!({
+                "sdxl/image@purplesmartai/pony-diffusion-v6-xl": {
+                    "prompt": "score_9, <style>, <edit:hero> in moonlight",
+                    "negative_prompt": "score_4, blurry, watermark"
+                }
+            }),
+            "Original intent referencing <other>",
+        );
+        let stand3 = doc3.stand(&lock);
+        assert_ne!(stand1[shot1].inputs, stand3[doc3.find("shot").unwrap()].inputs);
+
+        // Switching to a tool with NO enhanced entry (or cleared enhanced) falls back cleanly to Original.
+        let doc_fallback = build(
+            "qwen-image-2/image",
+            None,
+            json!({
+                "sdxl/image@purplesmartai/pony-diffusion-v6-xl": {
+                    "prompt": "score_9, <hero>"
+                }
+            }),
+            "Original intent referencing <other>",
+        );
+        let shot_fb = doc_fallback.find("shot").unwrap();
+        assert!(doc_fallback.active_enhanced(shot_fb).is_none());
+        assert_eq!(doc_fallback.upstream[shot_fb], vec![doc_fallback.find("other").unwrap()]);
+        assert_eq!(doc_fallback.text(shot_fb).as_deref(), Some("Original intent referencing <other>"));
+
+        // Invalid `enhanced` shapes are rejected loudly.
+        assert!(enhanced_map(Some(&json!("not-an-object"))).is_err());
+        assert!(enhanced_map(Some(&json!({"sdxl/image": {"prompt": 42}}))).is_err());
+        assert!(enhanced_map(Some(&json!({"sdxl/image": {"bogus": "x"}}))).is_err());
     }
 }

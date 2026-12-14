@@ -88,6 +88,7 @@ pub(super) struct NewReady {
 pub(super) async fn ready_new(api: &Arc<Api>, folder: &folder::Folder, asked: &mut NewAsset) -> Result<NewReady, Error> {
     let hint = format::node_kind(asked.fields.get(format::NODE_KIND))?.map(str::to_owned);
     format::asset_type(asked.fields.get(format::ASSET_TYPE))?;
+    format::enhanced_map(asked.fields.get(format::ENHANCED))?;
     if asked.kind.as_deref().is_some_and(|kind| !format::KINDS.contains(&kind) && kind != format::TEXT) {
         return Err(Error::new(Kind::Validation, "asset_kind", "A box's kind must be text, image, video or audio."));
     }
@@ -302,7 +303,7 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
                     let (fields, reserved, stand, title) = (doc.inputs_of(i), package.reserved(), &model.stand, package.title());
                     // A mention of nothing is said, as a render would refuse it, and the rest of the call stands.
                     let missing = doc.missing_inputs(i, &reserved, lock);
-                    let call = binder::Call { name: &asset.name, tool: &doc.target(i), package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &Default::default(), pickup: None, inline: &[], prefer_cleaned: super::prefers_cleaned_refs(&package.name, &function) };
+                    let call = binder::Call { name: &asset.name, tool: &doc.target(i), package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &Default::default(), pickup: None, inline: &[], prefer_cleaned: super::prefers_cleaned_refs(&package.name, &function), enhanced: doc.active_enhanced(i) };
                     let bound = binder::bind(&call)?;
                     let unused = bound.unused.iter().map(|unused| unused.line(&asset.name));
                     Ok::<_, Error>((bound.payload, missing.into_iter().chain(bound.warnings).chain(unused).collect::<Vec<String>>()))
@@ -394,6 +395,7 @@ pub(super) struct PatchReady {
 pub(super) async fn ready_patch(api: &Arc<Api>, folder: &folder::Folder, name: &str, asked: &AssetPatch) -> Result<PatchReady, Error> {
     format::node_kind(asked.fields.get(format::NODE_KIND))?;
     format::asset_type(asked.fields.get(format::ASSET_TYPE))?;
+    format::enhanced_map(asked.fields.get(format::ENHANCED))?;
     let validated_tool = if ["models", "lora"].iter().any(|field| asked.fields.get(*field).is_some_and(|value| !value.is_null())) {
         let written = folder.written()?;
         let held = written.get(name).ok_or_else(|| own_lines(name))?;
@@ -514,30 +516,46 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
             let document = folder.document()?.ok_or_else(|| Error::new(Kind::Validation, "project_crdt", "This project's document is missing."))?;
             let held = written.get(&name).ok_or_else(|| own_lines(&name))?;
             for (path, splices) in &typed.fields {
-                let (field, within) = path.split_once('.').map_or((path.as_str(), None), |(field, within)| (field, Some(within)));
-                let now = within.map_or(held.get(field), |within| within.split('.').try_fold(held.get(field)?, |at, step| match at {
-                    Value::Array(items) => items.get(step.parse::<usize>().ok()?),
-                    _ => at.get(step),
-                }));
+                let steps = super::crdt::split_field_path(path);
+                let field = steps.first().copied().unwrap_or(path.as_str());
+                let rest = if steps.len() > 1 { &steps[1..] } else { &[] };
+                let now = held.get(field).and_then(|start| {
+                    rest.iter().try_fold(start, |at, &step| match at {
+                        Value::Array(items) => items.get(step.parse::<usize>().ok()?),
+                        _ => at.get(step),
+                    })
+                });
                 if typed.to.get(path).is_some_and(|to| now.and_then(Value::as_str) == Some(to.as_str())) {
                     continue;
                 }
                 let words = Value::String(document.typed(&held.id, path, &typed.heads, splices)?);
-                match within {
-                    None => drop(fields.insert(field.to_owned(), words)),
-                    Some(within) => {
-                        let mut value = fields.get(field).cloned().or_else(|| held.get(field).cloned()).unwrap_or(Value::Null);
-                        let leaf = within.split('.').try_fold(&mut value, |at, step| match at {
+                if rest.is_empty() {
+                    fields.insert(field.to_owned(), words);
+                } else {
+                    let mut value = fields.get(field).cloned().or_else(|| held.get(field).cloned()).unwrap_or(Value::Null);
+                    let leaf = if field == format::ENHANCED
+                        && rest.len() == 2
+                        && matches!(rest[1], "prompt" | "negative_prompt")
+                    {
+                        if value.is_null() {
+                            value = Value::Object(Map::new());
+                        }
+                        value.as_object_mut().and_then(|root| {
+                            let entry = root.entry(rest[0].to_owned()).or_insert_with(|| Value::Object(Map::new()));
+                            entry.as_object_mut().map(|m| m.entry(rest[1].to_owned()).or_insert(Value::Null))
+                        })
+                    } else {
+                        rest.iter().try_fold(&mut value, |at, &step| match at {
                             Value::Array(items) => items.get_mut(step.parse::<usize>().ok()?),
                             Value::Object(map) => map.get_mut(step),
                             _ => None,
-                        });
-                        let Some(leaf) = leaf else {
-                            return Err(Error::new(Kind::Conflict, "words_moved", format!("{name} no longer has {path}.")).remedy("Reload the box and try again."));
-                        };
-                        *leaf = words;
-                        fields.insert(field.to_owned(), value);
-                    }
+                        })
+                    };
+                    let Some(leaf) = leaf else {
+                        return Err(Error::new(Kind::Conflict, "words_moved", format!("{name} no longer has {path}.")).remedy("Reload the box and try again."));
+                    };
+                    *leaf = words;
+                    fields.insert(field.to_owned(), value);
                 }
             }
         }

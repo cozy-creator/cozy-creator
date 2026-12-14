@@ -373,6 +373,7 @@ async fn typed_nodes(root: std::path::PathBuf) {
         name: &original.name, tool: "fixture/image", package: "fixture", title: "Fixture", callable: &callable,
         fields: &authored, reserved: &[], doc: &doc, own: Some(source_at), lock: &lock,
         stand: &doc.stand(&lock), gone: &BTreeSet::new(), pickup: None, inline: &[], prefer_cleaned: false,
+        enhanced: doc.active_enhanced(source_at),
     }).unwrap();
     assert_eq!(authored.get("summary"), Some(&json!(source_prompt)));
     assert_eq!(bound.payload["summary"]["text"], json!(source_prompt));
@@ -481,4 +482,76 @@ async fn typed_nodes(root: std::path::PathBuf) {
     assert!(fresh_read.asset.fields.get("instructions").is_none());
     assert_eq!(person_read.asset.fields.get("instructions"), Some(&json!("old prompt")));
     api.down().await.unwrap();
+}
+
+#[test]
+fn patched_typed_splices_dot_containing_enhanced_model_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join(db::DB);
+    db::create(&db_path, &db::Stored::default(), &[], &[]).unwrap();
+    db::set_identity(&mut db::open(&db_path).unwrap(), &db_path, "test-enh", "Test Enh", None).unwrap();
+    let folder = folder::Folder::at(dir.path());
+    folder
+        .act(|| {
+            folder.edit(|written| {
+                written
+                    .added(
+                        "shot",
+                        "flux.3-klein/image",
+                        &Map::from_iter([
+                            ("instructions".to_owned(), json!("a fox")),
+                            (
+                                "enhanced".to_owned(),
+                                json!({
+                                    "flux.3-klein/image": {
+                                        "prompt": "a red fox in snow"
+                                    }
+                                }),
+                            ),
+                        ]),
+                    )
+                    .map(drop)
+            })
+        })
+        .unwrap();
+
+    let heads = folder.reading_document(|_, heads| heads).unwrap();
+    let ready = PatchReady {
+        validated_tool: None,
+        incoming: None,
+        start: None,
+        words: Words::default(),
+    };
+    let patch_req = AssetPatch {
+        fields: Map::new(),
+        tool: None,
+        typed: Some(api::calcifer::project::Typed {
+            heads,
+            fields: BTreeMap::from([
+                (
+                    "enhanced.flux.3-klein/image.prompt".to_owned(),
+                    vec![api::calcifer::project::Splice {
+                        at: 2,
+                        delete: 3,
+                        insert: "silver".into(),
+                    }],
+                ),
+                (
+                    "enhanced.flux.3-klein/image.negative_prompt".to_owned(),
+                    vec![api::calcifer::project::Splice {
+                        at: 0,
+                        delete: 0,
+                        insert: "blurry, watermark".into(),
+                    }],
+                ),
+            ]),
+            to: BTreeMap::new(),
+        }),
+    };
+    patched(&folder, "shot", &patch_req, &ready).unwrap();
+
+    let written = folder.written().unwrap();
+    let enhanced = written.get("shot").unwrap().get("enhanced").unwrap();
+    assert_eq!(enhanced["flux.3-klein/image"]["prompt"], json!("a silver fox in snow"));
+    assert_eq!(enhanced["flux.3-klein/image"]["negative_prompt"], json!("blurry, watermark"));
 }
