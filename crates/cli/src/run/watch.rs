@@ -66,7 +66,7 @@ pub(crate) async fn exec(
         if !follow::settled(&run) {
             follow::next(ctx, &run);
         }
-        println!("its stages, memory, calls and log: cozy run show {} --full", super::handle(&run));
+        anstream::println!("its stages, memory, calls and log: cozy run show {} --full", super::handle(&run));
         return Ok(snapshot_exit_code(&run));
     }
     grid(&["STAGE", "TIME", "DETAIL"], measured, stage_rows).print(ctx, "stages");

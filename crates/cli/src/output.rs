@@ -110,10 +110,23 @@ pub(crate) fn view<T: Serialize + ?Sized>(ctx: &Context, value: &T, paths: &[&st
     if ctx.full {
         return document(ctx, value);
     }
+    document(ctx, &projected(value, paths)?)
+}
+
+/// The same projection for callers that must handle a closed output pipe.
+fn projected<T: Serialize + ?Sized>(value: &T, paths: &[&str]) -> Result<serde_json::Value, Error> {
     let value = serde_json::to_value(value).map_err(|_| encoding_error())?;
     let mut value = pick(value, paths);
     truncate(&mut value, None);
-    document(ctx, &value)
+    Ok(value)
+}
+
+pub(crate) fn json_view<T: Serialize + ?Sized>(ctx: &Context, value: &T, paths: &[&str]) -> Result<String, Error> {
+    if ctx.full {
+        serde_json::to_string(value)
+    } else {
+        serde_json::to_string(&projected(value, paths)?)
+    }.map_err(|_| encoding_error())
 }
 
 /// `value` holding only what `paths` name (`machines.rental.sku`): a list is walked through, and a
@@ -325,13 +338,17 @@ pub(crate) fn can_ask(ctx: &Context) -> bool {
     !ctx.json && ctx.term.stderr && std::io::stdin().is_terminal()
 }
 
+pub(crate) fn next_line(command: &str) -> String {
+    format!("{DIM}next:{DIM:#} {}", shown(command))
+}
+
 /// At most two commands to try next, for a person; a JSON document carries its own.
 pub(crate) fn next(ctx: &Context, commands: &[&str]) {
     if ctx.json {
         return;
     }
     for command in commands.iter().take(2) {
-        anstream::println!("{DIM}next:{DIM:#} {}", shown(command));
+        anstream::println!("{}", next_line(command));
     }
 }
 
@@ -494,13 +511,17 @@ impl Table {
         self
     }
 
-    pub(crate) fn print(mut self) {
+    pub(crate) fn lines(mut self) -> impl Iterator<Item = String> {
         for column in self.table.column_iter_mut() {
             column.set_padding((0, 2));
         }
-        anstream::println!("{}", self.table.trim_fmt());
-        for note in &self.notes {
-            anstream::println!("{DIM}{note}{DIM:#}");
+        std::iter::once(self.table.trim_fmt())
+            .chain(self.notes.into_iter().map(|note| format!("{DIM}{note}{DIM:#}")))
+    }
+
+    pub(crate) fn print(self) {
+        for line in self.lines() {
+            anstream::println!("{line}");
         }
     }
 }
