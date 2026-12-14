@@ -3764,7 +3764,7 @@ fn element(project: &Project, id: &str, wanted: &str, at: Option<api::calcifer::
             lock.claim(&name);
             let row = lock.files.entry(file.file.sha256.clone()).or_default();
             (row.sha256, row.path, row.here) = (file.file.sha256.clone(), file.file.path.clone(), true);
-            number.set(lock.joined(&name, file.field, Files::from([(file.field.to_owned(), file.file.sha256.clone())])).0);
+            number.set(lock.joined_import(&name, file.field, Files::from([(file.field.to_owned(), file.file.sha256.clone())])).0);
         })?;
         folder.keep_shapes([&file])?;
         folder.edit(|written| {
@@ -7326,6 +7326,9 @@ impl Walk {
         let mut version = pending.version.clone();
         version.run = Some(run.number);
         version.run_id = Some(run.id.clone());
+        version.seams = run.result.as_ref().and_then(|result| result.get("seams")?.as_array())
+            .filter(|rows| !rows.is_empty())
+            .and_then(|rows| rows.iter().map(|row| u32::try_from(row.as_u64()?).ok()).collect());
         version.execution_ms += run.execution_ms.unwrap_or(0);
         for said in said_by(run) {
             let message = format!("{name}: {said}");

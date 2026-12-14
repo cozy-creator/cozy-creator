@@ -771,8 +771,9 @@ fn bit_rate(bit_rate: Option<u64>) -> Vec<String> {
 /// What is measured of a file of `field`, when ffprobe reads it: a video's shape, a picture's size and its share fully transparent, a sound's length.
 pub(crate) fn measured(ffmpeg: &Path, ffprobe: &Path, path: &Path, field: &str) -> Option<folder::File> {
     if field == "audio" {
-        let duration_ms = (audio_seconds(ffprobe, path)? * 1000.0).round() as u64;
-        return (duration_ms > 0).then(|| folder::File { duration_ms, audio_measured: true, ..Default::default() });
+        let (seconds, sample_rate) = audio_facts(ffprobe, path)?;
+        let duration_ms = (seconds * 1000.0).round() as u64;
+        return (duration_ms > 0).then(|| folder::File { duration_ms, sample_rate, audio_measured: true, ..Default::default() });
     }
     if field != "video" && let Some((width, height, may_have_alpha)) = image_header_info(path) {
         let alpha = if may_have_alpha { transparent_share(ffmpeg, path) } else { 0.0 };
@@ -786,7 +787,11 @@ pub(crate) fn measured(ffmpeg: &Path, ffprobe: &Path, path: &Path, field: &str) 
     let probe = probe(ffprobe, path, false).ok()?;
     let (width, height) = probe.size;
     Some(match field {
-        "video" => folder::File { width, height, display_aspect: probe.display_aspect, fps: probe.rate, frames: probe.frames, ..Default::default() },
+        "video" => folder::File {
+            width, height, display_aspect: probe.display_aspect, fps: probe.rate, frames: probe.frames,
+            sample_rate: probe.sound.and_then(|sound| sound.sample_rate).filter(|&hz| hz > 0),
+            ..Default::default()
+        },
         // As it's drawn: a camera's JPEG turned a quarter by its EXIF is as tall as it's wide (cl-918).
         _ => {
             let (width, height) = if orientation(path) >= 5 { (height, width) } else { (width, height) };
@@ -983,7 +988,7 @@ pub(crate) fn seconds_of(ffprobe: &Path, path: &Path) -> Option<f64> {
     String::from_utf8_lossy(&done.stdout).trim().parse().ok()
 }
 
-fn audio_seconds(ffprobe: &Path, path: &Path) -> Option<f64> {
+fn audio_facts(ffprobe: &Path, path: &Path) -> Option<(f64, Option<u64>)> {
     let result = Media::new(ffprobe)
         .args(["-v", "error", "-select_streams", "a:0", "-show_entries",
             "stream=codec_name,duration,sample_rate:format=duration,format_name", "-of", "json"])
@@ -997,10 +1002,11 @@ fn audio_seconds(ffprobe: &Path, path: &Path) -> Option<f64> {
     };
     let duration = seconds(&data["format"]["duration"]).or_else(|| seconds(&stream["duration"]))?;
     // An MP3's container duration counts its encoder delay and end padding, or not, by ffprobe's version: its frames' own span says it.
-    if data["format"]["format_name"] == "mp3" && let Some(rate) = number(&stream["sample_rate"]).filter(|&rate| rate > 0) {
-        return Some(mp3_seconds(ffprobe, path, duration, rate).filter(|&time| time > 0.0).unwrap_or(duration));
+    let sample_rate = number(&stream["sample_rate"]).filter(|&rate| rate > 0);
+    if data["format"]["format_name"] == "mp3" && let Some(rate) = sample_rate {
+        return Some((mp3_seconds(ffprobe, path, duration, rate).filter(|&time| time > 0.0).unwrap_or(duration), sample_rate));
     }
-    Some(duration)
+    Some((duration, sample_rate))
 }
 
 /// An MP3's playable seconds: its first frame to its last one's end, less the encoder delay and end padding its edge packets declare

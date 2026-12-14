@@ -159,6 +159,9 @@ pub(crate) struct File {
     pub duration_ms: u64,
     #[serde(skip)]
     pub audio_measured: bool,
+    /// Hz of the first audio stream, if the probe reported one.
+    #[serde(skip)]
+    pub sample_rate: Option<u64>,
 }
 
 /// What is measured of a file, kept apart from its row, as ffprobe can always say it again.
@@ -180,13 +183,15 @@ pub(crate) struct Measured {
     duration_ms: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     audio_measured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sample_rate: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     shape_only: bool,
 }
 
 impl Measured {
     fn of(file: &File) -> Self {
-        Self { width: file.width, height: file.height, display_aspect: file.display_aspect, fps: file.fps, frames: file.frames, alpha: file.alpha, duration_ms: file.duration_ms, audio_measured: file.audio_measured, shape_only: file.shape_only }
+        Self { width: file.width, height: file.height, display_aspect: file.display_aspect, fps: file.fps, frames: file.frames, alpha: file.alpha, duration_ms: file.duration_ms, audio_measured: file.audio_measured, sample_rate: file.sample_rate, shape_only: file.shape_only }
     }
 }
 
@@ -197,6 +202,7 @@ impl File {
             (measured.width, measured.height, measured.fps, measured.frames, measured.alpha, measured.duration_ms, measured.shape_only);
         self.display_aspect = measured.display_aspect;
         self.audio_measured = measured.audio_measured;
+        self.sample_rate = measured.sample_rate;
     }
 
     fn extension(&self) -> String {
@@ -267,6 +273,12 @@ pub(crate) struct Version {
     /// The seed Calcifer drew. None: its function takes no seed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
+    /// Explicit import. No run alone is not evidence of an import in an older project.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub imported: bool,
+    /// Segment boundaries reported by the run, independent of subsequent run history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seams: Option<Vec<u32>>,
     /// The last run that made it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<u64>,
@@ -841,11 +853,20 @@ impl Lock {
     /// `files` as `name`'s next version, unless a version holds that file already: its number, and whether it did. It made none of it, so it never reads as
     /// current, and it says no words.
     pub(crate) fn joined(&mut self, name: &str, kind: &str, files: Files) -> (u32, bool) {
+        self.join_version(name, kind, files, false)
+    }
+
+    /// Like [`Self::joined`], marking a newly created version as an explicit user import.
+    pub(crate) fn joined_import(&mut self, name: &str, kind: &str, files: Files) -> (u32, bool) {
+        self.join_version(name, kind, files, true)
+    }
+
+    fn join_version(&mut self, name: &str, kind: &str, files: Files, imported: bool) -> (u32, bool) {
         if let Some(held) = self.asset(name).and_then(|held| held.versions.iter().find(|version| version.main() == main_of(&files))) {
             return (held.number, true);
         }
         let number = self.number(name, kind);
-        self.asset_mut(name, kind).list(Version { number, files, text: Some(String::new()), ..Default::default() });
+        self.asset_mut(name, kind).list(Version { number, files, imported, text: Some(String::new()), ..Default::default() });
         (number, false)
     }
 
@@ -1370,6 +1391,14 @@ macro_rules! part {
 pub(super) enum Made {
     Written(Written, Written),
     Change(super::history::Change),
+}
+
+/// The committed pieces used by a single node read, even across a concurrent rename.
+pub(super) struct NodeSnapshot {
+    pub written: Arc<Written>,
+    pub heads: Arc<Vec<String>>,
+    pub lock: Arc<Lock>,
+    pub walk: Arc<WalkFile>,
 }
 
 pub(crate) struct Folder {
@@ -2011,6 +2040,25 @@ impl Folder {
         Ok(seen(&written, (*heads).clone()))
     }
 
+    /// The node file is read outside a write, including the fresh read after apply.
+    /// Hold the cache mutex only while cloning references to the same commit.
+    pub(super) fn node_snapshot(&self) -> Result<NodeSnapshot, Error> {
+        let mut snapshot = {
+            let held = self.held()?;
+            let stored = &held.as_ref().expect("held").stored;
+            NodeSnapshot {
+                written: stored.written.clone(), heads: stored.heads.clone(),
+                lock: stored.lock.clone(), walk: stored.walk.clone(),
+            }
+        };
+        // Lock::asset follows the active walk's old names. An ordinary read
+        // needs no copy of the lock or the requests still awaiting a worker.
+        if !snapshot.walk.walk.renames.is_empty() {
+            Arc::make_mut(&mut snapshot.lock).walk.renames.clone_from(&snapshot.walk.walk.renames);
+        }
+        Ok(snapshot)
+    }
+
     /// The project document an act began from: what words typed on an older one merge into (`crdt::Document::typed`).
     pub(super) fn document(&self) -> Result<Option<Arc<super::crdt::Document>>, Error> {
         match acting(self.id()) {
@@ -2228,6 +2276,7 @@ impl Folder {
                 (file.width, file.height, file.fps, file.frames, file.alpha, file.duration_ms) = (held.width, held.height, held.fps, held.frames, held.alpha, held.duration_ms);
                 file.display_aspect = held.display_aspect;
                 file.audio_measured = held.audio_measured;
+                file.sample_rate = held.sample_rate;
             }
         }
     }

@@ -741,7 +741,7 @@ pub(super) fn joined(folder: &folder::Folder, doc: &Doc, i: usize, kept: &folder
             constant_numbered(folder, asset, pin)?;
         }
         let joined = std::cell::Cell::new((0, false));
-        folder.update_lock(|lock| joined.set(lock.joined(&name, kept.field, folder::Files::from([(kept.field.to_owned(), kept.file.sha256.clone())]))))?;
+        folder.update_lock(|lock| joined.set(lock.joined_import(&name, kept.field, folder::Files::from([(kept.field.to_owned(), kept.file.sha256.clone())]))))?;
         let (number, already) = joined.get();
         if !already {
             history::take(folder, &name, number, noun(doc, &folder.lock()?, i), Took::Absent, Took::Listed);
