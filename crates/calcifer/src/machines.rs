@@ -2085,21 +2085,30 @@ impl Machines {
         let rows = store.machines().map_err(internal)?;
         let seen = lock(&self.seen);
         let count = |row: &MachineRow| match seen.get(&row.name).and_then(|s| s.frame.as_ref()) {
-            // GPUs out of service (cl-935) don't count.
-            Some(frame) if frame.phase == "ready" => Some(frame.gpus.iter().filter(|g| g.out_of_service.is_empty()).count() as u32),
+            // GPUs out of service (cl-935) don't count; prefer contiguous serving_gpus when reported.
+            Some(frame) if frame.phase == "ready" => Some(if frame.serving_gpus > 0 {
+                frame.serving_gpus
+            } else if frame.gpus.iter().all(|g| !g.out_of_service.is_empty()) {
+                0
+            } else {
+                frame.gpus.iter().filter(|g| g.out_of_service.is_empty()).count() as u32
+            }),
             _ => self.hubs.gpus(row),
         };
+        let min_gpus = gpus.max(1);
         Ok(rows
             .into_iter()
             .filter(|row| row.kind == MachineKind::Rental && row.state != MachineState::Ended)
             .filter(|row| !ending.contains(&row.name))
             .filter(|row| self.closing_in(row, &seen).is_none())
             .filter(|row| seen.get(&row.name).and_then(|seen| broken_in(&row.name, seen)).is_none())
-            .filter(|row| gpus == 0 || count(row).is_none_or(|n| n >= gpus))
+            .filter(|row| count(row).is_none_or(|n| n >= min_gpus))
             .filter(|row| !seen.get(&row.name).and_then(|s| s.frame.as_ref()).is_some_and(|f| f.gpus.iter().any(|g| g.memory_limit_bytes > 0)))
             .min_by_key(|row| {
                 let (running, queued) = load.get(&row.name).copied().unwrap_or_default();
-                (row.endpoint.is_none(), running + queued + others.get(&row.name).copied().unwrap_or_default(), row.name.clone())
+                let total_load = running.saturating_add(queued).saturating_add(others.get(&row.name).copied().unwrap_or_default());
+                let serving = count(row).unwrap_or(1);
+                fitting_rank(row.endpoint.is_some(), total_load, serving, &row.name)
             })
             .map(|row| row.name))
     }
@@ -3132,6 +3141,15 @@ fn merged(activity: Vec<v1::Operation>) -> Vec<v1::Operation> {
     each
 }
 
+/// GPU-normalized load rank for `Machines::fitting`: ready before booting, machines with free
+/// GPUs before saturated ones, lower load per GPU first, then more free GPUs before alphabetical.
+fn fitting_rank(ready: bool, total_load: u32, serving_gpus: u32, name: &str) -> (bool, bool, u64, std::cmp::Reverse<u32>, u32, String) {
+    let saturated = serving_gpus == 0 || total_load >= serving_gpus;
+    let load_per_gpu_milli = u64::from(total_load).saturating_mul(1000) / u64::from(serving_gpus.max(1));
+    let free_gpus = serving_gpus.saturating_sub(total_load);
+    (!ready, saturated, load_per_gpu_milli, std::cmp::Reverse(free_gpus), total_load, name.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3181,5 +3199,25 @@ mod tests {
             ..Default::default()
         });
         assert!(should_vouch_frame(&with_update, |_| true));
+    }
+}
+
+#[cfg(test)]
+mod fitting_tests {
+    use super::fitting_rank;
+
+    #[test]
+    fn fitting_rank_normalizes_by_serving_gpus() {
+        let gremmy_1 = fitting_rank(true, 1, 1, "gremmy");
+        let zodd_2 = fitting_rank(true, 1, 2, "zodd");
+        let omega_8 = fitting_rank(true, 1, 8, "omega");
+        assert!(omega_8 < zodd_2);
+        assert!(zodd_2 < gremmy_1);
+
+        // Idle multi-GPU beats alphabetically earlier idle 1-GPU.
+        assert!(fitting_rank(true, 0, 2, "zodd") < fitting_rank(true, 0, 1, "alpha"));
+
+        // Ready always beats booting even if ready is saturated.
+        assert!(fitting_rank(true, 2, 1, "busy") < fitting_rank(false, 0, 8, "booting"));
     }
 }

@@ -5588,6 +5588,38 @@ impl ExecutorSession {
         }
     }
 
+    /// Query live `(free_vram, effective_total_vram)` on `device` to decide whether a single-GPU
+    /// invoke can safely preserve a warm opportunistically offloaded peer TE.
+    fn query_live_vram_for_te_preserve(&self, device: i32) -> (Option<u64>, u64) {
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        {
+            let (live_free, raw_total) = if let Ok(rt) =
+                strassen::cuda_ffi::CudaBlockGraphRuntime::new_on_device(device, 0)
+                && let Ok((free, total)) = rt.driver_arc().mem_info()
+            {
+                (Some(free as u64), total as u64)
+            } else {
+                (
+                    varena::device_free_bytes(device),
+                    self.llm_client_cache
+                        .vram_budget_bytes
+                        .load(Ordering::Acquire),
+                )
+            };
+            let total = effective_gpu_capacity_bytes(
+                raw_total,
+                self.vram_cap_bytes,
+                self.vram_budget_bytes,
+            );
+            (live_free, total)
+        }
+        #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+        {
+            let _ = device;
+            (None, self.vram_budget_bytes)
+        }
+    }
+
     /// Free-VRAM-driven admission & LRU eviction uniformly applied across EVERY GPU size (24 GB,
     /// 32 GB, 80 GB, 141 GB, 192 GB — zero GPU-size magic thresholds) via [`GpuMemoryAuthority`].
     ///
@@ -5782,6 +5814,7 @@ impl ExecutorSession {
                                 gpu_ctx.update_llm_from_rpc_snapshot(&snap, dev_llm.is_in_flight());
                             }
                             if freed > 0 {
+                                self.node_state.te_placement_router().clear_warm_tes(dev);
                                 tracing::info!(
                                     incoming = %incoming_name,
                                     device = dev,
@@ -6557,17 +6590,51 @@ impl ExecutorSession {
             None
         };
 
-        // Strict work-conserving handover: if any target GPU hosts an opportunistically offloaded
-        // peer TE (or this is a multi-GPU Ulysses gang), reclaim it cleanly (draining only any
-        // in-flight TE RPC and unloading `cozy-llama`) before executing the DiT/gang, releasing
-        // the reclaim reservation automatically via RAII when this invoke exits.
+        // Work-conserving handover: for multi-GPU gangs or invokes whose required VRAM headroom
+        // exceeds live free VRAM, reclaim any opportunistically offloaded peer TE cleanly (draining
+        // in-flight TE RPCs and unloading `cozy-llama`). For single-GPU invokes that already fit
+        // inside live free VRAM (e.g. a 0.5 GB BiRefNet or Upscale-DAT2 alongside a 34 GB warm TE),
+        // reserve the GPU and drain in-flight TE RPCs without unloading the warm TE.
         let _te_reclaim_guards: Vec<_> = if !self.config.cpu_smoke_mode && !target_devs.is_empty() {
             let router = self.node_state.te_placement_router();
             let is_gang = target_devs.len() > 1;
+            let incoming_metrics = self.constructions.get(&invoke.construction).map(|c| {
+                (
+                    c.effective_verified_peak_vram(),
+                    c.estimated_gpu_weight_bytes(),
+                    c.warm_runner.residency() == Some(WarmResidency::Gpu),
+                )
+            });
             target_devs
                 .iter()
                 .filter(|&&d| is_gang || router.has_opportunistic_te_on(d))
-                .map(|&d| router.reclaim_gpu_scoped(d).1)
+                .map(|&d| {
+                    let preserve_warm_te = !is_gang
+                        && incoming_metrics.is_some_and(
+                            |(verified_peak, weight_bytes, already_on_gpu)| {
+                                let (live_free, total_vram) =
+                                    self.query_live_vram_for_te_preserve(d);
+                                can_preserve_opportunistic_te_for_invoke(
+                                    is_gang,
+                                    verified_peak,
+                                    weight_bytes,
+                                    already_on_gpu,
+                                    live_free,
+                                    total_vram,
+                                )
+                            },
+                        );
+                    if preserve_warm_te {
+                        tracing::info!(
+                            construction = %invoke.construction,
+                            gpu_ordinal = d,
+                            "TePlacementRouter: preserving warm offloaded TE on peer GPU (live free VRAM fits invoke)"
+                        );
+                        router.reserve_gpu_scoped(d)
+                    } else {
+                        router.reclaim_gpu_scoped(d).1
+                    }
+                })
                 .collect()
         } else {
             Vec::new()
@@ -8498,15 +8565,63 @@ const VRAM_SAFETY_HEADROOM_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 )]
 pub(crate) const MIN_DRIVER_OVERHEAD_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// Tiny utility models (`< 2 GiB` peak, e.g. BiRefNet ~512 MiB or Upscale-DAT2 ~100 MiB) use a
+/// proportional `[256 MiB, 512 MiB]` safety headroom instead of the `[2 GiB, 8 GiB]` DiT floor so
+/// they don't trigger unnecessary eviction of warm sibling DiTs or TEs when VRAM still has room.
+const TINY_MODEL_PEAK_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const TINY_MODEL_SAFETY_HEADROOM_MIN_BYTES: u64 = 256 * 1024 * 1024;
+const TINY_MODEL_SAFETY_HEADROOM_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
 #[cfg_attr(
     not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
     allow(dead_code)
 )]
 fn vram_safety_headroom_bytes(model_peak_bytes: u64) -> u64 {
+    if model_peak_bytes > 0 && model_peak_bytes < TINY_MODEL_PEAK_THRESHOLD_BYTES {
+        return (model_peak_bytes / 2).clamp(
+            TINY_MODEL_SAFETY_HEADROOM_MIN_BYTES,
+            TINY_MODEL_SAFETY_HEADROOM_MAX_BYTES,
+        );
+    }
     (model_peak_bytes / 10).clamp(
         VRAM_SAFETY_HEADROOM_MIN_BYTES,
         VRAM_SAFETY_HEADROOM_MAX_BYTES,
     )
+}
+
+/// Decide whether a single-GPU invoke can safely preserve an opportunistically offloaded peer TE
+/// on the target GPU (draining in-flight TE RPCs and holding a reclaim reservation without
+/// unloading `cozy-llama`) because live observed free VRAM already satisfies the invoke's required
+/// headroom. Multi-GPU gangs and unknown-footprint invokes always eagerly reclaim.
+fn can_preserve_opportunistic_te_for_invoke(
+    is_gang: bool,
+    verified_peak_vram: u64,
+    weight_bytes: u64,
+    incoming_already_on_gpu: bool,
+    live_free_vram: Option<u64>,
+    total_vram_bytes: u64,
+) -> bool {
+    if is_gang {
+        return false;
+    }
+    let Some(live_free) = live_free_vram else {
+        return false;
+    };
+    let model_peak = if verified_peak_vram > 0 {
+        verified_peak_vram
+    } else {
+        weight_bytes
+    };
+    if model_peak == 0 && !incoming_already_on_gpu {
+        return false;
+    }
+    let required = required_vram_headroom_bytes(
+        verified_peak_vram,
+        weight_bytes,
+        incoming_already_on_gpu,
+        total_vram_bytes,
+    );
+    live_free >= required
 }
 
 /// Compute required live free VRAM headroom (bytes) before invoking a construction across ALL GPU
@@ -18875,6 +18990,68 @@ mod tests {
         assert_eq!(req, 23 * gib, "required headroom must cap to effective 24 GiB - 1 GiB driver overhead");
         let uncapped = effective_gpu_capacity_bytes(80 * gib, None, 24 * gib);
         assert_eq!(uncapped, 80 * gib);
+    }
+
+    #[test]
+    fn tiny_invoke_uses_lean_vram_headroom_and_preserves_warm_offloaded_te() {
+        let mib = 1024u64 * 1024;
+        let gib = 1024 * mib;
+
+        // 512 MiB BiRefNet needs 512 MiB + 256 MiB safety = 768 MiB (not 2.5 GiB!).
+        let birefnet_req = required_vram_headroom_bytes(512 * mib, 450 * mib, false, 80 * gib);
+        assert_eq!(birefnet_req, 768 * mib);
+
+        // 1.5 GiB small model gets capped 512 MiB safety -> 2.0 GiB required.
+        let small_req = required_vram_headroom_bytes(1536 * mib, 1200 * mib, false, 80 * gib);
+        assert_eq!(small_req, 2 * gib);
+
+        // Single-GPU BiRefNet on 80 GiB GPU holding 34 GiB warm TE (45 GiB free) preserves warm TE!
+        assert!(can_preserve_opportunistic_te_for_invoke(
+            false,
+            512 * mib,
+            450 * mib,
+            false,
+            Some(45 * gib),
+            80 * gib,
+        ));
+
+        // Single-GPU 50 GiB DiT with only 45 GiB free must eagerly reclaim the 34 GiB warm TE.
+        assert!(!can_preserve_opportunistic_te_for_invoke(
+            false,
+            50 * gib,
+            42 * gib,
+            false,
+            Some(45 * gib),
+            80 * gib,
+        ));
+
+        // Multi-GPU gang ALWAYS eagerly reclaims regardless of free VRAM.
+        assert!(!can_preserve_opportunistic_te_for_invoke(
+            true,
+            512 * mib,
+            450 * mib,
+            false,
+            Some(45 * gib),
+            80 * gib,
+        ));
+
+        // Unknown live free VRAM or unknown cold model footprint conservatively reclaims.
+        assert!(!can_preserve_opportunistic_te_for_invoke(
+            false,
+            512 * mib,
+            450 * mib,
+            false,
+            None,
+            80 * gib,
+        ));
+        assert!(!can_preserve_opportunistic_te_for_invoke(
+            false,
+            0,
+            0,
+            false,
+            Some(45 * gib),
+            80 * gib,
+        ));
     }
 
     #[cfg(not(any(feature = "cuda", feature = "metal")))]

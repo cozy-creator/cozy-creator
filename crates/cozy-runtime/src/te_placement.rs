@@ -1620,6 +1620,54 @@ impl TePlacementRouter {
         (report, guard)
     }
 
+    /// Reserve `gpu_ordinal` against new opportunistic peer TE placements and drain any in-flight
+    /// peer TE RPCs without unloading already-warm `cozy-llama` weights.
+    ///
+    /// Used when an incoming single-GPU invoke (e.g. a small utility model like BiRefNet or
+    /// Upscale-DAT2) already fits inside live free VRAM alongside the warm offloaded TE. Returns
+    /// an RAII [`ReclaimedGpuGuard`] that calls [`Self::release_gpu`] automatically on drop.
+    pub fn reserve_gpu_scoped(self: &Arc<Self>, gpu_ordinal: i32) -> ReclaimedGpuGuard {
+        let (has_in_flight, cancel_hook) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = st.peers.entry(gpu_ordinal).or_default();
+            entry.reclaimed_count = entry.reclaimed_count.saturating_add(1);
+            (entry.in_flight_rpcs > 0, st.pre_encode_cancel_hook.clone())
+        };
+        if has_in_flight && let Some(hook) = cancel_hook {
+            hook(gpu_ordinal);
+        }
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            while st
+                .peers
+                .get(&gpu_ordinal)
+                .is_some_and(|p| p.in_flight_rpcs > 0)
+            {
+                st = self
+                    .in_flight_cv
+                    .wait(st)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        if let Some(ref lookup) = self.llm_lookup {
+            lookup(gpu_ordinal).wait_until_idle();
+        }
+        ReclaimedGpuGuard {
+            router: Arc::clone(self),
+            gpu_ordinal,
+        }
+    }
+
+    /// Clear tracked warm TE entries on `gpu_ordinal` after VRAM-pressure reclamation unloaded
+    /// `cozy-llama` outside [`Self::reclaim_gpu`].
+    pub fn clear_warm_tes(&self, gpu_ordinal: i32) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = st.peers.get_mut(&gpu_ordinal) {
+            entry.warm_tes.clear();
+            entry.warm_te_vram_bytes = 0;
+        }
+    }
+
     fn finish_peer_rpc(&self, gpu_ordinal: i32) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = st.peers.get_mut(&gpu_ordinal) {
@@ -2882,5 +2930,44 @@ mod tests {
             vec!["mistral-24b", "gemma-4-27b"],
             "authoritative snapshot loaded_constructions=2 must trim oldest tracked warm TEs"
         );
+    }
+
+    #[test]
+    fn reserve_gpu_scoped_preserves_warm_te_while_blocking_new_placements_and_clear_warm_tes_resets() {
+        let (_sched, auth, router) = make_router(&[(0, 80), (1, 80)], TePlacementMode::Opportunistic);
+        seed_warm_dit(&auth, 0, "minimax-h3", 55);
+        let unload_called = Arc::new(AtomicBool::new(false));
+        let unload_flag = Arc::clone(&unload_called);
+        router.set_unload_hook(Some(Arc::new(move |_gpu| {
+            unload_flag.store(true, Ordering::SeqCst);
+            34 * GIB
+        })));
+
+        let te_key = TeModelKey::named("qwen3-vl-32b");
+        router.record_warm_te(1, te_key.clone(), 34 * GIB);
+        assert!(router.has_opportunistic_te_on(1));
+
+        // Non-evicting reservation blocks concurrent TE offload to GPU 1 without unloading the 34 GiB TE.
+        {
+            let _guard = router.reserve_gpu_scoped(1);
+            assert!(router.is_gpu_reclaimed(1));
+            assert!(!unload_called.load(Ordering::SeqCst));
+            assert_eq!(router.warm_te_on_gpu(1), Some(te_key.clone()));
+            let req = heavy_te_req(0, "qwen3-vl-32b", 34, 55);
+            let during = router.plan_placement(&req);
+            assert!(!during.is_offloaded(), "reserved GPU 1 must not accept concurrent TE RPCs");
+        }
+
+        // After the tiny invoke exits, GPU 1 still holds the warm TE and serves an instant warm hit!
+        assert!(!router.is_gpu_reclaimed(1));
+        assert_eq!(router.warm_te_on_gpu(1), Some(te_key));
+        let after = router.plan_placement(&heavy_te_req(0, "qwen3-vl-32b", 34, 55));
+        assert_eq!(after.te_gpu, 1);
+        assert_eq!(after.reason, TePlacementReason::PeerWarmTeHit);
+
+        // If pressure reclamation later unloads `cozy-llama`, `clear_warm_tes` clears stale tracking.
+        router.clear_warm_tes(1);
+        assert!(!router.has_opportunistic_te_on(1));
+        assert_eq!(router.warm_te_on_gpu(1), None);
     }
 }

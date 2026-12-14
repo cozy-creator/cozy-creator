@@ -25,6 +25,8 @@ pub const INSTALL_MS: f64 = 120_000.0;
 pub const LINK: f64 = 100_000.0;
 /// Why a machine with no GPU isn't quoted for a function that builds a model (`quote`): a `Quote::refusal`'s code.
 pub const NO_GPU: &str = "no_gpu";
+/// Why a machine with fewer GPUs in service than explicitly requested isn't quoted (`quote`): a `Quote::refusal`'s code.
+pub const INSUFFICIENT_GPUS: &str = "insufficient_gpus";
 
 /// A job's preparation before it can start on a machine that holds nothing of it, with nothing ahead: its install, then its
 /// weights' download at `link` (bytes a millisecond) and their load onto the GPUs.
@@ -1252,6 +1254,20 @@ pub fn quote(frame: &StatusFrame, now_ms: i64, jobs: &[EstimateJob], references:
             asked.push((None, quote));
             continue;
         }
+        // Explicit `--gpus N` exceeding this machine's in-service GPU count cannot silently
+        // downgrade to a narrower machine. Judge once the machine has reported its GPU count.
+        let known_gpus = frame.booting.is_none() && (!frame.phase.is_empty() || !frame.gpus.is_empty() || frame.serving_gpus > 0);
+        if job.gpus > 0 && known_gpus && (job.gpus as usize) > machine.gpus {
+            let have = match machine.gpus {
+                0 => "no GPUs in service".to_owned(),
+                1 => "1 GPU in service".to_owned(),
+                n => format!("{n} GPUs in service"),
+            };
+            let need = if job.gpus == 1 { "1 GPU".to_owned() } else { format!("{} GPUs", job.gpus) };
+            quote.refusal = refused(INSUFFICIENT_GPUS, format!("it has {have}, and this run asked for {need}"));
+            asked.push((None, quote));
+            continue;
+        }
         // A machine that says it has no GPU takes one that builds a model only on a time measured without one (cl-1279, Paul 11-18:
         // "why are you trying to place jobs on a machine that cannot run them?"; CPU rows are "for workloads that can run without a
         // GPU"): its own runs of it, or its CPU row. Never a minute assumed. One that hasn't said what it has isn't judged so.
@@ -1344,4 +1360,92 @@ pub fn timed_name(frame: &StatusFrame, function: &str) -> Option<String> {
     let (code, release, entrypoint) = named(function)?;
     let (installation, _) = installed(frame, code, release);
     (installation?.functions.iter()).find(|held| held.entrypoint == entrypoint).map(|held| held.timed_as.clone()).filter(|name| !name.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame_with_gpus(total: u32, serving: u32, out_indices: &[u32]) -> StatusFrame {
+        let gpus = (0..total)
+            .map(|index| v1::Gpu {
+                index,
+                name: "NVIDIA H100".into(),
+                memory_bytes: 80 << 30,
+                out_of_service: if out_indices.contains(&index) {
+                    "faulted".into()
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            })
+            .collect();
+        StatusFrame {
+            phase: "ready".into(),
+            gpus,
+            serving_gpus: serving,
+            ..Default::default()
+        }
+    }
+
+    fn sample_job(gpus: u32) -> EstimateJob {
+        EstimateJob {
+            key: "0".into(),
+            function: "org/pkg/generate@1.0.0".into(),
+            gpus,
+            gpu: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn quote_refuses_explicit_gpus_exceeding_healthy_serving_gpus() {
+        let one_gpu = frame_with_gpus(1, 1, &[]);
+        let two_gpu = frame_with_gpus(2, 2, &[]);
+        let refs = References::default();
+
+        let q1 = quote(&one_gpu, 1_000, &[sample_job(2)], &refs);
+        assert_eq!(q1.len(), 1);
+        assert!(!q1[0].fits);
+        let refusal = q1[0].refusal.as_ref().expect("refusal");
+        assert_eq!(refusal.code, INSUFFICIENT_GPUS);
+        assert!(refusal.message.contains("1 GPU in service"));
+        assert!(refusal.message.contains("2 GPUs"));
+
+        let q2 = quote(&two_gpu, 1_000, &[sample_job(2)], &refs);
+        assert_eq!(q2.len(), 1);
+        assert!(q2[0].fits);
+        assert_eq!(q2[0].width, 2);
+    }
+
+    #[test]
+    fn quote_preserves_gpu_lost_and_auto_width_and_refuses_cpu_only_explicit_gpus() {
+        let refs = References::default();
+
+        // Out-of-service GPU still reports `gpu_lost`.
+        let degraded = frame_with_gpus(2, 1, &[1]);
+        let q_lost = quote(&degraded, 1_000, &[sample_job(2)], &refs);
+        assert!(!q_lost[0].fits);
+        assert_eq!(q_lost[0].refusal.as_ref().unwrap().code, "gpu_lost");
+
+        // Auto width (`gpus = 0`) still fits a healthy 1-GPU machine.
+        let one_gpu = frame_with_gpus(1, 1, &[]);
+        let q_auto = quote(&one_gpu, 1_000, &[sample_job(0)], &refs);
+        assert!(q_auto[0].fits);
+        assert_eq!(q_auto[0].width, 1);
+
+        // Explicit `--gpus 1` on a ready CPU-only machine refuses cleanly with `insufficient_gpus`.
+        let cpu_only = StatusFrame {
+            phase: "ready".into(),
+            ..Default::default()
+        };
+        let q_cpu = quote(&cpu_only, 1_000, &[sample_job(1)], &refs);
+        assert!(!q_cpu[0].fits);
+        assert_eq!(q_cpu[0].refusal.as_ref().unwrap().code, INSUFFICIENT_GPUS);
+
+        // Unreported/booting frame is not prematurely judged as 0 GPUs.
+        let unknown = StatusFrame::default();
+        let q_unknown = quote(&unknown, 1_000, &[sample_job(2)], &refs);
+        assert!(q_unknown[0].fits);
+    }
 }

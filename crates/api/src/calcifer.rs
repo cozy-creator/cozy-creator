@@ -2101,16 +2101,66 @@ impl MachineList {
 /// Where a render goes with no machine named, the plan placing each job on whichever ends it first (Paul, 11-05): every rental of the
 /// account up or on its way, whichever of its computers ordered it (cl-1224), any other computer's that's up, then this one, the last
 /// choice, which starts when used. With none of them, `local`, which says why it can't where it can't. Never a test pod, a rental whose
-/// GPU memory is capped (a VRAM-capped matrix pod): it runs only what names it (cl-920). The rentals up come first, then the least busy,
-/// every client's runs counted: what takes the first of the set (local code, which installs where it resolves; a run no machine quoted)
-/// takes the idlest, never another computer's busy pod for being listed first (cl-1224).
+/// GPU memory is capped (a VRAM-capped matrix pod): it runs only what names it (cl-920), nor a broken, unreachable, ending, or
+/// zero-serving-GPU machine. The rentals up come first, then those with free GPUs and the lowest GPU-normalized load, every client's
+/// runs counted: what takes the first of the set (local code, which installs where it resolves; a run no machine quoted) takes the
+/// idlest relative to its GPU count, never a saturated 1-GPU pod ahead of a half-idle multi-GPU pod (cl-1224).
 pub fn render_set(machines: &[Machine]) -> Vec<On> {
     let capped = |machine: &Machine| machine.status.as_ref().is_some_and(|status| status.gpus.iter().any(|gpu| gpu.memory_limit_bytes > 0));
-    let mut rented: Vec<&Machine> = machines.iter()
-        .filter(|machine| machine.kind == MachineKind::Rental && matches!(machine.state, MachineState::Ready | MachineState::Booting) && !capped(machine))
+    let zero_serving = |machine: &Machine| {
+        machine.status.as_ref().is_some_and(|status| {
+            status.phase == "ready"
+                && !status.gpus.is_empty()
+                && status.gpus.iter().all(|gpu| !gpu.out_of_service.is_empty())
+        })
+    };
+    let serving_gpus = |machine: &Machine| -> u32 {
+        if let Some(status) = &machine.status
+            && !status.gpus.is_empty()
+        {
+            return status.gpus.iter().filter(|gpu| gpu.out_of_service.is_empty()).count() as u32;
+        }
+        machine.rental.as_ref().map_or(1, |rental| rental.gpus.max(1))
+    };
+    let load_key = |machine: &&Machine| {
+        let gpus = serving_gpus(machine);
+        let load = machine.running.saturating_add(machine.queued);
+        let saturated = gpus == 0 || load >= gpus;
+        let load_per_gpu_milli = u64::from(load).saturating_mul(1000) / u64::from(gpus.max(1));
+        let free_gpus = gpus.saturating_sub(load);
+        (
+            machine.state != MachineState::Ready,
+            saturated,
+            load_per_gpu_milli,
+            std::cmp::Reverse(free_gpus),
+            load,
+        )
+    };
+    let healthy = |machine: &&Machine| {
+        !capped(machine)
+            && !zero_serving(machine)
+            && machine.broken.is_none()
+            && machine.unreachable.is_none()
+            && machine.ending.is_none()
+    };
+    let mut rented: Vec<&Machine> = machines
+        .iter()
+        .filter(|machine| {
+            machine.kind == MachineKind::Rental
+                && matches!(machine.state, MachineState::Ready | MachineState::Booting)
+                && healthy(machine)
+        })
         .collect();
-    rented.sort_by_key(|machine| (machine.state != MachineState::Ready, machine.running + machine.queued));
-    let added = machines.iter().filter(|machine| machine.kind == MachineKind::Added && machine.state == MachineState::Ready && machine.unreachable.is_none());
+    rented.sort_by_key(load_key);
+    let mut added: Vec<&Machine> = machines
+        .iter()
+        .filter(|machine| {
+            machine.kind == MachineKind::Added
+                && machine.state == MachineState::Ready
+                && healthy(machine)
+        })
+        .collect();
+    added.sort_by_key(load_key);
     let mut set: Vec<On> = rented.into_iter().chain(added).map(|machine| On::Machine(machine.name.clone())).collect();
     if set.is_empty() || platform::Os::CURRENT.local_inference() {
         set.push(On::Machine("local".into()));
@@ -2864,5 +2914,106 @@ mod tests {
         assert_eq!(wire_strassen["executor_backend"], "strassen");
         let parsed: MachineStatus = serde_json::from_value(wire_strassen).unwrap();
         assert_eq!(parsed.executor_backend, "strassen");
+    }
+
+    fn test_rental(name: &str, state: &str, gpus: u32, running: u32, queued: u32) -> Machine {
+        let mut machine: Machine = serde_json::from_value(serde_json::json!({
+            "name": name,
+            "kind": "rental",
+            "state": state,
+            "running": running,
+            "queued": queued,
+        }))
+        .unwrap();
+        if state == "ready" {
+            let gpu_list: Vec<Gpu> = (0..gpus)
+                .map(|index| Gpu {
+                    index,
+                    name: "NVIDIA H100".into(),
+                    memory_bytes: 80 << 30,
+                    ..Default::default()
+                })
+                .collect();
+            machine.status = Some(MachineStatus {
+                phase: "ready".into(),
+                gpus: gpu_list,
+                ..Default::default()
+            });
+        } else {
+            machine.rental = Some(Rental {
+                sku: "h100".into(),
+                accelerator: "H100".into(),
+                gpus,
+                usd_micros_per_hour: 1_000_000,
+                spend_usd_micros: None,
+                spend_basis: None,
+                rented_at_ms: 0,
+                ended_at_ms: None,
+                disk_gb: 200,
+                failure: None,
+                placement_note: None,
+                unreachable_since_ms: None,
+                base_worker_image_digest: None,
+                ssh: None,
+                ssh_key: false,
+                provider: None,
+                datacenter: None,
+                nfs_drive: false,
+            });
+        }
+        machine
+    }
+
+    #[test]
+    fn render_set_normalizes_load_by_gpu_count() {
+        // Alphabetically first 1-GPU pod is saturated (1/1), while 2-GPU and 8-GPU pods have free GPUs.
+        let alpha_1 = test_rental("alpha", "ready", 1, 1, 0);
+        let zodd_2 = test_rental("zodd", "ready", 2, 1, 0);
+        let omega_8 = test_rental("omega", "ready", 8, 1, 0);
+        let set = render_set(&[alpha_1, zodd_2, omega_8]);
+        let remotes: Vec<&str> = set
+            .iter()
+            .filter_map(|on| match on {
+                On::Machine(name) if name != "local" => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(remotes, vec!["omega", "zodd", "alpha"]);
+    }
+
+    #[test]
+    fn render_set_prefers_more_free_gpus_on_idle_tie_and_filters_unhealthy_rentals() {
+        let idle_1 = test_rental("gremmy", "ready", 1, 0, 0);
+        let idle_2 = test_rental("zodd", "ready", 2, 0, 0);
+        let mut broken = test_rental("broken-pod", "ready", 2, 0, 0);
+        broken.broken = Some(crate::machine::Broken {
+            code: "stuck_in_driver".into(),
+            message: "stuck".into(),
+        });
+        let mut unreachable = test_rental("unreachable-pod", "ready", 2, 0, 0);
+        unreachable.unreachable = Some("timed out".into());
+        let mut ending = test_rental("ending-pod", "ready", 2, 0, 0);
+        ending.ending = Some("draining".into());
+        let mut zero_serving = test_rental("lost-gpu-pod", "ready", 1, 0, 0);
+        zero_serving.status.as_mut().unwrap().gpus[0].out_of_service = "faulted".into();
+        let booting = test_rental("booting-pod", "booting", 4, 0, 0);
+
+        let set = render_set(&[
+            idle_1,
+            idle_2,
+            broken,
+            unreachable,
+            ending,
+            zero_serving,
+            booting,
+        ]);
+        let remotes: Vec<&str> = set
+            .iter()
+            .filter_map(|on| match on {
+                On::Machine(name) if name != "local" => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(remotes, vec!["zodd", "gremmy", "booting-pod"]);
     }
 }
