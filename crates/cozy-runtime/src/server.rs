@@ -19233,6 +19233,72 @@ mod tests {
     }
 
     #[test]
+    fn h3_plate_slot_requires_the_exact_bound_source_and_skips_unselected_headers() {
+        use minimax_h3::plates::PlateMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let header = store
+            .put_bytes(&build_synthetic_minimax_h3_header_cbor())
+            .unwrap();
+        let digest = format!("sha256:{}", header.sha256);
+        let Command::Invoke(mut invoke) = make_test_invoke("edit-1", "h3", "edit", dir.path().into())
+        else {
+            unreachable!()
+        };
+        let resolve = |invoke: &Invoke, mode| {
+            resolve_h3_plate_lora(
+                invoke,
+                &BTreeMap::new(),
+                Some(dir.path()),
+                mode,
+                Arc::new(SwappableObjectFetcher::new()),
+            )
+        };
+        let mode = Some(PlateMode::MotionTransfer);
+        invoke
+            .sources
+            .insert("style_transfer".into(), digest.clone());
+        assert!(resolve(&invoke, None).unwrap().is_none());
+        let err = resolve(&invoke, mode)
+            .err()
+            .expect("missing mode must fail");
+        assert!(err.to_string().contains("motion_transfer"));
+
+        invoke
+            .sources
+            .insert("motion_transfer".into(), digest.clone());
+        invoke
+            .sources
+            .insert("style_transfer".into(), "bad-other-header".into());
+        let ck = resolve(&invoke, mode).unwrap().unwrap();
+        assert_eq!(ck.id().sha256, header.sha256);
+        invoke.unbound.insert(
+            "motion_transfer".into(),
+            ("blocked".into(), "missing grant".into()),
+        );
+        let err = resolve(&invoke, mode)
+            .err()
+            .expect("unbound mode must fail");
+        assert!(err.to_string().contains("missing grant"));
+
+        invoke.unbound.clear();
+        invoke
+            .sources
+            .insert("edit.models.motion_transfer".into(), "0".repeat(64));
+        assert!(resolve(&invoke, mode).is_err(), "conflicting bindings");
+        invoke.sources.remove("motion_transfer");
+        assert!(resolve(&invoke, mode).is_err(), "missing checkpoint");
+        invoke
+            .sources
+            .insert("edit.models.motion_transfer".into(), digest);
+        assert_eq!(
+            resolve(&invoke, mode).unwrap().unwrap().id().sha256,
+            header.sha256
+        );
+    }
+
+    #[test]
     fn open_invoke_source_checkpoints_loads_moss_edit_lora_from_tensorfs_store() {
         use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor};
 
