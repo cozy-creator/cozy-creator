@@ -1180,28 +1180,28 @@ impl Publisher {
                 format!("invalid .wasm sha256 digest: {:?}", wasm.sha256),
             ));
         }
-        let runtime_bin = crate::native_executor::NativeDiscovery::from_env()
+        let runtime = crate::native_executor::NativeDiscovery::from_env()
             .select_runtime_for_wasm(&request.package)
             .map_err(|refusal| (refusal.code, refusal.detail))?;
         let origin = request.origin();
-        let identity = sha256::hex_digest(
-            json!({
-                "native": "cozy-runtime-wasm",
-                "binary": runtime_bin,
-                "package": request.package,
-                "release": release,
-                "interface": card.interface,
-                "wasm_sha256": expected_sha,
-                "hub": origin,
-            })
-            .to_string()
-            .as_bytes(),
-        )[..32]
-            .to_string();
+        let mut id_doc = json!({
+            "native": "cozy-runtime-wasm",
+            "binary": runtime.binary,
+            "package": request.package,
+            "release": release,
+            "interface": card.interface,
+            "wasm_sha256": expected_sha,
+            "hub": origin,
+        });
+        if runtime.multi_call {
+            id_doc["multi_call"] = json!(true);
+        }
+        let identity = sha256::hex_digest(id_doc.to_string().as_bytes())[..32].to_string();
         let gen_dir = service.catalog.root().join(&identity);
         let wasm_dest = gen_dir.join("module.wasm");
         let native = crate::native_executor::NativeExecutor::StrassenWasm {
-            binary: runtime_bin,
+            binary: runtime.binary,
+            multi_call: runtime.multi_call,
             wasm_module: wasm_dest.clone(),
             wasm_sha256: expected_sha.clone(),
         };
@@ -1373,26 +1373,26 @@ impl Publisher {
             }
         }
         let normalized_interface = match native {
-            crate::native_executor::NativeExecutor::Strassen(_) => {
+            crate::native_executor::NativeExecutor::Strassen(_)
+            | crate::native_executor::NativeExecutor::StrassenMultiCall(_) => {
                 promote_native_parent_entrypoint_models(&request.package, &card.interface)
             }
             crate::native_executor::NativeExecutor::Llm(_)
             | crate::native_executor::NativeExecutor::StrassenWasm { .. } => card.interface.clone(),
         };
-        let identity = sha256::hex_digest(
-            json!({
-                "native": native.kind_str(),
-                "binary": native.binary(),
-                "package": request.package,
-                "release": release,
-                "interface": normalized_interface,
-                "digest": card.digest,
-                "hub": request.origin(),
-            })
-            .to_string()
-            .as_bytes(),
-        )[..32]
-            .to_string();
+        let mut id_doc = json!({
+            "native": native.kind_str(),
+            "binary": native.binary(),
+            "package": request.package,
+            "release": release,
+            "interface": normalized_interface,
+            "digest": card.digest,
+            "hub": request.origin(),
+        });
+        if native.is_multi_call() {
+            id_doc["multi_call"] = json!(true);
+        }
+        let identity = sha256::hex_digest(id_doc.to_string().as_bytes())[..32].to_string();
         let source_digest = match card.digest.is_empty() {
             true => format!(
                 "sha256:{}",
@@ -1539,9 +1539,10 @@ impl Publisher {
             card.interface.clone()
         } else {
             match crate::native_executor::NativeDiscovery::from_env().select(&request.package) {
-                Ok(crate::native_executor::NativeExecutor::Strassen(_)) => {
-                    promote_native_parent_entrypoint_models(&request.package, &card.interface)
-                }
+                Ok(
+                    crate::native_executor::NativeExecutor::Strassen(_)
+                    | crate::native_executor::NativeExecutor::StrassenMultiCall(_),
+                ) => promote_native_parent_entrypoint_models(&request.package, &card.interface),
                 _ => card.interface.clone(),
             }
         };
@@ -2570,7 +2571,8 @@ pub(crate) fn publish_native_generation(
     fs::create_dir_all(&dir).map_err(io_failure)?;
     hold_generation(&dir)?;
     let effective_interface = match native {
-        crate::native_executor::NativeExecutor::Strassen(_) => {
+        crate::native_executor::NativeExecutor::Strassen(_)
+        | crate::native_executor::NativeExecutor::StrassenMultiCall(_) => {
             promote_native_parent_entrypoint_models(package, interface)
         }
         crate::native_executor::NativeExecutor::Llm(_)
@@ -3198,14 +3200,19 @@ fn native_release_alias_for(
     release: &str,
     native: &crate::native_executor::NativeExecutor,
 ) -> String {
+    let mode_suffix = if native.is_multi_call() {
+        ":multi_call"
+    } else {
+        ""
+    };
     let key = match native.wasm_module() {
         Some((_, sha)) => format!(
-            "{origin}\0{package}\0{release}\0native-v5:{}:{}:wasm:{sha}",
+            "{origin}\0{package}\0{release}\0native-v5:{}:{}{mode_suffix}:wasm:{sha}",
             native.kind_str(),
             native.binary().display()
         ),
         None => format!(
-            "{origin}\0{package}\0{release}\0native-v5:{}:{}",
+            "{origin}\0{package}\0{release}\0native-v5:{}:{}{mode_suffix}",
             native.kind_str(),
             native.binary().display()
         ),
@@ -3411,11 +3418,13 @@ mod tests {
         let wasm_file = gen_dir.join("module.wasm");
         let native_a = NativeExecutor::StrassenWasm {
             binary: bin.clone(),
+            multi_call: false,
             wasm_module: wasm_file.clone(),
             wasm_sha256: wasm_sha.clone(),
         };
         let native_b = NativeExecutor::StrassenWasm {
             binary: bin,
+            multi_call: false,
             wasm_module: wasm_file.clone(),
             wasm_sha256: "b".repeat(64),
         };
@@ -3435,6 +3444,74 @@ mod tests {
         assert_eq!(
             held.record.native_executor.as_ref().unwrap().wasm_module().unwrap().1,
             wasm_sha
+        );
+    }
+
+    #[test]
+    fn native_release_alias_distinguishes_standalone_and_multi_call_executors() {
+        use crate::native_executor::NativeExecutor;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("cozy");
+        fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let origin = "https://tensorhub.com";
+        let pkg = "_/minimax-h3";
+        let rel = "0.17.0";
+
+        let standalone = NativeExecutor::Strassen(bin.clone());
+        let multi_call = NativeExecutor::StrassenMultiCall(bin.clone());
+        assert_ne!(
+            native_release_alias_for(origin, pkg, rel, &standalone),
+            native_release_alias_for(origin, pkg, rel, &multi_call),
+            "Strassen and StrassenMultiCall must produce distinct release aliases"
+        );
+
+        let wasm_standalone = NativeExecutor::StrassenWasm {
+            binary: bin.clone(),
+            multi_call: false,
+            wasm_module: dir.path().join("module.wasm"),
+            wasm_sha256: "a".repeat(64),
+        };
+        let wasm_multi_call = NativeExecutor::StrassenWasm {
+            binary: bin.clone(),
+            multi_call: true,
+            wasm_module: dir.path().join("module.wasm"),
+            wasm_sha256: "a".repeat(64),
+        };
+        assert_ne!(
+            native_release_alias_for(origin, "acme/filter", "0.1.0", &wasm_standalone),
+            native_release_alias_for(origin, "acme/filter", "0.1.0", &wasm_multi_call),
+            "StrassenWasm multi_call=false and multi_call=true must produce distinct release aliases"
+        );
+
+        // `publish_native_generation` must promote parent GPU entrypoints for `StrassenMultiCall`
+        // identically to standalone `Strassen` and round-trip cleanly through `Catalog::resolve`.
+        let h3_builtin =
+            api::builtins::find_by_application("h3:app").expect("minimax-h3 builtin present");
+        let gens_dir = dir.path().join("gens");
+        let gen_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        publish_native_generation(
+            &gens_dir,
+            gen_id,
+            pkg,
+            rel,
+            &h3_builtin.interface_value(),
+            "sha256:h3-multicall",
+            &multi_call,
+        )
+        .unwrap();
+        let catalog = crate::catalog::Catalog::new(&gens_dir).unwrap();
+        let held = catalog.resolve(gen_id).expect("StrassenMultiCall generation must resolve");
+        assert_eq!(held.record.native_executor.as_ref(), Some(&multi_call));
+        let upscale = api::interface::entrypoint(&held.record.interface, "upscale").unwrap();
+        assert!(
+            !api::interface::cpu(upscale),
+            "StrassenMultiCall must promote parent entrypoint models to GPU"
         );
     }
 
