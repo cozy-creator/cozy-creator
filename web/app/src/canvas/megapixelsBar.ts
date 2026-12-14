@@ -5,7 +5,7 @@ import { isFieldRelevant, sortChoiceOptions } from "./fieldOptions"
 export type FocusPromotionView = {
   here?: boolean
   hereWords?: boolean
-  placing?: boolean
+  placing?: unknown
 }
 
 export type DiscreteMegapixelsSpec = {
