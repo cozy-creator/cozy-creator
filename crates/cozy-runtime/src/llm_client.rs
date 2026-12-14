@@ -4756,7 +4756,8 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
             .get("artifact")
             .and_then(|a| a.get("filename"))
             .and_then(Value::as_str)
-            .unwrap_or("tensor-hidden_states.safetensors");
+            .unwrap_or("tensor-hidden_states.safetensors")
+            .to_owned();
         if artifact_filename.is_empty()
             || artifact_filename.contains(['/', '\\', '\0'])
             || artifact_filename == "."
@@ -4767,7 +4768,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
             )));
         }
 
-        let tensor_path = spool_path.join(artifact_filename);
+        let tensor_path = spool_path.join(&artifact_filename);
         let max_tensor_bytes = if self.max_output_bytes > 0 {
             self.max_output_bytes
         } else {
@@ -4779,7 +4780,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
                 tensor_path.display()
             ))
         })?;
-        Ok((canon, artifact_filename.to_owned(), raw_bytes))
+        Ok((canon, artifact_filename, raw_bytes))
     }
 
     /// Call `cozy-llama`'s `generate` endpoint (used by `briaai/fibo-vlm` and
