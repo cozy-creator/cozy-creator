@@ -1,5 +1,5 @@
 import type { ToolField } from "../api/calcifer"
-import { isEditMention, stripEditPrefix } from "./ranges"
+import { mentionRoleOf, stripRolePrefix } from "./ranges"
 import { mentionsIn, type Row, rowsIn, textsIn } from "./text"
 
 const NUMERIC_WITH_UNIT = /^([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*([a-zA-Z°%]*)$/
@@ -85,13 +85,16 @@ export function isFieldRelevant(field: ToolField, fields: readonly ToolField[], 
     if (hasOptionalImageSlot || (hasPrompt && !hasRequiredSlot)) {
       if (hasExplicitNonDefault(field, values)) return true
       if (hasNonEmptyValue(values.image)) return true
-      return promptMentions(fields, values).some((mention) => isEditMention(mention) && stripEditPrefix(mention).length > 0)
+      return promptMentions(fields, values).some((mention) => {
+        const role = mentionRoleOf(mention)
+        return (role.kind === "edit" || (role.kind === "slot" && role.key === "image")) && stripRolePrefix(mention).length > 0
+      })
     }
     return true
   }
   if (field.field === "reference_strength") {
     if (hasExplicitNonDefault(field, values)) return true
-    return promptMentions(fields, values).some((mention) => !isEditMention(mention))
+    return promptMentions(fields, values).some((mention) => mentionRoleOf(mention).kind === "reference")
   }
   return true
 }

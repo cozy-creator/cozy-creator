@@ -400,13 +400,13 @@ pub(crate) fn extract_mention_tokens(text: &str) -> Vec<String> {
     out
 }
 
-/// Canonical comparison key for a mention's inner text (preserving `edit:` distinction while
-/// folding case and `_`/`-` in the box name as Cozy's mention parser does).
+/// Canonical comparison key for a mention's inner text (preserving role/slot prefix distinction while
+/// folding case and `_`/`-` in the box name and slot prefix as Cozy's mention parser does).
 fn canonical_mention_token(inner: &str) -> String {
     match graph::mention(inner) {
         Some(m) => format!(
             "{}{}",
-            m.written_prefix(),
+            m.canonical_prefix(),
             m.spelled(&graph::name_key(m.name)).to_ascii_lowercase()
         ),
         None => inner.trim().to_ascii_lowercase(),
@@ -443,7 +443,12 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
                 .get(1..6)
                 .is_some_and(|head| head.eq_ignore_ascii_case(b"edit:"))
         });
-    let has_refs = !req.mentions.is_empty() || !original_tokens.is_empty();
+    let has_refs = req.mentions.iter().any(|m| {
+        m.role.eq_ignore_ascii_case("reference") || m.role.eq_ignore_ascii_case("edit")
+    }) || original_tokens.iter().any(|tok| {
+        let inner = tok.trim_start_matches('<').trim_end_matches('>');
+        graph::mention(inner).is_none_or(|m| m.role.is_reference() || m.is_edit())
+    });
 
     let profile = profile_for(&req.tool, req.model.as_deref(), &req.model_tags, has_edit);
     let (pkg, _) = parse_tool_parts(&req.tool);
@@ -508,8 +513,10 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         for m in &req.mentions {
             let token = if m.role.eq_ignore_ascii_case("edit") {
                 format!("<edit:{}>", m.key)
-            } else {
+            } else if m.role.eq_ignore_ascii_case("reference") || m.role.trim().is_empty() {
                 format!("<{}>", m.key)
+            } else {
+                format!("<{}:{}>", m.role.replace('_', "-"), m.key)
             };
             system.push_str(&format!("- {token} (kind={}, role={}", m.kind, m.role));
             if let Some(asset_type) = m.asset_type.as_deref().filter(|s| !s.is_empty()) {
@@ -532,7 +539,7 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
     system.push_str("\nHARD RULES:\n");
     if !original_tokens.is_empty() {
         system.push_str(&format!(
-            "- You MUST preserve EVERY one of these mention tokens verbatim (exact spelling, brackets, and `edit:` prefix): {}.\n",
+            "- You MUST preserve EVERY one of these mention tokens verbatim (exact spelling, brackets, and any `edit:` or slot prefix): {}.\n",
             original_tokens.join(", ")
         ));
         system.push_str(
@@ -773,13 +780,56 @@ mod tests {
             tool: "minimax-h3/edit".into(),
             mentions: vec![],
             prompt: "Replace the rainy sky with warm golden sunset clouds".into(),
-            ..ref_req
+            ..ref_req.clone()
         };
         let (sys_edit, _user_edit, prof_edit) = build_messages(&edit_no_refs);
         assert_eq!(prof_edit.id, "minimax-h3-edit");
         assert!(prof_edit.edit_mode);
         assert!(!sys_edit.contains("pure T2VA"));
         assert!(!sys_edit.contains("retention_analysis:"));
+
+        // FL2VA-only `<first-frame:...>` / `<last-frame:...>` slot mentions stay on the T2VA/FL2VA template
+        // (never misclassified as Ref2VA) and render with kebab-case slot prefixes in REFERENCED PROJECT ASSETS.
+        let fl2va_req = RewriteRequest {
+            tool: "minimax-h3/generate".into(),
+            prompt: "<first-frame:opening> <last-frame:ending> Camera rises above the cliffs".into(),
+            mentions: vec![
+                RewriteMention {
+                    key: "opening".into(),
+                    role: "first_frame".into(),
+                    kind: "image".into(),
+                    asset_type: Some("environment".into()),
+                    description: Some("Wide shot of foggy sea cliffs at dawn.".into()),
+                },
+                RewriteMention {
+                    key: "ending".into(),
+                    role: "last_frame".into(),
+                    kind: "image".into(),
+                    asset_type: Some("environment".into()),
+                    description: Some("Warm lantern room at the lighthouse summit.".into()),
+                },
+            ],
+            ..ref_req.clone()
+        };
+        let (sys_fl2va, _user_fl2va, prof_fl2va) = build_messages(&fl2va_req);
+        assert_eq!(prof_fl2va.id, "minimax-h3");
+        assert!(sys_fl2va.contains("[Shot 1]"));
+        assert!(!sys_fl2va.contains("retention_analysis:"));
+        assert!(sys_fl2va.contains("- <first-frame:opening> (kind=image, role=first_frame"));
+        assert!(sys_fl2va.contains("- <last-frame:ending> (kind=image, role=last_frame"));
+
+        // Mixed `<first-frame:...>` + plain `<hero>` reference selects Ref2VA and preserves both token formats.
+        let hero_mention = ref_req.mentions[0].clone();
+        let mixed_req = RewriteRequest {
+            tool: "minimax-h3/generate".into(),
+            prompt: "<first-frame:opening> <hero> strides along the cliff".into(),
+            mentions: vec![fl2va_req.mentions[0].clone(), hero_mention],
+            ..ref_req
+        };
+        let (sys_mixed, _user_mixed, _prof_mixed) = build_messages(&mixed_req);
+        assert!(sys_mixed.contains("retention_analysis:"));
+        assert!(sys_mixed.contains("- <first-frame:opening> (kind=image, role=first_frame"));
+        assert!(sys_mixed.contains("- <hero> (kind=image, role=reference"));
     }
 
     #[test]

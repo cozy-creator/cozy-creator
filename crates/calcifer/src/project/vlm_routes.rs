@@ -223,10 +223,16 @@ fn collect_rewrite_context(
         let Some(parsed) = graph::mention(inner) else {
             continue;
         };
-        let role = if parsed.edit { "edit" } else { "reference" };
-        // Include name, version, part, AND span so e.g. `<clip:0-48>` and `<clip:48-96>` stay distinct.
+        let role = if parsed.is_edit() {
+            "edit".to_owned()
+        } else if let Some(slot) = parsed.slot_key() {
+            slot
+        } else {
+            "reference".to_owned()
+        };
+        // Include role, name, version, part, AND span so e.g. `<clip:0-48>` and `<clip:48-96>` stay distinct.
         let dedup = (
-            parsed.edit,
+            role.clone(),
             parsed
                 .spelled(&graph::name_key(parsed.name))
                 .to_ascii_lowercase(),
@@ -244,7 +250,7 @@ fn collect_rewrite_context(
                     (!asset.description.trim().is_empty()).then(|| asset.description.clone());
                 mentions.push(RewriteMention {
                     key: parsed.spelled(&asset.name),
-                    role: role.to_owned(),
+                    role: role.clone(),
                     kind: asset.kind.clone(),
                     asset_type: asset.asset_type.clone(),
                     description,
@@ -254,7 +260,7 @@ fn collect_rewrite_context(
                     && asset.kind == "image"
                 {
                     let prefer_cleaned =
-                        !parsed.edit && asset.asset_type.as_deref() != Some("environment");
+                        parsed.role.is_reference() && asset.asset_type.as_deref() != Some("environment");
                     if let Some((sha, path)) = asset_image_file(
                         folder,
                         doc,

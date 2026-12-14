@@ -448,7 +448,7 @@ async fn read_from(api: &Arc<Api>, folder: &folder::Folder, asked: &mut NewAsset
         Some(Start::Slot(field)) => drop(asked.fields.entry(field).or_insert_with(|| json!(own))),
         Some(Start::Prompt(field)) => {
             let words = asked.fields.get(&field).and_then(Value::as_str).unwrap_or_default();
-            if !super::graph::mentions(words).iter().any(|mention| name_key(super::graph::strip_edit(mention).1) == name_key(&asset.name)) {
+            if !super::graph::mentions(words).iter().any(|mention| name_key(super::graph::strip_role(mention).1) == name_key(&asset.name)) {
                 let words = if words.is_empty() { own } else { format!("{own} {words}") };
                 asked.fields.insert(field, json!(words));
             }

@@ -3675,6 +3675,11 @@ a.tab:hover {
   color: var(--mak);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--select) 38%, transparent);
 }
+.chip.slot:not(.missing):not(.unsupported) {
+  background: color-mix(in srgb, var(--ood) 16%, transparent);
+  color: var(--ood);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ood) 38%, transparent);
+}
 /* In a frame at rest a chip is words among words: it wraps with them, so a long one is never cut off at the box's edge. */
 .words .chip {
   display: inline;
@@ -3728,12 +3733,25 @@ a.tab:hover {
 .name-menu li.edit-option {
   color: var(--mak);
 }
+.name-menu li.slot-option {
+  color: var(--ood);
+}
 .name-menu .edit-badge {
   display: inline-block;
   padding: 0 4px;
   border-radius: 3px;
   background: color-mix(in srgb, var(--select) 18%, transparent);
   color: var(--mak);
+  font-size: 0.85em;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.name-menu .slot-badge {
+  display: inline-block;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--ood) 18%, transparent);
+  color: var(--ood);
   font-size: 0.85em;
   font-weight: 700;
   letter-spacing: 0.02em;

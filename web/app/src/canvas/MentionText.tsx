@@ -9,21 +9,22 @@ import { ClipRange } from "./ClipRange"
 import { useCanvasStore, useElement } from "./context"
 import { Thumb } from "./Media"
 import { nameKey } from "./names"
-import { angleOf, baseOf, degrees, FPS, framesIn, isEditMention, normalizeAngleMention, rangeOf, ranged, rawBaseOf, retext, stripEditPrefix, timecode } from "./ranges"
-import { chipWords, mentionsIn, withMentions } from "./text"
+import { angleOf, baseOf, degrees, FPS, framesIn, isEditMention, mentionRoleOf, normalizeAngleMention, rangeOf, ranged, rawBaseOf, retext, stripRolePrefix, timecode } from "./ranges"
+import { chipWords, mentionsIn, slotDisplayLabel, slotFieldFor, withMentions } from "./text"
 import { paintTriggers, takesWords, typedIn, unpaint, useTriggers } from "./triggers"
 import { UNSUPPORTED, UnsupportedNote, usable } from "./Unsupported"
 import { isSelf, mentionFrom, NO_BARE_SELF } from "./versions"
 
 /** What a chip says: its name in its brackets, a range of a video as timecode, and an orbit's angle in degrees. */
 function chipSaid(store: CanvasStore, name: string, asset: string): string {
+  const toolFields = store.toolFieldsOf(asset)
   const angled = angleOf(name)
-  if (angled) return `${chipWords(angled.base)} ${degrees(angled)}`
+  if (angled) return `${chipWords(angled.base, toolFields)} ${degrees(angled)}`
   const range = rangeOf(name)
-  if (!range) return chipWords(name)
+  if (!range) return chipWords(name, toolFields)
   const file = store.fileOf(name, asset)
   const fps = file?.fps ?? FPS
-  return `${chipWords(range.base)} ${timecode(range.from, fps)}–${timecode(range.to ?? framesIn(file?.duration_ms, fps), fps)}`
+  return `${chipWords(range.base, toolFields)} ${timecode(range.from, fps)}–${timecode(range.to ?? framesIn(file?.duration_ms, fps), fps)}`
 }
 
 /** Why its tool can't use `name` in this text, as Calcifer found it (cl-944), or null. */
@@ -32,10 +33,12 @@ const leftOut = (unused: Unused[], name: string): string | null => unused.find((
 /** A name as a chip: one gone is struck through, saying whether it was deleted, and so is one its tool can't use here, `unused`, saying why. */
 function chip(name: string, words: string, missing: boolean, unused: string | null, deleted = false): HTMLElement {
   const el = document.createElement("span")
-  const edit = isEditMention(name) ? " edit" : ""
-  el.className = missing ? `chip${edit} missing` : unused ? `chip${edit} ${UNSUPPORTED}` : `chip${edit}`
+  const role = mentionRoleOf(name)
+  const roleClass = role.kind === "edit" ? " edit" : role.kind === "slot" ? " slot" : ""
+  el.className = missing ? `chip${roleClass} missing` : unused ? `chip${roleClass} ${UNSUPPORTED}` : `chip${roleClass}`
   el.contentEditable = "false"
   el.dataset.mention = name
+  if (role.kind === "slot") el.dataset.slot = role.key
   el.textContent = words
   const gone = isSelf(name) ? NO_BARE_SELF : deleted ? `${baseOf(name)} was deleted` : `${baseOf(name)} is no longer here`
   el.title = missing ? gone : (unused ?? name)
@@ -441,19 +444,36 @@ export function MentionText({
       return put(closedName, range)
     }
     const open = before.match(/<([^<>\s]*)$/)
-    const editKey = (mention: string) => nameKey(stripEditPrefix(normalizeAngleMention(mention)))
-    const existingEdit = mentionsIn(box.current ? read(box.current) : value).find(isEditMention) ?? store.editTargetOf(asset)
-    const existingEditKey = existingEdit ? editKey(existingEdit) : null
+    const roleKey = (mention: string) => nameKey(stripRolePrefix(normalizeAngleMention(mention)))
+    const toolFields = store.toolFieldsOf(asset)
+    const currentMentions = mentionsIn(box.current ? read(box.current) : value)
+    const existingEdit = currentMentions.find(isEditMention) ?? store.editTargetOf(asset)
+    const existingEditKey = existingEdit ? roleKey(existingEdit) : null
+    const existingSlots = new Map(store.slotTargetsOf(asset))
+    for (const mention of currentMentions) {
+      const role = mentionRoleOf(mention)
+      if (role.kind === "slot" && !existingSlots.has(role.key)) existingSlots.set(role.key, mention)
+    }
     const options = open
       ? store
           .namesLike(open[1], asset)
           .filter((name) => {
+            const role = mentionRoleOf(name)
             const kind = store.kindOf(name, asset)
-            if (!usable(field, kind)) return false
-            if (!isEditMention(name)) return true
+            if (role.kind === "reference") return usable(field, kind)
             if (field?.type !== "prompt") return false
-            if (kind !== "image" && kind !== "video") return false
-            return !existingEditKey || editKey(name) === existingEditKey
+            if (role.kind === "edit") {
+              if (!usable(field, kind)) return false
+              if (kind !== "image" && kind !== "video") return false
+              return !existingEditKey || roleKey(name) === existingEditKey
+            }
+            const slot = slotFieldFor(toolFields, role.key)
+            if (!slot) return false
+            if (!kind || kind === "text") return false
+            if (slot.accept && slot.accept !== "file" && kind !== slot.accept) return false
+            if (slot.multiple) return true
+            const bound = existingSlots.get(role.key)
+            return !bound || roleKey(bound) === roleKey(name)
           })
           .slice(0, 8)
       : []
@@ -604,22 +624,29 @@ export function MentionText({
         createPortal(
           <ul ref={menuEl} className="name-menu" style={{ left: menu.x, top: menu.y }} role="listbox">
             {menu.options.map((name, i) => {
-              const edit = isEditMention(name)
+              const role = mentionRoleOf(name)
+              const optionClass = role.kind === "edit" ? " edit-option" : role.kind === "slot" ? " slot-option" : ""
+              const toolFields = store.toolFieldsOf(asset)
               return (
                 <li
                   key={name}
                   role="option"
                   aria-selected={i === menu.chosen}
-                  className={`${i === menu.chosen ? "on" : ""}${edit ? " edit-option" : ""}`.trim()}
+                  className={`${i === menu.chosen ? "on" : ""}${optionClass}`.trim()}
                   onMouseDown={(event) => {
                     event.preventDefault()
                     choose(name)
                   }}
                 >
-                  {edit ? (
+                  {role.kind === "edit" ? (
                     <>
                       <span className="edit-badge">Edit</span>
-                      <span>{stripEditPrefix(name)}</span>
+                      <span>{stripRolePrefix(name)}</span>
+                    </>
+                  ) : role.kind === "slot" ? (
+                    <>
+                      <span className="slot-badge">{slotDisplayLabel(role.key, toolFields)}</span>
+                      <span>{stripRolePrefix(name)}</span>
                     </>
                   ) : (
                     name
@@ -677,8 +704,8 @@ function MentionThumbs({ text, besides, unused, pictures, onRange }: { text: str
   const seen = new Map<string, string>()
   for (const name of mentionsIn(text)) {
     if (name === besides) continue
-    const key = nameKey(stripEditPrefix(name))
-    if (!seen.has(key) || isEditMention(name)) seen.set(key, name)
+    const key = nameKey(stripRolePrefix(name))
+    if (!seen.has(key) || mentionRoleOf(name).kind !== "reference") seen.set(key, name)
   }
   const mentioned = [...seen.values()]
   if (!mentioned.length) return null
