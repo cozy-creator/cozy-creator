@@ -509,6 +509,7 @@ WEB_1=(
   box-actions
   timeline
   timeline-fields
+  collaborative-edits
   open
   gone
   references
