@@ -44,9 +44,10 @@ enum Shell {
 }
 
 pub(crate) async fn exec(_ctx: &Context, args: Args) -> Result<ExitCode, Error> {
-    args.shell
-        .write_registration(VAR, "cozy", "cozy", "cozy", &mut io::stdout())
-        .map_err(|e| Error::new(Kind::Internal, "stdout", e.to_string()))?;
+    let mut out = io::stdout().lock();
+    let result = args.shell.write_registration(VAR, "cozy", "cozy", "cozy", &mut out);
+    crate::output::stdout_result(result.and_then(|()| out.flush()))
+        .map_err(|e| Error::new(Kind::Internal, "stdout_write", e.to_string()))?;
     Ok(ExitCode::SUCCESS)
 }
 

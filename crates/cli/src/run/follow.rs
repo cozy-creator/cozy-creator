@@ -8,6 +8,7 @@
 use std::{
     collections::HashSet,
     fmt::Write as _,
+    io::{self, Write as _},
     process::ExitCode,
     time::{Duration, Instant},
 };
@@ -170,9 +171,9 @@ pub(crate) async fn follow_until(
     run: Run,
     stop: impl Future<Output = ()>,
 ) -> Result<Run, Error> {
-    let (run, interrupted, wrote) = watch(ctx, run, ctx.json, stop).await?;
-    if !ctx.json {
-        record_after(ctx, &run, wrote.as_deref());
+    let (run, interrupted, wrote, stdout) = watch(ctx, run, ctx.json, stop).await?;
+    if !ctx.json && (stdout == output::StdoutState::Open || matches!(run.status, Status::Failed | Status::Canceled)) {
+        record_after(ctx, &run, wrote.as_deref())?;
     }
     match interrupted {
         true => Ok(run),
@@ -184,7 +185,7 @@ pub(crate) async fn follow_until(
 /// quantize`): a run that failed or was canceled is the command's refusal, said once as a typed error with its reason's code and
 /// remedy (`--json`: the envelope after the run's events, cl-998).
 pub(crate) async fn carry_out(ctx: &Context, run: Run) -> Result<Run, Error> {
-    let (run, interrupted, wrote) = watch(ctx, run, ctx.json, crate::util::interrupt()).await?;
+    let (run, interrupted, wrote, stdout) = watch(ctx, run, ctx.json, crate::util::interrupt()).await?;
     if matches!(run.status, Status::Failed | Status::Canceled) {
         let reason = run.reason.clone().unwrap_or_default();
         let code = if reason.code.is_empty() { "run_failed" } else { reason.code.as_str() };
@@ -194,8 +195,8 @@ pub(crate) async fn carry_out(ctx: &Context, run: Run) -> Result<Run, Error> {
         }
         return Err(failure_next(&run).into_iter().fold(Error::new(Kind::Unavailable, code, line), Error::next));
     }
-    if !ctx.json {
-        record_after(ctx, &run, wrote.as_deref());
+    if !ctx.json && stdout == output::StdoutState::Open {
+        record_after(ctx, &run, wrote.as_deref())?;
     }
     match interrupted {
         true => Ok(run),
@@ -271,11 +272,12 @@ async fn watch(
     run: Run,
     events_out: bool,
     stop: impl Future<Output = ()>,
-) -> Result<(Run, bool, Option<String>), Error> {
+) -> Result<(Run, bool, Option<String>, output::StdoutState), Error> {
     let calcifer = ctx.calcifer().await?;
     let address = RunAddress::of(&run);
     let mut events = calcifer.events_until_landed(&address, 0);
     let mut view = View::new(ctx, &run);
+    let mut stdout = output::StdoutState::Open;
     let mut interrupt = std::pin::pin!(stop);
     let mut terminal = None;
     // The run as its stream says it, so an end needs no read: a vault locks as its work ends.
@@ -297,14 +299,15 @@ async fn watch(
                         _ => placing = None,
                     },
                     _ = &mut interrupt => {
-                        view.done();
+                        view.done()?;
                         let run = calcifer.run(&address).await?;
                         let (n, again, id) = (named(&run), again(&run), handle(&run));
                         output::say(ctx, &match settled(&run) {
                             true => format!("stopped following: {n} ended and its outputs are still being saved; `{again}` follows them"),
                             false => format!("stopped following: {n} keeps running; `{again}` follows it again, `cozy run cancel {id}` cancels it"),
                         });
-                        return Ok((run, true, view.writing.clone()));
+                        let state = if events_out { stdout } else { view.stdout };
+                        return Ok((run, true, view.writing.clone(), state));
                     }
                     event = &mut reading => break event,
                 }
@@ -324,19 +327,22 @@ async fn watch(
                     events.again();
                     continue;
                 }
-                view.done();
-                if let Some(sequence_number) = terminal {
-                    output::ndjson(&Event::lifecycle(sequence_number, run.clone(), false));
+                view.done()?;
+                if let Some(sequence_number) = terminal
+                    && stdout == output::StdoutState::Open
+                {
+                    stdout = output::try_ndjson(&Event::lifecycle(sequence_number, run.clone(), false))?;
                 }
-                return Ok((run, false, view.writing.clone()));
+                let state = if events_out { stdout } else { view.stdout };
+                return Ok((run, false, view.writing.clone(), state));
             }
             Some(Err(error)) => {
-                view.done();
+                let _ = view.done();
                 return Err(error);
             }
             Some(Ok(event)) if events.restarted() && !events_out => {
                 let before = view.machine.clone();
-                view.on(&event);
+                view.on(&event)?;
                 if let Some(name) = view.machine.as_deref().filter(|_| view.machine != before) {
                     placing = follow_placement(&calcifer, &view, name, &mut notices).await;
                 }
@@ -344,10 +350,14 @@ async fn watch(
             Some(Ok(event)) if events_out && event.is_terminal() => {
                 terminal = event.sequence_number();
             }
-            Some(Ok(event)) if events_out => output::ndjson(&event),
+            Some(Ok(event)) if events_out => {
+                if stdout == output::StdoutState::Open {
+                    stdout = output::try_ndjson(&event)?;
+                }
+            }
             Some(Ok(event)) => {
                 let before = view.machine.clone();
-                view.on(&event);
+                view.on(&event)?;
                 if let Some(name) = view.machine.as_deref().filter(|_| view.machine != before) {
                     placing = follow_placement(&calcifer, &view, name, &mut notices).await;
                 }
@@ -399,15 +409,25 @@ pub(crate) fn settled(run: &Run) -> bool {
 }
 
 /// The run's record: number, status, machine, outputs, the result's scalars, and why it ended.
-pub(crate) fn record(ctx: &Context, run: &Run) {
-    record_after(ctx, run, None);
+pub(crate) fn record(ctx: &Context, run: &Run) -> Result<(), Error> {
+    record_after(ctx, run, None)
 }
 
 /// [`record`], less the field whose words were written as they came (`wrote`, xs-209): they are on stdout already.
-fn record_after(ctx: &Context, run: &Run, wrote: Option<&str>) {
+fn record_after(ctx: &Context, run: &Run, wrote: Option<&str>) -> Result<(), Error> {
+    let mut out = anstream::stdout().lock();
+    output::stdout_result(write_record(ctx, run, wrote, &mut out).and_then(|()| out.flush()))
+        .map_err(|error| Error::internal("stdout_write", format!("Could not write the run record: {error}")))
+}
+
+pub(super) fn write_record(
+    ctx: &Context,
+    run: &Run,
+    wrote: Option<&str>,
+    out: &mut impl io::Write,
+) -> io::Result<()> {
     if ctx.json {
-        output::json(run);
-        return;
+        return writeln!(out, "{}", output::format_json(run));
     }
     if matches!(run.status, Status::Failed | Status::Canceled) {
         let mut line = match is_job(run) {
@@ -422,10 +442,11 @@ fn record_after(ctx: &Context, run: &Run, wrote: Option<&str>) {
                 let _ = write!(line, ": {}", reason.message);
             }
         }
-        return output::failure(ctx, &line, &failure_next(run));
+        output::failure(ctx, &line, &failure_next(run));
+        return Ok(());
     }
-    fields_after(ctx, run, wrote).print(ctx);
-    next(ctx, run);
+    fields_after(ctx, run, wrote).write(out)?;
+    write_next(ctx, run, out)
 }
 
 /// The failure's suggested actions, followed by full diagnostics when space permits.
@@ -600,16 +621,27 @@ fn adjustment(row: &Adjustment) -> String {
 }
 
 /// What to do next with `run`: follow it while it goes on, show it when it did not succeed.
-pub(super) fn next(ctx: &Context, run: &Run) {
+pub(super) fn write_next(ctx: &Context, run: &Run, out: &mut impl io::Write) -> io::Result<()> {
+    if ctx.json {
+        return Ok(());
+    }
     let watch = again(run);
     match run.status {
-        Status::Completed => {}
-        Status::Failed | Status::Canceled => output::next(ctx, &failure_next(run).iter().map(String::as_str).collect::<Vec<_>>()),
+        Status::Completed => Ok(()),
+        Status::Failed | Status::Canceled => {
+            for command in failure_next(run).iter().take(2) {
+                writeln!(out, "{}", output::next_line(command))?;
+            }
+            Ok(())
+        }
         _ if run.stalled.is_some() => {
             let logs = run.machine.as_ref().map(|machine| format!("cozy machine logs {machine} -n 40"));
-            output::next(ctx, &[&format!("cozy run cancel {}", handle(&run)), logs.as_deref().unwrap_or(&watch)]);
+            for command in [format!("cozy run cancel {}", handle(run)), logs.unwrap_or(watch)] {
+                writeln!(out, "{}", output::next_line(&command))?;
+            }
+            Ok(())
         }
-        _ => output::next(ctx, &[&watch]),
+        _ => writeln!(out, "{}", output::next_line(&watch)),
     }
 }
 
@@ -688,6 +720,7 @@ struct View {
     /// and no status line crosses them; `written` once its line was ended.
     writing: Option<String>,
     written: bool,
+    stdout: output::StdoutState,
 }
 
 impl View {
@@ -719,6 +752,7 @@ impl View {
             stalled: None,
             writing: None,
             written: false,
+            stdout: output::StdoutState::Open,
         };
         view.lifecycle(run);
         view
@@ -731,7 +765,7 @@ impl View {
         }
     }
 
-    fn on(&mut self, event: &Event) {
+    fn on(&mut self, event: &Event) -> Result<(), Error> {
         match event {
             Event::Created { run, .. }
             | Event::Queued { run, .. }
@@ -790,9 +824,10 @@ impl View {
                 let _ = write!(line, ": {} in {}", call.status, output::span(((took + 500) / 1000) as i64));
                 self.line(&line);
             }
-            Event::OutputTextDelta { item_id, delta, .. } => self.words(item_id, delta),
+            Event::OutputTextDelta { item_id, delta, .. } => self.words(item_id, delta)?,
             _ => {}
         }
+        Ok(())
     }
 
     fn lifecycle(&mut self, run: &Run) {
@@ -946,21 +981,33 @@ impl View {
         }
     }
 
-    fn done(&mut self) {
+    fn done(&mut self) -> Result<(), Error> {
+        self.done_to(&mut anstream::stdout().lock())
+    }
+
+    fn done_to(&mut self, out: &mut impl io::Write) -> Result<(), Error> {
         if let Some(bar) = self.bar.take() {
             bar.finish_and_clear();
         }
         if self.writing.is_some() && !self.written {
             self.written = true;
-            anstream::println!();
+            if self.stdout == output::StdoutState::Open {
+                self.stdout = output::stdout_state(writeln!(out).and_then(|()| out.flush()))
+                    .map_err(|error| Error::internal("stdout_write", format!("Could not write streamed output: {error}")))?;
+            }
         }
+        Ok(())
     }
 
     /// Words an output made (xs-209), on stdout as they come: the first output that says any, which ends the status line.
-    fn words(&mut self, item: &str, delta: &str) {
+    fn words(&mut self, item: &str, delta: &str) -> Result<(), Error> {
+        self.words_to(item, delta, &mut anstream::stdout().lock())
+    }
+
+    fn words_to(&mut self, item: &str, delta: &str, out: &mut impl io::Write) -> Result<(), Error> {
         if let Some(writing) = &self.writing {
             if writing != item {
-                return;
+                return Ok(());
             }
         } else {
             if let Some(bar) = self.bar.take() {
@@ -968,8 +1015,12 @@ impl View {
             }
             self.writing = Some(item.to_owned());
         }
-        anstream::print!("{delta}");
-        let _ = std::io::Write::flush(&mut std::io::stdout());
+        if self.stdout == output::StdoutState::Closed {
+            return Ok(());
+        }
+        self.stdout = output::stdout_state(write!(out, "{delta}").and_then(|()| out.flush()))
+            .map_err(|error| Error::internal("stdout_write", format!("Could not write streamed output: {error}")))?;
+        Ok(())
     }
 }
 
@@ -1134,5 +1185,70 @@ mod tests {
             ..Progress::default()
         };
         assert_eq!(left(&pos_eta).as_deref(), Some("14s left"));
+    }
+
+    fn test_ctx(json: bool) -> Context {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.keep();
+        Context::new(
+            json,
+            false,
+            false,
+            api::config::Loaded {
+                config: Default::default(),
+                home: platform::paths::Home::under(&path),
+                user_home: path,
+                warnings: vec![],
+            },
+            output::Term::detect(),
+        )
+    }
+
+    #[test]
+    fn streamed_words_and_record_stop_on_closed_pipe_and_report_other_write_errors() {
+        let ctx = test_ctx(false);
+        let run = run_with_status("in_progress");
+
+        // Normal streaming writes deltas and ends with a newline.
+        let mut view = View::new(&ctx, &run);
+        let mut bytes = Vec::new();
+        view.words_to("text", "hello ", &mut bytes).unwrap();
+        view.words_to("text", "world", &mut bytes).unwrap();
+        view.done_to(&mut bytes).unwrap();
+        assert_eq!(String::from_utf8(bytes).unwrap(), "hello world\n");
+        assert_eq!(view.stdout, output::StdoutState::Open);
+
+        // Closed pipe transitions to Closed cleanly and suppresses further writes.
+        let mut closed_view = View::new(&ctx, &run);
+        let (reader, mut writer) = io::pipe().unwrap();
+        drop(reader);
+        closed_view.words_to("text", "first", &mut writer).unwrap();
+        assert_eq!(closed_view.stdout, output::StdoutState::Closed);
+        let mut should_not_be_written = &mut [][..];
+        closed_view.words_to("text", "second", &mut should_not_be_written).unwrap();
+        closed_view.done_to(&mut should_not_be_written).unwrap();
+
+        // Non-BrokenPipe write failures (e.g. ENOSPC) propagate as stdout_write.
+        let mut full_view = View::new(&ctx, &run);
+        let mut full_device = &mut [][..];
+        assert_eq!(full_view.words_to("text", "hello", &mut full_device).unwrap_err().code, "stdout_write");
+
+        let mut done_view = View::new(&ctx, &run);
+        let mut ok_buf = Vec::new();
+        done_view.words_to("text", "hello", &mut ok_buf).unwrap();
+        let mut full_done = &mut [][..];
+        assert_eq!(done_view.done_to(&mut full_done).unwrap_err().code, "stdout_write");
+
+        // Final run record handles closed pipes cleanly and propagates other write failures.
+        let completed = run_with_status("completed");
+        for json in [false, true] {
+            let ctx = test_ctx(json);
+            let (reader, mut writer) = io::pipe().unwrap();
+            drop(reader);
+            assert!(output::stdout_result(write_record(&ctx, &completed, None, &mut writer).and_then(|()| writer.flush())).is_ok());
+
+            let mut full_record = &mut [][..];
+            assert!(output::stdout_result(write_record(&ctx, &completed, None, &mut full_record).and_then(|()| full_record.flush())).is_err());
+        }
     }
 }

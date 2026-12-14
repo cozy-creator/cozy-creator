@@ -223,7 +223,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             if !follow::settled(&run) {
                 run = calcifer.cancel(&crate::calcifer_client::RunAddress::of(&run)).await?;
             }
-            follow::record(ctx, &run);
+            follow::record(ctx, &run)?;
             Ok(ExitCode::SUCCESS)
         }
         Some(Verb::Retry { run }) => retry(ctx, &run).await,
@@ -314,7 +314,7 @@ async fn run(ctx: &Context, args: RunArgs) -> Result<ExitCode, Error> {
         Err(e) if e.code == "function_unnamed" && !inputs => functions(ctx, &target, code.as_ref(), args.on.as_deref(), Some(&within)).await,
         Err(e) => Err(e),
         Ok(SubmittedRun::Detached(run)) => {
-            follow::record(ctx, &run);
+            follow::record(ctx, &run)?;
             Ok(match run.status {
                 Status::Failed | Status::Canceled => ExitCode::FAILURE,
                 _ => ExitCode::SUCCESS,
