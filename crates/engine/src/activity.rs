@@ -71,6 +71,10 @@ const WINDOW: Duration = Duration::from_secs(10);
 const UNSEEN: Duration = Duration::from_secs(10);
 /// How often a download's objects still coming are looked at, by whichever of its waits ticks first.
 const LOOK: Duration = Duration::from_millis(250);
+/// Consecutive `look()` polls where an object is neither fetching nor held in the store before
+/// a never-observed object is dropped as failed (4 * 250 ms = 1 s). An object already observed
+/// fetching is dropped on the first poll it disappears without landing.
+const ABSENT_DROP_POLLS: u8 = 4;
 
 /// A download's objects (cl-1205; Paul, 11-17: "it looks like we're downloading it 3 times, but we're actually just downloading it
 /// once"): each counted once, however many waits want it, its total as each joins and its bytes as each lands. Those still coming
@@ -96,6 +100,10 @@ struct Coming {
     reached: u64,
     /// How many waits want it: it is counted while any does.
     wants: usize,
+    /// True once `machine.fetching()` observed this object in the downloader.
+    seen_fetching: bool,
+    /// Consecutive `look()` polls where it was neither fetching nor held in the store.
+    absent_polls: u8,
 }
 
 impl Objects {
@@ -117,6 +125,15 @@ impl Objects {
             self.reached -= coming.reached;
             self.landed_bytes += coming.object.length;
             self.landed.insert(sha256.to_owned());
+        }
+    }
+
+    /// Removes a coming object that failed or was abandoned without landing, preventing frozen
+    /// `bytes_done` entries in `status.activity`.
+    fn drop_coming(&mut self, sha256: &str) {
+        if let Some(coming) = self.coming.remove(sha256) {
+            self.coming_bytes -= coming.object.length;
+            self.reached -= coming.reached;
         }
     }
 }
@@ -255,7 +272,10 @@ impl Waiting {
                 held.landed_bytes += object.length;
                 continue;
             }
-            held.coming.insert(object.sha256.clone(), Coming { object: object.clone(), source, reached: 0, wants: 1 });
+            held.coming.insert(
+                object.sha256.clone(),
+                Coming { object: object.clone(), source, reached: 0, wants: 1, seen_fetching: false, absent_polls: 0 },
+            );
             held.coming_bytes += object.length;
             wanted.push(object.sha256.clone());
         }
@@ -281,29 +301,50 @@ impl Waiting {
             }
             (held.sources.iter().zip(by)).filter(|(_, objects)| !objects.is_empty()).map(|((machine, remote), objects)| (machine.clone(), remote.clone(), objects)).collect()
         };
+        enum Seen {
+            Fetching(u64),
+            Landed,
+            Absent,
+        }
         let drive: u64 = looking.iter().map(|(machine, _, objects)| machine.near(objects)).sum();
-        let mut seen: Vec<(String, Option<u64>)> = vec![];
+        let mut seen: Vec<(String, Seen)> = vec![];
         for (machine, remote, objects) in looking {
             for (object, state) in objects.iter().zip(machine.fetching(&remote, &objects)) {
-                match state {
-                    Some(state) => seen.push((object.sha256.clone(), Some(state.reached.min(object.length)))),
-                    None if machine.store().holds(object) => seen.push((object.sha256.clone(), None)),
-                    None => {}
-                }
+                let observed = match state {
+                    Some(state) => Seen::Fetching(state.reached.min(object.length)),
+                    None if machine.store().holds(object) => Seen::Landed,
+                    None => Seen::Absent,
+                };
+                seen.push((object.sha256.clone(), observed));
             }
         }
         let mut listed = operations();
         let Some(operation) = listed.get_mut(&self.id) else { return };
         let held = &mut operation.objects;
-        for (sha256, reached) in seen {
-            match reached {
-                Some(reached) => {
+        for (sha256, observed) in seen {
+            match observed {
+                Seen::Fetching(reached) => {
                     if let Some(coming) = held.coming.get_mut(&sha256) {
                         held.reached = held.reached - coming.reached + reached;
                         coming.reached = reached;
+                        coming.seen_fetching = true;
+                        coming.absent_polls = 0;
                     }
                 }
-                None => held.land(&sha256),
+                Seen::Landed => held.land(&sha256),
+                Seen::Absent => {
+                    let drop_now = match held.coming.get_mut(&sha256) {
+                        Some(coming) if coming.seen_fetching => true,
+                        Some(coming) => {
+                            coming.absent_polls = coming.absent_polls.saturating_add(1);
+                            coming.absent_polls >= ABSENT_DROP_POLLS
+                        }
+                        None => false,
+                    };
+                    if drop_now {
+                        held.drop_coming(&sha256);
+                    }
+                }
             }
         }
         (operation.done, operation.total, operation.drive) = (held.done(), held.total(), drive);
@@ -491,4 +532,54 @@ fn rate(seen: &VecDeque<(Instant, u64)>) -> f64 {
         return 0.0;
     }
     (last - first) as f64 / secs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tensorfs::fetch::{Boxed, Location, Origin};
+
+    struct DummyOrigin;
+    impl Origin for DummyOrigin {
+        fn locate<'a>(&'a self, _objects: &'a [ObjectRef]) -> Boxed<'a, tensorfs::err::Result<Vec<Location>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn public(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn look_drops_absent_failed_object_and_clears_frozen_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::storage::Store::open(tmp.path().join("store")).unwrap());
+        let machine = Machine::new(store, None).unwrap();
+        let remote = Remote { origin: Arc::new(DummyOrigin), trust: None };
+        let obj = ObjectRef::of(b"failed-activity-object");
+
+        let waiting = wait(Kind::Download, "test/activity-drop-model", "run-activity-drop");
+        waiting.objects(&machine, &remote, std::slice::from_ref(&obj));
+
+        // Simulate an object that was observed fetching with partial progress and then failed.
+        {
+            let mut ops = operations();
+            let op = ops.get_mut(&waiting.id).unwrap();
+            let coming = op.objects.coming.get_mut(&obj.sha256).unwrap();
+            coming.seen_fetching = true;
+            coming.reached = 10;
+            op.objects.reached = 10;
+            op.done = 10;
+            op.objects.looked = None;
+        }
+
+        waiting.look();
+
+        {
+            let ops = operations();
+            let op = ops.get(&waiting.id).unwrap();
+            assert!(!op.objects.coming.contains_key(&obj.sha256), "failed object must be dropped from coming");
+            assert_eq!(op.done, 0);
+            assert_eq!(op.total, 0);
+        }
+    }
 }
