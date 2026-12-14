@@ -404,6 +404,7 @@ impl InProcessHost {
                 crate::machine::local_sidecars::ensure_on_boot(
                     &paths,
                     &grant.home,
+                    &updates,
                     &gpus,
                     &runtime_for_sidecars,
                     dev,

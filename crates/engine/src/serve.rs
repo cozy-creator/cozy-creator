@@ -286,6 +286,7 @@ fn run_machine(
         crate::machine::local_sidecars::ensure_on_boot(
             &paths,
             &grant.home,
+            &updates,
             &gpus,
             runtime.handle(),
             dev,
