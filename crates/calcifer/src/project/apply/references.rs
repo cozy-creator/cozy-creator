@@ -29,7 +29,7 @@ impl Input {
         let expected = self.expected.join(" or ");
         let remedy =
             "Choose an available take, correct the reference or leave it unnumbered for a draft.";
-        let next = if graph::is_name(name) {
+        let next = if code != "reference_node_missing" && graph::is_name(name) {
             format!("cozy get {name} --takes")
         } else {
             "cozy get".to_owned()
@@ -154,7 +154,9 @@ impl Checks {
                 ),
             };
             let name = &item.name;
-            if let Some(text) = fields.get(TEXT).and_then(Value::as_str) {
+            if tool.is_none_or(str::is_empty)
+                && let Some(text) = fields.get(TEXT).and_then(Value::as_str)
+            {
                 for raw in graph::mentions(text) {
                     inputs.push(Input {
                         owner: name.clone(),
@@ -213,7 +215,8 @@ impl Checks {
             }
         }
         let mut identities = vec![];
-        let mut dependencies = BTreeMap::<String, Vec<(String, &Input)>>::new();
+        let mut cached = HashMap::new();
+        let mut dependencies = BTreeMap::<String, Vec<(String, Option<&Input>)>>::new();
         for input in &self.inputs {
             let Some(read) = graph::mention(&input.raw) else {
                 continue;
@@ -230,57 +233,62 @@ impl Checks {
             let key = name_key(name);
             let Some(&(old, write)) = targets.get(&key) else {
                 if read.version.is_some() {
-                    let mut error = input.diagnostic(
+                    let error = input.diagnostic(
                         "reference_node_missing",
                         name,
                         vec![],
                         "names no node in the proposed project",
                     );
-                    error.next = "cozy get".into();
                     told.errors.push(error);
                 }
                 continue; // Unpinned names may be drafts or tool-reserved tags.
             };
-            let (kind, files) = match write {
-                Some(Write::New { ask, files, .. }) => (
-                    ask.kind
-                        .as_deref()
-                        .or_else(|| files.first().and_then(|s| fields.get(s).copied())),
-                    files.as_slice(),
-                ),
-                Some(Write::Edit { ask, files, .. }) => (
-                    ask.fields.get(format::NODE_KIND).and_then(Value::as_str),
-                    files.as_slice(),
-                ),
-                None => (None, &[][..]),
-            };
-            let kind = kind
-                .map(str::to_owned)
-                .or_else(|| old.map(|b| nodes::view(b, lock, folder).kind))
-                .unwrap_or_default();
-            let kind = if kind == "edit" { "video" } else { &kind };
-            // Project just this target's imports with the real numbering and
-            // duplicate-file rules. Never invent takes for failed attempts.
-            let mut projected = Lock::default();
-            if let Some(held) = old.and_then(|_| lock.asset(name)) {
-                projected.assets.insert(key.clone(), held.clone());
-            }
-            if projected
-                .asset(name)
-                .is_none_or(|held| held.on_record().next().is_none())
-                && let Some(pin) = old.and_then(|b| format::approved_file(b.get("approved"), lock))
-            {
-                projected.joined(name, kind, folder::Files::from([(kind.into(), pin)]));
-            }
-            for source in files {
-                if let Some(&field) = fields.get(source) {
-                    projected.joined(
-                        name,
-                        field,
-                        folder::Files::from([(field.to_owned(), source.clone())]),
-                    );
+            // Repeated mentions of one source share one numbering projection.
+            let (kind, projected) = cached.entry(key.clone()).or_insert_with(|| {
+                let (kind, files) = match write {
+                    Some(Write::New { ask, files, .. }) => (
+                        ask.kind
+                            .as_deref()
+                            .or_else(|| files.first().and_then(|s| fields.get(s).copied())),
+                        files.as_slice(),
+                    ),
+                    Some(Write::Edit { ask, files, .. }) => (
+                        ask.fields.get(format::NODE_KIND).and_then(Value::as_str),
+                        files.as_slice(),
+                    ),
+                    None => (None, &[][..]),
+                };
+                let kind = kind
+                    .map(str::to_owned)
+                    .or_else(|| old.map(|b| nodes::view(b, lock, folder).kind))
+                    .unwrap_or_default();
+                let kind = if kind == "edit" { "video" } else { &kind };
+                // Project just this target's imports with the real numbering and
+                // duplicate-file rules. Never invent takes for failed attempts.
+                let mut projected = Lock::default();
+                if let Some(held) = old.and_then(|_| lock.asset(name)) {
+                    projected.assets.insert(key.clone(), held.clone());
                 }
-            }
+                if projected
+                    .asset(name)
+                    .is_none_or(|held| held.on_record().next().is_none())
+                    && let Some(pin) =
+                        old.and_then(|b| format::approved_file(b.get("approved"), lock))
+                {
+                    projected.joined(name, kind, folder::Files::from([(kind.into(), pin)]));
+                }
+                for source in files {
+                    if let Some(&field) = fields.get(source) {
+                        projected.joined(
+                            name,
+                            field,
+                            folder::Files::from([(field.to_owned(), source.clone())]),
+                        );
+                    }
+                }
+                (kind.to_owned(), projected)
+            });
+            let kind = kind.as_str();
             let held = projected.asset(name);
             let available = || {
                 held.into_iter()
@@ -332,7 +340,7 @@ impl Checks {
                 dependencies
                     .entry(name_key(&input.owner))
                     .or_default()
-                    .push((key, input));
+                    .push((key, Some(input)));
             }
             if matches!(read.span, Some(graph::Span::Angle(_))) && actual == "video" {
                 actual = "image";
@@ -354,10 +362,64 @@ impl Checks {
                 }
             }
         }
+        // Add the retained portions of existing draft nodes, so a new edge can
+        // close a cycle through previously saved fields. No tool lookup or fetch:
+        // the document graph already treats mentions in tool inputs as reads.
+        if !dependencies.is_empty() {
+            for (owner, &(old, write)) in &targets {
+                let Some(old) = old else { continue };
+                if !old
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty())
+                {
+                    continue;
+                }
+                let changed = match write {
+                    Some(Write::Edit { ask, .. }) if ask.tool.is_none() => Some(&ask.fields),
+                    Some(_) => continue,
+                    None => None,
+                };
+                for (field, value) in &old.fields {
+                    if matches!(
+                        field.as_str(),
+                        "description" | "tool" | "lora" | "models" | "approved"
+                    ) || changed.is_some_and(|patch| {
+                        patch.contains_key(field)
+                            || (field == "tracks" && patch.contains_key("timeline"))
+                    }) {
+                        continue;
+                    }
+                    for raw in graph::mentions_in(value) {
+                        let Some(read) = graph::mention(&raw) else {
+                            continue;
+                        };
+                        let key = name_key(read.name);
+                        if read.version.is_some() || !targets.contains_key(&key) {
+                            continue;
+                        }
+                        let has_take = match targets[&key].1 {
+                            Some(Write::New { files, .. }) => !files.is_empty(),
+                            Some(Write::Edit { files, .. }) if !files.is_empty() => true,
+                            _ => lock
+                                .asset(read.name)
+                                .is_some_and(|held| !held.versions.is_empty()),
+                        };
+                        if !has_take {
+                            dependencies
+                                .entry(owner.clone())
+                                .or_default()
+                                .push((key, None));
+                        }
+                    }
+                }
+            }
+        }
         // A pinned or already materialized input ends the walk. An unfinished
         // cycle is a warning so users can still save the draft and break it.
         for (owner, reads) in &dependencies {
             for (target, input) in reads {
+                let Some(input) = input else { continue };
                 let mut stack = vec![target];
                 let mut visited = BTreeSet::new();
                 while let Some(key) = stack.pop() {
@@ -517,6 +579,32 @@ mod tests {
         row.discarded.append(&mut row.versions);
         let (told, _) = check(&proposed, &written, &lock);
         assert_eq!(told.errors[0].code, "reference_take_missing");
+    }
+
+    #[test]
+    fn new_reference_to_an_existing_draft_can_close_a_cycle() {
+        let written = Written {
+            boxes: vec![Boxed {
+                name: "first".into(),
+                id: "old".into(),
+                fields: vec![
+                    ("tool".into(), json!("test/tool")),
+                    ("summary".into(), json!("<second>")),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let added = [new("second", "image", json!({"summary":"<first>"}), &[])];
+        let (told, _) = check(&added, &written, &Lock::default());
+        assert!(told.errors.is_empty());
+        assert_eq!(
+            told.warnings
+                .iter()
+                .filter(|w| w.code == "reference_cycle")
+                .count(),
+            1
+        );
     }
 
     #[test]

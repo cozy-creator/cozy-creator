@@ -609,7 +609,9 @@ impl Planning<'_> {
                 }
             }
             FieldType::Slot => {
-                let one = |planning: &mut Self, at: &str, item: &Value| match item.as_str().filter(|said| said.starts_with('<') && said.ends_with('>')) {
+                let one = |planning: &mut Self, at: &str, item: &Value| match item.as_str().filter(|said| {
+                    said.strip_prefix('<').and_then(|s| s.strip_suffix('>')).and_then(graph::mention).is_some()
+                }) {
                     Some(said) => {
                         planning.mentions(at, said, tags, false);
                         true
@@ -620,7 +622,13 @@ impl Planning<'_> {
                     }
                 };
                 match (field.multiple, value) {
-                    (true, Value::Array(items)) => items.iter().enumerate().all(|(at, item)| one(self, &format!("{path}.{at}"), item)).then(|| value.clone()),
+                    (true, Value::Array(items)) => {
+                        let mut good = true;
+                        for (at, item) in items.iter().enumerate() {
+                            good &= one(self, &format!("{path}.{at}"), item);
+                        }
+                        good.then(|| value.clone())
+                    }
                     (true, item) => one(self, path, item).then(|| json!([item])),
                     (false, item) => one(self, path, item).then(|| item.clone()),
                 }
@@ -1089,6 +1097,10 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
                     .ok_or_else(|| Error::new(Kind::Validation, "import_failed", "Unknown preview media kind.")),
                 None => held_field(folder, source),
             },
+            // Digest-backed imports should not leave a file in the project
+            // after a semantic refusal. A legacy direct path still uses the
+            // existing import path to identify its kind.
+            false if source.starts_with("sha256:") => held_field(folder, source),
             false => super::keep_file(folder, source).await.map(|file| {
                 let field = file.field;
                 kept.insert(source.clone(), file);
@@ -1137,6 +1149,15 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
             Write::Edit { .. } => Ready::Edit(None),
         };
         readied.push(ready);
+    }
+    for source in &sources {
+        if !kept.contains_key(source) {
+            let file = super::keep_file(folder, source).await?;
+            if fields.get(source).copied() != Some(file.field) {
+                return Err(Refusal(Error::new(Kind::Conflict, "apply_raced", "An import changed kind during apply.")));
+            }
+            kept.insert(source.clone(), file);
+        }
     }
     let approving = writes.iter().any(|planned| matches!(&planned.write, Some(Write::Edit { approved: Some(_), .. })));
     let made: Vec<String> = writes.iter().filter(|planned| planned.did == "created").map(|planned| planned.name.clone()).collect();

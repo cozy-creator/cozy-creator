@@ -1,1 +1,1 @@
-Cozy Creator: `cozy diff` and `cozy apply` reject edits that would lose timeline tracks or unsupported clip fields (cl-1333).
+Cozy Creator checks pinned takes across the proposed edit in `cozy diff` and `cozy apply`, reports every broken reference with its available takes, and refuses unsupported edit tracks and clip fields. A diff of local files sends their digests and media kinds without uploading their contents (cl-1333, cl-1283).
