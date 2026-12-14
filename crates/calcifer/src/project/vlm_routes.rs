@@ -193,16 +193,74 @@ fn asset_image_file(
     Some((main.clone(), path))
 }
 
-fn infer_asset_model(asset: &format::Asset) -> Option<String> {
-    let models = asset.made.get("models")?;
-    match models {
-        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
-        Value::Object(map) => map
-            .values()
-            .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+const PRIMARY_MODEL_SLOTS: &[&str] = &["checkpoint", "model", "base", "unet", "dit", "transformer"];
+
+fn model_ref_of(entry: &Value) -> Option<String> {
+    match entry {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Value::Object(obj) => obj
+            .get("ref")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(str::to_owned),
         _ => None,
     }
+}
+
+fn infer_asset_model(asset: &format::Asset) -> Option<String> {
+    let models = asset.made.get("models")?;
+    match models {
+        Value::String(_) => model_ref_of(models),
+        Value::Object(map) => {
+            for preferred in PRIMARY_MODEL_SLOTS {
+                if let Some(found) = map
+                    .iter()
+                    .find(|(slot, _)| slot.eq_ignore_ascii_case(preferred))
+                    .and_then(|(_, entry)| model_ref_of(entry))
+                {
+                    return Some(found);
+                }
+            }
+            map.iter()
+                .filter(|(slot, _)| {
+                    let lower = slot.to_ascii_lowercase();
+                    !lower.contains("lora") && !lower.contains("adapter")
+                })
+                .find_map(|(_, entry)| model_ref_of(entry))
+        }
+        _ => None,
+    }
+}
+
+/// Resolves checkpoint discovery tags for a rewrite request without any blocking network call:
+/// explicit caller-supplied tags take precedence; otherwise reads Calcifer's local Hub model-tag cache.
+fn resolve_model_tags_from(
+    cache: &crate::hub::ModelTags,
+    hub: &str,
+    model: Option<&str>,
+    asked_tags: Vec<String>,
+) -> Vec<String> {
+    let explicit: Vec<String> = asked_tags
+        .into_iter()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    let Some(model) = model else {
+        return Vec::new();
+    };
+    cache.tags_for(hub, model)
+}
+
+fn resolve_model_tags(api: &Api, model: Option<&str>, asked_tags: Vec<String>) -> Vec<String> {
+    let hub = api.machines.hubs.default_origin();
+    resolve_model_tags_from(&api.model_tags, &hub, model, asked_tags)
 }
 
 /// Resolves mentions and optional reference image paths for a rewrite request from project state.
@@ -395,10 +453,11 @@ pub(super) async fn rewrite_prompt(
         })?
     };
 
+    let model_tags = resolve_model_tags(&api, model.as_deref(), asked.model_tags);
     let rewrite_req = RewriteRequest {
         tool,
         model,
-        model_tags: asked.model_tags,
+        model_tags,
         field: asked.field,
         prompt: asked.prompt.clone(),
         mentions,
@@ -759,5 +818,131 @@ mod tests {
         assert_eq!(span_mentions.len(), 2);
         assert_eq!(span_mentions[0].key, "clip:0-48");
         assert_eq!(span_mentions[1].key, "clip:48-96");
+    }
+
+    #[test]
+    fn infer_asset_model_reads_slot_refs_and_skips_lora_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::at(dir.path());
+        let lock = Lock::default();
+        let written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed {
+                    id: "nova-id".into(),
+                    name: "nova".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        (
+                            "models".into(),
+                            json!({
+                                "lora": { "ref": "author/style-lora@0.1.0" },
+                                "model": { "ref": "crody/nova-anime-xl@0.1.0" }
+                            }),
+                        ),
+                    ],
+                    at: None,
+                },
+                Boxed {
+                    id: "lora-only-id".into(),
+                    name: "lora_only".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        (
+                            "models".into(),
+                            json!({
+                                "lora": { "ref": "author/style-lora@0.1.0" }
+                            }),
+                        ),
+                    ],
+                    at: None,
+                },
+                Boxed {
+                    id: "string-id".into(),
+                    name: "plain".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        (
+                            "models".into(),
+                            json!("purplesmartai/pony-diffusion-v6-xl"),
+                        ),
+                    ],
+                    at: None,
+                },
+            ],
+        };
+        let doc = Doc::of(&folder, &written, &lock).unwrap();
+        assert_eq!(
+            infer_asset_model(&doc.assets[0]).as_deref(),
+            Some("crody/nova-anime-xl@0.1.0")
+        );
+        assert_eq!(infer_asset_model(&doc.assets[1]), None);
+        assert_eq!(
+            infer_asset_model(&doc.assets[2]).as_deref(),
+            Some("purplesmartai/pony-diffusion-v6-xl")
+        );
+    }
+
+    #[test]
+    fn resolve_model_tags_reads_local_cache_and_honors_explicit_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = "https://tensorhub.com";
+        let cache = crate::hub::ModelTags::load(dir.path());
+        let opaque_card: ::api::hub::types::ModelCard = serde_json::from_value(json!({
+            "model": {
+                "org": "studio",
+                "name": "cel-shade-xl",
+                "tags": ["anime", "dialect-illustrious", "sdxl"]
+            }
+        }))
+        .unwrap();
+        cache.record_card(hub, &opaque_card);
+
+        // When Web UI omits model_tags, cached Hub metadata supplies them without network I/O.
+        let cached = resolve_model_tags_from(
+            &cache,
+            hub,
+            Some("studio/cel-shade-xl@0.1.0"),
+            Vec::new(),
+        );
+        assert_eq!(
+            rewrite::profile_for("sdxl/image", Some("studio/cel-shade-xl@0.1.0"), &cached, false)
+                .id,
+            "dialect-illustrious"
+        );
+
+        // Whitespace-only caller tags still fall back to the local cache.
+        let from_blank = resolve_model_tags_from(
+            &cache,
+            hub,
+            Some("studio/cel-shade-xl"),
+            vec!["   ".to_owned()],
+        );
+        assert_eq!(from_blank, cached);
+
+        // Non-empty explicit tags override the cache.
+        let explicit = resolve_model_tags_from(
+            &cache,
+            hub,
+            Some("studio/cel-shade-xl"),
+            vec!["dialect-pony".to_owned()],
+        );
+        assert_eq!(
+            rewrite::profile_for("sdxl/image", Some("studio/cel-shade-xl"), &explicit, false).id,
+            "dialect-pony"
+        );
+
+        // Cold cache falls back gracefully to slug heuristics in `rewrite.rs`.
+        let cold = resolve_model_tags_from(
+            &cache,
+            hub,
+            Some("crody/nova-anime-xl@0.1.0"),
+            Vec::new(),
+        );
+        assert!(cold.is_empty());
+        assert_eq!(
+            rewrite::profile_for("sdxl/image", Some("crody/nova-anime-xl@0.1.0"), &cold, false).id,
+            "dialect-illustrious"
+        );
     }
 }

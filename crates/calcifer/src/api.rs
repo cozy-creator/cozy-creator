@@ -75,6 +75,8 @@ pub(crate) struct Api {
     pub projects: crate::project::Projects,
     /// What this computer last read of each package's releases.
     pub(crate) releases: crate::runs::target::Releases,
+    /// Cached Hub model discovery tags kept across restarts (`kept-model-tags.json`).
+    pub(crate) model_tags: crate::hub::ModelTags,
     /// Locally installed `.wasm` packages under `~/.cozy/packages/<sha256>/`.
     pub(crate) packages: Arc<crate::packages_store::PackagesStore>,
     /// Emailed codes waiting for what arrived (`POST /v1/account/codes`).
@@ -118,6 +120,7 @@ impl Api {
         token: &str,
     ) -> Arc<Self> {
         let packages_dir = machines.hubs.home().packages();
+        let model_tags = crate::hub::ModelTags::load(&machines.hubs.home().calcifer());
         let api = Arc::new(Self {
             browser_address: std::sync::OnceLock::new(),
             development_web: std::sync::OnceLock::new(),
@@ -125,6 +128,7 @@ impl Api {
             machines,
             projects: Default::default(),
             releases: Default::default(),
+            model_tags,
             packages: Arc::new(crate::packages_store::PackagesStore::new(packages_dir)),
             codes: Default::default(),
             activity: Activity::default(),

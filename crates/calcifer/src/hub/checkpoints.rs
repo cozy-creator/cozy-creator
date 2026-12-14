@@ -153,13 +153,14 @@ fn keep_families(api: &Api) {
 }
 
 /// A declared default: its family label or header, and its real checkpoint kind.
-async fn named(client: &Client, endpoint: &Endpoint, hub: &Origin, default: &str) -> Option<DefaultModel> {
+async fn named(api: &Api, client: &Client, endpoint: &Endpoint, hub: &Origin, default: &str) -> Option<DefaultModel> {
     let reference = ModelRef::parse(default).ok()?;
     let model_id = match &reference {
         ModelRef::Hub { model, .. } | ModelRef::Checkpoint { model, .. } => model,
         _ => return None,
     };
     let card = (client.get_model(&model_id.org, &model_id.name).await).inspect_err(|why| tracing::debug!("{default}: {why}")).ok()?;
+    api.model_tags.record_card(hub.as_str(), &card);
     let facts = match reference_header(&card, &reference) {
         Some(header) => read(endpoint, hub, header).await,
         None => None,
@@ -194,13 +195,14 @@ pub(crate) fn newest_fix<'a>(release: &'a str, card: &'a types::ModelCard) -> &'
 
 /// What `reference` is, as the run that names it loads it: a named release as the newest fix it resolves to, an unnamed one as the
 /// newest, a checkpoint as itself. None: it isn't a Hub model, or its card or header can't be read now.
-async fn held(client: &Client, endpoint: Option<&Endpoint>, hub: &Origin, reference: &str) -> Option<(types::ModelCard, Facts)> {
+async fn held(api: &Api, client: &Client, endpoint: Option<&Endpoint>, hub: &Origin, reference: &str) -> Option<(types::ModelCard, Facts)> {
     let parsed = ModelRef::parse(reference).ok()?;
     let model = match &parsed {
         ModelRef::Hub { model, .. } | ModelRef::Checkpoint { model, .. } => model,
         _ => return None,
     };
     let card = client.get_model(&model.org, &model.name).await.inspect_err(|why| tracing::debug!("{reference}: {why}")).ok()?;
+    api.model_tags.record_card(hub.as_str(), &card);
     let parsed = match parsed {
         ModelRef::Hub { model, release: Some(release) } => ModelRef::Hub { release: Some(newest_fix(&release, &card).to_owned()), model },
         other => other,
@@ -248,14 +250,14 @@ pub(crate) async fn check_choices(api: &Api, hub: &str, slots: &[(&str, &Slot)],
     let (client, endpoint, hub) = (&client, endpoint.as_ref(), &origin);
     for (slot, choice) in chosen {
         let default = slot.default.as_deref().unwrap_or_default();
-        let Some((default_card, default_facts)) = held(client, endpoint, hub, default).await else { continue };
+        let Some((default_card, default_facts)) = held(api, client, endpoint, hub, default).await else { continue };
         let named = &choice.slot;
         let same_family = |want: &str, reference: &str, card: &types::ModelCard, facts: &Facts| match adapts(card, facts) {
             Some(got) if !got.eq_ignore_ascii_case(want) => Err(Error::new(Kind::Validation, "model_choice_family", format!("{named} takes {want} LoRAs, but {reference} is for {got}."))),
             _ => Ok(()),
         };
         if let Some(reference) = choice.reference.as_deref()
-            && let Some((card, facts)) = held(client, endpoint, hub, reference).await
+            && let Some((card, facts)) = held(api, client, endpoint, hub, reference).await
         {
             match (default_facts.lora, facts.lora) {
                 (false, true) => {
@@ -282,7 +284,7 @@ pub(crate) async fn check_choices(api: &Api, hub: &str, slots: &[(&str, &Slot)],
             }
         }
         for adapter in &choice.adapters {
-            let Some((card, facts)) = held(client, endpoint, hub, &adapter.reference).await else { continue };
+            let Some((card, facts)) = held(api, client, endpoint, hub, &adapter.reference).await else { continue };
             if !facts.lora {
                 return Err(Error::new(Kind::Validation, "model_choice_kind", format!("{} is a model, not a LoRA for {named}. Choose it as the model instead.", adapter.reference))
                     .next(format!("cozy run … --model {named}={}", adapter.reference)));
@@ -315,7 +317,7 @@ pub(crate) fn families(api: &std::sync::Arc<Api>, hub: &str, tools: &mut [Tool])
                 let Ok(endpoint) = distribution(&client, &origin).await else { return };
                 let (api, client, endpoint, origin) = (&api, &client, &endpoint, &origin);
                 let reads = unread.into_iter().map(|default| async move {
-                    let model = named(client, endpoint, origin, &default).await.unwrap_or_default();
+                    let model = named(api, client, endpoint, origin, &default).await.unwrap_or_default();
                     (default, model)
                 });
                 let reads: Vec<(String, DefaultModel)> = stream::iter(reads).buffered(READS).collect().await;

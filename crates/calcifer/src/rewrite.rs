@@ -308,21 +308,105 @@ fn parse_tool_parts(tool: &str) -> (String, String) {
     }
 }
 
-fn has_dialect(model: Option<&str>, model_tags: &[String], needle: &str) -> bool {
-    let tag_hit = model_tags.iter().any(|tag| {
-        let lower = tag.trim().to_ascii_lowercase();
-        let norm = lower.replace([':', '_', ' '], "-");
+fn normalize_tag(tag: &str) -> String {
+    tag.trim().to_ascii_lowercase().replace([':', '_', ' '], "-")
+}
+
+fn has_explicit_dialect_tag(model_tags: &[String], needle: &str) -> bool {
+    let exact = format!("dialect-{needle}");
+    model_tags.iter().any(|tag| normalize_tag(tag) == exact)
+}
+
+fn has_general_dialect_tag(model_tags: &[String], needle: &str) -> bool {
+    let suffix = format!("-{needle}");
+    model_tags.iter().any(|tag| {
+        let norm = normalize_tag(tag);
         norm == needle
-            || norm == format!("dialect-{needle}")
-            || norm.ends_with(&format!("-{needle}"))
-    });
-    if tag_hit {
-        return true;
-    }
-    model.is_some_and(|m| {
-        let lower = m.to_ascii_lowercase().replace(['_', ' '], "-");
-        lower.contains(needle) || (needle == "noobai" && lower.contains("noob-ai"))
+            || norm.ends_with(&suffix)
+            || (needle == "pony" && norm == "pony-xl")
+            || (needle == "illustrious"
+                && matches!(norm.as_str(), "illustriousxl" | "illustrious-xl"))
+            || (needle == "noobai"
+                && matches!(norm.as_str(), "noob-ai" | "noobai-xl" | "noob-ai-xl"))
     })
+}
+
+/// Matches `pony` or `ponyxl` on separator or CamelCase boundaries so slugs like
+/// `purplesmartai/pony-diffusion-v6-xl`, `cyberdelia/cyberrealistic-pony`, and
+/// `ponyDiffusionV6XL` match while unrelated words like `ponytail` do not.
+fn contains_pony_token(raw: &str) -> bool {
+    for segment in raw.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if segment.is_empty() {
+            continue;
+        }
+        let lower = segment.to_ascii_lowercase();
+        if lower == "pony" || lower == "ponyxl" {
+            return true;
+        }
+        let bytes = segment.as_bytes();
+        let mut idx = 0;
+        while let Some(rel) = lower[idx..].find("pony") {
+            let start = idx + rel;
+            let end = start + 4;
+            let boundary_before = start == 0
+                || (bytes[start].is_ascii_uppercase() && bytes[start - 1].is_ascii_lowercase());
+            let boundary_after =
+                end == bytes.len() || bytes[end].is_ascii_uppercase() || bytes[end].is_ascii_digit();
+            if boundary_before && boundary_after {
+                return true;
+            }
+            idx = start + 1;
+        }
+    }
+    false
+}
+
+fn slug_dialect_profile(model: &str) -> Option<&'static PromptProfile> {
+    let trimmed = model.trim();
+    let without_pin = trimmed.split('@').next().unwrap_or(trimmed);
+    let (base, _) = ::api::model_ref::components(without_pin);
+    let lower = base.to_ascii_lowercase().replace(['_', ' '], "-");
+
+    if contains_pony_token(base) {
+        Some(&PROFILE_DIALECT_PONY)
+    } else if lower.contains("illustrious") || lower.contains("nova-anime-xl") {
+        Some(&PROFILE_DIALECT_ILLUSTRIOUS)
+    } else if lower.contains("noobai") || lower.contains("noob-ai") {
+        Some(&PROFILE_DIALECT_NOOBAI)
+    } else {
+        None
+    }
+}
+
+/// Resolves an SDXL checkpoint's prompt dialect using three tiers:
+/// 1. Explicit `dialect-*` tags (highest precedence)
+/// 2. General dialect discovery tags (`pony`, `illustrious`, `noobai`, etc.)
+/// 3. Fallback slug heuristics when no dialect tags are present or cached
+fn sdxl_dialect_profile(
+    model: Option<&str>,
+    model_tags: &[String],
+) -> Option<&'static PromptProfile> {
+    if has_explicit_dialect_tag(model_tags, "pony") {
+        return Some(&PROFILE_DIALECT_PONY);
+    }
+    if has_explicit_dialect_tag(model_tags, "illustrious") {
+        return Some(&PROFILE_DIALECT_ILLUSTRIOUS);
+    }
+    if has_explicit_dialect_tag(model_tags, "noobai") {
+        return Some(&PROFILE_DIALECT_NOOBAI);
+    }
+
+    if has_general_dialect_tag(model_tags, "pony") {
+        return Some(&PROFILE_DIALECT_PONY);
+    }
+    if has_general_dialect_tag(model_tags, "illustrious") {
+        return Some(&PROFILE_DIALECT_ILLUSTRIOUS);
+    }
+    if has_general_dialect_tag(model_tags, "noobai") {
+        return Some(&PROFILE_DIALECT_NOOBAI);
+    }
+
+    model.and_then(slug_dialect_profile)
 }
 
 /// Selects the declarative [`PromptProfile`] for `(tool, model, model_tags, has_edit)`.
@@ -348,17 +432,7 @@ pub(crate) fn profile_for(
                 &PROFILE_MINIMAX_H3_IMAGE
             }
         }
-        "sdxl" => {
-            if has_dialect(model, model_tags, "pony") {
-                &PROFILE_DIALECT_PONY
-            } else if has_dialect(model, model_tags, "illustrious") {
-                &PROFILE_DIALECT_ILLUSTRIOUS
-            } else if has_dialect(model, model_tags, "noobai") {
-                &PROFILE_DIALECT_NOOBAI
-            } else {
-                &PROFILE_SDXL
-            }
-        }
+        "sdxl" => sdxl_dialect_profile(model, model_tags).unwrap_or(&PROFILE_SDXL),
         "qwen-image-2" => {
             if has_edit || func == "edit" {
                 &PROFILE_QWEN_IMAGE_2_EDIT
@@ -374,15 +448,7 @@ pub(crate) fn profile_for(
         | "hunyuan-image-3" => &PROFILE_FLUX_2,
         _ => {
             // Allow checkpoint dialect tags to override even if tool string is custom/empty.
-            if has_dialect(model, model_tags, "pony") {
-                &PROFILE_DIALECT_PONY
-            } else if has_dialect(model, model_tags, "illustrious") {
-                &PROFILE_DIALECT_ILLUSTRIOUS
-            } else if has_dialect(model, model_tags, "noobai") {
-                &PROFILE_DIALECT_NOOBAI
-            } else {
-                &PROFILE_FLUX_2
-            }
+            sdxl_dialect_profile(model, model_tags).unwrap_or(&PROFILE_FLUX_2)
         }
     }
 }
@@ -647,6 +713,276 @@ mod tests {
         assert_eq!(
             profile_for("sdxl/image", Some("juggernaut-xl-v9"), &[], false).id,
             "sdxl"
+        );
+    }
+
+    #[test]
+    fn profile_selection_covers_all_11_production_tensorhub_sdxl_checkpoints() {
+        let cases: &[(&str, &[&str], &str)] = &[
+            // Pony dialect (2)
+            (
+                "purplesmartai/pony-diffusion-v6-xl",
+                &[
+                    "anime",
+                    "base-model",
+                    "dialect-pony",
+                    "my-little-pony",
+                    "nsfw",
+                    "pony",
+                    "sdxl",
+                    "western-art",
+                ],
+                "dialect-pony",
+            ),
+            (
+                "cyberdelia/cyberrealistic-pony",
+                &[
+                    "base-model",
+                    "cute",
+                    "dialect-pony",
+                    "man",
+                    "nsfw",
+                    "photoreal",
+                    "pony",
+                    "pony-xl",
+                    "realism",
+                    "realistic",
+                    "sdxl",
+                    "women",
+                ],
+                "dialect-pony",
+            ),
+            // Illustrious dialect (4)
+            (
+                "wai0731/wai-illustrious-sdxl",
+                &[
+                    "anime",
+                    "base-model",
+                    "dialect-illustrious",
+                    "illustrious",
+                    "nsfw",
+                    "sdxl",
+                ],
+                "dialect-illustrious",
+            ),
+            (
+                "ikena/hassaku-xl-illustrious",
+                &[
+                    "anime",
+                    "base-model",
+                    "characters",
+                    "dialect-illustrious",
+                    "illustrious",
+                    "nsfw",
+                    "sdxl",
+                ],
+                "dialect-illustrious",
+            ),
+            (
+                "stable-yogi/realism-illustrious",
+                &[
+                    "anime",
+                    "base-model",
+                    "girls",
+                    "illustrious",
+                    "illustriousxl",
+                    "male",
+                    "nsfw",
+                    "photoreal",
+                    "photorealistic",
+                    "realism",
+                    "realistic",
+                    "sdxl",
+                    "woman",
+                ],
+                "dialect-illustrious",
+            ),
+            (
+                "crody/nova-anime-xl",
+                &[
+                    "2d",
+                    "anime",
+                    "base-model",
+                    "colorful",
+                    "dialect-illustrious",
+                    "digital-art",
+                    "fantasy",
+                    "illustration",
+                    "illustrious",
+                    "landscape",
+                    "model",
+                    "nsfw",
+                    "sdxl",
+                ],
+                "dialect-illustrious",
+            ),
+            // NoobAI dialect (1)
+            (
+                "l-a-x/noobai-xl",
+                &[
+                    "anime",
+                    "base-model",
+                    "based",
+                    "noobai",
+                    "nsfw",
+                    "sdxl",
+                    "styles",
+                ],
+                "dialect-noobai",
+            ),
+            // Photoreal / general SDXL (4)
+            (
+                "kandooai/juggernaut-xl",
+                &[
+                    "base-model",
+                    "characters",
+                    "cinematic",
+                    "nsfw",
+                    "photo",
+                    "photoreal",
+                    "photorealistic",
+                    "sdxl",
+                ],
+                "sdxl",
+            ),
+            (
+                "sg-161222/realvisxl",
+                &[
+                    "base-model",
+                    "man",
+                    "nsfw",
+                    "photoreal",
+                    "photorealistic",
+                    "realism",
+                    "realistic",
+                    "sdxl",
+                    "semi-realistic",
+                    "sfw",
+                    "woman",
+                ],
+                "sdxl",
+            ),
+            (
+                "epinikion/epicrealism-xl",
+                &[
+                    "base-model",
+                    "nsfw",
+                    "photo",
+                    "photography",
+                    "photoreal",
+                    "photorealism",
+                    "realism",
+                    "realistic",
+                    "sdxl",
+                    "woman",
+                ],
+                "sdxl",
+            ),
+            (
+                "cyberdelia/cyberrealistic-xl",
+                &[
+                    "base-model",
+                    "girls",
+                    "lora",
+                    "man",
+                    "nsfw",
+                    "photoreal",
+                    "photorealisic",
+                    "photorealistic",
+                    "realism",
+                    "realistic",
+                    "sdxl",
+                    "woman",
+                ],
+                "sdxl",
+            ),
+        ];
+
+        assert_eq!(cases.len(), 11);
+        for &(slug, raw_tags, expected) in cases {
+            let tags: Vec<String> = raw_tags.iter().map(|t| (*t).to_owned()).collect();
+            let pinned = format!("{slug}@0.1.0");
+
+            // 1. Bare slug with empty tags (cold cache / offline fallback)
+            assert_eq!(
+                profile_for("sdxl/image", Some(slug), &[], false).id,
+                expected,
+                "bare slug mismatch for {slug}"
+            );
+            // 2. Release-pinned slug with empty tags (as stored on box `models`)
+            assert_eq!(
+                profile_for("sdxl/image", Some(&pinned), &[], false).id,
+                expected,
+                "pinned slug mismatch for {pinned}"
+            );
+            // 3. Production TensorHub tags alone (even without slug)
+            assert_eq!(
+                profile_for("sdxl/image", None, &tags, false).id,
+                expected,
+                "TensorHub tags mismatch for {slug}"
+            );
+            // 4. Both pinned slug and production TensorHub tags together
+            assert_eq!(
+                profile_for("sdxl/image", Some(&pinned), &tags, false).id,
+                expected,
+                "combined slug+tags mismatch for {slug}"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_selection_respects_explicit_dialect_tag_precedence_and_avoids_false_positives() {
+        // Explicit `dialect-*` tags override conflicting slug heuristics and general tags.
+        assert_eq!(
+            profile_for(
+                "sdxl/image",
+                Some("studio/pony-merge-v2"),
+                &["dialect-illustrious".into()],
+                false
+            )
+            .id,
+            "dialect-illustrious"
+        );
+        assert_eq!(
+            profile_for(
+                "sdxl/image",
+                Some("crody/nova-anime-xl"),
+                &["dialect-pony".into()],
+                false
+            )
+            .id,
+            "dialect-pony"
+        );
+        assert_eq!(
+            profile_for(
+                "sdxl/image",
+                Some("stable-yogi/realism-illustrious"),
+                &["illustrious".into(), "dialect-noobai".into()],
+                false
+            )
+            .id,
+            "dialect-noobai"
+        );
+
+        // Innocent words containing `pony` (e.g. `ponytail`) never false-match Pony dialect.
+        assert_eq!(
+            profile_for(
+                "sdxl/image",
+                Some("studio/ponytail-portrait-xl"),
+                &["ponytail".into(), "sdxl".into()],
+                false
+            )
+            .id,
+            "sdxl"
+        );
+        // CamelCase Pony checkpoints still match on word boundaries.
+        assert_eq!(
+            profile_for("sdxl/image", Some("ponyDiffusionV6XL"), &[], false).id,
+            "dialect-pony"
+        );
+        assert_eq!(
+            profile_for("sdxl/image", Some("cyberrealisticPony"), &[], false).id,
+            "dialect-pony"
         );
     }
 
