@@ -774,19 +774,25 @@ pub(crate) fn declared_here(tool: &str) -> Option<Tool> {
     (api::calcifer::node::plain(tool.trim()).trim_start_matches("_/") == tool::EDIT).then(tool::edit)
 }
 
+/// Only declarations already available to Calcifer. A miss never describes a Hub target
+/// or stages a checkout. Keep this first part of `tool_of` available to offline project reads.
+pub(crate) fn installed_tool(api: &Api, tool: &str) -> Option<Tool> {
+    declared_here(tool)
+        .or_else(|| api.packages.tool_of(tool))
+        .or_else(|| {
+            if checkout::named(tool).is_none() {
+                builtins::tool_of(tool)
+            } else {
+                None
+            }
+        })
+}
+
 /// `tool` as `GET /v1/tools` lists it, resolved from `cozy/edit`, installed `.wasm` packages,
 /// embedded built-in Strassen/LLM packages, or local code / Hub target description.
 pub(crate) async fn tool_of(api: &Arc<Api>, tool: &str, dir: &Path) -> Result<Tool, Error> {
-    if let Some(own) = declared_here(tool) {
-        return Ok(own);
-    }
-    if let Some(wasm) = api.packages.tool_of(tool) {
-        return Ok(wasm);
-    }
-    if checkout::named(tool).is_none()
-        && let Some(builtin) = builtins::tool_of(tool)
-    {
-        return Ok(builtin);
+    if let Some(installed) = installed_tool(api, tool) {
+        return Ok(installed);
     }
     let hub = api.machines.hubs.default_origin();
     let found = target::describe(api, &hub, tool, None, Some(dir), &runs::default_on(api)).await?;
