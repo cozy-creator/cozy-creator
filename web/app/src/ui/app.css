@@ -1298,6 +1298,9 @@ video.preview.on {
   flex-direction: column;
   z-index: 1;
 }
+.media:has(> .ratio-rest) .in-frame {
+  padding-bottom: 38px;
+}
 /* What a tool wrote (xs-204): all of it, at the size the box's words are, to read, scroll and select. */
 .media .answer {
   position: absolute;
@@ -1471,14 +1474,19 @@ video.preview.on {
   position: absolute;
   right: 5px;
   bottom: 5px;
-  width: 10px;
-  height: 10px;
-  border-right: 2px solid #fff;
-  border-bottom: 2px solid #fff;
+  width: 11px;
+  height: 11px;
+  border-right: 2.5px solid #fff;
+  border-bottom: 2.5px solid #fff;
   border-bottom-right-radius: 3px;
-  filter: drop-shadow(0 0 1px #0009);
-  opacity: 0.9;
-  transition: transform 80ms ease-out;
+  filter: drop-shadow(0 0 1.5px #000c) drop-shadow(0 1px 2px #0009);
+  opacity: 0.95;
+  transition: transform 80ms ease-out, border-color 120ms ease;
+}
+.media.writing > .corner::after {
+  border-color: var(--ink);
+  filter: none;
+  opacity: 0.72;
 }
 .corner:hover::after,
 .focus-viewer[data-resizing] .corner::after {
@@ -3075,7 +3083,7 @@ a.tab:hover {
   position: fixed;
   left: 8px;
   top: var(--top);
-  max-height: calc(100vh - var(--top) - 8px);
+  max-height: calc(100vh - var(--top) - var(--zoom-h) - 20px);
   padding: 8px;
   display: flex;
   flex-direction: column;
@@ -3756,6 +3764,13 @@ a.tab:hover {
   font-weight: 700;
   letter-spacing: 0.02em;
 }
+:root[data-theme="dark"] .name-menu li.edit-option {
+  color: #8cc8ff;
+}
+:root[data-theme="dark"] .name-menu .edit-badge {
+  background: color-mix(in srgb, var(--select) 22%, transparent);
+  color: #a8d8ff;
+}
 .name-menu li.on,
 .name-menu li:hover {
   background: var(--tint2);
@@ -3888,13 +3903,26 @@ input[type="checkbox"][role="switch"]:focus-visible {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
-  padding: 6px;
-  min-height: 30px;
+  gap: 6px 10px;
+  padding: 8px 10px;
+  min-height: 34px;
   border: 1px dashed var(--line2);
   border-radius: 6px;
   font-size: var(--small);
   color: var(--mute);
+}
+.slot-control > .ctl-name {
+  color: var(--ink);
+  font-weight: var(--w-heading);
+  padding-right: 10px;
+  border-right: 1px solid var(--line);
+}
+.slot-control.filled > .ctl-name {
+  border-right: 0;
+  padding-right: 0;
+}
+.slot-control .slot-type::placeholder {
+  color: var(--hint);
 }
 .card.here [data-drop-target]:hover {
   border-color: var(--ember);
@@ -4238,7 +4266,9 @@ input[type="checkbox"][role="switch"]:focus-visible {
 .asset-menu {
   position: fixed;
   z-index: 60;
-  width: 280px;
+  min-width: 172px;
+  width: max-content;
+  max-width: 240px;
   max-height: 320px;
   overflow-y: auto;
   padding: 4px;
@@ -4250,10 +4280,16 @@ input[type="checkbox"][role="switch"]:focus-visible {
   border-radius: var(--round2);
   box-shadow: 0 10px 30px var(--shadow);
 }
+.asset-menu-sep {
+  height: 1px;
+  margin: 3px 4px;
+  border: 0;
+  background: var(--line);
+}
 .asset-menu > button {
   display: block;
   width: 100%;
-  padding: 6px 8px;
+  padding: 6px 10px;
   border-radius: 5px;
   text-align: left;
   font-size: var(--body);
@@ -4263,6 +4299,11 @@ input[type="checkbox"][role="switch"]:focus-visible {
 }
 .asset-menu > button:hover {
   background: var(--tint2);
+}
+.asset-menu > button.danger:hover,
+.asset-menu > button.danger:focus-visible {
+  background: color-mix(in srgb, var(--bad) 14%, transparent);
+  color: var(--bad);
 }
 /* Alive, and brief. Only what arrives moves, on the compositor, and coming back on screen isn't arriving. */
 .media img.arrives {

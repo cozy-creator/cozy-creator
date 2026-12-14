@@ -95,8 +95,12 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
   const writing = Boolean(view.hereWords) && !watched(view) && !view.asset?.timeline
   // A render on its way says how between its name and its picture, large, and covers none of it (Paul, 11-12).
   const onItsWay = view.asset?.standing === "making" || Boolean(view.queued) || view.asked !== undefined
-  // What its runs said (a slow run, a hot GPU: cl-913), as an open box's head says it: a ! that shows the lines.
+  // What its runs said (a slow run, a hot GPU: cl-913), as an open box's head says it: a compact warning pill that shows the lines.
   const warnings = view.warnings ?? []
+  const missingCount = view.asset?.missing?.length ?? 0
+  const warningLabel = missingCount > 0 && warnings.length <= missingCount
+    ? `${missingCount} missing ${missingCount === 1 ? "ref" : "refs"}`
+    : `${warnings.length} ${warnings.length === 1 ? "warning" : "warnings"}`
   const cancelRename = () => {
     store.patch(name, { draft: undefined })
     requestAnimationFrame(() => nameButton.current?.focus({ preventScroll: true }))
@@ -132,8 +136,9 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
           {/* Which take it is, a picture's or a video's: being written, "New take", unmistakably; none with no takes (cl-925). */}
           {(view.asset?.kind === "image" || view.asset?.kind === "video") && (version !== undefined || Boolean(view.asset.prefixes?.length) || Boolean(view.asset.sha256) || Boolean(view.asset.making?.length)) && <span className={`focus-version-label ${writing ? "writing" : ""}`} aria-label="Take">{writing ? "New take" : version === undefined ? "Rendering" : `v${version}`}</span>}
           {warnings.length > 0 && (
-            <button type="button" className="iconb warned" aria-label="Warnings" aria-expanded={Boolean(view.warned)} title={noHash(warnings.join("\n"))} onClick={() => store.patch(name, { warned: !view.warned })}>
-              !
+            <button type="button" className="iconb warned focus-warning-pill" aria-label="Warnings" aria-expanded={Boolean(view.warned)} title={noHash(warnings.join("\n"))} onClick={() => store.patch(name, { warned: !view.warned })}>
+              <Icon name="warning" />
+              <span>{warningLabel}</span>
             </button>
           )}
         </div>

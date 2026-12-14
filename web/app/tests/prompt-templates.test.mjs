@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import fs from "node:fs"
-import { createRequire } from "node:module"
+import { createRequire, stripTypeScriptTypes } from "node:module"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
@@ -9,7 +9,12 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 const testsDir = path.dirname(fileURLToPath(import.meta.url))
 const appDir = path.dirname(testsDir)
 const require = createRequire(path.join(appDir, "package.json"))
-const ts = require("typescript")
+let ts = null
+try {
+  ts = require("typescript")
+} catch {
+  // Node 24 built-in stripTypeScriptTypes fallback when node_modules is absent.
+}
 
 if (typeof globalThis.addEventListener !== "function") globalThis.addEventListener = () => {}
 if (typeof globalThis.removeEventListener !== "function") globalThis.removeEventListener = () => {}
@@ -22,6 +27,17 @@ if (typeof globalThis.cancelAnimationFrame !== "function") globalThis.cancelAnim
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cozy-web-prompt-templates-"))
 test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
 
+const reactStub = path.join(tmpDir, "__react_stub.mjs")
+fs.writeFileSync(reactStub, "export const useSyncExternalStore = (_sub, get) => get();\nexport default {};\n")
+let stubId = 0
+function stubFor(specifier, head = "") {
+  if (specifier === "react") return reactStub
+  const names = [...(head.match(/\{([^}]+)\}/)?.[1] ?? "").split(",")].map((s) => s.trim().split(/\s+as\s+/)[0].trim()).filter(Boolean)
+  const file = path.join(tmpDir, `__pkg_stub_${stubId++}.mjs`)
+  fs.writeFileSync(file, names.map((n) => `export const ${n} = () => undefined;`).join("\n") + "\nexport default {};\n")
+  return file
+}
+
 const compiled = new Map()
 function compileTs(filename) {
   if (compiled.has(filename)) return compiled.get(filename)
@@ -30,14 +46,32 @@ function compileTs(filename) {
   const target = path.join(tmpDir, rel.replace(/\.tsx?$/, ".mjs"))
   compiled.set(filename, target)
   const source = fs.readFileSync(filename, "utf8")
-  let { outputText } = ts.transpileModule(source, {
-    compilerOptions: {
-      target: ts.ScriptTarget.ES2022,
-      module: ts.ModuleKind.ESNext,
-      jsx: ts.JsxEmit.ReactJSX,
-    },
-  })
-  outputText = outputText.replace(/\bfrom\s+(["'])([^"']+)\1/g, (whole, quote, specifier) => {
+  if (!ts && filename.endsWith(".tsx")) {
+    const names = new Set([
+      ...[...source.matchAll(/^export\s+(?:async\s+)?(?:const|let|function|class)\s+([A-Za-z_$][\w$]*)/gm)].map((m) => m[1]),
+      ...[...source.matchAll(/^export\s*\{([^}]+)\}/gm)].flatMap((m) =>
+        m[1]
+          .split(",")
+          .map((s) => s.trim())
+          .filter((s) => s && !/^type\s+/.test(s))
+          .map((s) => s.split(/\s+as\s+/).pop().trim())
+          .filter((s) => /^[A-Za-z_$][\w$]*$/.test(s)),
+      ),
+    ])
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.writeFileSync(target, [...names].map((n) => `export const ${n} = () => undefined;`).join("\n") + "\n")
+    return target
+  }
+  let outputText = ts
+    ? ts.transpileModule(source, {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.ESNext,
+          jsx: ts.JsxEmit.ReactJSX,
+        },
+      }).outputText
+    : stripTypeScriptTypes(source, { mode: "transform" })
+  outputText = outputText.replace(/^(\s*(?:import|export)\b[^;\n]*?\bfrom\s+)(["'])([^"']+)\2/gm, (whole, head, quote, specifier) => {
     if (specifier.endsWith(".css")) return whole
     let resolved
     if (specifier.startsWith(".")) {
@@ -46,16 +80,20 @@ function compileTs(filename) {
         const jsonTarget = path.join(tmpDir, path.relative(path.join(appDir, "src"), base) + ".mjs")
         fs.mkdirSync(path.dirname(jsonTarget), { recursive: true })
         fs.writeFileSync(jsonTarget, `export default ${fs.readFileSync(base, "utf8")};\n`)
-        return `from ${quote}${pathToFileURL(jsonTarget).href}${quote}`
+        return `${head}${quote}${pathToFileURL(jsonTarget).href}${quote}`
       }
       const found = [base, `${base}.ts`, `${base}.tsx`, `${base}.js`].find((c) => fs.existsSync(c) && fs.statSync(c).isFile())
       if (!found) return whole
       resolved = compileTs(found)
     } else {
-      resolved = require.resolve(specifier)
-      if (resolved.endsWith(".cjs") && fs.existsSync(resolved.slice(0, -4) + ".js")) resolved = resolved.slice(0, -4) + ".js"
+      try {
+        resolved = require.resolve(specifier)
+        if (resolved.endsWith(".cjs") && fs.existsSync(resolved.slice(0, -4) + ".js")) resolved = resolved.slice(0, -4) + ".js"
+      } catch {
+        resolved = stubFor(specifier, head)
+      }
     }
-    return `from ${quote}${pathToFileURL(resolved).href}${quote}`
+    return `${head}${quote}${pathToFileURL(resolved).href}${quote}`
   })
   outputText = outputText.replace(/^\s*import\s+["'][^"']+\.css["'];?\s*$/gm, "")
   fs.mkdirSync(path.dirname(target), { recursive: true })
@@ -65,7 +103,7 @@ function compileTs(filename) {
 
 const loadTs = (rel) => import(pathToFileURL(compileTs(path.join(appDir, "src", rel))).href)
 
-const { canonicalToolId, promptPlaceholder, starterPromptFields } = await loadTs("canvas/promptTemplates.ts")
+const { canonicalToolId, promptPlaceholder, promptStarter, starterPromptFields } = await loadTs("canvas/promptTemplates.ts")
 const { goingOn } = await loadTs("canvas/toolchange.ts")
 const { Placer } = await loadTs("canvas/place.ts")
 
@@ -279,7 +317,23 @@ test("promptPlaceholder returns multi-line template hints and preserves schema p
   assert.equal(promptPlaceholder("ltx-2.5/retake", "prompt", "What happens instead, and what is heard"), "What happens instead, and what is heard")
 })
 
-test("Placer.addTool pre-fills new blank template boxes without clobbering caller fields, and goingOn never overwrites existing prompts", () => {
+test("promptStarter returns on-demand examples per field for Insert example without pre-filling blank boxes", () => {
+  assert.equal(promptStarter("minimax-h3/generate", "summary"), undefined)
+  assert.ok(promptStarter("minimax-h3/generate", "beats.0.description")?.startsWith("[Shot 1] Live-action, cinematic,"))
+  assert.ok(promptStarter("minimax-h3/generate", "beats.2.description")?.includes("<d>[English] First batch of the morning.</d>"))
+  assert.ok(promptStarter("minimax-h3/generate", "soundscape")?.includes("Wooden shutters"))
+  assert.ok(promptStarter("minimax-h3/generate", "music")?.includes("acoustic-guitar"))
+  assert.ok(promptStarter("minimax-h3/edit", "summary")?.startsWith("[video editing] "))
+  assert.ok(promptStarter("minimax-h3/edit", "beats.0.description")?.startsWith("[Shot 1] Live-action, cinematic,"))
+  assert.ok(promptStarter("minimax-h3-image/generate", "instructions")?.includes("naturalistic photograph"))
+  assert.ok(promptStarter("fibo-2/image", "instructions")?.includes('"short_description"'))
+  assert.ok(promptStarter("hy-nomas/generate", "prompt")?.includes('"visual_description_long"'))
+  assert.equal(promptStarter("sdxl/image", "instructions"), undefined)
+  assert.equal(promptStarter("p-h3-image/generate", "instructions"), undefined)
+  assert.equal(promptStarter(null, "instructions"), undefined)
+})
+
+test("Placer.addTool keeps new blank boxes empty so placeholders and Insert example show, and goingOn preserves user prompts", () => {
   const placed = []
   const fakeStore = {
     place(wanted, view) {
@@ -289,24 +343,29 @@ test("Placer.addTool pre-fills new blank template boxes without clobbering calle
   }
   const placer = new Placer(fakeStore, {}, { create: async () => ({ id: "p", code: "" }), adopt() {} })
 
-  // 1. Brand-new blank Fibo 2.0 box gets JSON starter template.
+  // 1. Brand-new blank structured boxes start empty (no pre-filled baker/potter/JSON trap).
   placer.addTool(imagePromptTool("fibo-2/image", "Fibo 2.0"), { x: 200, y: 200 })
-  assert.ok(placed[0].view.asset.fields.instructions.includes('"short_description"'))
+  assert.equal(placed[0].view.asset.fields.instructions, undefined)
 
-  // 2. Explicit caller-provided instructions override starter template.
+  // 2. Explicit caller-provided instructions are preserved.
   placer.addTool(imagePromptTool("fibo-2/image", "Fibo 2.0"), { x: 200, y: 200 }, { instructions: "custom prompt" })
   assert.equal(placed[1].view.asset.fields.instructions, "custom prompt")
 
-  // 3. Brand-new blank MiniMax-H3-Image gets its starter template; P-H3-Image and SDXL stay blank.
+  // 3. Brand-new blank MiniMax-H3-Image, MiniMax-H3 Shot, P-H3-Image, and SDXL all start blank.
   placer.addTool(imagePromptTool("minimax-h3-image/generate", "MiniMax-H3-Image"), { x: 200, y: 200 })
-  assert.equal(typeof placed[2].view.asset.fields.instructions, "string")
-  assert.ok(placed[2].view.asset.fields.instructions.length > 20)
+  assert.equal(placed[2].view.asset.fields.instructions, undefined)
+
+  placer.addTool(h3ShotTool, { x: 200, y: 200 })
+  assert.equal(placed[3].view.asset.fields.summary, undefined)
+  assert.equal(placed[3].view.asset.fields.soundscape, undefined)
+  assert.equal(placed[3].view.asset.fields.music, undefined)
+  assert.equal(placed[3].view.asset.fields.beats?.[0]?.description, undefined)
 
   placer.addTool(imagePromptTool("p-h3-image/generate", "P-H3-Image"), { x: 200, y: 200 })
-  assert.equal(placed[3].view.asset.fields.instructions, undefined)
+  assert.equal(placed[4].view.asset.fields.instructions, undefined)
 
   placer.addTool(imagePromptTool("sdxl/image", "SDXL"), { x: 200, y: 200 })
-  assert.equal(placed[4].view.asset.fields.instructions, undefined)
+  assert.equal(placed[5].view.asset.fields.instructions, undefined)
 
   // 4. Attaching Fibo 2.0 onto an existing picture box (`goingOn`) injects `<edit:self.1>`, NOT the T2I JSON starter.
   const existingPhoto = {
@@ -325,7 +384,7 @@ test("Placer.addTool pre-fills new blank template boxes without clobbering calle
   const step = goingOn(existingPhoto, existingPhoto.fields, undefined, imagePromptTool("fibo-2/image", "Fibo 2.0"), 1)
   assert.equal(step.row.fields.instructions, "<edit:self.1>")
 
-  // 5. Attaching a structured tool onto an empty box (`goingOn`) fills empty prompt fields with starter templates.
+  // 5. Attaching a structured tool onto an empty box (`goingOn`) leaves prompt fields empty so placeholders show immediately.
   const blankVideo = {
     name: "clip",
     standing: "missing",
@@ -336,12 +395,12 @@ test("Placer.addTool pre-fills new blank template boxes without clobbering calle
     fields: { node_kind: "video" },
   }
   const blankStep = goingOn(blankVideo, blankVideo.fields, undefined, h3ShotTool)
-  assert.equal(blankStep.fields.summary, undefined, "T2VA starter keeps summary empty")
-  assert.ok(blankStep.fields.beats[0].description.startsWith("[Shot 1] Live-action, cinematic,"))
-  assert.equal(typeof blankStep.fields.soundscape, "string")
-  assert.equal(typeof blankStep.fields.music, "string")
+  assert.equal(blankStep.fields.summary, undefined)
+  assert.equal(blankStep.fields.beats?.[0]?.description, undefined)
+  assert.equal(blankStep.fields.soundscape, undefined)
+  assert.equal(blankStep.fields.music, undefined)
 
-  // 6. Swapping tools (`goingOn`) preserves user-written text in main prompt while filling empty secondary starter fields.
+  // 6. Swapping tools (`goingOn`) preserves user-written text in main prompt without leaking bakery starter text.
   const ltxTool = {
     id: "ltx-2.5/generate",
     package: "_/ltx-2.5",
@@ -360,11 +419,11 @@ test("Placer.addTool pre-fills new blank template boxes without clobbering calle
   }
   const swapStep = goingOn(authoredVideo, authoredVideo.fields, ltxTool, h3ShotTool)
   assert.equal(swapStep.row.fields.summary, "My custom dragon scene", "user prompt preserved on tool swap")
-  assert.ok(swapStep.row.fields.beats[0].description.startsWith("[Shot 1] "), "empty beats populated on tool swap")
+  assert.equal(swapStep.row.fields.beats?.[0]?.description, undefined, "no bakery starter injected on tool swap")
   assert.equal(swapStep.row.fields.soundscape, undefined, "blank-only bakery soundscape must not leak into tool swaps")
   assert.equal(swapStep.row.fields.music, undefined, "blank-only bakery music must not leak into tool swaps")
 
-  // 7. Custom-duration or multi-beat empty beat arrays are NEVER clobbered by the 1-beat starter template.
+  // 7. Custom-duration or multi-beat empty beat arrays are NEVER clobbered.
   const customDurationVideo = {
     ...blankVideo,
     tool: h3EditTool.id,
@@ -382,7 +441,7 @@ test("Placer.addTool pre-fills new blank template boxes without clobbering calle
   assert.deepEqual(multiBeatStep.row.fields.beats, [{ duration: 15 }, { duration: 15 }], "multi-beat array preserved")
 })
 
-test("CanvasStore.madeFrom applies starter templates to empty prompt fields without overwriting the <from> reference", async () => {
+test("CanvasStore.madeFrom sets the <from> reference without injecting bakery starter text", async () => {
   const { CanvasStore } = await loadTs("canvas/CanvasStore.ts")
   const { Board } = await loadTs("canvas/board/Board.ts")
   const { nextProjectOrder } = await loadTs("api/projectOrder.ts")
@@ -414,12 +473,12 @@ test("CanvasStore.madeFrom applies starter templates to empty prompt fields with
     wholeBegan: b0,
   })
 
-  // Dropping MiniMax H3 Shot onto an image box creates a new Shot box reading <hero> in summary and starter template in beats!
+  // Dropping MiniMax H3 Shot onto an image box creates a new Shot box reading <hero> in summary with empty beats.
   store.putTool("hero", h3ShotTool)
   await new Promise((r) => setTimeout(r, 15))
   assert.equal(created.length, 1)
   assert.equal(created[0].fields.summary, "<hero>")
-  assert.ok(created[0].fields.beats[0].description.startsWith("[Shot 1] "))
+  assert.equal(created[0].fields.beats?.[0]?.description, undefined, "no bakery starter injected into madeFrom drops")
   assert.equal(created[0].fields.soundscape, undefined, "blank-only bakery soundscape must not leak into madeFrom drops")
   assert.equal(created[0].fields.music, undefined, "blank-only bakery music must not leak into madeFrom drops")
   store.retire()

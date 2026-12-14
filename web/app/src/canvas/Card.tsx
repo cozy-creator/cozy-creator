@@ -13,6 +13,7 @@ import { useDragScroll } from "./dragScroll"
 import { downloadable, Media, Preview, Thumb, usePreview } from "./Media"
 import { caretToEnd } from "./MentionText"
 import { ratioWords } from "./ratios"
+import { compactAutoFrom } from "./board/presentation"
 import { showAssetDescription } from "./rewrite"
 import { ContinueFrom, LeadIn, Segments, VideoTransport } from "./Segments"
 import { aspectOf, bodyWidth, faceOf, madeHere, makes, makingShape, paints, ratioOf, reshapes, shownOf, takingOf, valuesOf, watched, widthFor } from "./shown"
@@ -128,6 +129,19 @@ function FocusActions({ view, name }: { view: ElementView; name: string }) {
       <RenderButton name={name} view={view} />
     </div>
   )
+}
+
+/** Whether Focus renders the right-hand takes rail for this box. */
+function hasTakesRail(store: CanvasStore, view: ElementView, name: string, tools: Map<string, Tool>): boolean {
+  const asset = view.asset
+  if (!view.here || !asset) return false
+  if (asset.kind === "text" && !asset.tool) return false
+  const versions = asset.prefixes ?? []
+  const pending = takingOf(view)
+  const making = (asset.making ?? []).filter((run) => !pending.some((take) => take.run === run))
+  const waiting = !pending.length && !making.length && (view.queued || view.asked !== undefined)
+  const next = nextTake(store, view, name, tools)
+  return Boolean(next.adds || versions.length || view.joining || pending.length || making.length || waiting)
 }
 
 /** Each take or version beside the box in Focus, the newest first and what's still being made before that: a click previews it; a double
@@ -515,7 +529,7 @@ function Corner({ name, view, width }: { name: string; view: ElementView; width:
   }
   return (
     <>
-      {badge && <span className="ratio-rest" data-output-aspect={label} title="Output aspect ratio">
+      {badge && <span className="ratio-rest" data-output-aspect={label} title={said ? `Output aspect ratio: ${label}` : dynamic && view.autoFrom ? `Output aspect ratio: ${autoWords(view)}` : "Output aspect ratio"}>
         {label}
         {hasOverride && <button type="button" className="ratio-clear canvas-control" aria-label={dynamic ? "Auto aspect ratio" : `Reset aspect ratio to ${defaultShape}`} title={dynamic ? "Back to Auto" : `Reset to ${defaultShape}`} onPointerDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); resetShape() }}><Icon name="close" /></button>}
       </span>}
@@ -530,6 +544,7 @@ function Corner({ name, view, width }: { name: string; view: ElementView; width:
           role="slider"
           aria-label="Its size"
           aria-valuenow={Math.round(width)}
+          title="Drag to resize aspect ratio"
           tabIndex={-1}
           onClick={(event) => event.stopPropagation()}
           onPointerDown={(event) => {
@@ -577,6 +592,7 @@ function Corner({ name, view, width }: { name: string; view: ElementView; width:
 
 /** Auto, as what it makes: `Auto · 9:16 from first frame` (se-128). */
 const autoWords = (view: ElementView) => (view.auto ? `Auto · ${ratioWords(view.auto)}${view.autoFrom ? ` from ${view.autoFrom}` : ""}` : "Auto")
+const compactAutoWords = (view: ElementView) => (view.auto ? `Auto · ${ratioWords(view.auto)}${view.autoFrom ? ` · ${compactAutoFrom(view.autoFrom)}` : ""}` : "Auto")
 
 /** What a shape field makes with none set, past Auto: its default, else its first ratio, else 1:1. */
 function shapeFallback(field: ToolField): string {
@@ -592,7 +608,10 @@ function ShapeLine({ name, view }: { name: string; view: ElementView }) {
   if (!field || view.shape) return null
   const held = store.valueOf(name, field.field)
   const fallback = shapeFallback(field)
-  if (typeof held !== "string" || !ratioOf(held)) return <span className="ratio-rest">{field.auto ? autoWords(view) : ratioWords(fallback)}</span>
+  if (typeof held !== "string" || !ratioOf(held)) {
+    const full = field.auto ? autoWords(view) : ratioWords(fallback)
+    return <span className="ratio-rest" title={full}>{field.auto ? compactAutoWords(view) : ratioWords(fallback)}</span>
+  }
   return (
     <span className="ratio-rest">
       {ratioWords(held)}
@@ -642,11 +661,12 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
   // An approved box says nothing but what's asked of it: what's wrong with its words is on its controls.
   // Looking at a take, nothing of its tool: its warnings and state are the next take's too.
   const warned = view.warnings?.length && !(asset?.pinned && canFlip && face === "media") && !looking
+  const hasTakes = hasTakesRail(store, view, name, tools)
   const footerRoom = cut ? 0 : fielded ? ((asset?.kind === "image" || asset?.kind === "video") && !asset.timeline ? 320 : 220) : hasDescription || view.slowOpen ? 160 : 0
   const style: CSSProperties & Record<`--${string}`, string | number> = { width: "100%", "--focus-footer-room": `${footerRoom}px` }
   return (
     <div
-      className={`card focus-card ${view.here && !view.hereWords && view.asset?.pinned && !shownOf(view)?.absent && shownOf(view)?.number === view.asset.approved ? "showing-approved" : ""} ${here ? "here" : ""} ${view.hot ? "hot" : ""} ${cut ? "edits" : ""} ${plays ? "plays" : ""}`}
+      className={`card focus-card ${!hasTakes ? "has-no-takes" : ""} ${view.here && !view.hereWords && view.asset?.pinned && !shownOf(view)?.absent && shownOf(view)?.number === view.asset.approved ? "showing-approved" : ""} ${here ? "here" : ""} ${view.hot ? "hot" : ""} ${cut ? "edits" : ""} ${plays ? "plays" : ""}`}
       data-asset={view.name}
       data-kind={kindOf(view)}
       style={style}

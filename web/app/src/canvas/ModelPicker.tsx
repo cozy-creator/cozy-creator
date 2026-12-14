@@ -20,8 +20,15 @@ type PickerModel = FoundModel & { description?: string | null }
 const entryOf = (value: unknown): Entry => typeof value === "object" && value !== null && !Array.isArray(value) ? value as Entry : {}
 const adaptersOf = (value: unknown): unknown[] => Array.isArray(value) ? value : []
 const identityOf = (ref: string) => ref.split("@")[0]
-const SPELLED = new Map([["lora", "LoRA"], ["vae", "VAE"]])
-const title = (value: string) => value.split(/[-_]+/).filter(Boolean).map((part) => SPELLED.get(part.toLowerCase()) ?? (!/[aeiou]/i.test(part) ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1))).join(" ")
+const SPELLED = new Map([["lora", "LoRA"], ["vae", "VAE"], ["controlnet", "ControlNet"], ["ip", "IP"]])
+const title = (value: string) =>
+  value
+    .replace(/(^|[-_])(v?\d{1,2})[-_](\d{1,2})(?=$|[-_])/gi, "$1$2.$3")
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => SPELLED.get(part.toLowerCase()) ?? (!/[aeiou]/i.test(part) ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1)))
+    .join(" ")
+    .replace(/\bIP Adapter\b/g, "IP-Adapter")
 const SLOT_ORDER = [
   "model",
   "full",

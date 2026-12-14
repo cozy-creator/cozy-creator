@@ -95,7 +95,7 @@ test('rule-loras', async ({ page, project, api, guards }) => {
     await open('edited');
     const loras = region.locator('.active-models li.active-lora', { hasText: 'VFX Edit' });
     await softly.poll(() => loras.count(), { message: 'its chosen LoRA has a row beneath it' }).toBe(1);
-    await expect.soft(loras.locator('.active-lora-strength'), "at its release's strength, said as words").toHaveText("Strength 1 (its release's)");
+    await expect.soft(loras.locator('.active-lora-strength'), "at its release's strength, said as words").toHaveText("Strength 1 (default)");
     await expect.soft(loras.locator('input'), 'no control: nothing in a request sets it').toHaveCount(0);
     await expect.soft(loras.getByRole('button', { name: 'vfx_edit', exact: true }), 'with its trigger').toBeVisible();
     await canvasIdle(page);

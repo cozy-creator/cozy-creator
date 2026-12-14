@@ -1011,6 +1011,10 @@ function Canvas({
           setShut(next)
           saveToolsShut(next)
         }}
+        onPlace={(tool) => {
+          if (store.focusedName.get()) return
+          placer.addTool(tool, visibleCentre())
+        }}
       />
       <div
         ref={stage}

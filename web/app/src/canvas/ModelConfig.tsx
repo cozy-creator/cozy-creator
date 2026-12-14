@@ -77,7 +77,7 @@ function ReleaseStrength({ reference }: { reference: string }) {
   const { client } = useConnection()
   const id = reference.split("@")[0]
   const { data } = useQuery({ queryKey: ["model", id], queryFn: ({ signal }) => client.model(id, signal), staleTime: 60_000, retry: false })
-  return <span className="active-lora-strength muted">Strength {data?.strength ?? 1} (its release's)</span>
+  return <span className="active-lora-strength muted">Strength {data?.strength ?? 1} (default)</span>
 }
 
 /** A LoRA's strength: a slider from 0 to 2, its number (exact, or beyond 2), and the LoRA's recommended strength back. */

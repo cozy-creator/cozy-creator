@@ -24,6 +24,7 @@ export interface PromptRewriteFieldProps {
   onDraft: (next: string) => void
   onSave: () => void
   onSubmit?: () => void
+  onInsertExample?: () => void
   children: (hooks: { onUserDraft: (next: string) => void; onUserSubmit: (() => void) | undefined }) => ReactNode
 }
 
@@ -43,6 +44,7 @@ export function PromptRewriteField({
   onDraft,
   onSave,
   onSubmit,
+  onInsertExample,
   children,
 }: PromptRewriteFieldProps) {
   const store = useCanvasStore()
@@ -276,6 +278,18 @@ export function PromptRewriteField({
           >
             <Icon name="touch" />
             Rewrite
+          </button>
+        )}
+        {!streaming && empty && onInsertExample && (
+          <button
+            type="button"
+            className="prompt-rewrite-btn prompt-example-btn canvas-control"
+            aria-label={`Insert example for ${label}`}
+            title="Insert an example prompt"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={onInsertExample}
+          >
+            Insert example
           </button>
         )}
         {!streaming && preRewrite !== null && (
