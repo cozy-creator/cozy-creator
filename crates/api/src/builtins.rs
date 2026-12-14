@@ -760,6 +760,7 @@ mod tests {
             .find(|f| f["name"] == "megapixels")
             .expect("sdxl/image missing megapixels field");
         assert_eq!(img_mp["default"], 4);
+        assert_eq!(img_mp["type"], serde_json::json!({ "literal": [1, 2, 4, 8, 16] }));
 
         let upscale = entrypoints
             .iter()

@@ -24,6 +24,7 @@ import { FocusFrame, type FocusResizeStage, useFocusResize } from "./FocusFrame"
 import { computeCenterFitResize, ratioBoundsOf } from "./focusResizeMath"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "./RenderOnNew"
 import { SlowNotice } from "./RenderTime"
+import { orderTakes } from "./takeOrder"
 import { TakeProgress } from "./TakeProgress"
 
 /** How wide a picture is asked for while the canvas is drawn in on it. */
@@ -144,9 +145,9 @@ function hasTakesRail(store: CanvasStore, view: ElementView, name: string, tools
   return Boolean(next.adds || versions.length || view.joining || pending.length || making.length || waiting)
 }
 
-/** Each take or version beside the box in Focus, the newest first and what's still being made before that: a click previews it; a double
- *  tap approves an image. A drag up or down scrolls the column; a drag any other way carries a take out. An Edit's clips are what a take
- *  holds, so they stay with it unless it's approved. */
+/** Each take or version beside the box in Focus, strictly newest-queued first regardless of status (queued, running, or completed): a click
+ *  previews it; a double tap approves an image. A drag up or down scrolls the column; a drag any other way carries a take out. An Edit's
+ *  clips are what a take holds, so they stay with it unless it's approved. */
 function Takes({ view, name, width }: { view: ElementView; name: string; width: number }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
@@ -163,19 +164,25 @@ function Takes({ view, name, width }: { view: ElementView; name: string; width: 
   const watch = watched(view)
   // Rendered from its words, what's being made is what's looked at.
   const shown = onWords || watch ? null : shownOf(view)
-  const versions = [...(asset.prefixes ?? [])].reverse()
   // Each take on its way by its id, from the click to its version (cl-945); a run no take names, and what's asked with no take named
-  // (what a box reads, before Calcifer lists it), as they come.
+  // (what a box reads, before Calcifer lists it), merged with completed versions in strict newest-queued order.
   const pending = takingOf(view)
   const making = (asset.making ?? []).filter((run) => !pending.some((take) => take.run === run))
   const waiting = !pending.length && !making.length && (view.queued || view.asked !== undefined)
+  const items = orderTakes({ waiting, pending, making, versions: asset.prefixes ?? [] })
   // A picture's tile is its shape at a height of 100; one on its way is the shape its frame is (cl-1072), else its newest's.
   const tileOf = (ratio: number) => ({ height: 100, width: Math.min(220, 100 * ratio), aspectRatio: "auto" })
-  const measured = versions.find((version) => version.main?.width && version.main.height)?.main
+  let measured: MainFile | undefined
+  for (const item of items) {
+    if (item.kind === "version" && item.version.main?.width && item.version.main.height) {
+      measured = item.version.main
+      break
+    }
+  }
   const coming = asset.kind === "image" ? makingShape(view) ?? (measured ? measured.width! / measured.height! : undefined) : undefined
   const comingTile = coming ? tileOf(coming) : undefined
   const next = nextTake(store, view, name, tools)
-  if (!next.adds && !versions.length && !view.joining && !pending.length && !making.length && !waiting) return null
+  if (!next.adds && !items.length && !view.joining) return null
   const pick = (number: number) => {
     store.pickTake(name, number)
     if (onWords || watch) store.patch(name, { hereWords: undefined, watch: undefined })
@@ -183,68 +190,79 @@ function Takes({ view, name, width }: { view: ElementView; name: string; width: 
   return (
     <div ref={list} className={`here-side ${asset.kind === "image" ? "image-history" : ""} canvas-control`}>
     <div className="takes canvas-control">
-      {waiting && (
-        <span className="take-at">
-          <button type="button" className="take making" title="Queued" style={comingTile}>
-            <TakeProgress view={view} />
-          </button>
-          <button type="button" className="take-off" aria-label="Cancel what's queued" title="Cancel what's queued" onClick={() => store.cancelRender(name)}>
-            <Icon name="close" />
-          </button>
-        </span>
-      )}
-      {pending.map((take) => (
-        <span key={take.id} className="take-at">
-          <button type="button" className={`take making ${watch?.id === take.id ? "on" : ""}`} data-take-id={take.id} data-run={take.run} title={take.run !== undefined ? `Run ${store.runName(take.run)}` : "Queued"} style={comingTile} onClick={() => store.watchTake(name, take.id)}>
-            <TakeProgress view={view} run={take.run} />
-          </button>
-          <button type="button" className="take-off" aria-label={take.run !== undefined ? `Cancel run ${store.runName(take.run)}` : "Cancel what's queued"} title={take.run !== undefined ? `Cancel run ${store.runName(take.run)}` : "Cancel this take"} onClick={() => store.cancelTake(name, take)}>
-            <Icon name="close" />
-          </button>
-        </span>
-      ))}
-      {making.map((run) => (
-        <span key={run} className="take-at">
-          <button type="button" className="take making" data-run={run} title={`Run ${store.runName(run)}`} style={comingTile}>
-            <TakeProgress view={view} run={run} />
-          </button>
-          <button type="button" className="take-off" aria-label={`Cancel run ${store.runName(run)}`} title={`Cancel run ${store.runName(run)}`} onClick={() => store.cancelTake(name, { id: "", run })}>
-            <Icon name="close" />
-          </button>
-        </span>
-      ))}
-      {versions.map((version) => (
-        <span key={version.number} className={`take-at ${asset.kind === "image" ? "image-version-entry" : ""}`}>
-          {asset.kind === "image" && <span className="variant-number" aria-hidden="true">v{version.number}</span>}
-          <button
-            type="button"
-            className={`take ${shown?.number === version.number ? "on" : ""} ${asset.pinned && version.number === asset.approved ? "approved" : ""} ${view.slid === version.number ? "fresh" : ""}`}
-            aria-label={`${asset.noun} ${version.number}`}
-            aria-pressed={shown?.number === version.number}
-            aria-current={asset.pinned && version.number === asset.approved ? "true" : undefined}
-            title={[`${asset.noun} ${version.number}`, version.execution_ms ? took(version.execution_ms) : "", version.pickup ? `picked up from ${version.pickup.take.slice(1, -1)} at frame ${version.pickup.out_frame}` : "", version.number === asset.approved ? "approved" : "", asset.unseen?.includes(version.number) ? "not looked at yet" : ""].filter(Boolean).join(", ")}
-            data-take={version.number}
-            data-take-id={version.id || undefined}
-            style={asset.kind === "image" ? tileOf(version.main?.width && version.main.height ? version.main.width / version.main.height : 1.5) : undefined}
-            onClick={() => pick(version.number)}
-            onDoubleClick={() => store.toggleApproved(name, version.number)}
-            onContextMenu={(event) => {
-              if (!version.main || !downloadable(version.main)) return
-              event.preventDefault()
-              event.stopPropagation()
-              store.menu.set({ name, x: event.clientX, y: event.clientY, number: version.number })
-            }}
-          >
-            {version.main && !version.main.absent ? (
-              <TakeThumb main={version.main} width={width} />
-            ) : null}
-            {asset.unseen?.includes(version.number) && <span className="take-unseen" role="img" aria-label="Not looked at yet" />}
-          </button>
-          <button type="button" className="take-off" aria-label={`Discard ${asset.noun} ${version.number}`} title={`Discard ${asset.noun} ${version.number}`} onClick={() => store.discardTake(name, version.number)}>
-            <Icon name="trash" />
-          </button>
-        </span>
-      ))}
+      {items.map((item) => {
+        if (item.kind === "waiting") {
+          return (
+            <span key="waiting" className="take-at">
+              <button type="button" className="take making" title="Queued" style={comingTile}>
+                <TakeProgress view={view} />
+              </button>
+              <button type="button" className="take-off" aria-label="Cancel what's queued" title="Cancel what's queued" onClick={() => store.cancelRender(name)}>
+                <Icon name="close" />
+              </button>
+            </span>
+          )
+        }
+        if (item.kind === "pending") {
+          const { take } = item
+          return (
+            <span key={`pending:${take.id}`} className="take-at">
+              <button type="button" className={`take making ${watch?.id === take.id ? "on" : ""}`} data-take-id={take.id} data-run={take.run} title={take.run !== undefined ? `Run ${store.runName(take.run)}` : "Queued"} style={comingTile} onClick={() => store.watchTake(name, take.id)}>
+                <TakeProgress view={view} run={take.run} />
+              </button>
+              <button type="button" className="take-off" aria-label={take.run !== undefined ? `Cancel run ${store.runName(take.run)}` : "Cancel what's queued"} title={take.run !== undefined ? `Cancel run ${store.runName(take.run)}` : "Cancel this take"} onClick={() => store.cancelTake(name, take)}>
+                <Icon name="close" />
+              </button>
+            </span>
+          )
+        }
+        if (item.kind === "making") {
+          const { run } = item
+          return (
+            <span key={`making:${run}`} className="take-at">
+              <button type="button" className="take making" data-run={run} title={`Run ${store.runName(run)}`} style={comingTile}>
+                <TakeProgress view={view} run={run} />
+              </button>
+              <button type="button" className="take-off" aria-label={`Cancel run ${store.runName(run)}`} title={`Cancel run ${store.runName(run)}`} onClick={() => store.cancelTake(name, { id: "", run })}>
+                <Icon name="close" />
+              </button>
+            </span>
+          )
+        }
+        const { version } = item
+        return (
+          <span key={`version:${version.number}`} className={`take-at ${asset.kind === "image" ? "image-version-entry" : ""}`}>
+            {asset.kind === "image" && <span className="variant-number" aria-hidden="true">v{version.number}</span>}
+            <button
+              type="button"
+              className={`take ${shown?.number === version.number ? "on" : ""} ${asset.pinned && version.number === asset.approved ? "approved" : ""} ${view.slid === version.number ? "fresh" : ""}`}
+              aria-label={`${asset.noun} ${version.number}`}
+              aria-pressed={shown?.number === version.number}
+              aria-current={asset.pinned && version.number === asset.approved ? "true" : undefined}
+              title={[`${asset.noun} ${version.number}`, version.execution_ms ? took(version.execution_ms) : "", version.pickup ? `picked up from ${version.pickup.take.slice(1, -1)} at frame ${version.pickup.out_frame}` : "", version.number === asset.approved ? "approved" : "", asset.unseen?.includes(version.number) ? "not looked at yet" : ""].filter(Boolean).join(", ")}
+              data-take={version.number}
+              data-take-id={version.id || undefined}
+              style={asset.kind === "image" ? tileOf(version.main?.width && version.main.height ? version.main.width / version.main.height : 1.5) : undefined}
+              onClick={() => pick(version.number)}
+              onDoubleClick={() => store.toggleApproved(name, version.number)}
+              onContextMenu={(event) => {
+                if (!version.main || !downloadable(version.main)) return
+                event.preventDefault()
+                event.stopPropagation()
+                store.menu.set({ name, x: event.clientX, y: event.clientY, number: version.number })
+              }}
+            >
+              {version.main && !version.main.absent ? (
+                <TakeThumb main={version.main} width={width} />
+              ) : null}
+              {asset.unseen?.includes(version.number) && <span className="take-unseen" role="img" aria-label="Not looked at yet" />}
+            </button>
+            <button type="button" className="take-off" aria-label={`Discard ${asset.noun} ${version.number}`} title={`Discard ${asset.noun} ${version.number}`} onClick={() => store.discardTake(name, version.number)}>
+              <Icon name="trash" />
+            </button>
+          </span>
+        )
+      })}
       {Array.from({ length: view.joining ?? 0 }, (_, i) => (
         <span key={i} className="take making">
           …
