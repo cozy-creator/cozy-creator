@@ -1077,46 +1077,43 @@ pub fn check_prompt_contracts(
 
 /// Extract the expanded `result.prompt` string emitted by `cozy run ... --json` (Arm 2 official PE).
 pub fn extract_cozy_run_result_prompt(stdout: &str) -> Option<String> {
-    let mut found: Option<String> = None;
-
-    let mut inspect = |val: &Value| {
+    let inspect = |val: &Value| -> Option<String> {
         if let Some(ev_type) = val.get("type").and_then(Value::as_str) {
-            if ev_type == "run.completed"
-                && let Some(p) = val
+            if ev_type == "run.completed" {
+                return val
                     .pointer("/run/result/prompt")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-            {
-                found = Some(p.to_owned());
+                    .map(str::to_owned);
             }
-            return;
+            return None;
         }
-        if let Some(p) = val
-            .pointer("/run/result/prompt")
+        val.pointer("/run/result/prompt")
             .or_else(|| val.pointer("/result/prompt"))
             .or_else(|| val.get("prompt"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            found = Some(p.to_owned());
-        }
+            .map(str::to_owned)
     };
 
+    let mut found: Option<String> = None;
     for line in stdout.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || !trimmed.starts_with('{') {
             continue;
         }
-        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-            inspect(&val);
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+            && let Some(p) = inspect(&val)
+        {
+            found = Some(p);
         }
     }
     if found.is_none()
         && let Ok(val) = serde_json::from_str::<Value>(stdout.trim())
     {
-        inspect(&val);
+        found = inspect(&val);
     }
     found
 }
