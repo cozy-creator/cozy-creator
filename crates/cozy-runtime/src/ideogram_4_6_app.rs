@@ -135,8 +135,9 @@ pub struct Ideogram46RequestExtras {
     pub megapixels: Option<f64>,
     /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
     pub explicit_dimensions: bool,
-    /// Whether Magic Prompt expansion via `magic_prompt_lora` is enabled (default `true`).
-    /// When `false`, bypasses expansion so callers can pass raw JSON or direct prompts verbatim.
+    /// Whether Magic Prompt expansion via `magic_prompt_lora` is enabled (default `false`).
+    /// Opt-in (`true`) runs Ideogram's 2-step Magic Prompt LoRA expansion; default `false` sends
+    /// prompts verbatim (preferring the live Prompt Rewriter).
     pub magic_prompt: bool,
     /// Optional logit-normal schedule mean `mu` override (default `1.25`).
     pub mu: f64,
@@ -156,7 +157,7 @@ impl Default for Ideogram46RequestExtras {
             has_edit_target: false,
             megapixels: None,
             explicit_dimensions: true,
-            magic_prompt: true,
+            magic_prompt: false,
             mu: IDEOGRAM46_DEFAULT_MU,
             std: IDEOGRAM46_DEFAULT_STD,
             alpha: IDEOGRAM46_DEFAULT_ALPHA,
@@ -246,7 +247,7 @@ impl Ideogram46RequestExtras {
         let magic_prompt = obj
             .get("magic_prompt")
             .and_then(Value::as_bool)
-            .unwrap_or(true);
+            .unwrap_or(false);
         let mu = obj
             .get("mu")
             .and_then(Value::as_f64)
@@ -616,7 +617,7 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send>(
 
     let has_references = !ref_images.is_empty();
 
-    // 1b. Optionally expand the prompt via `magic_prompt_lora` (`magic_prompt: true`, default).
+    // 1b. Optionally expand the prompt via `magic_prompt_lora` (`magic_prompt: true`, opt-in).
     //     Emit a stage-only frame (zero `step_ms`, no synthetic `position` counts) so pre-DiT
     //     prompt expansion never prematurely triggers `pool.stepped()` or misreports token counts.
     if extras.magic_prompt
@@ -1216,9 +1217,16 @@ mod tests {
     }
 
     #[test]
-    fn ideogram46_extras_magic_prompt_defaults_true_and_toggles_off() {
+    fn ideogram46_extras_magic_prompt_defaults_false_and_toggles_on() {
         let def = Ideogram46RequestExtras::from_payload(&json!({}), &BTreeMap::new()).unwrap();
-        assert!(def.magic_prompt, "magic_prompt must default to true");
+        assert!(!def.magic_prompt, "magic_prompt must default to false");
+
+        let null_val = Ideogram46RequestExtras::from_payload(
+            &json!({"magic_prompt": null}),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(!null_val.magic_prompt, "null magic_prompt must default to false");
 
         let off = Ideogram46RequestExtras::from_payload(
             &json!({"magic_prompt": false}),
@@ -1394,7 +1402,10 @@ mod tests {
             turbo: false,
             aspect_ratio: None,
         };
-        let extras_on = Ideogram46RequestExtras::default();
+        let extras_on = Ideogram46RequestExtras {
+            magic_prompt: true,
+            ..Default::default()
+        };
         let expanded_t2i = maybe_expand_ideogram46_prompt(
             &params_t2i,
             &extras_on,
@@ -1438,11 +1449,9 @@ mod tests {
             r#"{"instruction_caption":{"high_level_instruction":"Add snow","content_change_instructions":[{"type":"obj","desc":"Add snow"}],"content_that_stay_the_same":[],"style_change_instructions":[],"style_that_stay_the_same":[]}}"#
         );
 
-        // 3. magic_prompt=false bypasses expansion completely (0 LLM calls).
-        let extras_off = Ideogram46RequestExtras {
-            magic_prompt: false,
-            ..Default::default()
-        };
+        // 3. Default (magic_prompt=false) bypasses expansion completely (0 LLM calls).
+        let extras_off = Ideogram46RequestExtras::default();
+        assert!(!extras_off.magic_prompt);
         assert!(
             maybe_expand_ideogram46_prompt(
                 &params_t2i,
@@ -1751,14 +1760,18 @@ mod tests {
             }
         };
 
-        // 1. T2I with Magic Prompt: stage-only expanding prompt -> encoding prompt ->
+        // 1. T2I with Magic Prompt opted in: stage-only expanding prompt -> encoding prompt ->
         //    denoising (0/2, 1/2, 2/2), NO encoding reference images.
+        let t2i_extras = Ideogram46RequestExtras {
+            magic_prompt: true,
+            ..Default::default()
+        };
         let mut t2i_sink = Cursor::new(Vec::<u8>::new());
         let (t2i_imgs, t2i_rewritten, t2i_cancelled, _) = execute_ideogram46_with_pipeline(
             "req-t2i-stages",
             &mut pipeline,
             &params,
-            &Ideogram46RequestExtras::default(),
+            &t2i_extras,
             &llm_cfg,
             Some(&slot),
             Some(&llm_cache),
@@ -1798,6 +1811,7 @@ mod tests {
         std::fs::write(&ref_png_path, ref_png).unwrap();
         let i2i_extras = Ideogram46RequestExtras {
             references: vec![ImageInputSource::Path(ref_png_path)],
+            magic_prompt: true,
             ..Default::default()
         };
         let mut i2i_sink = Cursor::new(Vec::<u8>::new());

@@ -545,7 +545,7 @@ mod tests {
                 .iter()
                 .find(|e| e["name"] == ep_name)
                 .unwrap_or_else(|| panic!("missing entrypoint {ep_name}"));
-            assert_eq!(ep["invocable"]["defaults"]["request/magic_prompt"], true);
+            assert_eq!(ep["invocable"]["defaults"]["request/magic_prompt"], false);
             assert!(
                 ep["invocable"]["parameters"]
                     .as_array()
@@ -560,7 +560,7 @@ mod tests {
                 .iter()
                 .find(|f| f["name"] == "magic_prompt")
                 .unwrap_or_else(|| panic!("{ep_name} missing magic_prompt field"));
-            assert_eq!(field["default"], true);
+            assert_eq!(field["default"], false);
             assert_eq!(field["type"], "bool");
 
             let expected_path = format!("{ep_name}.models.magic_prompt_lora");
@@ -575,9 +575,56 @@ mod tests {
                 "ideogram-ai/ideogram-4-6-magic-prompt-lora@0.1.0"
             );
             assert_eq!(slot["on_demand"], true);
-            assert_eq!(slot["needs"], "request.magic_prompt != false");
+            assert_eq!(slot["needs"], "request.magic_prompt == true");
             assert_eq!(slot["components"], serde_json::json!(["model"]));
         }
+    }
+
+    #[test]
+    fn builtin_image_models_default_hidden_prompt_upsamplers_off_except_fibo_2() {
+        // Owner decision (2026-12-13): default slow hidden per-model prompt upsamplers off in
+        // favor of the universal live Prompt Rewriter, keeping them opt-in (`true`). Fibo 2.0
+        // remains default-on because it requires structured JSON prompts from its VLM.
+        let check_toggle = |pkg: &str, ep_name: &str, field_name: &str, expected: bool| {
+            let builtin = find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}"));
+            let parsed: serde_json::Value =
+                serde_json::from_str(builtin.interface_json).expect("valid builtin json");
+            let ep = parsed["entrypoints"]
+                .as_array()
+                .expect("entrypoints array")
+                .iter()
+                .find(|e| e["name"] == ep_name)
+                .unwrap_or_else(|| panic!("{pkg} missing entrypoint {ep_name}"));
+            let default_key = format!("request/{field_name}");
+            assert_eq!(
+                ep["invocable"]["defaults"][&default_key], expected,
+                "{pkg}/{ep_name} invocable default {default_key} mismatch"
+            );
+            let field = ep["request"]["fields"]
+                .as_array()
+                .expect("request fields")
+                .iter()
+                .find(|f| f["name"] == field_name)
+                .unwrap_or_else(|| panic!("{pkg}/{ep_name} missing {field_name} field"));
+            assert_eq!(
+                field["default"], expected,
+                "{pkg}/{ep_name} field default {field_name} mismatch"
+            );
+        };
+
+        check_toggle("ideogram-4-6", "generate", "magic_prompt", false);
+        check_toggle("ideogram-4-6", "image", "magic_prompt", false);
+        check_toggle("minimax-h3-image", "generate", "prompt_upsampling", false);
+        check_toggle("hunyuan-image-3", "image", "prompt_upsampling", false);
+        check_toggle("qwen-image-2", "generate", "prompt_upsampling", false);
+        check_toggle("qwen-image-2", "generate_turbo", "prompt_upsampling", false);
+        check_toggle("qwen-image-2", "image", "prompt_upsampling", false);
+        check_toggle("p-h3-image", "generate", "prompt_upsampling", false);
+        check_toggle("flux-2", "image", "prompt_upsampling", false);
+        check_toggle("flux.3-klein", "image", "prompt_upsampling", false);
+
+        // Fibo 2.0 requires JSON structured prompts; its VLM upsampler remains default-on.
+        check_toggle("fibo-2", "image", "prompt_upsampling", true);
     }
 
     #[test]

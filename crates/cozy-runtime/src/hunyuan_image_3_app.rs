@@ -58,7 +58,7 @@ pub struct HunyuanImage3RequestExtras {
     /// Explicit target `(width, height)` when `aspect_ratio` or `width`/`height` was requested;
     /// `None` lets the model pick its own size (`image_size="auto"`).
     pub target_size: Option<(usize, usize)>,
-    /// Whether to run the built-in think-then-recaption stage (default `true`).
+    /// Whether to run the built-in think-then-recaption stage (default `false`).
     pub prompt_upsampling: bool,
     /// Maximum tokens generated during the think stage (default `2048`).
     pub max_new_tokens: usize,
@@ -71,7 +71,7 @@ impl Default for HunyuanImage3RequestExtras {
         Self {
             pictures: Vec::new(),
             target_size: None,
-            prompt_upsampling: true,
+            prompt_upsampling: false,
             max_new_tokens: HUNYUAN_MAX_NEW_TOKENS,
             output_format: ImageFormat::Webp,
         }
@@ -163,7 +163,7 @@ impl HunyuanImage3RequestExtras {
         let prompt_upsampling = obj
             .get("prompt_upsampling")
             .and_then(Value::as_bool)
-            .unwrap_or(true);
+            .unwrap_or(false);
 
         let max_new_tokens = obj
             .get("max_new_tokens")
@@ -773,7 +773,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(auto.target_size, None);
-        assert!(auto.prompt_upsampling);
+        assert!(!auto.prompt_upsampling);
+        let opt_in = HunyuanImage3RequestExtras::from_payload(
+            &json!({ "prompt": "Opt-in think", "prompt_upsampling": true }),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(opt_in.prompt_upsampling);
         assert_eq!(HunyuanImage3RequestExtras::default_steps(true), 8);
         assert_eq!(HunyuanImage3RequestExtras::default_steps(false), 50);
         assert_eq!(HunyuanImage3RequestExtras::default_guidance(), 2.5);
