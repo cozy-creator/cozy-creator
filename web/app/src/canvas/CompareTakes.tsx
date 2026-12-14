@@ -29,11 +29,12 @@ export function CompareButton({ asset, number }: { asset: Asset; number: number 
     const at = playback ? playback.frame.get() / playback.fps : 0
     const kept = lastReview.get(store)
     if (kept && kept.pins[0].id === guide.id && kept.pins[0].sha256 === guide.sha256) {
-      setQuery(comparisonQuery({ ...kept, at: at || kept.at }))
+      const sameFrame = playback && playback.frame.get() === Math.floor(kept.at * playback.fps + 1e-8)
+      setQuery(comparisonQuery({ ...kept, at: at && !sameFrame ? at : kept.at }), { replace: true })
       return
     }
     const second = others.filter((take) => take.id !== guide.id).at(-1)
-    setQuery(comparisonQuery({ pins: second ? [guide, second] : [guide], times: [], at }))
+    setQuery(comparisonQuery({ pins: second ? [guide, second] : [guide], times: [], at }), { replace: true })
   }
   return <button type="button" className="tb" aria-haspopup="dialog" onClick={open}>Compare</button>
 }
@@ -41,7 +42,6 @@ export function CompareButton({ asset, number }: { asset: Asset; number: number 
 /** A CLI link can open over Wander without first visiting, marking seen, or editing a node. */
 export function CompareTakes({ assets, project }: { assets: Asset[]; project: string }) {
   const [query, setQuery] = useSearchParams()
-  if (!query.has("compare")) return null
   const initial = readComparison(query)
   const close = () => {
     const next = new URLSearchParams(query)
@@ -63,17 +63,16 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
   const [center, setCenter] = useState("50% 50%")
   const [measured, setMeasured] = useState<Record<string, number>>({})
   const [audio, setAudio] = useState<string | null>(() => playerMuted.get() ? "" : null)
-  const [link, setLink] = useState("")
+  const [link, setLink] = useState(false)
   const playback = useComparisonPlayback(initial?.at ?? 0)
   const { time, seek, playing, videos } = playback
-  useEffect(() => {
-    if (!takes && playing) seek(time)
-  }, [takes, playing, seek, time])
   useLayoutEffect(() => {
     const previous = document.activeElement
     dialog.current?.focus({ preventScroll: true })
     return () => {
-      if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true })
+      if (previous instanceof HTMLElement) requestAnimationFrame(() => {
+        if (previous.isConnected && document.activeElement === document.body) previous.focus({ preventScroll: true })
+      })
     }
   }, [])
   const finish = () => {
@@ -98,14 +97,18 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
   const longest = Math.max(0, ...ends)
   const ready = common > 0 && videoTakes.every((take) => measured[take.id] > 0)
   const fps = videoTakes[0]?.file.fps
-  const remaining = all.filter((take) => !pins.some((pin) => take.id === pin.id))
+  useEffect(() => {
+    if (!ready && playing) seek(time)
+  }, [ready, playing, seek, time])
+  const remaining = useMemo(() => all.filter((take) => !pins.some((pin) => take.id === pin.id)), [all, pins])
+  const options = useMemo(() => remaining.map((take) => <option key={take.id} value={take.id}>{take.label}</option>), [remaining])
   const change = (next: Candidate[]) => {
     seek(time)
     setPins(next.map(({ id, sha256 }) => ({ id, sha256 })))
     if (!next.some((take) => take.id === single)) setSingle("")
     if (audio && !next.some((take) => take.id === audio)) setAudio(null)
     setMeasured((was) => Object.fromEntries(next.filter((t) => was[t.id]).map((t) => [t.id, was[t.id]])))
-    setLink("")
+    setLink(false)
   }
   const target = (event: PointerEvent<HTMLDivElement>) => {
     if (zoom === 1) return
@@ -133,7 +136,7 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
           if (added) change([...takes, added])
         }}>
           <option value="" disabled>{remaining.length ? "+ Add take" : "No other local takes"}</option>
-          {remaining.map((take) => <option key={take.id} value={take.id}>{take.label}</option>)}
+          {options}
         </select>}
         <button type="button" className="tb" aria-pressed={!single} onClick={() => setSingle("")}>Split</button>
         {takes.map((take) => <button type="button" key={take.id} className="tb compare-single" aria-pressed={single === take.id}
@@ -144,13 +147,15 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
         </select>
         <button type="button" className="tb" onClick={() => {
           seek(time)
-          setLink(`${location.origin}${to()}?${comparisonQuery({ pins, times: initial.times, at: time })}`)
-        }}>Get link</button>
+          setLink(!link)
+        }}>{link ? "Hide link" : "Get link"}</button>
       </>}
       <button type="button" className="tb compare-close" aria-label="Close comparison" onClick={finish}>Done<Icon name="close" /></button>
     </div>
     {!takes || !initial ? <p role="alert">This comparison needs the original local takes. One is missing or the link is invalid.</p> : <>
-      {link && <input readOnly aria-label="Comparison link" value={link} onFocus={(e) => e.target.select()} onClick={(e) => e.currentTarget.select()} />}
+      {link && <input readOnly aria-label="Comparison link"
+        value={`${location.origin}${to()}?${comparisonQuery({ pins, times: initial.times, at: time })}`}
+        onFocus={(e) => e.target.select()} onClick={(e) => e.currentTarget.select()} />}
       <div className="compare-stage">
         {takes.map((take, index) => {
           const file = take.file
@@ -185,7 +190,7 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
       {zoom > 1 && <span>Click or drag on a picture to move the zoom on every take.</span>}
       {playback.error && <span role="alert">{playback.error}</span>}
       {videoTakes.length > 0 && <div className="compare-bar">
-        <button type="button" className="tb primary" disabled={!ready} onClick={() => playback.toggle(common)}>{playing ? "Pause" : "Play"}</button>
+        <button type="button" className="tb primary" disabled={!ready} onClick={() => { setLink(false); playback.toggle(common) }}>{playing ? "Pause" : "Play"}</button>
         {fps && <>
           <button type="button" className="tb" aria-label="Previous frame" disabled={!ready || time <= 0} onClick={() => seek(stepTime(time, fps, -1))}>−1</button>
           <button type="button" className="tb" aria-label="Next frame" disabled={!ready || stepTime(time, fps, 1) >= longest} onClick={() => seek(stepTime(time, fps, 1))}>+1</button>
@@ -194,7 +199,7 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
         <input aria-label="Shared playhead" type="range" min={0} max={Math.max(longest, time)} step="any" value={time} disabled={!ready}
           onChange={(event) => seek(Number(event.target.value))} />
         <span>Loop 0–{common.toFixed(3)} s</span>
-        <label>Audio <select value={audible} onChange={(event) => setAudio(event.target.value)}>
+        <label>Audio <select aria-label="Audio" value={audible} onChange={(event) => setAudio(event.target.value)}>
           <option value="">Muted</option>
           {videoTakes.map((take) => <option value={take.id} key={take.id}>{take.label}</option>)}
         </select></label>
@@ -247,7 +252,12 @@ function Source({ take, project, style, videos, at, muted, gap, ready }: {
   return <video ref={video} style={style} aria-label={take.label} playsInline muted={muted} hidden={gap} preload="auto"
     onLoadedMetadata={(event) => {
       const el = event.currentTarget
+      if (!Number.isFinite(el.duration) || el.duration <= 0) {
+        setFailed(true)
+        ready(0)
+        return
+      }
       el.currentTime = Math.min(el.duration, at)
       ready(el.duration)
-    }} onError={() => setFailed(true)} />
+    }} onError={() => { setFailed(true); ready(0) }} />
 }

@@ -31,6 +31,13 @@ test('compare-takes', async ({ page, project, api, cli }) => {
   await fit(page);
   const region = await focus(page, 'guide');
   await region.getByRole('button', { name: 'Compare', exact: true }).click();
+  // The canvas normally handles image paste by joining a new version to the focused picture.
+  // Review must leave that handler disconnected, even when a clipboard event reaches window.
+  expect(await review.evaluate((el, bytes) => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([Uint8Array.from(bytes)], 'alternative.png', { type: 'image/png' }));
+    return el.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: transfer }));
+  }, [...png(100)])).toBe(true);
   const add = review.getByLabel('Add take');
   await add.selectOption({ label: 'shot.1' });
   await add.selectOption({ label: 'shot.2' });
@@ -54,12 +61,24 @@ test('compare-takes', async ({ page, project, api, cli }) => {
     return a !== null && a === b;
   }).toBe(true);
   const saved = await time.innerText();
+  await button('Get link').click();
+  const shared = new URL(await review.getByLabel('Comparison link').inputValue());
+  expect(shared.searchParams.getAll('compare')).toEqual([before.nodes.guide.takes[0].id, first.id, second.id]);
+  expect(Number(shared.searchParams.get('cursor')).toFixed(3) + ' s').toBe(saved);
   await page.keyboard.press('Escape');
   await expect(review).toHaveCount(0);
   await leave(page);
   await (await focus(page, 'guide')).getByRole('button', { name: 'Compare', exact: true }).click();
   await expect(time).toHaveText(saved);
   await expect(review.locator('figure')).toHaveCount(3);
+  await button('Close comparison').click();
+  await leave(page);
+
+  // Two different versions of the same node are independent, with its current take as the guide.
+  const shot = await focus(page, 'shot');
+  await shot.getByRole('button', { name: 'Compare', exact: true }).click();
+  await expect(review.locator('[data-take="shot.1"]')).toHaveCount(1);
+  await expect(review.locator('[data-take="shot.2"]')).toHaveCount(1);
   await button('Close comparison').click();
   await leave(page);
 

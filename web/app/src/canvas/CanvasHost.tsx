@@ -5,7 +5,7 @@ import { BoardProvider, useBoard, useCameraValue, useNodesValue } from "./board/
 import { Stage } from "./board/Stage"
 import { type ChangeEvent, type DragEvent, type MouseEvent as ReactMouseEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
-import { useMatch, useNavigate } from "react-router-dom"
+import { useMatch, useNavigate, useSearchParams } from "react-router-dom"
 import { ApiError } from "../api/client"
 import { lost } from "../api/outbox"
 import { canvasQuery, machinesQuery, projectQuery, projectViewQuery, toolsQuery } from "../api/queries"
@@ -525,6 +525,8 @@ function Canvas({
   useMachines(store, read?.machines ?? [])
   const unread = gone ? { gone } : error && !(read && lost(error)) ? { error } : null
   const readable = unread ? null : projectId
+  const [query] = useSearchParams()
+  const comparing = Boolean(active && readable && read && query.has("compare"))
   const { data: listed } = useQuery(toolsQuery(client, "", readable))
 
   useEffect(() => {
@@ -848,7 +850,7 @@ function Canvas({
   )
 
   useEffect(() => {
-    if (!active) return
+    if (!active || comparing) return
     const key = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return
       // Bubbling up to here: a name field or the names offered in a text has taken its own Esc, and a menu goes first.
@@ -911,11 +913,12 @@ function Canvas({
     }
     window.addEventListener("keydown", key)
     return () => window.removeEventListener("keydown", key)
-  }, [active, flow, store, fit, fitSelected, zoomTo, zoomBy, leaveHere, stepTakes, chosen])
+  }, [active, comparing, flow, store, fit, fitSelected, zoomTo, zoomBy, leaveHere, stepTakes, chosen])
 
   // A text copies and pastes its own, and so does any selection of words on the page.
   useEffect(() => {
-    if (!active) return
+    // A paste into review must never add a version to the underlying focused image.
+    if (!active || comparing) return
     const copy = (event: ClipboardEvent) => {
       if (typing(event.target) || store.viewing.get() || !event.clipboardData || !document.getSelection()?.isCollapsed) return
       const here = store.inPlace?.name
@@ -945,7 +948,7 @@ function Canvas({
       window.removeEventListener("copy", copy)
       window.removeEventListener("paste", paste)
     }
-  }, [active, store, client, flow, placer, visibleCentre, chosen, selectOnly])
+  }, [active, comparing, store, client, flow, placer, visibleCentre, chosen, selectOnly])
 
   // Every box's node is handed these: made once, so drawing the canvas again draws no box again.
   // A click selects a box, and only it (Shift, Ctrl or Cmd add to what's selected); a double click or tap opens it (Paul, 11-12).
@@ -1053,7 +1056,7 @@ function Canvas({
           store={store}
           onReady={() => store.onPlaced?.()}
           active={active}
-          disabled={Boolean(focusedName) || homing}
+          disabled={comparing || Boolean(focusedName) || homing}
           locked={homing}
           onMoveStart={moving}
           onSelectionChange={selectionChanged}
@@ -1080,7 +1083,7 @@ function Canvas({
       {opened && <Addressed name={opened} enter={enterAddressed} leave={leaveHere} />}
       {active && <AssetMenu />}
       {active && <Viewer />}
-      {active && readable && read && <CompareTakes project={readable} assets={read.assets} />}
+      {comparing && readable && read && <CompareTakes project={readable} assets={read.assets} />}
       <input ref={picker} className="picker" type="file" multiple accept={ACCEPT} onChange={picked} aria-label="Add a file" />
       {history && createPortal(<HistoryControls onAddFiles={choose} />, history)}
       {projectId && <ProjectSync id={projectId} />}
