@@ -11,6 +11,9 @@
 //!   strict-FP32 masked ancestral Euler stepping.
 //! - [`rope`]: Shared 3D `(t, h, w)` RoPE grid builders, named 4D position builders (FLUX.2,
 //!   FLUX.3 Klein, MOSS-Image), persistent [`strassen::nn::RopeTable`] cloning, and aliasing checks.
+//! - [`hires`]: Native high-resolution (2–4 MP) hires-fix & tiled MultiDiffusion primitives:
+//!   inverse-shift Pass-2 sub-schedules, NTK-by-parts 2D RoPE frequency ramps, HiFlow-Lite
+//!   low-frequency velocity anchoring / HF acceleration, and raised-cosine tile weights.
 //! - [`vae`]: Shared Conv2d `AutoencoderKL` / `AutoencoderKLFlux2` ([`vae::autoencoder_kl`]) and
 //!   `AutoencoderKLQwenImage21` / `AutoencoderKLQwenImage` ([`vae::qwen_image`]) VAEs.
 
@@ -19,6 +22,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod fixture;
+pub mod hires;
 pub mod manifest;
 pub mod rope;
 pub mod schedule;
