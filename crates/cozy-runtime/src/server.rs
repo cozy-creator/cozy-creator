@@ -4862,6 +4862,9 @@ impl ExecutorSession {
                 "prompt_upsampling".into(),
                 Value::from(hunyuan_image_3_extras.prompt_upsampling),
             );
+            if let Some(mp) = hunyuan_image_3_extras.megapixels {
+                features.insert("megapixels".into(), Value::from(mp));
+            }
         }
         self.prepared.insert(
             prep.request_id.clone(),
@@ -11425,6 +11428,11 @@ fn parse_generation_params(
             None => (1, 1),
         };
         crate::sdxl_app::resolve_sdxl_size(rw, rh, target_mp)?
+    } else if family == ModelFamily::HunyuanImage3 {
+        crate::hunyuan_image_3_app::resolve_hunyuan_image_3_size(
+            aspect_ratio.as_deref(),
+            explicit_megapixels,
+        )?
     } else {
         match aspect_ratio.as_deref() {
             Some(ar) => resolve_aspect_ratio(ar)?,

@@ -15,8 +15,15 @@ use strassen::v1::ctx::StepCtx;
 use strassen::v1::tensor::{DType, Tensor};
 use strassen::v1::weights::{ExpertBank, PinnedModule, WeightLoader, WeightTensor};
 use strassen::{Error, Result};
+use strassen_components::hires::ntk_by_parts_effective_pos;
 
 use crate::config::HunyuanImage3Config;
+
+/// NTK-by-parts low-frequency ramp lower bound (`alpha`) for HunyuanImage 3.0's 2D RoPE.
+pub const HUNYUAN_ROPE_NTK_ALPHA: f64 = 1.0;
+
+/// NTK-by-parts high-frequency ramp upper bound (`beta`) for HunyuanImage 3.0's 2D RoPE.
+pub const HUNYUAN_ROPE_NTK_BETA: f64 = 8.0;
 
 /// Number of upcoming active experts prefetched asynchronously ahead of execution.
 const EXPERT_PREFETCH_LOOKAHEAD: usize = 4;
@@ -162,6 +169,166 @@ pub fn build_2d_rope_table(
             sin_vals.push(ax.sin() as f32);
         }
     }
+    let cos = ctx.from_host_f32(&cos_vals, [seq_len, half])?;
+    let sin = ctx.from_host_f32(&sin_vals, [seq_len, half])?;
+    RopeTable::from_cos_sin(cos, sin, head_dim, RopeLayout::SplitHalf)
+}
+
+#[inline]
+fn push_2d_rope_int_pos(
+    cos_vals: &mut Vec<f32>,
+    sin_vals: &mut Vec<f32>,
+    theta: &[f64],
+    quarter: usize,
+    y: i64,
+    x: i64,
+) {
+    let yf = y as f64;
+    let xf = x as f64;
+    for i in 0..quarter {
+        let ay = yf * theta[2 * i];
+        let ax = xf * theta[2 * i + 1];
+        cos_vals.push(ay.cos() as f32);
+        cos_vals.push(ax.cos() as f32);
+        sin_vals.push(ay.sin() as f32);
+        sin_vals.push(ax.sin() as f32);
+    }
+}
+
+/// Build a [`RopeTable`] (`RopeLayout::SplitHalf`) from Hunyuan-Image-3's 2D positions,
+/// optionally applying anchored 2D NTK-by-parts scaling to the final (generated) image slice
+/// relative to a 1 MP base grid `base_gen_hw = Some((base_h, base_w))`.
+///
+/// - When `base_gen_hw` is `None`, `image_slices` is empty, or the generated image grid equals
+///   `base_gen_hw`, delegates directly to [`build_2d_rope_table`] (bit-exact match).
+/// - Otherwise, text and reference slices stay identical to [`build_2d_rope_table`], while the
+///   generated image slice `(gen_h, gen_w)` at offset `L` anchors its origin
+///   `beta_y = L + (base_w * base_h - base_h) / 2`, `beta_x = L + (base_w * base_h - base_w) / 2`
+///   to the 1 MP base grid so the text-to-image offset stays invariant, and scales ONLY
+///   intra-image `(r, c)` per frequency band via [`ntk_by_parts_effective_pos`] (`alpha = 1.0`,
+///   `beta = 8.0`).
+pub fn build_2d_rope_table_scaled(
+    ctx: &StepCtx,
+    seq_len: usize,
+    head_dim: usize,
+    base: f64,
+    image_slices: &[RopeImageSlice],
+    base_gen_hw: Option<(usize, usize)>,
+) -> Result<RopeTable> {
+    let Some((base_h, base_w)) = base_gen_hw else {
+        return build_2d_rope_table(ctx, seq_len, head_dim, base, image_slices);
+    };
+    if image_slices.is_empty() || base_h == 0 || base_w == 0 {
+        return build_2d_rope_table(ctx, seq_len, head_dim, base, image_slices);
+    }
+    let last_idx = image_slices.len() - 1;
+    let (gen_h, gen_w) = image_slices[last_idx].grid_hw;
+    if gen_h == base_h && gen_w == base_w {
+        return build_2d_rope_table(ctx, seq_len, head_dim, base, image_slices);
+    }
+    if head_dim == 0 || !head_dim.is_multiple_of(4) {
+        return Err(Error::Config(format!(
+            "build_2d_rope_table_scaled requires head_dim divisible by 4, got {head_dim}"
+        )));
+    }
+
+    let half = head_dim / 2;
+    let quarter = head_dim / 4;
+    let theta: Vec<f64> = (0..half)
+        .map(|k| 1.0 / base.powf((2 * k) as f64 / (head_dim as f64)))
+        .collect();
+
+    let mut cos_vals = Vec::with_capacity(seq_len * half);
+    let mut sin_vals = Vec::with_capacity(seq_len * half);
+    let mut emitted = 0usize;
+    let mut last_pos = 0usize;
+
+    for (idx, slice) in image_slices.iter().enumerate() {
+        let l = slice.range.start;
+        if last_pos < l {
+            for p in last_pos..l {
+                if emitted >= seq_len {
+                    break;
+                }
+                push_2d_rope_int_pos(&mut cos_vals, &mut sin_vals, &theta, quarter, p as i64, p as i64);
+                emitted += 1;
+            }
+        }
+        if idx == last_idx {
+            let base_wh = (base_w * base_h) as f64;
+            let beta_y = (l as f64) + (base_wh - (base_h as f64)) * 0.5;
+            let beta_x = (l as f64) + (base_wh - (base_w as f64)) * 0.5;
+            let s_h = (gen_h as f64) / (base_h as f64);
+            let s_w = (gen_w as f64) / (base_w as f64);
+            let base_h_f = base_h as f64;
+            let base_w_f = base_w as f64;
+            'gen_loop: for r in 0..gen_h {
+                let rf = r as f64;
+                for c in 0..gen_w {
+                    if emitted >= seq_len {
+                        break 'gen_loop;
+                    }
+                    let cf = c as f64;
+                    for i in 0..quarter {
+                        let omega_y = theta[2 * i];
+                        let omega_x = theta[2 * i + 1];
+                        let eff_r = ntk_by_parts_effective_pos(
+                            rf,
+                            omega_y,
+                            s_h,
+                            base_h_f,
+                            HUNYUAN_ROPE_NTK_ALPHA,
+                            HUNYUAN_ROPE_NTK_BETA,
+                        );
+                        let eff_c = ntk_by_parts_effective_pos(
+                            cf,
+                            omega_x,
+                            s_w,
+                            base_w_f,
+                            HUNYUAN_ROPE_NTK_ALPHA,
+                            HUNYUAN_ROPE_NTK_BETA,
+                        );
+                        let ay = (beta_y + eff_r) * omega_y;
+                        let ax = (beta_x + eff_c) * omega_x;
+                        cos_vals.push(ay.cos() as f32);
+                        cos_vals.push(ax.cos() as f32);
+                        sin_vals.push(ay.sin() as f32);
+                        sin_vals.push(ax.sin() as f32);
+                    }
+                    emitted += 1;
+                }
+            }
+            last_pos = l + gen_w * gen_h;
+        } else {
+            let (h, w) = slice.grid_hw;
+            let wh = (w * h) as f64;
+            let beta_y = (l as f64) + (wh - (h as f64)) * 0.5;
+            let beta_x = (l as f64) + (wh - (w as f64)) * 0.5;
+            'ref_loop: for r in 0..h {
+                let yv = ((beta_y + r as f64) as f32) as i64;
+                for c in 0..w {
+                    if emitted >= seq_len {
+                        break 'ref_loop;
+                    }
+                    let xv = ((beta_x + c as f64) as f32) as i64;
+                    push_2d_rope_int_pos(&mut cos_vals, &mut sin_vals, &theta, quarter, yv, xv);
+                    emitted += 1;
+                }
+            }
+            last_pos = l + w * h;
+        }
+    }
+
+    if last_pos < seq_len {
+        for p in last_pos..seq_len {
+            if emitted >= seq_len {
+                break;
+            }
+            push_2d_rope_int_pos(&mut cos_vals, &mut sin_vals, &theta, quarter, p as i64, p as i64);
+            emitted += 1;
+        }
+    }
+
     let cos = ctx.from_host_f32(&cos_vals, [seq_len, half])?;
     let sin = ctx.from_host_f32(&sin_vals, [seq_len, half])?;
     RopeTable::from_cos_sin(cos, sin, head_dim, RopeLayout::SplitHalf)

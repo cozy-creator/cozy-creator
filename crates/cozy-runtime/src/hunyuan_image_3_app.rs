@@ -14,9 +14,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use hunyuan_image_3::{
-    HUNYUAN_DEFAULT_GUIDANCE, HUNYUAN_DISTIL_STEPS, HUNYUAN_INSTRUCT_STEPS,
-    HUNYUAN_MAX_NEW_TOKENS, HUNYUAN_MAX_PICTURES, HunyuanGenerateOptions, HunyuanImage3Pipeline,
-    HunyuanPictureInput, ResolutionGroup,
+    HUNYUAN_DEFAULT_GUIDANCE, HUNYUAN_DISTIL_STEPS, HUNYUAN_HIRES_DISTIL_STEPS,
+    HUNYUAN_HIRES_INSTRUCT_STEPS, HUNYUAN_HIRES_THRESHOLD_MP, HUNYUAN_INSTRUCT_STEPS,
+    HUNYUAN_MAX_MEGAPIXELS, HUNYUAN_MAX_NEW_TOKENS, HUNYUAN_MAX_PICTURES, HUNYUAN_MIN_MEGAPIXELS,
+    HunyuanGenerateOptions, HunyuanImage3Pipeline, HunyuanPictureInput, ResolutionGroup,
+    compute_hires_canvas_size,
 };
 #[cfg(feature = "cuda")]
 use hunyuan_image_3::COMPONENT_NAME;
@@ -58,6 +60,9 @@ pub struct HunyuanImage3RequestExtras {
     /// Explicit target `(width, height)` when `aspect_ratio` or `width`/`height` was requested;
     /// `None` lets the model pick its own size (`image_size="auto"`).
     pub target_size: Option<(usize, usize)>,
+    /// Optional target output area in binary megapixels (`0.25..=4.0`).
+    /// When `None` or `<= 1.25`, runs the native 1 MP single-pass path unchanged.
+    pub megapixels: Option<f64>,
     /// Whether to run the built-in think-then-recaption stage (default `false`).
     pub prompt_upsampling: bool,
     /// Maximum tokens generated during the think stage (default `2048`).
@@ -71,6 +76,7 @@ impl Default for HunyuanImage3RequestExtras {
         Self {
             pictures: Vec::new(),
             target_size: None,
+            megapixels: None,
             prompt_upsampling: false,
             max_new_tokens: HUNYUAN_MAX_NEW_TOKENS,
             output_format: ImageFormat::Webp,
@@ -160,6 +166,20 @@ impl HunyuanImage3RequestExtras {
             None
         };
 
+        let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let raw = v
+                    .as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                    .ok_or_else(|| "`megapixels` must be a positive number".to_owned())?;
+                if !raw.is_finite() || raw <= 0.0 {
+                    return Err("`megapixels` must be finite and positive".into());
+                }
+                Some(raw.clamp(HUNYUAN_MIN_MEGAPIXELS, HUNYUAN_MAX_MEGAPIXELS))
+            }
+        };
+
         let prompt_upsampling = obj
             .get("prompt_upsampling")
             .and_then(Value::as_bool)
@@ -179,6 +199,7 @@ impl HunyuanImage3RequestExtras {
         Ok(Self {
             pictures,
             target_size,
+            megapixels,
             prompt_upsampling,
             max_new_tokens,
             output_format,
@@ -223,6 +244,33 @@ fn parse_aspect_ratio_wh(raw: &str) -> std::result::Result<(usize, usize), Strin
     }
     let scale = 1000.0;
     Ok(((w * scale).round().max(1.0) as usize, (h * scale).round().max(1.0) as usize))
+}
+
+/// Resolve the expected output `(width, height)` for `Hunyuan-Image-3` given optional
+/// `aspect_ratio` and `megapixels` (`0.25..=4.0`), matching the pipeline's Pass-1 / Pass-2 sizing.
+pub(crate) fn resolve_hunyuan_image_3_size(
+    aspect_ratio: Option<&str>,
+    megapixels: Option<f64>,
+) -> std::result::Result<(u32, u32), String> {
+    let rg = ResolutionGroup::hunyuan_1024();
+    let (base_w, base_h) = match aspect_ratio {
+        Some(ar) => {
+            let (rw, rh) = parse_aspect_ratio_wh(ar)?;
+            rg.get_target_size(rw, rh)
+        }
+        None => (1024, 1024),
+    };
+    if let Some(mp) = megapixels {
+        if !mp.is_finite() || mp <= 0.0 {
+            return Err("`megapixels` must be finite and positive".into());
+        }
+        let clamped = mp.clamp(HUNYUAN_MIN_MEGAPIXELS, HUNYUAN_MAX_MEGAPIXELS);
+        if clamped > HUNYUAN_HIRES_THRESHOLD_MP {
+            let (hw, hh) = compute_hires_canvas_size(base_w, base_h, clamped, 16);
+            return Ok((hw as u32, hh as u32));
+        }
+    }
+    Ok((base_w as u32, base_h as u32))
 }
 
 /// Execute `Hunyuan-Image-3` end-to-end against an already-constructed [`HunyuanImage3Pipeline`].
@@ -270,6 +318,7 @@ pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send>(
             prompt: params.prompt.clone(),
             pictures: pictures.clone(),
             target_size: extras.target_size,
+            target_megapixels: extras.megapixels,
             steps,
             guidance: params.guidance_scale,
             seed: img_seed,
@@ -283,7 +332,20 @@ pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send>(
             Instant::now(),
         ));
         let max_toks = opts.max_new_tokens as u64;
-        let step_base = u64::from(img_idx) * (steps as u64);
+        let extra_hires_steps = if extras
+            .megapixels
+            .is_some_and(|mp| mp > HUNYUAN_HIRES_THRESHOLD_MP)
+        {
+            if pipeline.config.use_meanflow {
+                HUNYUAN_HIRES_DISTIL_STEPS
+            } else {
+                HUNYUAN_HIRES_INSTRUCT_STEPS
+            }
+        } else {
+            0
+        };
+        let total_img_steps = (steps + extra_hires_steps) as u64;
+        let step_base = u64::from(img_idx) * total_img_steps;
 
         let gen_res = pipeline.generate_image(
             &ctx,
@@ -353,7 +415,7 @@ pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send>(
             u64::from(img_idx) + 1,
             u64::from(num_images),
             decode_ms,
-            step_base + (steps as u64) + 1,
+            step_base + total_img_steps + 1,
         )?;
 
         images.push(GeneratedImage {
@@ -971,6 +1033,7 @@ mod tests {
         let extras = HunyuanImage3RequestExtras {
             pictures: Vec::new(),
             target_size: Some((32, 32)),
+            megapixels: None,
             prompt_upsampling: false,
             max_new_tokens: 4,
             output_format: ImageFormat::Png,
@@ -1013,6 +1076,98 @@ mod tests {
         assert!(
             sum_ms <= total_ms + 5.0,
             "emitted generating-image step_ms must be per-step deltas (not cumulative): sum={sum_ms:.2}ms > total={total_ms:.2}ms ({step_ms_vals:?})"
+        );
+    }
+
+    #[test]
+    fn hunyuan_request_extras_megapixels_parsing_clamping_and_size_resolution() {
+        // Default / omitted / null leaves megapixels = None (1 MP native path untouched).
+        let omitted =
+            HunyuanImage3RequestExtras::from_payload(&json!({"prompt": "hi"}), &BTreeMap::new())
+                .unwrap();
+        assert_eq!(omitted.megapixels, None);
+        let null_mp = HunyuanImage3RequestExtras::from_payload(
+            &json!({"prompt": "hi", "megapixels": null}),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(null_mp.megapixels, None);
+
+        // Numeric and numeric-string inputs parse cleanly and clamp into 0.25..=4.0.
+        let mp_1 = HunyuanImage3RequestExtras::from_payload(
+            &json!({"prompt": "hi", "megapixels": 1}),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(mp_1.megapixels, Some(1.0));
+        let mp_2 = HunyuanImage3RequestExtras::from_payload(
+            &json!({"prompt": "hi", "megapixels": "2"}),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(mp_2.megapixels, Some(2.0));
+        let mp_4 = HunyuanImage3RequestExtras::from_payload(
+            &json!({"prompt": "hi", "megapixels": 4}),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(mp_4.megapixels, Some(4.0));
+        let mp_low = HunyuanImage3RequestExtras::from_payload(
+            &json!({"prompt": "hi", "megapixels": 0.05}),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(mp_low.megapixels, Some(HUNYUAN_MIN_MEGAPIXELS));
+        let mp_high = HunyuanImage3RequestExtras::from_payload(
+            &json!({"prompt": "hi", "megapixels": 16.0}),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(mp_high.megapixels, Some(HUNYUAN_MAX_MEGAPIXELS));
+
+        // Zero, negative, and non-numeric values are rejected cleanly.
+        assert!(
+            HunyuanImage3RequestExtras::from_payload(
+                &json!({"prompt": "hi", "megapixels": 0}),
+                &BTreeMap::new()
+            )
+            .is_err()
+        );
+        assert!(
+            HunyuanImage3RequestExtras::from_payload(
+                &json!({"prompt": "hi", "megapixels": -2.0}),
+                &BTreeMap::new()
+            )
+            .is_err()
+        );
+        assert!(
+            HunyuanImage3RequestExtras::from_payload(
+                &json!({"prompt": "hi", "megapixels": "huge"}),
+                &BTreeMap::new()
+            )
+            .is_err()
+        );
+
+        // Size resolution matches 1 MP native group and 16-px aligned 2 MP / 4 MP canvases.
+        assert_eq!(resolve_hunyuan_image_3_size(None, None).unwrap(), (1024, 1024));
+        assert_eq!(resolve_hunyuan_image_3_size(None, Some(1.0)).unwrap(), (1024, 1024));
+        assert_eq!(resolve_hunyuan_image_3_size(None, Some(2.0)).unwrap(), (1456, 1456));
+        assert_eq!(resolve_hunyuan_image_3_size(None, Some(4.0)).unwrap(), (2048, 2048));
+        assert_eq!(
+            resolve_hunyuan_image_3_size(Some("16:9"), Some(1.0)).unwrap(),
+            (1280, 720)
+        );
+        assert_eq!(
+            resolve_hunyuan_image_3_size(Some("16:9"), Some(2.0)).unwrap(),
+            (1936, 1088)
+        );
+        assert_eq!(
+            resolve_hunyuan_image_3_size(Some("16:9"), Some(4.0)).unwrap(),
+            (2736, 1536)
+        );
+        assert_eq!(
+            resolve_hunyuan_image_3_size(Some("9:16"), Some(4.0)).unwrap(),
+            (1536, 2736)
         );
     }
 }

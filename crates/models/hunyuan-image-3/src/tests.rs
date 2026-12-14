@@ -15,13 +15,16 @@ use crate::config::{
     looks_like_hunyuan_image_3_component,
 };
 use crate::moe_transformer::{
-    AttnSegment, HunyuanDecoderLayerDense, RopeImageSlice, build_2d_rope_positions,
-    build_2d_rope_table, build_attn_segments, run_segmented_attention,
+    AttnSegment, HUNYUAN_ROPE_NTK_ALPHA, HUNYUAN_ROPE_NTK_BETA, HunyuanDecoderLayerDense,
+    RopeImageSlice, build_2d_rope_positions, build_2d_rope_table, build_2d_rope_table_scaled,
+    build_attn_segments, run_segmented_attention,
 };
 use crate::pipeline::{
-    ConditionalSliceVocabProcessor, FlowMatchDiscreteScheduler, HunyuanGenerateOptions,
-    HunyuanImage3Pipeline, HunyuanPictureInput, SeededRng, StageTransitionProcessor,
-    extract_recaption, render_picture_mentions, sample_next_token,
+    ConditionalSliceVocabProcessor, FlowMatchDiscreteScheduler, HUNYUAN_HIRES_TILE_LATENT,
+    HUNYUAN_HIRES_TILE_OVERLAP_LATENT, HunyuanGenerateOptions, HunyuanImage3Pipeline,
+    HunyuanPictureInput, SeededRng, StageTransitionProcessor, accumulate_tiled_velocity_f64,
+    compute_hires_canvas_size, extract_chw_tile, extract_recaption, render_picture_mentions,
+    sample_next_token,
 };
 use crate::siglip2::{
     Siglip2VisionTower, na_flex_patch_grid, preprocess_siglip2_image,
@@ -719,6 +722,7 @@ fn tiny_end_to_end_distil_and_base_pipelines_with_think_pick_size_and_refs() {
             pictures: vec![pic],
             // Explicit small size (32x32 -> 2x2 latents) so CPU end-to-end runs in milliseconds!
             target_size: None,
+            target_megapixels: None,
             steps: 2,
             guidance: 2.5,
             seed: 7,
@@ -767,4 +771,269 @@ fn rope_table_split_half_smoke() {
     assert_eq!(t.seq_len(), 4);
     assert_eq!(t.rotary_dim(), 8);
     let _ = std::mem::size_of::<RopeTable>();
+}
+
+#[test]
+fn build_2d_rope_table_scaled_bit_exact_at_1x_and_anchored_ntk_at_2x() {
+    use strassen_components::hires::ntk_by_parts_effective_pos;
+
+    let engine = Engine::cpu(SmArch::Sm89);
+    let ctx = StepCtx::with_engine(engine, 16 * 1024 * 1024).unwrap();
+    let head_dim = 128usize;
+    let half = head_dim / 2;
+    let base = 10_000.0_f64;
+
+    // 1. Bit-exact identity when `base_gen_hw` is `None` or equals `(gen_h, gen_w)`.
+    let slices_1x = vec![
+        RopeImageSlice {
+            range: 4..8,
+            grid_hw: (2, 2),
+        },
+        RopeImageSlice {
+            range: 10..26,
+            grid_hw: (4, 4),
+        },
+    ];
+    let seq_1x = 30usize;
+    let ref_1x = build_2d_rope_table(&ctx, seq_1x, head_dim, base, &slices_1x).unwrap();
+    let none_1x =
+        build_2d_rope_table_scaled(&ctx, seq_1x, head_dim, base, &slices_1x, None).unwrap();
+    let same_1x =
+        build_2d_rope_table_scaled(&ctx, seq_1x, head_dim, base, &slices_1x, Some((4, 4))).unwrap();
+    let ref_cos = ctx.to_host_f32(ref_1x.cos()).unwrap();
+    let ref_sin = ctx.to_host_f32(ref_1x.sin()).unwrap();
+    assert_eq!(ctx.to_host_f32(none_1x.cos()).unwrap(), ref_cos);
+    assert_eq!(ctx.to_host_f32(none_1x.sin()).unwrap(), ref_sin);
+    assert_eq!(ctx.to_host_f32(same_1x.cos()).unwrap(), ref_cos);
+    assert_eq!(ctx.to_host_f32(same_1x.sin()).unwrap(), ref_sin);
+
+    // 2. Anchored 2D NTK-by-parts RoPE at 2× scale: 1 MP base `(64, 64)` -> 2× `(128, 128)`
+    //    (using a compact slice `gen_h=128, gen_w=2` with base `(64, 1)` or full `(128, 128)` —
+    //    here `(128, 16)` vs base `(64, 8)` keeps test runtime tiny while exercising `base_h=64`!).
+    let l = 12usize;
+    let base_hw = (64usize, 64usize);
+    let gen_hw = (128usize, 128usize);
+    // Keep sequence compact by testing prefix + ref + first 260 tokens of gen grid (covers rows 0..2).
+    let ref_slice = RopeImageSlice {
+        range: 3..7,
+        grid_hw: (2, 2),
+    };
+    let gen_slice = RopeImageSlice {
+        range: l..(l + gen_hw.0 * gen_hw.1),
+        grid_hw: gen_hw,
+    };
+    let seq_2x = l + 260;
+    let slices_2x = vec![ref_slice.clone(), gen_slice];
+    let unscaled_prefix =
+        build_2d_rope_table(&ctx, l, head_dim, base, std::slice::from_ref(&ref_slice)).unwrap();
+    let scaled_2x =
+        build_2d_rope_table_scaled(&ctx, seq_2x, head_dim, base, &slices_2x, Some(base_hw))
+            .unwrap();
+
+    let s_cos = ctx.to_host_f32(scaled_2x.cos()).unwrap();
+    let s_sin = ctx.to_host_f32(scaled_2x.sin()).unwrap();
+    let p_cos = ctx.to_host_f32(unscaled_prefix.cos()).unwrap();
+    let p_sin = ctx.to_host_f32(unscaled_prefix.sin()).unwrap();
+
+    // Text & reference prefix `[0..l]` must remain bit-exact!
+    assert_eq!(&s_cos[..l * half], &p_cos[..]);
+    assert_eq!(&s_sin[..l * half], &p_sin[..]);
+
+    // Check anchored origin at `(r=0, c=0)` (token `l`):
+    // `beta_y = l + (64 * 64 - 64) / 2`, `beta_x = l + (64 * 64 - 64) / 2` (NOT `(128*128-128)/2`!).
+    let base_wh = (base_hw.0 * base_hw.1) as f64;
+    let beta_y = (l as f64) + (base_wh - base_hw.0 as f64) * 0.5;
+    let beta_x = (l as f64) + (base_wh - base_hw.1 as f64) * 0.5;
+    let theta: Vec<f64> = (0..half)
+        .map(|k| 1.0 / base.powf((2 * k) as f64 / (head_dim as f64)))
+        .collect();
+
+    for i in 0..(head_dim / 4) {
+        let ay0 = beta_y * theta[2 * i];
+        let ax0 = beta_x * theta[2 * i + 1];
+        let idx = l * half + 2 * i;
+        assert!(
+            (s_cos[idx] - ay0.cos() as f32).abs() < 1e-6,
+            "anchored origin y cos mismatch at band {i}"
+        );
+        assert!(
+            (s_cos[idx + 1] - ax0.cos() as f32).abs() < 1e-6,
+            "anchored origin x cos mismatch at band {i}"
+        );
+    }
+
+    // Check NTK-by-parts band separation at `(r=1, c=2)` (token `l + 1 * 128 + 2`):
+    // - Band `i = 0` (`omega_y = 1.0`): `rotations = 64 / (2*pi) ~= 10.19 >= beta(8.0)` -> `gamma = 1.0`,
+    //   so `eff_r == 1.0` (native local spacing!).
+    // - Band `i = 31` (`omega_y ~= 1.33e-4`): `rotations ~= 0.00136 <= alpha(1.0)` -> `gamma = 0.0`,
+    //   so `eff_r == 1.0 / 2.0 == 0.5` (full global interpolation!).
+    let tok_r1_c2 = l + gen_hw.1 + 2;
+    let eff_r_hi = ntk_by_parts_effective_pos(
+        1.0,
+        theta[0],
+        2.0,
+        64.0,
+        HUNYUAN_ROPE_NTK_ALPHA,
+        HUNYUAN_ROPE_NTK_BETA,
+    );
+    let eff_r_lo = ntk_by_parts_effective_pos(
+        1.0,
+        theta[62],
+        2.0,
+        64.0,
+        HUNYUAN_ROPE_NTK_ALPHA,
+        HUNYUAN_ROPE_NTK_BETA,
+    );
+    assert!((eff_r_hi - 1.0).abs() < 1e-12);
+    assert!((eff_r_lo - 0.5).abs() < 1e-12);
+
+    let hi_idx = tok_r1_c2 * half;
+    let lo_idx = tok_r1_c2 * half + 62;
+    assert!((s_cos[hi_idx] - ((beta_y + 1.0) * theta[0]).cos() as f32).abs() < 1e-6);
+    assert!((s_sin[hi_idx] - ((beta_y + 1.0) * theta[0]).sin() as f32).abs() < 1e-6);
+    assert!((s_cos[lo_idx] - ((beta_y + 0.5) * theta[62]).cos() as f32).abs() < 1e-6);
+    assert!((s_sin[lo_idx] - ((beta_y + 0.5) * theta[62]).sin() as f32).abs() < 1e-6);
+}
+
+#[test]
+fn compute_hires_canvas_size_16px_aligned_across_aspects_at_2mp_and_4mp() {
+    let cases = [
+        // (base_w, base_h, target_mp, expected_w, expected_h)
+        (1024usize, 1024usize, 2.0_f64, 1456usize, 1456usize),
+        (1024, 1024, 4.0, 2048, 2048),
+        (1280, 720, 2.0, 1936, 1088),
+        (1280, 720, 4.0, 2736, 1536),
+        (720, 1280, 2.0, 1088, 1936),
+        (720, 1280, 4.0, 1536, 2736),
+    ];
+    for (bw, bh, mp, ew, eh) in cases {
+        let (w, h) = compute_hires_canvas_size(bw, bh, mp, 16);
+        assert_eq!((w, h), (ew, eh), "base=({bw},{bh}) mp={mp}");
+        assert!(w.is_multiple_of(16) && h.is_multiple_of(16));
+        let base_ar = (bw as f64) / (bh as f64);
+        let got_ar = (w as f64) / (h as f64);
+        assert!(
+            ((got_ar - base_ar) / base_ar).abs() < 0.02,
+            "aspect ratio drift too high for ({bw},{bh}) @ {mp}MP: {base_ar} vs {got_ar}"
+        );
+    }
+    // Clamping guard: values above 4.0 clamp to 4.0, below 0.25 clamp to 0.25.
+    assert_eq!(compute_hires_canvas_size(1024, 1024, 99.0, 16), (2048, 2048));
+    assert_eq!(compute_hires_canvas_size(1024, 1024, 0.01, 16), (512, 512));
+}
+
+#[test]
+fn tiled_multidiffusion_grid_and_raised_cosine_constant_field_recovery() {
+    use strassen_components::hires::{compute_tile_ranges, raised_cosine_tile_weight_1d};
+
+    let (h, w) = (128usize, 128usize);
+    let y_ranges = compute_tile_ranges(h, HUNYUAN_HIRES_TILE_LATENT, HUNYUAN_HIRES_TILE_OVERLAP_LATENT);
+    let x_ranges = compute_tile_ranges(w, HUNYUAN_HIRES_TILE_LATENT, HUNYUAN_HIRES_TILE_OVERLAP_LATENT);
+
+    // 128×128 -> exact 2×2 tiles of 72×72 with 16-lat overlap!
+    assert_eq!(y_ranges, vec![(0, 72), (56, 128)]);
+    assert_eq!(x_ranges, vec![(0, 72), (56, 128)]);
+    assert_eq!(y_ranges[0].1 - y_ranges[1].0, 16);
+    assert_eq!(x_ranges[0].1 - x_ranges[1].0, 16);
+
+    let channels = 4usize;
+    let hw = h * w;
+    let mut full_src = vec![0.0_f32; channels * hw];
+    for c in 0..channels {
+        let val = 1.25_f32 * (c as f32 + 1.0);
+        full_src[c * hw..(c + 1) * hw].fill(val);
+    }
+
+    let mut v_acc = vec![0.0_f64; channels * hw];
+    let mut w_acc = vec![0.0_f64; hw];
+    for (yi, &(y0, y1)) in y_ranges.iter().enumerate() {
+        let th = y1 - y0;
+        let top_ov = if yi > 0 { y_ranges[yi - 1].1.saturating_sub(y0) } else { 0 };
+        let bot_ov = if yi + 1 < y_ranges.len() { y1.saturating_sub(y_ranges[yi + 1].0) } else { 0 };
+        let wy = raised_cosine_tile_weight_1d(th, top_ov, bot_ov);
+        for (xi, &(x0, x1)) in x_ranges.iter().enumerate() {
+            let tw = x1 - x0;
+            let left_ov = if xi > 0 { x_ranges[xi - 1].1.saturating_sub(x0) } else { 0 };
+            let right_ov = if xi + 1 < x_ranges.len() { x1.saturating_sub(x_ranges[xi + 1].0) } else { 0 };
+            let wx = raised_cosine_tile_weight_1d(tw, left_ov, right_ov);
+
+            let tile = extract_chw_tile(&full_src, channels, h, w, y0, y1, x0, x1);
+            assert_eq!(tile.len(), channels * th * tw);
+            accumulate_tiled_velocity_f64(
+                &mut v_acc,
+                &mut w_acc,
+                &tile,
+                channels,
+                h,
+                w,
+                y0,
+                x0,
+                th,
+                tw,
+                &wy,
+                &wx,
+            );
+        }
+    }
+
+    // Raised-cosine weights form an exact partition of unity everywhere (including 4-way corner).
+    for (p, &ws) in w_acc.iter().enumerate() {
+        assert!(
+            (ws - 1.0).abs() < 1e-6,
+            "w_acc partition-of-unity mismatch at pixel {p}: got {ws}"
+        );
+    }
+    // Constant field is recovered identically across every channel and spatial pixel.
+    for c in 0..channels {
+        let expected = 1.25_f64 * (c as f64 + 1.0);
+        for p in 0..hw {
+            let got = v_acc[c * hw + p] / w_acc[p];
+            assert!(
+                (got - expected).abs() < 1e-6,
+                "constant-field recovery mismatch at c={c}, p={p}: got={got}, exp={expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn autoencoder_kl_conv3d_tiled_encode_and_decode_fast_path_and_multi_tile() {
+    let cfg = HunyuanImage3Config::tiny(true);
+    let engine = Engine::cpu(SmArch::Sm89);
+    let wl = WeightLoader::synthetic_on(engine.clone(), QuantLane::Bf16, 23);
+    let encoder = HunyuanVaeEncoder::load(&wl, &cfg.vae).unwrap();
+    let decoder = HunyuanVaeDecoder::load(&wl, &cfg.vae).unwrap();
+
+    let ctx = StepCtx::with_engine(engine, 32 * 1024 * 1024).unwrap();
+    // 1. Fast path (2×2 latents <= 64): bit-exact match with untiled encode / decode.
+    let img_vals = vec![0.25f32; 3 * 32 * 32];
+    let img = ctx.from_host_f32_as_bf16(&img_vals, [1, 3, 32, 32]).unwrap();
+    let lat_untiled = encoder.encode(&ctx, &img, None).unwrap();
+    let lat_fast = encoder.encode_tiled(&ctx, &img, None).unwrap();
+    assert_eq!(
+        ctx.to_host_f32(&lat_untiled).unwrap(),
+        ctx.to_host_f32(&lat_fast).unwrap()
+    );
+    let dec_untiled = decoder.decode(&ctx, &lat_untiled).unwrap();
+    let dec_fast = decoder.decode_tiled(&ctx, &lat_untiled).unwrap();
+    assert_eq!(
+        ctx.to_host_f32(&dec_untiled).unwrap(),
+        ctx.to_host_f32(&dec_fast).unwrap()
+    );
+
+    // 2. Multi-tile path (64×64 px -> 4×4 latents with tile_lat=2, overlap_lat=1): finite output
+    //    with exact shape across raised-cosine seam overlaps.
+    let img_hi_vals: Vec<f32> = (0..(3 * 64 * 64))
+        .map(|i| ((i as f32) * 0.03).sin() * 0.5)
+        .collect();
+    let img_hi = ctx
+        .from_host_f32_as_bf16(&img_hi_vals, [1, 3, 64, 64])
+        .unwrap();
+    let lat_tiled = encoder.encode_tiled_with(&ctx, &img_hi, None, 2, 1).unwrap();
+    assert_eq!(lat_tiled.shape(), &[1, cfg.vae.latent_channels, 4, 4]);
+    assert!(ctx.to_host_f32(&lat_tiled).unwrap().iter().all(|v| v.is_finite()));
+
+    let dec_tiled = decoder.decode_tiled_with(&ctx, &lat_tiled, 2, 1).unwrap();
+    assert_eq!(dec_tiled.shape(), &[1, 3, 64, 64]);
+    assert!(ctx.to_host_f32(&dec_tiled).unwrap().iter().all(|v| v.is_finite()));
 }

@@ -21,6 +21,11 @@ use strassen::v1::engine::Engine;
 use strassen::v1::tensor::{DType, Tensor};
 use strassen::v1::weights::WeightLoader;
 use strassen::{Error, Result};
+use strassen_components::hires::{
+    compute_tile_ranges, hiflow_anchor_weight, hiflow_guide_velocity_host_f32,
+    inverse_rational_shift_schedule, raised_cosine_tile_weight_1d,
+};
+use strassen_media::{RoundingMode, resize_lanczos3_rgb8, rgb8_to_nchw_neg1_1};
 
 use crate::config::{
     HUNYUAN_DEFAULT_GUIDANCE, HUNYUAN_DISTIL_STEPS, HUNYUAN_FLOW_SHIFT, HUNYUAN_INSTRUCT_STEPS,
@@ -29,7 +34,7 @@ use crate::config::{
 };
 use crate::moe_transformer::{
     AttnSegment, HunyuanImage3Transformer, HunyuanKvCache, RopeImageSlice, RoutingStats,
-    build_2d_rope_table, build_attn_segments,
+    build_2d_rope_table, build_2d_rope_table_scaled, build_attn_segments,
 };
 use crate::siglip2::{
     Siglip2PreprocessedImage, Siglip2VisionTower, preprocess_siglip2_image,
@@ -37,6 +42,151 @@ use crate::siglip2::{
 };
 use crate::unet_proj::HunyuanImageHeads;
 use crate::vae::{HunyuanVaeDecoder, HunyuanVaeEncoder};
+
+/// Minimum supported output area in binary megapixels (`0.25 MP`).
+pub const HUNYUAN_MIN_MEGAPIXELS: f64 = 0.25;
+
+/// Maximum supported output area in binary megapixels (`4.0 MP`).
+pub const HUNYUAN_MAX_MEGAPIXELS: f64 = 4.0;
+
+/// Threshold above which 2-stage Pass-2 high-resolution refinement activates (`> 1.25 MP`).
+pub const HUNYUAN_HIRES_THRESHOLD_MP: f64 = 1.25;
+
+/// Threshold above which Pass-2 switches from Full-Frame anchored 2D NTK-by-parts RoPE (`<= 2.25 MP`)
+/// to `2×2` Tiled MultiDiffusion with prefix KV-cache reuse (`> 2.25 MP`).
+pub const HUNYUAN_TILED_THRESHOLD_MP: f64 = 2.25;
+
+/// Latent tile side length for 4 MP Tiled MultiDiffusion (`72` latents -> `2×2` tiles on `128×128`).
+pub const HUNYUAN_HIRES_TILE_LATENT: usize = 72;
+
+/// Latent tile overlap for 4 MP Tiled MultiDiffusion (`16` latents = `256 px`).
+pub const HUNYUAN_HIRES_TILE_OVERLAP_LATENT: usize = 16;
+
+/// Default Pass-2 refinement steps for Distil (`use_meanflow = true`).
+pub const HUNYUAN_HIRES_DISTIL_STEPS: usize = 4;
+
+/// Default Pass-2 refinement steps for Base Instruct (`use_meanflow = false`).
+pub const HUNYUAN_HIRES_INSTRUCT_STEPS: usize = 10;
+
+/// Pass-2 starting noise level `t_start` for Distil (`use_meanflow = true`).
+pub const HUNYUAN_HIRES_DISTIL_T_START: f64 = 0.45;
+
+/// Pass-2 starting noise level `t_start` for Base Instruct (`use_meanflow = false`).
+pub const HUNYUAN_HIRES_INSTRUCT_T_START: f64 = 0.40;
+
+/// HiFlow-Lite initial low-frequency anchor weight for 2 MP Full-Frame Pass 2.
+pub const HUNYUAN_HIRES_FULL_HIFLOW_LAMBDA0: f64 = 0.30;
+
+/// HiFlow-Lite initial low-frequency anchor weight for 4 MP Tiled MultiDiffusion Pass 2.
+pub const HUNYUAN_HIRES_TILED_HIFLOW_LAMBDA0: f64 = 0.40;
+
+/// HiFlow-Lite cosine decay endpoint `t_end` where anchor weight reaches `0.0`.
+pub const HUNYUAN_HIRES_HIFLOW_T_END: f64 = 0.12;
+
+/// Deterministic seed mixing offset for Pass-2 re-noising (independent of Pass-1 Gaussian draw).
+const PASS2_SEED_SALT: u64 = 0x517C_C1B7_2722_0A95;
+
+/// Compute Pass-2 high-resolution `(width, height)` preserving Pass-1 `(base_w, base_h)` aspect
+/// ratio at `target_mp * 1_048_576` binary megapixels (`0.25..=4.0`), aligned to `align` pixels
+/// (16 px for HunyuanImage 3.0's 16× DCAE VAE).
+pub fn compute_hires_canvas_size(
+    base_w: usize,
+    base_h: usize,
+    target_mp: f64,
+    align: usize,
+) -> (usize, usize) {
+    let mp = if target_mp.is_finite() {
+        target_mp.clamp(HUNYUAN_MIN_MEGAPIXELS, HUNYUAN_MAX_MEGAPIXELS)
+    } else {
+        1.0
+    };
+    let step = align.max(1);
+    let area = mp * 1_048_576.0;
+    let aspect = (base_w.max(1) as f64) / (base_h.max(1) as f64);
+    let raw_h = (area / aspect).sqrt();
+    let raw_w = raw_h * aspect;
+    let snap = |v: f64| -> usize { ((v / (step as f64)).round().max(1.0) as usize) * step };
+    (snap(raw_w), snap(raw_h))
+}
+
+/// Extract a `[channels, y1 - y0, x1 - x0]` CHW spatial tile from a `[channels, h, w]` host buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_chw_tile(
+    src: &[f32],
+    channels: usize,
+    h: usize,
+    w: usize,
+    y0: usize,
+    y1: usize,
+    x0: usize,
+    x1: usize,
+) -> Vec<f32> {
+    let th = y1 - y0;
+    let tw = x1 - x0;
+    let mut out = vec![0.0_f32; channels * th * tw];
+    for c in 0..channels {
+        let src_plane = c * h;
+        let dst_plane = c * th;
+        for ty in 0..th {
+            let src_row = (src_plane + (y0 + ty)) * w + x0;
+            let dst_row = (dst_plane + ty) * tw;
+            out[dst_row..dst_row + tw].copy_from_slice(&src[src_row..src_row + tw]);
+        }
+    }
+    out
+}
+
+/// Accumulate a raised-cosine-weighted `[channels, th, tw]` tile velocity prediction into full
+/// `[channels, h, w]` FP64 accumulator `v_acc` and `[h, w]` weight sum `w_acc`.
+#[allow(clippy::too_many_arguments)]
+pub fn accumulate_tiled_velocity_f64(
+    v_acc: &mut [f64],
+    w_acc: &mut [f64],
+    v_tile: &[f32],
+    channels: usize,
+    h: usize,
+    w: usize,
+    y0: usize,
+    x0: usize,
+    th: usize,
+    tw: usize,
+    wy: &[f32],
+    wx: &[f32],
+) {
+    let hw = h * w;
+    let thw = th * tw;
+    for ty in 0..th {
+        let gy = y0 + ty;
+        let wy_f = f64::from(wy[ty]);
+        for tx in 0..tw {
+            let gx = x0 + tx;
+            let wt = wy_f * f64::from(wx[tx]);
+            let dst_p = gy * w + gx;
+            let src_p = ty * tw + tx;
+            w_acc[dst_p] += wt;
+            for c in 0..channels {
+                v_acc[c * hw + dst_p] += f64::from(v_tile[c * thw + src_p]) * wt;
+            }
+        }
+    }
+}
+
+/// Convert decoded `[3, H, W]` FP32 tensor in `[-1, 1]` to packed RGB8 `[H, W, 3]`.
+fn decoded_chw_to_rgb8(dec_f32: &[f32], width: usize, height: usize) -> Vec<u8> {
+    let hw = height * width;
+    let mut rgb = vec![0u8; hw * 3];
+    for y in 0..height {
+        for x in 0..width {
+            let p = y * width + x;
+            let dst = p * 3;
+            for c in 0..3 {
+                let v = (dec_f32[c * hw + p] * 0.5 + 0.5).clamp(0.0, 1.0);
+                rgb[dst + c] = (v * 255.0).round() as u8;
+            }
+        }
+    }
+    rgb
+}
 
 /// Tencent's unified English system prompt (`system_prompt.py::unified_system_prompt_en`).
 pub const UNIFIED_SYSTEM_PROMPT_EN: &str = "\
@@ -264,6 +414,23 @@ impl FlowMatchDiscreteScheduler {
             sigmas.push(shifted as f32);
         }
         let timesteps_full: Vec<f32> = sigmas.iter().map(|&s| s * num_train).collect();
+        let timesteps = timesteps_full[..steps].to_vec();
+        Self {
+            num_train_timesteps: num_train,
+            shift,
+            sigmas,
+            timesteps,
+            timesteps_full,
+        }
+    }
+
+    /// Construct a scheduler from an explicit decreasing FP64 sigma schedule (e.g.
+    /// [`inverse_rational_shift_schedule`] for Pass-2 hires refinement).
+    pub fn from_sigmas(sigmas_f64: &[f64], shift: f64) -> Self {
+        let num_train = 1000.0f32;
+        let sigmas: Vec<f32> = sigmas_f64.iter().map(|&s| s as f32).collect();
+        let timesteps_full: Vec<f32> = sigmas.iter().map(|&s| s * num_train).collect();
+        let steps = sigmas.len().saturating_sub(1);
         let timesteps = timesteps_full[..steps].to_vec();
         Self {
             num_train_timesteps: num_train,
@@ -798,6 +965,12 @@ pub struct HunyuanGenerateOptions {
     pub prompt: String,
     pub pictures: Vec<HunyuanPictureInput>,
     pub target_size: Option<(usize, usize)>,
+    /// Optional target output area in binary megapixels (`0.25..=4.0`).
+    /// When `None` or `<= 1.25`, runs the native 1 MP single-pass path unchanged.
+    /// When `> 1.25`, runs Pass-1 1 MP generation followed by Pass-2 hires refinement
+    /// (Full-Frame with anchored 2D NTK-by-parts RoPE at `<= 2.25 MP`, or `2×2` Tiled
+    /// MultiDiffusion with prefix KV-cache reuse at `> 2.25 MP`).
+    pub target_megapixels: Option<f64>,
     pub steps: usize,
     pub guidance: f32,
     pub seed: u64,
@@ -1300,9 +1473,52 @@ impl HunyuanImage3Pipeline {
         steps: usize,
         guidance: f32,
         seed: u64,
+        on_step: impl FnMut(usize, usize, f64),
+    ) -> Result<(Vec<u8>, usize, usize, RoutingStats)> {
+        self.paint_with_hires(ctx, prompt, refs, cot, size, None, steps, guidance, seed, on_step)
+    }
+
+    /// Stage 3 (+ optional Stage 4 Pass-2 hires refinement when `target_megapixels > Some(1.25)`):
+    /// - Pass 1 always generates at the native 1 MP `ResolutionGroup` size (preserving `think` /
+    ///   `pick_size` auto-aspect).
+    /// - When `target_megapixels` is `None` or `<= 1.25`, returns Pass-1 directly with zero extra
+    ///   overhead.
+    /// - When `target_megapixels > Some(1.25)`:
+    ///   - Decodes Pass-1 latents at 1 MP, Lanczos-3 upscales RGB8 to `(hi_w, hi_h)` aligned to
+    ///     16 px, and encodes deterministically via `vae_encoder.encode_tiled(..., None)` -> `z_0_up`.
+    ///   - `<= 2.25 MP`: Pass-2 Full-Frame with anchored 2D NTK-by-parts RoPE + HiFlow-Lite.
+    ///   - `> 2.25 MP`: Pass-2 `2×2` Tiled MultiDiffusion (`tile_lat=72, overlap_lat=16`) with
+    ///     prefix KV-cache reuse + raised-cosine seam blending + HiFlow-Lite.
+    ///   - Final decode via `vae_decoder.decode_tiled_to_host_f32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_with_hires(
+        &self,
+        ctx: &StepCtx,
+        prompt: &str,
+        refs: &[EncodedReferenceImage],
+        cot: Option<&str>,
+        size: (usize, usize),
+        target_megapixels: Option<f64>,
+        steps: usize,
+        guidance: f32,
+        seed: u64,
         mut on_step: impl FnMut(usize, usize, f64),
     ) -> Result<(Vec<u8>, usize, usize, RoutingStats)> {
         let (tokenizer, sp) = self.require_tokenizer()?;
+        let clamped_mp = target_megapixels
+            .filter(|mp| mp.is_finite())
+            .map(|mp| mp.clamp(HUNYUAN_MIN_MEGAPIXELS, HUNYUAN_MAX_MEGAPIXELS));
+        let run_hires = clamped_mp.is_some_and(|mp| mp > HUNYUAN_HIRES_THRESHOLD_MP);
+        let pass2_steps = if run_hires {
+            if self.config.use_meanflow {
+                HUNYUAN_HIRES_DISTIL_STEPS
+            } else {
+                HUNYUAN_HIRES_INSTRUCT_STEPS
+            }
+        } else {
+            0
+        };
+
         let (target_w, target_h) = self.resolution_group.get_target_size(size.0, size.1);
         let (_, ratio_idx) = self
             .resolution_group
@@ -1396,9 +1612,11 @@ impl HunyuanImage3Pipeline {
         })?;
 
         let scheduler = FlowMatchDiscreteScheduler::new(steps, HUNYUAN_FLOW_SHIFT);
+        let pass1_steps = scheduler.steps();
+        let total_steps = pass1_steps + pass2_steps;
         let mut stats = RoutingStats::default();
 
-        for step_idx in 0..scheduler.steps() {
+        for step_idx in 0..pass1_steps {
             ctx.check_cancelled()?;
             let step_t0 = Instant::now();
             ctx.scope(|s| {
@@ -1524,7 +1742,7 @@ impl HunyuanImage3Pipeline {
                 Ok(())
             })?;
             let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
-            on_step(step_idx, scheduler.steps(), step_ms);
+            on_step(step_idx, total_steps, step_ms);
         }
 
         // Drop KV cache, base_hidden, and RoPE tables, reset scratch arena, and reclaim streamed
@@ -1537,26 +1755,789 @@ impl HunyuanImage3Pipeline {
         ctx.engine().release_ephemeral_buffers();
         ctx.engine().reclaim_driver_room();
 
-        // Stage 4: Stage-scoped 3D VAE decode (BF16 -> RGB u8 HWC).
+        // Stage 4: Stage-scoped 3D VAE decode of Pass-1 (1 MP -> RGB u8 HWC).
         let dec_f32 = ctx.scope(|s| {
             let lat_final_bf16 = to_dtype(s, &latents_f32, DType::Bf16)?;
             let decoded = self.vae_decoder.decode(s, &lat_final_bf16)?;
             s.to_host_f32(&decoded)
         })?;
-        let hw = target_h * target_w;
-        let mut rgb = vec![0u8; hw * 3];
-        for y in 0..target_h {
-            for x in 0..target_w {
-                let p = y * target_w + x;
-                let dst = p * 3;
-                for c in 0..3 {
-                    let v = (dec_f32[c * hw + p] * 0.5 + 0.5).clamp(0.0, 1.0);
-                    rgb[dst + c] = (v * 255.0).round() as u8;
+        drop(latents_f32);
+        let base_rgb = decoded_chw_to_rgb8(&dec_f32, target_w, target_h);
+
+        let Some(mp) = clamped_mp.filter(|&mp| mp > HUNYUAN_HIRES_THRESHOLD_MP) else {
+            return Ok((base_rgb, target_w, target_h, stats));
+        };
+
+        // Pass 2: Upscale Pass-1 RGB8 with Lanczos-3 -> tiled deterministic 3D VAE encode ->
+        // Full-Frame NTK-by-parts RoPE (<= 2.25 MP) or 2×2 Tiled MultiDiffusion (> 2.25 MP).
+        let align = down_w.max(down_h);
+        let (hi_w, hi_h) = compute_hires_canvas_size(target_w, target_h, mp, align);
+        if hi_w == target_w && hi_h == target_h {
+            return Ok((base_rgb, target_w, target_h, stats));
+        }
+
+        let hi_rgb = resize_lanczos3_rgb8(
+            &base_rgb,
+            target_w,
+            target_h,
+            hi_w,
+            hi_h,
+            RoundingMode::HalfAwayFromZero,
+        )
+        .map_err(|e| Error::Config(format!("Hunyuan hires Lanczos-3 upscale failed: {e}")))?;
+        let hi_chw = rgb8_to_nchw_neg1_1(&hi_rgb, hi_w as u32, hi_h as u32)
+            .map_err(|e| Error::Config(format!("Hunyuan hires RGB->NCHW failed: {e}")))?;
+
+        ctx.begin_step();
+        let z0_up_host = ctx.scope(|s| {
+            let hi_in = s.from_host_f32_as_bf16(&hi_chw, [1, 3, hi_h, hi_w])?;
+            let z0_bf16 = self.vae_encoder.encode_tiled(s, &hi_in, None)?;
+            s.to_host_f32(&z0_bf16)
+        })?;
+        ctx.begin_step();
+        ctx.engine().release_ephemeral_buffers();
+        ctx.engine().reclaim_driver_room();
+
+        let (final_rgb, out_w, out_h) = if mp <= HUNYUAN_TILED_THRESHOLD_MP {
+            self.refine_pass2_full_frame(
+                ctx,
+                prompt,
+                refs,
+                cot,
+                ratio_idx,
+                (gen_h, gen_w),
+                hi_w,
+                hi_h,
+                &z0_up_host,
+                guidance,
+                seed,
+                pass1_steps,
+                total_steps,
+                &mut stats,
+                &mut on_step,
+            )?
+        } else {
+            self.refine_pass2_tiled_multidiffusion(
+                ctx,
+                prompt,
+                refs,
+                cot,
+                ratio_idx,
+                hi_w,
+                hi_h,
+                &z0_up_host,
+                guidance,
+                seed,
+                pass1_steps,
+                total_steps,
+                &mut stats,
+                &mut on_step,
+            )?
+        };
+
+        Ok((final_rgb, out_w, out_h, stats))
+    }
+
+    /// Pass 2 @ 2 MP (`<= 2.25 MiP`): Full-Frame refinement with anchored 2D NTK-by-parts RoPE
+    /// (`base_gen_hw = Some((base_h, base_w))`), resolution-scaled rational shift schedule, and
+    /// HiFlow-Lite low-frequency velocity anchoring (`lambda0 = 0.30, t_end = 0.12`).
+    #[allow(clippy::too_many_arguments)]
+    fn refine_pass2_full_frame(
+        &self,
+        ctx: &StepCtx,
+        prompt: &str,
+        refs: &[EncodedReferenceImage],
+        cot: Option<&str>,
+        ratio_idx: usize,
+        base_gen_hw: (usize, usize),
+        hi_w: usize,
+        hi_h: usize,
+        z0_up_host: &[f32],
+        guidance: f32,
+        seed: u64,
+        pass1_steps: usize,
+        total_steps: usize,
+        stats: &mut RoutingStats,
+        on_step: &mut impl FnMut(usize, usize, f64),
+    ) -> Result<(Vec<u8>, usize, usize)> {
+        let (tokenizer, sp) = self.require_tokenizer()?;
+        let (down_h, down_w) = self.config.vae_downsample_factor;
+        let hi_lat_h = hi_h / down_h;
+        let hi_lat_w = hi_w / down_w;
+        let hi_gen_h = hi_lat_h / self.config.patch_size;
+        let hi_gen_w = hi_lat_w / self.config.patch_size;
+        let gen_len = hi_gen_h * hi_gen_w;
+        let lat_c = self.config.vae.latent_channels;
+        let d = self.config.hidden_size;
+        let cfg_distilled = self.config.cfg_distilled;
+        let cfg_factor = if cfg_distilled { 1usize } else { 2usize };
+
+        let (t_start, refine_steps) = if self.config.use_meanflow {
+            (HUNYUAN_HIRES_DISTIL_T_START, HUNYUAN_HIRES_DISTIL_STEPS)
+        } else {
+            (HUNYUAN_HIRES_INSTRUCT_T_START, HUNYUAN_HIRES_INSTRUCT_STEPS)
+        };
+        let shift_hi = HUNYUAN_FLOW_SHIFT * ((gen_len as f64) / 4096.0).max(1.0).sqrt();
+        let sigmas_hi = inverse_rational_shift_schedule(t_start, shift_hi, refine_steps);
+        let sched_hi = FlowMatchDiscreteScheduler::from_sigmas(&sigmas_hi, shift_hi);
+
+        let seq = build_multimodal_sequence(
+            tokenizer,
+            sp,
+            &self.config,
+            Some(UNIFIED_SYSTEM_PROMPT_EN.trim()),
+            prompt,
+            refs,
+            cot,
+            SequenceMode::Paint {
+                gen_h: hi_gen_h,
+                gen_w: hi_gen_w,
+                ratio_idx,
+            },
+            !cfg_distilled,
+        )?;
+        let full_len = seq.cond_tokens.len();
+        let gen_ts_idx = seq.gen_timestep_index.expect("paint has gen_timestep_index");
+        let gen_range = seq
+            .gen_image_slice
+            .as_ref()
+            .expect("paint has gen_image_slice")
+            .0
+            .clone();
+        let num_special = gen_range.start - gen_ts_idx;
+        let tail_len = num_special + gen_len;
+
+        let rope_full = build_2d_rope_table_scaled(
+            ctx,
+            full_len,
+            self.config.attention_head_dim,
+            self.config.rope_theta,
+            &seq.rope_slices,
+            Some(base_gen_hw),
+        )?;
+        let rope_tail = rope_full.slice(gen_ts_idx..gen_range.end)?;
+        let tail_segments = vec![
+            AttnSegment {
+                start: 0,
+                end: num_special,
+                bidirectional: false,
+            },
+            AttnSegment {
+                start: num_special,
+                end: tail_len,
+                bidirectional: true,
+            },
+        ];
+
+        let mut kv_cache = HunyuanKvCache::allocate(
+            ctx,
+            self.config.num_hidden_layers,
+            cfg_factor,
+            full_len,
+            self.config.num_key_value_heads,
+            self.config.attention_head_dim,
+            DType::Bf16,
+        )?;
+
+        // Forward-noise upscaled latent `z_{t_start} = (1 - t_start) * z_0_up + t_start * eps`.
+        let mut rng_hi = SeededRng::new(seed.wrapping_add(PASS2_SEED_SALT));
+        let eps_hi = rng_hi.randn_f32(lat_c * hi_lat_h * hi_lat_w);
+        let t0 = sched_hi.sigmas[0];
+        let one_minus_t0 = 1.0 - t0;
+        let z_init: Vec<f32> = z0_up_host
+            .iter()
+            .zip(eps_hi.iter())
+            .map(|(&z0, &e)| one_minus_t0 * z0 + t0 * e)
+            .collect();
+        let mut latents_f32 = ctx.from_host_f32(&z_init, [1, lat_c, hi_lat_h, hi_lat_w])?;
+
+        let base_hidden = ctx.scope(|s| {
+            let mut bh = if cfg_factor == 1 {
+                self.transformer.embed_tokens(s, &[&seq.cond_tokens])?
+            } else {
+                let uncond = seq.uncond_tokens.as_deref().unwrap();
+                self.transformer
+                    .embed_tokens(s, &[&seq.cond_tokens, uncond])?
+            };
+            self.inject_reference_tokens(s, &mut bh, &seq, refs)?;
+            persist_tensor(s, &bh)
+        })?;
+
+        for step_idx in 0..sched_hi.steps() {
+            ctx.check_cancelled()?;
+            let step_t0 = Instant::now();
+            ctx.scope(|s| {
+                let t_val = sched_hi.timestep(step_idx);
+                let ts_batch = vec![t_val; cfg_factor];
+                let ts_r_batch = self
+                    .config
+                    .use_meanflow
+                    .then(|| vec![sched_hi.timestep_r(step_idx); cfg_factor]);
+                let guidance_batch = cfg_distilled.then(|| vec![1000.0 * guidance; cfg_factor]);
+
+                let lat_bf16 = to_dtype(s, &latents_f32, DType::Bf16)?;
+                let lat_in = if cfg_factor == 1 {
+                    lat_bf16
+                } else {
+                    cat(s, &[&lat_bf16, &lat_bf16], 0)?
+                };
+
+                let (t_tok, g_tok, tr_tok, img_seq) =
+                    self.image_heads.module.with_pinned(s, |heads| {
+                        let t_patch = heads.time_embed.forward_scalars(s, &ts_batch)?;
+                        let (img_seq, _, _) = heads.patch_embed.forward(s, &lat_in, &t_patch)?;
+                        let t_tok = heads
+                            .timestep_emb
+                            .forward_scalars(s, &ts_batch)?
+                            .view([cfg_factor, 1, d])?;
+                        let g_tok = match (&heads.guidance_emb, &guidance_batch) {
+                            (Some(ge), Some(gv)) => {
+                                Some(ge.forward_scalars(s, gv)?.view([cfg_factor, 1, d])?)
+                            }
+                            _ => None,
+                        };
+                        let tr_tok = match (&heads.timestep_r_emb, &ts_r_batch) {
+                            (Some(tre), Some(trv)) => {
+                                Some(tre.forward_scalars(s, trv)?.view([cfg_factor, 1, d])?)
+                            }
+                            _ => None,
+                        };
+                        Ok((t_tok, g_tok, tr_tok, img_seq))
+                    })?;
+
+                let hidden_out = if step_idx == 0 {
+                    let h_step0 = contiguous(s, &base_hidden)?;
+                    let gen_indices: Vec<usize> = gen_range.clone().collect();
+                    for bi in 0..cfg_factor {
+                        let mut row = h_step0.narrow(0, bi, 1)?.view([full_len, d])?;
+                        let t_row = t_tok.narrow(0, bi, 1)?.view([1, d])?;
+                        scatter_rows_in_place(s, &mut row, &[gen_ts_idx], &t_row)?;
+                        if let (Some(gi), Some(gt)) = (seq.guidance_index, &g_tok) {
+                            let g_row = gt.narrow(0, bi, 1)?.view([1, d])?;
+                            scatter_rows_in_place(s, &mut row, &[gi], &g_row)?;
+                        }
+                        if let (Some(tri), Some(trt)) = (seq.gen_timestep_r_index, &tr_tok) {
+                            let tr_row = trt.narrow(0, bi, 1)?.view([1, d])?;
+                            scatter_rows_in_place(s, &mut row, &[tri], &tr_row)?;
+                        }
+                        let img_row = img_seq.narrow(0, bi, 1)?.view([gen_len, d])?;
+                        scatter_rows_in_place(s, &mut row, &gen_indices, &img_row)?;
+                    }
+                    self.transformer.forward_hidden(
+                        s,
+                        &h_step0,
+                        &rope_full,
+                        Some(&mut kv_cache),
+                        0,
+                        &seq.attn_segments,
+                        Some(&mut *stats),
+                    )?
+                } else {
+                    let mut cat_parts: Vec<&Tensor> = Vec::with_capacity(4);
+                    cat_parts.push(&t_tok);
+                    if let Some(ref gt) = g_tok {
+                        cat_parts.push(gt);
+                    }
+                    if let Some(ref trt) = tr_tok {
+                        cat_parts.push(trt);
+                    }
+                    cat_parts.push(&img_seq);
+                    let tail_in = cat(s, &cat_parts, 1)?;
+                    self.transformer.forward_hidden(
+                        s,
+                        &tail_in,
+                        &rope_tail,
+                        Some(&mut kv_cache),
+                        gen_ts_idx,
+                        &tail_segments,
+                        Some(&mut *stats),
+                    )?
+                };
+
+                let img_hidden = if step_idx == 0 {
+                    hidden_out.narrow(1, gen_range.start, gen_len)?.contiguous(s)?
+                } else {
+                    hidden_out.narrow(1, num_special, gen_len)?.contiguous(s)?
+                };
+                let pred_bf16 = self.image_heads.module.with_pinned(s, |heads| {
+                    let t2 = heads.time_embed_2.forward_scalars(s, &ts_batch)?;
+                    heads
+                        .final_layer
+                        .forward(s, &img_hidden, &t2, hi_gen_h, hi_gen_w)
+                })?;
+                let pred_f32 = to_dtype(s, &pred_bf16, DType::F32)?;
+
+                let t_cur = f64::from(sched_hi.sigmas[step_idx]);
+                let lambda = hiflow_anchor_weight(
+                    t_cur,
+                    t_start,
+                    HUNYUAN_HIRES_HIFLOW_T_END,
+                    HUNYUAN_HIRES_FULL_HIFLOW_LAMBDA0,
+                );
+
+                let v_pred = if cfg_distilled {
+                    if lambda > 0.0 {
+                        let v_hi_host = s.to_host_f32(&pred_f32)?;
+                        let z_t_host = s.to_host_f32(&latents_f32)?;
+                        let guided = hiflow_guide_velocity_host_f32(
+                            &v_hi_host,
+                            &z_t_host,
+                            z0_up_host,
+                            lat_c,
+                            hi_lat_h,
+                            hi_lat_w,
+                            t_cur,
+                            lambda,
+                            0.0,
+                        );
+                        s.from_host_f32(&guided, [1, lat_c, hi_lat_h, hi_lat_w])?
+                    } else {
+                        pred_f32
+                    }
+                } else {
+                    let chunks = pred_f32.chunk(2, 0)?;
+                    let pred_cond = chunks[0].contiguous(s)?;
+                    let pred_uncond = chunks[1].contiguous(s)?;
+                    let c_vals = s.to_host_f32(&pred_cond)?;
+                    let u_vals = s.to_host_f32(&pred_uncond)?;
+                    let mut blended: Vec<f32> = u_vals
+                        .iter()
+                        .zip(c_vals.iter())
+                        .map(|(&u, &c)| u + guidance * (c - u))
+                        .collect();
+                    if lambda > 0.0 {
+                        let z_t_host = s.to_host_f32(&latents_f32)?;
+                        blended = hiflow_guide_velocity_host_f32(
+                            &blended,
+                            &z_t_host,
+                            z0_up_host,
+                            lat_c,
+                            hi_lat_h,
+                            hi_lat_w,
+                            t_cur,
+                            lambda,
+                            0.0,
+                        );
+                    }
+                    s.from_host_f32(&blended, [1, lat_c, hi_lat_h, hi_lat_w])?
+                };
+
+                euler_step_in_place(s, &mut latents_f32, &v_pred, sched_hi.dt(step_idx))?;
+                Ok(())
+            })?;
+            let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+            on_step(pass1_steps + step_idx, total_steps, step_ms);
+        }
+
+        // Drop KV cache, base_hidden, and RoPE tables, reclaim VMM before tiled 3D VAE decode!
+        drop(kv_cache);
+        drop(base_hidden);
+        drop(rope_full);
+        drop(rope_tail);
+        ctx.begin_step();
+        ctx.engine().release_ephemeral_buffers();
+        ctx.engine().reclaim_driver_room();
+
+        let dec_f32 = ctx.scope(|s| {
+            let lat_final_bf16 = to_dtype(s, &latents_f32, DType::Bf16)?;
+            self.vae_decoder.decode_tiled_to_host_f32(s, &lat_final_bf16)
+        })?;
+        Ok((decoded_chw_to_rgb8(&dec_f32, hi_w, hi_h), hi_w, hi_h))
+    }
+
+    /// Pass 2 @ 4 MP (`> 2.25 MiP`): `2×2` Tiled MultiDiffusion (`tile_lat = 72, overlap_lat = 16`)
+    /// with prefix KV-cache reuse, per-step raised-cosine velocity blending, and HiFlow-Lite
+    /// (`lambda0 = 0.40, t_end = 0.12`).
+    #[allow(clippy::too_many_arguments)]
+    fn refine_pass2_tiled_multidiffusion(
+        &self,
+        ctx: &StepCtx,
+        prompt: &str,
+        refs: &[EncodedReferenceImage],
+        cot: Option<&str>,
+        ratio_idx: usize,
+        hi_w: usize,
+        hi_h: usize,
+        z0_up_host: &[f32],
+        guidance: f32,
+        seed: u64,
+        pass1_steps: usize,
+        total_steps: usize,
+        stats: &mut RoutingStats,
+        on_step: &mut impl FnMut(usize, usize, f64),
+    ) -> Result<(Vec<u8>, usize, usize)> {
+        let (tokenizer, sp) = self.require_tokenizer()?;
+        let (down_h, down_w) = self.config.vae_downsample_factor;
+        let hi_lat_h = hi_h / down_h;
+        let hi_lat_w = hi_w / down_w;
+        let lat_c = self.config.vae.latent_channels;
+        let d = self.config.hidden_size;
+        let cfg_distilled = self.config.cfg_distilled;
+        let cfg_factor = if cfg_distilled { 1usize } else { 2usize };
+
+        let (t_start, refine_steps) = if self.config.use_meanflow {
+            (HUNYUAN_HIRES_DISTIL_T_START, HUNYUAN_HIRES_DISTIL_STEPS)
+        } else {
+            (HUNYUAN_HIRES_INSTRUCT_T_START, HUNYUAN_HIRES_INSTRUCT_STEPS)
+        };
+        let sigmas_hi = inverse_rational_shift_schedule(t_start, HUNYUAN_FLOW_SHIFT, refine_steps);
+        let sched_hi = FlowMatchDiscreteScheduler::from_sigmas(&sigmas_hi, HUNYUAN_FLOW_SHIFT);
+
+        let y_ranges = compute_tile_ranges(
+            hi_lat_h,
+            HUNYUAN_HIRES_TILE_LATENT,
+            HUNYUAN_HIRES_TILE_OVERLAP_LATENT,
+        );
+        let x_ranges = compute_tile_ranges(
+            hi_lat_w,
+            HUNYUAN_HIRES_TILE_LATENT,
+            HUNYUAN_HIRES_TILE_OVERLAP_LATENT,
+        );
+        let max_tile_h = y_ranges.iter().map(|&(a, b)| b - a).max().unwrap_or(hi_lat_h);
+        let max_tile_w = x_ranges.iter().map(|&(a, b)| b - a).max().unwrap_or(hi_lat_w);
+        let max_tile_tokens = max_tile_h * max_tile_w;
+
+        // Build template sequence to locate prefix `[0..gen_ts_idx]` and special token count.
+        let seq_tpl = build_multimodal_sequence(
+            tokenizer,
+            sp,
+            &self.config,
+            Some(UNIFIED_SYSTEM_PROMPT_EN.trim()),
+            prompt,
+            refs,
+            cot,
+            SequenceMode::Paint {
+                gen_h: max_tile_h,
+                gen_w: max_tile_w,
+                ratio_idx,
+            },
+            !cfg_distilled,
+        )?;
+        let gen_ts_idx = seq_tpl
+            .gen_timestep_index
+            .expect("paint has gen_timestep_index");
+        let gen_start = seq_tpl
+            .gen_image_slice
+            .as_ref()
+            .expect("paint has gen_image_slice")
+            .0
+            .start;
+        let num_special = gen_start - gen_ts_idx;
+
+        let prefix_rope_slices: Vec<RopeImageSlice> = seq_tpl
+            .rope_slices
+            .iter()
+            .filter(|sl| sl.range.end <= gen_ts_idx)
+            .cloned()
+            .collect();
+        let prefix_full_attn: Vec<Range<usize>> =
+            prefix_rope_slices.iter().map(|sl| sl.range.clone()).collect();
+        let prefix_segments = build_attn_segments(gen_ts_idx, &prefix_full_attn);
+        let rope_prefix = build_2d_rope_table(
+            ctx,
+            gen_ts_idx,
+            self.config.attention_head_dim,
+            self.config.rope_theta,
+            &prefix_rope_slices,
+        )?;
+
+        // Pre-build per-tile-shape tail RoPE tables once (for 2×2 on 128×128, only 1 entry: 72×72!).
+        let mut tile_rope_tables = HashMap::new();
+        for &(y0, y1) in &y_ranges {
+            let th = y1 - y0;
+            for &(x0, x1) in &x_ranges {
+                let tw = x1 - x0;
+                if tile_rope_tables.contains_key(&(th, tw)) {
+                    continue;
                 }
+                let tile_tokens = th * tw;
+                let tail_end = gen_ts_idx + num_special + tile_tokens;
+                let mut tile_slices = prefix_rope_slices.clone();
+                tile_slices.push(RopeImageSlice {
+                    range: (gen_ts_idx + num_special)..tail_end,
+                    grid_hw: (th, tw),
+                });
+                let rope_full_tile = build_2d_rope_table(
+                    ctx,
+                    tail_end,
+                    self.config.attention_head_dim,
+                    self.config.rope_theta,
+                    &tile_slices,
+                )?;
+                let rope_tail = rope_full_tile.slice(gen_ts_idx..tail_end)?;
+                tile_rope_tables.insert((th, tw), rope_tail);
             }
         }
 
-        Ok((rgb, target_w, target_h, stats))
+        // Allocate ONE KV cache and prefill `[0..gen_ts_idx]` ONCE before the refine loop!
+        let max_cache_len = gen_ts_idx + num_special + max_tile_tokens;
+        let mut kv_cache = HunyuanKvCache::allocate(
+            ctx,
+            self.config.num_hidden_layers,
+            cfg_factor,
+            max_cache_len,
+            self.config.num_key_value_heads,
+            self.config.attention_head_dim,
+            DType::Bf16,
+        )?;
+        ctx.scope(|s| {
+            let mut prefix_hidden = if cfg_factor == 1 {
+                self.transformer
+                    .embed_tokens(s, &[&seq_tpl.cond_tokens[..gen_ts_idx]])?
+            } else {
+                let uncond = seq_tpl.uncond_tokens.as_deref().unwrap();
+                self.transformer.embed_tokens(
+                    s,
+                    &[&seq_tpl.cond_tokens[..gen_ts_idx], &uncond[..gen_ts_idx]],
+                )?
+            };
+            self.inject_reference_tokens(s, &mut prefix_hidden, &seq_tpl, refs)?;
+            let _ = self.transformer.forward_hidden(
+                s,
+                &prefix_hidden,
+                &rope_prefix,
+                Some(&mut kv_cache),
+                0,
+                &prefix_segments,
+                Some(&mut *stats),
+            )?;
+            Ok(())
+        })?;
+
+        // Forward-noise full 4 MP latent `z_{t_start} = (1 - t_start) * z_0_up + t_start * eps`.
+        let mut rng_hi = SeededRng::new(seed.wrapping_add(PASS2_SEED_SALT));
+        let eps_hi = rng_hi.randn_f32(lat_c * hi_lat_h * hi_lat_w);
+        let t0 = sched_hi.sigmas[0];
+        let one_minus_t0 = 1.0 - t0;
+        let mut latents_host: Vec<f32> = z0_up_host
+            .iter()
+            .zip(eps_hi.iter())
+            .map(|(&z0, &e)| one_minus_t0 * z0 + t0 * e)
+            .collect();
+
+        let hw = hi_lat_h * hi_lat_w;
+        for step_idx in 0..sched_hi.steps() {
+            ctx.check_cancelled()?;
+            let step_t0 = Instant::now();
+            let t_val = sched_hi.timestep(step_idx);
+            let ts_batch = vec![t_val; cfg_factor];
+            let ts_r_batch = self
+                .config
+                .use_meanflow
+                .then(|| vec![sched_hi.timestep_r(step_idx); cfg_factor]);
+            let guidance_batch = cfg_distilled.then(|| vec![1000.0 * guidance; cfg_factor]);
+            let t_cur = f64::from(sched_hi.sigmas[step_idx]);
+            let lambda = hiflow_anchor_weight(
+                t_cur,
+                t_start,
+                HUNYUAN_HIRES_HIFLOW_T_END,
+                HUNYUAN_HIRES_TILED_HIFLOW_LAMBDA0,
+            );
+
+            let mut v_acc = vec![0.0_f64; lat_c * hw];
+            let mut w_acc = vec![0.0_f64; hw];
+
+            for (yi, &(y0, y1)) in y_ranges.iter().enumerate() {
+                let th = y1 - y0;
+                let top_ov = if yi > 0 {
+                    y_ranges[yi - 1].1.saturating_sub(y0)
+                } else {
+                    0
+                };
+                let bot_ov = if yi + 1 < y_ranges.len() {
+                    y1.saturating_sub(y_ranges[yi + 1].0)
+                } else {
+                    0
+                };
+                let wy = raised_cosine_tile_weight_1d(th, top_ov, bot_ov);
+
+                for (xi, &(x0, x1)) in x_ranges.iter().enumerate() {
+                    ctx.check_cancelled()?;
+                    let tw = x1 - x0;
+                    let left_ov = if xi > 0 {
+                        x_ranges[xi - 1].1.saturating_sub(x0)
+                    } else {
+                        0
+                    };
+                    let right_ov = if xi + 1 < x_ranges.len() {
+                        x1.saturating_sub(x_ranges[xi + 1].0)
+                    } else {
+                        0
+                    };
+                    let wx = raised_cosine_tile_weight_1d(tw, left_ov, right_ov);
+
+                    let tile_tokens = th * tw;
+                    let tail_len = num_special + tile_tokens;
+                    let tail_segments = [
+                        AttnSegment {
+                            start: 0,
+                            end: num_special,
+                            bidirectional: false,
+                        },
+                        AttnSegment {
+                            start: num_special,
+                            end: tail_len,
+                            bidirectional: true,
+                        },
+                    ];
+                    let rope_tail = &tile_rope_tables[&(th, tw)];
+
+                    let tile_zt = extract_chw_tile(
+                        &latents_host,
+                        lat_c,
+                        hi_lat_h,
+                        hi_lat_w,
+                        y0,
+                        y1,
+                        x0,
+                        x1,
+                    );
+                    let mut v_tile = ctx.scope(|s| {
+                        let lat_bf16 = s.from_host_f32_as_bf16(&tile_zt, [1, lat_c, th, tw])?;
+                        let lat_in = if cfg_factor == 1 {
+                            lat_bf16
+                        } else {
+                            cat(s, &[&lat_bf16, &lat_bf16], 0)?
+                        };
+
+                        let (t_tok, g_tok, tr_tok, img_seq) =
+                            self.image_heads.module.with_pinned(s, |heads| {
+                                let t_patch = heads.time_embed.forward_scalars(s, &ts_batch)?;
+                                let (img_seq, _, _) =
+                                    heads.patch_embed.forward(s, &lat_in, &t_patch)?;
+                                let t_tok = heads
+                                    .timestep_emb
+                                    .forward_scalars(s, &ts_batch)?
+                                    .view([cfg_factor, 1, d])?;
+                                let g_tok = match (&heads.guidance_emb, &guidance_batch) {
+                                    (Some(ge), Some(gv)) => {
+                                        Some(ge.forward_scalars(s, gv)?.view([cfg_factor, 1, d])?)
+                                    }
+                                    _ => None,
+                                };
+                                let tr_tok = match (&heads.timestep_r_emb, &ts_r_batch) {
+                                    (Some(tre), Some(trv)) => Some(
+                                        tre.forward_scalars(s, trv)?.view([cfg_factor, 1, d])?,
+                                    ),
+                                    _ => None,
+                                };
+                                Ok((t_tok, g_tok, tr_tok, img_seq))
+                            })?;
+
+                        let mut cat_parts: Vec<&Tensor> = Vec::with_capacity(4);
+                        cat_parts.push(&t_tok);
+                        if let Some(ref gt) = g_tok {
+                            cat_parts.push(gt);
+                        }
+                        if let Some(ref trt) = tr_tok {
+                            cat_parts.push(trt);
+                        }
+                        cat_parts.push(&img_seq);
+                        let tail_in = cat(s, &cat_parts, 1)?;
+
+                        // Reuse prefilled prefix `[0..gen_ts_idx]`, writing ONLY `[gen_ts_idx..]`!
+                        let hidden_out = self.transformer.forward_hidden(
+                            s,
+                            &tail_in,
+                            rope_tail,
+                            Some(&mut kv_cache),
+                            gen_ts_idx,
+                            &tail_segments,
+                            Some(&mut *stats),
+                        )?;
+                        let img_hidden = hidden_out
+                            .narrow(1, num_special, tile_tokens)?
+                            .contiguous(s)?;
+                        let pred_bf16 = self.image_heads.module.with_pinned(s, |heads| {
+                            let t2 = heads.time_embed_2.forward_scalars(s, &ts_batch)?;
+                            heads.final_layer.forward(s, &img_hidden, &t2, th, tw)
+                        })?;
+                        let pred_f32 = to_dtype(s, &pred_bf16, DType::F32)?;
+
+                        if cfg_distilled {
+                            s.to_host_f32(&pred_f32)
+                        } else {
+                            let chunks = pred_f32.chunk(2, 0)?;
+                            let pred_cond = chunks[0].contiguous(s)?;
+                            let pred_uncond = chunks[1].contiguous(s)?;
+                            let c_vals = s.to_host_f32(&pred_cond)?;
+                            let u_vals = s.to_host_f32(&pred_uncond)?;
+                            Ok(u_vals
+                                .iter()
+                                .zip(c_vals.iter())
+                                .map(|(&u, &c)| u + guidance * (c - u))
+                                .collect())
+                        }
+                    })?;
+
+                    if lambda > 0.0 {
+                        let tile_z0 = extract_chw_tile(
+                            z0_up_host,
+                            lat_c,
+                            hi_lat_h,
+                            hi_lat_w,
+                            y0,
+                            y1,
+                            x0,
+                            x1,
+                        );
+                        v_tile = hiflow_guide_velocity_host_f32(
+                            &v_tile,
+                            &tile_zt,
+                            &tile_z0,
+                            lat_c,
+                            th,
+                            tw,
+                            t_cur,
+                            lambda,
+                            0.0,
+                        );
+                    }
+
+                    accumulate_tiled_velocity_f64(
+                        &mut v_acc,
+                        &mut w_acc,
+                        &v_tile,
+                        lat_c,
+                        hi_lat_h,
+                        hi_lat_w,
+                        y0,
+                        x0,
+                        th,
+                        tw,
+                        &wy,
+                        &wx,
+                    );
+                }
+            }
+
+            // FP32 Euler update on the full blended velocity field `v_acc / w_acc`.
+            let dt = sched_hi.dt(step_idx);
+            for c in 0..lat_c {
+                let plane = c * hw;
+                for p in 0..hw {
+                    let v_blended = (v_acc[plane + p] / w_acc[p]) as f32;
+                    latents_host[plane + p] += dt * v_blended;
+                }
+            }
+            let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+            on_step(pass1_steps + step_idx, total_steps, step_ms);
+        }
+
+        // Drop KV cache and RoPE tables, reclaim VMM before tiled 3D VAE decode!
+        drop(kv_cache);
+        drop(tile_rope_tables);
+        drop(rope_prefix);
+        ctx.begin_step();
+        ctx.engine().release_ephemeral_buffers();
+        ctx.engine().reclaim_driver_room();
+
+        let dec_f32 = ctx.scope(|s| {
+            let lat_final_bf16 =
+                s.from_host_f32_as_bf16(&latents_host, [1, lat_c, hi_lat_h, hi_lat_w])?;
+            self.vae_decoder.decode_tiled_to_host_f32(s, &lat_final_bf16)
+        })?;
+        Ok((decoded_chw_to_rgb8(&dec_f32, hi_w, hi_h), hi_w, hi_h))
     }
 
     /// Execute the full 3-stage `Hunyuan-Image-3` pipeline (`think` -> `pick_size` -> `paint`).
@@ -1603,12 +2584,13 @@ impl HunyuanImage3Pipeline {
             }
         };
 
-        let (rgb, width, height, denoise_routing) = self.paint(
+        let (rgb, width, height, denoise_routing) = self.paint_with_hires(
             ctx,
             &rendered_prompt,
             &refs,
             cot.as_deref(),
             final_size,
+            opts.target_megapixels,
             opts.steps,
             opts.guidance,
             opts.seed,
@@ -1688,10 +2670,21 @@ impl Pipeline for HunyuanImage3Pipeline {
                 }
             }
         }
+        let target_megapixels = if req.width > 0 && req.height > 0 {
+            let mp = (f64::from(req.width) * f64::from(req.height)) / 1_048_576.0;
+            if mp > HUNYUAN_HIRES_THRESHOLD_MP {
+                Some(mp.clamp(HUNYUAN_MIN_MEGAPIXELS, HUNYUAN_MAX_MEGAPIXELS))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let opts = HunyuanGenerateOptions {
             prompt: req.prompt.clone().unwrap_or_default(),
             pictures,
             target_size,
+            target_megapixels,
             steps,
             guidance,
             seed: req.seed,
@@ -1704,7 +2697,13 @@ impl Pipeline for HunyuanImage3Pipeline {
             &opts,
             |_| {},
             |step_idx, total, _step_ms| {
-                cb.on_progress(step_idx + 1, total, f64::from(scheduler.sigmas[step_idx]));
+                let sigma = scheduler
+                    .sigmas
+                    .get(step_idx)
+                    .copied()
+                    .map(f64::from)
+                    .unwrap_or(0.0);
+                cb.on_progress(step_idx + 1, total, sigma);
             },
         )?;
         let img_tensor = Tensor::from_host_bytes(out.rgb, [out.height, out.width, 3], DType::U8)?;
