@@ -63,6 +63,7 @@ const ANNOTATIONS: &[(&str, Annotation)] = &[
     ("run", meta(Mutability::MutatesProject, Cost::MayIncurCloudSpend, true, false)),
     ("run ls", meta(Mutability::ReadOnly, Cost::None, true, false)),
     ("run show", meta(Mutability::ReadOnly, Cost::None, false, false)),
+    ("run wait", meta(Mutability::ReadOnly, Cost::None, false, false)),
     ("run watch", meta(Mutability::ReadOnly, Cost::None, false, false)),
     ("run cancel", meta(Mutability::MutatesProject, Cost::None, false, false)),
     ("run retry", meta(Mutability::MutatesProject, Cost::MayIncurCloudSpend, false, false)),

@@ -1124,7 +1124,7 @@ fn write(tx: &Transaction, before: &Stored, after: &Stored, extra: &Extra, diges
     }
     if let Some((key, digest)) = &extra.key {
         let now = super::now_ms();
-        tx.execute("DELETE FROM request_keys WHERE at_ms < ?1", [now - KEY_KEPT_MS])?;
+        tx.execute("DELETE FROM request_keys WHERE at_ms < ?1 AND key NOT GLOB 'render:*'", [now - KEY_KEPT_MS])?;
         tx.execute("INSERT OR REPLACE INTO request_keys (key, digest, at_ms) VALUES (?1, ?2, ?3)", params![key, digest, now])?;
     }
     Ok(())
@@ -1133,7 +1133,17 @@ fn write(tx: &Transaction, before: &Stored, after: &Stored, extra: &Extra, diges
 /// The answer its act said, on its key's row, made at `seq` and `heads`: where the commit leaves the project.
 fn answered(tx: &Transaction, extra: &Extra, seq: u64, heads: &[String]) -> rusqlite::Result<()> {
     let Some((key, said)) = &extra.answer else { return Ok(()) };
-    tx.execute("UPDATE request_keys SET status = ?2, content_type = 'application/json', body = ?3 WHERE key = ?1", params![key, said.status as i64, (said.body)(seq, heads)]).map(drop)
+    let bytes = (said.body)(seq, heads);
+    // Only explicit render actions retain terminal job facts across walks.
+    // Register membership atomically with the admission response.
+    if key.starts_with("render:") {
+        let action: api::calcifer::project::Asked = serde_json::from_slice(&bytes)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        for job in action.board.jobs {
+            tx.execute("INSERT OR IGNORE INTO meta (key,value) VALUES (?1,'')", [format!("render-job:{}", job.id)])?;
+        }
+    }
+    tx.execute("UPDATE request_keys SET status = ?2, content_type = 'application/json', body = ?3 WHERE key = ?1", params![key, said.status as i64, bytes]).map(drop)
 }
 
 /// Project the selected box for each normalized name, with each side's own ordinal.
@@ -1258,7 +1268,7 @@ pub(crate) fn asked(conn: &Connection, digest: &str) -> Option<String> {
 }
 
 /// What the request under `key` asked and answered, if it was kept.
-pub(crate) fn keyed(conn: &Connection, key: &str) -> Option<Keyed> {
+pub(crate) fn keyed(conn: &Connection, key: &str) -> rusqlite::Result<Option<Keyed>> {
     conn.query_row("SELECT digest, status, content_type, body FROM request_keys WHERE key = ?1", [key], |r| {
         let answer = match r.get::<_, Option<i64>>(1)? {
             Some(status) => Some((status as u16, r.get::<_, Option<String>>(2)?.unwrap_or_default(), r.get::<_, Option<Vec<u8>>>(3)?.unwrap_or_default())),
@@ -1267,8 +1277,6 @@ pub(crate) fn keyed(conn: &Connection, key: &str) -> Option<Keyed> {
         Ok(Keyed { digest: r.get(0)?, answer })
     })
     .optional()
-    .ok()
-    .flatten()
 }
 
 /// The answer a key's request gave, kept on its row: written after the transaction that did it, so the effect never waits on its words.

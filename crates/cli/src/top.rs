@@ -375,6 +375,7 @@ async fn run_machine_stream(
                         let endpoint = path(&["v1", "events", &id]);
                         let shown = Shown {
                             projects: vec![],
+                            observe_only: true,
                             machines: true,
                             gpus: true,
                         };

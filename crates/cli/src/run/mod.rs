@@ -39,7 +39,7 @@ model.<slot>= inputs and the request file.
 A run is kept in its project: run these inside one (`cozy new <folder>` makes one).";
 
 #[derive(clap::Args, Debug)]
-#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true, arg_required_else_help = true, subcommand_value_name = "ls|show|watch|cancel|retry", after_help = EXAMPLES)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true, arg_required_else_help = true, subcommand_value_name = "ls|show|watch|wait|cancel|retry", after_help = EXAMPLES)]
 pub(crate) struct Args {
     #[command(subcommand)]
     verb: Option<Verb>,
@@ -175,6 +175,14 @@ enum Verb {
         #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
         previews: Option<PathBuf>,
     },
+    /// Follow a run or render:ID receipt. A timeout leaves the job running and exits 3.
+    Wait {
+        /// Run name, number, or the render:ID handle from a project receipt.
+        handle: String,
+        /// Wait at most this long, for example 30s or 2m.
+        #[arg(long, value_parser = crate::render::action::timeout)]
+        timeout: Option<std::time::Duration>,
+    },
     /// Cancel a queued or running run.
     Cancel {
         /// The run's name (`SE-5`, from any folder), its number in this project, or its id.
@@ -197,6 +205,10 @@ fn run_state(text: &str) -> Result<String, String> {
     }
 }
 
+pub(crate) async fn wait_for_run(ctx: &Context, run: &str) -> Result<ExitCode, Error> {
+    watch::exec(ctx, run, false, None, None).await
+}
+
 pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     match args.verb {
         Some(Verb::Ls {
@@ -216,6 +228,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         }
         Some(Verb::Show { run, output }) => watch::exec(ctx, &run, true, output.as_deref(), None).await,
         Some(Verb::Watch { run, once, output, previews }) => watch::exec(ctx, &run, once, output.as_deref(), previews.as_deref()).await,
+        Some(Verb::Wait { handle, timeout }) => crate::render::action::wait(ctx, &handle, timeout).await,
         Some(Verb::Cancel { run }) => {
             let calcifer = ctx.calcifer().await?;
             let address = crate::calcifer_client::RunAddress::current(ctx, &run).await?;

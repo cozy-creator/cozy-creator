@@ -139,6 +139,15 @@ pub struct Card {
     pub w: Option<f64>,
 }
 
+/// Stable public identifier for an explicit render action. It is also the
+/// project's existing write key, so acknowledging a request and committing
+/// its intended work are one transaction.
+pub fn render_action_key(name: &str) -> Option<String> {
+    let valid = !name.is_empty() && name.len() <= 96 && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    valid.then(|| format!("render:{name}"))
+}
+
 /// `POST /v1/projects/{id}/runs`: what the ask found. `GET /v1/events` tells its board's changes from here.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]

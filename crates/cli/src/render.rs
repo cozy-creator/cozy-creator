@@ -1,6 +1,8 @@
 //! `cozy render`: the page's Render, on its route (`POST /v1/projects/{id}/runs`), followed on `GET /v1/events` until what it asked
 //! lands (cl-956). It renders the named nodes and nothing else (cl-1192): each reads what it reads has now. A node already rendering is
 //! joined, so running it again never pays twice, and killing it never cancels the render.
+pub(crate) mod action;
+
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -38,6 +40,8 @@ fn stood(job: &Job) -> Option<&str> {
 }
 
 const EXAMPLES: &str = "Examples
+  cozy render shot_1 --detach --action-id cut1
+  cozy run wait render:cut1 --timeout 30s
   cozy render film                    a new take of film, from what it reads now
   cozy render shot_1 shot_2 film      each in turn: film reads the takes shot_1 and shot_2 make here
   cozy render shot_2 -n 3             three takes of shot_2
@@ -53,6 +57,12 @@ cancel <run> does), and running it again joins it.";
 #[derive(clap::Args, Debug)]
 #[command(after_help = EXAMPLES)]
 pub(crate) struct Args {
+    /// Return a durable project receipt immediately after admission.
+    #[arg(short = 'd', long)]
+    detach: bool,
+    /// Reuse this project-scoped key to recover the same request, even after it finishes.
+    #[arg(long, value_name = "ID")]
+    action_id: Option<String>,
     /// The nodes to render.
     #[arg(required = true, value_name = "NAME")]
     names: Vec<String>,
@@ -89,6 +99,11 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         // Where Calcifer places it, this computer's alone too: a render there that may be slow says so as it goes (cl-1066).
         None => vec![],
     };
+    if args.detach || args.action_id.is_some() {
+        let runs = Runs { names: args.names.clone(), n, on, hub: ctx.hub().to_string(), approve: false,
+            pickup, takes: vec![], agreed: None };
+        return action::submit(ctx, &project, &args, runs).await;
+    }
     // The page's stream, showing this project, from before the board is read: no change falls between.
     let watch = project.watch().await?;
     let head: State = project.calcifer.get(&format!("{}?assets=false", project.at(&[]))).await?;
@@ -221,7 +236,7 @@ impl Project {
         let Some(StreamEvent::Hello { stream, .. }) = watch.change().await else {
             return Err(Error::new(Kind::Unavailable, "events_unanswered", "Calcifer's event stream ended before it began").next("cozy doctor"));
         };
-        let shown: ProjectShowReply = self.calcifer.put(&path(&["v1", "events", &stream]), &Shown { projects: vec![self.id.clone()], ..Shown::default() }).await?;
+        let shown: ProjectShowReply = self.calcifer.put(&path(&["v1", "events", &stream]), &Shown { projects: vec![self.id.clone()], observe_only: true, ..Shown::default() }).await?;
         match shown.refused.into_values().next() {
             Some(refused) => Err(refused.error),
             None => Ok(watch),
@@ -289,6 +304,9 @@ struct Follow<'a> {
     /// When the walk its board is of began: another's says its lines from the first.
     began: i64,
     ended: Option<api::calcifer::project::Ended>,
+    /// Some for receipt-bound observers. Membership is frozen at acceptance.
+    action: Option<String>,
+    outcomes: Vec<Value>,
     takes: Vec<Value>,
     failed: Vec<Job>,
     /// The widest `name take N`, so lines line up.
@@ -311,6 +329,8 @@ impl<'a> Follow<'a> {
             lines: board.said.len(),
             began: board.began_at_ms,
             ended: board.ended.clone(),
+            action: None,
+            outcomes: vec![],
             takes: vec![],
             failed: vec![],
             width: 0,
@@ -365,7 +385,7 @@ impl<'a> Follow<'a> {
 
     /// The jobs of the named nodes, and of what those wait for, all the way up: each is followed from when it's first seen.
     fn adopt(&mut self) {
-        loop {
+        while self.action.is_none() {
             let mine: HashSet<&str> = self.mine.iter().map(String::as_str).collect();
             let wanted: HashSet<String> = (self.jobs.iter().filter(|job| mine.contains(job.id.as_str())))
                 .flat_map(|job| job.needs.iter().map(|name| key(name)))
@@ -389,7 +409,7 @@ impl<'a> Follow<'a> {
     /// What the render said of the named nodes: warnings, and why one renders nothing or was joined.
     fn begin(&self, said: &[Said]) {
         if self.ctx.json {
-            output::ndjson(&json!({"type": "asked", "jobs": self.mine_jobs().map(|job| json!({"name": job.asset, "state": job.state})).collect::<Vec<_>>(), "said": said}));
+            output::ndjson(&json!({"type": "asked", "jobs": self.mine_jobs().map(|job| json!({"job_id": job.id, "name": job.asset, "state": job.state, "run":job.run})).collect::<Vec<_>>(), "said": said}));
             return;
         }
         for said in said.iter().filter(|said| said.level == NoteLevel::Warning) {
@@ -419,7 +439,7 @@ impl<'a> Follow<'a> {
             false => format!("nothing to render: {}", why.join("; ")),
         };
         if self.ctx.json {
-            output::ndjson(&json!({"type": "rendered", "takes": [], "nothing": line}));
+            output::ndjson(&json!({"type": "rendered", "takes": [], "outcomes": [], "handle": self.action, "nothing": line, "said":said}));
         }
         output::nothing(self.ctx, &line);
         ExitCode::SUCCESS
@@ -440,8 +460,21 @@ impl<'a> Follow<'a> {
 
     /// Look up only missing jobs. A take keeps its id from the request through the committed version.
     async fn recover(&mut self, project: &Project) -> Result<(), Error> {
+        // Completion can race a new walk. A failed or reused job need not
+        // produce a new version, so check the action's terminal record too.
+        let outcomes = match self.action.as_deref().and_then(|key| key.strip_prefix("render:")) {
+            Some(id) => {
+                let answer: Asked = project.calcifer.get(&project.at(&["render-actions", id])).await?;
+                answer.board.jobs
+            }
+            None => vec![],
+        };
         let mut assets = HashMap::new();
         for mut job in std::mem::take(&mut self.missing) {
+            if let Some(saved) = outcomes.iter().find(|saved| saved.id == job.id && ended(saved.state)) {
+                self.jobs.push(saved.clone());
+                continue;
+            }
             if !assets.contains_key(&job.asset) {
                 let held = project.versions(&job.asset).await.map_err(|err| unknown(&job).cause(err.code.clone()))?;
                 assets.insert(job.asset.clone(), held.asset);
@@ -465,7 +498,8 @@ impl<'a> Follow<'a> {
         let ended: Vec<Job> = self.mine_jobs().filter(|job| ended(job.state) && !self.said.contains(&job.id)).cloned().collect();
         for job in ended {
             let file = job.path.as_deref().map(|at| project.dir.join(at));
-            if job.state == JobState::Done && file.as_ref().is_some_and(|file| !file.exists()) && !walked {
+            if job.state == JobState::Done && file.as_ref().is_some_and(|file| !file.is_file()) && self.action.is_none() {
+                if walked { return Err(unknown(&job)); }
                 continue;
             }
             self.said.insert(job.id.clone());
@@ -480,22 +514,32 @@ impl<'a> Follow<'a> {
     async fn landed(&mut self, project: &Project, job: &Job, file: Option<&Path>) -> Result<(), Error> {
         let label = label(job);
         let Some(number) = job.number else {
-            self.line(&label, job.why.as_deref().unwrap_or("done"), json!({"name": job.asset, "state": job.state}));
+            self.line(&label, job.why.as_deref().unwrap_or("done"), json!({"name": job.asset, "job_id":job.id, "state": job.state}));
             return Ok(());
         };
+        let held = project.versions(&job.asset).await.ok();
+        let prefix = held.as_ref().and_then(|h| h.asset.prefixes.iter().find(|prefix| prefix.number == number));
+        let main = prefix.and_then(|prefix| prefix.main.clone());
+        let reused = job.why.as_deref().is_some_and(|why| MADE_NOTHING.contains(&why)) || stood(job).is_some();
+        let stable_file = if self.action.is_some() {
+            let prefix = prefix.filter(|v| reused || v.id == job.id).ok_or_else(|| unknown(job))?;
+            let media = prefix.main.as_ref().filter(|file| !file.absent && !file.path.is_empty()).ok_or_else(|| unknown(job))?;
+            let path = project.dir.join(&media.path);
+            if !path.is_file() { return Err(unknown(job)); }
+            Some(path)
+        } else { None };
+        let file = stable_file.as_deref().or(file);
         if job.why.as_deref().is_some_and(|why| MADE_NOTHING.contains(&why)) {
             let why = job.why.clone().unwrap_or_default();
-            self.line(&label, &why, json!({"name": job.asset, "number": number, "state": "stands", "why": why}));
+            self.line(&label, &why, json!({"name":job.asset, "job_id":job.id, "id":prefix.map(|v| &v.id), "number":number, "state":"stands", "why":why, "file":file}));
             return Ok(());
         }
         // No run made it: a tool that takes no seed, or a box at a fixed seed, on inputs one of its takes already holds (Calcifer's
         // `Project::stands`). That take stands, and why is said in place of a time (cl-1271).
         if let Some(why) = stood(job) {
-            self.line(&label, &format!("nothing new to render: {why}"), json!({"name": job.asset, "number": number, "state": "stands", "why": why}));
+            self.line(&label, &format!("nothing new to render: {why}"), json!({"name":job.asset, "job_id":job.id, "id":prefix.map(|v| &v.id), "number":number, "state":"stands", "why":why, "file":file}));
             return Ok(());
         }
-        let held = project.versions(&job.asset).await.ok();
-        let main = held.as_ref().and_then(|held| held.asset.prefixes.iter().find(|prefix| prefix.number == number)).and_then(|prefix| prefix.main.clone());
         let version = held.as_ref().and_then(|held| held.versions.iter().find(|version| version.number == number));
         let seconds = job.seconds.or_else(|| main.as_ref().and_then(|main| main.duration_ms).filter(|ms| *ms > 0).map(|ms| ms as f64 / 1000.0));
         let seams = match (job.run, main.as_ref().is_some_and(|main| main.field == "video")) {
@@ -524,7 +568,8 @@ impl<'a> Follow<'a> {
         }
         let warnings = version.map(|version| version.warnings.clone()).unwrap_or_default();
         let take = json!({
-            "name": job.asset, "number": number, "state": "done", "file": file, "run": job.run, "took_ms": took, "seconds": seconds,
+            "name": job.asset, "job_id":job.id, "id":prefix.map(|v| &v.id),
+            "number": number, "state": "done", "file": file, "run": job.run, "took_ms": took, "seconds": seconds,
             "seams": seams, "warnings": warnings,
         });
         self.line(&label, &what.join("  "), take.clone());
@@ -543,11 +588,12 @@ impl<'a> Follow<'a> {
             Some(why) => format!("{state}: {why}"),
             None => state,
         };
-        self.line(&label, &what, json!({"name": job.asset, "number": job.number, "state": job.state, "run": job.run, "error": job.error, "why": job.why}));
+        self.line(&label, &what, json!({"name": job.asset, "job_id":job.id, "number": job.number, "state": job.state, "run": job.run, "error": job.error, "why": job.why}));
         self.failed.push(job);
     }
 
-    fn line(&self, label: &str, what: &str, take: Value) {
+    fn line(&mut self, label: &str, what: &str, take: Value) {
+        self.outcomes.push(take.clone());
         match self.ctx.json {
             true => output::ndjson(&json!({"type": "take", "take": take})),
             false => anstream::println!("{label:<width$}  {what}", width = self.width),
@@ -584,6 +630,9 @@ impl<'a> Follow<'a> {
     /// Its answer: the next step once every take landed, else the first thing that failed.
     fn end(self) -> Result<ExitCode, Error> {
         if let Some(job) = self.failed.first() {
+            if self.ctx.json {
+                output::ndjson(&json!({"type":"render_failed", "outcomes":self.outcomes, "takes":self.takes, "handle":self.action}));
+            }
             let names: Vec<&str> = self.failed.iter().map(|job| job.asset.as_str()).collect();
             let mut error = job.error.clone().unwrap_or_else(|| Error::new(Kind::Unavailable, "render_stopped", format!("{} {}", job.asset, job.why.clone().unwrap_or_else(|| "stopped".into()))));
             error.message = format!("{} did not render: {}", and(&names), own(&job.asset, &error.message));
@@ -592,10 +641,10 @@ impl<'a> Follow<'a> {
             }
             return Err(error);
         }
-        let last = self.takes.iter().rev().find(|take| take["name"].as_str().is_some_and(|name| self.names.contains(&key(name)))).or(self.takes.last());
+        let last = self.outcomes.iter().rev().find(|take| take["name"].as_str().is_some_and(|name| self.names.contains(&key(name)))).or(self.takes.last());
         let next = last.and_then(render_next);
         match self.ctx.json {
-            true => output::ndjson(&json!({"type": "rendered", "takes": self.takes, "next": next})),
+            true => output::ndjson(&json!({"type": "rendered", "takes": self.takes, "outcomes": self.outcomes, "handle": self.action, "next": next})),
             false => {
                 if let Some(next) = &next {
                     output::next(self.ctx, &[next.as_str()]);
@@ -608,6 +657,10 @@ impl<'a> Follow<'a> {
 
 /// A different or newer take of the same asset can never establish this one's outcome.
 fn recovered(job: &mut Job, pending: &[TakeNow], versions: &[VersionPrefix]) -> Result<bool, Error> {
+    if let Some(take) = pending.iter().find(|take| take.id == job.id) {
+        job.run = take.run.or(job.run);
+        return Ok(false);
+    }
     if let Some(version) = versions.iter().find(|version| version.id == job.id) {
         job.number = Some(version.number);
         job.run = version.run.or(job.run);
@@ -617,10 +670,6 @@ fn recovered(job: &mut Job, pending: &[TakeNow], versions: &[VersionPrefix]) -> 
         job.state = JobState::Done;
         job.why = None;
         return Ok(true);
-    }
-    if let Some(take) = pending.iter().find(|take| take.id == job.id) {
-        job.run = take.run.or(job.run);
-        return Ok(false);
     }
     Err(unknown(job))
 }

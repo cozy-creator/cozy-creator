@@ -5,6 +5,7 @@
 //! `project.db` (cl-803), which holds all a project says and has made, one transaction per action. The reserved package `cozy` runs
 //! here, free. One walker per project takes every render asked of it, and what it owes is kept in `project.db` too, so a restarted
 //! Calcifer goes on with it. Its clients ask and watch; the runs go on without them.
+mod actions;
 mod apply;
 mod assets;
 mod canvas;
@@ -248,6 +249,8 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/view", get(view::read).patch(view::patch))
         .route("/v1/projects/{id}/thumbs/{sha256}", get(thumbs::thumb))
         .route("/v1/projects/{id}/runs", post(runs).get(crate::api::project_list))
+        .route("/v1/projects/{id}/render-actions", post(actions::submit))
+        .route("/v1/projects/{id}/render-actions/{action}", get(actions::read))
         .route("/v1/projects/{id}/render-quotes", post(render_quotes))
         .route("/v1/projects/{id}/runs/submit", post(crate::runs::submit_project))
         .route("/v1/projects/{id}/runs/{run}", get(crate::api::show))
@@ -460,9 +463,14 @@ impl Projects {
 
     /// Project `id` held open by a stream that shows it, until the stream lets it go.
     pub(crate) fn reader(&self, api: &Arc<Api>, id: &str) -> Result<Reader, Refusal> {
+        self.event_reader(api, id, false)
+    }
+
+    pub(crate) fn event_reader(&self, api: &Arc<Api>, id: &str, observe_only: bool) -> Result<Reader, Refusal> {
         let project = self.get(api, id)?;
-        // A page shows it: what its boxes would run is guessed, and their machines made ready, while it stays open (cl-1104).
-        guess::keep(api, &project);
+        // Pages prepare likely tools (cl-1104). A terminal following a
+        // receipt must never warm unrelated drafts.
+        if !observe_only { guess::keep(api, &project); }
         Ok(Reader(project))
     }
 
@@ -3205,7 +3213,7 @@ async fn render_quotes(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<Option<RunQuote>>, Refusal> {
     let asked: Runs = parse(&body?)?;
-    let plan = planned(&api, &id, asked).await?;
+    let plan = planned(&api, &id, asked, false).await?;
     let [On::New(sku)] = plan.ask.target.on.as_slice() else { return Ok(Json(None)) };
     let jobs = plan.jobs(&api).await.map_err(Refusal)?;
     if jobs.is_empty() {
@@ -3220,9 +3228,13 @@ async fn render_quotes(
 /// `new[:sku]` at the price its asker agreed (`render_quotes`), the one rental for all it sends is kept with its ask as its quote placed
 /// it, and its walk orders it once the ask is committed (cl-1066): nothing is bought for a render that never begins.
 async fn render(api: &Arc<Api>, id: &str, asked: Runs) -> Result<Asked, Refusal> {
+    render_scoped(api, id, asked, false).await
+}
+
+async fn render_scoped(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result<Asked, Refusal> {
     Box::pin(async move {
         let (agreed, names) = (asked.agreed, asked.names.join(" "));
-        let mut plan = planned(api, id, asked).await?;
+        let mut plan = planned(api, id, asked, receipt).await?;
         if let [On::New(sku)] = plan.ask.target.on.clone().as_slice() {
             let jobs = plan.jobs(api).await.map_err(Refusal)?;
             if jobs.is_empty() {
@@ -3240,7 +3252,7 @@ async fn render(api: &Arc<Api>, id: &str, asked: Runs) -> Result<Asked, Refusal>
                 plan.ask.order = Some(order);
             }
         }
-        begin(api, plan)
+        begin(api, plan, receipt)
     }).await
 }
 
@@ -3291,7 +3303,7 @@ impl Plan {
 }
 
 /// `asked` of project `id`, planned as `render` takes it: refused, or its ask of the walk.
-async fn planned(api: &Arc<Api>, id: &str, mut asked: Runs) -> Result<Plan, Refusal> {
+async fn planned(api: &Arc<Api>, id: &str, mut asked: Runs, receipt: bool) -> Result<Plan, Refusal> {
     let (api, id) = (api.clone(), id.to_owned());
     api::calcifer::machine_set(&asked.on).map_err(Refusal)?;
     if asked.approve && asked.n > 1 {
@@ -3388,7 +3400,7 @@ async fn planned(api: &Arc<Api>, id: &str, mut asked: Runs) -> Result<Plan, Refu
         let take = |_| Take { key: new_key(), asset: name.clone(), target: target.clone(), approve, pickup: pickup.clone() };
         takes.extend((0..n).map(take));
     }
-    if let (Some(error), true) = (first, takes.is_empty()) {
+    if let (Some(error), true) = (first, receipt || takes.is_empty()) {
         return Err(Refusal(error));
     }
     // The ids its asker made, one a take (cl-945): asked again with one it holds, that take isn't asked twice.
@@ -3411,8 +3423,8 @@ async fn planned(api: &Arc<Api>, id: &str, mut asked: Runs) -> Result<Plan, Refu
 }
 
 /// `plan` added to its project's walk, which takes it from here.
-fn begin(api: &Arc<Api>, plan: Plan) -> Result<Asked, Refusal> {
-    let Plan { project, doc, lock, snapshot, ask, added, resent, lines } = plan;
+fn begin(api: &Arc<Api>, plan: Plan, receipt: bool) -> Result<Asked, Refusal> {
+    let Plan { project, doc, lock, snapshot, mut ask, mut added, resent, mut lines } = plan;
     let (id, digest) = (project.id.clone(), ask.digest.clone());
     project.unsent.lock().expect("unsent lock").clear();
     // Hold admission through the commit and its board. The previous walk
@@ -3421,11 +3433,24 @@ fn begin(api: &Arc<Api>, plan: Plan) -> Result<Asked, Refusal> {
     let _read = vault::read_gate_blocking(&project.root).map_err(Refusal)?;
     let mut walking = project.walking.lock().expect("walking lock");
     let joined = *walking;
+    // Bind the receipt to concrete jobs under the admission lock. A new
+    // same-name job on a later board must never be silently adopted.
+    project.require_view().map_err(Refusal)?;
+    let ids = if receipt {
+        let walk = project.folder.walk_now().map_err(Refusal)?;
+        Some(actions::bind(&mut ask, &project.jobs.board(), &walk.walk.asks, &mut lines).map_err(Refusal)?)
+    } else { None };
+    if receipt {
+        added = ask.takes.len() as u32;
+    }
     // One transaction: its snapshot, the ask, and its key, so a retry however late runs nothing twice. What the project has lost is set aside,
     // and what's asked again fails no more.
     let lost = std::cell::Cell::new(false);
     let begun = ((!joined || added > 0) && !resent).then(|| ask.id.clone());
     (project.folder.act(|| {
+        if receipt && project.folder.written()?.snapshot().0 != digest {
+            return Err(Error::new(Kind::Conflict, "render_plan_changed", "The project changed during planning. Review it and retry.").next("cozy get"));
+        }
         project.folder.keep_snapshot(&digest, &snapshot)?;
         project.folder.update_walk(|walk| {
             if begun.is_some() {
@@ -3450,6 +3475,7 @@ fn begin(api: &Arc<Api>, plan: Plan) -> Result<Asked, Refusal> {
             })
             .collect();
         board.jobs.extend(next);
+        actions::scope(&mut board, ids.as_deref());
         let path = project.folder.dir.clone();
         let next = vec!["cozy status".into()];
         let said = lines.clone();
@@ -3464,7 +3490,8 @@ fn begin(api: &Arc<Api>, plan: Plan) -> Result<Asked, Refusal> {
     let queued = queued_now(&project, &ask.id);
     walk_under(api, &project, &mut walking);
     sync_jobs(&project, numbered(api, &project.id)).map_err(Refusal)?;
-    let board = project.jobs.board();
+    let mut board = project.jobs.board();
+    actions::scope(&mut board, ids.as_deref());
     drop(walking);
     Ok(Asked { id, ask: begun, path: project.folder.dir.clone(), joined, added, queued, said: lines, next: vec!["cozy status".into()], board })
 }

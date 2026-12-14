@@ -1,1 +1,3 @@
 A render observer must see its job finish. If Calcifer restarts and a job is missing from the board, check the exact requested take or report an unknown outcome with recovery commands (cl-1335).
+
+Use `cozy render NAME --detach --action-id KEY` to get a project-scoped receipt. In the same project, `cozy run wait render:KEY --timeout 30s` resumes observation. A deadline returns status 3 and leaves the work running. The same key can only repeat the same request. To deliberately request another attempt, choose a new key. Ordinary fixed-seed reuse still applies. Machine-readable results include per-job outcomes even when no new take was made.

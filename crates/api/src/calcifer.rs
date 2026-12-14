@@ -1179,6 +1179,9 @@ pub struct RunList {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Shown {
     pub projects: Vec<String>,
+    /// Hold the event reader without updating recency or starting speculative downloads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observe_only: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub machines: bool,
     /// It shows machines' GPU use (cl-1191): every machine's is read each second while one does, and sent as `machine.gpus`.

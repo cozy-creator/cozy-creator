@@ -1497,7 +1497,19 @@ impl Folder {
     /// Keeps the board a render ended on, for a read after this project has closed and opened again.
     pub(crate) fn keep_board(&self, board: &api::calcifer::project::Board) -> Result<(), Error> {
         let kept = KeptBoard { bound: self.bound(), board: board.clone() };
-        self.write_past(|conn| db::set_meta(conn, &self.db(), BOARD, Some(&serde_json::to_string(&kept).expect("a board serializes"))))
+        self.write_past(|conn| {
+            let failed = |e: rusqlite::Error| Error::new(Kind::Unavailable, "project_db", e.to_string());
+            let tx = conn.unchecked_transaction().map_err(failed)?;
+            for job in &board.jobs {
+                if matches!(job.state, api::calcifer::project::JobState::Waiting | api::calcifer::project::JobState::Running) { continue; }
+                let k = format!("render-job:{}", job.id);
+                if db::meta(&tx, &k).is_some_and(|text| text.is_empty()) {
+                    db::set_meta(&tx, &self.db(), &k, Some(&serde_json::to_string(job).expect("board job serializes")))?;
+                }
+            }
+            db::set_meta(&tx, &self.db(), BOARD, Some(&serde_json::to_string(&kept).expect("a board serializes")))?;
+            tx.commit().map_err(failed)
+        })
     }
 
     /// The machines its runs go to (cl-873), each by name; none: any machine. A local setting, as its route code is: not the
@@ -1896,8 +1908,20 @@ impl Folder {
     }
 
     /// What the request under `key` asked and answered here, if it was kept.
-    pub(super) fn keyed(&self, key: &str) -> Option<db::Keyed> {
-        self.reading_db(|conn| db::keyed(conn, key)).ok().flatten()
+    pub(super) fn keyed(&self, key: &str) -> Result<Option<db::Keyed>, Error> {
+        self.reading_db(|conn| db::keyed(conn, key))?.map_err(|e| Error::new(Kind::Unavailable, "project_db", e.to_string()))
+    }
+
+    pub(super) fn resolve_action_jobs(&self, jobs: &mut [api::calcifer::project::Job]) -> Result<(), Error> {
+        self.reading_db(|conn| {
+            for job in jobs {
+                let Some(value) = db::meta(conn, &format!("render-job:{}", job.id)).filter(|s| !s.is_empty()) else { continue };
+                let saved: api::calcifer::project::Job = serde_json::from_str(&value)
+                    .map_err(|e| Error::new(Kind::Unavailable, "render_outcome_invalid", e.to_string()))?;
+                if saved.id == job.id { *job = saved; }
+            }
+            Ok(())
+        })?
     }
 
     /// The answer the request under `key` gave, kept on its row.

@@ -5,6 +5,7 @@ render_here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 agent_render() {
 [ -n "$LOCAL" ] || return 0
+COZY="$COZY" bash "$render_here/durable-render-actions.sh" "$OUT" || check "render receipts (cl-1335)"
 step "cozy render: only what it names, render-first said once, a chain named, -n, an input read as it stands, a joined render, a killed CLI, a failure, --pickup"
 COZY=$COZY python3 "$render_here/render.py" "$OUT/agent-render" "$OUT" > "$OUT/agent-render.json" 2> "$OUT/agent-render.err" \
   || check "cozy render: $(jq -c .failures "$OUT/agent-render.json" 2> /dev/null) $(tail -c 500 "$OUT/agent-render.err")"

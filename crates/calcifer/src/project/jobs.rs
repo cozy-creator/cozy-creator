@@ -465,14 +465,12 @@ impl Jobs {
             }
         }
         let changed: Vec<&Job> = jobs.iter().filter(|job| held.told.get(&job.id) != Some(job)).collect();
-        // What left the board with no end of its own was dropped.
-        let left: Vec<Job> = (held.told.values())
-            .filter(|was| !jobs.iter().any(|job| job.id == was.id))
-            .map(|was| Job { state: JobState::Canceled, ..was.clone() })
-            .collect();
+        // Removing a row cannot establish cancellation. Send the full
+        // snapshot so clients can reconcile it against durable outcomes.
+        let removed = held.told.keys().any(|id| !jobs.iter().any(|job| &job.id == id));
         let shots = held.shots.len() as u32;
         let stands = &held.board;
-        let same_head = stands.seq > 0
+        let same_head = !removed && stands.seq > 0
             && stands.shots == shots
             && stands.on == held.on
             && stands.elapsed_ms == held.elapsed_ms
@@ -480,13 +478,13 @@ impl Jobs {
             && stands.said == held.said
             && stands.errors == held.errors
             && stands.ended == held.end;
-        if same_head && changed.is_empty() && left.is_empty() {
+        if same_head && changed.is_empty() {
             return;
         }
         held.seq = (held.seq + 1).max(crate::store::now_ms() as u64);
         let seq = held.seq;
         if same_head {
-            for job in changed.iter().copied().chain(&left) {
+            for job in changed.iter().copied() {
                 crate::events::job_updated(&self.project, job, seq);
             }
         }

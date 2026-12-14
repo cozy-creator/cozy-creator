@@ -82,7 +82,7 @@ enum Command {
     Delete(node::Delete),
     /// What a file of nodes can hold: kinds, tools and their fields.
     Explain(node::Explain),
-    /// Render nodes of the current project and what they read, as the page's Render does.
+    /// Render only the named nodes, using current takes for their inputs.
     Render(render::Args),
     /// Show the current project's health and warnings.
     Status(daemon::Status),

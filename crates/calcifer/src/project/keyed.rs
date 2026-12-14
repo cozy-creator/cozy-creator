@@ -149,6 +149,10 @@ async fn keyed(api: Arc<Api>, key: String, request: Request, next: Next) -> Resp
     let Ok(bytes) = to_bytes(body, MOST).await else {
         return Refusal(Error::new(Kind::Validation, "body_too_large", format!("A write can be at most {MOST} bytes."))).into_response();
     };
+    let receipt = parts.method == Method::POST && parts.uri.path().ends_with("/render-actions");
+    if key.starts_with("render:") != receipt {
+        return Refusal(Error::new(Kind::Usage, "render_action_key", "The render: prefix is reserved for render actions.")).into_response();
+    }
     let mut hasher = Sha256::new();
     hasher.update(parts.method.as_str());
     hasher.update(b" ");
@@ -163,9 +167,10 @@ async fn keyed(api: Arc<Api>, key: String, request: Request, next: Next) -> Resp
         Some(project) => {
             let folder = &project.folder;
             match folder.keyed(&key) {
-                Some(kept) if kept.digest != digest => conflict(&key),
-                Some(kept) => replay(kept.answer),
-                None => {
+                Err(error) => Refusal(error).into_response(),
+                Ok(Some(kept)) if kept.digest != digest => conflict(&key),
+                Ok(Some(kept)) => replay(kept.answer),
+                Ok(None) => {
                     let request = Request::from_parts(parts, Body::from(bytes));
                     let claim = Claim { key: Some((key.clone(), digest.clone())), ..Claim::default() };
                     let response = CLAIM.scope(RefCell::new(claim), next.run(request)).await;
@@ -224,7 +229,25 @@ fn conflict(key: &str) -> Response {
 
 /// A project write's answer, kept on its key's row: when it succeeded, or when its effect committed under the key whatever it answered.
 async fn keep_here(folder: &super::Folder, key: &str, digest: String, response: Response) -> Response {
-    let committed = folder.keyed(key).is_some();
+    let recorded = match folder.keyed(key) {
+        Ok(recorded) => recorded,
+        Err(error) => return Refusal(error).into_response(),
+    };
+    if key.starts_with("render:") {
+        // The transaction's membership is definitive, even if a later
+        // snapshot of the live board has already lost these jobs.
+        return match recorded.and_then(|kept| kept.answer) {
+            Some(answer) => {
+                let mut canonical = replay(Some(answer));
+                canonical.headers_mut().remove(REPLAYED);
+                canonical
+            }
+            None if !response.status().is_success() => response,
+            None => Refusal(Error::new(Kind::Unavailable, "render_receipt_unavailable",
+                "The render could not be confirmed. Inspect the project before submitting more.")).into_response(),
+        };
+    }
+    let committed = recorded.is_some();
     if !response.status().is_success() && !committed {
         return response;
     }
