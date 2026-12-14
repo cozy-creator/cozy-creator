@@ -72,6 +72,9 @@ function compileTs(filename) {
     let resolved
     if (specifier.startsWith(".")) {
       const base = path.resolve(path.dirname(filename), specifier)
+      // JSON imports such as RunFace's stage labels are data. Leave the
+      // original file intact and use Node's native JSON module loader.
+      if (base.endsWith(".json")) return `from ${quote}${pathToFileURL(base).href}${quote} with { type: "json" }`
       const found = [base, `${base}.ts`, `${base}.tsx`, `${base}.js`].find((c) => fs.existsSync(c) && fs.statSync(c).isFile())
       if (!found) return whole
       resolved = compileTs(found)
