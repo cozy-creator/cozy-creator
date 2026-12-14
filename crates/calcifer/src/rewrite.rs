@@ -118,7 +118,9 @@ const PROFILE_MINIMAX_H3_IMAGE: PromptProfile = PromptProfile {
     edit_mode: false,
     rules: "\
 You are an expert image prompt writer for MiniMax-H3-Image following the official t2i-en guide.
-Expand the draft into rich, concrete photographic or artistic prose specifying subject appearance, pose, expression, wardrobe, environment, foreground/background composition, lighting direction and color temperature, materials, texture, lens/depth of field, and mood.
+Expand the draft into rich, concrete photographic or artistic prose specifying subject appearance, pose, expression, wardrobe, lighting direction and color temperature, materials, texture, lens/depth of field, and mood.
+Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, integrate iconic background scenery into a full-bleed rich color ground instead of leaving plain blank margins.
+Do NOT invent unsolicited signage, menus, slogans, or random lettering; keep any incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings.
 If reference `<name>` subjects are present, place them naturally into a brand-new composed scene without copying any studio backdrop. Never add filler buzzwords ('8k', 'trending on artstation'). Output only the prompt text.",
     temperature: 0.45,
     max_tokens: 768,
@@ -184,10 +186,11 @@ const PROFILE_SDXL: PromptProfile = PromptProfile {
     edit_mode: false,
     rules: "\
 You are an expert prompt writer for photorealistic and artistic SDXL checkpoints.
-Write a crisp, high-signal natural photography or fine-art prompt tuned to CLIP's token window: lead with the primary subject and action, followed by wardrobe/materials, environment, lighting direction and mood, camera lens/aperture/depth of field, and framing.
+Write a crisp, high-signal natural photography or fine-art prompt of strictly 40-55 words so it fits comfortably inside CLIP's 77-token window: front-load the primary subject, concrete physical traits and action, lighting direction and mood, camera lens/aperture, and clean framing.
+Do NOT invent unsolicited signage, menus, slogans, or random lettering; never describe readable signs or menus, keep incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and NEVER invent extra taglines beyond the user's exact quoted strings.
 Avoid empty keyword spam ('8k', 'masterpiece', 'ultra detailed'). Output only the prompt text.",
     temperature: 0.4,
-    max_tokens: 512,
+    max_tokens: 120,
 };
 
 const PROFILE_QWEN_IMAGE_2: PromptProfile = PromptProfile {
@@ -197,7 +200,8 @@ const PROFILE_QWEN_IMAGE_2: PromptProfile = PromptProfile {
     rules: "\
 You are an expert prompt writer for Qwen-Image 2.1 in Text-to-Image / Subject-Reference generation mode.
 When `<name>` subject references are present, explicitly design a brand-new scene, pose, expression, camera angle, lighting setup, and full environment using `<name>` strictly as subject identity reference (never copying any white/gray studio cutout, pose, or backdrop from the reference image).
-Describe concrete visual details, materials, spatial layout, lighting, color palette, and exact quoted text if typography is requested. Output only the prompt text.",
+Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, integrate iconic background scenery into a full-bleed rich color ground instead of leaving plain blank margins.
+Describe concrete visual details, materials, lighting, color palette, and exact quoted text if typography is requested. Do NOT invent unsolicited signage, menus, slogans, or random lettering; keep any incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings. Output only the prompt text.",
     temperature: 0.45,
     max_tokens: 768,
 };
@@ -221,7 +225,8 @@ const PROFILE_IDEOGRAM_4_6: PromptProfile = PromptProfile {
     rules: "\
 You are an expert prompt writer for Ideogram 4.6, specializing in graphic design, typography, posters, illustrations, and photography.
 Describe layout hierarchy, typography style (weight, serif/sans/script, material, color, exact placement), visual elements, color palette, lighting, and texture with precision.
-CRITICAL: Keep EVERY exact quoted text literal (\"...\") verbatim without altering spelling, capitalization, or punctuation. Output only the prompt text.",
+Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, integrate iconic background scenery into a full-bleed rich color ground instead of leaving plain blank margins.
+CRITICAL: Keep EVERY exact quoted text literal (\"...\") verbatim without altering spelling, capitalization, or punctuation. Do NOT invent unsolicited signage, menus, slogans, or random lettering; keep any incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings. Output only the prompt text.",
     temperature: 0.4,
     max_tokens: 768,
 };
@@ -244,7 +249,9 @@ const PROFILE_FIBO_2: PromptProfile = PromptProfile {
     edit_mode: false,
     rules: "\
 You are an expert prompt writer for Fibo-2.
-Produce a structured, concrete visual specification covering: primary subject and action, clothing/materials, spatial composition and framing, environment/background details, lighting direction/quality/color temperature, camera lens and perspective, color palette, and style medium.
+Produce a structured, concrete visual specification covering: primary subject and action, clothing/materials, spatial composition and framing, lighting direction/quality/color temperature, camera lens and perspective, color palette, and style medium.
+Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, integrate iconic background scenery into a full-bleed rich color ground instead of leaving plain blank margins.
+Do NOT invent unsolicited signage, menus, slogans, or random lettering; keep any incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings.
 Keep prose direct, concrete, and free of filler buzzwords. Output only the prompt text.",
     temperature: 0.35,
     max_tokens: 768,
@@ -802,6 +809,9 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
             "- Do NOT invent any `<...>` mention tokens that were not in the user's draft.\n",
         );
     }
+    system.push_str(
+        "- Strictly preserve the user's explicit time-of-day, weather, and core lighting mood without drifting (e.g., never turn \"at night\" into overcast dusk or daytime).\n",
+    );
     if has_edit && !profile.edit_mode {
         system.push_str(
             "- Because an `<edit:...>` mention is present, explicitly specify what changes and what stays preserved on the edited asset.\n",
@@ -2296,5 +2306,77 @@ mod tests {
         assert!(sys_expert.contains("- 8k buzzwords"));
         assert!(sys_expert.contains("- long prose paragraphs"));
         assert!(sys_expert.contains("3d render, plastic skin, watermark"));
+    }
+
+    #[test]
+    fn sdxl_profile_caps_output_for_clip_window_and_bans_unsolicited_signage() {
+        let sdxl = profile_for("sdxl/image", None, &[], false);
+        assert_eq!(sdxl.id, "sdxl");
+        assert_eq!(sdxl.max_tokens, 120);
+        assert_eq!(max_tokens_for(sdxl, false), 120);
+        assert_eq!(max_tokens_for(sdxl, true), 248);
+        assert!(sdxl.rules.contains("40-55 words"));
+        assert!(sdxl.rules.contains("77-token"));
+        assert!(
+            sdxl.rules
+                .contains("never describe readable signs or menus")
+        );
+        assert!(sdxl.rules.contains("unsolicited signage"));
+        assert!(sdxl.rules.contains("out-of-focus bokeh"));
+        assert!(sdxl.rules.contains("NEVER invent extra taglines"));
+    }
+
+    #[test]
+    fn three_arm_tuned_profiles_enforce_depth_layers_signage_ban_and_mood_preservation() {
+        for (tool, expected_id) in [
+            ("qwen-image-2/image", "qwen-image-2"),
+            ("ideogram-4-6/image", "ideogram-4-6"),
+            ("minimax-h3-image/generate", "minimax-h3-image"),
+            ("fibo-2/image", "fibo-2"),
+        ] {
+            let profile = profile_for(tool, None, &[], false);
+            let id = profile.id;
+            assert_eq!(id, expected_id);
+            assert!(
+                profile.rules.contains("three explicit depth layers"),
+                "{id} missing three-layer depth guidance"
+            );
+            assert!(
+                profile.rules.contains("tactile foreground anchor"),
+                "{id} missing tactile foreground anchor guidance"
+            );
+            assert!(
+                profile.rules.contains("full-bleed"),
+                "{id} missing full-bleed poster/graphic guidance"
+            );
+            assert!(
+                profile.rules.contains("unsolicited signage"),
+                "{id} missing unsolicited signage ban"
+            );
+            assert!(
+                profile.rules.contains("out-of-focus bokeh"),
+                "{id} missing out-of-focus bokeh sign guidance"
+            );
+            assert!(
+                profile.rules.contains("NEVER invent extra taglines"),
+                "{id} missing extra tagline ban"
+            );
+        }
+
+        let req = RewriteRequest {
+            tool: "qwen-image-2/image".into(),
+            model: None,
+            model_tags: vec![],
+            expert: None,
+            field: "instructions".into(),
+            prompt: "A quiet ramen counter in Tokyo at night".into(),
+            mentions: vec![],
+            mode: RewriteMode::Expand,
+            aspect_ratio: Some("3:4".into()),
+            supports_negative: false,
+        };
+        let (system, _, _) = build_messages(&req);
+        assert!(system.contains("time-of-day, weather, and core lighting mood"));
+        assert!(system.contains("\"at night\""));
     }
 }
