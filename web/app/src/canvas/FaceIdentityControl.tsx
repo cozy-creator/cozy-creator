@@ -12,7 +12,7 @@ import {
   shouldShowFaceIdentity,
   toggleMatchFaces,
   toggleStrongLock,
-} from "./faceIdentityControl"
+} from "./faceIdentity"
 import { valuesOf } from "./shown"
 import "./FocusParameters.css"
 

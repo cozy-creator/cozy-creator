@@ -73,7 +73,7 @@ const {
   supportsFaceIdentity,
   toggleMatchFaces,
   toggleStrongLock,
-} = await loadTs("canvas/faceIdentityControl.ts")
+} = await loadTs("canvas/faceIdentity.ts")
 const { OWN, fromFields, heldBeyond } = await loadTs("canvas/controls.ts")
 const { partitionAssetEditFields } = await loadTs("canvas/megapixelsBar.ts")
 const { modelLabel, operationOf, paletteEntries, toolFitsNode } = await loadTs("canvas/palette.ts")
