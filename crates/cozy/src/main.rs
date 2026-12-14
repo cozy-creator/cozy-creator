@@ -23,6 +23,8 @@ fn main() -> std::process::ExitCode {
     }
     // Where this cozy started from, before an update can rename another build over it (cl-981); `machine serve` says a failure.
     let _ = platform::exe::record(api::VERSION);
+    // This binary embeds `cozy-runtime` behind `__cozy_runtime`, so Engine may fall back to it when no standalone override exists (#4429).
+    engine::enable_multi_call_runtime();
     let args: Vec<std::ffi::OsString> = peek_args.collect();
     let words: Vec<&std::ffi::OsString> = args.iter().filter(|arg| *arg != "--json").collect();
     match words.as_slice() {

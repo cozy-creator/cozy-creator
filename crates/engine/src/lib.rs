@@ -37,6 +37,7 @@ mod machine;
 mod memo;
 mod memory;
 mod native_executor;
+pub use native_executor::enable_multi_call_runtime;
 mod objects;
 mod origin;
 mod others;

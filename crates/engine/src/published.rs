@@ -3448,6 +3448,74 @@ mod tests {
     }
 
     #[test]
+    fn native_release_alias_distinguishes_standalone_and_multi_call_executors() {
+        use crate::native_executor::NativeExecutor;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("cozy");
+        fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let origin = "https://tensorhub.com";
+        let pkg = "_/minimax-h3";
+        let rel = "0.17.0";
+
+        let standalone = NativeExecutor::Strassen(bin.clone());
+        let multi_call = NativeExecutor::StrassenMultiCall(bin.clone());
+        assert_ne!(
+            native_release_alias_for(origin, pkg, rel, &standalone),
+            native_release_alias_for(origin, pkg, rel, &multi_call),
+            "Strassen and StrassenMultiCall must produce distinct release aliases"
+        );
+
+        let wasm_standalone = NativeExecutor::StrassenWasm {
+            binary: bin.clone(),
+            multi_call: false,
+            wasm_module: dir.path().join("module.wasm"),
+            wasm_sha256: "a".repeat(64),
+        };
+        let wasm_multi_call = NativeExecutor::StrassenWasm {
+            binary: bin.clone(),
+            multi_call: true,
+            wasm_module: dir.path().join("module.wasm"),
+            wasm_sha256: "a".repeat(64),
+        };
+        assert_ne!(
+            native_release_alias_for(origin, "acme/filter", "0.1.0", &wasm_standalone),
+            native_release_alias_for(origin, "acme/filter", "0.1.0", &wasm_multi_call),
+            "StrassenWasm multi_call=false and multi_call=true must produce distinct release aliases"
+        );
+
+        // `publish_native_generation` must promote parent GPU entrypoints for `StrassenMultiCall`
+        // identically to standalone `Strassen` and round-trip cleanly through `Catalog::resolve`.
+        let h3_builtin =
+            api::builtins::find_by_application("h3:app").expect("minimax-h3 builtin present");
+        let gens_dir = dir.path().join("gens");
+        let gen_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        publish_native_generation(
+            &gens_dir,
+            gen_id,
+            pkg,
+            rel,
+            &h3_builtin.interface_value(),
+            "sha256:h3-multicall",
+            &multi_call,
+        )
+        .unwrap();
+        let catalog = crate::catalog::Catalog::new(&gens_dir).unwrap();
+        let held = catalog.resolve(gen_id).expect("StrassenMultiCall generation must resolve");
+        assert_eq!(held.record.native_executor.as_ref(), Some(&multi_call));
+        let upscale = api::interface::entrypoint(&held.record.interface, "upscale").unwrap();
+        assert!(
+            !api::interface::cpu(upscale),
+            "StrassenMultiCall must promote parent entrypoint models to GPU"
+        );
+    }
+
+    #[test]
     fn builtin_fallback_strictly_gates_error_codes_release_version_and_digest() {
         // Release fallback only triggers on `package_absent`, never on yanked `release_absent` or network errors.
         assert_eq!(

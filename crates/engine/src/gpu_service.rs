@@ -1160,16 +1160,27 @@ fn environment(generation: &str, application: &str, degree: u32) -> io::Result<S
         "application": application, "degree": degree}))?))
 }
 
+/// Canonical Strassen binary identifier for unified per-GPU-lane `cozy-runtime` pooling (`#4301`)
+/// and node-daemon map keying, keeping standalone `cozy-runtime` and unified `cozy __cozy_runtime`
+/// distinct even if both ever pointed to the same path (`#4429`).
+fn strassen_daemon_key(binary: &Path, multi_call: bool) -> String {
+    let canonical = fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
+    let mut key = canonical.to_string_lossy().into_owned();
+    if multi_call {
+        key.push_str(":multi_call");
+    }
+    key
+}
+
 /// Canonical Strassen binary identifier for unified per-GPU-lane `cozy-runtime` pooling (`#4301`).
 /// Returns `None` for non-Strassen executors (`cozy-llm`, future sandboxed `.wasm` plugins).
 fn canonical_strassen_binary(native: Option<&crate::native_executor::NativeExecutor>) -> Option<String> {
     match native {
-        Some(
-            crate::native_executor::NativeExecutor::Strassen(path)
-            | crate::native_executor::NativeExecutor::StrassenMultiCall(path),
-        ) => {
-            let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-            Some(canonical.to_string_lossy().into_owned())
+        Some(crate::native_executor::NativeExecutor::Strassen(path)) => {
+            Some(strassen_daemon_key(path, false))
+        }
+        Some(crate::native_executor::NativeExecutor::StrassenMultiCall(path)) => {
+            Some(strassen_daemon_key(path, true))
         }
         _ => None,
     }
@@ -3466,10 +3477,10 @@ impl Pool {
             return false;
         }
         let canonical_path = fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
-        let canonical = canonical_path.to_string_lossy().into_owned();
+        let daemon_key = strassen_daemon_key(&canonical_path, multi_call);
         let entry = {
             let map = self.node_daemons.lock().unwrap();
-            map.get(&canonical).cloned()
+            map.get(&daemon_key).cloned()
         };
         if let Some(entry) = entry {
             let state = entry.state.lock().unwrap();
@@ -3495,7 +3506,7 @@ impl Pool {
         match self.ensure_node_daemon_for_binary(
             None,
             None,
-            &canonical,
+            &daemon_key,
             &canonical_path,
             multi_call,
             true,
@@ -3504,7 +3515,7 @@ impl Pool {
             Ok(None) => false,
             Err(err) => {
                 tracing::debug!(
-                    binary = %canonical,
+                    binary = %daemon_key,
                     error = %err,
                     "node-wide cozy-runtime multi-lane capability probe failed; capping to degree=1"
                 );
@@ -7523,11 +7534,17 @@ mod zygote_tests {
             wasm_sha256: "aaaa".into(),
         };
         let wasm_exec_b = crate::native_executor::NativeExecutor::StrassenWasm {
-            binary: strassen_bin,
+            binary: strassen_bin.clone(),
             multi_call: false,
             wasm_module: dir.path().join("beta.wasm"),
             wasm_sha256: "bbbb".into(),
         };
+        let multi_call_exec =
+            crate::native_executor::NativeExecutor::StrassenMultiCall(strassen_bin);
+        let mut flux_unified = make_plan("gen-flux2-unified", "flux-2");
+        flux_unified
+            .bind_native_executor(Some(&multi_call_exec))
+            .unwrap();
 
         fibo.bind_native_executor(Some(&strassen_exec)).unwrap();
         flux.bind_native_executor(Some(&strassen_exec)).unwrap();
@@ -7541,6 +7558,16 @@ mod zygote_tests {
         assert_eq!(fibo.executor, flux.executor);
         assert_eq!(fibo.executor, birefnet.executor);
         assert!(fibo.executor.starts_with("env-strassen-"));
+        // Unified multi-call `cozy __cozy_runtime` uses a distinct `:multi_call` key from standalone.
+        assert!(
+            flux_unified
+                .executor_binary
+                .as_deref()
+                .is_some_and(|k| k.ends_with(":multi_call"))
+        );
+        assert_ne!(flux_unified.executor_binary, fibo.executor_binary);
+        assert_ne!(flux_unified.executor, fibo.executor);
+        assert!(flux_unified.executor.starts_with("env-strassen-"));
         // Distinct constructions remain distinct!
         assert_ne!(fibo.construction, flux.construction);
 
@@ -9733,5 +9760,130 @@ if __name__ == "__main__":
 
             pool.stop().expect("stop pool");
         }
+    }
+
+    #[test]
+    fn multi_call_node_daemon_uses_subcommand_arg_and_distinct_cache_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let argv_file = dir.path().join("argv.json");
+        let mock_cozy = dir.path().join("mock-cozy-multicall");
+        let script = format!(
+            r#"#!/usr/bin/python3
+import json, os, socket, struct, sys
+
+SEALED_NAMES = [
+    "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "OMP_NUM_THREADS",
+    "COZY_HOME", "TMPDIR", "CUDA_CACHE_PATH", "PYTHONPYCACHEPREFIX",
+    "TORCH_EXTENSIONS_DIR", "TORCHINDUCTOR_CACHE_DIR", "COZY_KERNEL_CACHE",
+    "TRITON_CACHE_DIR", "PYTORCH_KERNEL_CACHE_PATH",
+    "FLASH_ATTENTION_CUTE_DSL_CACHE_DIR", "FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED",
+    "TENSORFS_HOME", "TENSORFS_LOCAL_ORIGINS", "NCCL_NVLS_ENABLE",
+]
+
+def recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+def read_frame(sock):
+    hdr = recv_exact(sock, 4)
+    if hdr is None:
+        return None
+    (length,) = struct.unpack(">I", hdr)
+    body = recv_exact(sock, length)
+    if body is None:
+        return None
+    return json.loads(body.decode("utf-8"))
+
+def write_frame(sock, obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sock.sendall(struct.pack(">I", len(raw)) + raw)
+
+args = sys.argv[1:]
+with open({argv_path:?}, "w", encoding="utf-8") as f:
+    json.dump(args, f)
+
+# Require hidden multi-call subcommand as argv[1], followed by --connect <endpoint>.
+if len(args) < 3 or args[0] != "__cozy_runtime" or args[1] != "--connect":
+    sys.exit(2)
+
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(args[2])
+try:
+    while True:
+        cmd = read_frame(s)
+        if cmd is None:
+            break
+        if cmd.get("cmd") == "hello":
+            sealed = {{k: os.environ.get(k, "") for k in SEALED_NAMES}}
+            write_frame(s, {{
+                "reply": "hello",
+                "ok": True,
+                "pid": os.getpid(),
+                "ppid": os.getppid(),
+                "pgid": os.getpgrp(),
+                "runtime_version": "cozy-runtime/0.29.0-test",
+                "tensorfs_version": "0.28.0",
+                "sealed": sealed,
+                "previews": 1,
+                "releases": 1,
+                "prewarms": 1,
+                "multi_lane": 1,
+            }})
+finally:
+    s.close()
+"#,
+            argv_path = argv_file.to_string_lossy()
+        );
+        fs::write(&mock_cozy, script).expect("write mock multi-call cozy");
+        let mut perms = fs::metadata(&mock_cozy).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_cozy, perms).expect("chmod +x");
+
+        let standalone_exec = crate::native_executor::NativeExecutor::Strassen(mock_cozy.clone());
+        let multi_exec =
+            crate::native_executor::NativeExecutor::StrassenMultiCall(mock_cozy.clone());
+        let standalone_key =
+            canonical_strassen_binary(Some(&standalone_exec)).expect("standalone key");
+        let multi_key = canonical_strassen_binary(Some(&multi_exec)).expect("multi-call key");
+        assert_ne!(standalone_key, multi_key);
+        assert_eq!(multi_key, format!("{standalone_key}:multi_call"));
+
+        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+        let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
+            .expect("gpu config");
+        let pool = Pool::new(&dir.path().join("pool"), cfg, store).expect("pool");
+
+        // Probing `StrassenMultiCall` must pass `argv[1] == "__cozy_runtime"` and cache under `:multi_call`.
+        assert!(
+            pool.supports_multi_gpu_for_native(Some(&multi_exec)),
+            "multi-call node daemon probe must succeed when invoked with __cozy_runtime"
+        );
+        let recorded: Vec<String> =
+            serde_json::from_str(&fs::read_to_string(&argv_file).expect("read recorded argv"))
+                .expect("parse recorded argv");
+        assert_eq!(
+            recorded.first().map(String::as_str),
+            Some(crate::native_executor::RUNTIME_SUBCOMMAND)
+        );
+        assert_eq!(recorded.get(1).map(String::as_str), Some("--connect"));
+
+        {
+            let map = pool.node_daemons.lock().unwrap();
+            assert!(
+                map.contains_key(&multi_key),
+                "node_daemons must cache multi-call daemon under :multi_call key"
+            );
+            assert!(
+                !map.contains_key(&standalone_key),
+                "node_daemons must not collide with standalone binary key"
+            );
+        }
+
+        pool.stop().expect("stop pool");
     }
 }

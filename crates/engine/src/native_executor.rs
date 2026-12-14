@@ -10,6 +10,7 @@ use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,21 @@ pub(crate) const RUNTIME_BIN_NAME: &str = "cozy-runtime";
 
 /// Hidden multi-call subcommand intercepted by the unified `cozy` binary (`#4429`).
 pub(crate) const RUNTIME_SUBCOMMAND: &str = "__cozy_runtime";
+
+static MULTI_CALL_RUNTIME_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Opt this process into the unified multi-call `cozy __cozy_runtime` fallback (`#4429`).
+///
+/// Called exclusively by the `cozy` binary entrypoint (`crates/cozy/src/main.rs`) after handling
+/// hidden subcommands, so `cargo test -p engine` or other non-`cozy` binaries never accidentally
+/// spawn themselves with `__cozy_runtime`.
+pub fn enable_multi_call_runtime() {
+    MULTI_CALL_RUNTIME_ENABLED.store(true, Ordering::Release);
+}
+
+fn multi_call_runtime_enabled() -> bool {
+    MULTI_CALL_RUNTIME_ENABLED.load(Ordering::Acquire)
+}
 
 /// Primary binary filename for the native libllama executor (`cozy-llama`) on the current target OS.
 #[cfg(windows)]
@@ -288,9 +304,14 @@ impl NativeDiscovery {
             .map(Path::to_path_buf);
         let home_dir = home_directory();
 
-        let runtime_bin = locate_runtime(
+        let runtime_bin = locate_runtime_with_fallback(
             env::var(ENV_RUNTIME_BIN),
-            current_exe.as_deref(),
+            exe_dir.as_deref(),
+            if multi_call_runtime_enabled() {
+                current_exe.as_deref()
+            } else {
+                None
+            },
             home_dir.as_deref(),
         );
         let llm_bin = locate_binary_candidates(
@@ -542,7 +563,20 @@ pub(crate) fn locate_runtime(
     current_exe: Option<&Path>,
     home_dir: Option<&Path>,
 ) -> Result<Option<ResolvedRuntime>, NativeRefusal> {
-    let exe_dir = current_exe.and_then(Path::parent);
+    locate_runtime_with_fallback(
+        override_env_val,
+        current_exe.and_then(Path::parent),
+        current_exe,
+        home_dir,
+    )
+}
+
+fn locate_runtime_with_fallback(
+    override_env_val: Result<String, VarError>,
+    exe_dir: Option<&Path>,
+    fallback_exe: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Result<Option<ResolvedRuntime>, NativeRefusal> {
     if let Some(standalone) = locate_binary(
         override_env_val,
         exe_dir,
@@ -552,7 +586,7 @@ pub(crate) fn locate_runtime(
     )? {
         return Ok(Some(ResolvedRuntime::standalone(standalone)));
     }
-    if let Some(exe) = current_exe {
+    if let Some(exe) = fallback_exe {
         if is_executable_file(exe) {
             if let Ok(canonical) = fs::canonicalize(exe) {
                 return Ok(Some(ResolvedRuntime::multi_call(canonical)));
@@ -563,14 +597,10 @@ pub(crate) fn locate_runtime(
 }
 
 fn current_executable() -> Option<PathBuf> {
-    env::current_exe()
-        .ok()
+    platform::exe::launch()
+        .map(|launch| launch.path.clone())
         .filter(|path| is_executable_file(path))
-        .or_else(|| {
-            platform::exe::launch()
-                .map(|launch| launch.path.clone())
-                .filter(|path| is_executable_file(path))
-        })
+        .or_else(|| env::current_exe().ok().filter(|path| is_executable_file(path)))
 }
 
 /// Locate and canonicalize a native executor binary in priority order:
@@ -1253,8 +1283,19 @@ mod tests {
         );
 
         // 2. Fresh unified install (only `cozy` exists, no standalone `cozy-runtime`) ->
+        //    non-cozy callers (fallback_exe = None) return Ok(None), while unified `cozy`
         //    falls back seamlessly to `(current_exe, ["__cozy_runtime"])`.
         make_fake_exec(&fake_cozy);
+        assert_eq!(
+            locate_runtime_with_fallback(
+                Err(VarError::NotPresent),
+                Some(&exe_dir),
+                None,
+                Some(&home_dir),
+            )
+            .unwrap(),
+            None
+        );
         let cozy_canon = fs::canonicalize(&fake_cozy).unwrap();
         let resolved = locate_runtime(
             Err(VarError::NotPresent),
