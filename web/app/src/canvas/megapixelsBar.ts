@@ -1,11 +1,15 @@
 import type { ToolField } from "../api/calcifer"
-import { heldBeyond, optionWord } from "./controls"
+import { heldBeyond, mainText, optionWord } from "./controls"
+import { getEnhancedEntry, hasAnyEnhanced } from "./enhancedPrompts"
 import { isFieldRelevant, sortChoiceOptions } from "./fieldOptions"
+import { enhancedModelKey } from "./rewrite"
 
 export type FocusPromotionView = {
   here?: boolean
   hereWords?: boolean
   placing?: unknown
+  asset?: { tool?: string | null; fields?: Record<string, unknown> }
+  sent?: Record<string, unknown>
 }
 
 export type DiscreteMegapixelsSpec = {
@@ -141,22 +145,50 @@ export function stepMegapixelsValue(spec: ContinuousMegapixelsSpec, current: num
   return Math.round(clamped * 1000) / 1000
 }
 
+const hasNonEmptyString = (value: unknown): boolean => typeof value === "string" && value.trim().length > 0
+
+/**
+ * Whether the standalone `negative_prompt` field below the frame should be suppressed:
+ * - Always suppressed when an Enhanced entry exists for the active `modelKey` (so negative prompt is never duplicated).
+ * - Also hidden by default when empty (single-box intent UX: enhancement splits into positive + negative).
+ * - Preserved when a legacy box already holds a non-empty manual `negative_prompt` (current draft or persisted/sent
+ *   value so backspacing to replace it never unmounts the input mid-keystroke) and has no Enhanced entry yet.
+ */
+export function shouldHideStandaloneNegativePrompt(
+  field: ToolField,
+  fields: readonly ToolField[],
+  values: Record<string, unknown>,
+  modelKey: string,
+  persistedNegative?: unknown,
+): boolean {
+  if (field.field !== "negative_prompt") return false
+  if (!mainText([...fields])) return false
+  const entry = modelKey ? getEnhancedEntry(values.enhanced, modelKey) : undefined
+  if (hasAnyEnhanced(entry)) return true
+  return !hasNonEmptyString(values.negative_prompt) && !hasNonEmptyString(persistedNegative)
+}
+
 /** Computes the remaining bottom-card fields for `AssetEdit` after excluding in-frame, timeline, shape,
- *  irrelevant, and Focus-bar-promoted `megapixels` fields. */
+ *  irrelevant, Focus-bar-promoted `megapixels`, and suppressed standalone `negative_prompt` fields. */
 export function partitionAssetEditFields(
   view: FocusPromotionView,
   fields: readonly ToolField[],
   inFrame: readonly ToolField[],
   values: Record<string, unknown>,
   editing: boolean,
+  modelKey?: string,
 ) {
+  const activeModelKey = modelKey ?? enhancedModelKey(view.asset?.tool, values.models)
+  const persistedNegative =
+    view.sent && "negative_prompt" in view.sent ? view.sent.negative_prompt : view.asset?.fields?.negative_prompt
   const rest = fields.filter(
     (field) =>
       !inFrame.includes(field) &&
       field.type !== "timeline" &&
       field.type !== "shape" &&
       isFieldRelevant(field, fields, values) &&
-      !shouldPromoteMegapixels(view, field),
+      !shouldPromoteMegapixels(view, field) &&
+      !shouldHideStandaloneNegativePrompt(field, fields, values, activeModelKey, persistedNegative),
   )
   const faced = editing ? rest : []
   const beyond = heldBeyond(values, [...fields])
