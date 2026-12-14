@@ -896,6 +896,8 @@ pub(crate) struct Shared {
     started: Notify,
     volume_reads: Semaphore,
     write_backs: Semaphore,
+    #[cfg(test)]
+    write_back_gate: Mutex<Option<watch::Receiver<bool>>>,
     pub stats: Counters,
 }
 
@@ -1396,8 +1398,15 @@ impl Shared {
             started: Notify::new(),
             volume_reads: Semaphore::new(VOLUME_READS),
             write_backs: Semaphore::new(WRITE_BACKS),
+            #[cfg(test)]
+            write_back_gate: Mutex::new(None),
             stats: Counters::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_write_back_gate(&self, gate: watch::Receiver<bool>) {
+        *lock(&self.write_back_gate) = Some(gate);
     }
 
     /// Stops the dispatcher and every transfer.
@@ -1417,6 +1426,11 @@ impl Shared {
             }
             notified.await;
         }
+    }
+
+    /// Whether no task or write-back is currently in flight.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.busy.load(Ordering::Acquire) == 0
     }
 
     /// Resolves once no task or write-back is left.
@@ -2062,6 +2076,35 @@ impl Shared {
             let priority = task.priority.load(Ordering::Acquire);
             let shared = Arc::clone(&self);
             tokio::spawn(async move {
+                // Ensure a panicking origin/token provider or cancelled task always finishes
+                // `task`, notifies waiters, and decrements `shared.busy` so `settled()` never
+                // wedges.
+                struct FinishGuard {
+                    shared: Arc<Shared>,
+                    task: Arc<Task>,
+                    finished: bool,
+                }
+                impl FinishGuard {
+                    fn finish(mut self, outcome: Result<Tier>) {
+                        self.finished = true;
+                        self.shared.finish(&self.task, outcome);
+                    }
+                }
+                impl Drop for FinishGuard {
+                    fn drop(&mut self) {
+                        if !self.finished {
+                            self.shared.finish(
+                                &self.task,
+                                refuse(Code::TRANSFER_FAILED, "fetch task terminated unexpectedly"),
+                            );
+                        }
+                    }
+                }
+                let guard = FinishGuard {
+                    shared: Arc::clone(&shared),
+                    task: Arc::clone(&task),
+                    finished: false,
+                };
                 let began = Instant::now();
                 let outcome = tokio::select! {
                     outcome = shared.fetch(&task, permit) => outcome,
@@ -2079,7 +2122,7 @@ impl Shared {
                         tracing::info!(object = %task.object.sha256, bytes, kept, ?tier, seconds = began.elapsed().as_secs_f64(), requests, hedged, extra, slowest_range_s, slowest_range_kbps, priority, "landed");
                     }
                 }
-                shared.finish(&task, outcome);
+                guard.finish(outcome);
             });
         }
     }
@@ -2087,7 +2130,7 @@ impl Shared {
     /// `task`'s object from the first tier that has it. Another process on this store fetching it
     /// now (Engine, for an executor's read) is waited for, so it downloads once on this machine.
     async fn fetch(self: &Arc<Self>, task: &Arc<Task>, permit: Slot) -> Result<Tier> {
-        if self.store.reuse(&task.object).unwrap_or(false) {
+        if self.store.reuse(&task.object).map_err(crate::store::Error::refusal)? {
             return Ok(Tier::Local);
         }
         let _claim = loop {
@@ -2097,7 +2140,7 @@ impl Shared {
             tokio::time::sleep(CLAIM_POLL).await;
         };
         // It may have landed while another held the claim.
-        if self.store.reuse(&task.object).unwrap_or(false) {
+        if self.store.reuse(&task.object).map_err(crate::store::Error::refusal)? {
             return Ok(Tier::Local);
         }
         let admission = self.admit(task).await?;
@@ -2573,6 +2616,20 @@ impl Shared {
         self.busy_one();
         let shared = Arc::clone(self);
         tokio::spawn(async move {
+            struct BusyGuard(Arc<Shared>);
+            impl Drop for BusyGuard {
+                fn drop(&mut self) {
+                    self.0.unbusy();
+                }
+            }
+            let _busy = BusyGuard(Arc::clone(&shared));
+            #[cfg(test)]
+            {
+                let gate = lock(&shared.write_back_gate).clone();
+                if let Some(mut gate) = gate {
+                    let _ = gate.wait_for(|released| *released).await;
+                }
+            }
             if let Ok(_writing) = shared.write_backs.acquire().await {
                 if volume.answering() {
                     let store = Arc::clone(&shared.store);
@@ -2584,7 +2641,6 @@ impl Shared {
                     };
                 }
             }
-            shared.unbusy();
         });
     }
 }
@@ -3019,6 +3075,114 @@ mod tests {
             }
             shared.congested_for_attempt(2);
             assert_eq!(lock(&shared.pace).level, 8);
+        });
+    }
+
+    #[test]
+    fn panicking_origin_decrements_busy_and_unblocks_settled_and_waiters() {
+        struct PanickingOrigin;
+        impl Origin for PanickingOrigin {
+            fn locate<'a>(&'a self, _objects: &'a [ObjectRef]) -> super::super::Boxed<'a, Result<Vec<Location>>> {
+                Box::pin(async {
+                    panic!("simulated token provider / origin panic");
+                })
+            }
+            fn public(&self) -> bool {
+                false
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(Store::open(dir.path().join("store")).unwrap());
+            let client = Client::new(super::super::SourcePolicy::default());
+            let fetcher = super::super::Fetcher::new(
+                store,
+                client,
+                None,
+                super::super::Config { requests: 1 },
+            );
+            let origin: Arc<dyn Origin> = Arc::new(PanickingOrigin);
+            let target = ObjectRef::of(b"panic-target-object");
+            let err = tokio::time::timeout(
+                Duration::from_secs(2),
+                fetcher.objects(&origin, std::slice::from_ref(&target), &super::super::Want::default()),
+            )
+            .await
+            .expect("waiter must not hang when fetch task panics")
+            .unwrap_err();
+            assert_eq!(err.code, Code::TRANSFER_FAILED);
+            tokio::time::timeout(Duration::from_secs(2), fetcher.settled())
+                .await
+                .expect("settled() must not wedge after a panicking fetch task");
+            assert!(fetcher.is_settled());
+        });
+    }
+
+    #[test]
+    fn shared_fetch_propagates_length_mismatch_as_integrity_error() {
+        struct UnreachableOrigin;
+        impl Origin for UnreachableOrigin {
+            fn locate<'a>(&'a self, _objects: &'a [ObjectRef]) -> super::super::Boxed<'a, Result<Vec<Location>>> {
+                Box::pin(async {
+                    panic!("origin must not be contacted when local blob length mismatches caller ref");
+                })
+            }
+            fn public(&self) -> bool {
+                false
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(Store::open(dir.path().join("store")).unwrap());
+            let client = Client::new(super::super::SourcePolicy::default());
+            let shared = Arc::new(Shared::new(Arc::clone(&store), client, None, 4));
+            let origin: Arc<dyn Origin> = Arc::new(UnreachableOrigin);
+
+            // Case 1: valid blob already present before claim with a different caller length.
+            let actual_pre = store.put_bytes(b"valid-pre-claim-blob").unwrap();
+            let bad_pre = ObjectRef {
+                sha256: actual_pre.sha256.clone(),
+                length: actual_pre.length + 1,
+            };
+            let waiter_pre = shared.want(&bad_pre, &origin, SOFTWARE);
+            let task_pre = waiter_pre.task();
+            let permit_pre = shared.slots.take(SOFTWARE).await;
+            let err_pre = shared.fetch(&task_pre, permit_pre).await.unwrap_err();
+            assert_eq!(err_pre.code, Code::OBJECT_ID_MISMATCH);
+            assert_eq!(crate::Failure::from(err_pre).kind, crate::Kind::Integrity);
+            assert!(store.holds(&actual_pre), "valid blob must remain intact on caller length mismatch");
+
+            // Case 2: blob lands while another process holds the claim, then post-claim reuse sees mismatch.
+            let bytes_post = b"valid-post-claim-blob";
+            let actual_post = ObjectRef::of(bytes_post);
+            let bad_post = ObjectRef {
+                sha256: actual_post.sha256.clone(),
+                length: actual_post.length + 1,
+            };
+            let claim = store.claim(&bad_post).expect("claim should succeed");
+            let waiter_post = shared.want(&bad_post, &origin, SOFTWARE);
+            let task_post = waiter_post.task();
+            let permit_post = shared.slots.take(SOFTWARE).await;
+            let shared_post = Arc::clone(&shared);
+            let handle = tokio::spawn(async move { shared_post.fetch(&task_post, permit_post).await });
+
+            // Let fetch() pass the first reuse() check (absent) and park waiting on the claim.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            store.put_bytes(bytes_post).unwrap();
+            drop(claim);
+
+            let err_post = tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("post-claim fetch must not hang")
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err_post.code, Code::OBJECT_ID_MISMATCH);
+            assert_eq!(crate::Failure::from(err_post).kind, crate::Kind::Integrity);
+            assert!(store.holds(&actual_post), "valid blob must remain intact on post-claim mismatch");
         });
     }
 }

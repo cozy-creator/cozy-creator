@@ -61,6 +61,7 @@ mod session;
 pub use session::{
     bearer, Boxed, Checkpoint, CheckpointFile, Client, Component, ComponentWriter, Config, Convert,
     ConversionControl, ConvertProgress, Download, Endpoint, Fetched, Format, HeaderMap, Open, Progress,
+    LoadPlan, LoadTicket, LoadOutcome, LoadPolicy, LoadProgress, Ready,
     Read, ReadInto, Ref, Request, Selection, TokenProvider, Writer, WriterOptions,
 };
 #[cfg(all(feature = "net", feature = "quantize"))]
