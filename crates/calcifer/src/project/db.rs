@@ -507,7 +507,7 @@ fn read_lock(conn: &Connection, at: &Path) -> Result<Lock, Error> {
     Ok(lock)
 }
 
-fn require_current(conn: &Connection, path: &Path) -> Result<(), Error> {
+pub(super) fn require_current(conn: &Connection, path: &Path) -> Result<(), Error> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(|error| sql(path, error))?;
     if !(UNNUMBERED..=VERSION).contains(&version) {
         return Err(Error::new(Kind::Validation, "project_db_version", format!("{} uses schema {version}, which this Cozy can't open (it opens up to schema {VERSION}).", path.display()))

@@ -38,6 +38,7 @@ pub(crate) mod model;
 mod nodes;
 pub(crate) mod numbers;
 mod remote;
+mod render_plan;
 mod thumbs;
 pub(crate) mod binder;
 pub(crate) use binder::Inline;
@@ -253,6 +254,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/render-actions", post(actions::submit))
         .route("/v1/projects/{id}/render-actions/{action}", get(actions::read))
         .route("/v1/projects/{id}/render-quotes", post(render_quotes))
+        .route("/v1/projects/{id}/render-plan", get(render_plan::read))
         .route("/v1/projects/{id}/runs/submit", post(crate::runs::submit_project))
         .route("/v1/projects/{id}/runs/{run}", get(crate::api::show))
         .route("/v1/projects/{id}/runs/{run}/cancel", post(crate::api::cancel))
@@ -4266,6 +4268,11 @@ impl Asking {
     /// What a render of box `name` would send `function` of `package` (`binder::foreseen`): its fields bound, a mention of a box not
     /// rendered yet as its kind, and no pickup (only a gesture makes one). None: it has no such box, or `package` no such function.
     pub(super) fn request(&self, name: &str, package: &Package, function: &str) -> Option<Value> {
+        self.with_call(name, package, function, |call| Value::Object(binder::foreseen(&call)))
+    }
+
+    /// Keep the canvas estimate and the read-only render plan on the same authoring snapshot and binder.
+    fn with_call<T>(&self, name: &str, package: &Package, function: &str, inspect: impl FnOnce(binder::Call<'_>) -> T) -> Option<T> {
         let i = find(&self.doc, name).ok()?;
         let callable = package.callable(function)?;
         let (fields, reserved, title, tool) = (self.doc.inputs_of(i), package.reserved(), package.title(), self.doc.target(i));
@@ -4274,7 +4281,7 @@ impl Asking {
             name, tool: &tool, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc: &self.doc,
             own: Some(i), lock: &self.lock, stand: &self.stand, gone: &gone, pickup: None, inline: &[], prefer_cleaned: false,
         };
-        Some(Value::Object(binder::foreseen(&call)))
+        Some(inspect(call))
     }
 }
 

@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory(prefix="render-plan-", dir=Path.home()) as tmp:
         return json.loads(result.stdout)
 
     def edit(src):
-        clips = [{"clip": src, "in": 0, "out": 24}]
+        clips = [{"clip": src}]
         return {"cozy/edit": {"fps": 24, "resolution": "720p", "timeline": {"tracks": [{"clips": clips}]}}}
 
     source = work / "still.png"
