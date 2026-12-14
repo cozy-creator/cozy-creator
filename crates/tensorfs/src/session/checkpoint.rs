@@ -940,7 +940,9 @@ mod blocking_tests {
         assert_eq!(bytes, token);
         assert!(client.store.holds(&token_ref));
 
-        // Once read_or_fetch returns and drops its Hold, GC can reclaim the unpinned blob.
+        // Once read_or_fetch returns (dropping its Hold) and the checkpoint itself drops
+        // (releasing its open-handle Hold), GC can reclaim the unpinned blob.
+        drop(ck);
         let ts = std::time::SystemTime::now().checked_sub(old).unwrap();
         platform::durable::set_times(
             &client.store.path(&token_ref).unwrap(),
