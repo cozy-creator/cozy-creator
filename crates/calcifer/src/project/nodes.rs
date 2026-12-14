@@ -106,7 +106,7 @@ impl Take {
         if let Some(number) = self.number { take.insert("number".to_owned(), json!(number)); }
         take.insert("state".to_owned(), json!(self.state));
         if let Some(file) = &self.file { take.insert("file".to_owned(), json!(file)); }
-        if let Some(run) = self.run.filter(|_| self.state != "done") { take.insert("run".to_owned(), json!(run)); }
+        if let Some(run) = self.run { take.insert("run".to_owned(), json!(run)); }
         Value::Object(take)
     }
 }
@@ -308,4 +308,27 @@ pub(super) async fn nodes_of(api: &Arc<Api>, project: &Arc<super::Project>, name
         answer.nodes.insert(view.name.clone(), value);
     }
     Ok(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::folder::Version;
+
+    #[test]
+    fn landed_take_keeps_its_recorded_run_across_reload() {
+        let mut lock = Lock::default();
+        lock.asset_mut("shot", "video").list(Version {
+            number: 3, run: Some(41), run_id: Some(api::ids::RunId::mint([5; 12])),
+            files: std::collections::BTreeMap::from([("video".into(), "sha256:clip".into())]),
+            ..Default::default()
+        });
+        let loaded: Lock = serde_json::from_slice(&serde_json::to_vec(&lock).unwrap()).unwrap();
+        let rows = takes("shot", &loaded, FsPath::new("project"), &[]);
+        let (selected, _) = shown(&rows, None, Shown::One(3));
+        let take = selected[0].value();
+        assert_eq!(take["number"], 3);
+        assert_eq!(take["run"], 41);
+        assert_eq!(take["state"], "done");
+    }
 }
