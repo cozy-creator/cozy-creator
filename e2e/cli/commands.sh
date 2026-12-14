@@ -2202,7 +2202,7 @@ agent_api() {
 ARGV_LOG="$OUT/argv.log" COZY="$COZY" bash "$here/editorial-skill.sh" || check "offline editorial guide"
 [ -n "$LOCAL" ] || return 0
 if [ "${RUNNER_OS:-Linux}" = Linux ]; then
-  COZY="$COZY" bash "$here/render-plan.sh" > "$OUT/render-plan.log" 2>&1 || check "render-plan: $(tail -c 2000 "$OUT/render-plan.log")"
+  ARGV_LOG="$OUT/argv.log" COZY="$COZY" bash "$here/render-plan.sh" > "$OUT/render-plan.log" 2>&1 || check "render-plan: $(tail -c 2000 "$OUT/render-plan.log")"
   COZY="$COZY" bash "$here/validate-node-references.sh" > "$OUT/validate-node-references.log" 2>&1 || check "validate-node-references: $(tail -c 2000 "$OUT/validate-node-references.log")"
 fi
 step "the agent API: nodes listed and read whole, files applied, a conflict with the page's edit settled, undone from the page; explain (cl-956)"

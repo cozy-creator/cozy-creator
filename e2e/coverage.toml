@@ -43,6 +43,11 @@ test = "pr: entrypoints, explicit creation in the current directory or a named d
 [status]
 test = "pr: entrypoints, current-project health counts and warnings with an expanded full record"
 
+[plan]
+test = "pr: render-plan, explicit targets with unchanged project and run history"
+"--on" = "pr: render-plan, local and unknown machine reports"
+"--offline" = "pr: render-plan, bundled H3 and SDXL interfaces without Hub lookups"
+
 [key]
 test = "pr: project_keys, two projects' keys shown, one changed, its old KEY-N still resolving from outside both"
 

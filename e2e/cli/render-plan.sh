@@ -5,6 +5,7 @@ set -euo pipefail
 python3 - "$COZY" <<'PY'
 import hashlib
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -24,8 +25,12 @@ with tempfile.TemporaryDirectory(prefix="render-plan-", dir=Path.home()) as tmp:
     project = work / "canvas"
 
     def cli(*args, data=None, status=0):
+        argv = [*args, "--json"]
+        if log := os.environ.get("ARGV_LOG"):
+            with open(log, "a", encoding="utf-8") as stream:
+                stream.write("\x1f".join(argv) + "\x1f\x1e")
         result = subprocess.run(
-            [exe, *args, "--json"],
+            [exe, *argv],
             cwd=project if project.exists() else work,
             input=json.dumps(data) if data is not None else None,
             capture_output=True, text=True, timeout=90,
