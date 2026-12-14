@@ -1582,4 +1582,220 @@ mod tests {
         assert_eq!(parsed_f32.data_f32, f32_vals);
         assert_eq!(parsed_f32.captured_layers, vec!["l_out-4", "l_out-6"]);
     }
+
+    #[test]
+    fn resolve_child_cuda_visible_device_maps_logical_ordinals_uuids_and_bounds() {
+        use crate::llm_client::resolve_child_cuda_visible_device;
+
+        // Unset CUDA_VISIBLE_DEVICES -> direct physical ordinal string.
+        assert_eq!(
+            resolve_child_cuda_visible_device(None, 0).as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            resolve_child_cuda_visible_device(None, 1).as_deref(),
+            Some("1")
+        );
+
+        // Zero-based mask `"0,1"`.
+        assert_eq!(
+            resolve_child_cuda_visible_device(Some("0,1"), 0).as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            resolve_child_cuda_visible_device(Some("0,1"), 1).as_deref(),
+            Some("1")
+        );
+        assert_eq!(resolve_child_cuda_visible_device(Some("0,1"), 2), None);
+
+        // Non-zero-based mask `"1,2"` (prevents P0 remapping logical 1 onto physical GPU 1!).
+        assert_eq!(
+            resolve_child_cuda_visible_device(Some("1,2"), 0).as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            resolve_child_cuda_visible_device(Some("1,2"), 1).as_deref(),
+            Some("2")
+        );
+        assert_eq!(resolve_child_cuda_visible_device(Some("1,2"), 2), None);
+
+        // MIG / GPU UUIDs.
+        assert_eq!(
+            resolve_child_cuda_visible_device(Some("GPU-aaa, GPU-bbb"), 0).as_deref(),
+            Some("GPU-aaa")
+        );
+        assert_eq!(
+            resolve_child_cuda_visible_device(Some("GPU-aaa, GPU-bbb"), 1).as_deref(),
+            Some("GPU-bbb")
+        );
+        assert_eq!(
+            resolve_child_cuda_visible_device(Some("GPU-aaa, GPU-bbb"), 2),
+            None
+        );
+
+        // CUDA negative-ordinal terminator and disabled values.
+        assert_eq!(
+            resolve_child_cuda_visible_device(Some("2,3,-1,4"), 1).as_deref(),
+            Some("3")
+        );
+        assert_eq!(resolve_child_cuda_visible_device(Some("2,3,-1,4"), 2), None);
+        assert_eq!(resolve_child_cuda_visible_device(Some(""), 0), None);
+        assert_eq!(resolve_child_cuda_visible_device(Some("none"), 0), None);
+        assert_eq!(
+            resolve_child_cuda_visible_device(Some("NoDevFiles"), 0),
+            None
+        );
+    }
+
+    #[test]
+    fn filter_discovered_gpus_preserves_vram_totals_for_explicit_daemon_gpu_ids() {
+        use crate::node_daemon::filter_discovered_gpus;
+
+        let all = vec![
+            VisibleGpuInfo {
+                ordinal: 0,
+                total_vram_bytes: 32 * GIB,
+            },
+            VisibleGpuInfo {
+                ordinal: 1,
+                total_vram_bytes: 24 * GIB,
+            },
+            VisibleGpuInfo {
+                ordinal: 2,
+                total_vram_bytes: 80 * GIB,
+            },
+        ];
+
+        let filtered = filter_discovered_gpus(all.clone(), Some(&[0, 1]));
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].ordinal, 0);
+        assert_eq!(filtered[0].total_vram_bytes, 32 * GIB);
+        assert_eq!(filtered[1].ordinal, 1);
+        assert_eq!(filtered[1].total_vram_bytes, 24 * GIB);
+
+        // `None` or empty slice keeps all discovered GPUs.
+        assert_eq!(filter_discovered_gpus(all.clone(), None).len(), 3);
+        assert_eq!(filter_discovered_gpus(all, Some(&[])).len(), 3);
+    }
+
+    #[test]
+    fn daemon_peer_llm_cache_always_has_default_pre_llm_vram_host_for_idle_dit_demotion() {
+        use crate::node_daemon::{DemotableLaneModel, NodeDaemonState};
+        use crate::vram_authority::{EphemeralPoolKind, TrackedEphemeralPool};
+
+        struct StubPeerDit {
+            on_gpu: AtomicBool,
+        }
+        impl DemotableLaneModel for StubPeerDit {
+            fn construction_name(&self) -> &str {
+                "idle-peer-dit"
+            }
+            fn gpu_ids(&self) -> Vec<i32> {
+                vec![1]
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            fn is_gpu_resident(&self) -> bool {
+                self.on_gpu.load(Ordering::Acquire)
+            }
+            fn demote_to_host_ram(&self) -> u64 {
+                if self.on_gpu.swap(false, Ordering::AcqRel) {
+                    18 * GIB
+                } else {
+                    0
+                }
+            }
+        }
+
+        let authority = Arc::new(GpuMemoryAuthority::with_host_ram_budget_bytes(64 * GIB));
+        let gpu1 = authority.get_or_create_device(1, 24 * GIB);
+        seed_warm_dit(&authority, 1, "idle-peer-dit", 18);
+        let pool = Arc::new(TrackedEphemeralPool::new(
+            "gpu1:scratch",
+            EphemeralPoolKind::VmmScratchPool,
+            1,
+            2 * GIB,
+        ));
+        gpu1.register_ephemeral_pool(pool.clone());
+
+        let node = NodeDaemonState::with_authority(Arc::clone(&authority), &[0, 1]);
+        let lane1 = node.allocate_lane_id();
+        let peer_dit = Arc::new(StubPeerDit {
+            on_gpu: AtomicBool::new(true),
+        });
+        node.register_demotable_model(lane1, peer_dit.clone());
+
+        let peer_cache = node.llm_client_for_gpu(1);
+        // Even after clearing per-invoke context, the persistent daemon default host stays armed.
+        peer_cache.clear_post_te_headroom_context();
+        let host = peer_cache
+            .effective_pre_llm_vram_host()
+            .expect("peer GPU SharedLlmClientCache must carry DaemonDefaultPreLlmVramHost");
+        assert_eq!(host.trim_ephemeral_pools(1), 2 * GIB);
+        assert_eq!(host.demote_idle_siblings_until(1, &|| false), 1);
+        assert!(!peer_dit.is_gpu_resident());
+        assert_eq!(
+            gpu1.model("idle-peer-dit").unwrap().residency,
+            ModelResidencyTier::HostRam
+        );
+    }
+
+    #[test]
+    fn with_checked_out_routed_records_peer_te_even_on_panic_unwind() {
+        use crate::llm_client::{LlmClientConfig, LlmMemorySnapshot, TeInvokeRouteContext};
+        use crate::node_daemon::NodeDaemonState;
+
+        let authority = Arc::new(GpuMemoryAuthority::with_host_ram_budget_bytes(64 * GIB));
+        authority.get_or_create_device(0, 24 * GIB);
+        authority.get_or_create_device(1, 24 * GIB);
+        seed_warm_dit(&authority, 0, "ideogram-4-6-dit", 18);
+
+        let node = NodeDaemonState::with_authority(Arc::clone(&authority), &[0, 1]);
+        let router = node.te_placement_router();
+        router.set_mode(TePlacementMode::Opportunistic);
+
+        let gpu0_cache = node.llm_client_for_gpu(0);
+        let gpu1_cache = node.llm_client_for_gpu(1);
+        gpu0_cache.set_te_invoke_route(Some(TeInvokeRouteContext {
+            dit_gpu: 0,
+            active_dit_gpus: vec![0],
+            dit_required_vram_bytes: 18 * GIB,
+            dit_warm_vram_bytes: 18 * GIB,
+            request_id: "req-panic-safe".into(),
+            router: Arc::clone(&router),
+        }));
+
+        let cfg = LlmClientConfig {
+            devices: "cuda:0".into(),
+            construction: "qwen3-vl-8b".into(),
+            estimated_weight_bytes: Some(14 * GIB),
+            ..LlmClientConfig::default()
+        };
+
+        let gpu1_for_panic = gpu1_cache.clone();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            gpu0_cache.with_checked_out_routed(&cfg, |_slot, active_cfg| {
+                assert_eq!(active_cfg.devices, "cuda:1");
+                // Simulate `cozy-llama` having loaded VRAM on GPU 1 before an unwind occurs.
+                gpu1_for_panic.record_memory_snapshot(Some(LlmMemorySnapshot {
+                    vram_live_bytes: Some(14 * GIB),
+                    resident_weight_bytes: 14 * GIB,
+                    loaded_constructions: 1,
+                    device: Some(1),
+                    ..LlmMemorySnapshot::default()
+                }));
+                panic!("simulated mid-RPC panic after TE load");
+            });
+        }));
+        assert!(panic_res.is_err(), "closure should have panicked");
+        assert!(
+            !router.is_gpu_busy(1),
+            "peer GPU 1 stage lease must release cleanly on panic unwind"
+        );
+        assert!(
+            router.has_opportunistic_te_on(1),
+            "panic-safe RAII recorder must still track warm TE on peer GPU 1 so reclaim_gpu(1) cleans it up"
+        );
+    }
 }

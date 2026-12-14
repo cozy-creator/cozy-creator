@@ -1953,7 +1953,13 @@ pub struct CozyLlamaClient<S: LlmIpcStream = LocalStream> {
     /// PID reported by the remote `cozy-llama` process in its `Hello` reply (covers both
     /// auto-spawned managed children and shared per-GPU multi-client daemons).
     remote_pid: Option<u32>,
+    /// Parent logical device string (e.g. `"cuda:1"`) used for cache/config identity matching.
     devices: String,
+    /// Wire device string sent to `cozy-llama` in `Start.devices` / `Load.devices`.
+    /// When `cozy-runtime` spawns an isolated per-GPU child via `CUDA_VISIBLE_DEVICES=<phys>`,
+    /// this is `"cuda:0"` so `llama.cpp`, `libmtmd`, `ggml-cuda`, and `varena` strictly target
+    /// that single isolated physical GPU; for external explicit endpoints it mirrors `devices`.
+    wire_devices: String,
     construction: String,
     max_output_bytes: u64,
     spool_root: Option<PathBuf>,
@@ -2161,6 +2167,16 @@ impl CozyLlamaClient<LocalStream> {
                 config.max_output_bytes,
                 config.spool_root.clone(),
             );
+            // Auto-spawned shared daemons and companion children are isolated to a single physical
+            // GPU via `CUDA_VISIBLE_DEVICES=<phys_token>`, so inside the child the target GPU is
+            // always logical `"cuda:0"` (preventing `libmtmd` GPU-0 leaks and non-zero
+            // `CUDA_VISIBLE_DEVICES=1,2` remapping bugs).
+            if config.endpoint.is_none()
+                && config.auto_spawn
+                && resolve_child_cuda_visible_for_devices(&config.devices).is_some()
+            {
+                client.wire_devices = "cuda:0".to_owned();
+            }
             client.managed_child = managed_child;
             client.endpoint_path = endpoint_path;
             client.model_need_fetcher = config.model_need_relay.0.clone();
@@ -2217,6 +2233,12 @@ impl CozyLlamaClient<LocalStream> {
             config.max_output_bytes,
             config.spool_root.clone(),
         );
+        if config.endpoint.is_none()
+            && config.shared_daemon
+            && resolve_child_cuda_visible_for_devices(&config.devices).is_some()
+        {
+            client.wire_devices = "cuda:0".to_owned();
+        }
         client.endpoint_path = Some(endpoint);
         client.model_need_fetcher = config.model_need_relay.0.clone();
         client.cancel_flag = config.cancel_flag.0.clone();
@@ -3023,9 +3045,13 @@ pub struct SharedLlmClientCache {
     /// [`Self::ensure_vram_for_llm_load`] can trim ephemera / demote VMM weight pages to host RAM
     /// before `cozy-llama` loads a large PE/TE that cannot coexist with the warm DiT.
     pub(crate) incoming_engines: Arc<Mutex<Vec<Weak<strassen::engine::Engine>>>>,
-    /// Optional host callback for Tier-1 ephemeral pool trimming and Tier-2 idle sibling demotion
-    /// before `cozy-llama` loads a model under tight live VRAM.
+    /// Optional per-invoke host callback for Tier-1 ephemeral pool trimming and Tier-2 idle sibling
+    /// demotion before `cozy-llama` loads a model under tight live VRAM.
     pub(crate) pre_llm_vram_host: Arc<Mutex<Option<Arc<dyn PreLlmVramHost>>>>,
+    /// Persistent daemon-level fallback [`PreLlmVramHost`] wired onto every per-GPU cache owned by
+    /// `NodeDaemonState` (never cleared by `clear_post_te_headroom_context`), so idle peer GPUs
+    /// hosting an unleased warm DiT cleanly trim ephemera / demote idle DiTs before loading a TE.
+    pub(crate) default_pre_llm_vram_host: Arc<Mutex<Option<Arc<dyn PreLlmVramHost>>>>,
     /// Optional per-invoke intra-node multi-GPU TE placement routing context.
     pub(crate) te_invoke_route: Arc<Mutex<Option<TeInvokeRouteContext>>>,
 }
@@ -3069,6 +3095,7 @@ impl SharedLlmClientCache {
             required_post_te_headroom_bytes: Arc::new(AtomicU64::new(0)),
             incoming_engines: Arc::new(Mutex::new(Vec::new())),
             pre_llm_vram_host: Arc::new(Mutex::new(None)),
+            default_pre_llm_vram_host: Arc::new(Mutex::new(None)),
             te_invoke_route: Arc::new(Mutex::new(None)),
         }
     }
@@ -3117,6 +3144,34 @@ impl SharedLlmClientCache {
             .pre_llm_vram_host
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = host;
+    }
+
+    /// Register the persistent daemon-level fallback pre-LLM VRAM host hook (used when no
+    /// per-invoke override is armed, e.g. when this GPU acts as an idle peer for opportunistic TE
+    /// placement). Never cleared by [`Self::clear_post_te_headroom_context`].
+    pub fn set_default_pre_llm_vram_host(&self, host: Option<Arc<dyn PreLlmVramHost>>) {
+        *self
+            .default_pre_llm_vram_host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = host;
+    }
+
+    /// Return the active [`PreLlmVramHost`] (per-invoke override if set, else daemon default).
+    #[cfg_attr(
+        not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+        allow(dead_code)
+    )]
+    pub(crate) fn effective_pre_llm_vram_host(&self) -> Option<Arc<dyn PreLlmVramHost>> {
+        self.pre_llm_vram_host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .or_else(|| {
+                self.default_pre_llm_vram_host
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            })
     }
 
     /// Register an additional live incoming `Engine` (e.g. constructed lazily on a cold invoke
@@ -3702,15 +3757,31 @@ impl SharedLlmClientCache {
             te_vram_mib = te_vram >> 20,
             "opportunistic intra-node TE placement: routing cozy-llama RPC to idle peer GPU"
         );
-        let out = peer_cache.with_checked_out_for(&routed_cfg, |slot| f(slot, &routed_cfg));
-        if peer_cache.has_loaded_client() {
-            grant.record_post_rpc_state(
-                peer_cache.live_vram_bytes(),
-                peer_cache.last_memory_snapshot(),
-            );
+        // Panic-safe RAII recorder: declared AFTER `grant` so it drops BEFORE `grant` on every
+        // exit path (normal return, `Err`, or panic/unwind), ensuring `TePlacementRouter` never
+        // misses a loaded or spawned `cozy-llama` sidecar on `te_gpu` during reclaim.
+        struct RecordPeerTeOnExit<'a> {
+            grant: &'a crate::te_placement::TeRpcGrant,
+            peer_cache: &'a SharedLlmClientCache,
         }
-        drop(grant);
-        out
+        impl Drop for RecordPeerTeOnExit<'_> {
+            fn drop(&mut self) {
+                if self.peer_cache.has_loaded_client()
+                    || self.peer_cache.live_vram_bytes() > 0
+                    || self.peer_cache.shared_daemon_target().is_some()
+                {
+                    self.grant.record_post_rpc_state(
+                        self.peer_cache.live_vram_bytes(),
+                        self.peer_cache.last_memory_snapshot(),
+                    );
+                }
+            }
+        }
+        let _record_guard = RecordPeerTeOnExit {
+            grant: &grant,
+            peer_cache: &peer_cache,
+        };
+        peer_cache.with_checked_out_for(&routed_cfg, |slot| f(slot, &routed_cfg))
     }
 
     /// Ensure GPU VRAM has room for `config` before `cozy-llama` loads it. No-op when:
@@ -3786,11 +3857,7 @@ impl SharedLlmClientCache {
             });
             live
         };
-        let vram_host = self
-            .pre_llm_vram_host
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let vram_host = self.effective_pre_llm_vram_host();
 
         let total_incoming_vmm_bytes: u64 = incoming_engines
             .iter()
@@ -4015,13 +4082,13 @@ impl Drop for LlmClientCheckout {
         let prev_in_flight = self.cache.in_flight.fetch_sub(1, Ordering::AcqRel);
         drop(guard);
         drop(displaced);
+        if snap.is_some() {
+            self.cache.record_memory_snapshot(snap);
+        }
         if prev_in_flight == 1 {
             let (lock, cv) = &*self.cache.idle_condvar;
             let _notify_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             cv.notify_all();
-        }
-        if snap.is_some() {
-            self.cache.record_memory_snapshot(snap);
         }
 
         // Continuous VRAM headroom reclaim across EVERY GPU size (12 GB – 192 GB; zero `<= 40 GiB`
@@ -4105,12 +4172,15 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
         max_output_bytes: u64,
         spool_root: Option<PathBuf>,
     ) -> Self {
+        let devices = devices.into();
+        let wire_devices = devices.clone();
         Self {
             stream,
             managed_child: None,
             endpoint_path: None,
             remote_pid: None,
-            devices: devices.into(),
+            devices,
+            wire_devices,
             construction: construction.into(),
             max_output_bytes,
             spool_root,
@@ -4241,7 +4311,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
             }
 
             let start = self.send_and_recv(&Command::Start(Start {
-                devices: self.devices.clone(),
+                devices: self.wire_devices.clone(),
                 application: "cozy-llm".into(),
                 package_interface: PathBuf::new(),
                 sequence_parallel_degree: 1,
@@ -4305,7 +4375,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
                 construction: self.construction.clone(),
                 tensorfs: None,
                 actor: String::new(),
-                devices: self.devices.clone(),
+                devices: self.wire_devices.clone(),
                 sequence_parallel_degree: 1,
                 models,
                 attention_pin: String::new(),
@@ -7886,11 +7956,13 @@ fn connect_or_spawn_shared_llama(
             .unwrap_or_else(|_| Stdio::null())
     };
 
+    let child_cuda_visible = resolve_child_cuda_visible_for_devices(&config.devices);
     tracing::info!(
         bin = %bin.display(),
         socket = %socket_path.display(),
         root = %root_dir.display(),
         devices = %config.devices,
+        child_cuda_visible = child_cuda_visible.as_deref().unwrap_or(""),
         "spawning shared multi-client per-GPU cozy-llama daemon"
     );
 
@@ -7907,6 +7979,12 @@ fn connect_or_spawn_shared_llama(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr_stdio);
+    // Isolate the spawned `cozy-llama` daemon to its single target physical GPU so `llama.cpp`,
+    // `libmtmd` (which leaves `device = NULL` -> CUDA device 0), `ggml-cuda`, and `varena` can
+    // never allocate onto `dit_gpu` or mis-map non-zero-based `CUDA_VISIBLE_DEVICES=1,2`.
+    if let Some(ref vis) = child_cuda_visible {
+        cmd.env("CUDA_VISIBLE_DEVICES", vis);
+    }
     // Isolate the shared daemon in its own OS process group so Engine evicting the spawner
     // `cozy-runtime` process group never SIGKILLs the shared daemon out from under siblings.
     #[cfg(unix)]
@@ -8006,12 +8084,57 @@ fn spawn_companion_llama(config: &LlmClientConfig) -> Result<(LocalStream, Manag
         }
     }
     let bin = discover_companion_llama_binary(config)?;
+    let child_cuda_visible = resolve_child_cuda_visible_for_devices(&config.devices);
     spawn_companion_llama_with(
         &bin,
         config.companion_root.as_deref(),
         config.spool_root.as_deref(),
         DEFAULT_AUTO_SPAWN_TIMEOUT,
+        child_cuda_visible.as_deref(),
     )
+}
+
+/// Map a parent logical CUDA ordinal (e.g. `1` from `"cuda:1"`) through the parent's optional
+/// `CUDA_VISIBLE_DEVICES` list to the single physical GPU token (ordinal or UUID) to export as
+/// `CUDA_VISIBLE_DEVICES` on an isolated per-GPU `cozy-llama` child process.
+///
+/// - `(None, 1)` -> `Some("1")`
+/// - `(Some("0,1"), 1)` -> `Some("1")`
+/// - `(Some("1,2"), 1)` -> `Some("2")`
+/// - `(Some("GPU-aaa,GPU-bbb"), 1)` -> `Some("GPU-bbb")`
+/// - `(Some("1,2"), 2)` -> `None` (out of range)
+pub(crate) fn resolve_child_cuda_visible_device(
+    parent_visible: Option<&str>,
+    logical_ordinal: usize,
+) -> Option<String> {
+    match parent_visible {
+        None => Some(logical_ordinal.to_string()),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("nodevfiles")
+            {
+                return None;
+            }
+            let mut visible = Vec::new();
+            for token in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(ord) = token.parse::<i32>()
+                    && ord < 0
+                {
+                    break;
+                }
+                visible.push(token);
+            }
+            visible.get(logical_ordinal).map(|&tok| tok.to_owned())
+        }
+    }
+}
+
+fn resolve_child_cuda_visible_for_devices(devices: &str) -> Option<String> {
+    let ord = parse_cuda_ordinal_for_llama(devices)?;
+    let parent_visible = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+    resolve_child_cuda_visible_device(parent_visible.as_deref(), ord as usize)
 }
 
 fn parse_cuda_ordinal_for_llama(devices: &str) -> Option<i32> {
@@ -8038,6 +8161,7 @@ fn spawn_companion_llama_with(
     root_override: Option<&Path>,
     spool_root: Option<&Path>,
     startup_timeout: Duration,
+    cuda_visible_device: Option<&str>,
 ) -> Result<(LocalStream, ManagedLlamaProcess)> {
     let (socket_dir, socket_path) = create_companion_socket_dir(spool_root)?;
     let cleanup_guard = ScopedSpoolDir {
@@ -8074,6 +8198,9 @@ fn spawn_companion_llama_with(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr_stdio);
+    if let Some(vis) = cuda_visible_device {
+        cmd.env("CUDA_VISIBLE_DEVICES", vis);
+    }
 
     let child = cmd.spawn().map_err(|err| {
         Error::TextEncoder(format!(
@@ -9147,6 +9274,7 @@ pub(crate) mod tests {
             Some(dir.path()),
             Some(dir.path()),
             Duration::from_secs(10),
+            None,
         )
         .err()
         .expect("early-exiting mock must fail");
