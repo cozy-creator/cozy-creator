@@ -125,6 +125,7 @@ test = "pr: models"
 "--limit" = "pr: models"
 "--offset" = "pr: catalog pagination parser and model list pages"
 "--on" = "pr: models"
+"--expert" = "pending: TensorHub GET /v1/models?include=expert (tensorhub#1704); unit-tested in crates/api, crates/calcifer, and crates/cli"
 ["model show"]
 test = "pr: models, zhengpeng7/birefnet's lanes and components from its headers"
 "--lane" = "pr: models, one lane"
@@ -144,6 +145,7 @@ test = "pr: lora_metadata, an uploaded LoRA's card (triggers, strength) read bac
 "--limit" = "pending: authoritative Hub role metadata"
 "--offset" = "pending: authoritative Hub role metadata"
 "--on" = "pending: LoRA classification in local inventory"
+"--expert" = "pending: TensorHub GET /v1/models?include=expert (tensorhub#1704); unit-tested in crates/api, crates/calcifer, and crates/cli"
 ["lora install"]
 test = "pending: same download handler as model install"
 "--lane" = "pending: same download handler as model install"
@@ -166,6 +168,7 @@ test = "release: LoRA metadata fixture"
 "--untag" = "pending: shared model edit handler"
 "--trigger" = "release: LoRA metadata fixture"
 "--strength" = "release: LoRA metadata fixture"
+"--expert" = "pending: TensorHub PATCH /v1/models/{org}/{name} expert support (tensorhub#1704); unit-tested in crates/api, crates/calcifer, and crates/cli"
 ["lora upload"]
 test = "release: adapter weights uploaded without inference"
 "--lane" = "release: adapter weights uploaded without inference"
@@ -186,6 +189,7 @@ test = "release: throwaway model, family and tags set and cleared"
 "--family" = "release: throwaway model, family set and cleared (none)"
 "--tag" = "release: throwaway model, tags added"
 "--untag" = "release: throwaway model, a tag removed in any case and spacing, one it never had, then each cleared"
+"--expert" = "pending: TensorHub PATCH /v1/models/{org}/{name} expert support (tensorhub#1704); unit-tested in crates/api, crates/calcifer, and crates/cli"
 ["model upload"]
 test = "release: throwaway model, uploaded from a file, from a held file, from a run's output, and a commit recorded"
 "--on" = "release: throwaway model"
@@ -256,6 +260,8 @@ test = "pr: agent, two nodes deleted as one edit and brought back by the page's 
 test = "pr: agent, the file, a kind, a tool's block and one field of it in words; a field's typo refused with its fix"
 "--schema" = "pr: agent, JSON Schema 2020-12 of the file and of a tool's block"
 "--guide" = "pr: editorial-skill, the bundled offline editing guide as Markdown and JSON without config or Calcifer"
+"--catalog" = "pending: unified expert catalog discovery (unit-tested in crates/calcifer/src/toolbox.rs and crates/cli/src/node/mod.rs)"
+"--kind" = "pending: filters explain --catalog by media kind (unit-tested in crates/calcifer/src/toolbox.rs and crates/cli/src/node/mod.rs)"
 
 # Hidden (`hide = true`, in no --help): probed in the binary; `coverage.py --source` finds any not listed here.
 [hidden]

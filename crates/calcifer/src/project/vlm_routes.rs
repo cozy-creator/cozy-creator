@@ -228,6 +228,21 @@ fn resolve_model_tags(api: &Api, model: Option<&str>, asked_tags: Vec<String>) -
     resolve_model_tags_from(&api.model_tags, &hub, model, asked_tags)
 }
 
+/// Resolves cached TensorHub `expert` metadata for the active checkpoint without any blocking network call.
+fn resolve_model_expert_from(
+    cache: &crate::hub::ModelTags,
+    hub: &str,
+    model: Option<&str>,
+) -> Option<::api::hub::ModelExpert> {
+    let model = model?;
+    cache.expert_for(hub, model)
+}
+
+fn resolve_model_expert(api: &Api, model: Option<&str>) -> Option<::api::hub::ModelExpert> {
+    let hub = api.machines.hubs.default_origin();
+    resolve_model_expert_from(&api.model_tags, &hub, model)
+}
+
 /// Resolves mentions and optional reference image paths for a rewrite request from project state.
 fn collect_rewrite_context(
     folder: &folder::Folder,
@@ -418,19 +433,30 @@ pub(super) async fn rewrite_prompt(
         })?
     };
 
+    let resolved_tool = crate::toolbox::tool_of(&api, &tool, &project.folder.dir)
+        .await
+        .ok();
     let supports_negative = match asked.supports_negative {
         Some(flag) => flag,
-        None => match crate::toolbox::fields_of(&api, &tool, &project.folder.dir).await {
-            Some(fields) => fields.iter().any(|f| f.field == "negative_prompt"),
+        None => match resolved_tool.as_ref() {
+            Some(held) => held.fields.iter().any(|f| f.field == "negative_prompt"),
             None => rewrite::supports_negative_fallback(&tool),
         },
     };
     let model_key = rewrite::model_key(&tool, model.as_deref().map(|m| json!(m)).as_ref());
-    let model_tags = resolve_model_tags(&api, model.as_deref(), asked.model_tags);
+    let effective_model = model.as_deref().or_else(|| {
+        resolved_tool
+            .as_ref()
+            .and_then(|t| t.model.as_ref())
+            .and_then(|m| m.default.as_deref())
+    });
+    let model_tags = resolve_model_tags(&api, effective_model, asked.model_tags);
+    let expert = resolve_model_expert(&api, effective_model);
     let rewrite_req = RewriteRequest {
         tool,
         model,
         model_tags,
+        expert,
         field: asked.field,
         prompt: asked.prompt.clone(),
         mentions,
@@ -1059,5 +1085,38 @@ mod tests {
         assert!(done_single["negative_prompt"].is_null());
         assert_eq!(done_single["model_key"], json!("flux.3-klein/image"));
         assert_eq!(done_single["supports_negative"], json!(false));
+    }
+
+    #[test]
+    fn resolve_model_expert_reads_cached_expert_without_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = "https://tensorhub.com";
+        let cache = crate::hub::ModelTags::load(dir.path());
+        let card: ::api::hub::types::ModelCard = serde_json::from_value(json!({
+            "model": {
+                "org": "studio",
+                "name": "cel-shade-xl",
+                "tags": ["anime"],
+                "expert": {
+                    "summary": "Cel-shaded anime checkpoint",
+                    "prompting": {
+                        "dialect": "illustrious",
+                        "rules": "Use concise Danbooru tags."
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        cache.record_card(hub, &card);
+
+        let expert =
+            resolve_model_expert_from(&cache, hub, Some("studio/cel-shade-xl@0.1.0")).unwrap();
+        assert_eq!(expert.summary.as_deref(), Some("Cel-shaded anime checkpoint"));
+        assert_eq!(
+            expert.prompting.as_ref().and_then(|p| p.dialect.as_deref()),
+            Some("illustrious")
+        );
+        assert!(resolve_model_expert_from(&cache, hub, Some("studio/unknown")).is_none());
+        assert!(resolve_model_expert_from(&cache, hub, None).is_none());
     }
 }

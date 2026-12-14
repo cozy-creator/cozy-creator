@@ -250,11 +250,32 @@ impl Client {
         offset: u32,
         role: Option<&str>,
     ) -> Result<ModelSearch, Error> {
+        self.search_models_with_expert(q, family, tags, no_tags, limit, offset, role, false)
+            .await
+    }
+
+    /// Searches Hub models, optionally appending `include=expert` (`expert`, plus LoRA `triggers` and `strength`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_models_with_expert(
+        &self,
+        q: Option<&str>,
+        family: Option<&str>,
+        tags: &[String],
+        no_tags: &[String],
+        limit: u32,
+        offset: u32,
+        role: Option<&str>,
+        include_expert: bool,
+    ) -> Result<ModelSearch, Error> {
         let request = self.at(Method::GET, "/v1/models", &[]);
-        let tagged = tags.iter().map(|t| ("tag", t.as_str())).chain(no_tags.iter().map(|t| ("no_tag", t.as_str())));
+        let tagged = tags
+            .iter()
+            .map(|t| ("tag", t.as_str()))
+            .chain(no_tags.iter().map(|t| ("no_tag", t.as_str())));
+        let include = include_expert.then_some("expert");
         self.json(
             request
-                .query(&[("q", q), ("family", family), ("role", role)])
+                .query(&[("q", q), ("family", family), ("role", role), ("include", include)])
                 .query(&tagged.collect::<Vec<_>>())
                 .query(&[("limit", limit), ("offset", offset)]),
         )
@@ -1146,5 +1167,48 @@ mod catalog_tests {
         assert_eq!(query["family"], "sdxl");
         assert_eq!(query["tag"], "art");
         assert_eq!(query["no_tag"], "nsfw");
+        assert!(!query.contains_key("include"));
+    }
+
+    #[tokio::test]
+    async fn include_expert_query_param_is_sent_and_parsed_on_search() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let received = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+            reader.read_line(&mut request).unwrap();
+            let body = r#"{"models":[{"org":"crody","name":"nova-anime-xl","role":"model","family":"sdxl","tags":["anime"],"expert":{"summary":"Anime SDXL","capabilities":["t2i"],"styles":["anime"],"prompting":{"dialect":"illustrious"}}}],"search":{"total":1}}"#;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            request
+        });
+        let client = Client::connect(
+            &format!("http://{address}"),
+            reqwest::Client::new(),
+            Credential::Anonymous,
+        );
+        let answer = client
+            .search_models_with_expert(None, None, &[], &[], 200, 0, None, true)
+            .await
+            .unwrap();
+        assert_eq!(answer.models.len(), 1);
+        let expert = answer.models[0].expert.as_ref().expect("expert parsed");
+        assert_eq!(expert.summary.as_deref(), Some("Anime SDXL"));
+        assert_eq!(
+            expert.prompting.as_ref().and_then(|p| p.dialect.as_deref()),
+            Some("illustrious")
+        );
+        let request = received.join().unwrap();
+        let path = request.split_whitespace().nth(1).unwrap();
+        let url = url::Url::parse(&format!("http://{address}{path}")).unwrap();
+        let query: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(query["include"], "expert");
+        assert_eq!(query["limit"], "200");
     }
 }

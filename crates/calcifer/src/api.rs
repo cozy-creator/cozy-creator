@@ -305,6 +305,7 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
         .route("/v1/tools", get(crate::toolbox::list))
         .route("/v1/tools/list", post(crate::toolbox::change))
         .route("/v1/tools/browse", get(crate::toolbox::browse))
+        .route("/v1/tools/catalog", get(crate::toolbox::catalog))
         .route("/v1/packages/installed", get(crate::toolbox::installed_packages))
         .route(
             "/v1/packages/install",

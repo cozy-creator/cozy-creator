@@ -312,6 +312,7 @@ pub(crate) async fn upload(ctx: &Context, args: Upload, noun: &str) -> Result<Ex
                 family: args.family,
                 tag: args.tag,
                 untag: vec![],
+                expert: None,
                 triggers: None,
                 strength: None,
             },

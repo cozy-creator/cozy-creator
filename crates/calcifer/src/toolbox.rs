@@ -33,8 +33,9 @@ use ::api::hub::cards;
 use api::{
     builtins,
     calcifer::tool::{
-        self, Browsed, BrowsedPackage, InstallPackageRequest, InstalledPackage, InstalledPackages,
-        Tool, UninstalledPackage, Tools,
+        self, Browsed, BrowsedPackage, CatalogCheckpoint, CatalogLora, CatalogTool,
+        CatalogToolField, CatalogToolSlot, InstallPackageRequest, InstalledPackage,
+        InstalledPackages, Tool, ToolCatalog, Tools, UninstalledPackage,
     },
     choices::{self, Choices},
     config::Origin,
@@ -139,6 +140,251 @@ async fn list_tools(api: &Arc<Api>, asked: Asked) -> Result<Json<Tools>, Refusal
 
     crate::hub::checkpoints::families(api, &hub, &mut tools);
     Ok(Json(Tools { tools }))
+}
+
+#[derive(Default, Deserialize)]
+pub(crate) struct CatalogAsked {
+    hub: Option<String>,
+    project: Option<String>,
+    kind: Option<String>,
+    #[serde(default)]
+    refresh: bool,
+}
+
+/// `GET /v1/tools/catalog`: unified expert catalog for agents and Auto routing — installed tools
+/// filtered by optional `kind` and joined with TensorHub `expert` metadata for their default
+/// checkpoints, plus compatible TensorHub fine-tunes (`checkpoints`) and LoRAs (`loras`).
+pub(crate) async fn catalog(
+    State(api): State<Arc<Api>>,
+    query: Result<Query<CatalogAsked>, QueryRejection>,
+) -> Result<Response, Refusal> {
+    let Query(asked) = query?;
+    let kind = asked
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_ascii_lowercase);
+    if kind
+        .as_deref()
+        .is_some_and(|k| !matches!(k, "image" | "video" | "audio" | "text" | "edit"))
+    {
+        return Err(Refusal(Error::new(
+            Kind::Usage,
+            "catalog_kind_invalid",
+            "The kind must be image, video, audio, text or edit.",
+        )));
+    }
+    let project = asked.project.clone();
+    vault::project_reply(&api, project.as_deref(), list_catalog(&api, asked, kind)).await
+}
+
+async fn list_catalog(
+    api: &Arc<Api>,
+    asked: CatalogAsked,
+    kind: Option<String>,
+) -> Result<Json<ToolCatalog>, Refusal> {
+    let hub = runs::hub(api, asked.hub.as_deref().unwrap_or_default());
+    if let Ok(origin) = Origin::parse(&hub) {
+        let _ = crate::hub::models::sync_expert_catalog(api, &origin, asked.refresh).await;
+    }
+    let Json(Tools { tools }) = list_tools(
+        api,
+        Asked {
+            q: None,
+            hub: asked.hub,
+            project: asked.project,
+        },
+    )
+    .await?;
+    let entries = api.model_tags.entries_for_hub(&hub);
+    Ok(Json(build_tool_catalog(&tools, &entries, kind.as_deref())))
+}
+
+fn canonical_model_slug(reference: &str) -> Option<String> {
+    let (raw, _) = api::model_ref::components(reference.trim());
+    match api::model_ref::ModelRef::parse(raw).ok()? {
+        api::model_ref::ModelRef::Hub { model, .. }
+        | api::model_ref::ModelRef::Checkpoint { model, .. } => Some(model.to_string()),
+        api::model_ref::ModelRef::Local(_) | api::model_ref::ModelRef::Provider(_) => None,
+    }
+}
+
+fn entry_matches_kind(
+    entry: &crate::hub::models::CatalogModelEntry,
+    kind: Option<&str>,
+    active_families: &BTreeSet<String>,
+) -> bool {
+    let Some(kind) = kind else {
+        return true;
+    };
+    if let Some(fam) = entry.family.as_deref() {
+        let norm = fam.trim().to_ascii_lowercase();
+        if !norm.is_empty() && active_families.contains(&norm) {
+            return true;
+        }
+    }
+    let Some(expert) = entry.expert.as_ref() else {
+        return false;
+    };
+    expert.capabilities.iter().any(|cap| {
+        let norm = cap.trim().to_ascii_lowercase();
+        match kind {
+            "image" => matches!(
+                norm.as_str(),
+                "t2i" | "i2i" | "edit" | "inpaint" | "outpaint" | "text_render" | "upscale" | "image"
+            ),
+            "video" => matches!(norm.as_str(), "t2v" | "i2v" | "ref2v" | "v2v" | "video"),
+            "audio" => matches!(norm.as_str(), "audio" | "t2a" | "tts" | "music" | "sfx"),
+            "text" => matches!(norm.as_str(), "text" | "llm" | "vlm" | "chat"),
+            _ => false,
+        }
+    })
+}
+
+/// Assembles a [`ToolCatalog`] from installed `tools` and cached Hub `entries`, optionally
+/// filtered to a single media `kind` (`image`, `video`, `audio`, `text`, or `edit`).
+pub(crate) fn build_tool_catalog(
+    tools: &[Tool],
+    entries: &[crate::hub::models::CatalogModelEntry],
+    kind: Option<&str>,
+) -> ToolCatalog {
+    let by_slug: HashMap<String, &crate::hub::models::CatalogModelEntry> = entries
+        .iter()
+        .filter_map(|entry| Some((canonical_model_slug(&entry.model)?, entry)))
+        .collect();
+
+    let filtered_tools: Vec<&Tool> = tools
+        .iter()
+        .filter(|tool| {
+            kind.is_none_or(|wanted| {
+                api::calcifer::node::kind_of(&tool.makes, Some(&tool.id))
+                    .eq_ignore_ascii_case(wanted)
+            })
+        })
+        .collect();
+
+    let mut active_families: BTreeSet<String> = BTreeSet::new();
+    for tool in &filtered_tools {
+        if let Some(fam) = tool.model.as_ref().and_then(|m| m.family.as_deref()) {
+            let norm = fam.trim().to_ascii_lowercase();
+            if !norm.is_empty() {
+                active_families.insert(norm);
+            }
+        }
+        for slot in &tool.models {
+            if let Some(fam) = slot.family.as_deref() {
+                let norm = fam.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    active_families.insert(norm);
+                }
+            }
+        }
+        let pkg = shown(&tool.package).to_ascii_lowercase();
+        if !pkg.is_empty() {
+            active_families.insert(pkg);
+        }
+    }
+
+    let catalog_tools: Vec<CatalogTool> = filtered_tools
+        .into_iter()
+        .map(|tool| {
+            let default_model = tool
+                .model
+                .as_ref()
+                .and_then(|m| m.default.clone())
+                .or_else(|| tool.models.iter().find_map(|m| m.default.clone()));
+            let family = tool
+                .model
+                .as_ref()
+                .and_then(|m| m.family.clone())
+                .or_else(|| tool.models.iter().find_map(|m| m.family.clone()));
+            let expert = default_model
+                .as_deref()
+                .and_then(canonical_model_slug)
+                .and_then(|slug| by_slug.get(&slug))
+                .and_then(|entry| entry.expert.clone());
+            let slots: Vec<CatalogToolSlot> = if !tool.models.is_empty() {
+                tool.models
+                    .iter()
+                    .map(|m| CatalogToolSlot {
+                        slot: m.slot.clone(),
+                        default: m.default.clone(),
+                        family: m.family.clone(),
+                    })
+                    .collect()
+            } else {
+                tool.model
+                    .iter()
+                    .map(|m| CatalogToolSlot {
+                        slot: m.slot.clone(),
+                        default: m.default.clone(),
+                        family: m.family.clone(),
+                    })
+                    .collect()
+            };
+            let fields: Vec<CatalogToolField> = tool
+                .fields
+                .iter()
+                .filter(|f| !f.hidden)
+                .map(|f| CatalogToolField {
+                    field: f.field.clone(),
+                    ty: f.ty,
+                    required: f.required,
+                    default: f.default.clone(),
+                    accept: f.accept.clone(),
+                })
+                .collect();
+            CatalogTool {
+                id: tool.id.clone(),
+                package: tool.package.clone(),
+                function: tool.function.clone(),
+                label: tool.label.clone(),
+                package_title: tool.package_title.clone(),
+                makes: api::calcifer::node::kind_of(&tool.makes, Some(&tool.id)).to_owned(),
+                description: tool.description.clone(),
+                supports_negative_prompt: tool.fields.iter().any(|f| f.field == "negative_prompt"),
+                default_model,
+                family,
+                slots,
+                fields,
+                expert,
+            }
+        })
+        .collect();
+
+    let mut checkpoints = Vec::new();
+    let mut loras = Vec::new();
+    for entry in entries {
+        if !entry_matches_kind(entry, kind, &active_families) {
+            continue;
+        }
+        match entry.role.as_deref() {
+            Some("model") => checkpoints.push(CatalogCheckpoint {
+                model: entry.model.clone(),
+                family: entry.family.clone(),
+                tags: entry.tags.clone(),
+                expert: entry.expert.clone(),
+            }),
+            Some("lora") => loras.push(CatalogLora {
+                model: entry.model.clone(),
+                family: entry.family.clone(),
+                tags: entry.tags.clone(),
+                triggers: entry.triggers.clone(),
+                strength: entry.strength,
+                expert: entry.expert.clone(),
+            }),
+            _ => {}
+        }
+    }
+    checkpoints.sort_by(|a, b| a.model.cmp(&b.model));
+    loras.sort_by(|a, b| a.model.cmp(&b.model));
+
+    ToolCatalog {
+        tools: catalog_tools,
+        checkpoints,
+        loras,
+    }
 }
 
 /// Retired `POST /v1/tools/list`: fails loudly with HTTP 410 Gone now that `GET /v1/tools` serves
@@ -1221,5 +1467,135 @@ mod tests {
         assert_eq!(err.code, "wasm_download_failed");
 
         server.abort();
+    }
+
+    #[test]
+    fn build_tool_catalog_filters_by_kind_and_joins_expert_metadata() {
+        let mut tools = builtins::tools();
+        tools.push(tool::edit());
+        let sdxl_default = tools
+            .iter()
+            .find(|t| t.id == "sdxl/image")
+            .and_then(|t| t.model.as_ref())
+            .and_then(|m| m.default.clone())
+            .expect("sdxl/image has a default model");
+        let sdxl_slug = canonical_model_slug(&sdxl_default).expect("valid hub slug");
+
+        let sdxl_expert = api::calcifer::hub::ModelExpert {
+            summary: Some("Photorealistic and artistic SDXL base".into()),
+            capabilities: vec!["t2i".into()],
+            styles: vec!["photoreal".into()],
+            prompting: Some(api::calcifer::hub::ModelExpertPrompting {
+                dialect: Some("natural".into()),
+                rules: Some("Keep prompts crisp for CLIP.".into()),
+                supports_negative_prompt: Some(true),
+                default_negative_prompt: Some("blurry, low quality".into()),
+                avoid: vec!["8k".into()],
+            }),
+            recommended: Some(api::calcifer::hub::ModelExpertRecommended {
+                cfg: Some(7.0),
+                steps: Some(30),
+                megapixels: Some(1.0),
+                aspect_ratios: vec!["1:1".into(), "3:4".into()],
+            }),
+        };
+
+        let entries = vec![
+            crate::hub::models::CatalogModelEntry {
+                model: shown(&sdxl_slug),
+                role: Some("model".into()),
+                family: Some("sdxl".into()),
+                tags: vec!["sdxl".into()],
+                triggers: vec![],
+                strength: None,
+                expert: Some(sdxl_expert.clone()),
+            },
+            crate::hub::models::CatalogModelEntry {
+                model: "crody/nova-anime-xl".into(),
+                role: Some("model".into()),
+                family: Some("sdxl".into()),
+                tags: vec!["anime".into(), "dialect-illustrious".into()],
+                triggers: vec![],
+                strength: None,
+                expert: Some(api::calcifer::hub::ModelExpert {
+                    summary: Some("Cel-shaded anime SDXL checkpoint".into()),
+                    capabilities: vec!["t2i".into()],
+                    styles: vec!["anime".into()],
+                    ..Default::default()
+                }),
+            },
+            crate::hub::models::CatalogModelEntry {
+                model: "studio/cinematic-motion".into(),
+                role: Some("model".into()),
+                family: Some("minimax-h3".into()),
+                tags: vec!["video".into()],
+                triggers: vec![],
+                strength: None,
+                expert: Some(api::calcifer::hub::ModelExpert {
+                    summary: Some("Cinematic video model".into()),
+                    capabilities: vec!["t2v".into(), "ref2v".into()],
+                    ..Default::default()
+                }),
+            },
+            crate::hub::models::CatalogModelEntry {
+                model: "studio/ink-lora".into(),
+                role: Some("lora".into()),
+                family: Some("sdxl".into()),
+                tags: vec!["ink".into()],
+                triggers: vec!["ink_lines".into()],
+                strength: Some(0.8),
+                expert: Some(api::calcifer::hub::ModelExpert {
+                    summary: Some("Clean ink lineart LoRA".into()),
+                    styles: vec!["illustration".into()],
+                    ..Default::default()
+                }),
+            },
+        ];
+
+        // Full catalog includes all kinds, checkpoints, and LoRAs.
+        let full = build_tool_catalog(&tools, &entries, None);
+        assert!(full.tools.iter().any(|t| t.id == "sdxl/image"));
+        assert!(full.tools.iter().any(|t| t.id == "minimax-h3/generate"));
+        assert_eq!(full.checkpoints.len(), 3);
+        assert_eq!(full.loras.len(), 1);
+
+        // Expert metadata is joined onto sdxl/image via its default checkpoint ref.
+        let sdxl_tool = full.tools.iter().find(|t| t.id == "sdxl/image").unwrap();
+        assert!(sdxl_tool.supports_negative_prompt);
+        assert_eq!(sdxl_tool.expert.as_ref(), Some(&sdxl_expert));
+        assert!(!sdxl_tool.slots.is_empty());
+        assert!(!sdxl_tool.fields.is_empty());
+
+        // Filtering by `kind = Some("image")` keeps image tools and SDXL checkpoints/LoRAs,
+        // and excludes video tools and video-only checkpoints.
+        let images = build_tool_catalog(&tools, &entries, Some("image"));
+        assert!(images.tools.iter().all(|t| t.makes == "image"));
+        assert!(!images.tools.iter().any(|t| t.id == "minimax-h3/generate"));
+        assert!(
+            images
+                .checkpoints
+                .iter()
+                .any(|c| c.model == "crody/nova-anime-xl")
+        );
+        assert!(
+            !images
+                .checkpoints
+                .iter()
+                .any(|c| c.model == "studio/cinematic-motion")
+        );
+        assert_eq!(images.loras.len(), 1);
+        assert_eq!(images.loras[0].triggers, vec!["ink_lines".to_owned()]);
+        assert_eq!(images.loras[0].strength, Some(0.8));
+
+        // Filtering by `kind = Some("video")` keeps video tools and video checkpoints.
+        let videos = build_tool_catalog(&tools, &entries, Some("video"));
+        assert!(videos.tools.iter().all(|t| t.makes == "video"));
+        assert!(
+            videos
+                .checkpoints
+                .iter()
+                .any(|c| c.model == "studio/cinematic-motion")
+        );
+        assert!(videos.loras.is_empty());
     }
 }

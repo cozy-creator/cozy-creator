@@ -102,7 +102,16 @@ impl Catalog {
         let (local, bytes) = local_state(self.local.as_deref(), &row.model);
         // An unreleased model reads only to its owner, its org and admins (xs-173).
         let model = if row.private { format!("{} (private)", row.model) } else { row.model.clone() };
-        vec![model, row.family.clone().unwrap_or_else(|| "—".into()), bytes.map_or_else(|| "—".into(), output::bytes), local.into()]
+        let mut cols = vec![
+            model,
+            row.family.clone().unwrap_or_else(|| "—".into()),
+            bytes.map_or_else(|| "—".into(), output::bytes),
+            local.into(),
+        ];
+        if self.query.include_expert {
+            cols.push(format_expert_cell(row.expert.as_ref()));
+        }
+        cols
     }
 
     pub(super) fn tables(&self) -> Vec<(String, Vec<Vec<String>>)> {
@@ -117,6 +126,31 @@ impl Catalog {
         document["local_models"] = serde_json::to_value(self.local_records(false)).expect("local inventory serializes");
         document["unclassified_local"] = serde_json::to_value(self.local_records(true)).expect("local inventory serializes");
         document
+    }
+}
+
+fn format_expert_cell(expert: Option<&api::calcifer::hub::ModelExpert>) -> String {
+    let Some(expert) = expert else {
+        return "—".into();
+    };
+    let mut parts = Vec::new();
+    if let Some(summary) = expert.summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(summary.to_owned());
+    }
+    let mut meta = Vec::new();
+    if !expert.capabilities.is_empty() {
+        meta.push(expert.capabilities.join(", "));
+    }
+    if !expert.styles.is_empty() {
+        meta.push(expert.styles.join(", "));
+    }
+    if !meta.is_empty() {
+        parts.push(format!("[{}]", meta.join(" · ")));
+    }
+    if parts.is_empty() {
+        "—".into()
+    } else {
+        parts.join(" ")
     }
 }
 
@@ -170,6 +204,7 @@ mod tests {
                 role: "model".into(),
                 limit: 2,
                 offset: 2,
+                include_expert: false,
             },
             ModelSearch {
                 models: vec![
@@ -252,5 +287,25 @@ mod tests {
         view.local = None;
         assert!(view.document()["local_models"].is_null());
         assert!(view.tables().iter().any(|(title, _)| title == "LOCAL (unknown)"));
+    }
+
+    #[test]
+    fn expert_column_is_shown_when_include_expert_is_set() {
+        let mut view = catalog();
+        view.query.include_expert = true;
+        view.page.models[0].expert = Some(api::calcifer::hub::ModelExpert {
+            summary: Some("Crisp anime fine-tune".into()),
+            capabilities: vec!["t2i".into()],
+            styles: vec!["anime".into()],
+            ..Default::default()
+        });
+        let tables = view.tables();
+        let hub_rows = &tables.iter().find(|(t, _)| t.starts_with("HUB PAGE")).unwrap().1;
+        assert_eq!(hub_rows[0].len(), 5);
+        assert_eq!(hub_rows[0][4], "Crisp anime fine-tune [t2i · anime]");
+        assert_eq!(
+            view.document()["models"][0]["expert"]["summary"],
+            "Crisp anime fine-tune"
+        );
     }
 }

@@ -48,6 +48,17 @@ pub(super) struct Search {
     #[serde(default)]
     offset: u32,
     role: Option<String>,
+    #[serde(default)]
+    include_expert: bool,
+    include: Option<String>,
+}
+
+fn wants_expert(include_expert: bool, include: Option<&str>) -> bool {
+    include_expert
+        || include.is_some_and(|raw| {
+            raw.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("expert"))
+        })
 }
 
 /// A comma-separated list's items.
@@ -78,6 +89,7 @@ pub(super) async fn search(
     }
     let q = ask.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
     let family = ask.family.as_deref().map(str::trim).filter(|family| !family.is_empty());
+    let include_expert = wants_expert(ask.include_expert, ask.include.as_deref());
     // A role is the Hub's own listing, a family's by its label too: paged there, no header read (Paul 11-12).
     let upstream_paged = role.is_some();
     // One word that is org/name is that model; anything else is search text.
@@ -98,7 +110,8 @@ pub(super) async fn search(
             names.len() - before
         };
         loop {
-            let answer = (client.search_models_by_role(q, family, &tags, &no_tags, limit, if family.is_none() || upstream_paged { ask.offset } else { names.len() as u32 }, role).await).map_err(|e| refusal(&hub, e))?;
+            let answer = (client.search_models_with_expert(q, family, &tags, &no_tags, limit, if family.is_none() || upstream_paged { ask.offset } else { names.len() as u32 }, role, include_expert).await).map_err(|e| refusal(&hub, e))?;
+            api.model_tags.record_summaries(hub.as_str(), &answer.models, include_expert);
             total = answer.search.total;
             let read = take(&mut names, answer.models);
             if upstream_paged || family.is_none() || read == 0 || names.len() as u32 >= wanted || names.len() as i64 >= total {
@@ -110,7 +123,8 @@ pub(super) async fn search(
             newest = Some(names.len());
             let (mut seen, mut offset) = (BTreeSet::new(), 0);
             while offset < READ_AT_MOST {
-                let answer = (client.search_models_by_role(q, None, &tags, &no_tags, PAGE, offset, role).await).map_err(|e| refusal(&hub, e))?;
+                let answer = (client.search_models_with_expert(q, None, &tags, &no_tags, PAGE, offset, role, include_expert).await).map_err(|e| refusal(&hub, e))?;
+                api.model_tags.record_summaries(hub.as_str(), &answer.models, include_expert);
                 let fresh = answer.models.iter().filter(|m| seen.insert((m.org.clone(), m.name.clone()))).count();
                 offset += answer.models.len() as u32;
                 take(&mut names, answer.models);
@@ -136,6 +150,11 @@ pub(super) async fn search(
         total = 1;
     }
     let mut models: Vec<FoundModel> = cards.iter().map(found).collect();
+    if !include_expert {
+        for row in &mut models {
+            row.expert = None;
+        }
+    }
     // An exact model name is shown whatever its role, including a LoRA under `model ls`.
     let role = role.filter(|_| exact.is_none());
     if role.is_none() {
@@ -263,6 +282,7 @@ fn found(card: &types::ModelCard) -> FoundModel {
         content_kind: None,
         model_kind: card.model.kind.or_else(|| card.model.role.as_deref().and_then(api::model_ref::ModelKind::from_role)),
         tags: card.model.tags.clone(),
+        expert: card.model.expert.clone(),
     }
 }
 
@@ -338,6 +358,7 @@ async fn detail(api: &Api, hub: &Origin, model_id: &ModelId, release: Option<Str
         triggers: card.model.triggers,
         strength: card.model.strength,
         tags: card.model.tags,
+        expert: card.model.expert,
         releases,
         checkpoints,
     })
@@ -364,14 +385,29 @@ pub(super) async fn edit(
     let edit: ModelEdit = parse(&body?)?;
     let hub = origin(&api, edit.hub.as_deref())?;
     let model_id = ModelId::hub(&format!("{org}/{name}")).map_err(Refusal)?;
-    if edit.family.is_none() && edit.triggers.is_none() && edit.strength.is_none() && !edit.tags_change() {
-        return Err(Refusal(Error::new(Kind::Usage, "model_edit_empty", "name what changes: family, tags, triggers or strength")));
+    if edit.family.is_none()
+        && edit.triggers.is_none()
+        && edit.strength.is_none()
+        && !edit.tags_change()
+        && edit.expert.is_none()
+    {
+        return Err(Refusal(Error::new(
+            Kind::Usage,
+            "model_edit_empty",
+            "name what changes: family, tags, triggers, strength or expert",
+        )));
     }
     let client = signed_in(&api, &hub)?;
     let mut warnings = Vec::new();
-    if edit.family.is_some() || edit.tags_change() {
+    if edit.family.is_some() || edit.tags_change() || edit.expert.is_some() {
         let family = edit.family.as_deref().map(str::trim).map(|f| (if f.eq_ignore_ascii_case("none") { "" } else { f }).to_owned());
-        let update = types::ModelUpdate { family, tags: None, add_tags: edit.add_tags, remove_tags: edit.remove_tags };
+        let update = types::ModelUpdate {
+            family,
+            tags: None,
+            add_tags: edit.add_tags,
+            remove_tags: edit.remove_tags,
+            expert: edit.expert,
+        };
         let answer = (client.update_model(&model_id.org, &model_id.name, &update).await).map_err(|e| refusal(&hub, e))?;
         warnings = answer.warnings;
     }
@@ -541,47 +577,134 @@ pub(crate) async fn recommended(hubs: &crate::rentals::Hubs, hub: &str, models: 
     }
 }
 
-/// Maximum number of Hub models kept in the local tag cache (`kept-model-tags.json`).
+/// Maximum number of Hub models kept in the local catalog cache (`kept-model-catalog.json`).
 const MAX_KEPT_MODELS: usize = 2048;
-/// Maximum byte size read from `kept-model-tags.json` on startup (4 MiB).
+/// Maximum byte size read from legacy `kept-model-tags.json` on upgrade (4 MiB).
 const MAX_KEPT_TAGS_BYTES: u64 = 4 << 20;
+/// Maximum byte size read from `kept-model-catalog.json` on startup (8 MiB).
+const MAX_KEPT_CATALOG_BYTES: u64 = 8 << 20;
+/// Short TTL for passive background catalog refreshes (`sync_expert_catalog`).
+const EXPERT_SYNC_TTL: Duration = Duration::from_secs(120);
 
-/// Cached model discovery tags read from Hub model cards, kept across restarts in
-/// `kept-model-tags.json` under Calcifer's home directory.
+/// Rich per-model catalog metadata cached from TensorHub summaries/cards and persisted across
+/// restarts in `kept-model-catalog.json` under Calcifer's home directory.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct CatalogModelEntry {
+    pub(crate) model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) family: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) tags: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) triggers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) strength: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) expert: Option<api::calcifer::hub::ModelExpert>,
+}
+
+impl CatalogModelEntry {
+    fn is_empty_metadata(&self) -> bool {
+        self.role.is_none()
+            && self.family.is_none()
+            && self.tags.is_empty()
+            && self.triggers.is_empty()
+            && self.strength.is_none()
+            && self.expert.is_none()
+    }
+}
+
+/// Cached model catalog metadata (tags, role, family, LoRA triggers/strength, and structured
+/// TensorHub `expert` knowledge) kept across restarts in `kept-model-catalog.json` under
+/// Calcifer's home directory (automatically migrating legacy `kept-model-tags.json` on load).
 ///
 /// Reads are strictly in-memory (zero network I/O) so hot paths such as
-/// `POST /v1/projects/{id}/rewrite` resolve checkpoint dialect tags without blocking.
+/// `POST /v1/projects/{id}/rewrite` resolve checkpoint dialect tags and expert rules without blocking.
 pub(crate) struct ModelTags {
     path: PathBuf,
-    kept: Mutex<HashMap<String, Vec<String>>>,
+    kept: Mutex<HashMap<String, CatalogModelEntry>>,
+    last_sync: Mutex<HashMap<String, Instant>>,
     persist: Mutex<()>,
 }
 
 impl ModelTags {
-    /// Loads previously kept model tags from `calcifer_dir/kept-model-tags.json`, if present.
+    /// Loads previously kept model catalog entries from `calcifer_dir/kept-model-catalog.json`,
+    /// falling back to migrating legacy `kept-model-tags.json` if present.
     pub(crate) fn load(calcifer_dir: &FsPath) -> Self {
-        let path = calcifer_dir.join("kept-model-tags.json");
-        let mut kept: HashMap<String, Vec<String>> = std::fs::metadata(&path)
-            .ok()
-            .filter(|meta| meta.is_file() && meta.len() <= MAX_KEPT_TAGS_BYTES)
-            .and_then(|_| std::fs::read(&path).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let path = calcifer_dir.join("kept-model-catalog.json");
+        let legacy_path = calcifer_dir.join("kept-model-tags.json");
+        let mut kept: HashMap<String, CatalogModelEntry> = if path.exists() {
+            std::fs::metadata(&path)
+                .ok()
+                .filter(|meta| meta.is_file() && meta.len() <= MAX_KEPT_CATALOG_BYTES)
+                .and_then(|_| std::fs::read(&path).ok())
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default()
+        } else {
+            let legacy: HashMap<String, Vec<String>> = std::fs::metadata(&legacy_path)
+                .ok()
+                .filter(|meta| meta.is_file() && meta.len() <= MAX_KEPT_TAGS_BYTES)
+                .and_then(|_| std::fs::read(&legacy_path).ok())
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default();
+            legacy
+                .into_iter()
+                .filter(|(_, tags)| !tags.is_empty())
+                .map(|(key, tags)| {
+                    let model = model_from_cache_key(&key);
+                    (
+                        key,
+                        CatalogModelEntry {
+                            model,
+                            tags,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect()
+        };
         evict_excess(&mut kept, &BTreeSet::new());
         Self {
             path,
             kept: Mutex::new(kept),
+            last_sync: Mutex::new(HashMap::new()),
             persist: Mutex::new(()),
         }
     }
 
-    /// Records tags from one Hub model card, persisting to disk only when the cache changes.
+    /// Records catalog metadata from one Hub model card, persisting to disk only when the cache changes.
     pub(crate) fn record_card(&self, hub: &str, card: &types::ModelCard) {
         self.record_cards(hub, std::slice::from_ref(card));
     }
 
-    /// Records tags from a batch of Hub model cards, persisting to disk only when the cache changes.
+    /// Records catalog metadata from a batch of Hub model cards, persisting to disk only when the cache changes.
     pub(crate) fn record_cards(&self, hub: &str, cards: &[types::ModelCard]) {
+        let summaries: Vec<&types::ModelSummary> = cards.iter().map(|c| &c.model).collect();
+        self.record_summary_refs(hub, &summaries, true);
+    }
+
+    /// Records catalog metadata from a batch of Hub model summaries (from `GET /v1/models`).
+    /// When `include_expert` is false, any previously cached `expert`, `triggers`, and `strength`
+    /// fields are preserved.
+    pub(crate) fn record_summaries(
+        &self,
+        hub: &str,
+        summaries: &[types::ModelSummary],
+        include_expert: bool,
+    ) {
+        let refs: Vec<&types::ModelSummary> = summaries.iter().collect();
+        self.record_summary_refs(hub, &refs, include_expert);
+    }
+
+    fn record_summary_refs(
+        &self,
+        hub: &str,
+        summaries: &[&types::ModelSummary],
+        include_expert: bool,
+    ) {
         let mut changed = false;
         {
             let mut kept = self
@@ -589,17 +712,21 @@ impl ModelTags {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut fresh = BTreeSet::new();
-            for card in cards {
-                let Some(key) = model_tags_key(hub, &card.model.org, &card.model.name) else {
+            for summary in summaries {
+                let Some(key) = model_tags_key(hub, &summary.org, &summary.name) else {
                     continue;
                 };
-                if card.model.tags.is_empty() {
-                    changed |= kept.remove(&key).is_some();
-                } else {
-                    fresh.insert(key.clone());
-                    if kept.get(&key) != Some(&card.model.tags) {
-                        kept.insert(key, card.model.tags.clone());
-                        changed = true;
+                let existing = (!include_expert).then(|| kept.get(&key)).flatten();
+                match entry_from_summary(summary, existing, include_expert) {
+                    None => {
+                        changed |= kept.remove(&key).is_some();
+                    }
+                    Some(entry) => {
+                        fresh.insert(key.clone());
+                        if kept.get(&key) != Some(&entry) {
+                            kept.insert(key, entry);
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -612,7 +739,7 @@ impl ModelTags {
         }
     }
 
-    /// Evicts cached tags for a deleted model.
+    /// Evicts cached metadata for a deleted model.
     pub(crate) fn remove(&self, hub: &str, model: &ModelId) {
         let Some(key) = model_tags_key(hub, &model.org, &model.name) else {
             return;
@@ -638,8 +765,60 @@ impl ModelTags {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&key)
-            .cloned()
+            .map(|entry| entry.tags.clone())
             .unwrap_or_default()
+    }
+
+    /// Returns cached TensorHub `expert` metadata for `reference` without any network I/O.
+    pub(crate) fn expert_for(
+        &self,
+        hub: &str,
+        reference: &str,
+    ) -> Option<api::calcifer::hub::ModelExpert> {
+        let key = reference_tags_key(hub, reference)?;
+        self.kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .and_then(|entry| entry.expert.clone())
+    }
+
+    /// Returns all cached catalog entries for `hub`, sorted deterministically by model name.
+    pub(crate) fn entries_for_hub(&self, hub: &str) -> Vec<CatalogModelEntry> {
+        let Ok(origin) = Origin::parse(hub) else {
+            return Vec::new();
+        };
+        let prefix = format!("{origin} ");
+        let mut out: Vec<CatalogModelEntry> = self
+            .kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        out.sort_by(|a, b| a.model.cmp(&b.model));
+        out
+    }
+
+    fn synced_recently(&self, hub: &str, ttl: Duration) -> bool {
+        let Ok(origin) = Origin::parse(hub) else {
+            return false;
+        };
+        self.last_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(origin.as_str())
+            .is_some_and(|at| at.elapsed() < ttl)
+    }
+
+    fn mark_synced(&self, hub: &str) {
+        if let Ok(origin) = Origin::parse(hub) {
+            self.last_sync
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(origin.to_string(), Instant::now());
+        }
     }
 
     fn persist(&self) {
@@ -664,8 +843,100 @@ impl ModelTags {
     }
 }
 
+/// Bounded refresh of TensorHub's expert catalog (`GET /v1/models?include=expert&limit=200`),
+/// cached for [`EXPERT_SYNC_TTL`] unless `force_refresh` is true. Fails gracefully to cached
+/// entries when offline or when an older Hub rejects `include=expert`.
+pub(crate) async fn sync_expert_catalog(api: &Api, hub: &Origin, force_refresh: bool) -> bool {
+    if !force_refresh && api.model_tags.synced_recently(hub.as_str(), EXPERT_SYNC_TTL) {
+        return true;
+    }
+    let Ok(client) = reader(api, hub) else {
+        return false;
+    };
+    let fetch = client.search_models_with_expert(None, None, &[], &[], PAGE, 0, None, true);
+    match tokio::time::timeout(crate::toolbox::HUB_LATE, fetch).await {
+        Ok(Ok(answer)) => {
+            api.model_tags
+                .record_summaries(hub.as_str(), &answer.models, true);
+            api.model_tags.mark_synced(hub.as_str());
+            true
+        }
+        Ok(Err(why)) => {
+            tracing::debug!("expert catalog sync for {hub} fell back to cache: {why}");
+            false
+        }
+        Err(_) => {
+            tracing::debug!("expert catalog sync for {hub} timed out; using cached entries");
+            false
+        }
+    }
+}
+
+fn entry_from_summary(
+    summary: &types::ModelSummary,
+    existing: Option<&CatalogModelEntry>,
+    include_expert: bool,
+) -> Option<CatalogModelEntry> {
+    let org = summary.org.trim();
+    let name = summary.name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let raw = if org.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{org}/{name}")
+    };
+    let model = shown(&raw);
+    let role = canonical_role(summary).or_else(|| existing.and_then(|e| e.role.clone()));
+    let family = summary
+        .family
+        .clone()
+        .filter(|f| !f.is_empty())
+        .or_else(|| existing.and_then(|e| e.family.clone()));
+    let tags = summary.tags.clone();
+    let (triggers, strength, expert) = if include_expert {
+        (
+            summary.triggers.clone(),
+            summary.strength,
+            summary.expert.clone(),
+        )
+    } else {
+        (
+            if summary.triggers.is_empty() {
+                existing.map_or_else(Vec::new, |e| e.triggers.clone())
+            } else {
+                summary.triggers.clone()
+            },
+            summary
+                .strength
+                .or_else(|| existing.and_then(|e| e.strength)),
+            summary
+                .expert
+                .clone()
+                .or_else(|| existing.and_then(|e| e.expert.clone())),
+        )
+    };
+    let entry = CatalogModelEntry {
+        model,
+        role,
+        family,
+        tags,
+        triggers,
+        strength,
+        expert,
+    };
+    (!entry.is_empty_metadata()).then_some(entry)
+}
+
+fn model_from_cache_key(key: &str) -> String {
+    key.split_once(' ')
+        .map(|(_, model)| shown(model))
+        .unwrap_or_default()
+}
+
 /// Bounds `kept` to at most [`MAX_KEPT_MODELS`] entries, preferring to retain keys in `protect`.
-fn evict_excess(kept: &mut HashMap<String, Vec<String>>, protect: &BTreeSet<String>) -> bool {
+fn evict_excess<V>(kept: &mut HashMap<String, V>, protect: &BTreeSet<String>) -> bool {
     if kept.len() <= MAX_KEPT_MODELS {
         return false;
     }
@@ -809,6 +1080,114 @@ mod model_tags_tests {
         cap_store.record_card(hub, &card("aaa", "fresh-pony", &["dialect-pony"]));
         assert_eq!(cap_store.kept.lock().unwrap().len(), MAX_KEPT_MODELS);
         assert_eq!(cap_store.tags_for(hub, "aaa/fresh-pony"), vec!["dialect-pony".to_owned()]);
+    }
+
+    #[test]
+    fn model_catalog_cache_migrates_legacy_tags_and_persists_expert_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = "https://tensorhub.com";
+
+        // 1. Seed a legacy `kept-model-tags.json` file; ModelTags::load migrates it seamlessly.
+        let legacy = serde_json::json!({
+            "https://tensorhub.com crody/nova-anime-xl": ["anime", "dialect-illustrious"]
+        });
+        std::fs::write(
+            dir.path().join("kept-model-tags.json"),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let store = ModelTags::load(dir.path());
+        assert_eq!(
+            store.tags_for(hub, "crody/nova-anime-xl@0.1.0"),
+            vec!["anime".to_owned(), "dialect-illustrious".to_owned()]
+        );
+        assert_eq!(store.expert_for(hub, "crody/nova-anime-xl"), None);
+
+        // 2. Record rich expert summaries (with include_expert=true) and persist to kept-model-catalog.json.
+        let expert_summary: types::ModelSummary = serde_json::from_value(serde_json::json!({
+            "org": "crody",
+            "name": "nova-anime-xl",
+            "role": "model",
+            "family": "sdxl",
+            "tags": ["anime", "dialect-illustrious"],
+            "expert": {
+                "summary": "Crisp cel-shaded anime SDXL fine-tune",
+                "capabilities": ["t2i"],
+                "styles": ["anime"],
+                "prompting": {
+                    "dialect": "illustrious",
+                    "rules": "Use Danbooru tags starting with masterpiece, best quality.",
+                    "supports_negative_prompt": true,
+                    "default_negative_prompt": "worst quality, low quality, blurry",
+                    "avoid": ["long prose"]
+                },
+                "recommended": { "cfg": 6.0, "steps": 28, "megapixels": 1.0 }
+            }
+        }))
+        .unwrap();
+        let lora_summary: types::ModelSummary = serde_json::from_value(serde_json::json!({
+            "org": "studio",
+            "name": "ink-lines-lora",
+            "kind": "lora",
+            "family": "sdxl",
+            "tags": ["ink"],
+            "triggers": ["ink_lineart"],
+            "strength": 0.75,
+            "expert": {
+                "summary": "Clean ink lineart LoRA",
+                "styles": ["illustration"]
+            }
+        }))
+        .unwrap();
+        store.record_summaries(hub, &[expert_summary, lora_summary], true);
+        assert!(dir.path().join("kept-model-catalog.json").is_file());
+
+        // 3. Reload from disk and verify normalized lookup + entries_for_hub.
+        let reloaded = ModelTags::load(dir.path());
+        let exp = reloaded
+            .expert_for("https://tensorhub.com/", "Crody/Nova-Anime-XL@0.2.0:unet")
+            .expect("expert reloaded");
+        assert_eq!(
+            exp.summary.as_deref(),
+            Some("Crisp cel-shaded anime SDXL fine-tune")
+        );
+        assert_eq!(
+            exp.prompting.as_ref().and_then(|p| p.dialect.as_deref()),
+            Some("illustrious")
+        );
+
+        let entries = reloaded.entries_for_hub(hub);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].model, "crody/nova-anime-xl");
+        assert_eq!(entries[1].model, "studio/ink-lines-lora");
+        assert_eq!(entries[1].role.as_deref(), Some("lora"));
+        assert_eq!(entries[1].triggers, vec!["ink_lineart".to_owned()]);
+        assert_eq!(entries[1].strength, Some(0.75));
+
+        // 4. Non-expert search summaries MUST NOT wipe cached expert metadata.
+        let lean_summary: types::ModelSummary = serde_json::from_value(serde_json::json!({
+            "org": "crody",
+            "name": "nova-anime-xl",
+            "role": "model",
+            "family": "sdxl",
+            "tags": ["anime", "dialect-illustrious", "featured"]
+        }))
+        .unwrap();
+        reloaded.record_summaries(hub, &[lean_summary], false);
+        assert!(reloaded.expert_for(hub, "crody/nova-anime-xl").is_some());
+        assert!(
+            reloaded
+                .tags_for(hub, "crody/nova-anime-xl")
+                .contains(&"featured".to_owned())
+        );
+
+        // 5. `wants_expert` handles both boolean and `include=expert` query forms.
+        assert!(!wants_expert(false, None));
+        assert!(wants_expert(true, None));
+        assert!(wants_expert(false, Some("expert")));
+        assert!(wants_expert(false, Some("other, expert")));
+        assert!(!wants_expert(false, Some("other")));
     }
 }
 
