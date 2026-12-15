@@ -108,11 +108,18 @@ export function resolveMegapixelsBarSpec(field: ToolField, value: unknown): Mega
   const hasExplicitDefault = typeof field.default === "number" && Number.isFinite(field.default)
   const hasMin = typeof field.min === "number" && Number.isFinite(field.min)
   const hasMax = typeof field.max === "number" && Number.isFinite(field.max)
-  const fallback = hasExplicitDefault ? (field.default as number) : hasMin ? (field.min as number) : 1
+  const min = hasMin ? (field.min as number) : 0.25
+  const rawMax = hasMax ? (field.max as number) : 16
+  const fallback = hasExplicitDefault
+    ? (field.default as number)
+    : hasMin
+      ? field.auto && min < 1 && rawMax >= 1
+        ? 1
+        : min
+      : 1
   const shown = held ?? fallback
   const isAuto = Boolean(field.auto && held === undefined)
-  const min = hasMin ? (field.min as number) : 0.25
-  const max = Math.max(hasMax ? (field.max as number) : 16, shown)
+  const max = Math.max(rawMax, shown)
   const step: number | "any" = field.step ?? (field.integer ? 1 : "any")
   const stepDelta = typeof field.step === "number" && field.step > 0 ? field.step : field.integer ? 1 : 0.5
   const pillLabel = isAuto

@@ -580,6 +580,7 @@ test("UI components and CSS follow accordion, dark-theme, reduced-motion, and cl
   // Required CSS classes, dark-theme tokens, and reduced-motion rules.
   for (const selector of [
     ".prompt-accordion-bar",
+    ".prompt-accordion-actions .prompt-rewrite-btn",
     ".prompt-active-badge",
     ".prompt-negative-wrap",
     ".prompt-negative-input",
@@ -589,4 +590,21 @@ test("UI components and CSS follow accordion, dark-theme, reduced-motion, and cl
   ]) {
     assert.ok(cssSrc.includes(selector), `FocusParameters.css defines ${selector}`)
   }
+
+  // Collapsed Enhanced bottom bar must not reserve redundant right padding (in-frame already clears .ratio-rest vertically)
+  // and must wrap cleanly on narrow frames so the preview snippet never collapses to "….".
+  const bottomBarRule = cssSrc.match(/\.prompt-field\.framed\s+\.prompt-accordion-bar\.prompt-accordion-bottom\s*\{([^}]*)\}/)
+  assert.ok(bottomBarRule, "FocusParameters.css defines .prompt-accordion-bottom framed rule")
+  assert.equal(
+    /padding-right\s*:/.test(bottomBarRule[1]),
+    false,
+    "framed .prompt-accordion-bottom must not reserve redundant right padding that starves preview text",
+  )
+  const accordionBarRule = cssSrc.match(/\.prompt-accordion-bar\s*\{([^}]*)\}/)
+  assert.ok(accordionBarRule && /flex-wrap:\s*wrap/.test(accordionBarRule[1]), ".prompt-accordion-bar wraps on narrow frames")
+  const previewRule = cssSrc.match(/\.prompt-accordion-preview\s*\{([^}]*)\}/)
+  assert.ok(
+    previewRule && /text-overflow:\s*ellipsis/.test(previewRule[1]) && /min-width:\s*0/.test(previewRule[1]),
+    ".prompt-accordion-preview truncates cleanly with ellipsis",
+  )
 })

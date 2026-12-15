@@ -295,9 +295,10 @@
 /* Original <-> Enhanced prompt accordion (#4502): single active editor view with collapsed toggle bar. */
 .prompt-accordion-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px 8px;
   flex: none;
   min-width: 0;
   padding: 5px 10px;
@@ -319,16 +320,17 @@
 .prompt-field.framed .prompt-accordion-bar.prompt-accordion-top {
   border-top: 0;
 }
+/* .in-frame already clears the bottom-right .ratio-rest pill via padding-bottom, so the bottom bar uses full width. */
 .prompt-field.framed .prompt-accordion-bar.prompt-accordion-bottom {
   border-bottom: 0;
-  padding-right: min(140px, 34%);
 }
 .prompt-accordion-toggle {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex: 1;
+  flex: 1 1 270px;
   min-width: 0;
+  overflow: hidden;
   padding: 2px 0;
   border: 0;
   background: transparent;
@@ -359,7 +361,7 @@
   white-space: nowrap;
 }
 .prompt-accordion-preview {
-  flex: 1;
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -370,8 +372,13 @@
 .prompt-accordion-actions {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex: none;
+  margin-left: auto;
+}
+.prompt-accordion-actions .prompt-rewrite-btn {
+  min-height: 24px;
+  padding: 2px 7px;
 }
 .prompt-active-badge {
   display: inline-flex;
