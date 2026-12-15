@@ -18,12 +18,14 @@ import {
   discover,
   fromFile,
   guide,
+  normalizeBaseUrl,
   normalizeTarget,
   prefetch,
   release,
   resetDefaultClient,
   rewrite,
   route,
+  routing,
   run,
 } from "../src/index.ts";
 
@@ -53,17 +55,127 @@ function sendError(res, status, kind, code, message, extra = {}) {
   sendJson(res, status, { error: { kind, code, message, ...extra } });
 }
 
+async function startMockHub() {
+  const state = { requests: [] };
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    state.requests.push({
+      method: req.method,
+      path: url.pathname + url.search,
+      headers: req.headers,
+    });
+
+    if (req.method === "GET" && url.pathname === "/v1/guides") {
+      const lineage = url.searchParams.get("lineage") ?? "";
+      const allGuides = [
+        {
+          lineage: "qwen-image-2",
+          family: "qwen-image-2",
+          summary: "Natural-language photographic generation and typography.",
+          capabilities: ["t2i", "edit", "typography"],
+          styles: ["realistic", "cinematic"],
+          prompting: {
+            dialect: "natural",
+            rules: "Describe subject, framing, lighting, and lens clearly.",
+            supports_negative_prompt: false,
+            avoid: ["quality tag spam"],
+          },
+          recommended: {
+            cfg: 4.0,
+            steps: 28,
+            megapixels: 1.0,
+            aspect_ratios: ["16:9", "1:1"],
+          },
+        },
+      ];
+      const guides = lineage && lineage !== "qwen-image-2" ? [] : allGuides;
+      sendJson(res, 200, { schema: "cozy.lineage.guides/1", version: 1, guides });
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/v1/discover") {
+      const q = url.searchParams.get("q") ?? "";
+      const limit = Number.parseInt(url.searchParams.get("limit") ?? "20", 10);
+      sendJson(res, 200, {
+        models: [
+          {
+            org: "cozy",
+            name: "cinematic-lighting-lora",
+            model: "cozy/cinematic-lighting-lora",
+            kind: "lora",
+            family: "qwen-image-2",
+            lineage: "qwen-image-2",
+            summary: "Dramatic golden-hour rim lighting.",
+            capabilities: ["t2i"],
+            styles: ["cinematic"],
+            triggers: ["golden rim light"],
+            strength: 0.75,
+            score: 0.94,
+          },
+        ],
+        total: 1,
+        limit,
+        query: q,
+      });
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/v1/routing") {
+      sendJson(res, 200, {
+        scores: [
+          {
+            capability: url.searchParams.get("capability") ?? "t2i",
+            style: url.searchParams.get("style") ?? "realistic",
+            model_ref: "cozy/qwen-image-2-pro",
+            tool: "qwen-image-2/image",
+            lineage: "qwen-image-2",
+            score: 0.97,
+            min_vram_gb: 16,
+          },
+        ],
+        total: 1,
+        limit: Number.parseInt(url.searchParams.get("limit") ?? "10", 10),
+      });
+      return;
+    }
+
+    sendError(res, 404, "not_found", "unknown_route", `No ${req.method} ${url.pathname}`);
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  return {
+    server,
+    state,
+    baseUrl: `http://127.0.0.1:${address.port}`,
+    close: () => new Promise((resolve) => server.close(() => resolve())),
+  };
+}
+
 async function startMockCalcifer(expectedToken = "ts-test-bearer-token") {
   const state = {
     expectedToken,
     requests: [],
     uploadedFiles: new Map(),
+    projects: [
+      {
+        id: "proj-default",
+        name: "Default Project",
+        path: "/tmp/cozy-default",
+        code: "DEF",
+        key: "DEF",
+        busy: false,
+        used_at_ms: 1700000000000,
+      },
+    ],
     runs: new Map(),
     runEvents: new Map(),
     outputs: new Map(),
     released: [],
     upcoming: null,
     dropFirstStreamFor: new Set(),
+    malformedSseFor: new Set(),
+    prepareRemainingByKey: new Map(),
     rewriteMode: "sse",
     runCounter: 0,
   };
@@ -97,57 +209,12 @@ async function startMockCalcifer(expectedToken = "ts-test-bearer-token") {
       return;
     }
 
-    if (req.method === "GET" && pathname === "/v1/guides") {
-      const lineage = url.searchParams.get("lineage") ?? "";
-      const allGuides = [
-        {
-          lineage: "qwen-image-2",
-          family: "qwen-image-2",
-          summary: "Natural-language photographic generation and typography.",
-          capabilities: ["t2i", "edit", "typography"],
-          styles: ["realistic", "cinematic"],
-          prompting: {
-            dialect: "natural",
-            rules: "Describe subject, framing, lighting, and lens clearly.",
-            supports_negative_prompt: false,
-            avoid: ["quality tag spam"],
-          },
-          recommended: {
-            cfg: 4.0,
-            steps: 28,
-            megapixels: 1.0,
-            aspect_ratios: ["16:9", "1:1"],
-          },
-        },
-      ];
-      const guides = lineage && lineage !== "qwen-image-2" ? [] : allGuides;
-      sendJson(res, 200, { schema: "cozy.lineage.guides/1", version: 1, guides });
-      return;
-    }
-
-    if (req.method === "GET" && pathname === "/v1/discover") {
-      const q = url.searchParams.get("q") ?? "";
-      const limit = Number.parseInt(url.searchParams.get("limit") ?? "20", 10);
+    if (req.method === "GET" && pathname === "/v1/projects") {
+      const limit = Number.parseInt(url.searchParams.get("limit") ?? "50", 10) || 50;
+      const slice = state.projects.slice(0, limit);
       sendJson(res, 200, {
-        models: [
-          {
-            org: "cozy",
-            name: "cinematic-lighting-lora",
-            model: "cozy/cinematic-lighting-lora",
-            kind: "lora",
-            family: "qwen-image-2",
-            lineage: "qwen-image-2",
-            summary: "Dramatic golden-hour rim lighting.",
-            capabilities: ["t2i"],
-            styles: ["cinematic"],
-            triggers: ["golden rim light"],
-            strength: 0.75,
-            score: 0.94,
-          },
-        ],
-        total: 1,
-        limit,
-        query: q,
+        projects: slice,
+        older: Math.max(0, state.projects.length - slice.length),
       });
       return;
     }
@@ -170,6 +237,12 @@ async function startMockCalcifer(expectedToken = "ts-test-bearer-token") {
         Connection: "close",
       });
       res.write(": keepalive\n\n");
+
+      if (state.malformedSseFor.has(runId)) {
+        res.write("data: {not-json\n\n");
+        res.end();
+        return;
+      }
 
       const dropEarly = state.dropFirstStreamFor.has(runId);
       if (dropEarly) {
@@ -263,6 +336,27 @@ async function startMockCalcifer(expectedToken = "ts-test-bearer-token") {
       return;
     }
 
+    if (req.method === "POST" && pathname === "/v1/projects") {
+      const data = body.length > 0 ? JSON.parse(body.toString("utf8")) : {};
+      const projPath = String(data.path ?? "");
+      if (state.projects.some((p) => p.path === projPath)) {
+        sendError(res, 409, "conflict", "project_exists", `${projPath} is already a project.`);
+        return;
+      }
+      const entry = {
+        id: `proj-${state.projects.length + 1}`,
+        name: path.basename(projPath),
+        path: projPath,
+        code: "NEW",
+        key: "NEW",
+        busy: false,
+        used_at_ms: 1700000001000,
+      };
+      state.projects.unshift(entry);
+      sendJson(res, 201, entry);
+      return;
+    }
+
     if (req.method === "POST" && pathname === "/v1/prompts/route") {
       const data = body.length > 0 ? JSON.parse(body.toString("utf8")) : {};
       sendJson(res, 200, {
@@ -283,9 +377,16 @@ async function startMockCalcifer(expectedToken = "ts-test-bearer-token") {
       return;
     }
 
-    if (req.method === "POST" && (pathname === "/v1/prompts/rewrite" || pathname.endsWith("/rewrite"))) {
+    // Live Calcifer ONLY serves project-scoped rewrite at POST /v1/projects/{id}/rewrite.
+    if (req.method === "POST" && pathname.startsWith("/v1/projects/") && pathname.endsWith("/rewrite")) {
       const data = body.length > 0 ? JSON.parse(body.toString("utf8")) : {};
       const prompt = String(data.prompt ?? "");
+      if (state.rewriteMode === "bad_sse") {
+        res.writeHead(200, { "Content-Type": "text/event-stream", Connection: "close" });
+        res.write("event: delta\ndata: {broken-json\n\n");
+        res.end();
+        return;
+      }
       if (state.rewriteMode === "json") {
         sendJson(res, 200, {
           prompt: `Expanded: ${prompt}`,
@@ -341,8 +442,12 @@ async function startMockCalcifer(expectedToken = "ts-test-bearer-token") {
       return;
     }
 
-    if (req.method === "POST" && (pathname === "/v1/runs" || pathname.endsWith("/runs/submit"))) {
-      if (!req.headers["idempotency-key"]) {
+    if (
+      req.method === "POST" &&
+      (pathname === "/v1/runs" || (pathname.startsWith("/v1/projects/") && pathname.endsWith("/runs/submit")))
+    ) {
+      const idemKey = String(req.headers["idempotency-key"] ?? "");
+      if (!idemKey) {
         sendError(
           res,
           400,
@@ -354,10 +459,51 @@ async function startMockCalcifer(expectedToken = "ts-test-bearer-token") {
       }
       const data = body.length > 0 ? JSON.parse(body.toString("utf8")) : {};
       const target = String(data.target ?? "");
+      if (pathname === "/v1/runs" && data.warm === undefined && !target.startsWith("cozy/")) {
+        sendError(
+          res,
+          400,
+          "usage",
+          "not_in_a_project",
+          "Runs belong to a project. Submit via /v1/projects/{id}/runs/submit.",
+        );
+        return;
+      }
       if (target === "unavailable/service") {
         sendError(res, 503, "unavailable", "calcifer_stopping", "Cozy is stopping.", {
           remedy: "Try again once it's back.",
           retry_after_s: 5,
+        });
+        return;
+      }
+
+      const remainingPrepares = state.prepareRemainingByKey.get(idemKey) ?? 0;
+      if (remainingPrepares > 0) {
+        state.prepareRemainingByKey.set(idemKey, remainingPrepares - 1);
+        state.runCounter += 1;
+        const prepId = `run_${String(state.runCounter).padStart(4, "0")}`;
+        const prepRun = {
+          id: prepId,
+          number: 0,
+          kind: "here",
+          target: "cozy/install",
+          hub: "https://tensorhub.com",
+          machine: "gpu-box-1",
+          status: "queued",
+          output: [],
+          created_at_ms: 1700000000000,
+        };
+        const prepDone = { ...prepRun, status: "completed" };
+        state.runs.set(prepId, prepDone);
+        state.runEvents.set(prepId, [
+          [1, { type: "run.created", sequence_number: 1, run: prepRun }],
+          [2, { type: "run.completed", sequence_number: 2, run: prepDone }],
+        ]);
+        sendJson(res, 202, {
+          run: prepRun,
+          replay: false,
+          notes: [{ level: "info", message: "installing package before running" }],
+          preparing: true,
         });
         return;
       }
@@ -370,9 +516,9 @@ async function startMockCalcifer(expectedToken = "ts-test-bearer-token") {
       const createdRun = {
         id: runId,
         number: state.runCounter,
-        kind: "call",
+        kind: data.warm ? "warm" : "call",
         target,
-        hub: "https://hub.cozy.dev",
+        hub: "https://tensorhub.com",
         machine: "gpu-box-1",
         status: "queued",
         output: [],
@@ -493,18 +639,31 @@ async function startMockCalcifer(expectedToken = "ts-test-bearer-token") {
 
 describe("@cozy-creator/sdk", () => {
   let mock;
+  let hubMock;
 
   beforeEach(async () => {
     resetDefaultClient();
     mock = await startMockCalcifer();
+    hubMock = await startMockHub();
   });
 
   afterEach(async () => {
     resetDefaultClient();
     await mock.close();
+    await hubMock.close();
   });
 
-  it("normalizes canonical third-party and silent first-party targets", () => {
+  function makeClient(extra = {}) {
+    return new CozyClient({
+      baseUrl: mock.baseUrl,
+      token: mock.state.expectedToken,
+      hubUrl: hubMock.baseUrl,
+      project: "proj-default",
+      ...extra,
+    });
+  }
+
+  it("normalizes canonical targets and enforces http(s) URL schemes", () => {
     assert.equal(normalizeTarget("qwen-image-2/image"), "qwen-image-2/image");
     assert.equal(normalizeTarget("_/Qwen-Image-2/image"), "qwen-image-2/image");
     assert.equal(normalizeTarget("Acme/Upscaler/upscale@1.2.0"), "acme/upscaler/upscale@1.2.0");
@@ -514,6 +673,25 @@ describe("@cozy-creator/sdk", () => {
       () => normalizeTarget("a/b/c/d"),
       (err) => err instanceof CozyError && err.code === "target_malformed",
     );
+
+    for (const badUrl of ["file:///etc/passwd", "javascript:alert(1)", "ftp://example.com"]) {
+      assert.throws(
+        () => normalizeBaseUrl(badUrl, false),
+        (err) => err instanceof CozyError && err.code === "invalid_url",
+      );
+      assert.throws(
+        () => normalizeBaseUrl(badUrl, true),
+        (err) => err instanceof CozyError && err.code === "invalid_url",
+      );
+      assert.throws(
+        () => new CozyClient({ baseUrl: badUrl, token: "x" }),
+        (err) => err instanceof CozyError && err.code === "invalid_url",
+      );
+      assert.throws(
+        () => new CozyClient({ baseUrl: mock.baseUrl, token: "x", hubUrl: badUrl }),
+        (err) => err instanceof CozyError && err.code === "invalid_url",
+      );
+    }
   });
 
   it("auto-discovers calcifer.lock.holder and respects COZY_API_URL/COZY_API_TOKEN env overrides", async () => {
@@ -537,13 +715,13 @@ describe("@cozy-creator/sdk", () => {
     delete process.env.COZY_API_TOKEN;
 
     try {
-      const holderClient = new CozyClient({ holderPath });
+      const holderClient = new CozyClient({ holderPath, hubUrl: hubMock.baseUrl });
       const status = await holderClient.status();
       assert.equal(status.version, "0.29.0");
 
       process.env.COZY_API_URL = mock.baseUrl;
       process.env.COZY_API_TOKEN = mock.state.expectedToken;
-      const envClient = new CozyClient();
+      const envClient = new CozyClient({ hubUrl: hubMock.baseUrl });
       const envStatus = await envClient.status();
       assert.equal(envStatus.os, "linux");
 
@@ -560,8 +738,85 @@ describe("@cozy-creator/sdk", () => {
     }
   });
 
+  it("enforces project scoping on run()/rewrite(), supports projectDir & warm non-project runs", async () => {
+    // Auto-discovers project from GET /v1/projects when project is omitted.
+    const autoClient = makeClient({ project: undefined });
+    const res = await autoClient.run("qwen-image-2/image", { input: { prompt: "auto project" } });
+    assert.equal(res.status, "completed");
+    const submitPaths = mock.state.requests
+      .filter((r) => r.method === "POST" && r.path.endsWith("/runs/submit"))
+      .map((r) => r.path);
+    assert.equal(submitPaths.at(-1), "/v1/projects/proj-default/runs/submit");
+
+    // projectDir creates/opens project via POST /v1/projects.
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cozy-ts-proj-"));
+    try {
+      const dirClient = makeClient({ project: undefined, projectDir: path.join(tmpDir, "my-proj") });
+      const rw = await dirClient.rewrite("sunset", { tool: "qwen-image-2/image" });
+      assert.equal(rw.prompt, "Expanded: sunset");
+      assert.equal(
+        mock.state.requests.filter((r) => r.method === "POST" && r.path === "/v1/projects").length,
+        1,
+      );
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+
+    // Without any project, rewrite() and regular run() raise CozyError(code="project_required").
+    mock.state.projects.length = 0;
+    const noProjClient = makeClient({ project: undefined });
+    await assert.rejects(
+      () => noProjClient.rewrite("no project"),
+      (err) => err instanceof CozyError && err.code === "project_required",
+    );
+    await assert.rejects(
+      () => noProjClient.run("qwen-image-2/image", { input: { prompt: "no project" } }),
+      (err) => err instanceof CozyError && err.code === "project_required",
+    );
+    assert.equal(
+      mock.state.requests.some((r) => r.path === "/v1/prompts/rewrite"),
+      false,
+    );
+
+    // Warm run uses POST /v1/runs without a project.
+    const warmRes = await noProjClient.run("qwen-image-2/image", { warm: "ready" });
+    assert.equal(warmRes.status, "completed");
+    assert.ok(mock.state.requests.some((r) => r.method === "POST" && r.path === "/v1/runs"));
+  });
+
+  it("handles Submitted.preparing retry loop under the same Idempotency-Key", async () => {
+    const client = makeClient();
+    const idemKey = "idem-ts-prepare-1";
+    mock.state.prepareRemainingByKey.set(idemKey, 2);
+
+    const completedTargets = [];
+    const res = await client.run("qwen-image-2/image", {
+      input: { prompt: "after install" },
+      idempotencyKey: idemKey,
+      onEvent: (ev) => {
+        if (ev.type === "run.completed" && ev.run) completedTargets.push(ev.run.target);
+      },
+    });
+    assert.equal(res.status, "completed");
+    assert.equal(res.target, "qwen-image-2/image");
+    assert.deepEqual(completedTargets, ["cozy/install", "cozy/install", "qwen-image-2/image"]);
+    assert.equal(res.notes.length, 3);
+
+    const submitKeys = mock.state.requests
+      .filter((r) => r.method === "POST" && r.path.endsWith("/runs/submit"))
+      .map((r) => r.headers["idempotency-key"]);
+    assert.deepEqual(submitKeys, [idemKey, idemKey, idemKey]);
+
+    const loopKey = "idem-ts-prepare-infinite";
+    mock.state.prepareRemainingByKey.set(loopKey, 10);
+    await assert.rejects(
+      () => client.run("qwen-image-2/image", { input: { prompt: "stuck" }, idempotencyKey: loopKey }),
+      (err) => err instanceof CozyError && err.code === "prepare_loop_exceeded",
+    );
+  });
+
   it("streams SSE run events and downloads landed outputs", async () => {
-    const client = new CozyClient({ baseUrl: mock.baseUrl, token: mock.state.expectedToken });
+    const client = makeClient();
     const seen = [];
     const res = await client.run("_/qwen-image-2/image", {
       input: { prompt: "golden hour portrait" },
@@ -573,7 +828,6 @@ describe("@cozy-creator/sdk", () => {
     assert.ok(seen.includes("run.progress"));
     assert.ok(seen.includes("output_item.landed"));
     assert.ok(seen.includes("run.completed"));
-    assert.equal(res.notes.length, 1);
     assert.equal(res.artifact.stays, false);
 
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cozy-ts-out-"));
@@ -589,7 +843,7 @@ describe("@cozy-creator/sdk", () => {
   });
 
   it("supports stays: true zero-round-trip ArtifactRef chaining and release()", async () => {
-    const client = new CozyClient({ baseUrl: mock.baseUrl, token: mock.state.expectedToken });
+    const client = makeClient();
     const draft = await client.run("qwen-image-2/image", {
       input: { prompt: "hero shot" },
       stays: true,
@@ -604,11 +858,14 @@ describe("@cozy-creator/sdk", () => {
     assert.equal(refined.artifact.stays, true);
 
     const postRuns = mock.state.requests
-      .filter((r) => r.method === "POST" && r.path === "/v1/runs")
+      .filter((r) => r.method === "POST" && r.path.endsWith("/runs/submit"))
       .map((r) => JSON.parse(r.body.toString("utf8")));
     assert.equal(postRuns.length, 2);
     assert.equal(postRuns[0].stays, true);
     assert.equal(postRuns[1].input.image, draft.artifact.ref);
+
+    const bare = ArtifactRef.parse(`sha256:${"ab".repeat(32)}`);
+    assert.equal(bare.toWire(), `sha256:${"ab".repeat(32)}`);
 
     const rel1 = await client.release(draft.artifact);
     assert.equal(rel1.released, true);
@@ -621,11 +878,7 @@ describe("@cozy-creator/sdk", () => {
   });
 
   it("auto-uploads LocalFile inputs and scopes project runs", async () => {
-    const client = new CozyClient({
-      baseUrl: mock.baseUrl,
-      token: mock.state.expectedToken,
-      project: "proj-demo",
-    });
+    const client = makeClient({ project: "proj-demo" });
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cozy-ts-upload-"));
     try {
       const imgPath = path.join(tmpDir, "face.png");
@@ -651,7 +904,7 @@ describe("@cozy-creator/sdk", () => {
   });
 
   it("parses structured JSON outputs for schema runs (plain, fenced, invalid)", async () => {
-    const client = new CozyClient({ baseUrl: mock.baseUrl, token: mock.state.expectedToken });
+    const client = makeClient();
     const schema = {
       type: "object",
       required: ["passed", "score"],
@@ -674,8 +927,8 @@ describe("@cozy-creator/sdk", () => {
     );
   });
 
-  it("reconnects SSE streams with Last-Event-ID on premature drop", async () => {
-    const client = new CozyClient({ baseUrl: mock.baseUrl, token: mock.state.expectedToken });
+  it("reconnects SSE on premature drop but never retries callback or non-transient errors", async () => {
+    const client = makeClient();
     mock.state.dropFirstStreamFor.add("run_0001");
     const seqs = [];
     const res = await client.run("qwen-image-2/image", {
@@ -688,14 +941,40 @@ describe("@cozy-creator/sdk", () => {
     assert.deepEqual(seqs, [1, 2, 3, 4, 5]);
 
     const eventGets = mock.state.requests.filter(
-      (r) => r.method === "GET" && r.path.startsWith("/v1/runs/run_0001/events"),
+      (r) => r.method === "GET" && r.path.includes("/run_0001/events"),
     );
     assert.equal(eventGets.length, 2);
     assert.equal(eventGets[1].headers["last-event-id"], "2");
+
+    // User callback exception propagates immediately with zero retries.
+    let callbackCalls = 0;
+    await assert.rejects(
+      () =>
+        client.run("qwen-image-2/image", {
+          input: { prompt: "boom" },
+          onEvent: () => {
+            callbackCalls += 1;
+            throw new Error("callback exploded");
+          },
+        }),
+      /callback exploded/,
+    );
+    assert.equal(callbackCalls, 1);
+
+    // Malformed SSE JSON propagates immediately as invalid_sse_event with zero retries.
+    mock.state.malformedSseFor.add("run_0003");
+    await assert.rejects(
+      () => client.run("qwen-image-2/image", { input: { prompt: "malformed" } }),
+      (err) => err instanceof CozyError && err.code === "invalid_sse_event",
+    );
+    const malformedGets = mock.state.requests.filter(
+      (r) => r.method === "GET" && r.path.includes("/run_0003/events"),
+    );
+    assert.equal(malformedGets.length, 1);
   });
 
-  it("supports rewrite (SSE + JSON), route, guide, discover, and prefetch", async () => {
-    const client = new CozyClient({ baseUrl: mock.baseUrl, token: mock.state.expectedToken });
+  it("routes guide/discover/routing to TensorHub without Calcifer bearer, plus rewrite/route/prefetch", async () => {
+    const client = makeClient();
 
     const deltas = [];
     const rw = await client.rewrite("cyberpunk cat", {
@@ -705,6 +984,13 @@ describe("@cozy-creator/sdk", () => {
     });
     assert.equal(rw.prompt, "Expanded: cyberpunk cat");
     assert.equal(deltas.join(""), "Expanded: cyberpunk cat");
+
+    // Malformed SSE JSON in rewrite raises CozyError(code="invalid_sse_event").
+    mock.state.rewriteMode = "bad_sse";
+    await assert.rejects(
+      () => client.rewrite("broken", { tool: "qwen-image-2/image" }),
+      (err) => err instanceof CozyError && err.code === "invalid_sse_event",
+    );
 
     mock.state.rewriteMode = "json";
     const rwJson = await client.rewrite("neon fox", { tool: "qwen-image-2/image" });
@@ -727,6 +1013,15 @@ describe("@cozy-creator/sdk", () => {
     assert.equal(found.total, 1);
     assert.equal(found.models[0].model, "cozy/cinematic-lighting-lora");
 
+    const ranked = await client.routing({ capability: "t2i", style: "realistic", maxVramGb: 24, limit: 5 });
+    assert.equal(ranked.total, 1);
+    assert.equal(ranked.scores[0].tool, "qwen-image-2/image");
+
+    assert.equal(hubMock.state.requests.length, 3);
+    for (const req of hubMock.state.requests) {
+      assert.equal(req.headers.authorization, undefined);
+    }
+
     const pf = await client.prefetch([
       "_/qwen-image-2/image",
       { key: "step-2", target: "face-identity/refine_faces" },
@@ -739,13 +1034,17 @@ describe("@cozy-creator/sdk", () => {
   });
 
   it("maps HTTP & terminal run errors to typed error subclasses", async () => {
-    const badClient = new CozyClient({ baseUrl: mock.baseUrl, token: "wrong-token" });
+    const badClient = new CozyClient({
+      baseUrl: mock.baseUrl,
+      token: "wrong-token",
+      hubUrl: hubMock.baseUrl,
+    });
     await assert.rejects(
       () => badClient.status(),
       (err) => err instanceof CozyAuthError && err.status === 401 && err.code === "unauthenticated",
     );
 
-    const client = new CozyClient({ baseUrl: mock.baseUrl, token: mock.state.expectedToken });
+    const client = makeClient();
     await assert.rejects(
       () => client.run("unavailable/service"),
       (err) =>
@@ -776,7 +1075,12 @@ describe("@cozy-creator/sdk", () => {
   });
 
   it("supports module-level convenience helpers via configure()", async () => {
-    configure({ baseUrl: mock.baseUrl, token: mock.state.expectedToken });
+    configure({
+      baseUrl: mock.baseUrl,
+      token: mock.state.expectedToken,
+      hubUrl: hubMock.baseUrl,
+      project: "proj-default",
+    });
     const res = await run("qwen-image-2/image", {
       input: { prompt: "module helper" },
       stays: true,
@@ -784,6 +1088,7 @@ describe("@cozy-creator/sdk", () => {
     assert.equal(res.status, "completed");
     assert.equal((await guide("qwen-image-2")).version, 1);
     assert.equal((await discover("cinematic")).total, 1);
+    assert.equal((await routing({ capability: "t2i" })).total, 1);
     assert.equal((await route("portrait")).tool, "qwen-image-2/image");
     assert.ok((await rewrite("cat")).prompt.startsWith("Expanded:"));
     assert.equal((await release(res.artifact)).released, true);

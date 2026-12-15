@@ -11,6 +11,11 @@ By default `CozyClient()` discovers the running Calcifer daemon in order:
 2. `$COZY_API_URL` / `$COZY_API_TOKEN` environment variables
 3. `~/.cozy/calcifer/calcifer.lock.holder` (or `$COZY_HOME/calcifer/calcifer.lock.holder`)
 
+TensorHub discovery endpoints (`guide()`, `discover()`, `routing()`) default to `$COZY_HUB_URL`
+or `https://tensorhub.com` and never forward the local Calcifer bearer token. Regular runs and
+prompt rewrites run inside a Cozy project (`project=...`, `$COZY_PROJECT`, `project_dir=...`, or
+the most recent project returned by `GET /v1/projects`).
+
 ## Quickstart
 
 ```python

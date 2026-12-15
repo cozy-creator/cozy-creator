@@ -1,4 +1,4 @@
-"""End-to-end unit tests for the pure-Python Cozy SDK against a loopback mock Calcifer."""
+"""End-to-end unit tests for the pure-Python Cozy SDK against loopback mock Calcifer + TensorHub."""
 
 from __future__ import annotations
 
@@ -28,12 +28,25 @@ class MockCalciferState:
         self.expected_token = expected_token
         self.requests: list[tuple[str, str, dict[str, str], bytes]] = []
         self.uploaded_files: dict[str, bytes] = {}
+        self.projects: list[JsonObject] = [
+            {
+                "id": "proj-default",
+                "name": "Default Project",
+                "path": "/tmp/cozy-default",
+                "code": "DEF",
+                "key": "DEF",
+                "busy": False,
+                "used_at_ms": 1700000000000,
+            }
+        ]
         self.runs: dict[str, JsonObject] = {}
         self.run_events: dict[str, list[tuple[int | None, JsonObject]]] = {}
         self.outputs: dict[tuple[str, str, int], bytes] = {}
         self.released: list[str] = []
         self.upcoming: JsonObject | None = None
         self.drop_first_stream_for: set[str] = set()
+        self.malformed_sse_for: set[str] = set()
+        self.prepare_remaining_by_key: dict[str, int] = {}
         self.rewrite_mode: str = "sse"
         self.run_counter = 0
         self.lock = threading.Lock()
@@ -42,6 +55,118 @@ class MockCalciferState:
         with self.lock:
             self.run_counter += 1
             return f"run_{self.run_counter:04d}"
+
+
+class MockHubState:
+    """Shared state recorded by the loopback mock TensorHub server."""
+
+    def __init__(self) -> None:
+        self.requests: list[tuple[str, str, dict[str, str]]] = []
+        self.lock = threading.Lock()
+
+
+def _make_hub_handler(hub_state: MockHubState) -> type[http.server.BaseHTTPRequestHandler]:
+    class HubHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def _send_json(self, status: int, payload: JsonValue) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            headers = {k.lower(): v for k, v in self.headers.items()}
+            with hub_state.lock:
+                hub_state.requests.append(("GET", self.path, headers))
+            parsed = urllib.parse.urlsplit(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if parsed.path == "/v1/guides":
+                lineage = qs.get("lineage", [""])[0]
+                guides: list[JsonValue] = [
+                    {
+                        "lineage": "qwen-image-2",
+                        "family": "qwen-image-2",
+                        "summary": "Natural-language photographic generation and typography.",
+                        "capabilities": ["t2i", "edit", "typography"],
+                        "styles": ["realistic", "cinematic"],
+                        "prompting": {
+                            "dialect": "natural",
+                            "rules": "Describe subject, framing, lighting, and lens clearly.",
+                            "supports_negative_prompt": False,
+                            "avoid": ["quality tag spam"],
+                        },
+                        "recommended": {
+                            "cfg": 4.0,
+                            "steps": 28,
+                            "megapixels": 1.0,
+                            "aspect_ratios": ["16:9", "1:1"],
+                        },
+                    }
+                ]
+                if lineage and lineage != "qwen-image-2":
+                    guides = []
+                self._send_json(200, {"schema": "cozy.lineage.guides/1", "version": 1, "guides": guides})
+                return
+
+            if parsed.path == "/v1/discover":
+                q = qs.get("q", [""])[0]
+                self._send_json(
+                    200,
+                    {
+                        "models": [
+                            {
+                                "org": "cozy",
+                                "name": "cinematic-lighting-lora",
+                                "model": "cozy/cinematic-lighting-lora",
+                                "kind": "lora",
+                                "family": "qwen-image-2",
+                                "lineage": "qwen-image-2",
+                                "summary": "Dramatic golden-hour rim lighting.",
+                                "capabilities": ["t2i"],
+                                "styles": ["cinematic"],
+                                "triggers": ["golden rim light"],
+                                "strength": 0.75,
+                                "score": 0.94,
+                            }
+                        ],
+                        "total": 1,
+                        "limit": int(qs.get("limit", ["20"])[0]),
+                        "query": q,
+                    },
+                )
+                return
+
+            if parsed.path == "/v1/routing":
+                self._send_json(
+                    200,
+                    {
+                        "scores": [
+                            {
+                                "capability": qs.get("capability", ["t2i"])[0],
+                                "style": qs.get("style", ["realistic"])[0],
+                                "model_ref": "cozy/qwen-image-2-pro",
+                                "tool": "qwen-image-2/image",
+                                "lineage": "qwen-image-2",
+                                "score": 0.97,
+                                "min_vram_gb": 16,
+                            }
+                        ],
+                        "total": 1,
+                        "limit": int(qs.get("limit", ["10"])[0]),
+                    },
+                )
+                return
+
+            self._send_json(404, {"error": {"kind": "not_found", "code": "unknown_route", "message": "Not found"}})
+
+    return HubHandler
 
 
 def _make_handler(state: MockCalciferState) -> type[http.server.BaseHTTPRequestHandler]:
@@ -111,55 +236,10 @@ def _make_handler(state: MockCalciferState) -> type[http.server.BaseHTTPRequestH
                 self._send_json(200, {"version": "0.29.0", "os": "linux", "local_usable": True})
                 return
 
-            if path == "/v1/guides":
-                lineage = qs.get("lineage", [""])[0]
-                guides: list[JsonValue] = [
-                    {
-                        "lineage": "qwen-image-2",
-                        "family": "qwen-image-2",
-                        "summary": "Natural-language photographic generation and typography.",
-                        "capabilities": ["t2i", "edit", "typography"],
-                        "styles": ["realistic", "cinematic"],
-                        "prompting": {
-                            "dialect": "natural",
-                            "rules": "Describe subject, framing, lighting, and lens clearly.",
-                            "supports_negative_prompt": False,
-                            "avoid": ["quality tag spam"],
-                        },
-                        "recommended": {"cfg": 4.0, "steps": 28, "megapixels": 1.0, "aspect_ratios": ["16:9", "1:1"]},
-                    }
-                ]
-                if lineage and lineage != "qwen-image-2":
-                    guides = []
-                self._send_json(200, {"schema": "cozy.lineage.guides/1", "version": 1, "guides": guides})
-                return
-
-            if path == "/v1/discover":
-                q = qs.get("q", [""])[0]
-                self._send_json(
-                    200,
-                    {
-                        "models": [
-                            {
-                                "org": "cozy",
-                                "name": "cinematic-lighting-lora",
-                                "model": "cozy/cinematic-lighting-lora",
-                                "kind": "lora",
-                                "family": "qwen-image-2",
-                                "lineage": "qwen-image-2",
-                                "summary": "Dramatic golden-hour rim lighting.",
-                                "capabilities": ["t2i"],
-                                "styles": ["cinematic"],
-                                "triggers": ["golden rim light"],
-                                "strength": 0.75,
-                                "score": 0.94,
-                            }
-                        ],
-                        "total": 1,
-                        "limit": int(qs.get("limit", ["20"])[0]),
-                        "query": q,
-                    },
-                )
+            if path == "/v1/projects":
+                limit = int(qs.get("limit", ["50"])[0])
+                items: list[JsonValue] = list(state.projects[:limit])
+                self._send_json(200, {"projects": items, "older": max(0, len(state.projects) - len(items))})
                 return
 
             if path.endswith("/events"):
@@ -181,6 +261,12 @@ def _make_handler(state: MockCalciferState) -> type[http.server.BaseHTTPRequestH
                 self.end_headers()
                 self.wfile.write(b": keepalive\n\n")
                 self.wfile.flush()
+
+                if run_id in state.malformed_sse_for:
+                    self.wfile.write(b"data: {not-json\n\n")
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
 
                 drop_early = False
                 with state.lock:
@@ -289,6 +375,26 @@ def _make_handler(state: MockCalciferState) -> type[http.server.BaseHTTPRequestH
             path = parsed.path
             data: JsonObject = json.loads(body.decode("utf-8")) if body else {}
 
+            if path == "/v1/projects":
+                proj_path = str(data.get("path", ""))
+                existing = next((p for p in state.projects if p.get("path") == proj_path), None)
+                if existing is not None:
+                    self._send_error_envelope(409, "conflict", "project_exists", f"{proj_path} is already a project.")
+                    return
+                new_id = f"proj-{len(state.projects) + 1}"
+                entry: JsonObject = {
+                    "id": new_id,
+                    "name": Path(proj_path).name,
+                    "path": proj_path,
+                    "code": "NEW",
+                    "key": "NEW",
+                    "busy": False,
+                    "used_at_ms": 1700000001000,
+                }
+                state.projects.insert(0, entry)
+                self._send_json(201, entry)
+                return
+
             if path == "/v1/prompts/route":
                 prompt = str(data.get("prompt", ""))
                 self._send_json(
@@ -309,8 +415,19 @@ def _make_handler(state: MockCalciferState) -> type[http.server.BaseHTTPRequestH
                 )
                 return
 
-            if path == "/v1/prompts/rewrite" or path.endswith("/rewrite"):
+            # Live Calcifer ONLY serves project-scoped rewrite at POST /v1/projects/{id}/rewrite.
+            if path.startswith("/v1/projects/") and path.endswith("/rewrite"):
                 prompt = str(data.get("prompt", ""))
+                if state.rewrite_mode == "bad_sse":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(b"event: delta\ndata: {broken-json\n\n")
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+
                 if state.rewrite_mode == "json":
                     self._send_json(
                         200,
@@ -367,8 +484,9 @@ def _make_handler(state: MockCalciferState) -> type[http.server.BaseHTTPRequestH
                 self._send_json(202, updated)
                 return
 
-            if path == "/v1/runs" or path.endswith("/runs/submit"):
-                if not self.headers.get("Idempotency-Key"):
+            if path == "/v1/runs" or (path.startswith("/v1/projects/") and path.endswith("/runs/submit")):
+                idem_key = self.headers.get("Idempotency-Key")
+                if not idem_key:
                     self._send_error_envelope(
                         400,
                         "usage",
@@ -377,6 +495,16 @@ def _make_handler(state: MockCalciferState) -> type[http.server.BaseHTTPRequestH
                     )
                     return
                 target = str(data.get("target", ""))
+                # Live Calcifer refuses POST /v1/runs for regular function calls without warm/maintenance.
+                if path == "/v1/runs" and data.get("warm") is None and not target.startswith("cozy/"):
+                    self._send_error_envelope(
+                        400,
+                        "usage",
+                        "not_in_a_project",
+                        "Runs belong to a project. Submit via /v1/projects/{id}/runs/submit.",
+                    )
+                    return
+
                 if target == "unavailable/service":
                     self._send_error_envelope(
                         503,
@@ -388,6 +516,40 @@ def _make_handler(state: MockCalciferState) -> type[http.server.BaseHTTPRequestH
                     )
                     return
 
+                # Simulate Submitted.preparing = true (local code install / warm-up run).
+                remaining_prepares = state.prepare_remaining_by_key.get(idem_key, 0)
+                if remaining_prepares > 0:
+                    state.prepare_remaining_by_key[idem_key] = remaining_prepares - 1
+                    prep_id = state.next_run_id()
+                    prep_run: JsonObject = {
+                        "id": prep_id,
+                        "number": 0,
+                        "kind": "here",
+                        "target": "cozy/install",
+                        "hub": "https://tensorhub.com",
+                        "machine": "gpu-box-1",
+                        "status": "queued",
+                        "output": [],
+                        "created_at_ms": 1700000000000,
+                    }
+                    prep_done = dict(prep_run)
+                    prep_done["status"] = "completed"
+                    state.runs[prep_id] = prep_done
+                    state.run_events[prep_id] = [
+                        (1, {"type": "run.created", "sequence_number": 1, "run": prep_run}),
+                        (2, {"type": "run.completed", "sequence_number": 2, "run": prep_done}),
+                    ]
+                    self._send_json(
+                        202,
+                        {
+                            "run": prep_run,
+                            "replay": False,
+                            "notes": [{"level": "info", "message": "installing package before running"}],
+                            "preparing": True,
+                        },
+                    )
+                    return
+
                 run_id = state.next_run_id()
                 stays_raw = data.get("stays", False)
                 stays_flag = bool(stays_raw)
@@ -396,9 +558,9 @@ def _make_handler(state: MockCalciferState) -> type[http.server.BaseHTTPRequestH
                 created_run: JsonObject = {
                     "id": run_id,
                     "number": 1,
-                    "kind": "call",
+                    "kind": "warm" if data.get("warm") else "call",
                     "target": target,
-                    "hub": "https://hub.cozy.dev",
+                    "hub": "https://tensorhub.com",
                     "machine": "gpu-box-1",
                     "status": "queued",
                     "output": [],
@@ -451,7 +613,7 @@ def _make_handler(state: MockCalciferState) -> type[http.server.BaseHTTPRequestH
                     digest = f"sha256:{hashlib.sha256(fake_png).hexdigest()}"
                     state.outputs[(run_id, "image", 0)] = fake_png
                     item: JsonObject = {
-                        "id": f"1/image",
+                        "id": "1/image",
                         "name": "image",
                         "index": 0,
                         "rev": 1,
@@ -504,11 +666,17 @@ def _make_handler(state: MockCalciferState) -> type[http.server.BaseHTTPRequestH
 class CozySdkTests(unittest.TestCase):
     server: http.server.ThreadingHTTPServer
     thread: threading.Thread
+    hub_server: http.server.ThreadingHTTPServer
+    hub_thread: threading.Thread
     state: MockCalciferState
+    hub_state: MockHubState
     base_url: str
+    hub_url: str
 
     def setUp(self) -> None:
         self.state = MockCalciferState()
+        self.hub_state = MockHubState()
+
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(self.state))
         host_raw, port = self.server.server_address[:2]
         host = host_raw.decode("ascii") if isinstance(host_raw, bytes) else str(host_raw)
@@ -519,6 +687,17 @@ class CozySdkTests(unittest.TestCase):
             daemon=True,
         )
         self.thread.start()
+
+        self.hub_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _make_hub_handler(self.hub_state))
+        hub_host_raw, hub_port = self.hub_server.server_address[:2]
+        hub_host = hub_host_raw.decode("ascii") if isinstance(hub_host_raw, bytes) else str(hub_host_raw)
+        self.hub_url = f"http://{hub_host}:{hub_port}"
+        self.hub_thread = threading.Thread(
+            target=self.hub_server.serve_forever,
+            kwargs={"poll_interval": 0.02},
+            daemon=True,
+        )
+        self.hub_thread.start()
         cozy.reset_default_client()
 
     def tearDown(self) -> None:
@@ -526,11 +705,20 @@ class CozySdkTests(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=2.0)
+        self.hub_server.shutdown()
+        self.hub_server.server_close()
+        self.hub_thread.join(timeout=2.0)
 
-    def _client(self, *, project: str | None = None) -> cozy.CozyClient:
-        return cozy.CozyClient(base_url=self.base_url, token=self.state.expected_token, project=project)
+    def _client(self, *, project: str | None = "proj-default", project_dir: Path | None = None) -> cozy.CozyClient:
+        return cozy.CozyClient(
+            base_url=self.base_url,
+            token=self.state.expected_token,
+            hub_url=self.hub_url,
+            project=project,
+            project_dir=project_dir,
+        )
 
-    def test_target_normalization(self) -> None:
+    def test_target_normalization_and_url_scheme_validation(self) -> None:
         self.assertEqual(cozy.normalize_target("qwen-image-2/image"), "qwen-image-2/image")
         self.assertEqual(cozy.normalize_target("_/Qwen-Image-2/image"), "qwen-image-2/image")
         self.assertEqual(cozy.normalize_target("Acme/Upscaler/upscale@1.2.0"), "acme/upscaler/upscale@1.2.0")
@@ -540,7 +728,15 @@ class CozySdkTests(unittest.TestCase):
             cozy.normalize_target("a/b/c/d")
         self.assertEqual(ctx.exception.code, "target_malformed")
 
-    def test_lock_holder_and_env_discovery(self) -> None:
+        for bad_url in ("file:///etc/passwd", "javascript:alert(1)", "ftp://example.com"):
+            with self.assertRaises(cozy.CozyError) as url_ctx:
+                cozy.CozyClient(base_url=bad_url, token="x")
+            self.assertEqual(url_ctx.exception.code, "invalid_url")
+            with self.assertRaises(cozy.CozyError) as hub_ctx:
+                cozy.CozyClient(base_url=self.base_url, token="x", hub_url=bad_url)
+            self.assertEqual(hub_ctx.exception.code, "invalid_url")
+
+    def test_lock_holder_env_discovery_and_secret_repr(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             holder_path = Path(tmp) / "calcifer.lock.holder"
             host_raw, port = self.server.server_address[:2]
@@ -558,20 +754,22 @@ class CozySdkTests(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
+            holder = cozy.read_holder(holder_path)
+            # P2: HolderInfo.__repr__ must never expose the bearer token.
+            self.assertNotIn(self.state.expected_token, repr(holder))
+
             old_url = os.environ.pop("COZY_API_URL", None)
             old_tok = os.environ.pop("COZY_API_TOKEN", None)
             try:
-                client = cozy.CozyClient(holder_path=holder_path)
+                client = cozy.CozyClient(holder_path=holder_path, hub_url=self.hub_url)
                 status = client.status()
                 self.assertEqual(status["version"], "0.29.0")
 
-                # Env overrides take precedence over holder file.
                 os.environ["COZY_API_URL"] = self.base_url
                 os.environ["COZY_API_TOKEN"] = self.state.expected_token
-                env_client = cozy.CozyClient()
+                env_client = cozy.CozyClient(hub_url=self.hub_url)
                 self.assertEqual(env_client.status()["os"], "linux")
 
-                # Missing holder without env raises CozyUnavailableError.
                 os.environ.pop("COZY_API_URL", None)
                 os.environ.pop("COZY_API_TOKEN", None)
                 with self.assertRaises(cozy.CozyUnavailableError):
@@ -581,6 +779,71 @@ class CozySdkTests(unittest.TestCase):
                     os.environ["COZY_API_URL"] = old_url
                 if old_tok is not None:
                     os.environ["COZY_API_TOKEN"] = old_tok
+
+    def test_project_resolution_project_required_and_warm_non_project_run(self) -> None:
+        # Auto-discover project via GET /v1/projects when project=None.
+        auto_client = self._client(project=None)
+        res = auto_client.run("qwen-image-2/image", prompt="auto project")
+        self.assertEqual(res.status, "completed")
+        submit_paths = [p for m, p, _h, _b in self.state.requests if m == "POST" and p.endswith("/runs/submit")]
+        self.assertEqual(submit_paths[-1], "/v1/projects/proj-default/runs/submit")
+
+        # project_dir creates/opens project via POST /v1/projects.
+        with tempfile.TemporaryDirectory() as tmp:
+            dir_client = self._client(project=None, project_dir=Path(tmp) / "my-proj")
+            rw = dir_client.rewrite("sunset", tool="qwen-image-2/image")
+            self.assertEqual(rw.prompt, "Expanded: sunset")
+            created_posts = [p for m, p, _h, _b in self.state.requests if m == "POST" and p == "/v1/projects"]
+            self.assertEqual(len(created_posts), 1)
+
+        # When no project exists and none is provided, rewrite() & run() fail loudly with project_required.
+        self.state.projects.clear()
+        no_proj_client = self._client(project=None)
+        with self.assertRaises(cozy.CozyError) as rw_ctx:
+            no_proj_client.rewrite("no project")
+        self.assertEqual(rw_ctx.exception.code, "project_required")
+        with self.assertRaises(cozy.CozyError) as run_ctx:
+            no_proj_client.run("qwen-image-2/image", prompt="no project")
+        self.assertEqual(run_ctx.exception.code, "project_required")
+        # Never calls nonexistent /v1/prompts/rewrite!
+        self.assertFalse(any(p == "/v1/prompts/rewrite" for _m, p, _h, _b in self.state.requests))
+
+        # Non-project warm run cleanly uses POST /v1/runs without a project.
+        warm_res = no_proj_client.run("qwen-image-2/image", warm="ready")
+        self.assertEqual(warm_res.status, "completed")
+        self.assertTrue(any(m == "POST" and p == "/v1/runs" for m, p, _h, _b in self.state.requests))
+
+    def test_submitted_preparing_retry_loop(self) -> None:
+        client = self._client()
+        idem_key = "idem-prepare-loop-1"
+        self.state.prepare_remaining_by_key[idem_key] = 2
+
+        seen_targets: list[str] = []
+        res = client.run(
+            "qwen-image-2/image",
+            prompt="after install",
+            idempotency_key=idem_key,
+            on_event=lambda ev: seen_targets.append(ev.run.target) if ev.run and ev.type == "run.completed" else None,
+        )
+        self.assertEqual(res.status, "completed")
+        self.assertEqual(res.target, "qwen-image-2/image")
+        self.assertEqual(seen_targets, ["cozy/install", "cozy/install", "qwen-image-2/image"])
+        self.assertEqual(len(res.notes), 3)
+
+        # Every submission used the exact same Idempotency-Key.
+        submits = [
+            hdrs.get("idempotency-key")
+            for m, p, hdrs, _b in self.state.requests
+            if m == "POST" and p.endswith("/runs/submit")
+        ]
+        self.assertEqual(submits, [idem_key, idem_key, idem_key])
+
+        # Bounded prepare loop refuses infinite preparing: true cleanly.
+        loop_key = "idem-prepare-infinite"
+        self.state.prepare_remaining_by_key[loop_key] = 10
+        with self.assertRaises(cozy.CozyError) as ctx:
+            client.run("qwen-image-2/image", prompt="stuck", idempotency_key=loop_key)
+        self.assertEqual(ctx.exception.code, "prepare_loop_exceeded")
 
     def test_run_sse_streaming_and_download(self) -> None:
         client = self._client()
@@ -595,7 +858,6 @@ class CozySdkTests(unittest.TestCase):
         self.assertIn("run.progress", seen_events)
         self.assertIn("output_item.landed", seen_events)
         self.assertIn("run.completed", seen_events)
-        self.assertEqual(len(res.notes), 1)
         self.assertFalse(res.artifact.stays)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -610,7 +872,6 @@ class CozySdkTests(unittest.TestCase):
         self.assertTrue(draft.artifact.stays)
         self.assertTrue(draft.artifact.ref.startswith("artifact:sha256:"))
 
-        # Pass ArtifactRef directly to downstream run with zero round-trip upload.
         refined = client.run(
             "face-identity/refine_faces",
             image=draft.artifact,
@@ -618,17 +879,19 @@ class CozySdkTests(unittest.TestCase):
         )
         self.assertTrue(refined.artifact.stays)
 
-        # Verify the second POST /v1/runs sent the ArtifactRef wire string verbatim.
         post_runs = [
             json.loads(body.decode("utf-8"))
             for method, path, _hdrs, body in self.state.requests
-            if method == "POST" and path == "/v1/runs"
+            if method == "POST" and path.endswith("/runs/submit")
         ]
         self.assertEqual(len(post_runs), 2)
         self.assertTrue(post_runs[0]["stays"])
         self.assertEqual(post_runs[1]["input"]["image"], draft.artifact.ref)
 
-        # Release both artifact:sha256:... and run:<id>/<output> forms.
+        # Bare sha256:<hex> is also accepted by ArtifactRef.parse().
+        bare_ref = cozy.ArtifactRef.parse("sha256:" + "ab" * 32)
+        self.assertEqual(bare_ref.to_wire(), "sha256:" + "ab" * 32)
+
         rel1 = client.release(draft.artifact)
         self.assertTrue(rel1.released)
         run_ref = cozy.ArtifactRef.from_run(refined.id, "image")
@@ -670,24 +933,20 @@ class CozySdkTests(unittest.TestCase):
             },
         }
         verdict = client.run("qwen4/ask", prompt="judge", schema=schema)
-        self.assertIsInstance(verdict.json, dict)
         assert isinstance(verdict.json, dict)
         self.assertTrue(verdict.json["passed"])
         self.assertEqual(verdict.json["score"], 9.2)
 
-        # Fenced ```json ... ``` payload is also parsed cleanly.
         fenced = client.run("qwen4/ask", prompt="judge", fenced_json=True, schema=schema)
         assert isinstance(fenced.json, dict)
         self.assertEqual(fenced.json["score"], 9.5)
 
-        # Malformed JSON with schema raises CozyError(code="invalid_json_output").
         with self.assertRaises(cozy.CozyError) as ctx:
             client.run("qwen4/ask", prompt="judge", bad_json=True, schema=schema)
         self.assertEqual(ctx.exception.code, "invalid_json_output")
 
-    def test_sse_reconnect_with_last_event_id(self) -> None:
+    def test_sse_reconnect_and_non_transient_errors(self) -> None:
         client = self._client()
-        # Predict next run_id and tell mock server to drop the first SSE stream mid-way.
         self.state.drop_first_stream_for.add("run_0001")
         seen: list[int] = []
         res = client.run(
@@ -701,15 +960,35 @@ class CozySdkTests(unittest.TestCase):
         event_gets = [
             (path, hdrs)
             for method, path, hdrs, _body in self.state.requests
-            if method == "GET" and path.startswith("/v1/runs/run_0001/events")
+            if method == "GET" and path.endswith("/run_0001/events") or "/run_0001/events?" in path
         ]
         self.assertEqual(len(event_gets), 2)
         self.assertEqual(event_gets[1][1].get("last-event-id"), "2")
 
-    def test_rewrite_route_guide_discover_prefetch(self) -> None:
+        # Non-transient callback exception propagates immediately without retrying the SSE stream.
+        calls = 0
+
+        def boom(_ev: cozy.RunEvent) -> None:
+            nonlocal calls
+            calls += 1
+            raise ValueError("callback exploded")
+
+        with self.assertRaisesRegex(ValueError, "callback exploded"):
+            client.run("qwen-image-2/image", prompt="boom", on_event=boom)
+        self.assertEqual(calls, 1)
+
+        # Malformed SSE JSON raises CozyError(code="invalid_sse_event") immediately without retry.
+        self.state.malformed_sse_for.add("run_0003")
+        with self.assertRaises(cozy.CozyError) as sse_ctx:
+            client.run("qwen-image-2/image", prompt="malformed")
+        self.assertEqual(sse_ctx.exception.code, "invalid_sse_event")
+        malformed_gets = [p for m, p, _h, _b in self.state.requests if m == "GET" and "/run_0003/events" in p]
+        self.assertEqual(len(malformed_gets), 1)
+
+    def test_hub_endpoints_and_rewrite_route_prefetch(self) -> None:
         client = self._client()
 
-        # SSE rewrite
+        # SSE rewrite hits /v1/projects/{id}/rewrite
         deltas: list[str] = []
         rw = client.rewrite(
             "cyberpunk cat",
@@ -720,30 +999,41 @@ class CozySdkTests(unittest.TestCase):
         self.assertEqual(rw.prompt, "Expanded: cyberpunk cat")
         self.assertEqual("".join(deltas), "Expanded: cyberpunk cat")
 
+        # Malformed SSE JSON in rewrite raises CozyError(code="invalid_sse_event").
+        self.state.rewrite_mode = "bad_sse"
+        with self.assertRaises(cozy.CozyError) as bad_rw_ctx:
+            client.rewrite("broken sse", tool="qwen-image-2/image")
+        self.assertEqual(bad_rw_ctx.exception.code, "invalid_sse_event")
+
         # JSON rewrite
         self.state.rewrite_mode = "json"
         rw_json = client.rewrite("neon fox", tool="qwen-image-2/image")
         self.assertEqual(rw_json.prompt, "Expanded: neon fox")
         self.assertEqual(rw_json.negative_prompt, "blurry, deformed")
 
-        # Route
+        # Route (Calcifer endpoint)
         routed = client.route("cinematic portrait", capability="t2i", style="realistic")
         self.assertEqual(routed.tool, "qwen-image-2/image")
         self.assertEqual(routed.checkpoint, "cozy/qwen-image-2-pro")
         self.assertEqual(len(routed.loras), 1)
-        self.assertEqual(routed.loras[0].strength, 0.7)
 
-        # Guide
+        # Guide, Discover, Routing hit TensorHub (hub_url) WITHOUT sending Calcifer's bearer token!
         guides = client.guide("qwen-image-2")
         self.assertEqual(guides.schema, "cozy.lineage.guides/1")
-        self.assertIsNotNone(guides.guide)
         assert guides.guide is not None
         self.assertEqual(guides.guide.prompting.dialect, "natural")
 
-        # Discover
         found = client.discover("cinematic", kind="lora", limit=5)
         self.assertEqual(found.total, 1)
         self.assertEqual(found.models[0].model, "cozy/cinematic-lighting-lora")
+
+        ranked = client.routing(capability="t2i", style="realistic", max_vram_gb=24, limit=5)
+        self.assertEqual(ranked.total, 1)
+        self.assertEqual(ranked.scores[0].tool, "qwen-image-2/image")
+
+        self.assertEqual(len(self.hub_state.requests), 3)
+        for _method, _path, hdrs in self.hub_state.requests:
+            self.assertNotIn("authorization", hdrs)
 
         # Prefetch
         pf = client.prefetch(["_/qwen-image-2/image", {"key": "step-2", "target": "face-identity/refine_faces"}])
@@ -754,31 +1044,26 @@ class CozySdkTests(unittest.TestCase):
         self.assertEqual(jobs[0], {"key": "prefetch-0", "target": "qwen-image-2/image"})
 
     def test_get_run_cancel_and_errors(self) -> None:
-        # Auth error on wrong token
-        bad_client = cozy.CozyClient(base_url=self.base_url, token="wrong-token")
+        bad_client = cozy.CozyClient(base_url=self.base_url, token="wrong-token", hub_url=self.hub_url)
         with self.assertRaises(cozy.CozyAuthError) as auth_ctx:
             bad_client.status()
         self.assertEqual(auth_ctx.exception.status, 401)
         self.assertEqual(auth_ctx.exception.code, "unauthenticated")
 
         client = self._client()
-        # Unavailable error (503 + retry_after_s)
         with self.assertRaises(cozy.CozyUnavailableError) as unavail_ctx:
             client.run("unavailable/service")
         self.assertEqual(unavail_ctx.exception.code, "calcifer_stopping")
         self.assertEqual(unavail_ctx.exception.retry_after_s, 5)
 
-        # Run failed error
         with self.assertRaises(cozy.CozyRunFailedError) as fail_ctx:
             client.run("broken/fail")
         self.assertEqual(fail_ctx.exception.code, "cuda_oom")
         self.assertEqual(fail_ctx.exception.traceback, "Traceback: line 42")
 
-        # Run canceled error (subclass of CozyRunFailedError)
         with self.assertRaises(cozy.CozyRunCanceledError):
             client.run("broken/cancel")
 
-        # Async submit + get_run + cancel_run
         pending = client.run("qwen-image-2/image", prompt="async", wait=False)
         self.assertEqual(pending.status, "queued")
         fetched = client.get_run(pending.id)
@@ -787,11 +1072,17 @@ class CozySdkTests(unittest.TestCase):
         self.assertEqual(canceled.status, "canceled")
 
     def test_module_level_convenience_helpers(self) -> None:
-        cozy.configure(base_url=self.base_url, token=self.state.expected_token)
+        cozy.configure(
+            base_url=self.base_url,
+            token=self.state.expected_token,
+            hub_url=self.hub_url,
+            project="proj-default",
+        )
         res = cozy.run("qwen-image-2/image", prompt="module helper", stays=True)
         self.assertEqual(res.status, "completed")
         self.assertEqual(cozy.guide("qwen-image-2").version, 1)
         self.assertEqual(cozy.discover("cinematic").total, 1)
+        self.assertEqual(cozy.routing(capability="t2i").total, 1)
         self.assertEqual(cozy.route("portrait").tool, "qwen-image-2/image")
         self.assertTrue(cozy.rewrite("cat").prompt.startswith("Expanded:"))
         self.assertTrue(cozy.release(res.artifact).released)

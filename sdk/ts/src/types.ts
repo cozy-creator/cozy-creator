@@ -288,6 +288,16 @@ export interface HolderInfo {
   started_at_ms: number;
 }
 
+export interface ProjectInfo {
+  id: string;
+  name: string;
+  path?: string;
+  code?: string;
+  key?: string;
+  busy?: boolean;
+  used_at_ms?: number;
+}
+
 export interface UploadedFile {
   digest: string;
   length: number;
@@ -463,6 +473,26 @@ export interface DiscoverResult {
   query?: string;
 }
 
+export interface RoutingScore {
+  capability: string;
+  style: string;
+  model_ref: string;
+  score: number;
+  checkpoint?: string;
+  tool?: string;
+  lineage?: string;
+  min_vram_gb?: number;
+  eval_run?: string;
+  notes?: string;
+  updated_at?: string;
+}
+
+export interface RoutingResult {
+  scores: RoutingScore[];
+  total: number;
+  limit: number;
+}
+
 export interface ReleaseResult {
   ref: string;
   released: boolean;
@@ -577,6 +607,7 @@ export class RunResult<TJson = JsonValue> {
   readonly run: RunRecord;
   readonly notes: RunNote[];
   readonly replay: boolean;
+  readonly preparing: boolean;
   readonly streamedText: string;
   readonly schema?: JsonObject;
   private readonly parsedJson?: JsonValue;
@@ -587,6 +618,7 @@ export class RunResult<TJson = JsonValue> {
     run: RunRecord;
     notes?: RunNote[];
     replay?: boolean;
+    preparing?: boolean;
     streamedText?: string;
     schema?: JsonObject;
     parsedJson?: JsonValue;
@@ -596,6 +628,7 @@ export class RunResult<TJson = JsonValue> {
     this.run = params.run;
     this.notes = params.notes ?? [];
     this.replay = params.replay ?? false;
+    this.preparing = params.preparing ?? false;
     this.streamedText = params.streamedText ?? "";
     this.schema = params.schema;
     this.parsedJson = params.parsedJson;

@@ -1,5 +1,5 @@
 /**
- * Zero-dependency HTTP/SSE client for Cozy Creator's local Calcifer API.
+ * Zero-dependency HTTP/SSE client for Cozy Creator's local Calcifer API and TensorHub discovery API.
  */
 
 import {
@@ -35,20 +35,28 @@ import {
   type JsonObject,
   type JsonValue,
   type OutputItem,
+  type ProjectInfo,
   type ReleaseResult,
   type RewriteResult,
   type RouteResult,
+  type RoutingResult,
   type RunEvent,
   type RunNote,
   type RunRecord,
   type UploadedFile,
 } from "./types.ts";
 
+export const DEFAULT_HUB_URL = "https://tensorhub.com";
+const MAX_PREPARE_RETRIES = 5;
+const SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+
 export interface CozyClientOptions {
   baseUrl?: string;
   token?: string;
   holderPath?: string;
+  hubUrl?: string;
   project?: string;
+  projectDir?: string;
   processName?: string;
   fetch?: typeof globalThis.fetch;
 }
@@ -64,6 +72,7 @@ export interface RunOptions {
   loras?: string[];
   gpus?: number;
   lane?: string;
+  warm?: string;
   idempotencyKey?: string;
   wait?: boolean;
   onEvent?: (event: RunEvent) => void;
@@ -115,6 +124,14 @@ export interface DiscoverOptions {
   signal?: AbortSignal;
 }
 
+export interface RoutingOptions {
+  capability?: string;
+  style?: string;
+  maxVramGb?: number;
+  limit?: number;
+  signal?: AbortSignal;
+}
+
 export type PrefetchJob = string | JsonObject;
 
 export interface PrefetchOptions {
@@ -127,17 +144,43 @@ interface ResolvedConnection {
   token?: string;
 }
 
-function normalizeBaseUrl(raw: string): string {
+export function normalizeBaseUrl(raw: string, allowImplicitHttp = false): string {
   const trimmed = raw.trim();
-  const withScheme =
-    trimmed.startsWith("http://") || trimmed.startsWith("https://")
-      ? trimmed
-      : `http://${trimmed}`;
-  return withScheme.replace(/\/+$/, "");
+  if (trimmed.length === 0) {
+    throw new CozyError("URL cannot be empty.", { kind: "usage", code: "invalid_url" });
+  }
+  const candidate =
+    allowImplicitHttp && !SCHEME_RE.test(trimmed) ? `http://${trimmed}` : trimmed;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new CozyError(
+      `Invalid HTTP(S) URL: ${JSON.stringify(raw)}. Only http:// and https:// URLs are allowed.`,
+      { kind: "usage", code: "invalid_url" },
+    );
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new CozyError(
+      `Invalid HTTP(S) URL scheme ${JSON.stringify(parsed.protocol)} in ${JSON.stringify(raw)}. Only http:// and https:// URLs are allowed.`,
+      { kind: "usage", code: "invalid_url" },
+    );
+  }
+  if (!parsed.hostname) {
+    throw new CozyError(`Invalid HTTP(S) URL: ${JSON.stringify(raw)}.`, {
+      kind: "usage",
+      code: "invalid_url",
+    });
+  }
+  return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
 }
 
 function encodeSegment(segment: string): string {
   return encodeURIComponent(segment);
+}
+
+function isMaintenanceTarget(target: string): boolean {
+  return target.startsWith("cozy/");
 }
 
 function mergeOutputs(existing: OutputItem[], updated: OutputItem): OutputItem[] {
@@ -217,16 +260,24 @@ export class CozyClient {
   private readonly explicitBaseUrl?: string;
   private readonly explicitToken?: string;
   private readonly holderPath?: string;
+  readonly hubUrl: string;
   private readonly defaultProject?: string;
+  private readonly projectDir?: string;
+  private resolvedProjectCache?: string;
   private readonly processHeader: string;
   private readonly fetchImpl: typeof globalThis.fetch;
   private cachedConnection?: ResolvedConnection;
 
   constructor(options: CozyClientOptions = {}) {
-    this.explicitBaseUrl = options.baseUrl?.trim() || undefined;
+    if (options.baseUrl !== undefined && options.baseUrl.trim().length > 0) {
+      this.explicitBaseUrl = normalizeBaseUrl(options.baseUrl, false);
+    }
     this.explicitToken = options.token?.trim() || undefined;
     this.holderPath = options.holderPath;
-    this.defaultProject = options.project ?? getEnv("COZY_PROJECT");
+    const rawHub = options.hubUrl?.trim() || getEnv("COZY_HUB_URL") || DEFAULT_HUB_URL;
+    this.hubUrl = normalizeBaseUrl(rawHub, false);
+    this.defaultProject = options.project?.trim() || getEnv("COZY_PROJECT");
+    this.projectDir = options.projectDir?.trim() || undefined;
     this.processHeader = options.processName ?? getProcessTag();
     this.fetchImpl = options.fetch ?? globalThis.fetch;
   }
@@ -237,21 +288,23 @@ export class CozyClient {
     }
     const envUrl = getEnv("COZY_API_URL");
     const envToken = getEnv("COZY_API_TOKEN");
-    const url = this.explicitBaseUrl ?? envUrl;
+    const url = this.explicitBaseUrl ?? (envUrl ? normalizeBaseUrl(envUrl, false) : undefined);
     const token = this.explicitToken ?? envToken;
     if (url) {
-      this.cachedConnection = { baseUrl: normalizeBaseUrl(url), token };
+      this.cachedConnection = { baseUrl: url, token };
       return this.cachedConnection;
     }
     const holder = await readHolder(this.holderPath);
     this.cachedConnection = {
-      baseUrl: normalizeBaseUrl(holder.address),
+      baseUrl: normalizeBaseUrl(holder.address, true),
       token: token ?? (holder.token || undefined),
     };
     return this.cachedConnection;
   }
 
-  private async request(
+  private async requestTo(
+    baseUrl: string,
+    token: string | undefined,
     method: string,
     path: string,
     options: {
@@ -261,10 +314,10 @@ export class CozyClient {
       accept?: string;
       headers?: Record<string, string>;
       signal?: AbortSignal;
+      isHub?: boolean;
     } = {},
   ): Promise<Response> {
-    const conn = await this.resolveConnection();
-    const url = new URL(`${conn.baseUrl}${path}`);
+    const url = new URL(`${baseUrl}${path}`);
     if (options.query) {
       for (const [k, v] of Object.entries(options.query)) {
         if (v !== undefined && v.length > 0) {
@@ -276,8 +329,8 @@ export class CozyClient {
     const headers = new Headers();
     headers.set("Accept", options.accept ?? "application/json");
     headers.set("Cozy-Process", this.processHeader);
-    if (conn.token) {
-      headers.set("Authorization", `Bearer ${conn.token}`);
+    if (token && !options.isHub) {
+      headers.set("Authorization", `Bearer ${token}`);
     }
     if (options.contentType) {
       headers.set("Content-Type", options.contentType);
@@ -303,18 +356,18 @@ export class CozyClient {
         method,
         headers,
         body: requestBody,
+        redirect: "error",
         signal: options.signal,
       });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      throw new CozyUnavailableError(
-        `Could not reach Cozy API at ${conn.baseUrl}: ${detail}`,
-        {
-          kind: "unavailable",
-          code: "calcifer_unreachable",
-          remedy: "Check that Calcifer is running or verify COZY_API_URL.",
-        },
-      );
+      throw new CozyUnavailableError(`Could not reach API at ${baseUrl}: ${detail}`, {
+        kind: "unavailable",
+        code: options.isHub ? "hub_unreachable" : "calcifer_unreachable",
+        remedy: options.isHub
+          ? "Check network connectivity or verify COZY_HUB_URL."
+          : "Check that Calcifer is running or verify COZY_API_URL.",
+      });
     }
 
     if (!response.ok) {
@@ -326,6 +379,22 @@ export class CozyClient {
       );
     }
     return response;
+  }
+
+  private async request(
+    method: string,
+    path: string,
+    options: {
+      query?: Record<string, string | undefined>;
+      body?: string | Uint8Array;
+      contentType?: string;
+      accept?: string;
+      headers?: Record<string, string>;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<Response> {
+    const conn = await this.resolveConnection();
+    return this.requestTo(conn.baseUrl, conn.token, method, path, options);
   }
 
   private async requestJson<T>(
@@ -361,15 +430,106 @@ export class CozyClient {
     }
   }
 
+  private async requestHubJson<T>(
+    method: string,
+    path: string,
+    options: {
+      query?: Record<string, string | undefined>;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<T> {
+    // Never send the local Calcifer bearer token to TensorHub.
+    const response = await this.requestTo(this.hubUrl, undefined, method, path, {
+      query: options.query,
+      signal: options.signal,
+      isHub: true,
+    });
+    const text = await response.text();
+    if (text.trim().length === 0) {
+      return {} as T;
+    }
+    try {
+      return JSON.parse(text) as T;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new CozyError(`${method} ${path} returned non-JSON body: ${detail}`, {
+        kind: "internal",
+        code: "invalid_response",
+      });
+    }
+  }
+
   async status(signal?: AbortSignal): Promise<JsonObject> {
     return this.requestJson<JsonObject>("GET", "/v1/status", { signal });
+  }
+
+  async listProjects(options: { limit?: number; signal?: AbortSignal } = {}): Promise<ProjectInfo[]> {
+    const data = await this.requestJson<{ projects?: ProjectInfo[] }>("GET", "/v1/projects", {
+      query: options.limit && options.limit > 0 ? { limit: String(options.limit) } : undefined,
+      signal: options.signal,
+    });
+    return Array.isArray(data.projects) ? data.projects : [];
+  }
+
+  async ensureProject(
+    projectPath: string,
+    options: { unencrypted?: boolean; passphrase?: string; signal?: AbortSignal } = {},
+  ): Promise<string> {
+    const payload: JsonObject = {
+      path: projectPath,
+      unencrypted: options.unencrypted ?? true,
+    };
+    if (options.passphrase !== undefined) {
+      payload.passphrase = options.passphrase;
+    }
+    try {
+      const created = await this.requestJson<{ id?: string }>("POST", "/v1/projects", {
+        payload,
+        signal: options.signal,
+      });
+      return typeof created.id === "string" && created.id.length > 0 ? created.id : projectPath;
+    } catch (err) {
+      if (err instanceof CozyError && err.code === "project_exists") {
+        return projectPath;
+      }
+      throw err;
+    }
+  }
+
+  private async resolveProject(
+    project: string | undefined,
+    autoDiscover: boolean,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
+    if (project && project.trim().length > 0) {
+      return project.trim();
+    }
+    if (this.defaultProject) {
+      return this.defaultProject;
+    }
+    if (this.resolvedProjectCache) {
+      return this.resolvedProjectCache;
+    }
+    if (this.projectDir) {
+      const resolved = await this.ensureProject(this.projectDir, { signal });
+      this.resolvedProjectCache = resolved;
+      return resolved;
+    }
+    if (autoDiscover) {
+      const projects = await this.listProjects({ limit: 1, signal });
+      if (projects.length > 0 && projects[0].id) {
+        this.resolvedProjectCache = projects[0].id;
+        return projects[0].id;
+      }
+    }
+    return undefined;
   }
 
   async uploadFile(
     source: string | LocalFile | Uint8Array,
     options: { project?: string; mediaType?: string; signal?: AbortSignal } = {},
   ): Promise<UploadedFile> {
-    const effectiveProject = options.project ?? this.defaultProject;
+    const effectiveProject = await this.resolveProject(options.project, false, options.signal);
     let bytes: Uint8Array;
     let mediaType: string;
 
@@ -455,9 +615,22 @@ export class CozyClient {
     options: RunOptions = {},
   ): Promise<RunResult<TJson>> {
     const canonicalTarget = normalizeTarget(target);
-    const effectiveProject = options.project ?? this.defaultProject;
-    const rawInputs = options.input ?? options.inputs;
+    const needsProject = options.warm === undefined && !isMaintenanceTarget(canonicalTarget);
+    const effectiveProject = await this.resolveProject(
+      options.project,
+      needsProject,
+      options.signal,
+    );
+    if (needsProject && !effectiveProject) {
+      throw new CozyError("Running a package function requires a Cozy project.", {
+        kind: "usage",
+        code: "project_required",
+        remedy:
+          "Pass `project`, set COZY_PROJECT, configure `projectDir`, or create a project with `cozy new`.",
+      });
+    }
 
+    const rawInputs = options.input ?? options.inputs;
     const preparedInput: JsonObject = {};
     if (rawInputs) {
       for (const [k, v] of Object.entries(rawInputs)) {
@@ -487,6 +660,9 @@ export class CozyClient {
     if (options.lane !== undefined) {
       body.lane = options.lane;
     }
+    if (options.warm !== undefined) {
+      body.warm = options.warm;
+    }
     if (typeof options.stays === "boolean") {
       if (options.stays) {
         body.stays = true;
@@ -499,16 +675,6 @@ export class CozyClient {
     const submitPath = effectiveProject
       ? `/v1/projects/${encodeSegment(effectiveProject)}/runs/submit`
       : "/v1/runs";
-
-    const submitted = await this.requestJson<{
-      run: RunRecord;
-      replay?: boolean;
-      notes?: RunNote[];
-    }>("POST", submitPath, {
-      payload: body,
-      headers: { "Idempotency-Key": idempotencyKey },
-      signal: options.signal,
-    });
 
     const downloadFn = async (
       runId: string,
@@ -528,49 +694,99 @@ export class CozyClient {
     };
 
     const wait = options.wait ?? true;
-    const initialRun = submitted.run;
-    const notes = submitted.notes ?? [];
-    const replay = Boolean(submitted.replay);
+    const accumulatedNotes: RunNote[] = [];
+    let prepares = 0;
 
-    if (!wait || initialRun.status === "completed" || initialRun.status === "failed" || initialRun.status === "canceled") {
-      this.throwIfTerminalFailure(initialRun);
-      const hasParsedJson = options.schema !== undefined && initialRun.status === "completed";
+    while (true) {
+      const submitted = await this.requestJson<{
+        run: RunRecord;
+        replay?: boolean;
+        notes?: RunNote[];
+        preparing?: boolean;
+      }>("POST", submitPath, {
+        payload: body,
+        headers: { "Idempotency-Key": idempotencyKey },
+        signal: options.signal,
+      });
+
+      const initialRun = submitted.run;
+      if (Array.isArray(submitted.notes)) {
+        accumulatedNotes.push(...submitted.notes);
+      }
+      const replay = Boolean(submitted.replay);
+      const preparing = Boolean(submitted.preparing);
+
+      if (preparing && wait) {
+        prepares += 1;
+        if (prepares > MAX_PREPARE_RETRIES) {
+          throw new CozyError(
+            `Exceeded maximum prepare retries (${MAX_PREPARE_RETRIES}) for ${JSON.stringify(canonicalTarget)}.`,
+            { kind: "internal", code: "prepare_loop_exceeded" },
+          );
+        }
+        const prepFinal =
+          initialRun.status === "completed" ||
+          initialRun.status === "failed" ||
+          initialRun.status === "canceled"
+            ? initialRun
+            : (
+                await this.followRun(initialRun, {
+                  project: effectiveProject,
+                  onEvent: options.onEvent,
+                  signal: options.signal,
+                })
+              ).run;
+        this.throwIfTerminalFailure(prepFinal);
+        continue;
+      }
+
+      if (
+        !wait ||
+        initialRun.status === "completed" ||
+        initialRun.status === "failed" ||
+        initialRun.status === "canceled"
+      ) {
+        this.throwIfTerminalFailure(initialRun);
+        const hasParsedJson = options.schema !== undefined && initialRun.status === "completed";
+        const parsedJson = hasParsedJson
+          ? extractStructuredJson(initialRun.result, "", options.schema)
+          : undefined;
+        return new RunResult<TJson>({
+          run: initialRun,
+          notes: accumulatedNotes,
+          replay,
+          preparing,
+          schema: options.schema,
+          parsedJson,
+          hasParsedJson,
+          downloadFn,
+        });
+      }
+
+      const { run: finalRun, streamedText } = await this.followRun(initialRun, {
+        project: effectiveProject,
+        onEvent: options.onEvent,
+        signal: options.signal,
+      });
+      this.throwIfTerminalFailure(finalRun);
+
+      const hasParsedJson = options.schema !== undefined;
       const parsedJson = hasParsedJson
-        ? extractStructuredJson(initialRun.result, "", options.schema)
+        ? extractStructuredJson(finalRun.result, streamedText, options.schema)
         : undefined;
+
       return new RunResult<TJson>({
-        run: initialRun,
-        notes,
+        run: finalRun,
+        notes: accumulatedNotes,
         replay,
+        preparing: false,
+        streamedText,
         schema: options.schema,
         parsedJson,
         hasParsedJson,
         downloadFn,
       });
     }
-
-    const { run: finalRun, streamedText } = await this.followRun(initialRun, {
-      project: effectiveProject,
-      onEvent: options.onEvent,
-      signal: options.signal,
-    });
-    this.throwIfTerminalFailure(finalRun);
-
-    const hasParsedJson = options.schema !== undefined;
-    const parsedJson = hasParsedJson
-      ? extractStructuredJson(finalRun.result, streamedText, options.schema)
-      : undefined;
-
-    return new RunResult<TJson>({
-      run: finalRun,
-      notes,
-      replay,
-      streamedText,
-      schema: options.schema,
-      parsedJson,
-      hasParsedJson,
-      downloadFn,
-    });
   }
 
   private throwIfTerminalFailure(run: RunRecord): void {
@@ -590,7 +806,7 @@ export class CozyClient {
     runId: string,
     options: { project?: string; startingAfter?: number; signal?: AbortSignal } = {},
   ): AsyncGenerator<RunEvent, void, void> {
-    const effectiveProject = options.project ?? this.defaultProject;
+    const effectiveProject = await this.resolveProject(options.project, false, options.signal);
     const path = effectiveProject
       ? `/v1/projects/${encodeSegment(effectiveProject)}/runs/${encodeSegment(runId)}/events`
       : `/v1/runs/${encodeSegment(runId)}/events`;
@@ -641,49 +857,66 @@ export class CozyClient {
     let reconnects = 0;
 
     while (true) {
-      try {
-        for await (const event of this.streamRunEvents(current.id, {
-          project: options.project,
-          startingAfter: lastSeq,
-          signal: options.signal,
-        })) {
-          if (typeof event.sequence_number === "number" && event.sequence_number > lastSeq) {
-            lastSeq = event.sequence_number;
+      const iter = this.streamRunEvents(current.id, {
+        project: options.project,
+        startingAfter: lastSeq,
+        signal: options.signal,
+      })[Symbol.asyncIterator]();
+
+      let interrupted = false;
+      while (true) {
+        let step: IteratorResult<RunEvent, void>;
+        try {
+          step = await iter.next();
+        } catch (err) {
+          if (err instanceof CozyAuthError || options.signal?.aborted) {
+            throw err;
           }
-          if (event.run) {
-            const nextRun = { ...event.run };
-            if ((!nextRun.output || nextRun.output.length === 0) && outputs.length > 0) {
-              nextRun.output = outputs;
-            } else if (nextRun.output) {
-              outputs = [...nextRun.output];
-            }
-            current = nextRun;
+          // Only retry transient network / CozyUnavailableError failures; never retry 4xx, malformed SSE, or callback errors.
+          const isTransient = err instanceof CozyUnavailableError;
+          if (!isTransient || terminalSeen || reconnects >= maxReconnects) {
+            throw err;
           }
-          if (event.item) {
-            outputs = mergeOutputs(outputs, event.item);
-            current = { ...current, output: outputs };
-          }
-          if (event.type === "output_text.delta" && typeof event.delta === "string") {
-            textChunks.push(event.delta);
-          }
-          options.onEvent?.(event);
-          if (
-            event.type === "run.completed" ||
-            event.type === "run.failed" ||
-            event.type === "run.canceled"
-          ) {
-            terminalSeen = true;
-          }
+          reconnects += 1;
+          await sleep(50 * reconnects);
+          interrupted = true;
+          break;
         }
-      } catch (err) {
-        if (err instanceof CozyAuthError || options.signal?.aborted) {
-          throw err;
+        if (step.done) {
+          break;
         }
-        if (terminalSeen || reconnects >= maxReconnects) {
-          throw err;
+        const event = step.value;
+        if (typeof event.sequence_number === "number" && event.sequence_number > lastSeq) {
+          lastSeq = event.sequence_number;
         }
-        reconnects += 1;
-        await sleep(50 * reconnects);
+        if (event.run) {
+          const nextRun = { ...event.run };
+          if ((!nextRun.output || nextRun.output.length === 0) && outputs.length > 0) {
+            nextRun.output = outputs;
+          } else if (nextRun.output) {
+            outputs = [...nextRun.output];
+          }
+          current = nextRun;
+        }
+        if (event.item) {
+          outputs = mergeOutputs(outputs, event.item);
+          current = { ...current, output: outputs };
+        }
+        if (event.type === "output_text.delta" && typeof event.delta === "string") {
+          textChunks.push(event.delta);
+        }
+        // Invoke user callback outside transient retry catch so callback exceptions propagate immediately.
+        options.onEvent?.(event);
+        if (
+          event.type === "run.completed" ||
+          event.type === "run.failed" ||
+          event.type === "run.canceled"
+        ) {
+          terminalSeen = true;
+        }
+      }
+
+      if (interrupted) {
         continue;
       }
 
@@ -722,7 +955,7 @@ export class CozyClient {
     runId: string,
     options: { project?: string; detail?: string; signal?: AbortSignal } = {},
   ): Promise<RunRecord> {
-    const effectiveProject = options.project ?? this.defaultProject;
+    const effectiveProject = await this.resolveProject(options.project, false, options.signal);
     const path = effectiveProject
       ? `/v1/projects/${encodeSegment(effectiveProject)}/runs/${encodeSegment(runId)}`
       : `/v1/runs/${encodeSegment(runId)}`;
@@ -736,7 +969,7 @@ export class CozyClient {
     runId: string,
     options: { project?: string; signal?: AbortSignal } = {},
   ): Promise<RunRecord> {
-    const effectiveProject = options.project ?? this.defaultProject;
+    const effectiveProject = await this.resolveProject(options.project, false, options.signal);
     const path = effectiveProject
       ? `/v1/projects/${encodeSegment(effectiveProject)}/runs/${encodeSegment(runId)}/cancel`
       : `/v1/runs/${encodeSegment(runId)}/cancel`;
@@ -748,7 +981,7 @@ export class CozyClient {
     name: string,
     options: { project?: string; index?: number; signal?: AbortSignal } = {},
   ): Promise<Uint8Array> {
-    const effectiveProject = options.project ?? this.defaultProject;
+    const effectiveProject = await this.resolveProject(options.project, false, options.signal);
     const path = effectiveProject
       ? `/v1/projects/${encodeSegment(effectiveProject)}/runs/${encodeSegment(runId)}/outputs/${encodeSegment(name)}`
       : `/v1/runs/${encodeSegment(runId)}/outputs/${encodeSegment(name)}`;
@@ -763,7 +996,16 @@ export class CozyClient {
   }
 
   async rewrite(prompt: string, options: RewriteOptions = {}): Promise<RewriteResult> {
-    const effectiveProject = options.project ?? this.defaultProject;
+    const effectiveProject = await this.resolveProject(options.project, true, options.signal);
+    if (!effectiveProject) {
+      throw new CozyError("Prompt rewriting requires a Cozy project.", {
+        kind: "usage",
+        code: "project_required",
+        remedy:
+          "Pass `project`, set COZY_PROJECT, configure `projectDir`, or create a project with `cozy new`.",
+      });
+    }
+
     const payload: JsonObject = { prompt };
     if (options.tool !== undefined) {
       payload.tool = normalizeTarget(options.tool);
@@ -790,9 +1032,7 @@ export class CozyClient {
       payload.supports_negative = options.supportsNegative;
     }
 
-    const path = effectiveProject
-      ? `/v1/projects/${encodeSegment(effectiveProject)}/rewrite`
-      : "/v1/prompts/rewrite";
+    const path = `/v1/projects/${encodeSegment(effectiveProject)}/rewrite`;
     const response = await this.request("POST", path, {
       body: JSON.stringify(payload),
       contentType: "application/json",
@@ -809,7 +1049,23 @@ export class CozyClient {
         if (frame.data.length === 0) {
           continue;
         }
-        const data = JSON.parse(frame.data) as JsonObject;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(frame.data);
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          throw new CozyError(`Malformed SSE event JSON on ${path}: ${detail}`, {
+            kind: "internal",
+            code: "invalid_sse_event",
+          });
+        }
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new CozyError(`Expected JSON object in SSE frame on ${path}.`, {
+            kind: "internal",
+            code: "invalid_sse_event",
+          });
+        }
+        const data = parsed as JsonObject;
         if (frame.event === "error") {
           const msg = typeof data.message === "string" ? data.message : "Prompt rewrite failed.";
           const code = typeof data.code === "string" ? data.code : "rewrite_failed";
@@ -838,12 +1094,24 @@ export class CozyClient {
       };
     }
 
-    const raw = (await response.json()) as JsonObject;
+    const rawText = await response.text();
+    let raw: JsonObject = {};
+    if (rawText.trim().length > 0) {
+      try {
+        raw = JSON.parse(rawText) as JsonObject;
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new CozyError(`POST ${path} returned non-JSON body: ${detail}`, {
+          kind: "internal",
+          code: "invalid_response",
+        });
+      }
+    }
     return toRewriteResult(raw);
   }
 
   async route(prompt: string, options: RouteOptions = {}): Promise<RouteResult> {
-    const effectiveProject = options.project ?? this.defaultProject;
+    const effectiveProject = await this.resolveProject(options.project, false, options.signal);
     const payload: JsonObject = { prompt };
     if (options.kind !== undefined) payload.kind = options.kind;
     if (options.capability !== undefined) payload.capability = options.capability;
@@ -887,7 +1155,7 @@ export class CozyClient {
   async guide(lineageOrOptions?: string | GuideOptions): Promise<GuideRegistry> {
     const opts: GuideOptions =
       typeof lineageOrOptions === "string" ? { lineage: lineageOrOptions } : (lineageOrOptions ?? {});
-    const data = await this.requestJson<GuideRegistry>("GET", "/v1/guides", {
+    const data = await this.requestHubJson<GuideRegistry>("GET", "/v1/guides", {
       query: { lineage: opts.lineage?.trim(), family: opts.family?.trim() },
       signal: opts.signal,
     });
@@ -903,7 +1171,7 @@ export class CozyClient {
   async discover(queryOrOptions?: string | DiscoverOptions): Promise<DiscoverResult> {
     const opts: DiscoverOptions =
       typeof queryOrOptions === "string" ? { q: queryOrOptions } : (queryOrOptions ?? {});
-    return this.requestJson<DiscoverResult>("GET", "/v1/discover", {
+    return this.requestHubJson<DiscoverResult>("GET", "/v1/discover", {
       query: {
         q: opts.q?.trim(),
         capability: opts.capability?.trim(),
@@ -914,6 +1182,19 @@ export class CozyClient {
         limit: opts.limit && opts.limit > 0 ? String(opts.limit) : undefined,
       },
       signal: opts.signal,
+    });
+  }
+
+  async routing(options: RoutingOptions = {}): Promise<RoutingResult> {
+    return this.requestHubJson<RoutingResult>("GET", "/v1/routing", {
+      query: {
+        capability: options.capability?.trim(),
+        style: options.style?.trim(),
+        max_vram_gb:
+          options.maxVramGb && options.maxVramGb > 0 ? String(options.maxVramGb) : undefined,
+        limit: options.limit && options.limit > 0 ? String(options.limit) : undefined,
+      },
+      signal: options.signal,
     });
   }
 

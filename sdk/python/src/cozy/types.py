@@ -315,10 +315,10 @@ class HolderInfo:
     """Parsed `~/.cozy/calcifer/calcifer.lock.holder` record."""
 
     address: str
-    token: str
-    pid: int
-    version: str
-    started_at_ms: int
+    token: str = field(repr=False)
+    pid: int = 0
+    version: str = ""
+    started_at_ms: int = 0
 
     @property
     def base_url(self) -> str:
@@ -326,6 +326,31 @@ class HolderInfo:
         if addr.startswith(("http://", "https://")):
             return addr.rstrip("/")
         return f"http://{addr}".rstrip("/")
+
+
+@dataclass(frozen=True)
+class ProjectInfo:
+    """One project summary from `GET /v1/projects`."""
+
+    id: str
+    name: str
+    path: str = ""
+    code: str = ""
+    key: str = ""
+    busy: bool = False
+    used_at_ms: int = 0
+
+    @classmethod
+    def from_wire(cls, data: JsonObject) -> ProjectInfo:
+        return cls(
+            id=_as_str(data.get("id")),
+            name=_as_str(data.get("name")),
+            path=_as_str(data.get("path")),
+            code=_as_str(data.get("code")),
+            key=_as_str(data.get("key")),
+            busy=_as_bool(data.get("busy")),
+            used_at_ms=_as_int(data.get("used_at_ms")),
+        )
 
 
 @dataclass(frozen=True)
@@ -649,6 +674,7 @@ class RunResult:
     run: RunRecord
     notes: tuple[RunNote, ...] = ()
     replay: bool = False
+    preparing: bool = False
     streamed_text: str = ""
     schema: JsonObject | None = None
     _parsed_json: JsonValue = None
@@ -983,6 +1009,66 @@ class DiscoverResult:
             total=_as_int(data.get("total")),
             limit=_as_int(data.get("limit")),
             query=_as_str(data.get("query")),
+            raw=dict(data),
+        )
+
+
+@dataclass(frozen=True)
+class RoutingScore:
+    """One benchmark-driven `(capability, style) -> score` routing entry (`GET /v1/routing`)."""
+
+    capability: str
+    style: str
+    model_ref: str
+    score: float
+    checkpoint: str = ""
+    tool: str = ""
+    lineage: str = ""
+    min_vram_gb: int = 0
+    eval_run: str = ""
+    notes: str = ""
+    updated_at: str = ""
+    raw: JsonObject = field(default_factory=dict)
+
+    @classmethod
+    def from_wire(cls, data: JsonObject) -> RoutingScore:
+        return cls(
+            capability=_as_str(data.get("capability")),
+            style=_as_str(data.get("style")),
+            model_ref=_as_str(data.get("model_ref")),
+            score=_as_float(data.get("score")),
+            checkpoint=_as_str(data.get("checkpoint")),
+            tool=_as_str(data.get("tool")),
+            lineage=_as_str(data.get("lineage")),
+            min_vram_gb=_as_int(data.get("min_vram_gb")),
+            eval_run=_as_str(data.get("eval_run")),
+            notes=_as_str(data.get("notes")),
+            updated_at=_as_str(data.get("updated_at")),
+            raw=dict(data),
+        )
+
+
+@dataclass(frozen=True)
+class RoutingResult:
+    """Response from TensorHub `GET /v1/routing`."""
+
+    scores: tuple[RoutingScore, ...]
+    total: int
+    limit: int
+    raw: JsonObject = field(default_factory=dict)
+
+    @classmethod
+    def from_wire(cls, data: JsonObject) -> RoutingResult:
+        raw_scores = data.get("scores")
+        scores: list[RoutingScore] = []
+        if isinstance(raw_scores, list):
+            for entry in raw_scores:
+                if isinstance(entry, dict):
+                    scores.append(RoutingScore.from_wire(_as_dict(entry)))
+        return cls(
+            scores=tuple(scores),
+            total=_as_int(data.get("total")),
+            limit=_as_int(data.get("limit")),
             raw=dict(data),
         )
 

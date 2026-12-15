@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from .client import (
+    DEFAULT_HUB_URL,
     CozyClient,
     EventCallback,
     InputValue,
@@ -37,10 +38,13 @@ from .types import (
     OutputItem,
     ParsedTarget,
     Progress,
+    ProjectInfo,
     ReleaseResult,
     RewriteResult,
     RouteLora,
     RouteResult,
+    RoutingResult,
+    RoutingScore,
     RunEvent,
     RunNote,
     RunReason,
@@ -61,7 +65,9 @@ def configure(
     base_url: str | None = None,
     token: str | None = None,
     holder_path: str | Path | None = None,
+    hub_url: str | None = None,
     project: str | None = None,
+    project_dir: str | Path | None = None,
     timeout: float = 30.0,
     stream_timeout: float = 3600.0,
 ) -> CozyClient:
@@ -71,7 +77,9 @@ def configure(
         base_url=base_url,
         token=token,
         holder_path=holder_path,
+        hub_url=hub_url,
         project=project,
+        project_dir=project_dir,
         timeout=timeout,
         stream_timeout=stream_timeout,
     )
@@ -104,6 +112,7 @@ def run(
     loras: Sequence[str] | None = None,
     gpus: int | None = None,
     lane: str | None = None,
+    warm: str | None = None,
     idempotency_key: str | None = None,
     wait: bool = True,
     on_event: EventCallback | None = None,
@@ -122,6 +131,7 @@ def run(
         loras=loras,
         gpus=gpus,
         lane=lane,
+        warm=warm,
         idempotency_key=idempotency_key,
         wait=wait,
         on_event=on_event,
@@ -195,7 +205,7 @@ def guide(
     *,
     family: str | None = None,
 ) -> GuideRegistry:
-    """Fetch official lineage prompt guides using the default `CozyClient`."""
+    """Fetch official lineage prompt guides from TensorHub using the default `CozyClient`."""
     return default_client().guide(lineage, family=family)
 
 
@@ -209,7 +219,7 @@ def discover(
     nsfw: str | None = None,
     limit: int | None = None,
 ) -> DiscoverResult:
-    """Discover models and LoRAs using the default `CozyClient`."""
+    """Discover models and LoRAs on TensorHub using the default `CozyClient`."""
     return default_client().discover(
         q,
         capability=capability,
@@ -217,6 +227,22 @@ def discover(
         kind=kind,
         lineage=lineage,
         nsfw=nsfw,
+        limit=limit,
+    )
+
+
+def routing(
+    *,
+    capability: str | None = None,
+    style: str | None = None,
+    max_vram_gb: int | None = None,
+    limit: int | None = None,
+) -> RoutingResult:
+    """Fetch benchmark routing scores from TensorHub using the default `CozyClient`."""
+    return default_client().routing(
+        capability=capability,
+        style=style,
+        max_vram_gb=max_vram_gb,
         limit=limit,
     )
 
@@ -243,6 +269,7 @@ __all__ = [
     "CozyRunCanceledError",
     "CozyRunFailedError",
     "CozyUnavailableError",
+    "DEFAULT_HUB_URL",
     "DiscoverModel",
     "DiscoverResult",
     "EventCallback",
@@ -258,11 +285,14 @@ __all__ = [
     "OutputItem",
     "ParsedTarget",
     "Progress",
+    "ProjectInfo",
     "ReleaseResult",
     "RewriteDeltaCallback",
     "RewriteResult",
     "RouteLora",
     "RouteResult",
+    "RoutingResult",
+    "RoutingScore",
     "RunEvent",
     "RunNote",
     "RunReason",
@@ -286,5 +316,6 @@ __all__ = [
     "reset_default_client",
     "rewrite",
     "route",
+    "routing",
     "run",
 ]

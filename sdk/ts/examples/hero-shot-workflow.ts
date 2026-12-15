@@ -3,7 +3,7 @@
  *
  * Demonstrates:
  * 1. Prefetching downstream packages (`PUT /v1/upcoming`)
- * 2. Prompt rewriting (`POST /v1/prompts/rewrite`)
+ * 2. Prompt rewriting (`POST /v1/projects/{id}/rewrite`)
  * 3. Generating drafts with `stays: true` (zero-round-trip remote ArtifactRef chaining)
  * 4. Structured-JSON VLM judging (`qwen4/ask` with `schema`) in a retry loop
  * 5. Face refinement (`face-identity/refine_faces`) + final upscaling (`seedvr/upscale`)
