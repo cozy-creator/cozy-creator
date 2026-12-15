@@ -7795,6 +7795,174 @@ mod tests {
         );
     }
 
+    #[test]
+    fn zero_copy_ple_aligned_buffer_lifecycle_and_cache_eviction_safety() {
+        use crate::allocator::ALIGNED_HOST_BUF_ALIGN;
+        use crate::loader::{F32ElementTransform, GgufValue, MappedTensor, TensorReadMode};
+
+        let mut tensor_index = BTreeMap::new();
+        tensor_index.insert("blk.0.attn_q.weight".into(), 0);
+        tensor_index.insert("per_layer_token_embd.weight".into(), 1);
+        tensor_index.insert("per_layer_token_embd.scale".into(), 2);
+        let plan = GgufMetadataPlan {
+            version: 3,
+            kv: vec![(
+                "general.architecture".into(),
+                GgufValue::String("qwen4exp".into()),
+            )],
+            tensors: vec![
+                MappedTensor {
+                    llama_name: "blk.0.attn_q.weight".into(),
+                    source_key: None,
+                    ggml_type_id: crate::ffi_gen::GGML_TYPE_Q4_K,
+                    ggml_type_name: "q4_k".into(),
+                    ne: vec![256, 16],
+                    nbytes: 2304,
+                    sources: Vec::new(),
+                    permute_heads: None,
+                    read_mode: TensorReadMode::Direct,
+                    f32_transform: F32ElementTransform::None,
+                    qwen35_v_reorder: None,
+                },
+                MappedTensor {
+                    llama_name: "per_layer_token_embd.weight".into(),
+                    source_key: None,
+                    ggml_type_id: crate::ffi::GGML_TYPE_F8_E4M3,
+                    ggml_type_name: "f8_e4m3".into(),
+                    ne: vec![256, 1024],
+                    nbytes: 256 * 1024,
+                    sources: Vec::new(),
+                    permute_heads: None,
+                    read_mode: TensorReadMode::Direct,
+                    f32_transform: F32ElementTransform::None,
+                    qwen35_v_reorder: None,
+                },
+                MappedTensor {
+                    llama_name: "per_layer_token_embd.scale".into(),
+                    source_key: None,
+                    ggml_type_id: crate::ffi::GGML_TYPE_F32,
+                    ggml_type_name: "f32".into(),
+                    ne: vec![1],
+                    nbytes: 4,
+                    sources: Vec::new(),
+                    permute_heads: None,
+                    read_mode: TensorReadMode::Direct,
+                    f32_transform: F32ElementTransform::None,
+                    qwen35_v_reorder: None,
+                },
+            ],
+            tensor_index,
+        };
+
+        let mut cache = PinnedGgufHostCache::with_budget(1024 * 1024 * 1024);
+        cache.set_admission_override(Some(32 * 1024 * 1024 * 1024));
+        let mut builder = cache
+            .try_prepare_builder(&plan, 0)
+            .expect("builder with ample headroom");
+
+        // 1. Cold-load zero-copy placement prepares one 64-byte-aligned `Arc<AlignedHostBuf>`.
+        let cold_borrow = builder
+            .prepare_pageable_aligned("per_layer_token_embd.weight", 256 * 1024)
+            .expect("aligned PLE buffer");
+        let base_ptr = cold_borrow.as_ptr();
+        assert_eq!((base_ptr as usize) % ALIGNED_HOST_BUF_ALIGN, 0);
+        assert_eq!(Arc::strong_count(&cold_borrow), 2);
+
+        // Non-PLE tensors and budget-exceeding sizes are refused cleanly.
+        assert!(
+            builder
+                .prepare_pageable_aligned("blk.0.attn_q.weight", 2304)
+                .is_none()
+        );
+        assert!(
+            builder
+                .prepare_pageable_aligned("engram_embd.weight", 16)
+                .is_none()
+        );
+
+        // While borrowed (`strong_count > 1`), `pageable_slot_mut` refuses mutable aliasing.
+        assert!(
+            builder
+                .pageable_slot_mut("per_layer_token_embd.weight", 256 * 1024)
+                .is_none()
+        );
+
+        // Retry (`n_gpu_layers` step-down) reuses the exact same `Arc<AlignedHostBuf>` address.
+        let retry_borrow = builder
+            .prepare_pageable_aligned("per_layer_token_embd.weight", 256 * 1024)
+            .expect("retry aligned PLE buffer");
+        assert_eq!(retry_borrow.as_ptr(), base_ptr);
+        assert_eq!(Arc::strong_count(&cold_borrow), 3);
+        drop(retry_borrow);
+
+        let (already_before, status_arc) = builder
+            .pageable_aligned_status("per_layer_token_embd.weight", 256 * 1024)
+            .expect("status before mark");
+        assert!(!already_before);
+        assert_eq!(status_arc.as_ptr(), base_ptr);
+        drop(status_arc);
+
+        {
+            let (_, slot) = builder.slot_mut("blk.0.attn_q.weight", 2304).unwrap();
+            slot.fill(0x33);
+        }
+        builder.mark_written("blk.0.attn_q.weight");
+        builder.mark_pageable_written("per_layer_token_embd.weight");
+
+        let (already_after, status_after) = builder
+            .pageable_aligned_status("per_layer_token_embd.weight", 256 * 1024)
+            .expect("status after mark");
+        assert!(already_after);
+        assert_eq!(status_after.as_ptr(), base_ptr);
+        drop(status_after);
+
+        // 2. Finalizing hands the exact same `Arc<AlignedHostBuf>` into `PinnedModelWeights`
+        //    with zero copy while `cold_borrow` (the live cold-loaded model) still holds its ref.
+        let weights = Arc::new(builder.finish().expect("finalized weights"));
+        assert!(weights.has_pageable_tensors());
+        assert_eq!(weights.pageable_byte_len(), 256 * 1024);
+        assert_eq!(weights.total_host_bytes(), weights.byte_len() + 256 * 1024);
+        let cached_ple = weights
+            .pageable_tensor_buf("per_layer_token_embd.weight")
+            .expect("cached PLE arc");
+        assert_eq!(cached_ple.as_ptr(), base_ptr);
+        assert_eq!(Arc::strong_count(&cached_ple), 3);
+        drop(cached_ple);
+
+        // Insert into `PinnedGgufHostCache`, then simulate `Map(Level::Ram)` dropping `cold_borrow`.
+        assert!(cache.insert("fp-qwen4".into(), Arc::clone(&weights)));
+        drop(weights);
+        drop(cold_borrow);
+
+        // 3. Warm reload borrows the exact same `Arc<AlignedHostBuf>` with zero allocation.
+        let reloaded_weights = cache.get("fp-qwen4").expect("cache hit after Level::Ram");
+        let warm_borrow = reloaded_weights
+            .pageable_tensor_buf("per_layer_token_embd.weight")
+            .expect("warm borrow PLE arc");
+        assert_eq!(warm_borrow.as_ptr(), base_ptr);
+        assert_eq!(Arc::strong_count(&warm_borrow), 2);
+        let weak_ple = Arc::downgrade(&warm_borrow);
+        drop(reloaded_weights);
+
+        // 4. Evicting/clearing the host cache while `warm_borrow` (live `LlamaEngine`) is active
+        //    must NOT free the borrowed PLE memory until `warm_borrow` drops.
+        let removed = cache.remove("fp-qwen4").expect("removed cache entry");
+        assert_eq!(cache.used_bytes(), 0);
+        drop(removed);
+        assert!(
+            weak_ple.upgrade().is_some(),
+            "borrowed PLE buffer must outlive cache eviction while LlamaEngine holds its Arc"
+        );
+        assert_eq!(Arc::strong_count(&warm_borrow), 1);
+
+        // Dropping the final `LlamaEngine` borrow immediately frees the PLE backing buffer.
+        drop(warm_borrow);
+        assert!(
+            weak_ple.upgrade().is_none(),
+            "dropping final PLE borrow after cache eviction must immediately release backing memory"
+        );
+    }
+
     #[cfg(not(feature = "llama"))]
     #[test]
     fn lazy_mmproj_skips_text_only_load_and_attaches_on_multimodal_invoke() {

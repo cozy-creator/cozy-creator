@@ -5500,19 +5500,22 @@ pub fn reorder_qwen35_v_heads_ggml(
 // --------------------------------------------------------------------------- pinned host-RAM weight cache payload
 
 /// Complete GGUF-ready model tensor payload packed into one page-locked
-/// [`crate::allocator::PinnedHostBuf`], ready for zero-copy, zero-I/O
-/// `ggml_backend_tensor_set` reloads after `Map(Level::Ram)`.
+/// [`crate::allocator::PinnedHostBuf`], ready for pipelined async H2D reloads after
+/// `Map(Level::Ram)`.
 ///
-/// Optionally carries normal pageable (`Vec<u8>`, never `cuMemHostAlloc`-pinned) host-RAM copies
-/// of CPU-resident PLE / Engram embedding tables (`per_layer_token_embd.*`, `engram_embd.*`)
-/// when host RAM headroom permits, turning ~14 GiB disk re-reads on warm reloads into fast
-/// RAM-to-RAM `memcpy`s.
+/// Optionally carries normal pageable, 64-byte-aligned (`Arc<AlignedHostBuf>`, never
+/// `cuMemHostAlloc`-pinned) host-RAM buffers for CPU-resident PLE / Engram embedding tables
+/// (`per_layer_token_embd.*`, `engram_embd.*`) when host RAM headroom permits, allowing
+/// `llama.cpp`'s CPU backend to borrow the exact same physical pages directly with zero
+/// reallocation, zero page faults, and zero RAM-to-RAM `memcpy` on warm reloads.
 pub struct PinnedModelWeights {
     buf: crate::allocator::PinnedHostBuf,
     /// Map from GGUF tensor name (`llama_name`) -> `(byte_offset, byte_len)` inside `buf`.
     tensors: std::collections::HashMap<String, (usize, usize)>,
-    /// Optional pageable (non-pinned) host-RAM copies of CPU-resident PLE / Engram tensors.
-    pageable_tensors: std::collections::HashMap<String, Vec<u8>>,
+    /// Optional reference-counted aligned pageable host-RAM buffers for CPU-resident PLE / Engram
+    /// tensors, shared zero-copy with `llama.cpp` across warm reloads.
+    pageable_tensors:
+        std::collections::HashMap<String, std::sync::Arc<crate::allocator::AlignedHostBuf>>,
 }
 
 impl PinnedModelWeights {
@@ -5525,7 +5528,7 @@ impl PinnedModelWeights {
     /// Total pageable (non-pinned) host-RAM bytes held for CPU-resident PLE / Engram tables.
     #[inline]
     pub fn pageable_byte_len(&self) -> usize {
-        self.pageable_tensors.values().map(Vec::len).sum()
+        self.pageable_tensors.values().map(|b| b.len()).sum()
     }
 
     /// Total host-RAM bytes held by this entry (pinned GPU-weight buffer + pageable PLE buffers).
@@ -5546,6 +5549,12 @@ impl PinnedModelWeights {
         self.pageable_tensors.len()
     }
 
+    /// Returns `true` when at least one pageable CPU-resident PLE / Engram buffer is cached.
+    #[inline]
+    pub fn has_pageable_tensors(&self) -> bool {
+        !self.pageable_tensors.is_empty()
+    }
+
     /// Look up `(byte_offset, byte_len)` inside [`Self::as_ptr`] for GGUF tensor `name`.
     #[inline]
     pub fn tensor_offset_and_len(&self, name: &str) -> Option<(usize, usize)> {
@@ -5562,7 +5571,16 @@ impl PinnedModelWeights {
     /// Immutable byte slice for pageable (non-pinned) PLE / Engram tensor `name` if cached.
     #[inline]
     pub fn pageable_tensor_slice(&self, name: &str) -> Option<&[u8]> {
-        self.pageable_tensors.get(name).map(Vec::as_slice)
+        self.pageable_tensors.get(name).map(|b| b.as_slice())
+    }
+
+    /// Shared aligned host buffer handle for zero-copy CPU borrowing of PLE / Engram tensor `name`.
+    #[inline]
+    pub fn pageable_tensor_buf(
+        &self,
+        name: &str,
+    ) -> Option<std::sync::Arc<crate::allocator::AlignedHostBuf>> {
+        self.pageable_tensors.get(name).cloned()
     }
 
     /// Base pointer to the page-locked host buffer.
@@ -5584,7 +5602,10 @@ impl PinnedModelWeights {
     pub fn from_parts_with_pageable(
         buf: crate::allocator::PinnedHostBuf,
         tensors: std::collections::HashMap<String, (usize, usize)>,
-        pageable_tensors: std::collections::HashMap<String, Vec<u8>>,
+        pageable_tensors: std::collections::HashMap<
+            String,
+            std::sync::Arc<crate::allocator::AlignedHostBuf>,
+        >,
     ) -> Self {
         let total = buf.len();
         let valid = tensors
@@ -5800,14 +5821,16 @@ fn read_file_exact_range(
 /// transcoding), reusable across `n_gpu_layers` OOM retries.
 ///
 /// Optionally captures CPU-resident PLE / Engram tables (`per_layer_token_embd.*`,
-/// `engram_embd.*`) into bounded pageable `Vec<u8>` slots when host RAM headroom allows.
+/// `engram_embd.*`) into bounded, 64-byte-aligned pageable `Arc<AlignedHostBuf>` slots when host
+/// RAM headroom allows so both cold load and warm reloads share one single copy zero-copy.
 pub struct PinnedModelWeightsBuilder {
     buf: crate::allocator::PinnedHostBuf,
     offsets: std::collections::HashMap<String, (usize, usize)>,
     written: std::collections::HashSet<String>,
     pageable_budget_bytes: usize,
     pageable_used_bytes: usize,
-    pageable_tensors: std::collections::HashMap<String, Vec<u8>>,
+    pageable_tensors:
+        std::collections::HashMap<String, std::sync::Arc<crate::allocator::AlignedHostBuf>>,
     pageable_written: std::collections::HashSet<String>,
 }
 
@@ -5889,11 +5912,61 @@ impl PinnedModelWeightsBuilder {
         Some((already_written, slice))
     }
 
+    /// Allocate or reuse a 64-byte-aligned, reference-counted pageable buffer for a CPU-resident
+    /// PLE / Engram tensor (`per_layer_token_embd.*`, `engram_embd.*`) within
+    /// [`Self::pageable_budget_bytes`], ready for zero-copy borrowing by `llama.cpp`.
+    pub fn prepare_pageable_aligned(
+        &mut self,
+        name: &str,
+        nbytes: usize,
+    ) -> Option<std::sync::Arc<crate::allocator::AlignedHostBuf>> {
+        if nbytes == 0
+            || self.pageable_budget_bytes == 0
+            || !crate::engine::is_ple_embedding_tensor(name)
+        {
+            return None;
+        }
+        if let Some(existing) = self.pageable_tensors.get(name) {
+            if existing.len() != nbytes {
+                return None;
+            }
+            return Some(std::sync::Arc::clone(existing));
+        }
+        let next_used = self.pageable_used_bytes.checked_add(nbytes)?;
+        if next_used > self.pageable_budget_bytes {
+            return None;
+        }
+        let buf = crate::allocator::AlignedHostBuf::try_alloc_zeroed(nbytes)?;
+        let arc = std::sync::Arc::new(buf);
+        self.pageable_used_bytes = next_used;
+        self.pageable_tensors
+            .insert(name.to_owned(), std::sync::Arc::clone(&arc));
+        Some(arc)
+    }
+
+    /// Look up an already-prepared pageable aligned PLE / Engram buffer and whether it has already
+    /// been populated with valid GGUF bytes.
+    pub fn pageable_aligned_status(
+        &self,
+        name: &str,
+        nbytes: usize,
+    ) -> Option<(bool, std::sync::Arc<crate::allocator::AlignedHostBuf>)> {
+        let existing = self.pageable_tensors.get(name)?;
+        if existing.len() != nbytes {
+            return None;
+        }
+        Some((
+            self.pageable_written.contains(name),
+            std::sync::Arc::clone(existing),
+        ))
+    }
+
     /// Mutable pageable (non-pinned) destination slice for a CPU-resident PLE / Engram tensor
     /// (`per_layer_token_embd.*`, `engram_embd.*`) within [`Self::pageable_budget_bytes`].
     ///
-    /// Uses fallible `try_reserve_exact` so low-memory conditions degrade seamlessly to disk
-    /// streaming instead of aborting.
+    /// Uses fallible allocation so low-memory conditions degrade seamlessly to disk streaming
+    /// instead of aborting. Returns `None` if the slot is currently borrowed zero-copy by a live
+    /// `ggml` buffer (`Arc::strong_count > 1`).
     pub fn pageable_slot_mut(&mut self, name: &str, nbytes: usize) -> Option<(bool, &mut [u8])> {
         if nbytes == 0
             || self.pageable_budget_bytes == 0
@@ -5903,25 +5976,25 @@ impl PinnedModelWeightsBuilder {
         }
         if self.pageable_tensors.contains_key(name) {
             let already_written = self.pageable_written.contains(name);
-            let buf = self.pageable_tensors.get_mut(name)?;
-            if buf.len() != nbytes {
+            let arc = self.pageable_tensors.get_mut(name)?;
+            if arc.len() != nbytes {
                 return None;
             }
+            let buf = std::sync::Arc::get_mut(arc)?;
             return Some((already_written, buf.as_mut_slice()));
         }
         let next_used = self.pageable_used_bytes.checked_add(nbytes)?;
         if next_used > self.pageable_budget_bytes {
             return None;
         }
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(nbytes).ok()?;
-        buf.resize(nbytes, 0);
+        let buf = crate::allocator::AlignedHostBuf::try_alloc_zeroed(nbytes)?;
         self.pageable_used_bytes = next_used;
         let entry = self
             .pageable_tensors
             .entry(name.to_owned())
-            .or_insert(buf);
-        Some((false, entry.as_mut_slice()))
+            .or_insert_with(|| std::sync::Arc::new(buf));
+        let inner = std::sync::Arc::get_mut(entry)?;
+        Some((false, inner.as_mut_slice()))
     }
 
     /// Record that pinned tensor `name` has been populated with valid GGUF bytes.
@@ -6191,7 +6264,7 @@ pub mod live {
     use std::ffi::{c_void, CStr, CString};
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use tensorfs::store::Checkpoint;
 
@@ -6199,7 +6272,374 @@ pub mod live {
         GgufMetadataPlan, GgufScalarType, GgufValue, LoadError, PinnedModelWeights,
         PinnedModelWeightsBuilder, Result,
     };
+    use crate::allocator::{AlignedHostBuf, AsyncH2dUploader};
     use crate::ffi;
+
+    #[inline]
+    fn resolve_cuda_buft(device: i32) -> usize {
+        #[cfg(feature = "cuda")]
+        {
+            // SAFETY: `ggml_backend_cuda_buffer_type` returns a static pointer (or null on
+            // invalid device ordinal) for the CUDA backend buffer type of `device`.
+            unsafe { ffi::ggml_backend_cuda_buffer_type(device) as usize }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = device;
+            0
+        }
+    }
+
+    /// Return `tensor->data` as a `CUdeviceptr` iff `tensor` resides in `cuda_buft` on the target
+    /// CUDA device (never CPU, Metal, or another GPU).
+    ///
+    /// # Safety
+    /// `tensor` must be null or a valid `ggml_tensor*` allocated inside `llama_model_init_from_user`.
+    #[inline]
+    unsafe fn try_cuda_device_ptr(tensor: *mut ffi::GgmlTensor, cuda_buft: usize) -> Option<u64> {
+        #[cfg(feature = "cuda")]
+        {
+            if cuda_buft == 0 || tensor.is_null() {
+                return None;
+            }
+            // SAFETY: Caller guarantees `tensor` is a valid `ggml_tensor*`.
+            let t = unsafe { &*tensor };
+            if t.data.is_null() {
+                return None;
+            }
+            let buf = if !t.view_src.is_null() {
+                // SAFETY: `t.view_src` points to a valid base tensor in the same model context.
+                unsafe { (*t.view_src).buffer }
+            } else {
+                t.buffer
+            };
+            if buf.is_null() {
+                return None;
+            }
+            // SAFETY: `buf` is a valid `ggml_backend_buffer_t` backing `tensor`.
+            let buft = unsafe { ffi::ggml_backend_buffer_get_type(buf) } as usize;
+            if buft == cuda_buft {
+                Some(t.data as u64)
+            } else {
+                None
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (tensor, cuda_buft);
+            None
+        }
+    }
+
+    #[cfg(cozy_llama_shim)]
+    struct BorrowedCpuResolver {
+        data: *const c_void,
+        resolve: unsafe fn(*const c_void, &str, usize) -> Option<Arc<AlignedHostBuf>>,
+    }
+
+    #[cfg(cozy_llama_shim)]
+    unsafe fn resolve_from_pinned_weights(
+        data: *const c_void,
+        name: &str,
+        nbytes: usize,
+    ) -> Option<Arc<AlignedHostBuf>> {
+        // SAFETY: `data` points to a live `PinnedModelWeights` for the lifetime of the guard.
+        let weights = unsafe { &*data.cast::<PinnedModelWeights>() };
+        weights
+            .pageable_tensor_buf(name)
+            .filter(|buf| buf.len() == nbytes)
+    }
+
+    #[cfg(cozy_llama_shim)]
+    unsafe fn resolve_from_fill_context(
+        data: *const c_void,
+        name: &str,
+        nbytes: usize,
+    ) -> Option<Arc<AlignedHostBuf>> {
+        // SAFETY: `data` points to a live `FillContext` for the lifetime of the guard.
+        let ctx = unsafe { &*data.cast::<FillContext<'_>>() };
+        ctx.prepare_pageable_aligned(name, nbytes)
+    }
+
+    #[cfg(cozy_llama_shim)]
+    struct SubBuffersGuard {
+        buffers: Vec<*mut ffi::GgmlBackendBuffer>,
+        armed: bool,
+    }
+
+    #[cfg(cozy_llama_shim)]
+    impl Drop for SubBuffersGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                for &buf in &self.buffers {
+                    if !buf.is_null() {
+                        // SAFETY: Each `buf` was created in `place_borrowed_cpu_tensors` and not
+                        // yet handed off to `llama.cpp` on early error/unwind.
+                        unsafe { ffi::ggml_backend_buffer_free(buf) };
+                    }
+                }
+            }
+        }
+    }
+
+    /// `alloc_buffer_n` placement callback for `cozy_ggml_borrowed_cpu_buft_new`: binds cached
+    /// CPU-resident PLE / Engram tensors directly to their `Arc<AlignedHostBuf>` backing memory
+    /// (zero allocation, zero page faults, zero `memcpy`) and allocates normal CPU buffers for
+    /// any uncached tensors in the same context.
+    #[cfg(cozy_llama_shim)]
+    unsafe extern "C" fn place_borrowed_cpu_tensors(
+        ctx: *mut c_void,
+        tensors: *mut *mut ffi::GgmlTensor,
+        n_tensors: std::ffi::c_int,
+    ) -> *mut ffi::GgmlBackendBuffer {
+        if ctx.is_null() || tensors.is_null() || n_tensors <= 0 {
+            return std::ptr::null_mut();
+        }
+        let outcome = catch_unwind(AssertUnwindSafe(|| -> *mut ffi::GgmlBackendBuffer {
+            // SAFETY: `ctx` points to a live `BorrowedCpuResolver` kept alive by
+            // `BorrowedCpuBuftGuard` for the full `llama_model_init_from_user` call.
+            let resolver = unsafe { &*ctx.cast::<BorrowedCpuResolver>() };
+            // SAFETY: Global static CPU buffer type.
+            let cpu_buft = unsafe { ffi::ggml_backend_cpu_buffer_type() };
+            let count = n_tensors as usize;
+            let mut guard = SubBuffersGuard {
+                buffers: Vec::with_capacity(count),
+                armed: true,
+            };
+
+            for idx in 0..count {
+                // SAFETY: `idx < n_tensors` within `tensors[0..n_tensors]`.
+                let t = unsafe { *tensors.add(idx) };
+                if t.is_null() {
+                    continue;
+                }
+                // SAFETY: `t` is a valid `ggml_tensor*` from `ggml_backend_alloc_ctx_tensors_from_buft`.
+                let (has_data, has_view_src, has_buffer) = unsafe {
+                    (
+                        !(*t).data.is_null(),
+                        !(*t).view_src.is_null(),
+                        !(*t).buffer.is_null(),
+                    )
+                };
+                if has_data {
+                    if has_view_src && !has_buffer {
+                        // SAFETY: `t` is a view of a pre-allocated tensor in this context.
+                        if unsafe { ffi::ggml_backend_view_init(t) } != 0 {
+                            return std::ptr::null_mut();
+                        }
+                    }
+                    continue;
+                }
+                if has_view_src {
+                    if !has_buffer {
+                        // SAFETY: `t` is a view whose base tensor was allocated earlier in `tensors`.
+                        if unsafe { ffi::ggml_backend_view_init(t) } != 0 {
+                            return std::ptr::null_mut();
+                        }
+                    }
+                    continue;
+                }
+
+                // SAFETY: `t` is a valid non-null `ggml_tensor*`.
+                let name_ptr = unsafe { ffi::ggml_get_name(t) };
+                // SAFETY: `t` is a valid non-null `ggml_tensor*`.
+                let nbytes = unsafe { ffi::ggml_nbytes(t) };
+                let borrowed = if !name_ptr.is_null() && nbytes > 0 {
+                    // SAFETY: `name_ptr` is NUL-terminated per `ggml_get_name`.
+                    let name = unsafe { CStr::from_ptr(name_ptr) }.to_string_lossy();
+                    // SAFETY: `resolver.data` outlives this placement callback.
+                    unsafe { (resolver.resolve)(resolver.data, name.as_ref(), nbytes) }
+                } else {
+                    None
+                };
+
+                if let Some(arc_buf) = borrowed {
+                    let data_ptr = arc_buf.as_ptr().cast_mut().cast::<c_void>();
+                    let lease_ctx = crate::allocator::BorrowedHostBufferLease::into_raw(arc_buf);
+                    // SAFETY: `data_ptr` is 64-byte aligned, owns `nbytes` bytes via `lease_ctx`,
+                    // and `cozy_release_borrowed_host_buffer` drops the `Arc` once when freed.
+                    let buf = unsafe {
+                        ffi::cozy_ggml_borrowed_cpu_buffer_from_ptr(
+                            data_ptr,
+                            nbytes,
+                            Some(crate::allocator::cozy_release_borrowed_host_buffer),
+                            lease_ctx,
+                        )
+                    };
+                    if buf.is_null() {
+                        // SAFETY: `cozy_ggml_borrowed_cpu_buffer_from_ptr` did not take ownership.
+                        unsafe {
+                            crate::allocator::BorrowedHostBufferLease::reclaim_raw(lease_ctx);
+                        }
+                        return std::ptr::null_mut();
+                    }
+                    guard.buffers.push(buf);
+                    // SAFETY: `buf` owns `[data_ptr, data_ptr + nbytes)` and `t` is unallocated.
+                    if unsafe { ffi::ggml_backend_tensor_alloc(buf, t, data_ptr) } != 0 {
+                        return std::ptr::null_mut();
+                    }
+                } else {
+                    let alloc_size = nbytes.max(1);
+                    // SAFETY: Allocate a standard CPU buffer for any uncached tensor in this ctx.
+                    let buf = unsafe { ffi::ggml_backend_buft_alloc_buffer(cpu_buft, alloc_size) };
+                    if buf.is_null() {
+                        return std::ptr::null_mut();
+                    }
+                    guard.buffers.push(buf);
+                    // SAFETY: `buf` is non-null with `size = alloc_size >= 1`.
+                    let base = unsafe { ffi::ggml_backend_buffer_get_base(buf) };
+                    if base.is_null() {
+                        return std::ptr::null_mut();
+                    }
+                    // SAFETY: `buf` owns `[base, base + alloc_size)` and `t` is unallocated.
+                    if unsafe { ffi::ggml_backend_tensor_alloc(buf, t, base) } != 0 {
+                        return std::ptr::null_mut();
+                    }
+                }
+            }
+
+            if guard.buffers.is_empty() {
+                return std::ptr::null_mut();
+            }
+            if guard.buffers.len() == 1 {
+                guard.armed = false;
+                return guard.buffers[0];
+            }
+            // SAFETY: Every sub-buffer in `guard.buffers` is a valid CPU buffer carrying the
+            // static `ggml_backend_cpu_buffer_type()`.
+            let multi = unsafe {
+                ffi::cozy_ggml_multi_buffer_alloc(guard.buffers.as_mut_ptr(), guard.buffers.len())
+            };
+            if multi.is_null() {
+                return std::ptr::null_mut();
+            }
+            guard.armed = false;
+            multi
+        }));
+        outcome.unwrap_or(std::ptr::null_mut())
+    }
+
+    /// RAII guard for a temporary `cozy_ggml_borrowed_cpu_buft_new` buffer type passed in
+    /// `llama_model_params::tensor_buft_overrides` during `llama_model_init_from_user`.
+    ///
+    /// Every buffer returned by its `alloc_buffer_n` callback carries the immortal process-static
+    /// `ggml_backend_cpu_buffer_type()` and holds its own strong `Arc<AlignedHostBuf>` lease, so
+    /// dropping this guard right after `llama_model_init_from_user` returns is 100% sound.
+    pub struct BorrowedCpuBuftGuard<'a> {
+        #[cfg(cozy_llama_shim)]
+        buft: *mut ffi::GgmlBackendBufferType,
+        #[cfg(cozy_llama_shim)]
+        _resolver: Box<BorrowedCpuResolver>,
+        _marker: std::marker::PhantomData<&'a ()>,
+    }
+
+    impl<'a> BorrowedCpuBuftGuard<'a> {
+        /// Create a borrowed-CPU placement buffer type backed by cached pageable buffers in
+        /// `weights` for zero-copy warm reloads.
+        pub fn from_pinned_weights(weights: &'a PinnedModelWeights) -> Option<Self> {
+            #[cfg(cozy_llama_shim)]
+            {
+                if !weights.has_pageable_tensors() {
+                    return None;
+                }
+                let resolver = Box::new(BorrowedCpuResolver {
+                    data: (weights as *const PinnedModelWeights).cast::<c_void>(),
+                    resolve: resolve_from_pinned_weights,
+                });
+                let resolver_ptr = (&*resolver as *const BorrowedCpuResolver)
+                    .cast::<c_void>()
+                    .cast_mut();
+                // SAFETY: `resolver` stays pinned on the heap inside `Self` until after
+                // `cozy_ggml_borrowed_cpu_buft_free(buft)` runs in `Drop`.
+                let buft = unsafe {
+                    ffi::cozy_ggml_borrowed_cpu_buft_new(
+                        Some(place_borrowed_cpu_tensors),
+                        resolver_ptr,
+                    )
+                };
+                if buft.is_null() {
+                    return None;
+                }
+                Some(Self {
+                    buft,
+                    _resolver: resolver,
+                    _marker: std::marker::PhantomData,
+                })
+            }
+            #[cfg(not(cozy_llama_shim))]
+            {
+                let _ = weights;
+                None
+            }
+        }
+
+        /// Create a borrowed-CPU placement buffer type that allocates each PLE tensor ONCE inside
+        /// `fill_ctx`'s `PinnedModelWeightsBuilder` during cold load so `llama_model` and the
+        /// host cache share one single aligned buffer with zero duplicate allocation.
+        pub fn from_fill_context<'b>(fill_ctx: &'a FillContext<'b>) -> Option<Self> {
+            #[cfg(cozy_llama_shim)]
+            {
+                if !fill_ctx.has_pageable_builder() {
+                    return None;
+                }
+                let resolver = Box::new(BorrowedCpuResolver {
+                    data: (fill_ctx as *const FillContext<'b>).cast::<c_void>(),
+                    resolve: resolve_from_fill_context,
+                });
+                let resolver_ptr = (&*resolver as *const BorrowedCpuResolver)
+                    .cast::<c_void>()
+                    .cast_mut();
+                // SAFETY: `resolver` stays pinned on the heap inside `Self` until after
+                // `cozy_ggml_borrowed_cpu_buft_free(buft)` runs in `Drop`.
+                let buft = unsafe {
+                    ffi::cozy_ggml_borrowed_cpu_buft_new(
+                        Some(place_borrowed_cpu_tensors),
+                        resolver_ptr,
+                    )
+                };
+                if buft.is_null() {
+                    return None;
+                }
+                Some(Self {
+                    buft,
+                    _resolver: resolver,
+                    _marker: std::marker::PhantomData,
+                })
+            }
+            #[cfg(not(cozy_llama_shim))]
+            {
+                let _ = fill_ctx;
+                None
+            }
+        }
+
+        /// Raw `ggml_backend_buffer_type_t` pointer valid for the lifetime of this guard.
+        #[inline]
+        pub fn as_buft(&self) -> *mut ffi::GgmlBackendBufferType {
+            #[cfg(cozy_llama_shim)]
+            {
+                self.buft
+            }
+            #[cfg(not(cozy_llama_shim))]
+            {
+                std::ptr::null_mut()
+            }
+        }
+    }
+
+    impl Drop for BorrowedCpuBuftGuard<'_> {
+        fn drop(&mut self) {
+            #[cfg(cozy_llama_shim)]
+            if !self.buft.is_null() {
+                // SAFETY: `self.buft` was created by `cozy_ggml_borrowed_cpu_buft_new` and is
+                // freed once here before `self._resolver` is dropped.
+                unsafe {
+                    ffi::cozy_ggml_borrowed_cpu_buft_free(self.buft);
+                }
+                self.buft = std::ptr::null_mut();
+            }
+        }
+    }
 
     /// Owned in-memory `gguf_context` + backing `ggml_context` for tensor descriptors.
     pub struct InMemoryGguf {
@@ -6445,6 +6885,8 @@ pub mod live {
         error: Option<String>,
         cache_writer: Option<&'a mut crate::gguf_cache::GgufWriteThroughSession>,
         pinned_builder: Option<&'a mut PinnedModelWeightsBuilder>,
+        async_uploader: Option<AsyncH2dUploader>,
+        cuda_buft: usize,
     }
 
     /// Context passed as `set_tensor_data_ud` to `llama_model_init_from_user`.
@@ -6461,7 +6903,7 @@ pub mod live {
 
     impl<'a> FillContext<'a> {
         pub fn new(checkpoint: &'a Checkpoint, plan: &'a GgufMetadataPlan) -> Self {
-            Self::new_with_cache_lora_and_pinned(checkpoint, plan, None, None, None)
+            Self::new_with_cache_lora_pinned_and_device(checkpoint, plan, None, None, None, None)
         }
 
         pub fn new_with_cache(
@@ -6469,7 +6911,14 @@ pub mod live {
             plan: &'a GgufMetadataPlan,
             cache_writer: Option<&'a mut crate::gguf_cache::GgufWriteThroughSession>,
         ) -> Self {
-            Self::new_with_cache_lora_and_pinned(checkpoint, plan, cache_writer, None, None)
+            Self::new_with_cache_lora_pinned_and_device(
+                checkpoint,
+                plan,
+                cache_writer,
+                None,
+                None,
+                None,
+            )
         }
 
         pub fn new_with_cache_and_lora(
@@ -6478,7 +6927,14 @@ pub mod live {
             cache_writer: Option<&'a mut crate::gguf_cache::GgufWriteThroughSession>,
             lora: Option<&'a crate::lora::LoraOverlay>,
         ) -> Self {
-            Self::new_with_cache_lora_and_pinned(checkpoint, plan, cache_writer, lora, None)
+            Self::new_with_cache_lora_pinned_and_device(
+                checkpoint,
+                plan,
+                cache_writer,
+                lora,
+                None,
+                None,
+            )
         }
 
         pub fn new_with_cache_lora_and_pinned(
@@ -6488,6 +6944,31 @@ pub mod live {
             lora: Option<&'a crate::lora::LoraOverlay>,
             pinned_builder: Option<&'a mut PinnedModelWeightsBuilder>,
         ) -> Self {
+            Self::new_with_cache_lora_pinned_and_device(
+                checkpoint,
+                plan,
+                cache_writer,
+                lora,
+                pinned_builder,
+                None,
+            )
+        }
+
+        pub fn new_with_cache_lora_pinned_and_device(
+            checkpoint: &'a Checkpoint,
+            plan: &'a GgufMetadataPlan,
+            cache_writer: Option<&'a mut crate::gguf_cache::GgufWriteThroughSession>,
+            lora: Option<&'a crate::lora::LoraOverlay>,
+            pinned_builder: Option<&'a mut PinnedModelWeightsBuilder>,
+            async_cuda_device: Option<i32>,
+        ) -> Self {
+            let (async_uploader, cuda_buft) = match (async_cuda_device, pinned_builder.is_some()) {
+                (Some(dev), true) => match AsyncH2dUploader::try_new(dev) {
+                    Some(uploader) => (Some(uploader), resolve_cuda_buft(dev)),
+                    None => (None, 0),
+                },
+                _ => (None, 0),
+            };
             Self {
                 checkpoint,
                 plan,
@@ -6495,9 +6976,62 @@ pub mod live {
                 state: Mutex::new(FillState {
                     cache_writer,
                     pinned_builder,
+                    async_uploader,
+                    cuda_buft,
                     ..FillState::default()
                 }),
             }
+        }
+
+        /// Returns `true` when an attached `PinnedModelWeightsBuilder` has a positive pageable
+        /// budget for zero-copy CPU PLE allocation.
+        pub fn has_pageable_builder(&self) -> bool {
+            match self.state.lock() {
+                Ok(st) => st
+                    .pinned_builder
+                    .as_deref()
+                    .is_some_and(|b| b.pageable_budget_bytes() > 0),
+                Err(_) => false,
+            }
+        }
+
+        /// Allocate or reuse a 64-byte-aligned pageable buffer inside the attached builder for
+        /// zero-copy CPU placement during cold load.
+        pub fn prepare_pageable_aligned(
+            &self,
+            name: &str,
+            nbytes: usize,
+        ) -> Option<Arc<AlignedHostBuf>> {
+            let mut st = self.state.lock().ok()?;
+            st.pinned_builder
+                .as_deref_mut()?
+                .prepare_pageable_aligned(name, nbytes)
+        }
+
+        /// Synchronize any pipelined async H2D copies queued during `llama_model_init_from_user`.
+        ///
+        /// MUST be called unconditionally right after `llama_model_init_from_user` returns (on
+        /// both success and error paths) so every DMA read from pinned slots completes before
+        /// `pinned_builder` is released or inference begins.
+        pub fn finish_async_uploads(&self) -> std::result::Result<(), String> {
+            let mut st = match self.state.lock() {
+                Ok(g) => g,
+                Err(_) => return Err("fill_tensor_data mutex poisoned".into()),
+            };
+            if let Some(uploader) = st.async_uploader.as_mut() {
+                let t_sync = std::time::Instant::now();
+                let res = uploader.synchronize();
+                let sync_ns = u64::try_from(t_sync.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                st.host_to_device_ns = st.host_to_device_ns.saturating_add(sync_ns);
+                if let Err(code) = res {
+                    let msg = format!("cuStreamSynchronize failed during cold H2D upload: {code}");
+                    if st.error.is_none() {
+                        st.error = Some(msg.clone());
+                    }
+                    return Err(msg);
+                }
+            }
+            Ok(())
         }
 
         pub fn filled_bytes(&self) -> u64 {
@@ -6598,9 +7132,39 @@ pub mod live {
                     }
                 }
                 let t_h2d = std::time::Instant::now();
-                // SAFETY: `slot` is a page-locked slice holding the exact `nbytes` bytes for `tensor`.
-                unsafe {
-                    ffi::ggml_backend_tensor_set(tensor, slot.as_ptr().cast(), 0, nbytes);
+                let mut uploaded_async = false;
+                // SAFETY: `tensor` is non-null and valid per `llama_model_init_from_user`.
+                let cuda_dst = unsafe { try_cuda_device_ptr(tensor, st_ref.cuda_buft) };
+                if let Some(dst_dev_ptr) = cuda_dst
+                    && !crate::engine::is_ple_embedding_tensor(&name)
+                    && let Some(uploader) = st_ref.async_uploader.as_mut()
+                {
+                    // SAFETY: `dst_dev_ptr` is a valid device allocation on the target CUDA GPU
+                    // of `nbytes` bytes; `slot` is page-locked inside `PinnedModelWeightsBuilder`
+                    // and remains immutable until after `finish_async_uploads()` synchronizes.
+                    match unsafe {
+                        uploader.enqueue_htod(dst_dev_ptr, slot.as_ptr().cast::<c_void>(), nbytes)
+                    } {
+                        Ok(()) => {
+                            uploaded_async = true;
+                        }
+                        Err(code) => {
+                            tracing::warn!(
+                                tensor = %name,
+                                code,
+                                "async H2D enqueue failed during cold load; falling back to synchronous ggml_backend_tensor_set"
+                            );
+                            let _ = uploader.synchronize();
+                            st_ref.async_uploader = None;
+                        }
+                    }
+                }
+                if !uploaded_async {
+                    // SAFETY: `slot` is a page-locked slice holding the exact `nbytes` bytes for
+                    // `tensor`.
+                    unsafe {
+                        ffi::ggml_backend_tensor_set(tensor, slot.as_ptr().cast(), 0, nbytes);
+                    }
                 }
                 let h2d_ns = u64::try_from(t_h2d.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 st_ref.host_to_device_ns = st_ref.host_to_device_ns.saturating_add(h2d_ns);
@@ -6609,10 +7173,119 @@ pub mod live {
                 handled_via_pinned = true;
             }
 
-            // Secondary fast path for CPU-resident PLE / Engram tables: when live host RAM
-            // headroom allowed enabling a pageable `Vec<u8>` budget on `pinned_builder`, capture
-            // the PLE bytes in normal pageable RAM during the cold read so warm `Map(Level::Ram)`
-            // reloads copy from host RAM (~1-2s) instead of re-reading ~14 GiB from TensorFS.
+            // Zero-copy CPU PLE cold-load path: when `BorrowedCpuBuftGuard` already placed
+            // `tensor->data` directly at `builder`'s 64-byte-aligned `Arc<AlignedHostBuf>`,
+            // populate `tensor` in place via bounded 32 MiB chunks (one single 13.4 GiB
+            // allocation shared between `llama_model` and `PinnedModelWeights`, zero duplicate
+            // host RAM and zero extra 13.4 GiB copy!).
+            if !handled_via_pinned
+                && let Some(builder) = st_ref.pinned_builder.as_deref_mut()
+                && let Some((already_written, arc_buf)) =
+                    builder.pageable_aligned_status(&name, nbytes)
+                && {
+                    // SAFETY: `tensor` is non-null and valid per `llama_model_init_from_user`.
+                    unsafe { (*tensor).data == arc_buf.as_ptr().cast_mut().cast::<c_void>() }
+                }
+            {
+                if !already_written {
+                    if nbytes > super::DIRECT_STREAM_THRESHOLD_BYTES
+                        && ctx.plan.can_stream_direct_tensor(&name, ctx.lora)
+                    {
+                        let chunk_cap = super::DIRECT_STREAM_CHUNK_BYTES.min(nbytes);
+                        if st_ref.staging.len() < chunk_cap {
+                            st_ref.staging.resize(chunk_cap, 0);
+                        }
+                        let mut disk_ns = 0u64;
+                        let mut copy_ns = 0u64;
+                        let mut chunk_start = std::time::Instant::now();
+                        let stream_res = ctx.plan.stream_direct_tensor_chunks(
+                            ctx.checkpoint,
+                            &name,
+                            nbytes as u64,
+                            &mut st_ref.staging[..chunk_cap],
+                            |offset, slice| {
+                                let read_elapsed = u64::try_from(chunk_start.elapsed().as_nanos())
+                                    .unwrap_or(u64::MAX);
+                                disk_ns = disk_ns.saturating_add(read_elapsed);
+
+                                let t_copy = std::time::Instant::now();
+                                // SAFETY: `offset + slice.len() <= nbytes` is verified by
+                                // `stream_direct_tensor_chunks`; copies into `tensor->data` (the
+                                // borrowed `AlignedHostBuf`).
+                                unsafe {
+                                    ffi::ggml_backend_tensor_set(
+                                        tensor,
+                                        slice.as_ptr().cast(),
+                                        offset as usize,
+                                        slice.len(),
+                                    );
+                                }
+                                let copy_elapsed =
+                                    u64::try_from(t_copy.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                                copy_ns = copy_ns.saturating_add(copy_elapsed);
+                                chunk_start = std::time::Instant::now();
+                                Ok(())
+                            },
+                        );
+                        if let Err(err) = stream_res {
+                            st_ref.error = Some(format!("{name}: {err}"));
+                            return;
+                        }
+                        st_ref.disk_to_host_ns = st_ref.disk_to_host_ns.saturating_add(disk_ns);
+                        st_ref.host_to_device_ns = st_ref.host_to_device_ns.saturating_add(copy_ns);
+                        if let Some(writer) = st_ref.cache_writer.as_deref_mut() {
+                            writer.write_tensor(&name, arc_buf.as_slice());
+                        }
+                    } else {
+                        if st_ref.staging.len() < nbytes {
+                            if st_ref.staging.capacity() < nbytes {
+                                st_ref.staging = Vec::new();
+                                if nbytes >= 16 * 1024 * 1024 {
+                                    st_ref.staging.reserve_exact(nbytes);
+                                } else {
+                                    st_ref.staging.reserve(nbytes);
+                                }
+                            }
+                            st_ref.staging.resize(nbytes, 0);
+                        }
+                        let t_read = std::time::Instant::now();
+                        if let Err(err) = ctx.plan.read_tensor_bytes_with_lora(
+                            ctx.checkpoint,
+                            ctx.lora,
+                            &name,
+                            &mut st_ref.staging[..nbytes],
+                        ) {
+                            st_ref.error = Some(format!("{name}: {err}"));
+                            return;
+                        }
+                        let read_ns =
+                            u64::try_from(t_read.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        st_ref.disk_to_host_ns = st_ref.disk_to_host_ns.saturating_add(read_ns);
+                        if let Some(writer) = st_ref.cache_writer.as_deref_mut() {
+                            writer.write_tensor(&name, &st_ref.staging[..nbytes]);
+                        }
+                        let t_copy = std::time::Instant::now();
+                        // SAFETY: `st_ref.staging[..nbytes]` holds the exact bytes for `tensor`.
+                        unsafe {
+                            ffi::ggml_backend_tensor_set(
+                                tensor,
+                                st_ref.staging.as_ptr().cast(),
+                                0,
+                                nbytes,
+                            );
+                        }
+                        let copy_ns =
+                            u64::try_from(t_copy.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        st_ref.host_to_device_ns = st_ref.host_to_device_ns.saturating_add(copy_ns);
+                    }
+                    builder.mark_pageable_written(&name);
+                }
+                st_ref.filled_bytes = st_ref.filled_bytes.saturating_add(nbytes as u64);
+                handled_via_pinned = true;
+            }
+
+            // Secondary fallback path for CPU-resident PLE / Engram tables when the shim borrowed
+            // CPU buffer type is unavailable: capture in pageable RAM and copy into `tensor`.
             if !handled_via_pinned
                 && let Some(builder) = st_ref.pinned_builder.as_deref_mut()
                 && let Some((already_written, slot)) = builder.pageable_slot_mut(&name, nbytes)
@@ -6764,23 +7437,27 @@ pub mod live {
     }
 
     /// Context passed as `set_tensor_data_ud` to `llama_model_init_from_user` for zero-copy
-    /// warm reloads directly from a cached [`PinnedModelWeights`] buffer in page-locked host RAM,
-    /// with optional TensorFS fallback for CPU-resident PLE / Engram embedding tables excluded
-    /// from page-locking.
+    /// warm reloads directly from a cached [`PinnedModelWeights`] buffer in page-locked host RAM
+    /// (via pipelined async H2D DMA + zero-copy borrowed CPU PLE buffers), with optional TensorFS
+    /// fallback for uncached CPU-resident PLE / Engram embedding tables.
     pub struct PinnedFillContext<'a> {
         weights: &'a PinnedModelWeights,
         fallback_checkpoint: Option<&'a Checkpoint>,
         fallback_plan: Option<&'a GgufMetadataPlan>,
         fallback_lora: Option<&'a crate::lora::LoraOverlay>,
         fallback_staging: Mutex<Vec<u8>>,
+        async_uploader: Mutex<Option<AsyncH2dUploader>>,
+        cuda_buft: usize,
         filled_bytes: AtomicU64,
+        zero_copy_cpu_bytes: AtomicU64,
+        async_h2d_bytes: AtomicU64,
         host_to_device_ns: AtomicU64,
         error: Mutex<Option<String>>,
     }
 
     impl<'a> PinnedFillContext<'a> {
         pub fn new(weights: &'a PinnedModelWeights) -> Self {
-            Self::new_with_fallback(weights, None, None, None)
+            Self::new_with_fallback_and_device(weights, None, None, None, None)
         }
 
         pub fn new_with_fallback(
@@ -6789,13 +7466,40 @@ pub mod live {
             fallback_plan: Option<&'a GgufMetadataPlan>,
             fallback_lora: Option<&'a crate::lora::LoraOverlay>,
         ) -> Self {
+            Self::new_with_fallback_and_device(
+                weights,
+                fallback_checkpoint,
+                fallback_plan,
+                fallback_lora,
+                None,
+            )
+        }
+
+        pub fn new_with_fallback_and_device(
+            weights: &'a PinnedModelWeights,
+            fallback_checkpoint: Option<&'a Checkpoint>,
+            fallback_plan: Option<&'a GgufMetadataPlan>,
+            fallback_lora: Option<&'a crate::lora::LoraOverlay>,
+            async_cuda_device: Option<i32>,
+        ) -> Self {
+            let (async_uploader, cuda_buft) = match async_cuda_device {
+                Some(dev) => match AsyncH2dUploader::try_new(dev) {
+                    Some(uploader) => (Some(uploader), resolve_cuda_buft(dev)),
+                    None => (None, 0),
+                },
+                None => (None, 0),
+            };
             Self {
                 weights,
                 fallback_checkpoint,
                 fallback_plan,
                 fallback_lora,
                 fallback_staging: Mutex::new(Vec::new()),
+                async_uploader: Mutex::new(async_uploader),
+                cuda_buft,
                 filled_bytes: AtomicU64::new(0),
+                zero_copy_cpu_bytes: AtomicU64::new(0),
+                async_h2d_bytes: AtomicU64::new(0),
                 host_to_device_ns: AtomicU64::new(0),
                 error: Mutex::new(None),
             }
@@ -6805,8 +7509,47 @@ pub mod live {
             self.filled_bytes.load(Ordering::Acquire)
         }
 
+        /// Bytes satisfied via zero-copy CPU buffer borrowing (0 allocation, 0 page faults, 0 memcpy).
+        pub fn zero_copy_cpu_bytes(&self) -> u64 {
+            self.zero_copy_cpu_bytes.load(Ordering::Acquire)
+        }
+
+        /// Bytes uploaded to GPU VRAM via pipelined async `cuMemcpyHtoDAsync_v2`.
+        pub fn async_h2d_bytes(&self) -> u64 {
+            self.async_h2d_bytes.load(Ordering::Acquire)
+        }
+
         pub fn host_to_device_ms(&self) -> f64 {
             (self.host_to_device_ns.load(Ordering::Acquire) as f64) / 1_000_000.0
+        }
+
+        /// Synchronize all pipelined async H2D copies queued during `llama_model_init_from_user`.
+        ///
+        /// MUST be called unconditionally right after `llama_model_init_from_user` returns so
+        /// every DMA transfer from `self.weights` is globally visible before inference starts or
+        /// before `self.weights` / `model` can be dropped.
+        pub fn finish_async_uploads(&self) -> std::result::Result<(), String> {
+            let mut guard = match self.async_uploader.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    let msg = "fill_tensor_data_pinned async uploader mutex poisoned".to_owned();
+                    self.record_error(msg.clone());
+                    return Err(msg);
+                }
+            };
+            if let Some(uploader) = guard.as_mut() {
+                let t_sync = std::time::Instant::now();
+                let res = uploader.synchronize();
+                let sync_ns = u64::try_from(t_sync.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                self.host_to_device_ns.fetch_add(sync_ns, Ordering::Relaxed);
+                if let Err(code) = res {
+                    let msg =
+                        format!("cuStreamSynchronize failed during pinned H2D reload: {code}");
+                    self.record_error(msg.clone());
+                    return Err(msg);
+                }
+            }
+            Ok(())
         }
 
         pub fn error(&self) -> Option<String> {
@@ -6866,6 +7609,16 @@ pub mod live {
                             "tensor `{name}` byte length mismatch in pageable PLE cache: cached {} B, expected {nbytes} B",
                             slice.len()
                         ));
+                        return;
+                    }
+                    // Zero-copy borrow hit: `BorrowedCpuBuftGuard` already bound `tensor->data`
+                    // directly to this `Arc<AlignedHostBuf>`, so zero allocation, zero page faults,
+                    // and zero RAM-to-RAM `memcpy` are needed!
+                    // SAFETY: `tensor` is non-null and valid per `llama_model_init_from_user`.
+                    if unsafe { (*tensor).data == slice.as_ptr().cast_mut().cast::<c_void>() } {
+                        ctx.zero_copy_cpu_bytes
+                            .fetch_add(nbytes as u64, Ordering::Relaxed);
+                        ctx.filled_bytes.fetch_add(nbytes as u64, Ordering::Relaxed);
                         return;
                     }
                     let t_copy = std::time::Instant::now();
@@ -6977,15 +7730,46 @@ pub mod live {
             }
             let t_h2d = std::time::Instant::now();
             // SAFETY: `off + nbytes <= ctx.weights.byte_len()` was verified above, and
-            // `ctx.weights` owns a live page-locked host buffer outliving this callback.
-            unsafe {
-                let pinned_ptr = ctx.weights.as_ptr().add(off).cast::<c_void>();
-                ffi::ggml_backend_tensor_set(tensor, pinned_ptr, 0, nbytes);
+            // `ctx.weights` owns a live page-locked host buffer outliving this callback and the
+            // subsequent `finish_async_uploads()` barrier.
+            let pinned_ptr = unsafe { ctx.weights.as_ptr().add(off).cast::<c_void>() };
+            let mut uploaded_async = false;
+            // SAFETY: `tensor` is non-null and valid per `llama_model_init_from_user`.
+            let cuda_dst = unsafe { try_cuda_device_ptr(tensor, ctx.cuda_buft) };
+            if let Some(dst_dev_ptr) = cuda_dst
+                && !crate::engine::is_ple_embedding_tensor(name.as_ref())
+                && let Ok(mut guard) = ctx.async_uploader.lock()
+                && let Some(uploader) = guard.as_mut()
+            {
+                // SAFETY: `dst_dev_ptr` is valid device memory of `nbytes` bytes on the target
+                // GPU, and `pinned_ptr` is page-locked immutable memory outliving `synchronize()`.
+                match unsafe { uploader.enqueue_htod(dst_dev_ptr, pinned_ptr, nbytes) } {
+                    Ok(()) => {
+                        uploaded_async = true;
+                    }
+                    Err(code) => {
+                        tracing::warn!(
+                            tensor = %name,
+                            code,
+                            "async H2D enqueue failed during pinned reload; falling back to synchronous ggml_backend_tensor_set"
+                        );
+                        let _ = uploader.synchronize();
+                        *guard = None;
+                    }
+                }
+            }
+            if uploaded_async {
+                ctx.async_h2d_bytes
+                    .fetch_add(nbytes as u64, Ordering::Relaxed);
+            } else {
+                // SAFETY: `pinned_ptr` points to `nbytes` valid bytes inside `ctx.weights`.
+                unsafe {
+                    ffi::ggml_backend_tensor_set(tensor, pinned_ptr, 0, nbytes);
+                }
             }
             let h2d_ns = u64::try_from(t_h2d.elapsed().as_nanos()).unwrap_or(u64::MAX);
             ctx.host_to_device_ns.fetch_add(h2d_ns, Ordering::Relaxed);
-            ctx.filled_bytes
-                .fetch_add(nbytes as u64, Ordering::Relaxed);
+            ctx.filled_bytes.fetch_add(nbytes as u64, Ordering::Relaxed);
         }));
         if outcome.is_err() {
             let _ = catch_unwind(AssertUnwindSafe(|| {

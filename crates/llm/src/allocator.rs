@@ -1042,6 +1042,8 @@ mod cuda_host_alloc {
     /// `CU_MEMHOSTALLOC_PORTABLE`: portable page-locked host memory accessible across all CUDA
     /// contexts and streams.
     const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x1;
+    /// `CU_STREAM_NON_BLOCKING`: non-blocking CUDA stream independent of the legacy default stream.
+    const CU_STREAM_NON_BLOCKING: c_uint = 0x1;
 
     type FnCuInit = unsafe extern "system" fn(c_uint) -> c_int;
     type FnCuDeviceGet = unsafe extern "system" fn(*mut c_int, c_int) -> c_int;
@@ -1051,6 +1053,10 @@ mod cuda_host_alloc {
     type FnCuCtxPopCurrent = unsafe extern "system" fn(*mut *mut c_void) -> c_int;
     type FnCuMemHostAlloc = unsafe extern "system" fn(*mut *mut c_void, usize, c_uint) -> c_int;
     type FnCuMemFreeHost = unsafe extern "system" fn(*mut c_void) -> c_int;
+    type FnCuStreamCreate = unsafe extern "system" fn(*mut *mut c_void, c_uint) -> c_int;
+    type FnCuStreamOp = unsafe extern "system" fn(*mut c_void) -> c_int;
+    type FnCuMemcpyHtoDAsync =
+        unsafe extern "system" fn(u64, *const c_void, usize, *mut c_void) -> c_int;
 
     struct CudaHostAllocApi {
         device_get: FnCuDeviceGet,
@@ -1060,6 +1066,10 @@ mod cuda_host_alloc {
         ctx_pop_current: FnCuCtxPopCurrent,
         mem_host_alloc: FnCuMemHostAlloc,
         mem_free_host: FnCuMemFreeHost,
+        stream_create: FnCuStreamCreate,
+        stream_sync: FnCuStreamOp,
+        stream_destroy: FnCuStreamOp,
+        memcpy_htod_async: FnCuMemcpyHtoDAsync,
         retained_ctx: Mutex<HashMap<i32, usize>>,
     }
 
@@ -1090,6 +1100,10 @@ mod cuda_host_alloc {
                 ctx_pop_current: sym!("cuCtxPopCurrent_v2", FnCuCtxPopCurrent),
                 mem_host_alloc: sym!("cuMemHostAlloc", FnCuMemHostAlloc),
                 mem_free_host: sym!("cuMemFreeHost", FnCuMemFreeHost),
+                stream_create: sym!("cuStreamCreate", FnCuStreamCreate),
+                stream_sync: sym!("cuStreamSynchronize", FnCuStreamOp),
+                stream_destroy: sym!("cuStreamDestroy_v2", FnCuStreamOp),
+                memcpy_htod_async: sym!("cuMemcpyHtoDAsync_v2", FnCuMemcpyHtoDAsync),
                 retained_ctx: Mutex::new(HashMap::new()),
             };
             // CUDA registers process exit handlers; unloading the driver library after init is unsafe.
@@ -1203,6 +1217,91 @@ mod cuda_host_alloc {
                 "cuMemFreeHost failed; pinned host memory may be leaked"
             );
         }
+    }
+
+    /// Execute `f` with `device`'s retained primary CUDA context current on this thread, pushing
+    /// and popping the context only when the thread's current context differs from `device`.
+    fn with_device_ctx<R>(api: &CudaHostAllocApi, device: i32, f: impl FnOnce() -> R) -> Option<R> {
+        let target = api.ensure_retained_ctx(device)?;
+        let mut current: *mut c_void = std::ptr::null_mut();
+        // SAFETY: Valid local out-pointer for `cuCtxGetCurrent`.
+        let same_ctx = unsafe { (api.ctx_get_current)(&mut current) } == 0 && current == target;
+        let mut pushed = false;
+        if !same_ctx {
+            // SAFETY: `target` is a live retained primary context for `device`.
+            if unsafe { (api.ctx_push_current)(target) } != 0 {
+                return None;
+            }
+            pushed = true;
+        }
+        let out = f();
+        if pushed {
+            let mut popped: *mut c_void = std::ptr::null_mut();
+            // SAFETY: Balances the `cuCtxPushCurrent_v2` call above on this thread.
+            let _ = unsafe { (api.ctx_pop_current)(&mut popped) };
+        }
+        Some(out)
+    }
+
+    pub(super) fn try_create_stream(device: i32) -> Option<usize> {
+        let api = api()?;
+        with_device_ctx(api, device, || {
+            let mut raw_stream: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `device`'s primary CUDA context is current and `raw_stream` is a valid out-pointer.
+            let status = unsafe { (api.stream_create)(&mut raw_stream, CU_STREAM_NON_BLOCKING) };
+            if status == 0 && !raw_stream.is_null() {
+                Some(raw_stream as usize)
+            } else {
+                None
+            }
+        })?
+    }
+
+    pub(super) unsafe fn memcpy_htod_async(
+        device: i32,
+        stream: usize,
+        dst_dev_ptr: u64,
+        src_host_ptr: *const c_void,
+        bytes: usize,
+    ) -> Result<(), c_int> {
+        let Some(api) = api() else {
+            return Err(-1);
+        };
+        with_device_ctx(api, device, || {
+            // SAFETY: Caller guarantees `dst_dev_ptr` is valid device memory on `device` for
+            // `bytes`, `src_host_ptr` is readable host memory outliving stream sync, and `stream`
+            // is a live `CUstream` created on `device`'s primary context.
+            let status = unsafe {
+                (api.memcpy_htod_async)(dst_dev_ptr, src_host_ptr, bytes, stream as *mut c_void)
+            };
+            if status == 0 { Ok(()) } else { Err(status) }
+        })
+        .unwrap_or(Err(-1))
+    }
+
+    pub(super) fn stream_synchronize(device: i32, stream: usize) -> Result<(), c_int> {
+        let Some(api) = api() else {
+            return Err(-1);
+        };
+        with_device_ctx(api, device, || {
+            // SAFETY: `stream` is a live `CUstream` on `device`'s primary context.
+            let status = unsafe { (api.stream_sync)(stream as *mut c_void) };
+            if status == 0 { Ok(()) } else { Err(status) }
+        })
+        .unwrap_or(Err(-1))
+    }
+
+    pub(super) unsafe fn stream_destroy(device: i32, stream: usize) {
+        if stream == 0 {
+            return;
+        }
+        let Some(api) = api() else {
+            return;
+        };
+        let _ = with_device_ctx(api, device, || {
+            // SAFETY: Caller synchronized `stream` and destroys it at most once.
+            let _ = unsafe { (api.stream_destroy)(stream as *mut c_void) };
+        });
     }
 }
 
@@ -1554,6 +1653,419 @@ impl Drop for PinnedHostBuf {
                 cuda_host_alloc::free_pinned(*ptr, *device);
             }
             *ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+// --------------------------------------------------------------------------- zero-copy aligned pageable host buffer
+
+/// Alignment (in bytes) guaranteed by [`AlignedHostBuf`]: satisfies `ggml`'s `TENSOR_ALIGNMENT`
+/// (32 B) and 64-byte cache-line / SIMD alignment on every platform.
+pub const ALIGNED_HOST_BUF_ALIGN: usize = 64;
+
+/// Minimum byte length above which [`AlignedHostBuf`] uses anonymous `mmap` + `MADV_HUGEPAGE` on
+/// Linux (`x86_64` / `aarch64`) so multi-GiB CPU-resident PLE tables skip redundant zero-fill page
+/// faults on cold allocation, benefit from 2 MiB Transparent Huge Pages, and return pages directly
+/// to the OS via `munmap` on `Drop`.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const ALIGNED_HOST_MMAP_MIN_BYTES: usize = 2 * 1024 * 1024;
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod linux_anon_mmap {
+    use std::ffi::{c_int, c_void};
+
+    const PROT_READ: c_int = 0x1;
+    const PROT_WRITE: c_int = 0x2;
+    const MAP_PRIVATE: c_int = 0x02;
+    const MAP_ANONYMOUS: c_int = 0x20;
+    const MADV_HUGEPAGE: c_int = 14;
+
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, length: usize) -> c_int;
+        fn madvise(addr: *mut c_void, length: usize, advice: c_int) -> c_int;
+    }
+
+    pub(super) fn try_alloc_zeroed(len: usize) -> Option<std::ptr::NonNull<u8>> {
+        // SAFETY: Anonymous private mapping (`fd = -1`, `offset = 0`) has no preconditions and
+        // returns OS-guaranteed zero-initialized, page-aligned memory (or `MAP_FAILED`).
+        let raw = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        let map_failed = usize::MAX as *mut c_void;
+        if raw.is_null() || raw == map_failed {
+            return None;
+        }
+        // Best-effort THP hint; failure is harmless.
+        // SAFETY: `[raw, raw + len)` is a freshly mapped anonymous region.
+        let _ = unsafe { madvise(raw, len, MADV_HUGEPAGE) };
+        std::ptr::NonNull::new(raw.cast::<u8>())
+    }
+
+    pub(super) unsafe fn free(ptr: std::ptr::NonNull<u8>, len: usize) {
+        // SAFETY: Caller guarantees `(ptr, len)` came from `try_alloc_zeroed` and is unmapped once.
+        let _ = unsafe { munmap(ptr.as_ptr().cast::<c_void>(), len) };
+    }
+}
+
+enum AlignedHostBacking {
+    Empty,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    Mmap {
+        ptr: std::ptr::NonNull<u8>,
+        len: usize,
+    },
+    Heap {
+        ptr: std::ptr::NonNull<u8>,
+        len: usize,
+    },
+}
+
+/// Fallible, 64-byte-aligned OS-pageable host-RAM buffer for zero-copy CPU tensor borrowing
+/// across `Map(Level::Ram)` reloads (e.g. Qwen4's ~13.4 GiB `per_layer_token_embd.weight`).
+///
+/// Unlike [`PinnedHostBuf`], this buffer is ordinary pageable RAM (never `cuMemHostAlloc`
+/// page-locked). Wrapping it in `Arc<AlignedHostBuf>` allows [`crate::loader::PinnedModelWeights`]
+/// and `llama.cpp`'s CPU `ggml_backend_buffer_t` to share the exact same physical pages with zero
+/// reallocation, zero page faults, and zero RAM-to-RAM `memcpy` on warm reloads while freeing the
+/// memory immediately once the last `Arc` owner drops.
+pub struct AlignedHostBuf {
+    backing: AlignedHostBacking,
+}
+
+// SAFETY: `AlignedHostBuf` exclusively owns its heap/mmap allocation; immutable reads are
+// thread-safe and mutation requires `&mut self`.
+unsafe impl Send for AlignedHostBuf {}
+// SAFETY: Shared immutable access (`as_ptr`/`as_slice`) is thread-safe.
+unsafe impl Sync for AlignedHostBuf {}
+
+impl AlignedHostBuf {
+    /// Fallibly allocate `len` zero-initialized bytes aligned to [`ALIGNED_HOST_BUF_ALIGN`],
+    /// returning `None` on overflow or allocation failure without aborting.
+    pub fn try_alloc_zeroed(len: usize) -> Option<Self> {
+        if len == 0 {
+            return Some(Self {
+                backing: AlignedHostBacking::Empty,
+            });
+        }
+        let layout = std::alloc::Layout::from_size_align(len, ALIGNED_HOST_BUF_ALIGN).ok()?;
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if len >= ALIGNED_HOST_MMAP_MIN_BYTES {
+            let ptr = linux_anon_mmap::try_alloc_zeroed(len)?;
+            return Some(Self {
+                backing: AlignedHostBacking::Mmap { ptr, len },
+            });
+        }
+        // SAFETY: `layout.size() == len > 0` and alignment is a power of two (`64`).
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let ptr = std::ptr::NonNull::new(raw)?;
+        Some(Self {
+            backing: AlignedHostBacking::Heap { ptr, len },
+        })
+    }
+
+    /// Fallibly copy `src` into a newly allocated [`AlignedHostBuf`].
+    pub fn from_slice(src: &[u8]) -> Option<Self> {
+        let mut buf = Self::try_alloc_zeroed(src.len())?;
+        buf.as_mut_slice().copy_from_slice(src);
+        Some(buf)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match &self.backing {
+            AlignedHostBacking::Empty => 0,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            AlignedHostBacking::Mmap { len, .. } => *len,
+            AlignedHostBacking::Heap { len, .. } => *len,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Base pointer guaranteed to be aligned to [`ALIGNED_HOST_BUF_ALIGN`] (64 bytes).
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        match &self.backing {
+            AlignedHostBacking::Empty => ALIGNED_HOST_BUF_ALIGN as *const u8,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            AlignedHostBacking::Mmap { ptr, .. } => ptr.as_ptr(),
+            AlignedHostBacking::Heap { ptr, .. } => ptr.as_ptr(),
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match &self.backing {
+            AlignedHostBacking::Empty => &[],
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            AlignedHostBacking::Mmap { ptr, len } => {
+                // SAFETY: `ptr` owns `len` OS-zeroed bytes for the lifetime of `&self`.
+                unsafe { std::slice::from_raw_parts(ptr.as_ptr(), *len) }
+            }
+            AlignedHostBacking::Heap { ptr, len } => {
+                // SAFETY: `ptr` owns `len` initialized bytes for the lifetime of `&self`.
+                unsafe { std::slice::from_raw_parts(ptr.as_ptr(), *len) }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        match &mut self.backing {
+            AlignedHostBacking::Empty => &mut [],
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            AlignedHostBacking::Mmap { ptr, len } => {
+                // SAFETY: `ptr` owns `len` OS-zeroed bytes uniquely borrowed by `&mut self`.
+                unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), *len) }
+            }
+            AlignedHostBacking::Heap { ptr, len } => {
+                // SAFETY: `ptr` owns `len` initialized bytes uniquely borrowed by `&mut self`.
+                unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), *len) }
+            }
+        }
+    }
+}
+
+impl Drop for AlignedHostBuf {
+    fn drop(&mut self) {
+        match &self.backing {
+            AlignedHostBacking::Empty => {}
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            AlignedHostBacking::Mmap { ptr, len } => {
+                // SAFETY: `(*ptr, *len)` was returned by `linux_anon_mmap::try_alloc_zeroed`.
+                unsafe { linux_anon_mmap::free(*ptr, *len) };
+            }
+            AlignedHostBacking::Heap { ptr, len } => {
+                if let Ok(layout) =
+                    std::alloc::Layout::from_size_align(*len, ALIGNED_HOST_BUF_ALIGN)
+                {
+                    // SAFETY: `ptr` was allocated with `alloc_zeroed(layout)` and is freed once.
+                    unsafe { std::alloc::dealloc(ptr.as_ptr(), layout) };
+                }
+            }
+        }
+    }
+}
+
+/// Ownership token passed as `release_ctx` to `cozy_ggml_borrowed_cpu_buffer_from_ptr`.
+///
+/// Retains a strong `Arc<AlignedHostBuf>` for the entire lifetime of `llama.cpp`'s borrowed CPU
+/// `ggml_backend_buffer_t`, preventing use-after-free even if [`crate::server::PinnedGgufHostCache`]
+/// evicts or clears its cache entry while a live `LlamaEngine` is still running.
+pub struct BorrowedHostBufferLease {
+    _buf: Arc<AlignedHostBuf>,
+}
+
+impl BorrowedHostBufferLease {
+    /// Box an `Arc<AlignedHostBuf>` lease for `cozy_ggml_borrowed_cpu_buffer_from_ptr`.
+    pub fn into_raw(buf: Arc<AlignedHostBuf>) -> *mut c_void {
+        Box::into_raw(Box::new(Self { _buf: buf })).cast::<c_void>()
+    }
+
+    /// Reclaim a raw lease pointer when `cozy_ggml_borrowed_cpu_buffer_from_ptr` fails before
+    /// taking ownership.
+    ///
+    /// # Safety
+    /// `release_ctx` must be null or a pointer returned by [`Self::into_raw`] that has not been
+    /// released or reclaimed before.
+    pub unsafe fn reclaim_raw(release_ctx: *mut c_void) {
+        if !release_ctx.is_null() {
+            // SAFETY: Caller transfers exclusive ownership of the boxed lease back to Rust.
+            drop(unsafe { Box::from_raw(release_ctx.cast::<Self>()) });
+        }
+    }
+}
+
+/// `extern "C"` release callback for `cozy_ggml_borrowed_cpu_buffer_from_ptr`.
+///
+/// Never unwinds across the C ABI boundary.
+///
+/// # Safety
+/// `release_ctx` must be null or a pointer returned by [`BorrowedHostBufferLease::into_raw`],
+/// passed at most once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cozy_release_borrowed_host_buffer(release_ctx: *mut c_void) {
+    if release_ctx.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: `release_ctx` was created by `BorrowedHostBufferLease::into_raw` and freed once.
+        drop(unsafe { Box::from_raw(release_ctx.cast::<BorrowedHostBufferLease>()) });
+    });
+}
+
+// --------------------------------------------------------------------------- pipelined async H2D uploader
+
+/// Lightweight non-blocking CUDA stream uploader for pipelining page-locked host-to-device tensor
+/// copies across a `llama_model_init_from_user` pass with a single `cuStreamSynchronize` at the
+/// end instead of per-tensor pipeline stalls.
+///
+/// Guarantees in [`Drop`] that any queued async DMA copies are synchronized before the stream is
+/// destroyed (preventing dangling DMA reads if an early error or unwind occurs).
+pub struct AsyncH2dUploader {
+    #[cfg(feature = "cuda")]
+    device: i32,
+    #[cfg(feature = "cuda")]
+    stream: usize,
+    queued_copies: u64,
+    queued_bytes: u64,
+    synced: bool,
+}
+
+// SAFETY: `AsyncH2dUploader` owns exclusive mutable access to its CUDA stream handle.
+unsafe impl Send for AsyncH2dUploader {}
+
+impl AsyncH2dUploader {
+    /// Attempt to open a dedicated non-blocking upload stream on `device`.
+    ///
+    /// Returns `None` on non-CUDA builds or when the CUDA driver API is unavailable, allowing
+    /// callers to fall back seamlessly to `ggml_backend_tensor_set`.
+    pub fn try_new(device: i32) -> Option<Self> {
+        #[cfg(feature = "cuda")]
+        {
+            let stream = cuda_host_alloc::try_create_stream(device)?;
+            Some(Self {
+                device,
+                stream,
+                queued_copies: 0,
+                queued_bytes: 0,
+                synced: true,
+            })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = device;
+            None
+        }
+    }
+
+    /// Queue an asynchronous host-to-device DMA transfer from `src_host_ptr` (page-locked host
+    /// memory) into `dst_dev_ptr` (`CUdeviceptr` on `self.device`).
+    ///
+    /// # Safety
+    /// `dst_dev_ptr` must be valid device memory of at least `bytes` bytes on `self.device`, and
+    /// `src_host_ptr` must remain valid and unmodified until [`Self::synchronize`] completes.
+    pub unsafe fn enqueue_htod(
+        &mut self,
+        dst_dev_ptr: u64,
+        src_host_ptr: *const c_void,
+        bytes: usize,
+    ) -> Result<(), c_int> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        #[cfg(feature = "cuda")]
+        {
+            // SAFETY: Caller upholds device/host buffer validity until `synchronize()`.
+            unsafe {
+                cuda_host_alloc::memcpy_htod_async(
+                    self.device,
+                    self.stream,
+                    dst_dev_ptr,
+                    src_host_ptr,
+                    bytes,
+                )?;
+            }
+            self.queued_copies = self.queued_copies.saturating_add(1);
+            self.queued_bytes = self.queued_bytes.saturating_add(bytes as u64);
+            self.synced = false;
+            Ok(())
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (dst_dev_ptr, src_host_ptr);
+            Err(-1)
+        }
+    }
+
+    /// Block until every previously queued H2D DMA copy on this uploader's stream has completed.
+    pub fn synchronize(&mut self) -> Result<(), c_int> {
+        if self.synced || self.queued_copies == 0 {
+            self.synced = true;
+            return Ok(());
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let res = cuda_host_alloc::stream_synchronize(self.device, self.stream);
+            self.synced = true;
+            res
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            self.synced = true;
+            Ok(())
+        }
+    }
+
+    #[inline]
+    pub fn queued_copies(&self) -> u64 {
+        self.queued_copies
+    }
+
+    #[inline]
+    pub fn queued_bytes(&self) -> u64 {
+        self.queued_bytes
+    }
+}
+
+impl Drop for AsyncH2dUploader {
+    fn drop(&mut self) {
+        #[cfg(feature = "cuda")]
+        if self.stream != 0 {
+            if !self.synced && self.queued_copies > 0 {
+                let _ = cuda_host_alloc::stream_synchronize(self.device, self.stream);
+                self.synced = true;
+            }
+            // SAFETY: Stream was synchronized above and is destroyed once here.
+            unsafe {
+                cuda_host_alloc::stream_destroy(self.device, self.stream);
+            }
+            self.stream = 0;
         }
     }
 }
@@ -1912,5 +2424,95 @@ mod tests {
             pinned_22g,
             ple_14g
         ));
+    }
+
+    #[test]
+    fn aligned_host_buf_guarantees_alignment_zero_init_and_fallible_oversize() {
+        // 1. Empty buffer has aligned non-null pointer and zero length.
+        let empty = AlignedHostBuf::try_alloc_zeroed(0).expect("empty aligned buf");
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!((empty.as_ptr() as usize) % ALIGNED_HOST_BUF_ALIGN, 0);
+        assert!(empty.as_slice().is_empty());
+
+        // 2. Small heap-backed buffers (below mmap threshold) are 64-byte aligned and zeroed.
+        let mut small = AlignedHostBuf::try_alloc_zeroed(4).expect("4 B aligned buf");
+        assert_eq!(small.len(), 4);
+        assert_eq!((small.as_ptr() as usize) % ALIGNED_HOST_BUF_ALIGN, 0);
+        assert_eq!(small.as_slice(), &[0, 0, 0, 0]);
+        small.as_mut_slice().copy_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(small.as_slice(), &[1, 2, 3, 4]);
+
+        // 3. Multi-MiB buffer exercises anonymous mmap + THP path on Linux x86_64/aarch64 and
+        //    aligned heap allocation elsewhere; must be zeroed, writable, and 64-byte aligned.
+        let big_len = 4 * 1024 * 1024;
+        let mut big = AlignedHostBuf::try_alloc_zeroed(big_len).expect("4 MiB aligned buf");
+        assert_eq!(big.len(), big_len);
+        assert_eq!((big.as_ptr() as usize) % ALIGNED_HOST_BUF_ALIGN, 0);
+        assert_eq!(big.as_slice()[0], 0);
+        assert_eq!(big.as_slice()[big_len - 1], 0);
+        big.as_mut_slice()[0] = 0xAA;
+        big.as_mut_slice()[big_len - 1] = 0x55;
+        assert_eq!(big.as_slice()[0], 0xAA);
+        assert_eq!(big.as_slice()[big_len - 1], 0x55);
+
+        // 4. `from_slice` preserves exact content with guaranteed alignment.
+        let copied = AlignedHostBuf::from_slice(&[9, 8, 7, 6, 5]).expect("copied buf");
+        assert_eq!((copied.as_ptr() as usize) % ALIGNED_HOST_BUF_ALIGN, 0);
+        assert_eq!(copied.as_slice(), &[9, 8, 7, 6, 5]);
+
+        // 5. Layout overflow (`usize::MAX`) returns `None` cleanly without aborting.
+        assert!(AlignedHostBuf::try_alloc_zeroed(usize::MAX).is_none());
+    }
+
+    #[test]
+    fn borrowed_host_buffer_lease_maintains_arc_lifetime_across_cache_eviction() {
+        let buf = Arc::new(AlignedHostBuf::from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]).unwrap());
+        let expected_ptr = buf.as_ptr();
+        assert_eq!(Arc::strong_count(&buf), 1);
+
+        // Borrow into a simulated `ggml_backend_buffer_t` lease.
+        let raw_lease = BorrowedHostBufferLease::into_raw(Arc::clone(&buf));
+        assert!(!raw_lease.is_null());
+        assert_eq!(Arc::strong_count(&buf), 2);
+
+        // Simulate cache eviction while the borrowed buffer is still live: backing memory stays
+        // alive via the lease's strong `Arc` reference until the C release callback fires.
+        let weak = Arc::downgrade(&buf);
+        drop(buf);
+        let upgraded = weak
+            .upgrade()
+            .expect("backing buffer must remain alive while borrowed lease exists");
+        assert_eq!(upgraded.as_ptr(), expected_ptr);
+        assert_eq!(upgraded.as_slice(), &[0xDE, 0xAD, 0xBE, 0xEF]);
+        drop(upgraded);
+
+        // Releasing the lease drops the final `Arc` and frees the backing allocation.
+        // SAFETY: `raw_lease` was created by `BorrowedHostBufferLease::into_raw` and freed once.
+        unsafe { cozy_release_borrowed_host_buffer(raw_lease) };
+        assert!(
+            weak.upgrade().is_none(),
+            "releasing final borrowed lease must drop backing buffer immediately"
+        );
+
+        // Null pointer release is a safe no-op.
+        // SAFETY: Null pointer is explicitly accepted by `cozy_release_borrowed_host_buffer`.
+        unsafe { cozy_release_borrowed_host_buffer(std::ptr::null_mut()) };
+
+        // Failed buffer creation path reclaims lease cleanly without leaking `Arc`.
+        let buf2 = Arc::new(AlignedHostBuf::try_alloc_zeroed(64).unwrap());
+        let raw_lease2 = BorrowedHostBufferLease::into_raw(Arc::clone(&buf2));
+        assert_eq!(Arc::strong_count(&buf2), 2);
+        // SAFETY: `raw_lease2` was not passed to C release callback; reclaimed once here.
+        unsafe { BorrowedHostBufferLease::reclaim_raw(raw_lease2) };
+        assert_eq!(Arc::strong_count(&buf2), 1);
+    }
+
+    #[test]
+    fn async_h2d_uploader_degrades_gracefully_without_cuda_device() {
+        // Invalid device ordinal (and non-CUDA builds) cleanly return `None` for fallback.
+        assert!(AsyncH2dUploader::try_new(-1).is_none());
+        #[cfg(not(feature = "cuda"))]
+        assert!(AsyncH2dUploader::try_new(0).is_none());
     }
 }

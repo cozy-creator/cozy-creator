@@ -191,7 +191,11 @@ fn compile_llama_shim(llama_src: PathBuf, has_mtmd: bool) {
             .arg("/I")
             .arg(llama_src.join("include"));
 
-        for extra_inc in [llama_src.join("src"), llama_src.join("ggml").join("include")] {
+        for extra_inc in [
+            llama_src.join("src"),
+            llama_src.join("ggml").join("include"),
+            llama_src.join("ggml").join("src"),
+        ] {
             if extra_inc.is_dir() {
                 cmd.arg("/I").arg(extra_inc);
             }
@@ -251,7 +255,11 @@ fn compile_llama_shim(llama_src: PathBuf, has_mtmd: bool) {
             .arg("-I")
             .arg(llama_src.join("include"));
 
-        for extra_inc in [llama_src.join("src"), llama_src.join("ggml").join("include")] {
+        for extra_inc in [
+            llama_src.join("src"),
+            llama_src.join("ggml").join("include"),
+            llama_src.join("ggml").join("src"),
+        ] {
             if extra_inc.is_dir() {
                 cmd.arg("-I").arg(extra_inc);
             }

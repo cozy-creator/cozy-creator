@@ -3515,29 +3515,49 @@ pub mod live {
 
                 let t_model = Instant::now();
                 let gguf = loader::live::build_gguf_context(plan)?;
-                let mut fill_ctx = loader::live::FillContext::new_with_cache_lora_and_pinned(
+                let async_cuda_device =
+                    (attempt_cfg.n_gpu_layers != 0).then_some(attempt_cfg.main_gpu);
+                let fill_ctx = loader::live::FillContext::new_with_cache_lora_pinned_and_device(
                     checkpoint,
                     plan,
                     cache_writer.as_deref_mut(),
                     lora,
                     pinned_builder.as_deref_mut(),
+                    async_cuda_device,
                 );
-                let owned_mparams =
-                    OwnedModelParams::new(&attempt_cfg, budget.place_ple_on_cpu, false, false);
+                let borrowed_cpu_buft = if budget.place_ple_on_cpu {
+                    loader::live::BorrowedCpuBuftGuard::from_fill_context(&fill_ctx)
+                } else {
+                    None
+                };
+                let owned_mparams = OwnedModelParams::new_with_borrowed_cpu_buft(
+                    &attempt_cfg,
+                    budget.place_ple_on_cpu,
+                    false,
+                    false,
+                    borrowed_cpu_buft,
+                );
                 let mparams = owned_mparams.as_raw();
 
                 // SAFETY: `gguf.gguf` is a valid in-memory `gguf_context`, `fill_tensor_data` is an
-                // unwind-safe C-ABI callback, `owned_mparams` keeps `tensor_buft_overrides` alive,
-                // and `fill_ctx` outlives `llama_model_init_from_user`.
+                // unwind-safe C-ABI callback, `owned_mparams` keeps `tensor_buft_overrides` and
+                // any borrowed-CPU placement buffer type alive, and `fill_ctx` (internally
+                // mutex-synchronized) outlives `llama_model_init_from_user`.
                 let model = unsafe {
                     ffi::llama_model_init_from_user(
                         gguf.gguf,
                         Some(loader::live::fill_tensor_data),
-                        (&mut fill_ctx as *mut loader::live::FillContext<'_>).cast::<c_void>(),
+                        (&fill_ctx as *const loader::live::FillContext<'_>)
+                            .cast::<c_void>()
+                            .cast_mut(),
                         mparams,
                     )
                 };
                 drop(owned_mparams);
+
+                // Synchronize any pipelined async H2D transfers unconditionally before inspecting
+                // `model` or releasing `fill_ctx` (sync errors are recorded in `fill_ctx.error()`).
+                let _ = fill_ctx.finish_async_uploads();
 
                 // Release temporary GGUF/ggml descriptor metadata immediately after model load.
                 drop(gguf);
@@ -3708,29 +3728,49 @@ pub mod live {
 
                 let t_model = Instant::now();
                 let gguf = loader::live::build_gguf_context(plan)?;
-                let mut fill_ctx = loader::live::PinnedFillContext::new_with_fallback(
+                let async_cuda_device =
+                    (attempt_cfg.n_gpu_layers != 0).then_some(attempt_cfg.main_gpu);
+                let fill_ctx = loader::live::PinnedFillContext::new_with_fallback_and_device(
                     pinned_weights,
                     fallback_checkpoint,
                     Some(plan),
                     fallback_lora,
+                    async_cuda_device,
                 );
-                let owned_mparams =
-                    OwnedModelParams::new(&attempt_cfg, budget.place_ple_on_cpu, false, true);
+                let borrowed_cpu_buft = if budget.place_ple_on_cpu {
+                    loader::live::BorrowedCpuBuftGuard::from_pinned_weights(pinned_weights)
+                } else {
+                    None
+                };
+                let owned_mparams = OwnedModelParams::new_with_borrowed_cpu_buft(
+                    &attempt_cfg,
+                    budget.place_ple_on_cpu,
+                    false,
+                    true,
+                    borrowed_cpu_buft,
+                );
                 let mparams = owned_mparams.as_raw();
 
                 // SAFETY: `gguf.gguf` is a valid in-memory `gguf_context`,
                 // `fill_tensor_data_pinned` is an unwind-safe C-ABI callback, `owned_mparams`
-                // keeps `tensor_buft_overrides` alive, and `fill_ctx` (borrowing immutable
-                // `pinned_weights`) outlives `llama_model_init_from_user`.
+                // keeps `tensor_buft_overrides` and any borrowed-CPU placement buffer type alive,
+                // and `fill_ctx` (borrowing immutable `pinned_weights`) outlives
+                // `llama_model_init_from_user`.
                 let model = unsafe {
                     ffi::llama_model_init_from_user(
                         gguf.gguf,
                         Some(loader::live::fill_tensor_data_pinned),
-                        (&mut fill_ctx as *mut loader::live::PinnedFillContext<'_>).cast::<c_void>(),
+                        (&fill_ctx as *const loader::live::PinnedFillContext<'_>)
+                            .cast::<c_void>()
+                            .cast_mut(),
                         mparams,
                     )
                 };
                 drop(owned_mparams);
+
+                // Single end-of-load barrier for all pipelined async H2D copies (runs
+                // unconditionally before `model` use or drop; errors surface via `fill_ctx.error()`).
+                let _ = fill_ctx.finish_async_uploads();
 
                 drop(gguf);
                 let model_load_ms = t_model.elapsed().as_secs_f64() * 1000.0;
@@ -3779,15 +3819,28 @@ pub mod live {
                 }
 
                 let filled_bytes = fill_ctx.filled_bytes();
+                let zero_copy_cpu_mib = fill_ctx.zero_copy_cpu_bytes() / (1024 * 1024);
+                let async_h2d_mib = fill_ctx.async_h2d_bytes() / (1024 * 1024);
+                let h2d_ms = fill_ctx.host_to_device_ms();
                 let load_gbps = if model_load_ms > 0.0 {
                     (filled_bytes as f64) / (model_load_ms / 1000.0) / 1e9
                 } else {
                     0.0
                 };
+                tracing::info!(
+                    device = attempt_cfg.main_gpu,
+                    filled_mib = filled_bytes / (1024 * 1024),
+                    async_h2d_mib,
+                    zero_copy_cpu_mib,
+                    h2d_ms,
+                    model_load_ms,
+                    load_gbps,
+                    "completed pinned host-RAM model reload"
+                );
                 let timings = LoadTimings {
                     metadata_plan_ms: 0.0,
                     disk_to_host_ms: Some(0.0),
-                    host_to_device_ms: Some(fill_ctx.host_to_device_ms()),
+                    host_to_device_ms: Some(h2d_ms),
                     model_load_ms,
                     context_init_ms: 0.0,
                     weight_bytes_loaded: filled_bytes,
@@ -5469,19 +5522,39 @@ pub mod live {
     /// NUL-terminated C regex pattern matching [`super::PLE_CPU_OVERRIDE_PATTERN`].
     const PLE_CPU_OVERRIDE_CSTR: &std::ffi::CStr = c"^(per_layer_token_embd|engram_embd)\\.";
 
-    /// Owns `llama_model_params` alongside any `tensor_buft_overrides` array so pointers passed to
+    /// Owns `llama_model_params` alongside any `tensor_buft_overrides` array and optional
+    /// temporary borrowed-CPU placement buffer type so pointers passed to
     /// `llama_model_init_from_user` / `llama_model_load_from_file` stay valid for the entire load.
-    pub(super) struct OwnedModelParams {
+    pub(super) struct OwnedModelParams<'a> {
         params: ffi::LlamaModelParams,
         overrides: Vec<ffi::LlamaModelTensorBuftOverride>,
+        _borrowed_cpu_buft: Option<loader::live::BorrowedCpuBuftGuard<'a>>,
     }
 
-    impl OwnedModelParams {
+    impl OwnedModelParams<'static> {
         pub(super) fn new(
             config: &EngineConfig,
             place_ple_on_cpu: bool,
             is_mmap_file: bool,
             from_pinned_weights: bool,
+        ) -> Self {
+            Self::new_with_borrowed_cpu_buft(
+                config,
+                place_ple_on_cpu,
+                is_mmap_file,
+                from_pinned_weights,
+                None,
+            )
+        }
+    }
+
+    impl<'a> OwnedModelParams<'a> {
+        pub(super) fn new_with_borrowed_cpu_buft(
+            config: &EngineConfig,
+            place_ple_on_cpu: bool,
+            is_mmap_file: bool,
+            from_pinned_weights: bool,
+            borrowed_cpu_buft: Option<loader::live::BorrowedCpuBuftGuard<'a>>,
         ) -> Self {
             // SAFETY: Always initialize from `llama_model_default_params()` to preserve ABI defaults.
             let mut params = unsafe { ffi::llama_model_default_params() };
@@ -5505,8 +5578,11 @@ pub mod live {
                 } else {
                     ffi::LlamaLazyMode::Off.to_raw()
                 };
-                // SAFETY: `ggml_backend_cpu_buffer_type()` returns the global static CPU buffer type.
-                let cpu_buft = unsafe { ffi::ggml_backend_cpu_buffer_type() };
+                let cpu_buft = match &borrowed_cpu_buft {
+                    Some(guard) if !guard.as_buft().is_null() => guard.as_buft(),
+                    // SAFETY: `ggml_backend_cpu_buffer_type()` returns the global static CPU buffer type.
+                    _ => unsafe { ffi::ggml_backend_cpu_buffer_type() },
+                };
                 overrides.push(ffi::LlamaModelTensorBuftOverride {
                     pattern: PLE_CPU_OVERRIDE_CSTR.as_ptr(),
                     buft: cpu_buft,
@@ -5517,7 +5593,11 @@ pub mod live {
                 });
             }
 
-            Self { params, overrides }
+            Self {
+                params,
+                overrides,
+                _borrowed_cpu_buft: borrowed_cpu_buft,
+            }
         }
 
         pub(super) fn as_raw(&self) -> ffi::LlamaModelParams {
