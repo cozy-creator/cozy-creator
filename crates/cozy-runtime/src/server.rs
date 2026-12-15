@@ -284,6 +284,7 @@ struct DitLoadedPlan {
     weights: ResolvedModelWeights,
     default_schedule: BlockStreamSchedule,
     verification: ScheduleVerification,
+    default_activation_bytes: u64,
 }
 
 struct LoadedConstruction {
@@ -607,17 +608,42 @@ impl LoadedConstruction {
         total
     }
 
-    /// Actual verified peak VRAM demand for this construction: starts from `verified_peak_vram()`
-    /// (computed deterministically by `verify_schedule` for this GPU's budget, already covering
-    /// streaming vs full-resident DiT blocks + activations) plus any separate base companion GPU
-    /// checkpoints (e.g. VAE / connectors), excluding out-of-process text encoders and inactive
-    /// optional LoRA / ControlNet / `weights: true` slots, and falling back to deduplicated GPU
-    /// weight bytes for non-DiT models.
+    /// Bundled `"vae"` component weight bytes when `vae_checkpoint` lives inside the same
+    /// checkpoint manifest as `primary_checkpoint` (so `seen.insert(primary_sha)` would otherwise
+    /// skip it even though `DitLoadedPlan` only accounts for `arch.component_name()`).
+    fn bundled_vae_weight_bytes(&self) -> u64 {
+        let Some(vae_ck) = self.vae_checkpoint.as_ref() else {
+            return 0;
+        };
+        if vae_ck.id().sha256 != self.primary_checkpoint.id().sha256 {
+            return 0;
+        }
+        vae_ck
+            .header()
+            .component("vae")
+            .map(|comp| {
+                comp.tensors
+                    .iter()
+                    .map(|t| t.dtype.byte_len(&t.shape).unwrap_or(0))
+                    .sum::<u64>()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Actual verified peak VRAM demand for this construction (optionally adjusted for an incoming
+    /// request's [`DenoiseGeometry`]): starts from `verified_peak_vram()` (computed deterministically
+    /// by `verify_schedule` for this GPU's budget, already covering streaming vs full-resident DiT
+    /// blocks + T2I activations), adds separate base companion GPU checkpoints (excluding
+    /// out-of-process text encoders and inactive optional LoRA / ControlNet / `weights: true`
+    /// slots), adds co-resident non-VMM VAE VRAM (including bundled VAE weights and non-VMM
+    /// `shared_flux2_vae` runtime activations/workspace), and adds request-geometry overhead when
+    /// `geom` carries reference-image tokens (`reference_tokens > 0`) or larger resolution than
+    /// `default_geom`. Falls back to deduplicated GPU weight bytes for non-DiT models.
     #[cfg_attr(
         not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
         allow(dead_code)
     )]
-    fn effective_verified_peak_vram(&self) -> u64 {
+    fn effective_verified_peak_vram_for_geometry(&self, geom: Option<&DenoiseGeometry>) -> u64 {
         let verified = self.verified_peak_vram();
         if verified == 0 {
             return self.estimated_gpu_weight_bytes();
@@ -636,7 +662,32 @@ impl LoadedConstruction {
                 }
             }
         }
-        verified.saturating_add(companion_bytes)
+        let vae_overhead = non_vmm_vae_vram_overhead_bytes(
+            self.family(),
+            self.vae_checkpoint.is_some(),
+            self.bundled_vae_weight_bytes(),
+            geom,
+        );
+        let geom_delta = match (self.dit_plan.as_ref(), geom, self.model.as_dit()) {
+            (Some(plan), Some(req_geom), Some(arch)) => request_geometry_peak_delta_bytes(
+                plan.default_activation_bytes,
+                arch.estimate_activation_bytes(req_geom),
+                req_geom,
+            ),
+            _ => 0,
+        };
+        verified
+            .saturating_add(companion_bytes)
+            .saturating_add(vae_overhead)
+            .saturating_add(geom_delta)
+    }
+
+    #[cfg_attr(
+        not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+        allow(dead_code)
+    )]
+    fn effective_verified_peak_vram(&self) -> u64 {
+        self.effective_verified_peak_vram_for_geometry(None)
     }
 
     fn family(&self) -> ModelFamily {
@@ -2103,9 +2154,21 @@ impl Drop for ExecutorSession {
                             .vram_authority
                             .device(dev)
                             .is_none_or(|ctx| ctx.snapshot().gpu_model_count == 0)
-                        && self.shared_flux2_vae.clear_device(dev) > 0
                     {
+                        let _ = self.shared_flux2_vae.clear_device(dev);
                         reclaim_gpu_idle(dev);
+                        #[cfg(all(
+                            feature = "cuda",
+                            any(target_os = "linux", target_os = "windows")
+                        ))]
+                        {
+                            let dev_llm = self.node_state.llm_client_for_gpu(dev);
+                            let _ = dev_llm.reclaim_idle_if_above(
+                                dev,
+                                SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES,
+                                false,
+                            );
+                        }
                     }
                 }
             }
@@ -3493,6 +3556,7 @@ impl ExecutorSession {
                     weights,
                     default_schedule: schedule,
                     verification,
+                    default_activation_bytes: act_bytes,
                 }),
                 total_bytes,
                 lane,
@@ -4079,7 +4143,11 @@ impl ExecutorSession {
                 frames: 1,
                 batch: 1,
                 text_tokens: 128,
-                reference_tokens: img_req.references.len() as u32,
+                reference_tokens: estimate_reference_tokens(
+                    img_req.width,
+                    img_req.height,
+                    img_req.references.len() as u32,
+                ),
             };
             let timesteps = loaded
                 .model
@@ -4156,7 +4224,11 @@ impl ExecutorSession {
                 frames: 1,
                 batch: 1,
                 text_tokens: 128,
-                reference_tokens: ph3_req.references.len() as u32,
+                reference_tokens: estimate_reference_tokens(
+                    ph3_req.width,
+                    ph3_req.height,
+                    ph3_req.references.len() as u32,
+                ),
             };
             let timesteps = loaded
                 .model
@@ -4879,18 +4951,29 @@ impl ExecutorSession {
                 .map(|tok| tok.encode_with_options(&params.negative_prompt, encode_opts))
         };
 
+        let ref_image_count: u32 = match family {
+            ModelFamily::Flux2 => flux2_extras.references.len() as u32,
+            ModelFamily::Flux3Klein => flux3_klein_extras.references.len() as u32,
+            ModelFamily::Fibo2 => fibo2_extras.images.len() as u32,
+            ModelFamily::Ideogram46 => ideogram46_extras.references.len() as u32,
+            ModelFamily::Krea2 => krea2_extras.reference_images.len() as u32,
+            ModelFamily::MossImage => moss_image_extras.references.len() as u32,
+            ModelFamily::HiDreamO1 => hidream_o1_extras.pictures.len() as u32,
+            ModelFamily::HunyuanImage3 => hunyuan_image_3_extras.pictures.len() as u32,
+            ModelFamily::QwenImage2 => qwen_image_2_extras.reference_images.len() as u32,
+            _ => 0,
+        };
         let geometry = DenoiseGeometry {
             width: params.width,
             height: params.height,
             frames: 1,
             batch: 1,
             text_tokens,
-            reference_tokens: match family {
-                ModelFamily::Flux2 => flux2_extras.references.len() as u32,
-                ModelFamily::Fibo2 => fibo2_extras.images.len() as u32,
-                ModelFamily::Ideogram46 => ideogram46_extras.references.len() as u32,
-                _ => qwen_image_2_extras.reference_images.len() as u32,
-            },
+            reference_tokens: estimate_reference_tokens(
+                params.width,
+                params.height,
+                ref_image_count,
+            ),
         };
         let timesteps = loaded
             .model
@@ -5925,6 +6008,7 @@ impl ExecutorSession {
         &mut self,
         incoming_name: &str,
         devs: &[i32],
+        geom: Option<&DenoiseGeometry>,
     ) -> (u64, u64, Vec<Arc<strassen::engine::Engine>>) {
         let Some(&dev) = devs.first() else {
             return (0, 0, Vec::new());
@@ -5958,7 +6042,7 @@ impl ExecutorSession {
             return (0, total_vram, Vec::new());
         };
         let incoming_family = incoming.family();
-        let verified_peak = incoming.effective_verified_peak_vram();
+        let verified_peak = incoming.effective_verified_peak_vram_for_geometry(geom);
         let weight_bytes = incoming.estimated_gpu_weight_bytes();
         let incoming_already_on_gpu =
             incoming.warm_runner.residency() == Some(WarmResidency::Gpu);
@@ -6019,6 +6103,35 @@ impl ExecutorSession {
         let mut invalidated_incoming = false;
         let mut active_required = initial_required_headroom;
         let mut applied = 0usize;
+
+        // If this fresh `cozy-runtime` session has not yet talked to an already-running shared
+        // `cozy-llama` daemon on disk, probe its socket now (only under VRAM pressure) so
+        // `GpuMemoryAuthority` Tier 2 can reclaim idle shared LLM VRAM BEFORE Tier 3 demotes warm
+        // DiT siblings.
+        {
+            let dev_llm = self.node_state.llm_client_for_gpu(dev);
+            if dev_llm.child_pid.load(Ordering::Acquire) == 0
+                && dev_llm.shared_daemon_target().is_none()
+                && !dev_llm.is_in_flight()
+                && let Some((_, probed_pid)) = dev_llm.probe_shared_daemon_on_disk(dev)
+            {
+                let gpu_ctx = self.vram_authority.get_or_create_device(dev, total_vram);
+                if let Some(snap) = dev_llm.last_memory_snapshot() {
+                    gpu_ctx.update_llm_from_rpc_snapshot(&snap, dev_llm.is_in_flight());
+                } else if let Some(nvml_bytes) = varena::nvml_process_used_bytes(dev, probed_pid)
+                    && nvml_bytes > 0
+                {
+                    gpu_ctx.update_llm_residency(LlmSidecarResidency {
+                        vram_bytes: nvml_bytes,
+                        host_ram_bytes: dev_llm.live_host_ram_bytes(),
+                        active_allocations: 0,
+                        loaded_constructions: 1,
+                        in_flight: false,
+                        source: crate::vram_authority::LlmMemorySource::NvmlFallback,
+                    });
+                }
+            }
+        }
 
         match self.vram_authority.plan_admission_with_observed_free(
             dev,
@@ -6821,7 +6934,10 @@ impl ExecutorSession {
                         pre_llm_cfg.estimated_weight_bytes =
                             loaded.text_encoder_estimated_weight_bytes();
                     }
-                    let dit_required_vram = loaded.effective_verified_peak_vram();
+                    let dit_required_vram = loaded
+                        .effective_verified_peak_vram_for_geometry(
+                            prepared.as_ref().map(|p| &p.geometry),
+                        );
                     let dit_warm_vram =
                         if loaded.warm_runner.residency() == Some(WarmResidency::Gpu) {
                             loaded.estimated_gpu_weight_bytes()
@@ -6896,9 +7012,10 @@ impl ExecutorSession {
         let _te_reclaim_guards: Vec<_> = if !self.config.cpu_smoke_mode && !target_devs.is_empty() {
             let router = self.node_state.te_placement_router();
             let is_gang = target_devs.len() > 1;
+            let invoke_geom = prepared.as_ref().map(|p| &p.geometry);
             let incoming_metrics = self.constructions.get(&invoke.construction).map(|c| {
                 (
-                    c.effective_verified_peak_vram(),
+                    c.effective_verified_peak_vram_for_geometry(invoke_geom),
                     c.estimated_gpu_weight_bytes(),
                     c.warm_runner.residency() == Some(WarmResidency::Gpu),
                 )
@@ -6963,7 +7080,11 @@ impl ExecutorSession {
             let per_gpu_bytes = self
                 .constructions
                 .get(&invoke.construction)
-                .map(|c| c.verified_peak_vram())
+                .map(|c| {
+                    c.effective_verified_peak_vram_for_geometry(
+                        prepared.as_ref().map(|p| &p.geometry),
+                    )
+                })
                 .unwrap_or(0);
             if per_gpu_bytes > 0
                 && target_devs
@@ -7011,8 +7132,13 @@ impl ExecutorSession {
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         let (_post_te_headroom_guard, _active_model_leases) =
             if !self.config.cpu_smoke_mode && !target_devs.is_empty() {
-                let (required_headroom, effective_total_vram, incoming_engines) =
-                    self.relieve_vram_pressure_for_invoke(&invoke.construction, &target_devs);
+                let invoke_geom = prepared.as_ref().map(|p| &p.geometry);
+                let (required_headroom, effective_total_vram, incoming_engines) = self
+                    .relieve_vram_pressure_for_invoke(
+                        &invoke.construction,
+                        &target_devs,
+                        invoke_geom,
+                    );
                 invoke_llm_cache.set_post_te_headroom_context(
                     required_headroom,
                     effective_total_vram,
@@ -8907,6 +9033,88 @@ pub(crate) fn reclaim_gpu_idle(device: i32) {
     #[cfg(not(feature = "cuda"))]
     {
         let _ = device;
+    }
+}
+
+/// Base non-VMM runtime VRAM (allocator pool + 1024×1024 conv2d/GroupNorm feature maps +
+/// cuDNN workspace) held by a co-resident non-VMM `Flux2Vae` engine (`with_vmm_streaming(false)`
+/// in `fibo2_app.rs`, `flux2_app.rs`, `flux3_klein_app.rs`, `ideogram_4_6_app.rs`).
+const NON_VMM_FLUX2_VAE_RUNTIME_BASE_BYTES: u64 = 1536 * 1024 * 1024;
+/// Cap on resolution-scaled non-VMM `Flux2Vae` runtime buffer overhead.
+const NON_VMM_FLUX2_VAE_RUNTIME_MAX_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+/// Additional non-VMM VAE encoder feature-map / cuDNN workspace retained when encoding reference
+/// images on the same non-VMM `Flux2Vae` engine.
+const NON_VMM_FLUX2_VAE_REF_ENCODE_BYTES: u64 = 512 * 1024 * 1024;
+/// Minimum extra VRAM reserved when an invoke carries reference-image tokens
+/// (`reference_tokens > 0`) to account for doubled/multiplied sequence activations, FlashAttention
+/// LSE scratch, persistent `StepGraph` fixed-VA staging / `cuGraph` mempool growth, and reference
+/// latent / CFG working buffers.
+const REF_EDIT_MIN_EXTRA_VRAM_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Estimate DiT reference token count contributed by `ref_image_count` reference images at
+/// `(width, height)` using the standard 16 px latent patch stride (`(width/16)*(height/16)` per
+/// reference image, e.g. 4,096 tokens per 1024×1024 reference image).
+fn estimate_reference_tokens(width: u32, height: u32, ref_image_count: u32) -> u32 {
+    if ref_image_count == 0 {
+        return 0;
+    }
+    let per_ref_tokens = (width / 16).max(1).saturating_mul((height / 16).max(1));
+    ref_image_count.saturating_mul(per_ref_tokens)
+}
+
+fn uses_non_vmm_shared_flux2_vae(family: ModelFamily) -> bool {
+    matches!(
+        family,
+        ModelFamily::Fibo2
+            | ModelFamily::Flux2
+            | ModelFamily::Flux3Klein
+            | ModelFamily::Ideogram46
+    )
+}
+
+/// Co-resident non-VMM VAE VRAM overhead for a construction (bundled `"vae"` weights when inside
+/// the primary checkpoint manifest + non-VMM `shared_flux2_vae` runtime pool/activations/cuDNN
+/// workspace for families whose VAE runs with `with_vmm_streaming(false)`).
+fn non_vmm_vae_vram_overhead_bytes(
+    family: ModelFamily,
+    has_vae: bool,
+    bundled_vae_weight_bytes: u64,
+    geom: Option<&DenoiseGeometry>,
+) -> u64 {
+    if !has_vae {
+        return 0;
+    }
+    let mut extra = bundled_vae_weight_bytes;
+    if uses_non_vmm_shared_flux2_vae(family) {
+        let pixels = geom.map_or(1024u64 * 1024, |g| {
+            u64::from(g.width.max(1)).saturating_mul(u64::from(g.height.max(1)))
+        });
+        let area_scale = pixels.div_ceil(1024 * 1024).clamp(1, 3);
+        let runtime = NON_VMM_FLUX2_VAE_RUNTIME_BASE_BYTES
+            .saturating_mul(area_scale)
+            .min(NON_VMM_FLUX2_VAE_RUNTIME_MAX_BYTES);
+        extra = extra.saturating_add(runtime);
+        if geom.is_some_and(|g| g.reference_tokens > 0) {
+            extra = extra.saturating_add(NON_VMM_FLUX2_VAE_REF_ENCODE_BYTES);
+        }
+    }
+    extra
+}
+
+/// Additional peak VRAM delta above `on_load`'s T2I `default_activation_bytes` when an incoming
+/// invoke carries reference-image tokens (`reference_tokens > 0`) or larger resolution/batch.
+fn request_geometry_peak_delta_bytes(
+    default_act_bytes: u64,
+    request_act_bytes: u64,
+    geom: &DenoiseGeometry,
+) -> u64 {
+    let act_delta = request_act_bytes.saturating_sub(default_act_bytes);
+    if geom.reference_tokens > 0 {
+        act_delta
+            .saturating_mul(6)
+            .max(REF_EDIT_MIN_EXTRA_VRAM_BYTES)
+    } else {
+        act_delta.saturating_mul(2)
     }
 }
 
@@ -22139,5 +22347,122 @@ mod tests {
             .expect("magic_prompt=true must load magic_prompt_lora slot");
         assert_eq!(mp.systems.t2i_brief, "custom brief");
         assert!(magic_fetcher.calls.load(Ordering::SeqCst) > 0);
+    }
+
+    #[test]
+    fn estimate_reference_tokens_uses_16px_latent_stride_per_reference_image() {
+        assert_eq!(estimate_reference_tokens(1024, 1024, 0), 0);
+        assert_eq!(estimate_reference_tokens(1024, 1024, 1), 4096);
+        assert_eq!(estimate_reference_tokens(1024, 1024, 2), 8192);
+        assert_eq!(estimate_reference_tokens(2048, 2048, 1), 16384);
+    }
+
+    #[test]
+    fn fibo2_ref_edit_and_non_vmm_vae_headroom_evict_relayvsr_on_32gb_rtx5090() {
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+        let fibo = fibo_2::Fibo2Model::edit_turbo();
+
+        let t2i_geom = DenoiseGeometry::image_1024();
+        let ref_geom = DenoiseGeometry {
+            reference_tokens: estimate_reference_tokens(1024, 1024, 1),
+            ..DenoiseGeometry::image_1024()
+        };
+        assert_eq!(ref_geom.reference_tokens, 4096);
+
+        let t2i_act = fibo.estimate_activation_bytes(&t2i_geom);
+        let ref_act = fibo.estimate_activation_bytes(&ref_geom);
+        assert!(
+            ref_act > t2i_act,
+            "doubled ref-edit token sequence must increase activation estimate ({ref_act} vs {t2i_act})"
+        );
+
+        // Non-VMM shared Flux2Vae overhead accounts for bundled VAE weights + non-VMM runtime
+        // pool/activations (+ ref-image VAE encode workspace when references are present).
+        let bundled_vae_bytes = 168 * mib;
+        let t2i_vae = non_vmm_vae_vram_overhead_bytes(
+            ModelFamily::Fibo2,
+            true,
+            bundled_vae_bytes,
+            Some(&t2i_geom),
+        );
+        let ref_vae = non_vmm_vae_vram_overhead_bytes(
+            ModelFamily::Fibo2,
+            true,
+            bundled_vae_bytes,
+            Some(&ref_geom),
+        );
+        assert_eq!(t2i_vae, bundled_vae_bytes + 1536 * mib);
+        assert_eq!(ref_vae, bundled_vae_bytes + 2 * gib);
+        assert_eq!(
+            non_vmm_vae_vram_overhead_bytes(ModelFamily::Fibo2, false, bundled_vae_bytes, Some(&ref_geom)),
+            0
+        );
+        // Non-shared-Flux2Vae models (e.g. P-H3-Image) only add bundled VAE weights, preserving
+        // T2I co-residency with Qwen3-VL-4B on 32 GB GPUs.
+        assert_eq!(
+            non_vmm_vae_vram_overhead_bytes(
+                ModelFamily::PH3Image,
+                true,
+                bundled_vae_bytes,
+                Some(&t2i_geom),
+            ),
+            bundled_vae_bytes
+        );
+
+        // Simulate 32 GB RTX 5090 with idle RelayVSR (~6 GiB) leaving ~25.0 GiB live free VRAM:
+        // Fibo-2 BF16 transformer (~15.4 GiB weights, ~15.9 GiB T2I verified_peak).
+        let rtx5090_total = 32 * gib;
+        let fibo_weight_bytes = 15 * gib + 410 * mib;
+        let fibo_t2i_verified = 15 * gib + 920 * mib;
+        let live_free_with_relayvsr = 25 * gib;
+
+        let t2i_delta = request_geometry_peak_delta_bytes(t2i_act, t2i_act, &t2i_geom);
+        let ref_delta = request_geometry_peak_delta_bytes(t2i_act, ref_act, &ref_geom);
+        assert_eq!(t2i_delta, 0);
+        assert!(ref_delta >= REF_EDIT_MIN_EXTRA_VRAM_BYTES);
+
+        let t2i_effective_peak = fibo_t2i_verified + t2i_vae + t2i_delta;
+        let ref_effective_peak = fibo_t2i_verified + ref_vae + ref_delta;
+
+        let t2i_required =
+            required_vram_headroom_bytes(t2i_effective_peak, fibo_weight_bytes, false, rtx5090_total);
+        let ref_required =
+            required_vram_headroom_bytes(ref_effective_peak, fibo_weight_bytes, false, rtx5090_total);
+        assert!(
+            ref_required > live_free_with_relayvsr,
+            "Fibo-2 Ref Edit cold headroom ({ref_required}) must exceed live free VRAM with idle RelayVSR ({live_free_with_relayvsr}) so RelayVSR is evicted before step 1"
+        );
+        assert!(
+            t2i_required < ref_required,
+            "T2I headroom ({t2i_required}) should stay leaner than Ref Edit ({ref_required})"
+        );
+
+        // Even when Fibo-2 was already warm on GPU alongside idle RelayVSR (~9.5 GiB free),
+        // switching to Ref Edit must demand > 9.5 GiB headroom so RelayVSR is evicted before denoise.
+        let ref_warm_required =
+            required_vram_headroom_bytes(ref_effective_peak, fibo_weight_bytes, true, rtx5090_total);
+        let live_free_warm_fibo_plus_relayvsr = 9 * gib + 512 * mib;
+        assert!(
+            ref_warm_required > live_free_warm_fibo_plus_relayvsr,
+            "warm Fibo-2 Ref Edit headroom ({ref_warm_required}) must exceed free VRAM alongside RelayVSR ({live_free_warm_fibo_plus_relayvsr})"
+        );
+
+        // High-res T2I (2048x2048) also scales activation + non-VMM VAE headroom above 1024x1024.
+        let hires_geom = DenoiseGeometry {
+            width: 2048,
+            height: 2048,
+            ..DenoiseGeometry::image_1024()
+        };
+        let hires_act = fibo.estimate_activation_bytes(&hires_geom);
+        let hires_delta = request_geometry_peak_delta_bytes(t2i_act, hires_act, &hires_geom);
+        let hires_vae = non_vmm_vae_vram_overhead_bytes(
+            ModelFamily::Fibo2,
+            true,
+            bundled_vae_bytes,
+            Some(&hires_geom),
+        );
+        assert!(hires_delta > 0);
+        assert!(hires_vae > t2i_vae);
     }
 }

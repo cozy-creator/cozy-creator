@@ -2448,6 +2448,41 @@ impl CozyLlamaClient<LocalStream> {
         Ok(())
     }
 
+    /// Non-spawning probe for an already-running shared `cozy-llama` daemon listening at
+    /// `endpoint`: dials the local socket and performs only a zero-side-effect `Command::Hello`
+    /// round-trip (never spawns, never sends `Start` or `Load`), returning `(daemon_pid, snapshot)`
+    /// when a live daemon responds with a non-zero PID.
+    ///
+    /// Applies a bounded socket read/write timeout (`SHARED_DAEMON_PROBE_TIMEOUT`) so a busy or
+    /// wedged shared daemon holding its lock during a load/invoke can never stall VRAM relief.
+    #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+    pub(crate) fn probe_shared_daemon_endpoint(
+        endpoint: &Path,
+    ) -> Option<(u32, Option<LlmMemorySnapshot>)> {
+        const SHARED_DAEMON_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+        #[cfg(unix)]
+        if !endpoint.exists() {
+            return None;
+        }
+        let stream = connect_local_stream(endpoint).ok()?;
+        let _ = stream.set_read_timeout(Some(SHARED_DAEMON_PROBE_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(SHARED_DAEMON_PROBE_TIMEOUT));
+        let mut client = Self::from_stream_with_devices(
+            stream,
+            String::new(),
+            String::new(),
+            DEFAULT_LLM_MAX_OUTPUT_BYTES,
+            None,
+        );
+        client.endpoint_path = Some(endpoint.to_path_buf());
+        let reply = client.send_and_recv(&Command::Hello).ok()?;
+        if !reply.ok || reply.hello.pid == 0 {
+            return None;
+        }
+        let snap = client.last_memory_snapshot().cloned();
+        Some((reply.hello.pid, snap))
+    }
+
     /// Execute one hidden-state query reusing an existing persistent `CozyLlamaClient` connection
     /// in `cache` (avoiding closing the socket after every request, and cleanly releasing the
     /// previous construction before loading a replacement whenever the checkpoint/component/lane
@@ -3608,6 +3643,49 @@ impl SharedLlmClientCache {
         self.live_host_ram_bytes.load(Ordering::Acquire)
     }
 
+    /// Non-spawning probe for an already-running shared `cozy-llama` daemon listening at
+    /// `endpoint`. When found, arms [`Self::shared_daemon`] and records any authoritative
+    /// [`LlmMemorySnapshot`] piggybacked on `Hello` so a fresh `cozy-runtime` session can
+    /// immediately reclaim idle shared daemon VRAM.
+    #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+    pub(crate) fn probe_shared_daemon_at_endpoint(
+        &self,
+        endpoint: &Path,
+    ) -> Option<(PathBuf, u32)> {
+        if self.in_flight.load(Ordering::Acquire) > 0 {
+            return None;
+        }
+        let (pid, snap) = CozyLlamaClient::probe_shared_daemon_endpoint(endpoint)?;
+        if self.in_flight.load(Ordering::Acquire) > 0 {
+            return None;
+        }
+        let target = {
+            let mut guard = self
+                .shared_daemon
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.as_ref() {
+                existing.clone()
+            } else {
+                let discovered = (endpoint.to_path_buf(), pid);
+                *guard = Some(discovered.clone());
+                discovered
+            }
+        };
+        if snap.is_some() {
+            self.record_memory_snapshot(snap);
+        }
+        Some(target)
+    }
+
+    /// Probe the deterministic on-disk shared `cozy-llama` daemon socket for `device` without
+    /// spawning a new process.
+    #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+    pub(crate) fn probe_shared_daemon_on_disk(&self, device: i32) -> Option<(PathBuf, u32)> {
+        let endpoint = shared_daemon_probe_endpoint_for_device(device)?;
+        self.probe_shared_daemon_at_endpoint(&endpoint)
+    }
+
     /// Unload (and if `ggml-cuda`/`varena` still holds `> 1.5 GiB`, terminate) any idle
     /// `cozy-llama` daemon on `device` if `force` is true or its authoritative VRAM exceeds
     /// `threshold_bytes`.
@@ -3617,11 +3695,14 @@ impl SharedLlmClientCache {
             return 0;
         }
         let active_pid = self.child_pid.load(Ordering::Acquire);
-        let shared_target = self
+        let mut shared_target = self
             .shared_daemon
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        if active_pid == 0 && shared_target.is_none() {
+            shared_target = self.probe_shared_daemon_on_disk(device);
+        }
         let pid = if active_pid != 0 {
             active_pid
         } else {
@@ -7766,6 +7847,24 @@ pub(crate) fn shared_daemon_device_tag(
     logical_ord
         .map(|ord| format!("gpu{ord}"))
         .unwrap_or_else(|| "cpu".to_owned())
+}
+
+/// Resolve the deterministic on-disk shared `cozy-llama` IPC endpoint for `device` (honoring
+/// `COZY_LLAMA_SOCKET` / `COZY_LLM_SOCKET`, `COZY_LLAMA_SHARED`, and `COZY_LLAMA_SHARED_DIR`).
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+pub(crate) fn shared_daemon_probe_endpoint_for_device(device: i32) -> Option<PathBuf> {
+    if device < 0 {
+        return None;
+    }
+    let mut env_cfg = LlmClientConfig::from_env();
+    if let Some(ep) = env_cfg.endpoint {
+        return Some(ep);
+    }
+    if !env_cfg.shared_daemon {
+        return None;
+    }
+    env_cfg.devices = format!("cuda:{device}");
+    Some(shared_daemon_socket_path(&env_cfg))
 }
 
 /// Compute the deterministic per-GPU shared `cozy-llama` IPC socket path for `config`.
@@ -12520,5 +12619,157 @@ pub(crate) mod tests {
             assert_eq!(connects.load(Ordering::Acquire), 1, "must NOT retry/reconnect on Load cancel");
             assert!(cache.is_none(), "aborted Load client must not remain cached");
         }
+    }
+
+    #[test]
+    fn probe_shared_daemon_discovers_existing_socket_and_enables_detached_reclaim() {
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Missing socket returns `None` cleanly without spawning or mutating cache.
+        let missing = dir.path().join("no-such-cozy-llama.ipc");
+        let fresh = SharedLlmClientCache::new();
+        assert_eq!(fresh.child_pid.load(Ordering::Acquire), 0);
+        assert!(fresh.shared_daemon_target().is_none());
+        assert!(fresh.probe_shared_daemon_at_endpoint(&missing).is_none());
+        assert!(fresh.shared_daemon_target().is_none());
+        assert!(shared_daemon_probe_endpoint_for_device(-1).is_none());
+
+        // 2. Live shared `cozy-llama` daemon listening on disk: fresh cache discovers PID + live
+        //    16 GiB RPC snapshot via `Hello` probe, then detached `Map(Level::Ram)` unloads to 0 B.
+        let socket_path = dir.path().join("cozy-llama-gpu0.ipc");
+        let listener = platform::ipc::LocalListener::bind(&socket_path).unwrap();
+        let live_vram = Arc::new(AtomicU64::new(16 * gib));
+        let loaded_count = Arc::new(AtomicU64::new(1));
+        let srv_vram = Arc::clone(&live_vram);
+        let srv_loaded = Arc::clone(&loaded_count);
+        let srv = std::thread::spawn(move || {
+            // Handle 2 sequential connections: (1) Hello probe, (2) Hello -> Start -> Map(Ram).
+            for _ in 0..2 {
+                let Ok(mut stream) = listener.accept() else {
+                    break;
+                };
+                while let Ok(Some(raw)) = read_frame(&mut stream) {
+                    let cmd = Command::decode(&raw).unwrap();
+                    let mem = || {
+                        let v = srv_vram.load(Ordering::Acquire);
+                        let l = srv_loaded.load(Ordering::Acquire);
+                        json!({
+                            "allocator": {
+                                "budget_bytes": 80 * gib,
+                                "live_bytes": v,
+                                "peak_bytes": 16 * gib,
+                                "active_allocations": if v > 0 { 24 } else { 0 },
+                            },
+                            "vram_live_bytes": v,
+                            "resident_weight_bytes": v,
+                            "loaded_constructions": l,
+                            "host_rss_bytes": 512 * mib,
+                            "device": 0,
+                        })
+                    };
+                    match cmd {
+                        Command::Hello => {
+                            let _ = write_frame(
+                                &mut stream,
+                                &json!({
+                                    "reply": "hello",
+                                    "ok": true,
+                                    "pid": 424_242,
+                                    "memory": mem(),
+                                }),
+                            );
+                        }
+                        Command::Start(_) => {
+                            let _ = write_frame(
+                                &mut stream,
+                                &json!({
+                                    "reply": "start",
+                                    "ok": true,
+                                    "memory": mem(),
+                                }),
+                            );
+                        }
+                        Command::Map(map) if map.level == Level::Ram => {
+                            srv_vram.store(0, Ordering::Release);
+                            srv_loaded.store(0, Ordering::Release);
+                            let _ = write_frame(
+                                &mut stream,
+                                &json!({
+                                    "reply": "map",
+                                    "ok": true,
+                                    "unloaded": 1,
+                                    "memory": mem(),
+                                }),
+                            );
+                        }
+                        other => panic!("unexpected command during probe/reclaim: {other:?}"),
+                    }
+                }
+            }
+        });
+
+        // In-flight guard: never probe while a checkout is active.
+        fresh.in_flight.store(1, Ordering::Release);
+        assert!(fresh.probe_shared_daemon_at_endpoint(&socket_path).is_none());
+        fresh.in_flight.store(0, Ordering::Release);
+
+        // Fresh session discovers `(socket_path, 424_242)` and populates authoritative VRAM.
+        let discovered = fresh
+            .probe_shared_daemon_at_endpoint(&socket_path)
+            .expect("fresh cache must discover warm on-disk shared cozy-llama daemon");
+        assert_eq!(discovered, (socket_path.clone(), 424_242));
+        assert_eq!(fresh.shared_daemon_target(), Some((socket_path.clone(), 424_242)));
+        assert_eq!(fresh.live_vram_bytes(), 16 * gib);
+        assert_eq!(
+            fresh
+                .last_memory_snapshot()
+                .and_then(|s| s.authoritative_vram_bytes()),
+            Some(16 * gib)
+        );
+
+        // Detached reclaim now succeeds against the discovered socket and unloads to 0 B.
+        let (soft_ok, after_snap) = SharedLlmClientCache::unload_detached_shared_daemon_with_snapshot(
+            &fresh.shared_daemon,
+            "cuda:0",
+        );
+        assert!(soft_ok, "detached Map(Level::Ram) must succeed on probed shared daemon");
+        assert_eq!(
+            after_snap
+                .as_ref()
+                .and_then(LlmMemorySnapshot::authoritative_vram_bytes),
+            Some(0)
+        );
+        assert_eq!(live_vram.load(Ordering::Acquire), 0);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn probe_shared_daemon_endpoint_times_out_promptly_on_unresponsive_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("cozy-llama-wedged.ipc");
+        let listener = platform::ipc::LocalListener::bind(&socket_path).unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let _accepted = listener.accept().ok();
+            // Hold the accepted stream open without replying until the probe returns.
+            let _ = release_rx.recv();
+        });
+
+        let t0 = Instant::now();
+        let probed = CozyLlamaClient::probe_shared_daemon_endpoint(&socket_path);
+        let elapsed = t0.elapsed();
+        let _ = release_tx.send(());
+        srv.join().unwrap();
+
+        assert!(
+            probed.is_none(),
+            "unresponsive listener must fail closed with None"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "probe must time out promptly via SHARED_DAEMON_PROBE_TIMEOUT, took {elapsed:?}"
+        );
     }
 }
