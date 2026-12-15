@@ -654,6 +654,35 @@ pub(crate) struct CpuEngineInner {
     vmm_test: Option<Box<CpuVmmTestState>>,
 }
 
+impl CpuEngineInner {
+    pub(crate) fn validate_scratch_span(
+        &self,
+        arena_id: u64,
+        start: usize,
+        span_bytes: usize,
+    ) -> Result<()> {
+        let slabs = self
+            .scratch_slabs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let slab = slabs.get(&arena_id).ok_or_else(|| {
+            Error::Schedule(format!(
+                "scratch arena {arena_id} does not belong to this Engine"
+            ))
+        })?;
+        let end = start
+            .checked_add(span_bytes)
+            .ok_or_else(|| Error::Schedule("scratch byte span overflow".into()))?;
+        if end > slab.len() {
+            return Err(Error::Schedule(format!(
+                "scratch tensor span [{start}..{end}) exceeds slab capacity {} B",
+                slab.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(feature = "cuda")]
 type LoraBufCache = HashMap<String, (Arc<DeviceBuf>, Arc<DeviceBuf>)>;
 
@@ -1198,6 +1227,15 @@ impl Engine {
         {
             false
         }
+    }
+
+    /// Load a validated data-only custom GPU kernel module (`.fatbin`, `.cubin`, `.ptx`, or
+    /// `.metallib`) onto this `Engine`'s active GPU context (`#4591`).
+    pub fn load_custom_kernel_module(
+        self: &Arc<Self>,
+        bytes: &[u8],
+    ) -> Result<crate::v1::custom_kernel::CustomKernelModule> {
+        crate::v1::custom_kernel::CustomKernelModule::load(Arc::clone(self), bytes)
     }
 
     #[inline]
@@ -2864,6 +2902,11 @@ impl MetalEngineInner {
     }
 
     #[inline]
+    pub(crate) fn ctx_arc(&self) -> Arc<MetalContext> {
+        Arc::clone(&self.ctx)
+    }
+
+    #[inline]
     pub(crate) fn pool(&self) -> &MetalBufferPool {
         self.ctx.pool()
     }
@@ -2970,6 +3013,16 @@ impl CudaEngineInner {
     #[inline]
     pub(crate) fn device(&self) -> CuDevice {
         self.device
+    }
+
+    #[inline]
+    pub(crate) fn driver_arc(&self) -> Arc<CudaDriver> {
+        Arc::clone(&self.driver)
+    }
+
+    #[inline]
+    pub(crate) fn context_handle(&self) -> ContextHandle {
+        self.context
     }
 
     #[inline]

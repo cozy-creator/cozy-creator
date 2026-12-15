@@ -80,6 +80,28 @@ impl Card {
         self.wasm_artifact().is_some()
     }
 
+    /// Whether this release declares custom GPU kernels requiring an isolated child OS worker
+    /// (`cozy __cozy_wasm_gpu_worker`, `#4591`).
+    pub fn uses_custom_gpu_kernels(&self) -> bool {
+        let artifact_flag = self.wasm_artifact().is_some_and(|wasm| {
+            wasm.get("uses_custom_gpu_kernels").and_then(Value::as_bool) == Some(true)
+                || wasm
+                    .get("custom_kernel_bundles")
+                    .and_then(Value::as_array)
+                    .is_some_and(|bundles| !bundles.is_empty())
+        });
+        artifact_flag || self.interface.uses_custom_gpu_kernels
+    }
+
+    /// Execution trust tier for this release card.
+    pub fn trust_tier(&self) -> crate::custom_kernels::WasmTrustTier {
+        if self.uses_custom_gpu_kernels() {
+            crate::custom_kernels::WasmTrustTier::IsolatedCustomGpuKernel
+        } else {
+            crate::custom_kernels::WasmTrustTier::PureStrassen
+        }
+    }
+
     /// Construct a synthetic release card for a locally installed or direct-file `.wasm` package.
     pub fn from_wasm(
         release: String,

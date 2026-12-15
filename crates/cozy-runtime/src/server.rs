@@ -181,6 +181,10 @@ pub struct ServerConfig {
     /// When `true`, disables advertising `Hello::multi_lane` and refuses `Command::OpenLane`
     /// (used for backward-compatibility / legacy single-lane testing).
     pub disable_multi_lane: bool,
+    /// When `true`, this process is an isolated custom-GPU-kernel `.wasm` child worker
+    /// (`cozy __cozy_wasm_gpu_worker`, `#4591`) with its own dedicated CUDA/Metal context,
+    /// zero multi-lane sharing, and fail-closed `wasm_module` requirement.
+    pub isolated_custom_gpu_kernel_worker: bool,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -197,6 +201,10 @@ impl std::fmt::Debug for ServerConfig {
             .field("wasm_sha256", &self.wasm_sha256)
             .field("wasm_sandbox", &self.wasm_sandbox)
             .field("has_builtin_handler", &self.builtin_handler.is_some())
+            .field(
+                "isolated_custom_gpu_kernel_worker",
+                &self.isolated_custom_gpu_kernel_worker,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -223,6 +231,7 @@ impl Default for ServerConfig {
             wasm_sandbox: WasmSandboxConfig::default(),
             builtin_handler: None,
             disable_multi_lane: false,
+            isolated_custom_gpu_kernel_worker: false,
         }
     }
 }
@@ -2858,6 +2867,7 @@ impl ExecutorSession {
             return frame;
         }
         if self.config.disable_multi_lane
+            || self.config.isolated_custom_gpu_kernel_worker
             || self.wasm_plugin.is_some()
             || self.config.wasm_module.is_some()
         {
@@ -2947,9 +2957,15 @@ impl ExecutorSession {
             .collect();
         let multi_lane = u32::from(
             !self.config.disable_multi_lane
+                && !self.config.isolated_custom_gpu_kernel_worker
                 && self.wasm_plugin.is_none()
                 && self.config.wasm_module.is_none(),
         );
+        let runtime_version = if self.config.isolated_custom_gpu_kernel_worker {
+            format!("cozy-wasm-gpu-worker/{}", env!("CARGO_PKG_VERSION"))
+        } else {
+            format!("cozy-runtime/{}", env!("CARGO_PKG_VERSION"))
+        };
         Frame {
             reply: "hello".into(),
             ok: true,
@@ -2958,7 +2974,7 @@ impl ExecutorSession {
                 pid,
                 ppid,
                 pgid: pid,
-                runtime_version: format!("cozy-runtime/{}", env!("CARGO_PKG_VERSION")),
+                runtime_version,
                 tensorfs_version: tensorfs::VERSION.to_owned(),
                 sealed,
                 previews: 1,
@@ -3002,6 +3018,14 @@ impl ExecutorSession {
         self.wasm_plugin = None;
         self.wasm_constructions.clear();
         self.wasm_prepared.clear();
+        if self.config.isolated_custom_gpu_kernel_worker && wasm_path.is_none() {
+            self.started = false;
+            return refusal(
+                "start",
+                "wasm_module_required",
+                "cozy __cozy_wasm_gpu_worker requires a .wasm module path in Start.wasm_module",
+            );
+        }
         if let Some(wasm_path) = wasm_path {
             match CompiledWasmPlugin::from_file(
                 &wasm_path,
@@ -3023,6 +3047,20 @@ impl ExecutorSession {
                 }
             }
         }
+        if !self.config.isolated_custom_gpu_kernel_worker
+            && self
+                .package_interface
+                .as_ref()
+                .is_some_and(api::interface::uses_custom_gpu_kernels)
+        {
+            self.wasm_plugin = None;
+            self.started = false;
+            return refusal(
+                "start",
+                "custom_gpu_kernel_isolation_required",
+                "package declares uses_custom_gpu_kernels=true and must execute inside an isolated cozy __cozy_wasm_gpu_worker child process",
+            );
+        }
         self.start_gpu_memory_limit = start.gpu_memory_limit.filter(|&n| n > 0);
         self.start_display_limit = start.display_limit;
         self.shared_gpu = start.shared;
@@ -3042,7 +3080,9 @@ impl ExecutorSession {
         let reg = KernelRegistry::native_inventory();
         let stages = serde_json::to_value([("init_registry", 0.1_f64)]).unwrap_or(Value::Null);
         let fields = serde_json::to_value(StartFields {
-            executor: if self.wasm_plugin.is_some() {
+            executor: if self.config.isolated_custom_gpu_kernel_worker {
+                "cozy-wasm-gpu-worker"
+            } else if self.wasm_plugin.is_some() {
                 "cozy-runtime-wasm"
             } else {
                 "cozy-runtime"
@@ -22589,5 +22629,70 @@ mod tests {
         );
         assert!(hires_delta > 0);
         assert!(hires_vae > t2i_vae);
+    }
+
+    #[test]
+    fn isolated_wasm_gpu_worker_hello_and_fail_closed_custom_kernel_guards() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let custom_iface = dir.path().join("custom-interface.json");
+        fs::write(
+            &custom_iface,
+            serde_json::to_vec(&serde_json::json!({
+                "format": "cozy.package.interface/1",
+                "application": "acme:custom_kernel_pkg",
+                "uses_custom_gpu_kernels": true,
+                "entrypoints": [],
+            }))
+            .expect("serialize interface"),
+        )
+        .expect("write interface");
+
+        // 1. Isolated worker advertises `cozy-wasm-gpu-worker/...`, `multi_lane == 0`, refuses
+        //    `OpenLane`, and requires `wasm_module` in `Start`.
+        let mut isolated = ExecutorSession::new(ServerConfig {
+            isolated_custom_gpu_kernel_worker: true,
+            disable_multi_lane: true,
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        });
+        let hello = isolated.on_hello();
+        assert!(hello.ok);
+        assert_eq!(hello.hello.multi_lane, 0);
+        assert!(
+            hello
+                .hello
+                .runtime_version
+                .starts_with("cozy-wasm-gpu-worker/")
+        );
+        let open_lane = isolated.on_open_lane(executor_api::OpenLane {
+            socket: dir.path().join("lane.sock"),
+            lane_id: "lane-0".into(),
+            devices: "cuda:0".into(),
+        });
+        assert!(!open_lane.ok);
+        assert_eq!(open_lane.code, "unsupported");
+        let start_no_wasm = isolated.on_start(executor_api::Start {
+            devices: "cuda:0".into(),
+            application: "acme:custom_kernel_pkg".into(),
+            package_interface: custom_iface.clone(),
+            ..executor_api::Start::default()
+        });
+        assert!(!start_no_wasm.ok);
+        assert_eq!(start_no_wasm.code, "wasm_module_required");
+
+        // 2. Shared non-isolated `cozy-runtime` refuses packages declaring
+        //    `uses_custom_gpu_kernels: true` fail-closed.
+        let mut shared = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        });
+        let refused = shared.on_start(executor_api::Start {
+            devices: "cuda:0".into(),
+            application: "acme:custom_kernel_pkg".into(),
+            package_interface: custom_iface,
+            ..executor_api::Start::default()
+        });
+        assert!(!refused.ok);
+        assert_eq!(refused.code, "custom_gpu_kernel_isolation_required");
     }
 }

@@ -551,6 +551,29 @@ pub struct WasmArtifact {
     /// Optional publisher signature JSON document.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature: Option<Value>,
+    /// Whether this `.wasm` package bundles custom `.fatbin` / `.ptx` / `.metallib` GPU kernels
+    /// requiring process-isolated execution (`cozy __cozy_wasm_gpu_worker`, `#4591`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uses_custom_gpu_kernels: bool,
+    /// Declared custom GPU kernel bundles shipped with this `.wasm` package.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_kernel_bundles: Vec<crate::custom_kernels::CustomKernelBundle>,
+}
+
+impl WasmArtifact {
+    /// Fail-safe routing check: true whenever `uses_custom_gpu_kernels` is set OR any custom
+    /// kernel bundle is declared.
+    pub fn requires_isolated_gpu_worker(&self) -> bool {
+        self.uses_custom_gpu_kernels || !self.custom_kernel_bundles.is_empty()
+    }
+
+    /// Validate custom GPU kernel manifest declarations and return the package's [`crate::custom_kernels::WasmTrustTier`].
+    pub fn trust_tier(&self) -> Result<crate::custom_kernels::WasmTrustTier, String> {
+        crate::custom_kernels::validate_custom_kernel_declaration(
+            self.uses_custom_gpu_kernels,
+            &self.custom_kernel_bundles,
+        )
+    }
 }
 
 /// The exact files of one release: its interface, pyproject and lock as bytes, and its downloads.

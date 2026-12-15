@@ -25,9 +25,12 @@
 mod v1;
 
 pub mod scheduler;
-pub use v1::{adapter, ctx, engine, graph, model, nn, tensor, weights};
+pub use v1::{adapter, ctx, custom_kernel, engine, graph, model, nn, tensor, weights};
 
 pub use crate::ctx::StepCtx;
+pub use crate::custom_kernel::{
+    CustomKernelFormat, CustomKernelModule, KernelArg, LaunchConfig,
+};
 pub use crate::engine::{Engine, EngineConfig};
 pub use crate::graph::StepGraph;
 pub use crate::internal::kernels::{QuantLane, SmArch};
@@ -39,6 +42,9 @@ pub use crate::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManif
 pub mod prelude {
     pub use crate::adapter::{AttentionPolicy, InferenceProfile, LoraSet, QuantPolicy};
     pub use crate::ctx::{Scope, StepCtx};
+    pub use crate::custom_kernel::{
+        CustomKernelFormat, CustomKernelModule, KernelArg, LaunchConfig,
+    };
     pub use crate::engine::{Engine, EngineConfig};
     pub use crate::graph::StepGraph;
     pub use crate::internal::kernels::{QuantLane, SmArch};

@@ -1202,6 +1202,7 @@ mod wasm_invocable_tests {
                 multi_call: false,
                 wasm_module: PathBuf::from("/tmp/module.wasm"),
                 wasm_sha256: "a".repeat(64),
+                uses_custom_gpu_kernels: false,
             }),
             dependencies: vec![],
             interface: own_iface.clone(),

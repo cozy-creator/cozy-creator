@@ -213,6 +213,13 @@ type FnCuMemcpy2DAsync = unsafe extern "system" fn(*const CudaMemcpy2d, CuStream
 type FnCuMemsetD8Async = unsafe extern "system" fn(CuDevicePtr, u8, usize, CuStream) -> CuResult;
 type FnCuModuleLoad = unsafe extern "system" fn(*mut CuModule, *const c_char) -> CuResult;
 type FnCuModuleLoadData = unsafe extern "system" fn(*mut CuModule, *const c_void) -> CuResult;
+type FnCuModuleLoadDataEx = unsafe extern "system" fn(
+    *mut CuModule,
+    *const c_void,
+    c_uint,
+    *mut c_uint,
+    *mut *mut c_void,
+) -> CuResult;
 type FnCuModuleUnload = unsafe extern "system" fn(CuModule) -> CuResult;
 type FnCuModuleGetFunction =
     unsafe extern "system" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult;
@@ -314,6 +321,7 @@ pub struct CudaDriver {
     cu_memset_d8_async: FnCuMemsetD8Async,
     cu_module_load: FnCuModuleLoad,
     cu_module_load_data: FnCuModuleLoadData,
+    cu_module_load_data_ex: Option<FnCuModuleLoadDataEx>,
     cu_module_unload: FnCuModuleUnload,
     cu_module_get_function: FnCuModuleGetFunction,
     cu_launch_kernel: FnCuLaunchKernel,
@@ -465,6 +473,7 @@ impl CudaDriver {
             cu_memset_d8_async: sym!(b"cuMemsetD8Async\0", FnCuMemsetD8Async),
             cu_module_load: sym!(b"cuModuleLoad\0", FnCuModuleLoad),
             cu_module_load_data: sym!(b"cuModuleLoadData\0", FnCuModuleLoadData),
+            cu_module_load_data_ex: opt_sym!(b"cuModuleLoadDataEx\0", FnCuModuleLoadDataEx),
             cu_module_unload: sym!(b"cuModuleUnload\0", FnCuModuleUnload),
             cu_module_get_function: sym!(b"cuModuleGetFunction\0", FnCuModuleGetFunction),
             cu_launch_kernel: sym!(b"cuLaunchKernel\0", FnCuLaunchKernel),
@@ -1132,6 +1141,54 @@ impl CudaDriver {
         check_cu("cuModuleLoad", unsafe {
             (self.cu_module_load)(&mut module, c_path.as_ptr())
         })?;
+        Ok(module)
+    }
+
+    /// Load a precompiled `.fatbin`, `.cubin`, or NUL-terminated PTX buffer into the current CUDA
+    /// context via `cuModuleLoadDataEx` (capturing any driver JIT error log), falling back to
+    /// `cuModuleLoadData` if the extended symbol is absent.
+    ///
+    /// # Safety
+    /// A valid CUDA context must be current on the calling thread, and `image` must be a valid
+    /// CUDA `.fatbin`, `.cubin`, or NUL-terminated PTX buffer.
+    pub unsafe fn module_load_data_ex(&self, image: &[u8]) -> Result<CuModule> {
+        const CU_JIT_ERROR_LOG_BUFFER: c_uint = 5;
+        const CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES: c_uint = 6;
+        let Some(load_ex) = self.cu_module_load_data_ex else {
+            // SAFETY: Caller satisfies `module_load_data` preconditions.
+            return unsafe { self.module_load_data(image) };
+        };
+        let mut module = std::ptr::null_mut();
+        let mut error_log = vec![0u8; 4096];
+        let mut options: [c_uint; 2] = [CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES];
+        let mut option_values: [*mut c_void; 2] = [
+            error_log.as_mut_ptr().cast::<c_void>(),
+            std::ptr::without_provenance_mut(error_log.len()),
+        ];
+        // SAFETY: `options` and `option_values` have identical length (2), `error_log` lives for
+        // the entire call, and caller guarantees an active CUDA context and valid module image.
+        let rc = unsafe {
+            load_ex(
+                &mut module,
+                image.as_ptr().cast(),
+                options.len() as c_uint,
+                options.as_mut_ptr(),
+                option_values.as_mut_ptr(),
+            )
+        };
+        if let Err(err) = check_cu("cuModuleLoadDataEx", rc) {
+            let log_len = error_log
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(error_log.len());
+            let jit_log = String::from_utf8_lossy(&error_log[..log_len])
+                .trim()
+                .to_owned();
+            if !jit_log.is_empty() {
+                return Err(Error::Kernel(format!("{err} (JIT log: {jit_log})")));
+            }
+            return Err(err);
+        }
         Ok(module)
     }
 
@@ -9523,6 +9580,153 @@ impl Drop for PtxModule {
     fn drop(&mut self) {
         if !self.module.is_null() {
             // SAFETY: `self.module` was loaded by `cuModuleLoadData` and is owned exclusively by `self`.
+            let _ = unsafe { self.driver.module_unload(self.module) };
+            self.module = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Validated kernel parameter value passed to [`CudaCustomModule::launch`].
+///
+/// Device pointers are unpacked exclusively from validated [`crate::v1::tensor::Tensor`] handles
+/// owned by the target [`crate::v1::engine::Engine`]; raw integer pointer arithmetic is never
+/// accepted from `.wasm` guests.
+#[derive(Debug, Clone, Copy)]
+pub enum CustomCudaArg {
+    DevicePtr(CuDevicePtr),
+    I32(i32),
+    U32(u32),
+    I64(i64),
+    U64(u64),
+    F32(f32),
+    F64(f64),
+}
+
+/// Safe RAII wrapper around a custom-kernel `CUmodule` loaded via `cuModuleLoadDataEx` and
+/// unloaded via `cuModuleUnload` on drop (`#4591`).
+pub struct CudaCustomModule {
+    driver: Arc<CudaDriver>,
+    context: ContextHandle,
+    module: CuModule,
+    functions: Mutex<HashMap<String, CuFunction>>,
+}
+
+// SAFETY: `CUmodule` and resolved `CUfunction` handles belong to `self.context`, which is pushed
+// onto the calling thread before every driver API call; the function cache is guarded by `Mutex`.
+unsafe impl Send for CudaCustomModule {}
+// SAFETY: Read-only module invocation after construction with `Mutex`-guarded function lookup and
+// per-call context push is thread-safe.
+unsafe impl Sync for CudaCustomModule {}
+
+impl std::fmt::Debug for CudaCustomModule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cached = self
+            .functions
+            .lock()
+            .map(|guard| guard.len())
+            .unwrap_or(0);
+        f.debug_struct("CudaCustomModule")
+            .field("loaded", &(!self.module.is_null()))
+            .field("cached_functions", &cached)
+            .finish()
+    }
+}
+
+impl CudaCustomModule {
+    /// Load a validated `.fatbin`, `.cubin`, or NUL-terminated `.ptx` buffer onto `context` via
+    /// `cuModuleLoadDataEx`.
+    pub fn load_data(
+        driver: Arc<CudaDriver>,
+        context: ContextHandle,
+        image: &[u8],
+    ) -> Result<Self> {
+        let _ctx = driver.push_context(context)?;
+        // SAFETY: `context` is pushed current on this thread and `image` has been validated by
+        // `strassen::v1::custom_kernel::detect_and_validate_kernel_module` (with NUL termination
+        // guaranteed for PTX).
+        let module = unsafe { driver.module_load_data_ex(image) }?;
+        if module.is_null() {
+            return Err(Error::Kernel(
+                "cuModuleLoadDataEx succeeded but returned a null CUmodule handle".into(),
+            ));
+        }
+        Ok(Self {
+            driver,
+            context,
+            module,
+            functions: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn resolve_function(&self, fn_name: &str) -> Result<CuFunction> {
+        {
+            let cache = self.functions.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&func) = cache.get(fn_name) {
+                return Ok(func);
+            }
+        }
+        let c_name = CString::new(fn_name)
+            .map_err(|_| Error::Config("custom kernel function name contains NUL byte".into()))?;
+        // SAFETY: `self.module` is live, owned by `self`, and `self.context` is current on the
+        // calling thread (pushed by `launch`).
+        let func = unsafe { self.driver.module_get_function(self.module, &c_name) }?;
+        if func.is_null() {
+            return Err(Error::Kernel(format!(
+                "cuModuleGetFunction returned null handle for {fn_name:?}"
+            )));
+        }
+        let mut cache = self.functions.lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(fn_name.to_owned(), func);
+        Ok(func)
+    }
+
+    /// Launch kernel `fn_name` on `stream` using validated `CustomCudaArg` values.
+    pub fn launch(
+        &self,
+        fn_name: &str,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_mem_bytes: u32,
+        stream: StreamHandle,
+        args: &[CustomCudaArg],
+    ) -> Result<()> {
+        let _ctx = self.driver.push_context(self.context)?;
+        let func = self.resolve_function(fn_name)?;
+        let mut storage: Vec<CustomCudaArg> = args.to_vec();
+        let mut ptrs: Vec<*mut c_void> = storage
+            .iter_mut()
+            .map(|arg| match arg {
+                CustomCudaArg::DevicePtr(v) => (v as *mut CuDevicePtr).cast::<c_void>(),
+                CustomCudaArg::I32(v) => (v as *mut i32).cast::<c_void>(),
+                CustomCudaArg::U32(v) => (v as *mut u32).cast::<c_void>(),
+                CustomCudaArg::I64(v) => (v as *mut i64).cast::<c_void>(),
+                CustomCudaArg::U64(v) => (v as *mut u64).cast::<c_void>(),
+                CustomCudaArg::F32(v) => (v as *mut f32).cast::<c_void>(),
+                CustomCudaArg::F64(v) => (v as *mut f64).cast::<c_void>(),
+            })
+            .collect();
+        // SAFETY: `func` belongs to live `self.module`, `self.context` is current, `ptrs` points
+        // into live `storage` elements for the entire duration of `cuLaunchKernel`, and `stream`
+        // is a valid stream handle owned by the same `Engine`.
+        unsafe {
+            self.driver.launch_kernel(
+                func,
+                grid,
+                block,
+                shared_mem_bytes,
+                stream.raw(),
+                ptrs.as_mut_ptr(),
+            )
+        }
+    }
+}
+
+impl Drop for CudaCustomModule {
+    fn drop(&mut self) {
+        if !self.module.is_null() {
+            let _ctx = self.driver.push_context(self.context);
+            // SAFETY: `self.module` was loaded by `cuModuleLoadDataEx` and is owned exclusively by
+            // `self`; unloading releases all GPU resources associated with this module.
             let _ = unsafe { self.driver.module_unload(self.module) };
             self.module = std::ptr::null_mut();
         }

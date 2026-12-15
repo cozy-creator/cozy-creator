@@ -6,6 +6,11 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
+pub use crate::custom_kernels::{
+    CustomKernelBundle, CustomKernelFormat, CustomKernelFunctionSignature, CustomKernelParamType,
+    WasmTrustTier,
+};
+
 /// The member that lists the entrypoints, for a reader that rewrites the document.
 pub const ENTRYPOINTS: &str = "entrypoints";
 
@@ -40,6 +45,27 @@ pub fn request(document: &Value, name: &str) -> Value {
         request["accelerator"] = Value::Bool(false);
     }
     request
+}
+
+/// Whether the package declares custom GPU kernels (`.fatbin` / `.ptx` / `.metallib`) that
+/// require process-isolated execution (`cozy __cozy_wasm_gpu_worker`, `#4591`).
+pub fn uses_custom_gpu_kernels(document: &Value) -> bool {
+    document["uses_custom_gpu_kernels"].as_bool() == Some(true)
+        || !custom_kernel_bundles(document).is_empty()
+}
+
+/// Any custom GPU kernel bundles declared at the top level of the package interface.
+pub fn custom_kernel_bundles(document: &Value) -> Vec<CustomKernelBundle> {
+    document
+        .get("custom_kernel_bundles")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|raw| CustomKernelBundle::deserialize(raw).ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Its declared quantize recipes.
@@ -182,7 +208,8 @@ pub fn weights_outputs(entry: &Value) -> impl Iterator<Item = (&str, Option<u64>
 // build cannot read is unavailable alone, with why; the rest of the package still runs. Members it does not
 // know are ignored, so newer Runtimes' cards load.
 
-/// A package's parsed interface: its callables, those this build cannot read, and its quantize recipes.
+/// A package's parsed interface: its callables, those this build cannot read, its quantize recipes,
+/// and whether it declares custom GPU kernels requiring isolated child-process execution.
 #[derive(Debug, Default)]
 pub struct Interface {
     pub callables: Vec<Callable>,
@@ -190,6 +217,10 @@ pub struct Interface {
     pub unavailable: Vec<(String, String)>,
     /// The package's declared quantize recipes, which its `quantize` runs.
     pub recipes: Vec<Recipe>,
+    /// Whether this package bundles custom `.fatbin` / `.ptx` / `.metallib` GPU kernels (`#4591`).
+    pub uses_custom_gpu_kernels: bool,
+    /// Declared custom GPU kernel bundles for this package.
+    pub custom_kernel_bundles: Vec<CustomKernelBundle>,
 }
 
 /// The entrypoint a package with recipes runs them through (`cozy model quantize`).
@@ -541,7 +572,20 @@ impl Interface {
         out.recipes = recipes(document)
             .filter_map(|raw| Recipe::deserialize(raw).ok())
             .collect();
+        out.custom_kernel_bundles = custom_kernel_bundles(document);
+        out.uses_custom_gpu_kernels =
+            document["uses_custom_gpu_kernels"].as_bool() == Some(true)
+                || !out.custom_kernel_bundles.is_empty();
         Ok(out)
+    }
+
+    /// Execution trust tier derived from `uses_custom_gpu_kernels` / `custom_kernel_bundles`.
+    pub fn trust_tier(&self) -> WasmTrustTier {
+        if self.uses_custom_gpu_kernels || !self.custom_kernel_bundles.is_empty() {
+            WasmTrustTier::IsolatedCustomGpuKernel
+        } else {
+            WasmTrustTier::PureStrassen
+        }
     }
 
     /// The package's functions, GPU before CPU, each group sorted: never an internal callable or

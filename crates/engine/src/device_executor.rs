@@ -224,6 +224,49 @@ fn exec_silence_timeout() -> Duration {
     parse_silence_timeout(std::env::var(ENV_EXEC_SILENCE_TIMEOUT_S).ok().as_deref())
 }
 
+/// Environment variable configuring the hard wall-clock execution watchdog (seconds) for
+/// process-isolated custom-GPU-kernel `.wasm` workers (`cozy __cozy_wasm_gpu_worker`, `#4591`).
+pub(crate) const ENV_CUSTOM_KERNEL_WATCHDOG_S: &str = "COZY_WASM_GPU_KERNEL_WATCHDOG_S";
+/// Default hard wall-clock execution watchdog (5 minutes) for isolated custom-GPU-kernel workers.
+const DEFAULT_CUSTOM_KERNEL_WATCHDOG_S: u64 = 5 * 60;
+/// Minimum allowed configured custom-kernel watchdog (5 seconds).
+const MIN_CUSTOM_KERNEL_WATCHDOG_S: u64 = 5;
+
+fn parse_custom_kernel_watchdog_timeout(raw: Option<&str>) -> Duration {
+    let secs = raw
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map_or(DEFAULT_CUSTOM_KERNEL_WATCHDOG_S, |secs| {
+            secs.max(MIN_CUSTOM_KERNEL_WATCHDOG_S)
+        });
+    Duration::from_secs(secs)
+}
+
+pub(crate) fn custom_kernel_watchdog_timeout() -> Duration {
+    parse_custom_kernel_watchdog_timeout(std::env::var(ENV_CUSTOM_KERNEL_WATCHDOG_S).ok().as_deref())
+}
+
+/// Hard execution watchdog fired on a process-isolated custom-GPU-kernel `.wasm` worker
+/// (`cozy __cozy_wasm_gpu_worker`), immediately terminating the child process with `SIGKILL`
+/// to reset its dedicated GPU context and reclaim 100% of its VRAM without disturbing sibling
+/// `cozy-runtime` or `cozy-llama` processes (`#4591`).
+#[derive(Debug)]
+pub(crate) struct CustomKernelWatchdogTimeout {
+    pub(crate) timeout: Duration,
+    pub(crate) pid: u32,
+}
+impl std::fmt::Display for CustomKernelWatchdogTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "This run stopped because its isolated custom GPU kernel worker (pid {}) exceeded the {} s hard execution watchdog and was terminated with SIGKILL to reclaim GPU memory.",
+            self.pid,
+            self.timeout.as_secs()
+        )
+    }
+}
+impl std::error::Error for CustomKernelWatchdogTimeout {}
+
 /// The executor emitted no progress, request, or reply frame within the silence window and was
 /// terminated to prevent an indefinite stall.
 #[derive(Debug)]
@@ -1328,23 +1371,80 @@ impl DeviceExecutor {
         result
     }
 
+    /// One command bounded by a **hard wall-clock execution watchdog** (`hard_deadline`).
+    ///
+    /// Unlike the cooperative silence timeout (which resets on progress frames), `hard_deadline`
+    /// cannot be extended by progress spam or a hung GPU kernel. On expiry, parent Engine sends
+    /// immediate `SIGKILL` (`self.exact.kill()`) to tear down the isolated child's dedicated
+    /// CUDA/Metal context and reclaim 100% of its VRAM (`#4591`).
+    pub(crate) fn command_with_hard_deadline(
+        &mut self,
+        command: &Command,
+        services: &mut impl Services,
+        hard_deadline: Duration,
+    ) -> io::Result<Frame> {
+        let result =
+            self.exchange_with_deadlines(command, services, exec_silence_timeout(), Some(hard_deadline));
+        if let (Some(memo), Some((run, _))) = (&self.memo, spool(command)) {
+            memo.release(run);
+        }
+        result
+    }
+
     fn exchange(
         &mut self,
         command: &Command,
         services: &mut impl Services,
     ) -> io::Result<Frame> {
-        self.exchange_with_timeout(command, services, exec_silence_timeout())
+        self.exchange_with_deadlines(command, services, exec_silence_timeout(), None)
     }
 
+    #[cfg(test)]
     fn exchange_with_timeout(
         &mut self,
         command: &Command,
         services: &mut impl Services,
         silence_timeout: Duration,
     ) -> io::Result<Frame> {
-        let result = self.exchange_inner(command, services, silence_timeout);
+        self.exchange_with_deadlines(command, services, silence_timeout, None)
+    }
+
+    fn exchange_with_deadlines(
+        &mut self,
+        command: &Command,
+        services: &mut impl Services,
+        silence_timeout: Duration,
+        hard_deadline: Option<Duration>,
+    ) -> io::Result<Frame> {
+        let result = self.exchange_inner(command, services, silence_timeout, hard_deadline);
         let _ = self.stream.set_read_timeout(None);
         result
+    }
+
+    fn hard_watchdog_timed_out(
+        &self,
+        request: Option<&str>,
+        command_name: &str,
+        hard_deadline: Duration,
+    ) -> io::Error {
+        let pid = self.birth.pid;
+        tracing::warn!(
+            request = request.unwrap_or(""),
+            command = command_name,
+            pid,
+            watchdog_ms = hard_deadline.as_millis() as u64,
+            "isolated custom GPU kernel worker exceeded hard execution watchdog; sending SIGKILL"
+        );
+        self.cancellation.killed.store(true, Ordering::Release);
+        let _ = self.exact.kill();
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            CustomKernelWatchdogTimeout {
+                timeout: hard_deadline,
+                pid,
+            },
+        )
     }
 
     fn silence_timed_out(
@@ -1374,6 +1474,7 @@ impl DeviceExecutor {
         command: &Command,
         services: &mut impl Services,
         silence_timeout: Duration,
+        hard_deadline: Option<Duration>,
     ) -> io::Result<Frame> {
         let request = match command {
             Command::PrepareRequest(c) => Some(c.request_id.as_str()),
@@ -1404,13 +1505,30 @@ impl DeviceExecutor {
             let bytes = command_bytes(command)?;
             seam::write_body(&mut self.writer.lock().unwrap(), &bytes)?;
         }
+        let started = Instant::now();
         let mut last_activity = Instant::now();
         loop {
-            let Some(remaining) = silence_timeout
+            let hard_remaining = match hard_deadline {
+                Some(limit) => match limit.checked_sub(started.elapsed()).filter(|r| !r.is_zero()) {
+                    Some(rem) => Some(rem),
+                    None => {
+                        return Err(self.hard_watchdog_timed_out(request, command.name(), limit));
+                    }
+                },
+                None => None,
+            };
+            let silence_remaining = match silence_timeout
                 .checked_sub(last_activity.elapsed())
                 .filter(|remaining| !remaining.is_zero())
-            else {
-                return Err(self.silence_timed_out(request, command.name(), silence_timeout));
+            {
+                Some(rem) => rem,
+                None => {
+                    return Err(self.silence_timed_out(request, command.name(), silence_timeout));
+                }
+            };
+            let remaining = match hard_remaining {
+                Some(hard_rem) => silence_remaining.min(hard_rem),
+                None => silence_remaining,
             };
             self.stream.set_read_timeout(Some(remaining))?;
             let frame = match read_frame(&mut self.stream) {
@@ -1428,6 +1546,13 @@ impl DeviceExecutor {
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
                 {
+                    if let Some(limit) = hard_deadline {
+                        if started.elapsed() >= limit {
+                            return Err(
+                                self.hard_watchdog_timed_out(request, command.name(), limit)
+                            );
+                        }
+                    }
                     return Err(self.silence_timed_out(request, command.name(), silence_timeout));
                 }
                 Err(error) => return Err(error),
@@ -2508,5 +2633,144 @@ mod tests {
         peer.join().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(executor.killed());
+    }
+
+    #[test]
+    fn parse_custom_kernel_watchdog_timeout_defaults_floors_and_overrides() {
+        assert_eq!(
+            parse_custom_kernel_watchdog_timeout(None),
+            Duration::from_secs(DEFAULT_CUSTOM_KERNEL_WATCHDOG_S)
+        );
+        assert_eq!(
+            parse_custom_kernel_watchdog_timeout(Some("0")),
+            Duration::from_secs(DEFAULT_CUSTOM_KERNEL_WATCHDOG_S)
+        );
+        assert_eq!(
+            parse_custom_kernel_watchdog_timeout(Some("1")),
+            Duration::from_secs(MIN_CUSTOM_KERNEL_WATCHDOG_S)
+        );
+        assert_eq!(
+            parse_custom_kernel_watchdog_timeout(Some("45")),
+            Duration::from_secs(45)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_kernel_hard_watchdog_sigkills_hung_child_without_disturbing_sibling() {
+        // Spawn a real isolated child OS process representing a hung custom-GPU-kernel worker,
+        // plus an independent sibling OS process representing `cozy-runtime` / `cozy-llama`.
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn hung child");
+        let mut sibling = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sibling");
+
+        let child_pid = child.id();
+        let birth = Birth::of(child_pid).expect("child birth");
+        let exact = Exact::open(&birth).expect("open child").expect("exact");
+        let cancel_exact = Arc::new(exact.try_clone().expect("clone exact"));
+        let (engine_stream, mut exec_stream) = platform::ipc::pair().expect("ipc pair");
+        let writer_stream = engine_stream.try_clone().expect("clone stream");
+        let writer = Arc::new(Mutex::new(writer_stream));
+        let line_lock = Arc::new(OnceLock::new());
+        let _ = line_lock.set(Line(Arc::downgrade(&writer)));
+        let cancellation = Cancellation {
+            enabled: Arc::new(Mutex::new(true)),
+            exact: cancel_exact,
+            serving: Arc::new(Mutex::new("req-hung-kernel".into())),
+            killed: Arc::new(AtomicBool::new(false)),
+            line: line_lock,
+            stopping: Arc::new(Mutex::new(Stopping::default())),
+            lane_attached: false,
+        };
+        let mut executor = DeviceExecutor {
+            child: Some(child),
+            forked: false,
+            lane_attached: false,
+            lane_streams: LaneStreamRegistry::default(),
+            lane_registration: None,
+            exact,
+            stream: engine_stream,
+            writer,
+            birth,
+            hello: Hello {
+                runtime_version: "cozy-wasm-gpu-worker/0.29.0".into(),
+                ..Hello::default()
+            },
+            root: PathBuf::new(),
+            stderr_root: PathBuf::new(),
+            socket: PathBuf::new(),
+            _generation_hold: None,
+            retained: vec![],
+            cancellation,
+            log_from: 0,
+            call_log: None,
+            memo: None,
+            lookahead: Arc::new(Mutex::new(LookaheadState::default())),
+            ephemeral_logs: false,
+        };
+
+        // Even if the peer emits frequent progress frames (which would reset a silence watchdog),
+        // the hard wall-clock watchdog MUST still fire and SIGKILL the isolated child!
+        let peer = std::thread::spawn(move || {
+            let _ = executor_api::read_frame(&mut exec_stream);
+            for step in 1..=20 {
+                std::thread::sleep(Duration::from_millis(25));
+                let progress = serde_json::json!({
+                    "event": "progress",
+                    "request_id": "req-hung-kernel",
+                    "stage": format!("hung-gpu-step-{step}"),
+                });
+                if seam::write_body(&mut exec_stream, &serde_json::to_vec(&progress).unwrap())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let cmd = Command::Map(Map {
+            request_id: "req-hung-kernel".into(),
+            ..Map::default()
+        });
+        let err = executor
+            .command_with_hard_deadline(&cmd, &mut Baseline, Duration::from_millis(120))
+            .expect_err("hung isolated worker must hit hard watchdog");
+        let _ = peer.join();
+
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let watchdog = err
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<CustomKernelWatchdogTimeout>())
+            .expect("typed CustomKernelWatchdogTimeout");
+        assert_eq!(watchdog.pid, child_pid);
+        assert_eq!(watchdog.timeout, Duration::from_millis(120));
+        assert!(executor.killed(), "hard watchdog must mark executor killed");
+
+        // Reap the isolated child and confirm it was killed by SIGKILL.
+        let ended = executor.terminate().expect("reap sigkilled child");
+        assert_eq!(
+            ended.status.signal(),
+            Some(libc::SIGKILL),
+            "hard watchdog must terminate isolated custom-kernel child with SIGKILL"
+        );
+
+        // Confirm the independent sibling process was completely undisturbed, then clean it up.
+        assert!(
+            sibling.try_wait().expect("check sibling").is_none(),
+            "sibling process (cozy-runtime / cozy-llama) must remain undisturbed"
+        );
+        let _ = sibling.kill();
+        let _ = sibling.wait();
     }
 }

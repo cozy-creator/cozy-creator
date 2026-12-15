@@ -19,6 +19,12 @@ use crate::server::{DEFAULT_VRAM_BUDGET_BYTES, ServerConfig, serve_connect, serv
 /// Hidden multi-call subcommand intercepted by `cozy` before normal CLI parsing (`#4429`).
 pub const MULTI_CALL_SUBCOMMAND: &str = "__cozy_runtime";
 
+/// Hidden multi-call subcommand for process-isolated `.wasm` custom-GPU-kernel workers (`#4591`).
+///
+/// Runs a single isolated child OS process with its own dedicated CUDA/Metal context, zero shared
+/// VRAM address space with `cozy-runtime` or `cozy-llama`, communicating over `executor-api` IPC.
+pub const WASM_GPU_WORKER_SUBCOMMAND: &str = "__cozy_wasm_gpu_worker";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "cozy-runtime",
@@ -53,6 +59,11 @@ struct Cli {
     /// Explicit legacy single-lane compatibility mode (disables advertising `Hello::multi_lane`).
     #[arg(long = "legacy-single-lane", hide = true)]
     legacy_single_lane: bool,
+
+    /// Run as a process-isolated `.wasm` custom-GPU-kernel worker with a dedicated CUDA/Metal
+    /// context and zero shared daemon / LLM sidecar state (`#4591`).
+    #[arg(long = "isolated-custom-gpu-worker", hide = true)]
+    isolated_custom_gpu_worker: bool,
 
     /// Optional executor working root directory (for Engine spawn parity).
     #[arg(long = "root", value_name = "DIR")]
@@ -143,12 +154,25 @@ struct Cli {
 
 /// Run the `cozy-runtime` CLI entrypoint with arguments after the executable/subcommand name.
 pub fn run_from_args(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    run_entry("cozy-runtime", args, false)
+}
+
+/// Run the process-isolated `.wasm` custom-GPU-kernel worker entrypoint (`cozy __cozy_wasm_gpu_worker`, `#4591`).
+pub fn run_wasm_gpu_worker_from_args(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    run_entry("cozy-wasm-gpu-worker", args, true)
+}
+
+fn run_entry(
+    program_name: &str,
+    args: impl IntoIterator<Item = OsString>,
+    force_isolated_custom_gpu_worker: bool,
+) -> ExitCode {
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .try_init();
 
-    let argv = std::iter::once(OsString::from("cozy-runtime")).chain(args);
-    let cli = match Cli::try_parse_from(argv) {
+    let argv = std::iter::once(OsString::from(program_name)).chain(args);
+    let mut cli = match Cli::try_parse_from(argv) {
         Ok(cli) => cli,
         Err(err) => {
             let _ = err.print();
@@ -156,11 +180,14 @@ pub fn run_from_args(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             return ExitCode::from(code);
         }
     };
+    if force_isolated_custom_gpu_worker {
+        cli.isolated_custom_gpu_worker = true;
+    }
 
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("cozy-runtime: {err}");
+            eprintln!("{program_name}: {err}");
             ExitCode::FAILURE
         }
     }
@@ -296,16 +323,37 @@ fn run(cli: Cli) -> strassen::Result<()> {
         return Ok(());
     }
 
+    if cli.isolated_custom_gpu_worker && cli.daemon {
+        return Err(strassen::Error::Config(
+            "__cozy_wasm_gpu_worker runs as a single isolated child process and cannot use --daemon"
+                .into(),
+        ));
+    }
+
     let env_llm = LlmClientConfig::from_env();
-    let llm_client = LlmClientConfig {
-        endpoint: cli.llm_socket.or(env_llm.endpoint),
-        precomputed_safetensors: cli
-            .precomputed_hidden_states
-            .or(env_llm.precomputed_safetensors),
-        allow_synthetic_fallback: cli.cpu_smoke,
-        auto_spawn: !cli.cpu_smoke && env_llm.auto_spawn,
-        companion_root: cli.root.clone().or(env_llm.companion_root),
-        ..env_llm
+    let llm_client = if cli.isolated_custom_gpu_worker {
+        // Isolated custom-GPU-kernel workers own a dedicated GPU context and never spawn or share
+        // a companion `cozy-llama` daemon.
+        LlmClientConfig {
+            endpoint: None,
+            precomputed_safetensors: None,
+            allow_synthetic_fallback: cli.cpu_smoke,
+            auto_spawn: false,
+            shared_daemon: false,
+            companion_root: None,
+            ..LlmClientConfig::default()
+        }
+    } else {
+        LlmClientConfig {
+            endpoint: cli.llm_socket.or(env_llm.endpoint),
+            precomputed_safetensors: cli
+                .precomputed_hidden_states
+                .or(env_llm.precomputed_safetensors),
+            allow_synthetic_fallback: cli.cpu_smoke,
+            auto_spawn: !cli.cpu_smoke && env_llm.auto_spawn,
+            companion_root: cli.root.clone().or(env_llm.companion_root),
+            ..env_llm
+        }
     };
 
     if let Some(endpoint) = cli.connect {
@@ -322,7 +370,8 @@ fn run(cli: Cli) -> strassen::Result<()> {
             llm_client,
             wasm_module: cli.wasm,
             wasm_sha256: cli.wasm_sha256,
-            disable_multi_lane: cli.legacy_single_lane,
+            disable_multi_lane: cli.legacy_single_lane || cli.isolated_custom_gpu_worker,
+            isolated_custom_gpu_kernel_worker: cli.isolated_custom_gpu_worker,
             ..ServerConfig::default()
         };
         return serve_connect(&endpoint, cfg);
@@ -342,7 +391,8 @@ fn run(cli: Cli) -> strassen::Result<()> {
             llm_client,
             wasm_module: cli.wasm,
             wasm_sha256: cli.wasm_sha256,
-            disable_multi_lane: cli.legacy_single_lane,
+            disable_multi_lane: cli.legacy_single_lane || cli.isolated_custom_gpu_worker,
+            isolated_custom_gpu_kernel_worker: cli.isolated_custom_gpu_worker,
             ..ServerConfig::default()
         };
         if cli.daemon {
@@ -369,4 +419,25 @@ fn run(cli: Cli) -> strassen::Result<()> {
         "specify one of `--connect <ENDPOINT>`, `--socket/--listen <PATH>`, `--kernels [--arch <SM>]`, or `--inspect-plan <PATH>`"
             .into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasm_gpu_worker_rejects_daemon_mode() {
+        let cli = Cli::try_parse_from([
+            "cozy-wasm-gpu-worker",
+            "--isolated-custom-gpu-worker",
+            "--socket",
+            "/tmp/test.sock",
+            "--daemon",
+        ])
+        .expect("parse args");
+        assert!(cli.isolated_custom_gpu_worker);
+        assert!(cli.daemon);
+        let err = run(cli).expect_err("isolated worker must reject --daemon");
+        assert!(err.to_string().contains("__cozy_wasm_gpu_worker"));
+    }
 }

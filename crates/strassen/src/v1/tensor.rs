@@ -669,6 +669,17 @@ impl PersistentHandle {
         }
     }
 
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    pub(crate) fn owner_engine(&self) -> Option<&Arc<Engine>> {
+        match &self.backing {
+            #[cfg(feature = "cuda")]
+            PersistentBacking::Cuda(_, engine) => Some(engine),
+            #[cfg(feature = "metal")]
+            PersistentBacking::Metal(_, engine) => Some(engine),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub fn id(&self) -> u64 {
         self.id
