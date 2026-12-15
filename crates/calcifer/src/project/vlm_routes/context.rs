@@ -12,7 +12,7 @@ use ::api::{
 };
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::QueryRejection},
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -49,8 +49,9 @@ pub(in crate::project) struct Asked {
 pub(in crate::project) async fn read(
     State(api): State<Arc<Api>>,
     Path((id, name)): Path<(String, String)>,
-    Query(asked): Query<Asked>,
+    query: Result<Query<Asked>, QueryRejection>,
 ) -> Result<Json<Value>, Refusal> {
+    let Query(asked) = query?;
     let project = api.projects.get(&api, &id)?;
     let _access = vault::admit_root(project.folder_root())
         .await

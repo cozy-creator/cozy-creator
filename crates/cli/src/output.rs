@@ -115,8 +115,12 @@ pub(crate) fn document<T: Serialize + ?Sized>(ctx: &Context, value: &T) -> Resul
     }
 }
 
+fn format_toon<T: Serialize + ?Sized>(value: &T) -> Result<String, Error> {
+    toon_format::encode_default(&value).map_err(|_| encoding_error())
+}
+
 fn toon<T: Serialize + ?Sized>(value: &T) -> Result<(), Error> {
-    let text = toon_format::encode_default(&value).map_err(|_| encoding_error())?;
+    let text = format_toon(value)?;
     anstream::println!("{text}");
     Ok(())
 }
@@ -153,6 +157,22 @@ pub(crate) fn json_view<T: Serialize + ?Sized>(ctx: &Context, value: &T, paths: 
         serde_json::to_string(&projected(value, paths)?)
     }
     .map_err(|_| encoding_error())
+}
+
+/// Formats selected fields with bounded text (or the complete document with `--full`) in the
+/// selected output format, for callers writing through fallible stdout handling.
+pub(crate) fn format_view<T: Serialize + ?Sized>(
+    ctx: &Context,
+    value: &T,
+    paths: &[&str],
+) -> Result<String, Error> {
+    if ctx.json {
+        json_view(ctx, value, paths)
+    } else if ctx.full {
+        format_toon(value)
+    } else {
+        format_toon(&projected(value, paths)?)
+    }
 }
 
 /// `value` holding only what `paths` name (`machines.rental.sku`): a list is walked through, and a

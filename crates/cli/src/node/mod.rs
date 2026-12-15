@@ -2,6 +2,7 @@
 //! the same merge shown by `cozy diff`, gone by `cozy delete`, and what a file can hold by `cozy explain`. One file of nodes, edited with
 //! the agent's own editor; Calcifer merges each node against the rev it was read at, so a person's edits on the page meanwhile stand.
 use std::{
+    io::Write,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -147,6 +148,61 @@ impl Project {
     }
 }
 
+const PROMPT_CONTEXT_FIELDS: &[&str] = &[
+    "name",
+    "rev",
+    "tool",
+    "model_key",
+    "profile_label",
+    "schema_source",
+    "source",
+    "supports_negative",
+    "request.tool",
+    "request.field",
+    "request.prompt",
+    "request.mode",
+    "request.aspect_ratio",
+    "request.supports_negative",
+    "effective.negative_prompt",
+    "preserve",
+    "workflow",
+    "expert",
+];
+
+fn write_prompt_context(
+    ctx: &Context,
+    context: &Value,
+    name: &str,
+    field: &str,
+    prompt_source: Option<&str>,
+    out: &mut impl Write,
+) -> Result<ExitCode, Error> {
+    let written = if ctx.json {
+        let document = output::format_json(context);
+        writeln!(out, "{document}")
+    } else {
+        let view = output::format_view(ctx, context, PROMPT_CONTEXT_FIELDS)?;
+        writeln!(out, "{view}").and_then(|()| {
+            if !ctx.full {
+                let option = prompt_source
+                    .map_or_else(String::new, |source| format!(" --prompt-source {source}"));
+                let next =
+                    format!("cozy get {name} --prompt-context {field}{option} --full --json");
+                writeln!(out, "{}", output::next_line(&next))
+            } else {
+                Ok(())
+            }
+        })
+    };
+    output::stdout_result(written.and_then(|()| out.flush())).map_err(|error| {
+        Error::internal(
+            "stdout_write",
+            format!("Could not write prompt context: {error}"),
+        )
+    })?;
+    Ok(ExitCode::SUCCESS)
+}
+
 pub(crate) async fn get(ctx: &Context, args: Get) -> Result<ExitCode, Error> {
     if let Some(field) = args.prompt_context {
         let [name] = args.names.as_slice() else {
@@ -164,43 +220,21 @@ pub(crate) async fn get(ctx: &Context, args: Get) -> Result<ExitCode, Error> {
             .calcifer
             .get_query(&path, &[("field", field.as_str()), ("source", source)])
             .await?;
-        if ctx.json {
-            output::json(&context);
-        } else {
-            output::view(
-                ctx,
-                &context,
-                &[
-                    "name",
-                    "rev",
-                    "tool",
-                    "model_key",
-                    "profile_label",
-                    "schema_source",
-                    "source",
-                    "supports_negative",
-                    "request.tool",
-                    "request.field",
-                    "request.prompt",
-                    "request.mode",
-                    "request.aspect_ratio",
-                    "request.supports_negative",
-                    "effective.negative_prompt",
-                    "preserve",
-                    "workflow",
-                    "expert",
-                ],
-            )?;
-            if !ctx.full {
-                let option = args
-                    .prompt_source
-                    .map_or_else(String::new, |source| format!(" --prompt-source {source}"));
-                let next =
-                    format!("cozy get {name} --prompt-context {field}{option} --full --json");
-                output::next(ctx, &[next.as_str()]);
+        let result = write_prompt_context(
+            ctx,
+            &context,
+            name,
+            &field,
+            args.prompt_source.as_deref(),
+            &mut anstream::stdout().lock(),
+        );
+        return match result {
+            // The usual JSON refusal uses stdout, which has just failed.
+            Err(error) if ctx.json && error.code == "stdout_write" => {
+                Ok(output::refuse(false, &error))
             }
-        }
-        return Ok(ExitCode::SUCCESS);
+            other => other,
+        };
     }
     let project = Project::current(ctx).await?;
     if args.names.is_empty() && !args.all {
@@ -1532,5 +1566,112 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn prompt_context_closed_pipe_stops_cleanly_but_write_errors_propagate() {
+        use std::io;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        let mut ctx = Context::new(
+            false,
+            false,
+            false,
+            api::config::Loaded {
+                config: Default::default(),
+                home: platform::paths::Home::under(&path),
+                user_home: path,
+                warnings: vec![],
+            },
+            output::Term::detect(),
+        );
+        let payload = json!({
+            "name": "still",
+            "rev": "abc123",
+            "tool": "sdxl/image",
+            "model_key": "sdxl/image",
+            "source": "original",
+            "supports_negative": true,
+            "request": {
+                "tool": "sdxl/image",
+                "field": "instructions",
+                "prompt": "A fox in snow",
+                "mode": "auto",
+                "supports_negative": true
+            },
+            "messages": {
+                "system": "System instructions",
+                "user": "A fox in snow"
+            }
+        });
+
+        for (json_mode, full) in [(false, false), (false, true), (true, false), (true, true)] {
+            ctx.json = json_mode;
+            ctx.full = full;
+
+            let (reader, mut writer) = io::pipe().unwrap();
+            drop(reader);
+            assert_eq!(
+                write_prompt_context(&ctx, &payload, "still", "instructions", None, &mut writer)
+                    .unwrap(),
+                ExitCode::SUCCESS
+            );
+
+            // A buffered writer surfaces BrokenPipe only on flush.
+            let mut buffered = io::BufWriter::with_capacity(65536, writer);
+            assert_eq!(
+                write_prompt_context(
+                    &ctx,
+                    &payload,
+                    "still",
+                    "instructions",
+                    Some("original"),
+                    &mut buffered
+                )
+                .unwrap(),
+                ExitCode::SUCCESS
+            );
+
+            let mut full_device = &mut [][..];
+            assert_eq!(
+                write_prompt_context(
+                    &ctx,
+                    &payload,
+                    "still",
+                    "instructions",
+                    None,
+                    &mut full_device
+                )
+                .unwrap_err()
+                .code,
+                "stdout_write"
+            );
+
+            let mut bytes = Vec::new();
+            assert_eq!(
+                write_prompt_context(
+                    &ctx,
+                    &payload,
+                    "still",
+                    "instructions",
+                    Some("original"),
+                    &mut bytes
+                )
+                .unwrap(),
+                ExitCode::SUCCESS
+            );
+            let rendered = String::from_utf8(bytes).unwrap();
+            if json_mode {
+                let parsed: Value = serde_json::from_str(rendered.trim()).unwrap();
+                assert_eq!(parsed, payload);
+            } else {
+                assert!(rendered.contains("sdxl/image"));
+                assert_eq!(
+                    rendered.contains("--prompt-source original --full --json"),
+                    !full
+                );
+            }
+        }
     }
 }
