@@ -107,21 +107,29 @@ impl EphemeralCipher {
         let mut out = Vec::with_capacity(SEALED_MAGIC.len() + plaintext.len() + 64);
         out.extend_from_slice(SEALED_MAGIC);
         if plaintext.is_empty() {
-            self.seal_chunk(&mut out, aad, 0, &[])?;
+            self.seal_chunk(&mut out, aad, 0, true, &[])?;
             return Ok(out);
         }
+        let last_index = (plaintext.len() - 1) / CHUNK_BYTES;
         for (index, chunk) in plaintext.chunks(CHUNK_BYTES).enumerate() {
-            self.seal_chunk(&mut out, aad, index as u64, chunk)?;
+            self.seal_chunk(&mut out, aad, index as u64, index == last_index, chunk)?;
         }
         Ok(out)
     }
 
-    fn seal_chunk(&self, out: &mut Vec<u8>, aad: &str, index: u64, chunk: &[u8]) -> io::Result<()> {
+    fn seal_chunk(
+        &self,
+        out: &mut Vec<u8>,
+        aad: &str,
+        index: u64,
+        is_final: bool,
+        chunk: &[u8],
+    ) -> io::Result<()> {
         let mut nonce = [0u8; NONCE_BYTES];
         getrandom::fill(&mut nonce)
             .map_err(|err| io::Error::other(format!("OS randomness unavailable: {err}")))?;
         let mut buf = chunk.to_vec();
-        let frame_aad = format!("{aad}:{index}");
+        let frame_aad = format!("{aad}:{index}:{}", u8::from(is_final));
         self.key
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(nonce),
@@ -148,6 +156,12 @@ impl EphemeralCipher {
             ));
         }
         let mut rest = &ciphertext[SEALED_MAGIC.len()..];
+        if rest.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty ephemeral encrypted blob",
+            ));
+        }
         let mut out = Vec::new();
         let mut index = 0u64;
         while !rest.is_empty() {
@@ -170,7 +184,8 @@ impl EphemeralCipher {
             }
             let mut buf = rest[..len].to_vec();
             rest = &rest[len..];
-            let frame_aad = format!("{aad}:{index}");
+            let is_final = rest.is_empty();
+            let frame_aad = format!("{aad}:{index}:{}", u8::from(is_final));
             let opened = self
                 .key
                 .open_in_place(
@@ -438,8 +453,8 @@ fn pid_is_alive(pid: u32) -> bool {
 
 #[cfg(not(target_os = "linux"))]
 fn pid_is_alive(_pid: u32) -> bool {
-    // Without `/proc`, rely on process-exit cleanup; don't delete another live process's dir.
-    false
+    // Without `/proc`, rely on process-exit cleanup; never delete another live process's dir.
+    true
 }
 
 #[cfg(unix)]
@@ -457,8 +472,16 @@ fn owned_by_current_user(path: &Path) -> bool {
 }
 
 fn create_private_dir(path: &Path) -> io::Result<()> {
-    fs::create_dir(path)?;
-    platform::durable::set_mode(path, 0o700)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)?;
+        platform::durable::set_mode(path, 0o700)?;
+    }
     Ok(())
 }
 

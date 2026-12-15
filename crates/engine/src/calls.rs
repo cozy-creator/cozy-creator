@@ -408,10 +408,9 @@ impl Calls {
                         .spool
                         .join("child-results")
                         .join(call_index.to_string());
-                    let root = service.engine.custody_root(&record.id)
-                        .map_err(|e| ("child_result_unavailable", e.to_string()))?;
-                    let (text, rows, held) = receive(&root, result, &parent.spool, &directory)
-                        .map_err(|e| ("child_result_unavailable", e.to_string()))?;
+                    let (text, rows, held) =
+                        receive(&service.engine, &record.id, result, &parent.spool, &directory)
+                            .map_err(|e| ("child_result_unavailable", e.to_string()))?;
                     let settled = (text, rows);
                     // Each file is the signer's object too: a later child may be handed it.
                     let runs = self
@@ -965,11 +964,18 @@ fn child_inputs(
 type Held = Vec<(PathBuf, tensorfs::format::ObjectRef)>;
 
 fn receive(
-    root: &Path,
+    engine: &crate::execution::Engine,
+    child_id: &str,
     result: &crate::journal::ResultRecord,
     spool: &Path,
     directory: &Path,
 ) -> io::Result<(String, Vec<ByteGrant>, Held)> {
+    let copy_artifact = |index: usize, dest: &Path| -> io::Result<()> {
+        let mut src = engine.open_result(child_id, index)?;
+        let mut out = fs::File::create(dest)?;
+        io::copy(&mut src, &mut out)?;
+        Ok(())
+    };
     fn leaves(value: &Value, path: &mut Vec<String>, found: &mut Vec<String>) {
         match value {
             Value::Object(fields) if fields.contains_key("asset_ref") => found.push(path.join(".")),
@@ -1021,16 +1027,17 @@ fn receive(
                     "child result file has no binding",
                 )
             })?;
-        let artifact = result
+        let (artifact_index, artifact) = result
             .artifacts
             .iter()
-            .find(|a| a.name == binding.relative_path)
+            .enumerate()
+            .find(|(_, a)| a.name == binding.relative_path)
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "child result file is not held")
             })?;
         fs::create_dir_all(directory)?;
         let local = directory.join(format!("{}-{}", grants.len(), artifact.sha256));
-        fs::copy(root.join(&artifact.path), &local)?;
+        copy_artifact(artifact_index, &local)?;
         hold(&local, &artifact.sha256, artifact.length)?;
         let digest = format!("sha256:{}", artifact.sha256);
         if binding.media_type == api::tree::MEDIA {
@@ -1040,11 +1047,15 @@ fn receive(
             for (path, object) in crate::trees::parse(&fs::read(&local)?)? {
                 let (sha, length) = (object.sha256.as_str(), object.length);
                 let relative = Path::new(&path);
-                let member = result.artifacts.iter().find(|a| a.sha256 == sha && a.length == length)
+                let (member_index, _) = result
+                    .artifacts
+                    .iter()
+                    .enumerate()
+                    .find(|(_, a)| a.sha256 == sha && a.length == length)
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "child tree member is not held"))?;
                 let target = tree.join(relative);
                 fs::create_dir_all(target.parent().unwrap_or(&tree))?;
-                fs::copy(root.join(&member.path), &target)?;
+                copy_artifact(member_index, &target)?;
                 hold(&target, sha, length)?;
                 content += length;
             }

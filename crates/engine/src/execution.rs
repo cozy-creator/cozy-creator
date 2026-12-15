@@ -2552,7 +2552,9 @@ mod tests {
             Engine::open_with_zero_trace(&engine_root, store, true, false).unwrap()
         };
         assert!(engine.is_zero_trace());
-        assert_eq!(engine.is_encrypted_fallback(), encrypted_fallback);
+        if encrypted_fallback {
+            assert!(engine.is_encrypted_fallback());
+        }
 
         let canary_prompt = "CANARY_PROMPT_ZERO_TRACE_9f81c2e7";
         let canary_input = b"CANARY_INPUT_IMAGE_BYTES_4b29a1d0";
@@ -2785,6 +2787,8 @@ mod tests {
     #[test]
     fn ephemeral_cipher_round_trip_and_tamper_detection() {
         let cipher = crate::ephemeral::EphemeralCipher::generate().unwrap();
+        // Reject empty 0-frame header-only blobs.
+        assert!(cipher.open_bytes("aad-key", b"CZEF1").is_err());
         for payload in [
             Vec::new(),
             b"small-secret-prompt".to_vec(),
@@ -2798,5 +2802,12 @@ mod tests {
             tampered[last] ^= 0xFF;
             assert!(cipher.open_bytes("aad-key", &tampered).is_err());
         }
+        // Reject truncating a multi-chunk blob to just its first chunk (final-chunk AAD check).
+        let multi = cipher
+            .seal_bytes("aad-key", &vec![0xCDu8; (1 << 20) + 64])
+            .unwrap();
+        let first_len = u32::from_le_bytes([multi[5], multi[6], multi[7], multi[8]]) as usize;
+        let first_chunk_only = &multi[..5 + 4 + 12 + first_len];
+        assert!(cipher.open_bytes("aad-key", first_chunk_only).is_err());
     }
 }

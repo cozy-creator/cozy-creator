@@ -389,7 +389,7 @@ impl Calcifer {
             let (run, items) = match self.next_exports(id) {
                 Ok(Some(next)) => next,
                 Ok(None) => {
-                    self.purge_remote_artifacts(id).await;
+                    self.purge_remote_artifacts(id);
                     return self.release_run(id);
                 }
                 Err(StoreError::Locked(code)) if code!="project_busy" => return,
@@ -522,8 +522,9 @@ impl Calcifer {
 
     /// On non-local machines, immediately purges a settled run's artifacts, blobs, staging/scratch,
     /// and journal rows once all non-`stays` outputs have landed locally (and no `stays` output is
-    /// intentionally left remote). Tolerates `404` for older engines without the endpoint.
-    async fn purge_remote_artifacts(&self, id: &RunId) {
+    /// intentionally left remote). Dispatched asynchronously via `spawn_task` so a slow/unreachable
+    /// remote host never delays `release_run`. Tolerates `404` for older engines without the endpoint.
+    fn purge_remote_artifacts(&self, id: &RunId) {
         let Ok(Some(row)) = self.with_run_store(id.as_str(), |store| store.run(id.as_str())) else {
             return;
         };
@@ -542,6 +543,12 @@ impl Calcifer {
         if record.output.iter().any(|item| item.stays && item.path.is_none()) {
             return;
         }
+        let Ok((machine, Some(link), _, _)) = self.machine(machine_name) else {
+            return;
+        };
+        if machine.state == MachineState::Ended {
+            return;
+        }
         {
             let mut purged = lock(&self.exports.purged);
             if purged.len() > 4096 {
@@ -551,15 +558,11 @@ impl Calcifer {
                 return;
             }
         }
-        let Ok((machine, Some(link), _, _)) = self.machine(machine_name) else {
-            return;
-        };
-        if machine.state == MachineState::Ended {
-            return;
-        }
-        if let Err(error) = link.purge_artifacts(&row.sent_id()).await {
-            export_warning(&row, format_args!("remote artifact purge failed: {error}"));
-        }
+        self.spawn_task(async move {
+            if let Err(error) = link.purge_artifacts(&row.sent_id()).await {
+                export_warning(&row, format_args!("remote artifact purge failed: {error}"));
+            }
+        });
     }
 
     /// The run's machine's connection, whose bulk lanes read; `changed` is told when the

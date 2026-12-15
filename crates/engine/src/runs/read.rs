@@ -245,6 +245,9 @@ impl Runs {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(problem(error)),
         }
+        if !self.service.engine.is_zero_trace() {
+            return Ok(());
+        }
         self.service
             .engine
             .purge_run_artifacts(filter.as_deref(), id)
@@ -677,7 +680,7 @@ impl Runs {
         })
     }
     /// A complete object this signer wrote, verified against `sha256` (hex) as it was stored.
-    pub(crate) fn object(&self, actor: VerifiedActor, sha256: &str) -> Result<std::fs::File, Error> {
+    pub(crate) fn object(&self, actor: VerifiedActor, sha256: &str) -> Result<crate::ephemeral::Part, Error> {
         // Only an object this signer wrote: another signer's reads as absent.
         let held = self
             .service
@@ -688,8 +691,10 @@ impl Runs {
             return Err(Error::not_found("object_not_found", "this signer wrote no such object"));
         };
         let object = ObjectRef { sha256: sha256.to_string(), length };
-        let store = self.objects.store().map_err(problem)?;
-        crate::storage::file(&store, &object).map_err(gone(storage))
+        self.service
+            .engine
+            .open_run_part(None, &object)
+            .map_err(gone(storage))
     }
     /// `actor`'s installations, each with what it holds now (`StatusFrame.environments`).
     pub(crate) fn environments(&self, actor: VerifiedActor) -> Result<Vec<v1::Environment>, Error> {

@@ -2079,12 +2079,13 @@ fn purge_execution_ids(
         }
         delete_execution(tx, *exec_id)?;
     }
-    for sha256 in candidates.keys() {
+    let mut candidate_objects = Vec::new();
+    for (sha256, length) in candidates {
         let still_referenced: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM run_objects WHERE sha256=?1) \
                    OR EXISTS(SELECT 1 FROM held_memo_objects WHERE sha256=?1)",
-                [sha256],
+                [&sha256],
                 |row| row.get(0),
             )
             .map_err(db_error)?;
@@ -2092,30 +2093,27 @@ fn purge_execution_ids(
             for actor in &actors {
                 tx.execute(
                     "DELETE FROM objects WHERE actor=?1 AND sha256=?2",
-                    params![actor, sha256],
+                    params![actor, &sha256],
                 )
                 .map_err(db_error)?;
             }
             let any_owner: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM objects WHERE sha256=?1)",
-                    [sha256],
+                    [&sha256],
                     |row| row.get(0),
                 )
                 .map_err(db_error)?;
             if !any_owner {
-                tx.execute("DELETE FROM object_uses WHERE sha256=?1", [sha256])
+                tx.execute("DELETE FROM object_uses WHERE sha256=?1", [&sha256])
                     .map_err(db_error)?;
                 if sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
                     owned_uses.insert(sha256.clone());
                 }
+                candidate_objects.push(tensorfs::format::ObjectRef { sha256, length });
             }
         }
     }
-    let candidate_objects: Vec<tensorfs::format::ObjectRef> = candidates
-        .into_iter()
-        .map(|(sha256, length)| tensorfs::format::ObjectRef { sha256, length })
-        .collect();
     Ok(PurgedExecution {
         execution_ids,
         candidate_objects,
