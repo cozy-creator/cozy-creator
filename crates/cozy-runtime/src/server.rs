@@ -2162,7 +2162,7 @@ impl Drop for ExecutorSession {
         }
         if self.owns_node_state {
             // Root/standalone session owns sidecar shutdown and shared VAE cache teardown.
-            drop(self.llm_client_cache.take());
+            self.llm_client_cache.shutdown_and_terminate();
             self.node_state.shutdown_all_llm_clients();
             #[cfg(any(feature = "cuda", feature = "metal"))]
             if !cuda_poisoned {
@@ -6544,35 +6544,7 @@ impl ExecutorSession {
         }
         loaded.warm_level = Some(map.level);
         if map.level == Level::Ram {
-            #[cfg(any(feature = "cuda", feature = "metal"))]
-            if !self.has_active_gpu_construction() {
-                if self.owns_node_state && self.devices.trim().is_empty() {
-                    for dev in self
-                        .shared_flux2_vae
-                        .visit_all(|entry| entry.engine.release_ephemeral_buffers())
-                    {
-                        if self
-                            .node_state
-                            .is_gpu_quiescent_across_lanes(dev, Some(self.lane_id))
-                        {
-                            reclaim_gpu_idle(dev);
-                        }
-                    }
-                } else {
-                    for &dev in &session_devs {
-                        if self
-                            .node_state
-                            .is_gpu_quiescent_across_lanes(dev, Some(self.lane_id))
-                        {
-                            self.shared_flux2_vae
-                                .visit_device(dev, |entry| entry.engine.release_ephemeral_buffers());
-                            reclaim_gpu_idle(dev);
-                        }
-                    }
-                }
-            }
             self.enforce_host_ram_budget();
-            self.evict_idle_llm_client_if_quiescent();
         }
         if let Some(c) = self.constructions.get(&map.construction) {
             let session_devs = parse_all_cuda_devices(&self.devices);
@@ -6611,6 +6583,54 @@ impl ExecutorSession {
                     );
                 }
             }
+        }
+        if map.level == Level::Ram {
+            #[cfg(any(feature = "cuda", feature = "metal"))]
+            if !self.has_active_gpu_construction() && !self.node_state.is_cuda_poisoned() {
+                let candidate_devs: Vec<i32> =
+                    if self.owns_node_state && self.devices.trim().is_empty() {
+                        let mut devs: Vec<i32> = self
+                            .vram_authority
+                            .device_contexts()
+                            .into_iter()
+                            .map(|ctx| ctx.gpu_id())
+                            .collect();
+                        for dev in self.shared_flux2_vae.visit_all(|_| {}) {
+                            if !devs.contains(&dev) {
+                                devs.push(dev);
+                            }
+                        }
+                        devs
+                    } else {
+                        session_devs.clone()
+                    };
+                for dev in candidate_devs {
+                    if self
+                        .node_state
+                        .is_gpu_quiescent_across_lanes(dev, Some(self.lane_id))
+                        && self
+                            .vram_authority
+                            .device(dev)
+                            .is_none_or(|ctx| ctx.snapshot().gpu_model_count == 0)
+                    {
+                        let _ = self.shared_flux2_vae.clear_device(dev);
+                        reclaim_gpu_idle(dev);
+                        #[cfg(all(
+                            feature = "cuda",
+                            any(target_os = "linux", target_os = "windows")
+                        ))]
+                        {
+                            let dev_llm = self.node_state.llm_client_for_gpu(dev);
+                            let _ = dev_llm.reclaim_idle_if_above(
+                                dev,
+                                SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES,
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+            self.evict_idle_llm_client_if_quiescent();
         }
         let residency = match self
             .constructions
@@ -21812,6 +21832,82 @@ mod tests {
         assert!(gpu0.model("qwen-img-c").is_none());
         assert_eq!(gpu0.snapshot().gpu_model_count, 0);
         assert!(node_state.is_gpu_quiescent_across_lanes(0, None));
+    }
+
+    #[test]
+    fn on_map_ram_updates_vram_authority_to_zero_gpu_models_and_shutdown_disarms_shared_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("fibo2-map-ram.cozytensors");
+        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+        let node_state = NodeDaemonState::new(&[0]);
+        let mut cfg = ServerConfig::default();
+        cfg.cpu_smoke_mode = true;
+        let lane_id = node_state.allocate_lane_id();
+
+        let mut lane = ExecutorSession::new_in_daemon(
+            cfg,
+            Arc::clone(&node_state),
+            lane_id,
+            Some("cuda:0".into()),
+        );
+        assert!(lane.handle_command(sample_start_command()).unwrap().ok);
+        assert!(
+            lane.handle_command(Command::Load(Box::new(Load {
+                tensorfs: None,
+                actor: String::new(),
+                construction: "fibo-2-ram".into(),
+                devices: "cuda:0".into(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    model_class: "Flux2Transformer2DModel".into(),
+                    snapshot: header_path.to_string_lossy().into_owned(),
+                    ..Default::default()
+                }],
+                attention_pin: String::new(),
+            })))
+            .unwrap()
+            .ok
+        );
+
+        let gpu0 = node_state
+            .vram_authority()
+            .get_or_create_device(0, 24 * 1024 * 1024 * 1024);
+        gpu0.set_model_residency(
+            "fibo-2-ram",
+            ModelResidencyTier::Gpu,
+            10 * 1024 * 1024 * 1024,
+            15 * 1024 * 1024 * 1024,
+            10 * 1024 * 1024 * 1024,
+            1,
+        );
+        assert_eq!(gpu0.snapshot().gpu_model_count, 1);
+
+        let reply = lane
+            .handle_command(Command::Map(Map {
+                construction: "fibo-2-ram".into(),
+                level: Level::Ram,
+                ..Default::default()
+            }))
+            .unwrap();
+        assert!(reply.ok);
+        assert_eq!(
+            gpu0.snapshot().gpu_model_count,
+            0,
+            "Map(Level::Ram) must bring vram_authority gpu_model_count to 0 so VAE/sidecar/GPU reclaim run"
+        );
+
+        // On daemon shutdown, `shutdown_all_llm_clients` disarms every GPU's shared sidecar cache.
+        let dev0_llm = node_state.llm_client_for_gpu(0);
+        *dev0_llm.shared_daemon.lock().unwrap() = Some((
+            dir.path().join("cozy-llama-gpu0.ipc"),
+            std::process::id(),
+        ));
+        assert!(dev0_llm.shared_daemon_target().is_some());
+        node_state.shutdown_all_llm_clients();
+        assert!(
+            dev0_llm.shared_daemon_target().is_none(),
+            "shutdown_all_llm_clients must disarm and tear down remembered shared sidecars"
+        );
     }
 
     #[test]

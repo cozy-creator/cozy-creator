@@ -3948,6 +3948,31 @@ impl SharedLlmClientCache {
         taken
     }
 
+    /// Close any cached IPC client AND terminate any remembered shared `cozy-llama` sidecar
+    /// daemon when the owning `cozy-runtime` process / `NodeDaemon` itself is shutting down.
+    ///
+    /// Safe in unit tests: `terminate_shared_daemon_pid` refuses `pid == 0` and
+    /// `pid == std::process::id()`, and verifies `/proc/{pid}/comm` + endpoint cmdline match.
+    pub fn shutdown_and_terminate(&self) {
+        drop(self.take());
+        let shared_target = self
+            .shared_daemon
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.loaded_vram_bytes.store(0, Ordering::Release);
+        self.record_memory_snapshot(None);
+        #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+        if let Some((endpoint, pid)) = shared_target {
+            let _ = terminate_shared_daemon_pid(pid, Some(endpoint.as_path()));
+        }
+        #[cfg(not(any(
+            test,
+            all(feature = "cuda", any(target_os = "linux", target_os = "windows"))
+        )))]
+        let _ = shared_target;
+    }
+
     /// Reconnect to the remembered detached shared daemon (if any) and synchronously unload its
     /// resident weights via `Map(Level::Ram)`, returning `(unload_ok, post_unload_snapshot)`.
     #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]

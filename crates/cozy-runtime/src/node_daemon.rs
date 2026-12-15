@@ -727,8 +727,8 @@ impl NodeDaemonState {
             .clone()
     }
 
-    /// Drain all per-GPU `cozy-llama` sidecar caches on daemon shutdown so every child process is
-    /// terminated and reaped cleanly.
+    /// Drain all per-GPU `cozy-llama` sidecar caches on daemon shutdown so every child and
+    /// detached shared sidecar process is terminated and reaped cleanly (freeing 100% of VRAM).
     pub fn shutdown_all_llm_clients(&self) {
         self.pre_encode_cache.cancel_all();
         let clients: Vec<SharedLlmClientCache> = {
@@ -736,7 +736,7 @@ impl NodeDaemonState {
             std::mem::take(&mut *map).into_values().collect()
         };
         for cache in clients {
-            drop(cache.take());
+            cache.shutdown_and_terminate();
         }
     }
 

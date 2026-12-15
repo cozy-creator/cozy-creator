@@ -309,7 +309,6 @@ impl LaneStreamRegistry {
         }
     }
 
-    #[cfg(all(test, unix))]
     fn len(&self) -> usize {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).streams.len()
     }
@@ -1266,7 +1265,6 @@ impl DeviceExecutor {
         }
     }
 
-    #[cfg(all(test, unix))]
     pub(crate) fn registered_lane_stream_count(&self) -> usize {
         self.lane_streams.len()
     }
@@ -1550,6 +1548,14 @@ impl DeviceExecutor {
         parts.end()
     }
 
+    /// Gracefully ends the executor by closing its channel first and waiting up to `grace` for it
+    /// to run cleanup/teardown (e.g. shutting down a detached shared `cozy-llama` sidecar) before
+    /// falling back to `SIGKILL` + `reap_group`.
+    pub(crate) fn terminate_gracefully(mut self, grace: Duration) -> io::Result<Ended> {
+        let parts = self.parts();
+        parts.end_with_grace(grace)
+    }
+
     fn parts(&mut self) -> Ending {
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
         if let Some((registry, token)) = self.lane_registration.take() {
@@ -1694,7 +1700,11 @@ struct Ending {
     ephemeral_root: Option<PathBuf>,
 }
 impl Ending {
-    fn end(mut self) -> io::Result<Ended> {
+    fn end(self) -> io::Result<Ended> {
+        self.end_with_grace(Duration::ZERO)
+    }
+
+    fn end_with_grace(mut self, grace: Duration) -> io::Result<Ended> {
         if self.lane_attached {
             if !self.socket.as_os_str().is_empty() {
                 let _ = fs::remove_file(&self.socket);
@@ -1733,7 +1743,14 @@ impl Ending {
                 )));
             }
         };
-        let _ = exact.kill();
+        let exited_gracefully = if !grace.is_zero() {
+            exact.wait_for(grace).unwrap_or(false)
+        } else {
+            false
+        };
+        if !exited_gracefully {
+            let _ = exact.kill();
+        }
         // Followers (degree > 1) stay in the leader's group and are ended too.
         let mut ended = match reap_group(exact, self.child.take()) {
             Ok(ended) => ended,

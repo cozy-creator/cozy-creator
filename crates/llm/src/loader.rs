@@ -5502,10 +5502,17 @@ pub fn reorder_qwen35_v_heads_ggml(
 /// Complete GGUF-ready model tensor payload packed into one page-locked
 /// [`crate::allocator::PinnedHostBuf`], ready for zero-copy, zero-I/O
 /// `ggml_backend_tensor_set` reloads after `Map(Level::Ram)`.
+///
+/// Optionally carries normal pageable (`Vec<u8>`, never `cuMemHostAlloc`-pinned) host-RAM copies
+/// of CPU-resident PLE / Engram embedding tables (`per_layer_token_embd.*`, `engram_embd.*`)
+/// when host RAM headroom permits, turning ~14 GiB disk re-reads on warm reloads into fast
+/// RAM-to-RAM `memcpy`s.
 pub struct PinnedModelWeights {
     buf: crate::allocator::PinnedHostBuf,
     /// Map from GGUF tensor name (`llama_name`) -> `(byte_offset, byte_len)` inside `buf`.
     tensors: std::collections::HashMap<String, (usize, usize)>,
+    /// Optional pageable (non-pinned) host-RAM copies of CPU-resident PLE / Engram tensors.
+    pageable_tensors: std::collections::HashMap<String, Vec<u8>>,
 }
 
 impl PinnedModelWeights {
@@ -5515,10 +5522,28 @@ impl PinnedModelWeights {
         self.buf.len()
     }
 
-    /// Number of cached tensors stored in this payload.
+    /// Total pageable (non-pinned) host-RAM bytes held for CPU-resident PLE / Engram tables.
+    #[inline]
+    pub fn pageable_byte_len(&self) -> usize {
+        self.pageable_tensors.values().map(Vec::len).sum()
+    }
+
+    /// Total host-RAM bytes held by this entry (pinned GPU-weight buffer + pageable PLE buffers).
+    #[inline]
+    pub fn total_host_bytes(&self) -> usize {
+        self.buf.len().saturating_add(self.pageable_byte_len())
+    }
+
+    /// Number of cached pinned tensors stored in this payload.
     #[inline]
     pub fn tensor_count(&self) -> usize {
         self.tensors.len()
+    }
+
+    /// Number of cached pageable (non-pinned) PLE / Engram tensors stored in this payload.
+    #[inline]
+    pub fn pageable_tensor_count(&self) -> usize {
+        self.pageable_tensors.len()
     }
 
     /// Look up `(byte_offset, byte_len)` inside [`Self::as_ptr`] for GGUF tensor `name`.
@@ -5527,11 +5552,17 @@ impl PinnedModelWeights {
         self.tensors.get(name).copied()
     }
 
-    /// Immutable byte slice for GGUF tensor `name` if cached.
+    /// Immutable byte slice for pinned GGUF tensor `name` if cached.
     pub fn tensor_slice(&self, name: &str) -> Option<&[u8]> {
         let (off, len) = self.tensor_offset_and_len(name)?;
         let end = off.checked_add(len)?;
         self.buf.as_slice().get(off..end)
+    }
+
+    /// Immutable byte slice for pageable (non-pinned) PLE / Engram tensor `name` if cached.
+    #[inline]
+    pub fn pageable_tensor_slice(&self, name: &str) -> Option<&[u8]> {
+        self.pageable_tensors.get(name).map(Vec::as_slice)
     }
 
     /// Base pointer to the page-locked host buffer.
@@ -5545,6 +5576,16 @@ impl PinnedModelWeights {
         buf: crate::allocator::PinnedHostBuf,
         tensors: std::collections::HashMap<String, (usize, usize)>,
     ) -> Self {
+        Self::from_parts_with_pageable(buf, tensors, std::collections::HashMap::new())
+    }
+
+    /// Construct from pre-validated `(buf, tensors)` plus optional pageable CPU-resident PLE
+    /// tensors (drops any out-of-bounds pinned entries defensively).
+    pub fn from_parts_with_pageable(
+        buf: crate::allocator::PinnedHostBuf,
+        tensors: std::collections::HashMap<String, (usize, usize)>,
+        pageable_tensors: std::collections::HashMap<String, Vec<u8>>,
+    ) -> Self {
         let total = buf.len();
         let valid = tensors
             .into_iter()
@@ -5553,6 +5594,7 @@ impl PinnedModelWeights {
         Self {
             buf,
             tensors: valid,
+            pageable_tensors,
         }
     }
 
@@ -5627,7 +5669,11 @@ impl PinnedModelWeights {
         let file = std::fs::File::open(path)?;
         let dst = &mut buf.as_mut_slice()[..data_len];
         read_file_exact_range(&file, header_len, dst)?;
-        Ok(Self { buf, tensors })
+        Ok(Self {
+            buf,
+            tensors,
+            pageable_tensors: std::collections::HashMap::new(),
+        })
     }
 
     /// Allocate a [`crate::allocator::PinnedHostBuf`] and populate 100% of it directly from
@@ -5649,7 +5695,11 @@ impl PinnedModelWeights {
         else {
             return Ok(None);
         };
-        Ok(Some(Self { buf, tensors }))
+        Ok(Some(Self {
+            buf,
+            tensors,
+            pageable_tensors: std::collections::HashMap::new(),
+        }))
     }
 }
 
@@ -5748,10 +5798,17 @@ fn read_file_exact_range(
 /// `llama_model_init_from_user` pass directly into one packed page-locked
 /// [`crate::allocator::PinnedHostBuf`] (zero `Vec<u8>` staging bounce, zero duplicate
 /// transcoding), reusable across `n_gpu_layers` OOM retries.
+///
+/// Optionally captures CPU-resident PLE / Engram tables (`per_layer_token_embd.*`,
+/// `engram_embd.*`) into bounded pageable `Vec<u8>` slots when host RAM headroom allows.
 pub struct PinnedModelWeightsBuilder {
     buf: crate::allocator::PinnedHostBuf,
     offsets: std::collections::HashMap<String, (usize, usize)>,
     written: std::collections::HashSet<String>,
+    pageable_budget_bytes: usize,
+    pageable_used_bytes: usize,
+    pageable_tensors: std::collections::HashMap<String, Vec<u8>>,
+    pageable_written: std::collections::HashSet<String>,
 }
 
 impl PinnedModelWeightsBuilder {
@@ -5799,11 +5856,28 @@ impl PinnedModelWeightsBuilder {
             buf,
             offsets,
             written: std::collections::HashSet::with_capacity(plan.tensors.len()),
+            pageable_budget_bytes: 0,
+            pageable_used_bytes: 0,
+            pageable_tensors: std::collections::HashMap::new(),
+            pageable_written: std::collections::HashSet::new(),
         })
     }
 
-    /// Mutable destination slice for tensor `name` with expected `nbytes`, along with whether
-    /// this tensor was already populated on an earlier `n_gpu_layers` attempt.
+    /// Enable bounded pageable (non-pinned) host-RAM caching for CPU-resident PLE / Engram
+    /// tables up to `budget_bytes`.
+    pub fn with_pageable_budget(mut self, budget_bytes: usize) -> Self {
+        self.pageable_budget_bytes = budget_bytes;
+        self
+    }
+
+    /// Configured pageable byte budget for CPU-resident PLE / Engram tables (`0` = disabled).
+    #[inline]
+    pub fn pageable_budget_bytes(&self) -> usize {
+        self.pageable_budget_bytes
+    }
+
+    /// Mutable destination slice for pinned tensor `name` with expected `nbytes`, along with
+    /// whether this tensor was already populated on an earlier `n_gpu_layers` attempt.
     pub fn slot_mut(&mut self, name: &str, nbytes: usize) -> Option<(bool, &mut [u8])> {
         let &(off, len) = self.offsets.get(name)?;
         if len != nbytes {
@@ -5815,20 +5889,63 @@ impl PinnedModelWeightsBuilder {
         Some((already_written, slice))
     }
 
-    /// Record that tensor `name` has been populated with valid GGUF bytes.
+    /// Mutable pageable (non-pinned) destination slice for a CPU-resident PLE / Engram tensor
+    /// (`per_layer_token_embd.*`, `engram_embd.*`) within [`Self::pageable_budget_bytes`].
+    ///
+    /// Uses fallible `try_reserve_exact` so low-memory conditions degrade seamlessly to disk
+    /// streaming instead of aborting.
+    pub fn pageable_slot_mut(&mut self, name: &str, nbytes: usize) -> Option<(bool, &mut [u8])> {
+        if nbytes == 0
+            || self.pageable_budget_bytes == 0
+            || !crate::engine::is_ple_embedding_tensor(name)
+        {
+            return None;
+        }
+        if self.pageable_tensors.contains_key(name) {
+            let already_written = self.pageable_written.contains(name);
+            let buf = self.pageable_tensors.get_mut(name)?;
+            if buf.len() != nbytes {
+                return None;
+            }
+            return Some((already_written, buf.as_mut_slice()));
+        }
+        let next_used = self.pageable_used_bytes.checked_add(nbytes)?;
+        if next_used > self.pageable_budget_bytes {
+            return None;
+        }
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(nbytes).ok()?;
+        buf.resize(nbytes, 0);
+        self.pageable_used_bytes = next_used;
+        let entry = self
+            .pageable_tensors
+            .entry(name.to_owned())
+            .or_insert(buf);
+        Some((false, entry.as_mut_slice()))
+    }
+
+    /// Record that pinned tensor `name` has been populated with valid GGUF bytes.
     pub fn mark_written(&mut self, name: &str) {
         if !self.written.contains(name) {
             self.written.insert(name.to_owned());
         }
     }
 
-    /// Number of distinct tensors populated so far.
+    /// Record that pageable PLE / Engram tensor `name` has been populated with valid GGUF bytes.
+    pub fn mark_pageable_written(&mut self, name: &str) {
+        if !self.pageable_written.contains(name) {
+            self.pageable_written.insert(name.to_owned());
+        }
+    }
+
+    /// Number of distinct pinned tensors populated so far.
     #[inline]
     pub fn written_count(&self) -> usize {
         self.written.len()
     }
 
-    /// Finalize into an immutable [`PinnedModelWeights`] containing every populated tensor.
+    /// Finalize into an immutable [`PinnedModelWeights`] containing every populated pinned tensor
+    /// and any populated pageable PLE / Engram tensors.
     pub fn finish(self) -> Option<PinnedModelWeights> {
         if self.written.is_empty() {
             return None;
@@ -5839,9 +5956,16 @@ impl PinnedModelWeightsBuilder {
             .into_iter()
             .filter(|(k, _)| written.contains(k))
             .collect();
+        let pageable_written = self.pageable_written;
+        let pageable_tensors = self
+            .pageable_tensors
+            .into_iter()
+            .filter(|(k, _)| pageable_written.contains(k))
+            .collect();
         Some(PinnedModelWeights {
             buf: self.buf,
             tensors,
+            pageable_tensors,
         })
     }
 }
@@ -6485,6 +6609,43 @@ pub mod live {
                 handled_via_pinned = true;
             }
 
+            // Secondary fast path for CPU-resident PLE / Engram tables: when live host RAM
+            // headroom allowed enabling a pageable `Vec<u8>` budget on `pinned_builder`, capture
+            // the PLE bytes in normal pageable RAM during the cold read so warm `Map(Level::Ram)`
+            // reloads copy from host RAM (~1-2s) instead of re-reading ~14 GiB from TensorFS.
+            if !handled_via_pinned
+                && let Some(builder) = st_ref.pinned_builder.as_deref_mut()
+                && let Some((already_written, slot)) = builder.pageable_slot_mut(&name, nbytes)
+            {
+                if !already_written {
+                    let t_read = std::time::Instant::now();
+                    if let Err(err) = ctx.plan.read_tensor_bytes_with_lora(
+                        ctx.checkpoint,
+                        ctx.lora,
+                        &name,
+                        slot,
+                    ) {
+                        st_ref.error = Some(format!("{name}: {err}"));
+                        return;
+                    }
+                    let read_ns = u64::try_from(t_read.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    st_ref.disk_to_host_ns = st_ref.disk_to_host_ns.saturating_add(read_ns);
+                    if let Some(writer) = st_ref.cache_writer.as_deref_mut() {
+                        writer.write_tensor(&name, slot);
+                    }
+                }
+                let t_h2d = std::time::Instant::now();
+                // SAFETY: `slot` is a pageable slice holding the exact `nbytes` bytes for `tensor`.
+                unsafe {
+                    ffi::ggml_backend_tensor_set(tensor, slot.as_ptr().cast(), 0, nbytes);
+                }
+                let h2d_ns = u64::try_from(t_h2d.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                st_ref.host_to_device_ns = st_ref.host_to_device_ns.saturating_add(h2d_ns);
+                st_ref.filled_bytes = st_ref.filled_bytes.saturating_add(nbytes as u64);
+                builder.mark_pageable_written(&name);
+                handled_via_pinned = true;
+            }
+
             if !handled_via_pinned
                 && st_ref.cache_writer.is_none()
                 && nbytes > super::DIRECT_STREAM_THRESHOLD_BYTES
@@ -6699,6 +6860,27 @@ pub mod live {
             // SAFETY: `tensor` is non-null and valid per `llama_model_init_from_user`.
             let nbytes = unsafe { ffi::ggml_nbytes(tensor) };
             let Some((off, len)) = ctx.weights.tensor_offset_and_len(name.as_ref()) else {
+                if let Some(slice) = ctx.weights.pageable_tensor_slice(name.as_ref()) {
+                    if slice.len() != nbytes {
+                        ctx.record_error(format!(
+                            "tensor `{name}` byte length mismatch in pageable PLE cache: cached {} B, expected {nbytes} B",
+                            slice.len()
+                        ));
+                        return;
+                    }
+                    let t_copy = std::time::Instant::now();
+                    // SAFETY: `slice` holds the exact `nbytes` bytes for `tensor` and
+                    // `ctx.weights` outlives `llama_model_init_from_user`.
+                    unsafe {
+                        ffi::ggml_backend_tensor_set(tensor, slice.as_ptr().cast(), 0, nbytes);
+                    }
+                    let copy_ns =
+                        u64::try_from(t_copy.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    ctx.host_to_device_ns.fetch_add(copy_ns, Ordering::Relaxed);
+                    ctx.filled_bytes
+                        .fetch_add(nbytes as u64, Ordering::Relaxed);
+                    return;
+                }
                 if crate::engine::is_ple_embedding_tensor(name.as_ref())
                     && let (Some(checkpoint), Some(plan)) =
                         (ctx.fallback_checkpoint, ctx.fallback_plan)

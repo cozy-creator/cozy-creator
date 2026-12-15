@@ -29,7 +29,8 @@ use tensorfs::sha256::hex_digest;
 use tensorfs::store::{component_weights_fingerprint, Checkpoint, ObjectFetcher, Store};
 
 use crate::allocator::{
-    default_llm_pinned_host_budget_bytes, host_admission_allows_pin, host_ram_budget_and_admission,
+    default_llm_pinned_host_budget_bytes, host_admission_allows_pageable_ple,
+    host_admission_allows_pin, host_ram_budget_and_admission,
     AccountingBackend, AllocError, AllocatorBridge, PinnedHostBuf,
     LLM_PINNED_HOST_SAFETY_FLOOR_BYTES,
 };
@@ -1004,17 +1005,28 @@ impl PinnedGgufHostCache {
     /// Prepare an in-flight [`PinnedModelWeightsBuilder`] for `plan` if budget, live host
     /// admission, and `cuMemHostAlloc` all allow.
     ///
-    /// CPU-resident PLE / Engram tables (`per_layer_token_embd.*`, `engram_embd.*`) are excluded
-    /// from [`PinnedModelWeightsBuilder`] so Qwen4's GPU decoder weights stay hot in pinned host
-    /// RAM across `Map(Level::Ram)` without page-locking huge CPU-only PLE tables.
+    /// CPU-resident PLE / Engram tables (`per_layer_token_embd.*`, `engram_embd.*`) are NEVER
+    /// page-locked inside [`PinnedModelWeightsBuilder`]; when live host RAM headroom permits
+    /// (`host_admission_allows_pageable_ple`), a bounded pageable `Vec<u8>` budget is attached so
+    /// warm `Map(Level::Ram)` reloads copy PLE tables from RAM instead of re-reading ~14 GiB from
+    /// TensorFS.
     pub fn try_prepare_builder(
         &mut self,
         plan: &GgufMetadataPlan,
         device: i32,
     ) -> Option<PinnedModelWeightsBuilder> {
         let needed = PinnedModelWeightsBuilder::packed_byte_len(plan)?;
+        let pre_alloc_admission = self.current_host_admission();
         let buf = self.try_alloc_for_entry(needed, device)?;
-        PinnedModelWeightsBuilder::new(plan, buf)
+        let mut builder = PinnedModelWeightsBuilder::new(plan, buf)?;
+        let ple_bytes = crate::engine::ple_cpu_resident_bytes(plan);
+        if ple_bytes > 0
+            && host_admission_allows_pageable_ple(pre_alloc_admission, needed, ple_bytes)
+            && let Ok(ple_usize) = usize::try_from(ple_bytes)
+        {
+            builder = builder.with_pageable_budget(ple_usize);
+        }
+        Some(builder)
     }
 
     /// Insert a populated [`PinnedModelWeights`] under `weights_fp`, evicting LRU entries first
@@ -2706,6 +2718,7 @@ impl ExecutorServer {
                             model = %model_label,
                             weights_fingerprint = %weights_fingerprint,
                             pinned_mib = pinned_weights.byte_len() / (1024 * 1024),
+                            pageable_ple_mib = pinned_weights.pageable_byte_len() / (1024 * 1024),
                             model_load_ms = eng.load_timings().model_load_ms,
                             h2d_ms = ?eng.load_timings().host_to_device_ms,
                             mmproj = ?load_config.mmproj_path,
@@ -2860,6 +2873,7 @@ impl ExecutorServer {
                             && let Some(weights) = builder.finish()
                         {
                             let cached_mib = weights.byte_len() / (1024 * 1024);
+                            let pageable_ple_mib = weights.pageable_byte_len() / (1024 * 1024);
                             if self
                                 .pinned_host_cache
                                 .insert(weights_fingerprint.clone(), Arc::new(weights))
@@ -2868,6 +2882,7 @@ impl ExecutorServer {
                                     model = %model_label,
                                     weights_fingerprint = %weights_fingerprint,
                                     pinned_mib = cached_mib,
+                                    pageable_ple_mib,
                                     "cached cold-loaded LLM weights in pinned host RAM for fast warm reload"
                                 );
                             }
@@ -7653,6 +7668,130 @@ mod tests {
             weights.byte_len() < 4096,
             "pinned buffer ({} B) must exclude 256 KiB PLE table",
             weights.byte_len()
+        );
+    }
+
+    #[test]
+    fn pinned_host_cache_caches_pageable_ple_when_headroom_allows_and_skips_when_tight() {
+        use crate::loader::{F32ElementTransform, GgufValue, MappedTensor, TensorReadMode};
+
+        let mut tensor_index = BTreeMap::new();
+        tensor_index.insert("blk.0.attn_q.weight".into(), 0);
+        tensor_index.insert("per_layer_token_embd.weight".into(), 1);
+        tensor_index.insert("per_layer_token_embd.scale".into(), 2);
+        let plan = GgufMetadataPlan {
+            version: 3,
+            kv: vec![(
+                "general.architecture".into(),
+                GgufValue::String("qwen4exp".into()),
+            )],
+            tensors: vec![
+                MappedTensor {
+                    llama_name: "blk.0.attn_q.weight".into(),
+                    source_key: None,
+                    ggml_type_id: crate::ffi_gen::GGML_TYPE_Q4_K,
+                    ggml_type_name: "q4_k".into(),
+                    ne: vec![256, 16],
+                    nbytes: 2304,
+                    sources: Vec::new(),
+                    permute_heads: None,
+                    read_mode: TensorReadMode::Direct,
+                    f32_transform: F32ElementTransform::None,
+                    qwen35_v_reorder: None,
+                },
+                MappedTensor {
+                    llama_name: "per_layer_token_embd.weight".into(),
+                    source_key: None,
+                    ggml_type_id: crate::ffi::GGML_TYPE_F8_E4M3,
+                    ggml_type_name: "f8_e4m3".into(),
+                    ne: vec![256, 1024],
+                    nbytes: 256 * 1024,
+                    sources: Vec::new(),
+                    permute_heads: None,
+                    read_mode: TensorReadMode::Direct,
+                    f32_transform: F32ElementTransform::None,
+                    qwen35_v_reorder: None,
+                },
+                MappedTensor {
+                    llama_name: "per_layer_token_embd.scale".into(),
+                    source_key: None,
+                    ggml_type_id: crate::ffi::GGML_TYPE_F32,
+                    ggml_type_name: "f32".into(),
+                    ne: vec![1],
+                    nbytes: 4,
+                    sources: Vec::new(),
+                    permute_heads: None,
+                    read_mode: TensorReadMode::Direct,
+                    f32_transform: F32ElementTransform::None,
+                    qwen35_v_reorder: None,
+                },
+            ],
+            tensor_index,
+        };
+
+        // 1. Ample host RAM headroom: pageable PLE budget is enabled while pinned buffer still
+        //    excludes CPU-resident PLE tensors.
+        let mut cache = PinnedGgufHostCache::with_budget(1024 * 1024 * 1024);
+        cache.set_admission_override(Some(32 * 1024 * 1024 * 1024));
+        let mut builder = cache
+            .try_prepare_builder(&plan, 0)
+            .expect("builder with ample headroom");
+        assert_eq!(builder.pageable_budget_bytes(), 256 * 1024 + 4);
+        assert!(builder.slot_mut("per_layer_token_embd.weight", 256 * 1024).is_none());
+        assert!(builder.pageable_slot_mut("blk.0.attn_q.weight", 2304).is_none());
+        {
+            let (already, slot) = builder.slot_mut("blk.0.attn_q.weight", 2304).unwrap();
+            assert!(!already);
+            slot.fill(0x11);
+        }
+        builder.mark_written("blk.0.attn_q.weight");
+        {
+            let (already, slot) = builder
+                .pageable_slot_mut("per_layer_token_embd.weight", 256 * 1024)
+                .expect("pageable PLE weight slot");
+            assert!(!already);
+            slot.fill(0x7B);
+        }
+        builder.mark_pageable_written("per_layer_token_embd.weight");
+        // Retry sees `already_written == true` without reallocating.
+        {
+            let (already, slot) = builder
+                .pageable_slot_mut("per_layer_token_embd.weight", 256 * 1024)
+                .expect("retry pageable PLE weight slot");
+            assert!(already);
+            assert_eq!(slot[0], 0x7B);
+        }
+        // Unmarked pageable tensor is excluded on `finish()`.
+        {
+            let (already, slot) = builder
+                .pageable_slot_mut("per_layer_token_embd.scale", 4)
+                .expect("pageable PLE scale slot");
+            assert!(!already);
+            slot.fill(0x22);
+        }
+        let weights = builder.finish().expect("finalized weights");
+        assert_eq!(weights.tensor_count(), 1);
+        assert!(weights.byte_len() < 4096);
+        assert_eq!(weights.pageable_tensor_count(), 1);
+        assert_eq!(weights.pageable_byte_len(), 256 * 1024);
+        assert_eq!(
+            weights.pageable_tensor_slice("per_layer_token_embd.weight").unwrap()[0],
+            0x7B
+        );
+        assert!(weights.pageable_tensor_slice("per_layer_token_embd.scale").is_none());
+
+        // 2. Tight host RAM headroom (< 8 GiB PLE headroom): pinned GPU weights still succeed,
+        //    while pageable PLE caching is disabled (`pageable_budget_bytes() == 0`).
+        let mut tight_cache = PinnedGgufHostCache::with_budget(1024 * 1024 * 1024);
+        tight_cache.set_admission_override(Some(2 * 1024 * 1024 * 1024));
+        let mut tight_builder = tight_cache
+            .try_prepare_builder(&plan, 0)
+            .expect("builder must still pin GPU weights under tight PLE headroom");
+        assert_eq!(tight_builder.pageable_budget_bytes(), 0);
+        assert!(
+            tight_builder
+                .pageable_slot_mut("per_layer_token_embd.weight", 256 * 1024)
+                .is_none()
         );
     }
 
