@@ -908,6 +908,31 @@ impl Journal {
         })
     }
 
+    /// Unlinks any pre-existing on-disk SQLite journal files (`executions.sqlite3`, `-wal`, `-shm`,
+    /// `-journal`) under `root` when starting in zero-trace in-memory mode (ignoring `NotFound`),
+    /// so pods hot-swapped from an older worker image leave zero SQLite files on disk.
+    pub(crate) fn remove_stale_disk_files(root: &Path) {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let path = root.join(format!("{FILE}{suffix}"));
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    tracing::info!(
+                        path = %path.display(),
+                        "removed stale disk journal file on zero-trace startup"
+                    );
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed removing stale disk journal file on zero-trace startup"
+                    );
+                }
+            }
+        }
+    }
+
     /// Opens a shared in-memory SQLite journal (`file:cozy_engine_journal_<id>?mode=memory&cache=shared`)
     /// with `PRAGMA temp_store=MEMORY` so zero SQLite files (`executions.sqlite3`, `-wal`, `-shm`)
     /// ever touch disk. Used in remote zero-trace mode.

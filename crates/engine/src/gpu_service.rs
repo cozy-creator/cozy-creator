@@ -1520,6 +1520,44 @@ fn should_keep_demoted_cozy_llama(
         .saturating_add(COZY_LLAMA_DEMOTE_VRAM_HEADROOM_BYTES);
     total >= needed
 }
+
+/// Residual VRAM held by a live idle `cozy-runtime` node daemon (CUDA primary context +
+/// cuBLAS/cuDNN handles + optional warm companion `cozy-llama` sidecar CUDA context, ~1.4 GiB
+/// observed on RTX 4090 after Fibo-2).
+const COZY_RUNTIME_DAEMON_IDLE_CONTEXT_BYTES: u64 = 1536 * 1024 * 1024;
+/// Minimum extra GPU VRAM headroom (beyond `incoming_gpu_bytes +
+/// COZY_RUNTIME_DAEMON_IDLE_CONTEXT_BYTES`) required to keep an idle `cozy-runtime` node daemon
+/// alive across a cross-executor handoff to a standalone executor (covering incoming KV cache,
+/// compute scratch, and NVIDIA driver reserve; combined with idle context = 4 GiB).
+const COZY_RUNTIME_DAEMON_KEEP_VRAM_HEADROOM_BYTES: u64 = 2560 * 1024 * 1024;
+/// Graceful EOF shutdown wait when terminating an idle `cozy-runtime` node daemon so its
+/// `ExecutorSession::drop` terminates any detached shared `cozy-llama` sidecar before exit.
+const NODE_DAEMON_GRACEFUL_SHUTDOWN_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(2);
+
+/// Whether GPU VRAM is tight enough for `incoming_gpu_bytes` (e.g. Qwen4-35B ~22.8 GB on a
+/// 24 GB RTX 4090) that any idle `cozy-runtime` node daemon (and its companion `cozy-llama`
+/// sidecar) must be terminated to reclaim 100% of VRAM (`0 MiB` residual context) instead of
+/// staying alive with closed/demoted lanes.
+///
+/// On 32 GB+ GPUs (RTX 5090, H100, etc.) where `gpu_total - incoming_gpu_bytes >= 4 GiB`,
+/// returns `false` so the node daemon stays warm for fast lane reuse.
+fn should_terminate_idle_node_daemon_for_vram(
+    gpu_total_bytes: Option<u64>,
+    incoming_gpu_bytes: u64,
+) -> bool {
+    if incoming_gpu_bytes == 0 {
+        return false;
+    }
+    let total = match gpu_total_bytes {
+        Some(total) if total > 0 => total,
+        _ => return false,
+    };
+    let needed = incoming_gpu_bytes
+        .saturating_add(COZY_RUNTIME_DAEMON_IDLE_CONTEXT_BYTES)
+        .saturating_add(COZY_RUNTIME_DAEMON_KEEP_VRAM_HEADROOM_BYTES);
+    total < needed
+}
 /// The most an executor ended for disk is waited on to exit (a rank's CUDA teardown took 14.5 s on an A40).
 const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -2337,7 +2375,7 @@ impl Pool {
         incoming_gpu_bytes: u64,
         host_available_bytes: u64,
     ) -> io::Result<usize> {
-        let (retired_count, retired_lane_attached) = self.retire_conflicting_idle_executors(
+        let (mut retired_count, retired_lane_attached) = self.retire_conflicting_idle_executors(
             engine,
             id,
             incoming,
@@ -2347,15 +2385,53 @@ impl Pool {
             "cross_executor_retired_idle",
             false,
         )?;
+        // On tight-VRAM GPUs (e.g. 24 GB RTX 4090 when incoming `qwen4-35b` needs ~22.8 GB),
+        // merely closing idle `cozy-runtime` lanes leaves ~950 MiB of daemon CUDA primary context
+        // + ~430 MiB of sidecar `cozy-llama` CUDA context on the GPU, forcing partial CPU spill.
+        // When VRAM headroom is tight for a standalone incoming job, gracefully terminate any
+        // completely idle (`registered_lanes() == 0`) node-wide `cozy-runtime` daemon so both
+        // processes exit cleanly and return 100% of VRAM (`0 MiB` residual).
+        let mut terminated_idle_daemons = 0usize;
+        if incoming.degree > 0 && !incoming.executor.is_lane_attached() {
+            let mut min_gpu_total: Option<u64> = None;
+            let mut all_known = true;
+            for gpu in incoming.lane() {
+                match self.gpu_total_bytes(gpu) {
+                    Some(total) => {
+                        min_gpu_total = Some(match min_gpu_total {
+                            Some(cur) => cur.min(total),
+                            None => total,
+                        });
+                    }
+                    None => {
+                        all_known = false;
+                        break;
+                    }
+                }
+            }
+            let gpu_total = if all_known { min_gpu_total } else { None };
+            if should_terminate_idle_node_daemon_for_vram(gpu_total, incoming_gpu_bytes) {
+                terminated_idle_daemons = self.retire_idle_node_daemons(
+                    engine,
+                    id,
+                    incoming,
+                    "freeing GPUs from an idle executor",
+                    "cross_executor_terminated_idle_node_daemon",
+                );
+                retired_count += terminated_idle_daemons;
+            }
+        }
         // When a non-daemon standalone executor (e.g. `cozy-llm`, either fresh spawn OR reloading
         // after `Map(Level::Ram)`) just closed an idle `lane_attached` `cozy-runtime` lane on a
-        // dedicated host, give the daemon's async `ExecutorSession::drop` a short bounded window
-        // to release VMM slabs/VAE/sidecar VRAM back to CUDA before `Load` runs (non-fatal on
-        // timeout because the live node daemon retains its primary CUDA context).
+        // dedicated host (and kept the node daemon alive on a spacious GPU), give the daemon's
+        // async `ExecutorSession::drop` a short bounded window to release VMM slabs/VAE/sidecar
+        // VRAM back to CUDA before `Load` runs (non-fatal on timeout because the live node daemon
+        // retains its primary CUDA context).
         let incoming_needs_gpu_load =
             !incoming.started || !incoming.loaded.values().any(|&level| level == Level::Gpu);
         if retired_count > 0
             && retired_lane_attached
+            && terminated_idle_daemons == 0
             && !incoming.executor.is_lane_attached()
             && incoming_needs_gpu_load
             && self.config.host.mode == HostMode::Dedicated
@@ -6227,6 +6303,70 @@ impl Pool {
         terminated
     }
 
+    /// Gracefully terminate every active node-wide `cozy-runtime` daemon that has zero attached
+    /// lanes (`registered_lanes() == 0`) so tight-VRAM GPUs (e.g. 24 GB RTX 4090 loading a
+    /// ~22.8 GB standalone LLM) reclaim 100% of VRAM (daemon primary CUDA context + sidecar
+    /// `cozy-llama` CUDA context). Transitions each retired daemon entry back to `MultiLaneKnown`
+    /// so the next `cozy-runtime` call respawns cleanly without re-probing.
+    fn retire_idle_node_daemons(
+        &self,
+        engine: &Engine,
+        id: &str,
+        incoming: &Session,
+        stage_message: &str,
+        note_event: &str,
+    ) -> usize {
+        let entries: Vec<Arc<NodeDaemonEntry>> = {
+            self.node_daemons.lock().unwrap().values().cloned().collect()
+        };
+        let lane = incoming.lane();
+        let mut terminated = 0usize;
+        for entry in entries {
+            let taken = {
+                let mut guard = entry.state.lock().unwrap();
+                match guard.as_ref() {
+                    Some(NodeDaemonState::Active { control, .. })
+                        if control.birth != incoming.executor.birth
+                            && control.registered_lanes() == 0 =>
+                    {
+                        std::mem::replace(&mut *guard, Some(NodeDaemonState::MultiLaneKnown))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(NodeDaemonState::Active { control, .. }) = taken {
+                if !id.is_empty() {
+                    say(engine, id, stage_message);
+                }
+                let birth = control.birth.clone();
+                let pid = birth.pid;
+                tracing::info!(
+                    pid,
+                    incoming = %incoming.env,
+                    gpus = ?lane,
+                    "terminating idle node-wide cozy-runtime daemon to reclaim full VRAM for tight incoming job"
+                );
+                if let Err(err) = control.terminate_gracefully(NODE_DAEMON_GRACEFUL_SHUTDOWN_WAIT) {
+                    tracing::warn!(
+                        pid,
+                        error = %err,
+                        "graceful termination of idle node-wide cozy-runtime daemon failed"
+                    );
+                }
+                self.purge_dead_node_daemon(&birth);
+                self.idle_changed();
+                self.notes.note(serde_json::json!({
+                    "event": note_event,
+                    "pid": pid,
+                    "incoming": incoming.env,
+                    "gpus": lane,
+                }));
+                terminated += 1;
+            }
+        }
+        terminated
+    }
+
     /// Terminate every active supervised node-wide `cozy-runtime` daemon cleanly, returning the
     /// terminated daemon `Birth`s so callers like `retire_native_executors` can await their exit.
     fn terminate_all_node_daemons(&self) -> io::Result<Vec<Birth>> {
@@ -9474,6 +9614,49 @@ mod gpu_affinity_tests {
         // Unknown GPU capacity -> conservative kill fallback.
         assert!(!should_keep_demoted_cozy_llama(None, 0, 64 * GIB));
     }
+
+    #[test]
+    fn should_terminate_idle_node_daemon_for_vram_checks_tight_vs_spacious_gpus() {
+        const GIB: u64 = 1 << 30;
+        const RTX_4090_BYTES: u64 = 25_757_220_864; // ~23.99 GiB
+        const RTX_5090_BYTES: u64 = 34_190_917_632; // ~31.84 GiB
+        const QWEN4_35B_BYTES: u64 = 22_800_000_000; // 22.8 GB decimal (~21.23 GiB)
+
+        // 24 GB RTX 4090 + 22.8 GB Qwen4-35B -> tight (< 4 GiB margin), must terminate idle daemon.
+        assert!(should_terminate_idle_node_daemon_for_vram(
+            Some(RTX_4090_BYTES),
+            QWEN4_35B_BYTES
+        ));
+        // 32 GB RTX 5090 + 22.8 GB Qwen4-35B -> spacious (~10.6 GiB margin), keep daemon alive.
+        assert!(!should_terminate_idle_node_daemon_for_vram(
+            Some(RTX_5090_BYTES),
+            QWEN4_35B_BYTES
+        ));
+        // 80 GB H100 + 22.8 GB Qwen4-35B -> spacious, keep daemon alive.
+        assert!(!should_terminate_idle_node_daemon_for_vram(
+            Some(80 * GIB),
+            QWEN4_35B_BYTES
+        ));
+        // 24 GB RTX 4090 + small 6 GB LLM -> spacious (~18 GiB margin), keep daemon alive.
+        assert!(!should_terminate_idle_node_daemon_for_vram(
+            Some(RTX_4090_BYTES),
+            6 * GIB
+        ));
+        // 32 GB RTX 5090 + huge 29 GiB model -> tight, terminate idle daemon.
+        assert!(should_terminate_idle_node_daemon_for_vram(
+            Some(RTX_5090_BYTES),
+            29 * GIB
+        ));
+        // Zero incoming bytes or unknown GPU capacity -> never terminate proactively.
+        assert!(!should_terminate_idle_node_daemon_for_vram(
+            Some(RTX_4090_BYTES),
+            0
+        ));
+        assert!(!should_terminate_idle_node_daemon_for_vram(
+            None,
+            QWEN4_35B_BYTES
+        ));
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -11606,5 +11789,133 @@ if __name__ == "__main__":
 
         drop(incoming_dit);
         pool.stop().expect("stop pool");
+    }
+
+    #[test]
+    fn prepare_gpu_call_terminates_idle_node_daemon_on_tight_vram_and_keeps_on_spacious_gpu() {
+        const GIB: u64 = 1 << 30;
+        const RTX_4090_BYTES: u64 = 25_757_220_864;
+        const RTX_5090_BYTES: u64 = 34_190_917_632;
+        const QWEN4_35B_BYTES: u64 = 22_800_000_000;
+
+        let run_case = |gpu_bytes: u64, expect_daemon_terminated: bool| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let dit_bin = write_mock_cozy_runtime(dir.path(), "mock-cozy-runtime-vram", 1);
+            let map_log = dir.path().join("map.log");
+            let llama_bin =
+                write_mock_cozy_llama(dir.path(), "mock-cozy-llama-vram", true, &map_log);
+            let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+            let mut cfg: GpuConfig =
+                serde_json::from_value(serde_json::json!({ "devices": "0" })).expect("gpu config");
+            cfg.inventory = vec![crate::machine::receipt::Gpu {
+                device_index: 0,
+                device_name: "Mock GPU".into(),
+                device_uuid: "GPU-mock-0".into(),
+                driver_version: "570.0".into(),
+                memory_bytes: gpu_bytes,
+                pci_bus_id: "0000:01:00.0".into(),
+                compute_cap: "8.9".into(),
+                memory_class: "discrete".into(),
+            }];
+            let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
+            let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
+
+            let held_dit = make_held_strassen_gen(&dir.path().join("dit-gens"), dit_bin.clone());
+            let dit_plan = make_strassen_plan(&held_dit, &dit_bin, 1);
+            let mut dit_session = pool
+                .new_session(&engine, &held_dit, &dit_plan, 0, |_, _| Ok(()))
+                .expect("open cozy-runtime lane 0");
+            dit_session.started = true;
+            dit_session.loaded.insert("fibo-2".into(), Level::Gpu);
+            let daemon_pid = pool
+                .node_daemon_pid_for(&dit_bin)
+                .expect("node daemon must be running after opening lane 0");
+            let daemon_birth = dit_session.executor.birth.clone();
+            assert_eq!(daemon_birth.pid, daemon_pid);
+            assert!(matches!(
+                pool.keep_idle(&engine, dit_session).expect("keep dit idle"),
+                Disposition::Cached
+            ));
+
+            let gens_dir = dir.path().join("gens-llm");
+            fs::create_dir_all(&gens_dir).unwrap();
+            let qwen4_builtin = api::builtins::find("qwen4").expect("qwen4 builtin");
+            let gen_id = "cccccccccccccccccccccccccccccccc";
+            crate::published::publish_native_generation(
+                &gens_dir,
+                gen_id,
+                "_/qwen4",
+                "0.1.0",
+                &qwen4_builtin.interface_value(),
+                "sha256:qwen4-test",
+                &crate::native_executor::NativeExecutor::Llm(llama_bin),
+            )
+            .expect("publish llm gen");
+            let catalog = crate::catalog::Catalog::new(&gens_dir).unwrap();
+            let held_llm = catalog.resolve(gen_id).expect("resolve llm gen");
+            let llm_plan = Plan {
+                id: "plan-qwen4".into(),
+                construction: "qwen4-ask".into(),
+                executor: "env-qwen4-ask".into(),
+                executor_binary: None,
+                installation: "qwen4".into(),
+                generation: held_llm.record.identity.clone(),
+                entrypoint: "ask".into(),
+                slots: vec![],
+                sources: vec![],
+                unbound: BTreeMap::new(),
+                degree: 1,
+            };
+            let incoming_llm = pool
+                .new_session(&engine, &held_llm, &llm_plan, 0, |_, _| Ok(()))
+                .expect("spawn standalone cozy-llama");
+
+            let retired = pool
+                .prepare_gpu_call_for_bytes_with_host_avail(
+                    &engine,
+                    "",
+                    &incoming_llm,
+                    QWEN4_35B_BYTES,
+                    64 * GIB,
+                )
+                .expect("prepare_gpu_call_for_bytes");
+
+            if expect_daemon_terminated {
+                assert_eq!(
+                    retired, 2,
+                    "tight VRAM must retire both the idle lane and its idle node daemon"
+                );
+                assert!(
+                    pool.node_daemon_pid_for(&dit_bin).is_none(),
+                    "tight 24 GB GPU must terminate idle cozy-runtime node daemon to free 100% VRAM"
+                );
+                assert!(
+                    daemon_birth.ended().unwrap_or(false),
+                    "terminated idle node daemon OS process must have exited"
+                );
+            } else {
+                assert_eq!(
+                    retired, 1,
+                    "spacious GPU retires only the idle lane while keeping node daemon alive"
+                );
+                assert_eq!(
+                    pool.node_daemon_pid_for(&dit_bin),
+                    Some(daemon_pid),
+                    "spacious 32 GB GPU must keep node daemon alive for fast lane reuse"
+                );
+                assert!(
+                    !daemon_birth.ended().unwrap_or(true),
+                    "node daemon OS process must remain alive on spacious 32 GB GPU"
+                );
+            }
+
+            drop(incoming_llm);
+            pool.stop().expect("stop pool");
+        };
+
+        // RTX 4090 (24 GB) with 22.8 GB Qwen4-35B -> terminates idle node daemon.
+        run_case(RTX_4090_BYTES, true);
+        // RTX 5090 (32 GB) with 22.8 GB Qwen4-35B -> keeps node daemon warm.
+        run_case(RTX_5090_BYTES, false);
     }
 }

@@ -962,6 +962,34 @@ pub fn host_admission_allows_pin(admission_bytes: i64, bytes: usize) -> bool {
     (admission_bytes as u64) >= needed
 }
 
+/// Extra host-RAM headroom (`8 GiB`, on top of [`host_ram_budget_and_admission`]'s OS/cgroup
+/// reserve) required before caching CPU-resident PLE / Engram tables in pageable `Vec<u8>`
+/// alongside [`crate::loader::PinnedModelWeights`].
+pub const PLE_PAGEABLE_HOST_HEADROOM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Pure check whether live host-RAM `admission_bytes` has enough headroom to cache `ple_bytes`
+/// of CPU-resident PLE / Engram tables (`per_layer_token_embd.*`, `engram_embd.*`) in normal
+/// pageable `Vec<u8>` (never `cuMemHostAlloc`-pinned) alongside `pinned_bytes`.
+///
+/// Accounts for `2 * ple_bytes` so both the pageable cache copy and `llama.cpp`'s live CPU
+/// tensor buffer fit simultaneously with [`PLE_PAGEABLE_HOST_HEADROOM_BYTES`] to spare.
+/// Returns `false` when `admission_bytes == i64::MAX` (unreadable host RAM) so huge multi-GiB
+/// pageable allocations are never attempted blindly.
+#[inline]
+pub fn host_admission_allows_pageable_ple(
+    admission_bytes: i64,
+    pinned_bytes: usize,
+    ple_bytes: u64,
+) -> bool {
+    if ple_bytes == 0 || admission_bytes <= 0 || admission_bytes == i64::MAX {
+        return false;
+    }
+    let required = (pinned_bytes as u64)
+        .saturating_add(ple_bytes.saturating_mul(2))
+        .saturating_add(PLE_PAGEABLE_HOST_HEADROOM_BYTES);
+    (admission_bytes as u64) >= required
+}
+
 /// Query live host-RAM admission and return `true` iff pinning `bytes` fits within
 /// [`host_ram_budget_and_admission`]'s live headroom.
 #[inline]
@@ -1843,5 +1871,46 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn host_admission_allows_pageable_ple_respects_headroom_and_unreadable_guard() {
+        let gib = 1024u64 * 1024 * 1024;
+        let pinned_22g = (22 * gib) as usize;
+        let ple_14g = 14 * gib;
+        // Required = 22 GiB + 2 * 14 GiB + 8 GiB = 58 GiB.
+        assert!(host_admission_allows_pageable_ple(
+            (300 * gib) as i64,
+            pinned_22g,
+            ple_14g
+        ));
+        assert!(host_admission_allows_pageable_ple(
+            (58 * gib) as i64,
+            pinned_22g,
+            ple_14g
+        ));
+        assert!(!host_admission_allows_pageable_ple(
+            (58 * gib - 1) as i64,
+            pinned_22g,
+            ple_14g
+        ));
+        // 64 GiB workstation (~40 GiB admission) safely declines pageable 14 GiB PLE cache.
+        assert!(!host_admission_allows_pageable_ple(
+            (40 * gib) as i64,
+            pinned_22g,
+            ple_14g
+        ));
+        // Zero PLE bytes, non-positive admission, or unreadable host RAM (`i64::MAX`) decline.
+        assert!(!host_admission_allows_pageable_ple(
+            (300 * gib) as i64,
+            pinned_22g,
+            0
+        ));
+        assert!(!host_admission_allows_pageable_ple(0, pinned_22g, ple_14g));
+        assert!(!host_admission_allows_pageable_ple(
+            i64::MAX,
+            pinned_22g,
+            ple_14g
+        ));
     }
 }

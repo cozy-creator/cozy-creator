@@ -309,6 +309,7 @@ impl Engine {
         ephemeral: Option<Arc<crate::ephemeral::EphemeralRoot>>,
     ) -> io::Result<Arc<Self>> {
         let (mut journal, reader) = if zero_trace {
+            Journal::remove_stale_disk_files(root);
             let uri = format!(
                 "file:cozy_engine_journal_{}?mode=memory&cache=shared",
                 crate::uuid::simple()
@@ -2809,5 +2810,44 @@ mod tests {
         let first_len = u32::from_le_bytes([multi[5], multi[6], multi[7], multi[8]]) as usize;
         let first_chunk_only = &multi[..5 + 4 + 12 + first_len];
         assert!(cipher.open_bytes("aad-key", first_chunk_only).is_err());
+    }
+
+    #[test]
+    fn zero_trace_startup_unlinks_stale_sqlite_files_from_prior_worker_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let exec_root = dir.path().join("execution");
+        fs::create_dir_all(&exec_root).unwrap();
+        let stale_files = [
+            exec_root.join("executions.sqlite3"),
+            exec_root.join("executions.sqlite3-wal"),
+            exec_root.join("executions.sqlite3-shm"),
+            exec_root.join("executions.sqlite3-journal"),
+        ];
+        for path in &stale_files {
+            fs::write(path, b"stale sqlite bytes").unwrap();
+        }
+        let unrelated = exec_root.join("keep-me.txt");
+        fs::write(&unrelated, b"keep").unwrap();
+
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open_with_zero_trace(&exec_root, store.clone(), true, false).unwrap();
+        assert!(engine.is_zero_trace());
+        for path in &stale_files {
+            assert!(
+                !path.exists(),
+                "zero-trace startup must unlink stale {}",
+                path.display()
+            );
+        }
+        assert!(
+            unrelated.exists(),
+            "zero-trace startup must not remove unrelated files"
+        );
+
+        // Fresh directory with no pre-existing SQLite files opens cleanly (NotFound ignored).
+        let fresh_root = dir.path().join("fresh-execution");
+        let fresh_engine = Engine::open_with_zero_trace(&fresh_root, store, true, false).unwrap();
+        assert!(fresh_engine.is_zero_trace());
+        assert!(!fresh_root.join("executions.sqlite3").exists());
     }
 }
