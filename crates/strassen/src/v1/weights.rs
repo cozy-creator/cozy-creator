@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Deref;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -667,6 +668,7 @@ enum LoaderMode {
     HostMap {
         tensors: Arc<BTreeMap<String, Arc<Vec<u8>>>>,
         metadata: Option<Arc<BTreeMap<String, (DimVec, DType)>>>,
+        allow_float_cast: bool,
         seed: Option<u64>,
     },
     Checkpoint {
@@ -955,6 +957,7 @@ impl WeightLoader {
             LoaderMode::HostMap {
                 tensors: Arc::new(wrapped),
                 metadata: None,
+                allow_float_cast: false,
                 seed: Some(seed),
             },
             None,
@@ -978,6 +981,7 @@ impl WeightLoader {
             LoaderMode::HostMap {
                 tensors: Arc::new(wrapped),
                 metadata: None,
+                allow_float_cast: false,
                 seed: Some(seed),
             },
             Some(engine),
@@ -1017,12 +1021,104 @@ impl WeightLoader {
             LoaderMode::HostMap {
                 tensors: Arc::new(tensors),
                 metadata: Some(Arc::new(metadata)),
+                allow_float_cast: false,
                 seed: None,
             },
             Some(engine),
         )
         .with_target_arch(arch)
         .with_vram_budget(vram, 512 * 1024 * 1024))
+    }
+
+    /// Load weights from an in-memory HuggingFace `.safetensors` buffer bound to an [`Engine`]
+    /// (CPU, CUDA, or Metal).
+    ///
+    /// Validates the 8-byte header length prefix, UTF-8 JSON header, tensor dtypes/shapes,
+    /// non-overlapping bounds-checked `data_offsets`, and exact `numel * dtype.byte_size()` byte
+    /// lengths upfront. Floating-point weights (`F32`, `BF16`, `F16`) automatically convert to
+    /// the layer's declared floating-point [`DType`] (e.g. `F32` / `F16` weights loaded into
+    /// BF16 [`nn::Linear`] or [`nn::RMSNorm`]), while shape mismatches, missing required keys,
+    /// and non-float dtype mismatches fail loudly with [`Error::Weights`].
+    pub fn from_safetensors_bytes(engine: Arc<Engine>, bytes: &[u8]) -> Result<Self> {
+        let (tensors, metadata) = parse_safetensors_bytes(bytes)?;
+        Ok(Self::from_parsed_safetensors(engine, tensors, metadata))
+    }
+
+    /// Load weights from a single HuggingFace `.safetensors` file on disk bound to an [`Engine`]
+    /// (CPU, CUDA, or Metal).
+    pub fn from_safetensors(engine: Arc<Engine>, path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let bytes = std::fs::read(path).map_err(|e| {
+            Error::Weights(format!(
+                "failed to read safetensors file '{}': {e}",
+                path.display()
+            ))
+        })?;
+        Self::from_safetensors_bytes(engine, &bytes)
+    }
+
+    /// Load weights from multiple HuggingFace `.safetensors` shard files (e.g.
+    /// `model-00001-of-00002.safetensors`, `model-00002-of-00002.safetensors`) bound to an
+    /// [`Engine`] (CPU, CUDA, or Metal).
+    ///
+    /// Rejects empty shard lists and duplicate tensor keys across shards with [`Error::Weights`].
+    pub fn from_safetensors_files<I, P>(engine: Arc<Engine>, paths: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        let mut tensors = BTreeMap::new();
+        let mut metadata = BTreeMap::new();
+        let mut count = 0usize;
+        for path in paths {
+            let path = path.as_ref();
+            count += 1;
+            let bytes = std::fs::read(path).map_err(|e| {
+                Error::Weights(format!(
+                    "failed to read safetensors shard '{}': {e}",
+                    path.display()
+                ))
+            })?;
+            let (shard_tensors, shard_meta) = parse_safetensors_bytes(&bytes).map_err(|e| {
+                Error::Weights(format!("in safetensors shard '{}': {e}", path.display()))
+            })?;
+            for (key, data) in shard_tensors {
+                if tensors.contains_key(&key) {
+                    return Err(Error::Weights(format!(
+                        "duplicate safetensors weight key {key:?} across shards (second occurrence in '{}')",
+                        path.display()
+                    )));
+                }
+                tensors.insert(key, data);
+            }
+            metadata.extend(shard_meta);
+        }
+        if count == 0 {
+            return Err(Error::Weights(
+                "from_safetensors_files requires at least one safetensors shard path".into(),
+            ));
+        }
+        Ok(Self::from_parsed_safetensors(engine, tensors, metadata))
+    }
+
+    fn from_parsed_safetensors(
+        engine: Arc<Engine>,
+        tensors: BTreeMap<String, Arc<Vec<u8>>>,
+        metadata: BTreeMap<String, (DimVec, DType)>,
+    ) -> Self {
+        let arch = engine.arch();
+        let vram = engine.vram_budget_bytes();
+        Self::with_mode(
+            LoaderMode::HostMap {
+                tensors: Arc::new(tensors),
+                metadata: Some(Arc::new(metadata)),
+                allow_float_cast: true,
+                seed: None,
+            },
+            Some(engine),
+        )
+        .with_target_arch(arch)
+        .with_vram_budget(vram, 512 * 1024 * 1024)
     }
 
     /// Checkpoint-backed mode validating presence of required keys and resolving optional keys.
@@ -1171,19 +1267,44 @@ impl WeightLoader {
             LoaderMode::HostMap {
                 tensors,
                 metadata,
+                allow_float_cast,
                 seed,
             } => {
+                let mut src_dtype_override = None;
                 if let Some(meta) = metadata
                     && let Some(&(exp_shape, exp_dtype)) = meta.get(&key)
-                    && (exp_shape != shape || exp_dtype != dtype)
                 {
-                    return Err(Error::Weights(format!(
-                        "host weight {key:?} metadata mismatch: map has shape {:?} ({exp_dtype}), declared {:?} ({dtype})",
-                        exp_shape.as_slice(),
-                        shape.as_slice()
-                    )));
+                    if exp_shape != shape {
+                        return Err(Error::Weights(format!(
+                            "host weight {key:?} metadata mismatch: map has shape {:?} ({exp_dtype}), declared {:?} ({dtype})",
+                            exp_shape.as_slice(),
+                            shape.as_slice()
+                        )));
+                    }
+                    if exp_dtype != dtype {
+                        if *allow_float_cast
+                            && is_castable_float_dtype(exp_dtype)
+                            && is_castable_float_dtype(dtype)
+                        {
+                            src_dtype_override = Some(exp_dtype);
+                        } else {
+                            return Err(Error::Weights(format!(
+                                "host weight {key:?} metadata mismatch: map has shape {:?} ({exp_dtype}), declared {:?} ({dtype})",
+                                exp_shape.as_slice(),
+                                shape.as_slice()
+                            )));
+                        }
+                    }
                 }
-                let found = tensors.get(&key).cloned();
+                let found = match (tensors.get(&key), src_dtype_override) {
+                    (Some(raw), Some(src_dtype)) => {
+                        let f32s = crate::v1::engine::decode_bytes_to_f32(raw, src_dtype)?;
+                        let converted = crate::v1::engine::encode_f32_to_bytes(&f32s, dtype)?;
+                        Some(Arc::new(converted))
+                    }
+                    (Some(raw), None) => Some(Arc::clone(raw)),
+                    (None, _) => None,
+                };
                 if let Some(ref bytes) = found {
                     if bytes.len() as u64 != logical_bytes {
                         return Err(Error::Weights(format!(
@@ -2354,15 +2475,25 @@ impl WeightLoader {
                         )?;
                         reg
                     }
-                    LoaderMode::HostMap { tensors, seed, .. } => {
+                    LoaderMode::HostMap {
+                        tensors,
+                        metadata,
+                        allow_float_cast,
+                        seed,
+                    } => {
+                        let resolved;
+                        let map_ref = if *allow_float_cast {
+                            resolved = resolve_host_map_for_entries(
+                                entries,
+                                tensors,
+                                metadata.as_deref(),
+                            )?;
+                            &resolved
+                        } else {
+                            tensors.as_ref()
+                        };
                         BoundBlockRegion::from_host_bytes_varena(
-                            &rt,
-                            vdev,
-                            upload,
-                            layout,
-                            tensors,
-                            *seed,
-                            set_name,
+                            &rt, vdev, upload, layout, map_ref, *seed, set_name,
                         )?
                     }
                     LoaderMode::Synthetic { seed, .. } => BoundBlockRegion::from_synthetic_varena(
@@ -2387,9 +2518,25 @@ impl WeightLoader {
                         )?;
                         reg
                     }
-                    LoaderMode::HostMap { tensors, seed, .. } => {
+                    LoaderMode::HostMap {
+                        tensors,
+                        metadata,
+                        allow_float_cast,
+                        seed,
+                    } => {
+                        let resolved;
+                        let map_ref = if *allow_float_cast {
+                            resolved = resolve_host_map_for_entries(
+                                entries,
+                                tensors,
+                                metadata.as_deref(),
+                            )?;
+                            &resolved
+                        } else {
+                            tensors.as_ref()
+                        };
                         let (reg, _) = BoundBlockRegion::from_host_bytes_standalone(
-                            &rt, layout, tensors, *seed,
+                            &rt, layout, map_ref, *seed,
                         )?;
                         reg
                     }
@@ -2509,9 +2656,27 @@ impl WeightLoader {
                         };
                         (converted, sha)
                     }
-                    LoaderMode::HostMap { tensors, seed, .. } => {
+                    LoaderMode::HostMap {
+                        tensors,
+                        metadata,
+                        allow_float_cast,
+                        seed,
+                    } => {
                         if let Some(buf) = tensors.get(&entry.key) {
-                            (buf.as_ref().clone(), None)
+                            let bytes = if *allow_float_cast
+                                && let Some(meta) = metadata.as_deref()
+                                && let Some(&(_, src_dtype)) = meta.get(&entry.key)
+                                && src_dtype != entry.dtype
+                                && is_castable_float_dtype(src_dtype)
+                                && is_castable_float_dtype(entry.dtype)
+                            {
+                                let f32s =
+                                    crate::v1::engine::decode_bytes_to_f32(buf, src_dtype)?;
+                                crate::v1::engine::encode_f32_to_bytes(&f32s, entry.dtype)?
+                            } else {
+                                buf.as_ref().clone()
+                            };
+                            (bytes, None)
                         } else {
                             let numel = entry.shape.numel()?;
                             let vals = crate::v1::engine::synthesize_weight_f32(
@@ -2617,6 +2782,174 @@ impl WeightLoader {
             groups: st.groups.clone(),
         }
     }
+}
+
+/// Maximum accepted `.safetensors` JSON header byte length (100 MiB, matching the HuggingFace
+/// `safetensors` reference implementation and `tensorfs`).
+const MAX_SAFETENSORS_HEADER_BYTES: u64 = 100 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct SafetensorsEntry {
+    dtype: String,
+    shape: Vec<u64>,
+    data_offsets: [u64; 2],
+}
+
+type ParsedSafetensors = (
+    BTreeMap<String, Arc<Vec<u8>>>,
+    BTreeMap<String, (DimVec, DType)>,
+);
+
+#[inline]
+fn is_castable_float_dtype(dtype: DType) -> bool {
+    matches!(dtype, DType::F32 | DType::Bf16 | DType::Fp16)
+}
+
+fn parse_safetensors_dtype(name: &str, raw: &str) -> Result<DType> {
+    match raw {
+        "F32" => Ok(DType::F32),
+        "BF16" => Ok(DType::Bf16),
+        "F16" => Ok(DType::Fp16),
+        "F8_E4M3" => Ok(DType::Fp8E4m3),
+        "I8" => Ok(DType::I8),
+        "I32" => Ok(DType::I32),
+        "I64" => Ok(DType::I64),
+        "U8" => Ok(DType::U8),
+        other => Err(Error::Weights(format!(
+            "safetensors tensor {name:?}: unsupported dtype {other:?}"
+        ))),
+    }
+}
+
+fn parse_safetensors_bytes(bytes: &[u8]) -> Result<ParsedSafetensors> {
+    let header_len_bytes: [u8; 8] = bytes
+        .get(..8)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| {
+            Error::Weights(format!(
+                "safetensors buffer truncated: {} bytes (need at least 8-byte header length prefix)",
+                bytes.len()
+            ))
+        })?;
+    let header_len = u64::from_le_bytes(header_len_bytes);
+    if header_len == 0 || header_len > MAX_SAFETENSORS_HEADER_BYTES {
+        return Err(Error::Weights(format!(
+            "safetensors header length {header_len} out of bounds (must be 1..={MAX_SAFETENSORS_HEADER_BYTES})"
+        )));
+    }
+    let data_start_u64 = 8u64.checked_add(header_len).ok_or_else(|| {
+        Error::Weights(format!(
+            "safetensors header length {header_len} overflows offset"
+        ))
+    })?;
+    let file_len = bytes.len() as u64;
+    if data_start_u64 > file_len {
+        return Err(Error::Weights(format!(
+            "safetensors header length {header_len} exceeds total buffer length {file_len}"
+        )));
+    }
+    let data_start = usize::try_from(data_start_u64).map_err(|_| {
+        Error::Weights(format!(
+            "safetensors data start offset {data_start_u64} exceeds usize"
+        ))
+    })?;
+    let header_str = std::str::from_utf8(&bytes[8..data_start])
+        .map_err(|e| Error::Weights(format!("safetensors header is not valid UTF-8: {e}")))?;
+    let mut doc: BTreeMap<String, serde_json::Value> =
+        serde_json::from_str(header_str).map_err(|e| {
+            Error::Weights(format!(
+                "safetensors header is not a valid JSON object: {e}"
+            ))
+        })?;
+    doc.remove("__metadata__");
+
+    let data_len = file_len - data_start_u64;
+    let mut tensors = BTreeMap::new();
+    let mut metadata = BTreeMap::new();
+    let mut spans: Vec<(u64, u64, String)> = Vec::with_capacity(doc.len());
+
+    for (name, value) in doc {
+        let entry: SafetensorsEntry = serde_json::from_value(value).map_err(|e| {
+            Error::Weights(format!(
+                "safetensors tensor {name:?}: invalid header entry: {e}"
+            ))
+        })?;
+        let dtype = parse_safetensors_dtype(&name, &entry.dtype)?;
+        let mut dims = Vec::with_capacity(entry.shape.len());
+        for &d in &entry.shape {
+            let dim = usize::try_from(d).map_err(|_| {
+                Error::Weights(format!(
+                    "safetensors tensor {name:?}: dimension {d} overflows usize"
+                ))
+            })?;
+            dims.push(dim);
+        }
+        let shape = DimVec::from_slice(&dims)
+            .map_err(|e| Error::Weights(format!("safetensors tensor {name:?}: {e}")))?;
+        let expected_bytes = shape
+            .byte_len(dtype)
+            .map_err(|e| Error::Weights(format!("safetensors tensor {name:?}: {e}")))?;
+        let [start, end] = entry.data_offsets;
+        if start > end {
+            return Err(Error::Weights(format!(
+                "safetensors tensor {name:?}: invalid data_offsets [{start}, {end}] (start > end)"
+            )));
+        }
+        // Compare relative to `data_len` before adding `data_start` to prevent u64 wraparound.
+        if end > data_len {
+            return Err(Error::Weights(format!(
+                "safetensors tensor {name:?}: data_offsets [{start}, {end}] exceed payload length {data_len}"
+            )));
+        }
+        let span_len = end - start;
+        if span_len != expected_bytes as u64 {
+            return Err(Error::Weights(format!(
+                "safetensors tensor {name:?}: data_offsets span {span_len} bytes, expected {expected_bytes} bytes for shape {:?} ({dtype})",
+                shape.as_slice()
+            )));
+        }
+        spans.push((start, end, name.clone()));
+        let abs_start = data_start + start as usize;
+        let abs_end = data_start + end as usize;
+        tensors.insert(name.clone(), Arc::new(bytes[abs_start..abs_end].to_vec()));
+        metadata.insert(name, (shape, dtype));
+    }
+
+    spans.sort_unstable_by_key(|s| (s.0, s.1));
+    if let Some(pair) = spans.windows(2).find(|w| w[0].1 > w[1].0) {
+        return Err(Error::Weights(format!(
+            "safetensors overlapping data_offsets: {:?} [{}..{}] overlaps {:?} [{}..{}]",
+            pair[0].2, pair[0].0, pair[0].1, pair[1].2, pair[1].0, pair[1].1
+        )));
+    }
+
+    Ok((tensors, metadata))
+}
+
+#[cfg(feature = "cuda")]
+fn resolve_host_map_for_entries(
+    entries: &[ActiveWeightEntry],
+    tensors: &BTreeMap<String, Arc<Vec<u8>>>,
+    metadata: Option<&BTreeMap<String, (DimVec, DType)>>,
+) -> Result<BTreeMap<String, Arc<Vec<u8>>>> {
+    let mut out = BTreeMap::new();
+    for entry in entries {
+        if let Some(raw) = tensors.get(&entry.key) {
+            let resolved = if let Some(meta) = metadata
+                && let Some(&(_, src_dtype)) = meta.get(&entry.key)
+                && src_dtype != entry.dtype
+                && is_castable_float_dtype(src_dtype)
+                && is_castable_float_dtype(entry.dtype)
+            {
+                let f32s = crate::v1::engine::decode_bytes_to_f32(raw, src_dtype)?;
+                Arc::new(crate::v1::engine::encode_f32_to_bytes(&f32s, entry.dtype)?)
+            } else {
+                Arc::clone(raw)
+            };
+            out.insert(entry.key.clone(), resolved);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
@@ -4808,5 +5141,319 @@ mod tests {
             v_w_off >= k_w_off + 512,
             "k and v must each occupy individually aligned weight+scale slots, got k={k_w_off}, v={v_w_off}"
         );
+    }
+
+    fn build_safetensors_buffer(
+        entries: &[(&str, &str, &[usize], &[u8])],
+        metadata: Option<serde_json::Value>,
+    ) -> Vec<u8> {
+        let mut header = serde_json::Map::new();
+        if let Some(meta) = metadata {
+            header.insert("__metadata__".to_owned(), meta);
+        }
+        let mut payload = Vec::new();
+        for &(name, dtype, shape, raw) in entries {
+            let start = payload.len();
+            payload.extend_from_slice(raw);
+            let end = payload.len();
+            header.insert(
+                name.to_owned(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        let mut out = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&header_bytes);
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    #[test]
+    fn safetensors_roundtrip_f32_bf16_f16_and_linear_forward_on_cpu() {
+        use crate::v1::engine::encode_f32_to_bytes;
+
+        // fc1: [2, 4] F32 weight + [2] F16 bias
+        // fc2: [2, 2] BF16 weight
+        // Plus raw typed tensors (F8_E4M3, I8, I32, U8) to verify exact bit-level preservation.
+        let w1_f32 =
+            encode_f32_to_bytes(&[1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 3.0, -1.0], DType::F32).unwrap();
+        let b1_f16 = encode_f32_to_bytes(&[0.5, -0.25], DType::Fp16).unwrap();
+        let w2_bf16 = encode_f32_to_bytes(&[2.0, 0.0, 1.0, 1.0], DType::Bf16).unwrap();
+        let fp8_raw = [0x38u8, 0x40, 0x44, 0x48];
+        let i8_raw = [(-3i8) as u8, 5u8, 0u8, 127u8];
+        let i32_raw: Vec<u8> = [7i32, -42i32]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let u8_raw = [10u8, 20, 30];
+
+        let buf = build_safetensors_buffer(
+            &[
+                ("fc1.weight", "F32", &[2, 4], &w1_f32),
+                ("fc1.bias", "F16", &[2], &b1_f16),
+                ("fc2.weight", "BF16", &[2, 2], &w2_bf16),
+                ("quant.fp8", "F8_E4M3", &[2, 2], &fp8_raw),
+                ("quant.i8", "I8", &[4], &i8_raw),
+                ("meta.i32", "I32", &[2], &i32_raw),
+                ("meta.u8", "U8", &[3], &u8_raw),
+            ],
+            Some(serde_json::json!({ "format": "pt", "author": "strassen-test" })),
+        );
+
+        let engine = Engine::cpu(SmArch::Sm89);
+        let wl = WeightLoader::from_safetensors_bytes(Arc::clone(&engine), &buf).unwrap();
+        let model = wl
+            .pinned_group("mlp", |g| {
+                let fc1 = g.linear_bias("fc1", 4, 2)?;
+                let fc2 = g.linear("fc2", 2, 2)?;
+                let q_fp8 = g.tensor_dtype("quant.fp8", [2, 2], DType::Fp8E4m3)?;
+                let q_i8 = g.tensor_dtype("quant.i8", [4], DType::I8)?;
+                let m_i32 = g.tensor_dtype("meta.i32", [2], DType::I32)?;
+                let m_u8 = g.tensor_dtype("meta.u8", [3], DType::U8)?;
+                Ok((fc1, fc2, q_fp8, q_i8, m_i32, m_u8))
+            })
+            .unwrap();
+
+        assert_eq!(model.2.host_bytes().unwrap(), &fp8_raw);
+        assert_eq!(model.3.host_bytes().unwrap(), &i8_raw);
+        assert_eq!(model.4.host_bytes().unwrap(), i32_raw.as_slice());
+        assert_eq!(model.5.host_bytes().unwrap(), &u8_raw);
+
+        let ctx = StepCtx::with_engine(engine, 256 * 1024).unwrap();
+        ctx.begin_step();
+        let x = ctx
+            .from_host_f32_as_bf16(&[1.0, 2.0, 3.0, 4.0], [1, 4])
+            .unwrap();
+        let y = model
+            .with_pinned(&ctx, |(fc1, fc2, ..)| {
+                let h = fc1.forward(&ctx, &x)?;
+                fc2.forward(&ctx, &h)
+            })
+            .unwrap();
+        let vals = ctx.to_host_f32(&y).unwrap();
+        // h = [1*1 + 2*2 + 0.5, 3*3 - 1*4 - 0.25] = [5.5, 4.75]
+        // y = [2*5.5, 5.5 + 4.75] = [11.0, 10.25]
+        assert_eq!(y.shape(), &[1, 2]);
+        assert!((vals[0] - 11.0).abs() < 1e-2, "got {:?}", vals);
+        assert!((vals[1] - 10.25).abs() < 1e-2, "got {:?}", vals);
+    }
+
+    #[test]
+    fn safetensors_single_file_and_multi_shard_roundtrip() {
+        use crate::v1::engine::encode_f32_to_bytes;
+
+        let dir = tempfile::tempdir().unwrap();
+        let w1 = encode_f32_to_bytes(&[1.0, 0.0, 0.0, 2.0], DType::F32).unwrap();
+        let b1 = encode_f32_to_bytes(&[0.5, -0.5], DType::Bf16).unwrap();
+        let w2 = encode_f32_to_bytes(&[3.0, 1.0], DType::Fp16).unwrap();
+
+        let single_path = dir.path().join("single.safetensors");
+        std::fs::write(
+            &single_path,
+            build_safetensors_buffer(
+                &[
+                    ("fc1.weight", "F32", &[2, 2], &w1),
+                    ("fc1.bias", "BF16", &[2], &b1),
+                ],
+                None,
+            ),
+        )
+        .unwrap();
+
+        let engine = Engine::cpu(SmArch::Sm89);
+        let wl_single = WeightLoader::from_safetensors(Arc::clone(&engine), &single_path).unwrap();
+        let fc1_single = wl_single
+            .pinned_group("single", |g| g.linear_bias("fc1", 2, 2))
+            .unwrap();
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 256 * 1024).unwrap();
+        ctx.begin_step();
+        let x = ctx.from_host_f32_as_bf16(&[2.0, 3.0], [1, 2]).unwrap();
+        let y = fc1_single
+            .with_pinned(&ctx, |l| l.forward(&ctx, &x))
+            .unwrap();
+        let vals = ctx.to_host_f32(&y).unwrap();
+        // [1*2 + 0.5, 2*3 - 0.5] = [2.5, 5.5]
+        assert!((vals[0] - 2.5).abs() < 1e-2, "got {:?}", vals);
+        assert!((vals[1] - 5.5).abs() < 1e-2, "got {:?}", vals);
+
+        // Multi-shard load across two files
+        let shard1 = dir.path().join("model-00001-of-00002.safetensors");
+        let shard2 = dir.path().join("model-00002-of-00002.safetensors");
+        std::fs::write(
+            &shard1,
+            build_safetensors_buffer(
+                &[
+                    ("fc1.weight", "F32", &[2, 2], &w1),
+                    ("fc1.bias", "BF16", &[2], &b1),
+                ],
+                None,
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &shard2,
+            build_safetensors_buffer(&[("fc2.weight", "F16", &[1, 2], &w2)], None),
+        )
+        .unwrap();
+
+        let wl_sharded =
+            WeightLoader::from_safetensors_files(Arc::clone(&engine), [&shard1, &shard2]).unwrap();
+        let net = wl_sharded
+            .pinned_group("sharded", |g| {
+                Ok((g.linear_bias("fc1", 2, 2)?, g.linear("fc2", 2, 1)?))
+            })
+            .unwrap();
+        let y2 = net
+            .with_pinned(&ctx, |(l1, l2)| {
+                let h = l1.forward(&ctx, &x)?;
+                l2.forward(&ctx, &h)
+            })
+            .unwrap();
+        let out2 = ctx.to_host_f32(&y2).unwrap();
+        // 3*2.5 + 1*5.5 = 13.0
+        assert_eq!(y2.shape(), &[1, 1]);
+        assert!((out2[0] - 13.0).abs() < 1e-2, "got {:?}", out2);
+
+        // Duplicate key across shards must fail with Error::Weights
+        let dup_err = WeightLoader::from_safetensors_files(Arc::clone(&engine), [&shard1, &shard1])
+            .expect_err("duplicate shard keys must be rejected");
+        assert!(matches!(dup_err, Error::Weights(_)));
+        assert!(dup_err.to_string().contains("duplicate"));
+
+        // Empty shard list must fail with Error::Weights
+        let empty_err =
+            WeightLoader::from_safetensors_files(Arc::clone(&engine), std::iter::empty::<&Path>())
+                .expect_err("empty shard list must be rejected");
+        assert!(matches!(empty_err, Error::Weights(_)));
+
+        // Missing path must fail with Error::Weights
+        let missing_err =
+            WeightLoader::from_safetensors(engine, dir.path().join("does-not-exist.safetensors"))
+                .expect_err("missing file must fail");
+        assert!(matches!(missing_err, Error::Weights(_)));
+    }
+
+    #[test]
+    fn safetensors_rejects_malformed_truncated_oob_overlapping_and_wrong_size() {
+        let engine = Engine::cpu(SmArch::Sm89);
+
+        // 1. Truncated buffers (< 8 bytes)
+        let truncated: [&[u8]; 2] = [&[], &[1, 2, 3, 4]];
+        for bad in truncated {
+            let err = WeightLoader::from_safetensors_bytes(Arc::clone(&engine), bad)
+                .expect_err("truncated buffer must fail");
+            assert!(matches!(err, Error::Weights(_)));
+        }
+
+        // 2. Zero header length & header length exceeding MAX_SAFETENSORS_HEADER_BYTES
+        for bad_len in [0u64, MAX_SAFETENSORS_HEADER_BYTES + 1, 1024] {
+            let mut buf = bad_len.to_le_bytes().to_vec();
+            buf.extend_from_slice(b"{}");
+            let err = WeightLoader::from_safetensors_bytes(Arc::clone(&engine), &buf)
+                .expect_err("invalid header length must fail");
+            assert!(matches!(err, Error::Weights(_)));
+        }
+
+        // Helper to wrap raw header bytes + payload
+        let raw_st = |header: &[u8], payload: &[u8]| {
+            let mut buf = (header.len() as u64).to_le_bytes().to_vec();
+            buf.extend_from_slice(header);
+            buf.extend_from_slice(payload);
+            buf
+        };
+
+        // 3. Invalid UTF-8 & malformed JSON & non-object JSON
+        let bad_headers: [&[u8]; 3] = [&[0xff, 0xfe], b"{not json", b"[]"];
+        for bad_hdr in bad_headers {
+            let err =
+                WeightLoader::from_safetensors_bytes(Arc::clone(&engine), &raw_st(bad_hdr, &[]))
+                    .expect_err("malformed header must fail");
+            assert!(matches!(err, Error::Weights(_)));
+        }
+
+        // 4. Unsupported dtype
+        let unsupported = raw_st(
+            br#"{"w":{"dtype":"F64","shape":[1],"data_offsets":[0,8]}}"#,
+            &[0u8; 8],
+        );
+        let err = WeightLoader::from_safetensors_bytes(Arc::clone(&engine), &unsupported)
+            .expect_err("unsupported dtype must fail");
+        assert!(matches!(err, Error::Weights(_)));
+
+        // 5. Reversed offsets (start > end)
+        let reversed = raw_st(
+            br#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[8,4]}}"#,
+            &[0u8; 8],
+        );
+        let err = WeightLoader::from_safetensors_bytes(Arc::clone(&engine), &reversed)
+            .expect_err("start > end must fail");
+        assert!(matches!(err, Error::Weights(_)));
+
+        // 6. Out-of-bounds offset (and hostile u64::MAX wraparound attempt)
+        let oob = raw_st(
+            br#"{"w":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#,
+            &[0u8; 4],
+        );
+        let err = WeightLoader::from_safetensors_bytes(Arc::clone(&engine), &oob)
+            .expect_err("OOB offset must fail");
+        assert!(matches!(err, Error::Weights(_)));
+
+        let wrap_hdr = format!(
+            r#"{{"w":{{"dtype":"U8","shape":[1],"data_offsets":[{},{}]}}}}"#,
+            u64::MAX - 2,
+            u64::MAX - 1
+        );
+        let wrap = raw_st(wrap_hdr.as_bytes(), &[0u8; 4]);
+        let err = WeightLoader::from_safetensors_bytes(Arc::clone(&engine), &wrap)
+            .expect_err("u64 wraparound offset must fail");
+        assert!(matches!(err, Error::Weights(_)));
+
+        // 7. Wrong byte span for (shape, dtype)
+        let wrong_size = raw_st(
+            br#"{"w":{"dtype":"F32","shape":[2,2],"data_offsets":[0,8]}}"#,
+            &[0u8; 16],
+        );
+        let err = WeightLoader::from_safetensors_bytes(Arc::clone(&engine), &wrong_size)
+            .expect_err("byte span mismatch must fail");
+        assert!(matches!(err, Error::Weights(_)));
+
+        // 8. Overlapping data_offsets
+        let overlap = raw_st(
+            br#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"b":{"dtype":"F32","shape":[2],"data_offsets":[4,12]}}"#,
+            &[0u8; 12],
+        );
+        let err = WeightLoader::from_safetensors_bytes(Arc::clone(&engine), &overlap)
+            .expect_err("overlapping offsets must fail");
+        assert!(matches!(err, Error::Weights(_)));
+        assert!(err.to_string().contains("overlapping"));
+
+        // 9. Declaration-time shape mismatch, non-float dtype mismatch, and missing key
+        let valid = build_safetensors_buffer(
+            &[
+                ("w.weight", "F32", &[2, 4], &[0u8; 32]),
+                ("q.weight", "I8", &[4], &[0u8; 4]),
+            ],
+            None,
+        );
+        let wl = WeightLoader::from_safetensors_bytes(engine, &valid).unwrap();
+        let shape_err = wl
+            .linear("w", 2, 4) // declares [4, 2] vs stored [2, 4]
+            .expect_err("shape mismatch must fail");
+        assert!(matches!(shape_err, Error::Weights(_)));
+
+        let dtype_err = wl
+            .tensor_dtype("q.weight", [4], DType::Bf16)
+            .expect_err("I8 -> Bf16 cast must fail");
+        assert!(matches!(dtype_err, Error::Weights(_)));
+
+        let missing_err = wl
+            .linear("absent", 4, 2)
+            .expect_err("missing required key must fail");
+        assert!(matches!(missing_err, Error::Weights(_)));
     }
 }
