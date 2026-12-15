@@ -6761,7 +6761,7 @@ mod tests {
     #[test]
     fn rewrite_profile_4561_json_repair_negative_split_and_pony_prefix_work() {
         // 1. Fibo-2 JSON EOF-brace repair
-        let fibo_profile = resolve_rewrite_profile("fibo-2/generate", None, &[], false);
+        let fibo_profile = resolve_rewrite_profile("fibo-2", "fibo-2/generate", None, &[], false);
         assert!(fibo_profile.json_output);
         let repaired = clean_rewritten_prompt_for_profile(
             r#"{"short_description":"red mug on table","objects":[{"description":"mug"}]"#,
@@ -6771,6 +6771,7 @@ mod tests {
 
         // 2. Pony V6 split POSITIVE / NEGATIVE + positive-prefix contract check
         let pony_profile = resolve_rewrite_profile(
+            "sdxl-pony",
             "sdxl/generate",
             Some("purplesmartai/pony-diffusion-v6-xl@0.1.0"),
             &["dialect-pony".to_owned()],
