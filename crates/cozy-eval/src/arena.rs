@@ -117,6 +117,12 @@ pub struct ArenaMatchRecord {
     pub strip_path: Option<String>,
 }
 
+/// Default number of deterministic bootstrap resamples for 95% Elo and win-rate CIs.
+pub const DEFAULT_BOOTSTRAP_RESAMPLES: usize = 1000;
+
+/// Deterministic PRNG seed for reproducible bootstrap confidence intervals.
+pub const DEFAULT_BOOTSTRAP_SEED: u64 = 0xC027_E7A1_B007_574A;
+
 /// Directed pairwise head-to-head statistics for `row_model` against `col_model`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PairwiseStats {
@@ -127,6 +133,15 @@ pub struct PairwiseStats {
     pub total: usize,
     /// Effective win rate `(wins + 0.5 * (ties + position_bias_ties)) / total` in `[0.0, 1.0]`.
     pub win_rate: f64,
+    /// Lower bound of the deterministic 95% bootstrap confidence interval for `win_rate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub win_rate_ci_low: Option<f64>,
+    /// Upper bound of the deterministic 95% bootstrap confidence interval for `win_rate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub win_rate_ci_high: Option<f64>,
+    /// Exact two-sided binomial sign-test p-value over decisive matches (`wins` vs `losses`, H0: p=0.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p_value: Option<f64>,
 }
 
 /// Aggregated leaderboard entry for one model in an [`ArenaReport`].
@@ -136,6 +151,12 @@ pub struct ArenaModelRating {
     pub model: String,
     /// Deterministic Bradley-Terry Elo rating anchored so the mean across all models is `1000.0`.
     pub elo: f64,
+    /// Lower bound of the deterministic 95% bootstrap confidence interval for `elo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elo_ci_low: Option<f64>,
+    /// Upper bound of the deterministic 95% bootstrap confidence interval for `elo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elo_ci_high: Option<f64>,
     pub wins: usize,
     pub losses: usize,
     pub ties: usize,
@@ -196,6 +217,226 @@ impl Default for ArenaConfig {
     }
 }
 
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn solve_bt_elo_from_matrices(n: usize, wins: &[Vec<f64>], totals: &[Vec<f64>]) -> Vec<f64> {
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![ARENA_ELO_ANCHOR];
+    }
+    let mut p = vec![1.0_f64; n];
+    let mut next_p = vec![1.0_f64; n];
+
+    for _ in 0..BT_MAX_ITERS {
+        let mut max_log_diff = 0.0_f64;
+        for i in 0..n {
+            let mut w_i = 0.0_f64;
+            let mut denom = 0.0_f64;
+            for j in 0..n {
+                if i == j {
+                    continue;
+                }
+                w_i += wins[i][j] + BT_SYMMETRIC_PRIOR;
+                denom += (totals[i][j] + 2.0 * BT_SYMMETRIC_PRIOR) / (p[i] + p[j]);
+            }
+            next_p[i] = if denom > 0.0 {
+                (w_i / denom).max(1e-12)
+            } else {
+                1.0
+            };
+        }
+        let mean_log: f64 = next_p.iter().map(|x| x.ln()).sum::<f64>() / (n as f64);
+        let norm_factor = (-mean_log).exp();
+        for i in 0..n {
+            next_p[i] *= norm_factor;
+            let diff = (next_p[i].ln() - p[i].ln()).abs();
+            if diff > max_log_diff {
+                max_log_diff = diff;
+            }
+        }
+        p.copy_from_slice(&next_p);
+        if max_log_diff < BT_TOL {
+            break;
+        }
+    }
+
+    let scale = 400.0 / 10.0_f64.ln();
+    let raw_elos: Vec<f64> = p
+        .iter()
+        .map(|&pi| ARENA_ELO_ANCHOR + scale * pi.ln())
+        .collect();
+    let actual_mean = raw_elos.iter().sum::<f64>() / (n as f64);
+    raw_elos
+        .into_iter()
+        .map(|e| round2(e - (actual_mean - ARENA_ELO_ANCHOR)))
+        .collect()
+}
+
+fn percentile_sorted(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let pos = q.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    let frac = pos - (lo as f64);
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+/// Exact two-sided binomial sign-test p-value over decisive wins vs losses (`H0: p = 0.5`).
+///
+/// Computed in log-space (overflow-safe for arbitrary `n`). Returns `None` when `wins + losses == 0`.
+pub fn binomial_two_sided_p_value(wins: usize, losses: usize) -> Option<f64> {
+    let n = wins.checked_add(losses)?;
+    if n == 0 {
+        return None;
+    }
+    let k = wins.min(losses);
+    let mut ln_fact = Vec::with_capacity(n + 1);
+    ln_fact.push(0.0_f64);
+    for i in 1..=n {
+        ln_fact.push(ln_fact[i - 1] + (i as f64).ln());
+    }
+    let n_ln2 = (n as f64) * 2.0_f64.ln();
+    let mut tail = 0.0_f64;
+    for i in 0..=k {
+        let log_prob = ln_fact[n] - ln_fact[i] - ln_fact[n - i] - n_ln2;
+        tail += log_prob.exp();
+    }
+    Some(round4((2.0 * tail).clamp(0.0, 1.0)))
+}
+
+/// Compute deterministic 95% percentile bootstrap confidence intervals `[low, high]` for a
+/// pairwise effective win rate (`(wins + 0.5 * ties) / total`).
+///
+/// Returns `None` when `wins + losses + ties == 0` or `num_samples == 0`.
+pub fn bootstrap_pairwise_win_rate_ci(
+    wins: usize,
+    losses: usize,
+    ties: usize,
+    num_samples: usize,
+    seed: u64,
+) -> Option<(f64, f64)> {
+    let total = wins + losses + ties;
+    if total == 0 || num_samples == 0 {
+        return None;
+    }
+    let mut rng = seed;
+    let mut draws = Vec::with_capacity(num_samples);
+    let w_end = wins as u64;
+    let t_end = (wins + ties) as u64;
+    let total_u64 = total as u64;
+    for _ in 0..num_samples {
+        let mut score_sum = 0.0_f64;
+        for _ in 0..total {
+            let pick = splitmix64_next(&mut rng) % total_u64;
+            if pick < w_end {
+                score_sum += 1.0;
+            } else if pick < t_end {
+                score_sum += 0.5;
+            }
+        }
+        draws.push(score_sum / (total as f64));
+    }
+    draws.sort_by(f64::total_cmp);
+    Some((
+        round4(percentile_sorted(&draws, 0.025).clamp(0.0, 1.0)),
+        round4(percentile_sorted(&draws, 0.975).clamp(0.0, 1.0)),
+    ))
+}
+
+/// Compute deterministic 95% percentile bootstrap confidence intervals `[low, high]` for
+/// Bradley-Terry Elo ratings by resampling `matches` with replacement.
+pub fn bootstrap_bradley_terry_elo_ci(
+    models: &[String],
+    matches: &[ArenaMatchRecord],
+    num_samples: usize,
+    seed: u64,
+) -> Result<BTreeMap<String, (f64, f64)>> {
+    if models.is_empty() || matches.is_empty() || num_samples == 0 {
+        return Ok(BTreeMap::new());
+    }
+    let mut unique_models = Vec::with_capacity(models.len());
+    for m in models {
+        validate_target_label(m)?;
+        if !unique_models.contains(m) {
+            unique_models.push(m.clone());
+        }
+    }
+    let n = unique_models.len();
+    if n < 2 {
+        return Ok(BTreeMap::new());
+    }
+    let idx_by_model: BTreeMap<&str, usize> = unique_models
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.as_str(), i))
+        .collect();
+    let encoded: Vec<(usize, usize, f64, f64)> = matches
+        .iter()
+        .filter_map(|rec| {
+            let ia = *idx_by_model.get(rec.model_a.as_str())?;
+            let ib = *idx_by_model.get(rec.model_b.as_str())?;
+            if ia == ib {
+                return None;
+            }
+            let (sa, sb) = rec.outcome.scores();
+            Some((ia, ib, sa, sb))
+        })
+        .collect();
+    if encoded.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+
+    let m = encoded.len();
+    let m_u64 = m as u64;
+    let mut rng = seed;
+    let mut per_model_samples: Vec<Vec<f64>> = vec![Vec::with_capacity(num_samples); n];
+    let mut wins = vec![vec![0.0_f64; n]; n];
+    let mut totals = vec![vec![0.0_f64; n]; n];
+
+    for _ in 0..num_samples {
+        for row in &mut wins {
+            row.fill(0.0);
+        }
+        for row in &mut totals {
+            row.fill(0.0);
+        }
+        for _ in 0..m {
+            let idx = (splitmix64_next(&mut rng) % m_u64) as usize;
+            let (ia, ib, sa, sb) = encoded[idx];
+            wins[ia][ib] += sa;
+            wins[ib][ia] += sb;
+            totals[ia][ib] += 1.0;
+            totals[ib][ia] += 1.0;
+        }
+        let sample_elos = solve_bt_elo_from_matrices(n, &wins, &totals);
+        for (i, e) in sample_elos.into_iter().enumerate() {
+            per_model_samples[i].push(e);
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for (i, model) in unique_models.iter().enumerate() {
+        per_model_samples[i].sort_by(f64::total_cmp);
+        let lo = round2(percentile_sorted(&per_model_samples[i], 0.025));
+        let hi = round2(percentile_sorted(&per_model_samples[i], 0.975));
+        out.insert(model.clone(), (lo, hi));
+    }
+    Ok(out)
+}
+
 /// Compute deterministic Bradley-Terry MLE Elo ratings anchored at [`ARENA_ELO_ANCHOR`] (`1000.0`).
 ///
 /// Uses Hunter's (2004) Minorization-Maximization (MM) fixed-point iteration with a small
@@ -246,53 +487,10 @@ pub fn compute_bradley_terry_elo(
         }
     }
 
-    // MM iterations in positive strength space `p_i > 0`.
-    let mut p = vec![1.0_f64; n];
-    let mut next_p = vec![1.0_f64; n];
-
-    for _ in 0..BT_MAX_ITERS {
-        let mut max_log_diff = 0.0_f64;
-        for i in 0..n {
-            let mut w_i = 0.0_f64;
-            let mut denom = 0.0_f64;
-            for j in 0..n {
-                if i == j {
-                    continue;
-                }
-                w_i += wins[i][j] + BT_SYMMETRIC_PRIOR;
-                denom += (totals[i][j] + 2.0 * BT_SYMMETRIC_PRIOR) / (p[i] + p[j]);
-            }
-            next_p[i] = if denom > 0.0 {
-                (w_i / denom).max(1e-12)
-            } else {
-                1.0
-            };
-        }
-        // Normalize geometric mean to 1.0 so `mean(ln(p_i)) == 0.0`.
-        let mean_log: f64 = next_p.iter().map(|x| x.ln()).sum::<f64>() / (n as f64);
-        let norm_factor = (-mean_log).exp();
-        for i in 0..n {
-            next_p[i] *= norm_factor;
-            let diff = (next_p[i].ln() - p[i].ln()).abs();
-            if diff > max_log_diff {
-                max_log_diff = diff;
-            }
-        }
-        p.copy_from_slice(&next_p);
-        if max_log_diff < BT_TOL {
-            break;
-        }
-    }
-
-    // Convert log-strengths to standard logistic Elo anchored at 1000.0.
-    let scale = 400.0 / 10.0_f64.ln();
-    let raw_elos: Vec<f64> = p.iter().map(|&pi| ARENA_ELO_ANCHOR + scale * pi.ln()).collect();
-    let actual_mean = raw_elos.iter().sum::<f64>() / (n as f64);
-
+    let solved = solve_bt_elo_from_matrices(n, &wins, &totals);
     let mut out = BTreeMap::new();
     for (i, m) in unique_models.iter().enumerate() {
-        let centered = raw_elos[i] - (actual_mean - ARENA_ELO_ANCHOR);
-        out.insert(m.clone(), round2(centered));
+        out.insert(m.clone(), solved[i]);
     }
     Ok(out)
 }
@@ -402,6 +600,7 @@ pub fn build_arena_report(
         }
     }
 
+    let mut pair_seed = DEFAULT_BOOTSTRAP_SEED;
     for row in matrix.values_mut() {
         for st in row.values_mut() {
             st.win_rate = if st.total > 0 {
@@ -412,10 +611,28 @@ pub fn build_arena_report(
             } else {
                 0.0
             };
+            pair_seed = pair_seed.wrapping_add(1);
+            if let Some((lo, hi)) = bootstrap_pairwise_win_rate_ci(
+                st.wins,
+                st.losses,
+                st.ties + st.position_bias_ties,
+                DEFAULT_BOOTSTRAP_RESAMPLES,
+                pair_seed,
+            ) {
+                st.win_rate_ci_low = Some(lo);
+                st.win_rate_ci_high = Some(hi);
+            }
+            st.p_value = binomial_two_sided_p_value(st.wins, st.losses);
         }
     }
 
     let elos = compute_bradley_terry_elo(&unique_models, &valid_matches)?;
+    let elo_cis = bootstrap_bradley_terry_elo_ci(
+        &unique_models,
+        &valid_matches,
+        DEFAULT_BOOTSTRAP_RESAMPLES,
+        DEFAULT_BOOTSTRAP_SEED,
+    )?;
 
     let mut ratings: Vec<ArenaModelRating> = unique_models
         .iter()
@@ -439,10 +656,15 @@ pub fn build_arena_report(
             } else {
                 0.0
             };
+            let (elo_ci_low, elo_ci_high) = elo_cis
+                .get(m)
+                .map_or((None, None), |&(lo, hi)| (Some(lo), Some(hi)));
             ArenaModelRating {
                 rank: 0,
                 model: m.clone(),
                 elo: elos.get(m).copied().unwrap_or(ARENA_ELO_ANCHOR),
+                elo_ci_low,
+                elo_ci_high,
                 wins,
                 losses,
                 ties,
@@ -971,16 +1193,20 @@ pub fn render_arena_markdown(report: &ArenaReport) -> String {
         String::new(),
         "## Bradley-Terry Elo Leaderboard (Anchored at 1000.0)".to_owned(),
         String::new(),
-        "| Rank | Model | Elo | Win Rate | Wins | Losses | Ties | Pos-Bias Ties | Matches |".to_owned(),
+        "| Rank | Model | Elo (95% CI) | Win Rate | Wins | Losses | Ties | Pos-Bias Ties | Matches |".to_owned(),
         "|---:|---|---:|---:|---:|---:|---:|---:|---:|".to_owned(),
     ];
 
     for r in &report.ratings {
+        let elo_cell = match (r.elo_ci_low, r.elo_ci_high) {
+            (Some(lo), Some(hi)) => format!("**{:.2}** [{:.1}, {:.1}]", r.elo, lo, hi),
+            _ => format!("**{:.2}**", r.elo),
+        };
         lines.push(format!(
-            "| {} | `{}` | **{:.2}** | {:.1}% | {} | {} | {} | {} | {} |",
+            "| {} | `{}` | {} | {:.1}% | {} | {} | {} | {} | {} |",
             r.rank,
             md_cell(&r.model),
-            r.elo,
+            elo_cell,
             r.win_rate * 100.0,
             r.wins,
             r.losses,

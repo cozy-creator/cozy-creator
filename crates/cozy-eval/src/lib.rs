@@ -19,6 +19,7 @@
 pub mod arena;
 pub mod manifest;
 pub mod metrics;
+pub mod pe_corpus;
 pub mod prompt_expander;
 pub mod protocols;
 pub mod report;
@@ -91,9 +92,10 @@ pub type Result<T> = std::result::Result<T, EvalError>;
 
 pub use arena::{
     ARENA_ELO_ANCHOR, ArenaConfig, ArenaMatchRecord, ArenaModelRating, ArenaOutcome, ArenaReport,
-    PairwiseStats, build_arena_report, compute_bradley_terry_elo, render_arena_markdown,
-    render_blind_comparison_strip, resolve_single_outcome, resolve_swapped_outcome, run_arena,
-    save_arena_report,
+    DEFAULT_BOOTSTRAP_RESAMPLES, DEFAULT_BOOTSTRAP_SEED, PairwiseStats, binomial_two_sided_p_value,
+    bootstrap_bradley_terry_elo_ci, bootstrap_pairwise_win_rate_ci, build_arena_report,
+    compute_bradley_terry_elo, render_arena_markdown, render_blind_comparison_strip,
+    resolve_single_outcome, resolve_swapped_outcome, run_arena, save_arena_report,
 };
 pub use manifest::{
     BenchmarkSuite, ChangeKind, DpgQuestion, EvalItem, EvalLane, EvalTrack, GenEvalConstraint,
@@ -165,31 +167,41 @@ pub use metrics::vlm_judge::{
 pub use metrics::{
     Metric, MetricCostClass, MetricInput, MetricOutput, MetricRegistry, MetricScope, MetricSpec,
 };
+pub use pe_corpus::{
+    apply_item_shard, large_n_prompt_expander_corpus, parse_shard_spec, resolve_corpus_preset,
+};
 pub use prompt_expander::{
     ArmOutcome, ArmRunStatus, ArmSummaryStats, BlindSlotMapping, CalciferRewriteHttpClient,
     CozyRunRewriter, DEFAULT_REWRITER_MODEL, DEFAULT_REWRITER_TARGET, ItemComparisonRecord,
     ModelComparisonSummary, OfficialPeConfig, OpenAiHttpRewriter, OrderingVerdict,
     PROMPT_EXPANDER_SCHEMA_VERSION, PromptContractChecks, PromptExpanderArm, PromptExpanderConfig,
-    PromptExpanderCorpus, PromptExpanderItem, PromptExpanderReport, PromptRewriterBackend,
-    RewriteCallOutput, RewriteCallRequest, RewriteProfileSpec, build_arm_request_payload,
+    PromptExpanderCorpus, PromptExpanderItem, PromptExpanderReport, PromptExpanderScorers,
+    PromptRewriterBackend, RewriteCallOutput, RewriteCallRequest, RewriteProfileSpec,
+    TrackComparisonSummary, build_arm_request_payload, build_arm_request_payload_with_negative,
     build_prompt_expander_report, build_rewrite_messages, check_prompt_contracts,
-    clean_rewritten_prompt, default_prompt_expander_corpus, deterministic_blind_order,
-    evaluate_ordering_verdict, extract_cozy_run_result_prompt, extract_mention_tokens,
-    official_pe_for_model, parse_calcifer_rewrite_sse, parse_minimax_h3_rewritten_prompt,
-    prompt_expander_model_catalog, render_blind_abc_strip, render_prompt_expander_html,
-    render_prompt_expander_markdown, resolve_prompt_expander_models, resolve_rewrite_profile,
-    run_prompt_expander_benchmark, save_prompt_expander_json, verify_preserved_mentions,
+    clean_rewritten_prompt, clean_rewritten_prompt_for_profile, default_prompt_expander_corpus,
+    detect_self_judge_warning, deterministic_blind_order, evaluate_ordering_verdict,
+    extract_cozy_run_result_prompt, extract_mention_tokens, official_pe_for_model,
+    parse_calcifer_rewrite_sse, parse_calcifer_rewrite_sse_full,
+    parse_minimax_h3_rewritten_prompt, parse_split_rewrite_output, prompt_expander_model_catalog,
+    render_blind_abc_strip, render_prompt_expander_html, render_prompt_expander_markdown,
+    resolve_prompt_expander_models, resolve_rewrite_profile, run_prompt_expander_benchmark,
+    run_prompt_expander_benchmark_with_scorers, save_prompt_expander_json,
+    supports_negative_for_tool, verify_preserved_mentions,
 };
 pub use protocols::{
-    DpgItemResult, DpgNodeResult, DpgProtocolSummary, EvalProtocolMode, GEditCategoryScore,
-    GEditProtocolSummary, GEDIT_OFFICIAL_CATEGORIES, GenEvalCategoryStats, GenEvalConstraintResult,
-    GenEvalItemResult, GenEvalProtocolSummary, MAX_OCR_CHARS, MAX_OCR_WORDS, OcrItemResult,
-    OcrProtocolSummary, OcrTargetScore, ProtocolReports, VBench2ProtocolSummary, aggregate_dpg_protocol, aggregate_gedit_protocol,
+    AbsenceCheckResult, AbsenceItemResult, DpgItemResult, DpgNodeResult, DpgProtocolSummary,
+    EvalProtocolMode, GEditCategoryScore, GEditProtocolSummary, GEDIT_OFFICIAL_CATEGORIES,
+    GenEvalCategoryStats, GenEvalConstraintResult, GenEvalItemResult, GenEvalProtocolSummary,
+    MAX_OCR_CHARS, MAX_OCR_WORDS, OcrItemResult, OcrProtocolSummary, OcrTargetScore,
+    ProtocolReports, VBench2ProtocolSummary, aggregate_dpg_protocol, aggregate_gedit_protocol,
     aggregate_geneval_protocol, aggregate_ocr_protocol, aggregate_vbench2_protocol,
-    build_dpg_vqa_prompt, build_geneval_prompt, build_ocr_prompt, compute_protocol_reports,
-    effective_expected_text, evaluate_dpg_dependency_graph, evaluate_geneval_results,
-    extract_quoted_text, grade_dpg_item, grade_geneval_item, grade_ocr_item, levenshtein_distance,
-    normalize_ocr_text, normalized_levenshtein_similarity, parse_dpg_vqa_response,
+    build_absence_prompt, build_dpg_vqa_prompt, build_geneval_prompt, build_ocr_prompt,
+    compute_protocol_reports, dpg_expected_yes, effective_expected_text, evaluate_absence_results,
+    evaluate_dpg_dependency_graph, evaluate_geneval_results, extract_quoted_text,
+    grade_absence_item, grade_dpg_item, grade_geneval_item, grade_ocr_item,
+    grade_ocr_with_targets, levenshtein_distance, normalize_ocr_text,
+    normalized_levenshtein_similarity, parse_absence_response, parse_dpg_vqa_response,
     parse_geneval_response, parse_ocr_response, parse_protocol_modes, resolve_dpg_questions,
     score_ocr_targets,
 };

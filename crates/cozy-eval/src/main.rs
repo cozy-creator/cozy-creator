@@ -40,17 +40,18 @@ use cozy_eval::metrics::video::{
     evaluate_video_file, save_filmstrip_png,
 };
 use cozy_eval::metrics::vlm_judge::{
-    CozyLlamaJudge, DEFAULT_COZY_VLM_BATCH_SIZE, DEFAULT_COZY_VLM_TARGET, MAX_COZY_RUN_BATCH_SIZE,
-    VieScoreJudge, VlmBatchItem, VlmBatchMedia, VlmRubricPreset, validate_vlm_machine,
-    validate_vlm_target,
+    CozyLlamaJudge, DEFAULT_COZY_VLM_BATCH_SIZE, DEFAULT_COZY_VLM_TARGET, DEFAULT_VLM_MAX_SIDE,
+    MAX_COZY_RUN_BATCH_SIZE, VieScoreJudge, VlmBatchItem, VlmBatchMedia, VlmRubricPreset,
+    validate_vlm_machine, validate_vlm_target,
 };
 use cozy_eval::metrics::MetricRegistry;
+use cozy_eval::pe_corpus::{apply_item_shard, parse_shard_spec, resolve_corpus_preset};
 use cozy_eval::prompt_expander::{
     CalciferRewriteHttpClient, CozyRunRewriter, DEFAULT_REWRITER_MODEL, DEFAULT_REWRITER_TARGET,
-    OpenAiHttpRewriter, PromptExpanderConfig, PromptExpanderCorpus, PromptRewriterBackend,
-    default_prompt_expander_corpus, prompt_expander_model_catalog, render_prompt_expander_html,
-    render_prompt_expander_markdown, resolve_prompt_expander_models, run_prompt_expander_benchmark,
-    save_prompt_expander_json,
+    OpenAiHttpRewriter, PromptExpanderConfig, PromptExpanderCorpus, PromptExpanderScorers,
+    PromptRewriterBackend, prompt_expander_model_catalog, render_prompt_expander_html,
+    render_prompt_expander_markdown, resolve_prompt_expander_models,
+    run_prompt_expander_benchmark_with_scorers, save_prompt_expander_json,
 };
 use cozy_eval::protocols::{
     EvalProtocolMode, compute_protocol_reports, grade_dpg_item, grade_geneval_item, grade_ocr_item,
@@ -491,26 +492,34 @@ enum Commands {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// 3-Arm Prompt-Expander Benchmark (#4457): compare Arm 1 (Raw draft) vs Arm 2 (Official PE)
-    /// vs Arm 3 (4-bit Qwen4-35B + `rewrite.rs` profiles) and emit JSON + side-by-side HTML +
-    /// Markdown reports + win-rate matrix verifying `Arm 3 > Arm 2 > Arm 1`.
+    /// 3-Arm Prompt-Expander Benchmark (#4457, #4543): compare Arm 1 (Raw draft) vs Arm 2 (Official PE)
+    /// vs Arm 3 (4-bit Qwen4-35B + `rewrite.rs` profiles) across Track 1 (T2I), Track 2 (Image-Edit),
+    /// and Track 3 (Image-Reference), emitting JSON + side-by-side HTML + Markdown reports with
+    /// GenEval, DPG-Bench (presence + absence), OCR, GEdit-Bench, PickScore/CLIP-T/DINOv2-I, and
+    /// position-swap de-biased Bradley-Terry Elo (95% bootstrap CIs).
     #[command(name = "prompt-expander", visible_alias = "pe-bench")]
     PromptExpander {
-        /// Comma-separated model names or presets (`pe-core`, `pe-models`, `all-pe`).
+        /// Comma-separated model names or presets (`pe-core`, `pe-large-n`, `pe-models`, `all-pe`).
         #[arg(long, default_value = "pe-core")]
         models: String,
-        /// Optional path to a custom `PromptExpanderCorpus` JSON manifest (overrides built-in 21-item corpus).
+        /// Built-in corpus preset (`default` = 21 curated items; `large-n` = 144 real-benchmark items across t2i/edit/ref).
+        #[arg(long, default_value = "default")]
+        corpus_preset: String,
+        /// Optional path to a custom `PromptExpanderCorpus` JSON manifest (overrides `--corpus-preset`).
         #[arg(long)]
         corpus: Option<PathBuf>,
-        /// Export the built-in curated 21-item corpus to JSON and exit without running.
+        /// Export the selected `--corpus-preset` corpus to JSON and exit without running.
         #[arg(long)]
         dump_corpus: Option<PathBuf>,
-        /// Optional comma-separated category filter (`terse_draft,portrait_identity,typography_text,multi_subject_spatial,image_edit,video_motion_audio,sdxl_dialect`).
+        /// Optional comma-separated category filter (e.g. `geneval,dpg_presence_absence,ocr_typography,aesthetic_sdxl_dialect,image_edit,reference_identity`).
         #[arg(long)]
         categories: Option<String>,
         /// Optional comma-separated corpus item IDs to run.
         #[arg(long)]
         items: Option<String>,
+        /// Optional 1-indexed deterministic item shard (`INDEX/TOTAL`, e.g. `1/4`) for parallel GPU pods.
+        #[arg(long, value_name = "INDEX/TOTAL")]
+        shard: Option<String>,
         /// Target Cozy machine (`cozy run --on <machine>`) for rendering (and default for rewriter & VLM judge).
         #[arg(long)]
         machine: Option<String>,
@@ -574,13 +583,16 @@ enum Commands {
         /// Target Cozy machine for VLM judging (defaults to `--machine` unless `--skip-judge`, `--vlm-url`, or `--vlm-socket` is set).
         #[arg(long)]
         vlm_machine: Option<String>,
-        /// Built-in Cozy VLM entrypoint for judging (default `qwen4/ask`).
-        #[arg(long, default_value = DEFAULT_REWRITER_TARGET)]
+        /// Built-in Cozy VLM entrypoint for judging (default `qwen3.6/ask` to avoid Qwen4 self-judging; prefer an independent non-Qwen judge via `--vlm-url`).
+        #[arg(long, default_value = DEFAULT_COZY_VLM_TARGET)]
         vlm_target: String,
         /// VLM evaluation rubric preset (`viescore`, `unified-reward`, `hpsv3`).
         #[arg(long, default_value = "viescore")]
         vlm_preset: String,
-        /// Prompts packed per `cozy run` VLM judge call (clamped `1..=16`).
+        /// Maximum image side in pixels sent to VLM judge calls.
+        #[arg(long, default_value_t = DEFAULT_VLM_MAX_SIDE)]
+        vlm_max_side: usize,
+        /// Prompts packed per batched VLM judge call (clamped `1..=16`).
         #[arg(long, default_value_t = DEFAULT_COZY_VLM_BATCH_SIZE)]
         vlm_batch_size: usize,
         /// Native `cozy-llama` IPC socket path for VLM judging.
@@ -598,19 +610,40 @@ enum Commands {
         /// Device spec passed to `cozy-llama` IPC (`cuda:0` or `cpu`).
         #[arg(long, default_value = "cuda:0")]
         vlm_devices: String,
-        /// OpenAI-compatible HTTP base URL for VLM judging.
+        /// OpenAI-compatible HTTP base URL for VLM judging (e.g. Gemma-4 / Gemini / Claude / GPT proxy).
         #[arg(long)]
         vlm_url: Option<String>,
         /// Model name sent to `--vlm-url`.
-        #[arg(long, default_value = DEFAULT_REWRITER_MODEL)]
+        #[arg(long, default_value = "google/gemma-4-31b-it")]
         vlm_model: String,
         /// Optional API key for `--vlm-url` (falls back to `COZY_EVAL_VLM_API_KEY`).
         #[arg(long)]
         vlm_api_key: Option<String>,
-        /// Skip automated VLM pointwise & pairwise judging (still renders all 3 arms & HTML/JSON reports).
+        /// Path to native Strassen PickScore_v1 (CLIP-ViT-H/14) `.safetensors` weights (zero-VLM aesthetic preference reward).
+        #[arg(long)]
+        pickscore_model: Option<PathBuf>,
+        /// Optional path to PickScore tokenizer (falls back to sibling tokenizer or `--clip-tokenizer`).
+        #[arg(long)]
+        pickscore_tokenizer: Option<PathBuf>,
+        /// Path to native Strassen CLIP vision `.safetensors` weights (enables CLIP-T with text+tokenizer).
+        #[arg(long)]
+        clip_vision_model: Option<PathBuf>,
+        /// Optional path to separate CLIP text `.safetensors` weights (omit if combined in `--clip-vision-model`).
+        #[arg(long)]
+        clip_text_model: Option<PathBuf>,
+        /// Path to CLIP tokenizer (`tokenizer.json` file, or directory with `tokenizer.json` or `vocab.json` + `merges.txt`).
+        #[arg(long)]
+        clip_tokenizer: Option<PathBuf>,
+        /// Path to native Strassen DINOv2 `.safetensors` weights (enables Track 3 `DINOv2-I` subject preservation; no FaceID).
+        #[arg(long)]
+        dinov2_weights: Option<PathBuf>,
+        /// Score existing cached rendered media under `--results-dir` without invoking any renders or rewrites.
+        #[arg(long)]
+        score_only: bool,
+        /// Skip automated VLM pointwise & pairwise judging (still renders all 3 arms & local metrics).
         #[arg(long)]
         skip_judge: bool,
-        /// Skip blind pairwise head-to-head arena matches (keep pointwise VIEScore & OCR).
+        /// Skip blind pairwise head-to-head arena matches (keep pointwise VLM, GenEval, DPG, Absence, OCR).
         #[arg(long)]
         skip_pairwise: bool,
         /// Disable position-swap `(A,B)` + `(B,A)` de-biasing in pairwise matches (default is ON).
@@ -2224,10 +2257,12 @@ fn run_cli() -> Result<ExitCode> {
 
         Commands::PromptExpander {
             models,
+            corpus_preset,
             corpus,
             dump_corpus,
             categories,
             items,
+            shard,
             machine,
             lane,
             seed_override,
@@ -2251,6 +2286,7 @@ fn run_cli() -> Result<ExitCode> {
             vlm_machine,
             vlm_target,
             vlm_preset,
+            vlm_max_side,
             vlm_batch_size,
             vlm_socket,
             vlm_snapshot,
@@ -2260,6 +2296,13 @@ fn run_cli() -> Result<ExitCode> {
             vlm_url,
             vlm_model,
             vlm_api_key,
+            pickscore_model,
+            pickscore_tokenizer,
+            clip_vision_model,
+            clip_text_model,
+            clip_tokenizer,
+            dinov2_weights,
+            score_only,
             skip_judge,
             skip_pairwise,
             no_swap,
@@ -2272,11 +2315,12 @@ fn run_cli() -> Result<ExitCode> {
             gpu,
         } => {
             if let Some(ref dump_path) = dump_corpus {
-                let default_corpus = default_prompt_expander_corpus();
-                default_corpus.save_to_path(dump_path)?;
+                let preset_corpus = resolve_corpus_preset(&corpus_preset)?;
+                preset_corpus.save_to_path(dump_path)?;
                 println!(
-                    "Exported {} curated prompt-expander items to {}",
-                    default_corpus.items.len(),
+                    "Exported {} prompt-expander items ({}) to {}",
+                    preset_corpus.items.len(),
+                    preset_corpus.corpus_name,
                     dump_path.display()
                 );
                 return Ok(ExitCode::SUCCESS);
@@ -2284,7 +2328,7 @@ fn run_cli() -> Result<ExitCode> {
 
             let loaded_corpus = match corpus.as_deref() {
                 Some(path) => PromptExpanderCorpus::load_from_path(path)?,
-                None => default_prompt_expander_corpus(),
+                None => resolve_corpus_preset(&corpus_preset)?,
             };
 
             let ds_dir = if let Some(ref spec) = dataset {
@@ -2311,8 +2355,12 @@ fn run_cli() -> Result<ExitCode> {
             let selected_models = resolve_prompt_expander_models(&models, &catalog)?;
             let cat_filter = categories.as_deref().map(parse_csv_list);
             let item_filter = items.as_deref().map(parse_csv_list);
-            let filtered_items =
+            let mut filtered_items =
                 loaded_corpus.filter_items(cat_filter.as_deref(), item_filter.as_deref());
+            if let Some(ref shard_spec) = shard {
+                let (shard_idx, shard_total) = parse_shard_spec(shard_spec)?;
+                filtered_items = apply_item_shard(&filtered_items, shard_idx, shard_total);
+            }
             if filtered_items.is_empty() {
                 return Err(EvalError::Config(
                     "no prompt-expander corpus items matched filters".into(),
@@ -2341,8 +2389,8 @@ fn run_cli() -> Result<ExitCode> {
                 project_dir.unwrap_or_else(|| std::env::temp_dir().join("cozy_eval_pe_proj"));
             let parsed_vlm_preset: VlmRubricPreset = vlm_preset.parse()?;
 
-            // Build Arm 3 universal rewriter backend (skipped in `--dry-run`).
-            let rewriter_box: Option<Box<dyn PromptRewriterBackend>> = if dry_run {
+            // Build Arm 3 universal rewriter backend (skipped in `--dry-run` or `--score-only`).
+            let rewriter_box: Option<Box<dyn PromptRewriterBackend>> = if dry_run || score_only {
                 None
             } else if let (Some(curl), Some(cproj)) = (calcifer_url, calcifer_project) {
                 Some(Box::new(CalciferRewriteHttpClient::new(curl, cproj)))
@@ -2392,6 +2440,33 @@ fn run_cli() -> Result<ExitCode> {
                 )?
             };
 
+            // Load optional native Strassen scorers (PickScore_v1, CLIP-T, DINOv2-I; zero FaceID).
+            let mut strassen_engine = None;
+            let (clip_scorer, pickscore_scorer, dinov2_scorer) = if dry_run {
+                (None, None, None)
+            } else {
+                let clip = load_optional_clip_scorer(
+                    clip_vision_model.as_deref(),
+                    clip_text_model.as_deref(),
+                    clip_tokenizer.as_deref(),
+                    &mut strassen_engine,
+                )?;
+                let pick = load_optional_pickscore_scorer(
+                    pickscore_model.as_deref(),
+                    pickscore_tokenizer.as_deref(),
+                    clip_tokenizer.as_deref(),
+                    &mut strassen_engine,
+                )?;
+                let dino =
+                    load_optional_dinov2_scorer(dinov2_weights.as_deref(), &mut strassen_engine)?;
+                (clip, pick, dino)
+            };
+            let scorers = PromptExpanderScorers {
+                pickscore: pickscore_scorer.as_ref(),
+                clip: clip_scorer.as_ref(),
+                dinov2: dinov2_scorer.as_ref(),
+            };
+
             let pe_cfg = PromptExpanderConfig {
                 cozy_bin,
                 project_dir: proj_dir,
@@ -2405,11 +2480,14 @@ fn run_cli() -> Result<ExitCode> {
                 timeout_secs: timeout,
                 overwrite,
                 dry_run,
+                score_only,
                 strict_refs,
                 skip_pairwise,
                 swap_debiasing: !no_swap,
                 render_blind_sheets: blind_sheets,
                 vlm_preset: parsed_vlm_preset,
+                vlm_max_side,
+                vlm_batch_size: vlm_batch_size.clamp(1, MAX_COZY_RUN_BATCH_SIZE),
                 video_cfg: VideoEvalConfig {
                     keyframe_count: video_keyframes.clamp(1, 32),
                     ..VideoEvalConfig::default()
@@ -2417,17 +2495,21 @@ fn run_cli() -> Result<ExitCode> {
                 profile_overrides: parsed_profile_overrides,
                 git_sha,
                 gpu_model: gpu,
-                ..PromptExpanderConfig::default()
             };
 
-            let report = run_prompt_expander_benchmark(
+            let report = run_prompt_expander_benchmark_with_scorers(
                 &selected_models,
                 &filtered_items,
                 &loaded_corpus.corpus_name,
                 rewriter_box.as_deref(),
                 vlm_backend.as_ref(),
+                &scorers,
                 &pe_cfg,
             )?;
+
+            if let Some(ref warn) = report.self_judge_warning {
+                eprintln!("warning: {warn}");
+            }
 
             fs::create_dir_all(&out_dir)?;
             let json_path = out_dir.join("prompt_expander_report.json");
@@ -2442,7 +2524,13 @@ fn run_cli() -> Result<ExitCode> {
 
             println!(
                 "Prompt-Expander Benchmark ({}) complete: {} model(s), {} item comparison(s) | verdict={} | wrote {}, {}, {}",
-                if dry_run { "dry-run" } else { "live" },
+                if dry_run {
+                    "dry-run"
+                } else if score_only {
+                    "score-only"
+                } else {
+                    "live"
+                },
                 report.models.len(),
                 report.records.len(),
                 report.overall_ordering_verdict.as_str(),

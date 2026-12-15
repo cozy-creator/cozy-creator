@@ -4728,6 +4728,8 @@ fn v2_adversarial_fixes_dpg_ocr_gedit_reward_arena_and_preset_drift() {
         normalized_levenshtein: f64::INFINITY,
         exact_match_accuracy: 1.0,
         word_accuracy: 1.0,
+        unsolicited_word_count: 0,
+        word_precision: 1.0,
         per_target: vec![],
     });
     assert!(aggregate_ocr_protocol(&[ocr_inf], &["m1".to_owned()]).is_empty());
@@ -5715,4 +5717,149 @@ fn frechet_distance_and_kid_mathematical_ground_truth_and_edge_cases() {
     assert!(kernel_inception_distance(&two_samples, &with_inf, 5, 2).is_err());
     assert!(kernel_inception_distance(&two_samples, &two_samples, 0, 2).is_err());
     assert!(kernel_inception_distance(&two_samples, &two_samples, 5, 1).is_err());
+}
+
+#[test]
+fn protocols_dpg_absence_nodes_explicit_absence_and_ocr_unsolicited_words() {
+    use crate::manifest::DpgQuestion;
+    use crate::protocols::{
+        dpg_expected_yes, evaluate_absence_results, evaluate_dpg_dependency_graph,
+        parse_absence_response, score_ocr_targets,
+    };
+
+    // 1. DPG-Bench negative / absence node (`expected: Some("no")`) passes iff VLM answers `false`
+    let qs = vec![
+        DpgQuestion {
+            id: "q1".to_owned(),
+            question: "Is there a brass kettle on the stove?".to_owned(),
+            parent_ids: Vec::new(),
+            expected: None,
+        },
+        DpgQuestion {
+            id: "q2".to_owned(),
+            question: "Are there any people visible?".to_owned(),
+            parent_ids: vec!["q1".to_owned()],
+            expected: Some("no".to_owned()),
+        },
+    ];
+    assert!(dpg_expected_yes(&qs[0]));
+    assert!(!dpg_expected_yes(&qs[1]));
+
+    let mut good_ans = BTreeMap::new();
+    good_ans.insert("q1".to_owned(), true);
+    good_ans.insert("q2".to_owned(), false);
+    let res_good = evaluate_dpg_dependency_graph(&qs, &good_ans);
+    assert_eq!(res_good.item_score, 1.0);
+    assert_eq!(res_good.nodes_passed, 2);
+
+    // If a person appeared (`q2 = true`), the absence node fails (`item_score = 0.5`).
+    let mut bad_ans = BTreeMap::new();
+    bad_ans.insert("q1".to_owned(), true);
+    bad_ans.insert("q2".to_owned(), true);
+    let res_bad = evaluate_dpg_dependency_graph(&qs, &bad_ans);
+    assert_eq!(res_bad.item_score, 0.5);
+    assert_eq!(res_bad.nodes_passed, 1);
+
+    // 2. Explicit absence constraint parser + evaluator
+    let constraints = vec!["watermark or logo".to_owned(), "any people".to_owned()];
+    let parsed = parse_absence_response(
+        r#"{"results": [{"index": 0, "absent": true, "detail": "clean"}, {"index": 1, "present": true, "detail": "person in corner"}]}"#,
+        &constraints,
+    )
+    .unwrap();
+    let abs_res = evaluate_absence_results(&constraints, &parsed);
+    assert_eq!(abs_res.checks_total, 2);
+    assert_eq!(abs_res.checks_passed, 1);
+    assert!(!abs_res.strict_pass);
+    assert_eq!(abs_res.pass_rate, 0.5);
+
+    // 3. OCR unsolicited word count & precision
+    let clean = score_ocr_targets(&["OPEN 24 HOURS".to_owned()], "OPEN 24 HOURS");
+    assert_eq!(clean.exact_match_accuracy, 1.0);
+    assert_eq!(clean.unsolicited_word_count, 0);
+    assert_eq!(clean.word_precision, 1.0);
+
+    let hallucinated = score_ocr_targets(
+        &["OPEN 24 HOURS".to_owned()],
+        "OPEN 24 HOURS XQZRT SALE BONUS",
+    );
+    assert_eq!(hallucinated.exact_match_accuracy, 1.0);
+    assert_eq!(hallucinated.unsolicited_word_count, 3);
+    assert!((hallucinated.word_precision - 0.5).abs() < 1e-4);
+
+    // Empty expected targets (pure unsolicited-text guard)
+    let no_text_clean = score_ocr_targets(&[], "");
+    assert_eq!(no_text_clean.unsolicited_word_count, 0);
+    assert_eq!(no_text_clean.word_precision, 1.0);
+
+    let no_text_dirty = score_ocr_targets(&[], "RANDOM SIGNAGE");
+    assert_eq!(no_text_dirty.unsolicited_word_count, 2);
+    assert_eq!(no_text_dirty.word_precision, 0.0);
+}
+
+#[test]
+fn arena_bootstrap_elo_ci_pairwise_wr_ci_and_binomial_p_value_invariants() {
+    use crate::arena::{
+        ArenaMatchRecord, ArenaOutcome, DEFAULT_BOOTSTRAP_RESAMPLES, DEFAULT_BOOTSTRAP_SEED,
+        binomial_two_sided_p_value, bootstrap_bradley_terry_elo_ci,
+        bootstrap_pairwise_win_rate_ci,
+    };
+    use crate::metrics::vlm_judge::PairwiseChoice;
+
+    // 1. Exact two-sided binomial p-value
+    assert_eq!(binomial_two_sided_p_value(0, 0), None);
+    let p_even = binomial_two_sided_p_value(5, 5).unwrap();
+    assert!((p_even - 1.0).abs() < 1e-6);
+    let p_strong = binomial_two_sided_p_value(20, 2).unwrap();
+    assert!(p_strong < 0.001, "expected p < 0.001 for 20-2, got {p_strong}");
+    // Large N must not overflow
+    let p_large = binomial_two_sided_p_value(80, 40).unwrap();
+    assert!(p_large.is_finite() && p_large < 0.001);
+
+    // 2. Pairwise win-rate 95% bootstrap CI
+    assert_eq!(bootstrap_pairwise_win_rate_ci(0, 0, 0, 200, 42), None);
+    let (wr_lo, wr_hi) = bootstrap_pairwise_win_rate_ci(30, 10, 0, 500, 42).unwrap();
+    assert!(wr_lo > 0.5 && wr_lo <= 0.75 && wr_hi >= 0.75 && wr_hi <= 1.0);
+
+    // 3. Bradley-Terry Elo 95% bootstrap CI is deterministic and brackets strong winner above 1000
+    let models = vec!["arm_a".to_owned(), "arm_b".to_owned()];
+    let mut matches = Vec::new();
+    for i in 0..24 {
+        let outcome = if i < 20 {
+            ArenaOutcome::WinA
+        } else {
+            ArenaOutcome::WinB
+        };
+        matches.push(ArenaMatchRecord {
+            item_id: format!("item_{i}"),
+            track: EvalTrack::TextToImage,
+            model_a: "arm_a".to_owned(),
+            model_b: "arm_b".to_owned(),
+            forward_choice: PairwiseChoice::First,
+            swapped_choice: Some(PairwiseChoice::Second),
+            outcome,
+            forward_rationale: String::new(),
+            swapped_rationale: String::new(),
+            strip_path: None,
+        });
+    }
+    let ci1 = bootstrap_bradley_terry_elo_ci(
+        &models,
+        &matches,
+        DEFAULT_BOOTSTRAP_RESAMPLES,
+        DEFAULT_BOOTSTRAP_SEED,
+    )
+    .unwrap();
+    let ci2 = bootstrap_bradley_terry_elo_ci(
+        &models,
+        &matches,
+        DEFAULT_BOOTSTRAP_RESAMPLES,
+        DEFAULT_BOOTSTRAP_SEED,
+    )
+    .unwrap();
+    assert_eq!(ci1, ci2);
+    let (a_lo, a_hi) = ci1["arm_a"];
+    let (b_lo, b_hi) = ci1["arm_b"];
+    assert!(a_lo > 1000.0 && a_hi >= a_lo);
+    assert!(b_hi < 1000.0 && b_hi >= b_lo);
 }

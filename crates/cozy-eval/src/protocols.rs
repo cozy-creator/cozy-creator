@@ -247,11 +247,25 @@ pub fn resolve_dpg_questions(item: &EvalItem) -> Vec<DpgQuestion> {
         .collect()
 }
 
+/// Return whether a [`DpgQuestion`] expects a `Yes` (`true`, default) or `No` (`false`,
+/// absence/negative-constraint check when `expected` is `"no"`, `"false"`, `"absent"`, or `"0"`).
+pub fn dpg_expected_yes(q: &DpgQuestion) -> bool {
+    match q
+        .expected
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("no" | "false" | "absent" | "0") => false,
+        _ => true,
+    }
+}
+
 /// Evaluate the official DPG-Bench VQA dependency graph over `questions` and raw VLM `Yes`/`No`
-/// answers.
+/// answers (supporting both presence nodes and negative/absence nodes with `expected: Some("no")`).
 ///
-/// Official DPG-Bench rule: if ANY parent (or transitive ancestor) question answers `No` (`false`),
-/// all descendant questions automatically score `0.0` regardless of their own raw VLM answer.
+/// Official DPG-Bench rule: if ANY parent (or transitive ancestor) question fails its expected
+/// answer, all descendant questions automatically score `0.0` regardless of their own raw VLM answer.
 ///
 /// Uses a non-recursive iterative fixpoint solver bounded by `questions.len()` iterations, making
 /// it 100% cycle-safe (cycles and self-loops terminate deterministically without stack overflow).
@@ -293,8 +307,20 @@ pub fn evaluate_dpg_dependency_graph(
         .map(|id| raw_answers.get(id).copied().unwrap_or(false))
         .collect();
 
+    let raw_satisfied: Vec<bool> = questions
+        .iter()
+        .enumerate()
+        .map(|(i, q)| {
+            if let Some(&ans) = raw_answers.get(&ids[i]) {
+                ans == dpg_expected_yes(q)
+            } else {
+                false
+            }
+        })
+        .collect();
+
     // Iterative monotonic fixpoint propagation (at most N passes; handles arbitrary cycles safely).
-    let mut effective = raw_flags.clone();
+    let mut effective = raw_satisfied.clone();
     let n = questions.len();
     for _ in 0..n {
         let mut changed = false;
@@ -323,13 +349,13 @@ pub fn evaluate_dpg_dependency_graph(
     let mut zeroed_by_parent = 0usize;
 
     for (i, q) in questions.iter().enumerate() {
-        if raw_flags[i] {
+        if raw_satisfied[i] {
             raw_yes += 1;
         }
         if effective[i] {
             passed += 1;
         }
-        let zeroed = raw_flags[i] && !effective[i];
+        let zeroed = raw_satisfied[i] && !effective[i];
         if zeroed {
             zeroed_by_parent += 1;
         }
@@ -543,6 +569,13 @@ pub struct OcrItemResult {
     pub exact_match_accuracy: f64,
     /// Exact word-level recall accuracy across all expected words (multiset-aware) in `[0.0, 1.0]`.
     pub word_accuracy: f64,
+    /// Count of extra observed OCR words that did NOT match any expected target word (hallucinated
+    /// extra taglines, unsolicited signage, or gibberish lettering).
+    #[serde(default)]
+    pub unsolicited_word_count: usize,
+    /// Exact word-level precision (`matched_expected_words / observed_words`) in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub word_precision: f64,
     pub per_target: Vec<OcrTargetScore>,
 }
 
@@ -768,12 +801,16 @@ pub fn score_ocr_targets(expected_targets: &[String], extracted_text: &str) -> O
     let obs_words: Vec<&str> = obs_norm.split_whitespace().take(MAX_OCR_WORDS).collect();
 
     if expected_targets.is_empty() {
+        let unsolicited_word_count = obs_words.len();
+        let word_precision = if unsolicited_word_count == 0 { 1.0 } else { 0.0 };
         return OcrItemResult {
             expected_targets: Vec::new(),
             extracted_text: extracted_text.trim().to_owned(),
             normalized_levenshtein: 1.0,
             exact_match_accuracy: 1.0,
             word_accuracy: 1.0,
+            unsolicited_word_count,
+            word_precision,
             per_target: Vec::new(),
         };
     }
@@ -904,6 +941,12 @@ pub fn score_ocr_targets(expected_targets: &[String], extracted_text: &str) -> O
     } else {
         1.0
     };
+    let unsolicited_word_count = obs_words.len().saturating_sub(matched_expected_words);
+    let word_precision = if obs_words.is_empty() {
+        if total_expected_words == 0 { 1.0 } else { 0.0 }
+    } else {
+        round4((matched_expected_words as f64) / (obs_words.len() as f64))
+    };
 
     OcrItemResult {
         expected_targets: expected_targets.to_vec(),
@@ -911,6 +954,8 @@ pub fn score_ocr_targets(expected_targets: &[String], extracted_text: &str) -> O
         normalized_levenshtein: round4(sum_lev / n),
         exact_match_accuracy: round4((exact_hits as f64) / n),
         word_accuracy,
+        unsolicited_word_count,
+        word_precision,
         per_target,
     }
 }
@@ -972,6 +1017,18 @@ pub fn grade_ocr_item<B: VlmJudgeBackend>(
     if targets.is_empty() {
         return Ok(None);
     }
+    grade_ocr_with_targets(backend, item, &targets, output, max_side).map(Some)
+}
+
+/// Run OCR transcription and score against `targets` (including empty `targets` when checking for
+/// unsolicited hallucinated text / gibberish signage on non-text prompts).
+pub fn grade_ocr_with_targets<B: VlmJudgeBackend>(
+    backend: &B,
+    item: &EvalItem,
+    targets: &[String],
+    output: &RgbImage,
+    max_side: usize,
+) -> Result<OcrItemResult> {
     let req = VlmRequest {
         prompt: build_ocr_prompt(item),
         images: vec![VlmImage {
@@ -985,7 +1042,7 @@ pub fn grade_ocr_item<B: VlmJudgeBackend>(
     };
     let raw = backend.complete(&req)?;
     let extracted = parse_ocr_response(&raw)?;
-    Ok(Some(score_ocr_targets(&targets, &extracted)))
+    Ok(score_ocr_targets(targets, &extracted))
 }
 
 /// Aggregate per-model OCR protocol results from evaluated item rows.
@@ -1669,6 +1726,191 @@ pub fn aggregate_vbench2_protocol(
         );
     }
     out
+}
+
+// ============================================================================
+// 6. Explicit Absence / Negative-Constraint Verifier
+// ============================================================================
+
+/// Verification verdict for one forbidden / omitted element.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbsenceCheckResult {
+    pub constraint: String,
+    /// `true` when the forbidden element is genuinely ABSENT from the image (pass).
+    pub absent: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+/// Complete absence / negative-constraint verification result for one evaluated item.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AbsenceItemResult {
+    pub checks_total: usize,
+    pub checks_passed: usize,
+    /// `true` only when every negative/omission constraint was satisfied (all forbidden items absent).
+    pub strict_pass: bool,
+    /// Fraction of negative constraints satisfied (`checks_passed / checks_total`) in `[0.0, 1.0]`.
+    pub pass_rate: f64,
+    pub checks: Vec<AbsenceCheckResult>,
+}
+
+/// Compute absence / negative-constraint scores from constraints and `(absent, detail)` verdicts.
+pub fn evaluate_absence_results(
+    constraints: &[String],
+    verdicts: &[(bool, String)],
+) -> AbsenceItemResult {
+    if constraints.is_empty() {
+        return AbsenceItemResult {
+            checks_total: 0,
+            checks_passed: 0,
+            strict_pass: true,
+            pass_rate: 1.0,
+            checks: Vec::new(),
+        };
+    }
+    let mut checks = Vec::with_capacity(constraints.len());
+    let mut passed = 0usize;
+    for (idx, c) in constraints.iter().enumerate() {
+        let (absent, detail) = verdicts
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| (false, "missing verdict".to_owned()));
+        if absent {
+            passed += 1;
+        }
+        checks.push(AbsenceCheckResult {
+            constraint: c.clone(),
+            absent,
+            detail,
+        });
+    }
+    let total = constraints.len();
+    AbsenceItemResult {
+        checks_total: total,
+        checks_passed: passed,
+        strict_pass: passed == total,
+        pass_rate: round4((passed as f64) / (total as f64)),
+        checks,
+    }
+}
+
+/// Build the structured VLM prompt for explicit absence / negative-constraint verification.
+pub fn build_absence_prompt(item: &EvalItem, constraints: &[String]) -> String {
+    let mut list = String::new();
+    for (idx, c) in constraints.iter().enumerate() {
+        list.push_str(&format!("  {idx}. Must NOT appear in the image: {c}\n"));
+    }
+    format!(
+        "You are a strict visual absence & negative-constraint verifier.\n\
+         Inspect the generated image carefully and check EVERY numbered forbidden element below.\n\
+         Set `absent: true` ONLY if the forbidden element is completely absent from the image.\n\
+         Set `absent: false` if the forbidden element appears anywhere in the image (even partially, small, or in the background).\n\
+         Original user intent: {}\n\n\
+         Forbidden elements:\n{list}\n\
+         Respond ONLY with a valid JSON object containing one entry per index:\n\
+         {{\"results\": [{{\"index\": 0, \"absent\": true, \"detail\": \"<brief observation>\"}}]}}",
+        item.effective_prompt_plain()
+    )
+}
+
+/// Parse a VLM absence-check JSON response into `(absent, detail)` tuples.
+pub fn parse_absence_response(raw: &str, constraints: &[String]) -> Result<Vec<(bool, String)>> {
+    let cleaned = strip_think_blocks(raw);
+    let candidates = collect_json_candidates(&cleaned);
+    if candidates.is_empty() {
+        return Err(EvalError::Judge(format!(
+            "absence response contained no JSON object: {}",
+            truncate_chars(&cleaned, 240)
+        )));
+    }
+    let n = constraints.len();
+    for candidate in candidates {
+        let Ok(val) = serde_json::from_str::<Value>(candidate) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let Some(arr) = obj
+            .get("results")
+            .or_else(|| obj.get("checks"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let mut out: Vec<Option<(bool, String)>> = vec![None; n];
+        for (pos, entry) in arr.iter().enumerate() {
+            if let Some(b) = parse_bool_like(entry) {
+                if pos < n {
+                    out[pos] = Some((b, String::new()));
+                }
+                continue;
+            }
+            if let Some(eobj) = entry.as_object() {
+                let idx = eobj
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize)
+                    .unwrap_or(pos);
+                let absent = eobj
+                    .get("absent")
+                    .or_else(|| eobj.get("passed"))
+                    .or_else(|| eobj.get("omitted"))
+                    .and_then(parse_bool_like)
+                    .or_else(|| {
+                        eobj.get("present")
+                            .and_then(parse_bool_like)
+                            .map(|present| !present)
+                    });
+                if let Some(a) = absent
+                    && idx < n
+                {
+                    let detail = eobj
+                        .get("detail")
+                        .or_else(|| eobj.get("reason"))
+                        .and_then(Value::as_str)
+                        .map(|s| truncate_chars(s.trim(), 200))
+                        .unwrap_or_default();
+                    out[idx] = Some((a, detail));
+                }
+            }
+        }
+        if out.iter().all(Option::is_some) {
+            return Ok(out.into_iter().map(|x| x.unwrap()).collect());
+        }
+    }
+    Err(EvalError::Judge(format!(
+        "absence response missing valid boolean results for all {n} constraint(s): {}",
+        truncate_chars(&cleaned, 240)
+    )))
+}
+
+/// Run explicit absence / negative-constraint grading for one item using `backend`.
+/// Returns `Ok(None)` when `constraints` is empty.
+pub fn grade_absence_item<B: VlmJudgeBackend>(
+    backend: &B,
+    item: &EvalItem,
+    constraints: &[String],
+    output: &RgbImage,
+    max_side: usize,
+) -> Result<Option<AbsenceItemResult>> {
+    if constraints.is_empty() {
+        return Ok(None);
+    }
+    let req = VlmRequest {
+        prompt: build_absence_prompt(item, constraints),
+        images: vec![VlmImage {
+            id: "output".to_owned(),
+            image: resize_for_vlm(output, max_side)?,
+        }],
+        videos: Vec::new(),
+        max_tokens: DEFAULT_VLM_MAX_TOKENS.max(768),
+        temperature: 0.0,
+        seed: 0,
+    };
+    let raw = backend.complete(&req)?;
+    let verdicts = parse_absence_response(&raw, constraints)?;
+    Ok(Some(evaluate_absence_results(constraints, &verdicts)))
 }
 
 // ============================================================================
