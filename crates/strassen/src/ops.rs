@@ -1132,7 +1132,7 @@ pub fn validate_svdq_shapes(
     Ok((m_i32, n_i32, k_i32, r_i32))
 }
 
-/// High-level GPU operator helpers over [`crate::tensor::TensorView`], [`crate::cuda_ffi::CublasLt`],
+/// High-level GPU operator helpers over [`crate::raw_tensor::TensorView`], [`crate::cuda_ffi::CublasLt`],
 /// and [`crate::cuda_ffi::StrassenKernelOps`].
 #[cfg(feature = "cuda")]
 pub mod gpu {

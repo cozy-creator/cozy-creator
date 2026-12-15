@@ -1,7 +1,8 @@
-//! Strassen v1 PyTorch-inspired, `#![forbid(unsafe_code)]` developer API (`xs-237a`, `xs-237b`).
+//! Strassen v1 PyTorch-inspired, `#![forbid(unsafe_code)]` developer API (`xs-237a`, `xs-237b`,
+//! `xs-237e`).
 //!
-//! Purely additive foundation alongside existing v0 modules until `xs-237e` flips the
-//! crate boundary:
+//! Re-exported at the `strassen` crate root (`strassen::{tensor, engine, ctx, weights, nn, graph,
+//! adapter, model, scheduler, prelude}`):
 //! - [`tensor`]: safe zero-copy strided [`tensor::Tensor`], [`tensor::DimVec`], [`tensor::Layout`],
 //!   and deterministic scratch-epoch escape detection.
 //! - [`engine`]: safe [`engine::Engine`] (live CUDA primary context + `cuBLASLt` + sidecars +
@@ -9,7 +10,8 @@
 //! - [`ctx`]: [`ctx::StepCtx`], 256B-aligned [`ctx::ScratchArena`], RAII [`ctx::Scope`],
 //!   `scoped_out`, and `chunked()` O(chunk) 6 GiB streaming.
 //! - [`weights`]: declarative [`weights::WeightLoader`] (`manifest` dry-run single source of
-//!   truth, `synthetic`, `from_checkpoint`) and live `varena` [`weights::StreamedBlocks`].
+//!   truth, `synthetic`, `from_safetensors`, `from_checkpoint`) and live `varena`
+//!   [`weights::StreamedBlocks`].
 //! - [`nn`]: PyTorch-familiar neural network layers (`Linear`, `Conv2d`, `Conv3d`, `Conv1d`,
 //!   `ConvTranspose1d`, `RMSNorm`, `LayerNorm`, `GroupNorm`, `LayerScale`, `AdalnTable`,
 //!   `RopeTable`, `Attention`, and activations/spatial ops).
