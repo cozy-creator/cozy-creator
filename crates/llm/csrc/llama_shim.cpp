@@ -6,11 +6,78 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <new>
 #include <type_traits>
 
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "llama.h"
+
+#if __has_include("ggml-backend-impl.h")
+#include "ggml-backend-impl.h"
+#define COZY_HAS_GGML_BACKEND_IMPL_HEADER 1
+#else
+#define COZY_HAS_GGML_BACKEND_IMPL_HEADER 0
+// Exact llama.cpp b13235 `ggml/src/ggml-backend-impl.h` ABI fallback for packaged install trees
+// (e.g. Windows `$InstallDir`) that ship only public headers. Verified via `static_assert` on
+// Linux/macOS builds where `ggml/src/ggml-backend-impl.h` is present.
+extern "C" {
+
+struct ggml_backend_buffer_type_i {
+    const char *          (*get_name)        (ggml_backend_buffer_type_t buft);
+    ggml_backend_buffer_t (*alloc_buffer)    (ggml_backend_buffer_type_t buft, size_t size);
+    ggml_backend_buffer_t (*alloc_buffer_n)  (ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors);
+    size_t                (*get_alignment)   (ggml_backend_buffer_type_t buft);
+    size_t                (*get_max_size)    (ggml_backend_buffer_type_t buft);
+    size_t                (*get_alloc_size)  (ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor);
+    size_t                (*get_alloc_size_n)(ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors);
+    bool                  (*is_host)         (ggml_backend_buffer_type_t buft);
+};
+
+struct ggml_backend_buffer_type {
+    struct ggml_backend_buffer_type_i iface;
+    ggml_backend_dev_t                device;
+    void *                            context;
+};
+
+struct ggml_backend_buffer_i {
+    void             (*free_buffer)  (ggml_backend_buffer_t buffer);
+    void *           (*get_base)     (ggml_backend_buffer_t buffer);
+    enum ggml_status (*init_tensor)  (ggml_backend_buffer_t buffer, struct ggml_tensor * tensor);
+    void             (*memset_tensor)(ggml_backend_buffer_t buffer,       struct ggml_tensor * tensor,     uint8_t value, size_t offset, size_t size);
+    void             (*set_tensor)   (ggml_backend_buffer_t buffer,       struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
+    void             (*get_tensor)   (ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor,       void * data, size_t offset, size_t size);
+    void             (*set_tensor_2d)(ggml_backend_buffer_t buffer,       struct ggml_tensor * tensor, const void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data);
+    void             (*get_tensor_2d)(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor,       void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data);
+    bool             (*cpy_tensor)   (ggml_backend_buffer_t buffer, const struct ggml_tensor * src, struct ggml_tensor * dst);
+    void             (*clear)        (ggml_backend_buffer_t buffer, uint8_t value);
+    void             (*reset)        (ggml_backend_buffer_t buffer);
+    void             (*set_tensor_n) (ggml_backend_buffer_t buffer,       struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors);
+    void             (*get_tensor_n) (ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors,       void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors);
+    bool             (*cpy_tensor_n) (ggml_backend_buffer_t buffer, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors);
+};
+
+struct ggml_backend_buffer {
+    struct ggml_backend_buffer_i   iface;
+    ggml_backend_buffer_type_t     buft;
+    void *                         context;
+    size_t                         size;
+    enum ggml_backend_buffer_usage usage;
+};
+
+GGML_API ggml_backend_buffer_t ggml_backend_buffer_init(
+           ggml_backend_buffer_type_t buft,
+    struct ggml_backend_buffer_i      iface,
+           void *                     context,
+           size_t                     size);
+
+GGML_API ggml_backend_buffer_t ggml_backend_multi_buffer_alloc_buffer(
+    ggml_backend_buffer_t * buffers,
+    size_t                  n_buffers);
+
+} // extern "C"
+#endif
 
 #if __has_include("llama-ext.h")
 #include "llama-ext.h"
@@ -321,6 +388,313 @@ size_t cozy_llama_get_memory_breakdown(
     } catch (...) {
         return 0;
     }
+}
+
+// --------------------------------------------------------------------------- Zero-copy borrowed CPU buffer bridge
+
+#if COZY_HAS_GGML_BACKEND_IMPL_HEADER
+struct cozy_ggml_backend_buffer_type_i_mirror {
+    const char *          (*get_name)        (ggml_backend_buffer_type_t buft);
+    ggml_backend_buffer_t (*alloc_buffer)    (ggml_backend_buffer_type_t buft, size_t size);
+    ggml_backend_buffer_t (*alloc_buffer_n)  (ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors);
+    size_t                (*get_alignment)   (ggml_backend_buffer_type_t buft);
+    size_t                (*get_max_size)    (ggml_backend_buffer_type_t buft);
+    size_t                (*get_alloc_size)  (ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor);
+    size_t                (*get_alloc_size_n)(ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors);
+    bool                  (*is_host)         (ggml_backend_buffer_type_t buft);
+};
+
+struct cozy_ggml_backend_buffer_type_mirror {
+    struct cozy_ggml_backend_buffer_type_i_mirror iface;
+    ggml_backend_dev_t                            device;
+    void *                                        context;
+};
+
+struct cozy_ggml_backend_buffer_i_mirror {
+    void             (*free_buffer)  (ggml_backend_buffer_t buffer);
+    void *           (*get_base)     (ggml_backend_buffer_t buffer);
+    enum ggml_status (*init_tensor)  (ggml_backend_buffer_t buffer, struct ggml_tensor * tensor);
+    void             (*memset_tensor)(ggml_backend_buffer_t buffer,       struct ggml_tensor * tensor,     uint8_t value, size_t offset, size_t size);
+    void             (*set_tensor)   (ggml_backend_buffer_t buffer,       struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
+    void             (*get_tensor)   (ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor,       void * data, size_t offset, size_t size);
+    void             (*set_tensor_2d)(ggml_backend_buffer_t buffer,       struct ggml_tensor * tensor, const void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data);
+    void             (*get_tensor_2d)(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor,       void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data);
+    bool             (*cpy_tensor)   (ggml_backend_buffer_t buffer, const struct ggml_tensor * src, struct ggml_tensor * dst);
+    void             (*clear)        (ggml_backend_buffer_t buffer, uint8_t value);
+    void             (*reset)        (ggml_backend_buffer_t buffer);
+    void             (*set_tensor_n) (ggml_backend_buffer_t buffer,       struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors);
+    void             (*get_tensor_n) (ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors,       void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors);
+    bool             (*cpy_tensor_n) (ggml_backend_buffer_t buffer, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors);
+};
+
+struct cozy_ggml_backend_buffer_mirror {
+    struct cozy_ggml_backend_buffer_i_mirror iface;
+    ggml_backend_buffer_type_t               buft;
+    void *                                   context;
+    size_t                                   size;
+    enum ggml_backend_buffer_usage           usage;
+};
+
+COZY_CHECK_LAYOUT(cozy_ggml_backend_buffer_type_i_mirror, ggml_backend_buffer_type_i);
+COZY_CHECK_FIELD(cozy_ggml_backend_buffer_type_i_mirror, ggml_backend_buffer_type_i, get_name);
+COZY_CHECK_FIELD(cozy_ggml_backend_buffer_type_i_mirror, ggml_backend_buffer_type_i, alloc_buffer);
+COZY_CHECK_FIELD(cozy_ggml_backend_buffer_type_i_mirror, ggml_backend_buffer_type_i, alloc_buffer_n);
+COZY_CHECK_FIELD(cozy_ggml_backend_buffer_type_i_mirror, ggml_backend_buffer_type_i, get_alignment);
+COZY_CHECK_FIELD(cozy_ggml_backend_buffer_type_i_mirror, ggml_backend_buffer_type_i, is_host);
+
+COZY_CHECK_LAYOUT(cozy_ggml_backend_buffer_type_mirror, ggml_backend_buffer_type);
+COZY_CHECK_FIELD(cozy_ggml_backend_buffer_type_mirror, ggml_backend_buffer_type, iface);
+COZY_CHECK_FIELD(cozy_ggml_backend_buffer_type_mirror, ggml_backend_buffer_type, device);
+COZY_CHECK_FIELD(cozy_ggml_backend_buffer_type_mirror, ggml_backend_buffer_type, context);
+
+COZY_CHECK_LAYOUT(cozy_ggml_backend_buffer_i_mirror, ggml_backend_buffer_i);
+COZY_CHECK_FIELD(cozy_ggml_backend_buffer_i_mirror, ggml_backend_buffer_i, free_buffer);
+COZY_CHECK_FIELD(cozy_ggml_backend_buffer_i_mirror, ggml_backend_buffer_i, get_base);
+COZY_CHECK_FIELD(cozy_ggml_backend_buffer_i_mirror, ggml_backend_buffer_i, set_tensor);
+COZY_CHECK_FIELD(cozy_ggml_backend_buffer_i_mirror, ggml_backend_buffer_i, get_tensor);
+COZY_CHECK_FIELD(cozy_ggml_backend_buffer_i_mirror, ggml_backend_buffer_i, cpy_tensor);
+COZY_CHECK_FIELD(cozy_ggml_backend_buffer_i_mirror, ggml_backend_buffer_i, clear);
+COZY_CHECK_FIELD(cozy_ggml_backend_buffer_i_mirror, ggml_backend_buffer_i, cpy_tensor_n);
+
+COZY_CHECK_LAYOUT(cozy_ggml_backend_buffer_mirror, ggml_backend_buffer);
+COZY_CHECK_FIELD(cozy_ggml_backend_buffer_mirror, ggml_backend_buffer, iface);
+COZY_CHECK_FIELD(cozy_ggml_backend_buffer_mirror, ggml_backend_buffer, buft);
+COZY_CHECK_FIELD(cozy_ggml_backend_buffer_mirror, ggml_backend_buffer, context);
+COZY_CHECK_FIELD(cozy_ggml_backend_buffer_mirror, ggml_backend_buffer, size);
+COZY_CHECK_FIELD(cozy_ggml_backend_buffer_mirror, ggml_backend_buffer, usage);
+#endif
+
+struct cozy_borrowed_cpu_buffer_context {
+    void * data;
+    void (*release)(void *);
+    void * release_ctx;
+};
+
+static void cozy_borrowed_cpu_buffer_free(ggml_backend_buffer_t buffer) {
+    if (buffer == nullptr) {
+        return;
+    }
+    auto * ctx = static_cast<cozy_borrowed_cpu_buffer_context *>(buffer->context);
+    if (ctx != nullptr) {
+        if (ctx->release != nullptr) {
+            ctx->release(ctx->release_ctx);
+        }
+        delete ctx;
+        buffer->context = nullptr;
+    }
+}
+
+static void * cozy_borrowed_cpu_buffer_get_base(ggml_backend_buffer_t buffer) {
+    if (buffer == nullptr) {
+        return nullptr;
+    }
+    auto * ctx = static_cast<cozy_borrowed_cpu_buffer_context *>(buffer->context);
+    return ctx != nullptr ? ctx->data : nullptr;
+}
+
+static void cozy_borrowed_cpu_buffer_memset_tensor(
+    ggml_backend_buffer_t buffer,
+    struct ggml_tensor *  tensor,
+    uint8_t               value,
+    size_t                offset,
+    size_t                size) {
+    (void) buffer;
+    if (tensor != nullptr && tensor->data != nullptr && size > 0) {
+        std::memset(static_cast<char *>(tensor->data) + offset, value, size);
+    }
+}
+
+static void cozy_borrowed_cpu_buffer_set_tensor(
+    ggml_backend_buffer_t buffer,
+    struct ggml_tensor *  tensor,
+    const void *          data,
+    size_t                offset,
+    size_t                size) {
+    (void) buffer;
+    if (tensor != nullptr && tensor->data != nullptr && data != nullptr && size > 0) {
+        char * dst = static_cast<char *>(tensor->data) + offset;
+        if (dst != static_cast<const char *>(data)) {
+            std::memcpy(dst, data, size);
+        }
+    }
+}
+
+static void cozy_borrowed_cpu_buffer_get_tensor(
+    ggml_backend_buffer_t      buffer,
+    const struct ggml_tensor * tensor,
+    void *                     data,
+    size_t                     offset,
+    size_t                     size) {
+    (void) buffer;
+    if (tensor != nullptr && tensor->data != nullptr && data != nullptr && size > 0) {
+        std::memcpy(data, static_cast<const char *>(tensor->data) + offset, size);
+    }
+}
+
+static bool cozy_borrowed_cpu_buffer_cpy_tensor(
+    ggml_backend_buffer_t      buffer,
+    const struct ggml_tensor * src,
+    struct ggml_tensor *       dst) {
+    (void) buffer;
+    if (src != nullptr && dst != nullptr && src->buffer != nullptr &&
+        ggml_backend_buffer_is_host(src->buffer)) {
+        const size_t n = ggml_nbytes(src);
+        if (n > 0 && src->data != dst->data) {
+            std::memcpy(dst->data, src->data, n);
+        }
+        return true;
+    }
+    return false;
+}
+
+static void cozy_borrowed_cpu_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    void * base = cozy_borrowed_cpu_buffer_get_base(buffer);
+    if (base != nullptr && buffer->size > 0) {
+        std::memset(base, value, buffer->size);
+    }
+}
+
+static const struct ggml_backend_buffer_i cozy_borrowed_cpu_buffer_i = {
+    /* .free_buffer   = */ cozy_borrowed_cpu_buffer_free,
+    /* .get_base      = */ cozy_borrowed_cpu_buffer_get_base,
+    /* .init_tensor   = */ nullptr,
+    /* .memset_tensor = */ cozy_borrowed_cpu_buffer_memset_tensor,
+    /* .set_tensor    = */ cozy_borrowed_cpu_buffer_set_tensor,
+    /* .get_tensor    = */ cozy_borrowed_cpu_buffer_get_tensor,
+    /* .set_tensor_2d = */ nullptr,
+    /* .get_tensor_2d = */ nullptr,
+    /* .cpy_tensor    = */ cozy_borrowed_cpu_buffer_cpy_tensor,
+    /* .clear         = */ cozy_borrowed_cpu_buffer_clear,
+    /* .reset         = */ nullptr,
+    /* .set_tensor_n  = */ nullptr,
+    /* .get_tensor_n  = */ nullptr,
+    /* .cpy_tensor_n  = */ nullptr,
+};
+
+// Creates a CPU `ggml_backend_buffer_t` borrowing caller-owned aligned host memory `[ptr, ptr+size)`.
+// Uses the process-static `ggml_backend_cpu_buffer_type()` as `buffer->buft` so the buffer stays
+// valid even after any temporary placement buffer type is freed, and invokes `release(release_ctx)`
+// exactly once when `ggml_backend_buffer_free` destroys the buffer. Returns nullptr without calling
+// `release` on failure.
+ggml_backend_buffer_t cozy_ggml_borrowed_cpu_buffer_from_ptr(
+    void *  ptr,
+    size_t  size,
+    void (*release)(void *),
+    void *  release_ctx) {
+    if (ptr == nullptr || size == 0) {
+        return nullptr;
+    }
+    auto * ctx = new (std::nothrow) cozy_borrowed_cpu_buffer_context{ ptr, release, release_ctx };
+    if (ctx == nullptr) {
+        return nullptr;
+    }
+    ggml_backend_buffer_t buf = ggml_backend_buffer_init(
+        ggml_backend_cpu_buffer_type(),
+        cozy_borrowed_cpu_buffer_i,
+        ctx,
+        size);
+    if (buf == nullptr) {
+        delete ctx;
+        return nullptr;
+    }
+    return buf;
+}
+
+typedef ggml_backend_buffer_t (*cozy_ggml_cpu_place_fn)(
+    void *                ctx,
+    struct ggml_tensor ** tensors,
+    int                   n_tensors);
+
+struct cozy_borrowed_cpu_buft_context {
+    cozy_ggml_cpu_place_fn place_fn;
+    void *                 place_ctx;
+};
+
+static const char * cozy_borrowed_cpu_buft_get_name(ggml_backend_buffer_type_t buft) {
+    (void) buft;
+    return "CPU_Borrowed";
+}
+
+static ggml_backend_buffer_t cozy_borrowed_cpu_buft_alloc_buffer(
+    ggml_backend_buffer_type_t buft,
+    size_t                     size) {
+    (void) buft;
+    return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+}
+
+static ggml_backend_buffer_t cozy_borrowed_cpu_buft_alloc_buffer_n(
+    ggml_backend_buffer_type_t buft,
+    struct ggml_tensor **      tensors,
+    int                        n_tensors) {
+    if (buft == nullptr || buft->context == nullptr) {
+        return nullptr;
+    }
+    auto * ctx = static_cast<cozy_borrowed_cpu_buft_context *>(buft->context);
+    if (ctx->place_fn == nullptr) {
+        return nullptr;
+    }
+    return ctx->place_fn(ctx->place_ctx, tensors, n_tensors);
+}
+
+static size_t cozy_borrowed_cpu_buft_get_alignment(ggml_backend_buffer_type_t buft) {
+    (void) buft;
+    return ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type());
+}
+
+static bool cozy_borrowed_cpu_buft_is_host(ggml_backend_buffer_type_t buft) {
+    (void) buft;
+    return true;
+}
+
+// Creates a temporary host buffer type passed via `llama_model_params::tensor_buft_overrides`
+// whose `alloc_buffer_n` delegates placement to `place_fn(place_ctx, tensors, n_tensors)`.
+// All returned buffers must carry the process-static `ggml_backend_cpu_buffer_type()` so this
+// temporary `buft` can be safely freed via `cozy_ggml_borrowed_cpu_buft_free` once
+// `llama_model_init_from_user` returns.
+ggml_backend_buffer_type_t cozy_ggml_borrowed_cpu_buft_new(
+    cozy_ggml_cpu_place_fn place_fn,
+    void *                 place_ctx) {
+    if (place_fn == nullptr) {
+        return nullptr;
+    }
+    auto * ctx = new (std::nothrow) cozy_borrowed_cpu_buft_context{ place_fn, place_ctx };
+    if (ctx == nullptr) {
+        return nullptr;
+    }
+    struct ggml_backend_buffer_type_i iface = {
+        /* .get_name         = */ cozy_borrowed_cpu_buft_get_name,
+        /* .alloc_buffer     = */ cozy_borrowed_cpu_buft_alloc_buffer,
+        /* .alloc_buffer_n   = */ cozy_borrowed_cpu_buft_alloc_buffer_n,
+        /* .get_alignment    = */ cozy_borrowed_cpu_buft_get_alignment,
+        /* .get_max_size     = */ nullptr,
+        /* .get_alloc_size   = */ nullptr,
+        /* .get_alloc_size_n = */ nullptr,
+        /* .is_host          = */ cozy_borrowed_cpu_buft_is_host,
+    };
+    auto * buft = new (std::nothrow) ggml_backend_buffer_type{ iface, nullptr, ctx };
+    if (buft == nullptr) {
+        delete ctx;
+        return nullptr;
+    }
+    return buft;
+}
+
+void cozy_ggml_borrowed_cpu_buft_free(ggml_backend_buffer_type_t buft) {
+    if (buft == nullptr) {
+        return;
+    }
+    auto * ctx = static_cast<cozy_borrowed_cpu_buft_context *>(buft->context);
+    delete ctx;
+    delete buft;
+}
+
+ggml_backend_buffer_t cozy_ggml_multi_buffer_alloc(
+    ggml_backend_buffer_t * buffers,
+    size_t                  n_buffers) {
+    if (buffers == nullptr || n_buffers == 0) {
+        return nullptr;
+    }
+    return ggml_backend_multi_buffer_alloc_buffer(buffers, n_buffers);
 }
 
 } // extern "C"

@@ -203,6 +203,13 @@ pub type GgmlCudaFreeFn =
     unsafe extern "C" fn(ctx: *mut c_void, device: c_int, ptr: *mut c_void, size: usize);
 pub type GgmlCudaReleaseFn = unsafe extern "C" fn(release_ctx: *mut c_void);
 
+/// Tensor placement callback for `cozy_ggml_borrowed_cpu_buft_new` (`csrc/llama_shim.cpp`).
+pub type CozyGgmlCpuPlaceFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    tensors: *mut *mut GgmlTensor,
+    n_tensors: c_int,
+) -> *mut GgmlBackendBuffer;
+
 /// Tensor fill callback for `llama_model_init_from_user`.
 pub use ffi_gen::llama_model_set_tensor_data_t as LlamaSetTensorDataFn;
 
@@ -942,6 +949,26 @@ pub use ffi_gen::{
     llama_vocab_pad,
 };
 
+#[cfg(feature = "llama")]
+unsafe extern "C" {
+    pub fn ggml_backend_buft_alloc_buffer(
+        buft: *mut GgmlBackendBufferType,
+        size: usize,
+    ) -> *mut GgmlBackendBuffer;
+    pub fn ggml_backend_buffer_free(buffer: *mut GgmlBackendBuffer);
+    pub fn ggml_backend_buffer_get_base(buffer: *mut GgmlBackendBuffer) -> *mut c_void;
+    pub fn ggml_backend_buffer_get_type(
+        buffer: *mut GgmlBackendBuffer,
+    ) -> *mut GgmlBackendBufferType;
+    pub fn ggml_backend_buffer_is_host(buffer: *mut GgmlBackendBuffer) -> bool;
+    pub fn ggml_backend_tensor_alloc(
+        buffer: *mut GgmlBackendBuffer,
+        tensor: *mut GgmlTensor,
+        addr: *mut c_void,
+    ) -> c_int;
+    pub fn ggml_backend_view_init(tensor: *mut GgmlTensor) -> c_int;
+}
+
 #[cfg(all(feature = "llama", cozy_llama_shim))]
 unsafe extern "C" {
     /// C-ABI bridge (`csrc/llama_shim.cpp`) over upstream's C++ `llama_get_memory_breakdown`
@@ -952,6 +979,33 @@ unsafe extern "C" {
         out: *mut LlamaMemoryBreakdownEntry,
         cap: usize,
     ) -> usize;
+
+    /// Wrap caller-owned aligned host memory `[ptr, ptr + size)` in a CPU `ggml_backend_buffer_t`
+    /// backed by the process-static `ggml_backend_cpu_buffer_type()` that invokes
+    /// `release(release_ctx)` once when freed. Returns null without calling `release` on failure.
+    pub fn cozy_ggml_borrowed_cpu_buffer_from_ptr(
+        ptr: *mut c_void,
+        size: usize,
+        release: Option<GgmlCudaReleaseFn>,
+        release_ctx: *mut c_void,
+    ) -> *mut GgmlBackendBuffer;
+
+    /// Allocate a temporary host `ggml_backend_buffer_type_t` whose `alloc_buffer_n` delegates
+    /// placement to `place_fn(place_ctx, tensors, n_tensors)`. Free via
+    /// [`cozy_ggml_borrowed_cpu_buft_free`] once `llama_model_init_from_user` returns.
+    pub fn cozy_ggml_borrowed_cpu_buft_new(
+        place_fn: Option<CozyGgmlCpuPlaceFn>,
+        place_ctx: *mut c_void,
+    ) -> *mut GgmlBackendBufferType;
+
+    /// Free a temporary buffer type returned by [`cozy_ggml_borrowed_cpu_buft_new`].
+    pub fn cozy_ggml_borrowed_cpu_buft_free(buft: *mut GgmlBackendBufferType);
+
+    /// Combine multiple sub-buffers into one `ggml_backend_multi_buffer_alloc_buffer`.
+    pub fn cozy_ggml_multi_buffer_alloc(
+        buffers: *mut *mut GgmlBackendBuffer,
+        n_buffers: usize,
+    ) -> *mut GgmlBackendBuffer;
 }
 
 #[cfg(all(feature = "llama", feature = "cuda"))]
