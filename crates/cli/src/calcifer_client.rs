@@ -245,6 +245,17 @@ impl Client {
         self.0.holder.lock().expect("holder").clone()
     }
 
+    /// A single observation of the running controller. Never start, replace or restart it on a missing route.
+    pub(crate) async fn observe<Q: Serialize + ?Sized, T: DeserializeOwned>(ctx: &Context, path: &str, query: &Q) -> Result<T, Error> {
+        let client = Self::new(ctx)?;
+        let holder = client.live().await.ok_or_else(|| {
+            Error::new(Kind::Unavailable, "calcifer_not_running", "Start Calcifer before inspecting a project.").next("cozy get")
+        })?;
+        let request = client.0.http.get(format!("http://{}{path}", holder.address)).query(query).bearer_auth(&holder.token);
+        let answer = request.send().await.map_err(unreachable)?;
+        decode(answer).await
+    }
+
     pub(crate) async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
         self.exchange(Ask::Read, |c, base| c.get(format!("{base}{path}"))).await
     }

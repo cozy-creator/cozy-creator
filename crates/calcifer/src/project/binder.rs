@@ -467,23 +467,25 @@ fn primary_prompt_field(callable: &Callable) -> Option<&str> {
         .map(|f| f.name.as_str())
 }
 
+impl Call<'_> {
+    /// The nonempty Enhanced value used by this call, also reported by the render preview.
+    pub(super) fn enhanced_value(&self, field: &Field) -> Option<&str> {
+        let enhanced = self.enhanced?;
+        if primary_prompt_field(self.callable) == Some(field.name.as_str()) {
+            enhanced.prompt_non_empty()
+        } else if field.name == "negative_prompt" {
+            enhanced.negative_non_empty()
+        } else {
+            None
+        }
+    }
+}
+
 impl<'a> Binder<'a> {
-    /// Resolves the effective authored value for `field`, honoring the deterministic precedence
-    /// rule: when `enhanced` has a non-empty `prompt`, it overrides the tool's primary positive
-    /// prompt field; when it has a non-empty `negative_prompt`, it overrides `"negative_prompt"`.
-    /// Blank/deleted enhanced entries fall back cleanly to Original (`call.fields`).
+    /// A blank or absent Enhanced entry leaves the original field in force.
     fn effective_value(&self, field: &Field) -> Option<Cow<'a, Value>> {
-        if let Some(enhanced) = self.call.enhanced {
-            if primary_prompt_field(self.call.callable) == Some(field.name.as_str())
-                && let Some(prompt) = enhanced.prompt_non_empty()
-            {
-                return Some(Cow::Owned(Value::String(prompt.to_owned())));
-            }
-            if field.name == "negative_prompt"
-                && let Some(neg) = enhanced.negative_non_empty()
-            {
-                return Some(Cow::Owned(Value::String(neg.to_owned())));
-            }
+        if let Some(value) = self.call.enhanced_value(field) {
+            return Some(Cow::Owned(Value::String(value.to_owned())));
         }
         self.call.fields.get(&field.name).map(Cow::Borrowed)
     }
