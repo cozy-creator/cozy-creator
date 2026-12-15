@@ -251,6 +251,34 @@ impl Machines {
         let platform = m.status.as_ref().map(|s| s.platform.clone()).unwrap_or_default();
         let hub_target = if flagless { " (Hub)" } else { "" };
         let (mut payload, mut inputs, mut staged, mut named) = (serde_json::Map::new(), vec![], vec![], vec![]);
+        if asked.iter().any(|(_, c)| matches!(c, Component::Source(_))) {
+            m.require_remote_build()?;
+            if !self.dev {
+                return Err(Error::new(Kind::Validation, "dev_rental_required", "remote builds require dev mode and a rental running a development engine"));
+            }
+            let (target, source) = match asked.as_slice() {
+                [("engine", Component::Source(source))] if !settings => (v1::DevTarget::Engine, source),
+                [("strassen", Component::Source(source))] if !settings => (v1::DevTarget::Strassen, source),
+                [("engine", Component::Source(a)), ("strassen", Component::Source(b))] if a == b && !settings => (v1::DevTarget::Both, a),
+                _ => return Err(Error::new(Kind::Validation, "build_source_invalid", "use one source checkout without other settings")),
+            };
+            if source.name != v1::DEV_SOURCE || source.version.is_some() {
+                return Err(Error::new(Kind::Validation, "build_source_invalid", "expected a Cozy source archive"));
+            }
+            let (_, input, _) = measured(source.clone())?;
+            if input.length == 0 || input.length > v1::DEV_SOURCE_LIMIT {
+                return Err(Error::new(Kind::Validation, "build_source_invalid", "expected a source archive of up to 64 MiB"));
+            }
+            let label = if target == v1::DevTarget::Strassen { "strassen" } else { "engine" };
+            named.push(format!("{label} remote build {target:?} (dev)"));
+            payload.insert("source".into(), serde_json::json!(target));
+            inputs.push(v1::InputFile {
+                field: "source".into(), digest: input.digest.to_string(), length: input.length,
+                media_type: "application/zip".into(), order: 0,
+            });
+            staged.push(input);
+            asked.clear();
+        }
         for (member, component) in asked {
             let (path, built) = match component {
                 Component::Version(tag) if member == "strassen" => {
@@ -285,13 +313,19 @@ impl Machines {
                     continue;
                 }
                 Component::File(build) => (build, "dev"),
+                Component::Source(_) => unreachable!("handled before binary updates"),
             };
             let (file, input, version) = measured(path)?;
             if built == "dev" {
                 named.push(format!("{member} {} (dev)", version.as_deref().unwrap_or(&file)));
             }
+            // A v0.28 rental only recognizes its previous wire key for this first
+            // engine upgrade. Keep both the payload and its staged input in sync.
+            let field = if member == "engine" && self.dev && m.kind == MachineKind::Rental {
+                bootstrap_field(m.status.as_ref().map_or("", |s| s.version.as_str()))
+            } else { member };
             inputs.push(v1::InputFile {
-                field: member.into(),
+                field: field.into(),
                 digest: input.digest.to_string(),
                 length: input.length,
                 media_type: match member {
@@ -302,7 +336,7 @@ impl Machines {
                 .into(),
                 order: 0,
             });
-            payload.insert(member.into(), match member {
+            payload.insert(field.into(), match member {
                 "engine" => version.unwrap_or_else(|| "dev".into()),
                 _ => file,
             }.into());
@@ -382,7 +416,37 @@ impl Machines {
             return outcome;
         };
         let mut want = wanted(&row.spec);
-        let to = outcome.result.as_ref().and_then(|result| serde_json::from_str::<Value>(result.0.get()).ok()).map(|result| result["to"].clone());
+        let result = outcome.result.as_ref().and_then(|result| serde_json::from_str::<Value>(result.get()).ok());
+        let to = result.as_ref().map(|result| result["to"].clone());
+        let source = row.spec.payload.as_ref().and_then(|p| serde_json::from_str::<Value>(p.get()).ok())
+            .and_then(|v| serde_json::from_value::<v1::DevTarget>(v["source"].clone()).ok());
+        if let Some(target) = source {
+            let receipt = result.as_ref().map(|r| &r["build"]);
+            let expected = |key: &str| receipt.and_then(|p| p[key].as_str()).unwrap_or_default();
+            let source_sha256 = expected("source_sha256");
+            let digest = |sha: &str| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit());
+            if !digest(source_sha256)
+                || !matches!(&row.spec.inputs[..], [input] if input.field == "source" && input.digest.strip_prefix("sha256:") == Some(source_sha256))
+                || (target != v1::DevTarget::Strassen && !digest(expected("engine_sha256")))
+                || (target != v1::DevTarget::Engine && !digest(expected("executor_sha256")))
+            {
+                outcome.status = "failed".into();
+                outcome.reason = Some(v1::Reason {
+                    code: "update_unapplied".into(),
+                    message: format!("{name} did not return a build receipt for the submitted source and products"),
+                    origin: "machine".into(), ..Default::default()
+                });
+                return outcome;
+            }
+            want.push(("remote_build", true.into()));
+            if target != v1::DevTarget::Strassen {
+                want.push(("dev", true.into()));
+                want.push(("engine_sha256", expected("engine_sha256").into()));
+            }
+            if target != v1::DevTarget::Engine {
+                want.push(("executor_sha256", expected("executor_sha256").into()));
+            }
+        }
         if !want.iter().any(|(field, _)| *field == "strassen_sha256") {
             let asked_strassen = row
                 .spec
@@ -398,11 +462,11 @@ impl Machines {
         }
         let m = match Box::pin(self.came_back(name, &want)).await {
             Ok(machine) => machine,
-            Err(error) if want.iter().any(|(field, _)| *field == "mode") => {
+            Err(error) if source.is_some() || want.iter().any(|(field, _)| *field == "mode") => {
                 outcome.status = "failed".into();
                 outcome.reason = Some(v1::Reason {
                     code: "update_unapplied".into(),
-                    message: format!("{name} updated, but Cozy couldn't check its mode: {error}"),
+                    message: format!("{name} updated, but Cozy couldn't verify its status: {error}"),
                     origin: "machine".into(), detail: String::new(), next: Vec::new(),
                 });
                 return outcome;
@@ -419,7 +483,7 @@ impl Machines {
             ..status.clone()
         });
         let named: Vec<_> = want.iter().filter(|(field, _)| *field != "dev").cloned().collect();
-        if !want.iter().any(|(field, _)| *field == "mode")
+        if source.is_none() && !want.iter().any(|(field, _)| *field == "mode")
             && left.is_some_and(|left| m.unreachable.is_some() && runs(&left, &named))
         {
             return outcome;
@@ -530,12 +594,20 @@ fn measured(build: DevBuild) -> Result<(String, StagedInput, Option<String>), Er
     Ok((name, StagedInput { path, digest: sha256, length }, version))
 }
 
+// Only the upgrade to a source-capable engine crosses this wire boundary.
+// Old clients, flags and Python updates remain retired.
+const V028_ENGINE: &str = "tensord";
+
+fn bootstrap_field(running: &str) -> &'static str {
+    if running.trim_start_matches('v').starts_with("0.28.") { V028_ENGINE } else { "engine" }
+}
+
 /// What a machine that carried out update `spec` reports: its `cozy` release, Strassen digest, and mode.
 pub(crate) fn wanted(spec: &v1::RunSpec) -> Vec<(&'static str, Value)> {
     let payload: Value = spec.payload.as_ref().and_then(|p| serde_json::from_str(p.0.get()).ok()).unwrap_or_default();
     let mut want = vec![];
-    let dev = spec.inputs.iter().any(|input| input.field == "engine");
-    for member in ["engine", "cozy"] {
+    let dev = spec.inputs.iter().any(|input| input.field == "engine" || input.field == V028_ENGINE);
+    for member in ["engine", V028_ENGINE, "cozy"] {
         match payload[member].as_str() {
             Some("dev") if dev => want.push(("dev", true.into())),
             Some(version) => want.push(("version", version.into())),
@@ -601,6 +673,19 @@ fn newer(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dev_bootstrap_preserves_the_upgrade_target_across_the_wire_rename() {
+        assert_eq!(bootstrap_field("0.28.0"), V028_ENGINE);
+        assert_eq!(bootstrap_field("0.29.0-dev+ga7ab8b82"), "engine");
+        assert_eq!(bootstrap_field(""), "engine");
+        let spec = v1::RunSpec {
+            kind: v1::RunKind::Update,
+            payload: Some(v1::Json::parse(serde_json::json!({(V028_ENGINE): "0.29.0-dev+ga7ab8b82"}).to_string()).unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(wanted(&spec), vec![("version", Value::from("0.29.0-dev+ga7ab8b82"))]);
+    }
 
     #[test]
     fn wanted_and_runs_verify_strassen_sha256() {

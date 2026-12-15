@@ -8,6 +8,48 @@ use serde::{Deserialize, Serialize};
 
 pub mod capability;
 
+/// A dev update installs only these fixed Cargo products. No caller-supplied build commands.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DevTarget {
+    Engine,
+    Strassen,
+    Both,
+}
+
+pub const DEV_SOURCE: &str = "cozy-source.zip";
+pub const DEV_SOURCE_LIMIT: u64 = 64 << 20;
+
+/// The inputs to the two worker products. Web sources, model fixtures, local
+/// configuration, arbitrary documents and build output never belong in a ZIP.
+pub fn dev_source_file(name: &str) -> bool {
+    if name.contains(['\\', ':']) || name.chars().any(char::is_control)
+        || name.split('/').any(|p| p.is_empty() || p.starts_with('.') || p.ends_with(['.', ' '])
+            || matches!(p, "target" | "node_modules" | "dist" | "__pycache__"))
+    {
+        return false;
+    }
+    if matches!(name, "Cargo.toml" | "Cargo.lock" | "rust-toolchain.toml"
+        | "crates/cli/skills/cozy/SKILL.md" | "crates/engine/src/machine/update/dev-toolchain.sh"
+        | "crates/project-mount/helper/LICENSE.securefs.md" | "crates/project-mount/helper/NOTICE.md"
+        | "crates/project-mount/helper/manifest.json" | "crates/project-mount/helper/licenses/sources.json"
+        | "crates/tensorfs/keeps.json" | "crates/tensorfs/spec/selection.json"
+        | "vendor/faer/TENSORFS-PATCH.json")
+    {
+        return true;
+    }
+    if name.starts_with("crates/project-mount/helper/licenses/") && name.ends_with(".txt") {
+        return true;
+    }
+    if name.ends_with(".json") {
+        return ["crates/api/builtins/", "crates/tensorfs/converters/", "crates/tensorfs/families/",
+            "crates/tensorfs/orders/", "crates/tensorfs/src/import/"].iter().any(|root| name.starts_with(root));
+    }
+    (name.starts_with("crates/") || name.starts_with("vendor/"))
+        && (name.ends_with("/Cargo.toml") || name.rsplit_once('.').is_some_and(|(_, ext)|
+            matches!(ext, "rs" | "cu" | "c" | "cpp" | "h" | "hpp" | "metal" | "wit")))
+}
+
 /// The one DNS name every machine's self-signed leaf carries; clients pin the leaf itself.
 pub const SERVER_NAME: &str = "cozy-worker";
 
@@ -1329,6 +1371,15 @@ pub struct StatusFrame {
     pub commit: String,
     /// Its binary arrived by a dev update (`cozy machine update --engine <path>`), not a release.
     pub dev: bool,
+    /// The owner can submit development source through an update.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_build: bool,
+    /// SHA-256 of the running Engine image on a development rental.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub engine_sha256: String,
+    /// SHA-256 of the executable selected for Strassen, including unified Engine dispatch.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub executor_sha256: String,
     /// The RFC 7638 thumbprint of this engine's workload key, made at its start and held in memory
     /// only: what its runs' capabilities bind (cl-675).
     pub workload_key: String,

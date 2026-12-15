@@ -229,8 +229,8 @@ impl Local {
         let log = self.start_log();
         let failed = |why: String| start_failed(&log, why);
         // A pod's machine is its image's, a rental with a Hub and an idle clock. One this starts would
-        // own its root as neither.
-        if config::image_machine() {
+        // own its root as neither. An explicit isolated COZY_MACHINE_ROOT is unaffected.
+        if config::image_machine() && self.root == Path::new("/") {
             return Err(failed(
                 "on a rental, its image starts the machine, and it isn't running now".into(),
             ));

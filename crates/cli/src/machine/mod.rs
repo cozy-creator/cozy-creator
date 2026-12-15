@@ -12,6 +12,7 @@ use api::{
 use crate::{Context, output};
 
 mod end;
+mod source;
 mod history;
 pub(crate) mod list;
 mod live;
@@ -106,6 +107,15 @@ enum Verb {
         /// Strassen runtime release tag (strassen-v*/strassen-rc-*), binary, .tar.gz bundle, artifact dir, or workspace checkout.
         #[arg(long, value_name = "TAG|PATH")]
         strassen: Option<String>,
+        /// Compile a local Cozy checkout on your dev rental and hot-swap it without SSH.
+        #[arg(long, value_name = "DIR")]
+        source: Option<String>,
+        /// Compile --engine DIR or --strassen DIR on your dev rental before activation.
+        #[arg(long)]
+        remote_build: bool,
+        /// List the selected source paths, sizes and digest without uploading or starting an update.
+        #[arg(long)]
+        list_source: bool,
         // This development limit persists across machine updates and restarts.
         /// Limit memory per GPU, e.g. 8GiB. Use off to remove the limit.
         #[arg(long, value_name = "SIZE|off", value_parser = gpu_memory_limit)]
@@ -165,9 +175,27 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             tensorfs,
             engine,
             strassen,
+            source,
+            remote_build,
+            list_source,
             gpu_memory_limit,
             mode,
-        } => end::update(ctx, &name, runtime, tensorfs, engine, strassen, gpu_memory_limit, mode).await,
+        } => {
+            end::update(
+                ctx,
+                &name,
+                runtime,
+                tensorfs,
+                engine,
+                strassen,
+                source,
+                remote_build,
+                list_source,
+                gpu_memory_limit,
+                mode,
+            )
+            .await
+        }
         Verb::Authorize { public_key, remove } => local::authorize(ctx, &public_key, remove).await,
         Verb::Use { machines } => use_machines(ctx, machines).await,
     }

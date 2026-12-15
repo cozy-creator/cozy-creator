@@ -6,6 +6,9 @@ use api::error::{Error, Kind};
 /// subcommand's name, or an option's field name).
 const DEV_ONLY: &[(&[&str], &str)] = &[
     (&["machine", "rent"], "provider"),
+    (&["machine", "update"], "source"),
+    (&["machine", "update"], "remote_build"),
+    (&["machine", "update"], "list_source"),
     (&["run"], "attention_capture"),
     (&["model", "show"], "gpu"),
     (&["model", "show"], "components"),
@@ -71,6 +74,35 @@ pub(crate) fn admit(matches: &clap::ArgMatches, dev: bool) -> Result<(), Error> 
 mod tests {
     use super::*;
     use clap::CommandFactory as _;
+
+    #[test]
+    fn dev_source_switches_are_development_only() {
+        let source = hide(crate::Cli::command())
+            .try_get_matches_from(["cozy", "machine", "update", "pod", "--source", "."])
+            .unwrap();
+        assert_eq!(admit(&source, false).unwrap_err().code, "dev_only");
+        admit(&source, true).unwrap();
+        let matches = hide(crate::Cli::command())
+            .try_get_matches_from([
+                "cozy",
+                "machine",
+                "update",
+                "pod",
+                "--remote-build",
+                "--engine",
+                ".",
+                "--strassen",
+                ".",
+                "--list-source",
+            ])
+            .unwrap();
+        assert_eq!(admit(&matches, false).unwrap_err().code, "dev_only");
+        admit(&matches, true).unwrap();
+        let released = hide(crate::Cli::command())
+            .try_get_matches_from(["cozy", "machine", "update", "pod", "--engine", "0.29.0"])
+            .unwrap();
+        admit(&released, false).unwrap();
+    }
 
     #[test]
     fn hide_preserves_subcommand_order_while_hiding_dev_only_entries() {

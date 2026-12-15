@@ -243,6 +243,9 @@ pub(crate) async fn update(
     tensorfs: Option<String>,
     engine: Option<String>,
     strassen: Option<String>,
+    source: Option<String>,
+    remote_build: bool,
+    list_source: bool,
     gpu_memory_limit: Option<u64>,
     mode: Option<api::config::MachineMode>,
 ) -> Result<ExitCode, Error> {
@@ -254,11 +257,62 @@ pub(crate) async fn update(
             tensorfs.is_some(),
         ));
     }
+    let mut packed = None;
+    let source_request = resolve_source_request(
+        source.as_deref(),
+        remote_build,
+        list_source,
+        engine.as_deref(),
+        strassen.as_deref(),
+        gpu_memory_limit,
+        mode,
+    )?;
+    let source_mode = source_request.is_some();
+    let (engine, strassen) = if let Some(req) = source_request {
+        if !list_source {
+            machine(ctx, name).await?.require_remote_build()?;
+        }
+        let packing = std::time::Instant::now();
+        let archive = super::source::archive(ctx, &req.root).await?;
+        if list_source {
+            super::source::list(ctx, &archive)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        let size = archive
+            .as_file()
+            .metadata()
+            .map_err(|e| Error::internal("source_archive_failed", e.to_string()))?
+            .len();
+        let pack_ms = packing.elapsed().as_millis() as u64;
+        if !ctx.json {
+            output::say(ctx, &format!("Packed {size} bytes in {pack_ms} ms"));
+        }
+        let staging = std::time::Instant::now();
+        let sha256 = crate::send::Sender::new(ctx)
+            .await?
+            .file(archive.path())
+            .await?;
+        packed = Some((size, pack_ms, staging.elapsed().as_millis() as u64));
+        let component = Component::Source(calcifer::DevBuild {
+            sha256,
+            name: api::machine::DEV_SOURCE.into(),
+            version: None,
+        });
+        (
+            req.engine.then(|| component.clone()),
+            req.strassen.then_some(component),
+        )
+    } else {
+        (
+            engine_component(ctx, engine).await?,
+            strassen_component(ctx, strassen).await?,
+        )
+    };
     let ask = MachineUpdate {
         runtime: None,
         tensorfs: None,
-        engine: engine_component(ctx, engine).await?,
-        strassen: strassen_component(ctx, strassen).await?,
+        engine,
+        strassen,
         gpu_memory_limit,
         mode,
         torch: false,
@@ -272,6 +326,9 @@ pub(crate) async fn update(
     let Some(run) = run else {
         return up_to_date(ctx, &m, &m.status.clone().unwrap_or_default());
     };
+    if source_mode && !ctx.json {
+        output::say(ctx, &format!("Follow this update again with `cozy run watch {}`", crate::run::handle(&run)));
+    }
     // A failed update is this command's refusal, typed (its run's reason), not a bare exit status.
     let run = crate::run::carry_out(ctx, run).await?;
     if run.status != calcifer::Status::Completed {
@@ -290,7 +347,14 @@ pub(crate) async fn update(
         },
         _ => now.status.clone().unwrap_or_default(),
     };
-    updated(ctx, &m.name, &status);
+    let mut receipt = run.result.as_ref().and_then(|r| r.get("build")).cloned();
+    if let (Some(build), Some((size, pack_ms, stage_ms))) = (receipt.as_mut(), packed) {
+        build["run_id"] = run.id.to_string().into();
+        build["archive_bytes"] = size.into();
+        build["packing_ms"] = pack_ms.into();
+        build["controller_stage_ms"] = stage_ms.into();
+    }
+    updated(ctx, &m.name, &status, receipt.as_ref());
     // `local` runs the installed cozy, which just moved: Calcifer runs it too, so the CLI and
     // Calcifer stay one build.
     if named && m.kind == MachineKind::Local && (dev || was.as_ref() != Some(&status.commit)) {
@@ -321,6 +385,76 @@ fn activate_request(version: &str, status: Option<&MachineStatus>) -> Option<Mac
         torch: false,
         ..Default::default()
     })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SourceRequest {
+    root: PathBuf,
+    engine: bool,
+    strassen: bool,
+}
+
+fn resolve_source_request(
+    source: Option<&str>,
+    remote_build: bool,
+    list_source: bool,
+    engine: Option<&str>,
+    strassen: Option<&str>,
+    gpu_memory_limit: Option<u64>,
+    mode: Option<api::config::MachineMode>,
+) -> Result<Option<SourceRequest>, Error> {
+    if source.is_none() && !remote_build {
+        if list_source {
+            return Err(Error::new(
+                Kind::Usage,
+                "build_source_required",
+                "use --list-source with --source DIR or --remote-build",
+            ));
+        }
+        return Ok(None);
+    }
+    let (root, build_engine, build_strassen) = if let Some(dir) = source {
+        if engine.is_some_and(|other| other != dir) || strassen.is_some_and(|other| other != dir) {
+            return Err(Error::new(
+                Kind::Usage,
+                "build_source_invalid",
+                "a remote build takes one checkout directory for all selected components and no settings",
+            ));
+        }
+        match (engine.is_some(), strassen.is_some()) {
+            (false, false) => (dir, true, true),
+            (e, s) => (dir, e, s),
+        }
+    } else {
+        let dir = engine.or(strassen).ok_or_else(|| {
+            Error::new(
+                Kind::Usage,
+                "build_source_required",
+                "use --source DIR, or --remote-build with --engine DIR or --strassen DIR",
+            )
+        })?;
+        if strassen.is_some_and(|other| other != dir) {
+            return Err(Error::new(
+                Kind::Usage,
+                "build_source_invalid",
+                "a remote build takes one checkout directory for all selected components and no settings",
+            ));
+        }
+        (dir, engine.is_some(), strassen.is_some())
+    };
+    let path = Path::new(root);
+    if gpu_memory_limit.is_some() || mode.is_some() || !path.is_dir() {
+        return Err(Error::new(
+            Kind::Usage,
+            "build_source_invalid",
+            "a remote build takes one checkout directory for all selected components and no settings",
+        ));
+    }
+    Ok(Some(SourceRequest {
+        root: path.to_path_buf(),
+        engine: build_engine,
+        strassen: build_strassen,
+    }))
 }
 
 fn legacy_python_update_refusal(handle: &str, runtime: bool, tensorfs: bool) -> Error {
@@ -536,7 +670,7 @@ fn build_engine(dir: &Path) -> Result<PathBuf, Error> {
 }
 
 /// The machine's components after an update.
-fn updated(ctx: &Context, name: &str, s: &MachineStatus) {
+fn updated(ctx: &Context, name: &str, s: &MachineStatus, receipt: Option<&serde_json::Value>) {
     let executor = if s.executor_backend.is_empty() { "strassen" } else { s.executor_backend.as_str() };
     if ctx.json {
         let mut doc = serde_json::json!({
@@ -548,11 +682,27 @@ fn updated(ctx: &Context, name: &str, s: &MachineStatus) {
         if !s.strassen_sha256.is_empty() {
             doc["strassen_sha256"] = serde_json::Value::String(s.strassen_sha256.clone());
         }
+        if let Some(receipt) = receipt {
+            doc["build"] = receipt.clone();
+            doc["engine_sha256"] = s.engine_sha256.clone().into();
+            doc["executor_sha256"] = s.executor_sha256.clone().into();
+        }
         output::json(&doc);
     } else {
+        if let Some(receipt) = receipt {
+            let digest = receipt["source_sha256"].as_str().unwrap_or_default();
+            let ms = receipt["compile_ms"].as_u64().unwrap_or_default();
+            if receipt["reused"] == true {
+                output::say(ctx, &format!("Source {digest} is already active"));
+            } else {
+                output::say(ctx, &format!("Source {digest}, compile {ms} ms"));
+            }
+            output::say(ctx, &format!("Engine {}, executor {}", s.engine_sha256, s.executor_sha256));
+        }
         let build = if s.dev { " (dev build)" } else { "" };
         let mode = if s.mode.is_empty() { "unknown" } else { &s.mode };
-        let strassen = match s.strassen_sha256.get(..12) {
+        let digest = if s.executor_sha256.is_empty() { &s.strassen_sha256 } else { &s.executor_sha256 };
+        let strassen = match digest.get(..12) {
             Some(short) => format!("{executor} ({short})"),
             None if !s.strassen_sha256.is_empty() => format!("{executor} ({})", s.strassen_sha256),
             None => executor.to_owned(),
@@ -691,6 +841,85 @@ mod tests {
         assert_eq!(
             classify_strassen_arg(empty.path().to_str().unwrap()).unwrap_err().code,
             "strassen_dir_empty"
+        );
+    }
+
+    #[test]
+    fn dev_source_request_supports_source_and_remote_build_targeting() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+
+        assert_eq!(
+            resolve_source_request(None, false, false, None, None, None, None).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_source_request(None, false, true, None, None, None, None)
+                .unwrap_err()
+                .code,
+            "build_source_required"
+        );
+        assert_eq!(
+            resolve_source_request(Some(root), false, false, None, None, None, None).unwrap(),
+            Some(SourceRequest {
+                root: dir.path().to_path_buf(),
+                engine: true,
+                strassen: true,
+            })
+        );
+        assert_eq!(
+            resolve_source_request(Some(root), false, false, None, Some(root), None, None)
+                .unwrap(),
+            Some(SourceRequest {
+                root: dir.path().to_path_buf(),
+                engine: false,
+                strassen: true,
+            })
+        );
+        assert_eq!(
+            resolve_source_request(Some(root), false, false, Some(root), None, None, None)
+                .unwrap(),
+            Some(SourceRequest {
+                root: dir.path().to_path_buf(),
+                engine: true,
+                strassen: false,
+            })
+        );
+        assert_eq!(
+            resolve_source_request(None, true, false, None, Some(root), None, None).unwrap(),
+            Some(SourceRequest {
+                root: dir.path().to_path_buf(),
+                engine: false,
+                strassen: true,
+            })
+        );
+        assert_eq!(
+            resolve_source_request(
+                Some(root),
+                false,
+                false,
+                Some("0.29.0"),
+                None,
+                None,
+                None
+            )
+            .unwrap_err()
+            .code,
+            "build_source_invalid"
+        );
+        assert_eq!(
+            resolve_source_request(
+                Some(root),
+                false,
+                false,
+                None,
+                None,
+                Some(8 << 30),
+                None
+            )
+            .unwrap_err()
+            .code,
+            "build_source_invalid"
         );
     }
 }
