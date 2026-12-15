@@ -130,6 +130,9 @@ export interface ArtifactRefOptions {
   output?: string;
   index?: number;
   sha256?: string;
+  runRef?: string;
+  leaseId?: string;
+  leaseExpiresAtMs?: number;
   mediaType?: string;
   machine?: string;
   stays?: boolean;
@@ -154,6 +157,9 @@ export class ArtifactRef {
   readonly output?: string;
   readonly index: number;
   readonly sha256?: string;
+  readonly runRef?: string;
+  readonly leaseId?: string;
+  readonly leaseExpiresAtMs?: number;
   readonly mediaType?: string;
   readonly machine?: string;
   readonly stays: boolean;
@@ -169,6 +175,9 @@ export class ArtifactRef {
     this.output = options.output;
     this.index = options.index ?? 0;
     this.sha256 = options.sha256;
+    this.runRef = options.runRef;
+    this.leaseId = options.leaseId;
+    this.leaseExpiresAtMs = options.leaseExpiresAtMs;
     this.mediaType = options.mediaType;
     this.machine = options.machine;
     this.stays = options.stays ?? false;
@@ -345,6 +354,10 @@ export interface OutputItem {
   duration_ms?: number;
   export_error?: string;
   stays?: boolean;
+  artifact?: string;
+  run_ref?: string;
+  lease_id?: string;
+  lease_expires_at_ms?: number;
 }
 
 export interface RunRecord {
@@ -493,9 +506,21 @@ export interface RoutingResult {
   limit: number;
 }
 
+export interface ReleasedLease {
+  lease_id: string;
+  machine: string;
+  artifact?: string;
+}
+
 export interface ReleaseResult {
   ref: string;
-  released: boolean;
+  released: ReleasedLease[];
+  raw: JsonObject;
+}
+
+export interface PrefetchResult {
+  machine: string;
+  queued: string[];
   raw: JsonObject;
 }
 
@@ -508,6 +533,9 @@ export function outputItemToArtifactRef(
     runId,
     output: item.name,
     index: item.index,
+    runRef: item.run_ref,
+    leaseId: item.lease_id,
+    leaseExpiresAtMs: item.lease_expires_at_ms,
     mediaType: item.media_type || undefined,
     machine: machine ?? undefined,
     stays: Boolean(item.stays),
@@ -517,8 +545,17 @@ export function outputItemToArtifactRef(
     height: item.height,
     durationMs: item.duration_ms,
   };
+  if (item.artifact) {
+    const sha =
+      item.sha256 ??
+      (item.artifact.startsWith("artifact:") ? item.artifact.slice("artifact:".length) : undefined);
+    return new ArtifactRef(item.artifact, { ...opts, sha256: sha });
+  }
   if (item.sha256) {
     return ArtifactRef.fromSha256(item.sha256, opts);
+  }
+  if (item.run_ref) {
+    return new ArtifactRef(item.run_ref, opts);
   }
   return ArtifactRef.fromRun(runId, item.name, opts);
 }

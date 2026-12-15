@@ -42,7 +42,7 @@ class MockCalciferState:
         self.runs: dict[str, JsonObject] = {}
         self.run_events: dict[str, list[tuple[int | None, JsonObject]]] = {}
         self.outputs: dict[tuple[str, str, int], bytes] = {}
-        self.released: list[str] = []
+        self.released: list[JsonObject] = []
         self.upcoming: JsonObject | None = None
         self.drop_first_stream_for: set[str] = set()
         self.malformed_sse_for: set[str] = set()
@@ -275,19 +275,22 @@ def _make_handler(state: MockCalciferState) -> type[http.server.BaseHTTPRequestH
                         drop_early = True
 
                 sent_count = 0
-                for seq, payload in events:
-                    if seq is not None and seq <= starting_after:
-                        continue
-                    lines: list[str] = []
-                    if seq is not None:
-                        lines.append(f"id: {seq}")
-                    lines.append(f"data: {json.dumps(payload)}")
-                    chunk = ("\n".join(lines) + "\n\n").encode("utf-8")
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
-                    sent_count += 1
-                    if drop_early and sent_count >= 2:
-                        break
+                try:
+                    for seq, payload in events:
+                        if seq is not None and seq <= starting_after:
+                            continue
+                        lines: list[str] = []
+                        if seq is not None:
+                            lines.append(f"id: {seq}")
+                        lines.append(f"data: {json.dumps(payload)}")
+                        chunk = ("\n".join(lines) + "\n\n").encode("utf-8")
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                        sent_count += 1
+                        if drop_early and sent_count >= 2:
+                            break
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 self.close_connection = True
                 return
 
@@ -346,9 +349,12 @@ def _make_handler(state: MockCalciferState) -> type[http.server.BaseHTTPRequestH
             if path == "/v1/upcoming":
                 parsed_upcoming = json.loads(body.decode("utf-8"))
                 state.upcoming = parsed_upcoming if isinstance(parsed_upcoming, dict) else {}
-                raw_jobs = state.upcoming.get("jobs")
-                count = len(raw_jobs) if isinstance(raw_jobs, list) else 0
-                self._send_json(200, {"accepted": True, "count": count})
+                raw_models = state.upcoming.get("models")
+                queued: list[JsonValue] = (
+                    [m for m in raw_models if isinstance(m, str)] if isinstance(raw_models, list) else []
+                )
+                machine = str(state.upcoming.get("on") or "gpu-box-1")
+                self._send_json(200, {"machine": machine, "queued": queued})
                 return
 
             self._send_error_envelope(404, "not_found", "unknown_route", f"No PUT {path}")
@@ -359,12 +365,7 @@ def _make_handler(state: MockCalciferState) -> type[http.server.BaseHTTPRequestH
             if not self._check_auth():
                 return
             parsed = urllib.parse.urlsplit(self.path)
-            path = parsed.path
-            if path.startswith("/v1/artifacts/") or path.endswith("/artifacts"):
-                state.released.append(urllib.parse.unquote(path))
-                self._send_json(200, {"released": True, "path": urllib.parse.unquote(path)})
-                return
-            self._send_error_envelope(404, "not_found", "unknown_route", f"No DELETE {path}")
+            self._send_error_envelope(404, "not_found", "unknown_route", f"No DELETE {parsed.path}")
 
         def do_POST(self) -> None:
             body = self._read_body()
@@ -374,6 +375,18 @@ def _make_handler(state: MockCalciferState) -> type[http.server.BaseHTTPRequestH
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             data: JsonObject = json.loads(body.decode("utf-8")) if body else {}
+
+            if path == "/v1/artifacts/release":
+                state.released.append(data)
+                ref = str(data.get("reference", ""))
+                machine = str(data.get("machine") or "gpu-box-1")
+                lease_id = ref if ref.startswith("lease-") else f"lease-{len(state.released)}"
+                artifact = ref if ref.startswith("artifact:") else None
+                lease: JsonObject = {"lease_id": lease_id, "machine": machine}
+                if artifact is not None:
+                    lease["artifact"] = artifact
+                self._send_json(200, {"released": [lease]})
+                return
 
             if path == "/v1/projects":
                 proj_path = str(data.get("path", ""))
@@ -625,7 +638,12 @@ def _make_handler(state: MockCalciferState) -> type[http.server.BaseHTTPRequestH
                         "width": 1024,
                         "height": 576,
                     }
-                    if not stays_flag:
+                    if stays_flag:
+                        item["artifact"] = f"artifact:{digest}"
+                        item["run_ref"] = f"run:{run_id}/image"
+                        item["lease_id"] = f"lease-{run_id}"
+                        item["lease_expires_at_ms"] = 1700003600000
+                    else:
                         item["url"] = f"/v1/runs/{run_id}/outputs/image"
                     in_progress = dict(created_run)
                     in_progress["status"] = "in_progress"
@@ -871,6 +889,9 @@ class CozySdkTests(unittest.TestCase):
         draft = client.run("qwen-image-2/image", prompt="hero shot", stays=True)
         self.assertTrue(draft.artifact.stays)
         self.assertTrue(draft.artifact.ref.startswith("artifact:sha256:"))
+        self.assertEqual(draft.artifact.run_ref, f"run:{draft.id}/image")
+        self.assertEqual(draft.artifact.lease_id, f"lease-{draft.id}")
+        self.assertEqual(draft.artifact.lease_expires_at_ms, 1700003600000)
 
         refined = client.run(
             "face-identity/refine_faces",
@@ -885,7 +906,7 @@ class CozySdkTests(unittest.TestCase):
             if method == "POST" and path.endswith("/runs/submit")
         ]
         self.assertEqual(len(post_runs), 2)
-        self.assertTrue(post_runs[0]["stays"])
+        self.assertIs(post_runs[0]["stays"], True)
         self.assertEqual(post_runs[1]["input"]["image"], draft.artifact.ref)
 
         # Bare sha256:<hex> is also accepted by ArtifactRef.parse().
@@ -893,13 +914,16 @@ class CozySdkTests(unittest.TestCase):
         self.assertEqual(bare_ref.to_wire(), "sha256:" + "ab" * 32)
 
         rel1 = client.release(draft.artifact)
-        self.assertTrue(rel1.released)
+        self.assertEqual(len(rel1.released), 1)
+        self.assertEqual(rel1.released[0].lease_id, f"lease-{draft.id}")
+        self.assertEqual(rel1.released[0].machine, "gpu-box-1")
+
         run_ref = cozy.ArtifactRef.from_run(refined.id, "image")
         rel2 = client.release(run_ref)
-        self.assertTrue(rel2.released)
+        self.assertEqual(len(rel2.released), 1)
         self.assertEqual(len(self.state.released), 2)
-        self.assertTrue(self.state.released[0].startswith("/v1/artifacts/sha256:"))
-        self.assertEqual(self.state.released[1], f"/v1/runs/{refined.id}/artifacts")
+        self.assertEqual(self.state.released[0]["reference"], f"lease-{draft.id}")
+        self.assertEqual(self.state.released[1]["reference"], f"run:{refined.id}/image")
 
     def test_automatic_path_upload_and_project_scope(self) -> None:
         client = self._client(project="proj-demo")
@@ -1035,13 +1059,18 @@ class CozySdkTests(unittest.TestCase):
         for _method, _path, hdrs in self.hub_state.requests:
             self.assertNotIn("authorization", hdrs)
 
-        # Prefetch
-        pf = client.prefetch(["_/qwen-image-2/image", {"key": "step-2", "target": "face-identity/refine_faces"}])
-        self.assertTrue(pf["accepted"])
+        # Prefetch (PR #4597 PrefetchRequest -> Prefetched)
+        pf = client.prefetch(
+            ["_/qwen-image-2/image", "face-identity/refine_faces"],
+            on="gpu-box-1",
+            lane="fp8",
+        )
+        self.assertEqual(pf.machine, "gpu-box-1")
+        self.assertEqual(pf.queued, ("qwen-image-2/image", "face-identity/refine_faces"))
         assert self.state.upcoming is not None
-        jobs = self.state.upcoming["jobs"]
-        assert isinstance(jobs, list)
-        self.assertEqual(jobs[0], {"key": "prefetch-0", "target": "qwen-image-2/image"})
+        self.assertEqual(self.state.upcoming["models"], ["qwen-image-2/image", "face-identity/refine_faces"])
+        self.assertEqual(self.state.upcoming["on"], "gpu-box-1")
+        self.assertEqual(self.state.upcoming["lane"], "fp8")
 
     def test_get_run_cancel_and_errors(self) -> None:
         bad_client = cozy.CozyClient(base_url=self.base_url, token="wrong-token", hub_url=self.hub_url)
@@ -1085,8 +1114,8 @@ class CozySdkTests(unittest.TestCase):
         self.assertEqual(cozy.routing(capability="t2i").total, 1)
         self.assertEqual(cozy.route("portrait").tool, "qwen-image-2/image")
         self.assertTrue(cozy.rewrite("cat").prompt.startswith("Expanded:"))
-        self.assertTrue(cozy.release(res.artifact).released)
-        self.assertTrue(cozy.prefetch(["qwen4/ask"])["accepted"])
+        self.assertEqual(len(cozy.release(res.artifact).released), 1)
+        self.assertEqual(cozy.prefetch(["qwen4/ask"]).queued, ("qwen4/ask",))
 
 
 if __name__ == "__main__":

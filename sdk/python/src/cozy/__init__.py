@@ -37,9 +37,11 @@ from .types import (
     LineageRecommended,
     OutputItem,
     ParsedTarget,
+    PrefetchResult,
     Progress,
     ProjectInfo,
     ReleaseResult,
+    ReleasedLease,
     RewriteResult,
     RouteLora,
     RouteResult,
@@ -247,18 +249,26 @@ def routing(
     )
 
 
-def release(ref: ArtifactRef | str) -> ReleaseResult:
-    """Release a remote artifact or run's artifacts using the default `CozyClient`."""
-    return default_client().release(ref)
+def release(
+    ref: ArtifactRef | str,
+    *,
+    machine: str | None = None,
+    project: str | None = None,
+) -> ReleaseResult:
+    """Release a remote artifact lease using the default `CozyClient`."""
+    return default_client().release(ref, machine=machine, project=project)
 
 
 def prefetch(
-    jobs: Sequence[str | Mapping[str, JsonValue]],
+    models: Sequence[str],
     *,
+    on: str | None = None,
     machine: str | None = None,
-) -> JsonObject:
-    """Prefetch upcoming jobs using the default `CozyClient`."""
-    return default_client().prefetch(jobs, machine=machine)
+    hub: str | None = None,
+    lane: str | None = None,
+) -> PrefetchResult:
+    """Prefetch upcoming models or functions using the default `CozyClient`."""
+    return default_client().prefetch(models, on=on, machine=machine, hub=hub, lane=lane)
 
 
 __all__ = [
@@ -284,9 +294,11 @@ __all__ = [
     "LineageRecommended",
     "OutputItem",
     "ParsedTarget",
+    "PrefetchResult",
     "Progress",
     "ProjectInfo",
     "ReleaseResult",
+    "ReleasedLease",
     "RewriteDeltaCallback",
     "RewriteResult",
     "RouteLora",

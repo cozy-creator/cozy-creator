@@ -190,6 +190,9 @@ class ArtifactRef:
     output: str | None = None
     index: int = 0
     sha256: str | None = None
+    run_ref: str | None = None
+    lease_id: str | None = None
+    lease_expires_at_ms: int | None = None
     media_type: str | None = None
     machine: str | None = None
     stays: bool = False
@@ -207,6 +210,9 @@ class ArtifactRef:
         run_id: str | None = None,
         output: str | None = None,
         index: int = 0,
+        run_ref: str | None = None,
+        lease_id: str | None = None,
+        lease_expires_at_ms: int | None = None,
         media_type: str | None = None,
         machine: str | None = None,
         stays: bool = True,
@@ -232,6 +238,9 @@ class ArtifactRef:
             output=output,
             index=index,
             sha256=sha,
+            run_ref=run_ref,
+            lease_id=lease_id,
+            lease_expires_at_ms=lease_expires_at_ms,
             media_type=media_type,
             machine=machine,
             stays=stays,
@@ -250,6 +259,8 @@ class ArtifactRef:
         *,
         index: int = 0,
         sha256: str | None = None,
+        lease_id: str | None = None,
+        lease_expires_at_ms: int | None = None,
         media_type: str | None = None,
         machine: str | None = None,
         stays: bool = True,
@@ -266,6 +277,9 @@ class ArtifactRef:
             output=output,
             index=index,
             sha256=sha256,
+            run_ref=ref,
+            lease_id=lease_id,
+            lease_expires_at_ms=lease_expires_at_ms,
             media_type=media_type,
             machine=machine,
             stays=stays,
@@ -439,6 +453,10 @@ class OutputItem:
     duration_ms: int | None = None
     export_error: str | None = None
     stays: bool = False
+    artifact: str | None = None
+    run_ref: str | None = None
+    lease_id: str | None = None
+    lease_expires_at_ms: int | None = None
 
     @classmethod
     def from_wire(cls, data: JsonObject) -> OutputItem:
@@ -458,15 +476,68 @@ class OutputItem:
             duration_ms=_as_opt_int(data.get("duration_ms")),
             export_error=_as_opt_str(data.get("export_error")),
             stays=_as_bool(data.get("stays")),
+            artifact=_as_opt_str(data.get("artifact")),
+            run_ref=_as_opt_str(data.get("run_ref")),
+            lease_id=_as_opt_str(data.get("lease_id")),
+            lease_expires_at_ms=_as_opt_int(data.get("lease_expires_at_ms")),
         )
 
     def to_artifact_ref(self, run_id: str, machine: str | None = None) -> ArtifactRef:
+        if self.artifact is not None:
+            sha = (
+                self.sha256
+                if self.sha256 is not None
+                else (
+                    self.artifact.removeprefix("artifact:")
+                    if self.artifact.startswith("artifact:")
+                    else None
+                )
+            )
+            return ArtifactRef(
+                ref=self.artifact,
+                run_id=run_id,
+                output=self.name,
+                index=self.index,
+                sha256=sha,
+                run_ref=self.run_ref,
+                lease_id=self.lease_id,
+                lease_expires_at_ms=self.lease_expires_at_ms,
+                media_type=self.media_type or None,
+                machine=machine,
+                stays=self.stays,
+                url=self.url,
+                length=self.length,
+                width=self.width,
+                height=self.height,
+                duration_ms=self.duration_ms,
+            )
         if self.sha256 is not None:
             return ArtifactRef.from_sha256(
                 self.sha256,
                 run_id=run_id,
                 output=self.name,
                 index=self.index,
+                run_ref=self.run_ref,
+                lease_id=self.lease_id,
+                lease_expires_at_ms=self.lease_expires_at_ms,
+                media_type=self.media_type or None,
+                machine=machine,
+                stays=self.stays,
+                url=self.url,
+                length=self.length,
+                width=self.width,
+                height=self.height,
+                duration_ms=self.duration_ms,
+            )
+        if self.run_ref is not None:
+            return ArtifactRef(
+                ref=self.run_ref,
+                run_id=run_id,
+                output=self.name,
+                index=self.index,
+                run_ref=self.run_ref,
+                lease_id=self.lease_id,
+                lease_expires_at_ms=self.lease_expires_at_ms,
                 media_type=self.media_type or None,
                 machine=machine,
                 stays=self.stays,
@@ -480,6 +551,8 @@ class OutputItem:
             run_id,
             self.name,
             index=self.index,
+            lease_id=self.lease_id,
+            lease_expires_at_ms=self.lease_expires_at_ms,
             media_type=self.media_type or None,
             machine=machine,
             stays=self.stays,
@@ -1074,9 +1147,53 @@ class RoutingResult:
 
 
 @dataclass(frozen=True)
+class ReleasedLease:
+    """One released remote artifact lease (`api::calcifer::ReleasedLease`)."""
+
+    lease_id: str
+    machine: str
+    artifact: str | None = None
+
+    @classmethod
+    def from_wire(cls, data: JsonObject) -> ReleasedLease:
+        return cls(
+            lease_id=_as_str(data.get("lease_id")),
+            machine=_as_str(data.get("machine")),
+            artifact=_as_opt_str(data.get("artifact")),
+        )
+
+
+@dataclass(frozen=True)
 class ReleaseResult:
-    """Result from releasing a remote artifact or run's artifacts."""
+    """Response to `POST /v1/artifacts/release` (`api::calcifer::ReleasedArtifact`)."""
 
     ref: str
-    released: bool = True
+    released: tuple[ReleasedLease, ...] = ()
     raw: JsonObject = field(default_factory=dict)
+
+    @classmethod
+    def from_wire(cls, ref: str, data: JsonObject) -> ReleaseResult:
+        raw_leases = data.get("released")
+        leases: list[ReleasedLease] = []
+        if isinstance(raw_leases, list):
+            for entry in raw_leases:
+                if isinstance(entry, dict):
+                    leases.append(ReleasedLease.from_wire(_as_dict(entry)))
+        return cls(ref=ref, released=tuple(leases), raw=dict(data))
+
+
+@dataclass(frozen=True)
+class PrefetchResult:
+    """Response to `PUT /v1/upcoming` (`api::calcifer::Prefetched`)."""
+
+    machine: str
+    queued: tuple[str, ...] = ()
+    raw: JsonObject = field(default_factory=dict)
+
+    @classmethod
+    def from_wire(cls, data: JsonObject) -> PrefetchResult:
+        return cls(
+            machine=_as_str(data.get("machine")),
+            queued=tuple(_as_str_list(data.get("queued"))),
+            raw=dict(data),
+        )

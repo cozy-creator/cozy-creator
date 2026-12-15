@@ -34,6 +34,7 @@ from .types import (
     JsonObject,
     JsonValue,
     OutputItem,
+    PrefetchResult,
     ProjectInfo,
     ReleaseResult,
     RewriteResult,
@@ -783,10 +784,8 @@ class CozyClient:
         if isinstance(stays, bool):
             if stays:
                 body["stays"] = True
-        else:
-            stays_list: list[JsonValue] = list(stays)
-            if stays_list:
-                body["stays"] = stays_list
+        elif len(list(stays)) > 0:
+            body["stays"] = True
 
         key = idempotency_key or str(uuid.uuid4())
         submit_path = (
@@ -1311,60 +1310,59 @@ class CozyClient:
         data = self._request_hub_json("GET", "/v1/routing", query=query or None)
         return RoutingResult.from_wire(data)
 
-    def release(self, ref: ArtifactRef | str) -> ReleaseResult:
-        """Release a remote artifact (`artifact:sha256:...`) or run's remote artifacts (`run:<id>/...` or `<run_id>`)."""
-        wire = ref.to_wire() if isinstance(ref, ArtifactRef) else ref.strip()
+    def release(
+        self,
+        ref: ArtifactRef | str,
+        *,
+        machine: str | None = None,
+        project: str | None = None,
+    ) -> ReleaseResult:
+        """Release a remote artifact lease early (`POST /v1/artifacts/release`).
+
+        Accepts a lease ID (`lease-...`), `artifact:sha256:<hex>`, `run:<id>/<output>`,
+        `sha256:<hex>`, or an `ArtifactRef`.
+        """
+        if isinstance(ref, ArtifactRef):
+            wire = ref.lease_id or ref.to_wire()
+            inferred_machine = ref.machine
+        else:
+            wire = ref.strip()
+            inferred_machine = None
         if not wire:
             raise CozyError(
                 "Release reference cannot be empty.",
                 kind="usage",
                 code="artifact_ref_invalid",
             )
-        if wire.startswith("artifact:"):
-            artifact_id = wire.removeprefix("artifact:")
-            path = f"/v1/artifacts/{_encode_segment(artifact_id)}"
-        elif wire.startswith("sha256:"):
-            path = f"/v1/artifacts/{_encode_segment(wire)}"
-        elif wire.startswith("run:"):
-            parsed = ArtifactRef.parse(wire)
-            assert parsed.run_id is not None
-            path = f"/v1/runs/{_encode_segment(parsed.run_id)}/artifacts"
-        else:
-            path = f"/v1/runs/{_encode_segment(wire)}/artifacts"
+        effective_machine = machine if machine is not None else inferred_machine
+        effective_project = self._resolve_project(project, auto_discover=False)
+        payload: JsonObject = {"reference": wire}
+        if effective_machine:
+            payload["machine"] = effective_machine
+        if effective_project:
+            payload["project"] = effective_project
 
-        _status, _headers, raw = self._request_raw("DELETE", path)
-        parsed_raw: JsonObject = {}
-        if raw:
-            decoded: object = None
-            try:
-                decoded = json.loads(raw.decode("utf-8"))
-            except ValueError:
-                decoded = None
-            if isinstance(decoded, dict):
-                parsed_raw = _as_json_object(decoded, f"DELETE {path}")
-        return ReleaseResult(ref=wire, released=True, raw=parsed_raw)
+        data = self._request_json("POST", "/v1/artifacts/release", payload=payload)
+        return ReleaseResult.from_wire(wire, data)
 
     def prefetch(
         self,
-        jobs: Sequence[str | Mapping[str, JsonValue]],
+        models: Sequence[str],
         *,
+        on: str | None = None,
         machine: str | None = None,
-    ) -> JsonObject:
-        """Hint upcoming jobs to warm packages and weights ahead of time (`PUT /v1/upcoming`)."""
-        normalized_jobs: list[JsonValue] = []
-        for idx, item in enumerate(jobs):
-            if isinstance(item, str):
-                canonical = normalize_target(item)
-                normalized_jobs.append({"key": f"prefetch-{idx}", "target": canonical})
-            else:
-                entry: JsonObject = dict(item)
-                raw_target = entry.get("target")
-                if isinstance(raw_target, str):
-                    entry["target"] = normalize_target(raw_target)
-                if "key" not in entry:
-                    entry["key"] = f"prefetch-{idx}"
-                normalized_jobs.append(entry)
-
-        payload: JsonObject = {"jobs": normalized_jobs}
-        query = {"machine": machine} if machine else None
-        return self._request_json("PUT", "/v1/upcoming", query=query, payload=payload)
+        hub: str | None = None,
+        lane: str | None = None,
+    ) -> PrefetchResult:
+        """Request a machine to prefetch upcoming models or functions (`PUT /v1/upcoming`)."""
+        normalized: list[JsonValue] = [normalize_target(item) for item in models]
+        payload: JsonObject = {"models": normalized}
+        effective_on = on if on is not None else machine
+        if effective_on:
+            payload["on"] = effective_on
+        if hub:
+            payload["hub"] = hub
+        if lane:
+            payload["lane"] = lane
+        data = self._request_json("PUT", "/v1/upcoming", payload=payload)
+        return PrefetchResult.from_wire(data)

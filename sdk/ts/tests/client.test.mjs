@@ -319,20 +319,26 @@ async function startMockCalcifer(expectedToken = "ts-test-bearer-token") {
 
     if (req.method === "PUT" && pathname === "/v1/upcoming") {
       state.upcoming = JSON.parse(body.toString("utf8"));
+      const queued = Array.isArray(state.upcoming?.models) ? state.upcoming.models : [];
       sendJson(res, 200, {
-        accepted: true,
-        count: Array.isArray(state.upcoming?.jobs) ? state.upcoming.jobs.length : 0,
+        machine: state.upcoming?.on ?? "gpu-box-1",
+        queued,
       });
       return;
     }
 
-    if (
-      req.method === "DELETE" &&
-      (pathname.startsWith("/v1/artifacts/") || pathname.endsWith("/artifacts"))
-    ) {
-      const decoded = decodeURIComponent(pathname);
-      state.released.push(decoded);
-      sendJson(res, 200, { released: true, path: decoded });
+    if (req.method === "POST" && pathname === "/v1/artifacts/release") {
+      const data = body.length > 0 ? JSON.parse(body.toString("utf8")) : {};
+      state.released.push(data);
+      const ref = String(data.reference ?? "");
+      const machine = String(data.machine ?? "gpu-box-1");
+      const leaseId = ref.startsWith("lease-") ? ref : `lease-${state.released.length}`;
+      const lease = {
+        lease_id: leaseId,
+        machine,
+        ...(ref.startsWith("artifact:") ? { artifact: ref } : {}),
+      };
+      sendJson(res, 200, { released: [lease] });
       return;
     }
 
@@ -590,7 +596,14 @@ async function startMockCalcifer(expectedToken = "ts-test-bearer-token") {
           stays: staysFlag,
           width: 1024,
           height: 576,
-          ...(staysFlag ? {} : { url: `/v1/runs/${runId}/outputs/image` }),
+          ...(staysFlag
+            ? {
+                artifact: `artifact:${digest}`,
+                run_ref: `run:${runId}/image`,
+                lease_id: `lease-${runId}`,
+                lease_expires_at_ms: 1700003600000,
+              }
+            : { url: `/v1/runs/${runId}/outputs/image` }),
         };
         const inProgress = { ...createdRun, status: "in_progress" };
         const completedRun = {
@@ -850,6 +863,9 @@ describe("@cozy-creator/sdk", () => {
     });
     assert.equal(draft.artifact.stays, true);
     assert.ok(draft.artifact.ref.startsWith("artifact:sha256:"));
+    assert.equal(draft.artifact.runRef, `run:${draft.id}/image`);
+    assert.equal(draft.artifact.leaseId, `lease-${draft.id}`);
+    assert.equal(draft.artifact.leaseExpiresAtMs, 1700003600000);
 
     const refined = await client.run("face-identity/refine_faces", {
       input: { image: draft.artifact },
@@ -868,13 +884,16 @@ describe("@cozy-creator/sdk", () => {
     assert.equal(bare.toWire(), `sha256:${"ab".repeat(32)}`);
 
     const rel1 = await client.release(draft.artifact);
-    assert.equal(rel1.released, true);
+    assert.equal(rel1.released.length, 1);
+    assert.equal(rel1.released[0].lease_id, `lease-${draft.id}`);
+    assert.equal(rel1.released[0].machine, "gpu-box-1");
+
     const runRef = ArtifactRef.fromRun(refined.id, "image");
     const rel2 = await client.release(runRef);
-    assert.equal(rel2.released, true);
+    assert.equal(rel2.released.length, 1);
     assert.equal(mock.state.released.length, 2);
-    assert.ok(mock.state.released[0].startsWith("/v1/artifacts/sha256:"));
-    assert.equal(mock.state.released[1], `/v1/runs/${refined.id}/artifacts`);
+    assert.equal(mock.state.released[0].reference, `lease-${draft.id}`);
+    assert.equal(mock.state.released[1].reference, `run:${refined.id}/image`);
   });
 
   it("auto-uploads LocalFile inputs and scopes project runs", async () => {
@@ -1022,15 +1041,18 @@ describe("@cozy-creator/sdk", () => {
       assert.equal(req.headers.authorization, undefined);
     }
 
-    const pf = await client.prefetch([
-      "_/qwen-image-2/image",
-      { key: "step-2", target: "face-identity/refine_faces" },
-    ]);
-    assert.equal(pf.accepted, true);
-    assert.deepEqual(mock.state.upcoming.jobs[0], {
-      key: "prefetch-0",
-      target: "qwen-image-2/image",
+    const pf = await client.prefetch(["_/qwen-image-2/image", "face-identity/refine_faces"], {
+      on: "gpu-box-1",
+      lane: "fp8",
     });
+    assert.equal(pf.machine, "gpu-box-1");
+    assert.deepEqual(pf.queued, ["qwen-image-2/image", "face-identity/refine_faces"]);
+    assert.deepEqual(mock.state.upcoming.models, [
+      "qwen-image-2/image",
+      "face-identity/refine_faces",
+    ]);
+    assert.equal(mock.state.upcoming.on, "gpu-box-1");
+    assert.equal(mock.state.upcoming.lane, "fp8");
   });
 
   it("maps HTTP & terminal run errors to typed error subclasses", async () => {
@@ -1091,7 +1113,7 @@ describe("@cozy-creator/sdk", () => {
     assert.equal((await routing({ capability: "t2i" })).total, 1);
     assert.equal((await route("portrait")).tool, "qwen-image-2/image");
     assert.ok((await rewrite("cat")).prompt.startsWith("Expanded:"));
-    assert.equal((await release(res.artifact)).released, true);
-    assert.equal((await prefetch(["qwen4/ask"])).accepted, true);
+    assert.equal((await release(res.artifact)).released.length, 1);
+    assert.deepEqual((await prefetch(["qwen4/ask"])).queued, ["qwen4/ask"]);
   });
 });

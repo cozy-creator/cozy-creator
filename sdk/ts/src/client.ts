@@ -35,8 +35,10 @@ import {
   type JsonObject,
   type JsonValue,
   type OutputItem,
+  type PrefetchResult,
   type ProjectInfo,
   type ReleaseResult,
+  type ReleasedLease,
   type RewriteResult,
   type RouteResult,
   type RoutingResult,
@@ -132,10 +134,17 @@ export interface RoutingOptions {
   signal?: AbortSignal;
 }
 
-export type PrefetchJob = string | JsonObject;
+export interface ReleaseOptions {
+  machine?: string;
+  project?: string;
+  signal?: AbortSignal;
+}
 
 export interface PrefetchOptions {
+  on?: string;
   machine?: string;
+  hub?: string;
+  lane?: string;
   signal?: AbortSignal;
 }
 
@@ -668,7 +677,7 @@ export class CozyClient {
         body.stays = true;
       }
     } else if (Array.isArray(options.stays) && options.stays.length > 0) {
-      body.stays = [...options.stays];
+      body.stays = true;
     }
 
     const idempotencyKey = options.idempotencyKey ?? randomUuid();
@@ -1198,62 +1207,65 @@ export class CozyClient {
     });
   }
 
-  async release(ref: ArtifactRef | string, signal?: AbortSignal): Promise<ReleaseResult> {
-    const wire = ref instanceof ArtifactRef ? ref.toWire() : ref.trim();
+  async release(
+    ref: ArtifactRef | string,
+    optionsOrSignal?: ReleaseOptions | AbortSignal,
+  ): Promise<ReleaseResult> {
+    const opts: ReleaseOptions =
+      optionsOrSignal !== undefined && "aborted" in optionsOrSignal
+        ? { signal: optionsOrSignal }
+        : (optionsOrSignal ?? {});
+    const wire = ref instanceof ArtifactRef ? (ref.leaseId ?? ref.toWire()) : ref.trim();
     if (wire.length === 0) {
       throw new CozyError("Release reference cannot be empty.", {
         kind: "usage",
         code: "artifact_ref_invalid",
       });
     }
-    let path: string;
-    if (wire.startsWith("artifact:")) {
-      const id = wire.slice("artifact:".length);
-      path = `/v1/artifacts/${encodeSegment(id)}`;
-    } else if (wire.startsWith("sha256:")) {
-      path = `/v1/artifacts/${encodeSegment(wire)}`;
-    } else if (wire.startsWith("run:")) {
-      const parsed = ArtifactRef.parse(wire);
-      path = `/v1/runs/${encodeSegment(parsed.runId!)}/artifacts`;
-    } else {
-      path = `/v1/runs/${encodeSegment(wire)}/artifacts`;
+    const effectiveMachine = opts.machine ?? (ref instanceof ArtifactRef ? ref.machine : undefined);
+    const effectiveProject = await this.resolveProject(opts.project, false, opts.signal);
+    const payload: JsonObject = { reference: wire };
+    if (effectiveMachine) {
+      payload.machine = effectiveMachine;
+    }
+    if (effectiveProject) {
+      payload.project = effectiveProject;
     }
 
-    const response = await this.request("DELETE", path, { signal });
-    const text = await response.text();
-    let raw: JsonObject = {};
-    if (text.trim().length > 0) {
-      try {
-        const parsed = JSON.parse(text) as unknown;
-        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-          raw = parsed as JsonObject;
-        }
-      } catch {
-        // Non-JSON 200/204 body is fine.
-      }
-    }
-    return { ref: wire, released: true, raw };
+    const raw = await this.requestJson<JsonObject>("POST", "/v1/artifacts/release", {
+      payload,
+      signal: opts.signal,
+    });
+    const released = Array.isArray(raw.released)
+      ? (raw.released as unknown as ReleasedLease[])
+      : [];
+    return { ref: wire, released, raw };
   }
 
-  async prefetch(jobs: PrefetchJob[], options: PrefetchOptions = {}): Promise<JsonObject> {
-    const normalized: JsonValue[] = jobs.map((job, idx) => {
-      if (typeof job === "string") {
-        return { key: `prefetch-${idx}`, target: normalizeTarget(job) };
-      }
-      const copy: JsonObject = { ...job };
-      if (typeof copy.target === "string") {
-        copy.target = normalizeTarget(copy.target);
-      }
-      if (copy.key === undefined) {
-        copy.key = `prefetch-${idx}`;
-      }
-      return copy;
-    });
-    return this.requestJson<JsonObject>("PUT", "/v1/upcoming", {
-      query: options.machine ? { machine: options.machine } : undefined,
-      payload: { jobs: normalized },
+  async prefetch(models: string[], options: PrefetchOptions = {}): Promise<PrefetchResult> {
+    const normalized: JsonValue[] = models.map((item) => normalizeTarget(item));
+    const payload: JsonObject = { models: normalized };
+    const effectiveOn = options.on ?? options.machine;
+    if (effectiveOn) {
+      payload.on = effectiveOn;
+    }
+    if (options.hub) {
+      payload.hub = options.hub;
+    }
+    if (options.lane) {
+      payload.lane = options.lane;
+    }
+    const raw = await this.requestJson<JsonObject>("PUT", "/v1/upcoming", {
+      payload,
       signal: options.signal,
     });
+    return {
+      machine: typeof raw.machine === "string" ? raw.machine : "",
+      queued: Array.isArray(raw.queued)
+        ? raw.queued.filter((q): q is string => typeof q === "string")
+        : [],
+      raw,
+    };
   }
 }
 

@@ -10,8 +10,8 @@ import {
   type CozyClientOptions,
   type DiscoverOptions,
   type GuideOptions,
-  type PrefetchJob,
   type PrefetchOptions,
+  type ReleaseOptions,
   type RewriteOptions,
   type RouteOptions,
   type RoutingOptions,
@@ -48,9 +48,11 @@ import {
   type LineageRecommended,
   type OutputItem,
   type ParsedTarget,
+  type PrefetchResult,
   type Progress,
   type ProjectInfo,
   type ReleaseResult,
+  type ReleasedLease,
   type RewriteResult,
   type RouteLora,
   type RouteResult,
@@ -108,12 +110,15 @@ export function routing(options?: RoutingOptions): Promise<RoutingResult> {
   return defaultClient().routing(options);
 }
 
-export function release(ref: ArtifactRef | string, signal?: AbortSignal): Promise<ReleaseResult> {
-  return defaultClient().release(ref, signal);
+export function release(
+  ref: ArtifactRef | string,
+  optionsOrSignal?: ReleaseOptions | AbortSignal,
+): Promise<ReleaseResult> {
+  return defaultClient().release(ref, optionsOrSignal);
 }
 
-export function prefetch(jobs: PrefetchJob[], options?: PrefetchOptions): Promise<JsonObject> {
-  return defaultClient().prefetch(jobs, options);
+export function prefetch(models: string[], options?: PrefetchOptions): Promise<PrefetchResult> {
+  return defaultClient().prefetch(models, options);
 }
 
 export {
@@ -155,11 +160,13 @@ export type {
   LineageRecommended,
   OutputItem,
   ParsedTarget,
-  PrefetchJob,
   PrefetchOptions,
+  PrefetchResult,
   Progress,
   ProjectInfo,
+  ReleaseOptions,
   ReleaseResult,
+  ReleasedLease,
   RewriteOptions,
   RewriteResult,
   RouteLora,
