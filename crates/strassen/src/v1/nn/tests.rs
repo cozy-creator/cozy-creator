@@ -3155,3 +3155,40 @@ fn euler_step_in_place_supports_both_f32_and_bf16_precisions() {
         "euler_step_in_place BF16",
     );
 }
+
+#[test]
+fn broadcast_channel_add_in_place_supports_f32_nchw_and_nhwc() {
+    let eng = Engine::cpu(SmArch::Sm89);
+    let ctx = StepCtx::with_engine(eng, 1024 * 1024).unwrap();
+
+    // NCHW [2, 2, 1, 3] + bias [2, 2]
+    let mut x_nchw = ctx
+        .from_host_f32(
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, -1.0, -2.0, -3.0, 10.0, 20.0, 30.0],
+            [2, 2, 1, 3],
+        )
+        .unwrap()
+        .with_layout(Layout::Nchw);
+    let bias = ctx.from_host_f32(&[0.5, -1.0, 2.0, -5.0], [2, 2]).unwrap();
+    nn::broadcast_channel_add_in_place(&ctx, &mut x_nchw, &bias).unwrap();
+    assert_close(
+        &ctx.to_host_f32(&x_nchw).unwrap(),
+        &[1.5, 2.5, 3.5, 3.0, 4.0, 5.0, 1.0, 0.0, -1.0, 5.0, 15.0, 25.0],
+        1e-6,
+        "broadcast_channel_add_in_place F32 NCHW",
+    );
+
+    // NHWC [1, 1, 4, 1] + scalar channel bias [1, 1] (used by tanh = 2*sigmoid(2x) - 1)
+    let mut x_nhwc = ctx
+        .from_host_f32(&[0.0, 1.0, 2.0, 0.5], [1, 1, 4, 1])
+        .unwrap()
+        .with_layout(Layout::Nhwc);
+    let neg_one = ctx.from_host_f32(&[-1.0], [1, 1]).unwrap();
+    nn::broadcast_channel_add_in_place(&ctx, &mut x_nhwc, &neg_one).unwrap();
+    assert_close(
+        &ctx.to_host_f32(&x_nhwc).unwrap(),
+        &[-1.0, 0.0, 1.0, -0.5],
+        1e-6,
+        "broadcast_channel_add_in_place F32 NHWC C=1",
+    );
+}

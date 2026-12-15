@@ -32,11 +32,11 @@ use std::sync::{Arc, OnceLock};
 use serde::{Deserialize, Serialize};
 use strassen::v1::ctx::StepCtx;
 use strassen::v1::nn::{
-    Conv1d, Conv1dConfig, ConvTranspose1d, ConvTranspose1dConfig, PadMode1d, add_in_place, cat,
-    clamp_in_place, contiguous, copy_into, kaiser_sinc_resample1d, pad_1d_replicate,
-    scale_in_place, snake_beta,
+    Conv1d, Conv1dConfig, ConvTranspose1d, ConvTranspose1dConfig, PadMode1d, UnaryOp,
+    add_in_place, broadcast_channel_add_in_place, cat, clamp_in_place, contiguous, copy_into,
+    kaiser_sinc_resample1d, pad_1d_replicate, scale_in_place, snake_beta, unary,
 };
-use strassen::v1::tensor::{DType, DimVec, Tensor};
+use strassen::v1::tensor::{DType, DimVec, Layout, Tensor};
 use strassen::v1::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
 use tensorfs::format::Component;
 
@@ -666,22 +666,28 @@ fn f32_to_le_bytes(vals: &[f32]) -> Vec<u8> {
 
 fn leaky_relu_f32(ctx: &StepCtx, x: &Tensor, negative_slope: f32) -> Result<Tensor> {
     enforce_strict_f32(x, "leaky_relu_f32")?;
-    let mut vals = ctx.to_host_f32(&contiguous(ctx, x)?)?;
-    for v in &mut vals {
-        if *v < 0.0 {
-            *v *= negative_slope;
-        }
-    }
-    Ok(ctx.from_host_f32(&vals, x.dim_vec())?)
+    Ok(unary(ctx, x, UnaryOp::LeakyRelu(negative_slope))?)
 }
 
 fn tanh_f32(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
     enforce_strict_f32(x, "tanh_f32")?;
-    let mut vals = ctx.to_host_f32(&contiguous(ctx, x)?)?;
-    for v in &mut vals {
-        *v = v.tanh();
+    let numel = x.numel();
+    if numel == 0 {
+        return Ok(contiguous(ctx, x)?);
     }
-    Ok(ctx.from_host_f32(&vals, x.dim_vec())?)
+    let out = ctx.scoped_out(x.dim_vec(), DType::F32, |s, dst| {
+        // Exact identity: tanh(x) = 2 * sigmoid(2 * x) - 1.
+        let mut two_x = s.alloc_like(x)?;
+        copy_into(s, x, &mut two_x)?;
+        scale_in_place(s, &mut two_x, 2.0)?;
+        let two_sig = unary(s, &two_x, UnaryOp::TwoSigmoid)?;
+        let mut flat = two_sig.view([1, 1, numel, 1])?.with_layout(Layout::Nhwc);
+        let neg_one = s.from_host_f32(&[-1.0_f32], [1, 1])?;
+        broadcast_channel_add_in_place(s, &mut flat, &neg_one)?;
+        let shaped = flat.view(x.dim_vec())?.with_layout(x.layout());
+        copy_into(s, &shaped, dst)
+    })?;
+    Ok(out.with_layout(x.layout()))
 }
 
 /// Analytical Hann-windowed sinc filter matching Diffusers `UpSample1d(window_type="hann")`.
@@ -1874,5 +1880,35 @@ mod tests {
         // Wrong mel_bins rejected.
         let bad_mel = ctx.from_host_f32(&vec![0.0; 2 * 5 * 7], [1, 2, 5, 7]).unwrap();
         assert!(vocoder.forward(&ctx, &bad_mel).is_err());
+    }
+
+    #[test]
+    fn leaky_relu_f32_and_tanh_f32_match_scalar_reference() {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let ctx = StepCtx::with_engine(engine, 1024 * 1024).expect("ctx");
+        let vals = vec![-12.0_f32, -2.5, -0.25, 0.0, 0.25, 2.5, 12.0, -0.001];
+        let x = ctx.from_host_f32(&vals, [1, 2, 4]).expect("x");
+
+        let lr = ctx
+            .to_host_f32(&leaky_relu_f32(&ctx, &x, 0.1).expect("leaky_relu"))
+            .expect("host lr");
+        for (i, (&got, &v)) in lr.iter().zip(vals.iter()).enumerate() {
+            let expected = if v < 0.0 { v * 0.1 } else { v };
+            assert!(
+                (got - expected).abs() <= 1e-6,
+                "leaky_relu_f32 mismatch at {i}: {got} vs {expected}"
+            );
+        }
+
+        let th = ctx
+            .to_host_f32(&tanh_f32(&ctx, &x).expect("tanh"))
+            .expect("host th");
+        for (i, (&got, &v)) in th.iter().zip(vals.iter()).enumerate() {
+            let expected = v.tanh();
+            assert!(
+                (got - expected).abs() <= 1e-6,
+                "tanh_f32 mismatch at {i}: {got} vs {expected}"
+            );
+        }
     }
 }

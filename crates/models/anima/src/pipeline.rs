@@ -18,8 +18,7 @@ use strassen_components::fixture::DeterministicNormalRng;
 use strassen_media::image::{RgbImage, check_finite_rgb};
 use strassen_media::mask::{
     DEFAULT_INPAINT_BOX_BLUR_PASSES, InpaintFeatherConfig, MaskBlurKernel,
-    blend_inpaint_latents_f32, composite_inpaint_rgb_u8, downsample_mask_area_f32,
-    feather_inpaint_mask_f32,
+    composite_inpaint_rgb_u8, downsample_mask_area_f32, feather_inpaint_mask_f32,
 };
 
 use crate::conditioner::AnimaTextConditioner;
@@ -352,16 +351,19 @@ impl AnimaPipeline {
         let noise_f32 = DeterministicNormalRng::new(params.seed).next_gaussian_vec(lat_numel);
 
         struct InpaintLatentHeld {
-            image_latents: Vec<f32>,
-            lat_mask: Vec<f32>,
-            freed_mask: Vec<f32>,
+            image_latents: Tensor,
+            noise: Tensor,
+            lat_mask: Tensor,
+            lat_inv_mask: Tensor,
+            freed_mask: Tensor,
+            freed_inv_mask: Tensor,
             freed_sigma: f32,
         }
 
         let mut inpaint_pixel_mask: Option<(Vec<u8>, Vec<f32>)> = None;
         let mut inpaint_latent_held: Option<InpaintLatentHeld> = None;
 
-        let (schedule, mut latents_f32) = if let Some(ref inp) = params.inpaint {
+        let (schedule, init_latents_f32) = if let Some(ref inp) = params.inpaint {
             let start = &inp.start;
             let image_latents = self.encode_start_image_f32(&ctx, start, lat_c, lat_h, lat_w)?;
             let strength = start.strength.clamp(1e-4, 1.0);
@@ -397,16 +399,22 @@ impl AnimaPipeline {
                 lat_h,
             )
             .map_err(|e| Error::Config(format!("inpaint mask area downsample failed: {e}")))?;
-            let freed_mask: Vec<f32> = lat_mask
+            let lat_mask_clamped: Vec<f32> = lat_mask.iter().map(|&m| m.clamp(0.0, 1.0)).collect();
+            let lat_inv_mask: Vec<f32> = lat_mask_clamped.iter().map(|&m| 1.0 - m).collect();
+            let freed_mask: Vec<f32> = lat_mask_clamped
                 .iter()
                 .map(|&m| if m > 0.0 { 1.0 } else { 0.0 })
                 .collect();
+            let freed_inv_mask: Vec<f32> = freed_mask.iter().map(|&m| 1.0 - m).collect();
 
             inpaint_pixel_mask = Some((start.rgb.clone(), feathered));
             inpaint_latent_held = Some(InpaintLatentHeld {
-                image_latents,
-                lat_mask,
-                freed_mask,
+                image_latents: ctx.from_host_f32(&image_latents, [1, lat_c, lat_h, lat_w])?,
+                noise: ctx.from_host_f32(&noise_f32, [1, lat_c, lat_h, lat_w])?,
+                lat_mask: ctx.from_host_f32(&lat_mask_clamped, [1, 1, lat_h, lat_w])?,
+                lat_inv_mask: ctx.from_host_f32(&lat_inv_mask, [1, 1, lat_h, lat_w])?,
+                freed_mask: ctx.from_host_f32(&freed_mask, [1, 1, lat_h, lat_w])?,
+                freed_inv_mask: ctx.from_host_f32(&freed_inv_mask, [1, 1, lat_h, lat_w])?,
                 freed_sigma: inp.freed_sigma,
             });
             (sched, init)
@@ -422,7 +430,7 @@ impl AnimaPipeline {
                 .collect();
             (sched, init)
         } else {
-            (full_schedule, noise_f32.clone())
+            (full_schedule, noise_f32)
         };
 
         let total_steps = schedule.num_steps();
@@ -462,10 +470,20 @@ impl AnimaPipeline {
         let graphs_active = self.graphs_enabled && engine.is_cuda() && !use_fb;
         let (mut graph_cond, mut graph_uncond) =
             anima_step_graphs(graphs_active, share_embeds_staging);
-        let mut latents_b2_f32 = if use_batched_cfg {
-            vec![0.0f32; lat_numel * 2]
+
+        // Keep strict-FP32 latents and BF16 transformer input staging resident on device across
+        // all denoising steps (zero per-step D2H/H2D stalls and stable VAs for CUDA Graphs).
+        let mut latents_dev = ctx.from_host_f32(&init_latents_f32, [1, lat_c, lat_h, lat_w])?;
+        let mut lat_bf16_buf = ctx.alloc_persistent([1, lat_c, lat_h, lat_w], DType::Bf16)?;
+        let lat_b2_bf16_buf = if use_batched_cfg {
+            Some(ctx.alloc_persistent([2, lat_c, lat_h, lat_w], DType::Bf16)?)
         } else {
-            Vec::new()
+            None
+        };
+        let mut cond_f32_buf = if !use_batched_cfg && neg_embeds.is_some() {
+            Some(ctx.alloc_persistent([1, lat_c, lat_h, lat_w], DType::F32)?)
+        } else {
+            None
         };
 
         // 4. Denoising loop (strict-FP32 Euler integration + CFG interval + rectified-flow inpaint).
@@ -474,6 +492,7 @@ impl AnimaPipeline {
             if let Some(ref flag) = cancel_flag
                 && flag.load(std::sync::atomic::Ordering::Relaxed)
             {
+                let latents_f32 = ctx.to_host_f32(&latents_dev)?;
                 return Ok(AnimaOutput {
                     image: None,
                     latents_f32,
@@ -496,13 +515,19 @@ impl AnimaPipeline {
                 && cfg_active_at_step(i, total_steps, params.guidance_scale, interval);
 
             if guided && let Some(ref b2_embeds) = batched_embeds {
-                latents_b2_f32[..lat_numel].copy_from_slice(&latents_f32);
-                latents_b2_f32[lat_numel..].copy_from_slice(&latents_f32);
-                let lat_b2_bf16 =
-                    ctx.from_host_f32_as_bf16(&latents_b2_f32, [2, lat_c, lat_h, lat_w])?;
+                let b2_buf = lat_b2_bf16_buf
+                    .as_ref()
+                    .expect("allocated when use_batched_cfg");
+                ctx.scope(|s| {
+                    let lat_bf16 = nn::to_dtype(s, &latents_dev, DType::Bf16)?;
+                    let mut slot0 = b2_buf.narrow(0, 0, 1)?;
+                    let mut slot1 = b2_buf.narrow(0, 1, 1)?;
+                    nn::copy_into(s, &lat_bf16, &mut slot0)?;
+                    nn::copy_into(s, &lat_bf16, &mut slot1)
+                })?;
                 let out_b2 = self.transformer.forward(
                     &mut ctx,
-                    &lat_b2_bf16,
+                    b2_buf,
                     t_norm,
                     b2_embeds,
                     &rope,
@@ -510,22 +535,26 @@ impl AnimaPipeline {
                     None,
                     false,
                 )?;
-                let out_b2_f32 = ctx.to_host_f32(&out_b2)?;
-                let (cond_f32, uncond_f32) = out_b2_f32.split_at(lat_numel);
                 let g = params.guidance_scale;
-                for k in 0..lat_numel {
-                    let pred = uncond_f32[k] + g * (cond_f32[k] - uncond_f32[k]);
-                    latents_f32[k] += dt * pred;
-                }
+                ctx.scope(|s| {
+                    let mut diff = nn::to_dtype(s, &out_b2.narrow(0, 0, 1)?, DType::F32)?;
+                    let mut pred = nn::to_dtype(s, &out_b2.narrow(0, 1, 1)?, DType::F32)?;
+                    nn::euler_step_in_place(s, &mut diff, &pred, -1.0)?;
+                    nn::euler_step_in_place(s, &mut pred, &diff, g)?;
+                    nn::euler_step_in_place(s, &mut latents_dev, &pred, dt)
+                })?;
             } else {
-                let lat_bf16 = ctx.from_host_f32_as_bf16(&latents_f32, [1, lat_c, lat_h, lat_w])?;
+                ctx.scope(|s| {
+                    let lat_bf16 = nn::to_dtype(s, &latents_dev, DType::Bf16)?;
+                    nn::copy_into(s, &lat_bf16, &mut lat_bf16_buf)
+                })?;
                 if let Some(ref mut staged) = active_embeds {
                     nn::copy_into(&ctx, &pos_embeds, staged)?;
                 }
                 let cond_embeds = active_embeds.as_ref().unwrap_or(&pos_embeds);
                 let cond_out = self.transformer.forward(
                     &mut ctx,
-                    &lat_bf16,
+                    &lat_bf16_buf,
                     t_norm,
                     cond_embeds,
                     &rope,
@@ -533,13 +562,19 @@ impl AnimaPipeline {
                     fb_cond.as_mut(),
                     allow_fb_skip,
                 )?;
-                let cond_f32 = ctx.to_host_f32(&cond_out)?;
 
                 if guided {
+                    {
+                        let cond_buf = cond_f32_buf
+                            .as_mut()
+                            .expect("allocated when !use_batched_cfg && neg_embeds.is_some()");
+                        ctx.scope(|s| {
+                            let cond_f32 = nn::to_dtype(s, &cond_out, DType::F32)?;
+                            nn::copy_into(s, &cond_f32, cond_buf)
+                        })?;
+                    }
                     let neg = neg_embeds.as_ref().expect("checked is_some");
                     ctx.begin_step();
-                    let lat_bf16_u =
-                        ctx.from_host_f32_as_bf16(&latents_f32, [1, lat_c, lat_h, lat_w])?;
                     if let Some(ref mut staged) = active_embeds {
                         nn::copy_into(&ctx, neg, staged)?;
                     }
@@ -550,7 +585,7 @@ impl AnimaPipeline {
                     };
                     let uncond_out = self.transformer.forward(
                         &mut ctx,
-                        &lat_bf16_u,
+                        &lat_bf16_buf,
                         t_norm,
                         uncond_embeds,
                         &rope,
@@ -558,45 +593,51 @@ impl AnimaPipeline {
                         fb_uncond.as_mut(),
                         allow_fb_skip,
                     )?;
-                    let uncond_f32 = ctx.to_host_f32(&uncond_out)?;
                     let g = params.guidance_scale;
-                    for k in 0..lat_numel {
-                        let pred = uncond_f32[k] + g * (cond_f32[k] - uncond_f32[k]);
-                        latents_f32[k] += dt * pred;
-                    }
+                    let cond_buf = cond_f32_buf
+                        .as_ref()
+                        .expect("allocated when !use_batched_cfg && neg_embeds.is_some()");
+                    ctx.scope(|s| {
+                        let mut pred = s.alloc([1, lat_c, lat_h, lat_w], DType::F32)?;
+                        let uncond_f32 = nn::to_dtype(s, &uncond_out, DType::F32)?;
+                        nn::copy_into(s, cond_buf, &mut pred)?;
+                        nn::euler_step_in_place(s, &mut pred, &uncond_f32, -1.0)?;
+                        nn::scale_in_place(s, &mut pred, g)?;
+                        nn::add_in_place(s, &mut pred, &uncond_f32)?;
+                        nn::euler_step_in_place(s, &mut latents_dev, &pred, dt)
+                    })?;
                 } else {
-                    for k in 0..lat_numel {
-                        latents_f32[k] += dt * cond_f32[k];
-                    }
+                    ctx.scope(|s| {
+                        let cond_f32 = nn::to_dtype(s, &cond_out, DType::F32)?;
+                        nn::euler_step_in_place(s, &mut latents_dev, &cond_f32, dt)
+                    })?;
                 }
             }
 
             if let Some(ref held) = inpaint_latent_held {
                 let sigma_f32 = sigma_next as f32;
-                let active_mask = if sigma_f32 > held.freed_sigma {
-                    held.lat_mask.as_slice()
+                let (active_mask, active_inv_mask) = if sigma_f32 > held.freed_sigma {
+                    (&held.lat_mask, &held.lat_inv_mask)
                 } else {
-                    held.freed_mask.as_slice()
+                    (&held.freed_mask, &held.freed_inv_mask)
                 };
-                let kept: Vec<f32> = held
-                    .image_latents
-                    .iter()
-                    .zip(noise_f32.iter())
-                    .map(|(&img, &n)| (1.0 - sigma_f32) * img + sigma_f32 * n)
-                    .collect();
-                blend_inpaint_latents_f32(
-                    &mut latents_f32,
-                    &kept,
-                    active_mask,
-                    lat_c,
-                    lat_h,
-                    lat_w,
-                )
-                .map_err(|e| Error::Config(format!("inpaint latent blend failed: {e}")))?;
+                ctx.scope(|s| {
+                    let mut kept = s.alloc([1, lat_c, lat_h, lat_w], DType::F32)?;
+                    nn::copy_into(s, &held.image_latents, &mut kept)?;
+                    nn::scale_in_place(s, &mut kept, 1.0 - sigma_f32)?;
+                    nn::euler_step_in_place(s, &mut kept, &held.noise, sigma_f32)?;
+                    let masked_lat = nn::mul_spatial_gate_nchw(s, &latents_dev, active_mask)?;
+                    let masked_kept = nn::mul_spatial_gate_nchw(s, &kept, active_inv_mask)?;
+                    nn::copy_into(s, &masked_lat, &mut latents_dev)?;
+                    nn::add_in_place(s, &mut latents_dev, &masked_kept)
+                })?;
             }
 
             on_step(i + 1, total_steps);
         }
+
+        // Single host readback after all denoising steps complete.
+        let latents_f32 = ctx.to_host_f32(&latents_dev)?;
 
         // 5. Decode denoised latents via QwenImageRgb VAE (row-strip tiled).
         drop(_plan_guard);
