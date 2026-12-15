@@ -1,0 +1,999 @@
+/**
+ * Zero-dependency HTTP/SSE client for Cozy Creator's local Calcifer API.
+ */
+
+import {
+  CozyAuthError,
+  CozyError,
+  CozyRunCanceledError,
+  CozyRunFailedError,
+  CozyUnavailableError,
+  errorFromResponse,
+} from "./errors.ts";
+import {
+  defaultHolderPath,
+  getEnv,
+  getProcessTag,
+  guessMediaType,
+  randomUuid,
+  readBinaryFile,
+  readTextFile,
+  sha256Hex,
+  writeBinaryFile,
+} from "./runtime.ts";
+import { parseSseStream } from "./sse.ts";
+import {
+  ArtifactRef,
+  LocalFile,
+  RunResult,
+  extractStructuredJson,
+  normalizeTarget,
+  type DiscoverResult,
+  type GuideRegistry,
+  type HolderInfo,
+  type InputValue,
+  type JsonObject,
+  type JsonValue,
+  type OutputItem,
+  type ReleaseResult,
+  type RewriteResult,
+  type RouteResult,
+  type RunEvent,
+  type RunNote,
+  type RunRecord,
+  type UploadedFile,
+} from "./types.ts";
+
+export interface CozyClientOptions {
+  baseUrl?: string;
+  token?: string;
+  holderPath?: string;
+  project?: string;
+  processName?: string;
+  fetch?: typeof globalThis.fetch;
+}
+
+export interface RunOptions {
+  input?: Record<string, InputValue>;
+  inputs?: Record<string, InputValue>;
+  project?: string;
+  on?: string | string[];
+  hub?: string;
+  stays?: boolean | string[];
+  schema?: JsonObject;
+  loras?: string[];
+  gpus?: number;
+  lane?: string;
+  idempotencyKey?: string;
+  wait?: boolean;
+  onEvent?: (event: RunEvent) => void;
+  signal?: AbortSignal;
+}
+
+export interface RewriteOptions {
+  tool?: string;
+  model?: string;
+  mode?: string;
+  aspectRatio?: string;
+  project?: string;
+  modelTags?: string[];
+  field?: string;
+  includeImages?: boolean;
+  supportsNegative?: boolean;
+  onDelta?: (delta: JsonObject) => void;
+  signal?: AbortSignal;
+}
+
+export interface RouteOptions {
+  kind?: string;
+  capability?: string;
+  style?: string;
+  model?: string;
+  project?: string;
+  hub?: string;
+  maxVramGb?: number;
+  params?: JsonObject;
+  references?: JsonObject[];
+  refreshCatalog?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface GuideOptions {
+  lineage?: string;
+  family?: string;
+  signal?: AbortSignal;
+}
+
+export interface DiscoverOptions {
+  q?: string;
+  capability?: string;
+  style?: string;
+  kind?: string;
+  lineage?: string;
+  nsfw?: string;
+  limit?: number;
+  signal?: AbortSignal;
+}
+
+export type PrefetchJob = string | JsonObject;
+
+export interface PrefetchOptions {
+  machine?: string;
+  signal?: AbortSignal;
+}
+
+interface ResolvedConnection {
+  baseUrl: string;
+  token?: string;
+}
+
+function normalizeBaseUrl(raw: string): string {
+  const trimmed = raw.trim();
+  const withScheme =
+    trimmed.startsWith("http://") || trimmed.startsWith("https://")
+      ? trimmed
+      : `http://${trimmed}`;
+  return withScheme.replace(/\/+$/, "");
+}
+
+function encodeSegment(segment: string): string {
+  return encodeURIComponent(segment);
+}
+
+function mergeOutputs(existing: OutputItem[], updated: OutputItem): OutputItem[] {
+  const next = [...existing];
+  const idx = next.findIndex(
+    (item) => item.id === updated.id || (item.name === updated.name && item.index === updated.index),
+  );
+  if (idx >= 0) {
+    next[idx] = updated;
+  } else {
+    next.push(updated);
+  }
+  return next;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function readHolder(holderPath?: string): Promise<HolderInfo> {
+  const resolvedPath = holderPath ?? (await defaultHolderPath());
+  if (!resolvedPath) {
+    throw new CozyUnavailableError(
+      "Cannot auto-discover Calcifer lock holder in this runtime; pass `baseUrl` or set COZY_API_URL.",
+      { kind: "unavailable", code: "calcifer_not_running" },
+    );
+  }
+  let raw: string;
+  try {
+    raw = (await readTextFile(resolvedPath)).trim();
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new CozyUnavailableError(
+      `Calcifer is not running (cannot read lock holder at ${resolvedPath}: ${detail}).`,
+      {
+        kind: "unavailable",
+        code: "calcifer_not_running",
+        remedy: "Start Cozy / Calcifer or set COZY_API_URL.",
+      },
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new CozyUnavailableError(
+      `Calcifer lock holder at ${resolvedPath} is not valid JSON: ${detail}`,
+      { kind: "unavailable", code: "calcifer_holder_invalid" },
+    );
+  }
+
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new CozyUnavailableError(
+      `Calcifer lock holder at ${resolvedPath} must be a JSON object.`,
+      { kind: "unavailable", code: "calcifer_holder_invalid" },
+    );
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (typeof obj.address !== "string" || obj.address.trim().length === 0) {
+    throw new CozyUnavailableError(
+      `Calcifer lock holder at ${resolvedPath} is missing \`address\`.`,
+      { kind: "unavailable", code: "calcifer_holder_invalid" },
+    );
+  }
+  return {
+    address: obj.address.trim(),
+    token: typeof obj.token === "string" ? obj.token : "",
+    pid: typeof obj.pid === "number" ? obj.pid : 0,
+    version: typeof obj.version === "string" ? obj.version : "",
+    started_at_ms: typeof obj.started_at_ms === "number" ? obj.started_at_ms : 0,
+  };
+}
+
+export class CozyClient {
+  private readonly explicitBaseUrl?: string;
+  private readonly explicitToken?: string;
+  private readonly holderPath?: string;
+  private readonly defaultProject?: string;
+  private readonly processHeader: string;
+  private readonly fetchImpl: typeof globalThis.fetch;
+  private cachedConnection?: ResolvedConnection;
+
+  constructor(options: CozyClientOptions = {}) {
+    this.explicitBaseUrl = options.baseUrl?.trim() || undefined;
+    this.explicitToken = options.token?.trim() || undefined;
+    this.holderPath = options.holderPath;
+    this.defaultProject = options.project ?? getEnv("COZY_PROJECT");
+    this.processHeader = options.processName ?? getProcessTag();
+    this.fetchImpl = options.fetch ?? globalThis.fetch;
+  }
+
+  async resolveConnection(): Promise<ResolvedConnection> {
+    if (this.cachedConnection) {
+      return this.cachedConnection;
+    }
+    const envUrl = getEnv("COZY_API_URL");
+    const envToken = getEnv("COZY_API_TOKEN");
+    const url = this.explicitBaseUrl ?? envUrl;
+    const token = this.explicitToken ?? envToken;
+    if (url) {
+      this.cachedConnection = { baseUrl: normalizeBaseUrl(url), token };
+      return this.cachedConnection;
+    }
+    const holder = await readHolder(this.holderPath);
+    this.cachedConnection = {
+      baseUrl: normalizeBaseUrl(holder.address),
+      token: token ?? (holder.token || undefined),
+    };
+    return this.cachedConnection;
+  }
+
+  private async request(
+    method: string,
+    path: string,
+    options: {
+      query?: Record<string, string | undefined>;
+      body?: string | Uint8Array;
+      contentType?: string;
+      accept?: string;
+      headers?: Record<string, string>;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<Response> {
+    const conn = await this.resolveConnection();
+    const url = new URL(`${conn.baseUrl}${path}`);
+    if (options.query) {
+      for (const [k, v] of Object.entries(options.query)) {
+        if (v !== undefined && v.length > 0) {
+          url.searchParams.set(k, v);
+        }
+      }
+    }
+
+    const headers = new Headers();
+    headers.set("Accept", options.accept ?? "application/json");
+    headers.set("Cozy-Process", this.processHeader);
+    if (conn.token) {
+      headers.set("Authorization", `Bearer ${conn.token}`);
+    }
+    if (options.contentType) {
+      headers.set("Content-Type", options.contentType);
+    }
+    if (options.headers) {
+      for (const [k, v] of Object.entries(options.headers)) {
+        headers.set(k, v);
+      }
+    }
+
+    let requestBody: BodyInit | undefined;
+    if (typeof options.body === "string") {
+      requestBody = options.body;
+    } else if (options.body instanceof Uint8Array) {
+      const copy = new Uint8Array(options.body.byteLength);
+      copy.set(options.body);
+      requestBody = copy;
+    }
+
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url.toString(), {
+        method,
+        headers,
+        body: requestBody,
+        signal: options.signal,
+      });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new CozyUnavailableError(
+        `Could not reach Cozy API at ${conn.baseUrl}: ${detail}`,
+        {
+          kind: "unavailable",
+          code: "calcifer_unreachable",
+          remedy: "Check that Calcifer is running or verify COZY_API_URL.",
+        },
+      );
+    }
+
+    if (!response.ok) {
+      const bodyText = await response.text().catch(() => "");
+      throw errorFromResponse(
+        response.status,
+        bodyText,
+        `${method} ${path} failed: HTTP ${response.status} ${response.statusText}`,
+      );
+    }
+    return response;
+  }
+
+  private async requestJson<T>(
+    method: string,
+    path: string,
+    options: {
+      query?: Record<string, string | undefined>;
+      payload?: JsonValue;
+      headers?: Record<string, string>;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<T> {
+    const body = options.payload !== undefined ? JSON.stringify(options.payload) : undefined;
+    const response = await this.request(method, path, {
+      query: options.query,
+      body,
+      contentType: body !== undefined ? "application/json" : undefined,
+      headers: options.headers,
+      signal: options.signal,
+    });
+    const text = await response.text();
+    if (text.trim().length === 0) {
+      return {} as T;
+    }
+    try {
+      return JSON.parse(text) as T;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new CozyError(`${method} ${path} returned non-JSON body: ${detail}`, {
+        kind: "internal",
+        code: "invalid_response",
+      });
+    }
+  }
+
+  async status(signal?: AbortSignal): Promise<JsonObject> {
+    return this.requestJson<JsonObject>("GET", "/v1/status", { signal });
+  }
+
+  async uploadFile(
+    source: string | LocalFile | Uint8Array,
+    options: { project?: string; mediaType?: string; signal?: AbortSignal } = {},
+  ): Promise<UploadedFile> {
+    const effectiveProject = options.project ?? this.defaultProject;
+    let bytes: Uint8Array;
+    let mediaType: string;
+
+    if (source instanceof Uint8Array) {
+      bytes = source;
+      mediaType = options.mediaType ?? "application/octet-stream";
+    } else {
+      const filePath = source instanceof LocalFile ? source.path : source;
+      mediaType =
+        options.mediaType ??
+        (source instanceof LocalFile ? source.mediaType : undefined) ??
+        guessMediaType(filePath);
+      try {
+        bytes = await readBinaryFile(filePath);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new CozyError(`Cannot read input file ${filePath}: ${detail}`, {
+          kind: "validation",
+          code: "input_unreadable",
+        });
+      }
+    }
+
+    const digest = `sha256:${await sha256Hex(bytes)}`;
+    const path = effectiveProject
+      ? `/v1/project-files/${encodeSegment(digest)}`
+      : `/v1/files/${encodeSegment(digest)}`;
+    const query = effectiveProject ? { project: effectiveProject } : undefined;
+
+    const response = await this.request("PUT", path, {
+      query,
+      body: bytes,
+      contentType: mediaType,
+      signal: options.signal,
+    });
+    const text = await response.text();
+    if (text.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(text) as Partial<UploadedFile>;
+        return {
+          digest: typeof parsed.digest === "string" ? parsed.digest : digest,
+          length: typeof parsed.length === "number" ? parsed.length : bytes.byteLength,
+          media_type: typeof parsed.media_type === "string" ? parsed.media_type : mediaType,
+        };
+      } catch {
+        // Fall through to local metadata.
+      }
+    }
+    return { digest, length: bytes.byteLength, media_type: mediaType };
+  }
+
+  private async prepareValue(
+    value: InputValue,
+    project: string | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<JsonValue> {
+    if (value instanceof ArtifactRef) {
+      return value.toWire();
+    }
+    if (value instanceof LocalFile || value instanceof Uint8Array) {
+      const uploaded = await this.uploadFile(value, { project, signal });
+      return uploaded.digest;
+    }
+    if (value === null || typeof value !== "object") {
+      return value;
+    }
+    if (Array.isArray(value)) {
+      const out: JsonValue[] = [];
+      for (const item of value) {
+        out.push(await this.prepareValue(item, project, signal));
+      }
+      return out;
+    }
+    const out: JsonObject = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = await this.prepareValue(v, project, signal);
+    }
+    return out;
+  }
+
+  async run<TJson = JsonValue>(
+    target: string,
+    options: RunOptions = {},
+  ): Promise<RunResult<TJson>> {
+    const canonicalTarget = normalizeTarget(target);
+    const effectiveProject = options.project ?? this.defaultProject;
+    const rawInputs = options.input ?? options.inputs;
+
+    const preparedInput: JsonObject = {};
+    if (rawInputs) {
+      for (const [k, v] of Object.entries(rawInputs)) {
+        preparedInput[k] = await this.prepareValue(v, effectiveProject, options.signal);
+      }
+    }
+    if (options.schema !== undefined) {
+      preparedInput.schema = { ...options.schema };
+    }
+
+    const body: JsonObject = { target: canonicalTarget };
+    if (Object.keys(preparedInput).length > 0) {
+      body.input = preparedInput;
+    }
+    if (options.on !== undefined) {
+      body.on = typeof options.on === "string" ? [options.on] : [...options.on];
+    }
+    if (options.hub) {
+      body.hub = options.hub;
+    }
+    if (options.loras && options.loras.length > 0) {
+      body.loras = [...options.loras];
+    }
+    if (options.gpus !== undefined) {
+      body.gpus = options.gpus;
+    }
+    if (options.lane !== undefined) {
+      body.lane = options.lane;
+    }
+    if (typeof options.stays === "boolean") {
+      if (options.stays) {
+        body.stays = true;
+      }
+    } else if (Array.isArray(options.stays) && options.stays.length > 0) {
+      body.stays = [...options.stays];
+    }
+
+    const idempotencyKey = options.idempotencyKey ?? randomUuid();
+    const submitPath = effectiveProject
+      ? `/v1/projects/${encodeSegment(effectiveProject)}/runs/submit`
+      : "/v1/runs";
+
+    const submitted = await this.requestJson<{
+      run: RunRecord;
+      replay?: boolean;
+      notes?: RunNote[];
+    }>("POST", submitPath, {
+      payload: body,
+      headers: { "Idempotency-Key": idempotencyKey },
+      signal: options.signal,
+    });
+
+    const downloadFn = async (
+      runId: string,
+      name: string,
+      index: number,
+      destPath?: string,
+    ): Promise<Uint8Array> => {
+      const bytes = await this.downloadOutput(runId, name, {
+        project: effectiveProject,
+        index,
+        signal: options.signal,
+      });
+      if (destPath) {
+        await writeBinaryFile(destPath, bytes);
+      }
+      return bytes;
+    };
+
+    const wait = options.wait ?? true;
+    const initialRun = submitted.run;
+    const notes = submitted.notes ?? [];
+    const replay = Boolean(submitted.replay);
+
+    if (!wait || initialRun.status === "completed" || initialRun.status === "failed" || initialRun.status === "canceled") {
+      this.throwIfTerminalFailure(initialRun);
+      const hasParsedJson = options.schema !== undefined && initialRun.status === "completed";
+      const parsedJson = hasParsedJson
+        ? extractStructuredJson(initialRun.result, "", options.schema)
+        : undefined;
+      return new RunResult<TJson>({
+        run: initialRun,
+        notes,
+        replay,
+        schema: options.schema,
+        parsedJson,
+        hasParsedJson,
+        downloadFn,
+      });
+    }
+
+    const { run: finalRun, streamedText } = await this.followRun(initialRun, {
+      project: effectiveProject,
+      onEvent: options.onEvent,
+      signal: options.signal,
+    });
+    this.throwIfTerminalFailure(finalRun);
+
+    const hasParsedJson = options.schema !== undefined;
+    const parsedJson = hasParsedJson
+      ? extractStructuredJson(finalRun.result, streamedText, options.schema)
+      : undefined;
+
+    return new RunResult<TJson>({
+      run: finalRun,
+      notes,
+      replay,
+      streamedText,
+      schema: options.schema,
+      parsedJson,
+      hasParsedJson,
+      downloadFn,
+    });
+  }
+
+  private throwIfTerminalFailure(run: RunRecord): void {
+    if (run.status === "failed") {
+      const reason = run.reason ?? undefined;
+      const msg = reason?.message ?? `Run ${run.id} failed.`;
+      throw new CozyRunFailedError(msg, run, reason);
+    }
+    if (run.status === "canceled") {
+      const reason = run.reason ?? undefined;
+      const msg = reason?.message ?? `Run ${run.id} was canceled.`;
+      throw new CozyRunCanceledError(msg, run, reason);
+    }
+  }
+
+  async *streamRunEvents(
+    runId: string,
+    options: { project?: string; startingAfter?: number; signal?: AbortSignal } = {},
+  ): AsyncGenerator<RunEvent, void, void> {
+    const effectiveProject = options.project ?? this.defaultProject;
+    const path = effectiveProject
+      ? `/v1/projects/${encodeSegment(effectiveProject)}/runs/${encodeSegment(runId)}/events`
+      : `/v1/runs/${encodeSegment(runId)}/events`;
+    const startingAfter = options.startingAfter ?? 0;
+    const response = await this.request("GET", path, {
+      query: startingAfter > 0 ? { starting_after: String(startingAfter) } : undefined,
+      accept: "text/event-stream",
+      headers: startingAfter > 0 ? { "Last-Event-ID": String(startingAfter) } : undefined,
+      signal: options.signal,
+    });
+    if (!response.body) {
+      return;
+    }
+    for await (const frame of parseSseStream(response.body)) {
+      if (frame.data.length === 0) {
+        continue;
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(frame.data);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new CozyError(`Malformed SSE event JSON on ${path}: ${detail}`, {
+          kind: "internal",
+          code: "invalid_sse_event",
+        });
+      }
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        yield parsed as RunEvent;
+      }
+    }
+  }
+
+  private async followRun(
+    initial: RunRecord,
+    options: {
+      project?: string;
+      onEvent?: (event: RunEvent) => void;
+      signal?: AbortSignal;
+    },
+  ): Promise<{ run: RunRecord; streamedText: string }> {
+    let current: RunRecord = initial;
+    let outputs: OutputItem[] = [...(initial.output ?? [])];
+    const textChunks: string[] = [];
+    let lastSeq = 0;
+    let terminalSeen = false;
+    const maxReconnects = 3;
+    let reconnects = 0;
+
+    while (true) {
+      try {
+        for await (const event of this.streamRunEvents(current.id, {
+          project: options.project,
+          startingAfter: lastSeq,
+          signal: options.signal,
+        })) {
+          if (typeof event.sequence_number === "number" && event.sequence_number > lastSeq) {
+            lastSeq = event.sequence_number;
+          }
+          if (event.run) {
+            const nextRun = { ...event.run };
+            if ((!nextRun.output || nextRun.output.length === 0) && outputs.length > 0) {
+              nextRun.output = outputs;
+            } else if (nextRun.output) {
+              outputs = [...nextRun.output];
+            }
+            current = nextRun;
+          }
+          if (event.item) {
+            outputs = mergeOutputs(outputs, event.item);
+            current = { ...current, output: outputs };
+          }
+          if (event.type === "output_text.delta" && typeof event.delta === "string") {
+            textChunks.push(event.delta);
+          }
+          options.onEvent?.(event);
+          if (
+            event.type === "run.completed" ||
+            event.type === "run.failed" ||
+            event.type === "run.canceled"
+          ) {
+            terminalSeen = true;
+          }
+        }
+      } catch (err) {
+        if (err instanceof CozyAuthError || options.signal?.aborted) {
+          throw err;
+        }
+        if (terminalSeen || reconnects >= maxReconnects) {
+          throw err;
+        }
+        reconnects += 1;
+        await sleep(50 * reconnects);
+        continue;
+      }
+
+      if (
+        terminalSeen ||
+        current.status === "completed" ||
+        current.status === "failed" ||
+        current.status === "canceled"
+      ) {
+        return { run: current, streamedText: textChunks.join("") };
+      }
+
+      reconnects += 1;
+      if (reconnects > maxReconnects) {
+        const polled = await this.getRun(current.id, {
+          project: options.project,
+          signal: options.signal,
+        });
+        if (
+          polled.status === "completed" ||
+          polled.status === "failed" ||
+          polled.status === "canceled"
+        ) {
+          return { run: polled, streamedText: textChunks.join("") };
+        }
+        throw new CozyUnavailableError(
+          `Event stream for run ${JSON.stringify(current.id)} closed before reaching a terminal state.`,
+          { kind: "unavailable", code: "stream_ended_early" },
+        );
+      }
+      await sleep(50 * reconnects);
+    }
+  }
+
+  async getRun(
+    runId: string,
+    options: { project?: string; detail?: string; signal?: AbortSignal } = {},
+  ): Promise<RunRecord> {
+    const effectiveProject = options.project ?? this.defaultProject;
+    const path = effectiveProject
+      ? `/v1/projects/${encodeSegment(effectiveProject)}/runs/${encodeSegment(runId)}`
+      : `/v1/runs/${encodeSegment(runId)}`;
+    return this.requestJson<RunRecord>("GET", path, {
+      query: options.detail ? { detail: options.detail } : undefined,
+      signal: options.signal,
+    });
+  }
+
+  async cancelRun(
+    runId: string,
+    options: { project?: string; signal?: AbortSignal } = {},
+  ): Promise<RunRecord> {
+    const effectiveProject = options.project ?? this.defaultProject;
+    const path = effectiveProject
+      ? `/v1/projects/${encodeSegment(effectiveProject)}/runs/${encodeSegment(runId)}/cancel`
+      : `/v1/runs/${encodeSegment(runId)}/cancel`;
+    return this.requestJson<RunRecord>("POST", path, { signal: options.signal });
+  }
+
+  async downloadOutput(
+    runId: string,
+    name: string,
+    options: { project?: string; index?: number; signal?: AbortSignal } = {},
+  ): Promise<Uint8Array> {
+    const effectiveProject = options.project ?? this.defaultProject;
+    const path = effectiveProject
+      ? `/v1/projects/${encodeSegment(effectiveProject)}/runs/${encodeSegment(runId)}/outputs/${encodeSegment(name)}`
+      : `/v1/runs/${encodeSegment(runId)}/outputs/${encodeSegment(name)}`;
+    const index = options.index ?? 0;
+    const response = await this.request("GET", path, {
+      query: index > 0 ? { index: String(index) } : undefined,
+      accept: "*/*",
+      signal: options.signal,
+    });
+    const buffer = await response.arrayBuffer();
+    return new Uint8Array(buffer);
+  }
+
+  async rewrite(prompt: string, options: RewriteOptions = {}): Promise<RewriteResult> {
+    const effectiveProject = options.project ?? this.defaultProject;
+    const payload: JsonObject = { prompt };
+    if (options.tool !== undefined) {
+      payload.tool = normalizeTarget(options.tool);
+    }
+    if (options.model !== undefined) {
+      payload.model = options.model;
+    }
+    if (options.mode !== undefined) {
+      payload.mode = options.mode;
+    }
+    if (options.aspectRatio !== undefined) {
+      payload.aspect_ratio = options.aspectRatio;
+    }
+    if (options.modelTags && options.modelTags.length > 0) {
+      payload.model_tags = [...options.modelTags];
+    }
+    if (options.field !== undefined) {
+      payload.field = options.field;
+    }
+    if (options.includeImages !== undefined) {
+      payload.include_images = options.includeImages;
+    }
+    if (options.supportsNegative !== undefined) {
+      payload.supports_negative = options.supportsNegative;
+    }
+
+    const path = effectiveProject
+      ? `/v1/projects/${encodeSegment(effectiveProject)}/rewrite`
+      : "/v1/prompts/rewrite";
+    const response = await this.request("POST", path, {
+      body: JSON.stringify(payload),
+      contentType: "application/json",
+      accept: "text/event-stream, application/json",
+      signal: options.signal,
+    });
+
+    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+    if (contentType.includes("text/event-stream") && response.body) {
+      const posParts: string[] = [];
+      const negParts: string[] = [];
+      let donePayload: JsonObject | undefined;
+      for await (const frame of parseSseStream(response.body)) {
+        if (frame.data.length === 0) {
+          continue;
+        }
+        const data = JSON.parse(frame.data) as JsonObject;
+        if (frame.event === "error") {
+          const msg = typeof data.message === "string" ? data.message : "Prompt rewrite failed.";
+          const code = typeof data.code === "string" ? data.code : "rewrite_failed";
+          throw new CozyError(msg, { kind: "internal", code });
+        }
+        if (frame.event === "done") {
+          donePayload = data;
+        } else {
+          if (typeof data.delta === "string") {
+            posParts.push(data.delta);
+          }
+          if (typeof data.negative_delta === "string") {
+            negParts.push(data.negative_delta);
+          }
+          options.onDelta?.(data);
+        }
+      }
+      if (donePayload) {
+        return toRewriteResult(donePayload);
+      }
+      return {
+        prompt: posParts.join(""),
+        negative_prompt: negParts.length > 0 ? negParts.join("") : null,
+        warnings: [],
+        raw: {},
+      };
+    }
+
+    const raw = (await response.json()) as JsonObject;
+    return toRewriteResult(raw);
+  }
+
+  async route(prompt: string, options: RouteOptions = {}): Promise<RouteResult> {
+    const effectiveProject = options.project ?? this.defaultProject;
+    const payload: JsonObject = { prompt };
+    if (options.kind !== undefined) payload.kind = options.kind;
+    if (options.capability !== undefined) payload.capability = options.capability;
+    if (options.style !== undefined) payload.style = options.style;
+    payload.model = options.model ?? "auto";
+    if (effectiveProject !== undefined) payload.project = effectiveProject;
+    if (options.hub !== undefined) payload.hub = options.hub;
+    if (options.maxVramGb !== undefined) payload.max_vram_gb = options.maxVramGb;
+    if (options.params) payload.params = { ...options.params };
+    if (options.references && options.references.length > 0) {
+      payload.references = options.references.map((r) => ({ ...r }));
+    }
+    if (options.refreshCatalog) payload.refresh_catalog = true;
+
+    const raw = await this.requestJson<JsonObject>("POST", "/v1/prompts/route", {
+      payload,
+      signal: options.signal,
+    });
+    return {
+      model: typeof raw.model === "string" ? raw.model : "",
+      tool: typeof raw.tool === "string" ? raw.tool : "",
+      model_key: typeof raw.model_key === "string" ? raw.model_key : "",
+      positive_prompt: typeof raw.positive_prompt === "string" ? raw.positive_prompt : "",
+      negative_prompt:
+        typeof raw.negative_prompt === "string" ? raw.negative_prompt : null,
+      checkpoint: typeof raw.checkpoint === "string" ? raw.checkpoint : null,
+      loras: Array.isArray(raw.loras) ? (raw.loras as unknown as RouteResult["loras"]) : [],
+      params:
+        raw.params && typeof raw.params === "object" && !Array.isArray(raw.params)
+          ? (raw.params as JsonObject)
+          : {},
+      rationale: typeof raw.rationale === "string" ? raw.rationale : null,
+      router_model: typeof raw.router_model === "string" ? raw.router_model : null,
+      warnings: Array.isArray(raw.warnings)
+        ? raw.warnings.filter((w): w is string => typeof w === "string")
+        : [],
+      raw,
+    };
+  }
+
+  async guide(lineageOrOptions?: string | GuideOptions): Promise<GuideRegistry> {
+    const opts: GuideOptions =
+      typeof lineageOrOptions === "string" ? { lineage: lineageOrOptions } : (lineageOrOptions ?? {});
+    const data = await this.requestJson<GuideRegistry>("GET", "/v1/guides", {
+      query: { lineage: opts.lineage?.trim(), family: opts.family?.trim() },
+      signal: opts.signal,
+    });
+    const guides = Array.isArray(data.guides) ? data.guides : [];
+    return {
+      schema: data.schema ?? "",
+      version: data.version ?? 0,
+      guides,
+      guide: guides[0],
+    };
+  }
+
+  async discover(queryOrOptions?: string | DiscoverOptions): Promise<DiscoverResult> {
+    const opts: DiscoverOptions =
+      typeof queryOrOptions === "string" ? { q: queryOrOptions } : (queryOrOptions ?? {});
+    return this.requestJson<DiscoverResult>("GET", "/v1/discover", {
+      query: {
+        q: opts.q?.trim(),
+        capability: opts.capability?.trim(),
+        style: opts.style?.trim(),
+        kind: opts.kind?.trim(),
+        lineage: opts.lineage?.trim(),
+        nsfw: opts.nsfw?.trim(),
+        limit: opts.limit && opts.limit > 0 ? String(opts.limit) : undefined,
+      },
+      signal: opts.signal,
+    });
+  }
+
+  async release(ref: ArtifactRef | string, signal?: AbortSignal): Promise<ReleaseResult> {
+    const wire = ref instanceof ArtifactRef ? ref.toWire() : ref.trim();
+    if (wire.length === 0) {
+      throw new CozyError("Release reference cannot be empty.", {
+        kind: "usage",
+        code: "artifact_ref_invalid",
+      });
+    }
+    let path: string;
+    if (wire.startsWith("artifact:")) {
+      const id = wire.slice("artifact:".length);
+      path = `/v1/artifacts/${encodeSegment(id)}`;
+    } else if (wire.startsWith("sha256:")) {
+      path = `/v1/artifacts/${encodeSegment(wire)}`;
+    } else if (wire.startsWith("run:")) {
+      const parsed = ArtifactRef.parse(wire);
+      path = `/v1/runs/${encodeSegment(parsed.runId!)}/artifacts`;
+    } else {
+      path = `/v1/runs/${encodeSegment(wire)}/artifacts`;
+    }
+
+    const response = await this.request("DELETE", path, { signal });
+    const text = await response.text();
+    let raw: JsonObject = {};
+    if (text.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(text) as unknown;
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+          raw = parsed as JsonObject;
+        }
+      } catch {
+        // Non-JSON 200/204 body is fine.
+      }
+    }
+    return { ref: wire, released: true, raw };
+  }
+
+  async prefetch(jobs: PrefetchJob[], options: PrefetchOptions = {}): Promise<JsonObject> {
+    const normalized: JsonValue[] = jobs.map((job, idx) => {
+      if (typeof job === "string") {
+        return { key: `prefetch-${idx}`, target: normalizeTarget(job) };
+      }
+      const copy: JsonObject = { ...job };
+      if (typeof copy.target === "string") {
+        copy.target = normalizeTarget(copy.target);
+      }
+      if (copy.key === undefined) {
+        copy.key = `prefetch-${idx}`;
+      }
+      return copy;
+    });
+    return this.requestJson<JsonObject>("PUT", "/v1/upcoming", {
+      query: options.machine ? { machine: options.machine } : undefined,
+      payload: { jobs: normalized },
+      signal: options.signal,
+    });
+  }
+}
+
+function toRewriteResult(raw: JsonObject): RewriteResult {
+  const prompt =
+    typeof raw.prompt === "string"
+      ? raw.prompt
+      : typeof raw.text === "string"
+        ? raw.text
+        : "";
+  return {
+    prompt,
+    negative_prompt: typeof raw.negative_prompt === "string" ? raw.negative_prompt : null,
+    profile: typeof raw.profile === "string" ? raw.profile : undefined,
+    profile_label: typeof raw.profile_label === "string" ? raw.profile_label : undefined,
+    model_key: typeof raw.model_key === "string" ? raw.model_key : undefined,
+    supports_negative:
+      typeof raw.supports_negative === "boolean" ? raw.supports_negative : undefined,
+    warnings: Array.isArray(raw.warnings)
+      ? raw.warnings.filter((w): w is string => typeof w === "string")
+      : [],
+    raw,
+  };
+}
