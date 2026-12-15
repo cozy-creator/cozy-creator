@@ -3331,15 +3331,17 @@ impl ExecutorSession {
                     Arc::clone(&ck),
                 ));
             }
-            if tokenizer.is_none()
-                && let Some(tok) = load_tokenizer_from_checkpoint(&ck, binding)
-            {
-                tokenizer = Some(Arc::new(tok));
-            }
-            if tokenizer_2.is_none()
-                && let Some(tok2) = load_second_tokenizer_from_checkpoint(&ck, binding)
-            {
-                tokenizer_2 = Some(Arc::new(tok2));
+            if !is_optional_companion_slot(&slot_name) {
+                if tokenizer.is_none()
+                    && let Some(tok) = load_tokenizer_from_checkpoint(&ck, binding)
+                {
+                    tokenizer = Some(Arc::new(tok));
+                }
+                if tokenizer_2.is_none()
+                    && let Some(tok2) = load_second_tokenizer_from_checkpoint(&ck, binding)
+                {
+                    tokenizer_2 = Some(Arc::new(tok2));
+                }
             }
 
             let primary_is_face_identity = matches!(
@@ -10720,6 +10722,163 @@ fn run_gpu_pipeline<W: Write + Send>(
     }
 }
 
+/// Resolve the optional `MiniMax-H3-Image-PE` (`expander`) slot only when
+/// `prompt_upsampling` is explicitly enabled, so cold `prompt_upsampling = false` runs never read
+/// checkpoint prompt assets and fire `Request::ModelNeed` for the 29 GB expander.
+#[cfg(any(feature = "cuda", test))]
+fn resolve_minimax_h3_image_expander(
+    loaded: &LoadedConstruction,
+    invoke: &executor_api::Invoke,
+    prompt_upsampling: bool,
+) -> Option<crate::minimax_h3_image_app::H3ImageExpanderSlot> {
+    if !prompt_upsampling {
+        return None;
+    }
+    let active_expander = loaded
+        .expander_binding
+        .as_ref()
+        .filter(|_| {
+            !loaded
+                .slots
+                .keys()
+                .any(|k| slot_leaf_name(k) == "expander" && is_slot_unbound(invoke, k))
+        })
+        .and_then(|(snap, store, comp, ck)| {
+            match crate::minimax_h3_image_app::H3ImageExpanderSlot::from_checkpoint(
+                snap.clone(),
+                store.clone(),
+                comp.clone(),
+                ck,
+            ) {
+                Ok(slot) => Some(slot),
+                Err(err) => {
+                    tracing::warn!(
+                        "minimax-h3-image expander asset load failed ({err}); rendering prompt as written"
+                    );
+                    None
+                }
+            }
+        });
+    if active_expander.is_some() {
+        return active_expander;
+    }
+    match open_invoke_source_checkpoints(invoke, &loaded.slots, loaded.store_root.as_deref()) {
+        Ok(source_slots) => {
+            for (param, ck) in source_slots {
+                if slot_leaf_name(&param) != "expander" {
+                    continue;
+                }
+                let Some(manifest) = invoke.sources.get(&param) else {
+                    continue;
+                };
+                let Some(comp) = ck
+                    .header()
+                    .component("model")
+                    .or_else(|| ck.header().components().first())
+                else {
+                    continue;
+                };
+                let store = invoke
+                    .store
+                    .clone()
+                    .or_else(|| loaded.slots.values().find_map(|s| s.store_path.clone()))
+                    .or_else(|| loaded.store_root.clone());
+                match crate::minimax_h3_image_app::H3ImageExpanderSlot::from_checkpoint(
+                    PathBuf::from(manifest.trim()),
+                    store,
+                    comp.name.clone(),
+                    &ck,
+                ) {
+                    Ok(slot) => return Some(slot),
+                    Err(err) => {
+                        tracing::warn!(
+                            "minimax-h3-image on_demand expander asset load failed ({err}); rendering prompt as written"
+                        );
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                "minimax-h3-image on_demand expander open failed ({err}); rendering prompt as written"
+            );
+        }
+    }
+    None
+}
+
+/// Resolve the optional Ideogram 4.6 `magic_prompt_lora` slot only when `magic_prompt` is
+/// explicitly enabled, so cold `magic_prompt = false` runs never read `system_prompts.json` and
+/// fire `Request::ModelNeed` for an unused LoRA checkpoint.
+#[cfg(any(feature = "cuda", test))]
+fn resolve_ideogram46_magic_prompt(
+    loaded: &LoadedConstruction,
+    invoke: &executor_api::Invoke,
+    magic_prompt: bool,
+) -> Option<crate::ideogram_4_6_app::Ideogram46MagicPromptSlot> {
+    if !magic_prompt {
+        return None;
+    }
+    let active_magic_prompt = loaded
+        .magic_prompt_lora_binding
+        .as_ref()
+        .filter(|_| {
+            !loaded
+                .slots
+                .keys()
+                .any(|k| slot_leaf_name(k) == "magic_prompt_lora" && is_slot_unbound(invoke, k))
+        })
+        .map(|(snap, store, comp, ck)| {
+            crate::ideogram_4_6_app::Ideogram46MagicPromptSlot::from_checkpoint(
+                snap.clone(),
+                store.clone(),
+                comp.clone(),
+                ck,
+            )
+        });
+    if active_magic_prompt.is_some() {
+        return active_magic_prompt;
+    }
+    match open_invoke_source_checkpoints(invoke, &loaded.slots, loaded.store_root.as_deref()) {
+        Ok(source_slots) => {
+            for (param, ck) in source_slots {
+                if slot_leaf_name(&param) != "magic_prompt_lora" {
+                    continue;
+                }
+                let Some(manifest) = invoke.sources.get(&param) else {
+                    continue;
+                };
+                let Some(comp) = ck
+                    .header()
+                    .component("model")
+                    .or_else(|| ck.header().components().first())
+                else {
+                    continue;
+                };
+                let store = invoke
+                    .store
+                    .clone()
+                    .or_else(|| loaded.slots.values().find_map(|s| s.store_path.clone()))
+                    .or_else(|| loaded.store_root.clone());
+                return Some(
+                    crate::ideogram_4_6_app::Ideogram46MagicPromptSlot::from_checkpoint(
+                        PathBuf::from(manifest.trim()),
+                        store,
+                        comp.name.clone(),
+                        &ck,
+                    ),
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                "ideogram-4-6 on_demand magic_prompt_lora open failed ({err}); rendering prompt as written"
+            );
+        }
+    }
+    None
+}
+
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn run_gpu_pipeline<W: Write + Send>(
@@ -10904,87 +11063,8 @@ fn run_gpu_pipeline<W: Write + Send>(
                     })
                     .map(|(k, s)| (k.as_str(), &s.checkpoint)),
             );
-            let mut active_expander = loaded
-                .expander_binding
-                .as_ref()
-                .filter(|_| {
-                    !loaded
-                        .slots
-                        .keys()
-                        .any(|k| slot_leaf_name(k) == "expander" && is_slot_unbound(invoke, k))
-                })
-                .and_then(|(snap, store, comp, ck)| {
-                    match crate::minimax_h3_image_app::H3ImageExpanderSlot::from_checkpoint(
-                        snap.clone(),
-                        store.clone(),
-                        comp.clone(),
-                        ck,
-                    ) {
-                        Ok(slot) => Some(slot),
-                        Err(err) => {
-                            tracing::warn!(
-                                "minimax-h3-image expander asset load failed ({err}); rendering prompt as written"
-                            );
-                            None
-                        }
-                    }
-                });
-            if active_expander.is_none() && req_ref.prompt_upsampling {
-                match open_invoke_source_checkpoints(
-                    invoke,
-                    &loaded.slots,
-                    loaded.store_root.as_deref(),
-                ) {
-                    Ok(source_slots) => {
-                        for (param, ck) in source_slots {
-                            if slot_leaf_name(&param) != "expander" {
-                                continue;
-                            }
-                            let Some(manifest) = invoke.sources.get(&param) else {
-                                continue;
-                            };
-                            let Some(comp) = ck
-                                .header()
-                                .component("model")
-                                .or_else(|| ck.header().components().first())
-                            else {
-                                continue;
-                            };
-                            let store = invoke
-                                .store
-                                .clone()
-                                .or_else(|| {
-                                    loaded
-                                        .slots
-                                        .values()
-                                        .find_map(|s| s.store_path.clone())
-                                })
-                                .or_else(|| loaded.store_root.clone());
-                            match crate::minimax_h3_image_app::H3ImageExpanderSlot::from_checkpoint(
-                                PathBuf::from(manifest.trim()),
-                                store,
-                                comp.name.clone(),
-                                &ck,
-                            ) {
-                                Ok(slot) => {
-                                    active_expander = Some(slot);
-                                    break;
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        "minimax-h3-image on_demand expander asset load failed ({err}); rendering prompt as written"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            "minimax-h3-image on_demand expander open failed ({err}); rendering prompt as written"
-                        );
-                    }
-                }
-            }
+            let active_expander =
+                resolve_minimax_h3_image_expander(loaded, invoke, req_ref.prompt_upsampling);
             let (images, rewritten_prompt, cancelled, peak_vram_bytes) =
                 crate::minimax_h3_image_app::run_minimax_h3_image_real_gpu_pipeline(
                     &invoke.request_id,
@@ -11292,71 +11372,8 @@ fn run_gpu_pipeline<W: Write + Send>(
                     })
                     .map(|(k, v)| (k.as_str(), &v.checkpoint)),
             );
-            let mut active_magic_prompt = loaded
-                .magic_prompt_lora_binding
-                .as_ref()
-                .filter(|_| {
-                    !loaded.slots.keys().any(|k| {
-                        slot_leaf_name(k) == "magic_prompt_lora" && is_slot_unbound(invoke, k)
-                    })
-                })
-                .map(|(snap, store, comp, ck)| {
-                    crate::ideogram_4_6_app::Ideogram46MagicPromptSlot::from_checkpoint(
-                        snap.clone(),
-                        store.clone(),
-                        comp.clone(),
-                        ck,
-                    )
-                });
-            if active_magic_prompt.is_none() && ideogram46_extras.magic_prompt {
-                match open_invoke_source_checkpoints(
-                    invoke,
-                    &loaded.slots,
-                    loaded.store_root.as_deref(),
-                ) {
-                    Ok(source_slots) => {
-                        for (param, ck) in source_slots {
-                            if slot_leaf_name(&param) != "magic_prompt_lora" {
-                                continue;
-                            }
-                            let Some(manifest) = invoke.sources.get(&param) else {
-                                continue;
-                            };
-                            let Some(comp) = ck
-                                .header()
-                                .component("model")
-                                .or_else(|| ck.header().components().first())
-                            else {
-                                continue;
-                            };
-                            let store = invoke
-                                .store
-                                .clone()
-                                .or_else(|| {
-                                    loaded
-                                        .slots
-                                        .values()
-                                        .find_map(|s| s.store_path.clone())
-                                })
-                                .or_else(|| loaded.store_root.clone());
-                            active_magic_prompt = Some(
-                                crate::ideogram_4_6_app::Ideogram46MagicPromptSlot::from_checkpoint(
-                                    PathBuf::from(manifest.trim()),
-                                    store,
-                                    comp.name.clone(),
-                                    &ck,
-                                ),
-                            );
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            "ideogram-4-6 on_demand magic_prompt_lora open failed ({err}); rendering prompt as written"
-                        );
-                    }
-                }
-            }
+            let active_magic_prompt =
+                resolve_ideogram46_magic_prompt(loaded, invoke, ideogram46_extras.magic_prompt);
             let (images, rewritten_prompt, cancelled, peak_vram_bytes) =
                 crate::ideogram_4_6_app::run_ideogram46_real_gpu_pipeline(
                     &invoke.request_id,
@@ -13067,8 +13084,16 @@ fn load_tokenizer_from_checkpoint(
 ) -> Option<Tokenizer> {
     // 1. Check embedded `tokenizer.json` asset in any component of the TensorFS checkpoint.
     for comp in checkpoint.components() {
-        for asset_name in comp.assets.keys() {
+        for (asset_name, obj_ref) in &comp.assets {
             if asset_name == "tokenizer.json" || asset_name.ends_with("/tokenizer.json") {
+                // Never fire a multi-GB `ModelNeed` download for an unfetched weight-bearing
+                // component (e.g. an on-demand `full`/`model` variant or cold `text_encoder`
+                // whose `tokenizer.json` lives inside `"model"`) during `on_load`; dedicated
+                // tensorless tokenizer components (`comp.tensors.is_empty()`) still heal via
+                // `ModelNeed`, and already-local assets still load without network I/O.
+                if !comp.tensors.is_empty() && !checkpoint.holds(obj_ref).unwrap_or(false) {
+                    continue;
+                }
                 match checkpoint.asset(&comp.name, asset_name) {
                     Ok(bytes) => {
                         if let Ok(tok) = Tokenizer::from_json_bytes(&bytes) {
@@ -13118,8 +13143,11 @@ fn load_second_tokenizer_from_checkpoint(
 ) -> Option<Tokenizer> {
     for comp_name in ["tokenizer_2", "t5_tokenizer"] {
         if let Some(comp) = checkpoint.header().component(comp_name) {
-            for asset_name in comp.assets.keys() {
+            for (asset_name, obj_ref) in &comp.assets {
                 if asset_name == "tokenizer.json" || asset_name.ends_with("/tokenizer.json") {
+                    if !comp.tensors.is_empty() && !checkpoint.holds(obj_ref).unwrap_or(false) {
+                        continue;
+                    }
                     match checkpoint.asset(&comp.name, asset_name) {
                         Ok(bytes) => {
                             if let Ok(tok) = Tokenizer::from_json_bytes(&bytes) {
@@ -21474,5 +21502,523 @@ mod tests {
         let doc: Value =
             serde_json::from_slice(&fs::read(spool.join(RESULT_DOCUMENT)).unwrap()).unwrap();
         assert_eq!(doc["prompt"], json!(expanded));
+    }
+
+    #[test]
+    fn e2e_on_load_skips_optional_companion_slot_tokenizers_and_absent_weight_bearing_components() {
+        use std::sync::atomic::AtomicUsize;
+
+        use executor_api::Request;
+        use tensorfs::format::{
+            Body, ClassRef, Component, Dtype, Header, Location, ObjectRef, Tensor,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let store_str = dir.path().to_string_lossy().into_owned();
+
+        let make_wordlevel_tok = |word: &str| -> Vec<u8> {
+            let mut vocab = serde_json::Map::new();
+            vocab.insert("<unk>".into(), json!(0));
+            vocab.insert(word.into(), json!(1));
+            serde_json::to_vec(&json!({
+                "version": "1.0",
+                "truncation": null,
+                "padding": null,
+                "added_tokens": [],
+                "normalizer": null,
+                "pre_tokenizer": { "type": "Whitespace" },
+                "post_processor": null,
+                "decoder": null,
+                "model": {
+                    "type": "WordLevel",
+                    "vocab": vocab,
+                    "unk_token": "<unk>"
+                }
+            }))
+            .unwrap()
+        };
+
+        // Helper: build an unfetched companion checkpoint whose `"model"` component holds weights
+        // AND an absent `tokenizer.json` asset (mirroring `minimax-h3-image-pe`, `fibo-edit-vlm`,
+        // `clip-vit-h-14-laion2b-s32b-b79k`, `qwen-image-2.1-pe-i2i-abliterated`, etc.).
+        let make_absent_weighted_header = |tag: u8, word: &str| -> ObjectRef {
+            let tok_bytes = make_wordlevel_tok(word);
+            let tok_ref = ObjectRef::of(&tok_bytes);
+            let weight_bytes = vec![tag; 256];
+            let weight_ref = ObjectRef::of(&weight_bytes);
+            let mut assets = BTreeMap::new();
+            assets.insert("tokenizer.json".into(), tok_ref);
+            let comp = Component {
+                name: "model".into(),
+                class: ClassRef::new("transformers", "5", "OptionalCompanion"),
+                tensors: vec![Tensor {
+                    key: "model.embed_tokens.weight".into(),
+                    dtype: Dtype::U8,
+                    shape: vec![256],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: 256,
+                    }),
+                }],
+                assets,
+                ..Default::default()
+            };
+            let hdr = Header::new(vec![weight_ref], None, vec![comp], BTreeMap::new()).unwrap();
+            store.put_bytes(&hdr.to_cbor().unwrap()).unwrap()
+        };
+
+        // Optional companion slots listed BEFORE the primary slot (matching alphabetical
+        // `Load.models` order), including one with a tensorless `tokenizer` component to verify
+        // `!is_optional_companion_slot(&slot_name)` skips optional companions unconditionally.
+        let edit_upsampler_hdr = make_absent_weighted_header(0x11, "opt_edit_upsampler");
+        let expander_hdr = make_absent_weighted_header(0x12, "opt_expander");
+        let expander_i2i_hdr = make_absent_weighted_header(0x13, "opt_expander_i2i");
+        let image_encoder_hdr = make_absent_weighted_header(0x14, "opt_image_encoder");
+        let magic_prompt_hdr = make_absent_weighted_header(0x15, "opt_magic_prompt");
+        let expander_t2i_tok_ref = ObjectRef::of(&make_wordlevel_tok("opt_expander_t2i"));
+        let mut expander_t2i_assets = BTreeMap::new();
+        expander_t2i_assets.insert("tokenizer.json".into(), expander_t2i_tok_ref);
+        let expander_t2i_hdr = store
+            .put_bytes(
+                &Header::new(
+                    vec![],
+                    None,
+                    vec![Component {
+                        name: "tokenizer".into(),
+                        class: ClassRef::new("transformers", "5", "PreTrainedTokenizerFast"),
+                        tensors: vec![],
+                        assets: expander_t2i_assets,
+                        ..Default::default()
+                    }],
+                    BTreeMap::new(),
+                )
+                .unwrap()
+                .to_cbor()
+                .unwrap(),
+            )
+            .unwrap();
+
+        // Required non-optional `text_encoder` whose `tokenizer.json` lives inside its absent
+        // weight-bearing `"model"` component: must NOT trigger a multi-GB `ModelNeed` during Load.
+        let cold_te_hdr = make_absent_weighted_header(0x16, "cold_text_encoder");
+
+        // Required primary SDXL checkpoint with a dedicated tensorless `"tokenizer"` component
+        // whose `tokenizer.json` is absent: MUST heal via exactly 1 `ModelNeed`.
+        let base_hdr = Header::from_cbor(&build_synthetic_sdxl_header_cbor()).unwrap();
+        let primary_tok_bytes = make_wordlevel_tok("primary_tok");
+        let primary_tok_ref = ObjectRef::of(&primary_tok_bytes);
+        let mut primary_tok_assets = BTreeMap::new();
+        primary_tok_assets.insert("tokenizer.json".into(), primary_tok_ref.clone());
+        let mut primary_comps = base_hdr.components().to_vec();
+        primary_comps.push(Component {
+            name: "tokenizer".into(),
+            class: ClassRef::new("transformers", "5", "CLIPTokenizer"),
+            tensors: vec![],
+            assets: primary_tok_assets,
+            ..Default::default()
+        });
+        let primary_hdr = store
+            .put_bytes(
+                &Header::new(
+                    base_hdr.chunks.clone(),
+                    base_hdr.pipeline().cloned(),
+                    primary_comps,
+                    BTreeMap::new(),
+                )
+                .unwrap()
+                .to_cbor()
+                .unwrap(),
+            )
+            .unwrap();
+
+        let (mut engine_stream, runtime_stream) = platform::ipc::pair().unwrap();
+        let runtime_reader = runtime_stream.try_clone().unwrap();
+        let primary_tok_loaded = Arc::new(AtomicBool::new(false));
+        let primary_tok_loaded_srv = Arc::clone(&primary_tok_loaded);
+
+        let worker = std::thread::spawn(move || {
+            let mut session = ExecutorSession::new(ServerConfig {
+                cpu_smoke_mode: true,
+                ..ServerConfig::default()
+            });
+            serve_stream_split_owned(runtime_reader, runtime_stream, &mut session).unwrap();
+            let loaded = session
+                .constructions
+                .get("c-opt-skip")
+                .expect("construction loaded");
+            let tok = loaded
+                .tokenizer
+                .as_ref()
+                .expect("required primary tokenizer must be loaded");
+            assert!(
+                tok.token_to_id("primary_tok").is_some(),
+                "loaded tokenizer must come from the required primary slot"
+            );
+            assert!(
+                tok.token_to_id("opt_expander").is_none(),
+                "optional companion tokenizer must not be selected"
+            );
+            primary_tok_loaded_srv.store(true, Ordering::SeqCst);
+        });
+
+        write_frame(&mut engine_stream, &Command::Hello).unwrap();
+        let _ = read_frame(&mut engine_stream).unwrap().unwrap();
+        write_frame(
+            &mut engine_stream,
+            &Command::Start(Start {
+                devices: String::new(),
+                application: "sdxl".into(),
+                package_interface: PathBuf::new(),
+                sequence_parallel_degree: 1,
+                import_only: false,
+                call_interfaces: vec![],
+                constructions: vec![],
+                memo: None,
+                gpu_memory_limit: None,
+                shared: false,
+                display_limit: vec![],
+                display_pace: None,
+                dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
+            }),
+        )
+        .unwrap();
+        let _ = read_frame(&mut engine_stream).unwrap().unwrap();
+
+        let make_binding = |path: &str, hdr: &ObjectRef| Binding {
+            store: store_str.clone(),
+            snapshot: hdr.id(),
+            model_binding_path: path.into(),
+            model_parameter_name: slot_leaf_name(path).into(),
+            model: slot_leaf_name(path).into(),
+            ..Binding::default()
+        };
+
+        write_frame(
+            &mut engine_stream,
+            &Command::Load(Box::new(Load {
+                tensorfs: None,
+                actor: String::new(),
+                construction: "c-opt-skip".into(),
+                devices: String::new(),
+                sequence_parallel_degree: 1,
+                models: vec![
+                    make_binding("generate.models.edit_upsampler", &edit_upsampler_hdr),
+                    make_binding("generate.models.expander", &expander_hdr),
+                    make_binding("generate.models.expander_i2i", &expander_i2i_hdr),
+                    make_binding("generate.models.expander_t2i", &expander_t2i_hdr),
+                    make_binding("generate.models.image_encoder", &image_encoder_hdr),
+                    make_binding("generate.models.magic_prompt_lora", &magic_prompt_hdr),
+                    make_binding("generate.models.text_encoder", &cold_te_hdr),
+                    make_binding("generate.models.model", &primary_hdr),
+                ],
+                attention_pin: String::new(),
+            })),
+        )
+        .unwrap();
+
+        let need_count = AtomicUsize::new(0);
+        let load_reply = loop {
+            let raw = read_frame(&mut engine_stream).unwrap().unwrap();
+            let val: Value = serde_json::from_slice(&raw).unwrap();
+            if val.get("event").and_then(Value::as_str) == Some("request") {
+                let seq = val["seq"].as_u64().unwrap();
+                let Request::ModelNeed(need) = Request::decode(val).unwrap() else {
+                    panic!("expected Request::ModelNeed during Load");
+                };
+                assert_eq!(
+                    need.manifest, primary_hdr.sha256,
+                    "on_load must NEVER emit ModelNeed for optional companion slots or absent weight-bearing components (got components={:?})",
+                    need.components
+                );
+                assert_eq!(need.components, vec!["tokenizer".to_owned()]);
+                assert_eq!(need.object, primary_tok_ref.sha256);
+                need_count.fetch_add(1, Ordering::SeqCst);
+                store.put_bytes(&primary_tok_bytes).unwrap();
+                write_frame(&mut engine_stream, &Answer::ok(seq)).unwrap();
+                continue;
+            }
+            break val;
+        };
+
+        assert_eq!(load_reply["reply"], "load");
+        assert_eq!(load_reply["ok"], true);
+        assert_eq!(
+            need_count.load(Ordering::SeqCst),
+            1,
+            "on_load must emit ModelNeed ONLY for the required tensorless tokenizer component"
+        );
+
+        drop(engine_stream);
+        worker.join().unwrap();
+        assert!(primary_tok_loaded.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn load_tokenizer_from_checkpoint_reads_local_weight_bearing_asset_and_skips_absent() {
+        use std::sync::atomic::AtomicUsize;
+
+        use tensorfs::format::{
+            Body, ClassRef, Component, Dtype, Header, Location, ObjectRef, Tensor,
+        };
+
+        struct CountingFetcher {
+            calls: AtomicUsize,
+        }
+
+        impl ObjectFetcher for CountingFetcher {
+            fn ensure_component(
+                &self,
+                _checkpoint_id: &str,
+                _component: Option<&str>,
+                _object: &str,
+            ) -> tensorfs::store::Result<()> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let tok_bytes = serde_json::to_vec(&json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": { "type": "Whitespace" },
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": { "<unk>": 0, "weight_local": 1 },
+                "unk_token": "<unk>"
+            }
+        }))
+        .unwrap();
+        let tok_ref = ObjectRef::of(&tok_bytes);
+        let weight_ref = ObjectRef::of(&[0x33u8; 128]);
+        let mut assets = BTreeMap::new();
+        assets.insert("tokenizer.json".into(), tok_ref);
+        let comp = Component {
+            name: "model".into(),
+            class: ClassRef::new("transformers", "5", "Qwen3VLModel"),
+            tensors: vec![Tensor {
+                key: "model.embed_tokens.weight".into(),
+                dtype: Dtype::U8,
+                shape: vec![128],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 0,
+                    length: 128,
+                }),
+            }],
+            assets,
+            ..Default::default()
+        };
+        let hdr = Header::new(vec![weight_ref], None, vec![comp], BTreeMap::new()).unwrap();
+        let hdr_ref = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+
+        let fetcher = Arc::new(CountingFetcher {
+            calls: AtomicUsize::new(0),
+        });
+        let ck = store
+            .checkpoint_by_digest(&hdr_ref.sha256)
+            .unwrap()
+            .with_fetcher(Arc::clone(&fetcher) as Arc<dyn ObjectFetcher>);
+
+        // 1. Absent in store: must skip without triggering `ObjectFetcher::ensure_component`.
+        assert!(load_tokenizer_from_checkpoint(&ck, &Binding::default()).is_none());
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 0);
+
+        // 2. Once locally present in store: must load cleanly with zero network fetches.
+        store.put_bytes(&tok_bytes).unwrap();
+        let tok = load_tokenizer_from_checkpoint(&ck, &Binding::default())
+            .expect("locally cached weight-bearing tokenizer.json must load");
+        assert!(tok.token_to_id("weight_local").is_some());
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn resolve_optional_prompt_slots_skip_checkpoint_assets_when_feature_disabled() {
+        use std::sync::atomic::AtomicUsize;
+
+        use minimax_h3::image_h3::{
+            H3_IMAGE_PE_EDIT_TASK_ASSET, H3_IMAGE_PE_T2I_SYSTEM_ASSET, H3_IMAGE_PE_T2I_TASK_ASSET,
+        };
+        use tensorfs::format::{
+            Body, ClassRef, Component, Dtype, Header, Location, ObjectRef, Tensor,
+        };
+
+        struct HealingCountingFetcher {
+            store_path: PathBuf,
+            blobs: BTreeMap<String, Vec<u8>>,
+            calls: AtomicUsize,
+        }
+
+        impl ObjectFetcher for HealingCountingFetcher {
+            fn ensure_component(
+                &self,
+                _checkpoint_id: &str,
+                _component: Option<&str>,
+                object: &str,
+            ) -> tensorfs::store::Result<()> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(bytes) = self.blobs.get(object) {
+                    let store = Store::open(self.store_path.as_path())?;
+                    let _ = store.put_bytes(bytes)?;
+                }
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        let spool = dir.path().join("spool");
+        fs::create_dir_all(&spool).unwrap();
+        let store = Store::open(store_dir.as_path()).unwrap();
+
+        let make_weighted_asset_ck = |assets_in: Vec<(&str, Vec<u8>)>| -> (
+            ObjectRef,
+            Arc<Checkpoint>,
+            Arc<HealingCountingFetcher>,
+        ) {
+            let mut assets = BTreeMap::new();
+            let mut blobs = BTreeMap::new();
+            for (name, bytes) in assets_in {
+                let obj = ObjectRef::of(&bytes);
+                blobs.insert(obj.sha256.clone(), bytes);
+                assets.insert(name.to_owned(), obj);
+            }
+            let weight_ref = ObjectRef::of(&[0x77u8; 64]);
+            let comp = Component {
+                name: "model".into(),
+                class: ClassRef::new("transformers", "5", "PromptExpander"),
+                tensors: vec![Tensor {
+                    key: "model.weight".into(),
+                    dtype: Dtype::U8,
+                    shape: vec![64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: 64,
+                    }),
+                }],
+                assets,
+                ..Default::default()
+            };
+            let hdr = Header::new(vec![weight_ref], None, vec![comp], BTreeMap::new()).unwrap();
+            let hdr_ref = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            let fetcher = Arc::new(HealingCountingFetcher {
+                store_path: store_dir.clone(),
+                blobs,
+                calls: AtomicUsize::new(0),
+            });
+            let ck = Arc::new(
+                store
+                    .checkpoint_by_digest(&hdr_ref.sha256)
+                    .unwrap()
+                    .with_fetcher(Arc::clone(&fetcher) as Arc<dyn ObjectFetcher>),
+            );
+            (hdr_ref, ck, fetcher)
+        };
+
+        let (expander_ref, expander_ck, expander_fetcher) = make_weighted_asset_ck(vec![
+            (
+                H3_IMAGE_PE_T2I_SYSTEM_ASSET,
+                b"You are a helpful prompt expander.".to_vec(),
+            ),
+            (H3_IMAGE_PE_T2I_TASK_ASSET, b"Expand: {}".to_vec()),
+            (H3_IMAGE_PE_EDIT_TASK_ASSET, b"Edit: {}".to_vec()),
+        ]);
+
+        let sys_prompts_json = serde_json::to_vec(&json!({
+            "text_to_image_brief": { "text": "custom brief" },
+            "text_to_image_caption": { "text": "custom caption" },
+            "image_to_image": { "text": "custom i2i" },
+        }))
+        .unwrap();
+        let (magic_ref, magic_ck, magic_fetcher) =
+            make_weighted_asset_ck(vec![("system_prompts.json", sys_prompts_json)]);
+
+        let flux2_rf = store
+            .put_bytes(&build_synthetic_flux2_header_cbor())
+            .unwrap();
+        let flux2_ck = Arc::new(store.checkpoint_by_digest(&flux2_rf.sha256).unwrap());
+        let model = resolve_model(flux2_ck.header()).unwrap();
+
+        let loaded = LoadedConstruction {
+            application: "minimax_h3_image:app".into(),
+            package_interface: None,
+            model,
+            dit_plan: None,
+            primary_checkpoint: flux2_ck,
+            vae_checkpoint: None,
+            vae_explicit: false,
+            audio_vae_checkpoint: None,
+            pdd8_checkpoint: None,
+            regenerate_lora_checkpoint: None,
+            connectors_checkpoint: None,
+            text_connector_checkpoint: None,
+            flash_vsr_checkpoint: None,
+            latent_upsampler_checkpoint: None,
+            vocoder_checkpoint: None,
+            text_encoder_binding: None,
+            text_encoder_weights_fingerprint: None,
+            upsampler_binding: None,
+            edit_upsampler_binding: None,
+            expander_binding: Some((
+                PathBuf::from(expander_ref.id()),
+                Some(store_dir.clone()),
+                "model".into(),
+                expander_ck,
+            )),
+            magic_prompt_lora_binding: Some((
+                PathBuf::from(magic_ref.id()),
+                Some(store_dir.clone()),
+                "model".into(),
+                magic_ck,
+            )),
+            tokenizer: None,
+            tokenizer_2: None,
+            slots: BTreeMap::new(),
+            store_root: Some(store_dir),
+            warm_level: None,
+            warm_runner: Arc::new(ConstructionWarmCache::new()),
+            face_identity_bindings: Default::default(),
+        };
+
+        let invoke = match sample_invoke_command("req-opt-slots", &spool) {
+            Command::Invoke(inv) => *inv,
+            _ => unreachable!(),
+        };
+
+        // Disabled feature flags MUST return None with ZERO checkpoint asset fetches.
+        assert!(resolve_minimax_h3_image_expander(&loaded, &invoke, false).is_none());
+        assert_eq!(
+            expander_fetcher.calls.load(Ordering::SeqCst),
+            0,
+            "prompt_upsampling=false must never fetch expander checkpoint assets"
+        );
+        assert!(resolve_ideogram46_magic_prompt(&loaded, &invoke, false).is_none());
+        assert_eq!(
+            magic_fetcher.calls.load(Ordering::SeqCst),
+            0,
+            "magic_prompt=false must never fetch magic_prompt_lora checkpoint assets"
+        );
+
+        // Enabled feature flags MUST lazily load the assets via read-through fetch.
+        let exp = resolve_minimax_h3_image_expander(&loaded, &invoke, true)
+            .expect("prompt_upsampling=true must load expander slot");
+        assert_eq!(exp.t2i_system, "You are a helpful prompt expander.");
+        assert!(expander_fetcher.calls.load(Ordering::SeqCst) > 0);
+
+        let mp = resolve_ideogram46_magic_prompt(&loaded, &invoke, true)
+            .expect("magic_prompt=true must load magic_prompt_lora slot");
+        assert_eq!(mp.systems.t2i_brief, "custom brief");
+        assert!(magic_fetcher.calls.load(Ordering::SeqCst) > 0);
     }
 }
