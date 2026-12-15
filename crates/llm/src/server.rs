@@ -971,6 +971,11 @@ impl PinnedGgufHostCache {
         if !self.make_room_for_entry(needed_bytes) {
             return None;
         }
+        #[cfg(test)]
+        if let Some(ov) = self.admission_override {
+            let _ = device;
+            return PinnedHostBuf::try_alloc_for_test(needed_bytes, ov);
+        }
         PinnedHostBuf::try_alloc_for_device(needed_bytes, device)
     }
 

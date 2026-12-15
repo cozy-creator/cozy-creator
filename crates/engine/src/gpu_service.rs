@@ -2044,7 +2044,7 @@ impl Pool {
         let inv = memory::row(&device.entry, &self.config.inventory)
             .map(|row| row.memory_bytes)
             .filter(|&bytes| bytes > 0);
-        let limit = (self.config.gpu_memory_limit > 0).then_some(self.config.gpu_memory_limit);
+        let limit = self.config.gpu_memory_limit.filter(|&bytes| bytes > 0);
         match (inv, limit) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
@@ -2063,6 +2063,19 @@ impl Pool {
         levels
             .values()
             .any(|entry| entry.owner == session.executor.birth && entry.level == Level::Gpu)
+    }
+
+    /// Returns `true` when `session` currently retains any Host-RAM cached construction (either in
+    /// `session.loaded` or in `self.levels`, e.g. `cozy-llama`'s `PinnedGgufHostCache` entries
+    /// reported with `needs_load: true`).
+    fn session_holds_host_cache(&self, session: &Session) -> bool {
+        if session.loaded.values().any(|&level| level == Level::Host) {
+            return true;
+        }
+        let levels = self.levels.lock().unwrap();
+        levels
+            .values()
+            .any(|entry| entry.owner == session.executor.birth && entry.level == Level::Host)
     }
 
     /// Retire every idle GPU executor in [`Self::sessions`] overlapping `incoming.lane()` that
@@ -2146,7 +2159,9 @@ impl Pool {
                 if should_keep_demoted_cozy_llama(gpu_total, incoming_gpu_bytes, host_avail) {
                     let holds_gpu = self.session_holds_gpu_vram(&previous);
                     let keep_alive = if !holds_gpu {
-                        !self.stopped.load(Ordering::Acquire) && previous.executor.idle()
+                        self.session_holds_host_cache(&previous)
+                            && !self.stopped.load(Ordering::Acquire)
+                            && previous.executor.idle()
                     } else {
                         if !id.is_empty() {
                             say(engine, id, stage_message);

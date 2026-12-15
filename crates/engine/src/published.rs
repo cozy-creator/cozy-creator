@@ -1675,13 +1675,13 @@ impl Publisher {
         let degree = gpu.degree_capped(&entry, request.gpus, multi_gpu_group);
         let hardware = gpu.hardware(degree);
         let main = main_model(&slots);
-        // One slot's grant, its Hub checkpoint and its warnings.
-        let pick = |slot: &Value| -> Result<(ModelGrant, Option<Named>, Vec<String>), Failure> {
+        // One slot's grant, its Hub checkpoint, its warnings, and optional free VRAM ceiling.
+        let pick = |slot: &Value| -> Result<(ModelGrant, Option<Named>, Vec<String>, Option<u64>), Failure> {
             let path = slot.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
             job.stage(format!("choosing the model for {path}"));
             let choice = &slot_choice(slot, &request.choices).ok_or_else(|| choice_absent(&path, &installation.package))?;
             if !choice.source.is_empty() {
-                return Ok((self.source_grant(installation, &path, choice, &request.providers, job)?, None, vec![]));
+                return Ok((self.source_grant(installation, &path, choice, &request.providers, job)?, None, vec![], None));
             }
             if let (Some(reference), true) = (
                 choice.manifest.as_ref().filter(|m| m.digest.len() == 32),
@@ -1691,7 +1691,7 @@ impl Publisher {
                 let grant = self.held_grant(installation, &path, reference)?;
                 let header = storage::held(&self.store, &sha256::hex(&reference.digest)).map_err(io_failure)?;
                 self.held_for(service, request.source.as_ref(), &header, job.order)?;
-                return Ok((grant, None, vec![]));
+                return Ok((grant, None, vec![], None));
             }
             if choice.model.starts_with("local/") && choice.manifest.is_none() {
                 let local = held_local(&self.store, &choice.model)?;
@@ -1700,7 +1700,7 @@ impl Publisher {
                     package: installation.package.clone(), slot: path, model: choice.model.clone(),
                     release: String::new(), lane: local.lane,
                     components: self.components(&header)?, manifest: header, adapted: None,
-                }, None, vec![]));
+                }, None, vec![], None));
             }
             let mut named = choose(choice, &path)?;
             // The run's lane is its main model's; another slot's is its choice's or its own.
