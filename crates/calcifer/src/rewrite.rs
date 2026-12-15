@@ -44,7 +44,7 @@ pub(crate) struct RewriteRequest {
     /// Tool target (e.g. `"minimax-h3/generate"`, `"qwen-image-2/image"`, `"sdxl/image"`).
     pub(crate) tool: String,
     /// Optional checkpoint or model name (e.g. `"pony-diffusion-v6-xl"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "checkpoint", skip_serializing_if = "Option::is_none")]
     pub(crate) model: Option<String>,
     /// Optional model / checkpoint discovery tags (e.g. `["dialect-pony"]`).
     #[serde(default)]
@@ -80,6 +80,8 @@ pub(crate) struct PromptProfile {
     pub(crate) label: &'static str,
     /// Whether this profile is tailored for in-place editing (`<edit:name>`).
     pub(crate) edit_mode: bool,
+    /// Whether this profile emits structured JSON directly (`ideogram-4-6`, `fibo-2` T2I).
+    pub(crate) json_output: bool,
     /// Expert system-prompt rules distilled from each model's official prompting guide.
     pub(crate) rules: &'static str,
     /// Recommended sampling temperature for this profile.
@@ -92,6 +94,7 @@ const PROFILE_MINIMAX_H3: PromptProfile = PromptProfile {
     id: "minimax-h3",
     label: "MiniMax-H3 Video",
     edit_mode: false,
+    json_output: false,
     rules: "\
 You are an expert video prompt writer for MiniMax-H3 following the official VIDEO_PROMPT_WRITING_GUIDE.
 Write vivid, physically grounded cinema prose describing concrete subject actions, expressions, lighting, materials, environment, camera framing, camera movement (motion type + amplitude + speed, e.g. 'slow medium dolly in', 'gentle pan right'), pacing, and synchronized audio/soundscape cues.
@@ -104,6 +107,7 @@ const PROFILE_MINIMAX_H3_EDIT: PromptProfile = PromptProfile {
     id: "minimax-h3-edit",
     label: "MiniMax-H3 Video Edit",
     edit_mode: true,
+    json_output: false,
     rules: "\
 You are an expert video editing prompt writer for MiniMax-H3 following the official VIDEO_PROMPT_WRITING_GUIDE_ref_en.md.
 Clearly specify what changes on the edited subject/plate and what remains preserved (camera framing, timing, untouched subjects, background continuity). Use explicit timestamped continuity cues (`At MM:SS.mmm, ...`) when describing sequential edits over a clip, with concrete camera motion type + amplitude + speed, lighting integration, and synchronized audio/soundscape cues.
@@ -116,6 +120,7 @@ const PROFILE_MINIMAX_H3_IMAGE: PromptProfile = PromptProfile {
     id: "minimax-h3-image",
     label: "MiniMax-H3 Image",
     edit_mode: false,
+    json_output: false,
     rules: "\
 You are an expert image prompt writer for MiniMax-H3-Image following the official t2i-en guide.
 Expand the draft into rich, concrete photographic or artistic prose specifying subject appearance, pose, expression, wardrobe, lighting direction and color temperature, materials, texture, lens/depth of field, and mood.
@@ -130,6 +135,7 @@ const PROFILE_MINIMAX_H3_IMAGE_EDIT: PromptProfile = PromptProfile {
     id: "minimax-h3-image-edit",
     label: "MiniMax-H3 Image Edit",
     edit_mode: true,
+    json_output: false,
     rules: "\
 You are an expert image editing prompt writer for MiniMax-H3-Image following the official edit-en guide.
 Explicitly state the exact changes to make on the `<edit:...>` target image AND explicitly state what must remain fully preserved (untouched subjects, pose, framing, camera angle, background elements, lighting consistency unless changed). Describe materials, lighting integration, and shadows naturally so the edit blends seamlessly.
@@ -142,11 +148,12 @@ const PROFILE_DIALECT_PONY: PromptProfile = PromptProfile {
     id: "dialect-pony",
     label: "SDXL (Pony v6)",
     edit_mode: false,
+    json_output: false,
     rules: "\
 You are an expert prompt writer for Pony Diffusion V6 XL checkpoints.
-Format the prompt strictly in Pony v6 Booru tag syntax:
-1. Always begin with the canonical quality tag prefix: `score_9, score_8_up, score_7_up, score_6_up, score_5_up, score_4_up` followed by an appropriate source tag (`source_anime`, `source_cartoon`, `source_furry`, or photographic style tags matching the draft's intent).
-2. Follow with clean, concise, comma-separated Danbooru-style visual tags ordered by: subject count/identity, appearance & clothing, pose/action/expression, setting/background, lighting/atmosphere, framing/camera angle.
+Format the prompt strictly in Pony V6 Booru tag syntax within ~55-65 CLIP tokens (comfortably inside CLIP's 77-token window):
+1. Always begin with the canonical quality tag prefix: `score_9, score_8_up, score_7_up` (never put `score_6_up`, `score_5_up`, or `score_4_up` in the positive prompt). For stylized/anime Pony checkpoints, add an appropriate source tag (`source_anime`, `source_cartoon`, or `source_pony`) when stylized; for photorealistic Pony checkpoints, omit `source_anime`/`source_cartoon`/`source_pony`.
+2. Follow with clean, concise, comma-separated booru/visual tags ordered by: subject count/identity (`1girl`/`1boy`), appearance & clothing, pose/action/expression, setting/background, lighting/atmosphere, framing/camera angle.
 3. Keep all `<name>` and `<edit:name>` mention tokens verbatim inside the tag list. Do NOT write prose paragraphs or markdown.",
     temperature: 0.35,
     max_tokens: 512,
@@ -156,11 +163,12 @@ const PROFILE_DIALECT_ILLUSTRIOUS: PromptProfile = PromptProfile {
     id: "dialect-illustrious",
     label: "SDXL (Illustrious)",
     edit_mode: false,
+    json_output: false,
     rules: "\
 You are an expert prompt writer for Illustrious-XL checkpoints.
-Format the prompt strictly in Illustrious Danbooru tag dialect:
-1. Begin with clean quality tags: `masterpiece, best quality, newest, absurdres, highres`.
-2. Follow with concise, comma-separated Danbooru tags ordered by: subject count & character traits, hair/eyes/outfit, pose/action/expression, environment/background, lighting/color palette, camera angle/composition.
+Format the prompt strictly in Illustrious Danbooru tag dialect within ~55-65 CLIP tokens (comfortably inside CLIP's 77-token window):
+1. Lead with `masterpiece, best quality, newest` (plus `very aesthetic` for anime/illustration). Explicitly AVOID Pony `score_9` / `score_8_up` prefixes.
+2. Follow with concise, structured comma-separated Danbooru tags ordered by: subject count (`1girl`/`1boy`) & character traits, hair/eyes, outfit, pose, expression, lighting/color palette, setting/background, and camera angle/composition.
 3. Keep all `<name>` and `<edit:name>` mention tokens verbatim inside the tag list. Avoid verbose prose sentences or markdown.",
     temperature: 0.35,
     max_tokens: 512,
@@ -170,11 +178,12 @@ const PROFILE_DIALECT_NOOBAI: PromptProfile = PromptProfile {
     id: "dialect-noobai",
     label: "SDXL (NoobAI)",
     edit_mode: false,
+    json_output: false,
     rules: "\
 You are an expert prompt writer for NoobAI-XL (v-pred / eps) checkpoints.
-Format the prompt strictly in NoobAI Danbooru tag dialect:
-1. Begin with clean quality & era tags: `masterpiece, best quality, newest, absurdres, highres`.
-2. Follow with structured, comma-separated Danbooru tags ordered by: subject count & identity, distinctive physical features & outfit, pose/expression/action, setting/background details, lighting/shading/atmosphere, framing/perspective.
+Format the prompt strictly in NoobAI Danbooru tag dialect within ~55-65 CLIP tokens (comfortably inside CLIP's 77-token window):
+1. Lead with `masterpiece, best quality, newest` (plus `very aesthetic` for anime/illustration). Explicitly AVOID Pony `score_9` / `score_8_up` prefixes.
+2. Follow with concise, structured comma-separated Danbooru tags ordered by: subject count (`1girl`/`1boy`) & identity, hair/eyes, outfit, pose, expression, lighting/shading/atmosphere, setting/background, and framing/perspective.
 3. Keep all `<name>` and `<edit:name>` mention tokens verbatim inside the tag list. Avoid verbose prose paragraphs or markdown.",
     temperature: 0.35,
     max_tokens: 512,
@@ -184,11 +193,12 @@ const PROFILE_SDXL: PromptProfile = PromptProfile {
     id: "sdxl",
     label: "SDXL",
     edit_mode: false,
+    json_output: false,
     rules: "\
-You are an expert prompt writer for photorealistic and artistic SDXL checkpoints.
-Write a crisp, high-signal natural photography or fine-art prompt of strictly 40-55 words so it fits comfortably inside CLIP's 77-token window: front-load the primary subject, concrete physical traits and action, lighting direction and mood, camera lens/aperture, and clean framing.
-Do NOT invent unsolicited signage, menus, slogans, or random lettering; never describe readable signs or menus, keep incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and NEVER invent extra taglines beyond the user's exact quoted strings.
-Avoid empty keyword spam ('8k', 'masterpiece', 'ultra detailed'). Output only the prompt text.",
+You are an expert prompt writer for photorealistic and fine-art SDXL checkpoints (e.g. CyberRealistic XL, epiCRealism XL, Juggernaut XL, RealVisXL).
+Write a crisp, front-loaded natural photography or fine-art prompt of strictly 40-55 words so it fits comfortably inside CLIP's 75-77-token window: front-load the primary subject, concrete physical traits and action, natural skin/material texture, lighting direction and mood, camera lens/aperture, and clean framing.
+Use zero booru/Danbooru or Pony `score_9` tags, and avoid empty keyword spam ('8k', 'masterpiece', 'ultra detailed').
+Do NOT invent unsolicited signage, menus, slogans, or random lettering; never describe readable signs or menus, keep incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and NEVER invent extra taglines beyond the user's exact quoted strings. Output only the prompt text.",
     temperature: 0.4,
     max_tokens: 120,
 };
@@ -197,6 +207,7 @@ const PROFILE_QWEN_IMAGE_2: PromptProfile = PromptProfile {
     id: "qwen-image-2",
     label: "Qwen-Image 2.1 (Reference)",
     edit_mode: false,
+    json_output: false,
     rules: "\
 You are an expert prompt writer for Qwen-Image 2.1 in Text-to-Image / Subject-Reference generation mode.
 When `<name>` subject references are present, explicitly design a brand-new scene, pose, expression, camera angle, lighting setup, and full environment using `<name>` strictly as subject identity reference (never copying any white/gray studio cutout, pose, or backdrop from the reference image).
@@ -210,6 +221,7 @@ const PROFILE_QWEN_IMAGE_2_EDIT: PromptProfile = PromptProfile {
     id: "qwen-image-2-edit",
     label: "Qwen-Image 2.1 (Edit)",
     edit_mode: true,
+    json_output: false,
     rules: "\
 You are an expert image-editing prompt writer for Qwen-Image 2.1 in Edit mode.
 Name the exact, targeted modifications to apply to `<edit:...>` (what is changed, added, removed, or relit) and explicitly instruct preserving all untouched regions, subject identity, framing, pose, and background details of `<edit:...>`.
@@ -222,12 +234,32 @@ const PROFILE_IDEOGRAM_4_6: PromptProfile = PromptProfile {
     id: "ideogram-4-6",
     label: "Ideogram 4.6",
     edit_mode: false,
+    json_output: true,
     rules: "\
-You are an expert prompt writer for Ideogram 4.6, specializing in graphic design, typography, posters, illustrations, and photography.
-Describe layout hierarchy, typography style (weight, serif/sans/script, material, color, exact placement), visual elements, color palette, lighting, and texture with precision.
-Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, integrate iconic background scenery into a full-bleed rich color ground instead of leaving plain blank margins.
-CRITICAL: Keep EVERY exact quoted text literal (\"...\") verbatim without altering spelling, capitalization, or punctuation. Do NOT invent unsolicited signage, menus, slogans, or random lettering; keep any incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings. Output only the prompt text.",
-    temperature: 0.4,
+You are an expert prompt composer for Ideogram 4.6 (Text-to-Image), emitting Ideogram 4.6's exact native structured JSON schema directly.
+Output ONLY a single valid compact JSON object with these exact top-level keys in order (no `aspect_ratio`, no `bbox`, no extra keys, no markdown code fences, no commentary):
+{\"high_level_description\":\"...\",\"compositional_deconstruction\":{\"background\":\"...\",\"elements\":[{\"type\":\"obj\",\"desc\":\"...\"},{\"type\":\"text\",\"text\":\"...\",\"desc\":\"...\"}]}}
+Schema rules:
+1. `high_level_description`: concise vivid overview of the complete scene, subject, style medium, color palette, lighting, and mood.
+2. `compositional_deconstruction.background`: full-bleed scene shell, ground surface, lighting direction/color temperature, and atmospheric context. Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, integrate iconic background scenery into a full-bleed rich color ground instead of leaving plain blank margins.
+3. `compositional_deconstruction.elements`: distinct subjects, props, figures, and products as `{\"type\":\"obj\",\"desc\":\"...\"}` entries describing concrete materials, pose, framing, and placement in words (never coordinates or bounding boxes).
+4. Typography (`{\"type\":\"text\",\"text\":\"...\",\"desc\":\"...\"}`): include `\"type\":\"text\"` entries ONLY for exact text requested or quoted by the user. Keep EVERY exact user-quoted text literal verbatim inside `\"text\"` without altering spelling, capitalization, or punctuation, and describe font style, weight, material, color, and exact placement in `\"desc\"`.
+CRITICAL: ZERO hallucinated extra slogans, dates, labels, menus, or unsolicited signage — omit `\"type\":\"text\"` elements entirely if the user requested no text, keep any incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings.
+Strictly preserve the user's explicit time-of-day, weather, and core lighting mood, and keep any `<name>` mention tokens verbatim inside descriptions.",
+    temperature: 0.35,
+    max_tokens: 1024,
+};
+
+const PROFILE_IDEOGRAM_4_6_EDIT: PromptProfile = PromptProfile {
+    id: "ideogram-4-6-edit",
+    label: "Ideogram 4.6 (Edit)",
+    edit_mode: true,
+    json_output: false,
+    rules: "\
+You are an expert image-editing prompt writer for Ideogram 4.6.
+Write concise, direct plain-text edit instructions (NOT JSON) specifying the exact targeted changes to apply to `<edit:...>` (what is modified, added, removed, replaced, or relit) and explicitly stating what must remain preserved (untouched subjects, identity, pose, framing, existing typography, background, and lighting continuity unless changed).
+Keep EVERY exact user-quoted text literal verbatim without altering spelling, capitalization, or punctuation, and NEVER invent unsolicited signage or extra taglines. Output only the plain edit prompt text.",
+    temperature: 0.35,
     max_tokens: 768,
 };
 
@@ -235,10 +267,11 @@ const PROFILE_MOSS_IMAGE: PromptProfile = PromptProfile {
     id: "moss-image",
     label: "MOSS-Image",
     edit_mode: false,
+    json_output: false,
     rules: "\
 You are an expert prompt writer for MOSS-Image.
 Write detailed, concrete descriptive prose that explicitly names every subject and object (never use vague subjectless verbs like 'make it red' or 'change the outfit' — always name the concrete subject/element).
-When text or signage is requested, specify exact quoted text along with clean placement, font style, and surface material cues. Output only the prompt text.",
+When text or signage is requested, specify exact quoted text along with clean placement, font style, and surface material cues; do NOT invent unsolicited signage, menus, slogans, or extra taglines beyond the user's exact quoted strings. Output only the prompt text.",
     temperature: 0.4,
     max_tokens: 768,
 };
@@ -247,20 +280,56 @@ const PROFILE_FIBO_2: PromptProfile = PromptProfile {
     id: "fibo-2",
     label: "Fibo-2",
     edit_mode: false,
+    json_output: true,
     rules: "\
-You are an expert prompt writer for Fibo-2.
-Produce a structured, concrete visual specification covering: primary subject and action, clothing/materials, spatial composition and framing, lighting direction/quality/color temperature, camera lens and perspective, color palette, and style medium.
-Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, integrate iconic background scenery into a full-bleed rich color ground instead of leaving plain blank margins.
-Do NOT invent unsolicited signage, menus, slogans, or random lettering; keep any incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings.
-Keep prose direct, concrete, and free of filler buzzwords. Output only the prompt text.",
+You are an expert prompt composer for Bria Fibo 2.0 (Text-to-Image), emitting Fibo 2.0's exact native structured JSON schema directly.
+Output ONLY a single valid compact JSON object with these exact top-level keys in canonical order (no markdown code fences, no commentary, no extra top-level keys):
+{\"short_description\":\"...\",\"objects\":[{\"description\":\"...\",\"location\":\"...\",\"relationship\":\"...\",\"relative_size\":\"...\",\"shape_and_color\":\"...\",\"texture\":\"...\",\"appearance_details\":\"...\"}],\"background_setting\":\"...\",\"lighting\":{\"conditions\":\"...\",\"direction\":\"...\",\"shadows\":\"...\"},\"aesthetics\":{\"composition\":\"...\",\"color_scheme\":\"...\",\"mood_atmosphere\":\"...\"},\"photographic_characteristics\":{\"depth_of_field\":\"...\",\"focus\":\"...\",\"camera_angle\":\"...\",\"lens_focal_length\":\"...\"},\"style_medium\":\"...\",\"text_render\":[],\"context\":\"...\",\"artistic_style\":\"...\"}
+Schema rules:
+1. `short_description`: concise full-scene summary faithful to the user's subject, time-of-day, weather, and core lighting mood.
+2. `objects`: concrete visual entries for each primary subject and element (appearance, pose, expression, clothing, material texture, spatial location, and relationships).
+3. `background_setting`: rich full-bleed setting and atmospheric depth. Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, preserve full-bleed poster/scene framing by integrating iconic background scenery into a rich edge-to-edge color ground instead of collapsing posters into isolated stickers or leaving plain blank margins.
+4. `lighting`, `aesthetics`, `photographic_characteristics`: concrete lighting conditions/direction/shadows (preserving user weather and time-of-day faithfully), composition, color scheme, mood, camera angle, lens focal length, depth of field, and focus.
+5. `style_medium`, `context`, `artistic_style`: exact visual medium (photograph, vintage screenprint poster, oil painting, digital illustration), genre context, and artistic treatment.
+6. `text_render`: array of `{\"text\":\"EXACT USER TEXT\",\"location\":\"...\",\"size\":\"...\",\"color\":\"...\",\"font\":\"...\",\"appearance_details\":\"...\"}` objects ONLY for exact text requested or quoted by the user — emit an empty array `[]` when the user quoted NO text.
+CRITICAL: Keep EVERY exact user-quoted text literal verbatim inside `text_render[i].text`. Do NOT invent unsolicited signage, menus, slogans, dates, or random lettering; keep incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings.",
+    temperature: 0.35,
+    max_tokens: 1024,
+};
+
+const PROFILE_FIBO_2_EDIT: PromptProfile = PromptProfile {
+    id: "fibo-2-edit",
+    label: "Fibo-2 (Edit)",
+    edit_mode: true,
+    json_output: false,
+    rules: "\
+You are an expert image-editing prompt writer for Bria Fibo 2.0.
+Write concise, direct plain-text edit instructions (NOT JSON) specifying the exact targeted changes to apply to `<edit:...>` or referenced images (what is changed, added, removed, or relit) and explicitly stating what must remain preserved (subject identity, pose, framing, untouched regions, background, and lighting continuity unless changed).
+Keep EVERY exact user-quoted text literal verbatim and NEVER invent unsolicited signage or extra taglines. Output only the plain edit prompt text.",
     temperature: 0.35,
     max_tokens: 768,
+};
+
+const PROFILE_ANIMA: PromptProfile = PromptProfile {
+    id: "anima",
+    label: "Anima",
+    edit_mode: false,
+    json_output: false,
+    rules: "\
+You are an expert prompt writer for Anima (Danbooru-tag anime and illustration model).
+Format the prompt strictly in Anima's Danbooru tag dialect:
+1. Lead with `masterpiece, best quality, newest` (explicitly avoid Pony `score_9` / `score_8_up` prefixes).
+2. Follow with crisp, structured comma-separated Danbooru visual tags ordered by: subject count (`1girl`/`1boy`) & character traits, hair/eyes, outfit, pose, expression, lighting/color palette, environment/background, and camera framing.
+3. Keep all `<name>` and `<edit:name>` mention tokens verbatim inside the tag list. Avoid bloated prose paragraphs, unsolicited signage, or markdown.",
+    temperature: 0.35,
+    max_tokens: 512,
 };
 
 const PROFILE_HY_NOMAS: PromptProfile = PromptProfile {
     id: "hy-nomas",
     label: "Cinematic Video",
     edit_mode: false,
+    json_output: false,
     rules: "\
 You are an expert cinematic video prompt writer (Hy-Nomas / LTX-2.5 / Kandinsky-6).
 Write concrete temporal motion prose detailing subject movement and choreography, camera trajectory (dolly, tracking, crane, handheld, pan, speed, framing), lighting evolution, material/atmospheric motion (wind, rain, reflections, particles), and synchronized ambient soundscape / audio cues.
@@ -273,8 +342,9 @@ const PROFILE_FLUX_2: PromptProfile = PromptProfile {
     id: "flux-2",
     label: "Natural Visual",
     edit_mode: false,
+    json_output: false,
     rules: "\
-You are an expert visual prompt writer for modern diffusion and flow-matching image models (FLUX.2, FLUX.3-Klein, Krea-2, HiDream, HunyuanImage, Anima).
+You are an expert visual prompt writer for modern diffusion and flow-matching image models (FLUX.2, FLUX.3-Klein, Krea-2, HiDream-O1, HunyuanImage).
 Write crisp, vivid, natural-language visual prose covering subject identity, pose and expression, clothing and surface textures, setting and spatial composition, lighting direction and atmosphere, and photographic or artistic style.
 Never add empty buzzword filler ('8k', 'masterpiece', 'trending on artstation'). Output only the prompt text.",
     temperature: 0.45,
@@ -337,34 +407,38 @@ fn model_ref_of(entry: &serde_json::Value) -> Option<String> {
 /// ignoring auxiliary slots (`vae`, `lora`, `controlnet`, `text_encoder`, `clip`, `mmproj`, etc.).
 pub(crate) fn primary_model_ref(models_field: Option<&serde_json::Value>) -> Option<String> {
     let models = models_field?;
-    match models {
-        serde_json::Value::String(_) => model_ref_of(models),
-        serde_json::Value::Object(map) => {
-            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
-            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-            for preferred in PRIMARY_MODEL_SLOTS {
-                if let Some(found) = entries
-                    .iter()
-                    .find(|(slot, _)| {
-                        let leaf = slot.rsplit_once(".models.").map_or(slot.as_str(), |(_, p)| p);
-                        leaf.eq_ignore_ascii_case(preferred)
-                    })
-                    .and_then(|(_, entry)| model_ref_of(entry))
-                {
-                    return Some(found);
-                }
-            }
-            entries
-                .into_iter()
-                .filter(|(slot, _)| {
-                    let leaf = slot.rsplit_once(".models.").map_or(slot.as_str(), |(_, p)| p);
-                    let lower = leaf.to_ascii_lowercase().replace('-', "_");
-                    !AUXILIARY_MODEL_SLOTS.iter().any(|aux| lower.contains(aux))
-                })
-                .find_map(|(_, entry)| model_ref_of(entry))
-        }
-        _ => None,
+    if let Some(direct) = model_ref_of(models) {
+        return Some(direct);
     }
+    let serde_json::Value::Object(map) = models else {
+        return None;
+    };
+    let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    for preferred in PRIMARY_MODEL_SLOTS {
+        if let Some(found) = entries
+            .iter()
+            .find(|(slot, _)| {
+                let leaf = slot
+                    .rsplit_once(".models.")
+                    .map_or(slot.as_str(), |(_, p)| p);
+                leaf.eq_ignore_ascii_case(preferred)
+            })
+            .and_then(|(_, entry)| model_ref_of(entry))
+        {
+            return Some(found);
+        }
+    }
+    entries
+        .into_iter()
+        .filter(|(slot, _)| {
+            let leaf = slot
+                .rsplit_once(".models.")
+                .map_or(slot.as_str(), |(_, p)| p);
+            let lower = leaf.to_ascii_lowercase().replace('-', "_");
+            !AUXILIARY_MODEL_SLOTS.iter().any(|aux| lower.contains(aux))
+        })
+        .find_map(|(_, entry)| model_ref_of(entry))
 }
 
 /// Strips `@release` and leading `_/` or `local/` from a Cozy tool target string.
@@ -511,11 +585,57 @@ fn slug_dialect_profile(model: &str) -> Option<&'static PromptProfile> {
         Some(&PROFILE_DIALECT_PONY)
     } else if lower.contains("noobai") || lower.contains("noob-ai") {
         Some(&PROFILE_DIALECT_NOOBAI)
-    } else if lower.contains("illustrious") || lower.contains("nova-anime-xl") {
+    } else if lower.contains("illustrious")
+        || lower.contains("hassaku")
+        || lower.contains("nova-anime")
+    {
         Some(&PROFILE_DIALECT_ILLUSTRIOUS)
     } else {
         None
     }
+}
+
+/// Detects photorealistic fine-tunes within Pony / Illustrious / SDXL checkpoint lineages
+/// (e.g. `cyberdelia/cyberrealistic-pony`, `stable-yogi/realism-illustrious`, `cyberrealistic-xl`).
+fn is_photoreal_checkpoint(
+    model: Option<&str>,
+    model_tags: &[String],
+    expert: Option<&::api::hub::ModelExpert>,
+) -> bool {
+    if let Some(m) = model {
+        let trimmed = m.trim();
+        let without_pin = trimmed.split('@').next().unwrap_or(trimmed);
+        let (base, _) = ::api::model_ref::components(without_pin);
+        let lower = base.to_ascii_lowercase().replace(['_', ' '], "-");
+        if lower.contains("photoreal")
+            || lower.contains("realistic")
+            || lower.contains("realism")
+            || lower.contains("realvis")
+        {
+            return true;
+        }
+    }
+    if model_tags.iter().any(|tag| {
+        let norm = normalize_tag(tag);
+        matches!(
+            norm.as_str(),
+            "photoreal" | "photorealistic" | "photorealism" | "realistic" | "realism"
+        )
+    }) {
+        return true;
+    }
+    if let Some(exp) = expert
+        && exp.styles.iter().any(|style| {
+            let norm = normalize_tag(style);
+            matches!(
+                norm.as_str(),
+                "photoreal" | "photorealistic" | "photorealism" | "realistic" | "realism"
+            )
+        })
+    {
+        return true;
+    }
+    false
 }
 
 /// Resolves an SDXL checkpoint's prompt dialect using three tiers:
@@ -580,12 +700,26 @@ pub(crate) fn profile_for(
                 &PROFILE_QWEN_IMAGE_2
             }
         }
-        "ideogram-4-6" => &PROFILE_IDEOGRAM_4_6,
+        "ideogram-4-6" => {
+            if has_edit || func == "edit" {
+                &PROFILE_IDEOGRAM_4_6_EDIT
+            } else {
+                &PROFILE_IDEOGRAM_4_6
+            }
+        }
         "moss-image" => &PROFILE_MOSS_IMAGE,
-        "fibo-2" => &PROFILE_FIBO_2,
+        "fibo-2" => {
+            if has_edit || func == "edit" {
+                &PROFILE_FIBO_2_EDIT
+            } else {
+                &PROFILE_FIBO_2
+            }
+        }
+        "anima" => &PROFILE_ANIMA,
         "hy-nomas" | "ltx-2.5" | "kandinsky-6" | "steppe-h3-video" => &PROFILE_HY_NOMAS,
-        "flux-2" | "flux.3-klein" | "krea-2" | "hidream-o1" | "p-h3-image" | "anima"
-        | "hunyuan-image-3" => &PROFILE_FLUX_2,
+        "flux-2" | "flux.3-klein" | "krea-2" | "hidream-o1" | "p-h3-image" | "hunyuan-image-3" => {
+            &PROFILE_FLUX_2
+        }
         _ => {
             // Allow checkpoint dialect tags to override even if tool string is custom/empty.
             sdxl_dialect_profile(model, model_tags).unwrap_or(&PROFILE_FLUX_2)
@@ -656,6 +790,32 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         graph::mention(inner).is_none_or(|m| m.role.is_reference() || m.is_edit())
     });
 
+    let non_image_keys: HashSet<String> = req
+        .mentions
+        .iter()
+        .filter(|m| m.kind.eq_ignore_ascii_case("text") || m.kind.eq_ignore_ascii_case("audio"))
+        .map(|m| {
+            let inner = if m.role.eq_ignore_ascii_case("edit") {
+                format!("edit:{}", m.key)
+            } else if m.role.eq_ignore_ascii_case("reference") || m.role.trim().is_empty() {
+                m.key.clone()
+            } else {
+                format!("{}:{}", m.role.replace('_', "-"), m.key)
+            };
+            canonical_mention_token(&inner)
+        })
+        .collect();
+    let has_image_refs = req.mentions.iter().any(|m| {
+        (m.role.eq_ignore_ascii_case("reference") || m.role.eq_ignore_ascii_case("edit"))
+            && !m.kind.eq_ignore_ascii_case("text")
+            && !m.kind.eq_ignore_ascii_case("audio")
+    }) || original_tokens.iter().any(|tok| {
+        let inner = tok.trim_start_matches('<').trim_end_matches('>');
+        let key = canonical_mention_token(inner);
+        !non_image_keys.contains(&key)
+            && graph::mention(inner).is_none_or(|m| m.role.is_reference() || m.is_edit())
+    });
+
     let expert_prompting = req.expert.as_ref().and_then(|e| e.prompting.as_ref());
     let expert_dialect = expert_prompting
         .and_then(|p| p.dialect.as_deref())
@@ -676,8 +836,19 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         None => req.model_tags.clone(),
     };
 
-    let profile = profile_for(&req.tool, req.model.as_deref(), &effective_tags, has_edit);
     let (pkg, _) = parse_tool_parts(&req.tool);
+    // Fibo 2.0 treats any image reference as an image-conditioned edit and refuses JSON prompts
+    // without `edit_instruction`, so route Fibo calls with image references to the concise edit
+    // profile while keeping text/audio-only mentions on native T2I JSON.
+    let effective_edit = has_edit || (pkg == "fibo-2" && has_image_refs);
+    let profile = profile_for(
+        &req.tool,
+        req.model.as_deref(),
+        &effective_tags,
+        effective_edit,
+    );
+    let is_photoreal =
+        is_photoreal_checkpoint(req.model.as_deref(), &effective_tags, req.expert.as_ref());
 
     let mut system = String::new();
     let expert_rules = expert_prompting
@@ -713,6 +884,29 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         for item in avoid {
             system.push_str(&format!("- {item}\n"));
         }
+    }
+
+    // Checkpoint-lineage photoreal vs anime specialization for Pony & Illustrious fine-tunes.
+    match (profile.id, is_photoreal) {
+        ("dialect-pony", true) => {
+            system.push_str(
+                "\n\nCHECKPOINT VARIANT (Photoreal Pony):\n\
+                 This checkpoint is a photorealistic Pony fine-tune (e.g. CyberRealistic Pony). Begin with `score_9, score_8_up, score_7_up`, OMIT `source_anime`, `source_cartoon`, and `source_pony`, and pair concise tags with concrete photographic lighting, natural skin texture, and camera lens cues within ~55-65 CLIP tokens.",
+            );
+        }
+        ("dialect-pony", false) => {
+            system.push_str(
+                "\n\nCHECKPOINT VARIANT (Stylized / Anime Pony):\n\
+                 Begin with `score_9, score_8_up, score_7_up` plus an appropriate stylized source tag (`source_anime`, `source_cartoon`, or `source_pony` matching the draft), followed by concise high-signal Danbooru tags within ~55-65 CLIP tokens.",
+            );
+        }
+        ("dialect-illustrious", true) => {
+            system.push_str(
+                "\n\nCHECKPOINT VARIANT (Photoreal Illustrious):\n\
+                 This checkpoint is a photorealistic Illustrious fine-tune (e.g. Realism Illustrious). Lead with `masterpiece, best quality, newest` (omit `very aesthetic` or flat anime tags unless requested) and pair concise Danbooru subject/composition tags with concrete photographic lighting, natural skin texture, and lens cues within ~55-65 CLIP tokens.",
+            );
+        }
+        _ => {}
     }
 
     // MiniMax-H3 Ref2VA 6-section vs T2VA template (owner decision 2026-12-13).
@@ -831,6 +1025,11 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
              NEGATIVE:\n\
              <the enhanced negative prompt describing what to avoid>\n",
         );
+        if profile.json_output {
+            system.push_str(
+                "- Place the single compact valid JSON object immediately under `POSITIVE:` (no markdown fences), and place concise plain-text exclusions under `NEGATIVE:`.\n",
+            );
+        }
         system.push_str(
             "- Move any exclusions in the draft (\"no X\", \"without Y\", \"avoid Z\") out of `POSITIVE:` and into `NEGATIVE:`.\n",
         );
@@ -845,11 +1044,18 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         } else {
             system.push_str(&format!(
                 "- NEGATIVE guidance: {}\n",
-                negative_prompt_guidance(profile.id)
+                negative_prompt_guidance(profile.id, is_photoreal)
             ));
         }
         system.push_str(
             "- Output ONLY the `POSITIVE:` and `NEGATIVE:` sections with no preamble, no markdown bold (`**`), no headings (`###`), no surrounding quotes, and no markdown code fences.",
+        );
+    } else if profile.json_output {
+        system.push_str(
+            "- This model has NO separate negative prompt: express any user exclusions positively inside the JSON description fields.\n",
+        );
+        system.push_str(
+            "- Output ONLY the single compact valid JSON object with no preamble, no section headers (no `**Prompt:**` or `Prompt:`), no explanation, no surrounding quotes, and no markdown code fences.",
         );
     } else {
         system.push_str(
@@ -864,14 +1070,35 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
     (system, user, profile)
 }
 
-fn negative_prompt_guidance(profile_id: &str) -> &'static str {
-    match profile_id {
-        "dialect-pony" => "\
-Put Pony v6 score/quality negative tags (e.g. `score_4, score_3, score_2, score_1, worst quality, low quality, bad anatomy, bad hands, blurry, watermark, text, signature`) plus any user-requested exclusions converted to concise Danbooru negative tags.",
-        "dialect-illustrious" | "dialect-noobai" => "\
-Put concise Danbooru quality/artifact negative tags (e.g. `worst quality, low quality, bad anatomy, bad hands, extra digits, blurry, watermark, text, signature, jpeg artifacts`) plus any user-requested exclusions converted to concise Danbooru negative tags.",
-        _ => "\
-Put concise artifact/quality exclusions (e.g. `blurry, low quality, deformed, distorted anatomy, watermark, text, artifacts`) plus any user-requested exclusions from the draft.",
+fn negative_prompt_guidance(profile_id: &str, is_photoreal: bool) -> &'static str {
+    match (profile_id, is_photoreal) {
+        ("dialect-pony", true) => {
+            "Put Pony V6 photoreal negative tags (`score_6, score_5, score_4, worst quality, low quality, bad anatomy, bad hands, extra digits, missing fingers, blurry, watermark, anime, cartoon, 3d render, plastic skin`) plus any user-requested exclusions converted to concise tags."
+        }
+        ("dialect-pony", false) => {
+            "Put Pony V6 negative tags (`score_6, score_5, score_4, worst quality, low quality, bad anatomy, bad hands, extra digits, missing fingers, blurry, watermark, 3d, photo, realistic`) plus any user-requested exclusions converted to concise Danbooru negative tags."
+        }
+        ("dialect-illustrious", true) => {
+            "Put Illustrious photoreal negative tags (`worst quality, low quality, lowres, bad anatomy, bad hands, extra digits, missing fingers, blurry, watermark, signature, jpeg artifacts, anime, cartoon, 3d render, plastic skin`; do NOT use Pony `score_6`/`score_9` tags) plus any user-requested exclusions."
+        }
+        ("dialect-illustrious" | "dialect-noobai", false) | ("dialect-noobai", true) => {
+            "Put Illustrious/NoobAI Danbooru negative tags (`worst quality, low quality, lowres, bad anatomy, bad hands, extra digits, missing fingers, blurry, watermark, signature, jpeg artifacts`; do NOT use Pony `score_6`/`score_9` tags) plus any user-requested exclusions converted to concise Danbooru negative tags."
+        }
+        ("sdxl", _) => {
+            "Put photoreal SDXL negative exclusions (`cgi, 3d render, plastic skin, airbrushed, bad anatomy, deformed hands, extra fingers, blurry, watermark, text, lowres`) plus any user-requested exclusions from the draft."
+        }
+        ("anima", _) => {
+            "Put Anima Danbooru negative tags (`worst quality, low quality, score_1, score_2, score_3, bad anatomy, bad hands, extra digits, missing fingers, artist name, blurry, watermark, jpeg artifacts, chromatic aberration`) plus any user-requested exclusions converted to concise Danbooru tags."
+        }
+        ("moss-image", _) => {
+            "Put concise MOSS-Image negative exclusions (`blurry, low quality, deformed anatomy, bad hands, extra fingers, oversaturated, plastic skin, watermark, unsolicited text, jpeg artifacts`) plus any user-requested exclusions from the draft."
+        }
+        ("fibo-2" | "fibo-2-edit", _) => {
+            "Put concise Fibo 2.0 negative exclusions (`plastic skin, airbrushed, smooth featureless surface, oversaturated, lens flare, motion blur, soft out-of-focus haze, deformed anatomy, bad hands, watermark, unsolicited text`) plus any user-requested exclusions from the draft."
+        }
+        _ => {
+            "Put concise artifact/quality exclusions (e.g. `blurry, low quality, deformed, distorted anatomy, bad hands, extra fingers, plastic skin, watermark, unsolicited text, artifacts`) plus any user-requested exclusions from the draft."
+        }
     }
 }
 
@@ -987,10 +1214,194 @@ fn strip_surrounding_fences(raw: &str) -> &str {
     };
     let body = match after_open.find('\n') {
         Some(nl) => &after_open[nl + 1..],
-        None => after_open,
+        None => {
+            let trimmed_open = after_open.trim_start();
+            trimmed_open
+                .split_once(char::is_whitespace)
+                .and_then(|(tag, rest)| {
+                    matches!(
+                        tag.to_ascii_lowercase().as_str(),
+                        "json" | "text" | "txt" | "markdown" | "md" | "yaml" | "yml"
+                    )
+                    .then_some(rest)
+                })
+                .unwrap_or(trimmed_open)
+        }
     };
     let body = body.trim();
     body.strip_suffix("```").map_or(body, str::trim)
+}
+
+const IDEOGRAM_TOP_KEYS: &[&str] = &[
+    "high_level_description",
+    "style_description",
+    "compositional_deconstruction",
+];
+const IDEOGRAM_COMP_KEYS: &[&str] = &["background", "elements"];
+const IDEOGRAM_ELEM_KEYS: &[&str] = &["type", "text", "desc", "color_palette"];
+
+const FIBO_TOP_KEYS: &[&str] = &[
+    "short_description",
+    "objects",
+    "background_setting",
+    "lighting",
+    "aesthetics",
+    "photographic_characteristics",
+    "style_medium",
+    "text_render",
+    "context",
+    "artistic_style",
+];
+
+fn write_compact_json_key(out: &mut String, key: &str) {
+    if let Ok(encoded) = serde_json::to_string(key) {
+        out.push_str(&encoded);
+        out.push(':');
+    }
+}
+
+fn write_compact_json_value(out: &mut String, val: &serde_json::Value) {
+    if let Ok(encoded) = serde_json::to_string(val) {
+        out.push_str(&encoded);
+    }
+}
+
+fn write_ordered_json_object(
+    out: &mut String,
+    map: &serde_json::Map<String, serde_json::Value>,
+    key_order: &[&str],
+    drop_keys: &[&str],
+    mut write_val: impl FnMut(&str, &serde_json::Value, &mut String),
+) {
+    out.push('{');
+    let mut first = true;
+    for &key in key_order {
+        if drop_keys.contains(&key) {
+            continue;
+        }
+        if let Some(val) = map.get(key) {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            write_compact_json_key(out, key);
+            write_val(key, val, out);
+        }
+    }
+    for (key, val) in map {
+        if key_order.contains(&key.as_str()) || drop_keys.contains(&key.as_str()) {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        write_compact_json_key(out, key);
+        write_val(key, val, out);
+    }
+    out.push('}');
+}
+
+/// Emits a validated JSON object compactly, preserving Ideogram 4.6 or Fibo 2.0 canonical key order
+/// (and dropping Ideogram-forbidden `aspect_ratio` / element `bbox` fields).
+fn compact_canonical_json_object(
+    map: &serde_json::Map<String, serde_json::Value>,
+    profile_id: Option<&str>,
+) -> String {
+    let is_ideogram = profile_id == Some("ideogram-4-6")
+        || map.contains_key("high_level_description")
+        || map.contains_key("compositional_deconstruction");
+    if is_ideogram {
+        let mut out = String::new();
+        write_ordered_json_object(
+            &mut out,
+            map,
+            IDEOGRAM_TOP_KEYS,
+            &["aspect_ratio"],
+            |top_key, top_val, buf| {
+                if top_key == "compositional_deconstruction"
+                    && let Some(cd_map) = top_val.as_object()
+                {
+                    write_ordered_json_object(
+                        buf,
+                        cd_map,
+                        IDEOGRAM_COMP_KEYS,
+                        &[],
+                        |cd_key, cd_val, buf2| {
+                            if cd_key == "elements"
+                                && let Some(elems) = cd_val.as_array()
+                            {
+                                buf2.push('[');
+                                for (i, elem) in elems.iter().enumerate() {
+                                    if i > 0 {
+                                        buf2.push(',');
+                                    }
+                                    if let Some(elem_map) = elem.as_object() {
+                                        write_ordered_json_object(
+                                            buf2,
+                                            elem_map,
+                                            IDEOGRAM_ELEM_KEYS,
+                                            &["bbox"],
+                                            |_, ev, buf3| write_compact_json_value(buf3, ev),
+                                        );
+                                    } else {
+                                        write_compact_json_value(buf2, elem);
+                                    }
+                                }
+                                buf2.push(']');
+                            } else {
+                                write_compact_json_value(buf2, cd_val);
+                            }
+                        },
+                    );
+                } else {
+                    write_compact_json_value(buf, top_val);
+                }
+            },
+        );
+        return out;
+    }
+
+    let is_fibo = profile_id == Some("fibo-2") || map.contains_key("short_description");
+    if is_fibo {
+        let mut out = String::new();
+        write_ordered_json_object(&mut out, map, FIBO_TOP_KEYS, &[], |_, val, buf| {
+            write_compact_json_value(buf, val);
+        });
+        return out;
+    }
+
+    serde_json::to_string(map).unwrap_or_default()
+}
+
+fn try_compact_json_prompt(
+    text: &str,
+    profile_id: Option<&str>,
+    allow_extract: bool,
+) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.starts_with('{')
+        && let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(trimmed)
+    {
+        return Some(compact_canonical_json_object(&map, profile_id));
+    }
+    if allow_extract
+        && let Some(start) = trimmed.find('{')
+        && let Some(end) = trimmed.rfind('}')
+        && start < end
+    {
+        let slice = &trimmed[start..=end];
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(slice)
+        {
+            return Some(compact_canonical_json_object(&map, profile_id));
+        }
+    }
+    None
+}
+
+fn profile_expects_json(profile_id: Option<&str>) -> bool {
+    matches!(profile_id, Some("ideogram-4-6" | "fibo-2"))
 }
 
 /// Strips outer matching `"` or `'` quotes only when they wrap the entire text cleanly
@@ -1030,27 +1441,55 @@ fn strip_leading_headers<'a>(mut text: &'a str, headers: &[&str]) -> &'a str {
     }
 }
 
-fn clean_section_output(raw: &str, headers: &[&str]) -> String {
+fn clean_section_output_with_profile(
+    raw: &str,
+    headers: &[&str],
+    profile_id: Option<&str>,
+) -> String {
     let no_think = crate::vlm::strip_think_blocks(raw);
-    let mut current = no_think.as_str().trim();
+    let trimmed = no_think.as_str().trim();
+    let allow_extract = profile_expects_json(profile_id);
+
+    // Fast path: raw or fenced JSON object — never run prose header/quote strippers on JSON.
+    let unfenced = strip_surrounding_fences(trimmed);
+    if unfenced.starts_with('{') {
+        if let Some(compact) = try_compact_json_prompt(unfenced, profile_id, allow_extract) {
+            return compact;
+        }
+        // Truncated or malformed JSON starting with `{`: return fence-stripped text gracefully.
+        return unfenced.to_owned();
+    }
+
+    let mut current = trimmed;
     for _ in 0..4 {
-        let next = strip_outer_quotes(strip_leading_headers(
-            strip_surrounding_fences(current),
-            headers,
-        ));
+        let unfenced_step = strip_surrounding_fences(current);
+        if unfenced_step.starts_with('{') {
+            if let Some(compact) = try_compact_json_prompt(unfenced_step, profile_id, allow_extract)
+            {
+                return compact;
+            }
+            return unfenced_step.to_owned();
+        }
+        let next = strip_outer_quotes(strip_leading_headers(unfenced_step, headers));
         if next == current {
             break;
         }
         current = next;
     }
+
+    if allow_extract && let Some(compact) = try_compact_json_prompt(current, profile_id, true) {
+        return compact;
+    }
+
     current.trim().to_owned()
 }
 
 /// Sanitizes raw VLM prompt output: strips `<think>...</think>`, surrounding code fences, outer
 /// quotes, and accidental markdown/label headers (`**Prompt:**`, `**Positive Prompt:**`,
-/// `**Rewritten Prompt:**`, `### Prompt`, `Prompt:`, `Positive:`).
+/// `**Rewritten Prompt:**`, `### Prompt`, `Prompt:`, `Positive:`), while validating and
+/// canonically compacting structured JSON outputs without running prose strippers on them.
 pub(crate) fn clean_prompt_output(raw: &str) -> String {
-    clean_section_output(raw, POSITIVE_HEADERS)
+    clean_section_output_with_profile(raw, POSITIVE_HEADERS, None)
 }
 
 fn is_none_placeholder(text: &str) -> bool {
@@ -1060,17 +1499,38 @@ fn is_none_placeholder(text: &str) -> bool {
     )
 }
 
+/// Convenience test wrapper over [`parse_split_output_for_profile`] with `profile_id = None`.
+#[cfg(test)]
+pub(crate) fn parse_split_output(raw: &str, supports_negative: bool) -> (String, Option<String>) {
+    parse_split_output_for_profile(raw, supports_negative, None)
+}
+
 /// Parses and sanitizes raw VLM rewrite output into `(positive_prompt, optional_negative_prompt)`.
 ///
 /// When `supports_negative == true`, splits cleanly on `NEGATIVE:` (and resilient variants such as
-/// `**Negative Prompt:**`, `Negative prompt:`, `### Negative`). When `supports_negative == false`,
-/// returns `(clean_prompt_output(raw), None)`.
-pub(crate) fn parse_split_output(raw: &str, supports_negative: bool) -> (String, Option<String>) {
+/// `**Negative Prompt:**`, `Negative prompt:`, `### Negative`). When `profile_id` expects
+/// structured JSON (`ideogram-4-6`, `fibo-2`), also rescues JSON payloads wrapped in accidental
+/// conversational preambles or trailing commentary.
+pub(crate) fn parse_split_output_for_profile(
+    raw: &str,
+    supports_negative: bool,
+    profile_id: Option<&str>,
+) -> (String, Option<String>) {
     if !supports_negative {
-        return (clean_prompt_output(raw), None);
+        return (
+            clean_section_output_with_profile(raw, POSITIVE_HEADERS, profile_id),
+            None,
+        );
     }
     let no_think = crate::vlm::strip_think_blocks(raw);
-    let stripped = strip_surrounding_fences(&no_think);
+    let trimmed = no_think.trim();
+    // Only strip an outer fence around the whole response when the whole response ends with ```,
+    // so a fence wrapping only the positive section stays balanced for section cleaning.
+    let stripped = if trimmed.ends_with("```") {
+        strip_surrounding_fences(trimmed)
+    } else {
+        trimmed
+    };
 
     let mut pos_end = None;
     let mut neg_parts: Option<(String, &str)> = None;
@@ -1092,16 +1552,20 @@ pub(crate) fn parse_split_output(raw: &str, supports_negative: bool) -> (String,
     }
 
     let Some(split_at) = pos_end else {
-        return (clean_prompt_output(stripped), None);
+        return (
+            clean_section_output_with_profile(stripped, POSITIVE_HEADERS, profile_id),
+            None,
+        );
     };
-    let pos = clean_prompt_output(&stripped[..split_at]);
+    let pos =
+        clean_section_output_with_profile(&stripped[..split_at], POSITIVE_HEADERS, profile_id);
     let neg_raw = match neg_parts {
         Some((head, tail)) if head.is_empty() => tail.to_owned(),
         Some((head, tail)) if tail.is_empty() => head,
         Some((head, tail)) => format!("{head}\n{tail}"),
         None => String::new(),
     };
-    let neg_clean = clean_section_output(&neg_raw, NEGATIVE_HEADERS);
+    let neg_clean = clean_section_output_with_profile(&neg_raw, NEGATIVE_HEADERS, None);
     let neg = (!is_none_placeholder(&neg_clean)).then_some(neg_clean);
     (pos, neg)
 }
@@ -2061,6 +2525,16 @@ mod tests {
         });
         assert_eq!(model_key("sdxl/image", Some(&aux_only)), "sdxl/image");
         assert_eq!(model_key("", Some(&pony)), "");
+
+        // Single-slot object with extra metadata keys always prefers `ref` directly.
+        let single_slot_with_extras = serde_json::json!({
+            "label": "Wrong Label",
+            "ref": "cyberdelia/cyberrealistic-pony@0.1.0"
+        });
+        assert_eq!(
+            primary_model_ref(Some(&single_slot_with_extras)).as_deref(),
+            Some("cyberdelia/cyberrealistic-pony@0.1.0")
+        );
     }
 
     #[test]
@@ -2101,7 +2575,7 @@ mod tests {
         assert_eq!(profile.id, "dialect-pony");
         assert!(system.contains("POSITIVE:"));
         assert!(system.contains("NEGATIVE:"));
-        assert!(system.contains("score_4, score_3"));
+        assert!(system.contains("score_6, score_5, score_4"));
         assert!(system.contains("strictly inside the `POSITIVE:` section"));
 
         let no_neg = RewriteRequest {
@@ -2270,7 +2744,7 @@ mod tests {
         let (sys_fallback, _, prof_fallback) = build_messages(&base_req);
         assert_eq!(prof_fallback.id, "sdxl");
         assert!(!sys_fallback.contains("MODEL EXPERT PROMPTING RULES"));
-        assert!(sys_fallback.contains("blurry, low quality, deformed"));
+        assert!(sys_fallback.contains("cgi, 3d render, plastic skin, airbrushed"));
 
         // With TensorHub expert metadata, prefers expert rules, dialect, default negative, and avoid list.
         let expert_req = RewriteRequest {
@@ -2378,5 +2852,357 @@ mod tests {
         let (system, _, _) = build_messages(&req);
         assert!(system.contains("time-of-day, weather, and core lighting mood"));
         assert!(system.contains("\"at night\""));
+    }
+
+    #[test]
+    fn ideogram_4_6_t2i_emits_native_json_schema_and_edit_mode_stays_prose() {
+        let t2i_req = RewriteRequest {
+            tool: "ideogram-4-6/image".into(),
+            model: None,
+            model_tags: vec![],
+            expert: None,
+            field: "instructions".into(),
+            prompt: "A vintage mountain travel poster reading \"ALPINE EXPRESS\" at sunset".into(),
+            mentions: vec![],
+            mode: RewriteMode::Expand,
+            aspect_ratio: Some("3:4".into()),
+            supports_negative: false,
+        };
+        let (sys_t2i, _, prof_t2i) = build_messages(&t2i_req);
+        assert_eq!(prof_t2i.id, "ideogram-4-6");
+        assert!(!prof_t2i.edit_mode);
+        assert!(prof_t2i.json_output);
+        assert!(
+            prof_t2i.max_tokens >= 768,
+            "Ideogram JSON profile needs >= 768 max_tokens to avoid truncation"
+        );
+        for needle in [
+            "high_level_description",
+            "compositional_deconstruction",
+            "\"background\"",
+            "\"elements\"",
+            "\"type\":\"obj\"",
+            "\"type\":\"text\"",
+            "ZERO hallucinated extra slogans",
+            "single compact valid JSON object",
+        ] {
+            assert!(
+                sys_t2i.contains(needle),
+                "Ideogram T2I system prompt missing `{needle}`"
+            );
+        }
+
+        // `<edit:name>` switches Ideogram 4.6 to concise direct plain-text edit instructions (not JSON).
+        let edit_req = RewriteRequest {
+            prompt: "Change <edit:poster>'s jacket color to forest green".into(),
+            mentions: vec![RewriteMention {
+                key: "poster".into(),
+                role: "edit".into(),
+                kind: "image".into(),
+                asset_type: None,
+                description: Some("Editorial portrait in a tan coat.".into()),
+            }],
+            mode: RewriteMode::Auto,
+            ..t2i_req.clone()
+        };
+        let (sys_edit, _, prof_edit) = build_messages(&edit_req);
+        assert_eq!(prof_edit.id, "ideogram-4-6-edit");
+        assert!(prof_edit.edit_mode);
+        assert!(!prof_edit.json_output);
+        assert!(sys_edit.contains("plain-text edit instructions (NOT JSON)"));
+        assert!(!sys_edit.contains("compositional_deconstruction"));
+        assert_eq!(
+            profile_for("ideogram-4-6/edit", None, &[], false).id,
+            "ideogram-4-6-edit"
+        );
+    }
+
+    #[test]
+    fn fibo_2_t2i_emits_native_json_schema_and_edit_or_ref_mode_stays_prose() {
+        let t2i_req = RewriteRequest {
+            tool: "fibo-2/image".into(),
+            model: None,
+            model_tags: vec![],
+            expert: None,
+            field: "instructions".into(),
+            prompt: "A rainy Kyoto street at midnight with warm paper lanterns".into(),
+            mentions: vec![],
+            mode: RewriteMode::Expand,
+            aspect_ratio: Some("16:9".into()),
+            supports_negative: false,
+        };
+        let (sys_t2i, _, prof_t2i) = build_messages(&t2i_req);
+        assert_eq!(prof_t2i.id, "fibo-2");
+        assert!(!prof_t2i.edit_mode);
+        assert!(prof_t2i.json_output);
+        assert!(
+            prof_t2i.max_tokens >= 768,
+            "Fibo JSON profile needs >= 768 max_tokens to avoid truncation"
+        );
+        for key in FIBO_TOP_KEYS {
+            assert!(
+                sys_t2i.contains(key),
+                "Fibo T2I system prompt missing native schema key `{key}`"
+            );
+        }
+        assert!(sys_t2i.contains("empty array `[]`"));
+        assert!(sys_t2i.contains("collapsing posters into isolated stickers"));
+        assert!(sys_t2i.contains("single compact valid JSON object"));
+
+        // `fibo-2/generate` with `supports_negative: true` keeps JSON under `POSITIVE:` + exclusions under `NEGATIVE:`.
+        let gen_req = RewriteRequest {
+            tool: "fibo-2/generate".into(),
+            supports_negative: true,
+            ..t2i_req.clone()
+        };
+        let (sys_gen, _, prof_gen) = build_messages(&gen_req);
+        assert_eq!(prof_gen.id, "fibo-2");
+        assert!(sys_gen.contains("immediately under `POSITIVE:`"));
+        assert!(sys_gen.contains("NEGATIVE:"));
+        assert!(sys_gen.contains("plastic skin, airbrushed"));
+
+        // `<edit:...>` and plain `<ref>` image mentions stay concise plain text (so `fibo2_app.rs`
+        // never rejects a JSON payload missing `edit_instruction`).
+        let edit_req = RewriteRequest {
+            prompt: "Replace the rain in <edit:street> with gentle snowfall".into(),
+            mentions: vec![RewriteMention {
+                key: "street".into(),
+                role: "edit".into(),
+                kind: "image".into(),
+                asset_type: Some("environment".into()),
+                description: None,
+            }],
+            ..t2i_req.clone()
+        };
+        let (sys_edit, _, prof_edit) = build_messages(&edit_req);
+        assert_eq!(prof_edit.id, "fibo-2-edit");
+        assert!(prof_edit.edit_mode);
+        assert!(!prof_edit.json_output);
+        assert!(sys_edit.contains("plain-text edit instructions (NOT JSON)"));
+        assert!(!sys_edit.contains("photographic_characteristics"));
+
+        let ref_req = RewriteRequest {
+            prompt: "Place <hero> on a misty harbor pier at dusk".into(),
+            mentions: vec![RewriteMention {
+                key: "hero".into(),
+                role: "reference".into(),
+                kind: "image".into(),
+                asset_type: Some("character".into()),
+                description: Some("Ranger in a dark wool coat.".into()),
+            }],
+            ..t2i_req.clone()
+        };
+        let (_, _, prof_ref) = build_messages(&ref_req);
+        assert_eq!(prof_ref.id, "fibo-2-edit");
+        assert!(!prof_ref.json_output);
+
+        // Text-box-only (or audio-only) mentions on Fibo 2.0 stay on native T2I JSON (`fibo-2`).
+        let text_only_req = RewriteRequest {
+            prompt: "Design a poster using the brief in <notes>".into(),
+            mentions: vec![RewriteMention {
+                key: "notes".into(),
+                role: "reference".into(),
+                kind: "text".into(),
+                asset_type: None,
+                description: Some("Retro alpine railway travel poster concept.".into()),
+            }],
+            ..t2i_req
+        };
+        let (_, _, prof_text_only) = build_messages(&text_only_req);
+        assert_eq!(prof_text_only.id, "fibo-2");
+        assert!(prof_text_only.json_output);
+    }
+
+    #[test]
+    fn json_post_processing_strips_fences_compacts_canonically_and_handles_truncation() {
+        // 1. Ideogram 4.6 fenced pretty JSON: strips `<think>` + ```json fences, drops `aspect_ratio`
+        //    and `bbox`, and restores canonical Ideogram key order.
+        let fenced_ideogram = "<think>planning</think>\n```json\n{\n  \"aspect_ratio\": \"3:4\",\n  \"compositional_deconstruction\": {\n    \"elements\": [\n      {\"desc\": \"Bold serif headline\", \"bbox\": [0,0,1,1], \"text\": \"ALPINE\", \"type\": \"text\"},\n      {\"desc\": \"Red vintage train\", \"type\": \"obj\"}\n    ],\n    \"background\": \"Snowy alpine valley at golden sunset\"\n  },\n  \"high_level_description\": \"Vintage travel poster of a mountain train\"\n}\n```";
+        let (clean_ideo, neg_ideo) =
+            parse_split_output_for_profile(fenced_ideogram, false, Some("ideogram-4-6"));
+        assert_eq!(neg_ideo, None);
+        assert_eq!(
+            clean_ideo,
+            r#"{"high_level_description":"Vintage travel poster of a mountain train","compositional_deconstruction":{"background":"Snowy alpine valley at golden sunset","elements":[{"type":"text","text":"ALPINE","desc":"Bold serif headline"},{"type":"obj","desc":"Red vintage train"}]}}"#
+        );
+
+        // 2. Single-line fenced JSON & header-prefixed fenced JSON also clean and compact cleanly.
+        let single_line = "```json {\"short_description\":\"A lantern\",\"text_render\":[],\"artistic_style\":\"editorial\"} ```";
+        let (clean_fibo, _) = parse_split_output_for_profile(single_line, false, Some("fibo-2"));
+        assert_eq!(
+            clean_fibo,
+            r#"{"short_description":"A lantern","text_render":[],"artistic_style":"editorial"}"#
+        );
+
+        // 3. Conversational preamble on a JSON profile is rescued into canonical compact JSON.
+        let with_preamble = "Here is the Fibo JSON prompt:\n```json\n{\n  \"artistic_style\": \"cinematic\",\n  \"short_description\": \"Rainy alley at night\",\n  \"text_render\": []\n}\n```";
+        let (rescued_fibo, _) =
+            parse_split_output_for_profile(with_preamble, false, Some("fibo-2"));
+        assert_eq!(
+            rescued_fibo,
+            r#"{"short_description":"Rainy alley at night","text_render":[],"artistic_style":"cinematic"}"#
+        );
+
+        // 4. `fibo-2/generate` split output compacts fenced JSON under `POSITIVE:` and preserves `NEGATIVE:`.
+        let fibo_split = "POSITIVE:\n```json\n{\n  \"style_medium\": \"photograph\",\n  \"short_description\": \"Misty harbor at dawn\",\n  \"text_render\": []\n}\n```\nNEGATIVE:\nplastic skin, airbrushed, blurry";
+        let (fibo_pos, fibo_neg) = parse_split_output_for_profile(fibo_split, true, Some("fibo-2"));
+        assert_eq!(
+            fibo_pos,
+            r#"{"short_description":"Misty harbor at dawn","style_medium":"photograph","text_render":[]}"#
+        );
+        assert_eq!(
+            fibo_neg.as_deref(),
+            Some("plastic skin, airbrushed, blurry")
+        );
+
+        // 5. Fenced JSON followed directly by `NEGATIVE:` (no `POSITIVE:` header) stays balanced and clean.
+        let fenced_no_pos_header = "```json\n{\n  \"style_medium\": \"photograph\",\n  \"short_description\": \"Harbor fog at dawn\",\n  \"text_render\": []\n}\n```\nNEGATIVE:\nplastic skin, blurry";
+        let (fibo_pos2, fibo_neg2) =
+            parse_split_output_for_profile(fenced_no_pos_header, true, Some("fibo-2"));
+        assert_eq!(
+            fibo_pos2,
+            r#"{"short_description":"Harbor fog at dawn","style_medium":"photograph","text_render":[]}"#
+        );
+        assert_eq!(fibo_neg2.as_deref(), Some("plastic skin, blurry"));
+
+        // 6. JSON object followed by trailing commentary on a JSON profile is cleanly extracted & compacted.
+        let with_trailing = "{\"high_level_description\":\"A neon ramen bar\",\"compositional_deconstruction\":{\"background\":\"Rainy alley\",\"elements\":[]}}\nNote: preserved exact mood.";
+        let (clean_trailing, _) =
+            parse_split_output_for_profile(with_trailing, false, Some("ideogram-4-6"));
+        assert_eq!(
+            clean_trailing,
+            r#"{"high_level_description":"A neon ramen bar","compositional_deconstruction":{"background":"Rainy alley","elements":[]}}"#
+        );
+
+        // 7. Truncated JSON falls back gracefully (fences stripped, content preserved intact).
+        let truncated = "```json\n{\"high_level_description\":\"A neon ramen bar\",\"compositional_deconstruction\":{\"background\":\"Rainy";
+        let (fallback, _) = parse_split_output_for_profile(truncated, false, Some("ideogram-4-6"));
+        assert_eq!(
+            fallback,
+            "{\"high_level_description\":\"A neon ramen bar\",\"compositional_deconstruction\":{\"background\":\"Rainy"
+        );
+    }
+
+    #[test]
+    fn sdxl_checkpoint_lineages_tailor_positive_prefixes_and_negative_guidance() {
+        let make_req = |model: Option<&str>| RewriteRequest {
+            tool: "sdxl/image".into(),
+            model: model.map(str::to_owned),
+            model_tags: vec![],
+            expert: None,
+            field: "instructions".into(),
+            prompt: "A woman in a rain-soaked neon alley at night".into(),
+            mentions: vec![],
+            mode: RewriteMode::Expand,
+            aspect_ratio: Some("3:4".into()),
+            supports_negative: true,
+        };
+
+        // 1. Anime/stylized Pony V6 (`purplesmartai/pony-diffusion-v6-xl`)
+        let (sys_pony, _, prof_pony) =
+            build_messages(&make_req(Some("purplesmartai/pony-diffusion-v6-xl")));
+        assert_eq!(prof_pony.id, "dialect-pony");
+        assert!(sys_pony.contains("score_9, score_8_up, score_7_up"));
+        assert!(sys_pony.contains("source_anime"));
+        assert!(sys_pony.contains("Stylized / Anime Pony"));
+        assert!(sys_pony.contains(
+            "score_6, score_5, score_4, worst quality, low quality, bad anatomy, bad hands, extra digits, missing fingers, blurry, watermark, 3d, photo, realistic"
+        ));
+
+        // 2. Photoreal Pony (`cyberdelia/cyberrealistic-pony`): omits `source_anime` & excludes anime/cartoon in negative
+        let (sys_cpony, _, prof_cpony) =
+            build_messages(&make_req(Some("cyberdelia/cyberrealistic-pony")));
+        assert_eq!(prof_cpony.id, "dialect-pony");
+        assert!(sys_cpony.contains("score_9, score_8_up, score_7_up"));
+        assert!(sys_cpony.contains("Photoreal Pony"));
+        assert!(sys_cpony.contains("OMIT `source_anime`"));
+        assert!(sys_cpony.contains(
+            "score_6, score_5, score_4, worst quality, low quality, bad anatomy, bad hands, extra digits, missing fingers, blurry, watermark, anime, cartoon, 3d render, plastic skin"
+        ));
+
+        // 3. Anime Illustrious (`ikena/hassaku-xl-illustrious`, plus `hassaku` without `illustrious`)
+        let (sys_hassaku, _, prof_hassaku) =
+            build_messages(&make_req(Some("ikena/hassaku-xl-illustrious")));
+        assert_eq!(prof_hassaku.id, "dialect-illustrious");
+        assert!(sys_hassaku.contains("masterpiece, best quality, newest"));
+        assert!(sys_hassaku.contains("very aesthetic"));
+        assert!(sys_hassaku.contains("AVOID Pony `score_9`"));
+        assert!(sys_hassaku.contains(
+            "worst quality, low quality, lowres, bad anatomy, bad hands, extra digits, missing fingers, blurry, watermark, signature, jpeg artifacts"
+        ));
+        assert!(sys_hassaku.contains("do NOT use Pony `score_6`/`score_9` tags"));
+        assert_eq!(
+            profile_for("sdxl/image", Some("ikena/hassaku-xl"), &[], false).id,
+            "dialect-illustrious"
+        );
+        assert_eq!(
+            profile_for("sdxl/image", Some("crody/nova-anime"), &[], false).id,
+            "dialect-illustrious"
+        );
+
+        // 4. Photoreal Illustrious (`stable-yogi/realism-illustrious`): photographic cues + photoreal negative
+        let (sys_real_ill, _, prof_real_ill) =
+            build_messages(&make_req(Some("stable-yogi/realism-illustrious")));
+        assert_eq!(prof_real_ill.id, "dialect-illustrious");
+        assert!(sys_real_ill.contains("Photoreal Illustrious"));
+        assert!(sys_real_ill.contains("concrete photographic lighting, natural skin texture"));
+        assert!(sys_real_ill.contains("anime, cartoon, 3d render, plastic skin"));
+
+        // 5. NoobAI (`l-a-x/noobai-xl`)
+        let (sys_noob, _, prof_noob) = build_messages(&make_req(Some("l-a-x/noobai-xl")));
+        assert_eq!(prof_noob.id, "dialect-noobai");
+        assert!(sys_noob.contains("masterpiece, best quality, newest"));
+        assert!(sys_noob.contains("AVOID Pony `score_9`"));
+        assert!(sys_noob.contains("do NOT use Pony `score_6`/`score_9` tags"));
+
+        // 6. Photoreal SDXL (`cyberdelia/cyberrealistic-xl`) & fallback base SDXL (`None`)
+        for model in [Some("cyberdelia/cyberrealistic-xl"), None] {
+            let (sys_sdxl, _, prof_sdxl) = build_messages(&make_req(model));
+            assert_eq!(prof_sdxl.id, "sdxl");
+            assert!(sys_sdxl.contains("zero booru/Danbooru or Pony `score_9` tags"));
+            assert!(sys_sdxl.contains(
+                "cgi, 3d render, plastic skin, airbrushed, bad anatomy, deformed hands, extra fingers, blurry, watermark, text, lowres"
+            ));
+        }
+    }
+
+    #[test]
+    fn anima_moss_and_hidream_negative_prompt_profiles_are_tailored() {
+        let anima_req = RewriteRequest {
+            tool: "anima/image".into(),
+            model: None,
+            model_tags: vec![],
+            expert: None,
+            field: "instructions".into(),
+            prompt: "A silver-haired mage casting frost spells in a gothic library".into(),
+            mentions: vec![],
+            mode: RewriteMode::Expand,
+            aspect_ratio: Some("3:4".into()),
+            supports_negative: true,
+        };
+        let (sys_anima, _, prof_anima) = build_messages(&anima_req);
+        assert_eq!(prof_anima.id, "anima");
+        assert!(sys_anima.contains("Danbooru tag dialect"));
+        assert!(sys_anima.contains("masterpiece, best quality, newest"));
+        assert!(sys_anima.contains("score_1, score_2, score_3"));
+        assert!(sys_anima.contains("chromatic aberration"));
+
+        let moss_req = RewriteRequest {
+            tool: "moss-image/image".into(),
+            ..anima_req.clone()
+        };
+        let (sys_moss, _, prof_moss) = build_messages(&moss_req);
+        assert_eq!(prof_moss.id, "moss-image");
+        assert!(sys_moss.contains("MOSS-Image negative exclusions"));
+        assert!(sys_moss.contains("deformed anatomy, bad hands, extra fingers"));
+
+        let hidream_req = RewriteRequest {
+            tool: "hidream-o1/generate".into(),
+            ..anima_req
+        };
+        let (sys_hd, _, prof_hd) = build_messages(&hidream_req);
+        assert_eq!(prof_hd.id, "flux-2");
+        assert!(sys_hd.contains("NEGATIVE:"));
+        assert!(sys_hd.contains("bad hands, extra fingers, plastic skin"));
     }
 }
