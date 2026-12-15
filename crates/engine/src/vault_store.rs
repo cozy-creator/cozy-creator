@@ -94,15 +94,12 @@ impl VaultStore {
                  ON blobs(vault_id, generation);",
         )
         .map_err(sqlite_io)?;
+        sweep_stale_tmp_blobs(root);
         Ok(Self {
             root: root.to_path_buf(),
             quota_bytes,
             conn: Mutex::new(conn),
         })
-    }
-
-    pub(crate) fn quota_bytes(&self) -> u64 {
-        self.quota_bytes
     }
 
     /// Lists all vaults held by this store along with global quota accounting.
@@ -509,6 +506,63 @@ impl VaultStore {
         Ok(held)
     }
 
+    /// Validates vault/blob identifiers and generation before staging a streaming upload, and
+    /// computes the remaining ciphertext quota (crediting any existing blob being replaced).
+    pub(crate) fn prepare_blob_upload(
+        &self,
+        vault_id: &str,
+        blob_id: &str,
+        generation: Option<u64>,
+    ) -> Result<PreparedBlobUpload, Error> {
+        validate_hex64("vault_id", vault_id)?;
+        validate_hex64("blob_id", blob_id)?;
+        let explicit_gen = match generation {
+            Some(g) => Some(validate_generation(g)?),
+            None => None,
+        };
+
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let current_gen: i64 = conn
+            .query_row(
+                "SELECT generation FROM vaults WHERE vault_id = ?1",
+                [vault_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?
+            .unwrap_or(0);
+
+        let effective_gen = match explicit_gen {
+            Some(g) => i64_to_u64(g),
+            None if current_gen > 0 => i64_to_u64(current_gen),
+            None => {
+                return Err(Error::validation(
+                    "vault_generation_required",
+                    "blob upload requires a keybag generation (upload keybag first or specify ?generation=)",
+                ));
+            }
+        };
+
+        let old_size: u64 = conn
+            .query_row(
+                "SELECT size_bytes FROM blobs WHERE vault_id = ?1 AND blob_id = ?2",
+                params![vault_id, blob_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?
+            .map(i64_to_u64)
+            .unwrap_or(0);
+
+        let used = total_used_bytes(&conn)?;
+        let used_without_target = used.saturating_sub(old_size);
+        let remaining_quota_bytes = self.quota_bytes.saturating_sub(used_without_target);
+        Ok(PreparedBlobUpload {
+            generation: effective_gen,
+            remaining_quota_bytes,
+        })
+    }
+
     /// Allocates a private temporary file path inside `<root>/<vault_id>/blobs/` for streaming upload.
     pub(crate) fn stage_blob_path(&self, vault_id: &str) -> Result<PathBuf, Error> {
         validate_hex64("vault_id", vault_id)?;
@@ -706,8 +760,8 @@ impl VaultStore {
         validate_hex64("vault_id", vault_id)?;
         let gen_i64 = validate_generation(generation)?;
 
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let (blob_ids, deleted_envelopes, freed_bytes) = {
-            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_err)?;
@@ -795,6 +849,8 @@ impl VaultStore {
             (blob_ids, i64_to_u64(env_count), freed)
         };
 
+        // Keep `conn` locked across file unlinks + dir sync so a concurrent PUT on the same
+        // blob_id cannot race between SQLite commit and unlink.
         let deleted_blobs = blob_ids.len() as u64;
         if !blob_ids.is_empty() {
             for blob_id in &blob_ids {
@@ -810,6 +866,7 @@ impl VaultStore {
             }
             let _ = durable::sync_dir(&self.blobs_dir(vault_id));
         }
+        drop(conn);
 
         Ok(VaultGenerationPurgeAnswer {
             vault_id: vault_id.to_owned(),
@@ -833,8 +890,36 @@ impl VaultStore {
     }
 }
 
-fn total_used_bytes(tx: &rusqlite::Transaction<'_>) -> Result<u64, Error> {
-    let total: i64 = tx
+/// Validated pre-upload context returned by [`VaultStore::prepare_blob_upload`].
+pub(crate) struct PreparedBlobUpload {
+    pub(crate) generation: u64,
+    pub(crate) remaining_quota_bytes: u64,
+}
+
+/// Removes orphaned `.tmp-*` staging files left behind by interrupted uploads on startup.
+fn sweep_stale_tmp_blobs(root: &Path) {
+    let Ok(vault_entries) = fs::read_dir(root) else {
+        return;
+    };
+    for vault_entry in vault_entries.flatten() {
+        let blobs_dir = vault_entry.path().join("blobs");
+        let Ok(blob_entries) = fs::read_dir(&blobs_dir) else {
+            continue;
+        };
+        for blob_entry in blob_entries.flatten() {
+            let name = blob_entry.file_name();
+            if name.to_str().is_some_and(|s| s.starts_with(".tmp-")) {
+                let path = blob_entry.path();
+                if path.is_file() {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
+fn total_used_bytes(conn: &Connection) -> Result<u64, Error> {
+    let total: i64 = conn
         .query_row(
             "SELECT
                  COALESCE((SELECT SUM(keybag_bytes) FROM vaults), 0)
@@ -866,7 +951,7 @@ fn check_quota(used: u64, replacing: u64, incoming: u64, quota: u64) -> Result<(
     Ok(())
 }
 
-pub(crate) fn validate_hex64(field: &'static str, value: &str) -> Result<(), Error> {
+fn validate_hex64(field: &'static str, value: &str) -> Result<(), Error> {
     if value.len() != 64 || !value.bytes().all(is_lower_hex) {
         return Err(Error::validation(
             "vault_invalid_id",
@@ -1157,5 +1242,73 @@ mod tests {
             assert_eq!(err.code, "vault_invalid_id");
             assert_eq!(err.http_status(), 400);
         }
+    }
+
+    #[test]
+    fn reuploading_existing_blob_near_quota_does_not_double_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let quota = 512u64;
+        let store = VaultStore::open(&dir.path().join("vaults"), quota).unwrap();
+        let vault_id = hex_id(0x71);
+        let b1 = hex_id(0xc1);
+        let b2 = hex_id(0xc2);
+
+        let keybag = keybag_json(1, "small");
+        let kb_len = keybag.len() as u64;
+        store.put_keybag(&vault_id, &keybag).unwrap();
+        store.put_blob(&vault_id, &b1, None, &[1u8; 400]).unwrap();
+
+        // Replacing b1 credits its existing 400 bytes; uploading a distinct b2 does not.
+        let prep_replace = store.prepare_blob_upload(&vault_id, &b1, None).unwrap();
+        assert_eq!(prep_replace.generation, 1);
+        assert_eq!(prep_replace.remaining_quota_bytes, quota - kb_len);
+
+        let prep_new = store.prepare_blob_upload(&vault_id, &b2, None).unwrap();
+        assert_eq!(prep_new.generation, 1);
+        assert_eq!(prep_new.remaining_quota_bytes, quota - kb_len - 400);
+
+        // Re-uploading b1 with 420 bytes succeeds without double-counting the prior 400 bytes.
+        let replaced = store.put_blob(&vault_id, &b1, None, &[2u8; 420]).unwrap();
+        assert!(!replaced.created);
+        assert_eq!(replaced.bytes, 420);
+
+        // Exceeding quota even after crediting existing b1 still fails with 507.
+        let over = store
+            .put_blob(&vault_id, &b1, None, &[3u8; 500])
+            .unwrap_err();
+        assert_eq!(over.code, "vault_quota_exceeded");
+        assert_eq!(over.http_status(), 507);
+    }
+
+    #[test]
+    fn open_sweeps_stale_tmp_blob_files_and_preserves_committed_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vaults");
+        let vault_id = hex_id(0x72);
+        let b1 = hex_id(0xd1);
+
+        {
+            let store = VaultStore::open(&root, DEFAULT_QUOTA_BYTES).unwrap();
+            store.put_keybag(&vault_id, &keybag_json(1, "g1")).unwrap();
+            store
+                .put_blob(&vault_id, &b1, Some(1), b"CZVB1-committed")
+                .unwrap();
+        }
+
+        let blobs_dir = root.join(&vault_id).join("blobs");
+        let stale_tmp = blobs_dir.join(".tmp-crashed-upload");
+        fs::write(&stale_tmp, b"partial-aborted-upload").unwrap();
+        assert!(stale_tmp.is_file());
+
+        let reopened = VaultStore::open(&root, DEFAULT_QUOTA_BYTES).unwrap();
+        assert!(
+            !stale_tmp.exists(),
+            "stale .tmp-* staging file must be swept on VaultStore::open"
+        );
+        let (mut file, len) = reopened.open_blob(&vault_id, &b1).unwrap();
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).unwrap();
+        assert_eq!(len as usize, buf.len());
+        assert_eq!(buf, b"CZVB1-committed");
     }
 }

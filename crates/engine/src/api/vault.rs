@@ -34,7 +34,7 @@ use super::{
 };
 use crate::{
     machine::lifecycle::Lifecycle,
-    vault_store::{validate_hex64, VaultStore, MAX_KEYBAG_BYTES},
+    vault_store::{VaultStore, MAX_ENVELOPE_BYTES, MAX_KEYBAG_BYTES},
 };
 
 type Answer = Result<Response, Refusal>;
@@ -125,7 +125,7 @@ pub(super) fn router(identity: Arc<MachineIdentity>) -> Router {
 
 #[rustfmt::skip]
 fn router_with_state(state: VaultApi) -> Router {
-    let log_limit = DefaultBodyLimit::max(16 << 20);
+    let log_limit = DefaultBodyLimit::max(MAX_ENVELOPE_BYTES + 4096);
     Router::new()
         .route(path::VAULTS, get(list_vaults))
         .route(path::VAULT_KEYBAG, put(put_keybag).get(get_keybag))
@@ -282,6 +282,38 @@ fn parse_blob_generation(query: BlobPutQuery, headers: &HeaderMap) -> Result<Opt
     Ok(Some(parsed))
 }
 
+enum WriteCmd {
+    Chunk(Bytes),
+    Finish,
+}
+
+/// RAII cleanup guard for a staged `.tmp-*` blob file until ownership transfers to `commit_blob`.
+struct StagedGuard {
+    path: Option<std::path::PathBuf>,
+}
+
+impl StagedGuard {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self.path.as_deref().expect("staged path still held")
+    }
+
+    fn into_path(mut self) -> std::path::PathBuf {
+        self.path.take().expect("staged path still held")
+    }
+}
+
+impl Drop for StagedGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// `PUT /v1/vaults/{vault_id}/blobs/{blob_id}`
 async fn put_blob(
     State(api): State<VaultApi>,
@@ -293,18 +325,39 @@ async fn put_blob(
     let (store, authority) = api.authorize(&headers)?;
     let query = parse_query(query)?;
     let generation = parse_blob_generation(query, &headers)?;
-    validate_hex64("vault_id", &vault_id)?;
-    validate_hex64("blob_id", &blob_id)?;
 
-    let staged_path = {
+    let prepared = {
         let store = Arc::clone(&store);
         let vault_id = vault_id.clone();
-        run_blocking(move || store.stage_blob_path(&vault_id)).await?
+        let blob_id = blob_id.clone();
+        run_blocking(move || store.prepare_blob_upload(&vault_id, &blob_id, generation)).await?
     };
 
-    let quota_bytes = store.quota_bytes();
-    let (sender, mut receiver) = tokio::sync::mpsc::channel::<Bytes>(4);
-    let write_path = staged_path.clone();
+    let max_bytes = prepared.remaining_quota_bytes;
+    if let Some(content_length) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+    {
+        if content_length > max_bytes {
+            return Err(Error::capacity(
+                "vault_quota_exceeded",
+                format!(
+                    "vault ciphertext storage quota exceeded ({content_length} > {max_bytes} remaining bytes)"
+                ),
+            )
+            .into());
+        }
+    }
+
+    let staged = {
+        let store = Arc::clone(&store);
+        let vault_id = vault_id.clone();
+        StagedGuard::new(run_blocking(move || store.stage_blob_path(&vault_id)).await?)
+    };
+
+    let (sender, mut receiver) = tokio::sync::mpsc::channel::<WriteCmd>(4);
+    let write_path = staged.path().to_path_buf();
     let writer = tokio::task::spawn_blocking(move || -> Result<u64, Error> {
         let write_result = (|| -> Result<u64, Error> {
             let mut file =
@@ -314,22 +367,39 @@ async fn put_blob(
                         Error::internal("vault_store_io", format!("vault blob stage: {err}"))
                     })?;
             let mut written = 0u64;
-            while let Some(chunk) = receiver.blocking_recv() {
-                written = written.checked_add(chunk.len() as u64).ok_or_else(|| {
-                    Error::capacity(
-                        "vault_quota_exceeded",
-                        "vault ciphertext storage quota exceeded",
-                    )
-                })?;
-                if written > quota_bytes {
-                    return Err(Error::capacity(
-                        "vault_quota_exceeded",
-                        format!("vault ciphertext storage quota exceeded ({written} > {quota_bytes} bytes)"),
-                    ));
+            let mut finished = false;
+            while let Some(cmd) = receiver.blocking_recv() {
+                match cmd {
+                    WriteCmd::Chunk(chunk) => {
+                        written = written.checked_add(chunk.len() as u64).ok_or_else(|| {
+                            Error::capacity(
+                                "vault_quota_exceeded",
+                                "vault ciphertext storage quota exceeded",
+                            )
+                        })?;
+                        if written > max_bytes {
+                            return Err(Error::capacity(
+                                "vault_quota_exceeded",
+                                format!(
+                                    "vault ciphertext storage quota exceeded ({written} > {max_bytes} remaining bytes)"
+                                ),
+                            ));
+                        }
+                        file.write_all(&chunk).map_err(|err| {
+                            Error::internal("vault_store_io", format!("vault blob write: {err}"))
+                        })?;
+                    }
+                    WriteCmd::Finish => {
+                        finished = true;
+                        break;
+                    }
                 }
-                file.write_all(&chunk).map_err(|err| {
-                    Error::internal("vault_store_io", format!("vault blob write: {err}"))
-                })?;
+            }
+            if !finished {
+                return Err(Error::validation(
+                    "request_body_aborted",
+                    "blob upload stream closed before completion",
+                ));
             }
             file.sync_all().map_err(|err| {
                 Error::internal("vault_store_io", format!("vault blob sync: {err}"))
@@ -349,7 +419,7 @@ async fn put_blob(
     while let Some(frame) = frames.next().await {
         match frame {
             Ok(chunk) => {
-                if sender.send(chunk).await.is_err() {
+                if sender.send(WriteCmd::Chunk(chunk)).await.is_err() {
                     break;
                 }
             }
@@ -359,19 +429,28 @@ async fn put_blob(
             }
         }
     }
+    if stream_err.is_none() {
+        let _ = sender.send(WriteCmd::Finish).await;
+    }
     drop(sender);
 
     let written = writer
         .await
         .map_err(|_| Error::internal("vault_operation_stopped", "vault blob write stopped"))?;
     if let Some(err) = stream_err {
-        let _ = std::fs::remove_file(&staged_path);
         return Err(err.into());
     }
     let written = written?;
+    let staged_path = staged.into_path();
 
     let answer = run_blocking(move || {
-        store.commit_blob(&vault_id, &blob_id, generation, &staged_path, written)
+        store.commit_blob(
+            &vault_id,
+            &blob_id,
+            Some(prepared.generation),
+            &staged_path,
+            written,
+        )
     })
     .await?;
     let status = if answer.created {
@@ -398,13 +477,18 @@ async fn get_blob(
         let mut left = length;
         while left > 0 {
             let want = (left as usize).min(buf.len());
-            let next = match reader.read(&mut buf[..want]) {
-                Ok(0) => Err(Error::internal(
-                    "vault_blob_short",
-                    "the ciphertext blob ended before its recorded length",
-                )),
-                Ok(n) => Ok(Bytes::copy_from_slice(&buf[..n])),
-                Err(err) => Err(Error::internal("vault_store_io", err.to_string())),
+            let next = loop {
+                match reader.read(&mut buf[..want]) {
+                    Ok(0) => {
+                        break Err(Error::internal(
+                            "vault_blob_short",
+                            "the ciphertext blob ended before its recorded length",
+                        ));
+                    }
+                    Ok(n) => break Ok(Bytes::copy_from_slice(&buf[..n])),
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => break Err(Error::internal("vault_store_io", err.to_string())),
+                }
             };
             left = match &next {
                 Ok(chunk) => left.saturating_sub(chunk.len() as u64),
@@ -962,6 +1046,80 @@ mod tests {
         assert!(
             !dir_contains_bytes(&vaults_root, canary),
             "raw plaintext canary must NEVER appear anywhere on disk under vaults/"
+        );
+    }
+
+    #[tokio::test]
+    async fn put_blob_rejects_oversized_content_length_and_streams_without_tmp_leaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let vaults_root = dir.path().join("vaults");
+        let compute_key = SigningKey::from_bytes(&[7u8; 32]);
+        let vault_key = SigningKey::from_bytes(&[8u8; 32]);
+        let vault_auth = mint_machine_cap(&vault_key);
+
+        let lifecycle =
+            Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000).unwrap();
+        let store = Arc::new(VaultStore::open(&vaults_root, 256).unwrap());
+        let mut app = router_with_state(VaultApi {
+            authority: Authority {
+                worker_id: WORKER_ID.into(),
+                boot_id: "boot-quota".into(),
+                keys: build_keys(&compute_key, &vault_key),
+            },
+            lifecycle,
+            vault_store: Some(store),
+        });
+
+        let vault_id = hex_id(0x88);
+        let blob_id = hex_id(0x99);
+        let (status, _) = send(
+            &mut app,
+            Method::PUT,
+            &format!("/v1/vaults/{vault_id}/keybag"),
+            Some(&vault_auth),
+            br#"{"generation":1}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Pre-upload Content-Length exceeding remaining quota fails 507 without staging any .tmp-* file.
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/v1/vaults/{vault_id}/blobs/{blob_id}"))
+            .header(header::AUTHORIZATION, &vault_auth)
+            .header(header::CONTENT_LENGTH, "1024")
+            .body(Body::from(vec![0u8; 1024]))
+            .unwrap();
+        let ready =
+            std::future::poll_fn(|cx| <Router as Service<Request<Body>>>::poll_ready(&mut app, cx))
+                .await;
+        ready.unwrap();
+        let resp = <Router as Service<Request<Body>>>::call(&mut app, req)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::INSUFFICIENT_STORAGE);
+        let raw = resp.into_body().collect().await.unwrap().to_bytes();
+        let err: Envelope = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(err.error.code, "vault_quota_exceeded");
+        assert!(!vaults_root.join(&vault_id).join("blobs").exists());
+
+        // Streaming body without Content-Length that exceeds remaining quota fails 507 and cleans up .tmp-*.
+        let (status, raw) = send(
+            &mut app,
+            Method::PUT,
+            &format!("/v1/vaults/{vault_id}/blobs/{blob_id}"),
+            Some(&vault_auth),
+            vec![0xabu8; 512],
+        )
+        .await;
+        assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+        let err: Envelope = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(err.error.code, "vault_quota_exceeded");
+        let blobs_dir = vaults_root.join(&vault_id).join("blobs");
+        let leftover: Vec<_> = std::fs::read_dir(&blobs_dir).unwrap().flatten().collect();
+        assert!(
+            leftover.is_empty(),
+            "aborted over-quota upload must leave zero .tmp-* files"
         );
     }
 }
