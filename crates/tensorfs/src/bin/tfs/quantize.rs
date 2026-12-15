@@ -31,6 +31,36 @@ mod enabled {
 
     use crate::{object, Args, Done};
 
+    /// Default tensor key globs excluded when quantizing with any `ggml.*` scheme so vision
+    /// encoders/projectors (synthesized separately into `mmproj`) and MoE router/shared-expert
+    /// gates (required in F32 by `llama.cpp`) stay plain BF16/F32 unless explicitly included.
+    const GGML_DEFAULT_EXCLUDES: &[&str] = &[
+        "*visual.*",
+        "*vision_tower.*",
+        "*vision_model.*",
+        "*multi_modal_projector.*",
+        "*mm_projector.*",
+        "*mlp.gate.weight",
+        "*shared_expert_gate.weight",
+        "*block_sparse_moe.gate.weight",
+    ];
+
+    /// For 256-element super-block `ggml.*` schemes (`ggml.q4_k`, `ggml.q5_k`, `ggml.q6_k`), also
+    /// keep Qwen3.5 linear-attention output projections plain by default because their V-head
+    /// column reorder (`head_dim = 128`) cannot permute half of a 256-element block in place.
+    const GGML_BLOCK256_DEFAULT_EXCLUDES: &[&str] = &[
+        "*visual.*",
+        "*vision_tower.*",
+        "*vision_model.*",
+        "*multi_modal_projector.*",
+        "*mm_projector.*",
+        "*mlp.gate.weight",
+        "*shared_expert_gate.weight",
+        "*block_sparse_moe.gate.weight",
+        "*linear_attn.out_proj.weight",
+        "*ssm_out.weight",
+    ];
+
     #[derive(Clone, Debug)]
     struct SchemeSpec {
         name: &'static str,
@@ -38,6 +68,7 @@ mod enabled {
         strategy: &'static str,
         block: u64,
         default_lane: &'static str,
+        default_excludes: &'static [&'static str],
     }
 
     impl SchemeSpec {
@@ -49,6 +80,7 @@ mod enabled {
                     strategy: encode::CONVROT_STRATEGY,
                     block: 256,
                     default_lane: "int8",
+                    default_excludes: &[],
                 }),
                 "fp8.rowwise" => Ok(Self {
                     name: "fp8.rowwise",
@@ -56,6 +88,7 @@ mod enabled {
                     strategy: encode::FP8_ROWWISE_STRATEGY,
                     block: 1,
                     default_lane: "fp8",
+                    default_excludes: &[],
                 }),
                 "nvfp4" => Ok(Self {
                     name: "nvfp4",
@@ -67,6 +100,7 @@ mod enabled {
                     strategy: encode::MIN_SSE_STRATEGY,
                     block: 16,
                     default_lane: "nvfp4",
+                    default_excludes: &[],
                 }),
                 "w4a8.convrot" => Ok(Self {
                     name: "w4a8.convrot",
@@ -74,11 +108,56 @@ mod enabled {
                     strategy: encode::W4A8_STRATEGY,
                     block: 256,
                     default_lane: "w4a8",
+                    default_excludes: &[],
                 }),
+                "ggml.q8_0" => {
+                    let ty = encode::ggml_written("ggml.q8_0").expect("ggml.q8_0 is supported");
+                    Ok(Self {
+                        name: "ggml.q8_0",
+                        encoding: ty.encoding(),
+                        strategy: encode::GGML_REF_STRATEGY,
+                        block: ty.block,
+                        default_lane: "q8_0",
+                        default_excludes: GGML_DEFAULT_EXCLUDES,
+                    })
+                }
+                "ggml.q4_k" => {
+                    let ty = encode::ggml_written("ggml.q4_k").expect("ggml.q4_k is supported");
+                    Ok(Self {
+                        name: "ggml.q4_k",
+                        encoding: ty.encoding(),
+                        strategy: encode::GGML_REF_STRATEGY,
+                        block: ty.block,
+                        default_lane: "q4_k",
+                        default_excludes: GGML_BLOCK256_DEFAULT_EXCLUDES,
+                    })
+                }
+                "ggml.q5_k" => {
+                    let ty = encode::ggml_written("ggml.q5_k").expect("ggml.q5_k is supported");
+                    Ok(Self {
+                        name: "ggml.q5_k",
+                        encoding: ty.encoding(),
+                        strategy: encode::GGML_REF_STRATEGY,
+                        block: ty.block,
+                        default_lane: "q5_k",
+                        default_excludes: GGML_BLOCK256_DEFAULT_EXCLUDES,
+                    })
+                }
+                "ggml.q6_k" => {
+                    let ty = encode::ggml_written("ggml.q6_k").expect("ggml.q6_k is supported");
+                    Ok(Self {
+                        name: "ggml.q6_k",
+                        encoding: ty.encoding(),
+                        strategy: encode::GGML_REF_STRATEGY,
+                        block: ty.block,
+                        default_lane: "q6_k",
+                        default_excludes: GGML_BLOCK256_DEFAULT_EXCLUDES,
+                    })
+                }
                 other => fail(
                     Kind::Invalid,
                     format!(
-                        "unknown --scheme {other:?}: expected int8.convrot, fp8.rowwise, nvfp4 or w4a8.convrot"
+                        "unknown --scheme {other:?}: expected int8.convrot, fp8.rowwise, nvfp4, w4a8.convrot, ggml.q8_0, ggml.q4_k, ggml.q5_k or ggml.q6_k"
                     ),
                 ),
             }
@@ -268,6 +347,26 @@ mod enabled {
         glob_match(glob, full_key) || glob_match(glob, key)
     }
 
+    fn effective_excludes<'a>(
+        scheme: &SchemeSpec,
+        includes: &[&'a str],
+        excludes: &[&'a str],
+    ) -> Vec<&'a str> {
+        let mut out = Vec::with_capacity(
+            excludes.len()
+                + if includes.is_empty() {
+                    scheme.default_excludes.len()
+                } else {
+                    0
+                },
+        );
+        if includes.is_empty() {
+            out.extend_from_slice(scheme.default_excludes);
+        }
+        out.extend_from_slice(excludes);
+        out
+    }
+
     fn select_tensors(
         source: &Checkpoint,
         scheme: &SchemeSpec,
@@ -275,6 +374,7 @@ mod enabled {
         includes: &[&str],
         excludes: &[&str],
     ) -> Result<Vec<QuantizeTensor>> {
+        let excludes = effective_excludes(scheme, includes, excludes);
         let known_components: BTreeSet<&str> =
             source.components().iter().map(|c| c.name()).collect();
         for &name in components {
@@ -489,6 +589,7 @@ mod enabled {
             .await?;
 
         let selected = select_tensors(&source, &scheme, &components, &includes, &excludes)?;
+        let recorded_excludes = effective_excludes(&scheme, &includes, &excludes);
 
         let writer_options = match &output {
             Output::Upload(target) => WriterOptions {
@@ -521,7 +622,7 @@ mod enabled {
                 lane,
                 &components,
                 &includes,
-                &excludes,
+                &recorded_excludes,
                 &selected,
             ),
         )?;
@@ -586,7 +687,7 @@ mod enabled {
         use tensorfs::format::{Body, ClassRef, Dtype, Encoding, Value};
         use tensorfs::{Client, Config, Open, Selection, WriterOptions};
 
-        use super::{glob_match, matches_key, run};
+        use super::{glob_match, matches_key, run, SchemeSpec};
         use crate::Args;
 
         fn read_safetensors_header(path: &PathBuf) -> BTreeMap<String, Vec<u64>> {
@@ -950,6 +1051,226 @@ mod enabled {
                     &dest_str,
                 ]);
                 assert!(run(&client, dir.path(), &two_out_args).await.is_err());
+            });
+        }
+
+        #[test]
+        fn scheme_spec_parses_all_ggml_schemes() {
+            for (name, block, default_lane) in [
+                ("ggml.q8_0", 32u64, "q8_0"),
+                ("ggml.q4_k", 256, "q4_k"),
+                ("ggml.q5_k", 256, "q5_k"),
+                ("ggml.q6_k", 256, "q6_k"),
+            ] {
+                let spec = SchemeSpec::parse(name).expect("parse ggml scheme");
+                assert_eq!(spec.name, name);
+                assert_eq!(spec.block, block);
+                assert_eq!(spec.default_lane, default_lane);
+                assert_eq!(spec.strategy, tensorfs::format::encode::GGML_REF_STRATEGY);
+                assert_eq!(spec.encoding.scheme, name);
+                assert!(!spec.default_excludes.is_empty());
+            }
+            let err = SchemeSpec::parse("ggml.unknown").expect_err("unknown scheme must fail");
+            assert!(err.detail.contains("ggml.q8_0"));
+        }
+
+        #[test]
+        fn ggml_quantize_default_excludes_keep_vision_and_moe_gates_plain() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+
+            rt.block_on(async {
+                let dir = tempdir().expect("tempdir");
+                let config = Config {
+                    cache_dir: dir.path().to_path_buf(),
+                    ..Config::from_env()
+                };
+                let client = Client::new(config).expect("client");
+
+                let mat = bf16_matrix_bytes(16, 256, 11);
+                let row1 = bf16_matrix_bytes(1, 256, 13);
+
+                let plain_kept_keys = [
+                    "model.visual.blocks.0.attn.qkv.weight",
+                    "vision_tower.encoder.layers.0.fc1.weight",
+                    "vision_model.encoder.layers.0.fc1.weight",
+                    "multi_modal_projector.linear_1.weight",
+                    "model.mm_projector.0.weight",
+                    "model.language_model.layers.0.mlp.gate.weight",
+                    "model.language_model.layers.0.block_sparse_moe.gate.weight",
+                ];
+
+                {
+                    let mut w = client
+                        .writer(WriterOptions {
+                            model_id: Some("local/src-vlm-moe"),
+                            lane: Some("bf16"),
+                            ..WriterOptions::default()
+                        })
+                        .expect("source writer");
+                    {
+                        let mut comp = w
+                            .component(
+                                "model",
+                                ClassRef::new("transformers", "4.50.0", "Qwen3VLMoeForConditionalGeneration"),
+                                Default::default(),
+                                None,
+                            )
+                            .expect("model component");
+                        comp.put(
+                            "model.language_model.layers.0.self_attn.q_proj.weight",
+                            Dtype::BF16,
+                            &[16, 256],
+                            &mut mat.as_slice(),
+                        )
+                        .expect("put q_proj");
+                        comp.put(
+                            "model.language_model.layers.0.linear_attn.out_proj.weight",
+                            Dtype::BF16,
+                            &[16, 256],
+                            &mut mat.as_slice(),
+                        )
+                        .expect("put out_proj");
+                        comp.put(
+                            "model.language_model.layers.0.mlp.gate_proj.weight",
+                            Dtype::BF16,
+                            &[16, 256],
+                            &mut mat.as_slice(),
+                        )
+                        .expect("put gate_proj");
+                        comp.put(
+                            "model.language_model.layers.0.mlp.shared_expert_gate.weight",
+                            Dtype::BF16,
+                            &[1, 256],
+                            &mut row1.as_slice(),
+                        )
+                        .expect("put shared_expert_gate");
+                        for key in plain_kept_keys {
+                            comp.put(key, Dtype::BF16, &[16, 256], &mut mat.as_slice())
+                                .expect("put excluded tensor");
+                        }
+                    }
+                    w.commit().await.expect("commit source");
+                }
+
+                // 1. ggml.q8_0 quantizes q_proj, linear_attn.out_proj, and dense mlp.gate_proj,
+                //    while leaving all vision towers/projectors and MoE router gates plain BF16.
+                let q8_args = parse_args(&[
+                    "quantize",
+                    "local/src-vlm-moe",
+                    "--scheme",
+                    "ggml.q8_0",
+                    "--name",
+                    "local/out-q8",
+                    "--max-buffer-mib",
+                    "16",
+                ]);
+                let (q8_doc, _) = run(&client, dir.path(), &q8_args)
+                    .await
+                    .expect("ggml.q8_0 quantize succeeds")
+                    .expect("valid args");
+                assert_eq!(q8_doc["lane"], "q8_0");
+                assert_eq!(q8_doc["scheme"], "ggml.q8_0");
+                assert_eq!(q8_doc["encoded_keys"], 3);
+
+                let q8_ck = client
+                    .open(
+                        "local/out-q8",
+                        &Open {
+                            lane: Some("q8_0".into()),
+                            gpus: Some(vec![]),
+                            ..Open::default()
+                        },
+                    )
+                    .await
+                    .expect("reopen q8_0");
+                assert!(q8_ck.verify(&Selection::All).expect("verify q8_0").is_ok());
+                let q8_profile = tensorfs::precision::Profile::of(q8_ck.header());
+                assert_eq!(q8_profile.family, "q8_0");
+                assert_eq!(q8_profile.bits, 8);
+
+                let q8_comp = q8_ck.component("model").expect("model component");
+                for quantized_key in [
+                    "model.language_model.layers.0.self_attn.q_proj.weight",
+                    "model.language_model.layers.0.linear_attn.out_proj.weight",
+                    "model.language_model.layers.0.mlp.gate_proj.weight",
+                ] {
+                    let t = q8_comp
+                        .tensors()
+                        .iter()
+                        .find(|t| t.key == quantized_key)
+                        .expect("quantized tensor");
+                    assert!(
+                        matches!(&t.body, Body::Encoded { encoding, .. } if encoding.scheme == "ggml.q8_0"),
+                        "expected {quantized_key} to be ggml.q8_0"
+                    );
+                }
+                for kept_key in plain_kept_keys
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(
+                        "model.language_model.layers.0.mlp.shared_expert_gate.weight",
+                    ))
+                {
+                    let t = q8_comp
+                        .tensors()
+                        .iter()
+                        .find(|t| t.key == kept_key)
+                        .expect("excluded tensor");
+                    assert!(
+                        matches!(t.body, Body::Data(_)),
+                        "expected {kept_key} to stay plain BF16"
+                    );
+                }
+
+                // 2. ggml.q4_k (block 256) additionally keeps linear_attn.out_proj plain so
+                //    Qwen3.5 V-head column reordering (head_dim=128) is never broken.
+                let q4_args = parse_args(&[
+                    "quantize",
+                    "local/src-vlm-moe",
+                    "--scheme",
+                    "ggml.q4_k",
+                    "--name",
+                    "local/out-q4",
+                    "--max-buffer-mib",
+                    "16",
+                ]);
+                let (q4_doc, _) = run(&client, dir.path(), &q4_args)
+                    .await
+                    .expect("ggml.q4_k quantize succeeds")
+                    .expect("valid args");
+                assert_eq!(q4_doc["lane"], "q4_k");
+                assert_eq!(q4_doc["scheme"], "ggml.q4_k");
+                assert_eq!(q4_doc["encoded_keys"], 2);
+
+                let q4_ck = client
+                    .open(
+                        "local/out-q4",
+                        &Open {
+                            lane: Some("q4_k".into()),
+                            gpus: Some(vec![]),
+                            ..Open::default()
+                        },
+                    )
+                    .await
+                    .expect("reopen q4_k");
+                assert!(q4_ck.verify(&Selection::All).expect("verify q4_k").is_ok());
+                let q4_profile = tensorfs::precision::Profile::of(q4_ck.header());
+                assert_eq!(q4_profile.family, "q4_k");
+                assert_eq!(q4_profile.bits, 4);
+
+                let q4_comp = q4_ck.component("model").expect("model component");
+                let out_proj = q4_comp
+                    .tensors()
+                    .iter()
+                    .find(|t| t.key == "model.language_model.layers.0.linear_attn.out_proj.weight")
+                    .expect("out_proj");
+                assert!(
+                    matches!(out_proj.body, Body::Data(_)),
+                    "ggml.q4_k must keep linear_attn.out_proj plain by default"
+                );
             });
         }
     }

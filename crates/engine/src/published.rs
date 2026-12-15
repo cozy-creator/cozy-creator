@@ -361,7 +361,7 @@ pub(crate) struct Publisher {
 const FRESH: Duration = Duration::from_secs(10 * 60);
 
 /// The rule held answers and the preparations made of them were resolved under: one moved makes them again.
-const RESOLVE: &str = "resolve-v6";
+const RESOLVE: &str = "resolve-v7";
 
 /// What a capability's reads resolved to (`Publisher::resolve`), by it and the name and hardware asked, and when: kept `ASKED_FOR`.
 static ASKED: std::sync::LazyLock<Mutex<HashMap<String, Arc<Mutex<Option<(Instant, Answer)>>>>>> = std::sync::LazyLock::new(Mutex::default);

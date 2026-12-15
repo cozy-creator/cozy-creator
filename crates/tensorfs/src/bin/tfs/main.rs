@@ -27,7 +27,7 @@ const VERBS: &[&str] = &[
     "inspect <ref>",
     "verify <ref>",
     "repack <src-ref> <dst-ref> [--lane <lane>]  lossless CPU repack into block-scoped 64 MiB slabs",
-    "quantize <ref> [--scheme <s|int8.convrot>] [--component <c>]... [--include <glob>]... [--exclude <glob>]... [--lane <lane>] (--upload <org/name> | --name local/<name> | --dest <path.cozytensors>) [--max-buffer-mib <n>] [--max-relative-frobenius <f>] [--resume <key>]",
+    "quantize <ref> [--scheme <int8.convrot|fp8.rowwise|nvfp4|w4a8.convrot|ggml.q8_0|ggml.q4_k|ggml.q5_k|ggml.q6_k>] [--component <c>]... [--include <glob>]... [--exclude <glob>]... [--lane <lane>] (--upload <org/name> | --name local/<name> | --dest <path.cozytensors>) [--max-buffer-mib <n>] [--max-relative-frobenius <f>] [--resume <key>]",
     "ceiling [<path>] [--gpu <n>]              measure what reads from <path>'s volume (and to GPU n) reach",
     "conform endpoint <url> [--write] [--token-env <VAR>]",
     "dev ckpt [--name local/<name>] [--blocks <n>] [--scale <n>] [--plain] [--no-configs]",
