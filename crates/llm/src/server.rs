@@ -9318,9 +9318,11 @@ mod tests {
             )
             .expect("finish_qwen_vlm_reply bad");
         assert_eq!(bad_reply["ok"], false);
-        assert_eq!(bad_reply["code"], "schema_validation_failed");
+        assert_eq!(bad_reply["outcome"]["terminal"], "failed");
+        assert_eq!(bad_reply["outcome"]["code"], "schema_validation_failed");
 
-        // 4. `finish_invoke_reply` also validates and attaches `json` alongside `text`.
+        // 4. `finish_invoke_reply` also validates and attaches `json` alongside `text`, and
+        //    reports `outcome.code == "schema_validation_failed"` on malformed/incomplete output.
         let spool_gen = dir.path().join("spool_gen");
         fs::create_dir_all(&spool_gen).expect("create spool_gen");
         let gen_reply = server
@@ -9336,5 +9338,19 @@ mod tests {
             serde_json::from_slice(&fs::read(spool_gen.join(RESULT_DOCUMENT)).unwrap()).unwrap();
         assert_eq!(gen_doc["text"], json!(valid_json_text));
         assert_eq!(gen_doc["json"]["ok"], json!(true));
+
+        let spool_gen_bad = dir.path().join("spool_gen_bad");
+        fs::create_dir_all(&spool_gen_bad).expect("create spool_gen_bad");
+        let gen_bad_reply = server
+            .finish_invoke_reply(
+                &make_invoke("req-gen-bad", spool_gen_bad),
+                0,
+                &make_output(r#"{"extra_fingers":false"#),
+                gen_req.schema.as_ref(),
+            )
+            .expect("finish_invoke_reply bad");
+        assert_eq!(gen_bad_reply["ok"], false);
+        assert_eq!(gen_bad_reply["outcome"]["terminal"], "failed");
+        assert_eq!(gen_bad_reply["outcome"]["code"], "schema_validation_failed");
     }
 }

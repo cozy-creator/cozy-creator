@@ -174,7 +174,10 @@ struct GbnfCompiler<'a> {
     rules: Vec<(String, String)>,
     next_id: usize,
     ref_rules: HashMap<String, String>,
-    active_refs: BTreeSet<String>,
+    /// `$ref` pointers currently being expanded without having crossed a structural delimiter
+    /// (`object` `"{"` or `array` `"["`). Re-entering any pointer in this set indicates an
+    /// unguarded left-recursive cycle (e.g. `{"$ref": "#"}` or `a -> b -> a`) and is refused.
+    unguarded_refs: BTreeSet<String>,
     need_space: bool,
     need_char: bool,
     need_string: bool,
@@ -194,7 +197,7 @@ impl<'a> GbnfCompiler<'a> {
             rules: Vec::new(),
             next_id: 0,
             ref_rules: HashMap::new(),
-            active_refs: BTreeSet::new(),
+            unguarded_refs: BTreeSet::new(),
             need_space: true,
             need_char: false,
             need_string: false,
@@ -314,20 +317,23 @@ impl<'a> GbnfCompiler<'a> {
             let ref_str = ref_val
                 .as_str()
                 .ok_or_else(|| SchemaError::invalid(path, "`$ref` must be a string"))?;
-            if let Some(existing) = self.ref_rules.get(ref_str) {
-                return Ok(existing.clone());
-            }
-            if !self.active_refs.insert(ref_str.to_owned()) {
+            if self.unguarded_refs.contains(ref_str) {
                 return Err(SchemaError::invalid(
                     path,
-                    format!("cyclic `$ref` `{ref_str}` without a named rule"),
+                    format!(
+                        "unguarded cyclic `$ref` `{ref_str}` produces a left-recursive grammar"
+                    ),
                 ));
+            }
+            if let Some(existing) = self.ref_rules.get(ref_str) {
+                return Ok(existing.clone());
             }
             let target = resolve_local_ref(self.root, ref_str, path)?;
             let rule_name = self.alloc_rule_name(ref_str.rsplit('/').next().unwrap_or("ref"))?;
             self.ref_rules.insert(ref_str.to_owned(), rule_name.clone());
+            self.unguarded_refs.insert(ref_str.to_owned());
             let expr = self.compile_node(target, ref_str, depth + 1)?;
-            self.active_refs.remove(ref_str);
+            self.unguarded_refs.remove(ref_str);
             self.rules.push((rule_name.clone(), expr));
             return Ok(rule_name);
         }
@@ -468,6 +474,10 @@ impl<'a> GbnfCompiler<'a> {
         }
         match (min_len, max_len) {
             (None, None) => Ok(self.use_string().to_owned()),
+            (None | Some(0), Some(0)) => {
+                self.need_space = true;
+                Ok("\"\\\"\\\"\" space".to_owned())
+            }
             (min, max) => {
                 self.need_space = true;
                 self.need_char = true;
@@ -483,6 +493,19 @@ impl<'a> GbnfCompiler<'a> {
     }
 
     fn compile_array(
+        &mut self,
+        obj: &Map<String, Value>,
+        path: &str,
+        depth: usize,
+    ) -> Result<String, SchemaError> {
+        // Crossing `"["` guards any enclosing recursive `$ref` against left recursion.
+        let saved_unguarded = std::mem::take(&mut self.unguarded_refs);
+        let result = self.compile_array_inner(obj, path, depth);
+        self.unguarded_refs = saved_unguarded;
+        result
+    }
+
+    fn compile_array_inner(
         &mut self,
         obj: &Map<String, Value>,
         path: &str,
@@ -556,6 +579,19 @@ impl<'a> GbnfCompiler<'a> {
     }
 
     fn compile_object(
+        &mut self,
+        obj: &Map<String, Value>,
+        path: &str,
+        depth: usize,
+    ) -> Result<String, SchemaError> {
+        // Crossing `"{"` guards any enclosing recursive `$ref` against left recursion.
+        let saved_unguarded = std::mem::take(&mut self.unguarded_refs);
+        let result = self.compile_object_inner(obj, path, depth);
+        self.unguarded_refs = saved_unguarded;
+        result
+    }
+
+    fn compile_object_inner(
         &mut self,
         obj: &Map<String, Value>,
         path: &str,
@@ -1467,5 +1503,108 @@ mod tests {
             deep = json!({"type": "array", "items": deep});
         }
         assert!(json_schema_to_gbnf(&deep).is_err());
+    }
+
+    #[test]
+    fn refuses_unguarded_ref_cycles_and_allows_guarded_structural_recursion() {
+        // 1. Direct root self-cycle `{"$ref": "#"}` must be refused.
+        let root_cycle = json!({"$ref": "#"});
+        let err = json_schema_to_gbnf(&root_cycle).expect_err("direct self-cycle must fail");
+        assert!(
+            err.to_string().contains("unguarded cyclic `$ref`"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Mutual alias cycle `a -> b -> a` with zero intervening tokens must be refused.
+        let mutual_cycle = json!({
+            "$defs": {
+                "a": { "$ref": "#/$defs/b" },
+                "b": { "$ref": "#/$defs/a" }
+            },
+            "$ref": "#/$defs/a"
+        });
+        let err = json_schema_to_gbnf(&mutual_cycle).expect_err("a -> b -> a cycle must fail");
+        assert!(
+            err.to_string().contains("unguarded cyclic `$ref`"),
+            "unexpected error: {err}"
+        );
+
+        // 3. Left-recursive `anyOf` cycle with no leading terminal token must be refused.
+        let any_of_cycle = json!({
+            "$defs": {
+                "a": { "anyOf": [{ "$ref": "#/$defs/a" }, { "type": "string" }] }
+            },
+            "$ref": "#/$defs/a"
+        });
+        let err =
+            json_schema_to_gbnf(&any_of_cycle).expect_err("left-recursive anyOf cycle must fail");
+        assert!(
+            err.to_string().contains("unguarded cyclic `$ref`"),
+            "unexpected error: {err}"
+        );
+
+        // 4. Guarded structural object recursion (`node -> object -> next: $ref node`) succeeds.
+        let linked_list = json!({
+            "$defs": {
+                "node": {
+                    "type": "object",
+                    "properties": {
+                        "value": { "type": "string" },
+                        "next": { "anyOf": [{ "$ref": "#/$defs/node" }, { "type": "null" }] }
+                    },
+                    "required": ["value", "next"],
+                    "additionalProperties": false
+                }
+            },
+            "$ref": "#/$defs/node"
+        });
+        let list_gbnf =
+            json_schema_to_gbnf(&linked_list).expect("guarded object recursion compiles");
+        assert_gbnf_well_formed(&list_gbnf);
+        assert!(
+            parse_and_validate_json(
+                r#"{"value":"a","next":{"value":"b","next":null}}"#,
+                &linked_list
+            )
+            .is_ok()
+        );
+        assert!(parse_and_validate_json(r#"{"value":"a","next":123}"#, &linked_list).is_err());
+
+        // 5. Guarded structural array recursion (`tree -> array -> items: $ref tree`) succeeds.
+        let nested_tree = json!({
+            "$defs": {
+                "tree": {
+                    "type": "array",
+                    "items": { "anyOf": [{ "$ref": "#/$defs/tree" }, { "type": "integer" }] }
+                }
+            },
+            "$ref": "#/$defs/tree"
+        });
+        let tree_gbnf =
+            json_schema_to_gbnf(&nested_tree).expect("guarded array recursion compiles");
+        assert_gbnf_well_formed(&tree_gbnf);
+        assert!(parse_and_validate_json("[1, [2, [3]], []]", &nested_tree).is_ok());
+        assert!(parse_and_validate_json(r#"[1, ["bad"]]"#, &nested_tree).is_err());
+    }
+
+    #[test]
+    fn empty_string_bounds_emit_empty_literal_without_char_zero() {
+        for schema in [
+            json!({"type": "string", "minLength": 0, "maxLength": 0}),
+            json!({"type": "string", "maxLength": 0}),
+        ] {
+            let gbnf = json_schema_to_gbnf(&schema).expect("empty-string schema compiles");
+            assert_gbnf_well_formed(&gbnf);
+            assert!(
+                gbnf.contains("root ::= \"\\\"\\\"\" space"),
+                "expected empty JSON string literal, got:\n{gbnf}"
+            );
+            assert!(
+                !gbnf.contains("char{0}"),
+                "must not emit `char{{0}}`, got:\n{gbnf}"
+            );
+            assert!(parse_and_validate_json("\"\"", &schema).is_ok());
+            assert!(parse_and_validate_json("\"a\"", &schema).is_err());
+        }
     }
 }
