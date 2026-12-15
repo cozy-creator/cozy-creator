@@ -474,7 +474,7 @@ impl TargetCheckpoint {
         {
             return true;
         }
-        frame.resident.iter().any(|resident| {
+        frame.node.resident.iter().any(|resident| {
             resident.level.eq_ignore_ascii_case("gpu")
                 && resident.checkpoints.iter().any(|digest| {
                     self.digest
@@ -578,7 +578,7 @@ pub(crate) fn select_vlm_machine<'a>(
         .iter()
         .filter(|c| {
             if c.frame.broken.is_some()
-                || !(c.frame.phase.is_empty() || c.frame.phase == "ready")
+                || !matches!(c.frame.node.phase, v1::NodePhase::Unknown | v1::NodePhase::Ready)
                 || c.frame.serving_gpus == 0
                 || !c.frame.gpus.iter().any(|gpu| gpu.out_of_service.is_empty())
                 || c.frame.gpus.iter().any(|gpu| gpu.memory_limit_bytes > 0)
@@ -640,7 +640,7 @@ pub(crate) fn select_vlm_machine<'a>(
             };
             let locality_tier: u8 = match c.kind {
                 MachineKind::Rental | MachineKind::Added => 0,
-                MachineKind::Local => 1,
+                MachineKind::Local | MachineKind::Unknown => 1,
             };
             let (saturated_tier, load_per_gpu_milli, active_runs) = gpu_load(&c.frame);
             (
@@ -2016,7 +2016,7 @@ mod tests {
             name: name.to_owned(),
             kind,
             frame: v1::StatusFrame {
-                phase: "ready".into(),
+                node: v1::NodeStatus { phase: v1::NodePhase::Ready, ..Default::default() },
                 gpus,
                 serving_gpus: gpu_count,
                 ..Default::default()
@@ -2157,7 +2157,7 @@ mod tests {
             "sha256:qwen4v02",
             Some(true),
         ));
-        zodd_resident.frame.resident.push(v1::Resident {
+        zodd_resident.frame.node.resident.push(v1::Resident {
             checkpoints: vec!["sha256:qwen4v02".into()],
             gpus: vec![0],
             level: "gpu".into(),
@@ -2328,14 +2328,14 @@ mod tests {
             name: "cpu-box".into(),
             kind: MachineKind::Rental,
             frame: v1::StatusFrame {
-                phase: "ready".into(),
+                node: v1::NodeStatus { phase: v1::NodePhase::Ready, ..Default::default() },
                 ..Default::default()
             },
         };
         let mut zero_serving = ready_gpu_candidate("zero-serving", MachineKind::Rental);
         zero_serving.frame.serving_gpus = 0;
         let mut booting = ready_gpu_candidate("booting-pod", MachineKind::Rental);
-        booting.frame.phase = "booting".into();
+        booting.frame.node.phase = v1::NodePhase::Booting;
         let mut broken = ready_gpu_candidate("broken-pod", MachineKind::Rental);
         broken.frame.broken = Some(v1::Broken {
             code: "stuck_in_driver".into(),

@@ -1191,7 +1191,7 @@ fn absent(frame: &StatusFrame, model: &v1::ModelRef) -> Fetch {
 /// a machine that ran it was quoted their download every time.
 fn fetches(frame: &StatusFrame, function: &str, model: &v1::ModelRef) -> Fetch {
     let header = header(frame, model);
-    if frame.resident.iter().any(|resident| resident.checkpoints.contains(&header)) {
+    if frame.node.resident.iter().any(|resident| resident.checkpoints.contains(&header)) {
         return Fetch::default();
     }
     let timed = frame.times.iter().flatten().find(|timed| !function.is_empty() && timed.function == function);
@@ -1210,7 +1210,7 @@ fn fetches(frame: &StatusFrame, function: &str, model: &v1::ModelRef) -> Fetch {
 /// what its held checkpoint lacks (`absent`), whatever a run of it read.
 fn lands(frame: &StatusFrame, model: &v1::ModelRef) -> u64 {
     let header = header(frame, model);
-    match frame.resident.iter().any(|resident| resident.checkpoints.contains(&header)) {
+    match frame.node.resident.iter().any(|resident| resident.checkpoints.contains(&header)) {
         true => 0,
         false => absent(frame, model).bytes,
     }
@@ -1254,7 +1254,7 @@ fn gpu_warm_gpus(frame: &StatusFrame, models: &[v1::ModelRef]) -> HashSet<u32> {
     }
     let wanted: HashSet<String> = models.iter().map(|m| header(frame, m)).collect();
     let mut gpus = HashSet::new();
-    for r in frame.resident.iter().filter(|r| is_gpu_level(&r.level)) {
+    for r in frame.node.resident.iter().filter(|r| is_gpu_level(&r.level)) {
         if r.checkpoints.iter().any(|c| wanted.contains(c)) {
             if r.gpus.is_empty() {
                 gpus.insert(0);
@@ -1274,7 +1274,7 @@ fn gpu_resident_gpus(frame: &StatusFrame, models: &[v1::ModelRef]) -> HashSet<u3
     }
     let headers: Vec<String> = models.iter().map(|m| header(frame, m)).collect();
     let mut by_gpu: HashMap<u32, HashSet<&str>> = HashMap::new();
-    for r in frame.resident.iter().filter(|r| is_gpu_level(&r.level)) {
+    for r in frame.node.resident.iter().filter(|r| is_gpu_level(&r.level)) {
         let gpu_list: &[u32] = if r.gpus.is_empty() { &[0] } else { &r.gpus };
         for &g in gpu_list {
             let set = by_gpu.entry(g).or_default();
@@ -1297,6 +1297,7 @@ fn host_resident(frame: &StatusFrame, models: &[v1::ModelRef], allow_gpu: bool) 
         return false;
     }
     let loaded: HashSet<&String> = frame
+        .node
         .resident
         .iter()
         .filter(|r| is_host_level(&r.level) || (allow_gpu && is_gpu_level(&r.level)))
@@ -1469,7 +1470,7 @@ pub fn quote(frame: &StatusFrame, now_ms: i64, jobs: &[EstimateJob], references:
         }
         // Explicit `--gpus N` exceeding this machine's in-service GPU count cannot silently
         // downgrade to a narrower machine. Judge once the machine has reported its GPU count.
-        let known_gpus = frame.booting.is_none() && (!frame.phase.is_empty() || !frame.gpus.is_empty() || frame.serving_gpus > 0);
+        let known_gpus = frame.booting.is_none() && (frame.node.phase.is_known() || !frame.gpus.is_empty() || frame.serving_gpus > 0);
         if job.gpus > 0 && known_gpus && (job.gpus as usize) > machine.gpus {
             let have = match machine.gpus {
                 0 => "no GPUs in service".to_owned(),
@@ -1484,7 +1485,7 @@ pub fn quote(frame: &StatusFrame, now_ms: i64, jobs: &[EstimateJob], references:
         // A machine that says it has no GPU takes one that builds a model only on a time measured without one (cl-1279, Paul 11-18:
         // "why are you trying to place jobs on a machine that cannot run them?"; CPU rows are "for workloads that can run without a
         // GPU"): its own runs of it, or its CPU row. Never a minute assumed. One that hasn't said what it has isn't judged so.
-        let gpuless = frame.gpus.is_empty() && frame.booting.is_none() && !frame.phase.is_empty();
+        let gpuless = frame.gpus.is_empty() && frame.booting.is_none() && frame.node.phase.is_known();
         if job.gpu && gpuless && !matches!(quote.basis, Basis::Measured | Basis::Reference) {
             quote.refusal = refused(NO_GPU, "it has no GPU, and nothing measured says this runs without one".into());
             asked.push((None, quote));
@@ -1605,7 +1606,7 @@ mod tests {
             })
             .collect();
         StatusFrame {
-            phase: "ready".into(),
+            node: v1::NodeStatus { phase: v1::NodePhase::Ready, ..Default::default() },
             gpus,
             serving_gpus: serving,
             ..Default::default()
@@ -1660,7 +1661,7 @@ mod tests {
 
         // Explicit `--gpus 1` on a ready CPU-only machine refuses cleanly with `insufficient_gpus`.
         let cpu_only = StatusFrame {
-            phase: "ready".into(),
+            node: v1::NodeStatus { phase: v1::NodePhase::Ready, ..Default::default() },
             ..Default::default()
         };
         let q_cpu = quote(&cpu_only, 1_000, &[sample_job(1)], &refs);
@@ -1680,7 +1681,7 @@ mod residency_tests {
 
     fn base_frame(gpus: u32, model_manifest: &str, load_ms: f64, run_ms: f64) -> StatusFrame {
         StatusFrame {
-            phase: "ready".into(),
+            node: v1::NodeStatus { phase: v1::NodePhase::Ready, ..Default::default() },
             serving_gpus: gpus,
             gpus: (0..gpus)
                 .map(|index| v1::Gpu {
@@ -1751,14 +1752,14 @@ mod residency_tests {
         let job = h3_job("0", manifest);
 
         let mut gpu_pod = base_frame(1, manifest, 12_000.0, 40_000.0);
-        gpu_pod.resident.push(v1::Resident {
+        gpu_pod.node.resident.push(v1::Resident {
             checkpoints: vec![manifest.into()],
             gpus: vec![0],
             level: "gpu".into(),
         });
 
         let mut host_pod = base_frame(1, manifest, 12_000.0, 40_000.0);
-        host_pod.resident.push(v1::Resident {
+        host_pod.node.resident.push(v1::Resident {
             checkpoints: vec![manifest.into()],
             gpus: vec![0],
             level: "host".into(),
@@ -1793,7 +1794,7 @@ mod residency_tests {
 
         // Case 1: 2x H100 where GPU 0 is BUSY running H3 (`resident` only on GPU 0), GPU 1 is idle & cold.
         let mut busy_same = base_frame(2, manifest, 12_000.0, 60_000.0);
-        busy_same.resident.push(v1::Resident {
+        busy_same.node.resident.push(v1::Resident {
             checkpoints: vec![manifest.into()],
             gpus: vec![0],
             level: "gpu".into(),
@@ -1816,7 +1817,7 @@ mod residency_tests {
 
         // Case 2: 2x H100 where GPU 0 is BUSY running Qwen, while idle GPU 1 holds H3 warm in VRAM!
         let mut busy_other = base_frame(2, manifest, 12_000.0, 60_000.0);
-        busy_other.resident.push(v1::Resident {
+        busy_other.node.resident.push(v1::Resident {
             checkpoints: vec![manifest.into()],
             gpus: vec![1],
             level: "gpu".into(),
@@ -1847,7 +1848,7 @@ mod residency_tests {
         // 1x H100 running H3 (30s left) with two 150s Qwen jobs queued behind it:
         // Engine's `Queue::order` coalesces the incoming H3 job immediately after the running H3.
         let mut frame = base_frame(1, manifest, 12_000.0, 40_000.0);
-        frame.resident.push(v1::Resident {
+        frame.node.resident.push(v1::Resident {
             checkpoints: vec![manifest.into()],
             gpus: vec![0],
             level: "gpu".into(),
@@ -1888,7 +1889,7 @@ mod residency_tests {
         // When 4 consecutive H3 jobs already fill MAX_COALESCE_BATCH (1 running + 3 queued),
         // the 5th H3 job must NOT overtake queued Qwen!
         let mut capped = base_frame(1, manifest, 12_000.0, 40_000.0);
-        capped.resident.push(v1::Resident {
+        capped.node.resident.push(v1::Resident {
             checkpoints: vec![manifest.into()],
             gpus: vec![0],
             level: "gpu".into(),

@@ -792,18 +792,6 @@ components:
         media_type: {type: string}
         order: {type: integer, format: int32, minimum: 0}
     Json: {type: object}
-    KernelVerdict:
-      type: object
-      description: >-
-        One kernel's verification on this machine (the Runtime's `verify_op`), keyed by its artifact, the
-        card's architecture and the driver.
-      properties:
-        artifact: {type: string}
-        detail: {type: string, description: 'What was measured, or why it failed.'}
-        driver: {type: string}
-        kernel: {type: string}
-        ok: {type: boolean}
-        sm: {type: integer, format: int32, minimum: 0}
     Kind:
       type: string
       enum: [usage, validation, not_found, credential, forbidden, conflict, capacity, unavailable, internal]
@@ -1086,8 +1074,8 @@ components:
         refusal: {$ref: '#/components/schemas/Error'}
     Basis:
       type: string
-      enum: [measured, prior, none]
-      description: 'What a quote''s time stands on: runs here, the caller''s `prior` runs, or nothing (its time unknown).'
+      enum: [measured, prior, reference, scaled, none, unknown]
+      description: 'What a quote''s time stands on: runs here, the caller''s `prior` runs, a reference benchmark, a scaled estimate, nothing, or an unknown future basis.'
     EstimateJob:
       type: object
       properties:
@@ -1327,6 +1315,10 @@ components:
         checkpoints: {type: array, items: {type: string}, description: 'Their headers, `sha256:<hex>`.'}
         gpus: {type: array, items: {type: integer, format: int32, minimum: 0}}
         level: {type: string, description: '`host` or `gpu`.'}
+    NodePhase:
+      type: string
+      enum: [booting, ready, releasing, unknown]
+      description: Lifecycle phase of a node.
     StatusFrame:
       type: object
       description: >-
@@ -1341,6 +1333,10 @@ components:
             While the machine starts: the step it is on, answered before anything else, so a watcher tells a
             slow start from none. Absent once it serves.
           oneOf: [{$ref: '#/components/schemas/Booting'}, {type: 'null'}]
+        capabilities:
+          type: array
+          items: {type: string}
+          description: Capability tokens advertised by this node (`carried_objects`, `objects_batch`, `remote_build`, `webrtc_player`, `vault_sync`).
         commit: {type: string, description: The commit its `cozy` binary was built from.}
         dev:
           type: boolean
@@ -1352,11 +1348,24 @@ components:
         driver_floor:
           type: string
           description: 'The oldest NVIDIA driver this machine''s kernels run on; empty: no GPU stack.'
+        engine_sha256:
+          type: string
+          description: SHA-256 hex digest of the running Engine binary on a development rental.
         environments:
           type: array
           items: {$ref: '#/components/schemas/Environment'}
           description: The caller's held package installations.
+        executor_backend:
+          type: string
+          description: Native executor backend advertised by this machine (`strassen`).
+        executor_sha256:
+          type: string
+          description: SHA-256 hex digest of the active executor binary/bundle on this machine.
         gpus: {type: array, items: {$ref: '#/components/schemas/Gpu'}, description: Measured at boot.}
+        gpu_problems:
+          type: array
+          items: {type: string}
+          description: Why a GPU of this computer is not among `gpus`.
         heat:
           type: array
           items: {$ref: '#/components/schemas/GpuHeat'}
@@ -1371,10 +1380,7 @@ components:
             An idle rental's release, 15 min after its last job; 0: none (a job is queued or running, or it
             never releases).
         kept_alive_unix_ms: {type: integer, format: int64, description: "When a keepalive last restarted the idle clock, while it counts from it; absent: none (cl-1193)."}
-        kernels:
-          type: array
-          items: {$ref: '#/components/schemas/KernelVerdict'}
-          description: Each native kernel's verdict on this machine's cards, as the Runtime keeps it.
+        mode: {type: string, description: '`shared` or `dedicated` (`machine.mode`); empty from an older machine.'}
         models:
           type: array
           items: {$ref: '#/components/schemas/Model'}
@@ -1384,8 +1390,9 @@ components:
           format: int64
           description: Their bytes together, shared content counted once.
           minimum: 0
-        phase: {type: string, description: 'booting, ready, releasing'}
+        phase: {$ref: '#/components/schemas/NodePhase'}
         platform: {type: string, description: os/arch}
+        protocol_version: {type: integer, format: int32, minimum: 0, description: 'Shared status protocol version (`NODE_PROTOCOL_VERSION`); absent or 0 from older nodes.'}
         os_release: {type: string, description: 'Its distribution and kernel major.minor (Ubuntu 24.04 (6.8)); absent when unread.'}
         memory_bytes: {type: integer, format: int64, minimum: 0, description: Its host's memory; absent when unread.}
         receipt:
@@ -1396,12 +1403,6 @@ components:
           type: array
           items: {$ref: '#/components/schemas/RunState'}
           description: The caller's live runs.
-        runtime: {type: string, description: The executors' cozy-runtime.}
-        runtime_kernels:
-          type: string
-          description: >-
-            Why the executors' Runtime serves its GPUs none of its native kernels (`this cozy-runtime wheel carries no
-            kernels (the pure wheel)`), as its latest executor said; empty: it does, or none has started.
         queue:
           type: array
           items: {$ref: '#/components/schemas/Queued'}
@@ -1425,7 +1426,7 @@ components:
           items: {$ref: '#/components/schemas/RunState'}
           description: "The caller's lists' items (PUT /v1/upcoming, /v1/prepare), each as its run stands: ready once it succeeded, then its `readiness`: `loading`, `loaded` (its call's first step loads nothing) or `evicted` (cl-1123)."
         ssh_sessions: {type: integer, format: int32, minimum: 0, description: "SSH sessions open on it now (cl-1193)."}
-        started_at_unix_ms: {type: integer, format: int64}
+        started_at_ms: {type: integer, format: int64, description: 'When the node started, Unix ms.'}
         stuck:
           type: array
           items: {$ref: '#/components/schemas/StuckProcess'}
@@ -1437,11 +1438,6 @@ components:
           format: int32
           description: The engine service's process (not its stable parent, a pod's PID 1).
           minimum: 0
-        tensorfs: {type: string}
-        toolchain:
-          $ref: '#/components/schemas/Toolchain'
-          description: What builds kernels here when no prebuilt one serves the card.
-          default: {detail: '', host_compiler: '', install: '', missing: [], nvcc: '', state: ''}
         update:
           description: An update in progress here; none without one.
           oneOf: [{$ref: '#/components/schemas/RunState'}, {type: 'null'}]
@@ -1488,21 +1484,6 @@ components:
         endpoint: {type: string}
         expires_unix_ms: {type: integer, format: int64, description: 'When `token` expires; 0: unknown.'}
         token: {type: string}
-    Toolchain:
-      type: object
-      description: 'The machine''s build toolchain: CUDA''s compiler and a host C/C++ compiler.'
-      properties:
-        detail: {type: string, description: Why the last install failed.}
-        host_compiler:
-          type: string
-          description: 'The host compiler''s first version line; empty: none found.'
-        install:
-          type: string
-          description: >-
-            The OS's own command for a missing host compiler; empty when none is missing or known.
-        missing: {type: array, items: {type: string}, description: 'What it lacks: `nvcc`, `cc`, `ninja`.'}
-        nvcc: {type: string, description: '`nvcc --version`''s release line; empty: none found.'}
-        state: {type: string, description: 'ready, absent, installing, failed'}
     WarmItem:
       type: object
       description: >-
@@ -1524,7 +1505,7 @@ components:
     WarmLevel:
       type: string
       description: How far a function is kept ready; each level includes the ones before it.
-      enum: ['off', installed, downloaded, imported, host, gpu]
+      enum: ['off', installed, downloaded, imported, host, gpu, unknown]
     WarmSet:
       type: object
       properties: {items: {type: array, items: {$ref: '#/components/schemas/WarmItem'}}}

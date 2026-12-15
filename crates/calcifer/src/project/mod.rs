@@ -4497,8 +4497,8 @@ fn moves_key(runs: &[&str], pictures: &[placement::Picture]) -> u64 {
     runs.hash(&mut hasher);
     for picture in pictures {
         let frame = &picture.frame;
-        (picture.on.to_string(), &frame.boot_id, &frame.phase, frame.serving_gpus, (frame.link_bytes_per_s / 1e7) as u64, picture.ready_at_ms).hash(&mut hasher);
-        (frame.update.as_ref().map(|update| &update.state), frame.environments.len(), frame.resident.len(), frame.models.len(), picture.ahead.len()).hash(&mut hasher);
+        (picture.on.to_string(), &frame.boot_id, &frame.node.phase, frame.serving_gpus, (frame.link_bytes_per_s / 1e7) as u64, picture.ready_at_ms).hash(&mut hasher);
+        (frame.update.as_ref().map(|update| &update.state), frame.environments.len(), frame.node.resident.len(), frame.models.len(), picture.ahead.len()).hash(&mut hasher);
         for root in frame.queue.iter().flatten() {
             (&root.run, &root.function, root.running, root.gpu_waits, root.gpu_at_unix_ms, root.width, root.bytes_left >> 30).hash(&mut hasher);
         }
@@ -6780,7 +6780,7 @@ impl Walk {
             if let Some(frame) = api.machines.live_frame(name)
                 && frame.broken.is_none()
                 && frame.booting.is_none()
-                && (frame.phase.is_empty() || frame.phase == "ready")
+                && matches!(frame.node.phase, v1::NodePhase::Unknown | v1::NodePhase::Ready)
                 && frame.serving_gpus > 0
                 && !frame.gpus.iter().any(|gpu| gpu.memory_limit_bytes > 0)
             {
@@ -8337,7 +8337,7 @@ fn frame_holds_heavy_warm_model(frame: &v1::StatusFrame, birefnet_models: &[v1::
                 && held.checkpoints.iter().any(|c| c.manifest.eq_ignore_ascii_case(manifest))
         })
     };
-    for resident in &frame.resident {
+    for resident in &frame.node.resident {
         if !resident.level.eq_ignore_ascii_case("gpu") {
             continue;
         }

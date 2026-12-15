@@ -307,7 +307,7 @@ impl Machines {
         let differs: Vec<String> = held_versions(&held)
             .into_iter()
             .filter_map(|(_, named)| {
-                let running = &frame.version;
+                let running = &frame.node.version;
                 match running.as_str() {
                     running if runs_named(running, named) => None,
                     "" => Some("no cozy".to_owned()),
@@ -329,10 +329,10 @@ impl Machines {
     pub(crate) fn booting_for_rc(&self, name: &str) -> bool {
         self.follows(name).is_some_and(|row| row.kind == MachineKind::Rental)
             && self.held_by_hand(name).is_none()
-            && self.frame(name).is_none_or(|frame| frame.phase == "booting")
+            && self.frame(name).is_none_or(|frame| frame.node.phase == v1::NodePhase::Booting)
     }
 
-    /// Moves a freshly booted dev-home rental running a non-RC Engine (`!on_rc(&frame.version)`)
+    /// Moves a freshly booted dev-home rental running a non-RC Engine (`!on_rc(&frame.node.version)`)
     /// onto the open RC's `cozy` binary once per `boot_id` before admitting work.
     ///
     /// Unlike [`Self::follow_rc`] for pods already on the RC (`cl-1201`), this initial bootstrap
@@ -341,7 +341,7 @@ impl Machines {
     /// failed/canceled attempt on this `boot_id`.
     pub(crate) async fn bootstrap_rc(self: &Arc<Self>, name: &str, frame: &v1::StatusFrame) -> Option<Run> {
         let row = self.follows(name)?;
-        if self.held_by_hand(name).is_some() || on_rc(&frame.version) {
+        if self.held_by_hand(name).is_some() || on_rc(&frame.node.version) {
             return None;
         }
         let rental = row.rental_id.as_deref().unwrap_or(name);
@@ -373,7 +373,7 @@ impl Machines {
             if let Some(run) = active_update() {
                 return Some(run);
             }
-            warn!(machine = name, "work goes to it as it is, on cozy {}: {why}", frame.version);
+            warn!(machine = name, "work goes to it as it is, on cozy {}: {why}", frame.node.version);
             None
         };
         match self.store().keyed(&key) {
@@ -388,7 +388,7 @@ impl Machines {
                         let why = run.reason.as_ref().map_or_else(|| "it did not finish".to_owned(), |reason| reason.message.clone());
                         as_is(format!("its initial RC bootstrap update failed: {why}"))
                     }
-                    Status::Queued | Status::InProgress => Some(run),
+                    Status::Queued | Status::InProgress | Status::Unknown => Some(run),
                 };
             }
             Ok(None) => {}
@@ -419,11 +419,11 @@ impl Machines {
             Ok(sums) => sums,
             Err(e) => return as_is(format!("the open RC's builds couldn't be read: {}", e.message)),
         };
-        let behind = sums.behind(&frame.platform, frame.version.as_str(), false);
+        let behind = sums.behind(&frame.node.platform, frame.node.version.as_str(), false);
         if behind.is_empty() {
             return None;
         }
-        if let Err(e) = rc_cozy(&sums, &frame.platform).await {
+        if let Err(e) = rc_cozy(&sums, &frame.node.platform).await {
             return as_is(format!("to the open RC {}: {}", sums.rc, e.message));
         }
         if self.held_by_hand(name).is_some() {
@@ -447,8 +447,8 @@ impl Machines {
     /// work arrives before it is sent.
     pub(crate) async fn follow_rc(self: &Arc<Self>, name: &str) -> Option<Run> {
         let row = self.follows(name)?;
-        let frame = self.frame(name).filter(|frame| frame.phase == "ready" && frame.update.is_none())?;
-        if !on_rc(&frame.version) {
+        let frame = self.frame(name).filter(|frame| frame.node.phase == v1::NodePhase::Ready && frame.update.is_none())?;
+        if !on_rc(&frame.node.version) {
             return self.bootstrap_rc(name, &frame).await;
         }
         let idle = || {
@@ -461,15 +461,15 @@ impl Machines {
             return None;
         }
         let deadline = frame.idle_deadline_unix_ms;
-        if on_rc(&frame.version) && self.rc.1.lock().expect("rc lock").get(name) == Some(&deadline) {
+        if on_rc(&frame.node.version) && self.rc.1.lock().expect("rc lock").get(name) == Some(&deadline) {
             return None;
         }
         let sums = self.rc.now().await.inspect_err(|e| warn!(machine = name, "the open RC's builds: {}", e.message)).ok()?;
-        let behind = sums.behind(&frame.platform, frame.version.as_str(), false);
+        let behind = sums.behind(&frame.node.platform, frame.node.version.as_str(), false);
         if behind.is_empty() {
             return None;
         }
-        if let Err(e) = rc_cozy(&sums, &frame.platform).await {
+        if let Err(e) = rc_cozy(&sums, &frame.node.platform).await {
             warn!(machine = name, "to the open RC {}: {}", sums.rc, e.message);
             return None;
         }
@@ -525,7 +525,11 @@ impl Machines {
     }
 
     fn rc_ahead(&self, frame: Option<&v1::StatusFrame>) {
-        let platform = frame.map(|frame| frame.platform.as_str()).filter(|platform| !platform.is_empty()).unwrap_or(RENTAL_PLATFORM).to_owned();
+        let platform = frame
+            .map(|frame| frame.node.platform.as_str())
+            .filter(|platform| !platform.is_empty())
+            .unwrap_or(RENTAL_PLATFORM)
+            .to_owned();
         let rc = self.rc.clone();
         self.spawn(async move {
             let ahead = async { rc_cozy(&*rc.now().await?, &platform).await };
@@ -544,7 +548,7 @@ impl Machines {
                     let mut up = false;
                     for row in &rows {
                         let frame = self.frame(&row.name);
-                        let ready = frame.as_ref().is_some_and(|frame| frame.phase == "ready");
+                        let ready = frame.as_ref().is_some_and(|frame| frame.node.phase == v1::NodePhase::Ready);
                         match row.kind {
                             MachineKind::Rental if !self.ordered_here(row) => continue,
                             MachineKind::Rental if row.state == MachineState::Ready && ready => {
@@ -582,14 +586,14 @@ impl Machines {
         let Some(sums) = self.rc.last() else {
             return follow("none", "its builds haven't been read yet".into());
         };
-        let said = sums.said(&frame.platform, local);
+        let said = sums.said(&frame.node.platform, local);
         if said.is_empty() {
-            return follow("none", format!("rc-{} holds no build for {}", sums.rc, frame.platform));
+            return follow("none", format!("rc-{} holds no build for {}", sums.rc, frame.node.platform));
         }
-        let behind = sums.behind(&frame.platform, frame.version.as_str(), local);
+        let behind = sums.behind(&frame.node.platform, frame.node.version.as_str(), local);
         match behind.is_empty() {
             true => follow("current", said),
-            false if !on_rc(&frame.version) => follow("behind", format!("moves to {said} before work")),
+            false if !on_rc(&frame.node.version) => follow("behind", format!("moves to {said} before work")),
             false => follow("behind", format!("moves to {said} once it has no work")),
         }
     }
@@ -698,10 +702,13 @@ mod tests {
 
     fn ready_frame(version: &str, boot_id: &str, platform: &str) -> v1::StatusFrame {
         v1::StatusFrame {
-            version: version.to_owned(),
+            node: v1::NodeStatus {
+                version: version.to_owned(),
+                platform: platform.to_owned(),
+                phase: v1::NodePhase::Ready,
+                ..Default::default()
+            },
             boot_id: boot_id.to_owned(),
-            platform: platform.to_owned(),
-            phase: "ready".to_owned(),
             idle_deadline_unix_ms: 9_999_999,
             ..Default::default()
         }
@@ -740,7 +747,7 @@ mod tests {
         let name = "pod-fresh";
         insert_rental(&machines, name, "rent-fresh-1", &root);
         let frame = ready_frame(&open(), "boot-1", "linux/x86_64");
-        assert!(!on_rc(&frame.version), "plain stock release must not count as on_rc");
+        assert!(!on_rc(&frame.node.version), "plain stock release must not count as on_rc");
         machines.record_test_frame(name, frame.clone());
 
         // Queue a user job BEFORE `current()` runs so `busy > 0` (the exact fresh-rental boot race).

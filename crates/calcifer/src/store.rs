@@ -1241,6 +1241,7 @@ macro_rules! journal_methods {
                 Status::Completed => "completed",
                 Status::Failed => "failed",
                 Status::Canceled => "canceled",
+                Status::Unknown => "unknown",
             });
             let before = filter.before.map_or(i64::MAX, |n| n as i64);
             let private_target = private_run_target();
@@ -3138,6 +3139,7 @@ fn machine_kind(kind: MachineKind) -> &'static str {
         MachineKind::Local => "local",
         MachineKind::Rental => "rental",
         MachineKind::Added => "added",
+        MachineKind::Unknown => "unknown",
     }
 }
 

@@ -241,8 +241,7 @@ impl Endpoint {
                 return record.map_err(crate::store::Error::refusal);
             }
         };
-        let url = repo_url(base, &format!("v1/models/{}/commits", name.to_ascii_lowercase()));
-        let body = Bytes::from(serde_json::to_vec(&serde_json::json!({"commit": commit})).expect("JSON"));
+        let (url, body) = checkpoint_commit_request(base, name, commit);
         let payload = hex_digest(&body);
         let make = move || Ok(Payload::Bytes(body.clone()));
         let headers = vec![("content-type".to_owned(), "application/json".to_owned())];
@@ -917,6 +916,12 @@ fn trim_windows_trailing_sep(s: &str) -> &str {
     out
 }
 
+fn checkpoint_commit_request(base: &str, name: &str, commit: &ObjectRef) -> (String, Bytes) {
+    let url = repo_url(base, &format!("v1/models/{}/checkpoints", name.to_ascii_lowercase()));
+    let body = Bytes::from(serde_json::to_vec(&serde_json::json!({"checkpoint": commit})).expect("JSON"));
+    (url, body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -937,5 +942,17 @@ mod tests {
         assert_eq!(parse_local_endpoint("ftp://example.com/store"), None);
         assert_eq!(parse_local_endpoint("C:relative"), None);
         assert_eq!(parse_local_endpoint(r"\\hostonly"), None);
+    }
+
+    #[test]
+    fn commit_endpoint_targets_checkpoints_route_and_payload() {
+        let obj = ObjectRef { sha256: "a".repeat(64), length: 512 };
+        let (url, body) = checkpoint_commit_request("https://hub.example.com", "Cozy/Flux", &obj);
+        assert_eq!(url, "https://hub.example.com/v1/models/cozy/flux/checkpoints");
+
+        let payload: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        assert!(payload.get("commit").is_none());
+        assert_eq!(payload["checkpoint"]["sha256"], "a".repeat(64));
+        assert_eq!(payload["checkpoint"]["length"], 512);
     }
 }

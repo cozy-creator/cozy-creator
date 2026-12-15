@@ -22,6 +22,7 @@ pub mod inspect;
 pub mod hub;
 pub mod project;
 pub use crate::machine::{GpuReading, GpuUse, HeldAnswer, HeldObject, HeldRequest, RemoveModel, RemovedModel};
+pub use crate::node_status::{NODE_PROTOCOL_VERSION, NodePhase, NodeStatus, node_cap};
 pub mod report;
 pub mod render_plan;
 pub mod node;
@@ -417,6 +418,9 @@ pub enum Status {
     Completed,
     Failed,
     Canceled,
+    /// A run status this reader does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Where the plan sent a run, and what that machine's offer quoted when it went (cl-967): `cozy run watch --once`'s `placed`.
@@ -666,6 +670,9 @@ pub enum VideoSegmentStatus {
     Pending,
     InProgress,
     Completed,
+    /// A segment status this reader does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// What a run was asked, as it was bound. Read-only: asking it again is a new `POST /v1/runs`.
@@ -739,6 +746,9 @@ pub enum ItemStatus {
     InProgress,
     Completed,
     Incomplete,
+    /// An item status this reader does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One output of a run at its newest revision, rewritten in place.
@@ -938,6 +948,9 @@ pub enum EtaBasis {
     Bytes,
     /// Nothing yet: no run like it on any card this computer knows, and no step of its own.
     FirstRun,
+    /// An ETA basis this reader does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// `POST /v1/run-estimates` (cl-816): when each machine a run may go to would finish it, as each
@@ -1076,11 +1089,11 @@ impl Event {
     /// The lifecycle event that says `run` as it is now; `created` for its first.
     pub fn lifecycle(sequence_number: u64, run: Run, created: bool) -> Self {
         match run.status {
-            Status::Queued if created => Event::Created {
+            Status::Queued | Status::Unknown if created => Event::Created {
                 sequence_number,
                 run,
             },
-            Status::Queued => Event::Queued {
+            Status::Queued | Status::Unknown => Event::Queued {
                 sequence_number,
                 run,
             },
@@ -1316,6 +1329,9 @@ pub enum MachineKind {
     Rental,
     /// Another computer's machine, added by address.
     Added,
+    /// A machine kind this reader does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Where a machine is in its life, as Calcifer sees it.
@@ -1539,46 +1555,14 @@ pub struct Rental {
 /// A machine's `Status`, as it last sent it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(default)]
 pub struct MachineStatus {
-    pub worker_id: String,
-    pub version: String,
-    /// The commit its `cozy` binary was built from.
-    #[serde(default)]
-    pub commit: String,
-    /// Its binary arrived by a dev update, not a release.
-    #[serde(default)]
-    pub dev: bool,
-    /// The owner can submit development source through an update.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub remote_build: bool,
-    /// SHA-256 of the running Engine image on a development rental.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub engine_sha256: String,
-    /// SHA-256 of the executable selected for Strassen, including unified Engine dispatch.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub executor_sha256: String,
-    pub platform: String,
-    /// `booting`, `ready` or `releasing`.
-    pub phase: String,
+    /// Shared node status fields flattened at the top level of the JSON object.
+    #[serde(flatten)]
+    pub node: NodeStatus,
     /// An update in progress there: what it waits for, else its state.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub update: String,
-    #[serde(default)]
-    pub runtime: String,
-    #[serde(default)]
-    pub tensorfs: String,
-    /// The PyTorch its packages use; empty from an older machine (`v1::StatusFrame::torch`).
-    #[serde(default)]
-    pub torch: String,
-    /// Native executor backend advertised by this machine (`"strassen"` on zero-Python Strassen
-    /// pods); empty from older machines or default Python/auto machines.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub executor_backend: String,
-    /// SHA-256 hex digest of the active Strassen runtime binary/bundle on this machine; empty when
-    /// none is installed or reported.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub strassen_sha256: String,
-    pub started_at_ms: i64,
     /// When a rental releases itself, or this computer's machine exits, if it stays idle; none
     /// while it works or is kept up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1611,40 +1595,12 @@ pub struct MachineStatus {
     #[serde(default)]
     pub models: Vec<Model>,
     #[serde(default)]
-    pub models_bytes: u64,
-    #[serde(default)]
     pub environments: Vec<Environment>,
     #[serde(default)]
     pub warm: Vec<WarmItem>,
-    /// Opportunistically warm idle executors currently holding checkpoints in GPU VRAM or host RAM.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub resident: Vec<crate::machine::Resident>,
-    /// `shared` or `dedicated` (`machine.mode`); empty from an older machine.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub mode: String,
-    /// The oldest NVIDIA driver its kernels run on; empty: no GPU stack.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub driver_floor: String,
-    /// Why a GPU of that computer is not among `gpus`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub gpu_problems: Vec<String>,
-    /// Its build toolchain.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub toolchain: Option<crate::machine::Toolchain>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub kernels: Vec<crate::machine::KernelVerdict>,
-    /// Killed processes stuck in the kernel there.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub stuck: Vec<crate::machine::StuckProcess>,
     /// What it does for this controller's runs besides their own work, each once however many wait on it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub activity: Vec<Operation>,
-    /// Its GPUs held back for heat (cl-913) or at a power limit its host set (cl-1161) most of their last loaded run: its runs are slow.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub heat: Vec<crate::machine::GpuHeat>,
-    /// Why its Runtime serves its GPUs none of its native kernels; empty: it does.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub runtime_kernels: String,
     /// When its GPUs are free of the runs it holds, on this computer's clock to 10 s, as placement's quotes count them
     /// (`api::estimate::busy_ms`, cl-1107); none: none holds or waits for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1655,9 +1611,6 @@ pub struct MachineStatus {
     /// The runs other clients sent there, as the machine says them (cl-1193): whose, and how far, never their project's content.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub others: Vec<ClientRun>,
-    /// SSH sessions open there now (cl-1193).
-    #[serde(default)]
-    pub ssh_sessions: u32,
     /// When a keepalive last restarted its idle clock, while the clock counts from it (cl-1193).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_alive_ms: Option<i64>,
@@ -1676,38 +1629,39 @@ pub struct Readied {
 }
 
 impl MachineStatus {
-    /// What makes its runs slow now, one line each: a GPU held back for heat or held to a power limit under its default, a Runtime
-    /// without its kernels.
+    /// What makes its runs slow now, one line each: a GPU held back for heat or held to a power limit under its default.
     pub fn slowed(&self) -> Vec<String> {
-        let heat = self.heat.iter().map(|hot| {
-            let replayed = if hot.replayed { " (replayed readings)" } else { "" };
-            match hot.power_limit_w {
-                0 => format!(
-                    "GPU {} slowed down from heat for {:.0}% of its last run ({} °C, {} of {} MHz){replayed}",
-                    hot.gpu,
-                    hot.share * 100.0,
-                    hot.temperature_max_c,
-                    hot.sm_mhz_mean,
-                    hot.sm_mhz_limit
-                ),
-                limit => format!(
-                    "GPU {} held to {limit} W of its {} W by its host for {:.0}% of its last run ({} of {} MHz){replayed}",
-                    hot.gpu,
-                    hot.power_default_w,
-                    hot.share * 100.0,
-                    hot.sm_mhz_mean,
-                    hot.sm_mhz_limit
-                ),
-            }
-        });
-        let kernels = (!self.runtime_kernels.is_empty()).then(|| format!("Its Runtime {} has no native kernels: {}", self.runtime, self.runtime_kernels));
-        heat.chain(kernels).collect()
+        self.node
+            .heat
+            .iter()
+            .map(|hot| {
+                let replayed = if hot.replayed { " (replayed readings)" } else { "" };
+                match hot.power_limit_w {
+                    0 => format!(
+                        "GPU {} slowed down from heat for {:.0}% of its last run ({} °C, {} of {} MHz){replayed}",
+                        hot.gpu,
+                        hot.share * 100.0,
+                        hot.temperature_max_c,
+                        hot.sm_mhz_mean,
+                        hot.sm_mhz_limit
+                    ),
+                    limit => format!(
+                        "GPU {} held to {limit} W of its {} W by its host for {:.0}% of its last run ({} of {} MHz){replayed}",
+                        hot.gpu,
+                        hot.power_default_w,
+                        hot.share * 100.0,
+                        hot.sm_mhz_mean,
+                        hot.sm_mhz_limit
+                    ),
+                }
+            })
+            .collect()
     }
 
     /// Its GPUs run the Runtime's native kernels, which only a native wheel carries (Linux, Windows): the pure wheel, all a
     /// source checkout builds, leaves them none (cl-913).
     pub fn takes_runtime_kernels(&self) -> bool {
-        matches!(self.platform.as_str(), "linux/x86_64" | "linux/aarch64" | "windows/x86_64") && !self.gpus.is_empty()
+        matches!(self.node.platform.as_str(), "linux/x86_64" | "linux/aarch64" | "windows/x86_64") && !self.gpus.is_empty()
     }
 }
 
@@ -1990,8 +1944,12 @@ pub fn package_source(installed_from: &str, hub: &str) -> String {
 impl Machine {
     /// Missing fields on an older worker or controller fail closed before any source is sent.
     pub fn require_remote_build(&self) -> Result<(), crate::error::Error> {
-        if self.kind != MachineKind::Rental || self.state != MachineState::Ready || self.unreachable.is_some()
-            || !self.status.as_ref().is_some_and(|s| s.dev && s.remote_build && s.phase == "ready")
+        if self.kind != MachineKind::Rental
+            || self.state != MachineState::Ready
+            || self.unreachable.is_some()
+            || !self.status.as_ref().is_some_and(|s| {
+                s.node.dev && s.node.has_capability(node_cap::REMOTE_BUILD) && s.node.phase == NodePhase::Ready
+            })
         {
             return Err(crate::error::Error::new(crate::error::Kind::Validation, "dev_rental_required",
                 format!("{} must be your ready development rental with source update support", self.name))
@@ -2035,7 +1993,7 @@ impl Machine {
     pub fn models(&self) -> MachineModels {
         let mut held = MachineModels { machine: self.name.clone(), silent: self.status.is_none(), ..Default::default() };
         let Some(status) = &self.status else { return held };
-        (held.repositories, held.bytes, held.stored_bytes) = (status.models.len() as u64, status.models_bytes, status.disk_models_bytes);
+        (held.repositories, held.bytes, held.stored_bytes) = (status.models.len() as u64, status.node.models_bytes, status.disk_models_bytes);
         for model in &status.models {
             let row = |release: &str, lane: &str, precision: &str, checkpoint: &str, role: &str, complete| HeldModel {
                 machine: self.name.clone(),
@@ -2135,7 +2093,7 @@ pub fn render_set(machines: &[Machine]) -> Vec<On> {
     let capped = |machine: &Machine| machine.status.as_ref().is_some_and(|status| status.gpus.iter().any(|gpu| gpu.memory_limit_bytes > 0));
     let zero_serving = |machine: &Machine| {
         machine.status.as_ref().is_some_and(|status| {
-            status.phase == "ready"
+            status.node.phase == NodePhase::Ready
                 && !status.gpus.is_empty()
                 && status.gpus.iter().all(|gpu| !gpu.out_of_service.is_empty())
         })
@@ -2937,11 +2895,11 @@ mod tests {
         let wire_empty = serde_json::to_value(&status).unwrap();
         assert!(wire_empty.get("executor_backend").is_none());
 
-        status.executor_backend = "strassen".into();
+        status.node.executor_backend = "strassen".into();
         let wire_strassen = serde_json::to_value(&status).unwrap();
         assert_eq!(wire_strassen["executor_backend"], "strassen");
         let parsed: MachineStatus = serde_json::from_value(wire_strassen).unwrap();
-        assert_eq!(parsed.executor_backend, "strassen");
+        assert_eq!(parsed.node.executor_backend, "strassen");
     }
 
     fn test_rental(name: &str, state: &str, gpus: u32, running: u32, queued: u32) -> Machine {
@@ -2963,7 +2921,7 @@ mod tests {
                 })
                 .collect();
             machine.status = Some(MachineStatus {
-                phase: "ready".into(),
+                node: NodeStatus { phase: NodePhase::Ready, ..Default::default() },
                 gpus: gpu_list,
                 ..Default::default()
             });
@@ -2996,10 +2954,10 @@ mod tests {
     fn dev_source_refuses_stale_or_unsupported_targets_before_transfer() {
         let mut target = test_rental("dev", "ready", 0, 0, 0);
         assert!(target.require_remote_build().is_err());
-        target.status.as_mut().unwrap().dev = true;
+        target.status.as_mut().unwrap().node.dev = true;
         // A dev flag on an older engine does not imply source support.
         assert!(target.require_remote_build().is_err());
-        target.status.as_mut().unwrap().remote_build = true;
+        target.status.as_mut().unwrap().node.capabilities.push(node_cap::REMOTE_BUILD.into());
         target.require_remote_build().unwrap();
         target.unreachable = Some("disconnected".into());
         assert!(target.require_remote_build().is_err());

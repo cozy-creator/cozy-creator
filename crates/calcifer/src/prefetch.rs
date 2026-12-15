@@ -128,7 +128,7 @@ struct Sent {
 
 /// A machine's run: its boot, and its service's start in it. A service that started again (an update, a restart) holds no list.
 fn started(frame: &v1::StatusFrame) -> String {
-    format!("{}@{}", frame.boot_id, frame.started_at_unix_ms)
+    format!("{}@{}", frame.boot_id, frame.node.started_at_ms)
 }
 
 /// Every machine's lists.
@@ -665,7 +665,7 @@ impl Lists {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         let update = frame.update.as_ref().map(|update| update.state.as_str());
         let lost: Vec<_> = frame.gpus.iter().map(|gpu| &gpu.out_of_service).collect();
-        (&frame.phase, update, lost).hash(&mut hasher);
+        (&frame.node.phase, update, lost).hash(&mut hasher);
         let state = hasher.finish();
         let moved = match was {
             None => None,
@@ -931,7 +931,7 @@ fn select_demand(
         }
         let healthy = machine.frame.broken.is_none()
             && machine.frame.booting.is_none()
-            && (machine.frame.phase.is_empty() || machine.frame.phase == "ready")
+            && matches!(machine.frame.node.phase, v1::NodePhase::Unknown | v1::NodePhase::Ready)
             && !machine.frame.gpus.iter().any(|g| g.memory_limit_bytes > 0);
         if !healthy || serving == 0 || busy >= serving {
             continue;
@@ -1133,7 +1133,7 @@ mod demand_tests {
             })
             .collect();
         v1::StatusFrame {
-            phase: "ready".into(),
+            node: v1::NodeStatus { phase: v1::NodePhase::Ready, ..Default::default() },
             gpus: gpu_list,
             serving_gpus: gpus,
             queue: Some(queue),

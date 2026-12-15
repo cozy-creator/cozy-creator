@@ -820,7 +820,7 @@ mod tests {
             let worker_id = self.id.clone();
             Box::pin(async move {
                 Ok(v1::StatusFrame {
-                    worker_id,
+                    node: v1::NodeStatus { worker_id, ..Default::default() },
                     ..Default::default()
                 })
             })
@@ -830,7 +830,7 @@ mod tests {
             let worker_id = self.id.clone();
             Box::pin(async move {
                 let frame = v1::StatusFrame {
-                    worker_id,
+                    node: v1::NodeStatus { worker_id, ..Default::default() },
                     ..Default::default()
                 };
                 Ok(Box::pin(futures_util::stream::iter(vec![Ok(frame)])) as MachineStream<v1::StatusFrame>)
@@ -947,7 +947,7 @@ mod tests {
     async fn link_dispatches_through_compute_machine_trait() {
         let link = Link::from_machine(Arc::new(FakeMachine::new("in-process://fake")));
         assert_eq!(link.worker(), "in-process://fake");
-        assert_eq!(link.status().await.unwrap().worker_id, "in-process://fake");
+        assert_eq!(link.status().await.unwrap().node.worker_id, "in-process://fake");
 
         let sent = store::Sent::for_test("run-1");
         let (state, _events) = link.attach(&sent, 0).await.unwrap();

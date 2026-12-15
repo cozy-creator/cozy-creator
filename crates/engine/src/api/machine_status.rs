@@ -20,7 +20,11 @@ const IDLE_LOOK: Duration = Duration::from_secs(30);
 
 /// Nothing in it moves on its own.
 fn idle(frame: &v1::StatusFrame) -> bool {
-    frame.runs.is_empty() && frame.activity.is_empty() && frame.update.is_none() && frame.phase == "ready" && frame.stuck.is_empty()
+    frame.runs.is_empty()
+        && frame.activity.is_empty()
+        && frame.update.is_none()
+        && frame.node.phase == v1::NodePhase::Ready
+        && frame.node.stuck.is_empty()
 }
 
 /// A Status stream's place: what it last sent, and what it waits on.
@@ -169,17 +173,23 @@ fn changed(last: &v1::StatusFrame, next: &v1::StatusFrame) -> bool {
 
 pub(super) fn identity_frame(identity: &MachineIdentity) -> v1::StatusFrame {
     v1::StatusFrame {
-        worker_id: identity.authority.worker_id.clone(),
+        node: v1::NodeStatus {
+            protocol_version: v1::NODE_PROTOCOL_VERSION,
+            worker_id: identity.authority.worker_id.clone(),
+            version: ::api::VERSION.into(),
+            commit: api::COMMIT.into(),
+            dev: identity.updates.dev(),
+            capabilities: vec![
+                v1::node_cap::CARRIED_OBJECTS.into(),
+                v1::node_cap::OBJECTS_BATCH.into(),
+            ],
+            executor_backend: crate::native_executor::status_executor_backend().into(),
+            executor_sha256: identity.updates.strassen_sha256(),
+            ..Default::default()
+        },
         boot_id: identity.authority.boot_id.clone(),
-        version: ::api::VERSION.into(),
-        commit: api::COMMIT.into(),
-        dev: identity.updates.dev(),
         workload_key: crate::hub::workload_key().thumbprint().into(),
         receipt: identity.readiness.facts().unwrap_or_default(),
-        executor_backend: crate::native_executor::status_executor_backend().into(),
-        strassen_sha256: identity.updates.strassen_sha256(),
-        carried_objects: true,
-        objects_batch: true,
         ..Default::default()
     }
 }
@@ -280,9 +290,12 @@ async fn pictured(identity: Arc<MachineIdentity>, runs: &Arc<Runs>, held: Held, 
         let resident = runs.service.pool().map(|pool| pool.resident()).unwrap_or_default();
         let mut frame = picture(&identity, held, resident);
         if identity.authority.keys.owns(&actor.public_key) && identity.updates.accepts_source() {
-            frame.remote_build = true;
-            frame.engine_sha256 = identity.updates.engine_digest();
-            frame.executor_sha256 = identity.updates.executor_digest();
+            frame.node.capabilities.push(v1::node_cap::REMOTE_BUILD.into());
+            frame.node.engine_sha256 = identity.updates.engine_digest();
+            let digest = identity.updates.executor_digest();
+            if !digest.is_empty() {
+                frame.node.executor_sha256 = digest;
+            }
         }
         Ok(frame)
     })
@@ -328,23 +341,57 @@ fn picture(identity: &MachineIdentity, held: Held, resident: Vec<v1::Resident>) 
     let (updates, lifecycle) = (&identity.updates, &identity.lifecycle);
     let activity = crate::activity::listed(|id| runs.iter().any(|run| run.id == id) || ahead.iter().any(|own| own.id == id));
     crate::ahead::progress(&mut ahead, &activity);
+    let mut base = identity_frame(identity);
+    if identity.webrtc_bound.is_some() {
+        base.node.capabilities.push(v1::node_cap::WEBRTC_PLAYER.into());
+    }
+    base.node.ssh_sessions = crate::machine::ssh::sessions();
+    base.node.phase = match (lifecycle.released(), identity.readiness.proved()) {
+        (true, _) => v1::NodePhase::Releasing,
+        (false, false) => v1::NodePhase::Booting,
+        (false, true) => v1::NodePhase::Ready,
+    };
+    base.node.platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
+    base.node.os_release = host().0.clone();
+    base.node.memory_bytes = host().1;
+    base.node.started_at_ms = identity.started_at_ms as i64;
+    base.node.models_bytes = models.bytes;
+    base.node.mode = identity.mode.into();
+    base.node.driver_floor = match identity.gpus.is_empty() {
+        true => String::new(),
+        false => platform::gpu::DRIVER_FLOOR.into(),
+    };
+    base.node.gpu_problems = identity.gpu_problems.clone();
+    base.node.stuck = platform::contain::stuck()
+        .into_iter()
+        .map(|s| {
+            let gpus = lost.get(&s.pid).map(|l| l.gpus.clone()).unwrap_or_default();
+            v1::StuckProcess {
+                pid: s.pid,
+                command: s.command,
+                wchan: s.wchan,
+                since_unix_ms: s.since_unix_ms,
+                resident_bytes: s.resident_bytes,
+                gpu_bytes: gpus.iter().map(|(_, bytes)| bytes).sum(),
+                gpus: gpus.into_iter().map(|(gpu, _)| gpu).collect(),
+            }
+        })
+        .chain(identity.stuck.now().iter().map(|s| v1::StuckProcess {
+            pid: s.birth.pid,
+            command: ::api::machine::STUCK_ENGINE.into(),
+            wchan: s.wchan(),
+            since_unix_ms: s.killed_unix_ms,
+            ..Default::default()
+        }))
+        .collect();
+    base.node.heat = crate::slowed::heat();
+    base.node.resident = resident;
     v1::StatusFrame {
         idle_deadline_unix_ms: lifecycle.deadline_ms(),
         kept_alive_unix_ms: lifecycle.kept_alive_ms(),
-        ssh_sessions: crate::machine::ssh::sessions(),
         runs,
         activity,
         update: updates.current().map(|update| super::machine_update::state(&update.operation, &update)),
-        phase: match (lifecycle.released(), identity.readiness.proved()) {
-            (true, _) => "releasing",
-            (false, false) => "booting",
-            (false, true) => "ready",
-        }
-        .into(),
-        platform: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
-        os_release: host().0.clone(),
-        memory_bytes: host().1,
-        started_at_unix_ms: identity.started_at_ms as i64,
         gpus: identity
             .gpus
             .iter()
@@ -374,55 +421,23 @@ fn picture(identity: &MachineIdentity, held: Held, resident: Vec<v1::Resident>) 
                 machine_id: machine_id.clone(),
             })
             .collect(),
-        runtime: String::new(),
-        tensorfs: String::new(),
-        torch: String::new(),
         environments,
         warm,
         disk: disk(&identity.store),
         models: models.models,
-        models_bytes: models.bytes,
         webrtc: identity.webrtc_bound.map(|bound| {
             crate::machine::player::endpoint(bound, &identity.player, &identity.cert_der)
         }),
-        mode: identity.mode.into(),
-        driver_floor: match identity.gpus.is_empty() {
-            true => String::new(),
-            false => platform::gpu::DRIVER_FLOOR.into(),
-        },
-        gpu_problems: identity.gpu_problems.clone(),
-        toolchain: api::machine::Toolchain::default(),
-        kernels: Vec::new(),
         engine_pid: std::process::id(),
-        stuck: platform::contain::stuck()
-            .into_iter()
-            .map(|s| {
-                let gpus = lost.get(&s.pid).map(|l| l.gpus.clone()).unwrap_or_default();
-                v1::StuckProcess {
-                    pid: s.pid, command: s.command, wchan: s.wchan, since_unix_ms: s.since_unix_ms, resident_bytes: s.resident_bytes,
-                    gpu_bytes: gpus.iter().map(|(_, bytes)| bytes).sum(), gpus: gpus.into_iter().map(|(gpu, _)| gpu).collect(),
-                }
-            })
-            .chain(identity.stuck.now().iter().map(|s| v1::StuckProcess {
-                pid: s.birth.pid,
-                command: ::api::machine::STUCK_ENGINE.into(),
-                wchan: s.wchan(),
-                since_unix_ms: s.killed_unix_ms,
-                ..Default::default()
-            }))
-            .collect(),
         broken: identity.broken.clone(),
-        heat: crate::slowed::heat(),
-        runtime_kernels: crate::slowed::runtime_kernels(),
         queue: Some(queue),
         times: Some(times),
-        resident,
         link_bytes_per_s: link,
         drive_bytes_per_s: drive,
         serving_gpus: serving,
         nvlink,
         ahead,
-        ..identity_frame(identity)
+        ..base
     }
 }
 

@@ -68,7 +68,7 @@ fn main() {
 /// `function`'s time on `card` by `runs` there, as Calcifer's quote of a machine of that card that ran them gives it: a job of
 /// `cost` with its formula's time (`ms`) and that formula's times at the runs' sizes, as `placement::formula` gives them.
 fn past(function: &str, cost: &needs::Cost, card: &needs::Card, references: &api::estimate::References, runs: &[api::machine::TimedRun], ms: Option<f64>) -> Value {
-    use api::machine::{EstimateJob, Gpu, StatusFrame, Timed};
+    use api::machine::{EstimateJob, Gpu, NodePhase, NodeStatus, StatusFrame, Timed};
     let named = format!("cozy/{function}");
     let formula_at = match ms {
         Some(_) => cost.formula_at(function, card, references, runs.iter().map(|run| &run.size)),
@@ -76,7 +76,7 @@ fn past(function: &str, cost: &needs::Cost, card: &needs::Card, references: &api
     };
     let gpus = if card.gpu.is_empty() { vec![] } else { vec![Gpu { index: 0, name: card.gpu.clone(), memory_bytes: card.memory_bytes, ..Default::default() }] };
     let frame = StatusFrame {
-        phase: "ready".into(),
+        node: NodeStatus { phase: NodePhase::Ready, ..Default::default() },
         serving_gpus: if card.gpu.is_empty() { 0 } else { card.gpus.max(1) },
         gpus,
         times: Some(vec![Timed { function: named.clone(), runs: runs.to_vec(), ..Default::default() }]),

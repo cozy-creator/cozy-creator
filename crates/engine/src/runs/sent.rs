@@ -66,6 +66,12 @@ fn member(mut item: v1::WarmItem) -> Result<Option<crate::runs::SetItem>, Error>
         v1::WarmLevel::Imported => Level::Imported,
         v1::WarmLevel::Host => Level::Host,
         v1::WarmLevel::Gpu => Level::Gpu,
+        v1::WarmLevel::Unknown => {
+            return Err(Error::validation(
+                "invalid_warm_set",
+                "this machine does not support the requested warm level",
+            ));
+        }
     };
     if item.payload.is_some() && level != Level::Gpu {
         return Err(Error::validation("invalid_warm_set", "a prepared program requires GPU warming"));

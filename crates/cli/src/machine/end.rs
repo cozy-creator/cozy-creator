@@ -322,7 +322,7 @@ pub(crate) async fn update(
     let path = format!("{}/update", route(name)?);
     let calcifer = ctx.calcifer().await?;
     let Updating { machine: m, run, .. } = calcifer.post(&path, &ask, Some(&mint_key())).await?;
-    let was = m.status.as_ref().map(|status| status.commit.clone());
+    let was = m.status.as_ref().map(|status| status.node.commit.clone());
     let Some(run) = run else {
         return up_to_date(ctx, &m, &m.status.clone().unwrap_or_default());
     };
@@ -338,13 +338,16 @@ pub(crate) async fn update(
     // restarting again.
     let now = machine(ctx, &m.name).await?;
     let status = match (&now.unreachable, run.result.as_ref().map(|r| &r["to"])) {
-        (Some(_), Some(to)) => MachineStatus {
-            version: to["cozy"].as_str().unwrap_or_default().into(),
-            runtime: to["runtime"].as_str().unwrap_or_default().into(),
-            tensorfs: to["tensorfs"].as_str().unwrap_or_default().into(),
-            strassen_sha256: to["strassen_sha256"].as_str().unwrap_or_default().into(),
-            ..now.status.clone().unwrap_or_default()
-        },
+        (Some(_), Some(to)) => {
+            let mut status = now.status.clone().unwrap_or_default();
+            status.node.version = to["cozy"].as_str().unwrap_or_default().into();
+            status.node.executor_sha256 = to["executor_sha256"]
+                .as_str()
+                .or_else(|| to["strassen_sha256"].as_str())
+                .unwrap_or_default()
+                .into();
+            status
+        }
         _ => now.status.clone().unwrap_or_default(),
     };
     let mut receipt = run.result.as_ref().and_then(|r| r.get("build")).cloned();
@@ -357,7 +360,7 @@ pub(crate) async fn update(
     updated(ctx, &m.name, &status, receipt.as_ref());
     // `local` runs the installed cozy, which just moved: Calcifer runs it too, so the CLI and
     // Calcifer stay one build.
-    if named && m.kind == MachineKind::Local && (dev || was.as_ref() != Some(&status.commit)) {
+    if named && m.kind == MachineKind::Local && (dev || was.as_ref() != Some(&status.node.commit)) {
         crate::daemon::restart(ctx).await?;
     }
     Ok(crate::run::exit_code(&run))
@@ -377,7 +380,7 @@ pub(crate) async fn activate(ctx: &Context, version: &str) -> Result<bool, Error
 }
 
 fn activate_request(version: &str, status: Option<&MachineStatus>) -> Option<MachineUpdate> {
-    if status.is_some_and(|s| s.version == version) {
+    if status.is_some_and(|s| s.node.version == version) {
         return None;
     }
     Some(MachineUpdate {
@@ -671,21 +674,21 @@ fn build_engine(dir: &Path) -> Result<PathBuf, Error> {
 
 /// The machine's components after an update.
 fn updated(ctx: &Context, name: &str, s: &MachineStatus, receipt: Option<&serde_json::Value>) {
-    let executor = if s.executor_backend.is_empty() { "strassen" } else { s.executor_backend.as_str() };
+    let executor = if s.node.executor_backend.is_empty() { "strassen" } else { s.node.executor_backend.as_str() };
     if ctx.json {
         let mut doc = serde_json::json!({
             "machine": name,
-            "engine": s.version,
+            "engine": s.node.version,
             "executor": executor,
-            "mode": s.mode,
+            "mode": s.node.mode,
         });
-        if !s.strassen_sha256.is_empty() {
-            doc["strassen_sha256"] = serde_json::Value::String(s.strassen_sha256.clone());
+        if !s.node.executor_sha256.is_empty() {
+            doc["executor_sha256"] = serde_json::Value::String(s.node.executor_sha256.clone());
         }
         if let Some(receipt) = receipt {
             doc["build"] = receipt.clone();
-            doc["engine_sha256"] = s.engine_sha256.clone().into();
-            doc["executor_sha256"] = s.executor_sha256.clone().into();
+            doc["engine_sha256"] = s.node.engine_sha256.clone().into();
+            doc["executor_sha256"] = s.node.executor_sha256.clone().into();
         }
         output::json(&doc);
     } else {
@@ -697,38 +700,38 @@ fn updated(ctx: &Context, name: &str, s: &MachineStatus, receipt: Option<&serde_
             } else {
                 output::say(ctx, &format!("Source {digest}, compile {ms} ms"));
             }
-            output::say(ctx, &format!("Engine {}, executor {}", s.engine_sha256, s.executor_sha256));
+            output::say(ctx, &format!("Engine {}, executor {}", s.node.engine_sha256, s.node.executor_sha256));
         }
-        let build = if s.dev { " (dev build)" } else { "" };
-        let mode = if s.mode.is_empty() { "unknown" } else { &s.mode };
-        let digest = if s.executor_sha256.is_empty() { &s.strassen_sha256 } else { &s.executor_sha256 };
+        let build = if s.node.dev { " (dev build)" } else { "" };
+        let mode = if s.node.mode.is_empty() { "unknown" } else { &s.node.mode };
+        let digest = &s.node.executor_sha256;
         let strassen = match digest.get(..12) {
             Some(short) => format!("{executor} ({short})"),
-            None if !s.strassen_sha256.is_empty() => format!("{executor} ({})", s.strassen_sha256),
+            None if !digest.is_empty() => format!("{executor} ({digest})"),
             None => executor.to_owned(),
         };
-        output::say(ctx, &format!("{name} runs Engine (cozy) {}{build}, executor {strassen}, mode {mode}", s.version));
+        output::say(ctx, &format!("{name} runs Engine (cozy) {}{build}, executor {strassen}, mode {mode}", s.node.version));
     }
 }
 
 fn up_to_date(ctx: &Context, m: &Machine, s: &MachineStatus) -> Result<ExitCode, Error> {
-    let executor = if s.executor_backend.is_empty() { "strassen" } else { s.executor_backend.as_str() };
+    let executor = if s.node.executor_backend.is_empty() { "strassen" } else { s.node.executor_backend.as_str() };
     if ctx.json {
         let mut doc = serde_json::json!({
             "machine": m.name,
             "changed": false,
-            "engine": s.version,
+            "engine": s.node.version,
             "executor": executor,
-            "mode": s.mode,
+            "mode": s.node.mode,
         });
-        if !s.strassen_sha256.is_empty() {
-            doc["strassen_sha256"] = serde_json::Value::String(s.strassen_sha256.clone());
+        if !s.node.executor_sha256.is_empty() {
+            doc["executor_sha256"] = serde_json::Value::String(s.node.executor_sha256.clone());
         }
         output::json(&doc);
     } else {
         output::say(ctx, &format!(
             "{} runs Engine (cozy) {}, executor {executor}: the Hub's target, nothing to update",
-            m.name, s.version
+            m.name, s.node.version
         ));
     }
     Ok(ExitCode::SUCCESS)
@@ -742,12 +745,18 @@ mod tests {
     fn activate_request_always_omits_torch() {
         for status in [
             MachineStatus {
-                version: "0.28.0".into(),
-                executor_backend: "strassen".into(),
+                node: calcifer::NodeStatus {
+                    version: "0.28.0".into(),
+                    executor_backend: "strassen".into(),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             MachineStatus {
-                version: "0.28.0".into(),
+                node: calcifer::NodeStatus {
+                    version: "0.28.0".into(),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         ] {
@@ -756,8 +765,11 @@ mod tests {
         }
 
         let current = MachineStatus {
-            version: "0.29.0".into(),
-            executor_backend: "strassen".into(),
+            node: calcifer::NodeStatus {
+                version: "0.29.0".into(),
+                executor_backend: "strassen".into(),
+                ..Default::default()
+            },
             ..Default::default()
         };
         assert!(activate_request("0.29.0", Some(&current)).is_none());

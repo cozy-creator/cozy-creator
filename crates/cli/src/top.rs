@@ -1050,7 +1050,7 @@ impl App {
                     Status::Queued => Style::new().fg(Color::Yellow),
                     Status::Completed => Style::new().fg(Color::Green),
                     Status::Failed => Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
-                    Status::Canceled => Style::new().fg(Color::DarkGray),
+                    Status::Canceled | Status::Unknown => Style::new().fg(Color::DarkGray),
                 };
                 Row::new(vec![
                     Cell::from(run::handle(run)),
@@ -1222,7 +1222,7 @@ fn run_sort_key(run: &Run) -> (u8, u32, i64, u64) {
             run.created_at_ms,
             run.number,
         ),
-        Status::Completed | Status::Failed | Status::Canceled => (
+        Status::Completed | Status::Failed | Status::Canceled | Status::Unknown => (
             2,
             0,
             run.settled_at_ms.unwrap_or(run.created_at_ms).saturating_neg(),
@@ -1388,7 +1388,7 @@ fn run_time_cell(run: &Run, now_ms: u64) -> String {
             }
             None => "—".into(),
         },
-        Status::Queued => "—".into(),
+        Status::Queued | Status::Unknown => "—".into(),
         Status::Completed | Status::Failed | Status::Canceled => {
             let ms = run.execution_ms.or_else(|| {
                 run.settled_at_ms
@@ -1492,9 +1492,12 @@ mod tests {
             }),
             ssh: None,
             status: Some(MachineStatus {
-                version: "0.29.0".into(),
-                platform: "linux/x86_64".into(),
-                phase: "ready".into(),
+                node: api::calcifer::NodeStatus {
+                    version: "0.29.0".into(),
+                    platform: "linux/x86_64".into(),
+                    phase: api::calcifer::NodePhase::Ready,
+                    ..Default::default()
+                },
                 idle_deadline_ms: (kind == MachineKind::Rental)
                     .then(|| util::now_ms() + 600_000),
                 gpus: vec![Gpu {

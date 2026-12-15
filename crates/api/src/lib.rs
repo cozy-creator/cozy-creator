@@ -23,6 +23,7 @@ pub mod ids;
 pub mod machine;
 pub mod model_ref;
 pub mod names;
+pub mod node_status;
 pub mod prerelease;
 pub mod release;
 pub mod stage;

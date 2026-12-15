@@ -1705,12 +1705,12 @@ mod tests {
 
         // Status frame directly without TLS/HTTP.
         let frame = machine.status().await.unwrap();
-        assert_eq!(frame.worker_id, "local-test-worker");
+        assert_eq!(frame.node.worker_id, "local-test-worker");
         assert_eq!(frame.boot_id, "boot-test-1");
 
         // Keepalive renews idle clock and returns a frame.
         let kept = machine.keepalive().await.unwrap();
-        assert_eq!(kept.worker_id, "local-test-worker");
+        assert_eq!(kept.node.worker_id, "local-test-worker");
 
         let sha256 = |bytes: &[u8]| -> String {
             let hex: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
@@ -1860,8 +1860,8 @@ mod tests {
 
         let machine = host.machine();
         let frame = machine.status().await.unwrap();
-        assert_eq!(frame.worker_id, "local");
-        assert_eq!(frame.phase, "ready");
+        assert_eq!(frame.node.worker_id, "local");
+        assert_eq!(frame.node.phase, v1::NodePhase::Ready);
         assert!(frame.webrtc.is_none());
 
         let listed = machine.runs(0, 10).await.unwrap();
@@ -1903,7 +1903,7 @@ mod tests {
         assert_eq!(rebooted.boot_id(), first_boot_id);
         assert_eq!(rebooted.cert_pin(), first_pin);
         let frame2 = rebooted.machine().status().await.unwrap();
-        assert_eq!(frame2.phase, "ready");
+        assert_eq!(frame2.node.phase, v1::NodePhase::Ready);
         rebooted.shutdown();
     }
 
@@ -2000,7 +2000,7 @@ mod tests {
             assert!(pool.exit_wait() < std::time::Duration::from_secs(15));
 
             let frame = host.machine().status().await.unwrap();
-            assert_eq!(frame.phase, "ready");
+            assert_eq!(frame.node.phase, v1::NodePhase::Ready);
 
             host.shutdown();
             assert!(host.is_stopped());
