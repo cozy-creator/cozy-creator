@@ -25,6 +25,7 @@
 
 pub mod adapter;
 pub mod ctx;
+pub mod custom_kernel;
 pub mod engine;
 pub mod graph;
 pub mod model;

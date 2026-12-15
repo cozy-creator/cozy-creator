@@ -6,6 +6,11 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
+pub use crate::custom_kernels::{
+    CustomKernelBundle, CustomKernelFormat, CustomKernelFunctionSignature, CustomKernelParamType,
+    WasmTrustTier,
+};
+
 /// The member that lists the entrypoints, for a reader that rewrites the document.
 pub const ENTRYPOINTS: &str = "entrypoints";
 
@@ -40,6 +45,48 @@ pub fn request(document: &Value, name: &str) -> Value {
         request["accelerator"] = Value::Bool(false);
     }
     request
+}
+
+/// Whether the package declares (or fails closed toward) custom GPU kernels
+/// (`.fatbin` / `.cubin` / `.ptx` / `.metallib`) that require process-isolated execution
+/// (`cozy __cozy_wasm_gpu_worker`, `#4591`).
+///
+/// Fails closed: any non-false / wrong-typed `uses_custom_gpu_kernels` OR any non-null,
+/// non-empty (including malformed or wrong-typed) `custom_kernel_bundles` returns `true` so
+/// isolation can never be bypassed via malformed manifest fields.
+pub fn uses_custom_gpu_kernels(document: &Value) -> bool {
+    let flag_triggers = match document.get("uses_custom_gpu_kernels") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(_) => true,
+    };
+    let bundles_trigger = match document.get("custom_kernel_bundles") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(_) => true,
+    };
+    flag_triggers || bundles_trigger
+}
+
+/// Strictly parse top-level `custom_kernel_bundles`, failing closed on wrong-typed fields or
+/// malformed bundle entries (never silently dropping invalid entries).
+pub fn parse_custom_kernel_bundles(document: &Value) -> Result<Vec<CustomKernelBundle>, String> {
+    match document.get("custom_kernel_bundles") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .enumerate()
+            .map(|(idx, raw)| {
+                CustomKernelBundle::deserialize(raw)
+                    .map_err(|err| format!("invalid custom_kernel_bundles[{idx}]: {err}"))
+            })
+            .collect(),
+        Some(_) => Err("custom_kernel_bundles must be a JSON array".into()),
+    }
+}
+
+/// Any valid custom GPU kernel bundles declared at the top level of the package interface.
+pub fn custom_kernel_bundles(document: &Value) -> Vec<CustomKernelBundle> {
+    parse_custom_kernel_bundles(document).unwrap_or_default()
 }
 
 /// Its declared quantize recipes.
@@ -182,7 +229,8 @@ pub fn weights_outputs(entry: &Value) -> impl Iterator<Item = (&str, Option<u64>
 // build cannot read is unavailable alone, with why; the rest of the package still runs. Members it does not
 // know are ignored, so newer Runtimes' cards load.
 
-/// A package's parsed interface: its callables, those this build cannot read, and its quantize recipes.
+/// A package's parsed interface: its callables, those this build cannot read, its quantize recipes,
+/// and whether it declares custom GPU kernels requiring isolated child-process execution.
 #[derive(Debug, Default)]
 pub struct Interface {
     pub callables: Vec<Callable>,
@@ -190,6 +238,10 @@ pub struct Interface {
     pub unavailable: Vec<(String, String)>,
     /// The package's declared quantize recipes, which its `quantize` runs.
     pub recipes: Vec<Recipe>,
+    /// Whether this package bundles custom `.fatbin` / `.ptx` / `.metallib` GPU kernels (`#4591`).
+    pub uses_custom_gpu_kernels: bool,
+    /// Declared custom GPU kernel bundles for this package.
+    pub custom_kernel_bundles: Vec<CustomKernelBundle>,
 }
 
 /// The entrypoint a package with recipes runs them through (`cozy model quantize`).
@@ -541,7 +593,27 @@ impl Interface {
         out.recipes = recipes(document)
             .filter_map(|raw| Recipe::deserialize(raw).ok())
             .collect();
+        let declared_flag = match document.get("uses_custom_gpu_kernels") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err("uses_custom_gpu_kernels must be a boolean".into()),
+        };
+        out.custom_kernel_bundles = parse_custom_kernel_bundles(document)?;
+        let tier = crate::custom_kernels::validate_custom_kernel_declaration(
+            declared_flag,
+            &out.custom_kernel_bundles,
+        )?;
+        out.uses_custom_gpu_kernels = tier.requires_isolated_gpu_worker();
         Ok(out)
+    }
+
+    /// Execution trust tier derived from `uses_custom_gpu_kernels` / `custom_kernel_bundles`.
+    pub fn trust_tier(&self) -> WasmTrustTier {
+        if self.uses_custom_gpu_kernels || !self.custom_kernel_bundles.is_empty() {
+            WasmTrustTier::IsolatedCustomGpuKernel
+        } else {
+            WasmTrustTier::PureStrassen
+        }
     }
 
     /// The package's functions, GPU before CPU, each group sorted: never an internal callable or

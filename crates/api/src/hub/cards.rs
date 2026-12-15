@@ -80,6 +80,27 @@ impl Card {
         self.wasm_artifact().is_some()
     }
 
+    /// Whether this release declares custom GPU kernels requiring an isolated child OS worker
+    /// (`cozy __cozy_wasm_gpu_worker`, `#4591`). Fails closed on malformed/non-empty custom kernel
+    /// fields.
+    pub fn uses_custom_gpu_kernels(&self) -> bool {
+        let artifact_flag = self
+            .wasm_artifact()
+            .is_some_and(crate::interface::uses_custom_gpu_kernels);
+        artifact_flag
+            || self.interface.uses_custom_gpu_kernels
+            || crate::interface::uses_custom_gpu_kernels(&self.document["package_interface"])
+    }
+
+    /// Execution trust tier for this release card.
+    pub fn trust_tier(&self) -> crate::custom_kernels::WasmTrustTier {
+        if self.uses_custom_gpu_kernels() {
+            crate::custom_kernels::WasmTrustTier::IsolatedCustomGpuKernel
+        } else {
+            crate::custom_kernels::WasmTrustTier::PureStrassen
+        }
+    }
+
     /// Construct a synthetic release card for a locally installed or direct-file `.wasm` package.
     pub fn from_wasm(
         release: String,
@@ -90,6 +111,20 @@ impl Card {
         interface_doc: Value,
         interface: Interface,
     ) -> Self {
+        let uses_custom_gpu_kernels = interface.uses_custom_gpu_kernels
+            || crate::interface::uses_custom_gpu_kernels(&interface_doc);
+        let mut wasm_obj = serde_json::json!({
+            "sha256": sha256,
+            "length": size_bytes,
+            "wit_version": wit_version,
+        });
+        if uses_custom_gpu_kernels {
+            wasm_obj["uses_custom_gpu_kernels"] = serde_json::json!(true);
+        }
+        if !interface.custom_kernel_bundles.is_empty() {
+            wasm_obj["custom_kernel_bundles"] =
+                serde_json::to_value(&interface.custom_kernel_bundles).unwrap_or(Value::Null);
+        }
         let document = serde_json::json!({
             "release": {
                 "release": release,
@@ -97,11 +132,7 @@ impl Card {
             },
             "summary": summary,
             "package_interface": interface_doc,
-            "wasm": {
-                "sha256": sha256,
-                "length": size_bytes,
-                "wit_version": wit_version,
-            },
+            "wasm": wasm_obj,
         });
         Self {
             release,

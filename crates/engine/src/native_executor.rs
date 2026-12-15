@@ -44,6 +44,10 @@ pub(crate) const RUNTIME_BIN_NAME: &str = "cozy-runtime";
 
 /// Hidden multi-call subcommand intercepted by the unified `cozy` binary (`#4429`).
 pub(crate) const RUNTIME_SUBCOMMAND: &str = "__cozy_runtime";
+/// Hidden multi-call subcommand for process-isolated custom-GPU-kernel `.wasm` workers (`#4591`).
+pub(crate) const WASM_GPU_WORKER_SUBCOMMAND: &str = "__cozy_wasm_gpu_worker";
+/// Hidden CLI flag enabling isolated custom-GPU-kernel mode on standalone `cozy-runtime` (`#4591`).
+pub(crate) const ISOLATED_CUSTOM_GPU_WORKER_FLAG: &str = "--isolated-custom-gpu-worker";
 
 static MULTI_CALL_RUNTIME_ENABLED: AtomicBool = AtomicBool::new(false);
 static MANUAL_RUNTIME_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
@@ -187,12 +191,21 @@ pub(crate) enum NativeExecutor {
     /// Unified multi-call `cozy` binary invoked as `cozy __cozy_runtime` (`#4429`).
     StrassenMultiCall(PathBuf),
     /// Sandboxed `.wasm` package executed inside `cozy-runtime`'s `wasmtime` host.
+    ///
+    /// - When `uses_custom_gpu_kernels` is `false` (pure-Strassen `.wasm`), runs in-process over
+    ///   Strassen's shared CUDA/Metal context via the multi-lane `cozy-runtime` node daemon
+    ///   (0 extra VRAM overhead).
+    /// - When `uses_custom_gpu_kernels` is `true` (`.wasm` bundling custom `.fatbin`/`.ptx`/
+    ///   `.metallib` GPU kernels), spawns an isolated child OS process (`cozy __cozy_wasm_gpu_worker`)
+    ///   with its own dedicated CUDA/Metal context and hard `SIGKILL` execution watchdog (`#4591`).
     StrassenWasm {
         binary: PathBuf,
         #[serde(default, skip_serializing_if = "is_false")]
         multi_call: bool,
         wasm_module: PathBuf,
         wasm_sha256: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        uses_custom_gpu_kernels: bool,
     },
     /// Native libllama worker (`cozy-llm`).
     Llm(PathBuf),
@@ -226,7 +239,21 @@ impl NativeExecutor {
         matches!(self, Self::StrassenWasm { .. })
     }
 
-    /// Whether this executor invokes the unified `cozy` binary via `cozy __cozy_runtime`.
+    /// Whether this executor hosts a `.wasm` package declaring custom GPU kernels that MUST run in
+    /// its own isolated child OS process (`cozy __cozy_wasm_gpu_worker`) with a dedicated
+    /// CUDA/Metal context (`#4591`).
+    pub(crate) fn uses_custom_gpu_kernels(&self) -> bool {
+        matches!(
+            self,
+            Self::StrassenWasm {
+                uses_custom_gpu_kernels: true,
+                ..
+            }
+        )
+    }
+
+    /// Whether this executor invokes the unified `cozy` binary via `cozy __cozy_runtime` or
+    /// `cozy __cozy_wasm_gpu_worker`.
     pub(crate) fn is_multi_call(&self) -> bool {
         matches!(
             self,
@@ -242,7 +269,14 @@ impl NativeExecutor {
     pub(crate) fn kind_str(&self) -> &'static str {
         match self {
             Self::Strassen(_) | Self::StrassenMultiCall(_) => "cozy-runtime",
-            Self::StrassenWasm { .. } => "cozy-runtime-wasm",
+            Self::StrassenWasm {
+                uses_custom_gpu_kernels: true,
+                ..
+            } => "cozy-wasm-gpu-worker",
+            Self::StrassenWasm {
+                uses_custom_gpu_kernels: false,
+                ..
+            } => "cozy-runtime-wasm",
             Self::Llm(_) => "cozy-llm",
         }
     }
@@ -263,6 +297,9 @@ impl NativeExecutor {
     ///
     /// - Standalone `cozy-runtime` dials with `--connect <endpoint>`.
     /// - Unified multi-call `cozy` dials with `__cozy_runtime --connect <endpoint>`.
+    /// - Isolated custom-GPU-kernel `.wasm` worker dials with
+    ///   `__cozy_wasm_gpu_worker --connect <endpoint>` (multi-call) or
+    ///   `--isolated-custom-gpu-worker --connect <endpoint>` (standalone).
     /// - `cozy-llm` dials with `--socket <endpoint> --root <root>`.
     pub(crate) fn spawn_args(&self, socket: &Path, root: &Path) -> Vec<OsString> {
         match self {
@@ -274,7 +311,30 @@ impl NativeExecutor {
                 OsString::from("--connect"),
                 socket.as_os_str().to_os_string(),
             ],
-            Self::StrassenWasm { multi_call, .. } => {
+            Self::StrassenWasm {
+                multi_call,
+                uses_custom_gpu_kernels: true,
+                ..
+            } => {
+                if *multi_call {
+                    vec![
+                        OsString::from(WASM_GPU_WORKER_SUBCOMMAND),
+                        OsString::from("--connect"),
+                        socket.as_os_str().to_os_string(),
+                    ]
+                } else {
+                    vec![
+                        OsString::from(ISOLATED_CUSTOM_GPU_WORKER_FLAG),
+                        OsString::from("--connect"),
+                        socket.as_os_str().to_os_string(),
+                    ]
+                }
+            }
+            Self::StrassenWasm {
+                multi_call,
+                uses_custom_gpu_kernels: false,
+                ..
+            } => {
                 let mut args = Vec::with_capacity(if *multi_call { 3 } else { 2 });
                 if *multi_call {
                     args.push(OsString::from(RUNTIME_SUBCOMMAND));
@@ -848,8 +908,11 @@ mod tests {
             multi_call: false,
             wasm_module: PathBuf::from("/tmp/module.wasm"),
             wasm_sha256: "a".repeat(64),
+            uses_custom_gpu_kernels: false,
         };
         assert!(!wasm_standalone.is_multi_call());
+        assert!(!wasm_standalone.uses_custom_gpu_kernels());
+        assert_eq!(wasm_standalone.kind_str(), "cozy-runtime-wasm");
         assert_eq!(
             wasm_standalone.spawn_args(socket, root),
             vec![
@@ -863,12 +926,49 @@ mod tests {
             multi_call: true,
             wasm_module: PathBuf::from("/tmp/module.wasm"),
             wasm_sha256: "a".repeat(64),
+            uses_custom_gpu_kernels: false,
         };
         assert!(wasm_unified.is_multi_call());
+        assert!(!wasm_unified.uses_custom_gpu_kernels());
         assert_eq!(
             wasm_unified.spawn_args(socket, root),
             vec![
                 OsString::from(RUNTIME_SUBCOMMAND),
+                OsString::from("--connect"),
+                OsString::from("/tmp/cozy-test/executor.sock"),
+            ]
+        );
+
+        let wasm_custom_unified = NativeExecutor::StrassenWasm {
+            binary: PathBuf::from("/usr/local/bin/cozy"),
+            multi_call: true,
+            wasm_module: PathBuf::from("/tmp/custom.wasm"),
+            wasm_sha256: "b".repeat(64),
+            uses_custom_gpu_kernels: true,
+        };
+        assert!(wasm_custom_unified.uses_custom_gpu_kernels());
+        assert_eq!(wasm_custom_unified.kind_str(), "cozy-wasm-gpu-worker");
+        assert_eq!(
+            wasm_custom_unified.spawn_args(socket, root),
+            vec![
+                OsString::from(WASM_GPU_WORKER_SUBCOMMAND),
+                OsString::from("--connect"),
+                OsString::from("/tmp/cozy-test/executor.sock"),
+            ]
+        );
+
+        let wasm_custom_standalone = NativeExecutor::StrassenWasm {
+            binary: PathBuf::from("/usr/local/bin/cozy-runtime"),
+            multi_call: false,
+            wasm_module: PathBuf::from("/tmp/custom.wasm"),
+            wasm_sha256: "b".repeat(64),
+            uses_custom_gpu_kernels: true,
+        };
+        assert!(wasm_custom_standalone.uses_custom_gpu_kernels());
+        assert_eq!(
+            wasm_custom_standalone.spawn_args(socket, root),
+            vec![
+                OsString::from(ISOLATED_CUSTOM_GPU_WORKER_FLAG),
                 OsString::from("--connect"),
                 OsString::from("/tmp/cozy-test/executor.sock"),
             ]
@@ -1539,12 +1639,17 @@ mod tests {
                 multi_call: false,
                 wasm_module: PathBuf::from("/tmp/m.wasm"),
                 wasm_sha256: "abcd".into(),
+                uses_custom_gpu_kernels: false,
             }
         );
         let reencoded = serde_json::to_string(&decoded_wasm).unwrap();
         assert!(
             !reencoded.contains("multi_call"),
             "standalone StrassenWasm should omit false multi_call for schema stability"
+        );
+        assert!(
+            !reencoded.contains("uses_custom_gpu_kernels"),
+            "pure-Strassen StrassenWasm should omit false uses_custom_gpu_kernels for schema stability"
         );
     }
 

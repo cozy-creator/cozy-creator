@@ -38,6 +38,9 @@ pub const DEFAULT_METALLIB_FILENAME: &str = "strassen_kernels_apple.metallib";
 /// Default Metal shader source filename used as a dev fallback if no `.metallib` is present.
 pub const DEFAULT_METAL_SOURCE_FILENAME: &str = "strassen_kernels.metal";
 
+/// Maximum compute buffer/bytes argument slots supported by Metal (`0..=30`, `#4591`).
+pub const MAX_METAL_COMPUTE_ARGS: usize = 31;
+
 /// Convert a [`varena::metal::MetalError`] into [`crate::Error`].
 pub(crate) fn map_metal_err(err: MetalError) -> Error {
     match err {
@@ -477,6 +480,7 @@ mod objc_metal {
     const FOUNDATION_FRAMEWORK: &str =
         "/System/Library/Frameworks/Foundation.framework/Foundation";
     const OBJC_DYLIB: &str = "/usr/lib/libobjc.A.dylib";
+    const LIBSYSTEM_DYLIB: &str = "/usr/lib/libSystem.B.dylib";
 
     /// `MTLGPUFamilyApple9` (M3/M4+ hardware BF16).
     const MTL_GPU_FAMILY_APPLE9: i64 = 1009;
@@ -512,8 +516,13 @@ mod objc_metal {
         _mps: Option<Library>,
         _foundation: Library,
         _objc: Library,
+        _libsystem: Option<Library>,
         pool_push: unsafe extern "C" fn() -> *mut c_void,
         pool_pop: unsafe extern "C" fn(*mut c_void),
+        dispatch_data_create: Option<
+            unsafe extern "C" fn(*const c_void, usize, *mut c_void, *mut c_void) -> Id,
+        >,
+        dispatch_release: Option<unsafe extern "C" fn(Id)>,
         msg_id: unsafe extern "C" fn(Id, Sel) -> Id,
         msg_void: unsafe extern "C" fn(Id, Sel),
         msg_usize: unsafe extern "C" fn(Id, Sel) -> usize,
@@ -526,6 +535,7 @@ mod objc_metal {
         msg_void_id: unsafe extern "C" fn(Id, Sel, Id),
         msg_set_buf: unsafe extern "C" fn(Id, Sel, Id, usize, usize),
         msg_set_bytes: unsafe extern "C" fn(Id, Sel, *const c_void, usize, usize),
+        msg_set_tg_mem: unsafe extern "C" fn(Id, Sel, usize, usize),
         msg_dispatch: unsafe extern "C" fn(Id, Sel, MTLSize, MTLSize),
         msg_mps_desc: unsafe extern "C" fn(Id, Sel, usize, usize, usize, u32) -> Id,
         msg_mps_matrix_init: unsafe extern "C" fn(Id, Sel, Id, usize, Id) -> Id,
@@ -564,15 +574,18 @@ mod objc_metal {
         sel_string_with_utf8: Sel,
         sel_file_url_with_path: Sel,
         sel_new_library_with_url: Sel,
+        sel_new_library_with_data: Sel,
         sel_new_library_with_source: Sel,
         sel_new_function_with_name: Sel,
         sel_new_compute_pipeline: Sel,
         sel_set_compute_pipeline: Sel,
         sel_set_buffer: Sel,
         sel_set_bytes: Sel,
+        sel_set_threadgroup_memory_length: Sel,
         sel_dispatch_threads: Sel,
         sel_dispatch_threadgroups: Sel,
         sel_max_total_threads_per_tg: Sel,
+        sel_max_threadgroup_memory_length: Sel,
         sel_mps_matrix_desc: Sel,
         sel_mps_matrix_init: Sel,
         sel_mps_matmul_init: Sel,
@@ -605,6 +618,19 @@ mod objc_metal {
                     .map_err(|e| format!("failed to load {FOUNDATION_FRAMEWORK}: {e}"))?;
                 let objc = Library::new(OBJC_DYLIB)
                     .map_err(|e| format!("failed to load {OBJC_DYLIB}: {e}"))?;
+                let libsystem = Library::new(LIBSYSTEM_DYLIB).ok();
+                let dispatch_data_create = libsystem.as_ref().and_then(|sys| {
+                    sys.get::<unsafe extern "C" fn(*const c_void, usize, *mut c_void, *mut c_void) -> Id>(
+                        b"dispatch_data_create\0",
+                    )
+                    .ok()
+                    .map(|s| *s)
+                });
+                let dispatch_release = libsystem.as_ref().and_then(|sys| {
+                    sys.get::<unsafe extern "C" fn(Id)>(b"dispatch_release\0")
+                        .ok()
+                        .map(|s| *s)
+                });
 
                 let sel_register = *objc
                     .get::<unsafe extern "C" fn(*const c_char) -> Sel>(b"sel_registerName\0")
@@ -633,8 +659,11 @@ mod objc_metal {
                     _mps: mps,
                     _foundation: foundation,
                     _objc: objc,
+                    _libsystem: libsystem,
                     pool_push,
                     pool_pop,
+                    dispatch_data_create,
+                    dispatch_release,
                     msg_id: std::mem::transmute(send),
                     msg_void: std::mem::transmute(send),
                     msg_usize: std::mem::transmute(send),
@@ -647,6 +676,7 @@ mod objc_metal {
                     msg_void_id: std::mem::transmute(send),
                     msg_set_buf: std::mem::transmute(send),
                     msg_set_bytes: std::mem::transmute(send),
+                    msg_set_tg_mem: std::mem::transmute(send),
                     msg_dispatch: std::mem::transmute(send),
                     msg_mps_desc: std::mem::transmute(send),
                     msg_mps_matrix_init: std::mem::transmute(send),
@@ -674,6 +704,7 @@ mod objc_metal {
                     sel_string_with_utf8: sel_register(c"stringWithUTF8String:".as_ptr()),
                     sel_file_url_with_path: sel_register(c"fileURLWithPath:".as_ptr()),
                     sel_new_library_with_url: sel_register(c"newLibraryWithURL:error:".as_ptr()),
+                    sel_new_library_with_data: sel_register(c"newLibraryWithData:error:".as_ptr()),
                     sel_new_library_with_source: sel_register(
                         c"newLibraryWithSource:options:error:".as_ptr(),
                     ),
@@ -686,6 +717,9 @@ mod objc_metal {
                     ),
                     sel_set_buffer: sel_register(c"setBuffer:offset:atIndex:".as_ptr()),
                     sel_set_bytes: sel_register(c"setBytes:length:atIndex:".as_ptr()),
+                    sel_set_threadgroup_memory_length: sel_register(
+                        c"setThreadgroupMemoryLength:atIndex:".as_ptr(),
+                    ),
                     sel_dispatch_threads: sel_register(
                         c"dispatchThreads:threadsPerThreadgroup:".as_ptr(),
                     ),
@@ -694,6 +728,9 @@ mod objc_metal {
                     ),
                     sel_max_total_threads_per_tg: sel_register(
                         c"maxTotalThreadsPerThreadgroup".as_ptr(),
+                    ),
+                    sel_max_threadgroup_memory_length: sel_register(
+                        c"maxThreadgroupMemoryLength".as_ptr(),
                     ),
                     sel_mps_matrix_desc: sel_register(
                         c"matrixDescriptorWithRows:columns:rowBytes:dataType:".as_ptr(),
@@ -776,6 +813,123 @@ mod objc_metal {
                 return Err(Error::Kernel("MTLDevice newCommandQueue returned null".into()));
             }
             Ok(q)
+        }
+
+        pub(crate) fn max_threadgroup_memory_length(&self, device: Id) -> usize {
+            // SAFETY: `device` is a valid `id<MTLDevice>`.
+            unsafe { (self.msg_usize)(device, self.sel_max_threadgroup_memory_length) }
+        }
+
+        pub(crate) fn load_library_from_data(&self, device: Id, bytes: &[u8]) -> Result<Id> {
+            let (Some(create), Some(release)) = (self.dispatch_data_create, self.dispatch_release)
+            else {
+                return Err(Error::Unsupported(
+                    "dispatch_data_create/dispatch_release unavailable for Metal newLibraryWithData"
+                        .into(),
+                ));
+            };
+            let _pool = AutoreleasePool::new(self);
+            // SAFETY: `DISPATCH_DATA_DESTRUCTOR_DEFAULT` (`null`) instructs libdispatch to copy
+            // `bytes[..bytes.len()]` into an immutable `dispatch_data_t` object.
+            let data = unsafe {
+                create(
+                    bytes.as_ptr().cast(),
+                    bytes.len(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if data.is_null() {
+                return Err(Error::Kernel(
+                    "dispatch_data_create returned null for Metal .metallib buffer".into(),
+                ));
+            }
+            let mut err: Id = std::ptr::null_mut();
+            // SAFETY: `device` is a valid `id<MTLDevice>`, `data` is a valid `dispatch_data_t`,
+            // and `&mut err` receives any `NSError*`.
+            let lib = unsafe {
+                (self.msg_id_id_err)(device, self.sel_new_library_with_data, data, &mut err)
+            };
+            // SAFETY: `data` was created by `dispatch_data_create` above and is released once.
+            unsafe { release(data) };
+            if lib.is_null() {
+                return Err(Error::Kernel(format!(
+                    "MTLDevice newLibraryWithData:error: failed: {}",
+                    self.format_ns_error(err)
+                )));
+            }
+            Ok(lib)
+        }
+
+        pub(crate) fn encode_custom_compute(
+            &self,
+            cmd_buf: Id,
+            pso: Id,
+            args: &[super::CustomMetalArg<'_>],
+            grid: MTLSize,
+            threadgroup: MTLSize,
+            shared_mem_bytes: u32,
+        ) -> Result<()> {
+            if args.len() > super::MAX_METAL_COMPUTE_ARGS {
+                return Err(Error::Config(format!(
+                    "Metal custom kernel argument count {} exceeds maximum {} buffer slots (0..={})",
+                    args.len(),
+                    super::MAX_METAL_COMPUTE_ARGS,
+                    super::MAX_METAL_COMPUTE_ARGS - 1,
+                )));
+            }
+            if shared_mem_bytes > 0 && !shared_mem_bytes.is_multiple_of(16) {
+                return Err(Error::Config(format!(
+                    "Metal threadgroup shared_mem_bytes ({shared_mem_bytes}) must be a multiple of 16 bytes"
+                )));
+            }
+            let _pool = AutoreleasePool::new(self);
+            // SAFETY: `cmd_buf` is an uncommitted `id<MTLCommandBuffer>`, `pso` is a live
+            // `id<MTLComputePipelineState>`, and every `CustomMetalArg::Buffer` holds a live
+            // `MetalBufferHandle` owned by this `Engine`.
+            unsafe {
+                let enc = (self.msg_id)(cmd_buf, self.sel_compute_command_encoder);
+                if enc.is_null() {
+                    return Err(Error::Kernel(
+                        "MTLCommandBuffer computeCommandEncoder returned null".into(),
+                    ));
+                }
+                (self.msg_void_id)(enc, self.sel_set_compute_pipeline, pso);
+                for (idx, arg) in args.iter().enumerate() {
+                    match arg {
+                        super::CustomMetalArg::Buffer { buf, offset } => {
+                            let raw_buf = buf.raw_mtl_buffer();
+                            if raw_buf.is_null() {
+                                (self.msg_void)(enc, self.sel_end_encoding);
+                                return Err(Error::Kernel(format!(
+                                    "Metal custom compute buffer slot {idx} has null MTLBuffer handle"
+                                )));
+                            }
+                            (self.msg_set_buf)(enc, self.sel_set_buffer, raw_buf, *offset, idx);
+                        }
+                        super::CustomMetalArg::Bytes(raw, len) => {
+                            (self.msg_set_bytes)(
+                                enc,
+                                self.sel_set_bytes,
+                                raw.as_ptr().cast(),
+                                *len,
+                                idx,
+                            );
+                        }
+                    }
+                }
+                if shared_mem_bytes > 0 {
+                    (self.msg_set_tg_mem)(
+                        enc,
+                        self.sel_set_threadgroup_memory_length,
+                        shared_mem_bytes as usize,
+                        0,
+                    );
+                }
+                (self.msg_dispatch)(enc, self.sel_dispatch_threadgroups, grid, threadgroup);
+                (self.msg_void)(enc, self.sel_end_encoding);
+            }
+            Ok(())
         }
 
         pub(crate) fn load_library_from_url(&self, device: Id, path: &Path) -> Result<Id> {
@@ -1307,6 +1461,73 @@ impl MetalContext {
         }
         cache.insert(kernel_name.to_owned(), objc_metal::RawHandle(pso));
         Ok(pso)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn dispatch_custom_pso(
+        &self,
+        pso: *mut c_void,
+        kernel_name: &str,
+        args: &[CustomMetalArg<'_>],
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_mem_bytes: u32,
+    ) -> Result<()> {
+        if args.len() > MAX_METAL_COMPUTE_ARGS {
+            return Err(Error::Config(format!(
+                "Metal custom kernel {kernel_name:?} argument count {} exceeds maximum {MAX_METAL_COMPUTE_ARGS} slots",
+                args.len()
+            )));
+        }
+        if shared_mem_bytes > 0 {
+            if !shared_mem_bytes.is_multiple_of(16) {
+                return Err(Error::Config(format!(
+                    "Metal custom kernel {kernel_name:?} shared_mem_bytes ({shared_mem_bytes}) must be 16-byte aligned"
+                )));
+            }
+            let max_tg_mem = self.rt.max_threadgroup_memory_length(self.device);
+            if max_tg_mem > 0 && (shared_mem_bytes as usize) > max_tg_mem {
+                return Err(Error::Config(format!(
+                    "Metal custom kernel {kernel_name:?} shared_mem_bytes ({shared_mem_bytes}) exceeds device maxThreadgroupMemoryLength ({max_tg_mem})"
+                )));
+            }
+        }
+        let grid_size = MTLSize::d3(grid[0] as usize, grid[1] as usize, grid[2] as usize);
+        let tg_size = MTLSize::d3(block[0] as usize, block[1] as usize, block[2] as usize);
+        let tg_threads = tg_size
+            .width
+            .saturating_mul(tg_size.height)
+            .saturating_mul(tg_size.depth);
+        let max_tg = self.rt.max_threads_per_threadgroup(pso);
+        if tg_threads == 0 || tg_threads > max_tg {
+            return Err(Error::Kernel(format!(
+                "Metal custom kernel {kernel_name:?} threadgroup size {tg_threads} exceeds \
+                 pipeline maxTotalThreadsPerThreadgroup ({max_tg})"
+            )));
+        }
+        let should_flush = {
+            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.handle.is_none() {
+                let cb = self.rt.command_buffer_retained(self.queue.0)?;
+                guard.handle = Some(objc_metal::RawHandle(cb));
+                guard.encoded_ops = 0;
+            }
+            let cb_id = guard.handle.as_ref().expect("just created").0;
+            self.rt.encode_custom_compute(
+                cb_id,
+                pso,
+                args,
+                grid_size,
+                tg_size,
+                shared_mem_bytes,
+            )?;
+            guard.encoded_ops += 1;
+            guard.encoded_ops >= MAX_BATCHED_OPS
+        };
+        if should_flush {
+            self.sync()?;
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]
@@ -2151,6 +2372,121 @@ impl MetalContext {
             &params,
             total,
         )
+    }
+}
+
+/// Validated argument bound to a custom Metal compute kernel dispatch (`#4591`).
+pub enum CustomMetalArg<'a> {
+    Buffer {
+        buf: &'a MetalBufferHandle,
+        offset: usize,
+    },
+    Bytes([u8; 8], usize),
+}
+
+/// Safe RAII wrapper around a custom `.metallib` loaded via `MTLDevice newLibraryWithData:error:`
+/// (`#4591`). Releases all cached `MTLComputePipelineState` handles and the `MTLLibrary` on drop.
+pub struct MetalCustomLibrary {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    ctx: Arc<MetalContext>,
+    #[cfg(target_os = "macos")]
+    library: objc_metal::RawHandle,
+    #[cfg(target_os = "macos")]
+    pipelines: Mutex<HashMap<String, objc_metal::RawHandle>>,
+}
+
+#[cfg(target_os = "macos")]
+// SAFETY: `MTLLibrary` is immutable after creation, `pipelines` is guarded by `Mutex`, and
+// `MetalContext` is `Send + Sync`.
+unsafe impl Send for MetalCustomLibrary {}
+#[cfg(target_os = "macos")]
+// SAFETY: Same immutable library + `Mutex`-guarded pipeline cache guarantee as `Send`.
+unsafe impl Sync for MetalCustomLibrary {}
+
+impl std::fmt::Debug for MetalCustomLibrary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetalCustomLibrary")
+            .field("device", &self.ctx.device_name())
+            .finish()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MetalCustomLibrary {
+    fn drop(&mut self) {
+        let _ = self.ctx.sync();
+        if let Ok(mut cache) = self.pipelines.lock() {
+            for (_, pso) in cache.drain() {
+                self.ctx.rt.release(pso.0);
+            }
+        }
+        self.ctx.rt.release(self.library.0);
+    }
+}
+
+impl MetalCustomLibrary {
+    /// Load a validated `.metallib` payload into `ctx` via `newLibraryWithData:error:`.
+    pub fn load_data(ctx: Arc<MetalContext>, bytes: &[u8]) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            let lib = ctx.rt.load_library_from_data(ctx.device, bytes)?;
+            Ok(Self {
+                ctx,
+                library: objc_metal::RawHandle(lib),
+                pipelines: Mutex::new(HashMap::new()),
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (ctx, bytes);
+            Err(Error::Unsupported(
+                "Metal custom kernel loading requires macOS (Apple Silicon)".into(),
+            ))
+        }
+    }
+
+    /// Dispatch compute function `fn_name` from this custom `.metallib` on `self.ctx`.
+    pub fn dispatch(
+        &self,
+        fn_name: &str,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_mem_bytes: u32,
+        args: &[CustomMetalArg<'_>],
+    ) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let pso = {
+                let cache = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+                cache.get(fn_name).map(|h| h.0)
+            };
+            let pso = match pso {
+                Some(pso) => pso,
+                None => {
+                    let created =
+                        self.ctx
+                            .rt
+                            .new_compute_pipeline(self.ctx.device, self.library.0, fn_name)?;
+                    let mut cache = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(existing) = cache.get(fn_name) {
+                        self.ctx.rt.release(created);
+                        existing.0
+                    } else {
+                        cache.insert(fn_name.to_owned(), objc_metal::RawHandle(created));
+                        created
+                    }
+                }
+            };
+            self.ctx
+                .dispatch_custom_pso(pso, fn_name, args, grid, block, shared_mem_bytes)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (fn_name, grid, block, shared_mem_bytes, args);
+            Err(Error::Unsupported(
+                "Metal custom kernel dispatch requires macOS (Apple Silicon)".into(),
+            ))
+        }
     }
 }
 

@@ -1,5 +1,6 @@
-//! The `cozy` binary dispatches to its roles: CLI verbs, `calcifer`, `machine serve`, and
-//! the hidden `__cozy_runtime` GPU worker subcommand (`#4429`).
+//! The `cozy` binary dispatches to its roles: CLI verbs, `calcifer`, `machine serve`,
+//! the hidden `__cozy_runtime` GPU worker subcommand (`#4429`), and the hidden
+//! `__cozy_wasm_gpu_worker` process-isolated custom-GPU-kernel worker (`#4591`).
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 
@@ -20,6 +21,13 @@ fn main() -> std::process::ExitCode {
     {
         let _ = peek_args.next();
         return cozy_runtime::run_from_args(peek_args);
+    }
+    if peek_args
+        .peek()
+        .is_some_and(|arg| arg.to_str() == Some(cozy_runtime::WASM_GPU_WORKER_SUBCOMMAND))
+    {
+        let _ = peek_args.next();
+        return cozy_runtime::run_wasm_gpu_worker_from_args(peek_args);
     }
     // Where this cozy started from, before an update can rename another build over it (cl-981); `machine serve` says a failure.
     let _ = platform::exe::record(api::VERSION);

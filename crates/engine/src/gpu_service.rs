@@ -442,6 +442,12 @@ fn selected_bytes(store: &Store, manifest: &str, components: &[String]) -> io::R
     Ok((encoded, object.length))
 }
 
+/// Dedicated CUDA/Metal context base VRAM overhead budgeted for a process-isolated
+/// custom-GPU-kernel `.wasm` child worker (`cozy __cozy_wasm_gpu_worker`, ~250–450 MiB observed;
+/// budgeted conservatively at 400 MiB, `#4591`). Pure-Strassen `.wasm` packages run in-process
+/// over Strassen's shared CUDA/Metal context with 0 extra VRAM overhead.
+pub(crate) const ISOLATED_WASM_GPU_WORKER_CONTEXT_BYTES: u64 = 400 * 1024 * 1024;
+
 /// Total GPU-resident encoded bytes for a plan's eager slots (or all slots when none are eager).
 fn plan_gpu_bytes(plan: &Plan) -> u64 {
     let eager: u64 = plan
@@ -454,6 +460,22 @@ fn plan_gpu_bytes(plan: &Plan) -> u64 {
         eager
     } else {
         plan.slots.iter().map(|s| s.selected_encoded_bytes).sum()
+    }
+}
+
+/// Total GPU VRAM footprint budgeted by Engine when preparing a call for `plan` on `native`:
+/// adds [`ISOLATED_WASM_GPU_WORKER_CONTEXT_BYTES`] (~400 MiB) on top of model weights ONLY for
+/// process-isolated custom-GPU-kernel `.wasm` workers (`uses_custom_gpu_kernels: true`), leaving
+/// pure-Strassen `.wasm` packages at 0 extra VRAM overhead (`#4591`).
+fn plan_gpu_bytes_for_executor(
+    plan: &Plan,
+    native: Option<&crate::native_executor::NativeExecutor>,
+) -> u64 {
+    let base = plan_gpu_bytes(plan);
+    if native.is_some_and(crate::native_executor::NativeExecutor::uses_custom_gpu_kernels) {
+        base.saturating_add(ISOLATED_WASM_GPU_WORKER_CONTEXT_BYTES)
+    } else {
+        base
     }
 }
 
@@ -671,6 +693,14 @@ impl Session {
         self.started
             && !self.executor.is_lane_attached()
             && self.executor.hello.runtime_version.starts_with("cozy-llama/")
+    }
+    fn is_isolated_wasm_gpu_worker(&self) -> bool {
+        !self.executor.is_lane_attached()
+            && self
+                .executor
+                .hello
+                .runtime_version
+                .starts_with("cozy-wasm-gpu-worker/")
     }
 }
 
@@ -1216,7 +1246,7 @@ fn strassen_daemon_key(binary: &Path, multi_call: bool) -> String {
 }
 
 /// Canonical Strassen binary identifier for unified per-GPU-lane `cozy-runtime` pooling (`#4301`).
-/// Returns `None` for non-Strassen executors (`cozy-llm`, future sandboxed `.wasm` plugins).
+/// Returns `None` for non-Strassen executors (`cozy-llm`, `.wasm` plugins).
 fn canonical_strassen_binary(native: Option<&crate::native_executor::NativeExecutor>) -> Option<String> {
     match native {
         Some(crate::native_executor::NativeExecutor::Strassen(path)) => {
@@ -1226,6 +1256,41 @@ fn canonical_strassen_binary(native: Option<&crate::native_executor::NativeExecu
             Some(strassen_daemon_key(path, true))
         }
         _ => None,
+    }
+}
+
+/// Canonical Strassen binary identifier for attaching to the shared multi-lane `cozy-runtime`
+/// node daemon (`#4346`, `#4591`).
+///
+/// Owner decision (2026-12-15):
+/// - Pure-Strassen `.wasm` packages (`uses_custom_gpu_kernels: false`) share Strassen's in-process
+///   CUDA/Metal context via the multi-lane `cozy-runtime` node daemon (0 extra VRAM overhead).
+/// - `.wasm` packages bundling custom `.fatbin`/`.ptx`/`.metallib` GPU kernels
+///   (`uses_custom_gpu_kernels: true`) return `None` so Engine spawns an isolated child OS process
+///   (`cozy __cozy_wasm_gpu_worker`) with its own dedicated CUDA/Metal context and hard `SIGKILL`
+///   watchdog.
+fn node_daemon_strassen_binary(
+    native: Option<&crate::native_executor::NativeExecutor>,
+) -> Option<String> {
+    match native {
+        Some(crate::native_executor::NativeExecutor::Strassen(path)) => {
+            Some(strassen_daemon_key(path, false))
+        }
+        Some(crate::native_executor::NativeExecutor::StrassenMultiCall(path)) => {
+            Some(strassen_daemon_key(path, true))
+        }
+        Some(crate::native_executor::NativeExecutor::StrassenWasm {
+            binary,
+            multi_call,
+            uses_custom_gpu_kernels: false,
+            ..
+        }) => Some(strassen_daemon_key(binary, *multi_call)),
+        Some(crate::native_executor::NativeExecutor::StrassenWasm {
+            uses_custom_gpu_kernels: true,
+            ..
+        })
+        | Some(crate::native_executor::NativeExecutor::Llm(_))
+        | None => None,
     }
 }
 
@@ -2003,12 +2068,14 @@ impl Pool {
             })
             .min_by_key(|(_, session)| {
                 let is_warm = session.loaded.keys().any(|key| warm.contains(key));
-                // Prefer retiring isolated non-Strassen executors (e.g., standalone `cozy-llm`
-                // outside the `varena` ledger holding raw `cuMemAlloc_v2` VRAM) before unified
-                // Strassen / node-daemon sessions of the same warm-set priority.
+                // Prefer retiring isolated non-Strassen executors (isolated custom-GPU-kernel
+                // `.wasm` child workers first to reclaim their ~400 MiB dedicated context, then
+                // standalone `cozy-llm` outside the `varena` ledger) before unified Strassen /
+                // node-daemon sessions of the same warm-set priority.
                 let is_strassen =
                     session.env.starts_with("env-strassen-") || session.executor.is_lane_attached();
-                (is_warm, is_strassen, session.used)
+                let is_isolated_custom_gpu = session.is_isolated_wasm_gpu_worker();
+                (is_warm, is_strassen, !is_isolated_custom_gpu, session.used)
             })
             .map(|(key, _)| key.clone());
         key.is_some_and(|key| self.end_session(&key))
@@ -6414,6 +6481,16 @@ impl Pool {
             Some(crate::native_executor::NativeExecutor::StrassenMultiCall(path)) => {
                 (path.clone(), true)
             }
+            Some(crate::native_executor::NativeExecutor::StrassenWasm {
+                binary,
+                multi_call,
+                uses_custom_gpu_kernels: false,
+                ..
+            }) => (binary.clone(), *multi_call),
+            Some(crate::native_executor::NativeExecutor::StrassenWasm {
+                uses_custom_gpu_kernels: true,
+                ..
+            }) => return Ok(None),
             _ => (PathBuf::from(binary), false),
         };
         self.ensure_node_daemon_for_binary(
@@ -6511,12 +6588,38 @@ impl Pool {
             seal.tensorfs_home = Some(self.store.root().to_path_buf());
             seal.ephemeral_tmp = self.ephemeral_tmp()?;
             let native = match held {
-                Some(held) => held.record.native_executor.clone().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "legacy_python_executor_retired: generation has no native Strassen/LLM executor",
-                    )
-                })?,
+                Some(held) => match held.record.native_executor.as_ref() {
+                    Some(crate::native_executor::NativeExecutor::StrassenWasm {
+                        binary,
+                        multi_call,
+                        uses_custom_gpu_kernels: false,
+                        ..
+                    }) => {
+                        if *multi_call {
+                            crate::native_executor::NativeExecutor::StrassenMultiCall(
+                                binary.clone(),
+                            )
+                        } else {
+                            crate::native_executor::NativeExecutor::Strassen(binary.clone())
+                        }
+                    }
+                    Some(crate::native_executor::NativeExecutor::StrassenWasm {
+                        uses_custom_gpu_kernels: true,
+                        ..
+                    }) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "custom_gpu_kernel_isolation_required: custom-GPU-kernel .wasm packages cannot attach to the shared node daemon",
+                        ));
+                    }
+                    Some(other) => other.clone(),
+                    None => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "legacy_python_executor_retired: generation has no native Strassen/LLM executor",
+                        ));
+                    }
+                },
                 None if multi_call => {
                     crate::native_executor::NativeExecutor::StrassenMultiCall(binary_path.to_path_buf())
                 }
@@ -6612,7 +6715,7 @@ impl Pool {
         if plan.degree == 0 {
             return Ok(None);
         }
-        let Some(binary) = canonical_strassen_binary(held.record.native_executor.as_ref()) else {
+        let Some(binary) = node_daemon_strassen_binary(held.record.native_executor.as_ref()) else {
             return Ok(None);
         };
         let devices = self.lane_devices(start, plan.degree)?;
@@ -6923,7 +7026,11 @@ impl Pool {
             if !session.started && ranks > 1 {
                 self.prepare_group_start(engine, id, session)?;
             } else {
-                self.prepare_gpu_call_for_bytes(engine, id, session, plan_gpu_bytes(&plan))?;
+                let incoming_vram_bytes = plan_gpu_bytes_for_executor(
+                    &plan,
+                    held.record.native_executor.as_ref(),
+                );
+                self.prepare_gpu_call_for_bytes(engine, id, session, incoming_vram_bytes)?;
             }
         }
         let construction = plan.construction.clone();
@@ -7285,36 +7392,47 @@ impl Pool {
         if degree > 0 && !plan.slots.is_empty() {
             self.record_active_gpu_level(&session, &construction);
         }
-        let reply = session.executor.command(
-            &Command::Invoke(Box::new(Invoke {
-                tensorfs: calls.and_then(|calls| calls.tensorfs(id)),
-                // A weights output Engine uploads itself, as a commit in its lane (`publish`).
-                destination: String::new(),
-                actor: record.submission.as_ref().map(|submission| submission.actor.clone()).unwrap_or_default(),
-                operation,
-                family: record.family().unwrap_or_default().into(),
-                max_output_bytes: crate::output_capacity::for_callable(document, &plan.entrypoint,
-                    crate::reclaim::measure(&spool).map_or(0, |disk| disk.free()))?,
-                request_id: id.into(),
-                construction: construction.clone(),
-                entrypoint: plan.entrypoint.clone(),
-                spool: spool.clone(),
-                deadline_s: None,
-                attention_kernel: record.invocation.attention_kernel.clone(),
-                attention_capture: record.invocation.attention_capture.clone(),
-                bits: plan.bits(),
-                inputs: inputs.inputs,
-                trees: inputs.trees,
-                sources: plan.sources.iter().map(|s| (s.parameter.clone(), s.manifest.clone())).collect(),
-                unbound: plan.unbound.clone(),
-                weights,
-                display_limit: self.display_limit(&lane),
-                scratch: Some(scratch),
-                store,
-                target_devices: Vec::new(),
-            })),
-            &mut callbacks,
-        );
+        let invoke_cmd = Command::Invoke(Box::new(Invoke {
+            tensorfs: calls.and_then(|calls| calls.tensorfs(id)),
+            // A weights output Engine uploads itself, as a commit in its lane (`publish`).
+            destination: String::new(),
+            actor: record.submission.as_ref().map(|submission| submission.actor.clone()).unwrap_or_default(),
+            operation,
+            family: record.family().unwrap_or_default().into(),
+            max_output_bytes: crate::output_capacity::for_callable(document, &plan.entrypoint,
+                crate::reclaim::measure(&spool).map_or(0, |disk| disk.free()))?,
+            request_id: id.into(),
+            construction: construction.clone(),
+            entrypoint: plan.entrypoint.clone(),
+            spool: spool.clone(),
+            deadline_s: None,
+            attention_kernel: record.invocation.attention_kernel.clone(),
+            attention_capture: record.invocation.attention_capture.clone(),
+            bits: plan.bits(),
+            inputs: inputs.inputs,
+            trees: inputs.trees,
+            sources: plan.sources.iter().map(|s| (s.parameter.clone(), s.manifest.clone())).collect(),
+            unbound: plan.unbound.clone(),
+            weights,
+            display_limit: self.display_limit(&lane),
+            scratch: Some(scratch),
+            store,
+            target_devices: Vec::new(),
+        }));
+        let use_custom_kernel_watchdog = held
+            .record
+            .native_executor
+            .as_ref()
+            .is_some_and(crate::native_executor::NativeExecutor::uses_custom_gpu_kernels);
+        let reply = if use_custom_kernel_watchdog {
+            session.executor.command_with_hard_deadline(
+                &invoke_cmd,
+                &mut callbacks,
+                device_executor::custom_kernel_watchdog_timeout(),
+            )
+        } else {
+            session.executor.command(&invoke_cmd, &mut callbacks)
+        };
         drop((invoking, stoppable));
         engine.watch_previews(id, None);
         let reply = reply?;
@@ -7621,6 +7739,11 @@ fn ended_with(engine: &Engine, id: &str, error: io::Error, executor: DeviceExecu
     let fault = error.to_string();
     let code = if error
         .get_ref()
+        .is_some_and(|inner| inner.is::<device_executor::CustomKernelWatchdogTimeout>())
+    {
+        "custom_kernel_watchdog_killed"
+    } else if error
+        .get_ref()
         .is_some_and(|inner| inner.is::<device_executor::ExecutorSilenceTimeout>())
     {
         "run_stalled"
@@ -7786,6 +7909,14 @@ fn settle(pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io:
         } else { format!("canceled; its executor ended: {error}") };
         if let Err(log) = engine.append_log(id, "warn", &detail) { tracing::warn!("run {id}: {log}"); }
         Outcome::Canceled
+    } else if let Some(watchdog) = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<device_executor::CustomKernelWatchdogTimeout>())
+    {
+        Outcome::Failed(Failure::machine(
+            "custom_kernel_watchdog_killed",
+            watchdog.to_string(),
+        ))
     } else if let Some(stalled) = error
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<device_executor::ExecutorSilenceTimeout>())
@@ -8604,12 +8735,14 @@ mod zygote_tests {
             multi_call: false,
             wasm_module: dir.path().join("alpha.wasm"),
             wasm_sha256: "aaaa".into(),
+            uses_custom_gpu_kernels: false,
         };
         let wasm_exec_b = crate::native_executor::NativeExecutor::StrassenWasm {
             binary: strassen_bin.clone(),
             multi_call: false,
             wasm_module: dir.path().join("beta.wasm"),
             wasm_sha256: "bbbb".into(),
+            uses_custom_gpu_kernels: false,
         };
         let multi_call_exec =
             crate::native_executor::NativeExecutor::StrassenMultiCall(strassen_bin);
@@ -9505,6 +9638,67 @@ mod gpu_affinity_tests {
             assert_eq!(sessions.len(), 1);
             assert!(sessions.contains_key(&session_key("env-strassen-unified", 0)));
         }
+
+        pool.stop().expect("stop pool");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn end_idle_on_evicts_isolated_custom_gpu_kernel_worker_first() {
+        let (dir, pool) = make_pool("0");
+        let engine = Engine::open(&dir.path().join("exec"), pool.store.clone()).expect("engine");
+
+        let strassen = make_stub_session(
+            "env-strassen-unified",
+            0,
+            1,
+            BTreeMap::from([("flux-2".to_owned(), Level::Gpu)]),
+        );
+        let mut llm = make_stub_session(
+            "env-qwen4-ask",
+            0,
+            1,
+            BTreeMap::from([("qwen4-ask".to_owned(), Level::Gpu)]),
+        );
+        llm.executor.hello.runtime_version = "cozy-llama/0.29.0".into();
+
+        let mut custom_wasm = make_stub_session(
+            "env-wasm-custom-kernel",
+            0,
+            1,
+            BTreeMap::from([("acme-custom-kernel".to_owned(), Level::Gpu)]),
+        );
+        custom_wasm.executor.hello.runtime_version = "cozy-wasm-gpu-worker/0.29.0".into();
+
+        let strassen_birth = strassen.executor.birth.clone();
+        let llm_birth = llm.executor.birth.clone();
+        let custom_birth = custom_wasm.executor.birth.clone();
+
+        assert!(matches!(
+            pool.keep_idle(&engine, strassen).expect("cache strassen"),
+            Disposition::Cached
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(matches!(
+            pool.keep_idle(&engine, llm).expect("cache llm"),
+            Disposition::Cached
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // Even though `custom_wasm` is the MOST recently used session, VRAM pressure must reap
+        // the isolated custom-GPU-kernel worker first to free its dedicated ~400 MiB+ context.
+        assert!(matches!(
+            pool.keep_idle(&engine, custom_wasm)
+                .expect("cache custom wasm"),
+            Disposition::Cached
+        ));
+
+        assert!(pool.end_idle_on(0, &[]));
+        assert!(
+            custom_birth.ended().unwrap_or(false),
+            "idle isolated custom-GPU-kernel worker must be reaped first when VRAM is needed"
+        );
+        assert!(!llm_birth.ended().unwrap_or(true));
+        assert!(!strassen_birth.ended().unwrap_or(true));
 
         pool.stop().expect("stop pool");
     }
@@ -11918,5 +12112,94 @@ if __name__ == "__main__":
         run_case(RTX_4090_BYTES, true);
         // RTX 5090 (32 GB) with 22.8 GB Qwen4-35B -> keeps node daemon warm.
         run_case(RTX_5090_BYTES, false);
+    }
+
+    #[test]
+    fn wasm_custom_gpu_kernel_routing_and_vram_accounting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cozy_bin = dir.path().join("cozy");
+        fs::write(&cozy_bin, b"#!/bin/sh\n").expect("write cozy");
+
+        let pure_wasm = crate::native_executor::NativeExecutor::StrassenWasm {
+            binary: cozy_bin.clone(),
+            multi_call: true,
+            wasm_module: dir.path().join("pure.wasm"),
+            wasm_sha256: "a".repeat(64),
+            uses_custom_gpu_kernels: false,
+        };
+        let custom_gpu_wasm = crate::native_executor::NativeExecutor::StrassenWasm {
+            binary: cozy_bin.clone(),
+            multi_call: true,
+            wasm_module: dir.path().join("custom.wasm"),
+            wasm_sha256: "b".repeat(64),
+            uses_custom_gpu_kernels: true,
+        };
+        let builtin_strassen =
+            crate::native_executor::NativeExecutor::StrassenMultiCall(cozy_bin);
+
+        // 1. Pure-Strassen `.wasm` shares the multi-lane `cozy-runtime` node daemon key with
+        //    built-in Strassen (in-process over shared CUDA/Metal context, 0 extra VRAM).
+        assert_eq!(
+            node_daemon_strassen_binary(Some(&pure_wasm)),
+            node_daemon_strassen_binary(Some(&builtin_strassen)),
+            "pure-Strassen .wasm must attach to the shared cozy-runtime node daemon"
+        );
+        // 2. Custom-GPU-kernel `.wasm` NEVER attaches to the shared node daemon — Engine spawns
+        //    an isolated `cozy __cozy_wasm_gpu_worker` child OS process.
+        assert!(
+            node_daemon_strassen_binary(Some(&custom_gpu_wasm)).is_none(),
+            "custom-GPU-kernel .wasm must bypass shared node daemon and spawn an isolated child worker"
+        );
+
+        // 3. VRAM budget accounting: pure-Strassen `.wasm` adds 0 extra VRAM; isolated
+        //    custom-GPU-kernel worker accounts for +400 MiB base CUDA/Metal context overhead.
+        let plan = Plan {
+            id: "plan-wasm-test".into(),
+            construction: "c-wasm".into(),
+            executor: "env-wasm".into(),
+            executor_binary: None,
+            installation: "inst-wasm".into(),
+            generation: "gen-wasm".into(),
+            entrypoint: "run".into(),
+            slots: vec![PlanSlot {
+                binding: Binding {
+                    application: "acme:pkg".into(),
+                    package_interface: String::new(),
+                    model_class: "CustomDit".into(),
+                    model_binding_path: "run.models.m".into(),
+                    model_parameter_name: "m".into(),
+                    components: vec!["transformer".into()],
+                    store: String::new(),
+                    snapshot: "sha256:1111".into(),
+                    release: "1.0".into(),
+                    package: "acme/pkg".into(),
+                    model: "acme/model@1.0".into(),
+                    view: None,
+                    homes: BTreeMap::new(),
+                },
+                lane: "bf16".into(),
+                precision: "bf16".into(),
+                selected_encoded_bytes: 2 * 1024 * 1024 * 1024,
+                on_demand: false,
+                placeable: vec![],
+                adapted: None,
+                view: None,
+            }],
+            sources: vec![],
+            unbound: BTreeMap::new(),
+            degree: 1,
+        };
+        let model_bytes = plan_gpu_bytes(&plan);
+        assert_eq!(model_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(
+            plan_gpu_bytes_for_executor(&plan, Some(&pure_wasm)),
+            model_bytes,
+            "pure-Strassen .wasm must incur 0 extra VRAM overhead"
+        );
+        assert_eq!(
+            plan_gpu_bytes_for_executor(&plan, Some(&custom_gpu_wasm)),
+            model_bytes + ISOLATED_WASM_GPU_WORKER_CONTEXT_BYTES,
+            "isolated custom-GPU-kernel worker must account for +400 MiB context overhead"
+        );
     }
 }

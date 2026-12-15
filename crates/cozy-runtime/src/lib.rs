@@ -52,7 +52,10 @@ pub mod vram_authority;
 pub mod warm_cache;
 pub mod wasm_host;
 
-pub use cli::{MULTI_CALL_SUBCOMMAND, run_from_args};
+pub use cli::{
+    MULTI_CALL_SUBCOMMAND, WASM_GPU_WORKER_SUBCOMMAND, run_from_args,
+    run_wasm_gpu_worker_from_args,
+};
 pub use dispatch::ModelFamily;
 
 /// Parse optional `"profile"` (`exact | quality | fast | aggressive`) and

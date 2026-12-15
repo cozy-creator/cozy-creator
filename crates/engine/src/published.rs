@@ -1180,12 +1180,24 @@ impl Publisher {
                 format!("invalid .wasm sha256 digest: {:?}", wasm.sha256),
             ));
         }
+        let artifact_tier = wasm.trust_tier().map_err(|detail| {
+            (
+                "custom_kernel_manifest_invalid",
+                format!("{}@{release}: {detail}", request.package),
+            )
+        })?;
+        let uses_custom_gpu_kernels = artifact_tier.requires_isolated_gpu_worker()
+            || api::interface::uses_custom_gpu_kernels(&card.interface);
         let runtime = crate::native_executor::NativeDiscovery::from_env()
             .select_runtime_for_wasm(&request.package)
             .map_err(|refusal| (refusal.code, refusal.detail))?;
         let origin = request.origin();
         let mut id_doc = json!({
-            "native": "cozy-runtime-wasm",
+            "native": if uses_custom_gpu_kernels {
+                "cozy-wasm-gpu-worker"
+            } else {
+                "cozy-runtime-wasm"
+            },
             "binary": runtime.binary,
             "package": request.package,
             "release": release,
@@ -1196,6 +1208,9 @@ impl Publisher {
         if runtime.multi_call {
             id_doc["multi_call"] = json!(true);
         }
+        if uses_custom_gpu_kernels {
+            id_doc["uses_custom_gpu_kernels"] = json!(true);
+        }
         let identity = sha256::hex_digest(id_doc.to_string().as_bytes())[..32].to_string();
         let gen_dir = service.catalog.root().join(&identity);
         let wasm_dest = gen_dir.join("module.wasm");
@@ -1204,6 +1219,7 @@ impl Publisher {
             multi_call: runtime.multi_call,
             wasm_module: wasm_dest.clone(),
             wasm_sha256: expected_sha.clone(),
+            uses_custom_gpu_kernels,
         };
         let alias = self.native_release_alias(request, release, &native);
         if let Some(held) = service.engine.installation(actor, &alias).map_err(io_failure)? {
@@ -2990,6 +3006,8 @@ fn hub_card(catalog: &Catalog, package: &str, release: &str, pinned: &str) -> Re
                 wit_version: String::new(),
                 url: f.url.clone(),
                 signature: None,
+                uses_custom_gpu_kernels: false,
+                custom_kernel_bundles: Vec::new(),
             })
     });
     let card = Card {
@@ -3518,12 +3536,14 @@ mod tests {
             multi_call: false,
             wasm_module: wasm_file.clone(),
             wasm_sha256: wasm_sha.clone(),
+            uses_custom_gpu_kernels: false,
         };
         let native_b = NativeExecutor::StrassenWasm {
             binary: bin,
             multi_call: false,
             wasm_module: wasm_file.clone(),
             wasm_sha256: "b".repeat(64),
+            uses_custom_gpu_kernels: false,
         };
         assert_ne!(
             native_release_alias_for("", "acme/filter", "0.1.0", &native_a),
@@ -3573,17 +3593,31 @@ mod tests {
             multi_call: false,
             wasm_module: dir.path().join("module.wasm"),
             wasm_sha256: "a".repeat(64),
+            uses_custom_gpu_kernels: false,
         };
         let wasm_multi_call = NativeExecutor::StrassenWasm {
             binary: bin.clone(),
             multi_call: true,
             wasm_module: dir.path().join("module.wasm"),
             wasm_sha256: "a".repeat(64),
+            uses_custom_gpu_kernels: false,
+        };
+        let wasm_custom_gpu = NativeExecutor::StrassenWasm {
+            binary: bin.clone(),
+            multi_call: true,
+            wasm_module: dir.path().join("module.wasm"),
+            wasm_sha256: "a".repeat(64),
+            uses_custom_gpu_kernels: true,
         };
         assert_ne!(
             native_release_alias_for(origin, "acme/filter", "0.1.0", &wasm_standalone),
             native_release_alias_for(origin, "acme/filter", "0.1.0", &wasm_multi_call),
             "StrassenWasm multi_call=false and multi_call=true must produce distinct release aliases"
+        );
+        assert_ne!(
+            native_release_alias_for(origin, "acme/filter", "0.1.0", &wasm_multi_call),
+            native_release_alias_for(origin, "acme/filter", "0.1.0", &wasm_custom_gpu),
+            "pure-Strassen and custom-GPU-kernel .wasm packages must produce distinct release aliases"
         );
 
         // `publish_native_generation` must promote parent GPU entrypoints for `StrassenMultiCall`
