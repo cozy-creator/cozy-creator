@@ -247,7 +247,7 @@ Schema rules:
 CRITICAL: ZERO hallucinated extra slogans, dates, labels, menus, or unsolicited signage — omit `\"type\":\"text\"` elements entirely if the user requested no text, keep any incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings.
 Strictly preserve the user's explicit time-of-day, weather, and core lighting mood, and keep any `<name>` mention tokens verbatim inside descriptions.",
     temperature: 0.35,
-    max_tokens: 1024,
+    max_tokens: 1536,
 };
 
 const PROFILE_IDEOGRAM_4_6_EDIT: PromptProfile = PromptProfile {
@@ -287,14 +287,14 @@ Output ONLY a single valid compact JSON object with these exact top-level keys i
 {\"short_description\":\"...\",\"objects\":[{\"description\":\"...\",\"location\":\"...\",\"relationship\":\"...\",\"relative_size\":\"...\",\"shape_and_color\":\"...\",\"texture\":\"...\",\"appearance_details\":\"...\"}],\"background_setting\":\"...\",\"lighting\":{\"conditions\":\"...\",\"direction\":\"...\",\"shadows\":\"...\"},\"aesthetics\":{\"composition\":\"...\",\"color_scheme\":\"...\",\"mood_atmosphere\":\"...\"},\"photographic_characteristics\":{\"depth_of_field\":\"...\",\"focus\":\"...\",\"camera_angle\":\"...\",\"lens_focal_length\":\"...\"},\"style_medium\":\"...\",\"text_render\":[],\"context\":\"...\",\"artistic_style\":\"...\"}
 Schema rules:
 1. `short_description`: concise full-scene summary faithful to the user's subject, time-of-day, weather, and core lighting mood.
-2. `objects`: concrete visual entries for each primary subject and element (appearance, pose, expression, clothing, material texture, spatial location, and relationships).
+2. `objects`: 2-4 key visual entries for the primary subjects and focal elements; keep each field a concise 1-sentence description (appearance, pose, clothing, material texture, location, and relationship) so the full JSON completes cleanly without bloating.
 3. `background_setting`: rich full-bleed setting and atmospheric depth. Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, preserve full-bleed poster/scene framing by integrating iconic background scenery into a rich edge-to-edge color ground instead of collapsing posters into isolated stickers or leaving plain blank margins.
 4. `lighting`, `aesthetics`, `photographic_characteristics`: concrete lighting conditions/direction/shadows (preserving user weather and time-of-day faithfully), composition, color scheme, mood, camera angle, lens focal length, depth of field, and focus.
 5. `style_medium`, `context`, `artistic_style`: exact visual medium (photograph, vintage screenprint poster, oil painting, digital illustration), genre context, and artistic treatment.
 6. `text_render`: array of `{\"text\":\"EXACT USER TEXT\",\"location\":\"...\",\"size\":\"...\",\"color\":\"...\",\"font\":\"...\",\"appearance_details\":\"...\"}` objects ONLY for exact text requested or quoted by the user — emit an empty array `[]` when the user quoted NO text.
 CRITICAL: Keep EVERY exact user-quoted text literal verbatim inside `text_render[i].text`. Do NOT invent unsolicited signage, menus, slogans, dates, or random lettering; keep incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings.",
     temperature: 0.35,
-    max_tokens: 1024,
+    max_tokens: 2048,
 };
 
 const PROFILE_FIBO_2_EDIT: PromptProfile = PromptProfile {
@@ -1299,26 +1299,89 @@ fn compact_canonical_json_object(
     serde_json::to_string(map).unwrap_or_default()
 }
 
+/// Repairs a JSON object candidate that failed `serde_json::from_str` solely because 1-2
+/// closing delimiters (`]` / `}`) were omitted at EOF after a clean token (e.g. an Ideogram 4.6
+/// response ending `"}]}` instead of `"}]}}`). Returns `None` on mid-string truncation,
+/// mismatched delimiters, incomplete trailing opener/separator, depth > 2, or anything that still
+/// fails strict `serde_json::Value::Object` parsing.
+fn try_repair_unclosed_json_object(
+    candidate: &str,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let trimmed = candidate.trim();
+    if !trimmed.starts_with('{') || trimmed.ends_with(['{', '[', ',', ':']) {
+        return None;
+    }
+    let mut in_string = false;
+    let mut escape = false;
+    let mut expected_closers: Vec<char> = Vec::new();
+    for ch in trimmed.chars() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else {
+            match ch {
+                '"' => in_string = true,
+                '{' => expected_closers.push('}'),
+                '[' => expected_closers.push(']'),
+                '}' | ']' => {
+                    if expected_closers.pop() != Some(ch) {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if in_string || expected_closers.is_empty() || expected_closers.len() > 2 {
+        return None;
+    }
+    let mut repaired = String::with_capacity(trimmed.len() + expected_closers.len());
+    repaired.push_str(trimmed);
+    while let Some(closer) = expected_closers.pop() {
+        repaired.push(closer);
+    }
+    match serde_json::from_str::<serde_json::Value>(&repaired) {
+        Ok(serde_json::Value::Object(map)) => Some(map),
+        _ => None,
+    }
+}
+
 fn try_compact_json_prompt(
     text: &str,
     profile_id: Option<&str>,
     allow_extract: bool,
 ) -> Option<String> {
     let trimmed = text.trim();
-    if trimmed.starts_with('{')
-        && let Ok(serde_json::Value::Object(map)) =
+    if trimmed.starts_with('{') {
+        if let Ok(serde_json::Value::Object(map)) =
             serde_json::from_str::<serde_json::Value>(trimmed)
-    {
-        return Some(compact_canonical_json_object(&map, profile_id));
-    }
-    if allow_extract
-        && let Some(start) = trimmed.find('{')
-        && let Some(end) = trimmed.rfind('}')
-        && start < end
-    {
-        let slice = &trimmed[start..=end];
-        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(slice)
         {
+            return Some(compact_canonical_json_object(&map, profile_id));
+        }
+        if let Some(map) = try_repair_unclosed_json_object(trimmed) {
+            return Some(compact_canonical_json_object(&map, profile_id));
+        }
+    }
+    if allow_extract && let Some(start) = trimmed.find('{') {
+        if let Some(end) = trimmed.rfind('}')
+            && start < end
+        {
+            let slice = &trimmed[start..=end];
+            if let Ok(serde_json::Value::Object(map)) =
+                serde_json::from_str::<serde_json::Value>(slice)
+            {
+                return Some(compact_canonical_json_object(&map, profile_id));
+            }
+            if let Some(map) = try_repair_unclosed_json_object(slice) {
+                return Some(compact_canonical_json_object(&map, profile_id));
+            }
+        }
+        if let Some(map) = try_repair_unclosed_json_object(&trimmed[start..]) {
             return Some(compact_canonical_json_object(&map, profile_id));
         }
     }
@@ -1327,6 +1390,41 @@ fn try_compact_json_prompt(
 
 fn profile_expects_json(profile_id: Option<&str>) -> bool {
     matches!(profile_id, Some("ideogram-4-6" | "fibo-2"))
+}
+
+fn profile_is_single_block_tags(profile_id: Option<&str>) -> bool {
+    matches!(
+        profile_id,
+        Some("dialect-pony" | "dialect-illustrious" | "dialect-noobai" | "sdxl" | "anima")
+    )
+}
+
+/// Clips a single-block prompt (`NEGATIVE:` exclusions or tag-dialect / compact SDXL positive
+/// lines) at the first blank line or markdown heading (`# ...`) after non-empty content,
+/// stripping post-EOS chat or markdown drift while keeping the clean tag line intact.
+fn clip_at_blank_or_heading(text: &str) -> String {
+    let mut end = 0usize;
+    let mut seen_content = false;
+    let mut offset = 0usize;
+    for line in text.split('\n') {
+        let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
+        let trimmed = line_no_cr.trim();
+        if trimmed.is_empty() {
+            if seen_content {
+                break;
+            }
+        } else if seen_content && trimmed.starts_with('#') {
+            break;
+        } else {
+            seen_content = true;
+            end = offset + line_no_cr.len();
+        }
+        offset = (offset + line.len() + 1).min(text.len());
+    }
+    if !seen_content {
+        return String::new();
+    }
+    text[..end].trim().to_owned()
 }
 
 /// Strips outer matching `"` or `'` quotes only when they wrap the entire text cleanly
@@ -1406,7 +1504,12 @@ fn clean_section_output_with_profile(
         return compact;
     }
 
-    current.trim().to_owned()
+    let cleaned = current.trim();
+    if profile_is_single_block_tags(profile_id) {
+        clip_at_blank_or_heading(cleaned)
+    } else {
+        cleaned.to_owned()
+    }
 }
 
 /// Sanitizes raw VLM prompt output: strips `<think>...</think>`, surrounding code fences, outer
@@ -1490,7 +1593,11 @@ pub(crate) fn parse_split_output_for_profile(
         Some((head, tail)) => format!("{head}\n{tail}"),
         None => String::new(),
     };
-    let neg_clean = clean_section_output_with_profile(&neg_raw, NEGATIVE_HEADERS, None);
+    let neg_clean = clip_at_blank_or_heading(&clean_section_output_with_profile(
+        &neg_raw,
+        NEGATIVE_HEADERS,
+        None,
+    ));
     let neg = (!is_none_placeholder(&neg_clean)).then_some(neg_clean);
     (pos, neg)
 }
@@ -3129,5 +3236,103 @@ mod tests {
         assert_eq!(prof_hd.id, "flux-2");
         assert!(sys_hd.contains("NEGATIVE:"));
         assert!(sys_hd.contains("bad hands, extra fingers, plastic skin"));
+    }
+
+    #[test]
+    fn fibo_2_and_ideogram_4_6_json_profiles_raise_token_budgets_and_keep_fibo_objects_concise() {
+        let fibo = profile_for("fibo-2/image", None, &[], false);
+        assert_eq!(fibo.id, "fibo-2");
+        assert_eq!(fibo.max_tokens, 2048);
+        assert_eq!(max_tokens_for(fibo, false), 2048);
+        assert_eq!(max_tokens_for(fibo, true), 2176);
+        assert!(fibo.rules.contains("2-4 key visual entries"));
+        assert!(fibo.rules.contains("concise 1-sentence description"));
+
+        let ideogram = profile_for("ideogram-4-6/image", None, &[], false);
+        assert_eq!(ideogram.id, "ideogram-4-6");
+        assert_eq!(ideogram.max_tokens, 1536);
+        assert_eq!(max_tokens_for(ideogram, false), 1536);
+    }
+
+    #[test]
+    fn json_post_processing_repairs_eof_missing_closing_delimiters_without_corrupting_broken_json()
+    {
+        // Exact live H100 `ideogram-4-6::poster` output missing 1 trailing `}` (`"}]}` -> `"}]}}`).
+        let live_ideogram_poster = r#"{"high_level_description":"A vintage travel poster featuring a steaming pour-over kettle, rendered in a warm, nostalgic color palette with rich earthy tones and soft golden light, evoking the artisanal ritual of morning coffee in a mid-century Japanese aesthetic.","compositional_deconstruction":{"background":"Full-bleed richly illustrated poster ground in a warm gradient of burnt sienna, muted gold, and deep forest green, evoking a soft dawn sky over the misty hills of Kyoto. Three depth layers: a concrete tactile foreground anchor of a weathered wooden café counter with visible grain and patina; an active midground featuring the pour-over kettle and brewing apparatus as the focal subject; atmospheric background storytelling with soft silhouettes of traditional Kyoto temple rooftops and bamboo groves shrouded in golden morning haze, all rendered in a flat lithographic print style with subtle halftone texture and slight paper grain.","elements":[{"type":"obj","desc":"An elegant vintage gooseneck pour-over kettle, rendered in warm copper and brass tones with a dark wooden handle, positioned slightly off-center in the midground. A graceful ribbon of steam rises from the spout in soft curling wisps, rendered in translucent white and pale gold, catching the warm directional light from the upper left. The kettle sits on a simple ceramic dripper atop a glass carafe, all resting on the textured wooden counter surface. The illustration style mimics 1960s Japanese travel poster lithography with clean linework, limited flat color fields, and subtle screen-print texture."},{"type":"text","text":"MORNING ROAST","desc":"Large bold serif lettering in a warm cream-white color with slight letterpress texture, placed prominently in the upper third of the poster. The font evokes mid-century typographic style with generous spacing and a subtle drop shadow in deep brown, creating a sense of depth against the warm background."},{"type":"text","text":"KYOTO 1968","desc":"Smaller complementary text in a clean geometric sans-serif typeface, rendered in muted gold, placed below the main title or in the lower portion of the poster as a secondary line. The text is well-spaced with a vintage travel-poster feel, maintaining visual harmony with the overall composition."}]}"#;
+        let (repaired, neg) =
+            parse_split_output_for_profile(live_ideogram_poster, false, Some("ideogram-4-6"));
+        assert_eq!(neg, None);
+        assert!(
+            repaired.ends_with(r#""}]}}"#),
+            "expected repaired JSON to close root object cleanly: {repaired}"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&repaired).expect("repaired Ideogram JSON must parse validly");
+        assert!(parsed.is_object());
+        let elements = parsed["compositional_deconstruction"]["elements"]
+            .as_array()
+            .expect("elements array preserved");
+        assert_eq!(elements.len(), 3);
+        assert_eq!(elements[1]["text"], "MORNING ROAST");
+        assert_eq!(elements[2]["text"], "KYOTO 1968");
+
+        // Depth-2 LIFO closing (`]` then `}`) also repairs cleanly when ending on a clean token.
+        let missing_two =
+            r#"{"short_description":"Steaming kettle","objects":[{"description":"Copper kettle"}"#;
+        let (repaired_two, _) = parse_split_output_for_profile(missing_two, false, Some("fibo-2"));
+        assert_eq!(
+            repaired_two,
+            r#"{"short_description":"Steaming kettle","objects":[{"description":"Copper kettle"}]}"#
+        );
+
+        // Mid-string truncation, trailing `{`, depth > 2, and mismatched delimiters must NOT be repaired.
+        for broken in [
+            r#"{"high_level_description":"Poster","compositional_deconstruction":{"background":"Rainy"#,
+            r#"{"high_level_description":"Poster","compositional_deconstruction":{"#,
+            r#"{"a":{"b":{"c":"x""#,
+            r#"{"a":[1,2}}"#,
+        ] {
+            let (out, _) = parse_split_output_for_profile(broken, false, Some("ideogram-4-6"));
+            assert_eq!(
+                out, broken,
+                "broken JSON must pass through untouched: {broken}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_split_output_clips_negative_and_tag_dialect_post_eos_markdown_drift() {
+        // Exact live H100 `sdxl-pony-v6::pinup_anime` negative-prompt runaway after `\n\n# Top 10...`.
+        let want_pos = "score_9, score_8_up, score_7_up, source_anime, 1girl, tasteful anime swimsuit, sundress cover-up, sheer fabric, ocean breeze, coastal terrace, turquoise sea, ocean view, golden sunset light, warm lighting, clean cel shading, pin-up illustration, detailed background, upper body, looking at viewer, gentle smile, detailed eyes, beautiful detailed face, flowing hair, wind-blown hair, summer atmosphere, scenic vista, depth of field";
+        let want_neg = "score_6, score_5, score_4, worst quality, low quality, bad anatomy, bad hands, extra digits, blurry, watermark, signature, jpeg artifacts, text, speech bubble, ugly face, deformed, mutation, missing fingers, extra fingers, fused fingers, poorly drawn face, poorly drawn hands, missing arms, missing legs, extra limbs, floating limbs, disconnected limbs, long neck, malformed limbs, heavy shading, airbrushed, gradient shading, 3d render, photorealistic";
+        let live_pony_pinup = format!(
+            "POSITIVE:\n{want_pos}\nNEGATIVE:\n{want_neg}\n\n# Top 10 Most Popular AI Anime Models (2025)\n\nThe anime AI art scene has exploded, and choosing the right model can make or break your results.\n\n## 1. Pony Diffusion V6 XL\n\nPony Diffusion V6 XL remains the undisputed king of anime AI generation."
+        );
+        let (pos, neg) =
+            parse_split_output_for_profile(&live_pony_pinup, true, Some("dialect-pony"));
+        assert_eq!(pos, want_pos);
+        assert_eq!(neg.as_deref(), Some(want_neg));
+
+        // Single-newline `\n#` heading commentary on both positive and negative tag lines is clipped.
+        for profile_id in ["dialect-pony", "dialect-illustrious", "sdxl"] {
+            let raw = "POSITIVE:\nmasterpiece, best quality, 1girl, rooftop sunset\n# Commentary\nKept within CLIP budget.\nNEGATIVE:\nworst quality, low quality, blurry\n# Model Notes\nAvoid flat shading.";
+            let (p, n) = parse_split_output_for_profile(raw, true, Some(profile_id));
+            assert_eq!(
+                p, "masterpiece, best quality, 1girl, rooftop sunset",
+                "positive heading drift not stripped for {profile_id}"
+            );
+            assert_eq!(
+                n.as_deref(),
+                Some("worst quality, low quality, blurry"),
+                "negative heading drift not stripped for {profile_id}"
+            );
+        }
+
+        // Multi-paragraph prose profiles (e.g. `qwen-image-2`) preserve paragraph breaks intact.
+        let prose = "A neon-lit ramen alley in steady rain.\n\nIn the foreground, wet cobblestones mirror amber lantern glow.";
+        let (clean_prose, neg_prose) =
+            parse_split_output_for_profile(prose, false, Some("qwen-image-2"));
+        assert_eq!(clean_prose, prose);
+        assert_eq!(neg_prose, None);
     }
 }
