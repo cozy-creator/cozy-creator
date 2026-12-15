@@ -39,6 +39,7 @@ use super::{
 use crate::api::{Api, Refusal, parse};
 
 mod references;
+mod timeline;
 
 /// What a check says, by where in the file.
 #[derive(Default)]
@@ -811,11 +812,26 @@ impl Planning<'_> {
         let Some(asked) = self.checked_block(name, id, &tool, block) else { return };
         let (then, held) = (nodes::block(&was.fields, Some(&tool)), nodes::block(&now.fields, Some(&tool)));
         let mut merged = held.clone();
-        for (key, mine) in asked {
+        for (key, mut mine) in asked {
             let field = tool.fields.iter().find(|field| field.field == key);
             let at = format!("{name}.{key}");
-            let base = then.get(&key).cloned().unwrap_or(Value::Null);
-            let theirs = held.get(&key).cloned().unwrap_or(Value::Null);
+            let mut base = then.get(&key).cloned().unwrap_or(Value::Null);
+            let mut theirs = held.get(&key).cloned().unwrap_or(Value::Null);
+            if field.is_some_and(|f| f.ty == FieldType::Timeline) && mine != base && theirs != base && mine != theirs {
+                match timeline::align(&mut mine, &mut base, &mut theirs, |read| self.canonical_mention_key(read)) {
+                    Ok(true) => self.kept.push(Said::new(&at, format!("the project's clip order since {rev} stands"))),
+                    Ok(false) => {}
+                    Err(why) => {
+                        self.conflict(&at, mine.clone(), theirs, name, Some(&key), rev);
+                        if self.force {
+                            merged.insert(key, mine);
+                        } else {
+                            self.told.warn(&at, format!("{why}. Run `cozy get {name}` and reapply your changes to the current timeline."));
+                        }
+                        continue;
+                    }
+                }
+            }
             self.kept(&at, &mine, &base, &theirs, name, Some(&key), rev);
             let text = Text { id: &now.id, heads, at: key.clone() };
             let value = self.merge(&at, &mine, &base, &theirs, field, &text, rev, name, &key);
