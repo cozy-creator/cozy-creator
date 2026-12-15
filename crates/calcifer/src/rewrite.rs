@@ -407,34 +407,38 @@ fn model_ref_of(entry: &serde_json::Value) -> Option<String> {
 /// ignoring auxiliary slots (`vae`, `lora`, `controlnet`, `text_encoder`, `clip`, `mmproj`, etc.).
 pub(crate) fn primary_model_ref(models_field: Option<&serde_json::Value>) -> Option<String> {
     let models = models_field?;
-    match models {
-        serde_json::Value::String(_) => model_ref_of(models),
-        serde_json::Value::Object(map) => {
-            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
-            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-            for preferred in PRIMARY_MODEL_SLOTS {
-                if let Some(found) = entries
-                    .iter()
-                    .find(|(slot, _)| {
-                        let leaf = slot.rsplit_once(".models.").map_or(slot.as_str(), |(_, p)| p);
-                        leaf.eq_ignore_ascii_case(preferred)
-                    })
-                    .and_then(|(_, entry)| model_ref_of(entry))
-                {
-                    return Some(found);
-                }
-            }
-            entries
-                .into_iter()
-                .filter(|(slot, _)| {
-                    let leaf = slot.rsplit_once(".models.").map_or(slot.as_str(), |(_, p)| p);
-                    let lower = leaf.to_ascii_lowercase().replace('-', "_");
-                    !AUXILIARY_MODEL_SLOTS.iter().any(|aux| lower.contains(aux))
-                })
-                .find_map(|(_, entry)| model_ref_of(entry))
-        }
-        _ => None,
+    if let Some(direct) = model_ref_of(models) {
+        return Some(direct);
     }
+    let serde_json::Value::Object(map) = models else {
+        return None;
+    };
+    let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    for preferred in PRIMARY_MODEL_SLOTS {
+        if let Some(found) = entries
+            .iter()
+            .find(|(slot, _)| {
+                let leaf = slot
+                    .rsplit_once(".models.")
+                    .map_or(slot.as_str(), |(_, p)| p);
+                leaf.eq_ignore_ascii_case(preferred)
+            })
+            .and_then(|(_, entry)| model_ref_of(entry))
+        {
+            return Some(found);
+        }
+    }
+    entries
+        .into_iter()
+        .filter(|(slot, _)| {
+            let leaf = slot
+                .rsplit_once(".models.")
+                .map_or(slot.as_str(), |(_, p)| p);
+            let lower = leaf.to_ascii_lowercase().replace('-', "_");
+            !AUXILIARY_MODEL_SLOTS.iter().any(|aux| lower.contains(aux))
+        })
+        .find_map(|(_, entry)| model_ref_of(entry))
 }
 
 /// Strips `@release` and leading `_/` or `local/` from a Cozy tool target string.
@@ -786,6 +790,32 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         graph::mention(inner).is_none_or(|m| m.role.is_reference() || m.is_edit())
     });
 
+    let non_image_keys: HashSet<String> = req
+        .mentions
+        .iter()
+        .filter(|m| m.kind.eq_ignore_ascii_case("text") || m.kind.eq_ignore_ascii_case("audio"))
+        .map(|m| {
+            let inner = if m.role.eq_ignore_ascii_case("edit") {
+                format!("edit:{}", m.key)
+            } else if m.role.eq_ignore_ascii_case("reference") || m.role.trim().is_empty() {
+                m.key.clone()
+            } else {
+                format!("{}:{}", m.role.replace('_', "-"), m.key)
+            };
+            canonical_mention_token(&inner)
+        })
+        .collect();
+    let has_image_refs = req.mentions.iter().any(|m| {
+        (m.role.eq_ignore_ascii_case("reference") || m.role.eq_ignore_ascii_case("edit"))
+            && !m.kind.eq_ignore_ascii_case("text")
+            && !m.kind.eq_ignore_ascii_case("audio")
+    }) || original_tokens.iter().any(|tok| {
+        let inner = tok.trim_start_matches('<').trim_end_matches('>');
+        let key = canonical_mention_token(inner);
+        !non_image_keys.contains(&key)
+            && graph::mention(inner).is_none_or(|m| m.role.is_reference() || m.is_edit())
+    });
+
     let expert_prompting = req.expert.as_ref().and_then(|e| e.prompting.as_ref());
     let expert_dialect = expert_prompting
         .and_then(|p| p.dialect.as_deref())
@@ -808,8 +838,9 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
 
     let (pkg, _) = parse_tool_parts(&req.tool);
     // Fibo 2.0 treats any image reference as an image-conditioned edit and refuses JSON prompts
-    // without `edit_instruction`, so route Fibo calls with image references to the concise edit profile.
-    let effective_edit = has_edit || (pkg == "fibo-2" && has_refs);
+    // without `edit_instruction`, so route Fibo calls with image references to the concise edit
+    // profile while keeping text/audio-only mentions on native T2I JSON.
+    let effective_edit = has_edit || (pkg == "fibo-2" && has_image_refs);
     let profile = profile_for(
         &req.tool,
         req.model.as_deref(),
@@ -1417,11 +1448,12 @@ fn clean_section_output_with_profile(
 ) -> String {
     let no_think = crate::vlm::strip_think_blocks(raw);
     let trimmed = no_think.as_str().trim();
+    let allow_extract = profile_expects_json(profile_id);
 
     // Fast path: raw or fenced JSON object — never run prose header/quote strippers on JSON.
     let unfenced = strip_surrounding_fences(trimmed);
     if unfenced.starts_with('{') {
-        if let Some(compact) = try_compact_json_prompt(unfenced, profile_id, false) {
+        if let Some(compact) = try_compact_json_prompt(unfenced, profile_id, allow_extract) {
             return compact;
         }
         // Truncated or malformed JSON starting with `{`: return fence-stripped text gracefully.
@@ -1432,7 +1464,8 @@ fn clean_section_output_with_profile(
     for _ in 0..4 {
         let unfenced_step = strip_surrounding_fences(current);
         if unfenced_step.starts_with('{') {
-            if let Some(compact) = try_compact_json_prompt(unfenced_step, profile_id, false) {
+            if let Some(compact) = try_compact_json_prompt(unfenced_step, profile_id, allow_extract)
+            {
                 return compact;
             }
             return unfenced_step.to_owned();
@@ -1444,9 +1477,7 @@ fn clean_section_output_with_profile(
         current = next;
     }
 
-    if profile_expects_json(profile_id)
-        && let Some(compact) = try_compact_json_prompt(current, profile_id, true)
-    {
+    if allow_extract && let Some(compact) = try_compact_json_prompt(current, profile_id, true) {
         return compact;
     }
 
@@ -1468,18 +1499,18 @@ fn is_none_placeholder(text: &str) -> bool {
     )
 }
 
-/// Parses and sanitizes raw VLM rewrite output into `(positive_prompt, optional_negative_prompt)`.
-///
-/// When `supports_negative == true`, splits cleanly on `NEGATIVE:` (and resilient variants such as
-/// `**Negative Prompt:**`, `Negative prompt:`, `### Negative`). When `supports_negative == false`,
-/// returns `(clean_prompt_output(raw), None)`.
+/// Convenience test wrapper over [`parse_split_output_for_profile`] with `profile_id = None`.
+#[cfg(test)]
 pub(crate) fn parse_split_output(raw: &str, supports_negative: bool) -> (String, Option<String>) {
     parse_split_output_for_profile(raw, supports_negative, None)
 }
 
-/// Profile-aware variant of [`parse_split_output`] that also rescues JSON payloads wrapped in
-/// accidental conversational preambles when the active profile emits structured JSON
-/// (`ideogram-4-6`, `fibo-2`).
+/// Parses and sanitizes raw VLM rewrite output into `(positive_prompt, optional_negative_prompt)`.
+///
+/// When `supports_negative == true`, splits cleanly on `NEGATIVE:` (and resilient variants such as
+/// `**Negative Prompt:**`, `Negative prompt:`, `### Negative`). When `profile_id` expects
+/// structured JSON (`ideogram-4-6`, `fibo-2`), also rescues JSON payloads wrapped in accidental
+/// conversational preambles or trailing commentary.
 pub(crate) fn parse_split_output_for_profile(
     raw: &str,
     supports_negative: bool,
@@ -1492,7 +1523,14 @@ pub(crate) fn parse_split_output_for_profile(
         );
     }
     let no_think = crate::vlm::strip_think_blocks(raw);
-    let stripped = strip_surrounding_fences(&no_think);
+    let trimmed = no_think.trim();
+    // Only strip an outer fence around the whole response when the whole response ends with ```,
+    // so a fence wrapping only the positive section stays balanced for section cleaning.
+    let stripped = if trimmed.ends_with("```") {
+        strip_surrounding_fences(trimmed)
+    } else {
+        trimmed
+    };
 
     let mut pos_end = None;
     let mut neg_parts: Option<(String, &str)> = None;
@@ -2487,6 +2525,16 @@ mod tests {
         });
         assert_eq!(model_key("sdxl/image", Some(&aux_only)), "sdxl/image");
         assert_eq!(model_key("", Some(&pony)), "");
+
+        // Single-slot object with extra metadata keys always prefers `ref` directly.
+        let single_slot_with_extras = serde_json::json!({
+            "label": "Wrong Label",
+            "ref": "cyberdelia/cyberrealistic-pony@0.1.0"
+        });
+        assert_eq!(
+            primary_model_ref(Some(&single_slot_with_extras)).as_deref(),
+            Some("cyberdelia/cyberrealistic-pony@0.1.0")
+        );
     }
 
     #[test]
@@ -2942,11 +2990,27 @@ mod tests {
                 asset_type: Some("character".into()),
                 description: Some("Ranger in a dark wool coat.".into()),
             }],
-            ..t2i_req
+            ..t2i_req.clone()
         };
         let (_, _, prof_ref) = build_messages(&ref_req);
         assert_eq!(prof_ref.id, "fibo-2-edit");
         assert!(!prof_ref.json_output);
+
+        // Text-box-only (or audio-only) mentions on Fibo 2.0 stay on native T2I JSON (`fibo-2`).
+        let text_only_req = RewriteRequest {
+            prompt: "Design a poster using the brief in <notes>".into(),
+            mentions: vec![RewriteMention {
+                key: "notes".into(),
+                role: "reference".into(),
+                kind: "text".into(),
+                asset_type: None,
+                description: Some("Retro alpine railway travel poster concept.".into()),
+            }],
+            ..t2i_req
+        };
+        let (_, _, prof_text_only) = build_messages(&text_only_req);
+        assert_eq!(prof_text_only.id, "fibo-2");
+        assert!(prof_text_only.json_output);
     }
 
     #[test]
@@ -2991,7 +3055,26 @@ mod tests {
             Some("plastic skin, airbrushed, blurry")
         );
 
-        // 5. Truncated JSON falls back gracefully (fences stripped, content preserved intact).
+        // 5. Fenced JSON followed directly by `NEGATIVE:` (no `POSITIVE:` header) stays balanced and clean.
+        let fenced_no_pos_header = "```json\n{\n  \"style_medium\": \"photograph\",\n  \"short_description\": \"Harbor fog at dawn\",\n  \"text_render\": []\n}\n```\nNEGATIVE:\nplastic skin, blurry";
+        let (fibo_pos2, fibo_neg2) =
+            parse_split_output_for_profile(fenced_no_pos_header, true, Some("fibo-2"));
+        assert_eq!(
+            fibo_pos2,
+            r#"{"short_description":"Harbor fog at dawn","style_medium":"photograph","text_render":[]}"#
+        );
+        assert_eq!(fibo_neg2.as_deref(), Some("plastic skin, blurry"));
+
+        // 6. JSON object followed by trailing commentary on a JSON profile is cleanly extracted & compacted.
+        let with_trailing = "{\"high_level_description\":\"A neon ramen bar\",\"compositional_deconstruction\":{\"background\":\"Rainy alley\",\"elements\":[]}}\nNote: preserved exact mood.";
+        let (clean_trailing, _) =
+            parse_split_output_for_profile(with_trailing, false, Some("ideogram-4-6"));
+        assert_eq!(
+            clean_trailing,
+            r#"{"high_level_description":"A neon ramen bar","compositional_deconstruction":{"background":"Rainy alley","elements":[]}}"#
+        );
+
+        // 7. Truncated JSON falls back gracefully (fences stripped, content preserved intact).
         let truncated = "```json\n{\"high_level_description\":\"A neon ramen bar\",\"compositional_deconstruction\":{\"background\":\"Rainy";
         let (fallback, _) = parse_split_output_for_profile(truncated, false, Some("ideogram-4-6"));
         assert_eq!(
