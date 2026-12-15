@@ -63,10 +63,30 @@ pub const MULTI_TE_DEFAULT_MAX_LOADED: usize = 8;
 /// non-dedicated opportunistic peer GPU (e.g. 2× A100 40 GB / A6000 48 GB / H100 80 GB).
 pub const PEER_MULTI_TE_MIN_VRAM_BYTES: u64 = 40 * 1024 * 1024 * 1024;
 
+/// Minimum single-GPU physical VRAM (`48 GiB`) to enable VRAM-budgeted multi-TE LRU on a
+/// single-GPU host (e.g. A6000/L40S 48 GB, A100/H100 80 GB, H200 141 GB, B200 192 GB).
+///
+/// Consumer `<= 32 GiB` single GPUs stay on single-model residency (`--max-loaded 1`) where DiT +
+/// one TE already saturates VRAM, while `>= 48 GiB` single GPUs keep PE+TE pairs like `fibo-vlm`
+/// (5.2 GB + 5.2 GB) and `ideogram` (8.5 GB + 8.5 GB) co-resident without evicting twice per image.
+pub const SINGLE_GPU_MULTI_TE_MIN_VRAM_BYTES: u64 = 48 * 1024 * 1024 * 1024;
+
+/// Default fraction (`50%`) of total GPU VRAM budgeted for multi-TE LRU residency on a single
+/// high-VRAM GPU, leaving `50%` headroom for co-located DiT/VAE weights and activations while
+/// cooperating cleanly with post-TE `reclaim_idle_if_above` under DiT VRAM pressure.
+pub const SINGLE_GPU_MULTI_TE_VRAM_BUDGET_NUM: u64 = 50;
+pub const SINGLE_GPU_MULTI_TE_VRAM_BUDGET_DEN: u64 = 100;
+
 /// Compute the default multi-TE VRAM LRU budget (`85%` of `total_vram_bytes`).
 pub const fn compute_multi_te_vram_budget(total_vram_bytes: u64) -> u64 {
     ((total_vram_bytes as u128) * (MULTI_TE_VRAM_BUDGET_NUM as u128)
         / (MULTI_TE_VRAM_BUDGET_DEN as u128)) as u64
+}
+
+/// Compute the single-GPU co-located multi-TE VRAM LRU budget (`50%` of `total_vram_bytes`).
+pub const fn compute_single_gpu_multi_te_vram_budget(total_vram_bytes: u64) -> u64 {
+    ((total_vram_bytes as u128) * (SINGLE_GPU_MULTI_TE_VRAM_BUDGET_NUM as u128)
+        / (SINGLE_GPU_MULTI_TE_VRAM_BUDGET_DEN as u128)) as u64
 }
 
 /// Co-location VRAM pressure threshold (`90%` of usable VRAM on `dit_gpu`).
@@ -682,8 +702,12 @@ impl TePlacementRouter {
     /// - Dedicated TE GPUs (`dedicated_te_gpus`): `85%` of total GPU VRAM, `--max-loaded 8`.
     /// - Opportunistic peer GPUs (`is_peer_offload == true`) with `>= 40 GiB` VRAM: `85%` of total
     ///   GPU VRAM, `--max-loaded 8` (keeps PE + TE hot simultaneously on 2× A100/A6000/H100).
-    /// - Smaller peer GPUs (`< 40 GiB`), colocated `dit_gpu`, or `Colocated` mode: single-model
-    ///   `--max-loaded 1` (Phase 1 behavior).
+    /// - Single-GPU high-VRAM hosts (`known_gpus.len() <= 1`, `>= 48 GiB` VRAM): `50%` of total
+    ///   GPU VRAM, `--max-loaded 8` (keeps small/medium PE + TE pairs such as `fibo-vlm` + `fibo`
+    ///   TE and `ideogram` PE + TE co-resident on 48–192 GiB GPUs while leaving `50%` headroom for
+    ///   DiT/VAE and cooperating with DiT VRAM pressure reclaim).
+    /// - Smaller GPUs (`< 40 GiB` peers / `< 48 GiB` single-GPU), non-dedicated multi-GPU compute
+    ///   GPUs when colocated, or `Colocated` mode: single-model `--max-loaded 1`.
     pub fn sidecar_residency_policy(
         &self,
         te_gpu: i32,
@@ -701,6 +725,11 @@ impl TePlacementRouter {
             TeSidecarResidencyPolicy {
                 max_loaded: MULTI_TE_DEFAULT_MAX_LOADED,
                 max_vram_bytes: Some(compute_multi_te_vram_budget(total_vram)),
+            }
+        } else if self.known_gpus().len() <= 1 && total_vram >= SINGLE_GPU_MULTI_TE_MIN_VRAM_BYTES {
+            TeSidecarResidencyPolicy {
+                max_loaded: MULTI_TE_DEFAULT_MAX_LOADED,
+                max_vram_bytes: Some(compute_single_gpu_multi_te_vram_budget(total_vram)),
             }
         } else {
             TeSidecarResidencyPolicy::default()
@@ -2969,5 +2998,103 @@ mod tests {
         router.clear_warm_tes(1);
         assert!(!router.has_opportunistic_te_on(1));
         assert_eq!(router.warm_te_on_gpu(1), None);
+    }
+
+    #[test]
+    fn single_gpu_high_vram_enables_50pct_multi_te_lru_while_small_gpus_and_colocated_stay_single_slot()
+    {
+        use crate::llm_client::{
+            LlmClientConfig, TeInvokeRouteContext, shared_daemon_spawn_args,
+        };
+        use crate::node_daemon::NodeDaemonState;
+        use std::ffi::OsStr;
+
+        // 1. Single 80 GiB H100: 50% (40 GiB) multi-TE VRAM budget keeps fibo-vlm+TE (10.4 GiB)
+        //    and ideogram PE+TE (17 GiB) co-resident while leaving 40 GiB headroom for DiT/VAE.
+        let auth_h100 = Arc::new(GpuMemoryAuthority::with_host_ram_budget_bytes(180 * GIB));
+        auth_h100.get_or_create_device(0, 80 * GIB);
+        let node_h100 = NodeDaemonState::with_authority(Arc::clone(&auth_h100), &[0]);
+        let router_h100 = node_h100.te_placement_router();
+        router_h100.set_mode(TePlacementMode::Opportunistic);
+
+        let expected_h100_budget = compute_single_gpu_multi_te_vram_budget(80 * GIB);
+        assert_eq!(expected_h100_budget, 40 * GIB);
+        assert_eq!(
+            router_h100.sidecar_residency_policy(0, false),
+            TeSidecarResidencyPolicy {
+                max_loaded: MULTI_TE_DEFAULT_MAX_LOADED,
+                max_vram_bytes: Some(expected_h100_budget),
+            }
+        );
+
+        let gpu0_cache = node_h100.llm_client_for_gpu(0);
+        gpu0_cache.set_te_invoke_route(Some(TeInvokeRouteContext {
+            dit_gpu: 0,
+            active_dit_gpus: vec![0],
+            dit_required_vram_bytes: 20 * GIB,
+            dit_warm_vram_bytes: 20 * GIB,
+            request_id: "req-single-h100".into(),
+            router: Arc::clone(&router_h100),
+        }));
+        let cfg = LlmClientConfig {
+            devices: "cuda:0".into(),
+            construction: "fibo2-upsampler".into(),
+            shared_daemon: true,
+            estimated_weight_bytes: Some(5 * GIB),
+            ..LlmClientConfig::default()
+        };
+        let captured =
+            gpu0_cache.with_checked_out_routed(&cfg, |_slot, active_cfg| active_cfg.clone());
+        assert_eq!(captured.devices, "cuda:0");
+        assert_eq!(
+            captured.shared_daemon_max_loaded,
+            Some(MULTI_TE_DEFAULT_MAX_LOADED)
+        );
+        assert_eq!(
+            captured.shared_daemon_max_vram_bytes,
+            Some(expected_h100_budget)
+        );
+        assert!(captured.is_multi_te_lru());
+        let args = shared_daemon_spawn_args(
+            std::path::Path::new("/tmp/cozy-llama.sock"),
+            std::path::Path::new("/tmp/root"),
+            &captured,
+        );
+        let expected_vram_str = expected_h100_budget.to_string();
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == OsStr::new("--max-loaded") && w[1] == OsStr::new("8"))
+        );
+        assert!(args.windows(2).any(|w| {
+            w[0] == OsStr::new("--max-vram-bytes") && w[1] == OsStr::new(&expected_vram_str)
+        }));
+
+        // Explicit `COZY_TE_PLACEMENT=colocated` remains a clean opt-out to `--max-loaded 1`.
+        router_h100.set_mode(TePlacementMode::Colocated);
+        assert_eq!(
+            router_h100.sidecar_residency_policy(0, false),
+            TeSidecarResidencyPolicy::default()
+        );
+        gpu0_cache.clear_post_te_headroom_context();
+
+        // 2. Single 48 GiB A6000/L40S: 50% (24 GiB) multi-TE VRAM budget.
+        let (_s48, _a48, r48) = make_router(&[(0, 48)], TePlacementMode::Opportunistic);
+        assert_eq!(
+            r48.sidecar_residency_policy(0, false),
+            TeSidecarResidencyPolicy {
+                max_loaded: MULTI_TE_DEFAULT_MAX_LOADED,
+                max_vram_bytes: Some(24 * GIB),
+            }
+        );
+
+        // 3. Single 24 GiB / 32 GiB consumer GPUs (< 48 GiB): stay on single-model `--max-loaded 1`.
+        for small_gib in [24u64, 32] {
+            let (_s, _a, r) = make_router(&[(0, small_gib)], TePlacementMode::Opportunistic);
+            assert_eq!(
+                r.sidecar_residency_policy(0, false),
+                TeSidecarResidencyPolicy::default(),
+                "{small_gib} GiB single GPU must stay single-model --max-loaded 1"
+            );
+        }
     }
 }

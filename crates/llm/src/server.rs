@@ -772,10 +772,9 @@ struct ResidentWeightSlot {
 /// Bounded LRU cache of GGUF-ready model payloads held in page-locked (`cuMemHostAlloc`) host
 /// RAM across `Map(Level::Ram)` GPU VRAM unloads.
 ///
-/// Keyed by `weights_fingerprint`, capped at `min(35% of host::budget().total, 48 GiB)` on
-/// `> 64 GiB` hosts (`<= 20 GiB` on `<= 64 GiB` hosts, overridable via
-/// `COZY_LLM_PINNED_HOST_BUDGET_MIB`), and strictly gated by the 6 GiB live host-RAM admission
-/// safety floor before every allocation.
+/// Keyed by `weights_fingerprint`, sized dynamically at `35%` of `host::budget().total` with no
+/// arbitrary fixed GiB ceiling (overridable via `COZY_LLM_PINNED_HOST_BUDGET_MIB`), and strictly
+/// gated by the 6 GiB live host-RAM admission safety floor before every allocation.
 pub struct PinnedGgufHostCache {
     budget_bytes: usize,
     used_bytes: usize,
@@ -6733,7 +6732,7 @@ mod tests {
         let mut server = ExecutorServer::with_default_allocator(root_dir.path().to_path_buf())
             .with_gguf_cache_config(GgufCacheConfig {
                 enabled: true,
-                max_cache_bytes: 64 * 1024 * 1024,
+                max_cache_bytes: Some(64 * 1024 * 1024),
                 min_free_headroom_bytes: 0,
             });
         let mut sink = Vec::new();

@@ -893,15 +893,16 @@ pub const LLM_PINNED_HOST_SAFETY_FLOOR_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 /// (e.g. `4096` or `0` to disable pinned caching).
 pub const LLM_PINNED_HOST_BUDGET_ENV: &str = "COZY_LLM_PINNED_HOST_BUDGET_MIB";
 
-/// Host-RAM threshold separating conservative (`<= 64 GiB`) and large (`> 64 GiB`) LLM pinned
-/// host-cache tiers.
-pub const LLM_LARGE_HOST_RAM_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024 * 1024;
-
-/// Maximum default pinned host-RAM weight cache ceiling on large (`> 64 GiB`) hosts (`48 GiB`).
-pub const MAX_LLM_PINNED_HOST_BUDGET_LARGE_BYTES: usize = 48 * 1024 * 1024 * 1024;
-
-/// Conservative maximum default pinned host-RAM weight cache ceiling on `<= 64 GiB` hosts (`20 GiB`).
-pub const MAX_LLM_PINNED_HOST_BUDGET_SMALL_BYTES: usize = 20 * 1024 * 1024 * 1024;
+/// Default fraction (`35%`) of host RAM budget allocated to `cozy-llama`'s pinned host-RAM weight
+/// cache when `COZY_LLM_PINNED_HOST_BUDGET_MIB` is unset.
+///
+/// Sized dynamically from actual host RAM with no arbitrary hardcoded GiB ceiling (every allocation
+/// remains strictly gated by the 6 GiB live host-RAM admission safety floor
+/// [`LLM_PINNED_HOST_SAFETY_FLOOR_BYTES`]), so large-RAM pods (e.g. 180–256+ GiB H100 hosts) hold
+/// both `minimax-h3-image-pe` (~29 GiB) and `qwen3-vl-32b` TE (~33 GiB) simultaneously in pinned
+/// RAM for ~2–3 s PCIe reloads while smaller workstations stay bounded to 35% of host RAM.
+pub const LLM_PINNED_HOST_BUDGET_NUM: u64 = 35;
+pub const LLM_PINNED_HOST_BUDGET_DEN: u64 = 100;
 
 /// Conservative fallback cap when total host RAM cannot be queried from the OS (`12 GiB`).
 const FALLBACK_LLM_PINNED_HOST_BUDGET_BYTES: usize = 12 * 1024 * 1024 * 1024;
@@ -968,9 +969,9 @@ pub fn live_host_admission_allows_pin(bytes: usize) -> bool {
 /// Compute the default pinned host-RAM weight cache budget for `cozy-llama`:
 /// 1. If `env_override_mib` (`COZY_LLM_PINNED_HOST_BUDGET_MIB`) parses as a non-negative integer
 ///    MiB, use `mib * 1 MiB` (including `0` to disable pinned weight caching).
-/// 2. Otherwise, if `host_ram_bytes` is known:
-///    - On `> 64 GiB` hosts: `min(35% of total, 48 GiB)`.
-///    - On `<= 64 GiB` hosts: conservative `min(35% of total, 20 GiB)`.
+/// 2. Otherwise, if `host_ram_bytes` is known, size dynamically as `35%` of `host_ram_bytes` with
+///    no arbitrary fixed GiB ceiling (every allocation is strictly gated by the 6 GiB live host-RAM
+///    admission floor [`LLM_PINNED_HOST_SAFETY_FLOOR_BYTES`]).
 /// 3. Otherwise, fall back conservatively to `12 GiB`.
 pub fn compute_default_llm_pinned_host_budget_bytes(
     host_ram_bytes: Option<u64>,
@@ -983,15 +984,10 @@ pub fn compute_default_llm_pinned_host_budget_bytes(
         return usize::try_from(bytes).unwrap_or(usize::MAX);
     }
     match host_ram_bytes {
-        Some(total) if total > LLM_LARGE_HOST_RAM_THRESHOLD_BYTES => {
-            let pct35 = (u128::from(total) * 35) / 100;
-            let capped = pct35.min(MAX_LLM_PINNED_HOST_BUDGET_LARGE_BYTES as u128);
-            usize::try_from(capped).unwrap_or(MAX_LLM_PINNED_HOST_BUDGET_LARGE_BYTES)
-        }
         Some(total) => {
-            let pct35 = (u128::from(total) * 35) / 100;
-            let capped = pct35.min(MAX_LLM_PINNED_HOST_BUDGET_SMALL_BYTES as u128);
-            usize::try_from(capped).unwrap_or(MAX_LLM_PINNED_HOST_BUDGET_SMALL_BYTES)
+            let share = (u128::from(total) * u128::from(LLM_PINNED_HOST_BUDGET_NUM))
+                / u128::from(LLM_PINNED_HOST_BUDGET_DEN);
+            usize::try_from(share).unwrap_or(usize::MAX)
         }
         None => FALLBACK_LLM_PINNED_HOST_BUDGET_BYTES,
     }
@@ -1802,23 +1798,22 @@ mod tests {
     #[test]
     fn llm_pinned_host_budget_sizing_and_safety_floor() {
         let gib = 1024u64 * 1024 * 1024;
-        // <= 64 GiB hosts: conservative min(35% of total, 20 GiB)
-        assert_eq!(
-            compute_default_llm_pinned_host_budget_bytes(Some(32 * gib), None),
-            ((32 * gib as u128 * 35) / 100) as usize
+        // Dynamic 35% of actual host RAM with zero arbitrary GiB ceiling across all host sizes.
+        for total_gib in [32u64, 64, 128, 180, 256, 512] {
+            assert_eq!(
+                compute_default_llm_pinned_host_budget_bytes(Some(total_gib * gib), None),
+                ((u128::from(total_gib) * u128::from(gib) * 35) / 100) as usize
+            );
+        }
+        // A 180 GiB H100 pod gets 63 GiB (>= 29 GiB PE + 33 GiB TE = 62 GiB) with no fixed cap!
+        assert!(
+            compute_default_llm_pinned_host_budget_bytes(Some(180 * gib), None)
+                >= (62 * gib) as usize
         );
+        // Unknown host RAM falls back conservatively.
         assert_eq!(
-            compute_default_llm_pinned_host_budget_bytes(Some(64 * gib), None),
-            MAX_LLM_PINNED_HOST_BUDGET_SMALL_BYTES
-        );
-        // > 64 GiB hosts: min(35% of total, 48 GiB)
-        assert_eq!(
-            compute_default_llm_pinned_host_budget_bytes(Some(128 * gib), None),
-            ((128 * gib as u128 * 35) / 100) as usize
-        );
-        assert_eq!(
-            compute_default_llm_pinned_host_budget_bytes(Some(256 * gib), None),
-            MAX_LLM_PINNED_HOST_BUDGET_LARGE_BYTES
+            compute_default_llm_pinned_host_budget_bytes(None, None),
+            FALLBACK_LLM_PINNED_HOST_BUDGET_BYTES
         );
         // Env override (including 0 to disable)
         assert_eq!(

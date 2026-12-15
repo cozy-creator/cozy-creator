@@ -1419,6 +1419,12 @@ mod tests {
                         Command::Release(rel) => {
                             rel_srv.lock().unwrap().extend(rel.constructions);
                         }
+                        Command::Map(map) => {
+                            if map.level == executor_api::Level::Ram {
+                                rel_srv.lock().unwrap().push(map.construction);
+                            }
+                            let _ = write_frame(&mut stream, &json!({"reply": "map", "ok": true}));
+                        }
                         Command::PrepareRequest(req) => {
                             prepared.insert(req.request_id.clone(), req.payload.0.clone());
                             let _ = write_frame(
@@ -1695,6 +1701,9 @@ mod tests {
                             let _ = write_frame(&mut stream, &json!({"reply": "load", "ok": true}));
                         }
                         Command::Release(_) => {}
+                        Command::Map(_) => {
+                            let _ = write_frame(&mut stream, &json!({"reply": "map", "ok": true}));
+                        }
                         Command::PrepareRequest(req) => {
                             prepared.insert(req.request_id.clone(), req.payload.0.clone());
                             let _ = write_frame(

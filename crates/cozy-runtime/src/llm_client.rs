@@ -670,6 +670,31 @@ pub(crate) fn releasable_llm_vram_credit_bytes(
     current_gpu_vram.saturating_sub(512 * 1024 * 1024)
 }
 
+/// Compute conservative GPU VRAM bytes that a multi-TE VRAM-budgeted `cozy-llama` daemon will
+/// evict via its in-process LRU (`evict_lru_for_incoming`) before loading an incoming model of
+/// size `needed_llm_bytes` under `max_vram_budget`.
+///
+/// Returns `0` when the incoming model fits alongside `resident_llm_bytes` within the budget
+/// (e.g. `fibo-vlm` 5.2 GB + `fibo` TE 5.2 GB <= 40 GiB) or when no VRAM budget is active.
+/// When `resident_llm_bytes + needed_llm_bytes > budget` (e.g. 29 GiB `minimax-h3-image-pe` +
+/// 35 GiB `qwen3-vl-32b` TE > 40 GiB on a single 80 GiB H100), returns the guaranteed eviction
+/// floor `(resident + needed - budget).min(resident)` so pre-LLM VRAM relief does not needlessly
+/// demote a warm DiT on the same GPU.
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+pub(crate) fn multi_te_expected_lru_eviction_credit(
+    resident_llm_bytes: u64,
+    needed_llm_bytes: u64,
+    max_vram_budget: Option<u64>,
+) -> u64 {
+    let Some(budget) = max_vram_budget.filter(|&b| b > 0) else {
+        return 0;
+    };
+    resident_llm_bytes
+        .saturating_add(needed_llm_bytes)
+        .saturating_sub(budget)
+        .min(resident_llm_bytes)
+}
+
 fn normalize_llm_component_tag(component: Option<&str>) -> Option<String> {
     component
         .map(str::trim)
@@ -2167,6 +2192,33 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
         let _ = self.unload_to_ram_with_snapshot()?;
         Ok(())
     }
+
+    /// Synchronously demote a single loaded construction from GPU VRAM to host RAM via
+    /// `Command::Map(Level::Ram)` before loading a replacement model on a single-slot daemon.
+    ///
+    /// Unlike `Command::Release` (which permanently drops both GPU weights AND
+    /// `PinnedGgufHostCache`), `Map(Level::Ram)` frees 100% of GPU VRAM while preserving
+    /// `cozy-llama`'s page-locked host-RAM weight cache so PE<->TE swaps reload over PCIe in
+    /// ~2–3 s instead of hitting disk mmap or cold CPU transcoding. Falls back to fire-and-forget
+    /// `Command::Release` only if a legacy `cozy-llama` binary rejects `Map(Level::Ram)` with a
+    /// refusal other than `construction_not_loaded`.
+    fn demote_construction_to_ram(&mut self, construction: &str) -> Result<()> {
+        let reply = self.send_and_recv(&Command::Map(Map {
+            construction: construction.to_owned(),
+            level: Level::Ram,
+            ..Default::default()
+        }))?;
+        if !reply.ok && reply.code != "construction_not_loaded" {
+            write_frame(
+                &mut self.stream,
+                &Command::Release(Release {
+                    constructions: vec![construction.to_owned()],
+                }),
+            )
+            .map_err(Error::Io)?;
+        }
+        Ok(())
+    }
 }
 
 impl CozyLlamaClient<LocalStream> {
@@ -2393,32 +2445,33 @@ impl CozyLlamaClient<LocalStream> {
                     && client.loaded_lora_store == config.lora_store
                     && client.loaded_lora_component.as_deref() == norm_lora_comp;
                 // When switching to a genuinely different LLM model on a single-model daemon (or
-                // a private companion child spawned without `--max-vram-bytes`), release the
-                // previous construction BEFORE loading the replacement so `cozy-llama` never holds
-                // two 8–24 GiB models co-resident in VRAM.
+                // a private companion child spawned without `--max-vram-bytes`), demote the
+                // previous construction to host RAM via `Command::Map(Level::Ram)` BEFORE loading
+                // the replacement so `cozy-llama` frees 100% of GPU VRAM while preserving its
+                // `PinnedGgufHostCache` for fast ~2–3 s PCIe reload on PE<->TE swaps (`Command::Release`
+                // is reserved for full eviction/shutdown where pinned host weights should be dropped).
                 // When weight-tensor fingerprints match (e.g. identical Qwen3-VL-4B weights with
                 // different tokenizer/chat-template metadata) OR when multi-TE VRAM-budgeted LRU
-                // is active on a shared daemon, skip pre-release so `cozy-llama` reuses or
+                // is active on a shared daemon, skip pre-demote so `cozy-llama` reuses or
                 // co-resides warm models cleanly under its own `--max-vram-bytes` LRU!
                 let multi_te_lru = config.is_multi_te_lru() && client.is_shared_daemon();
-                let release_res = if !same_weights
+                let mut demoted_old = false;
+                let demote_res = if !same_weights
                     && !multi_te_lru
                     && client.loaded
                     && !old_construction.is_empty()
                 {
-                    write_frame(
-                        &mut client.stream,
-                        &Command::Release(Release {
-                            constructions: vec![old_construction.clone()],
-                        }),
-                    )
-                    .map_err(Error::Io)
+                    let res = client.demote_construction_to_ram(&old_construction);
+                    if res.is_ok() {
+                        demoted_old = true;
+                    }
+                    res
                 } else {
                     Ok(())
                 };
                 client.construction = config.construction.clone();
                 client.loaded = false;
-                match release_res.and_then(|()| {
+                match demote_res.and_then(|()| {
                     client.handshake_inner_with_lora(
                         config.model_snapshot.as_deref(),
                         config.model_store.as_deref(),
@@ -2452,10 +2505,12 @@ impl CozyLlamaClient<LocalStream> {
                                 multi_te_lru,
                                 old_loaded,
                                 &old_construction,
-                            ) {
-                                // `old_construction` was intentionally kept warm (pre-release
-                                // skipped) and cancellation fired before `Load` was sent: restore
-                                // its metadata so `old_construction` is never leaked or orphaned.
+                            ) || (!demoted_old && old_loaded && !old_construction.is_empty())
+                            {
+                                // `old_construction` was intentionally kept warm (pre-demote
+                                // skipped) or cancellation fired before `Map(Level::Ram)` was
+                                // sent: restore its metadata so `old_construction` is never
+                                // leaked or orphaned.
                                 client.construction = old_construction;
                                 client.loaded = true;
                             } else {
@@ -4001,12 +4056,21 @@ impl SharedLlmClientCache {
         let llm_nvml = (llm_pid != 0)
             .then(|| varena::nvml_process_used_bytes(dev, llm_pid))
             .flatten();
-        let will_release_llm_bytes = releasable_llm_vram_credit_bytes(
-            will_release_old,
-            dev,
-            llm_rpc_snap.as_ref(),
-            llm_nvml,
-        );
+        let will_release_llm_bytes = if will_release_old {
+            releasable_llm_vram_credit_bytes(true, dev, llm_rpc_snap.as_ref(), llm_nvml)
+        } else if config.is_multi_te_lru()
+            && cached_client.is_some_and(CozyLlamaClient::is_shared_daemon)
+        {
+            let resident_credit =
+                releasable_llm_vram_credit_bytes(true, dev, llm_rpc_snap.as_ref(), llm_nvml);
+            multi_te_expected_lru_eviction_credit(
+                resident_credit,
+                needed_llm_bytes,
+                config.shared_daemon_max_vram_bytes,
+            )
+        } else {
+            0
+        };
 
         let cu_rt = strassen::cuda_ffi::CudaBlockGraphRuntime::new_on_device(dev, 0).ok();
         let query_free = || -> Option<u64> {
@@ -10046,7 +10110,7 @@ pub(crate) mod tests {
             trace,
             vec![
                 "load:llm-111111111111-text_encoder",
-                "release:llm-111111111111-text_encoder",
+                "map:llm-111111111111-text_encoder:Ram",
                 "load:llm-222222222222-text_encoder",
                 "map:*:Ram",
                 "load:llm-111111111111-text_encoder",
@@ -10601,6 +10665,13 @@ pub(crate) mod tests {
                             events_srv.lock().unwrap().push(format!("release:{c}"));
                         }
                     }
+                    Command::Map(map) => {
+                        events_srv.lock().unwrap().push(format!(
+                            "map:{}:{:?}",
+                            map.construction, map.level
+                        ));
+                        write_frame(&mut stream, &json!({"reply": "map", "ok": true})).unwrap();
+                    }
                     Command::PrepareRequest(prep) => {
                         prepared_req = Some(prep.request_id.clone());
                         write_frame(
@@ -10687,7 +10758,7 @@ pub(crate) mod tests {
             vec![
                 format!("load:{shared_construction}:sha256:aaaa"),
                 format!("load:{shared_construction}:sha256:bbbb"),
-                format!("release:{shared_construction}"),
+                format!("map:{shared_construction}:Ram"),
                 format!("load:{other_construction}:sha256:cccc"),
             ]
         );
@@ -11661,14 +11732,14 @@ pub(crate) mod tests {
             );
             let peer = std::thread::spawn(move || {
                 let raw = read_frame(&mut b_priv)
-                    .expect("read release")
-                    .expect("release frame");
-                let cmd = Command::decode(&raw).expect("decode release");
+                    .expect("read map")
+                    .expect("map frame");
+                let cmd = Command::decode(&raw).expect("decode map");
                 assert!(
-                    matches!(cmd, Command::Release(ref r) if r.constructions == vec!["llm-pe"]),
-                    "private companion child must send Command::Release before Load, got {cmd:?}"
+                    matches!(cmd, Command::Map(ref m) if m.construction == "llm-pe" && m.level == Level::Ram),
+                    "private companion child must send Command::Map(Level::Ram) before Load, got {cmd:?}"
                 );
-                // Close stream cleanly to terminate `with_reused_client` after verifying Release.
+                // Close stream cleanly to terminate `with_reused_client` after verifying Map(Level::Ram).
                 drop(b_priv);
             });
             let mut priv_slot = Some(priv_client);
@@ -11679,10 +11750,11 @@ pub(crate) mod tests {
                     shared_daemon: false,
                     ..multi_te_diff_cfg.clone()
                 },
-                "private_companion_must_release",
+                "private_companion_must_demote",
                 |_| Ok(()),
             );
-            peer.join().expect("private peer verified Command::Release");
+            peer.join()
+                .expect("private peer verified Command::Map(Level::Ram)");
         }
 
         // Unloaded cached client -> needs GPU load, nothing to release.
@@ -11746,6 +11818,117 @@ pub(crate) mod tests {
             releasable_llm_vram_credit_bytes(false, 0, Some(&partial_snap), Some(12 * gib)),
             0
         );
+
+        // Multi-TE LRU expected eviction credit:
+        // - Fits within budget (fibo-vlm 5.2 GiB + fibo TE 5.2 GiB <= 40 GiB) -> 0 credit.
+        assert_eq!(
+            multi_te_expected_lru_eviction_credit(5 * gib, 6 * gib, Some(40 * gib)),
+            0
+        );
+        // - Overflows budget (29 GiB H3-PE + 35 GiB Qwen3-VL-32B TE > 40 GiB) -> credits 24 GiB.
+        assert_eq!(
+            multi_te_expected_lru_eviction_credit(29 * gib, 35 * gib, Some(40 * gib)),
+            24 * gib
+        );
+        // - Never exceeds resident bytes even if incoming alone > budget.
+        assert_eq!(
+            multi_te_expected_lru_eviction_credit(10 * gib, 45 * gib, Some(40 * gib)),
+            10 * gib
+        );
+        // - Unbounded (`None` or `Some(0)`) returns 0.
+        assert_eq!(multi_te_expected_lru_eviction_credit(29 * gib, 35 * gib, None), 0);
+        assert_eq!(
+            multi_te_expected_lru_eviction_credit(29 * gib, 35 * gib, Some(0)),
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn demote_construction_to_ram_preserves_pinned_cache_and_falls_back_only_on_legacy_refusal() {
+        // 1. Standard server accepting `Map(Level::Ram)`: sends ONLY `Map(Level::Ram)`, zero `Release`.
+        {
+            let (a, mut b) = platform::ipc::pair().unwrap();
+            let mut client = CozyLlamaClient::from_stream_with_devices(
+                a,
+                "cuda:0",
+                "h3-pe",
+                DEFAULT_LLM_MAX_OUTPUT_BYTES,
+                None,
+            );
+            let peer = std::thread::spawn(move || {
+                let raw = read_frame(&mut b).unwrap().unwrap();
+                let cmd = Command::decode(&raw).unwrap();
+                assert!(matches!(
+                    cmd,
+                    Command::Map(ref m) if m.construction == "h3-pe" && m.level == Level::Ram
+                ));
+                write_frame(&mut b, &json!({"reply": "map", "ok": true, "unloaded": 1})).unwrap();
+                assert!(
+                    read_frame(&mut b).unwrap().is_none(),
+                    "must NOT follow ok Map(Level::Ram) with Command::Release"
+                );
+            });
+            client.demote_construction_to_ram("h3-pe").unwrap();
+            drop(client);
+            peer.join().unwrap();
+        }
+
+        // 2. Server replying `construction_not_loaded`: already unloaded -> zero `Release` fallback.
+        {
+            let (a, mut b) = platform::ipc::pair().unwrap();
+            let mut client = CozyLlamaClient::from_stream_with_devices(
+                a,
+                "cuda:0",
+                "h3-pe",
+                DEFAULT_LLM_MAX_OUTPUT_BYTES,
+                None,
+            );
+            let peer = std::thread::spawn(move || {
+                let _ = read_frame(&mut b).unwrap().unwrap();
+                write_frame(
+                    &mut b,
+                    &json!({"reply": "map", "ok": false, "code": "construction_not_loaded"}),
+                )
+                .unwrap();
+                assert!(
+                    read_frame(&mut b).unwrap().is_none(),
+                    "construction_not_loaded must NOT trigger Command::Release fallback"
+                );
+            });
+            client.demote_construction_to_ram("h3-pe").unwrap();
+            drop(client);
+            peer.join().unwrap();
+        }
+
+        // 3. Legacy server refusing `Map` with `"unsupported"`: falls back to `Command::Release`.
+        {
+            let (a, mut b) = platform::ipc::pair().unwrap();
+            let mut client = CozyLlamaClient::from_stream_with_devices(
+                a,
+                "cuda:0",
+                "h3-pe",
+                DEFAULT_LLM_MAX_OUTPUT_BYTES,
+                None,
+            );
+            let peer = std::thread::spawn(move || {
+                let _ = read_frame(&mut b).unwrap().unwrap();
+                write_frame(
+                    &mut b,
+                    &json!({"reply": "map", "ok": false, "code": "unsupported"}),
+                )
+                .unwrap();
+                let fallback_raw = read_frame(&mut b).unwrap().unwrap();
+                let fallback = Command::decode(&fallback_raw).unwrap();
+                assert!(matches!(
+                    fallback,
+                    Command::Release(ref r) if r.constructions == vec!["h3-pe"]
+                ));
+            });
+            client.demote_construction_to_ram("h3-pe").unwrap();
+            drop(client);
+            peer.join().unwrap();
+        }
     }
 
     #[test]

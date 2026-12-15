@@ -36,17 +36,12 @@ pub const GGUF_CACHE_DIR: &str = "gguf-cache";
 /// On-disk cache schema version embedded in both the SHA-256 key and filename suffix (`_v1.gguf`).
 pub const GGUF_CACHE_SCHEMA_VERSION: u32 = 1;
 
-/// Default maximum total size of cached `.gguf` files under `<root>/gguf-cache/` (40 GiB).
-///
-/// Large enough to cache a full 32B `Q8_0` encoder (e.g. Qwen3-VL-32B at ~25.5–33 GiB for
-/// `minimax-h3` / `minimax-h3-image`, or Mistral-24B at ~24–25 GiB) alongside smaller 4B–8B
-/// encoders while preventing multi-model pods from ballooning to 87+ GiB on disk.
-/// Override via `COZY_LLM_GGUF_CACHE_MAX_BYTES` / `COZY_LLM_GGUF_CACHE_MAX_GIB`.
-pub const DEFAULT_MAX_CACHE_BYTES: u64 = 40 * 1024 * 1024 * 1024;
-
 /// Default minimum free disk headroom preserved after writing a cached `.gguf` (8 GiB).
 ///
-/// Prevents caching from exhausting small root / container disks.
+/// By default, `<root>/gguf-cache/` has no arbitrary fixed GiB ceiling and is governed dynamically
+/// by real free disk headroom (`platform::durable::space`): older `.gguf` files are LRU-evicted
+/// only when needed to keep at least this much free disk space (or when an operator explicitly sets
+/// `COZY_LLM_GGUF_CACHE_MAX_BYTES` / `COZY_LLM_GGUF_CACHE_MAX_GIB`).
 pub const DEFAULT_MIN_FREE_HEADROOM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 /// Orphaned `.tmp.*` files older than this age (15 minutes) are cleaned up during cache maintenance.
@@ -57,11 +52,17 @@ const EXACT_STAGING_THRESHOLD: usize = 16 * 1024 * 1024;
 
 static TMP_NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Configuration governing `<root>/gguf-cache/` size limits and disk headroom guards.
+/// Configuration governing `<root>/gguf-cache/` disk headroom guards and optional byte ceiling.
+///
+/// By default (`max_cache_bytes: None`), there is no arbitrary hardcoded GiB cap: `<root>/gguf-cache/`
+/// grows freely while preserving at least `min_free_headroom_bytes` of free filesystem space and
+/// LRU-evicts oldest entries only when free disk headroom requires it. Operators may optionally set
+/// `COZY_LLM_GGUF_CACHE_MAX_BYTES` / `COZY_LLM_GGUF_CACHE_MAX_GIB` (`Some(bytes)`) to enforce an
+/// explicit byte cap.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GgufCacheConfig {
     pub enabled: bool,
-    pub max_cache_bytes: u64,
+    pub max_cache_bytes: Option<u64>,
     pub min_free_headroom_bytes: u64,
 }
 
@@ -69,7 +70,7 @@ impl Default for GgufCacheConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_cache_bytes: DEFAULT_MAX_CACHE_BYTES,
+            max_cache_bytes: None,
             min_free_headroom_bytes: DEFAULT_MIN_FREE_HEADROOM_BYTES,
         }
     }
@@ -78,11 +79,34 @@ impl Default for GgufCacheConfig {
 impl GgufCacheConfig {
     /// Load configuration from defaults plus optional environment variable overrides:
     /// - `COZY_LLM_GGUF_CACHE`: `"0"`, `"false"`, `"off"`, `"no"` disables the cache.
-    /// - `COZY_LLM_GGUF_CACHE_MAX_BYTES` / `COZY_LLM_GGUF_CACHE_MAX_GIB`
+    /// - `COZY_LLM_GGUF_CACHE_MAX_BYTES` / `COZY_LLM_GGUF_CACHE_MAX_GIB`: optional explicit cap
+    ///   (unset = no fixed GiB cap, governed by real free disk headroom).
     /// - `COZY_LLM_GGUF_CACHE_MIN_FREE_BYTES` / `COZY_LLM_GGUF_CACHE_MIN_FREE_GIB`
     pub fn from_env() -> Self {
+        Self::from_env_values(
+            std::env::var("COZY_LLM_GGUF_CACHE").ok().as_deref(),
+            std::env::var("COZY_LLM_GGUF_CACHE_MAX_BYTES")
+                .ok()
+                .as_deref(),
+            std::env::var("COZY_LLM_GGUF_CACHE_MAX_GIB").ok().as_deref(),
+            std::env::var("COZY_LLM_GGUF_CACHE_MIN_FREE_BYTES")
+                .ok()
+                .as_deref(),
+            std::env::var("COZY_LLM_GGUF_CACHE_MIN_FREE_GIB")
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    fn from_env_values(
+        enabled_raw: Option<&str>,
+        max_bytes_raw: Option<&str>,
+        max_gib_raw: Option<&str>,
+        min_free_bytes_raw: Option<&str>,
+        min_free_gib_raw: Option<&str>,
+    ) -> Self {
         let mut cfg = Self::default();
-        if let Ok(raw) = std::env::var("COZY_LLM_GGUF_CACHE") {
+        if let Some(raw) = enabled_raw {
             let trimmed = raw.trim().to_ascii_lowercase();
             if matches!(trimmed.as_str(), "0" | "false" | "off" | "no") {
                 cfg.enabled = false;
@@ -90,20 +114,20 @@ impl GgufCacheConfig {
                 cfg.enabled = true;
             }
         }
-        if let Ok(raw) = std::env::var("COZY_LLM_GGUF_CACHE_MAX_BYTES")
+        if let Some(raw) = max_bytes_raw
             && let Ok(bytes) = raw.trim().parse::<u64>()
         {
-            cfg.max_cache_bytes = bytes;
-        } else if let Ok(raw) = std::env::var("COZY_LLM_GGUF_CACHE_MAX_GIB")
+            cfg.max_cache_bytes = Some(bytes);
+        } else if let Some(raw) = max_gib_raw
             && let Ok(gib) = raw.trim().parse::<u64>()
         {
-            cfg.max_cache_bytes = gib.saturating_mul(1024 * 1024 * 1024);
+            cfg.max_cache_bytes = Some(gib.saturating_mul(1024 * 1024 * 1024));
         }
-        if let Ok(raw) = std::env::var("COZY_LLM_GGUF_CACHE_MIN_FREE_BYTES")
+        if let Some(raw) = min_free_bytes_raw
             && let Ok(bytes) = raw.trim().parse::<u64>()
         {
             cfg.min_free_headroom_bytes = bytes;
-        } else if let Ok(raw) = std::env::var("COZY_LLM_GGUF_CACHE_MIN_FREE_GIB")
+        } else if let Some(raw) = min_free_gib_raw
             && let Ok(gib) = raw.trim().parse::<u64>()
         {
             cfg.min_free_headroom_bytes = gib.saturating_mul(1024 * 1024 * 1024);
@@ -621,7 +645,7 @@ fn prune_gguf_cache_with_free_at(
     let mut evicted_bytes = 0u64;
 
     let constraints_met = |bytes: u64, free: Option<u64>| -> bool {
-        let within_budget = bytes <= config.max_cache_bytes;
+        let within_budget = config.max_cache_bytes.is_none_or(|cap| bytes <= cap);
         let enough_disk = free.is_none_or(|f| f >= config.min_free_headroom_bytes);
         within_budget && enough_disk
     };
@@ -642,7 +666,8 @@ fn prune_gguf_cache_with_free_at(
                     evicted_path = %entry.path.display(),
                     evicted_mib = entry.bytes / (1024 * 1024),
                     remaining_mib = total_bytes / (1024 * 1024),
-                    max_cache_mib = config.max_cache_bytes / (1024 * 1024),
+                    max_cache_mib = ?config.max_cache_bytes.map(|b| b / (1024 * 1024)),
+                    min_free_headroom_mib = config.min_free_headroom_bytes / (1024 * 1024),
                     "pruned LRU GGUF cache entry to stay within disk/cache budget"
                 );
             }
@@ -687,7 +712,7 @@ pub fn prepare_cache_space_with_free(
             reason: "empty_entry",
         };
     }
-    if config.max_cache_bytes == 0 {
+    if config.max_cache_bytes == Some(0) {
         tracing::info!(
             needed_mib = needed_bytes / (1024 * 1024),
             "skipping GGUF disk cache: configured cache budget is 0 bytes"
@@ -727,11 +752,12 @@ pub fn prepare_cache_space_with_free(
     let mut evicted_files = 0usize;
     let mut evicted_bytes = 0u64;
 
-    // Permit a single active entry even when `needed_bytes > config.max_cache_bytes` once every
-    // older sibling has been evicted (`cache_bytes == 0`), matching `prune_gguf_cache`.
+    // Permit a single active entry even when `needed_bytes > cap` once every older sibling has
+    // been evicted (`cache_bytes == 0`), matching `prune_gguf_cache`.
     let constraints_met = |cache_bytes: u64, free: Option<u64>| -> bool {
-        let within_budget =
-            cache_bytes == 0 || cache_bytes.saturating_add(needed_bytes) <= config.max_cache_bytes;
+        let within_budget = config
+            .max_cache_bytes
+            .is_none_or(|cap| cache_bytes == 0 || cache_bytes.saturating_add(needed_bytes) <= cap);
         let enough_disk = free.is_none_or(|f| f >= required_free);
         within_budget && enough_disk
     };
@@ -1610,7 +1636,7 @@ mod tests {
         let key = gguf_cache_key(&fp, &plan, &layout);
         let cfg = GgufCacheConfig {
             enabled: true,
-            max_cache_bytes: 64 * 1024 * 1024,
+            max_cache_bytes: Some(64 * 1024 * 1024),
             min_free_headroom_bytes: 0,
         };
 
@@ -1694,7 +1720,7 @@ mod tests {
         let key = gguf_cache_key(&fp, &plan, &layout);
         let cfg = GgufCacheConfig {
             enabled: true,
-            max_cache_bytes: 64 * 1024 * 1024,
+            max_cache_bytes: Some(64 * 1024 * 1024),
             min_free_headroom_bytes: 0,
         };
 
@@ -1768,7 +1794,7 @@ mod tests {
         // deleting any healthy existing entry!
         let cfg_tight_disk = GgufCacheConfig {
             enabled: true,
-            max_cache_bytes: 20_000,
+            max_cache_bytes: Some(20_000),
             min_free_headroom_bytes: 10_000,
         };
         let skip = prepare_cache_space_with_free(
@@ -1792,7 +1818,7 @@ mod tests {
         // a 5_000 B new entry alongside newest (4_000 + 5_000 = 9_000 <= 10_000).
         let cfg_budget = GgufCacheConfig {
             enabled: true,
-            max_cache_bytes: 10_000,
+            max_cache_bytes: Some(10_000),
             min_free_headroom_bytes: 1_000,
         };
         let ready = prepare_cache_space_with_free(
@@ -1813,10 +1839,10 @@ mod tests {
         assert!(!middle.exists(), "second-oldest entry must be evicted next");
         assert!(newest.exists(), "newest entry must be preserved");
 
-        // Case 3: Zero budget (`max_cache_bytes == 0`) skips cleanly without evicting `newest`.
+        // Case 3: Zero budget (`max_cache_bytes == Some(0)`) skips cleanly without evicting `newest`.
         let cfg_zero = GgufCacheConfig {
             enabled: true,
-            max_cache_bytes: 0,
+            max_cache_bytes: Some(0),
             min_free_headroom_bytes: 1_000,
         };
         let zero_budget = prepare_cache_space_with_free(
@@ -1858,20 +1884,30 @@ mod tests {
     }
 
     #[test]
-    fn default_40gib_cap_caches_33gib_qwen3vl_32b_while_evicting_older_entries() {
+    fn default_disk_headroom_governed_cache_holds_large_pe_te_pair_and_evicts_only_under_disk_pressure()
+    {
         const GIB: u64 = 1024 * 1024 * 1024;
         let cfg = GgufCacheConfig::default();
         assert_eq!(
-            cfg.max_cache_bytes,
-            40 * GIB,
-            "default gguf-cache cap must be 40 GiB to fit Qwen3-VL-32B cleanly"
+            cfg.max_cache_bytes, None,
+            "default gguf-cache must have no arbitrary hardcoded GiB cap"
         );
+        assert_eq!(cfg.min_free_headroom_bytes, DEFAULT_MIN_FREE_HEADROOM_BYTES);
+
+        // Verify optional env overrides (`COZY_LLM_GGUF_CACHE_MAX_GIB`, `MAX_BYTES`, `MIN_FREE_GIB`).
+        let env_default = GgufCacheConfig::from_env_values(None, None, None, None, None);
+        assert_eq!(env_default, cfg);
+        let env_capped = GgufCacheConfig::from_env_values(None, None, Some("96"), None, Some("12"));
+        assert_eq!(env_capped.max_cache_bytes, Some(96 * GIB));
+        assert_eq!(env_capped.min_free_headroom_bytes, 12 * GIB);
+        let env_disabled = GgufCacheConfig::from_env_values(Some("0"), Some("0"), None, None, None);
+        assert!(!env_disabled.enabled);
+        assert_eq!(env_disabled.max_cache_bytes, Some(0));
 
         let dir = tempfile::tempdir().expect("tempdir");
         let cache_dir = dir.path().join(GGUF_CACHE_DIR);
         fs::create_dir_all(&cache_dir).unwrap();
 
-        // Sparse-size older entries representing 24 GiB Mistral + 12 GiB Gemma on disk (36 GiB).
         let make_sparse = |name: &str, size_bytes: u64, age_secs: u64| -> PathBuf {
             let p = cache_dir.join(name);
             let f = File::create(&p).unwrap();
@@ -1881,34 +1917,54 @@ mod tests {
             p
         };
         let older_mistral = make_sparse("aaaa_mistral24b_v1.gguf", 24 * GIB, 300);
-        let newer_gemma = make_sparse("bbbb_gemma12b_v1.gguf", 12 * GIB, 100);
+        let h3_pe = make_sparse("bbbb_h3_image_pe_v1.gguf", 29 * GIB, 100);
         let qwen32b_dest = cache_dir.join("cccc_qwen3vl32b_v1.gguf");
 
-        // Incoming 33 GiB Qwen3-VL-32B entry: must evict BOTH older entries (24 + 12 = 36 GiB)
-        // because 33 + 12 = 45 GiB > 40 GiB, and return Ready cleanly!
-        let outcome = prepare_cache_space_with_free(
+        // 1. Ample free disk (80 GiB free >= 33 GiB incoming + 8 GiB headroom):
+        //    `minimax-h3-image-pe` (29 GiB) + `qwen3-vl-32b` TE (33 GiB) + `mistral-24b` (24 GiB)
+        //    = 86 GiB ALL stay cached with ZERO eviction!
+        let ample = prepare_cache_space_with_free(
             &cache_dir,
             &qwen32b_dest,
             33 * GIB,
             &cfg,
-            |_| Some(60 * GIB),
+            |_| Some(80 * GIB),
         );
         assert_eq!(
-            outcome,
+            ample,
             CacheSpaceOutcome::Ready {
-                evicted_files: 2,
-                evicted_bytes: 36 * GIB,
+                evicted_files: 0,
+                evicted_bytes: 0,
             }
         );
-        assert!(!older_mistral.exists(), "oldest 24 GiB model must be evicted");
-        assert!(!newer_gemma.exists(), "second 12 GiB model must be evicted to stay <= 40 GiB");
+        assert!(older_mistral.exists());
+        assert!(h3_pe.exists());
 
-        // Also verify a 33 GiB Qwen3-VL-32B entry caches cleanly even if an operator sets a lower
-        // 24 GiB cap, evicting an older 8 GiB entry as long as free disk headroom is sufficient.
-        let older_8b = make_sparse("dddd_qwen8b_v1.gguf", 8 * GIB, 200);
+        // 2. Tight free disk (20 GiB free < 33 GiB incoming + 8 GiB headroom = 41 GiB):
+        //    LRU evicts ONLY the oldest 24 GiB Mistral (20 + 24 = 44 GiB >= 41 GiB), preserving
+        //    the 29 GiB `minimax-h3-image-pe` alongside the incoming 33 GiB TE!
+        let tight = prepare_cache_space_with_free(
+            &cache_dir,
+            &qwen32b_dest,
+            33 * GIB,
+            &cfg,
+            |_| Some(20 * GIB),
+        );
+        assert_eq!(
+            tight,
+            CacheSpaceOutcome::Ready {
+                evicted_files: 1,
+                evicted_bytes: 24 * GIB,
+            }
+        );
+        assert!(!older_mistral.exists(), "oldest 24 GiB model must be evicted under disk pressure");
+        assert!(h3_pe.exists(), "newer 29 GiB PE must survive once disk headroom is restored");
+
+        // 3. Explicit optional cap (`Some(24 GiB)`) still enforces the cap and allows a single
+        //    oversized 33 GiB active entry by evicting older siblings when disk headroom permits.
         let custom_24gib = GgufCacheConfig {
             enabled: true,
-            max_cache_bytes: 24 * GIB,
+            max_cache_bytes: Some(24 * GIB),
             min_free_headroom_bytes: 8 * GIB,
         };
         let oversized_ready = prepare_cache_space_with_free(
@@ -1922,10 +1978,10 @@ mod tests {
             oversized_ready,
             CacheSpaceOutcome::Ready {
                 evicted_files: 1,
-                evicted_bytes: 8 * GIB,
+                evicted_bytes: 29 * GIB,
             }
         );
-        assert!(!older_8b.exists(), "older sibling evicted for single 33 GiB active entry");
+        assert!(!h3_pe.exists(), "older sibling evicted under explicit optional 24 GiB cap");
     }
 
     #[test]
@@ -1944,7 +2000,7 @@ mod tests {
         // Dropping an unfinished session removes the temp file immediately.
         let cfg = GgufCacheConfig {
             enabled: true,
-            max_cache_bytes: 64 * 1024 * 1024,
+            max_cache_bytes: Some(64 * 1024 * 1024),
             min_free_headroom_bytes: 0,
         };
         let tmp_path = {
@@ -1986,7 +2042,7 @@ mod tests {
         let fp = "4".repeat(64);
         let cfg = GgufCacheConfig {
             enabled: true,
-            max_cache_bytes: 64 * 1024 * 1024,
+            max_cache_bytes: Some(64 * 1024 * 1024),
             min_free_headroom_bytes: 0,
         };
         let res = write_gguf_cache_atomic(&ck, &plan, dir.path(), &fp, &cfg).expect("write");
@@ -2043,8 +2099,8 @@ mod tests {
     fn prune_gguf_cache_enforces_lru_protects_active_entry_touches_mtime_and_cleans_stale_tmps() {
         assert_eq!(
             GgufCacheConfig::default().max_cache_bytes,
-            40 * 1024 * 1024 * 1024,
-            "default gguf-cache cap must be bounded at 40 GiB"
+            None,
+            "default gguf-cache must have no arbitrary hardcoded GiB cap"
         );
 
         let (dir, ck) = make_transcoded_fixture_checkpoint();
@@ -2053,7 +2109,7 @@ mod tests {
         let cache_dir = dir.path().join(GGUF_CACHE_DIR);
         let cfg_big = GgufCacheConfig {
             enabled: true,
-            max_cache_bytes: 64 * 1024 * 1024,
+            max_cache_bytes: Some(64 * 1024 * 1024),
             min_free_headroom_bytes: 0,
         };
 
@@ -2091,7 +2147,7 @@ mod tests {
         let cap_two = hit_size + 4000;
         let prune_cfg = GgufCacheConfig {
             enabled: true,
-            max_cache_bytes: cap_two,
+            max_cache_bytes: Some(cap_two),
             min_free_headroom_bytes: 0,
         };
         let summary = prune_gguf_cache_with_free_at(
@@ -2117,7 +2173,7 @@ mod tests {
         // while still evicting every non-protected sibling.
         let tiny_cfg = GgufCacheConfig {
             enabled: true,
-            max_cache_bytes: 1,
+            max_cache_bytes: Some(1),
             min_free_headroom_bytes: 0,
         };
         let protected_summary = prune_gguf_cache_with_free_at(
@@ -2148,7 +2204,7 @@ mod tests {
         let entry_len = layout.expected_total_len;
         let cfg = GgufCacheConfig {
             enabled: true,
-            max_cache_bytes: entry_len + 1024,
+            max_cache_bytes: Some(entry_len + 1024),
             min_free_headroom_bytes: 0,
         };
 
