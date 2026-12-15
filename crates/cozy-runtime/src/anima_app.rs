@@ -40,6 +40,9 @@ use strassen_media::aspect::{AspectGridSpec, BINARY_MEGAPIXEL, parse_aspect_pair
 use strassen_media::resize::{RoundingMode, resize_lanczos3_rgb8};
 use tensorfs::store::Checkpoint;
 
+use crate::face_identity_app::{
+    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass,
+};
 use crate::llm_client::{
     SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig, resolve_anima_hidden_states_cached,
 };
@@ -124,6 +127,11 @@ pub struct AnimaRequestExtras {
     pub negative_hidden_states_path: Option<PathBuf>,
     /// Optional explicit `t5_tokenizer/tokenizer.json` file override.
     pub t5_tokenizer_path: Option<PathBuf>,
+    /// Optional reference images extracted from structured prompt mentions (`<name>`) or
+    /// `references`/`pictures` arrays, used for universal `face_identity` post-processing.
+    pub reference_images: Vec<ImageInputSource>,
+    /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
+    pub face_identity: FaceIdentityMode,
 }
 
 impl Default for AnimaRequestExtras {
@@ -145,6 +153,8 @@ impl Default for AnimaRequestExtras {
             hidden_states_path: None,
             negative_hidden_states_path: None,
             t5_tokenizer_path: None,
+            reference_images: Vec::new(),
+            face_identity: FaceIdentityMode::Off,
         }
     }
 }
@@ -403,6 +413,30 @@ impl AnimaRequestExtras {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+        let mut reference_images: Vec<ImageInputSource> = extracted
+            .image_references
+            .into_iter()
+            .map(|(_, src)| src)
+            .collect();
+        if reference_images.is_empty()
+            && let Some(arr_val) = obj
+                .get("references")
+                .or_else(|| obj.get("pictures"))
+                .filter(|v| !v.is_null())
+        {
+            let arr = arr_val
+                .as_array()
+                .ok_or_else(|| "`references` must be a JSON array".to_owned())?;
+            for (idx, item) in arr.iter().enumerate() {
+                reference_images.push(ImageInputSource::from_json(
+                    item,
+                    inputs_map,
+                    &format!("references[{idx}]"),
+                )?);
+            }
+        }
+        let face_identity = FaceIdentityMode::parse_field(obj)?;
 
         Ok(Self {
             prompt_override,
@@ -421,6 +455,8 @@ impl AnimaRequestExtras {
             hidden_states_path,
             negative_hidden_states_path,
             t5_tokenizer_path,
+            reference_images,
+            face_identity,
         })
     }
 
@@ -432,6 +468,9 @@ impl AnimaRequestExtras {
             src.resolve_inputs(inputs_map);
         }
         if let Some(ref mut src) = self.inpaint_control {
+            src.resolve_inputs(inputs_map);
+        }
+        for src in &mut self.reference_images {
             src.resolve_inputs(inputs_map);
         }
     }
@@ -845,6 +884,7 @@ pub(crate) fn execute_anima_with_pipeline<W: Write + Send>(
     t5_tokenizer: &Tokenizer,
     params: &GenerationParams,
     extras: &AnimaRequestExtras,
+    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
@@ -889,6 +929,23 @@ pub(crate) fn execute_anima_with_pipeline<W: Write + Send>(
         Some((neg_hs, neg_t5))
     } else {
         None
+    };
+
+    // Decode reference images for universal `face_identity` post-pass when enabled.
+    let face_ref_images: Vec<(u32, u32, Vec<u8>)> = if extras.face_identity.is_enabled() {
+        if !extras.reference_images.is_empty() {
+            let mut decoded = Vec::with_capacity(extras.reference_images.len());
+            for src in &extras.reference_images {
+                decoded.push(src.decode_rgb()?);
+            }
+            decoded
+        } else if let Some(ref img) = extras.image {
+            vec![img.decode_rgb()?]
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
     };
 
     // Prepare optional img2img start image or feathered inpaint input.
@@ -1006,16 +1063,23 @@ pub(crate) fn execute_anima_with_pipeline<W: Write + Send>(
         let rgb = out.image.ok_or_else(|| {
             Error::Config("AnimaPipeline produced no decoded image (VAE missing)".into())
         })?;
-        let encoded = encode_rgb_with_format(
-            &rgb.data,
-            rgb.width as u32,
-            rgb.height as u32,
-            extras.output_format,
+        let out_w = rgb.width as u32;
+        let out_h = rgb.height as u32;
+        let rgb_data = apply_image_face_identity_post_pass(
+            extras.face_identity,
+            rgb.data,
+            out_w,
+            out_h,
+            &face_ref_images,
+            face_identity_bindings,
+            Some(Arc::clone(&engine)),
+            "anima",
         )?;
+        let encoded = encode_rgb_with_format(&rgb_data, out_w, out_h, extras.output_format)?;
         images.push(GeneratedImage {
             png_bytes: encoded,
-            width: rgb.width as u32,
-            height: rgb.height as u32,
+            width: out_w,
+            height: out_h,
             seed: img_seed,
         });
     }
@@ -1119,6 +1183,7 @@ pub(crate) fn run_anima_real_gpu_pipeline<W: Write + Send>(
     sidecar_path: &Path,
     params: &GenerationParams,
     extras: &AnimaRequestExtras,
+    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
@@ -1268,6 +1333,7 @@ pub(crate) fn run_anima_real_gpu_pipeline<W: Write + Send>(
         &warm.t5_tokenizer,
         params,
         extras,
+        face_identity_bindings,
         llm_cfg,
         llm_cache,
         cancel_flag,
@@ -1484,6 +1550,7 @@ mod tests {
             &t5,
             &params,
             &AnimaRequestExtras::default(),
+            &FaceIdentityBindings::default(),
             &llm_cfg,
             None,
             Arc::new(AtomicBool::new(false)),

@@ -43,6 +43,9 @@ use strassen_media::image::RgbImage;
 #[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
 
+use crate::edit_frame::{
+    EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
+};
 use crate::face_identity_app::{
     FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass_rgb_images,
 };
@@ -52,7 +55,7 @@ use crate::llm_client::{
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, ReferenceRole, encode_rgb_with_format,
-    maybe_preserve_edit_rgb8, parse_reference_role_field, record_edit_reference_index,
+    maybe_preserve_edit_rgb8_masked, parse_reference_role_field, record_edit_reference_index,
 };
 use crate::sdxl_app::deterministic_gaussian_f32;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
@@ -96,6 +99,8 @@ pub struct Fibo2RequestExtras {
     pub megapixels: Option<f64>,
     /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
     pub explicit_dimensions: bool,
+    /// Optional normalized crop/outpaint framing rectangle in source image coordinates.
+    pub edit_frame: Option<EditFrame>,
     /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
     pub face_identity: FaceIdentityMode,
 }
@@ -115,6 +120,7 @@ impl Default for Fibo2RequestExtras {
             negative_hidden_states_path: None,
             megapixels: None,
             explicit_dimensions: true,
+            edit_frame: None,
             face_identity: FaceIdentityMode::Off,
         }
     }
@@ -280,6 +286,7 @@ impl Fibo2RequestExtras {
                 .get("aspect_ratio")
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
+        let edit_frame = EditFrame::parse_field(obj)?;
         let face_identity = FaceIdentityMode::parse_field(obj)?;
 
         Ok(Self {
@@ -295,6 +302,7 @@ impl Fibo2RequestExtras {
             negative_hidden_states_path,
             megapixels,
             explicit_dimensions,
+            edit_frame,
             face_identity,
         })
     }
@@ -533,6 +541,44 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
                 .map_err(|e| Error::Media(format!("edit image: {e}")))?,
         );
     }
+    let (effective_w, effective_h) = if !edit_images.is_empty() && !extras.explicit_dimensions {
+        let (fw, fh) = extras.edit_frame.map_or(
+            (edit_images[0].width as u32, edit_images[0].height as u32),
+            |f| f.framed_dimensions(edit_images[0].width as u32, edit_images[0].height as u32),
+        );
+        resolve_fibo2_edit_dimensions(fw, fh, extras.megapixels)
+    } else {
+        (params.width, params.height)
+    };
+    let mut outpaint_mask: Option<Vec<u8>> = None;
+    if (extras.has_edit_target || extras.edit_frame.is_some())
+        && let Some(edit0) = edit_images.first_mut()
+    {
+        let rw = edit0.width as u32;
+        let rh = edit0.height as u32;
+        let effective_frame =
+            resolve_effective_edit_frame(extras.edit_frame, rw, rh, effective_w, effective_h);
+        if !effective_frame.is_identity()
+            || aspect_ratio_mismatches(rw, rh, effective_w, effective_h)
+        {
+            let prepared = prepare_edit_frame(
+                &edit0.data,
+                rw,
+                rh,
+                &effective_frame,
+                effective_w,
+                effective_h,
+            )
+            .map_err(Error::Config)?;
+            outpaint_mask = prepared.mask_gray;
+            *edit0 = RgbImage::new(
+                prepared.width as usize,
+                prepared.height as usize,
+                prepared.rgb,
+            )
+            .map_err(|e| Error::Media(format!("edit image: {e}")))?;
+        }
+    }
     let raw_edit_source = if extras.has_edit_target {
         edit_images
             .first()
@@ -578,19 +624,9 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
         return Ok((Vec::new(), rewritten_prompt, true, 0));
     }
 
-    // 3. Preserve `edit_images[0]` aspect ratio at requested/default megapixels (1.0 MP) when
-    //    editing without explicit `aspect_ratio`/`width`/`height`, then preprocess edit images into
-    //    VAE crops + 768px Qwen3-VL copies. When routing >1.25 MiP targets through two-stage hires,
-    //    keep edit reference crops at Pass-1 1 MP so Pass-2 context latents stay <= ~20.5K tokens.
-    let (effective_w, effective_h) = if !edit_images.is_empty() && !extras.explicit_dimensions {
-        resolve_fibo2_edit_dimensions(
-            edit_images[0].width as u32,
-            edit_images[0].height as u32,
-            extras.megapixels,
-        )
-    } else {
-        (params.width, params.height)
-    };
+    // 3. Preprocess edit images into VAE crops + 768px Qwen3-VL copies. When routing >1.25 MiP
+    //    targets through two-stage hires, keep edit reference crops at Pass-1 1 MP so Pass-2
+    //    context latents stay <= ~20.5K tokens.
     let use_hires = u64::from(effective_w) * u64::from(effective_h) > FIBO2_HIRES_TRIGGER_PIXELS;
     let (pass1_w, pass1_h) = if use_hires {
         fibo2_hires_base_size(effective_w, effective_h)
@@ -807,8 +843,9 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
         let apply_face_pass = extras.face_identity.is_enabled() && !edit_images.is_empty();
         let encoded = if raw_edit_source.is_some() || apply_face_pass {
             let mut rgb = if raw_edit_source.is_some() {
-                maybe_preserve_edit_rgb8(
+                maybe_preserve_edit_rgb8_masked(
                     raw_edit_source.as_ref(),
+                    outpaint_mask.as_deref(),
                     out.image.rgb8,
                     out_w,
                     out_h,
@@ -1694,5 +1731,41 @@ mod tests {
         assert!(w_4mp_wide.is_multiple_of(FIBO2_PIXEL_STRIDE));
         assert!(h_4mp_wide.is_multiple_of(FIBO2_PIXEL_STRIDE));
         assert!(u64::from(w_4mp_wide) * u64::from(h_4mp_wide) > 3_700_000);
+    }
+
+    #[test]
+    fn fibo2_parses_and_validates_edit_frame() {
+        let parsed = Fibo2RequestExtras::from_payload(
+            &serde_json::json!({
+                "prompt": "extend sky seamlessly",
+                "image": "/tmp/portrait.png",
+                "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}
+            }),
+            "image",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.edit_frame,
+            Some(EditFrame {
+                x: -0.5,
+                y: 0.0,
+                w: 2.0,
+                h: 1.0,
+            })
+        );
+        let (fw, fh) = parsed.edit_frame.unwrap().framed_dimensions(768, 1024);
+        assert_eq!((fw, fh), (1536, 1024));
+        let (ew, eh) = resolve_fibo2_edit_dimensions(fw, fh, parsed.megapixels);
+        assert!(ew > eh, "outpainted 3:2 frame must produce landscape canvas, got {ew}x{eh}");
+
+        assert!(
+            Fibo2RequestExtras::from_payload(
+                &serde_json::json!({"edit_frame": {"x": 1.5, "y": 0.0, "w": 1.0, "h": 1.0}}),
+                "image",
+                &BTreeMap::new(),
+            )
+            .is_err()
+        );
     }
 }

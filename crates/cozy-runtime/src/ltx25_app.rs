@@ -30,6 +30,7 @@ use ltx_2_5::{
     Ltx25TextConnectors, Ltx25TwoStagePlan, Ltx25TwoStageRequest, resolve_canvas_dimensions,
     run_two_stage_av, snap_duration_frames,
 };
+use strassen_media::image::RgbImage;
 use strassen_media::mux::{Mp4AudioConfig, Mp4StreamWriter, Mp4StreamWriterConfig};
 use serde_json::{Value, json};
 use strassen::adapter::{AttentionPolicy, QuantPolicy};
@@ -39,6 +40,9 @@ use strassen::v1::tensor::Tensor;
 use strassen::{Error, Result};
 use tensorfs::sha256::hex_digest;
 
+use crate::face_identity_app::{
+    FaceIdentityBindings, FaceIdentityMode, apply_video_face_identity_post_pass_flat_rgb,
+};
 use crate::llm_client::{
     SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig,
     resolve_ltx25_gemma_hidden_states_cached,
@@ -75,7 +79,6 @@ pub const LTX25_GEMMA_MAX_TOKENS: usize = 1024;
 #[derive(Debug, Clone)]
 pub struct Ltx25Request {
     pub prompt: String,
-    pub negative_prompt: String,
     pub width: u32,
     pub height: u32,
     pub num_frames: u32,
@@ -85,6 +88,11 @@ pub struct Ltx25Request {
     pub seed: u64,
     pub decode_audio: bool,
     pub first_frame: Option<ImageInputSource>,
+    /// Optional face reference images (from structured prompt `<name>` mentions or
+    /// `references`/`pictures` arrays) used when `face_identity` is enabled.
+    pub face_references: Vec<ImageInputSource>,
+    /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
+    pub face_identity: FaceIdentityMode,
     pub hidden_states_path: Option<PathBuf>,
     pub aspect_ratio: Option<String>,
 }
@@ -107,10 +115,41 @@ impl Ltx25Request {
 
         let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
         let prompt = extracted_prompt.text;
-        let negative_prompt = match obj.get("negative_prompt") {
-            None | Some(Value::Null) => String::new(),
-            Some(v) => crate::media_io::extract_prompt_value_text(v, "negative_prompt")?,
-        };
+        // LTX-2.5 (`lightricks/ltx-2.5`) is strictly CFG-free distilled (single forward pass per
+        // step, zero negative conditioning); refuse non-empty `negative_prompt` explicitly instead
+        // of silently ignoring it.
+        if let Some(v) = obj.get("negative_prompt").filter(|v| !v.is_null()) {
+            let neg = crate::media_io::extract_prompt_value_text(v, "negative_prompt")?;
+            if !neg.trim().is_empty() {
+                return Err(
+                    "LTX-2.5 is a CFG-free distilled model and does not support `negative_prompt`"
+                        .into(),
+                );
+            }
+        }
+        let mut face_references: Vec<ImageInputSource> = extracted_prompt
+            .image_references
+            .into_iter()
+            .map(|(_, src)| src)
+            .collect();
+        if face_references.is_empty()
+            && let Some(arr_val) = obj
+                .get("references")
+                .or_else(|| obj.get("pictures"))
+                .filter(|v| !v.is_null())
+        {
+            let arr = arr_val
+                .as_array()
+                .ok_or_else(|| "`references` must be a JSON array".to_owned())?;
+            for (idx, item) in arr.iter().enumerate() {
+                face_references.push(ImageInputSource::from_json(
+                    item,
+                    inputs_map,
+                    &format!("references[{idx}]"),
+                )?);
+            }
+        }
+        let face_identity = FaceIdentityMode::parse_field(obj)?;
 
         let resolution = match obj.get("resolution").and_then(Value::as_str) {
             None | Some("") | Some("720p") | Some("hd") => Ltx25Resolution::P720,
@@ -259,7 +298,6 @@ impl Ltx25Request {
 
         Ok(Self {
             prompt,
-            negative_prompt,
             width,
             height,
             num_frames,
@@ -269,6 +307,8 @@ impl Ltx25Request {
             seed,
             decode_audio,
             first_frame,
+            face_references,
+            face_identity,
             hidden_states_path,
             aspect_ratio,
         })
@@ -276,6 +316,9 @@ impl Ltx25Request {
 
     pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
         if let Some(ref mut src) = self.first_frame {
+            src.resolve_inputs(inputs_map);
+        }
+        for src in &mut self.face_references {
             src.resolve_inputs(inputs_map);
         }
     }
@@ -587,6 +630,7 @@ pub fn execute_ltx25_with_components<W: Write + Send>(
     video_vae: &AutoencoderKLLTX2Video,
     audio_vae: &AutoencoderKLLTX2Audio,
     vocoder: &LTX2VocoderWithBWE,
+    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
     work_dir: &Path,
@@ -715,8 +759,37 @@ pub fn execute_ltx25_with_components<W: Write + Send>(
 
     let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
     let mux_t0 = Instant::now();
-    let (decoded_frames, decoded_w, decoded_h, rgb_all) =
+    let (decoded_frames, decoded_w, decoded_h, mut rgb_all) =
         decoded_video_f32_to_rgb8_frames(&ts_out.decoded_video_f32, ts_out.decoded_video_shape)?;
+    if req.face_identity.is_enabled() {
+        let mut face_refs = Vec::new();
+        if !req.face_references.is_empty() {
+            for src in &req.face_references {
+                let (rw, rh, rrgb) = src.decode_rgb()?;
+                face_refs.push(
+                    RgbImage::new(rw as usize, rh as usize, rrgb)
+                        .map_err(|e| Error::Media(format!("ltx-2.5 face reference: {e}")))?,
+                );
+            }
+        } else if let Some(ref first) = req.first_frame {
+            let (rw, rh, rrgb) = first.decode_rgb()?;
+            face_refs.push(
+                RgbImage::new(rw as usize, rh as usize, rrgb)
+                    .map_err(|e| Error::Media(format!("ltx-2.5 first_frame face ref: {e}")))?,
+            );
+        }
+        rgb_all = apply_video_face_identity_post_pass_flat_rgb(
+            req.face_identity,
+            rgb_all,
+            decoded_frames,
+            decoded_w,
+            decoded_h,
+            &face_refs,
+            face_identity_bindings,
+            Some(Arc::clone(&engine)),
+            "ltx-2.5",
+        )?;
+    }
     let audio_tuple = match (
         ts_out.decoded_audio_waveform_f32.as_deref(),
         ts_out.decoded_audio_shape,
@@ -832,6 +905,7 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
     vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
+    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
     work_dir: &Path,
@@ -1027,6 +1101,7 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
         &warm.video_vae,
         &warm.audio_vae,
         &warm.vocoder,
+        face_identity_bindings,
         llm_cfg,
         llm_cache,
         work_dir,
@@ -1233,6 +1308,55 @@ mod tests {
         assert!(
             Ltx25Request::from_payload(
                 &json!({"width": 100, "height": 100}),
+                "generate",
+                &BTreeMap::new()
+            )
+            .is_err()
+        );
+
+        // LTX-2.5 is CFG-free distilled: non-empty `negative_prompt` must fail loudly instead of
+        // silently being ignored, while empty/null `negative_prompt` is accepted cleanly.
+        assert!(
+            Ltx25Request::from_payload(
+                &json!({"prompt": "ocean waves", "negative_prompt": "blurry, watermark"}),
+                "generate",
+                &BTreeMap::new()
+            )
+            .is_err()
+        );
+        assert!(
+            Ltx25Request::from_payload(
+                &json!({"prompt": "ocean waves", "negative_prompt": ""}),
+                "generate",
+                &BTreeMap::new()
+            )
+            .is_ok()
+        );
+        assert!(
+            Ltx25Request::from_payload(
+                &json!({"prompt": "ocean waves", "negative_prompt": null}),
+                "generate",
+                &BTreeMap::new()
+            )
+            .is_ok()
+        );
+
+        // Universal `face_identity` and `face_references` parse cleanly and reject invalid modes.
+        let face_req = Ltx25Request::from_payload(
+            &json!({
+                "prompt": "close-up portrait",
+                "face_identity": "lock",
+                "references": ["/tmp/alice.png"]
+            }),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(face_req.face_identity, FaceIdentityMode::Lock);
+        assert_eq!(face_req.face_references.len(), 1);
+        assert!(
+            Ltx25Request::from_payload(
+                &json!({"prompt": "portrait", "face_identity": "unknown"}),
                 "generate",
                 &BTreeMap::new()
             )

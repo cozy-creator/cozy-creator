@@ -40,6 +40,9 @@ use strassen::models::ModelFamily;
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::{Error, Result};
 
+use crate::face_identity_app::{
+    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass,
+};
 use crate::llm_client::{
     SharedLlmClientCache, LlmClientConfig, LlmRefMedia, LlmRgbImage,
     resolve_p_h3_image_hidden_states_cached,
@@ -90,6 +93,8 @@ pub struct PH3ImageRequest {
     pub num_images: u32,
     pub output_format: ImageFormat,
     pub hidden_states_path: Option<PathBuf>,
+    /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
+    pub face_identity: FaceIdentityMode,
 }
 
 /// Rewrite `<key>` prompt mentions into 1-based `<Picture N>` tags in a single pass so Qwen3-VL
@@ -384,6 +389,8 @@ impl PH3ImageRequest {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
 
+        let face_identity = FaceIdentityMode::parse_field(obj)?;
+
         Ok(Self {
             prompt,
             width,
@@ -399,6 +406,7 @@ impl PH3ImageRequest {
             num_images,
             output_format,
             hidden_states_path,
+            face_identity,
         })
     }
 
@@ -674,6 +682,7 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
     pipeline: &mut MinimaxH3Pipeline,
     connector: &TextConnector,
     vae_bridge: &mut PH3ImageVaeBridge,
+    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
@@ -983,6 +992,16 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
             chunk.height as u32,
             "p-h3-image",
         )?;
+        let rgb = apply_image_face_identity_post_pass(
+            req.face_identity,
+            rgb,
+            chunk.width as u32,
+            chunk.height as u32,
+            &ref_decoded,
+            face_identity_bindings,
+            Some(Arc::clone(pipeline.engine())),
+            "p-h3-image",
+        )?;
         let encoded = encode_rgb_with_format(
             &rgb,
             chunk.width as u32,
@@ -1072,6 +1091,7 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
     vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
+    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
@@ -1243,6 +1263,7 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
         &mut warm.pipeline,
         &warm.connector,
         &mut warm.vae_bridge,
+        face_identity_bindings,
         llm_cfg,
         llm_cache,
         cancel_flag,
@@ -1446,6 +1467,7 @@ mod tests {
             num_images: 1,
             output_format: ImageFormat::Png,
             hidden_states_path: None,
+            face_identity: FaceIdentityMode::Off,
         };
         let mut sink = Vec::new();
         let (images, cancelled, _peak) = execute_p_h3_image_with_components(
@@ -1454,6 +1476,7 @@ mod tests {
             &mut pipeline,
             &connector,
             &mut bridge,
+            &FaceIdentityBindings::default(),
             &llm_cfg,
             None,
             Arc::new(AtomicBool::new(false)),
@@ -1674,6 +1697,7 @@ mod tests {
             num_images: 1,
             output_format: ImageFormat::Png,
             hidden_states_path: None,
+            face_identity: FaceIdentityMode::Off,
         };
         let mut sink = Vec::new();
         let (images, cancelled, _peak) = execute_p_h3_image_with_components(
@@ -1682,6 +1706,7 @@ mod tests {
             &mut pipeline,
             &connector,
             &mut bridge,
+            &FaceIdentityBindings::default(),
             &llm_cfg,
             None,
             Arc::new(AtomicBool::new(false)),
@@ -1815,6 +1840,7 @@ mod tests {
             num_images: 1,
             output_format: ImageFormat::Png,
             hidden_states_path: None,
+            face_identity: FaceIdentityMode::Off,
         };
         let mut sink = Vec::new();
         let (images, cancelled, _peak) = execute_p_h3_image_with_components(
@@ -1823,6 +1849,7 @@ mod tests {
             &mut pipeline,
             &connector,
             &mut bridge,
+            &FaceIdentityBindings::default(),
             &llm_cfg,
             None,
             Arc::new(AtomicBool::new(false)),

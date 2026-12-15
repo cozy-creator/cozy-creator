@@ -212,14 +212,14 @@ pub(crate) fn retired_option_reason(package_or_tool: &str, field: &str) -> Optio
 }
 
 /// Universal normalized crop/outpaint framing field forwarded across image edit tools.
-const EDIT_FRAME_FIELD: &str = "edit_frame";
+pub(crate) const EDIT_FRAME_FIELD: &str = "edit_frame";
 const EDIT_FRAME_MAX_SPAN: f64 = 8.0;
 const EDIT_FRAME_EPS: f64 = 1e-6;
 /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
-const FACE_IDENTITY_FIELD: &str = "face_identity";
+pub(crate) const FACE_IDENTITY_FIELD: &str = "face_identity";
 
 /// Validate a universal `face_identity` option (`"off" | "refine" | "lock"`) before forwarding it to runtime.
-fn validate_face_identity_value(call_name: &str, value: &Value) -> Result<&'static str, Error> {
+pub(crate) fn validate_face_identity_value(call_name: &str, value: &Value) -> Result<&'static str, Error> {
     let invalid = || {
         Error::new(
             Kind::Validation,
@@ -240,7 +240,7 @@ fn validate_face_identity_value(call_name: &str, value: &Value) -> Result<&'stat
 }
 
 /// Validate a normalized `edit_frame` object (`{ x, y, w, h }`) before forwarding it to runtime.
-fn validate_edit_frame_value(call_name: &str, value: &Value) -> Result<Value, Error> {
+pub(crate) fn validate_edit_frame_value(call_name: &str, value: &Value) -> Result<Value, Error> {
     let invalid = |msg: String| {
         Error::new(Kind::Validation, "invalid_edit_frame", msg)
             .remedy("Adjust the crop/outpaint frame so it overlaps the source image, or reset it.")

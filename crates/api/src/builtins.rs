@@ -176,7 +176,7 @@ pub const BUILTINS: &[BuiltinPackage] = &[
     BuiltinPackage {
         package: "_/hunyuan-image-3",
         aliases: &["_/hunyuan-image3"],
-        release: "0.1.0",
+        release: "0.13.2",
         application: "hunyuan_image_3:app",
         summary: "Tencent HunyuanImage 3.0 Instruct & Distil: 83B MoE think-and-paint text-to-image and multi-picture editing",
         runtime: BuiltinRuntime::Strassen,
@@ -883,6 +883,79 @@ mod tests {
             .find(|e| e["name"] == "swap_face")
             .expect("swap_face entrypoint");
         assert_eq!(swap_ep["invocable"]["defaults"]["request/strength"], 1.0);
+    }
+
+    #[test]
+    fn edit_capable_builtins_declare_edit_frame_and_hunyuan_declares_megapixels() {
+        for (pkg, eps) in [
+            ("qwen-image-2", &["generate", "generate_turbo", "image"][..]),
+            ("ideogram-4-6", &["generate", "image"][..]),
+            ("flux-2", &["generate", "generate_turbo", "image"][..]),
+            ("minimax-h3-image", &["generate"][..]),
+            ("sdxl", &["generate", "image"][..]),
+            ("fibo-2", &["generate", "generate_turbo", "image"][..]),
+        ] {
+            let builtin = find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}"));
+            let parsed: serde_json::Value =
+                serde_json::from_str(builtin.interface_json).expect("valid builtin json");
+            let entrypoints = parsed["entrypoints"].as_array().expect("entrypoints array");
+            for ep_name in eps {
+                let ep = entrypoints
+                    .iter()
+                    .find(|e| e["name"] == *ep_name)
+                    .unwrap_or_else(|| panic!("{pkg} missing entrypoint {ep_name}"));
+                assert_eq!(
+                    ep["invocable"]["defaults"]["request/edit_frame"],
+                    serde_json::Value::Null,
+                    "{pkg}/{ep_name} must default request/edit_frame to null"
+                );
+                assert!(
+                    ep["invocable"]["parameters"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p == "edit_frame"),
+                    "{pkg}/{ep_name} missing edit_frame parameter"
+                );
+                let field = ep["request"]["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|f| f["name"] == "edit_frame")
+                    .unwrap_or_else(|| panic!("{pkg}/{ep_name} missing edit_frame field"));
+                assert_eq!(field["default"], serde_json::Value::Null);
+                assert_eq!(field["wire"], "optional");
+                assert_eq!(field["extra"]["hidden"], true);
+                assert_eq!(field["extra"]["advanced"], true);
+            }
+            let iface = builtin.interface();
+            for ep_name in eps {
+                let callable = iface
+                    .callables
+                    .iter()
+                    .find(|c| c.name == *ep_name)
+                    .unwrap_or_else(|| panic!("{pkg} parsed interface missing {ep_name}"));
+                assert!(
+                    callable.field("edit_frame").is_some(),
+                    "{pkg}/{ep_name} parsed callable missing edit_frame"
+                );
+            }
+        }
+
+        let hunyuan = find("hunyuan-image-3").expect("hunyuan-image-3 builtin");
+        assert_eq!(hunyuan.release, "0.13.2");
+        let iface = hunyuan.interface();
+        for ep_name in ["generate", "generate_turbo", "image"] {
+            let callable = iface
+                .callables
+                .iter()
+                .find(|c| c.name == ep_name)
+                .unwrap_or_else(|| panic!("hunyuan-image-3 missing {ep_name}"));
+            assert!(
+                callable.field("megapixels").is_some(),
+                "hunyuan-image-3/{ep_name} must declare megapixels"
+            );
+        }
     }
 
     #[test]

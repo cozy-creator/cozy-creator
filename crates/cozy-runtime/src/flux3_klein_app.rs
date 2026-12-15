@@ -29,6 +29,9 @@ use strassen::models::ModelFamily;
 use strassen::v1::tensor::DType;
 use strassen::{Error, Result};
 
+use crate::face_identity_app::{
+    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass,
+};
 use crate::llm_client::{
     SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig,
     resolve_flux3_klein_hidden_states_cached,
@@ -73,6 +76,8 @@ pub struct Flux3KleinRequestExtras {
     pub megapixels: Option<f64>,
     /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
     pub explicit_dimensions: bool,
+    /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
+    pub face_identity: FaceIdentityMode,
 }
 
 impl Default for Flux3KleinRequestExtras {
@@ -90,6 +95,7 @@ impl Default for Flux3KleinRequestExtras {
             attention_backend: None,
             megapixels: None,
             explicit_dimensions: true,
+            face_identity: FaceIdentityMode::Off,
         }
     }
 }
@@ -339,6 +345,8 @@ impl Flux3KleinRequestExtras {
 
         let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
 
+        let face_identity = FaceIdentityMode::parse_field(obj)?;
+
         Ok(Self {
             references,
             has_edit_target,
@@ -352,6 +360,7 @@ impl Flux3KleinRequestExtras {
             attention_backend,
             megapixels,
             explicit_dimensions,
+            face_identity,
         })
     }
 
@@ -415,6 +424,7 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
     pipeline: &mut Flux3KleinPipeline,
     params: &GenerationParams,
     extras: &Flux3KleinRequestExtras,
+    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
@@ -450,6 +460,7 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
     );
     let mut first_media_dims: Option<(u32, u32)> = None;
     let mut raw_edit_source: Option<qwen_image_2::SourceImage> = None;
+    let mut face_ref_images: Vec<(u32, u32, Vec<u8>)> = Vec::new();
     if let Some(ref init_src) = extras.init_image {
         let (w, h, rgb) = init_src.decode_rgb()?;
         if first_media_dims.is_none() {
@@ -469,6 +480,9 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
                 qwen_image_2::SourceImage::from_rgb8(w as usize, h as usize, rgb.clone())
                     .map_err(|e| Error::Config(e.to_string()))?,
             );
+        }
+        if extras.face_identity.is_enabled() {
+            face_ref_images.push((w, h, rgb.clone()));
         }
         ref_media.push(ReferenceMedia::image(ReferenceRole::Subject, rgb, w, h));
     }
@@ -583,6 +597,16 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
             out_h,
             "flux-3-klein",
         )?;
+        let rgb = apply_image_face_identity_post_pass(
+            extras.face_identity,
+            rgb,
+            out_w,
+            out_h,
+            &face_ref_images,
+            face_identity_bindings,
+            Some(Arc::clone(&engine)),
+            "flux-3-klein",
+        )?;
         let encoded = encode_rgb_with_format(&rgb, out_w, out_h, extras.output_format)?;
         let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
         send_progress_frame(
@@ -664,6 +688,7 @@ pub(crate) fn run_flux3_klein_real_gpu_pipeline<W: Write + Send>(
     sidecar_path: &Path,
     params: &GenerationParams,
     extras: &Flux3KleinRequestExtras,
+    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
@@ -790,6 +815,7 @@ pub(crate) fn run_flux3_klein_real_gpu_pipeline<W: Write + Send>(
         &mut warm.pipeline,
         params,
         extras,
+        face_identity_bindings,
         llm_cfg,
         llm_cache,
         cancel_flag,
@@ -908,6 +934,7 @@ mod tests {
             &mut pipeline,
             &params,
             &Flux3KleinRequestExtras::default(),
+            &FaceIdentityBindings::default(),
             &llm_cfg,
             None,
             Arc::new(AtomicBool::new(false)),
