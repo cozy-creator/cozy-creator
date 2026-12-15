@@ -1377,12 +1377,13 @@ fn try_compact_json_prompt(
             {
                 return Some(compact_canonical_json_object(&map, profile_id));
             }
-            if let Some(map) = try_repair_unclosed_json_object(slice) {
+        }
+        if start > 0 {
+            let tail = trimmed[start..].trim_end();
+            let tail = tail.strip_suffix("```").map_or(tail, str::trim_end);
+            if let Some(map) = try_repair_unclosed_json_object(tail) {
                 return Some(compact_canonical_json_object(&map, profile_id));
             }
-        }
-        if let Some(map) = try_repair_unclosed_json_object(&trimmed[start..]) {
-            return Some(compact_canonical_json_object(&map, profile_id));
         }
     }
     None
@@ -3285,19 +3286,51 @@ mod tests {
             r#"{"short_description":"Steaming kettle","objects":[{"description":"Copper kettle"}]}"#
         );
 
-        // Mid-string truncation, trailing `{`, depth > 2, and mismatched delimiters must NOT be repaired.
-        for broken in [
-            r#"{"high_level_description":"Poster","compositional_deconstruction":{"background":"Rainy"#,
-            r#"{"high_level_description":"Poster","compositional_deconstruction":{"#,
-            r#"{"a":{"b":{"c":"x""#,
-            r#"{"a":[1,2}}"#,
+        // Mid-string truncation, trailing `{`/`,`, depth > 2, and mismatched delimiters must NOT be
+        // repaired — even when an earlier nested object (e.g. `lighting`) already closed cleanly.
+        for (profile_id, broken) in [
+            (
+                "ideogram-4-6",
+                r#"{"high_level_description":"Poster","compositional_deconstruction":{"background":"Rainy"#,
+            ),
+            (
+                "ideogram-4-6",
+                r#"{"high_level_description":"Poster","compositional_deconstruction":{"#,
+            ),
+            ("ideogram-4-6", r#"{"a":{"b":{"c":"x""#),
+            ("ideogram-4-6", r#"{"a":[1,2}}"#),
+            (
+                "fibo-2",
+                r#"{"short_description":"Ramen alley","lighting":{"conditions":"rainy night"},"aesthetics":{"color_scheme":"amber"#,
+            ),
+            (
+                "fibo-2",
+                r#"{"short_description":"Ramen alley","lighting":{"conditions":"rainy night"},"aesthetics":{"#,
+            ),
+            (
+                "fibo-2",
+                r#"{"short_description":"Ramen alley","lighting":{"conditions":"rainy night"},"#,
+            ),
         ] {
-            let (out, _) = parse_split_output_for_profile(broken, false, Some("ideogram-4-6"));
+            let (out, _) = parse_split_output_for_profile(broken, false, Some(profile_id));
             assert_eq!(
                 out, broken,
-                "broken JSON must pass through untouched: {broken}"
+                "broken JSON must pass through untouched without amputation: {broken}"
             );
         }
+
+        // Preamble + fenced EOF-unclosed Fibo-2 JSON ending in string/array fields repairs the root
+        // object without amputating trailing fields back to an earlier closed nested object.
+        let preamble_unclosed_fibo = "Here is the Fibo JSON:\n```json\n{\"short_description\":\"Ramen alley\",\"lighting\":{\"conditions\":\"warm lanterns\"},\"style_medium\":\"photograph\",\"text_render\":[],\"context\":\"night street scene\",\"artistic_style\":\"cinematic\"\n```";
+        let (repaired_preamble, _) =
+            parse_split_output_for_profile(preamble_unclosed_fibo, false, Some("fibo-2"));
+        let parsed_fibo: serde_json::Value = serde_json::from_str(&repaired_preamble)
+            .expect("preamble EOF-unclosed Fibo JSON must parse validly");
+        assert_eq!(parsed_fibo["lighting"]["conditions"], "warm lanterns");
+        assert_eq!(parsed_fibo["style_medium"], "photograph");
+        assert_eq!(parsed_fibo["text_render"], serde_json::json!([]));
+        assert_eq!(parsed_fibo["context"], "night street scene");
+        assert_eq!(parsed_fibo["artistic_style"], "cinematic");
     }
 
     #[test]
