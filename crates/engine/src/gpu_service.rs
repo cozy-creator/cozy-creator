@@ -2100,6 +2100,7 @@ impl Pool {
         id: &str,
         incoming: &Session,
         incoming_gpu_bytes: u64,
+        host_available_bytes: u64,
         stage_message: &str,
         note_event: &str,
         fail_on_error: bool,
@@ -2155,8 +2156,7 @@ impl Pool {
                     }
                 }
                 let gpu_total = if all_known { min_gpu_total } else { None };
-                let host_avail = u64::try_from(host_memory::read().available).unwrap_or(0);
-                if should_keep_demoted_cozy_llama(gpu_total, incoming_gpu_bytes, host_avail) {
+                if should_keep_demoted_cozy_llama(gpu_total, incoming_gpu_bytes, host_available_bytes) {
                     let holds_gpu = self.session_holds_gpu_vram(&previous);
                     let keep_alive = if !holds_gpu {
                         self.session_holds_host_cache(&previous)
@@ -2307,11 +2307,30 @@ impl Pool {
         incoming: &Session,
         incoming_gpu_bytes: u64,
     ) -> io::Result<usize> {
+        let host_avail = u64::try_from(host_memory::read().available).unwrap_or(0);
+        self.prepare_gpu_call_for_bytes_with_host_avail(
+            engine,
+            id,
+            incoming,
+            incoming_gpu_bytes,
+            host_avail,
+        )
+    }
+
+    fn prepare_gpu_call_for_bytes_with_host_avail(
+        &self,
+        engine: &Engine,
+        id: &str,
+        incoming: &Session,
+        incoming_gpu_bytes: u64,
+        host_available_bytes: u64,
+    ) -> io::Result<usize> {
         let (retired_count, retired_lane_attached) = self.retire_conflicting_idle_executors(
             engine,
             id,
             incoming,
             incoming_gpu_bytes,
+            host_available_bytes,
             "freeing GPUs from an idle executor",
             "cross_executor_retired_idle",
             false,
@@ -2394,6 +2413,7 @@ impl Pool {
             engine,
             id,
             incoming,
+            0,
             0,
             "freeing GPUs for the new group",
             "group_start_retired_idle",
@@ -11476,9 +11496,20 @@ if __name__ == "__main__":
             .new_session(&engine, &held_dit, &dit_plan, 0, |_, _| Ok(()))
             .expect("open cozy-runtime lane 0");
         let retired = pool
-            .prepare_gpu_call_for_bytes(&engine, "", &incoming_dit, 14 * GIB)
+            .prepare_gpu_call_for_bytes_with_host_avail(
+                &engine,
+                "",
+                &incoming_dit,
+                14 * GIB,
+                64 * GIB,
+            )
             .expect("prepare_gpu_call demotes cozy-llama");
-        assert_eq!(retired, 0, "cozy-llama should be demoted, not killed");
+        assert_eq!(
+            retired,
+            0,
+            "cozy-llama should be demoted, not killed (map_log={:?})",
+            fs::read_to_string(&map_log)
+        );
         assert!(
             !llm_birth.ended().unwrap_or(true),
             "demoted standalone cozy-llama PID must stay alive for PinnedGgufHostCache reload"
@@ -11497,7 +11528,13 @@ if __name__ == "__main__":
         // 2. Second DiT call on the same 32 GiB GPU leaves the already-demoted `cozy-llama` alone
         //    with zero duplicate `Map` IPC and zero PID kill.
         let retired2 = pool
-            .prepare_gpu_call_for_bytes(&engine, "", &incoming_dit, 16 * GIB)
+            .prepare_gpu_call_for_bytes_with_host_avail(
+                &engine,
+                "",
+                &incoming_dit,
+                16 * GIB,
+                64 * GIB,
+            )
             .expect("second DiT call keeps demoted cozy-llama");
         assert_eq!(retired2, 0);
         assert!(!llm_birth.ended().unwrap_or(true));
@@ -11510,7 +11547,13 @@ if __name__ == "__main__":
         // 3. Incoming huge job needing 31 GiB on 32 GiB GPU: VRAM too tight for ~430 MiB context,
         //    so `prepare_gpu_call_for_bytes` falls back to terminating the PID!
         let retired3 = pool
-            .prepare_gpu_call_for_bytes(&engine, "", &incoming_dit, 31 * GIB)
+            .prepare_gpu_call_for_bytes_with_host_avail(
+                &engine,
+                "",
+                &incoming_dit,
+                31 * GIB,
+                64 * GIB,
+            )
             .expect("tight VRAM kills demoted cozy-llama");
         assert_eq!(retired3, 1);
         assert!(
