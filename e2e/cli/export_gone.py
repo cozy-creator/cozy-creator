@@ -26,8 +26,14 @@ from project_http import project_path, request  # noqa: E402
 
 KEPT = Path(__file__).resolve().parent / "project" / "kept.py"
 START = re.compile(r"starting this computer's machine pid=(\d+)")
-HEALTH = Path.home() / ".cozy/calcifer/health.log"
-LOCK = Path.home() / ".cozy/calcifer/calcifer.lock.holder"
+HEALTH = next(
+    (p for p in ([Path(os.environ["XDG_CACHE_HOME"]) / "cozy/logs/health.log"] if os.environ.get("XDG_CACHE_HOME") else []) + [Path.home() / ".cache/cozy/logs/health.log", Path.home() / "Library/Caches/cozy/logs/health.log", Path.home() / ".cozy/cache/logs/health.log", Path.home() / ".cozy/calcifer/health.log"] if p.exists()),
+    Path.home() / ".cache/cozy/logs/health.log",
+)
+LOCK = next(
+    (p for p in ([Path(os.environ["XDG_RUNTIME_DIR"]) / "cozy/calcifer.lock.holder"] if os.environ.get("XDG_RUNTIME_DIR") else []) + [Path.home() / ".cozy/run/calcifer.lock.holder", Path.home() / ".cozy/calcifer/calcifer.lock.holder"] if p.exists()),
+    Path.home() / ".cozy/run/calcifer.lock.holder",
+)
 
 
 def cozy(cli: Path, *words: str, cwd: Path | None = None) -> subprocess.CompletedProcess[bytes]:

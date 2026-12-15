@@ -810,12 +810,18 @@ pub(crate) fn locate_binary_candidates(
     }
 
     if let Some(home) = home_dir {
-        let bin_dir = home.join(".cozy").join("bin");
-        for &bin_name in bin_names {
-            let installed = bin_dir.join(bin_name);
-            if is_executable_file(&installed) {
-                if let Ok(canonical) = fs::canonicalize(&installed) {
-                    return Ok(Some(canonical));
+        let sidecars_dir = home
+            .join(".cozy")
+            .join("sidecars")
+            .join(format!("v{}", env!("CARGO_PKG_VERSION")));
+        let legacy_bin_dir = home.join(".cozy").join("bin");
+        for dir in [sidecars_dir, legacy_bin_dir] {
+            for &bin_name in bin_names {
+                let installed = dir.join(bin_name);
+                if is_executable_file(&installed) {
+                    if let Ok(canonical) = fs::canonicalize(&installed) {
+                        return Ok(Some(canonical));
+                    }
                 }
             }
         }

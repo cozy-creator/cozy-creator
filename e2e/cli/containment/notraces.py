@@ -85,7 +85,7 @@ def cozy(cli: Path, *args: str, cwd: Path | None = None, stdin: bytes | None = N
 
 def calcifer(method: str, path: str, body: bytes | Json | None = None) -> tuple[int, bytes]:
     """Calcifer's API as its CLI asks it: its holder's loopback address and token."""
-    holder = json.loads((Path.home() / ".cozy/calcifer/calcifer.lock.holder").read_bytes())
+    holder = json.loads(next((p for p in ([Path(os.environ["XDG_RUNTIME_DIR"]) / "cozy/calcifer.lock.holder"] if os.environ.get("XDG_RUNTIME_DIR") else []) + [Path.home() / ".cozy/run/calcifer.lock.holder", Path.home() / ".cozy/calcifer/calcifer.lock.holder"] if p.exists()), Path.home() / ".cozy/run/calcifer.lock.holder").read_bytes())
     endpoint = urlsplit("http://" + holder["address"])
     require(endpoint.hostname in {"127.0.0.1", "::1", "localhost"} and endpoint.port is not None, "holder_loopback")
     headers = {"Authorization": "Bearer " + holder["token"], "Cozy-Client": "cli"}

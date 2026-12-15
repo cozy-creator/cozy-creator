@@ -592,6 +592,9 @@ impl Machines {
                     self.store()
                         .settle_ask(&ask.key, Err(&reason))
                         .map_err(internal)?;
+                    if let Some(alias) = ask.machine.as_deref() {
+                        self.cleanup_rental_alias_key(alias);
+                    }
                     if let Some(run) = &ask.run {
                         let reason = Reason {
                             code: "rental_refused".into(),
@@ -732,6 +735,9 @@ impl Machines {
             tokio::time::sleep(pause).await;
         }
         self.store().settle_ask(&ask.key, Err(STOPPED)).map_err(internal)?;
+        if let Some(alias) = ask.machine.as_deref() {
+            self.cleanup_rental_alias_key(alias);
+        }
         if let Some(run) = &ask.run {
             let reason = Reason { code: "rental_stopped".into(), message: STOPPED.into(), ..Default::default() };
             self.calcifer.fail(run, reason).map_err(internal)?;
@@ -1264,6 +1270,18 @@ impl Machines {
             lists.spawn(async move { me.list_hub(&origin).await });
         }
         lists.join_all().await;
+        let all_hubs_clean = {
+            let listings = lock(&self.hubs.listings);
+            !in_use.is_empty()
+                && in_use.iter().all(|origin| {
+                    listings.get(origin).is_some_and(|listing| {
+                        listing.listed_at_ms.is_some()
+                            && listing.problem.is_none()
+                            && !listing.signed_out
+                    })
+                })
+        };
+        self.prune_ended_rental_artifacts(all_hubs_clean);
         if let Err(e) = self.store().keep_hub_listings(&self.hubs.kept_listings(&in_use)) {
             warn!("keeping the Hubs' last listing: {e}");
         }
@@ -1381,6 +1399,112 @@ impl Machines {
             Ok(Some(row)) => self.follow_boot(row),
             Ok(None) => {}
             Err(e) => warn!(rental = rental.rental_id, "recording another client's rental: {e}"),
+        }
+    }
+
+    /// Collects every `rental-*.pem` path and `rental_id` currently belonging to a live/booting
+    /// rental, pending rent/end ask, or live Hub listing so pruning never deletes an active key
+    /// or SSH known_hosts entry.
+    fn protected_rental_artifacts(
+        &self,
+    ) -> (
+        std::collections::HashSet<std::path::PathBuf>,
+        std::collections::HashSet<String>,
+    ) {
+        let mut keys = std::collections::HashSet::new();
+        let mut ids = std::collections::HashSet::new();
+        if let Ok(rows) = self.store().machines() {
+            for row in rows {
+                if row.state == MachineState::Ended {
+                    continue;
+                }
+                if is_rental_pem_in_keys_dir(&self.home, &row.key) {
+                    keys.insert(row.key);
+                }
+                keys.insert(self.home.rental_key(&row.name));
+                if let Some(id) = row.rental_id {
+                    keys.insert(self.home.rental_key(&id));
+                    ids.insert(id);
+                }
+            }
+        }
+        if let Ok(asks) = self.store().pending_asks() {
+            for ask in asks {
+                if let Some(alias) = ask.machine {
+                    keys.insert(self.home.rental_key(&alias));
+                }
+                if ask.kind == AskKind::End
+                    && let Some(id) = ask.key.strip_prefix("end-")
+                {
+                    keys.insert(self.home.rental_key(id));
+                    ids.insert(id.to_owned());
+                }
+            }
+        }
+        let listings = lock(&self.hubs.listings);
+        for listing in listings.values() {
+            for rental in listing.rentals.values() {
+                if !gone(&rental.state) {
+                    keys.insert(self.home.rental_key(&rental.name));
+                    keys.insert(self.home.rental_key(&rental.rental_id));
+                    ids.insert(rental.rental_id.clone());
+                }
+            }
+        }
+        (keys, ids)
+    }
+
+    /// Deletes the ephemeral `rental-*.pem` key(s) and `ssh/<rental_id>.known_hosts` entry of a
+    /// rental that has just ended, preserving any key still referenced by a live rental or ask
+    /// and never touching identity keys (`owner.pem`, `peers.json`, `device-*.json`).
+    pub(crate) fn cleanup_ended_rental_artifacts(&self, name: &str) {
+        let Ok(Some(row)) = self.store().machine(name) else {
+            return;
+        };
+        if row.kind != MachineKind::Rental {
+            return;
+        }
+        let (protected_keys, protected_ids) = self.protected_rental_artifacts();
+        remove_rental_key_if_unprotected(&self.home, &row.key, &protected_keys);
+        remove_rental_key_if_unprotected(&self.home, &self.home.rental_key(&row.name), &protected_keys);
+        if let Some(id) = row.rental_id.as_deref() {
+            remove_rental_key_if_unprotected(&self.home, &self.home.rental_key(id), &protected_keys);
+            if !protected_ids.contains(id) {
+                let _ = std::fs::remove_file(self.home.ssh_known_hosts(id));
+            }
+        }
+    }
+
+    /// Deletes an ephemeral `rental-<alias>.pem` minted for a rent ask that was refused or
+    /// withdrawn before creating a live rental.
+    fn cleanup_rental_alias_key(&self, alias: &str) {
+        let (protected_keys, _) = self.protected_rental_artifacts();
+        remove_rental_key_if_unprotected(&self.home, &self.home.rental_key(alias), &protected_keys);
+    }
+
+    /// Safe prune sweep for ended rentals: always removes `rental-*.pem` and `ssh/*.known_hosts`
+    /// belonging to rentals confirmed `Ended` in `state.db`. When `sweep_orphans` is true (after
+    /// every active Hub listed cleanly), also sweeps any orphaned `rental-*.pem` and
+    /// `ssh/*.known_hosts` files not referenced by any live rental or pending ask.
+    pub(crate) fn prune_ended_rental_artifacts(&self, sweep_orphans: bool) {
+        let (protected_keys, protected_ids) = self.protected_rental_artifacts();
+        if let Ok(rows) = self.store().machines() {
+            for row in rows {
+                if row.kind != MachineKind::Rental || row.state != MachineState::Ended {
+                    continue;
+                }
+                remove_rental_key_if_unprotected(&self.home, &row.key, &protected_keys);
+                remove_rental_key_if_unprotected(&self.home, &self.home.rental_key(&row.name), &protected_keys);
+                if let Some(id) = row.rental_id.as_deref() {
+                    remove_rental_key_if_unprotected(&self.home, &self.home.rental_key(id), &protected_keys);
+                    if !protected_ids.contains(id) {
+                        let _ = std::fs::remove_file(self.home.ssh_known_hosts(id));
+                    }
+                }
+            }
+        }
+        if sweep_orphans {
+            prune_orphan_rental_files(&self.home, &protected_keys, &protected_ids);
         }
     }
 
@@ -2381,6 +2505,57 @@ fn ms(at: &str) -> Option<i64> {
     at.parse::<jiff::Timestamp>().ok().map(|at| at.as_millisecond())
 }
 
+/// Strictly checks that `path` is a regular `rental-*.pem` file directly inside `home.keys()`.
+/// Guarantees identity keys (`owner.pem`, `peers.json`, `device-*.json`) and external files can
+/// never be unlinked by rental cleanup.
+fn is_rental_pem_in_keys_dir(home: &Home, path: &std::path::Path) -> bool {
+    path.parent() == Some(home.keys().as_path())
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("rental-") && name.ends_with(".pem"))
+        && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+fn remove_rental_key_if_unprotected(
+    home: &Home,
+    path: &std::path::Path,
+    protected_keys: &std::collections::HashSet<std::path::PathBuf>,
+) {
+    if !protected_keys.contains(path) && is_rental_pem_in_keys_dir(home, path) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Sweeps `home.keys()` for orphaned `rental-*.pem` files and `home.ssh()` for orphaned
+/// `*.known_hosts` files not in the active/pending protected sets.
+fn prune_orphan_rental_files(
+    home: &Home,
+    protected_keys: &std::collections::HashSet<std::path::PathBuf>,
+    protected_ids: &std::collections::HashSet<String>,
+) {
+    if let Ok(entries) = std::fs::read_dir(home.keys()) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            remove_rental_key_if_unprotected(home, &path, protected_keys);
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(home.ssh()) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file())
+                && let Some(rental_id) = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_suffix(".known_hosts"))
+                && !protected_ids.contains(rental_id)
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2467,5 +2642,76 @@ mod tests {
             guard.check(&[owed_item(2, 1000, 10)], t0 + Duration::from_secs(600)),
             OutputWaitVerdict::MaxWaitExceeded
         );
+    }
+
+    #[test]
+    fn prune_orphan_rental_files_deletes_ended_keys_and_ssh_but_preserves_active_and_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        std::fs::create_dir_all(home.keys()).unwrap();
+        std::fs::create_dir_all(home.ssh()).unwrap();
+
+        // Identity files that must NEVER be touched.
+        let owner_pem = home.owner_key();
+        let peers_json = home.keys().join("peers.json");
+        let device_json = home.keys().join("device-abc.json");
+        let device_bearer = home.keys().join("device-abc.bearer.json");
+        for path in [&owner_pem, &peers_json, &device_json, &device_bearer] {
+            std::fs::write(path, b"keep").unwrap();
+        }
+
+        // Active rental key + ssh known_hosts must be preserved.
+        let active_key = home.rental_key("rent-live0001");
+        let active_ssh = home.ssh_known_hosts("rental-live-1");
+        std::fs::write(&active_key, b"active-key").unwrap();
+        std::fs::write(&active_ssh, b"active-host").unwrap();
+
+        // Ended / stale rental keys + ssh known_hosts must be pruned.
+        let ended_alias_key = home.rental_key("rent-dead0002");
+        let ended_id_key = home.rental_key("rental-dead-2");
+        let ended_ssh = home.ssh_known_hosts("rental-dead-2");
+        std::fs::write(&ended_alias_key, b"dead-key").unwrap();
+        std::fs::write(&ended_id_key, b"dead-id-key").unwrap();
+        std::fs::write(&ended_ssh, b"dead-host").unwrap();
+
+        let protected_keys = std::collections::HashSet::from([active_key.clone()]);
+        let protected_ids = std::collections::HashSet::from(["rental-live-1".to_owned()]);
+        prune_orphan_rental_files(&home, &protected_keys, &protected_ids);
+
+        // Protected identity & active rental files survive.
+        for path in [
+            &owner_pem,
+            &peers_json,
+            &device_json,
+            &device_bearer,
+            &active_key,
+            &active_ssh,
+        ] {
+            assert!(path.is_file(), "expected {} to survive prune", path.display());
+        }
+        // Ended/stale rental artifacts are deleted.
+        for path in [&ended_alias_key, &ended_id_key, &ended_ssh] {
+            assert!(!path.exists(), "expected {} to be pruned", path.display());
+        }
+    }
+
+    #[test]
+    fn is_rental_pem_in_keys_dir_rejects_identity_keys_and_outside_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        std::fs::create_dir_all(home.keys()).unwrap();
+
+        let rental = home.rental_key("rent-12345678");
+        let owner = home.owner_key();
+        let device = home.keys().join("device-deadbeef.json");
+        let outside = dir.path().join("rental-outside.pem");
+        for path in [&rental, &owner, &device, &outside] {
+            std::fs::write(path, b"x").unwrap();
+        }
+
+        assert!(is_rental_pem_in_keys_dir(&home, &rental));
+        assert!(!is_rental_pem_in_keys_dir(&home, &owner));
+        assert!(!is_rental_pem_in_keys_dir(&home, &device));
+        assert!(!is_rental_pem_in_keys_dir(&home, &outside));
     }
 }

@@ -152,11 +152,23 @@ fi
 cargo build --locked --jobs "${COZY_DEV_JOBS:-4}" --package cozy
 binary="$CARGO_TARGET_DIR/cozy"
 strip --strip-all -o "$binary" "$CARGO_TARGET_DIR/debug/cozy"
-installed="$HOME/.cozy/bin/cozy"
+installed="$HOME/.local/bin/cozy"
+if [[ -f "$HOME/.cozy/installed" ]]; then
+    recorded=$(tr -d '\r\n' < "$HOME/.cozy/installed")
+    if [[ -n "$recorded" && -f "$recorded" && "$recorded" != "$HOME/.cozy/bin/cozy" ]]; then
+        installed="$recorded"
+    elif [[ ! -f "$installed" && -f "$HOME/.cozy/bin/cozy" ]]; then
+        installed="$HOME/.cozy/bin/cozy"
+    fi
+elif [[ ! -f "$installed" && -f "$HOME/.cozy/bin/cozy" ]]; then
+    installed="$HOME/.cozy/bin/cozy"
+fi
+install_dir=$(dirname "$installed")
+mkdir -p "$install_dir"
 "$binary" --version
 
 # Keep a stable install candidate while other checks use the build directory.
-staged=$(mktemp "$HOME/.cozy/bin/.cozy-dev.XXXXXX")
+staged=$(mktemp "$install_dir/.cozy-dev.XXXXXX")
 trap 'rm -f "$staged"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -173,6 +185,7 @@ flock 9
 ready() {
 python3 - "$installed" <<'PYTHON'
 import json
+import os
 import subprocess
 import sys
 import time
@@ -183,10 +196,19 @@ from pathlib import Path
 
 binary = Path(sys.argv[1])
 deadline = time.monotonic() + 30
-holder_file = Path.home() / ".cozy/calcifer/calcifer.lock.holder"
+def holder_path():
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    candidates = ([Path(xdg) / "cozy/calcifer.lock.holder"] if xdg else []) + [
+        Path.home() / ".cozy/run/calcifer.lock.holder",
+        Path.home() / ".cozy/calcifer/calcifer.lock.holder",
+    ]
+    for path in candidates:
+        if path.exists():
+            return path
+    return candidates[0]
 while time.monotonic() < deadline:
     try:
-        holder = json.loads(holder_file.read_text())
+        holder = json.loads(holder_path().read_text())
         running = Path(f"/proc/{holder['pid']}/exe")
         address = urlsplit(f"http://{holder['address']}")
         if address.hostname not in ("127.0.0.1", "::1"):
@@ -223,6 +245,7 @@ versions() {
 exec 9>&-
 python3 - "$installed" "${COZY_DEV_ENGINE_WAIT_S:-300}" "$(git rev-parse --short HEAD)" "$1" <<'PYTHON'
 import json
+import os
 import subprocess
 import sys
 import time
@@ -232,7 +255,13 @@ from pathlib import Path
 
 installed, wait, commit, what = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4]
 cli = subprocess.check_output([installed, "--version"], text=True).strip().removeprefix("cozy ")
-holder = json.loads((Path.home() / ".cozy/calcifer/calcifer.lock.holder").read_text())
+xdg = os.environ.get("XDG_RUNTIME_DIR")
+holder_candidates = ([Path(xdg) / "cozy/calcifer.lock.holder"] if xdg else []) + [
+    Path.home() / ".cozy/run/calcifer.lock.holder",
+    Path.home() / ".cozy/calcifer/calcifer.lock.holder",
+]
+holder_file = next((p for p in holder_candidates if p.exists()), holder_candidates[0])
+holder = json.loads(holder_file.read_text())
 
 
 def local() -> dict:
@@ -300,14 +329,14 @@ steady() {
         [[ $(systemctl --user show cozy-calcifer.service -p NRestarts --value) == "$restarts" ]] || return 1
     done
 }
-cp --reflink=auto -p "$installed" "$HOME/.cozy/bin/.cozy-previous"
+cp --reflink=auto -p "$installed" "$install_dir/.cozy-previous"
 mv -f "$staged" "$installed"
 restart
 if ! { ready && steady; }; then
     say "the new build didn't stay up (journalctl --user -u cozy-calcifer): back to the one before it"
     # Renamed into place, as the new one was: anything running the installed binary keeps its inode (a copy over it is refused).
-    staged=$(mktemp "$HOME/.cozy/bin/.cozy-dev.XXXXXX")
-    cp --reflink=auto -p "$HOME/.cozy/bin/.cozy-previous" "$staged"
+    staged=$(mktemp "$install_dir/.cozy-dev.XXXXXX")
+    cp --reflink=auto -p "$install_dir/.cozy-previous" "$staged"
     mv -f "$staged" "$installed"
     systemctl --user reset-failed cozy-calcifer.service 2> /dev/null || true
     systemctl --user restart cozy-calcifer.service

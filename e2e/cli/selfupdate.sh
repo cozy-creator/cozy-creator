@@ -78,8 +78,8 @@ else
   [ "$code" != 124 ] || return 1
   echo "forward update: cozy $latest's client reached Calcifer after its restart (exit $code): $(tail -c 200 "$OUT/fw-start.out")"
 fi
-jq -e --arg v "$candidate" '.version == $v' "$HOME/.cozy/calcifer/calcifer.lock.holder" > /dev/null 2>&1 \
-  || { check "forward update: Calcifer runs $(jq -r .version "$HOME/.cozy/calcifer/calcifer.lock.holder" 2> /dev/null), not $candidate: $(tail -c 300 "$OUT/fw-start.out" "$OUT/fw-update.out" 2> /dev/null)"; return 1; }
+jq -e --arg v "$candidate" '.version == $v' "$(calcifer_holder_path)" > /dev/null 2>&1 \
+  || { check "forward update: Calcifer runs $(jq -r .version "$(calcifer_holder_path)" 2> /dev/null), not $candidate: $(tail -c 300 "$OUT/fw-start.out" "$OUT/fw-update.out" 2> /dev/null)"; return 1; }
 FW_HOME=''
 [ "$(cozy --version)" = "cozy $candidate" ] || check "forward update: cozy is $(cozy --version), not $candidate"
 [ "$("$bindir/.cozy-previous" --version 2> /dev/null)" = "cozy $latest" ] || check "forward update: .cozy-previous isn't cozy $latest"
@@ -178,7 +178,7 @@ fw_timed() {
 # fw_stop: Calcifer, the local machine and its executors ended, as a service manager ends them.
 fw_stop() {
   local pid unit
-  pid=$(jq -r '.pid // empty' "$HOME/.cozy/calcifer/calcifer.lock.holder" 2> /dev/null) || pid=
+  pid=$(jq -r '.pid // empty' "$(calcifer_holder_path)" 2> /dev/null) || pid=
   systemctl --user stop cozy-calcifer > /dev/null 2>&1 || true
   [ -z "$pid" ] || kill "$pid" 2> /dev/null || true
   for _ in $(seq 30); do { [ -z "$pid" ] || ! kill -0 "$pid" 2> /dev/null; } && break; sleep 1; done
@@ -289,8 +289,8 @@ code=0; su_install updated --human || code=$?
   || check "self update: the install didn't say once \"Updating cozy from $before to $latest for $E2E_NEXT 0.1.0\": $(grep 'Updating cozy\|cozy_' "$OUT/su-updated.out" | head -3)"
 [ "$(cozy --version)" = "cozy $latest" ] || { check "self update: cozy is $(cozy --version), not $latest: $(tail -c 400 "$OUT/su-updated.out")"; return; }
 [ "$code" = 0 ] || check "self update: on $latest the install didn't complete: exit $code $(tail -c 400 "$OUT/su-updated.out")"
-jq -e --arg v "$latest" '.version == $v' "$HOME/.cozy/calcifer/calcifer.lock.holder" > /dev/null \
-  || check "self update: Calcifer runs $(jq -r .version "$HOME/.cozy/calcifer/calcifer.lock.holder"), not $latest"
+jq -e --arg v "$latest" '.version == $v' "$(calcifer_holder_path)" > /dev/null \
+  || check "self update: Calcifer runs $(jq -r .version "$(calcifer_holder_path)"), not $latest"
 machine_ready
 jq -e --arg m "${latest%.*}." '.status.version | startswith($m)' "$OUT/machine.json" > /dev/null \
   || check "self update: local runs cozy $(jq -r .status.version "$OUT/machine.json"), not $latest's minor"

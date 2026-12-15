@@ -93,7 +93,11 @@ def live(item):
     except (FileNotFoundError,ProcessLookupError): return False
 owned={}
 seen={"caf":False,"worker":False}
-for role,path in (("caf",home/"calcifer/calcifer.lock.holder"),("worker",root/"var/lib/cozy/machine/agent.lock.holder")):
+caf_holder = next(
+    (p for p in ([Path(os.environ["XDG_RUNTIME_DIR"]) / "cozy/calcifer.lock.holder"] if os.environ.get("XDG_RUNTIME_DIR") else []) + [home / "run/calcifer.lock.holder", home / "calcifer/calcifer.lock.holder"] if p.exists()),
+    home / "run/calcifer.lock.holder",
+)
+for role,path in (("caf",caf_holder),("worker",root/"var/lib/cozy/machine/agent.lock.holder")):
     if path.exists():
         try:
             record=json.loads(path.read_bytes())

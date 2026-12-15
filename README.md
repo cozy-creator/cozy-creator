@@ -153,16 +153,17 @@ Linux:
 
 ```sh
 systemctl --user disable --now cozy-calcifer
-pkill -f ~/.cozy/bin/cozy      # what they started (a machine, its executors)
-rm -rf ~/.cozy ~/.config/cozy ~/.local/share/bash-completion/completions/cozy ~/.config/fish/completions/cozy.fish
+pkill -f 'cozy (calcifer|machine)'   # what they started (a machine, its executors)
+rm -rf ~/.local/bin/cozy ~/.cozy ~/.cache/cozy "${XDG_RUNTIME_DIR:-/tmp}/cozy" ~/.config/cozy \
+  ~/.local/share/bash-completion/completions/cozy ~/.config/fish/completions/cozy.fish
 ```
 
 macOS:
 
 ```sh
 launchctl bootout gui/$(id -u)/com.cozy-creator.calcifer
-pkill -f ~/.cozy/bin/cozy
-rm -rf ~/.cozy ~/.config/cozy ~/Library/LaunchAgents/com.cozy-creator.*.plist
+pkill -f 'cozy (calcifer|machine)'
+rm -rf ~/.local/bin/cozy ~/.cozy ~/Library/Caches/cozy ~/.config/cozy ~/Library/LaunchAgents/com.cozy-creator.*.plist
 ```
 
 Windows (PowerShell):
@@ -170,15 +171,15 @@ Windows (PowerShell):
 ```powershell
 Remove-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run cozy-calcifer -ErrorAction SilentlyContinue
 Get-Process cozy -ErrorAction SilentlyContinue | Stop-Process
-Remove-Item -Recurse -Force ~\.cozy, $env:LOCALAPPDATA\cozy
-$path = ([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -ne "$HOME\.cozy\bin"
+Remove-Item -Recurse -Force ~\.local\bin\cozy.exe, ~\.cozy, $env:LOCALAPPDATA\cozy -ErrorAction SilentlyContinue
+$path = ([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -ne "$HOME\.local\bin" -ne "$HOME\.cozy\bin"
 [Environment]::SetEnvironmentVariable('Path', $path -join ';', 'User')
 ```
 
-On Linux and macOS, delete the line that sources `~/.config/cozy/env.sh` (or `env.fish`) from `.profile`,
-`.bashrc`, `.zshrc` or fish's `conf.d`. `~/.cozy` holds the machine's model store, which can be large;
-a store set elsewhere in `~/.cozy/config.toml` stays until you delete it. Homebrew: `brew uninstall
-cozy`, then the same steps.
+On Linux and macOS, if an older installer added a line sourcing `~/.config/cozy/env.sh` (or `env.fish`)
+to `.profile`, `.bashrc`, `.zshrc` or fish's `conf.d`, remove that line too. `~/.cozy` holds the machine's
+model store, which can be large; a store set elsewhere in `~/.cozy/config.toml` stays until you delete it.
+Homebrew: `brew uninstall cozy`, then the same steps.
 
 ## Build
 

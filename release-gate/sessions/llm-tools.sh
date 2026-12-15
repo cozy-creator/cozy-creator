@@ -86,7 +86,7 @@ npm install -s --prefix "$PW" @playwright/test@1.55.0 > "$OUT/npm.log" 2>&1 || f
 pw() {
   local label=$1 cell=$2 title=$3 code; shift 3
   say "page $label: $title"
-  env "$@" HOLDER="$HOME/.cozy/calcifer/calcifer.lock.holder" COZY="$(command -v cozy)" CHROME="$(command -v google-chrome)" OUT="$OUT" \
+  env "$@" HOLDER="$(calcifer_holder_path)" COZY="$(command -v cozy)" CHROME="$(command -v google-chrome)" OUT="$OUT" \
     ARGV_LOG="$OUT/argv.log" NODE_PATH="$PW/node_modules" node "$PW/node_modules/@playwright/test/cli.js" test -c "$WEB/gpu.config.js" \
     -g "$title" > "$OUT/$label.log" 2>&1
   code=$?

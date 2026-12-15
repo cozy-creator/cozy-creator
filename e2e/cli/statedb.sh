@@ -109,7 +109,7 @@ echo "state: $dir holds $(cd "$dir" && ls -A | paste -sd' ')"
 # wrote them. With Calcifer stopped they go where it kept them; its next start imports each and deletes it, sessions.json unread.
 state_import() {
 step "state.db: an earlier Calcifer's files imported at the first start, then gone"
-local dir=$HOME/.cozy/calcifer lock=$HOME/.cozy/calcifer/calcifer.lock.holder pid name
+local dir=$HOME/.cozy/calcifer lock=$(calcifer_holder_path) pid name
 [ -d "${OLD:-}" ] || { check "state import: OLD names no folder of an earlier Calcifer's files"; return; }
 # Stopped, if it runs: SIGTERM, as a service manager stops it.
 if curl -fsS -o /dev/null -H "Authorization: Bearer $(jq -r .token "$lock" 2> /dev/null)" "http://$(jq -r .address "$lock" 2> /dev/null)/v1/status" 2> /dev/null; then
@@ -170,7 +170,7 @@ state_files
 state_restart() {
 [ "$RUNNER_OS" = Linux ] && [ -n "$LOCAL" ] || return 0
 step "state.db: a restart on 40,000 runs, each page's first read slow: every route answers in 200 ms (cl-1010)"
-local S=$OUT/state-restart db=$HOME/.cozy/calcifer/state.db holder=$HOME/.cozy/calcifer/calcifer.lock.holder
+local S=$OUT/state-restart db=$HOME/.cozy/calcifer/state.db holder=$(calcifer_holder_path)
 local dropin=$HOME/.config/systemd/user/cozy-calcifer.service.d/cl1010-busy-disk.conf id pid
 mkdir -p "$S"
 cc -std=c11 -O2 -Wall -Wextra -Werror -shared -fPIC -o "$S/busy-disk.so" "$here/busy-disk.c" -ldl || { check "restart: busy-disk.c didn't build"; return; }
@@ -225,7 +225,7 @@ proxied=http://127.0.0.1:$(cat "$S/proxy.port")
 mkdir -p "${dropin%/*}" && printf '[Service]\nEnvironment=LD_PRELOAD=%s\nEnvironment=BUSY_DISK_LOG=%s\nEnvironment=HTTP_PROXY=%s\nEnvironment=HTTPS_PROXY=%s\nEnvironment=http_proxy=%s\nEnvironment=https_proxy=%s\n' \
   "$S/busy-disk.so" "$S/busy-disk.log" "$proxied" "$proxied" "$proxied" "$proxied" > "$dropin"
 systemctl --user daemon-reload && systemctl --user start cozy-calcifer || check "restart: systemctl --user start cozy-calcifer failed"
-python3 "$here/restart_store.py" measure --holder "$holder" --old-pid "$pid" --project "$id" --log "$HOME/.cozy/calcifer/health.log" \
+python3 "$here/restart_store.py" measure --holder "$holder" --old-pid "$pid" --project "$id" --log "$(calcifer_health_path)" \
   --run "$(jq -r '.unsettled[0]' "$S/fill.json")" --large "$(IFS=,; echo "${large[*]}")" \
   --timed "$S/timed.json" --seconds 6 --budget-ms 200 > "$S/latency.ndjson" 2>&1 \
   || check "restart: routes over 200 ms, or said slow, as Calcifer restarted on 40,000 runs: $(tail -n 1 "$S/latency.ndjson" | jq -c '{over, slow: (.slow_requests // [] | .[:3]), steps}' 2> /dev/null || tail -c 600 "$S/latency.ndjson")"
@@ -245,7 +245,7 @@ kept=$(state1 "SELECT count(*) FROM ended_jobs WHERE run LIKE 'run-cl1010u%'")
 [ "$calls" = "$old_calls" ] && [ "$others" = "$old_others" ] && [ "$kept" -ge 1 ] && [ "$kept" -le 5 ] \
   || check "restart: 5 calls' ends took $((old_calls - calls)) older calls and $((old_others - others)) older runs (none of either), $kept of the 5 kept (1 to 5)"
 echo "restart: 5 calls' ends kept $kept of themselves and took none of the store's $old_calls older calls and $old_others others"
-! grep -a 'slow task task="job_ended"' "$HOME/.cozy/calcifer/health.log" > "$S/job-ended.slow" \
+! grep -a 'slow task task="job_ended"' "$(calcifer_health_path)" > "$S/job-ended.slow" \
   || check "restart: a job's end held the writer 100 ms or more on 40,000 runs: $(head -3 "$S/job-ended.slow")"
 echo "restart: reads slowed $(tail -1 "$S/busy-disk.log" 2> /dev/null); network asks delayed $(grep -c . "$S/proxy.log" 2> /dev/null || echo 0)"
 # Ended machines are kept 90 days (Paul 11-15): those older went as Calcifer took up what it left; the rest stayed.
@@ -279,7 +279,7 @@ cozy --json machine ls > /dev/null || check "restart: Calcifer didn't start agai
 vault_purge_due() (
   step "a deleted box's next purge: kept for a plaintext project while its folder is away, never for an encrypted one; purged after (cl-1010)"
   [ "${RUNNER_OS:-Linux}" = Linux ] || { echo "vault purge due: Linux runners only"; exit 0; }
-  local work secrets P plain copies view id plain_id copies_id pic plain_pic deleted_at plain_at made rows away lock=$HOME/.cozy/calcifer/calcifer.lock.holder
+  local work secrets P plain copies view id plain_id copies_id pic plain_pic deleted_at plain_at made rows away lock=$(calcifer_holder_path)
   work=$(mktemp -d "$OUT/vault-purge-due.XXXXXX") secrets=$(mktemp -d "$OUT/vault-purge-due-credentials.XXXXXX")
   P=$work/encrypted plain=$work/plain copies=$work/copies
   trap 'in_project "$P" --json vault lock > /dev/null 2>&1 || true; [ ! -d "$plain.away" ] || mv "$plain.away" "$plain"; undo_window "$lock" ""; rm -rf -- "$secrets"' EXIT
@@ -392,7 +392,7 @@ for path, rgb in zip(sys.argv[1:], [(200, 30, 30), (30, 30, 200)]):
   rows=$(due_rows "$copies_id")
   [ "$rows" = 0 ] || check "vault purge due: the copies project was due before its copy ($rows rows)"
   # Asked as project_api asks, with no read after it: a later request that opens the project looks at its set-aside rows itself.
-  local holder=$HOME/.cozy/calcifer/calcifer.lock.holder encoded
+  local holder=$(calcifer_holder_path) encoded
   encoded=$(python3 -c 'from urllib.parse import quote; import os,sys; print(quote(os.path.abspath(sys.argv[1]), safe=""))' "$copies")
   made=$(curl --fail-with-body -sS -H "Authorization: Bearer $(jq -r .token "$holder")" -X POST -H 'Content-Type: application/json' \
     -d '{"boxes": [{"from": "pic"}]}' "http://$(jq -r .address "$holder")/v1/projects/$encoded/copies" | jq -r '.made[0].name // empty') \
@@ -414,7 +414,7 @@ hub_listing_restart() (
   step "a machine list answers the Hubs' last listing at once, across a restart, while the Hub doesn't answer (cl-1010)"
   [ -n "${COZY_TEST_HUB_PID_FILE:-}" ] && [ -f "$COZY_TEST_HUB_PID_FILE" ] || { echo "hub listing: needs an isolated Hub this cell can stop"; exit 0; }
   [ -n "${E2E_HUB_LOG:-}" ] && [ -n "${E2E_HUB_EMAIL:-}" ] || fail "hub listing: e2e/isolated.sh named no Hub log or email to sign in with"
-  local hub_pid lock=$HOME/.cozy/calcifer/calcifer.lock.holder pid now='' listed='' halted answer='' status='' secs='' S=$OUT/hub-listing
+  local hub_pid lock=$(calcifer_holder_path) pid now='' listed='' halted answer='' status='' secs='' S=$OUT/hub-listing
   mkdir -p "$S"
   hub_pid=$(cat "$COZY_TEST_HUB_PID_FILE")
   trap 'kill -CONT "$hub_pid" 2> /dev/null || true' EXIT

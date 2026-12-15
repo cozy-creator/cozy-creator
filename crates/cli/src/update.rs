@@ -242,7 +242,7 @@ async fn update(ctx: &Context, wanted: Option<&str>) -> Result<Option<PathBuf>, 
     Ok(Some(updated.binary))
 }
 
-/// The newest release as last read, and the one its person declined: kept in the cozy home (`update-offer.json`).
+/// The newest release as last read, and the one its person declined: kept in Cozy's cache (`update-offer.json`).
 #[derive(Serialize, Deserialize, Default)]
 struct Offered {
     read_s: u64,
@@ -258,8 +258,12 @@ pub(crate) async fn offer(ctx: &Context) {
     if ::api::prerelease::dev(::api::VERSION) || ctx.yes || !crate::output::can_ask(ctx) || !ctx.term.stdout {
         return;
     }
-    let path = ctx.home.root().join("update-offer.json");
-    let mut offered: Offered = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    let path = ctx.home.update_offer();
+    let legacy_path = ctx.home.root().join("update-offer.json");
+    let raw = std::fs::read(&path)
+        .ok()
+        .or_else(|| (legacy_path != path).then(|| std::fs::read(&legacy_path).ok()).flatten());
+    let mut offered: Offered = raw.and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     if now.abs_diff(offered.read_s) >= 86_400 {
         let download_url = ctx.config.download_url.as_ref().map(|url| url.as_str().to_owned());
@@ -269,7 +273,7 @@ pub(crate) async fn offer(ctx: &Context) {
         if let Ok(Ok(release)) = tokio::time::timeout(Duration::from_secs(3), read).await {
             offered.latest = release.version;
         }
-        keep(&path, &offered);
+        keep(&path, &legacy_path, &offered);
     }
     let current = ::api::VERSION;
     let major = |version: &str| semver::Version::parse(version).map(|v| v.major).ok();
@@ -285,7 +289,7 @@ pub(crate) async fn offer(ctx: &Context) {
     }
     if !is_yes(&answer) {
         offered.declined = offered.latest.clone();
-        keep(&path, &offered);
+        keep(&path, &legacy_path, &offered);
         anstream::eprintln!("staying on cozy {current}; `cozy update` updates it later");
         return;
     }
@@ -296,9 +300,14 @@ pub(crate) async fn offer(ctx: &Context) {
     }
 }
 
-fn keep(path: &Path, offered: &Offered) {
+fn keep(path: &Path, legacy_path: &Path, offered: &Offered) {
     if let Ok(bytes) = serde_json::to_vec(offered) {
-        let _ = platform::durable::replace(path, &bytes, 0o600);
+        if let Some(parent) = path.parent() {
+            let _ = platform::durable::private_dir(parent);
+        }
+        if platform::durable::replace(path, &bytes, 0o600).is_ok() && legacy_path != path {
+            let _ = std::fs::remove_file(legacy_path);
+        }
     }
 }
 
@@ -341,7 +350,16 @@ pub(crate) fn after_update(ctx: &Context, run: &api::calcifer::Run) -> Result<()
     // Calcifer restarts on it once nothing else is going: the new cozy then asks that one. One still busy is waited for by
     // the new cozy, which it refuses until then.
     let record = platform::lock::LockFile::new(ctx.home.calcifer_lock());
-    let moved = || record.holder().ok().flatten().and_then(|raw| serde_json::from_slice::<api::calcifer::Holder>(&raw).ok()).is_some_and(|holder| holder.version != ::api::VERSION);
+    let legacy = platform::lock::LockFile::new(ctx.home.legacy_calcifer_lock());
+    let moved = || {
+        record
+            .holder()
+            .ok()
+            .flatten()
+            .or_else(|| legacy.holder().ok().flatten())
+            .and_then(|raw| serde_json::from_slice::<api::calcifer::Holder>(&raw).ok())
+            .is_some_and(|holder| holder.version != ::api::VERSION)
+    };
     let began = std::time::Instant::now();
     while !moved() && began.elapsed() < std::time::Duration::from_secs(30) {
         std::thread::sleep(std::time::Duration::from_millis(250));

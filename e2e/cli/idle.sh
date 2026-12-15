@@ -30,7 +30,7 @@ mkdir -p "$dir" && printf '%s\n' 'synthetic idle vault passphrase' > "$dir/passp
 cozy --json new "$dir/encrypted" --passphrase-file "$dir/passphrase" --recovery-out "$dir/recovery" > "$dir/encrypted.json" 2>&1 \
   || { check "idle-page: new encrypted project: $(tail -c 300 "$dir/encrypted.json")"; return; }
 cozy --json new --unencrypted "$dir/plain" > "$dir/plain.json" 2>&1 || { check "idle-page: new plain project: $(tail -c 300 "$dir/plain.json")"; return; }
-HOLDER=$HOME/.cozy/calcifer/calcifer.lock.holder CHROME=$chrome PLAYWRIGHT=$pw/node_modules/playwright-core \
+HOLDER=$(calcifer_holder_path) CHROME=$chrome PLAYWRIGHT=$pw/node_modules/playwright-core \
   node "$here/web/idle.js" "$dir/encrypted" "$dir/plain" > "$dir/page.out" 2> "$dir/page.err" &
 page=$!
 for _ in $(seq 120); do grep -qx open "$dir/page.out" && break; kill -0 "$page" 2> /dev/null || break; sleep 1; done

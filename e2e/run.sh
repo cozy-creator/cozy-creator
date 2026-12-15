@@ -28,10 +28,16 @@ run_project() {
     "$RUN_CLI" --json machine ls > /dev/null || return 1
     (cd "$1" && python3 - <<'PY'
 import json
+import os
 from pathlib import Path
 import urllib.request
 
-holder = json.loads((Path.home() / '.cozy/calcifer/calcifer.lock.holder').read_text())
+candidates = ([Path(os.environ['XDG_RUNTIME_DIR']) / 'cozy/calcifer.lock.holder'] if os.environ.get('XDG_RUNTIME_DIR') else []) + [
+    Path.home() / '.cozy/run/calcifer.lock.holder',
+    Path.home() / '.cozy/calcifer/calcifer.lock.holder',
+]
+holder_path = next((p for p in candidates if p.exists()), candidates[0])
+holder = json.loads(holder_path.read_text())
 body = json.dumps({'path': str(Path.cwd()), 'unencrypted': True}).encode()
 request = urllib.request.Request('http://' + holder['address'] + '/v1/projects', data=body, method='POST',
     headers={'Authorization': 'Bearer ' + holder['token'], 'Content-Type': 'application/json'})

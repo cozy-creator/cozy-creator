@@ -1323,27 +1323,37 @@ fn validate_staged_item(
 
 /// Resolves writable install directories plus read-only search directories for this host.
 ///
-/// Prefers `paths.strassen_bin_dir()` / `paths.strassen_lib_dir()` (e.g. `~/.cozy/bin` for
-/// standard user installs) when writable, falling back cleanly to `~/.cozy/bin` when `cozy` lives
-/// in a read-only system directory (`/usr/local/bin`, `/opt/homebrew/bin`, `Program Files`).
+/// Reserves `~/.cozy/sidecars/v<ver>/` strictly for native GPU sidecars on standard user installs
+/// (`~/.local/bin/cozy`, legacy `~/.cozy/bin/cozy`, or read-only system directories such as
+/// `/usr/local/bin`, `/opt/homebrew/bin`, `Program Files`). Dedicated writable pod/custom prefixes
+/// keep `paths.strassen_bin_dir()` / `paths.strassen_lib_dir()`.
 fn resolve_dirs(paths: &Paths, home: &Home) -> io::Result<SidecarDirs> {
-    let user_bin = home.root().join("bin");
+    let sidecars_dir = home.sidecars_versioned(env!("CARGO_PKG_VERSION"));
+    let legacy_user_bin = home.root().join("bin");
+    let canonical_user_bin = home.binary().parent().map(Path::to_path_buf);
     let primary_bin = paths.strassen_bin_dir();
     let primary_lib = paths.strassen_lib_dir();
 
-    let primary_writable = match (&primary_bin, &primary_lib) {
-        (Some(bin), Some(lib)) => is_dir_writable(bin) && is_dir_writable(lib),
-        _ => false,
-    };
+    let is_user_bin = primary_bin.as_ref().is_some_and(|bin| {
+        *bin == legacy_user_bin
+            || canonical_user_bin
+                .as_ref()
+                .is_some_and(|local| local == bin)
+    });
+    let primary_writable = !is_user_bin
+        && match (&primary_bin, &primary_lib) {
+            (Some(bin), Some(lib)) => is_dir_writable(bin) && is_dir_writable(lib),
+            _ => false,
+        };
 
     let (bin_dir, lib_dir) = if primary_writable {
         (
-            primary_bin.clone().unwrap_or_else(|| user_bin.clone()),
-            primary_lib.clone().unwrap_or_else(|| user_bin.clone()),
+            primary_bin.clone().unwrap_or_else(|| sidecars_dir.clone()),
+            primary_lib.clone().unwrap_or_else(|| sidecars_dir.clone()),
         )
     } else {
-        fs::create_dir_all(&user_bin)?;
-        (user_bin.clone(), user_bin.clone())
+        fs::create_dir_all(&sidecars_dir)?;
+        (sidecars_dir.clone(), sidecars_dir.clone())
     };
 
     let mut extra_bin_dirs = Vec::new();
@@ -1355,7 +1365,8 @@ fn resolve_dirs(paths: &Paths, home: &Home) -> io::Result<SidecarDirs> {
     if let Some(dir) = primary_bin {
         push_bin(dir);
     }
-    push_bin(user_bin.clone());
+    push_bin(sidecars_dir.clone());
+    push_bin(legacy_user_bin.clone());
 
     let mut extra_lib_dirs = Vec::new();
     let mut push_lib = |dir: PathBuf| {
@@ -1366,17 +1377,13 @@ fn resolve_dirs(paths: &Paths, home: &Home) -> io::Result<SidecarDirs> {
     if let Some(dir) = primary_lib {
         push_lib(dir);
     }
-    push_lib(user_bin);
+    push_lib(sidecars_dir);
+    push_lib(legacy_user_bin);
     #[cfg(unix)]
     {
         push_lib(PathBuf::from("/usr/local/lib/cozy/strassen"));
         push_lib(PathBuf::from("/usr/local/lib"));
     }
-    push_lib(
-        home.root()
-            .join("sidecars")
-            .join(format!("v{}", env!("CARGO_PKG_VERSION"))),
-    );
     push_lib(home.root().join("runtime").join("strassen"));
 
     Ok(SidecarDirs {

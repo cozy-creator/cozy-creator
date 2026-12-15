@@ -69,7 +69,7 @@ chrome=$(web_chrome)
 pw=$(web_playwright test "$pw" "$OUT/web-npm.log") \
   || { check "$cell: npm install @playwright/test failed: $(tail -c 300 "$OUT/web-npm.log")"; return; }
 mkdir -p "$web" && rm -f "$web/report.json"
-HOLDER=$(web_path "$HOME/.cozy/calcifer/calcifer.lock.holder") COZY=$(web_path "$COZY") CHROME=$chrome OUT=$(web_path "$OUT") ARGV_LOG=$(web_path "$OUT/argv.log") \
+HOLDER=$(web_path "$(calcifer_holder_path)") COZY=$(web_path "$COZY") CHROME=$chrome OUT=$(web_path "$OUT") ARGV_LOG=$(web_path "$OUT/argv.log") \
   PICTURE=${PICTURE:-} NODE_PATH=$(web_path "$pw/node_modules") node "$(web_path "$pw/node_modules/@playwright/test/cli.js")" test -c "$(web_path "$here/web/$cell.config.js")" \
   > "$web/$cell.log" 2>&1 || code=$?
 node "$(web_path "$here/web/report.js")" "$(web_path "$web/report.json")" "$cell" > "$web/$cell.said" 2>&1 \
@@ -87,7 +87,7 @@ done < "$web/$cell.said"
 responses_sdk() {
 [ -n "$LOCAL" ] || return 0
 step "OpenAI's SDK streams an answer from Calcifer's Responses API (xs-209)"
-local holder=$HOME/.cozy/calcifer/calcifer.lock.holder package=qwen3.5 said
+local holder=$(calcifer_holder_path) package=qwen3.5 said
 [ -z "$PACKAGES" ] || [ ! -d "$PACKAGES/qwen3" ] || package=qwen3
 # Its project by its folder, as a run names one.
 if ! uv run -q --no-project --with 'openai>=1.80' python3 "$here/responses_sdk.py" --base "http://$(jq -r .address < "$holder")/v1/openai" \

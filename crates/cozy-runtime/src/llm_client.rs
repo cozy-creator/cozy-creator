@@ -7656,13 +7656,19 @@ pub(crate) fn discover_companion_llama_binary_with(
         }
     }
     if let Some(home) = home_dir {
-        let bin_dir = home.join(".cozy").join("bin");
-        for &name in bin_names {
-            let candidate = bin_dir.join(name);
-            if is_executable_file(&candidate) {
-                return Ok(candidate);
+        let sidecars_dir = home
+            .join(".cozy")
+            .join("sidecars")
+            .join(format!("v{}", env!("CARGO_PKG_VERSION")));
+        let legacy_bin_dir = home.join(".cozy").join("bin");
+        for bin_dir in [sidecars_dir, legacy_bin_dir] {
+            for &name in bin_names {
+                let candidate = bin_dir.join(name);
+                if is_executable_file(&candidate) {
+                    return Ok(candidate);
+                }
+                searched.push(candidate);
             }
-            searched.push(candidate);
         }
     }
 

@@ -339,10 +339,55 @@ candidate_cozy() {
   grep -q "cozy ${want#cozy }," "$OUT/doctor-candidate.json" || check "Calcifer is not the candidate ${want#cozy }"
 }
 
+# Calcifer's active holder record ($XDG_RUNTIME_DIR/cozy, ~/.cozy/run, or legacy ~/.cozy/calcifer).
+calcifer_holder_path() {
+  local p
+  if [ -n "${COZY_HOME:-}" ]; then
+    for p in "$COZY_HOME/run/calcifer.lock.holder" "$COZY_HOME/calcifer/calcifer.lock.holder"; do
+      [ -e "$p" ] && { printf '%s\n' "$p"; return 0; }
+    done
+    printf '%s\n' "$COZY_HOME/run/calcifer.lock.holder"
+    return 0
+  fi
+  for p in \
+    "${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/cozy/calcifer.lock.holder}" \
+    "$HOME/.cozy/run/calcifer.lock.holder" \
+    "$HOME/.cozy/calcifer/calcifer.lock.holder"; do
+    [ -n "$p" ] && [ -e "$p" ] && { printf '%s\n' "$p"; return 0; }
+  done
+  if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
+    printf '%s\n' "$XDG_RUNTIME_DIR/cozy/calcifer.lock.holder"
+  else
+    printf '%s\n' "$HOME/.cozy/run/calcifer.lock.holder"
+  fi
+}
+
+# Calcifer's closed health log ($XDG_CACHE_HOME/cozy/logs/health.log, ~/.cache/cozy/logs/health.log,
+# ~/Library/Caches/cozy/logs/health.log, ~/.cozy/cache/logs/health.log, or legacy ~/.cozy/calcifer/health.log).
+calcifer_health_path() {
+  local p
+  if [ -n "${COZY_HOME:-}" ]; then
+    for p in "$COZY_HOME/cache/logs/health.log" "$COZY_HOME/calcifer/health.log"; do
+      [ -e "$p" ] && { printf '%s\n' "$p"; return 0; }
+    done
+    printf '%s\n' "$COZY_HOME/cache/logs/health.log"
+    return 0
+  fi
+  for p in \
+    "${XDG_CACHE_HOME:+$XDG_CACHE_HOME/cozy/logs/health.log}" \
+    "$HOME/.cache/cozy/logs/health.log" \
+    "$HOME/Library/Caches/cozy/logs/health.log" \
+    "$HOME/.cozy/cache/logs/health.log" \
+    "$HOME/.cozy/calcifer/health.log"; do
+    [ -n "$p" ] && [ -e "$p" ] && { printf '%s\n' "$p"; return 0; }
+  done
+  printf '%s\n' "${XDG_CACHE_HOME:-$HOME/.cache}/cozy/logs/health.log"
+}
+
 # The controller's process belongs to its holder record; project status reports assets.
 calcifer_pid() {
   cozy --json machine ls > /dev/null || return
-  jq -er .pid "$HOME/.cozy/calcifer/calcifer.lock.holder"
+  jq -er .pid "$(calcifer_holder_path)"
 }
 
 # Calcifer stuck: its process stopped (SIGSTOP), so it answers nothing and makes no progress. `cozy doctor`
@@ -350,7 +395,7 @@ calcifer_pid() {
 calcifer_stuck() {
   [ "$RUNNER_OS" != Windows ] || return 0
   local pid
-  pid=$(grep -o '"pid": *[0-9]*' "$HOME/.cozy/calcifer/calcifer.lock.holder" 2> /dev/null | grep -o '[0-9]*$')
+  pid=$(grep -o '"pid": *[0-9]*' "$(calcifer_holder_path)" 2> /dev/null | grep -o '[0-9]*$')
   [ -n "$pid" ] || pid=$(calcifer_pid)
   [ -n "$pid" ] || { check "no Calcifer pid to stop"; return 1; }
   kill -STOP "$pid" || { check "SIGSTOP $pid failed"; return 1; }
@@ -369,7 +414,7 @@ calcifer_orphaned() {
   [ "$RUNNER_OS" != Windows ] || return 0
   local pid began
   machine_ready
-  pid=$(grep -o '"pid": *[0-9]*' "$HOME/.cozy/calcifer/calcifer.lock.holder" 2> /dev/null | grep -o '[0-9]*$')
+  pid=$(grep -o '"pid": *[0-9]*' "$(calcifer_holder_path)" 2> /dev/null | grep -o '[0-9]*$')
   [ -n "$pid" ] || { check "no Calcifer pid to stop"; return 1; }
   kill -TERM "$pid" || { check "SIGTERM $pid failed"; return 1; }
   for _ in $(seq 60); do kill -0 "$pid" 2> /dev/null || break; sleep 1; done
@@ -388,13 +433,13 @@ remove_cozy() {
     Linux)
       systemctl --user disable --now cozy-calcifer > "$OUT/remove.log" 2>&1 || true
       pkill -f "$process_pattern" || true; sleep 2
-      rm -rf ~/.cozy ~/.config/cozy ~/.local/share/bash-completion/completions/cozy ~/.config/fish/completions/cozy.fish ;;
+      rm -rf ~/.local/bin/cozy ~/.cozy ~/.cache/cozy "${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/cozy}" ~/.config/cozy ~/.local/share/bash-completion/completions/cozy ~/.config/fish/completions/cozy.fish ;;
     macOS)
       launchctl bootout "gui/$(id -u)/com.cozy-creator.calcifer" > "$OUT/remove.log" 2>&1 || true
       pkill -f "$process_pattern" || true; sleep 2
-      rm -rf ~/.cozy ~/.config/cozy ~/Library/LaunchAgents/com.cozy-creator.*.plist ;;
+      rm -rf ~/.local/bin/cozy ~/.cozy ~/Library/Caches/cozy ~/.config/cozy ~/Library/LaunchAgents/com.cozy-creator.*.plist ;;
     Windows)
-      powershell -NoProfile -c 'Remove-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run cozy-calcifer -ErrorAction SilentlyContinue; Get-Process cozy -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2; Remove-Item -Recurse -Force ~\.cozy, $env:LOCALAPPDATA\cozy -ErrorAction SilentlyContinue; $path = ([Environment]::GetEnvironmentVariable("Path", "User") -split ";") -ne "$HOME\.cozy\bin"; [Environment]::SetEnvironmentVariable("Path", $path -join ";", "User")' > "$OUT/remove.log" 2>&1 || true ;;
+      powershell -NoProfile -c 'Remove-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run cozy-calcifer -ErrorAction SilentlyContinue; Get-Process cozy -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2; Remove-Item -Recurse -Force ~\.local\bin\cozy.exe, ~\.cozy, $env:LOCALAPPDATA\cozy -ErrorAction SilentlyContinue; $path = ([Environment]::GetEnvironmentVariable("Path", "User") -split ";") -ne "$HOME\.local\bin" -ne "$HOME\.cozy\bin"; [Environment]::SetEnvironmentVariable("Path", $path -join ";", "User")' > "$OUT/remove.log" 2>&1 || true ;;
   esac
   [ ! -e "$COZY" ] || check "removing cozy left $COZY"
   [ ! -e "$HOME/.cozy" ] || check "removing cozy left ~/.cozy"

@@ -210,7 +210,7 @@ fn purged(api: &Api, path: &Path, _access: vault::Read) -> Option<i64> {
     let again = || Some(now_ms() + AGAIN.as_millis() as i64);
     let Ok(dir) = vault::resolve_path(path) else { return again() };
     let home = api.machines.hubs.home();
-    let caches = [home.root().join("cache").join("clips")];
+    let caches = [home.cache_dir().join("clips"), home.root().join("cache").join("clips")];
     match purge(&Folder::at(&dir), now_ms(), &caches) {
         Ok(next) => next,
         Err(error) => {

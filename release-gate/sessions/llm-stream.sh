@@ -58,7 +58,7 @@ done
 say "on: $(jq -r '"cozy \(.status.version) · Runtime \(.status.runtime) · held \(.held // "no") · " + ([.status.gpus[] | "GPU \(.index) \(.name) \(.memory_bytes / 1073741824 | floor) GiB"] | join(", "))' "$OUT/show-held.json")"
 
 say "page: qwen3/write on $NAME, model ${MODEL:-its default}"
-env STREAM_MACHINE="$NAME" STREAM_TOOL=qwen3/write ${MODEL:+STREAM_MODEL="$MODEL"} HOLDER="$HOME/.cozy/calcifer/calcifer.lock.holder" \
+env STREAM_MACHINE="$NAME" STREAM_TOOL=qwen3/write ${MODEL:+STREAM_MODEL="$MODEL"} HOLDER="$(calcifer_holder_path)" \
   COZY="$(command -v cozy)" CHROME="$(command -v google-chrome)" OUT="$OUT" ARGV_LOG="$OUT/argv.log" NODE_PATH="$PW/node_modules" \
   node "$PW/node_modules/@playwright/test/cli.js" test -c "$WEB/gpu.config.js" -g 'llm-stream: a real model on a GPU' > "$OUT/page.log" 2>&1
 code=$?

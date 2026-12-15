@@ -93,7 +93,7 @@ web_suite() {
   fi
   {
     [ -z "$xvfb" ] || export FIREFOX_DISPLAY=:97
-    HOLDER=$(web_path "$HOME/.cozy/calcifer/calcifer.lock.holder") COZY=$(web_path "$COZY") CHROME=$chrome OUT=$(web_path "$OUT") ARGV_LOG=$(web_path "$OUT/argv.log") \
+    HOLDER=$(web_path "$(calcifer_holder_path)") COZY=$(web_path "$COZY") CHROME=$chrome OUT=$(web_path "$OUT") ARGV_LOG=$(web_path "$OUT/argv.log") \
       NODE_PATH=$(web_path "$pw/node_modules") node "$(web_path "$pw/node_modules/@playwright/test/cli.js")" test -c "$(web_path "$here/web/playwright.config.js")" \
       "${projects[@]/#/--project=}" ${workers[@]+"${workers[@]}"} "${filters[@]}" 2>&1 && echo 0 > "$web/$lane.code" || echo $? > "$web/$lane.code"
   } | tee "$web/$lane.log"
@@ -121,7 +121,7 @@ web_suite() {
 # web_alone [cell]: web/<cell>.js ($WEB_ALONE_CELL), by hand, the page opened as its own (page.js: signIn) on a project of its own,
 # whose folder it deletes whatever happened. $RESTART kills this Calcifer and brings it back.
 web_alone() {
-  local name=${1:-$WEB_ALONE_CELL} pw=$OUT/playwright chrome json code=0 folder lock=$HOME/.cozy/calcifer/calcifer.lock.holder
+  local name=${1:-$WEB_ALONE_CELL} pw=$OUT/playwright chrome json code=0 folder lock=$(calcifer_holder_path)
   step "web-$name, by hand"
   chrome=$(web_chrome)
   [ -n "$chrome" ] && [ -x "$chrome" ] || { check "web-$name: no Google Chrome on this runner (${chrome:-none})"; return; }
@@ -147,7 +147,7 @@ answers() {
 # web_serves (cl-985): the page as Calcifer's own, under its CSP, an event, and what is refused, on a project of its own.
 web_serves() {
 step "web-serves: the page as its own, under its CSP, an event, and what is refused"
-local lock=$HOME/.cozy/calcifer/calcifer.lock.holder P=$OUT/web-project pic=$OUT/web-picture.png pw=$OUT/playwright
+local lock=$(calcifer_holder_path) P=$OUT/web-project pic=$OUT/web-picture.png pw=$OUT/playwright
 local addr token base chrome id
 chrome=$(web_chrome)
 [ -n "$chrome" ] && [ -x "$chrome" ] || { check "web-serves: no Google Chrome on this runner (${chrome:-none})"; return; }

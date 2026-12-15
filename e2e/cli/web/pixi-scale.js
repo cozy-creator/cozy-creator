@@ -10,7 +10,7 @@
 // Interaction thresholds are reported separately from those liveness deadlines. CPU/PSS and screenshots are sampled OUTSIDE frame timing.
 const { execFileSync } = require('node:child_process');
 const { createHash, randomUUID } = require('node:crypto');
-const { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } = require('node:fs');
+const { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } = require('node:fs');
 const { homedir, cpus, loadavg, release, totalmem } = require('node:os');
 const { join, resolve } = require('node:path');
 
@@ -71,7 +71,12 @@ async function candidate(context, origin) {
   for (const value of [STEP, LOAD, PREPARE, PREPARE_READ]) if (!Number.isFinite(value) || value <= 0) throw new Error('protocol budgets must be positive');
   mkdirSync(resolve(process.env.PIXI_OUT), { recursive: true });
   out = mkdtempSync(join(resolve(process.env.PIXI_OUT), `pixi-scale-${process.env.PIXI_PHASE}-`));
-  const record = join(homedir(), '.cozy/calcifer/calcifer.lock.holder'), holder = JSON.parse(readFileSync(record, 'utf8'));
+  const recordCandidates = [
+    process.env.XDG_RUNTIME_DIR ? join(process.env.XDG_RUNTIME_DIR, 'cozy/calcifer.lock.holder') : null,
+    join(homedir(), '.cozy/run/calcifer.lock.holder'),
+    join(homedir(), '.cozy/calcifer/calcifer.lock.holder'),
+  ].filter(Boolean);
+  const record = recordCandidates.find((p) => existsSync(p)) || recordCandidates[0], holder = JSON.parse(readFileSync(record, 'utf8'));
   if (!holder.token || !holder.pid || !holder.address) throw new Error('default Calcifer holder incomplete');
   secrets.push(holder.token); process.kill(holder.pid, 0);
   const origin = `http://${holder.address}`;

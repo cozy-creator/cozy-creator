@@ -4,7 +4,7 @@
 // encrypted project unlocked, then SIGTERM a moment later as typing goes on: `stopped` in its health log within STOP_S, the process gone,
 // and no view of the encrypted project left mounted, even after a stop that ran past its deadline.
 const { randomBytes } = require('crypto');
-const { readFileSync, realpathSync } = require('fs');
+const { existsSync, readFileSync, realpathSync } = require('fs');
 const { homedir } = require('os');
 const { dirname, join } = require('path');
 const { test, expect, canvasVisible, focus } = require('./fixtures');
@@ -12,11 +12,18 @@ const { test, expect, canvasVisible, focus } = require('./fixtures');
 const ROUNDS = 6;
 /** Calcifer's own deadline (serve.rs STOP_WITHIN, 15 s) and a margin. */
 const STOP_S = 20;
-const HEALTH = join(homedir(), '.cozy', 'calcifer', 'health.log');
+const HEALTH_CANDIDATES = [
+  process.env.XDG_CACHE_HOME ? join(process.env.XDG_CACHE_HOME, 'cozy', 'logs', 'health.log') : null,
+  join(homedir(), '.cache', 'cozy', 'logs', 'health.log'),
+  join(homedir(), 'Library', 'Caches', 'cozy', 'logs', 'health.log'),
+  join(homedir(), '.cozy', 'cache', 'logs', 'health.log'),
+  join(homedir(), '.cozy', 'calcifer', 'health.log'),
+].filter(Boolean);
+const healthPath = () => HEALTH_CANDIDATES.find((p) => existsSync(p)) || HEALTH_CANDIDATES[0];
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; } };
 /** What Calcifer `pid` said of its stop: `stopped`, and the step a late one was on. */
 const said = (pid) => {
-  const lines = readFileSync(HEALTH, 'utf8').split('\n').filter((line) => line.includes(` pid=${pid} `));
+  const lines = readFileSync(healthPath(), 'utf8').split('\n').filter((line) => line.includes(` pid=${pid} `));
   return { stopped: lines.some((line) => line.includes('event="stopped"')), late: lines.filter((line) => line.includes('event="stop_late"')).map((line) => line.match(/step="([^"]*)"/)?.[1]) };
 };
 /** What's mounted inside `folder`, by the kernel's mount table: an encrypted project's views live in it. */

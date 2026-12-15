@@ -565,9 +565,9 @@ impl Host {
         self.api.machines.hubs.home()
     }
 
-    /// cozy's cache folder for this user (`platform::paths::cache`), else one in its home.
+    /// cozy's cache folder for this home (`Home::cache_dir`).
     pub(crate) fn cache(&self) -> std::path::PathBuf {
-        platform::paths::cache().unwrap_or_else(|| self.api.machines.hubs.home().root().join("cache"))
+        self.api.machines.hubs.home().cache_dir()
     }
 
     /// cozy's ffmpeg and ffprobe: the pinned build its install (or Calcifer's start) fetched, else PATH's; never fetched here.

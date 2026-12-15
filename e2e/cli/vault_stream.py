@@ -83,7 +83,7 @@ def events(response: Iterable[bytes]) -> Iterator[VaultEvent]:
 
 def main() -> None:
     project, credential, recovery = map(Path, sys.argv[1:])
-    holder = json.loads((Path.home() / ".cozy/calcifer/calcifer.lock.holder").read_text())
+    holder = json.loads(next((p for p in ([Path(os.environ["XDG_RUNTIME_DIR"]) / "cozy/calcifer.lock.holder"] if os.environ.get("XDG_RUNTIME_DIR") else []) + [Path.home() / ".cozy/run/calcifer.lock.holder", Path.home() / ".cozy/calcifer/calcifer.lock.holder"] if p.exists()), Path.home() / ".cozy/run/calcifer.lock.holder").read_text())
     operation = "p3_" + uuid.uuid4().hex
     url = f"http://{holder['address']}/v1/projects/{urllib.parse.quote(str(project.resolve()), safe='')}/vault/operations/{operation}"
     sources_before = set(project.parent.glob(".cozy-project-source-*"))

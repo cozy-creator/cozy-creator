@@ -7,7 +7,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 parse "$@"
 ALONE=1
 hub_checked() { :; }
-ADDR=$(jq -r .address "$HOME/.cozy/calcifer/calcifer.lock.holder") TOKEN=$(jq -r .token "$HOME/.cozy/calcifer/calcifer.lock.holder")
+ADDR=$(jq -r .address "$(calcifer_holder_path)") TOKEN=$(jq -r .token "$(calcifer_holder_path)")
 event_stream
 live_views
 finish events

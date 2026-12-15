@@ -6,7 +6,7 @@
 const { chromium } = require(process.env.PLAYWRIGHT);
 const { execFileSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
-const { mkdirSync, mkdtempSync, readFileSync, writeFileSync } = require('node:fs');
+const { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } = require('node:fs');
 const { homedir } = require('node:os');
 const { join, resolve } = require('node:path');
 const { inflateSync } = require('node:zlib');
@@ -78,7 +78,12 @@ async function candidate(context, origin, directory) {
 (async () => {
   if (!process.env.COZY || !process.env.CHROME || !process.env.PIXI_OUT) throw new Error('COZY, CHROME, PLAYWRIGHT and PIXI_OUT are required');
   if (process.env.COZY_HOME || process.env.PAGE_ORIGIN) throw new Error('this cell uses the existing default-home Calcifer origin');
-  const record = join(homedir(), '.cozy/calcifer/calcifer.lock.holder');
+  const recordCandidates = [
+    process.env.XDG_RUNTIME_DIR ? join(process.env.XDG_RUNTIME_DIR, 'cozy/calcifer.lock.holder') : null,
+    join(homedir(), '.cozy/run/calcifer.lock.holder'),
+    join(homedir(), '.cozy/calcifer/calcifer.lock.holder'),
+  ].filter(Boolean);
+  const record = recordCandidates.find((p) => existsSync(p)) || recordCandidates[0];
   const holder = JSON.parse(readFileSync(record, 'utf8'));
   if (!holder.token || !holder.address || !holder.pid) throw new Error('the default Calcifer holder is incomplete');
   secrets.push(holder.token);

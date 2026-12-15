@@ -29,7 +29,7 @@ stored() { find "$out/$1/.thumbs" -type f ! -name '.making*' 2> /dev/null | wc -
     echo "$(date -u +%T) one:$(stored one) two:$(stored two) $(ps -axo pid=,etime=,command= 2> /dev/null | grep -E '[f]fmpeg|[f]fprobe' | awk '{print $1"/"$2"/"$3}' | tr '\n' ' ')"
     sleep 1
   done ) > "$out/progress.txt" 2>&1 & watcher=$!
-local holder=$HOME/.cozy/calcifer/calcifer.lock.holder pager slow
+local holder=$(calcifer_holder_path) pager slow
 ( while :; do
     echo "$(date -u +%T) $(curl -sS -o /dev/null -m 5 -w '%{http_code} %{time_total}' "http://$(jq -r .address "$holder")/" 2>&1)"
     sleep 1
@@ -62,7 +62,7 @@ echo "thumbs: $((SECONDS - began)) s after the last import, short of $n:${short:
 check "thumbs: thumbnails stored 60 s after the last import, short of $n:$short"
 # What says why: Calcifer's threads, the folders, cozy's ffmpeg and what it encodes, the thumbnail route, Calcifer's warnings.
 local P=$out/one ffmpeg hex pid
-pid=$(jq -r .pid "$HOME/.cozy/calcifer/calcifer.lock.holder" 2> /dev/null) || pid=
+pid=$(jq -r .pid "$(calcifer_holder_path)" 2> /dev/null) || pid=
 [ -z "$pid" ] || ! command -v sample > /dev/null || sample "$pid" 3 -file "$out/calcifer.sample" > /dev/null 2>&1 || true
 { ls -la "$P" "$P/files" "$P/.thumbs" 2>&1; ls -laR "$HOME/.cozy/tools" 2>&1 | head -60; } > "$out/folders.txt"
 cozy --json doctor > "$out/doctor.json" 2>&1 || true

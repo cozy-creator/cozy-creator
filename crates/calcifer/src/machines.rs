@@ -239,6 +239,7 @@ impl Machines {
         // The Hubs' last word from before this start, answered until the first listing (cl-1010). It lives in state.db, as
         // all of Calcifer's state does (cl-818): the file a 0.26.0 dev build kept it in goes.
         let _ = std::fs::remove_file(me.home.calcifer().join("kept-hub-listings.json"));
+        let _ = std::fs::remove_file(me.home.cache_dir().join("kept-hub-listings.json"));
         match (me.store().hub_listings(), me.store().machines()) {
             (Ok(kept), Ok(rows)) => me.hubs.load_listings(kept, &rows),
             (Err(e), _) | (_, Err(e)) => warn!("reading the Hubs' last listing: {e}"),
@@ -257,6 +258,7 @@ impl Machines {
             }
             Err(e) => warn!("reading the machines: {e}"),
         }
+        me.prune_ended_rental_artifacts(false);
         me.resume_asks();
         me.spawn(me.clone().local_tasks());
         me.spawn(me.clone().place_runs());
@@ -1592,7 +1594,7 @@ impl Machines {
     fn ssh(&self, machine: &Machine) -> Option<wire::Ssh> {
         let (rental, address) = machine.rental_id.as_ref().zip(machine.rental.as_ref()?.ssh.as_deref())?;
         let (host, port) = address.rsplit_once(':')?;
-        let known = self.hubs.home().root().join("ssh");
+        let known = self.hubs.home().ssh();
         let _ = std::fs::create_dir_all(&known);
         let args = vec![
             "ssh".to_owned(),
@@ -1601,7 +1603,7 @@ impl Machines {
             "-o".to_owned(),
             "StrictHostKeyChecking=accept-new".to_owned(),
             "-o".to_owned(),
-            format!("UserKnownHostsFile={}", known.join(format!("{rental}.known_hosts")).display()),
+            format!("UserKnownHostsFile={}", self.hubs.home().ssh_known_hosts(rental).display()),
             format!("root@{}", host.trim_start_matches('[').trim_end_matches(']')),
         ];
         let word = |arg: &String| match arg.chars().any(|c| c.is_whitespace() || "'\"\\$`".contains(c)) {
@@ -1757,6 +1759,7 @@ impl Machines {
         if let Err(e) = self.calcifer.machine_ended(name, reason) {
             warn!(machine = name, "recording its end: {e}");
         }
+        self.cleanup_ended_rental_artifacts(name);
         if let Some((_, _, task)) = lock(&self.watching).remove(name) {
             task.abort();
         }
@@ -2914,7 +2917,7 @@ async fn calcifer_log(api: &Arc<Api>, name: &str, query: LogQuery, headers: &Hea
         return Err(Refusal(Error::new(Kind::Usage, "log_not_kept", said).next("cozy machine logs local calcifer")));
     }
     let home = api.machines.hubs.home();
-    let log = Log::rotated(home.calcifer(), "health.log");
+    let log = Log::rotated(home.logs_dir(), "health.log");
     let unreadable = |e: &dyn std::fmt::Display| Refusal(Error::new(Kind::Internal, "log_unreadable", format!("{}: {e}", home.calcifer_health().display())));
     let mut since = Since(query.since_ms);
     if !follows(headers) {

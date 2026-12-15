@@ -128,10 +128,16 @@ pub fn main() -> ExitCode {
             }
             Err(error) => Err(refuse(&loaded.home, error)),
         },
-        Err(error) => match std::env::home_dir() {
-            Some(user_home) => Err(refuse(&Home::under(&user_home), error)),
-            None => Err(error),
-        },
+        Err(error) => {
+            let fallback_home = std::env::var_os("COZY_HOME")
+                .filter(|v| !v.is_empty())
+                .map(Home::at)
+                .or_else(|| std::env::home_dir().map(|user_home| Home::under(&user_home)));
+            match fallback_home {
+                Some(home) => Err(refuse(&home, error)),
+                None => Err(error),
+            }
+        }
     };
     match served {
         Ok(Stopped::Updated) => successor(),
@@ -190,8 +196,8 @@ fn runtime(_loaded: &Loaded) -> Result<tokio::runtime::Runtime, Error> {
         .map_err(|e| Error::new(Kind::Internal, "calcifer_runtime", e.to_string()))
 }
 
-/// Logs why Calcifer cannot start (`calcifer/health.log`) and leaves it in
-/// `<home>/calcifer/refused.json` for the CLI: the failed step's code as its cause, never its message.
+/// Logs why Calcifer cannot start (`<cache_dir>/logs/health.log`) and leaves it in
+/// `<runtime_dir>/refused.json` for the CLI: the failed step's code as its cause, never its message.
 fn refuse(home: &Home, error: Error) -> Error {
     crate::health::service_health(crate::health::HealthEvent::StartRefused);
     // Its code only (a message may name a project: health.rs, never project detail).
@@ -204,8 +210,8 @@ fn refuse(home: &Home, error: Error) -> Error {
     .expect("serializes");
     let written = home
         .open()
-        .and_then(|()| durable::private_dir(&home.calcifer()))
-        .and_then(|()| durable::replace(&home.calcifer().join(REFUSED), &envelope, 0o600));
+        .and_then(|()| durable::private_dir(&home.runtime_dir()))
+        .and_then(|()| durable::replace(&home.calcifer_refused(), &envelope, 0o600));
     let _ = written;
     error
 }
@@ -273,10 +279,30 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     crate::project::purge::set_window(loaded.config.calcifer.undo_seconds);
     let (began, mut steps) = (Instant::now(), Steps(Instant::now()));
     let failed = |error| refuse(home, error);
-    let lock = LockFile::new(home.calcifer_lock());
+    let primary_lock = home.calcifer_lock();
+    let legacy_lock = home.legacy_calcifer_lock();
+    if legacy_lock != primary_lock && legacy_lock.exists() {
+        // Respect a pre-upgrade Calcifer still holding the legacy lock; if free, clear any stale
+        // legacy holder record so upgraded CLI readers do not pick up dead metadata.
+        let legacy = LockFile::new(legacy_lock.as_path());
+        match legacy.try_lock(LockKind::Shared) {
+            Ok(None) => {
+                info!("another Calcifer holds this home (legacy lock)");
+                return Ok(Stopped::AnotherHolds);
+            }
+            Ok(Some(_guard)) => {
+                let mut stale_holder = legacy_lock.into_os_string();
+                stale_holder.push(".holder");
+                let _ = std::fs::remove_file(std::path::PathBuf::from(stale_holder));
+            }
+            Err(_) => {}
+        }
+    }
+    let lock = LockFile::new(primary_lock);
     let held = home
         .open()
         .and_then(|()| durable::private_dir(&home.calcifer()))
+        .and_then(|()| durable::private_dir(&home.runtime_dir()))
         .and_then(|()| lock.try_lock(LockKind::Exclusive))
         .map_err(|e| failed(Error::new(Kind::Internal, "calcifer_home", e.to_string())))?;
     let Some(held) = held else {
@@ -378,6 +404,7 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
             e.to_string(),
         )));
     }
+    let _ = std::fs::remove_file(home.calcifer_refused());
     let _ = std::fs::remove_file(home.calcifer().join(REFUSED));
     steps.done("record");
     let app = api::router(api.clone()).into_make_service_with_connect_info::<crate::loopback::Peer>();

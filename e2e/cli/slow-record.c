@@ -6,7 +6,7 @@
 
 int rename(const char *from, const char *to) {
     static int (*real)(const char *, const char *);
-    static const char record[] = "/calcifer/calcifer.lock.holder";
+    static const char record[] = "/calcifer.lock.holder";
     if (!real) *(void **)&real = dlsym(RTLD_NEXT, "rename");
     size_t n = strlen(to), m = sizeof record - 1;
     if (n >= m && strcmp(to + n - m, record) == 0) sleep(5);

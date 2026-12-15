@@ -162,7 +162,7 @@ unshown() { [ -z "$PAGE" ] || kill "$PAGE" 2> /dev/null; PAGE=''; }
 page() {
   local addr id stream='' headers
   unshown
-  addr=$(jq -r .address "$HOME/.cozy/calcifer/calcifer.lock.holder")
+  addr=$(jq -r .address "$(calcifer_holder_path)")
   headers=(-H "Host: $addr" -H 'Sec-Fetch-Site: same-origin' -H 'Sec-Fetch-Mode: cors' -H 'Sec-Fetch-Dest: empty' -H 'cozy-project-storage: 3')
   curl -sSN "${headers[@]}" -H 'Accept: text/event-stream' "http://$addr/v1/events" > "$OUT/page.sse" 2>&1 & PAGE=$!; BG="$BG $PAGE"
   for _ in $(seq 100); do

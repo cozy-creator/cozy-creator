@@ -16,7 +16,7 @@ def main() -> int:
         raise ValueError("cleanup only accepts ci-e2e-* or ci-hub-* test packages")
     hub = os.environ.get("COZY_HUB_URL", "")
     require_test_hub(hub, os.environ.get("COZY_TEST_HUB_ORIGIN", ""))
-    holder = json.loads((Path.home() / ".cozy/calcifer/calcifer.lock.holder").read_text())
+    holder = json.loads(next((p for p in ([Path(os.environ["XDG_RUNTIME_DIR"]) / "cozy/calcifer.lock.holder"] if os.environ.get("XDG_RUNTIME_DIR") else []) + [Path.home() / ".cozy/run/calcifer.lock.holder", Path.home() / ".cozy/calcifer/calcifer.lock.holder"] if p.exists()), Path.home() / ".cozy/run/calcifer.lock.holder").read_text())
     route = "/v1/packages/" + "/".join(urllib.parse.quote(part, safe="") for part in (org, name))
     query = urllib.parse.urlencode({"hub": hub})
     request = urllib.request.Request("http://" + holder["address"] + route + "?" + query,

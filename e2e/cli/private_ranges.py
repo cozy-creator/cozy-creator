@@ -189,7 +189,11 @@ def exercise(args: argparse.Namespace, home: Path, receipt: dict[str, object]) -
     assert Path(status['view']).samefile(view), 'the fixture view is not the current mounted project'
     project_id = json.loads(cli('--full', 'status'))['project']['id']
     route = '/v1/projects/' + quote(project_id, safe='')
-    holder = json.loads((home / 'calcifer/calcifer.lock.holder').read_text(encoding='utf-8'))
+    holder_path = next(
+        (p for p in ([Path(os.environ['XDG_RUNTIME_DIR']) / 'cozy/calcifer.lock.holder'] if os.environ.get('XDG_RUNTIME_DIR') else []) + [home / 'run/calcifer.lock.holder', home / 'calcifer/calcifer.lock.holder'] if p.exists()),
+        home / 'run/calcifer.lock.holder',
+    )
+    holder = json.loads(holder_path.read_text(encoding='utf-8'))
     host, port = holder['address'].rsplit(':', 1)
     assert host in ('127.0.0.1', '[::1]'), 'the fixture needs the default loopback controller'
 

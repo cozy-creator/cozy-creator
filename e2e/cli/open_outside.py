@@ -63,7 +63,7 @@ def main() -> None:
         return browser_log.read_text().split() if browser_log.exists() else []
 
     plain = cozy("open", "open")
-    holder = json.loads((Path.home() / ".cozy" / "calcifer" / "calcifer.lock.holder").read_text())
+    holder = json.loads(next((p for p in ([Path(os.environ["XDG_RUNTIME_DIR"]) / "cozy/calcifer.lock.holder"] if os.environ.get("XDG_RUNTIME_DIR") else []) + [Path.home() / ".cozy/run/calcifer.lock.holder", Path.home() / ".cozy/calcifer/calcifer.lock.holder"] if p.exists()), Path.home() / ".cozy/run/calcifer.lock.holder").read_text())
     root = f"http://{holder['address']}/"
     assert root in plain.stdout, f"open: not the root URL {root}: {plain.stdout}"
     assert "/p/" not in plain.stdout, f"open printed a project's address: {plain.stdout}"

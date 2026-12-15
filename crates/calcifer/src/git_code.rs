@@ -24,11 +24,11 @@ use api::{
 use platform::{durable, paths::Home};
 use serde::{Deserialize, Serialize};
 
-/// Calcifer's folder of repositories, `<calcifer>/git`.
+/// Calcifer's folder of repositories, `<cache_dir>/git`.
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
 
 pub(crate) fn start(home: &Home) {
-    let _ = ROOT.set(home.calcifer().join("git"));
+    let _ = ROOT.set(home.cache_dir().join("git"));
 }
 
 /// Where repositories are fetched: Calcifer's folder, or inside a project's own (`private_io::cache`): what an encrypted project

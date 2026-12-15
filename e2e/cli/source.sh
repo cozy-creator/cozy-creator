@@ -18,7 +18,7 @@ step "a dev home's packages checkout: first-party packages run from source, on l
 [ -n "$LOCAL" ] || return 0
 [ "${RUNNER_OS:-}" = Linux ] && [ "${GITHUB_ACTIONS:-}" = true ] || { echo "from source: its stand-in is another user of a fresh GitHub runner"; return; }
 case $("$COZY" --version) in *-dev+g*) ;; *) echo "from source: $("$COZY" --version) is no RC build, which reads no checkout"; return ;; esac
-local co=$OUT/packages-rc cfg=$HOME/.cozy/config.toml holder=$HOME/.cozy/calcifer/calcifer.lock.holder sha short said callee lock args=()
+local co=$OUT/packages-rc cfg=$HOME/.cozy/config.toml holder=$(calcifer_holder_path) sha short said callee lock args=()
 rm -rf "$co" && mkdir -p "$co"
 # minimax-h3-tools as isolated.sh publishes it at the root, its echo saying it's the source.
 cp -r "$here/../../release-gate/suites/hub/pkg" "$co/minimax-h3-tools" && mv "$co/minimax-h3-tools/ci_hub_pkg" "$co/minimax-h3-tools/minimax_h3_tools"
@@ -216,7 +216,7 @@ fi
 # is one describe, of it alone, and `tools.changed` reaches a page's stream, after which the list has the new tool.
 source_reads() {
 step "source reads (cl-1126): a machine added or renamed and lists again and again read no source; one file changed is one read, told to the page"
-local co=$1 said=$2 lock=$HOME/.cozy/calcifer/calcifer.lock.holder uv real log=$OUT/source-uv.log page sse=$OUT/source-page.sse rental='' handle='' name='' on
+local co=$1 said=$2 lock=$(calcifer_holder_path) uv real log=$OUT/source-uv.log page sse=$OUT/source-page.sse rental='' handle='' name='' on
 local described failed locks told lists
 SOURCE_STAND=''
 : > "$OUT/source-reads.ndjson"
@@ -322,7 +322,7 @@ step "tools offline (cl-1126): its Hub away and no catalog kept, the list holds 
 [ -n "$LOCAL" ] || return 0
 [ -n "${E2E_FINAL:-}" ] || { check "tools offline: isolated.sh published no e2e-final: ${E2E_FINAL_REFUSED:-not seeded}"; return; }
 [ -n "$HUB_CHECK" ] || { check "tools offline: no hubcheck to stop"; return; }
-local lock=$HOME/.cozy/calcifer/calcifer.lock.holder tool=$E2E_FINAL/echo addr t0 took
+local lock=$(calcifer_holder_path) tool=$E2E_FINAL/echo addr t0 took
 offline_list() {
   t0=$(date +%s%3N)
   curl --fail-with-body -sS -H "Authorization: Bearer $(jq -r .token "$lock")" "http://$(jq -r .address "$lock")/v1/tools" > "$OUT/$1.json" 2>&1
@@ -356,7 +356,7 @@ hub_check_again "$addr"
 catalog_unchanged() {
 step "catalog unchanged (cl-1174): a refresh asks the Hub's catalog only if it changed, and keeps its copy on a 304"
 [ -n "$LOCAL" ] || return 0
-local lock=$HOME/.cozy/calcifer/calcifer.lock.holder addr etag before after whole unchanged
+local lock=$(calcifer_holder_path) addr etag before after whole unchanged
 addr=$(jq -r .address "$lock")
 # hubcheck's count of the catalog's reads: all of them, and those the Hub answered 304. Read again while hubcheck rewrites the file.
 catalog_calls() {

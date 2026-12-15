@@ -26,7 +26,6 @@ import urllib.request
 from typing import cast
 import zlib
 
-HOLDER = Path.home() / ".cozy/calcifer/calcifer.lock.holder"
 UPLOAD_BYTES = 3 * 1024 * 1024
 UPLOAD_SECONDS = 20.0
 CHUNK = 32 * 1024
@@ -35,8 +34,17 @@ LOCK_WITHIN_S = 8.0
 THUMB_WITHIN_S = 6.0
 
 
+def _holder_path() -> Path:
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    candidates = ([Path(xdg) / "cozy/calcifer.lock.holder"] if xdg else []) + [
+        Path.home() / ".cozy/run/calcifer.lock.holder",
+        Path.home() / ".cozy/calcifer/calcifer.lock.holder",
+    ]
+    return next((p for p in candidates if p.exists()), candidates[0])
+
+
 def holder() -> dict[str, str]:
-    return cast(dict[str, str], json.loads(HOLDER.read_text()))
+    return cast(dict[str, str], json.loads(_holder_path().read_text()))
 
 
 def headers(token: str, **more: str) -> dict[str, str]:

@@ -312,7 +312,7 @@ def main() -> int:
         receipt.add("cold_restart", new_authority=True)
         scanner.identity(b["folder"], b["id"], b["folder"].name)
         scan_case(scanner, receipt, "all_locked_outside_scan", roots, [], located)
-        health = (Path.home() / ".cozy/calcifer/health.log").read_bytes()
+        health = next((p for p in ([Path(os.environ["XDG_CACHE_HOME"]) / "cozy/logs/health.log"] if os.environ.get("XDG_CACHE_HOME") else []) + [Path.home() / ".cache/cozy/logs/health.log", Path.home() / "Library/Caches/cozy/logs/health.log", Path.home() / ".cozy/cache/logs/health.log", Path.home() / ".cozy/calcifer/health.log"] if p.exists()), Path.home() / ".cache/cozy/logs/health.log").read_bytes()
         require(b"started" in health and all(marker not in health for marker in scanner.markers), "closed_health_sink")
         receipt.add("health_sink", events=health.count(b"INFO"), canaries=0)
         receipt.value["complete"] = True
