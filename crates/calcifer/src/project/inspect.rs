@@ -228,7 +228,7 @@ fn capture_both(
     let (out, err) = std::thread::scope(|scope| {
         let errors = scope.spawn(move || read_bounded(stderr, err_limit));
         let out = read_bounded(stdout, out_limit);
-        if out.as_ref().is_ok_and(|v| v.len() > out_limit) {
+        if out.is_err() || out.as_ref().is_ok_and(|v| v.len() > out_limit) {
             let _ = child.kill();
         }
         let err = errors.join().expect("read diagnostics");
@@ -763,6 +763,7 @@ impl TimesBuilder {
 }
 
 impl Times {
+    #[cfg(test)]
     fn read(lines: &str, duration: Option<f64>) -> Result<Self, Error> {
         let mut builder = TimesBuilder::default();
         for line in lines.lines() {
