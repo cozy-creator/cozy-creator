@@ -2,6 +2,7 @@ import { AnimatePresence, motion } from "framer-motion"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { useCanvasStore, useElement } from "./context"
 import { FocusedCard } from "./Card"
+import { CompareButton } from "./CompareTakes"
 import { Icon } from "../ui/Icon"
 import { ACCORDION_TRANSITION } from "../ui/motion"
 import { LET_GO, type LetGo } from "./carry"
@@ -153,6 +154,7 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
             </button>
           )}
         </div>
+        {!writing && version !== undefined && view.asset && !view.asset.timeline && <CompareButton asset={view.asset} number={version} />}
         <button type="button" className="iconb" aria-label="Close focus" title="Close focus" onClick={onClose}><Icon name="close" /></button>
       </header>
       {view.asset?.rendering == null && !view.asset?.timeline && (onItsWay || arriving !== undefined ? <RunFace view={view} name={name} number={onItsWay ? makingRun(view) : arriving} full above /> : spoke?.name === name && view.asset?.prefixes?.some((held) => held.run === spoke.run) && <RunDone view={view} number={spoke.run} />)}

@@ -556,6 +556,7 @@ WEB_3=(
   create-tools
   project-name
   takes
+  compare-takes
   unseen
   run-tiles
   no-overlap

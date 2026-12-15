@@ -60,6 +60,7 @@ const fn meta(
 const ANNOTATIONS: &[(&str, Annotation)] = &[
     ("new", meta(Mutability::MutatesLocal, Cost::None, false, false)),
     ("open", meta(Mutability::ReadOnly, Cost::None, true, false)),
+    ("compare", meta(Mutability::ReadOnly, Cost::None, true, false)),
     ("run", meta(Mutability::MutatesProject, Cost::MayIncurCloudSpend, true, false)),
     ("run ls", meta(Mutability::ReadOnly, Cost::None, true, false)),
     ("run show", meta(Mutability::ReadOnly, Cost::None, false, false)),
