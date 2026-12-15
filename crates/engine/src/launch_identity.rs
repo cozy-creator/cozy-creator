@@ -299,32 +299,7 @@ impl Seal {
             // import, an atexit) goes with its incarnation; a call's own go to its project's scratch (cl-984, cl-1055).
             ("TMPDIR".into(), path(self.jit.join("tmp"))),
             ("CUDA_CACHE_PATH".into(), path(self.jit.join("cuda"))),
-            (
-                "PYTHONPYCACHEPREFIX".into(),
-                path(self.jit.join("bytecode")),
-            ),
-            (
-                "TORCH_EXTENSIONS_DIR".into(),
-                path(self.jit.join("extensions")),
-            ),
-            (
-                "TORCHINDUCTOR_CACHE_DIR".into(),
-                path(self.jit.join("inductor")),
-            ),
             ("COZY_KERNEL_CACHE".into(), path(self.kernels.clone())),
-            ("TRITON_CACHE_DIR".into(), path(self.kernels.join("triton"))),
-            (
-                "PYTORCH_KERNEL_CACHE_PATH".into(),
-                path(
-                    self.kernels
-                        .join(format!("torch-kernels.{}", self.generation)),
-                ),
-            ),
-            (
-                "FLASH_ATTENTION_CUTE_DSL_CACHE_DIR".into(),
-                path(self.kernels.join("flash-attn4")),
-            ),
-            ("FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED".into(), "1".into()),
         ]);
         // NVLink SHARP needs a privilege containers lack. The peer route is the Runtime's: it
         // measures the group's links and sets NCCL's P2P level before the group forms.

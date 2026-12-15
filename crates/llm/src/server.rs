@@ -6426,6 +6426,14 @@ mod tests {
         .expect("valid n_ctx on generate");
         assert_eq!(gen_ok.n_ctx, Some(12288));
 
+        let gen_long = GenerationRequest::from_payload(&json!({
+            "prompt": "long context prompt",
+            "max_tokens": 4096,
+            "n_ctx": 131_072
+        }))
+        .expect("long-context n_ctx <= MAX_EXPLICIT_N_CTX must be accepted");
+        assert_eq!(gen_long.n_ctx, Some(131_072));
+
         let gen_default = GenerationRequest::from_payload(&json!({
             "prompt": "short prompt",
             "max_tokens": 64

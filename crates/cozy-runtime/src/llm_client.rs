@@ -32,8 +32,6 @@ use strassen::{Error, Result};
 pub const ENV_COZY_LLAMA_SOCKET: &str = "COZY_LLAMA_SOCKET";
 /// Compatibility alias environment variable for the `cozy-llama` IPC endpoint.
 pub const ENV_COZY_LLM_SOCKET: &str = "COZY_LLM_SOCKET";
-/// Environment variable pointing to a precomputed hidden-states `.safetensors` file.
-pub const ENV_PRECOMPUTED_HIDDEN_STATES: &str = "COZY_PRECOMPUTED_HIDDEN_STATES";
 /// Optional environment variable specifying the TensorFS checkpoint snapshot passed to `cozy-llama`.
 pub const ENV_COZY_LLAMA_MODEL_SNAPSHOT: &str = "COZY_LLAMA_MODEL_SNAPSHOT";
 /// Optional environment variable specifying the TensorFS store root passed to `cozy-llama`.
@@ -50,8 +48,9 @@ pub const ENV_COZY_LLAMA_SHARED: &str = "COZY_LLAMA_SHARED";
 pub const ENV_COZY_LLAMA_SHARED_DIR: &str = "COZY_LLAMA_SHARED_DIR";
 
 /// Default idle shutdown timeout (seconds) for auto-spawned shared per-GPU `cozy-llama` daemons
-/// once zero clients remain connected.
-const DEFAULT_SHARED_DAEMON_IDLE_TIMEOUT_SECS: u64 = 120;
+/// once zero clients remain connected (10 minutes, aligned with Engine's executor lifecycle so
+/// pinned host-RAM weight caches are not wiped prematurely between runs).
+const DEFAULT_SHARED_DAEMON_IDLE_TIMEOUT_SECS: u64 = 600;
 
 /// Default maximum wait for an auto-spawned companion `cozy-llama` process to open its IPC socket.
 const DEFAULT_AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -280,15 +279,16 @@ impl Default for LlmClientConfig {
 
 impl LlmClientConfig {
     /// Construct configuration populated from process environment variables (`COZY_LLAMA_SOCKET` /
-    /// `COZY_LLM_SOCKET`, `COZY_PRECOMPUTED_HIDDEN_STATES`, `COZY_LLAMA_MODEL_SNAPSHOT`,
-    /// `COZY_LLAMA_MODEL_STORE`, `COZY_LLAMA_MODEL_COMPONENT`, `COZY_LLAMA_SHARED`, and
-    /// `COZY_LLAMA_SHARED_DIR`), with `auto_spawn` and `shared_daemon` enabled for live pods.
+    /// `COZY_LLM_SOCKET`, `COZY_LLAMA_MODEL_SNAPSHOT`, `COZY_LLAMA_MODEL_STORE`,
+    /// `COZY_LLAMA_MODEL_COMPONENT`, `COZY_LLAMA_SHARED`, and `COZY_LLAMA_SHARED_DIR`), with
+    /// `auto_spawn` and `shared_daemon` enabled for live pods.
+    ///
+    /// Precomputed `.safetensors` hidden-state overrides are never loaded implicitly from the
+    /// environment in production; pass `--precomputed-hidden-states` or set
+    /// `precomputed_safetensors` explicitly for offline/test parity runs.
     pub fn from_env() -> Self {
         let endpoint = std::env::var_os(ENV_COZY_LLAMA_SOCKET)
             .or_else(|| std::env::var_os(ENV_COZY_LLM_SOCKET))
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        let precomputed_safetensors = std::env::var_os(ENV_PRECOMPUTED_HIDDEN_STATES)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
         let model_snapshot = std::env::var_os(ENV_COZY_LLAMA_MODEL_SNAPSHOT)
@@ -312,7 +312,7 @@ impl LlmClientConfig {
             model_snapshot,
             model_store,
             model_component,
-            precomputed_safetensors,
+            precomputed_safetensors: None,
             auto_spawn: true,
             shared_daemon,
             shared_daemon_dir,
@@ -5650,7 +5650,7 @@ pub fn resolve_minimax_h3_hidden_states_cached(
         return Ok(synthetic_hidden_states(prompt, 16, expected_hidden_dim, &["l_out-49"]));
     }
     Err(Error::Config(format!(
-        "MiniMax-H3 Qwen3-VL hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+        "MiniMax-H3 Qwen3-VL hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`--precomputed-hidden-states`); refusing silent fallback to random embeddings"
     )))
 }
 
@@ -5718,7 +5718,7 @@ pub fn resolve_flux2_text_embeds_cached(
         ));
     }
     Err(Error::Config(format!(
-        "FLUX.2 ({profile:?}) text embeddings require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+        "FLUX.2 ({profile:?}) text embeddings require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`--precomputed-hidden-states`); refusing silent fallback to random embeddings"
     )))
 }
 
@@ -5775,7 +5775,7 @@ pub fn resolve_qwen_image_2_hidden_states_cached(
         ));
     }
     Err(Error::Config(format!(
-        "Qwen-Image 2.1 Qwen3-VL hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+        "Qwen-Image 2.1 Qwen3-VL hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`--precomputed-hidden-states`); refusing silent fallback to random embeddings"
     )))
 }
 
@@ -5835,7 +5835,7 @@ pub fn resolve_kandinsky6_qwen25vl_hidden_states_cached(
         ));
     }
     Err(Error::Config(format!(
-        "Kandinsky 6.0 Qwen2.5-VL hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+        "Kandinsky 6.0 Qwen2.5-VL hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`--precomputed-hidden-states`); refusing silent fallback to random embeddings"
     )))
 }
 
@@ -5882,7 +5882,7 @@ pub fn resolve_ltx25_gemma_hidden_states_cached(
         ));
     }
     Err(Error::Config(format!(
-        "LTX-2.5 Gemma hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+        "LTX-2.5 Gemma hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`--precomputed-hidden-states`); refusing silent fallback to random embeddings"
     )))
 }
 
@@ -5925,7 +5925,7 @@ pub fn resolve_ideogram46_hidden_states_cached(
         ));
     }
     Err(Error::Config(format!(
-        "Ideogram 4.6 Qwen3-VL-8B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+        "Ideogram 4.6 Qwen3-VL-8B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`--precomputed-hidden-states`); refusing silent fallback to random embeddings"
     )))
 }
 
@@ -5963,7 +5963,7 @@ pub fn resolve_hy_nomas_hidden_states_cached(
         ));
     }
     Err(Error::Config(format!(
-        "Hy-Nomas Qwen2.5-VL-7B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+        "Hy-Nomas Qwen2.5-VL-7B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`--precomputed-hidden-states`); refusing silent fallback to random embeddings"
     )))
 }
 
@@ -6025,7 +6025,7 @@ pub fn resolve_minimax_h3_image_hidden_states_cached(
         ));
     }
     Err(Error::Config(format!(
-        "MiniMax-H3-Image Qwen3-VL hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+        "MiniMax-H3-Image Qwen3-VL hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`--precomputed-hidden-states`); refusing silent fallback to random embeddings"
     )))
 }
 
@@ -6092,7 +6092,7 @@ pub fn resolve_p_h3_image_hidden_states_cached(
         ));
     }
     Err(Error::Config(format!(
-        "p-h3-image Qwen3-VL-4B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+        "p-h3-image Qwen3-VL-4B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`--precomputed-hidden-states`); refusing silent fallback to random embeddings"
     )))
 }
 
@@ -6146,7 +6146,7 @@ pub fn resolve_flux3_klein_hidden_states_cached(
         ));
     }
     Err(Error::Config(format!(
-        "FLUX.3 Klein Qwen3-VL-4B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+        "FLUX.3 Klein Qwen3-VL-4B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`--precomputed-hidden-states`); refusing silent fallback to random embeddings"
     )))
 }
 
@@ -6229,7 +6229,7 @@ pub fn resolve_krea2_hidden_states_with_pictures_cached(
         ));
     }
     Err(Error::Config(format!(
-        "Krea 2 Qwen3-VL-4B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+        "Krea 2 Qwen3-VL-4B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`--precomputed-hidden-states`); refusing silent fallback to random embeddings"
     )))
 }
 
@@ -6276,7 +6276,7 @@ pub fn resolve_moss_image_hidden_states_with_client(
         ));
     }
     Err(Error::Config(format!(
-        "MOSS-Image Qwen3.5-9B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+        "MOSS-Image Qwen3.5-9B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`--precomputed-hidden-states`); refusing silent fallback to random embeddings"
     )))
 }
 
@@ -6824,7 +6824,7 @@ pub fn resolve_fibo2_bundles_cached(
         return assemble_fibo2_bundles_from_15_layers_f32(&raw, layer_dim);
     }
     Err(Error::Config(format!(
-        "Fibo 2.0 Qwen3-VL-4B 15-layer hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+        "Fibo 2.0 Qwen3-VL-4B 15-layer hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`--precomputed-hidden-states`); refusing silent fallback to random embeddings"
     )))
 }
 
@@ -7099,7 +7099,7 @@ pub fn resolve_anima_hidden_states_cached(
         ));
     }
     Err(Error::Config(format!(
-        "Anima Qwen3-0.6B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+        "Anima Qwen3-0.6B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`--precomputed-hidden-states`); refusing silent fallback to random embeddings"
     )))
 }
 
