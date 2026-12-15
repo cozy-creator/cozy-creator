@@ -98,7 +98,7 @@ pub struct Resolved {
     pub release: String,
     #[serde(default)]
     pub lane: String,
-    #[serde(rename = "commit")]
+    #[serde(rename = "checkpoint", alias = "commit")]
     pub checkpoint: ObjectRef,
     pub header: ObjectRef,
     #[serde(default)]
@@ -954,5 +954,64 @@ mod tests {
         assert!(payload.get("commit").is_none());
         assert_eq!(payload["checkpoint"]["sha256"], "a".repeat(64));
         assert_eq!(payload["checkpoint"]["length"], 512);
+    }
+
+    #[test]
+    fn resolved_deserializes_canonical_checkpoint_and_legacy_commit() {
+        let checkpoint_sha = "a".repeat(64);
+        let header_sha = "b".repeat(64);
+        let expected = Resolved {
+            release: "0.1.0".to_owned(),
+            lane: "bf16".to_owned(),
+            checkpoint: ObjectRef {
+                sha256: checkpoint_sha.clone(),
+                length: 512,
+            },
+            header: ObjectRef {
+                sha256: header_sha.clone(),
+                length: 1024,
+            },
+            reasons: vec!["fp8 skipped".to_owned()],
+        };
+
+        let canonical = serde_json::json!({
+            "model": "cozy/flux",
+            "release": "0.1.0",
+            "lane": "bf16",
+            "checkpoint": { "sha256": checkpoint_sha.as_str(), "length": 512 },
+            "header": { "sha256": header_sha.as_str(), "length": 1024 },
+            "reasons": ["fp8 skipped"],
+        });
+        let parsed_canonical: Resolved =
+            serde_json::from_slice(&serde_json::to_vec(&canonical).expect("canonical JSON"))
+                .expect("Resolved must deserialize canonical checkpoint field");
+        assert_eq!(parsed_canonical, expected);
+
+        let legacy = serde_json::json!({
+            "model": "cozy/flux",
+            "release": "0.1.0",
+            "lane": "bf16",
+            "commit": { "sha256": checkpoint_sha.as_str(), "length": 512 },
+            "header": { "sha256": header_sha.as_str(), "length": 1024 },
+            "reasons": ["fp8 skipped"],
+        });
+        let parsed_legacy: Resolved =
+            serde_json::from_slice(&serde_json::to_vec(&legacy).expect("legacy JSON"))
+                .expect("Resolved must deserialize legacy commit field");
+        assert_eq!(parsed_legacy, expected);
+
+        let serialized = serde_json::to_value(&expected).expect("Resolved serializes");
+        assert!(serialized.get("commit").is_none());
+        assert_eq!(serialized["checkpoint"]["sha256"], checkpoint_sha);
+        assert_eq!(serialized["checkpoint"]["length"], 512);
+
+        let ambiguous = serde_json::json!({
+            "release": "0.1.0",
+            "lane": "bf16",
+            "checkpoint": { "sha256": checkpoint_sha.as_str(), "length": 512 },
+            "commit": { "sha256": checkpoint_sha.as_str(), "length": 512 },
+            "header": { "sha256": header_sha.as_str(), "length": 1024 },
+        });
+        assert!(serde_json::from_value::<Resolved>(ambiguous).is_err());
     }
 }
