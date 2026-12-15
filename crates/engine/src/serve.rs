@@ -421,6 +421,7 @@ fn run_machine(
             })?;
     }
     boot.at("api");
+    let reach_addrs = reach_addresses(&api, grant.worker_port, endpoint.as_ref());
     let reach = reach(&api, grant.worker_port, endpoint.as_ref());
     let crate::api::Leaf { authority, cert_pem, key_pem, cert_der, readiness, started_at_ms } = identity;
     let identity = crate::api::MachineIdentity {
@@ -446,6 +447,7 @@ fn run_machine(
         mode: mode.name(),
         stuck: crate::machine::stuck::Before::watch(stuck, paths.clone(), broken.is_some()),
         broken,
+        reach_addresses: Arc::new(std::sync::RwLock::new(reach_addrs.clone())),
     };
     // The boot answer ends before the API takes its listener: one server answers at a time.
     booting.abort();
@@ -460,6 +462,7 @@ fn run_machine(
         // A run naming no Hub reads this rental's own Hub's public content.
         own_hub,
         reach,
+        reach_addrs,
     )?;
     drop(service);
     // The machine runs on its own threads until it is stopped.
@@ -516,6 +519,7 @@ fn start_api(
     service: &Arc<crate::service::Service>,
     own_hub: Option<crate::machine::grant::HubGrant>,
     reach: Option<String>,
+    reach_addresses: Vec<String>,
 ) -> io::Result<()> {
     use crate::api;
     let runs = wire_runs(generations, machine, service, own_hub)?;
@@ -527,12 +531,16 @@ fn start_api(
         /// provider mapped it, this computer's LAN address when it listens on every interface.
         #[serde(skip_serializing_if = "Option::is_none")]
         reach: Option<String>,
+        /// All non-loopback candidate `host:port` endpoints (LAN, Tailscale/CGNAT, optional public).
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        reach_addresses: Vec<String>,
         worker_id: &'a str,
         boot_id: &'a str,
         cert_pem: &'a str,
     }
     let ready = serde_json::to_vec(&Ready {
         reach,
+        reach_addresses,
         address: listener.local_addr()?.to_string(),
         worker_id: &identity.authority.worker_id,
         boot_id: &identity.authority.boot_id,
@@ -557,23 +565,89 @@ fn start_api(
         })?;
     Ok(())
 }
+/// All non-loopback candidate `host:port` endpoints where peers can reach `listener`,
+/// prioritized LAN first, then Tailscale/WireGuard CGNAT (`100.64.0.0/10`), then optional public address.
+pub(crate) fn reach_addresses(
+    listener: &std::net::TcpListener,
+    port: Option<u16>,
+    provider: Option<&crate::machine::endpoint::Endpoint>,
+) -> Vec<String> {
+    let Ok(bound) = listener.local_addr() else {
+        return vec![];
+    };
+    let public = provider.and_then(|endpoint| {
+        let mapped = endpoint.ports.get(&port.unwrap_or(bound.port()).to_string())?;
+        Some(format!("{}:{mapped}", endpoint.public_host))
+    });
+    if bound.ip().is_unspecified() {
+        let default_route = default_route_ipv4();
+        #[cfg(unix)]
+        let iface_ips = platform::net::ipv4_addresses();
+        #[cfg(not(unix))]
+        let iface_ips: Vec<std::net::Ipv4Addr> = Vec::new();
+        return filter_and_order_reach_addresses(bound.port(), default_route, &iface_ips, public);
+    }
+    let mut candidates = Vec::new();
+    if !bound.ip().is_loopback() && !bound.ip().is_unspecified() {
+        candidates.push(bound.to_string());
+    }
+    if let Some(public) = public {
+        candidates.push(public);
+    }
+    ::api::machine::order_peer_addresses(candidates)
+}
+
+/// Pure helper that filters out loopback/unspecified/multicast/link-local addresses and orders
+/// candidates as LAN -> Tailscale/CGNAT (`100.64.0.0/10`) -> public, preserving the active
+/// default-route LAN interface ahead of other local interfaces.
+fn filter_and_order_reach_addresses(
+    port: u16,
+    default_route: Option<std::net::Ipv4Addr>,
+    interface_ips: &[std::net::Ipv4Addr],
+    public: Option<String>,
+) -> Vec<String> {
+    let usable = |ip: std::net::Ipv4Addr| {
+        !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_link_local()
+    };
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(ip) = default_route.filter(|ip| usable(*ip)) {
+        candidates.push(std::net::SocketAddr::new(ip.into(), port).to_string());
+    }
+    for &ip in interface_ips {
+        if usable(ip) {
+            candidates.push(std::net::SocketAddr::new(ip.into(), port).to_string());
+        }
+    }
+    if let Some(public) = public {
+        candidates.push(public);
+    }
+    ::api::machine::order_peer_addresses(candidates)
+}
+
+fn default_route_ipv4() -> Option<std::net::Ipv4Addr> {
+    // A UDP connect picks the route and sends nothing.
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    probe.connect("1.1.1.1:53").ok()?;
+    match probe.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(v4) => Some(v4),
+        std::net::IpAddr::V6(_) => None,
+    }
+}
+
 /// Where other computers reach the API `listener`: the provider's public mapping of `port` on a
-/// pod, else this computer's LAN address (the one its default route leaves from) when it listens
-/// on every interface; none on loopback.
-pub(crate) fn reach(listener: &std::net::TcpListener, port: Option<u16>, provider: Option<&crate::machine::endpoint::Endpoint>) -> Option<String> {
+/// pod, else this computer's primary LAN/Tailscale address when it listens on every interface;
+/// none on loopback.
+pub(crate) fn reach(
+    listener: &std::net::TcpListener,
+    port: Option<u16>,
+    provider: Option<&crate::machine::endpoint::Endpoint>,
+) -> Option<String> {
     let bound = listener.local_addr().ok()?;
     if let Some(endpoint) = provider {
         let public = endpoint.ports.get(&port.unwrap_or(bound.port()).to_string())?;
         return Some(format!("{}:{public}", endpoint.public_host));
     }
-    if !bound.ip().is_unspecified() {
-        return None;
-    }
-    // A UDP connect picks the route and sends nothing.
-    let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    probe.connect("1.1.1.1:53").ok()?;
-    let lan = probe.local_addr().ok()?.ip();
-    (!lan.is_loopback() && !lan.is_unspecified()).then(|| format!("{lan}:{}", bound.port()))
+    reach_addresses(listener, port, None).into_iter().next()
 }
 
 /// A shared machine and its executors under one memory limit the kernel keeps: varena's host
@@ -600,3 +674,37 @@ fn contain(engine: &std::path::Path) {
 }
 
 const GIB: f64 = (1u64 << 30) as f64;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn filter_and_order_reach_addresses_excludes_loopback_and_prioritizes_lan_tailscale_public() {
+        let addrs = filter_and_order_reach_addresses(
+            8443,
+            Some(Ipv4Addr::new(192, 168, 1, 50)),
+            &[
+                Ipv4Addr::LOCALHOST,
+                Ipv4Addr::UNSPECIFIED,
+                Ipv4Addr::new(169, 254, 1, 2),
+                Ipv4Addr::new(224, 0, 0, 1),
+                Ipv4Addr::new(100, 88, 12, 34),
+                Ipv4Addr::new(172, 17, 0, 1),
+                Ipv4Addr::new(192, 168, 1, 50),
+                Ipv4Addr::new(100, 88, 12, 34),
+            ],
+            Some("203.0.113.5:18443".into()),
+        );
+        assert_eq!(
+            addrs,
+            vec![
+                "192.168.1.50:8443",
+                "172.17.0.1:8443",
+                "100.88.12.34:8443",
+                "203.0.113.5:18443",
+            ]
+        );
+    }
+}

@@ -60,6 +60,48 @@ impl fmt::Display for NodePhase {
     }
 }
 
+/// Trust tier of an authorized peer machine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum PeerTier {
+    /// Compute-only peer: may execute runs, never sync encrypted project vaults.
+    #[default]
+    Compute,
+    /// Trusted personal peer: may execute runs and sync encrypted project vaults.
+    VaultPeer,
+    /// A peer tier this reader does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+impl PeerTier {
+    /// The canonical wire spelling of this trust tier.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PeerTier::Compute => "compute",
+            PeerTier::VaultPeer => "vault_peer",
+            PeerTier::Unknown => "unknown",
+        }
+    }
+
+    /// Whether this tier is a recognized trust level (not [`PeerTier::Unknown`]).
+    pub fn is_known(self) -> bool {
+        self != PeerTier::Unknown
+    }
+
+    /// Whether peers at this tier are permitted to sync encrypted project vaults.
+    pub fn allows_vault_sync(self) -> bool {
+        self == PeerTier::VaultPeer
+    }
+}
+
+impl fmt::Display for PeerTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Shared node status fields flattened onto both [`crate::machine::StatusFrame`] and
 /// [`crate::calcifer::MachineStatus`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -386,6 +428,22 @@ mod tests {
             serde_json::from_str::<NodePhase>(r#""future_phase""#).unwrap(),
             NodePhase::Unknown
         );
+        assert_eq!(
+            serde_json::from_str::<PeerTier>(r#""compute""#).unwrap(),
+            PeerTier::Compute
+        );
+        assert_eq!(
+            serde_json::from_str::<PeerTier>(r#""vault_peer""#).unwrap(),
+            PeerTier::VaultPeer
+        );
+        assert_eq!(
+            serde_json::from_str::<PeerTier>(r#""future_tier""#).unwrap(),
+            PeerTier::Unknown
+        );
+        assert!(!PeerTier::Compute.allows_vault_sync());
+        assert!(PeerTier::VaultPeer.allows_vault_sync());
+        assert!(!PeerTier::Unknown.allows_vault_sync());
+        assert!(!PeerTier::Unknown.is_known());
         assert_eq!(
             serde_json::from_str::<MachineKind>(r#""future_kind""#).unwrap(),
             MachineKind::Unknown

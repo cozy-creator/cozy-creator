@@ -52,11 +52,11 @@ pub(crate) async fn end(ctx: &Context, name: &str, force: bool) -> Result<ExitCo
     }
     let said = match (machine.kind, changed) {
         _ if order => "The order is stopped: it buys nothing more. Once the Hub answers, Calcifer ends anything it placed; `cozy machine ls` shows it until then.".to_owned(),
-        (MachineKind::Added, true) => format!(
+        (MachineKind::Peer, true) => format!(
             "{} is no longer one of this computer's machines.",
             machine.name
         ),
-        (MachineKind::Added, false) => format!("{} was already removed.", machine.name),
+        (MachineKind::Peer, false) => format!("{} was already removed.", machine.name),
         (_, true) => format!(
             "{} shut down. Temporary pod files are gone. Local outputs and uploaded checkpoints remain.",
             machine.called()
@@ -96,7 +96,7 @@ pub(crate) async fn confirmed(ctx: &Context, calcifer: &Client, mut machine: Mac
         }
         // Not ending, not ended: as Calcifer holds it now. An added machine, which has no rental id, is named no more once removed.
         machine = match calcifer.get::<Machine>(&path).await {
-            Err(e) if e.kind == Kind::NotFound && machine.kind == MachineKind::Added => Machine { state: MachineState::Ended, ..machine },
+            Err(e) if e.kind == Kind::NotFound && machine.kind == MachineKind::Peer => Machine { state: MachineState::Ended, ..machine },
             now => now?,
         };
         if machine.state != MachineState::Ending {
@@ -182,7 +182,7 @@ async fn ended(
                 // Left the list: as Calcifer records it now. An added machine, which has no
                 // rental id, is named no more once removed.
                 None => match calcifer.get(path).await {
-                    Err(_) if machine.kind == MachineKind::Added => Machine { state: MachineState::Ended, ..machine },
+                    Err(_) if machine.kind == MachineKind::Peer => Machine { state: MachineState::Ended, ..machine },
                     now => now?,
                 },
             },

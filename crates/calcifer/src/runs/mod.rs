@@ -766,7 +766,7 @@ pub(crate) async fn unnamed_set(api: &Arc<Api>, project: Option<&str>) -> Result
                 let allowed: Vec<_> = list
                     .machines
                     .into_iter()
-                    .filter(|machine| machine.kind != MachineKind::Added)
+                    .filter(|machine| machine.kind != MachineKind::Peer)
                     .collect();
                 api::calcifer::render_set(&allowed)
             } else {

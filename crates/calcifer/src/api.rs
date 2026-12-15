@@ -828,6 +828,7 @@ async fn status(State(api): State<Arc<Api>>) -> Result<Json<CalciferStatus>, Ref
         heap_bytes: platform::heap::held(),
         home: api.machines.user_home.clone(),
         os_user: crate::loopback::own().map(ToString::to_string).unwrap_or_default(),
+        controller_key: api.machines.controller_key().unwrap_or_default(),
     }))
 }
 

@@ -8,7 +8,7 @@
 //! an engine that can't exit (cl-977) leaves its connections open in the kernel, and only an
 //! unanswered PING ends them, so its runs are attached again at the service after it.
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -101,10 +101,12 @@ impl Auth {
     }
 }
 
-/// One machine, reached at `address` (`host:port`) through its pinned leaf.
+/// One machine, reached at `address` (`host:port`) — or across multiple candidate peer addresses
+/// (LAN, Tailscale/CGNAT, public) — through its pinned leaf.
 #[derive(Clone)]
 pub(crate) struct Machine {
-    origin: Url,
+    origin: Arc<RwLock<Url>>,
+    candidates: Arc<Vec<String>>,
     pin: [u8; 32],
     auth: Auth,
     control: reqwest::Client,
@@ -132,16 +134,53 @@ pub(crate) struct Output {
 
 impl Machine {
     pub(crate) fn new(address: &str, pin: [u8; 32], auth: Auth) -> Result<Self, Error> {
-        let origin = Url::parse(&format!("https://{address}/"))
-            .map_err(|e| Error::Unreachable(format!("the machine's address {address}: {e}")))?;
+        Self::with_addresses(address, &[], pin, auth)
+    }
+
+    /// Creates a machine client with a primary `address` and optional additional candidate
+    /// `addresses` (ordered LAN -> Tailscale/CGNAT -> public and deduplicated). When more than
+    /// one candidate is present, connects race pinned-TLS handshakes in Happy-Eyeballs order and
+    /// promote the winning candidate across control and bulk lanes.
+    pub(crate) fn with_addresses(
+        address: &str,
+        extra: &[String],
+        pin: [u8; 32],
+        auth: Auth,
+    ) -> Result<Self, Error> {
+        let candidates = api::machine::order_peer_addresses(
+            std::iter::once(address.to_owned()).chain(extra.iter().cloned()),
+        );
+        let initial = candidates.first().map(String::as_str).unwrap_or(address);
+        let origin = Url::parse(&format!("https://{initial}/"))
+            .map_err(|e| Error::Unreachable(format!("the machine's address {initial}: {e}")))?;
         let control = builder(pin, &[b"h2"]).build().map_err(transport)?;
         Ok(Self {
-            origin,
+            origin: Arc::new(RwLock::new(origin)),
+            candidates: Arc::new(candidates),
             pin,
             auth,
             control,
             private: None,
         })
+    }
+
+    /// Races pinned-TLS connects across all configured candidate endpoints (Happy Eyeballs) and
+    /// updates the shared active origin to the first reachable endpoint presenting `self.pin`.
+    pub(crate) async fn select_reachable(&self) -> Result<String, Error> {
+        if self.candidates.len() <= 1 {
+            return Ok(self.candidates.first().cloned().unwrap_or_default());
+        }
+        let winner = race_pinned_connect(
+            &self.candidates,
+            self.pin,
+            HAPPY_EYEBALLS_DELAY,
+            CONNECT_PROBE_TIMEOUT,
+        )
+        .await?;
+        let url = Url::parse(&format!("https://{winner}/"))
+            .map_err(|e| Error::Unreachable(format!("the machine's address {winner}: {e}")))?;
+        *self.origin.write().unwrap_or_else(|e| e.into_inner()) = url;
+        Ok(winner)
     }
 
     pub(crate) fn with_private(&self, scope: crate::private_io::Scope) -> Self {
@@ -150,7 +189,8 @@ impl Machine {
 
     /// Which worker this is: its address and certificate pin.
     pub(crate) fn identity(&self) -> String {
-        format!("{}#{}", self.origin, hex::encode(self.pin))
+        let origin = self.origin.read().unwrap_or_else(|e| e.into_inner());
+        format!("{origin}#{}", hex::encode(self.pin))
     }
 
     /// Feature/authentication probe before any private file bytes cross the wire.
@@ -206,14 +246,28 @@ impl Machine {
 
     /// The machine's frame. Without a credential: identity, version, capabilities and receipt.
     pub(crate) async fn status(&self) -> Result<StatusFrame, Error> {
-        let request = self.request(Method::GET, path::STATUS, &[]).timeout(STATUS_WAIT);
-        json(send(request.header(header::ACCEPT, "application/json")).await?).await
+        let first = async {
+            let request = self.request(Method::GET, path::STATUS, &[]).timeout(STATUS_WAIT);
+            json(send(request.header(header::ACCEPT, "application/json")).await?).await
+        }
+        .await;
+        match first {
+            Err(Error::Unreachable(_)) if self.candidates.len() > 1 => {
+                self.select_reachable().await?;
+                let request = self.request(Method::GET, path::STATUS, &[]).timeout(STATUS_WAIT);
+                json(send(request.header(header::ACCEPT, "application/json")).await?).await
+            }
+            other => other,
+        }
     }
 
     /// The machine's frame, then again whenever it changes.
     pub(crate) async fn watch(
         &self,
     ) -> Result<impl Stream<Item = Result<StatusFrame, Error>> + Send + 'static, Error> {
+        if self.candidates.len() > 1 {
+            self.select_reachable().await?;
+        }
         let request = self.request(Method::GET, path::STATUS, &[]);
         let events = sse(send(request.header(header::ACCEPT, "text/event-stream")).await?)?;
         Ok(events.filter_map(|event| async move {
@@ -454,7 +508,7 @@ impl Machine {
 
     /// `template` with each `{parameter}` filled from `args`, in order, as one path segment.
     fn url(&self, template: &str, args: &[&str]) -> Url {
-        let mut url = self.origin.clone();
+        let mut url = self.origin.read().unwrap_or_else(|e| e.into_inner()).clone();
         let mut args = args.iter();
         let mut segments = url.path_segments_mut().expect("an https URL has a path");
         segments.clear();
@@ -793,6 +847,117 @@ fn transport(error: reqwest::Error) -> Error {
 
 /// How long `presented_leaf` waits for TCP connect + TLS handshake.
 const LEAF_WAIT: Duration = Duration::from_secs(10);
+/// Stagger delay between starting successive candidate peer endpoints (Happy Eyeballs).
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+/// Per-candidate TCP + pinned-TLS handshake timeout when racing multiple peer endpoints.
+const CONNECT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Probes a single `host:port` candidate by completing a TCP connect and TLS 1.3 handshake
+/// verified strictly against `pin`.
+async fn probe_pinned_connect(address: &str, pin: [u8; 32], timeout: Duration) -> Result<(), Error> {
+    let unreachable = |e: std::io::Error| Error::Unreachable(format!("{address}: {e}"));
+    let timed_out = || {
+        Error::Unreachable(format!(
+            "{address}: pinned-TLS connect timed out after {}s",
+            timeout.as_secs()
+        ))
+    };
+    let pinned = Arc::new(Pinned::new(pin));
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls(pinned)));
+    let name = ServerName::try_from(SERVER_NAME).expect("a DNS name");
+    tokio::time::timeout(timeout, async move {
+        let tcp = tokio::net::TcpStream::connect(address)
+            .await
+            .map_err(unreachable)?;
+        connector.connect(name, tcp).await.map_err(unreachable)?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| timed_out())?
+}
+
+/// Races pinned-TLS connects across `candidates` in staggered Happy-Eyeballs order, returning
+/// the first candidate whose TCP connect and pinned-TLS handshake succeed.
+///
+/// Candidate 0 starts immediately. Subsequent candidates start after `stagger` (or immediately
+/// when an earlier in-flight candidate fails fast), so a healthy LAN endpoint wins without
+/// opening a Tailscale connection while an unreachable LAN falls back to Tailscale cleanly.
+pub(crate) async fn race_pinned_connect(
+    candidates: &[String],
+    pin: [u8; 32],
+    stagger: Duration,
+    timeout: Duration,
+) -> Result<String, Error> {
+    if candidates.is_empty() {
+        return Err(Error::Unreachable("no candidate addresses to connect".into()));
+    }
+    if candidates.len() == 1 {
+        probe_pinned_connect(&candidates[0], pin, timeout).await?;
+        return Ok(candidates[0].clone());
+    }
+    let mut set = tokio::task::JoinSet::new();
+    let mut next_idx = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+
+    let first = candidates[0].clone();
+    next_idx += 1;
+    set.spawn(async move {
+        let res = probe_pinned_connect(&first, pin, timeout).await;
+        (first, res)
+    });
+
+    while !set.is_empty() || next_idx < candidates.len() {
+        if next_idx < candidates.len() {
+            tokio::select! {
+                joined = set.join_next(), if !set.is_empty() => {
+                    match joined {
+                        Some(Ok((addr, Ok(())))) => {
+                            set.abort_all();
+                            return Ok(addr);
+                        }
+                        Some(Ok((_, Err(err)))) => {
+                            errors.push(err.to_string());
+                            let cand = candidates[next_idx].clone();
+                            next_idx += 1;
+                            set.spawn(async move {
+                                let res = probe_pinned_connect(&cand, pin, timeout).await;
+                                (cand, res)
+                            });
+                        }
+                        Some(Err(join_err)) => {
+                            errors.push(format!("connect task failed: {join_err}"));
+                        }
+                        None => {}
+                    }
+                }
+                () = tokio::time::sleep(stagger) => {
+                    let cand = candidates[next_idx].clone();
+                    next_idx += 1;
+                    set.spawn(async move {
+                        let res = probe_pinned_connect(&cand, pin, timeout).await;
+                        (cand, res)
+                    });
+                }
+            }
+        } else {
+            match set.join_next().await {
+                Some(Ok((addr, Ok(())))) => {
+                    set.abort_all();
+                    return Ok(addr);
+                }
+                Some(Ok((_, Err(err)))) => {
+                    errors.push(err.to_string());
+                }
+                Some(Err(join_err)) => {
+                    errors.push(format!("connect task failed: {join_err}"));
+                }
+                None => break,
+            }
+        }
+    }
+
+    Err(Error::Unreachable(errors.join("; ")))
+}
 
 /// The TLS leaf (DER) the machine at `address` presents, whatever it is. Nothing is sent: the
 /// handshake is refused once the leaf is seen.
@@ -1043,5 +1208,55 @@ mod tests {
         }
         let err = decoder.next().expect("expected event overflow error").unwrap_err();
         assert!(err.contains("16 MiB"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn machine_with_addresses_orders_and_deduplicates_candidates() {
+        let machine = super::Machine::with_addresses(
+            "203.0.113.5:8443",
+            &[
+                "100.88.12.34:8443".into(),
+                "192.168.1.50:8443".into(),
+                "100.88.12.34:8443".into(),
+            ],
+            [0u8; 32],
+            super::Auth::None,
+        )
+        .unwrap();
+        assert_eq!(
+            machine.candidates.as_slice(),
+            &[
+                "192.168.1.50:8443".to_owned(),
+                "100.88.12.34:8443".to_owned(),
+                "203.0.113.5:8443".to_owned(),
+            ]
+        );
+        assert!(machine.identity().starts_with("https://192.168.1.50:8443/#"));
+    }
+
+    #[tokio::test]
+    async fn race_pinned_connect_rejects_empty_and_unreachable_candidates() {
+        let empty = super::race_pinned_connect(
+            &[],
+            [0u8; 32],
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(200),
+        )
+        .await;
+        assert!(matches!(empty, Err(super::Error::Unreachable(_))));
+
+        // Bind then drop an ephemeral port to obtain a reliably closed loopback address.
+        let closed_addr = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().to_string()
+        };
+        let err = super::race_pinned_connect(
+            &[closed_addr.clone(), closed_addr],
+            [0u8; 32],
+            std::time::Duration::from_millis(25),
+            std::time::Duration::from_millis(500),
+        )
+        .await;
+        assert!(matches!(err, Err(super::Error::Unreachable(_))));
     }
 }

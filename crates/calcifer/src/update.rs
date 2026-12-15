@@ -136,7 +136,7 @@ impl Machines {
             return Ok(None);
         }
         let row = self.named(name)?;
-        let others = row.as_ref().is_some_and(|row| row.kind == MachineKind::Added || !self.ordered_here(row));
+        let others = row.as_ref().is_some_and(|row| row.kind == MachineKind::Peer || !self.ordered_here(row));
         if others || held {
             return Ok(None);
         }

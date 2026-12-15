@@ -632,6 +632,7 @@ impl Machines {
                         state: MachineState::Booting,
                         served: false,
                         reason: None,
+                        tier: None,
                     };
                     // An order stopped while this answer was on its way is released.
                     if self.withdrawn(ask)? {
@@ -758,6 +759,7 @@ impl Machines {
             state: MachineState::Booting,
             served: false,
             reason: None,
+            tier: None,
         };
         let mut machine = Machine::from(&row);
         machine.placeholder = placeholder(&machine, None, RentBody::of(ask).ok().map(|body| body.request).as_ref());
@@ -1372,6 +1374,7 @@ impl Machines {
             key: hub.device_key(&self.home),
             served: false,
             reason: None,
+            tier: None,
         };
         match self.store().adopt(&row) {
             Ok(Some(row)) if row.endpoint.is_some() => self.watch(&row),
@@ -1392,8 +1395,8 @@ impl Machines {
             false => vec![],
         };
         let pending = self.pending_end(&row.name)?;
-        // An added machine nothing holds is removed now: no Hub is asked.
-        if row.kind == MachineKind::Added && pending.is_none() && (force || owed.is_empty()) {
+        // A peer machine nothing holds is removed now: no Hub is asked.
+        if row.kind == MachineKind::Peer && pending.is_none() && (force || owed.is_empty()) {
             self.ended(&row.name, "removed from this computer");
             let machine = self.picture(&self.row(&row.name)?)?;
             return Ok(Ended { machine, changed: true, abandoned });
@@ -2116,6 +2119,7 @@ fn endpoint(rental: &types::Rental) -> Option<Endpoint> {
     Some(Endpoint {
         worker_id: present(&rental.worker_id)?,
         address: present(&rental.worker_address)?,
+        addresses: vec![],
         pin: pin_of(rental.cert_pem.as_deref()?)?,
     })
 }
