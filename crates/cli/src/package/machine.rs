@@ -53,7 +53,10 @@ pub(crate) async fn install(ctx: &Context, package: String, code: Option<api::co
             .ok()
             .and_then(|interface| interface.public().first().map(|name| name.to_string()));
         if let Some(callable) = first {
-            next.insert(0, format!("cozy run {package}/{callable} --describe"));
+            let display_target = api::target::PackageTarget::from_package_and_function(package, &callable)
+                .map(|target| target.to_string())
+                .unwrap_or_else(|_| format!("{package}/{callable}"));
+            next.insert(0, format!("cozy run {display_target} --describe"));
         }
     }
     output::next(ctx, &next.iter().map(String::as_str).collect::<Vec<_>>());

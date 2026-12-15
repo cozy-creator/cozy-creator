@@ -1007,7 +1007,7 @@ pub fn extract_json_object_with_key(
 
 /// Ordered sampler step planned for `llama_sampler_chain_add` (pure-Rust testable without
 /// `libllama`).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SamplerStep {
     /// Repetition / frequency / presence penalty (`llama_sampler_init_penalties`).
     Penalties {
@@ -1016,6 +1016,11 @@ pub enum SamplerStep {
         penalty_repeat: f32,
         penalty_freq: f32,
         penalty_present: f32,
+    },
+    /// GBNF grammar constraint (`llama_sampler_init_grammar`).
+    Grammar {
+        grammar: String,
+        root: String,
     },
     /// Top-K truncation (`llama_sampler_init_top_k`).
     TopK(i32),
@@ -1046,6 +1051,34 @@ pub fn build_sampler_plan(
     n_vocab: i32,
     n_ctx: u32,
 ) -> Result<Vec<SamplerStep>, EngineError> {
+    build_sampler_plan_with_grammar(
+        temperature,
+        top_p,
+        top_k,
+        presence_penalty,
+        seed,
+        n_vocab,
+        n_ctx,
+        None,
+    )
+}
+
+/// Build the ordered `llama_sampler` chain plan with an optional GBNF grammar constraint.
+///
+/// When `grammar` is `Some(g)`, [`SamplerStep::Grammar`] is placed before top-k / top-p / temp /
+/// dist / greedy so logit masking strictly restricts every downstream sampler to grammar-valid
+/// tokens.
+#[allow(clippy::too_many_arguments)]
+pub fn build_sampler_plan_with_grammar(
+    temperature: f32,
+    top_p: f32,
+    top_k: Option<i32>,
+    presence_penalty: Option<f32>,
+    seed: u32,
+    n_vocab: i32,
+    n_ctx: u32,
+    grammar: Option<&str>,
+) -> Result<Vec<SamplerStep>, EngineError> {
     if !temperature.is_finite() || temperature < 0.0 {
         return Err(EngineError::ContextInit(format!(
             "invalid temperature {temperature} (must be finite and >= 0)"
@@ -1070,8 +1103,20 @@ pub fn build_sampler_plan(
             "invalid presence_penalty {p} (must be finite)"
         )));
     }
+    if let Some(g) = grammar {
+        if g.trim().is_empty() {
+            return Err(EngineError::ContextInit(
+                "grammar must not be empty".into(),
+            ));
+        }
+        if g.contains('\0') {
+            return Err(EngineError::ContextInit(
+                "grammar must not contain interior NUL bytes".into(),
+            ));
+        }
+    }
 
-    let mut steps = Vec::with_capacity(5);
+    let mut steps = Vec::with_capacity(6);
     if let Some(p) = presence_penalty
         && p != 0.0
     {
@@ -1087,6 +1132,13 @@ pub fn build_sampler_plan(
             penalty_repeat: 1.0,
             penalty_freq: 0.0,
             penalty_present: p,
+        });
+    }
+
+    if let Some(g) = grammar {
+        steps.push(SamplerStep::Grammar {
+            grammar: g.to_owned(),
+            root: crate::json_schema::ROOT_RULE.to_owned(),
         });
     }
 
@@ -3047,12 +3099,12 @@ pub mod live {
     use tensorfs::store::Checkpoint;
 
     use super::{
-        build_sampler_plan, check_final_norm_ith_fallback, compute_grown_n_ctx, dynamic_max_n_ctx,
-        estimate_kv_cache_bytes, plan_text_hidden_state_batch, resolve_effective_drop_idx,
-        validate_ggml_2d_tensor_layout, EngineConfig, EngineError, GenerationOutput,
-        GenerationStats, GpuLayerBudget, HiddenStateCaptureState, HiddenStateOutput,
-        HiddenStateSpec, HiddenStateStats, HiddenStateTarget, LoadTimings, SamplerStep,
-        StopStreamBuffer, TextHiddenStateBatchPlan, MAX_GPU_LOAD_ATTEMPTS,
+        build_sampler_plan_with_grammar, check_final_norm_ith_fallback, compute_grown_n_ctx,
+        dynamic_max_n_ctx, estimate_kv_cache_bytes, plan_text_hidden_state_batch,
+        resolve_effective_drop_idx, validate_ggml_2d_tensor_layout, EngineConfig, EngineError,
+        GenerationOutput, GenerationStats, GpuLayerBudget, HiddenStateCaptureState,
+        HiddenStateOutput, HiddenStateSpec, HiddenStateStats, HiddenStateTarget, LoadTimings,
+        SamplerStep, StopStreamBuffer, TextHiddenStateBatchPlan, MAX_GPU_LOAD_ATTEMPTS,
     };
     use crate::allocator::AllocatorBridge;
     use crate::ffi;
@@ -4891,7 +4943,7 @@ pub mod live {
 
             // SAFETY: `self.vocab` is valid.
             let n_vocab = unsafe { ffi::llama_vocab_n_tokens(self.vocab) };
-            let sampler = build_sampler(req, n_vocab, self.n_ctx)?;
+            let sampler = build_sampler(req, self.vocab, n_vocab, self.n_ctx)?;
 
             let prefill_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -5629,10 +5681,11 @@ pub mod live {
 
     fn build_sampler(
         req: &GenerationRequest,
+        vocab: *const ffi::LlamaVocab,
         n_vocab: i32,
         n_ctx: u32,
     ) -> Result<SamplerGuard, EngineError> {
-        let plan = build_sampler_plan(
+        let plan = build_sampler_plan_with_grammar(
             req.temperature,
             req.top_p,
             req.top_k,
@@ -5640,6 +5693,7 @@ pub mod live {
             req.seed,
             n_vocab,
             n_ctx,
+            req.grammar.as_deref(),
         )?;
         // SAFETY: `llama_sampler_chain_default_params` and `llama_sampler_chain_init` have no preconditions.
         let chain = unsafe {
@@ -5652,30 +5706,71 @@ pub mod live {
             ));
         }
         let guard = SamplerGuard { ptr: chain };
-        // SAFETY: `guard.ptr` is a valid sampler chain; each `llama_sampler_chain_add` transfers
-        // ownership of the child sampler into `guard.ptr`.
-        unsafe {
-            for step in plan {
-                let child = match step {
-                    SamplerStep::Penalties {
-                        n_vocab,
-                        penalty_last_n,
-                        penalty_repeat,
-                        penalty_freq,
-                        penalty_present,
-                    } => ffi::llama_sampler_init_penalties(
-                        n_vocab,
-                        penalty_last_n,
-                        penalty_repeat,
-                        penalty_freq,
-                        penalty_present,
-                    ),
-                    SamplerStep::TopK(k) => ffi::llama_sampler_init_top_k(k),
-                    SamplerStep::TopP { p, min_keep } => ffi::llama_sampler_init_top_p(p, min_keep),
-                    SamplerStep::Temp(t) => ffi::llama_sampler_init_temp(t),
-                    SamplerStep::Dist { seed } => ffi::llama_sampler_init_dist(seed),
-                    SamplerStep::Greedy => ffi::llama_sampler_init_greedy(),
-                };
+        for step in plan {
+            let child = match step {
+                SamplerStep::Penalties {
+                    n_vocab,
+                    penalty_last_n,
+                    penalty_repeat,
+                    penalty_freq,
+                    penalty_present,
+                } => {
+                    // SAFETY: Pure FFI sampler constructor; ownership transfers to `guard.ptr` below.
+                    unsafe {
+                        ffi::llama_sampler_init_penalties(
+                            n_vocab,
+                            penalty_last_n,
+                            penalty_repeat,
+                            penalty_freq,
+                            penalty_present,
+                        )
+                    }
+                }
+                SamplerStep::Grammar { grammar, root } => {
+                    let c_grammar = CString::new(grammar).map_err(|_| {
+                        EngineError::ContextInit(
+                            "grammar string contains interior NUL byte".into(),
+                        )
+                    })?;
+                    let c_root = CString::new(root).map_err(|_| {
+                        EngineError::ContextInit(
+                            "grammar root rule contains interior NUL byte".into(),
+                        )
+                    })?;
+                    // SAFETY: `vocab` is live for the lifetime of `LlamaEngine`, and
+                    // `llama_sampler_init_grammar` copies `grammar_str` and `grammar_root`
+                    // into owned `std::string`s during initialization (returning null on parse error).
+                    let ptr = unsafe {
+                        ffi::llama_sampler_init_grammar(
+                            vocab,
+                            c_grammar.as_ptr(),
+                            c_root.as_ptr(),
+                        )
+                    };
+                    if ptr.is_null() {
+                        return Err(EngineError::ContextInit(
+                            "llama_sampler_init_grammar rejected GBNF grammar".into(),
+                        ));
+                    }
+                    ptr
+                }
+                // SAFETY: Pure FFI sampler constructors; ownership transfers to `guard.ptr` below.
+                SamplerStep::TopK(k) => unsafe { ffi::llama_sampler_init_top_k(k) },
+                SamplerStep::TopP { p, min_keep } => unsafe {
+                    ffi::llama_sampler_init_top_p(p, min_keep)
+                },
+                SamplerStep::Temp(t) => unsafe { ffi::llama_sampler_init_temp(t) },
+                SamplerStep::Dist { seed } => unsafe { ffi::llama_sampler_init_dist(seed) },
+                SamplerStep::Greedy => unsafe { ffi::llama_sampler_init_greedy() },
+            };
+            if child.is_null() {
+                return Err(EngineError::ContextInit(
+                    "llama_sampler_init returned null".into(),
+                ));
+            }
+            // SAFETY: `guard.ptr` is a valid sampler chain and `child` is non-null; ownership of
+            // `child` transfers into `guard.ptr`.
+            unsafe {
                 ffi::llama_sampler_chain_add(guard.ptr, child);
             }
         }
@@ -6367,6 +6462,74 @@ mod tests {
         // Non-finite presence_penalty is refused.
         assert!(build_sampler_plan(0.0, 1.0, None, Some(f32::NAN), 0, 1000, 512).is_err());
         assert!(build_sampler_plan(0.0, 1.0, None, Some(f32::INFINITY), 0, 1000, 512).is_err());
+    }
+
+    #[test]
+    fn build_sampler_plan_with_grammar_places_grammar_before_decoding_samplers() {
+        let gbnf = "root ::= \"true\" | \"false\"\n";
+        let greedy = build_sampler_plan_with_grammar(
+            0.0,
+            1.0,
+            None,
+            Some(1.0),
+            0,
+            1000,
+            512,
+            Some(gbnf),
+        )
+        .expect("greedy + grammar");
+        assert_eq!(
+            greedy,
+            vec![
+                SamplerStep::Penalties {
+                    n_vocab: 1000,
+                    penalty_last_n: 512,
+                    penalty_repeat: 1.0,
+                    penalty_freq: 0.0,
+                    penalty_present: 1.0,
+                },
+                SamplerStep::Grammar {
+                    grammar: gbnf.to_owned(),
+                    root: "root".to_owned(),
+                },
+                SamplerStep::Greedy,
+            ]
+        );
+
+        let stochastic = build_sampler_plan_with_grammar(
+            0.7,
+            0.9,
+            Some(20),
+            None,
+            7,
+            1000,
+            512,
+            Some(gbnf),
+        )
+        .expect("stochastic + grammar");
+        assert_eq!(
+            stochastic,
+            vec![
+                SamplerStep::Grammar {
+                    grammar: gbnf.to_owned(),
+                    root: "root".to_owned(),
+                },
+                SamplerStep::TopK(20),
+                SamplerStep::TopP { p: 0.9, min_keep: 1 },
+                SamplerStep::Temp(0.7),
+                SamplerStep::Dist { seed: 7 },
+            ]
+        );
+
+        // Empty or interior-NUL grammar is refused before hitting FFI.
+        assert!(
+            build_sampler_plan_with_grammar(0.0, 1.0, None, None, 0, 1000, 512, Some("   "))
+                .is_err()
+        );
+        assert!(
+            build_sampler_plan_with_grammar(0.0, 1.0, None, None, 0, 1000, 512, Some("root ::= \"a\0\""))
+                .is_err()
+        );
     }
 
     #[test]

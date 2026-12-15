@@ -967,6 +967,13 @@ unsafe extern "C" {
         addr: *mut c_void,
     ) -> c_int;
     pub fn ggml_backend_view_init(tensor: *mut GgmlTensor) -> c_int;
+    /// Initialize a GBNF grammar-constrained sampler (`llama.h` b13235). Returns null if
+    /// `grammar_str` fails to parse or `grammar_root` is missing.
+    pub fn llama_sampler_init_grammar(
+        vocab: *const LlamaVocab,
+        grammar_str: *const c_char,
+        grammar_root: *const c_char,
+    ) -> *mut LlamaSampler;
 }
 
 #[cfg(all(feature = "llama", cozy_llama_shim))]

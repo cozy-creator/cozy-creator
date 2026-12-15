@@ -15,7 +15,7 @@ use api::{
     config::Origin,
     error::{Error, Kind},
     interface::Interface,
-    target::Published,
+    target::{PackageTarget, Published, display_package},
 };
 
 use crate::api::Api;
@@ -308,7 +308,10 @@ fn answer(
     let published = !release_from.local();
     let callable = function.as_deref().and_then(|name| interface.callables.iter().find(|c| c.name == name));
     let contract = callable.map(|callable| {
-        let text = api::contract::contract(&format!("{package}/{}", callable.name), interface, callable);
+        let display_target = PackageTarget::from_package_and_function(&package, &callable.name)
+            .map(|target| target.to_string())
+            .unwrap_or_else(|_| format!("{package}/{}", callable.name));
+        let text = api::contract::contract(&display_target, interface, callable);
         let said = match release_from {
             ReleaseFrom::Local => None,
             ReleaseFrom::Source => Some(format!("from source: {release}")),
@@ -330,7 +333,16 @@ fn answer(
     });
     let next = match function {
         Some(_) => vec![],
-        None => public.iter().take(2).map(|name| format!("cozy run {package}/{name} --describe")).collect(),
+        None => public
+            .iter()
+            .take(2)
+            .map(|name| {
+                let display_target = PackageTarget::from_package_and_function(&package, name)
+                    .map(|target| target.to_string())
+                    .unwrap_or_else(|_| format!("{package}/{name}"));
+                format!("cozy run {display_target} --describe")
+            })
+            .collect(),
     };
     Target { package, function, release, release_from, summary, interface: document, functions, contract, request, next }
 }
@@ -409,7 +421,7 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
                     {
                         (pkg, fn_name, found, Some(builtin))
                     } else if owned_err.kind == Kind::NotFound {
-                        let first = package.trim_start_matches("_/");
+                        let first = display_package(&package);
                         return Err(Error::new(
                             Kind::NotFound,
                             "package_not_found",
@@ -421,7 +433,7 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
                     }
                 }
                 Err(e) if e.kind == Kind::NotFound => {
-                    let first = package.trim_start_matches("_/");
+                    let first = display_package(&package);
                     return Err(Error::new(
                         Kind::NotFound,
                         "package_not_found",
@@ -555,7 +567,7 @@ async fn release_of(api: &Arc<Api>, hub: &str, package: &str, release: Option<&s
     };
     let held = held.expect("a machine's run");
     let chosen = asked.into_iter().next().ok_or_else(|| {
-        Error::new(Kind::NotFound, "release_absent", format!("{} has no published release.", package.trim_start_matches("_/")))
+        Error::new(Kind::NotFound, "release_absent", format!("{} has no published release.", display_package(package)))
     })?;
     let card = card_of(api, hub, package, &chosen).await?;
     let from = if from == ReleaseFrom::Latest && held.releases(package).contains(&chosen.as_str()) {
@@ -614,7 +626,7 @@ async fn unversioned(api: &Arc<Api>, hub: &str, package: &str, held: &Held) -> R
     read.newest(package)?;
     let candidates: Vec<String> = api::release::candidates(read.open()).into_iter().map(str::to_owned).collect();
     let newest = candidates.first().cloned().unwrap_or_default();
-    let shown = package.trim_start_matches("_/");
+    let shown = display_package(package);
     let machine = &held.machine;
     // What it holds that the Hub still has: an older one is said; a yanked one is said as moved off.
     let had = api::release::newest(holds.iter().copied().filter(|release| read.released.contains(*release) && *release != newest));
@@ -828,5 +840,88 @@ mod wasm_target_tests {
         // Mismatched release and non-builtin packages must return None.
         assert!(builtin_fallback_for("_/ideogram-4-6", None, Some("9.9.9")).is_none());
         assert!(builtin_fallback_for("alice/custom-pkg", None, None).is_none());
+    }
+
+    #[test]
+    fn answer_formats_canonical_first_party_and_third_party_targets() {
+        let qwen4 = api::builtins::find("qwen4").expect("qwen4 builtin");
+        let document = qwen4.interface_value();
+        let interface = Interface::parse(&document).expect("qwen4 interface parses");
+
+        // First-party package silently drops `_/` in `next` hints and `contract`.
+        let pkg_only = answer(
+            "_/qwen4".to_owned(),
+            None,
+            "0.1.0".to_owned(),
+            ReleaseFrom::Installed,
+            "Qwen4".to_owned(),
+            document.clone(),
+            &interface,
+        );
+        assert!(
+            pkg_only.next.iter().all(|hint| !hint.contains("_/")),
+            "first-party next hints must drop `_/` prefix: {:?}",
+            pkg_only.next
+        );
+        assert!(
+            pkg_only.next.iter().any(|hint| hint == "cozy run qwen4/ask --describe"),
+            "expected canonical first-party hint, got {:?}",
+            pkg_only.next
+        );
+
+        let fn_target = answer(
+            "_/qwen4".to_owned(),
+            Some("ask".to_owned()),
+            "0.1.0".to_owned(),
+            ReleaseFrom::Installed,
+            "Qwen4".to_owned(),
+            document.clone(),
+            &interface,
+        );
+        assert!(
+            fn_target
+                .contract
+                .as_deref()
+                .is_some_and(|c| c.starts_with("qwen4/ask")),
+            "first-party contract header must use canonical silent org: {:?}",
+            fn_target.contract
+        );
+
+        // Third-party package preserves full `org/package/function` in `next` and `contract`.
+        let third_party = answer(
+            "alice/anime-detailer".to_owned(),
+            None,
+            "1.0.0".to_owned(),
+            ReleaseFrom::Latest,
+            "Anime detailer".to_owned(),
+            document.clone(),
+            &interface,
+        );
+        assert!(
+            third_party
+                .next
+                .iter()
+                .any(|hint| hint == "cozy run alice/anime-detailer/ask --describe"),
+            "expected full org/package/function hint, got {:?}",
+            third_party.next
+        );
+
+        let third_party_fn = answer(
+            "alice/anime-detailer".to_owned(),
+            Some("ask".to_owned()),
+            "1.0.0".to_owned(),
+            ReleaseFrom::Latest,
+            "Anime detailer".to_owned(),
+            document,
+            &interface,
+        );
+        assert!(
+            third_party_fn
+                .contract
+                .as_deref()
+                .is_some_and(|c| c.starts_with("alice/anime-detailer/ask")),
+            "third-party contract header must keep org/package/function: {:?}",
+            third_party_fn.contract
+        );
     }
 }

@@ -159,6 +159,12 @@ pub struct QwenVlmRequest {
     pub stop: Vec<String>,
     pub video_sampling: VideoSamplingParams,
     pub n_ctx: Option<u32>,
+    /// Optional JSON Schema constraining each turn's output via `llama.cpp` GBNF decoding.
+    #[serde(default)]
+    pub schema: Option<Value>,
+    /// Compiled GBNF grammar derived from [`Self::schema`] during `PrepareRequest`.
+    #[serde(default)]
+    pub grammar: Option<String>,
 }
 
 impl QwenVlmRequest {
@@ -250,6 +256,20 @@ impl QwenVlmRequest {
         let stop = parse_stop(obj)?;
         let video_sampling = parse_video_sampling(obj)?;
         let n_ctx = parse_n_ctx(obj)?;
+        let (schema, grammar) = match obj.get("schema") {
+            None | Some(Value::Null) => (None, None),
+            Some(schema_val) => {
+                let gbnf = crate::json_schema::json_schema_to_gbnf(schema_val)
+                    .map_err(|e| e.to_string())?;
+                (Some(schema_val.clone()), Some(gbnf))
+            }
+        };
+        if schema.is_some() && thinking {
+            return Err(
+                "structured `schema` cannot be combined with `thinking=true`; set `thinking=false` for grammar-constrained JSON output"
+                    .into(),
+            );
+        }
 
         let (response_kind, turns) = match ep.as_str() {
             "write" => {
@@ -290,6 +310,8 @@ impl QwenVlmRequest {
             stop,
             video_sampling,
             n_ctx,
+            schema,
+            grammar,
         })
     }
 
@@ -517,6 +539,8 @@ impl QwenVlmRequest {
             stop,
             multimodal,
             n_ctx: self.n_ctx,
+            schema: self.schema.clone(),
+            grammar: self.grammar.clone(),
         })
     }
 
@@ -2797,5 +2821,62 @@ mod tests {
                 .contains("Reasoning effort is set to low.<|im_end|>\n")
                 && implicit_turns[0].prompt.ends_with("<|im_start|>assistant\n<think>")
         );
+    }
+
+    #[test]
+    fn qwen4_ask_supports_structured_json_schema_and_rejects_conflicts() {
+        let judge_schema = json!({
+            "type": "object",
+            "properties": {
+                "extra_fingers": { "type": "boolean" },
+                "broken_text": { "type": "boolean" },
+                "ok": { "type": "boolean" },
+                "reason": { "type": "string" }
+            },
+            "required": ["extra_fingers", "broken_text", "ok", "reason"],
+            "additionalProperties": false
+        });
+
+        let req = QwenVlmRequest::from_payload(
+            "qwen4:app",
+            "ask",
+            &json!({
+                "prompt": "Inspect this generated image for artifacts.",
+                "schema": judge_schema,
+            }),
+        )
+        .expect("qwen4/ask with valid JSON schema succeeds");
+        assert_eq!(req.schema.as_ref(), Some(&judge_schema));
+        let gbnf = req
+            .grammar
+            .as_deref()
+            .expect("schema compiles to GBNF grammar");
+        assert!(gbnf.starts_with("root ::="));
+        assert!(gbnf.contains("extra_fingers"));
+        assert!(gbnf.contains("broken_text"));
+        assert!(gbnf.contains("reason"));
+
+        let turns = req
+            .materialize_turns(&BTreeMap::new(), None, None, None)
+            .expect("materialize turns");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].schema.as_ref(), Some(&judge_schema));
+        assert_eq!(turns[0].grammar.as_deref(), Some(gbnf));
+
+        // Invalid schema is refused eagerly at PrepareRequest.
+        assert!(QwenVlmRequest::from_payload(
+            "qwen4:app",
+            "ask",
+            &json!({ "prompt": "hi", "schema": {"type": "bogus"} })
+        )
+        .is_err());
+
+        // `thinking=true` + `schema` is refused explicitly because GBNF forbids `<think>` prefix.
+        assert!(QwenVlmRequest::from_payload(
+            "qwen4:app",
+            "ask",
+            &json!({ "prompt": "hi", "thinking": true, "schema": judge_schema })
+        )
+        .is_err());
     }
 }
