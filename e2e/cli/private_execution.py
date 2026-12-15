@@ -192,7 +192,7 @@ def main() -> None:
     parser.add_argument("--project", required=True, type=Path)
     parser.add_argument("--view", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--cli", type=Path, default=Path.home() / ".cozy/bin/cozy")
+    parser.add_argument("--cli", type=Path, default=Path.home() / ".local/bin/cozy")
     args = parser.parse_args()
     if os.name != "posix" or not Path("/proc").is_dir():
         raise SystemExit("private local execution is qualified on Linux; other OSes use trusted remote execution")

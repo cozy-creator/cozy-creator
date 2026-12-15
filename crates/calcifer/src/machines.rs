@@ -107,6 +107,9 @@ pub(crate) struct Machines {
     pub(crate) arrivals: tokio::sync::watch::Sender<u64>,
     /// Anonymous performance data: whether it's sent, and the reports waiting (cl-1006).
     pub(crate) reports: crate::reports::Reports,
+    /// In-flight rental key aliases being minted between `write_key` and `begin_ask`, protecting
+    /// them from concurrent orphan key sweeps during `list_hubs()`.
+    pub(crate) minting_rental_keys: Mutex<HashSet<String>>,
 }
 
 /// How long a rental may say nothing after an update restarted it before this computer calls it broken (cl-977). Its own
@@ -233,6 +236,7 @@ impl Machines {
             lists: crate::prefetch::Lists::default(),
             arrivals: tokio::sync::watch::channel(0).0,
             reports,
+            minting_rental_keys: Mutex::default(),
             calcifer,
         });
         me.calcifer.serve_with(&me);

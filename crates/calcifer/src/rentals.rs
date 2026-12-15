@@ -512,6 +512,17 @@ impl Machines {
         // quote's, rents nothing (409 rental.price_rose). It reads 0 as no cap, so 0 is sent as 1.
         let cap = request.max_usd_micros_per_hour.unwrap_or(quote.price_usd_micros_per_hour);
         request.max_usd_micros_per_hour = Some(cap.max(1));
+        // Hold an in-flight guard on `alias` BEFORE writing `rental-<alias>.pem` so a concurrent
+        // `list_hubs()` orphan sweep can never delete the freshly minted key before `begin_ask`
+        // persists the pending ask in `state.db`.
+        struct MintingKey<'a>(&'a Machines, String);
+        impl Drop for MintingKey<'_> {
+            fn drop(&mut self) {
+                lock(&self.0.minting_rental_keys).remove(&self.1);
+            }
+        }
+        lock(&self.minting_rental_keys).insert(alias.clone());
+        let _minting = MintingKey(self, alias.clone());
         write_key(&self.home.rental_key(&alias), &signer)?;
         let ask = Ask {
             key: key.to_owned(),
@@ -519,21 +530,34 @@ impl Machines {
             hub: origin.into(),
             digest,
             body: serde_json::to_vec(&RentBody { request, quote, stopped: false }).expect("serializes"),
-            machine: Some(alias),
+            machine: Some(alias.clone()),
             run,
             state: AskState::Pending,
             reason: None,
         };
         // A project's run is named in its own journal alone (cl-1066, no traces): Calcifer's row of the order keeps no run.
         let recorded = Ask { run: ask.run.clone().filter(|run| !self.project_run(run)), ..ask };
-        let (ask, fresh) = self.store().begin_ask(&recorded).map_err(|e| match e {
+        let began = self.store().begin_ask(&recorded).map_err(|e| match e {
             crate::store::StoreError::Conflict(_) => Error::new(
                 Kind::Conflict,
                 "idempotency_conflict",
                 format!("The key {key:?} was already used for a different rental."),
             ),
             e => internal(e),
-        })?;
+        });
+        drop(_minting);
+        let (ask, fresh) = match began {
+            Ok((ask, fresh)) => {
+                if !fresh {
+                    self.cleanup_rental_alias_key(&alias);
+                }
+                (ask, fresh)
+            }
+            Err(err) => {
+                self.cleanup_rental_alias_key(&alias);
+                return Err(err);
+            }
+        };
         Ok((ask, fresh))
     }
 
@@ -1403,42 +1427,45 @@ impl Machines {
     }
 
     /// Collects every `rental-*.pem` path and `rental_id` currently belonging to a live/booting
-    /// rental, pending rent/end ask, or live Hub listing so pruning never deletes an active key
-    /// or SSH known_hosts entry.
+    /// rental, pending rent/end ask, in-flight `ask_rent` key mint, or live Hub listing so
+    /// pruning never deletes an active key or SSH known_hosts entry. Fails closed (`Err`) if
+    /// `state.db` cannot be read so callers skip pruning rather than deleting live artifacts.
     fn protected_rental_artifacts(
         &self,
-    ) -> (
-        std::collections::HashSet<std::path::PathBuf>,
-        std::collections::HashSet<String>,
-    ) {
+    ) -> Result<
+        (
+            std::collections::HashSet<std::path::PathBuf>,
+            std::collections::HashSet<String>,
+        ),
+        crate::store::StoreError,
+    > {
         let mut keys = std::collections::HashSet::new();
         let mut ids = std::collections::HashSet::new();
-        if let Ok(rows) = self.store().machines() {
-            for row in rows {
-                if row.state == MachineState::Ended {
-                    continue;
-                }
-                if is_rental_pem_in_keys_dir(&self.home, &row.key) {
-                    keys.insert(row.key);
-                }
-                keys.insert(self.home.rental_key(&row.name));
-                if let Some(id) = row.rental_id {
-                    keys.insert(self.home.rental_key(&id));
-                    ids.insert(id);
-                }
+        for alias in lock(&self.minting_rental_keys).iter() {
+            keys.insert(self.home.rental_key(alias));
+        }
+        for row in self.store().machines()? {
+            if row.state == MachineState::Ended {
+                continue;
+            }
+            if is_rental_pem_in_keys_dir(&self.home, &row.key) {
+                keys.insert(row.key);
+            }
+            keys.insert(self.home.rental_key(&row.name));
+            if let Some(id) = row.rental_id {
+                keys.insert(self.home.rental_key(&id));
+                ids.insert(id);
             }
         }
-        if let Ok(asks) = self.store().pending_asks() {
-            for ask in asks {
-                if let Some(alias) = ask.machine {
-                    keys.insert(self.home.rental_key(&alias));
-                }
-                if ask.kind == AskKind::End
-                    && let Some(id) = ask.key.strip_prefix("end-")
-                {
-                    keys.insert(self.home.rental_key(id));
-                    ids.insert(id.to_owned());
-                }
+        for ask in self.store().pending_asks()? {
+            if let Some(alias) = ask.machine {
+                keys.insert(self.home.rental_key(&alias));
+            }
+            if ask.kind == AskKind::End
+                && let Some(id) = ask.key.strip_prefix("end-")
+            {
+                keys.insert(self.home.rental_key(id));
+                ids.insert(id.to_owned());
             }
         }
         let listings = lock(&self.hubs.listings);
@@ -1451,7 +1478,7 @@ impl Machines {
                 }
             }
         }
-        (keys, ids)
+        Ok((keys, ids))
     }
 
     /// Deletes the ephemeral `rental-*.pem` key(s) and `ssh/<rental_id>.known_hosts` entry of a
@@ -1464,21 +1491,27 @@ impl Machines {
         if row.kind != MachineKind::Rental {
             return;
         }
-        let (protected_keys, protected_ids) = self.protected_rental_artifacts();
+        let (protected_keys, protected_ids) = match self.protected_rental_artifacts() {
+            Ok(sets) => sets,
+            Err(e) => {
+                warn!(machine = name, "skipping rental artifact cleanup: {e}");
+                return;
+            }
+        };
         remove_rental_key_if_unprotected(&self.home, &row.key, &protected_keys);
         remove_rental_key_if_unprotected(&self.home, &self.home.rental_key(&row.name), &protected_keys);
         if let Some(id) = row.rental_id.as_deref() {
             remove_rental_key_if_unprotected(&self.home, &self.home.rental_key(id), &protected_keys);
-            if !protected_ids.contains(id) {
-                let _ = std::fs::remove_file(self.home.ssh_known_hosts(id));
-            }
+            remove_ssh_known_hosts_if_unprotected(&self.home, id, &protected_ids);
         }
     }
 
     /// Deletes an ephemeral `rental-<alias>.pem` minted for a rent ask that was refused or
     /// withdrawn before creating a live rental.
     fn cleanup_rental_alias_key(&self, alias: &str) {
-        let (protected_keys, _) = self.protected_rental_artifacts();
+        let Ok((protected_keys, _)) = self.protected_rental_artifacts() else {
+            return;
+        };
         remove_rental_key_if_unprotected(&self.home, &self.home.rental_key(alias), &protected_keys);
     }
 
@@ -1487,20 +1520,25 @@ impl Machines {
     /// every active Hub listed cleanly), also sweeps any orphaned `rental-*.pem` and
     /// `ssh/*.known_hosts` files not referenced by any live rental or pending ask.
     pub(crate) fn prune_ended_rental_artifacts(&self, sweep_orphans: bool) {
-        let (protected_keys, protected_ids) = self.protected_rental_artifacts();
-        if let Ok(rows) = self.store().machines() {
-            for row in rows {
-                if row.kind != MachineKind::Rental || row.state != MachineState::Ended {
-                    continue;
-                }
-                remove_rental_key_if_unprotected(&self.home, &row.key, &protected_keys);
-                remove_rental_key_if_unprotected(&self.home, &self.home.rental_key(&row.name), &protected_keys);
-                if let Some(id) = row.rental_id.as_deref() {
-                    remove_rental_key_if_unprotected(&self.home, &self.home.rental_key(id), &protected_keys);
-                    if !protected_ids.contains(id) {
-                        let _ = std::fs::remove_file(self.home.ssh_known_hosts(id));
-                    }
-                }
+        let (protected_keys, protected_ids) = match self.protected_rental_artifacts() {
+            Ok(sets) => sets,
+            Err(e) => {
+                warn!("skipping rental artifact prune: {e}");
+                return;
+            }
+        };
+        let Ok(rows) = self.store().machines() else {
+            return;
+        };
+        for row in rows {
+            if row.kind != MachineKind::Rental || row.state != MachineState::Ended {
+                continue;
+            }
+            remove_rental_key_if_unprotected(&self.home, &row.key, &protected_keys);
+            remove_rental_key_if_unprotected(&self.home, &self.home.rental_key(&row.name), &protected_keys);
+            if let Some(id) = row.rental_id.as_deref() {
+                remove_rental_key_if_unprotected(&self.home, &self.home.rental_key(id), &protected_keys);
+                remove_ssh_known_hosts_if_unprotected(&self.home, id, &protected_ids);
             }
         }
         if sweep_orphans {
@@ -2527,6 +2565,31 @@ fn remove_rental_key_if_unprotected(
     }
 }
 
+/// Strictly checks that `path` is a regular `*.known_hosts` file directly inside `home.ssh()`.
+/// Prevents symlinks or path-traversal rental IDs from ever unlinking files outside `home.ssh()`.
+fn is_ssh_known_hosts_in_ssh_dir(home: &Home, path: &std::path::Path) -> bool {
+    path.parent() == Some(home.ssh().as_path())
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".known_hosts"))
+        && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+fn remove_ssh_known_hosts_if_unprotected(
+    home: &Home,
+    rental_id: &str,
+    protected_ids: &std::collections::HashSet<String>,
+) {
+    if protected_ids.contains(rental_id) {
+        return;
+    }
+    let path = home.ssh_known_hosts(rental_id);
+    if is_ssh_known_hosts_in_ssh_dir(home, &path) {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 /// Sweeps `home.keys()` for orphaned `rental-*.pem` files and `home.ssh()` for orphaned
 /// `*.known_hosts` files not in the active/pending protected sets.
 fn prune_orphan_rental_files(
@@ -2543,7 +2606,7 @@ fn prune_orphan_rental_files(
     if let Ok(entries) = std::fs::read_dir(home.ssh()) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file())
+            if is_ssh_known_hosts_in_ssh_dir(home, &path)
                 && let Some(rental_id) = path
                     .file_name()
                     .and_then(|name| name.to_str())

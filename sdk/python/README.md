@@ -9,7 +9,7 @@ By default `CozyClient()` discovers the running Calcifer daemon in order:
 
 1. Explicit `base_url` / `token` arguments
 2. `$COZY_API_URL` / `$COZY_API_TOKEN` environment variables
-3. `~/.cozy/calcifer/calcifer.lock.holder` (or `$COZY_HOME/calcifer/calcifer.lock.holder`)
+3. `$XDG_RUNTIME_DIR/cozy/calcifer.lock.holder` (Linux), `~/.cozy/run/calcifer.lock.holder` (or `$COZY_HOME/run/calcifer.lock.holder`), falling back to legacy `calcifer/calcifer.lock.holder`
 
 TensorHub discovery endpoints (`guide()`, `discover()`, `routing()`) default to `$COZY_HUB_URL`
 or `https://tensorhub.com` and never forward the local Calcifer bearer token. Regular runs and

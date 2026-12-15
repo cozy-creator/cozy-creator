@@ -128,16 +128,10 @@ pub fn main() -> ExitCode {
             }
             Err(error) => Err(refuse(&loaded.home, error)),
         },
-        Err(error) => {
-            let fallback_home = std::env::var_os("COZY_HOME")
-                .filter(|v| !v.is_empty())
-                .map(Home::at)
-                .or_else(|| std::env::home_dir().map(|user_home| Home::under(&user_home)));
-            match fallback_home {
-                Some(home) => Err(refuse(&home, error)),
-                None => Err(error),
-            }
-        }
+        Err(error) => match Home::from_env() {
+            Some(home) => Err(refuse(&home, error)),
+            None => Err(error),
+        },
     };
     match served {
         Ok(Stopped::Updated) => successor(),

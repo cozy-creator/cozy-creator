@@ -211,7 +211,7 @@ hub_down_install() {
     [ -n "$held" ] && break
     sleep 1
   done
-  [ -n "$held" ] || check "hub down install: this computer didn't hold $E2E_RELAY 0.1.0 two minutes after its install: $(grep -a 'held here' "$HOME/.cozy/calcifer/diagnostics.log" 2> /dev/null | tail -2)"
+  [ -n "$held" ] || check "hub down install: this computer didn't hold $E2E_RELAY 0.1.0 two minutes after its install: $(grep -a 'held here' "$(calcifer_diagnostics_path)" 2> /dev/null | tail -2)"
   # Local code calling the same root package, locked and run here with the Hub up: what uv holds for a lock with it down.
   hd_relay "$OUT/hdi-warm" hdi_warm
   cell hdi-warm "$OUT/hdi-warm/relay" "text=warm" || true

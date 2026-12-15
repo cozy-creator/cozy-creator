@@ -77,7 +77,7 @@ if [ "$SHARD" = containment ] || [ "$SHARD" = containment-web ]; then
   step candidates; candidates
   systemctl --user stop cozy-calcifer.service
   mkdir -p "$OUT/containment"
-  python3 - "$HOME/.cozy/bin/cozy" "$OUT/containment/ready.json" "$SHARD" "${CAND_RT:-}" "${CAND_TFS:-}" <<'PY'
+  python3 - "$COZY" "$OUT/containment/ready.json" "$SHARD" "${CAND_RT:-}" "${CAND_TFS:-}" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
 binary, ready = map(Path, sys.argv[1:3])
@@ -113,7 +113,7 @@ calcifer_diagnostics() {
   awk '/^diagnostics *=/ { next } { print } /^\[calcifer\]/ { print "diagnostics = true"; put = 1 } END { if (!put) printf "\n[calcifer]\ndiagnostics = true\n" }' "$config" > "$config.next" && mv "$config.next" "$config"
   # `cozy restart`, not a signal: Git Bash's kill reaches no Windows pid (cl-989).
   cozy --json restart > "$OUT/diagnostics-restart.json" 2>&1 || fail "Calcifer did not start again with its diagnostics: $(tail -c 300 "$OUT/diagnostics-restart.json")"
-  [ -f "$HOME/.cozy/calcifer/diagnostics.log" ] || fail "Calcifer kept no diagnostics log"
+  [ -f "$(calcifer_diagnostics_path)" ] || fail "Calcifer kept no diagnostics log"
 }
 
 # The candidate set end to end: a request through Engine, the Runtime and TensorFS to the reply, no model.

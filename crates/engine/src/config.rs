@@ -183,7 +183,8 @@ fn known(name: &str) -> bool {
         || crate::machine::local_sidecars::KNOWN_ENV_NAMES.contains(&name)
         || matches!(
             name,
-            crate::device_executor::ENV_EXEC_SILENCE_TIMEOUT_S
+            shared::HOME_ENV
+                | crate::device_executor::ENV_EXEC_SILENCE_TIMEOUT_S
                 | crate::device_executor::ENV_CUSTOM_KERNEL_WATCHDOG_S
                 | crate::service::ENV_GPU_FENCE_TIMEOUT_S
                 | crate::machine::lifecycle::ENV_KEEPALIVE_MAX_EXTENSION_S

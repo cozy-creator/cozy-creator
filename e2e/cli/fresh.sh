@@ -70,7 +70,7 @@ fresh_ubuntu() {
       cat /tmp/install.txt
       grep -q "Install them now with sudo" /tmp/install.txt || { echo "FRESH-FAIL: no question asked"; exit 1; }
       command -v fusermount3 > /dev/null || { echo "FRESH-FAIL: no fusermount3 after the install"; exit 1; }
-      su alice -c "cd ~ && printf \"a long enough passphrase\" > pass && ~/.cozy/bin/cozy new vaulted --passphrase-file pass --recovery-out recovery && cd vaulted && ~/.cozy/bin/cozy --json vault status" > /tmp/vault.json 2>&1 \
+      su alice -c "cd ~ && COZY_BIN=~/.local/bin/cozy; [ -x \"\$COZY_BIN\" ] || COZY_BIN=~/.cozy/bin/cozy; printf \"a long enough passphrase\" > pass && \"\$COZY_BIN\" new vaulted --passphrase-file pass --recovery-out recovery && cd vaulted && \"\$COZY_BIN\" --json vault status" > /tmp/vault.json 2>&1 \
         || { cat /tmp/vault.json; echo "FRESH-FAIL: cozy new made no encrypted project"; exit 1; }
       cat /tmp/vault.json
       grep -q "\"encrypted\": *true" /tmp/vault.json || { echo "FRESH-FAIL: the project is not encrypted"; exit 1; }
@@ -87,7 +87,7 @@ fresh_no_terminal() {
       useradd -m bob
       su bob -c "curl -LsSf $URL/cozy-installer.sh | COZY_DOWNLOAD_URL=$URL sh" < /dev/null > /tmp/install.txt 2>&1 || { cat /tmp/install.txt; echo "FRESH-FAIL: the install failed"; exit 1; }
       cat /tmp/install.txt
-      su bob -c "~/.cozy/bin/cozy --version" || { echo "FRESH-FAIL: no cozy after the install"; exit 1; }
+      su bob -c "COZY_BIN=~/.local/bin/cozy; [ -x \"\$COZY_BIN\" ] || COZY_BIN=~/.cozy/bin/cozy; \"\$COZY_BIN\" --version" || { echo "FRESH-FAIL: no cozy after the install"; exit 1; }
       grep -q "apt-get install -y .*fuse3" /tmp/install.txt || { echo "FRESH-FAIL: the command was not said"; exit 1; }
     ' > "$OUT/fresh-no-terminal.txt" 2>&1 || true
   ! grep -q FRESH-FAIL "$OUT/fresh-no-terminal.txt" && grep -q "apt-get install -y .*fuse3" "$OUT/fresh-no-terminal.txt" \

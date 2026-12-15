@@ -45,7 +45,7 @@ def main() -> None:
     verify.add_argument("--verify-rekey", action="store_true", help="verify retained target history on the caller's already-rotated mount; execute no work")
     verify.add_argument("--verify-decrypt", action="store_true", help="verify and run a retained target after the project becomes plaintext")
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--cli", type=Path, default=Path.home() / ".cozy/bin/cozy")
+    parser.add_argument("--cli", type=Path, default=Path.home() / ".local/bin/cozy")
     args = parser.parse_args()
     if os.name != "posix" or not Path("/proc").is_dir():
         raise SystemExit("controlled private alias execution qualification requires Linux")

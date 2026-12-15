@@ -133,7 +133,7 @@ jobs:
         env:
           COZY: ${{ inputs.cozy }}
         run: |
-          bin=$HOME/.cozy/bin; mkdir -p "$bin"; echo "$bin" >> "$GITHUB_PATH"
+          bin=$HOME/.local/bin; mkdir -p "$bin"; echo "$bin" >> "$GITHUB_PATH"; echo "$HOME/.cozy/bin" >> "$GITHUB_PATH"
           if [ "$COZY" = released ]; then
             curl -LsSf https://tensorhub.com/install.sh | sh
           elif [[ $COZY == v* ]]; then
@@ -142,7 +142,8 @@ jobs:
             gh run download "$COZY" -R cozy-creator/cozy-creator -p 'cozy-*' -D dev
             install -m 0755 dev/cozy-*/cozy-linux-x86_64 "$bin/cozy"
           fi
-          "$bin/cozy" --version
+          cozy_bin=$bin/cozy; [ -x "$cozy_bin" ] || cozy_bin=$HOME/.cozy/bin/cozy
+          "$cozy_bin" --version
       # A link that dies (the Hub's 503s, 22:22-22:27Z on 11-18) left two sessions' ssh waiting out its 5400 s timeout on idle
       # pods (44407508649, 44408751569). This runner's ssh, `cozy machine ssh`'s too, gives up after a minute with no answer:
       # the step fails and the session's own cleanup ends its pod.

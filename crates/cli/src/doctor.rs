@@ -78,8 +78,10 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     }
     let mut checks = calcifer(ctx).await;
     let up = checks.iter().all(|c| c.ok);
-    checks.push(service(ctx));
-    if let Some(check) = duplicate_binary(ctx, args.fix) {
+    let svc = service(ctx);
+    let service_ready = svc.ok;
+    checks.push(svc);
+    if let Some(check) = duplicate_binary(ctx, args.fix, service_ready) {
         checks.push(check);
     }
     if up {
@@ -459,9 +461,10 @@ fn service(ctx: &Context) -> Check {
 }
 
 /// Detects a legacy duplicate `~/.cozy/bin/cozy` alongside the canonical `~/.local/bin/cozy`
-/// (or Homebrew) installation; `--fix` removes the stale duplicate once it is no longer the
-/// active or running executable.
-fn duplicate_binary(ctx: &Context, fix: bool) -> Option<Check> {
+/// (or Homebrew) installation; `--fix` removes the stale duplicate only once the OS service check
+/// succeeded (`service_ok`) and confirmed the service no longer points at `~/.cozy/bin/cozy`, and
+/// the duplicate is neither the active installed path nor the currently running executable.
+fn duplicate_binary(ctx: &Context, fix: bool, service_ok: bool) -> Option<Check> {
     let canonical = ctx.home.binary();
     let legacy = ctx.home.legacy_binary();
     if canonical == legacy || !canonical.is_file() || !legacy.is_file() {
@@ -479,7 +482,7 @@ fn duplicate_binary(ctx: &Context, fix: bool) -> Option<Check> {
     let legacy_canonical = legacy.canonicalize().ok();
     let running_legacy = current.is_some() && current == legacy_canonical;
     let active_is_legacy = active.as_deref() == Some(legacy.as_path());
-    if fix && !running_legacy && !active_is_legacy {
+    if fix && service_ok && !running_legacy && !active_is_legacy {
         match std::fs::remove_file(&legacy) {
             Ok(()) => {
                 return Some(Check::fixed(
@@ -499,6 +502,16 @@ fn duplicate_binary(ctx: &Context, fix: bool) -> Option<Check> {
                 ));
             }
         }
+    }
+    if fix && !service_ok {
+        return Some(Check::ok(
+            "binary",
+            format!(
+                "kept legacy duplicate {} because the service definition is not updated to {} yet",
+                legacy.display(),
+                canonical.display()
+            ),
+        ));
     }
     Some(Check::ok(
         "binary",

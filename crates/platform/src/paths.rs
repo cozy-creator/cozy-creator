@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Home {
     root: PathBuf,
+    explicit_root: bool,
 }
 
 /// Alias for [`Home`], exposing Cozy's persistent, runtime (`$XDG_RUNTIME_DIR/cozy` / `run/`),
@@ -17,12 +18,27 @@ pub type CozyDirs = Home;
 impl Home {
     /// The home at `.cozy` in `user_home`.
     pub fn under(user_home: &Path) -> Self {
-        Self::at(user_home.join(".cozy"))
+        Self {
+            root: user_home.join(".cozy"),
+            explicit_root: false,
+        }
     }
 
     /// A root the config or `COZY_HOME` names instead.
     pub fn at(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            explicit_root: true,
+        }
+    }
+
+    /// Resolves the active Cozy home from the process environment: explicit `COZY_HOME` via
+    /// [`Home::at`], else `<user_home>/.cozy` via [`Home::under`].
+    pub fn from_env() -> Option<Self> {
+        if let Some(cozy_home) = std::env::var_os("COZY_HOME").filter(|v| !v.is_empty()) {
+            return Some(Self::at(cozy_home));
+        }
+        std::env::home_dir().map(|user_home| Self::under(&user_home))
     }
 
     /// Creates the root, private to this user: it holds keys, tokens and run payloads.
@@ -38,7 +54,7 @@ impl Home {
     /// overriding it. Isolated homes (tests, CI sandboxes, explicit `COZY_HOME`) keep runtime and
     /// cache state under `<root>/run` and `<root>/cache` for 100% isolation.
     fn uses_os_dirs(&self) -> bool {
-        if std::env::var_os("COZY_HOME").is_some_and(|v| !v.is_empty()) {
+        if self.explicit_root || std::env::var_os("COZY_HOME").is_some_and(|v| !v.is_empty()) {
             return false;
         }
         let Some(login) = login_home() else {
@@ -100,10 +116,11 @@ impl Home {
     }
 
     /// Canonical installer binary path: `<user_home>/.local/bin/cozy` for a standard `<user_home>/.cozy`
-    /// home (matching `cargo-dist`), falling back to `<root>/bin/cozy` for non-standard `COZY_HOME`
-    /// roots.
+    /// home (matching `cargo-dist`), staying inside `<COZY_HOME>/bin/cozy` when `COZY_HOME` /
+    /// [`Home::at`] overrides the home root.
     pub fn binary(&self) -> PathBuf {
-        if self.root.file_name().is_some_and(|name| name == ".cozy")
+        if !self.explicit_root
+            && std::env::var_os("COZY_HOME").is_none_or(|v| v.is_empty())
             && let Some(user_home) = self.root.parent()
         {
             return user_home.join(".local").join("bin").join(exe("cozy"));
@@ -312,8 +329,9 @@ fn canonical_or_parent(path: &Path) -> PathBuf {
     })
 }
 
-/// Validates `$XDG_RUNTIME_DIR` on Linux (absolute, real directory, owned by euid, mode `0700`,
-/// not read-only) and returns `$XDG_RUNTIME_DIR/cozy` when safe to use.
+/// Validates `$XDG_RUNTIME_DIR` on Linux (absolute, real directory, owned by euid, strict owner-only
+/// mode `0700` with no group/other bits, writable filesystem) and returns `$XDG_RUNTIME_DIR/cozy`
+/// when safe to use. Fails closed on any metadata or `statvfs` error.
 #[cfg(target_os = "linux")]
 fn linux_xdg_runtime_dir() -> Option<PathBuf> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -322,22 +340,27 @@ fn linux_xdg_runtime_dir() -> Option<PathBuf> {
         .filter(|path| path.is_absolute())?;
     let euid = rustix::process::geteuid().as_raw();
     let meta = std::fs::metadata(&xdg).ok()?;
+    let mode = meta.permissions().mode();
     if !meta.is_dir()
         || meta.uid() != euid
-        || (meta.permissions().mode() & 0o700) != 0o700
-        || rustix::fs::statvfs(&xdg)
-            .is_ok_and(|stat| stat.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY))
+        || (mode & 0o700) != 0o700
+        || (mode & 0o077) != 0
+        || !rustix::fs::statvfs(&xdg)
+            .is_ok_and(|stat| !stat.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY))
     {
         return None;
     }
     let cozy = xdg.join("cozy");
-    if let Ok(cozy_meta) = std::fs::symlink_metadata(&cozy)
-        && (cozy_meta.file_type().is_symlink()
+    if let Ok(cozy_meta) = std::fs::symlink_metadata(&cozy) {
+        let cozy_mode = cozy_meta.permissions().mode();
+        if cozy_meta.file_type().is_symlink()
             || !cozy_meta.is_dir()
             || cozy_meta.uid() != euid
-            || (cozy_meta.permissions().mode() & 0o700) != 0o700)
-    {
-        return None;
+            || (cozy_mode & 0o700) != 0o700
+            || (cozy_mode & 0o077) != 0
+        {
+            return None;
+        }
     }
     Some(cozy)
 }
@@ -519,6 +542,16 @@ mod tests {
         std::fs::write(home.installed(), custom.to_string_lossy().as_bytes()).unwrap();
         assert_eq!(home.launcher().as_deref(), Some(custom.as_path()));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_cozy_home_stays_inside_root_even_when_named_dot_cozy() {
+        let dir = scratch_dir("explicit-cozy-home");
+        let explicit = Home::at(dir.join(".cozy"));
+        assert_eq!(explicit.binary(), dir.join(".cozy/bin").join(exe("cozy")));
+        assert_eq!(explicit.runtime_dir(), dir.join(".cozy/run"));
+        assert_eq!(explicit.cache_dir(), dir.join(".cozy/cache"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

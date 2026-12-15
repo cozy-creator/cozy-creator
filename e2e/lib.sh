@@ -31,8 +31,8 @@ set -euo pipefail
 E2E=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$E2E/test-hub.sh"
 OUT='' CAND_COZY='' POD_ENGINE='' CAND_TFS='' CAND_RT='' PACKAGES='' PUBLISHED='' KEY='' SKU='' INSTALLED='' SHARD='' MODEL='' RELEASE='' MAX_HOURLY=1.00 MAX_USD=0.80 QUOTE='' RENT_WAIT=1200 RENT_LOCK='' PUBLICATION_LOG=''
-COZY=$HOME/.cozy/bin/cozy
-[ "${RUNNER_OS:-}" != Windows ] || COZY=$HOME/.cozy/bin/cozy.exe
+COZY=$HOME/.local/bin/cozy
+[ "${RUNNER_OS:-}" != Windows ] || COZY=$HOME/.local/bin/cozy.exe
 # Whether this OS runs models on its own machine, `local` (platform::Os::local_inference): Linux. macOS and Windows
 # run on rented Linux GPUs, and every verb that would use `local` refuses `local_unavailable`.
 LOCAL=1
@@ -126,12 +126,17 @@ install_cozy() {
     export PATH="$(dirname "$COZY"):$PATH"
   elif [ "$RUNNER_OS" = Windows ]; then
     $ps -NoProfile -ExecutionPolicy Bypass -c 'irm https://tensorhub.com/install.ps1 | iex' || fail "the installer failed"
+    [ -x "$COZY" ] || [ ! -x "$HOME/.cozy/bin/cozy.exe" ] || COZY=$HOME/.cozy/bin/cozy.exe
     found=$(powershell -NoProfile -c '[Environment]::GetEnvironmentVariable("Path", "User")' | tr ';' '\n' | tr -d '\r' | grep -Fix "$(cygpath -w "$(dirname "$COZY")")" || true)
     [ -n "$found" ] || fail "the user's PATH does not hold $(dirname "$COZY")"
   else
     curl -LsSf --retry 3 --retry-all-errors https://tensorhub.com/install.sh | sh || fail "the installer failed"
     found=$(env -i HOME="$HOME" PATH=/usr/bin:/bin sh -lc 'command -v cozy' || true)
-    [ "$found" = "$COZY" ] || fail "a login shell finds '$found', not $COZY"
+    if [ "$found" = "$HOME/.local/bin/cozy" ] || [ "$found" = "$HOME/.cozy/bin/cozy" ]; then
+      COZY=$found
+    else
+      fail "a login shell finds '$found', not $COZY"
+    fi
   fi
   [ -n "$ci" ] || cozy --version
   # A source candidate's cozy goes in place of the released one.
@@ -148,9 +153,12 @@ install_cozy() {
   want="cozy $(sed -n 's/^APP_VERSION="\(.*\)"$/\1/p' "$RELEASE/cozy-installer.sh")"
   if [ "$RUNNER_OS" = Windows ]; then
     $ps -NoProfile -ExecutionPolicy Bypass -c "& '$(cygpath -w "$RELEASE")\cozy-installer.ps1'" || fail "the release's installer failed over a running cozy"
+    [ ! -x "$HOME/.local/bin/cozy.exe" ] || COZY=$HOME/.local/bin/cozy.exe
   else
     sh "$RELEASE/cozy-installer.sh" || fail "the release's installer failed over a running cozy"
+    [ ! -x "$HOME/.local/bin/cozy" ] || COZY=$HOME/.local/bin/cozy
   fi
+  export PATH="$(dirname "$COZY"):$PATH"
   [ "$(cozy --version)" = "$want" ] || fail "cozy is $(cozy --version) after the release's installer, not $want"
   native
   cozy --json doctor > "$OUT/doctor-release.json" || check "cozy doctor is not healthy after the release's installer"
@@ -382,6 +390,28 @@ calcifer_health_path() {
     [ -n "$p" ] && [ -e "$p" ] && { printf '%s\n' "$p"; return 0; }
   done
   printf '%s\n' "${XDG_CACHE_HOME:-$HOME/.cache}/cozy/logs/health.log"
+}
+
+# Calcifer's test diagnostics log ($XDG_CACHE_HOME/cozy/logs/diagnostics.log, ~/.cache/cozy/logs/diagnostics.log,
+# ~/Library/Caches/cozy/logs/diagnostics.log, ~/.cozy/cache/logs/diagnostics.log, or legacy ~/.cozy/calcifer/diagnostics.log).
+calcifer_diagnostics_path() {
+  local p
+  if [ -n "${COZY_HOME:-}" ]; then
+    for p in "$COZY_HOME/cache/logs/diagnostics.log" "$COZY_HOME/calcifer/diagnostics.log"; do
+      [ -e "$p" ] && { printf '%s\n' "$p"; return 0; }
+    done
+    printf '%s\n' "$COZY_HOME/cache/logs/diagnostics.log"
+    return 0
+  fi
+  for p in \
+    "${XDG_CACHE_HOME:+$XDG_CACHE_HOME/cozy/logs/diagnostics.log}" \
+    "$HOME/.cache/cozy/logs/diagnostics.log" \
+    "$HOME/Library/Caches/cozy/logs/diagnostics.log" \
+    "$HOME/.cozy/cache/logs/diagnostics.log" \
+    "$HOME/.cozy/calcifer/diagnostics.log"; do
+    [ -n "$p" ] && [ -e "$p" ] && { printf '%s\n' "$p"; return 0; }
+  done
+  printf '%s\n' "${XDG_CACHE_HOME:-$HOME/.cache}/cozy/logs/diagnostics.log"
 }
 
 # The controller's process belongs to its holder record; project status reports assets.

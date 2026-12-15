@@ -607,7 +607,7 @@ before=$(cozy --json run ls --limit 0 | jq '.runs | length')
 step "the release's CLI against this Calcifer"
 # Only a cozy before 0.16.3 builds its run itself. A release dispatch installs the candidate straight away and keeps no
 # previous cozy, and from 0.16.3 on the previous one asks as this one does: then there is nothing to refuse.
-local previous=$HOME/.cozy/bin/.cozy-previous old=''
+local previous=$(dirname "$COZY")/.cozy-previous old=''
 [ -x "$previous" ] && old=$("$previous" --version 2>/dev/null | cut -d' ' -f2) || true
 if [ -z "$old" ] || [ "$(printf '%s\n0.16.3\n' "${old%%+*}" | sort -V | head -1)" = 0.16.3 ]; then
   echo "skipped: no cozy here that builds its own run (previous: ${old:-none})"

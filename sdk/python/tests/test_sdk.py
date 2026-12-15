@@ -798,6 +798,43 @@ class CozySdkTests(unittest.TestCase):
                 if old_tok is not None:
                     os.environ["COZY_API_TOKEN"] = old_tok
 
+    def test_default_holder_path_probe_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_cozy_home = os.environ.pop("COZY_HOME", None)
+            old_xdg = os.environ.pop("XDG_RUNTIME_DIR", None)
+            try:
+                # Explicit COZY_HOME probes <COZY_HOME>/run first, falling back to legacy <COZY_HOME>/calcifer.
+                cozy_home = root / "sandbox"
+                os.environ["COZY_HOME"] = str(cozy_home)
+                os.environ["XDG_RUNTIME_DIR"] = str(root / "xdg")
+                legacy = cozy_home / "calcifer" / "calcifer.lock.holder"
+                legacy.parent.mkdir(parents=True)
+                legacy.write_text("{}", encoding="utf-8")
+                self.assertEqual(cozy.default_holder_path(), legacy)
+
+                primary = cozy_home / "run" / "calcifer.lock.holder"
+                primary.parent.mkdir(parents=True)
+                primary.write_text("{}", encoding="utf-8")
+                self.assertEqual(cozy.default_holder_path(), primary)
+
+                # On Linux with COZY_HOME unset, $XDG_RUNTIME_DIR/cozy wins when present.
+                if sys.platform.startswith("linux"):
+                    os.environ.pop("COZY_HOME", None)
+                    xdg_holder = root / "xdg" / "cozy" / "calcifer.lock.holder"
+                    xdg_holder.parent.mkdir(parents=True)
+                    xdg_holder.write_text("{}", encoding="utf-8")
+                    self.assertEqual(cozy.default_holder_path(), xdg_holder)
+            finally:
+                if old_cozy_home is not None:
+                    os.environ["COZY_HOME"] = old_cozy_home
+                else:
+                    os.environ.pop("COZY_HOME", None)
+                if old_xdg is not None:
+                    os.environ["XDG_RUNTIME_DIR"] = old_xdg
+                else:
+                    os.environ.pop("XDG_RUNTIME_DIR", None)
+
     def test_project_resolution_project_required_and_warm_non_project_run(self) -> None:
         # Auto-discover project via GET /v1/projects when project=None.
         auto_client = self._client(project=None)

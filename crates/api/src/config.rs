@@ -15,6 +15,8 @@ use crate::error::{Error, Kind};
 
 pub(crate) const DEFAULT_HUB_URL: &str = "https://tensorhub.com";
 pub const DEFAULT_CALCIFER_PORT: u16 = 8818;
+/// Environment variable overriding Cozy's home directory (`~/.cozy`).
+pub const HOME_ENV: &str = "COZY_HOME";
 
 /// Every environment variable the load reads, with its key: credentials for model sources, by the
 /// names their own tools use; the Hub (dev and CI point one command elsewhere with it) and the
@@ -475,7 +477,7 @@ pub fn load() -> Result<Loaded, Error> {
 /// The load over a given environment and user home (what tests drive).
 pub(crate) fn load_from(environment: &BTreeMap<String, String>, user_home: PathBuf) -> Result<Loaded, Error> {
     let home = environment
-        .get("COZY_HOME")
+        .get(HOME_ENV)
         .filter(|value| !value.is_empty())
         .map(Home::at)
         .unwrap_or_else(|| Home::under(&user_home));

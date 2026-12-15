@@ -376,7 +376,8 @@ async function devMode(context, base, project, token) {
       const ours = curl(HMR, { ...UPGRADE, Origin: calcifer() });
       check('dev_own_hmr_upgrades', ours.status === 101, ours.status);
     }
-    const lock = curl(`/@fs${homedir()}/.cozy/calcifer/calcifer.lock.holder`, { 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Mode': 'no-cors' });
+    const holderTarget = process.env.HOLDER || `${homedir()}/.cozy/run/calcifer.lock.holder`;
+    const lock = curl(`/@fs${holderTarget}`, { 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Mode': 'no-cors' });
     check('dev_lock_record_not_served', !lock.body.includes(token) && !lock.body.includes(holderToken()), lock.status);
 
     // Vite stops: the page built into this cozy stands in, with its own files, on the page and a client route (cl-1087).

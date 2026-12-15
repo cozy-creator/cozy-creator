@@ -162,7 +162,9 @@ def main() -> int:
     args = parser.parse_args()
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_OS") == "Linux" and sys.platform == "linux", "hosted_linux_only")
     require_test_hub(os.environ.get("COZY_HUB_URL", ""), os.environ.get("COZY_TEST_HUB_ORIGIN", ""))
-    cli = Path.home() / ".cozy/bin/cozy"
+    canonical_cli = Path.home() / ".local/bin/cozy"
+    legacy_cli = Path.home() / ".cozy/bin/cozy"
+    cli = canonical_cli if canonical_cli.exists() or not legacy_cli.exists() else legacy_cli
     ready = json.loads(args.ready_file.read_bytes())
     candidate = sha(cli.read_bytes())
     require(ready.get("ready") is True and ready.get("sha256") == candidate, "composed_candidate_not_ready")

@@ -232,7 +232,7 @@ fi
 
 # The bearer lives in the 0600 lock record alone: no file route serves it, and it's in neither Calcifer's argv nor its environment.
 local route
-for route in "/assets/..%2F..%2Fcalcifer.lock.holder" "/v1/projects/$id/files/..%2F..%2F..%2F.cozy%2Fcalcifer%2Fcalcifer.lock.holder" "/@fs$HOME/.cozy/calcifer/calcifer.lock.holder"; do
+for route in "/assets/..%2F..%2Fcalcifer.lock.holder" "/v1/projects/$id/files/..%2F..%2F..%2F.cozy%2Frun%2Fcalcifer.lock.holder" "/@fs$(calcifer_holder_path)" "/@fs$HOME/.cozy/calcifer/calcifer.lock.holder"; do
   curl -sS -o "$OUT/web-reply.json" -H 'Sec-Fetch-Site: same-origin' -H 'Sec-Fetch-Mode: no-cors' "$base$route" || true
   ! grep -qF "$token" "$OUT/web-reply.json" || check "web-serves: $route served the bearer"
 done

@@ -249,13 +249,14 @@ export COZY_LOCAL_ORIGINS=$ORIGIN,$S3
 mkdir -p ~/.cozy && printf 'hub_url = "%s"\nlocal_origins = "%s"\n' "$HUB" "$COZY_LOCAL_ORIGINS" >> ~/.cozy/config.toml
 export COZY_HUB_URL=$HUB
 if [ -n "$BIN" ]; then
-  mkdir -p "$HOME/.cozy/bin" && install -m 0755 "$BIN" "$HOME/.cozy/bin/cozy$EXE" || die client "could not install the candidate CLI"
+  mkdir -p "$HOME/.local/bin" && install -m 0755 "$BIN" "$HOME/.local/bin/cozy$EXE" || die client "could not install the candidate CLI"
 else
   curl -LsSf --retry 3 --retry-all-errors "https://github.com/cozy-creator/cozy-creator/releases/download/v$CLIENT/cozy-installer.sh" -o installer.sh &&
     sh installer.sh > install.log 2>&1 || die client "cozy $CLIENT's installer failed: $(tail -c 300 install.log)"
 fi
-export PATH=$HOME/.cozy/bin:$PATH CLI=cozy M=local R=$(( ($(date +%s) % 4000000) * 1000 + RANDOM % 1000 ))
-COZY_BIN=$HOME/.cozy/bin/cozy$EXE
+export PATH=$HOME/.local/bin:$HOME/.cozy/bin:$PATH CLI=cozy M=local R=$(( ($(date +%s) % 4000000) * 1000 + RANDOM % 1000 ))
+COZY_BIN=$HOME/.local/bin/cozy$EXE
+[ -x "$COZY_BIN" ] || COZY_BIN=$HOME/.cozy/bin/cozy$EXE
 if [ -n "$PUBLICATION_LOG" ]; then mkdir -p "${PUBLICATION_LOG%/*}"; fi
 cozy() {
   if [ -n "$PUBLICATION_LOG" ]; then printf '%s\x1f' "$@" >> "$PUBLICATION_LOG"; printf '\x1e' >> "$PUBLICATION_LOG"; fi

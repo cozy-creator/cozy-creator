@@ -142,10 +142,13 @@ class Proof:
         if 'COZY_HOME' in os.environ:
             raise RuntimeError('the proof requires the normal default home')
         self.home = Path.home() / '.cozy'
-        self.binary = self.home / 'bin' / ('cozy.exe' if os.name == 'nt' else 'cozy')
+        exe = 'cozy.exe' if os.name == 'nt' else 'cozy'
+        canonical_bin = Path.home() / '.local' / 'bin' / exe
+        legacy_bin = self.home / 'bin' / exe
+        self.binary = canonical_bin if canonical_bin.exists() or not legacy_bin.exists() else legacy_bin
         found = shutil.which('cozy')
         if not found or Path(found).resolve() != self.binary.resolve():
-            raise RuntimeError('PATH must select the installed default ~/.cozy/bin/cozy')
+            raise RuntimeError('PATH must select the installed default ~/.local/bin/cozy')
         self.out = artifacts.resolve()
         if self.out == self.home or self.home in self.out.parents:
             raise RuntimeError('proof inputs/evidence must live outside ~/.cozy')

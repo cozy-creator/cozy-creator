@@ -566,7 +566,7 @@ def main() -> None:
     parser.add_argument("--second", required=True, type=Path, help="where step 3's project is made")
     parser.add_argument("--recovery-out", required=True, type=Path, help="its recovery secret")
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--cli", type=Path, default=Path.home() / ".cozy/bin/cozy")
+    parser.add_argument("--cli", type=Path, default=Path.home() / ".local/bin/cozy")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     first = Cell(args, args.project, "")
@@ -733,7 +733,14 @@ def main() -> None:
 
 def clock(project: Path) -> None:
     """What Calcifer said of `project` in its diagnostics (on for this shard): why its vault stayed open, what a lock met."""
-    log = Path.home() / ".cozy/calcifer/diagnostics.log"
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    candidates = ([Path(xdg_cache) / "cozy/logs/diagnostics.log"] if xdg_cache else []) + [
+        Path.home() / ".cache/cozy/logs/diagnostics.log",
+        Path.home() / "Library/Caches/cozy/logs/diagnostics.log",
+        Path.home() / ".cozy/cache/logs/diagnostics.log",
+        Path.home() / ".cozy/calcifer/diagnostics.log",
+    ]
+    log = next((p for p in candidates if p.exists()), candidates[0])
     lines = [line for line in log.read_text(errors="replace").splitlines() if str(project) in line] if log.is_file() else []
     print(f"lock hung: the clock on {project.name}: " + (" | ".join(lines[-30:]) or "nothing (no diagnostics log)"), flush=True)
 

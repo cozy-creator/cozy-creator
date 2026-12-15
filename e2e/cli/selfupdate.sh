@@ -1,7 +1,7 @@
 # e2e/cli/selfupdate.sh: `cozy update`, both ways: the Latest updating to the candidate, and cozy updating itself for a package that
 # needs a newer cozy (cl-978).
 
-SU_ARCHIVE=cozy-x86_64-unknown-linux-gnu.tar.gz SU_LATEST='' SU_STORE='self_forward measured no store version' FW_HOME='' FW_TOOK=0
+SU_ARCHIVE=cozy-x86_64-unknown-linux-gnu.tar.gz SU_LATEST='' SU_STORE='self_forward measured no store version' FW_HOME='' FW_BIN='' FW_TOOK=0
 # The Hub's software: the line before the Latest's, and the Latest's (its cozy, Runtime and TensorFS; su_latest).
 SU_OLD=() SU_NEW=() SU_PREVIOUS_RUNTIME=''
 
@@ -45,8 +45,10 @@ cand_store=$(su_store)
 fw_stop
 bash "$here/../skew/rehub.sh" "${SU_NEW[@]}" > "$OUT/fw-rehub.log" 2>&1 || { check "forward update: the Hub with ${SU_NEW[*]}: $(tail -c 300 "$OUT/fw-rehub.log")"; return 1; }
 FW_TFS=${TENSORFS_HOME:-$HOME/.cache/tensorfs}
-rm -rf ~/.cozy-candidate "$FW_TFS.candidate" && mv ~/.cozy ~/.cozy-candidate && FW_HOME=$HOME/.cozy-candidate \
-  && { [ ! -e "$FW_TFS" ] || mv "$FW_TFS" "$FW_TFS.candidate"; } && mkdir -p "$(dirname "$COZY")" \
+FW_BIN=$RUNNER_TEMP/forward-candidate-cozy
+rm -rf ~/.cozy-candidate "$FW_TFS.candidate" "$FW_BIN" && install -m 755 "$COZY" "$FW_BIN" \
+  && mv ~/.cozy ~/.cozy-candidate && FW_HOME=$HOME/.cozy-candidate \
+  && { [ ! -e "$FW_TFS" ] || mv "$FW_TFS" "$FW_TFS.candidate"; } && mkdir -p ~/.cozy "$(dirname "$COZY")" \
   && cp "$FW_HOME/config.toml" ~/.cozy/config.toml && install -m 755 "$bin" "$COZY" || { check "forward update: cozy $latest's home not made"; return 1; }
 (machine_ready) || return 1
 cozy --json machine update local -y > "$OUT/fw-software.json" 2>&1 || { check "forward update: cozy $latest's local onto its software: $(tail -c 300 "$OUT/fw-software.json")"; return 1; }
@@ -69,7 +71,7 @@ if [ -f "${RELEASE:-}/dist-manifest.json" ]; then
   echo "forward update: cozy update $candidate checked its signature: $(tail -n 1 "$OUT/fw-update.out" | jq -r .signer)"
 else
   echo "forward update: ${RELEASE:+this publish run holds no dist-manifest.json and }an RC build has no signed archive: the candidate goes in place as cozy update puts it after its signature check, which runs only with publish_run"
-  cp "$FW_HOME/bin/cozy" "$bindir/.cozy-update-e2e" && chmod 755 "$bindir/.cozy-update-e2e" \
+  cp "$FW_BIN" "$bindir/.cozy-update-e2e" && chmod 755 "$bindir/.cozy-update-e2e" \
     && [ "$("$bindir/.cozy-update-e2e" --version)" = "cozy $candidate" ] \
     && { ln -f "$COZY" "$bindir/.cozy-previous" 2> /dev/null || cp "$COZY" "$bindir/.cozy-previous"; } \
     && mv -f "$bindir/.cozy-update-e2e" "$COZY" || { check "forward update: the candidate not put in place"; return 1; }
@@ -194,8 +196,9 @@ fw_back() {
   fw_stop
   mkdir -p "$OUT/forward-logs" && (cd ~/.cozy && find . -name '*.log' -size -20M | tar -cf - -T - | (cd "$OUT/forward-logs" && tar -xf -)) || true
   { [ ! -e ~/.cozy ] || { rm -rf ~/.cozy-forward && mv ~/.cozy ~/.cozy-forward; }; } && mv "$FW_HOME" ~/.cozy || check "forward update: the candidate's home not put back"
+  [ ! -f "$FW_BIN" ] || { mkdir -p "$(dirname "$COZY")" && install -m 755 "$FW_BIN" "$COZY"; } || check "forward update: the candidate's binary not put back"
   [ ! -e "$FW_TFS.candidate" ] || { rm -rf "$FW_TFS" && mv "$FW_TFS.candidate" "$FW_TFS"; }
-  FW_HOME=''
+  FW_HOME='' FW_BIN=''
   echo "forward update: the candidate's own home is back"
 }
 
@@ -346,24 +349,24 @@ for _ in $(seq 30); do curl -fsS -o /dev/null "$OF_URL/dist-manifest.json" && br
 of_fresh || { kill "$server" 2> /dev/null || true; return; }
 
 # `n`: kept, said, and the command goes on; not asked again.
-of_run declined 'n\n' "$OF_HOME/.cozy/bin/cozy whoami"
+of_run declined 'n\n' "$OF_HOME/.local/bin/cozy whoami"
 grep -qF "$asked" "$OUT/offer-declined.out" || check "update offer: a terminal wasn't asked \"$asked\": $(tail -c 300 "$OUT/offer-declined.out")"
 grep -qF "staying on cozy $before" "$OUT/offer-declined.out" || check "update offer: declined, it didn't say it stays on $before"
 grep -qF 'error[calcifer_start_failed]' "$OUT/offer-declined.out" || check "update offer: declined, the command didn't go on"
 [ "$(of_version)" = "cozy $before" ] || check "update offer: declined, cozy is $(of_version)"
-of_run again 'n\n' "$OF_HOME/.cozy/bin/cozy whoami"
+of_run again 'n\n' "$OF_HOME/.local/bin/cozy whoami"
 ! grep -qF 'is out' "$OUT/offer-again.out" || check "update offer: declined $latest, the next command was asked again"
 grep -qF 'error[calcifer_start_failed]' "$OUT/offer-again.out" || check "update offer: the next command didn't run: $(tail -c 300 "$OUT/offer-again.out")"
 
 # No one to ask: nothing asked.
 of_fresh || { kill "$server" 2> /dev/null || true; return; }
-of_run json 'n\n' "$OF_HOME/.cozy/bin/cozy --json whoami"
+of_run json 'n\n' "$OF_HOME/.local/bin/cozy --json whoami"
 ! grep -qF 'is out' "$OUT/offer-json.out" || check "update offer: --json was asked"
-of_run stdin 'n\n' "$OF_HOME/.cozy/bin/cozy whoami < /dev/null"
+of_run stdin 'n\n' "$OF_HOME/.local/bin/cozy whoami < /dev/null"
 ! grep -qF 'is out' "$OUT/offer-stdin.out" || check "update offer: stdin not a terminal, it was asked"
 
 # `y`: the Latest, and the command goes on.
-of_run updated 'y\n' "$OF_HOME/.cozy/bin/cozy whoami"
+of_run updated 'y\n' "$OF_HOME/.local/bin/cozy whoami"
 grep -qF "$asked" "$OUT/offer-updated.out" || check "update offer: a fresh home wasn't asked \"$asked\""
 [ "$(of_version)" = "cozy $latest" ] || check "update offer: yes, cozy is $(of_version), not $latest: $(tail -c 400 "$OUT/offer-updated.out")"
 grep -qF "cozy $before → $latest" "$OUT/offer-updated.out" || check "update offer: yes, the update didn't say cozy $before → $latest"
@@ -373,7 +376,7 @@ kill "$server" 2> /dev/null || true
 
 # of_fresh: the offer's home, cozy-before and nothing else, its `calcifer` a file.
 of_fresh() {
-  rm -rf "$OF_HOME" && mkdir -p "$OF_HOME/.cozy/bin" && install -m 755 "$E2E_COZY_BEFORE" "$OF_HOME/.cozy/bin/cozy" && : > "$OF_HOME/.cozy/calcifer" \
+  rm -rf "$OF_HOME" && mkdir -p "$OF_HOME/.local/bin" "$OF_HOME/.cozy" && install -m 755 "$E2E_COZY_BEFORE" "$OF_HOME/.local/bin/cozy" && : > "$OF_HOME/.cozy/calcifer" \
     || { check "update offer: its home not made"; return 1; }
 }
 
@@ -382,4 +385,4 @@ of_run() {
   printf '%b' "$2" | HOME=$OF_HOME COZY_DOWNLOAD_URL=$OF_URL timeout 300 script -qec "$3" /dev/null > "$OUT/offer-$1.out" 2>&1 || true
 }
 
-of_version() { HOME=$OF_HOME "$OF_HOME/.cozy/bin/cozy" --version 2>&1; }
+of_version() { HOME=$OF_HOME "$OF_HOME/.local/bin/cozy" --version 2>&1; }
