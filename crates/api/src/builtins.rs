@@ -1220,4 +1220,26 @@ mod tests {
         );
         assert_eq!(h3.interface().recipes.len(), 6);
     }
+
+    #[test]
+    fn qwen_llm_builtins_expose_optional_schema_field_on_ask() {
+        for pkg in ["qwen4", "qwen3.6", "qwen3.5", "qwen3"] {
+            let builtin = find(pkg).expect("qwen builtin");
+            let interface = builtin.interface();
+            let ask = interface
+                .callables
+                .iter()
+                .find(|c| c.name == "ask")
+                .unwrap_or_else(|| panic!("{pkg} missing ask entrypoint"));
+            let schema_field = ask
+                .field("schema")
+                .unwrap_or_else(|| panic!("{pkg}/ask missing optional `schema` field"));
+            assert_eq!(schema_field.wire, crate::interface::Wire::Optional);
+            assert_eq!(schema_field.default, Some(serde_json::Value::Null));
+            assert!(
+                ask.result.fields.iter().any(|f| f.name == "texts"),
+                "{pkg}/ask must preserve `texts` result field"
+            );
+        }
+    }
 }

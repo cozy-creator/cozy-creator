@@ -35,6 +35,7 @@ pub mod ffi;
 mod ffi_gen;
 pub mod gguf_cache;
 pub mod hf_gguf;
+pub mod json_schema;
 pub mod loader;
 pub mod lora;
 pub mod mmproj;

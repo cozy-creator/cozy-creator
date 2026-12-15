@@ -553,6 +553,8 @@ fn run_generate(cli: &Cli) -> Result<(), String> {
         stop: cli.stop.clone(),
         multimodal: None,
         n_ctx: None,
+        schema: None,
+        grammar: None,
     };
 
     let emit_json = cli.json;

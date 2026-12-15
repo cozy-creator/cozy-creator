@@ -580,19 +580,20 @@ fn print_functions(ctx: &Context, target: &Target) {
         output::json(&document);
         return;
     }
+    let shown_package = api::target::display_package(package);
     let mut table = output::Table::new(ctx, ["FUNCTION", "DESCRIPTION"]);
     for row in &target.functions {
         table = table.row([row.function.as_str(), row.description.as_str()]);
     }
     if target.functions.is_empty() {
-        table = table.note(format!("{package} has no functions: its recipes run through cozy model quantize"));
+        table = table.note(format!("{shown_package} has no functions: its recipes run through cozy model quantize"));
     }
     let from = from.map(|from| format!(" ({from})")).unwrap_or_default();
     let summary = match target.summary.is_empty() {
         true => String::new(),
         false => format!(": {}", target.summary),
     };
-    table.note(format!("{package} {release}{from}{summary}")).print();
+    table.note(format!("{shown_package} {release}{from}{summary}")).print();
     output::next(ctx, &target.next.iter().map(String::as_str).collect::<Vec<_>>());
 }
 

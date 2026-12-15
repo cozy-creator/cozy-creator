@@ -100,6 +100,12 @@ pub struct GenerationRequest {
     /// `prompt_tokens + max_tokens` exceeds the active window.
     #[serde(default)]
     pub n_ctx: Option<u32>,
+    /// Optional JSON Schema constraining output via `llama.cpp` GBNF grammar decoding.
+    #[serde(default)]
+    pub schema: Option<Value>,
+    /// Optional GBNF grammar string (derived from [`Self::schema`] or provided directly).
+    #[serde(default)]
+    pub grammar: Option<String>,
 }
 
 /// Normalized intermediate hidden-state extraction request (`mode: "encode_hidden_states"`).
@@ -527,6 +533,31 @@ impl GenerationRequest {
         };
 
         let multimodal = MultimodalPayload::from_json_object(obj)?;
+        let (schema, compiled_grammar) = match obj.get("schema") {
+            None | Some(Value::Null) => (None, None),
+            Some(schema_val) => {
+                let gbnf = crate::json_schema::json_schema_to_gbnf(schema_val)
+                    .map_err(|e| e.to_string())?;
+                (Some(schema_val.clone()), Some(gbnf))
+            }
+        };
+        let raw_grammar = match obj.get("grammar") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                if s.trim().is_empty() {
+                    return Err("grammar must be a non-empty GBNF string".into());
+                }
+                if s.contains('\0') {
+                    return Err("grammar must not contain interior NUL bytes".into());
+                }
+                Some(s.clone())
+            }
+            Some(_) => return Err("grammar must be a string".into()),
+        };
+        if schema.is_some() && raw_grammar.is_some() {
+            return Err("cannot specify both `schema` and `grammar`".into());
+        }
+        let grammar = compiled_grammar.or(raw_grammar);
 
         Ok(Self {
             prompt,
@@ -539,6 +570,8 @@ impl GenerationRequest {
             stop,
             multimodal,
             n_ctx,
+            schema,
+            grammar,
         })
     }
 }
@@ -3088,6 +3121,9 @@ impl ExecutorServer {
                             if let Some(p) = gen_req.presence_penalty {
                                 map.insert("presence_penalty".into(), json!(p));
                             }
+                            if gen_req.schema.is_some() {
+                                map.insert("structured_json".into(), json!(true));
+                            }
                         }
                         feat
                     }
@@ -3127,6 +3163,9 @@ impl ExecutorServer {
                             }
                             if let Some(p) = vlm_req.presence_penalty {
                                 map.insert("presence_penalty".into(), json!(p));
+                            }
+                            if vlm_req.schema.is_some() {
+                                map.insert("structured_json".into(), json!(true));
                             }
                         }
                         feat
@@ -3360,7 +3399,12 @@ impl ExecutorServer {
                     self.test_invoke_hook = Some(hook);
                     clear_cancel_flag(&self.canceled, &invoke.request_id);
                     let output = res?;
-                    return self.finish_invoke_reply(&invoke, alloc_at_start, &output);
+                    return self.finish_invoke_reply(
+                        &invoke,
+                        alloc_at_start,
+                        &output,
+                        gen_req.schema.as_ref(),
+                    );
                 }
 
                 #[cfg(not(feature = "llama"))]
@@ -3420,7 +3464,12 @@ impl ExecutorServer {
                         }
                     };
 
-                    self.finish_invoke_reply(&invoke, alloc_at_start, &output)
+                    self.finish_invoke_reply(
+                        &invoke,
+                        alloc_at_start,
+                        &output,
+                        gen_req.schema.as_ref(),
+                    )
                 }
             }
             PreparedRequest::EncodeHiddenStates(hs_req) => {
@@ -3933,8 +3982,27 @@ impl ExecutorServer {
         invoke: &Invoke,
         alloc_at_start: u64,
         output: &GenerationOutput,
+        schema: Option<&Value>,
     ) -> io::Result<Value> {
-        let doc = json!({
+        let parsed_json = if output.stats.finish_reason != "cancelled"
+            && let Some(schema) = schema
+        {
+            match crate::json_schema::parse_and_validate_json(&output.text, schema) {
+                Ok(parsed) => Some(parsed),
+                Err(err) => {
+                    return Ok(invoke_failure(
+                        &invoke.request_id,
+                        "failed",
+                        "runtime",
+                        "schema_validation_failed",
+                        err.to_string(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        let mut doc = json!({
             "text": output.text,
             "finish_reason": output.stats.finish_reason,
             "usage": {
@@ -3951,6 +4019,9 @@ impl ExecutorServer {
                 "decode_tok_per_s": output.stats.decode_tok_per_s,
             },
         });
+        if let (Some(parsed), Some(map)) = (parsed_json, doc.as_object_mut()) {
+            map.insert("json".into(), parsed);
+        }
         let (digest, length) = write_result_document(&invoke.spool, &doc)?;
 
         let snap = self.allocator.snapshot();
@@ -4035,6 +4106,29 @@ impl ExecutorServer {
             0.0
         };
 
+        let parsed_jsons = if !cancelled
+            && let Some(schema) = vlm_req.schema.as_ref()
+        {
+            let mut validated = Vec::with_capacity(texts.len());
+            for (idx, text) in texts.iter().enumerate() {
+                match crate::json_schema::parse_and_validate_json(text, schema) {
+                    Ok(parsed) => validated.push(parsed),
+                    Err(err) => {
+                        return Ok(invoke_failure(
+                            &invoke.request_id,
+                            "failed",
+                            "runtime",
+                            "schema_validation_failed",
+                            format!("turn {idx}: {err}"),
+                        ));
+                    }
+                }
+            }
+            Some(validated)
+        } else {
+            None
+        };
+
         let mut doc = match vlm_req.response_kind {
             QwenVlmResponseKind::AskTexts => json!({
                 "texts": texts,
@@ -4044,6 +4138,21 @@ impl ExecutorServer {
             }),
         };
         if let Some(map) = doc.as_object_mut() {
+            if let Some(validated) = parsed_jsons {
+                match vlm_req.response_kind {
+                    QwenVlmResponseKind::AskTexts => {
+                        if validated.len() == 1 {
+                            map.insert("json".into(), validated[0].clone());
+                        }
+                        map.insert("jsons".into(), Value::Array(validated));
+                    }
+                    QwenVlmResponseKind::SingleText => {
+                        if let Some(first) = validated.into_iter().next() {
+                            map.insert("json".into(), first);
+                        }
+                    }
+                }
+            }
             map.insert("finish_reason".into(), json!(finish_reason));
             map.insert(
                 "usage".into(),
@@ -9079,5 +9188,153 @@ mod tests {
             )
             .expect("handle release");
         assert!(server.resident_models_snapshot().is_empty());
+    }
+
+    #[test]
+    fn structured_json_schema_prepare_and_reply_validation() {
+        let judge_schema = json!({
+            "type": "object",
+            "properties": {
+                "extra_fingers": { "type": "boolean" },
+                "broken_text": { "type": "boolean" },
+                "ok": { "type": "boolean" },
+                "reason": { "type": "string" }
+            },
+            "required": ["extra_fingers", "broken_text", "ok", "reason"],
+            "additionalProperties": false
+        });
+
+        // 1. `GenerationRequest::from_payload` compiles `schema` to GBNF and rejects conflicts.
+        let gen_req = GenerationRequest::from_payload(&json!({
+            "prompt": "Judge image",
+            "schema": judge_schema,
+        }))
+        .expect("GenerationRequest with valid schema");
+        assert_eq!(gen_req.schema.as_ref(), Some(&judge_schema));
+        assert!(
+            gen_req
+                .grammar
+                .as_deref()
+                .is_some_and(|g| g.starts_with("root ::="))
+        );
+        assert!(GenerationRequest::from_payload(&json!({
+            "prompt": "Judge image",
+            "schema": judge_schema,
+            "grammar": "root ::= \"ok\"",
+        }))
+        .is_err());
+        assert!(GenerationRequest::from_payload(&json!({
+            "prompt": "Judge image",
+            "schema": {"type": "not_a_real_type"},
+        }))
+        .is_err());
+
+        // 2. `finish_qwen_vlm_reply` validates JSON, preserves `texts`, and attaches `json`/`jsons`.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spool_ok = dir.path().join("spool_ok");
+        fs::create_dir_all(&spool_ok).expect("create spool_ok");
+        let server = ExecutorServer::with_default_allocator(dir.path().to_path_buf());
+        let vlm_req = QwenVlmRequest::from_payload(
+            "qwen4:app",
+            "ask",
+            &json!({
+                "prompt": "Judge this image.",
+                "schema": judge_schema,
+            }),
+        )
+        .expect("qwen4/ask with schema");
+
+        let make_invoke = |request_id: &str, spool: PathBuf| Invoke {
+            tensorfs: None,
+            max_output_bytes: 0,
+            request_id: request_id.into(),
+            construction: "c-qwen4".into(),
+            entrypoint: "ask".into(),
+            spool,
+            deadline_s: None,
+            attention_kernel: String::new(),
+            attention_capture: String::new(),
+            bits: 0,
+            inputs: BTreeMap::new(),
+            trees: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            unbound: BTreeMap::new(),
+            weights: BTreeMap::new(),
+            destination: String::new(),
+            actor: String::new(),
+            operation: String::new(),
+            family: String::new(),
+            display_limit: vec![],
+            scratch: None,
+            store: None,
+            target_devices: vec![],
+        };
+        let make_output = |text: &str| GenerationOutput {
+            text: text.to_owned(),
+            tokens: vec![1, 2],
+            stats: crate::engine::GenerationStats {
+                prompt_tokens: 8,
+                generated_tokens: 12,
+                decode_steps: 12,
+                ttft_ms: 1.0,
+                prefill_ms: 1.0,
+                decode_ms: 2.0,
+                total_ms: 3.0,
+                prompt_tok_per_s: 8000.0,
+                decode_tok_per_s: 6000.0,
+                finish_reason: "stop".into(),
+                memory_breakdown: None,
+            },
+        };
+
+        let valid_json_text = r#"{"extra_fingers":false,"broken_text":false,"ok":true,"reason":"clean portrait"}"#;
+        let ok_reply = server
+            .finish_qwen_vlm_reply(
+                &make_invoke("req-ok", spool_ok.clone()),
+                0,
+                &vlm_req,
+                &[make_output(valid_json_text)],
+            )
+            .expect("finish_qwen_vlm_reply ok");
+        assert_eq!(ok_reply["ok"], true);
+        assert_eq!(ok_reply["outcome"]["terminal"], "succeeded");
+        let doc_bytes = fs::read(spool_ok.join(RESULT_DOCUMENT)).expect("read result doc");
+        let doc: Value = serde_json::from_slice(&doc_bytes).expect("parse result doc");
+        assert_eq!(doc["texts"], json!([valid_json_text]));
+        assert_eq!(doc["json"]["ok"], json!(true));
+        assert_eq!(doc["json"]["extra_fingers"], json!(false));
+        assert_eq!(doc["json"]["reason"], json!("clean portrait"));
+        assert_eq!(doc["jsons"], json!([doc["json"]]));
+
+        // 3. Truncated / schema-violating output fails cleanly with `schema_validation_failed`.
+        let spool_bad = dir.path().join("spool_bad");
+        fs::create_dir_all(&spool_bad).expect("create spool_bad");
+        let bad_reply = server
+            .finish_qwen_vlm_reply(
+                &make_invoke("req-bad", spool_bad.clone()),
+                0,
+                &vlm_req,
+                &[make_output(r#"{"extra_fingers":false,"ok":true}"#)],
+            )
+            .expect("finish_qwen_vlm_reply bad");
+        assert_eq!(bad_reply["ok"], false);
+        assert_eq!(bad_reply["code"], "schema_validation_failed");
+
+        // 4. `finish_invoke_reply` also validates and attaches `json` alongside `text`.
+        let spool_gen = dir.path().join("spool_gen");
+        fs::create_dir_all(&spool_gen).expect("create spool_gen");
+        let gen_reply = server
+            .finish_invoke_reply(
+                &make_invoke("req-gen", spool_gen.clone()),
+                0,
+                &make_output(valid_json_text),
+                gen_req.schema.as_ref(),
+            )
+            .expect("finish_invoke_reply ok");
+        assert_eq!(gen_reply["ok"], true);
+        let gen_doc: Value =
+            serde_json::from_slice(&fs::read(spool_gen.join(RESULT_DOCUMENT)).unwrap()).unwrap();
+        assert_eq!(gen_doc["text"], json!(valid_json_text));
+        assert_eq!(gen_doc["json"]["ok"], json!(true));
     }
 }

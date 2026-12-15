@@ -270,9 +270,10 @@ fn row(run: &Run) -> Vec<String> {
     ]
 }
 
-/// What it runs, as a list shows it: `_/` dropped, its kind first when it isn't a call.
+/// What it runs, as a list shows it: first-party `_/` dropped via canonical `PackageTarget`
+/// formatting, third-party `org/package/function` preserved, and its kind first when not a call.
 pub(crate) fn target(run: &Run) -> String {
-    let mut target = run.target.strip_prefix("_/").unwrap_or(&run.target).to_owned();
+    let mut target = api::target::display_target(&run.target);
     if run.kind != RunKind::Call {
         target = format!("{} {target}", run.kind.as_str());
     }
