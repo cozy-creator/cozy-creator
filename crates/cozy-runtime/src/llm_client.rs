@@ -695,6 +695,31 @@ pub(crate) fn multi_te_expected_lru_eviction_credit(
         .min(resident_llm_bytes)
 }
 
+/// Derive the VRAM headroom requested from idle `varena` peers before spawning `cozy-llama` from
+/// the actual model footprint (`estimate_config_llm_weight_bytes` via [`required_llm_vram_bytes`])
+/// clamped to `total_vram_bytes`, rather than blindly demanding a hardcoded 36 GiB (which evicted
+/// every warm DiT on 24–32 GiB GPUs even for a 4 GB `fibo-vlm` or 1.2 GB `anima` encoder).
+///
+/// When weight size cannot be estimated (e.g. direct spawn without snapshot metadata), falls back
+/// conservatively to half of usable GPU VRAM (or 8 GiB when total VRAM is unknown).
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+pub(crate) fn companion_llama_spawn_headroom_bytes(
+    config: &LlmClientConfig,
+    total_vram_bytes: u64,
+) -> u64 {
+    if let Some(stored_bytes) = estimate_config_llm_weight_bytes(config)
+        && stored_bytes > 0
+    {
+        return required_llm_vram_bytes(stored_bytes, total_vram_bytes);
+    }
+    if total_vram_bytes > 0 {
+        (total_vram_bytes / 2)
+            .min(total_vram_bytes.saturating_sub(crate::server::MIN_DRIVER_OVERHEAD_BYTES))
+    } else {
+        8 * 1024 * 1024 * 1024
+    }
+}
+
 fn normalize_llm_component_tag(component: Option<&str>) -> Option<String> {
     component
         .map(str::trim)
@@ -8191,9 +8216,17 @@ fn connect_or_spawn_shared_llama(
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     {
         if let Some(dev) = parse_cuda_ordinal_for_llama(&config.devices) {
-            const COMPANION_LLAMA_HEADROOM_BYTES: u64 = 36 * 1024 * 1024 * 1024;
+            let total_vram = strassen::cuda_ffi::CudaDriver::load()
+                .ok()
+                .and_then(|drv| {
+                    drv.device_get(dev)
+                        .ok()
+                        .and_then(|d| drv.device_total_mem(d).ok())
+                })
+                .unwrap_or(0);
+            let headroom = companion_llama_spawn_headroom_bytes(config, total_vram);
             let _ = varena::activate(dev, strassen::engine::default_shared_gpu());
-            let _ = varena::ensure_free_from_idle_peers(dev, COMPANION_LLAMA_HEADROOM_BYTES);
+            let _ = varena::ensure_free_from_idle_peers(dev, headroom);
         }
     }
 
@@ -8333,12 +8366,20 @@ fn spawn_companion_llama(config: &LlmClientConfig) -> Result<(LocalStream, Manag
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     {
         if let Some(dev) = parse_cuda_ordinal_for_llama(&config.devices) {
-            // Ensure this process holds a varena ledger row and ask idle peer executors (including
-            // their cached `cozy-llama` sidecars) to release VRAM before `llama.cpp` allocates
-            // outside `varena` via `cudaMalloc`.
-            const COMPANION_LLAMA_HEADROOM_BYTES: u64 = 36 * 1024 * 1024 * 1024;
+            // Ensure this process holds a varena ledger row and ask idle peer executors to release
+            // only the VRAM headroom actually needed for this LLM (derived from model weights +
+            // KV/scratch, clamped to device usable VRAM) before `llama.cpp` allocates.
+            let total_vram = strassen::cuda_ffi::CudaDriver::load()
+                .ok()
+                .and_then(|drv| {
+                    drv.device_get(dev)
+                        .ok()
+                        .and_then(|d| drv.device_total_mem(d).ok())
+                })
+                .unwrap_or(0);
+            let headroom = companion_llama_spawn_headroom_bytes(config, total_vram);
             let _ = varena::activate(dev, strassen::engine::default_shared_gpu());
-            let _ = varena::ensure_free_from_idle_peers(dev, COMPANION_LLAMA_HEADROOM_BYTES);
+            let _ = varena::ensure_free_from_idle_peers(dev, headroom);
         }
     }
     let bin = discover_companion_llama_binary(config)?;
@@ -11840,6 +11881,40 @@ pub(crate) mod tests {
         assert_eq!(
             multi_te_expected_lru_eviction_credit(29 * gib, 35 * gib, Some(0)),
             0
+        );
+
+        // Spawn headroom derives dynamically from `config.estimated_weight_bytes` (no 36 GiB cliff!).
+        let small_vlm_cfg = LlmClientConfig {
+            estimated_weight_bytes: Some(4 * gib),
+            ..LlmClientConfig::default()
+        };
+        let small_headroom = companion_llama_spawn_headroom_bytes(&small_vlm_cfg, 24 * gib);
+        assert!(
+            small_headroom > 5 * gib && small_headroom < 8 * gib,
+            "4 GiB VLM on 24 GiB GPU must not demand 36 GiB, got {} MiB",
+            small_headroom >> 20
+        );
+
+        let large_te_cfg = LlmClientConfig {
+            estimated_weight_bytes: Some(33 * gib),
+            ..LlmClientConfig::default()
+        };
+        assert_eq!(
+            companion_llama_spawn_headroom_bytes(&large_te_cfg, 24 * gib),
+            23 * gib,
+            "33 GiB TE on 24 GiB GPU clamps to usable device VRAM"
+        );
+        let large_h100 = companion_llama_spawn_headroom_bytes(&large_te_cfg, 80 * gib);
+        assert!(large_h100 > 40 * gib && large_h100 < 44 * gib);
+
+        let unknown_cfg = LlmClientConfig::default();
+        assert_eq!(
+            companion_llama_spawn_headroom_bytes(&unknown_cfg, 24 * gib),
+            12 * gib
+        );
+        assert_eq!(
+            companion_llama_spawn_headroom_bytes(&unknown_cfg, 0),
+            8 * gib
         );
     }
 

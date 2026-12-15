@@ -885,9 +885,13 @@ impl DeviceBackend for VarenaBackend {
 
 // --------------------------------------------------------------------------- pinned host-RAM cache backing
 
-/// Minimum live host-RAM admission headroom (`6 GiB`) kept free after EVERY `cuMemHostAlloc`
-/// so `cozy-runtime` + `cozy-llama` (separate OS processes) never OOM-kill a 64 GiB host.
-pub const LLM_PINNED_HOST_SAFETY_FLOOR_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+/// Additional admission floor (`0 B`) applied on top of [`host_ram_budget_and_admission`].
+///
+/// [`host_ram_budget_and_admission`] already subtracts the live OS/cgroup safety reserve
+/// (`clamp(in_play / 4, 4 GiB, 16 GiB)` on bare-metal/VM or `max(bound / 16, 512 MiB)` in cgroups)
+/// before returning `admission_bytes`, so `admission_bytes >= bytes` preserves the real OS reserve
+/// without stacking a redundant hardcoded 6 GiB double-floor.
+pub const LLM_PINNED_HOST_SAFETY_FLOOR_BYTES: u64 = 0;
 
 /// Environment variable overriding `cozy-llama`'s pinned host-RAM weight cache budget in MiB
 /// (e.g. `4096` or `0` to disable pinned caching).
@@ -897,10 +901,10 @@ pub const LLM_PINNED_HOST_BUDGET_ENV: &str = "COZY_LLM_PINNED_HOST_BUDGET_MIB";
 /// cache when `COZY_LLM_PINNED_HOST_BUDGET_MIB` is unset.
 ///
 /// Sized dynamically from actual host RAM with no arbitrary hardcoded GiB ceiling (every allocation
-/// remains strictly gated by the 6 GiB live host-RAM admission safety floor
-/// [`LLM_PINNED_HOST_SAFETY_FLOOR_BYTES`]), so large-RAM pods (e.g. 180–256+ GiB H100 hosts) hold
-/// both `minimax-h3-image-pe` (~29 GiB) and `qwen3-vl-32b` TE (~33 GiB) simultaneously in pinned
-/// RAM for ~2–3 s PCIe reloads while smaller workstations stay bounded to 35% of host RAM.
+/// remains strictly gated by [`host_ram_budget_and_admission`]'s real OS/cgroup reserve), so
+/// large-RAM pods (e.g. 180–256+ GiB H100 hosts) hold both `minimax-h3-image-pe` (~29 GiB) and
+/// `qwen3-vl-32b` TE (~33 GiB) simultaneously in pinned RAM for ~2–3 s PCIe reloads while smaller
+/// workstations stay bounded to 35% of host RAM.
 pub const LLM_PINNED_HOST_BUDGET_NUM: u64 = 35;
 pub const LLM_PINNED_HOST_BUDGET_DEN: u64 = 100;
 
@@ -941,8 +945,8 @@ pub fn host_ram_budget_and_admission() -> (Option<u64>, i64) {
     (u64::try_from(total).ok(), admission)
 }
 
-/// Pure check whether live host-RAM `admission_bytes` permits pinning `bytes` while preserving at
-/// least [`LLM_PINNED_HOST_SAFETY_FLOOR_BYTES`] (`6 GiB`) of remaining headroom.
+/// Pure check whether live host-RAM `admission_bytes` (which already excludes the OS/cgroup
+/// reserve from [`host_ram_budget_and_admission`]) permits pinning `bytes`.
 #[inline]
 pub fn host_admission_allows_pin(admission_bytes: i64, bytes: usize) -> bool {
     if bytes == 0 {
@@ -958,8 +962,8 @@ pub fn host_admission_allows_pin(admission_bytes: i64, bytes: usize) -> bool {
     (admission_bytes as u64) >= needed
 }
 
-/// Query live host-RAM admission and return `true` iff pinning `bytes` preserves at least
-/// [`LLM_PINNED_HOST_SAFETY_FLOOR_BYTES`] (`6 GiB`) of free headroom.
+/// Query live host-RAM admission and return `true` iff pinning `bytes` fits within
+/// [`host_ram_budget_and_admission`]'s live headroom.
 #[inline]
 pub fn live_host_admission_allows_pin(bytes: usize) -> bool {
     let (_, admission) = host_ram_budget_and_admission();
@@ -970,8 +974,8 @@ pub fn live_host_admission_allows_pin(bytes: usize) -> bool {
 /// 1. If `env_override_mib` (`COZY_LLM_PINNED_HOST_BUDGET_MIB`) parses as a non-negative integer
 ///    MiB, use `mib * 1 MiB` (including `0` to disable pinned weight caching).
 /// 2. Otherwise, if `host_ram_bytes` is known, size dynamically as `35%` of `host_ram_bytes` with
-///    no arbitrary fixed GiB ceiling (every allocation is strictly gated by the 6 GiB live host-RAM
-///    admission floor [`LLM_PINNED_HOST_SAFETY_FLOOR_BYTES`]).
+///    no arbitrary fixed GiB ceiling (every allocation is strictly gated by
+///    [`host_ram_budget_and_admission`]'s real OS/cgroup reserve).
 /// 3. Otherwise, fall back conservatively to `12 GiB`.
 pub fn compute_default_llm_pinned_host_budget_bytes(
     host_ram_bytes: Option<u64>,
@@ -1824,10 +1828,13 @@ mod tests {
             compute_default_llm_pinned_host_budget_bytes(Some(128 * gib), Some("0")),
             0
         );
-        // 6 GiB safety floor check
+        // Admission check directly honors `host_ram_budget_and_admission()` with zero double-floor.
+        assert_eq!(LLM_PINNED_HOST_SAFETY_FLOOR_BYTES, 0);
         let exact = (1024 * 1024 + LLM_PINNED_HOST_SAFETY_FLOOR_BYTES) as i64;
         assert!(host_admission_allows_pin(exact, 1024 * 1024));
         assert!(!host_admission_allows_pin(exact - 1, 1024 * 1024));
+        assert!(!host_admission_allows_pin(0, 1024 * 1024));
+        assert!(!host_admission_allows_pin(-4096, 1024 * 1024));
         assert!(PinnedHostBuf::try_alloc_for_test(4096, exact - 1).is_some());
         assert!(
             PinnedHostBuf::try_alloc_for_test(
