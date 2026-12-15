@@ -317,6 +317,109 @@ impl Machine {
         Ok((winner, answer))
     }
 
+    /// Lists encrypted project vaults and quota usage held by this peer (`GET /v1/vaults`).
+    pub(crate) async fn list_vaults(&self) -> Result<api::machine::VaultList, Error> {
+        json(send(self.request(Method::GET, path::VAULTS, &[])).await?).await
+    }
+
+    /// Uploads a vault's ciphertext-only portable keybag (`PUT /v1/vaults/{vault_id}/keybag`).
+    pub(crate) async fn put_vault_keybag(
+        &self,
+        vault_id: &str,
+        keybag: Vec<u8>,
+    ) -> Result<api::machine::VaultKeybagAck, Error> {
+        let request = self
+            .request(Method::PUT, path::VAULT_KEYBAG, &[vault_id])
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(keybag);
+        json(send(request).await?).await
+    }
+
+    /// Downloads a vault's ciphertext-only portable keybag (`GET /v1/vaults/{vault_id}/keybag`).
+    pub(crate) async fn get_vault_keybag(&self, vault_id: &str) -> Result<Vec<u8>, Error> {
+        let response = send(self.request(Method::GET, path::VAULT_KEYBAG, &[vault_id])).await?;
+        Ok(bytes(response).await?.to_vec())
+    }
+
+    /// Appends one encrypted CRDT log envelope (`POST /v1/vaults/{vault_id}/log`).
+    pub(crate) async fn post_vault_log(
+        &self,
+        vault_id: &str,
+        envelope: &api::machine::VaultLogEnvelope,
+    ) -> Result<api::machine::VaultLogAppendAnswer, Error> {
+        json(send(self.request(Method::POST, path::VAULT_LOG, &[vault_id]).json(envelope)).await?)
+            .await
+    }
+
+    /// Replays sequenced encrypted CRDT log envelopes after `after` (`GET /v1/vaults/{vault_id}/log`).
+    pub(crate) async fn get_vault_log(
+        &self,
+        vault_id: &str,
+        after: u64,
+        limit: u32,
+    ) -> Result<api::machine::VaultLogBatch, Error> {
+        let request = self
+            .request(Method::GET, path::VAULT_LOG, &[vault_id])
+            .query(&[("after", after.to_string()), ("limit", limit.to_string())]);
+        json(send(request).await?).await
+    }
+
+    /// Checks which opaque ciphertext blob identifiers the peer holds (`POST /v1/vaults/{vault_id}/blobs/held`).
+    pub(crate) async fn vault_blobs_held(
+        &self,
+        vault_id: &str,
+        blob_ids: &[String],
+    ) -> Result<api::machine::VaultBlobsHeldAnswer, Error> {
+        let ask = api::machine::VaultBlobsHeldRequest {
+            blob_ids: blob_ids.to_vec(),
+        };
+        json(send(self.request(Method::POST, path::VAULT_BLOBS_HELD, &[vault_id]).json(&ask)).await?)
+            .await
+    }
+
+    /// Uploads one streaming framed AEAD ciphertext blob (`PUT /v1/vaults/{vault_id}/blobs/{blob_id}`).
+    pub(crate) async fn put_vault_blob(
+        &self,
+        vault_id: &str,
+        blob_id: &str,
+        generation: u64,
+        length: u64,
+        body: impl Into<reqwest::Body>,
+    ) -> Result<api::machine::VaultBlobPutAnswer, Error> {
+        let request = self
+            .request(Method::PUT, path::VAULT_BLOB, &[vault_id, blob_id])
+            .header(api::machine::VAULT_GENERATION_HEADER, generation.to_string())
+            .header(header::CONTENT_LENGTH, length)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(body);
+        json(send(request).await?).await
+    }
+
+    /// Streams one framed AEAD ciphertext blob from the peer (`GET /v1/vaults/{vault_id}/blobs/{blob_id}`).
+    pub(crate) async fn get_vault_blob(
+        &self,
+        vault_id: &str,
+        blob_id: &str,
+    ) -> Result<std::pin::Pin<Box<dyn Stream<Item = Result<Bytes, Error>> + Send>>, Error> {
+        let response = send(self.request(Method::GET, path::VAULT_BLOB, &[vault_id, blob_id])).await?;
+        Ok(Box::pin(response.bytes_stream().map_err(transport)))
+    }
+
+    /// Purges ciphertext for a retired keybag generation (`DELETE /v1/vaults/{vault_id}/generations/{generation}`).
+    #[allow(dead_code)]
+    pub(crate) async fn delete_vault_generation(
+        &self,
+        vault_id: &str,
+        generation: u64,
+    ) -> Result<api::machine::VaultGenerationPurgeAnswer, Error> {
+        let gen_str = generation.to_string();
+        json(
+            send(self.request(Method::DELETE, path::VAULT_GENERATION, &[vault_id, &gen_str]))
+                .await?,
+        )
+        .await
+    }
+
     /// Submits a run; its state, also when it was accepted before.
     pub(crate) async fn submit(&self, run: &RunRequest) -> Result<RunState, Error> {
         json(send(self.request(Method::POST, path::RUNS, &[]).json(run)).await?).await

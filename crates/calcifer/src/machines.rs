@@ -1329,6 +1329,96 @@ impl Machines {
         }
     }
 
+    /// Resolves a paired `VaultPeer` machine by name/alias and constructs its pinned-TLS client.
+    /// Refuses rentals, `local`, and compute-only peers with actionable pairing hints.
+    pub(crate) async fn vault_peer(
+        &self,
+        text: &str,
+    ) -> Result<(MachineRow, crate::machine_client::Machine), Error> {
+        let row = self.live_named(text)?;
+        match row.kind {
+            MachineKind::Rental => {
+                return Err(Error::new(
+                    Kind::Forbidden,
+                    "vault_tier_required",
+                    format!(
+                        "{} is a rented compute machine and cannot hold encrypted project vaults.",
+                        row.name
+                    ),
+                )
+                .remedy("Pair a trusted personal machine with vault sync enabled.")
+                .next("cozy machine share --vault-sync"));
+            }
+            MachineKind::Local => {
+                return Err(Error::new(
+                    Kind::Validation,
+                    "vault_peer_local",
+                    "Cannot sync a project vault to `local` (this computer).",
+                )
+                .remedy("Choose a paired peer machine with vault sync enabled.")
+                .next("cozy machine ls"));
+            }
+            MachineKind::Peer => {
+                if !row.tier.is_some_and(wire::PeerTier::allows_vault_sync) {
+                    return Err(Error::new(
+                        Kind::Forbidden,
+                        "vault_tier_required",
+                        format!(
+                            "{} is paired for compute only (not a vault_peer).",
+                            row.name
+                        ),
+                    )
+                    .remedy(
+                        "Re-pair this machine with `--vault-sync` to allow encrypted vault sync.",
+                    )
+                    .next("cozy machine share --vault-sync"));
+                }
+            }
+            MachineKind::Unknown => {
+                return Err(Error::new(
+                    Kind::Forbidden,
+                    "vault_tier_required",
+                    format!(
+                        "{} has an unrecognized machine kind and cannot hold encrypted project vaults.",
+                        row.name
+                    ),
+                )
+                .remedy("Pair a trusted personal machine with vault sync enabled.")
+                .next("cozy machine share --vault-sync"));
+            }
+        }
+        let endpoint = row.endpoint.as_ref().ok_or_else(|| {
+            Error::new(
+                Kind::Unavailable,
+                "machine_booting",
+                format!("{} has no endpoint yet.", row.name),
+            )
+            .next(format!("cozy machine show {}", row.name))
+        })?;
+        let key = signer(&row.key)?;
+        let auth = crate::machine_client::Auth::Key {
+            key: Arc::new(key),
+            worker: endpoint.worker_id.clone(),
+        };
+        let client = crate::machine_client::Machine::with_addresses(
+            &endpoint.address,
+            &endpoint.addresses,
+            endpoint.pin,
+            auth,
+        )
+        .map_err(|e| {
+            Error::new(
+                Kind::Unavailable,
+                "machine_unreachable",
+                format!("{} couldn't be configured: {e}.", row.name),
+            )
+        })?;
+        if endpoint.addresses.len() > 1 {
+            let _ = client.select_reachable().await;
+        }
+        Ok((row, client))
+    }
+
     /// The machine `text` names, refused when there's none or it has ended.
     fn live_named(&self, text: &str) -> Result<MachineRow, Error> {
         let row = self.named(text)?.ok_or_else(|| not_found(text))?;

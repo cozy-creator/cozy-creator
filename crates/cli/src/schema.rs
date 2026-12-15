@@ -84,6 +84,8 @@ const ANNOTATIONS: &[(&str, Annotation)] = &[
     ("vault lock", meta(Mutability::MutatesProject, Cost::None, true, false)),
     ("vault decrypt", meta(Mutability::MutatesProject, Cost::None, true, false)),
     ("vault status", meta(Mutability::ReadOnly, Cost::None, true, false)),
+    ("vault sync", meta(Mutability::MutatesProject, Cost::None, true, false)),
+    ("vault clone", meta(Mutability::MutatesLocal, Cost::None, false, false)),
     ("vault passphrase", meta(Mutability::MutatesProject, Cost::None, true, false)),
     ("vault recovery", meta(Mutability::MutatesProject, Cost::None, true, false)),
     ("vault rotate", meta(Mutability::MutatesProject, Cost::None, true, false)),

@@ -1815,6 +1815,127 @@ impl InProcessMachine {
     }
 }
 
+/// A running pinned-TLS Engine `/v1/vaults/*` listener backed by a real
+/// [`crate::vault_store::VaultStore`], for in-process end-to-end client/server vault sync tests.
+pub struct VaultPeerServer {
+    address: String,
+    worker_id: String,
+    cert_pin: [u8; 32],
+    vaults_dir: PathBuf,
+    task: tokio::task::AbortHandle,
+}
+
+impl VaultPeerServer {
+    /// Starts an isolated pinned-TLS HTTP/2 Engine `/v1/vaults/*` peer server rooted at `root`.
+    /// `peers` lists each authorized controller's Ed25519 verifying key bytes and its [`v1::PeerTier`].
+    pub async fn start(
+        root: &Path,
+        worker_id: &str,
+        quota_bytes: u64,
+        peers: Vec<([u8; 32], v1::PeerTier)>,
+    ) -> io::Result<Self> {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        use ed25519_dalek::VerifyingKey;
+        use hyper_util::{
+            rt::{TokioExecutor, TokioIo},
+            server::conn::auto,
+            service::TowerToHyperService,
+        };
+        use tokio_rustls::TlsAcceptor;
+
+        let layout = crate::machine::grant::Layout::new(root, None);
+        let lifetime = crate::machine::identity::open(&layout)?;
+        let cert_pin: [u8; 32] = Sha256::digest(&lifetime.cert_der).into();
+        let tls_config = crate::api::tls(&lifetime.key_pem, &lifetime.cert_der)?;
+        let acceptor = TlsAcceptor::from(Arc::new(tls_config));
+
+        let mut verifying = Vec::with_capacity(peers.len());
+        let mut tiers = std::collections::HashMap::with_capacity(peers.len());
+        for (raw_key, tier) in peers {
+            let vk = VerifyingKey::from_bytes(&raw_key)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+            tiers.insert(URL_SAFE_NO_PAD.encode(vk.as_bytes()), tier);
+            verifying.push(vk);
+        }
+        let home_keys = crate::api::auth::HomeKeys {
+            keys: verifying,
+            tiers,
+        };
+        let keys =
+            crate::api::auth::Keys::read(vec![], move || Ok(home_keys.clone()), || [(0, None); 3])?;
+        let authority = crate::api::auth::Authority {
+            worker_id: worker_id.to_owned(),
+            boot_id: lifetime.boot_id,
+            keys,
+        };
+        let lifecycle = crate::machine::lifecycle::Lifecycle::open(
+            layout.state.join("idle.json"),
+            false,
+            true,
+            900_000,
+        )?;
+        let vaults_dir = layout.engine().join("vaults");
+        let store = Arc::new(crate::vault_store::VaultStore::open(
+            &vaults_dir,
+            quota_bytes,
+        )?);
+        let router = crate::api::vault::router_for_peer(authority, lifecycle, Some(store));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let service = TowerToHyperService::new(router);
+        let http = Arc::new(auto::Builder::new(TokioExecutor::new()));
+        let task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(_) => break,
+                };
+                let _ = stream.set_nodelay(true);
+                let acceptor = acceptor.clone();
+                let http = http.clone();
+                let service = service.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls_stream) = acceptor.accept(stream).await {
+                        let _ = http.serve_connection(TokioIo::new(tls_stream), service).await;
+                    }
+                });
+            }
+        })
+        .abort_handle();
+
+        Ok(Self {
+            address: addr.to_string(),
+            worker_id: worker_id.to_owned(),
+            cert_pin,
+            vaults_dir,
+            task,
+        })
+    }
+
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    pub fn worker_id(&self) -> &str {
+        &self.worker_id
+    }
+
+    pub fn cert_pin(&self) -> [u8; 32] {
+        self.cert_pin
+    }
+
+    pub fn vaults_dir(&self) -> &Path {
+        &self.vaults_dir
+    }
+}
+
+impl Drop for VaultPeerServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5,9 +5,9 @@ pub(crate) mod machine_runs;
 pub(crate) mod machine_status;
 pub(crate) mod machine_update;
 mod server;
-mod vault;
+pub(crate) mod vault;
 
 /// The machine API's types and Cozy-Cap live in `api`, shared with Calcifer and the CLI.
 pub(crate) use api::{machine::capability, machine as v1};
 
-pub(crate) use server::{booting, serve, serve_http, spawn_webrtc, Boot, Leaf, MachineIdentity};
+pub(crate) use server::{booting, serve, serve_http, spawn_webrtc, tls, Boot, Leaf, MachineIdentity};

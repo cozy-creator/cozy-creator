@@ -51,6 +51,7 @@ mod walker;
 mod written;
 pub(crate) mod vault;
 pub(crate) mod vault_operation;
+pub(crate) mod vault_sync;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -300,6 +301,9 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/inspect", get(inspect::inspect))
         .route_layer(axum::middleware::from_fn_with_state(api.clone(), vault::privacy))
         .route("/v1/projects/{id}/vault", get(vault::read).post(vault::write))
+        .route("/v1/projects/{id}/vault/sync", post(vault_sync::sync))
+        .route("/v1/projects/{id}/vault/status", get(vault_sync::status))
+        .route("/v1/vaults/clone", post(vault_sync::clone_vault))
         .route("/v1/projects/{id}/vault/operations/{operation}", axum::routing::put(vault_operation::write).delete(vault_operation::acknowledge))
         .route("/v1/projects/{id}/address", get(address))
         // Retain vault protection without attaching a journal and resuming work (keyed::answered).

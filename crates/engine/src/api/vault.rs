@@ -123,6 +123,18 @@ pub(super) fn router(identity: Arc<MachineIdentity>) -> Router {
     router_with_state(state)
 }
 
+pub(crate) fn router_for_peer(
+    authority: Authority,
+    lifecycle: Arc<Lifecycle>,
+    vault_store: Option<Arc<VaultStore>>,
+) -> Router {
+    router_with_state(VaultApi {
+        authority,
+        lifecycle,
+        vault_store,
+    })
+}
+
 #[rustfmt::skip]
 fn router_with_state(state: VaultApi) -> Router {
     let log_limit = DefaultBodyLimit::max(MAX_ENVELOPE_BYTES + 4096);

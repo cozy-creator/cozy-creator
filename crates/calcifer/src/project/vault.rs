@@ -2743,6 +2743,88 @@ pub(super) fn preflight_creation(api: &Api) -> Result<Provider, Error> {
     Ok(engine)
 }
 
+/// Derived client-side sync subkeys and ciphertext-only portable keybag for an unlocked encrypted project.
+pub(super) struct SyncContext {
+    pub(super) project_id: String,
+    pub(super) view: PathBuf,
+    pub(super) keybag_bytes: Vec<u8>,
+    pub(super) keys: project_vault::sync::SyncKeys,
+}
+
+/// Derives client-side zero-knowledge [`project_vault::sync::SyncKeys`] from the unlocked in-memory
+/// [`ProjectSecret`]. Plaintext master secrets never leave this module.
+pub(super) fn sync_context(root: &FsPath) -> Result<SyncContext, Error> {
+    if !encrypted(root) {
+        return Err(Error::new(
+            Kind::Usage,
+            "project_plain",
+            "Vault sync requires an encrypted project.",
+        )
+        .next("cozy vault encrypt"));
+    }
+    let Some(session) = held(root) else {
+        return Err(locked(root));
+    };
+    let session = session.lock().expect("vault session");
+    let Some(secret) = session.secret.as_ref() else {
+        return Err(reauth_required());
+    };
+    let keys = project_vault::sync::SyncKeys::derive(secret).map_err(key)?;
+    let keybag_bytes = session.keybag.to_bytes().map_err(key)?;
+    Ok(SyncContext {
+        project_id: secret.project_id().to_owned(),
+        view: session.mount.view().to_owned(),
+        keybag_bytes,
+        keys,
+    })
+}
+
+/// Public local vault status for `root` (works whether plain, locked, or unlocked).
+pub(super) fn status_of(root: &FsPath) -> VaultStatus {
+    status(root)
+}
+
+/// Creates a fresh encrypted backing and live unlocked mount at `root` using a remote-fetched
+/// portable `keybag` and locally unlocked `secret`, returning the mounted readable view path so
+/// decrypted project files and `project.db` can be streamed straight into encrypted storage.
+pub(super) fn prepare_cloned_mount(
+    api: &Api,
+    root: &FsPath,
+    keybag: Keybag,
+    secret: ProjectSecret,
+    engine: &Provider,
+) -> Result<PathBuf, Error> {
+    let _operation = operating(root);
+    let _access = transition(api, root, Closing::Stays, Instant::now() + LOCK_DRAIN)?;
+    fs::create_dir_all(root).map_err(io)?;
+    secret
+        .with_bytes(|bytes| engine.create(&root.join(BACKING), bytes))
+        .map_err(mounting)?;
+    keybag.save(&root.join(KEYBAG_FILE)).map_err(key)?;
+    platform::durable::sync_dir(root).map_err(provider)?;
+    let ask = VaultAsk {
+        action: "unlock".into(),
+        passphrase: None,
+        recovery_secret: None,
+        idle_timeout_s: None,
+        max_duration_s: None,
+    };
+    mount(api, root, keybag, secret, &ask)?;
+    view(root)
+}
+
+/// Cleanly tears down a freshly mounted clone directory if materialization fails.
+pub(super) fn abort_cloned_mount(api: &Arc<Api>, root: &FsPath) {
+    let mut ask = VaultAsk {
+        action: "lock".into(),
+        passphrase: None,
+        recovery_secret: None,
+        idle_timeout_s: None,
+        max_duration_s: None,
+    };
+    let _ = operate(api, root, &mut ask, &mut Progress::quiet());
+}
+
 /// Initialize the first database through encrypted storage. There is no plaintext source to convert or preserve.
 pub(super) fn create_new(api: &Api, root: &FsPath, id: &str, name: &str, written: super::written::Written, passphrase: SecretString, engine: &Provider) -> Result<String, Error> {
     let _operation = operating(root);
