@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useId, useRef, useState } from "react"
+import { type FocusEvent, type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useState } from "react"
 import { ApiError } from "../api/client"
 import { useConnection } from "../app/Connection"
 import { Icon } from "../ui/Icon"
@@ -12,10 +12,12 @@ import {
   hasAnyEnhanced,
   hasEnhancedNegative,
   initialPromptViewMode,
+  isRewriteShortcut,
   type PromptViewMode,
   shouldResetToOriginal,
   shouldShowEnhancedNegative,
   showEnhancedFallbackCue,
+  showUsingOriginalHint,
   truncatePromptPreview,
   withEnhancedEntry,
   withFinalEnhancedEntry,
@@ -100,6 +102,8 @@ export function PromptRewriteField({
     accordionEnabled ? initialPromptViewMode(savedEntry) : "original",
   )
   const [streaming, setStreaming] = useState(false)
+  const [streamPreview, setStreamPreview] = useState<{ prompt: string; negative_prompt: string } | null>(null)
+  const [enhancedFocused, setEnhancedFocused] = useState(false)
   const [receivedNegativeDelta, setReceivedNegativeDelta] = useState(false)
   const [preRewrite, setPreRewrite] = useState<string | null>(null)
   const [done, setDone] = useState<RewriteDoneEvent | null>(null)
@@ -108,9 +112,15 @@ export function PromptRewriteField({
   const abortRef = useRef<AbortController | null>(null)
   const requestIdRef = useRef(0)
   const receivedDeltaRef = useRef(false)
+  const streamPreviewRef = useRef<{ prompt: string; negative_prompt: string } | null>(null)
   const mountedRef = useRef(true)
   const boundRef = useRef({ onDraft, onSave })
   boundRef.current = { onDraft, onSave }
+
+  const updateStreamPreview = (next: { prompt: string; negative_prompt: string } | null) => {
+    streamPreviewRef.current = next
+    setStreamPreview(next)
+  }
 
   const rendering = Boolean(view.asset?.making?.length || view.queued || view.asked !== undefined)
   const prevRendering = useRef(rendering)
@@ -121,6 +131,7 @@ export function PromptRewriteField({
       mountedRef.current = false
       requestIdRef.current++
       receivedDeltaRef.current = false
+      streamPreviewRef.current = null
       abortRef.current?.abort()
       abortRef.current = null
     }
@@ -130,9 +141,12 @@ export function PromptRewriteField({
   useEffect(() => {
     requestIdRef.current++
     receivedDeltaRef.current = false
+    streamPreviewRef.current = null
     abortRef.current?.abort()
     abortRef.current = null
     setStreaming(false)
+    setStreamPreview(null)
+    setEnhancedFocused(false)
     setReceivedNegativeDelta(false)
     setPreRewrite(null)
     setDone(null)
@@ -146,11 +160,12 @@ export function PromptRewriteField({
   }, [name, place, modelKey, accordionEnabled, store])
 
   // Flip back to Original if Undo or a remote CRDT update deletes `enhanced[modelKey]` while viewing Enhanced.
+  // Never yank focus away while the user is actively editing inside the Enhanced editor.
   useEffect(() => {
-    if (shouldResetToOriginal(accordionEnabled, streaming, viewMode, savedEntry)) {
+    if (shouldResetToOriginal(accordionEnabled, streaming, viewMode, savedEntry, enhancedFocused)) {
       setViewMode("original")
     }
-  }, [accordionEnabled, streaming, viewMode, savedEntry])
+  }, [accordionEnabled, streaming, viewMode, savedEntry, enhancedFocused])
 
   // Clear transient rewrite indicators once a render is committed from the Render button.
   useEffect(() => {
@@ -160,9 +175,11 @@ export function PromptRewriteField({
     if (abortRef.current) {
       requestIdRef.current++
       receivedDeltaRef.current = false
+      streamPreviewRef.current = null
       abortRef.current.abort()
       abortRef.current = null
       setStreaming(false)
+      setStreamPreview(null)
     }
     setPreRewrite(null)
     setDone(null)
@@ -189,14 +206,25 @@ export function PromptRewriteField({
 
   const stopRewrite = () => {
     const received = receivedDeltaRef.current
+    const partial = streamPreviewRef.current
     requestIdRef.current++
     receivedDeltaRef.current = false
     abortRef.current?.abort()
     abortRef.current = null
     setStreaming(false)
+    updateStreamPreview(null)
     if (accordionEnabled) {
-      if (received) void store.save(name)
-      else if (!hasAnyEnhanced(getEnhancedEntry(store.valueOf(name, "enhanced"), modelKey))) setViewMode("original")
+      if (received && partial && (partial.prompt.trim() || partial.negative_prompt.trim())) {
+        const nextMap = withFinalEnhancedEntry(
+          store.valueOf(name, "enhanced"),
+          modelKey,
+          partial.prompt.trim(),
+          partial.negative_prompt.trim() || null,
+        )
+        void store.setField(name, "enhanced", nextMap)
+      } else if (!hasAnyEnhanced(getEnhancedEntry(store.valueOf(name, "enhanced"), modelKey))) {
+        setViewMode("original")
+      }
     } else if (!received) {
       setPreRewrite(null)
     }
@@ -207,6 +235,10 @@ export function PromptRewriteField({
     const projectId = store.projectId
     const inputPrompt = source === "original" ? value : enhancedPrompt
     if (!projectId || !inputPrompt.trim()) return
+
+    // Flush any pending typing step before starting the rewrite so CRDT Undo cleanly separates typing from Rewrite.
+    if (source === "original") boundRef.current.onSave()
+    else void store.save(name)
 
     const mode = source === "original" ? "auto" : "polish"
     const hadPriorEntry = hasAnyEnhanced(savedEntry)
@@ -220,6 +252,7 @@ export function PromptRewriteField({
 
     setViewMode("enhanced")
     setStreaming(true)
+    updateStreamPreview({ prompt: "", negative_prompt: "" })
     setReceivedNegativeDelta(false)
     setError(null)
     setDone(null)
@@ -227,14 +260,6 @@ export function PromptRewriteField({
     const req = buildRewriteRequest(inputPrompt, mode)
     let accumulatedPos = ""
     let accumulatedNeg = ""
-
-    const writeStreamDraft = () => {
-      const nextMap = withEnhancedEntry(store.valueOf(name, "enhanced"), targetKey, {
-        prompt: accumulatedPos,
-        negative_prompt: accumulatedNeg ? accumulatedNeg : undefined,
-      })
-      store.setDraft(name, "enhanced", nextMap)
-    }
 
     try {
       await client.rewritePromptStream(projectId, req, {
@@ -244,7 +269,7 @@ export function PromptRewriteField({
           if (!chunk) return
           accumulatedPos += chunk
           receivedDeltaRef.current = true
-          writeStreamDraft()
+          updateStreamPreview({ prompt: accumulatedPos, negative_prompt: accumulatedNeg })
         },
         onNegativeDelta: (chunk) => {
           if (!mountedRef.current || controller.signal.aborted || requestIdRef.current !== reqId) return
@@ -252,7 +277,7 @@ export function PromptRewriteField({
           accumulatedNeg += chunk
           receivedDeltaRef.current = true
           setReceivedNegativeDelta(true)
-          writeStreamDraft()
+          updateStreamPreview({ prompt: accumulatedPos, negative_prompt: accumulatedNeg })
         },
         onDone: (result) => {
           if (!mountedRef.current || controller.signal.aborted || requestIdRef.current !== reqId) return
@@ -260,28 +285,31 @@ export function PromptRewriteField({
           const finalNeg =
             result.negative_prompt !== undefined ? (result.negative_prompt ?? "").trim() : accumulatedNeg.trim()
           if (!finalPrompt) {
+            updateStreamPreview(null)
             setDone(null)
             setError("Rewriter returned an empty prompt.")
-            if (!receivedDeltaRef.current && !hadPriorEntry) setViewMode("original")
+            if (!hadPriorEntry) setViewMode("original")
             return
           }
           receivedDeltaRef.current = true
           if (finalNeg) setReceivedNegativeDelta(true)
           const nextMap = withFinalEnhancedEntry(store.valueOf(name, "enhanced"), targetKey, finalPrompt, finalNeg)
-          store.setDraft(name, "enhanced", nextMap)
-          void store.save(name)
+          updateStreamPreview(null)
+          void store.setField(name, "enhanced", nextMap)
           setDone(result)
         },
         onError: (err) => {
           if (!mountedRef.current || controller.signal.aborted || requestIdRef.current !== reqId) return
+          updateStreamPreview(null)
           setError(formatVlmError(err))
-          if (!receivedDeltaRef.current && !hadPriorEntry) setViewMode("original")
+          if (!hadPriorEntry) setViewMode("original")
         },
       })
     } catch (caught) {
       if (!mountedRef.current || requestIdRef.current !== reqId) return
+      updateStreamPreview(null)
       if (caught instanceof DOMException && caught.name === "AbortError") {
-        if (!receivedDeltaRef.current && !hadPriorEntry) setViewMode("original")
+        if (!hadPriorEntry) setViewMode("original")
       } else {
         const message =
           caught instanceof ApiError
@@ -290,11 +318,12 @@ export function PromptRewriteField({
               ? caught.message
               : "Prompt rewrite failed."
         setError(message)
-        if (!receivedDeltaRef.current && !hadPriorEntry) setViewMode("original")
+        if (!hadPriorEntry) setViewMode("original")
       }
     } finally {
       if (mountedRef.current && requestIdRef.current === reqId) {
         abortRef.current = null
+        updateStreamPreview(null)
         setStreaming(false)
       }
     }
@@ -307,6 +336,8 @@ export function PromptRewriteField({
     abortRef.current?.abort()
     abortRef.current = null
     setStreaming(false)
+    updateStreamPreview(null)
+    setEnhancedFocused(false)
     setReceivedNegativeDelta(false)
     setDone(null)
     setError(null)
@@ -316,39 +347,84 @@ export function PromptRewriteField({
   }
 
   const onEnhancedPromptDraft = (next: string) => {
+    let streamedNeg: string | undefined
     if (abortRef.current) {
+      streamedNeg = streamPreviewRef.current?.negative_prompt || undefined
       requestIdRef.current++
       receivedDeltaRef.current = false
       abortRef.current.abort()
       abortRef.current = null
       setStreaming(false)
+      updateStreamPreview(null)
     }
     if (done !== null || error !== null) {
       setDone(null)
       setError(null)
     }
-    const nextMap = withEnhancedEntry(store.valueOf(name, "enhanced"), modelKey, { prompt: next })
+    const nextMap = withEnhancedEntry(store.valueOf(name, "enhanced"), modelKey, {
+      prompt: next,
+      ...(streamedNeg !== undefined ? { negative_prompt: streamedNeg } : {}),
+    })
     store.setDraft(name, "enhanced", nextMap)
   }
 
   const onEnhancedNegativeDraft = (next: string) => {
+    let streamedPos: string | undefined
     if (abortRef.current) {
+      streamedPos = streamPreviewRef.current?.prompt
       requestIdRef.current++
       receivedDeltaRef.current = false
       abortRef.current.abort()
       abortRef.current = null
       setStreaming(false)
+      updateStreamPreview(null)
     }
     if (done !== null || error !== null) {
       setDone(null)
       setError(null)
     }
-    const nextMap = withEnhancedEntry(store.valueOf(name, "enhanced"), modelKey, { negative_prompt: next })
+    const nextMap = withEnhancedEntry(store.valueOf(name, "enhanced"), modelKey, {
+      ...(streamedPos !== undefined ? { prompt: streamedPos } : {}),
+      negative_prompt: next,
+    })
     store.setDraft(name, "enhanced", nextMap)
   }
 
   const onEnhancedSave = () => {
     void store.save(name)
+  }
+
+  const openOriginalView = () => {
+    onEnhancedSave()
+    setEnhancedFocused(false)
+    setViewMode("original")
+  }
+
+  const openEnhancedView = () => {
+    onSave()
+    setViewMode("enhanced")
+  }
+
+  const onEnhancedFocus = () => {
+    setEnhancedFocused(true)
+  }
+
+  const onEnhancedBlur = (event: FocusEvent<HTMLDivElement>) => {
+    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+      setEnhancedFocused(false)
+    }
+  }
+
+  const onPromptKeyDownCapture = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (!isRewriteShortcut(event)) return
+    if (streaming || !store.projectId || !value.trim()) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (accordionEnabled) {
+      void startAccordionRewrite("original")
+    } else if (!autoTool) {
+      void startInlineRewrite()
+    }
   }
 
   const onOriginalAccordionDraft = (next: string) => {
@@ -469,6 +545,7 @@ export function PromptRewriteField({
           abortRef.current.abort()
           abortRef.current = null
           setStreaming(false)
+          updateStreamPreview(null)
         }
         receivedDeltaRef.current = false
         setPreRewrite(null)
@@ -480,6 +557,16 @@ export function PromptRewriteField({
 
   const empty = !value.trim()
   const profileLabel = done ? done.profile_label || done.profile : ""
+  const displayedEnhancedPrompt = streaming && streamPreview !== null ? streamPreview.prompt : enhancedPrompt
+  const displayedEnhancedNegative = streaming && streamPreview !== null ? streamPreview.negative_prompt : enhancedNegative
+  const displayedEntry =
+    streaming && streamPreview !== null
+      ? {
+          prompt: streamPreview.prompt,
+          ...(streamPreview.negative_prompt ? { negative_prompt: streamPreview.negative_prompt } : {}),
+        }
+      : savedEntry
+  const usingOriginalHint = accordionEnabled && showUsingOriginalHint(viewMode, savedEntry, value, streaming)
 
   if (autoTool) {
     return (
@@ -500,15 +587,18 @@ export function PromptRewriteField({
     // State 2: Viewing Enhanced (positive + optional negative), Original collapsed at top.
     if (viewMode === "enhanced") {
       const originalPreview = truncatePromptPreview(value)
-      const fallbackCue = showEnhancedFallbackCue(viewMode, savedEntry, streaming)
+      const fallbackCue = showEnhancedFallbackCue(viewMode, displayedEntry, streaming)
       const showNegative = shouldShowEnhancedNegative(
         supportsNegative || Boolean(done?.supports_negative),
-        savedEntry,
+        displayedEntry,
         receivedNegativeDelta,
       )
       return (
         <div
           className={`prompt-field prompt-accordion-enhanced ${framed ? "framed" : ""} ${streaming ? "rewriting" : ""}`}
+          onFocus={onEnhancedFocus}
+          onBlur={onEnhancedBlur}
+          onKeyDownCapture={onPromptKeyDownCapture}
         >
           <div className="prompt-accordion-bar prompt-accordion-top canvas-control">
             <button
@@ -525,7 +615,7 @@ export function PromptRewriteField({
                     : "Show original prompt"
               }
               onMouseDown={(event) => event.preventDefault()}
-              onClick={() => setViewMode("original")}
+              onClick={openOriginalView}
             >
               <Icon name="forward" />
               <span className="prompt-accordion-label">Original</span>
@@ -538,7 +628,7 @@ export function PromptRewriteField({
           </div>
           {children({
             editorKey: `enhanced:${modelKey}`,
-            value: enhancedPrompt,
+            value: displayedEnhancedPrompt,
             label: `Enhanced ${label}`,
             placeholder: streaming ? "Rewriting…" : "Enhanced prompt…",
             onUserDraft: onEnhancedPromptDraft,
@@ -565,7 +655,7 @@ export function PromptRewriteField({
                     ? "Generating negative prompt…"
                     : "Things to avoid (e.g. blurry, watermark, distorted hands)"
                 }
-                value={enhancedNegative}
+                value={displayedEnhancedNegative}
                 onChange={(event) => onEnhancedNegativeDraft(event.target.value)}
                 onBlur={onEnhancedSave}
                 onKeyDown={(event) => {
@@ -601,7 +691,7 @@ export function PromptRewriteField({
                   title={
                     empty
                       ? "Write an original prompt first to regenerate"
-                      : "Regenerate enhanced prompt from original"
+                      : "Regenerate enhanced prompt from original (Cmd/Ctrl+Shift+E)"
                   }
                   onMouseDown={(event) => event.preventDefault()}
                   onClick={() => void startAccordionRewrite("original")}
@@ -678,7 +768,10 @@ export function PromptRewriteField({
       const enhancedPreview = truncatePromptPreview(enhancedPrompt)
       const hasNeg = hasEnhancedNegative(savedEntry)
       return (
-        <div className={`prompt-field prompt-accordion-original ${framed ? "framed" : ""}`}>
+        <div
+          className={`prompt-field prompt-accordion-original ${framed ? "framed" : ""}`}
+          onKeyDownCapture={onPromptKeyDownCapture}
+        >
           {children({
             editorKey: "original",
             value,
@@ -687,6 +780,15 @@ export function PromptRewriteField({
             onUserSave: onSave,
             onUserSubmit,
           })}
+          {usingOriginalHint && (
+            <div
+              className="prompt-original-hint prompt-original-hint-block"
+              role="status"
+              title="Enhanced prompt is blank — the original prompt will run on Render"
+            >
+              Using original prompt
+            </div>
+          )}
           {((empty && onInsertExample) || error) && (
             <div className="prompt-rewrite-bar canvas-control" role="group" aria-label={`${label} rewrite controls`}>
               {empty && onInsertExample && (
@@ -725,7 +827,7 @@ export function PromptRewriteField({
               aria-label={`Show enhanced ${label}`}
               title={enhancedPrompt.trim() ? `Show enhanced: ${enhancedPrompt.trim()}` : "Show enhanced prompt"}
               onMouseDown={(event) => event.preventDefault()}
-              onClick={() => setViewMode("enhanced")}
+              onClick={openEnhancedView}
             >
               <Icon name="forward" />
               <span className={`prompt-active-badge ${activeEnhanced ? "" : "inactive"}`}>
@@ -769,7 +871,7 @@ export function PromptRewriteField({
                     title={
                       empty
                         ? "Write an original prompt first to regenerate"
-                        : "Regenerate enhanced prompt from original"
+                        : "Regenerate enhanced prompt from original (Cmd/Ctrl+Shift+E)"
                     }
                     onMouseDown={(event) => event.preventDefault()}
                     onClick={(event) => {
@@ -800,9 +902,12 @@ export function PromptRewriteField({
       )
     }
 
-    // State 1: No Enhanced entry for this modelKey yet — normal single Original editor + [Rewrite].
+    // State 1: No Enhanced entry for this modelKey yet — normal single Original editor + [Rewrite] + subtle cue.
     return (
-      <div className={`prompt-field ${framed ? "framed" : ""} ${streaming ? "rewriting" : ""}`}>
+      <div
+        className={`prompt-field ${framed ? "framed" : ""} ${streaming ? "rewriting" : ""}`}
+        onKeyDownCapture={onPromptKeyDownCapture}
+      >
         {children({
           editorKey: "original",
           value,
@@ -835,7 +940,11 @@ export function PromptRewriteField({
               className="prompt-rewrite-btn canvas-control"
               disabled={streaming || empty || !store.projectId}
               aria-label={`Rewrite ${label}`}
-              title={empty ? "Write a draft prompt first to rewrite it" : "Rewrite prompt for this tool"}
+              title={
+                empty
+                  ? "Write a draft prompt first to rewrite it"
+                  : "Rewrite prompt for this tool (Cmd/Ctrl+Shift+E)"
+              }
               onMouseDown={(event) => event.preventDefault()}
               onClick={() => void startAccordionRewrite("original")}
             >
@@ -854,6 +963,15 @@ export function PromptRewriteField({
             >
               Insert example
             </button>
+          )}
+          {usingOriginalHint && (
+            <span
+              className="prompt-original-hint"
+              role="status"
+              title="No enhanced prompt for this model — the original prompt will run on Render"
+            >
+              Using original prompt
+            </span>
           )}
           {error && (
             <span className="prompt-rewrite-error" role="alert">
@@ -876,7 +994,10 @@ export function PromptRewriteField({
 
   // Non-primary sub-fields (e.g. beats.N.description): legacy inline Rewrite + Revert behavior.
   return (
-    <div className={`prompt-field ${framed ? "framed" : ""} ${streaming ? "rewriting" : ""}`}>
+    <div
+      className={`prompt-field ${framed ? "framed" : ""} ${streaming ? "rewriting" : ""}`}
+      onKeyDownCapture={onPromptKeyDownCapture}
+    >
       {children({
         editorKey: "inline",
         value,

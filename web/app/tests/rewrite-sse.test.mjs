@@ -334,6 +334,17 @@ test("rewrite helpers infer model, aspect ratio, VLM errors, and describable ima
     "civitai/pony-diffusion-v6-xl@1",
   )
   assert.equal(
+    inferModelForRewrite({
+      vae: { ref: "madebyollin/sdxl-vae-fp16-fix@1" },
+      "generate.models.checkpoint": { ref: "civitai/pony-v6@2" },
+    }),
+    "civitai/pony-v6@2",
+  )
+  assert.equal(
+    inferModelForRewrite({ vae: { ref: "madebyollin/sdxl-vae-fp16-fix@1" }, clip: { ref: "org/clip-g" } }),
+    undefined,
+  )
+  assert.equal(
     inferModelForRewrite(undefined, [{ slot: "lora", model: "a/lora" }, { slot: "base", model: "b/illustrious-xl" }]),
     "b/illustrious-xl",
   )

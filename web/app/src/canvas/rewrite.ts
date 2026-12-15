@@ -369,28 +369,18 @@ export function inferModelForRewrite(
   modelsField: unknown,
   chosen?: ReadonlyArray<{ slot: string; model: string }> | null,
 ): string | undefined {
-  if (typeof modelsField === "string") {
-    const trimmed = modelsField.trim()
-    if (trimmed) return trimmed
-  } else if (typeof modelsField === "object" && modelsField !== null && !Array.isArray(modelsField)) {
-    const map = modelsField as Record<string, unknown>
-    for (const preferred of PRIMARY_MODEL_SLOTS) {
-      const found = modelRefOf(map[preferred])
-      if (found) return found
-    }
-    for (const [slot, entry] of Object.entries(map)) {
-      if (slot.toLowerCase().includes("lora") || slot.toLowerCase().includes("adapter")) continue
-      const found = modelRefOf(entry)
-      if (found) return found
-    }
-  }
+  const explicit = primaryModelRef(modelsField)
+  if (explicit) return explicit
   if (chosen?.length) {
     for (const preferred of PRIMARY_MODEL_SLOTS) {
-      const found = chosen.find((item) => item.slot.toLowerCase() === preferred && item.model.trim())
+      const found = chosen.find((item) => slotLeaf(item.slot).toLowerCase() === preferred && item.model.trim())
       if (found) return found.model.trim()
     }
-    const nonLora = chosen.find((item) => !item.slot.toLowerCase().includes("lora") && item.model.trim())
-    if (nonLora) return nonLora.model.trim()
+    const nonAux = chosen.find((item) => {
+      const lower = slotLeaf(item.slot).toLowerCase().replaceAll("-", "_")
+      return !AUXILIARY_MODEL_SLOTS.some((aux) => lower.includes(aux)) && item.model.trim()
+    })
+    if (nonAux) return nonAux.model.trim()
   }
   return undefined
 }

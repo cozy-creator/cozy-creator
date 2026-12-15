@@ -56,16 +56,18 @@ export function initialPromptViewMode(entry: EnhancedEntry | undefined): PromptV
 
 /**
  * Whether an open Enhanced view should reset back to Original because the CRDT entry was
- * deleted externally (Undo or remote CRDT clear). Manual clearing writes `{ prompt: "" }`,
- * keeping `savedEntry` defined so the fallback cue stays visible.
+ * deleted externally (Undo or remote CRDT clear). Keeps Enhanced open while streaming or
+ * while focus remains inside the Enhanced editor (so auto-saving a manually emptied prompt
+ * never yanks the user out mid-edit).
  */
 export function shouldResetToOriginal(
   accordionEnabled: boolean,
   streaming: boolean,
   viewMode: PromptViewMode,
   savedEntry: EnhancedEntry | undefined,
+  editorFocused = false,
 ): boolean {
-  return accordionEnabled && !streaming && viewMode === "enhanced" && savedEntry === undefined
+  return accordionEnabled && !streaming && !editorFocused && viewMode === "enhanced" && savedEntry === undefined
 }
 
 /** Whether to show the inline fallback cue telling the user Original will run because Enhanced positive is blank. */
@@ -75,6 +77,38 @@ export function showEnhancedFallbackCue(
   streaming: boolean,
 ): boolean {
   return viewMode === "enhanced" && !streaming && !hasActiveEnhanced(entry)
+}
+
+/**
+ * Whether to show the subtle `"Using original prompt"` hint while viewing Original:
+ * true whenever Original has non-empty text, no active Enhanced positive prompt will override it,
+ * and a rewrite is not actively streaming.
+ */
+export function showUsingOriginalHint(
+  viewMode: PromptViewMode,
+  entry: EnhancedEntry | undefined,
+  originalPrompt: string,
+  streaming: boolean,
+): boolean {
+  return viewMode === "original" && !streaming && originalPrompt.trim().length > 0 && !hasActiveEnhanced(entry)
+}
+
+/** Matches `Cmd/Ctrl+Shift+E` for triggering live prompt rewrite / regenerate from inside a prompt box. */
+export function isRewriteShortcut(event: {
+  key: string
+  metaKey: boolean
+  ctrlKey: boolean
+  altKey: boolean
+  shiftKey: boolean
+  repeat?: boolean
+}): boolean {
+  return (
+    (event.metaKey || event.ctrlKey) &&
+    event.shiftKey &&
+    !event.altKey &&
+    !event.repeat &&
+    event.key.toLowerCase() === "e"
+  )
 }
 
 /** Whether the Enhanced view should render its inline Negative prompt textarea. */
