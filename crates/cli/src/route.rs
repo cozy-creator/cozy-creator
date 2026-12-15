@@ -81,7 +81,9 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     let mut table = Table::new(ctx, ["FIELD", "VALUE"]);
     for (label, key) in [
         ("model", "model"),
+        ("model_key", "model_key"),
         ("checkpoint", "checkpoint"),
+        ("router_model", "router_model"),
         ("positive_prompt", "positive_prompt"),
         ("negative_prompt", "negative_prompt"),
         ("rationale", "rationale"),
@@ -119,5 +121,16 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         table = table.row(["params".to_owned(), output::format_json(params)]);
     }
     table.print();
+    if let Some(warnings) = routed
+        .get("warnings")
+        .and_then(Value::as_array)
+        .filter(|v| !v.is_empty())
+    {
+        for w in warnings {
+            if let Some(msg) = w.as_str().filter(|s| !s.is_empty()) {
+                output::warn(msg);
+            }
+        }
+    }
     Ok(ExitCode::SUCCESS)
 }

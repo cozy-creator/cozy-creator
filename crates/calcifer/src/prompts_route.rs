@@ -131,7 +131,7 @@ impl From<AutoRoutePlan> for PromptRouteResponse {
     }
 }
 
-fn infer_kind(kind: Option<&str>, capability: Option<&str>) -> Result<String, Error> {
+pub(crate) fn infer_kind(kind: Option<&str>, capability: Option<&str>) -> Result<String, Error> {
     if let Some(raw) = kind.map(str::trim).filter(|s| !s.is_empty()) {
         let norm = raw.to_ascii_lowercase();
         if matches!(norm.as_str(), "image" | "video" | "audio") {

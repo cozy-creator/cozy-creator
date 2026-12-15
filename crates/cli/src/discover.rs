@@ -136,6 +136,14 @@ fn offline_matching_guides(
         .collect()
 }
 
+fn is_offline_fallback_error(err: &hub::Error) -> bool {
+    match err {
+        hub::Error::Call(_) => true,
+        hub::Error::Hub { status, .. } => *status == 404 || *status >= 500,
+        hub::Error::Credential(_) | hub::Error::Answer(_) => false,
+    }
+}
+
 pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     let limit = output::at_most("--limit", args.limit, 100);
     let query = effective_query(&args);
@@ -169,8 +177,17 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
 
     let (models, total, scores, offline_fallback) = match (discover_res, routing_res) {
         (Ok(disc), Some(Ok(rout))) => (disc.models, disc.total, rout.scores, false),
+        (Ok(disc), Some(Err(err))) if !is_offline_fallback_error(&err) => {
+            return Err(err.refusal(|| "cozy login".to_owned()));
+        }
         (Ok(disc), _) => (disc.models, disc.total, Vec::new(), false),
+        (Err(err), _) if !is_offline_fallback_error(&err) => {
+            return Err(err.refusal(|| "cozy login".to_owned()));
+        }
         (Err(_), Some(Ok(rout))) => (Vec::new(), 0, rout.scores, false),
+        (Err(_), Some(Err(err))) if !is_offline_fallback_error(&err) => {
+            return Err(err.refusal(|| "cozy login".to_owned()));
+        }
         (Err(_), _) => (Vec::new(), 0, Vec::new(), true),
     };
 
@@ -339,5 +356,44 @@ mod tests {
 
         let typo = offline_matching_guides(Some("typography"), Some("t2i"), None, None, 20);
         assert!(!typo.is_empty());
+    }
+
+    #[test]
+    fn offline_fallback_excludes_auth_and_validation_errors() {
+        assert!(is_offline_fallback_error(&hub::Error::Call(
+            "connection refused".into()
+        )));
+        assert!(is_offline_fallback_error(&hub::Error::Hub {
+            status: 404,
+            code: "route.not_found".into(),
+            message: "not found".into(),
+            remedy: String::new(),
+            retry_after_s: None,
+            metadata: None,
+        }));
+        assert!(is_offline_fallback_error(&hub::Error::Hub {
+            status: 503,
+            code: "service.unavailable".into(),
+            message: "down".into(),
+            remedy: String::new(),
+            retry_after_s: None,
+            metadata: None,
+        }));
+        assert!(!is_offline_fallback_error(&hub::Error::Hub {
+            status: 401,
+            code: "auth.invalid_credentials".into(),
+            message: "bad token".into(),
+            remedy: String::new(),
+            retry_after_s: None,
+            metadata: None,
+        }));
+        assert!(!is_offline_fallback_error(&hub::Error::Hub {
+            status: 400,
+            code: "discover.query_too_long".into(),
+            message: "too long".into(),
+            remedy: String::new(),
+            retry_after_s: None,
+            metadata: None,
+        }));
     }
 }

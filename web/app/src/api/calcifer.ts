@@ -3115,7 +3115,11 @@ placed?: Placed | null,
 /**
  * Past its first attempt (cl-1173): which it is and why the one before stopped. None on its first.
  */
-retry?: Retry | null, };
+retry?: Retry | null,
+/**
+ * Auto-routing provenance when the run was routed via `model: "auto"` or `cozy/auto`.
+ */
+routed?: AutoRouteProvenance | null, };
 
 /**
  * What a run was asked, as it was bound. Read-only: asking it again is a new `POST /v1/runs`.

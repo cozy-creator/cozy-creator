@@ -122,9 +122,12 @@ pub(crate) async fn priced(api: &Arc<Api>, ask: RunRequest) -> Result<Option<Run
     crate::private_io::context(scope, priced_scoped(api, ask)).await
 }
 
-async fn priced_scoped(api: &Arc<Api>, ask: RunRequest) -> Result<Option<RunQuote>, Error> {
+async fn priced_scoped(api: &Arc<Api>, mut ask: RunRequest) -> Result<Option<RunQuote>, Error> {
     let home = api.machines.hubs.home();
     let code = ask.code.clone();
+    if code.is_none() {
+        let _ = Box::pin(resolve_auto_run(api, &mut ask)).await?;
+    }
     let bound = match &code {
         // Local `.wasm` files resolve directly without Python `local_code::source`.
         Some(code) if !code.at.ends_with(".wasm") => {
@@ -164,7 +167,9 @@ pub(crate) async fn estimate(
 
 async fn estimate_asked(api: &Arc<Api>, key: &str, ask: &RunRequest, copies: Copies) -> Result<Json<RunEstimate>, Refusal> {
     let count = copies.count.unwrap_or(1).clamp(1, COPIES);
-    let Prepared::Run { submit, mut notes, offers } = prepare(api, key, ask, For::Estimate(count)).await.map_err(Refusal)? else {
+    let mut ask = ask.clone();
+    let _ = Box::pin(resolve_auto_run(api, &mut ask)).await.map_err(Refusal)?;
+    let Prepared::Run { submit, mut notes, offers } = prepare(api, key, &ask, For::Estimate(count)).await.map_err(Refusal)? else {
         unreachable!("an estimate installs and updates nothing first");
     };
     if copies.count.is_some_and(|asked| asked != count) {
@@ -281,7 +286,9 @@ pub(crate) async fn request(api: &Arc<Api>, key: &str, ask: RunRequest) -> Resul
     // leased until submission takes them and their history is kept.
     drop(project_access(api, ask.project.as_deref()).await?);
     let mut ask = ask;
-    let auto_note = Box::pin(resolve_auto_run(api, &mut ask)).await?;
+    let auto_routed = Box::pin(resolve_auto_run(api, &mut ask)).await?;
+    let auto_note = auto_routed.as_ref().map(|(_, note)| note.clone());
+    let auto_provenance = auto_routed.map(|(plan, _)| plan.provenance);
     let prepared = prepare(api, key, &ask, For::Run).await?;
     let lock = match &ask.code {
         Some(code) => made_lock(api, &ask, code).await,
@@ -316,7 +323,7 @@ pub(crate) async fn request(api: &Arc<Api>, key: &str, ask: RunRequest) -> Resul
                 crate::store::Task::None if submit.kind == ::api::calcifer::Kind::Warm => crate::store::Task::Warm,
                 job => job,
             };
-            let submitted = match calcifer.submit_under(key, &digest, submit, task).await.map_err(refused) {
+            let mut submitted = match calcifer.submit_under(key, &digest, submit, task).await.map_err(refused) {
                 // The machine placement chose went as it was sent (a pod releasing itself that second, cl-920): placed again, once.
                 Err(e) if ask.on.len() != 1 && crate::project::GONE.contains(&e.code.as_str()) => {
                     let Prepared::Run { submit, .. } = prepare(api, key, &ask, For::Run).await? else { return Err(e) };
@@ -325,6 +332,10 @@ pub(crate) async fn request(api: &Arc<Api>, key: &str, ask: RunRequest) -> Resul
                 }
                 submitted => submitted?,
             };
+            if let Some(provenance) = auto_provenance.filter(|_| !submitted.replay) {
+                calcifer.routed(&submitted.run.id, &provenance);
+                submitted.run.routed = Some(provenance);
+            }
             if let Some(offer) = offer.filter(|_| !submitted.replay) {
                 calcifer.quoted(&submitted.run.id, offer.quoted());
             }
@@ -391,6 +402,8 @@ fn extract_auto_prompt(ask: &RunRequest) -> Option<String> {
 /// returns an audit [`Note`] describing the exact resolved routing decision.
 fn apply_auto_plan_to_request(ask: &mut RunRequest, plan: &crate::router::AutoRoutePlan) -> Note {
     ask.target = plan.tool.clone();
+    // Clear input_text so populating ask.input never trips bind's input_twice check.
+    ask.input_text = None;
 
     let input = ask.input.get_or_insert_with(serde_json::Map::new);
     if input
@@ -403,12 +416,21 @@ fn apply_auto_plan_to_request(ask: &mut RunRequest, plan: &crate::router::AutoRo
     for routing_hint in ["kind", "capability", "style", "max_vram_gb"] {
         input.remove(routing_hint);
     }
-    for prompt_field in ["prompt", "instructions", "summary"] {
+    for prompt_field in ["prompt", "instructions", "summary", "negative_prompt"] {
         input.remove(prompt_field);
     }
     for (k, v) in &plan.params {
         input.insert(k.clone(), v.clone());
     }
+    let prompt_key = if plan.prompt_field.trim().is_empty() {
+        "prompt"
+    } else {
+        plan.prompt_field.as_str()
+    };
+    input.insert(
+        prompt_key.to_owned(),
+        serde_json::Value::String(plan.prompt.clone()),
+    );
     if let Some(neg) = plan
         .negative_prompt
         .as_deref()
@@ -421,9 +443,9 @@ fn apply_auto_plan_to_request(ask: &mut RunRequest, plan: &crate::router::AutoRo
         );
     }
 
-    // Replace any existing positional prompt term with the compiled model-native positive prompt.
+    // Strip any positional prompt term (do NOT push plan.prompt into ask.terms, because bind splits
+    // terms containing '=' as key=value assignments).
     ask.terms.retain(|t| t.contains('='));
-    ask.terms.push(plan.prompt.clone());
 
     if let Some(models_obj) = plan
         .models_override
@@ -506,7 +528,10 @@ fn apply_auto_plan_to_request(ask: &mut RunRequest, plan: &crate::router::AutoRo
 }
 
 /// Resolves an opt-in `model == "auto"` / `target == "auto"` / `cozy/auto` run via Qwen4-35B.
-async fn resolve_auto_run(api: &Arc<Api>, ask: &mut RunRequest) -> Result<Option<Note>, Error> {
+async fn resolve_auto_run(
+    api: &Arc<Api>,
+    ask: &mut RunRequest,
+) -> Result<Option<(crate::router::AutoRoutePlan, Note)>, Error> {
     if !is_auto_run_request(ask) {
         return Ok(None);
     }
@@ -530,21 +555,10 @@ async fn resolve_auto_run(api: &Arc<Api>, ask: &mut RunRequest) -> Result<Option
         .and_then(|m| m.get("max_vram_gb"))
         .and_then(serde_json::Value::as_u64)
         .and_then(|v| u32::try_from(v).ok());
-    let node_kind = input_map
+    let explicit_kind = input_map
         .and_then(|m| m.get("kind"))
-        .and_then(serde_json::Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| matches!(s.as_str(), "image" | "video" | "audio"))
-        .unwrap_or_else(|| {
-            if capability
-                .as_deref()
-                .is_some_and(|c| matches!(c.to_ascii_lowercase().as_str(), "t2v" | "i2v" | "ref2v"))
-            {
-                "video".to_owned()
-            } else {
-                "image".to_owned()
-            }
-        });
+        .and_then(serde_json::Value::as_str);
+    let node_kind = crate::prompts_route::infer_kind(explicit_kind, capability.as_deref())?;
 
     let mut user_params = serde_json::Map::new();
     if let Some(map) = input_map {
@@ -595,7 +609,8 @@ async fn resolve_auto_run(api: &Arc<Api>, ask: &mut RunRequest) -> Result<Option
     )
     .await?;
 
-    Ok(Some(apply_auto_plan_to_request(ask, &plan)))
+    let note = apply_auto_plan_to_request(ask, &plan);
+    Ok(Some((plan, note)))
 }
 
 /// The lock Calcifer made for the request's local code as `prepare` locked it, in its project's view: for the client to write
@@ -1595,7 +1610,9 @@ mod tests {
                 ("model".into(), serde_json::json!("auto")),
                 ("prompt".into(), serde_json::json!("wushu fighter in rain")),
                 ("style".into(), serde_json::json!("anime")),
+                ("negative_prompt".into(), serde_json::json!("stale negative")),
             ])),
+            input_text: Some("stale: text".into()),
             ..Default::default()
         };
         assert!(is_auto_run_request(&model_auto));
@@ -1612,6 +1629,7 @@ mod tests {
         let plan = crate::router::AutoRoutePlan {
             model_key: "sdxl/image@person-a/pony-mix".into(),
             tool: "sdxl/image".into(),
+            prompt_field: "instructions".into(),
             models_override: Some(serde_json::json!({
                 "model": {
                     "ref": "person-a/pony-mix",
@@ -1620,8 +1638,8 @@ mod tests {
             })),
             lora_override: None,
             params: std::collections::BTreeMap::from([("steps".into(), serde_json::json!(28))]),
-            prompt: "score_9, wushu_pose, martial arts fighter in rain".into(),
-            negative_prompt: Some("worst quality, blurry".into()),
+            prompt: "score_9, ratio=16:9, wushu_pose, martial arts fighter in rain".into(),
+            negative_prompt: None,
             provenance: ::api::calcifer::project::AutoRouteProvenance {
                 tool: "sdxl/image".into(),
                 checkpoint: Some("person-a/pony-mix".into()),
@@ -1630,8 +1648,8 @@ mod tests {
                     strength: Some(0.8),
                 }],
                 params: std::collections::BTreeMap::from([("steps".into(), serde_json::json!(28))]),
-                prompt: "score_9, wushu_pose, martial arts fighter in rain".into(),
-                negative_prompt: Some("worst quality, blurry".into()),
+                prompt: "score_9, ratio=16:9, wushu_pose, martial arts fighter in rain".into(),
+                negative_prompt: None,
                 rationale: Some("Highest anime routing score with wushu LoRA".into()),
                 router_model: Some("qwen4-35b".into()),
                 warnings: Vec::new(),
@@ -1640,17 +1658,22 @@ mod tests {
 
         let note = apply_auto_plan_to_request(&mut model_auto, &plan);
         assert_eq!(model_auto.target, "sdxl/image");
+        assert_eq!(model_auto.input_text, None);
         assert!(model_auto.terms.contains(&"model.model=person-a/pony-mix".to_owned()));
-        assert!(model_auto.terms.contains(&"score_9, wushu_pose, martial arts fighter in rain".to_owned()));
+        // Prompt with '=' must live in ask.input[prompt_field], never in ask.terms.
+        assert!(!model_auto.terms.iter().any(|t| t.contains("score_9")));
         assert!(model_auto.loras.contains(&"model=kungfu/wushu-action,0.8".to_owned()));
         let input = model_auto.input.as_ref().unwrap();
         assert!(input.get("model").is_none());
         assert!(input.get("style").is_none());
-        assert_eq!(input.get("steps"), Some(&serde_json::json!(28)));
+        assert!(input.get("prompt").is_none());
+        // Stale negative_prompt is removed when plan.negative_prompt is None.
+        assert!(input.get("negative_prompt").is_none());
         assert_eq!(
-            input.get("negative_prompt"),
-            Some(&serde_json::json!("worst quality, blurry"))
+            input.get("instructions"),
+            Some(&serde_json::json!("score_9, ratio=16:9, wushu_pose, martial arts fighter in rain"))
         );
+        assert_eq!(input.get("steps"), Some(&serde_json::json!(28)));
         assert!(note.message.contains("sdxl/image"));
         assert!(note.message.contains("person-a/pony-mix"));
         assert!(note.message.contains("kungfu/wushu-action@0.80"));
