@@ -791,8 +791,9 @@ mod tests {
 
     fn sample_metallib() -> Vec<u8> {
         let mut buf = vec![0u8; 128];
+        let buf_len = buf.len() as u64;
         buf[0..4].copy_from_slice(&METALLIB_MAGIC);
-        buf[16..24].copy_from_slice(&(buf.len() as u64).to_le_bytes());
+        buf[16..24].copy_from_slice(&buf_len.to_le_bytes());
         buf
     }
 
@@ -865,8 +866,9 @@ mod tests {
         assert!(detect_and_validate_kernel_module(b".version 8.5\0\n.target sm_89\n").is_err());
         // Oversized payload > 64 MiB
         let mut huge = vec![0u8; MAX_CUSTOM_KERNEL_MODULE_BYTES + 1];
+        let huge_len = huge.len() as u64;
         huge[0..4].copy_from_slice(&METALLIB_MAGIC);
-        huge[16..24].copy_from_slice(&(huge.len() as u64).to_le_bytes());
+        huge[16..24].copy_from_slice(&huge_len.to_le_bytes());
         let err = detect_and_validate_kernel_module(&huge).unwrap_err();
         assert!(err.to_string().contains("exceeds"));
     }
