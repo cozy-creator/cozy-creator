@@ -2544,6 +2544,30 @@ fn validate_sidecar_abi_version(version: Option<u32>, path: &Path) -> Result<()>
     }
 }
 
+/// Dynamically open a Strassen kernel sidecar library at `path` and validate its
+/// `cozy_kernels_abi_version()` export against [`SIDECAR_ABI_VERSION`].
+///
+/// Fails closed if the library cannot be loaded or reports a mismatched ABI version.
+#[cfg(feature = "cuda")]
+pub fn probe_sidecar_abi_version(path: &Path) -> Result<Option<u32>> {
+    // SAFETY: Loading a staged/installed native Strassen kernel sidecar to probe its
+    // no-argument `cozy_kernels_abi_version() -> u32` export.
+    let lib = unsafe { Library::new(path) }.map_err(|e| {
+        Error::Kernel(format!(
+            "failed to load Strassen kernel sidecar {}: {e}",
+            path.display()
+        ))
+    })?;
+    // SAFETY: `cozy_kernels_abi_version` takes no arguments and returns a `u32` ABI version.
+    let abi_version = unsafe {
+        lib.get::<FnCozyKernelsAbiVersion>(b"cozy_kernels_abi_version\0")
+            .ok()
+            .map(|f| (*f)())
+    };
+    validate_sidecar_abi_version(abi_version, path)?;
+    Ok(abi_version)
+}
+
 #[cfg(feature = "cuda")]
 impl KernelSidecarBundle {
     /// Open a precompiled C-ABI kernel sidecar library built from `strassen_elementwise.cu`,

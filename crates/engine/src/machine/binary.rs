@@ -115,14 +115,47 @@ pub(crate) fn check_strassen_executable(path: &Path, lib_dirs: &[&Path]) -> Resu
     })
 }
 
+/// Verifies a staged per-SM CUDA kernel sidecar (`libstrassen_kernels_sm*.so` /
+/// `strassen_kernels_sm*.dll`) by running the current multi-call binary's crash-isolated
+/// `__cozy_runtime --check-sidecar-abi <path>` probe with `lib_dirs` on the loader search path.
+///
+/// Fails closed if `cozy_kernels_abi_version()` does not match `SIDECAR_ABI_VERSION`, if the
+/// library cannot be loaded, or if the probe times out.
+pub(crate) fn check_strassen_sidecar_abi(path: &Path, lib_dirs: &[&Path]) -> Result<(), String> {
+    let exe = platform::exe::running()
+        .or_else(|_| std::env::current_exe())
+        .map_err(|e| format!("cannot locate current cozy executable for ABI probe: {e}"))?;
+    probe_command_bounded(
+        &exe,
+        &[
+            std::ffi::OsStr::new(crate::native_executor::RUNTIME_SUBCOMMAND),
+            std::ffi::OsStr::new("--check-sidecar-abi"),
+            path.as_os_str(),
+        ],
+        lib_dirs,
+        std::time::Duration::from_secs(5),
+    )
+    .map(drop)
+    .map_err(|e| format!("sidecar ABI check failed for {}: {e}", path.display()))
+}
+
 fn probe_version_bounded(
     path: &Path,
     lib_dirs: &[&Path],
     timeout: std::time::Duration,
 ) -> io::Result<String> {
+    probe_command_bounded(path, &[std::ffi::OsStr::new("--version")], lib_dirs, timeout)
+}
+
+fn probe_command_bounded(
+    path: &Path,
+    args: &[&std::ffi::OsStr],
+    lib_dirs: &[&Path],
+    timeout: std::time::Duration,
+) -> io::Result<String> {
     use std::io::Read as _;
     let mut cmd = Command::new(path);
-    cmd.arg("--version")
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

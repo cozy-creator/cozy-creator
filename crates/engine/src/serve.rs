@@ -147,6 +147,7 @@ fn run_machine(
         endpoint,
         logs,
         gpu_samples,
+        hub_url,
         dev,
         vault_enabled,
         vault_quota_bytes,
@@ -310,6 +311,7 @@ fn run_machine(
             &updates,
             &gpus,
             runtime.handle(),
+            Some(hub_url.as_str()),
             dev,
         )
     } else {

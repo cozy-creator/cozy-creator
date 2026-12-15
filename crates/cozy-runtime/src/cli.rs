@@ -83,6 +83,11 @@ struct Cli {
     #[arg(long = "cpu-smoke", hide = true)]
     cpu_smoke: bool,
 
+    /// Probe a staged Strassen CUDA kernel sidecar shared library and verify its
+    /// `cozy_kernels_abi_version()` export matches `SIDECAR_ABI_VERSION` (fail-closed).
+    #[arg(long = "check-sidecar-abi", value_name = "PATH", hide = true)]
+    check_sidecar_abi: Option<PathBuf>,
+
     /// Print the native CUDA kernel inventory for `--arch` (reused from `cozy-runtime/kernels/csrc/`).
     #[arg(long)]
     kernels: bool,
@@ -161,7 +166,38 @@ pub fn run_from_args(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     }
 }
 
+#[cfg(feature = "cuda")]
+fn run_check_sidecar_abi(path: &std::path::Path, json: bool) -> strassen::Result<()> {
+    let expected = strassen::internal::kernels::SIDECAR_ABI_VERSION;
+    let detected = strassen::internal::kernels::probe_sidecar_abi_version(path)?;
+    if json {
+        let payload = serde_json::json!({
+            "path": path,
+            "abi_version": detected,
+            "expected_abi_version": expected,
+            "status": if detected.is_some() { "ok" } else { "legacy" },
+        });
+        println!("{}", serde_json::to_string(&payload)?);
+    } else if let Some(version) = detected {
+        println!("abi_version={version}");
+    } else {
+        println!("abi_version=legacy expected={expected}");
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "cuda"))]
+fn run_check_sidecar_abi(path: &std::path::Path, _json: bool) -> strassen::Result<()> {
+    Err(strassen::Error::Unsupported(format!(
+        "CUDA sidecar ABI probe for {} requires cozy-runtime compiled with --features cuda",
+        path.display()
+    )))
+}
+
 fn run(cli: Cli) -> strassen::Result<()> {
+    if let Some(sidecar_path) = cli.check_sidecar_abi {
+        return run_check_sidecar_abi(&sidecar_path, cli.json);
+    }
     let explicit_arch = cli.arch.as_deref().map(SmArch::parse).transpose()?;
     let arch = explicit_arch.unwrap_or(SmArch::Sm120);
     let explicit_vram_bytes = match cli.vram_gib {

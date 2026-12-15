@@ -374,7 +374,10 @@ pub(crate) struct Im2ColParams {
 /// 4. `<exe_dir>/../lib/cozy/strassen/strassen_kernels_apple.metallib`
 /// 5. `<exe_dir>/../lib/strassen_kernels_apple.metallib`
 /// 6. `<exe_dir>/lib/strassen_kernels_apple.metallib`
-/// 7. `<CARGO_MANIFEST_DIR>/csrc/metal/strassen_kernels_apple.metallib` (dev build fallback)
+/// 7. `<home>/.cozy/bin/strassen_kernels_apple.metallib`
+/// 8. `<home>/.cozy/sidecars/v<CARGO_PKG_VERSION>/strassen_kernels_apple.metallib`
+/// 9. `<home>/.cozy/runtime/strassen/strassen_kernels_apple.metallib`
+/// 10. `<CARGO_MANIFEST_DIR>/csrc/metal/strassen_kernels_apple.metallib` (dev build fallback)
 pub fn metallib_search_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let push_path_or_dir = |out: &mut Vec<PathBuf>, p: &Path| {
@@ -408,6 +411,23 @@ pub fn metallib_search_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
         );
         out.push(dir.join("..").join("lib").join(DEFAULT_METALLIB_FILENAME));
         out.push(dir.join("lib").join(DEFAULT_METALLIB_FILENAME));
+    }
+    if let Some(home) = std::env::home_dir() {
+        for cand in [
+            home.join(".cozy").join("bin").join(DEFAULT_METALLIB_FILENAME),
+            home.join(".cozy")
+                .join("sidecars")
+                .join(format!("v{}", env!("CARGO_PKG_VERSION")))
+                .join(DEFAULT_METALLIB_FILENAME),
+            home.join(".cozy")
+                .join("runtime")
+                .join("strassen")
+                .join(DEFAULT_METALLIB_FILENAME),
+        ] {
+            if !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
     }
     out.push(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
