@@ -2044,6 +2044,7 @@ pub struct Environment {
 /// One member of this controller's warm set on the machine.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(default)]
 pub struct WarmItem {
     /// `org/name[@release]`, or an installation id.
     pub source: String,
