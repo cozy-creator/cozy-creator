@@ -719,11 +719,20 @@ pub(crate) fn build_catalog_digest(
         out.push_str("\nCOMPATIBLE CHECKPOINTS (optional `checkpoint` override matching chosen tool's `fam:`):\n");
         for c in &checkpoints {
             let fam = c.family.as_deref().unwrap_or("-");
+            let lineage = c.lineage.as_deref().or_else(|| {
+                api::guides::infer_lineage(c.family.as_deref(), Some(&c.model), &c.tags)
+            });
+            let guide = lineage.and_then(api::guides::find);
             let styles = c
                 .expert
                 .as_ref()
                 .filter(|e| !e.styles.is_empty())
                 .map(|e| e.styles.join(","))
+                .or_else(|| {
+                    guide
+                        .filter(|g| !g.styles.is_empty())
+                        .map(|g| g.styles.join(","))
+                })
                 .unwrap_or_else(|| "-".to_owned());
             let dialect = c
                 .expert
@@ -731,6 +740,7 @@ pub(crate) fn build_catalog_digest(
                 .and_then(|e| e.prompting.as_ref())
                 .and_then(|p| p.dialect.as_deref())
                 .filter(|s| !s.is_empty())
+                .or_else(|| guide.map(|g| g.prompting.dialect.as_str()))
                 .unwrap_or("-");
             let tags = if c.tags.is_empty() {
                 "-".to_owned()
@@ -744,8 +754,14 @@ pub(crate) fn build_catalog_digest(
                 .map(|s| truncate_clean(s, 80))
                 .unwrap_or_default();
             out.push_str(&format!(
-                "- {} | fam:{} | styles:{} | dialect:{} | tags:{} | {}\n",
-                c.model, fam, styles, dialect, tags, summary
+                "- {} | fam:{} | lineage:{} | styles:{} | dialect:{} | tags:{} | {}\n",
+                c.model,
+                fam,
+                lineage.unwrap_or("-"),
+                styles,
+                dialect,
+                tags,
+                summary
             ));
         }
     }
@@ -1719,6 +1735,7 @@ mod tests {
         assert_eq!(digest.checkpoints[0].model, "crody/nova-anime-xl");
         assert_eq!(digest.loras[0].model, "studio/ink-lora");
         assert!(digest.text.contains("sdxl/image |"));
+        assert!(digest.text.contains("lineage:sdxl:illustrious"));
         assert!(digest.text.contains("neg:y"));
         assert!(digest.text.contains("neg:n"));
         assert!(digest.text.contains("triggers:ink_lines,bold_ink"));

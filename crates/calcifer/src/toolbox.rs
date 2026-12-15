@@ -321,11 +321,15 @@ pub(crate) fn build_tool_catalog(
                 .as_ref()
                 .and_then(|m| m.family.clone())
                 .or_else(|| tool.models.iter().find_map(|m| m.family.clone()));
+            let guide =
+                api::guides::for_tool(&tool.id, family.as_deref(), default_model.as_deref());
+            let lineage = guide.map(|g| g.lineage.clone());
             let expert = default_model
                 .as_deref()
                 .and_then(canonical_model_slug)
                 .and_then(|slug| by_slug.get(&slug))
-                .and_then(|entry| entry.expert.clone());
+                .and_then(|entry| entry.expert.clone())
+                .or_else(|| guide.map(api::guides::LineageGuide::to_model_expert));
             let slots: Vec<CatalogToolSlot> = if !tool.models.is_empty() {
                 tool.models
                     .iter()
@@ -368,6 +372,7 @@ pub(crate) fn build_tool_catalog(
                 supports_negative_prompt: tool.fields.iter().any(|f| f.field == "negative_prompt"),
                 default_model,
                 family,
+                lineage,
                 slots,
                 fields,
                 expert,
@@ -385,6 +390,12 @@ pub(crate) fn build_tool_catalog(
             Some("model") => checkpoints.push(CatalogCheckpoint {
                 model: entry.model.clone(),
                 family: entry.family.clone(),
+                lineage: api::guides::infer_lineage(
+                    entry.family.as_deref(),
+                    Some(&entry.model),
+                    &entry.tags,
+                )
+                .map(str::to_owned),
                 tags: entry.tags.clone(),
                 expert: entry.expert.clone(),
             }),
@@ -1609,9 +1620,16 @@ mod tests {
         // Expert metadata is joined onto sdxl/image via its default checkpoint ref.
         let sdxl_tool = full.tools.iter().find(|t| t.id == "sdxl/image").unwrap();
         assert!(sdxl_tool.supports_negative_prompt);
+        assert_eq!(sdxl_tool.lineage.as_deref(), Some("sdxl:base"));
         assert_eq!(sdxl_tool.expert.as_ref(), Some(&sdxl_expert));
         assert!(!sdxl_tool.slots.is_empty());
         assert!(!sdxl_tool.fields.is_empty());
+        let nova = full
+            .checkpoints
+            .iter()
+            .find(|c| c.model == "crody/nova-anime-xl")
+            .unwrap();
+        assert_eq!(nova.lineage.as_deref(), Some("sdxl:illustrious"));
 
         // Filtering by `kind = Some("image")` keeps image tools and SDXL checkpoints/LoRAs,
         // and excludes video tools and video-only checkpoints.

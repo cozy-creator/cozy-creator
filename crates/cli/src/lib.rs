@@ -156,7 +156,7 @@ pub fn main() -> ExitCode {
     if let Command::Explain(args) = &command
         && let Some(guide) = &args.guide
     {
-        return write_guide(cli.json, guide, node::EDITING_GUIDE, &mut anstream::stdout().lock());
+        return write_guide_request(cli.json, guide, &mut anstream::stdout().lock());
     }
     let loaded = match config::load() {
         Ok(loaded) => loaded,
@@ -195,13 +195,52 @@ pub fn main() -> ExitCode {
     }
 }
 
-fn write_guide(json: bool, guide: &str, markdown: &str, out: &mut impl std::io::Write) -> ExitCode {
-    let written = if json {
-        let document = output::format_json(&serde_json::json!({"guide": guide, "markdown": markdown}));
-        writeln!(out, "{document}")
-    } else {
-        write!(out, "{markdown}")
+fn write_guide_request(json: bool, guide: &str, out: &mut impl std::io::Write) -> ExitCode {
+    let asked = guide.trim();
+    if asked.is_empty() {
+        let registry = api::guides::registry();
+        let written = if json {
+            let document = output::format_json(&serde_json::json!({
+                "schema": registry.schema,
+                "version": registry.version,
+                "guides": registry.guides,
+                "other_guides": ["video-editing"],
+            }));
+            writeln!(out, "{document}")
+        } else {
+            let markdown = node::render_lineage_guide_list_markdown(&registry.guides);
+            write!(out, "{markdown}")
+        };
+        return finish_guide_write(written, out);
+    }
+    if asked.eq_ignore_ascii_case("video-editing") {
+        return write_guide(json, "video-editing", node::EDITING_GUIDE, out);
+    }
+    if let Some(found) = api::guides::find(asked) {
+        let written = if json {
+            let document = output::format_json(found);
+            writeln!(out, "{document}")
+        } else {
+            let markdown = node::render_lineage_guide_markdown(found);
+            write!(out, "{markdown}")
+        };
+        return finish_guide_write(written, out);
+    }
+    let known = api::guides::all()
+        .iter()
+        .map(|g| g.lineage.as_str())
+        .chain(std::iter::once("video-editing"));
+    let message = match api::calcifer::node::near(asked, known) {
+        Some(near) => format!("no guide {asked}: did you mean {near}?"),
+        None => format!("no guide {asked}"),
     };
+    output::refuse(
+        json,
+        &Error::new(Kind::NotFound, "guide_unknown", message).next("cozy explain --guide"),
+    )
+}
+
+fn finish_guide_write(written: std::io::Result<()>, out: &mut impl std::io::Write) -> ExitCode {
     match written.and_then(|()| out.flush()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
@@ -210,6 +249,16 @@ fn write_guide(json: bool, guide: &str, markdown: &str, out: &mut impl std::io::
             output::refuse(false, &refusal)
         }
     }
+}
+
+fn write_guide(json: bool, guide: &str, markdown: &str, out: &mut impl std::io::Write) -> ExitCode {
+    let written = if json {
+        let document = output::format_json(&serde_json::json!({"guide": guide, "markdown": markdown}));
+        writeln!(out, "{document}")
+    } else {
+        write!(out, "{markdown}")
+    };
+    finish_guide_write(written, out)
 }
 
 /// Help and version keep clap's rendering; usage errors carry a self-correcting reference.
@@ -357,6 +406,84 @@ mod guide_tests {
 
             let mut full_device = &mut [][..];
             assert_eq!(write_guide(json, "video-editing", node::EDITING_GUIDE, &mut full_device), ExitCode::FAILURE);
+        }
+    }
+
+    #[test]
+    fn lineage_guides_list_inspect_parse_and_handle_closed_pipe() {
+        // Omitted value lists all 19 official lineages offline.
+        let list_cli = Cli::try_parse_from(["cozy", "explain", "--guide"]).unwrap();
+        let Some(Command::Explain(list_args)) = list_cli.command else {
+            panic!("expected explain command");
+        };
+        assert_eq!(list_args.guide.as_deref(), Some(""));
+
+        let pony_cli = Cli::try_parse_from(["cozy", "explain", "--guide", "sdxl:pony-v6"]).unwrap();
+        let Some(Command::Explain(pony_args)) = pony_cli.command else {
+            panic!("expected explain command");
+        };
+        assert_eq!(pony_args.guide.as_deref(), Some("sdxl:pony-v6"));
+
+        let json_list_cli = Cli::try_parse_from(["cozy", "explain", "--guide", "--json"]).unwrap();
+        assert!(json_list_cli.json);
+        let Some(Command::Explain(json_list_args)) = json_list_cli.command else {
+            panic!("expected explain command");
+        };
+        assert_eq!(json_list_args.guide.as_deref(), Some(""));
+
+        // Conflicts stay enforced.
+        assert!(Cli::try_parse_from(["cozy", "explain", "--guide", "--schema"]).is_err());
+        assert!(Cli::try_parse_from(["cozy", "explain", "--guide", "video-editing", "video"]).is_err());
+        assert!(Cli::try_parse_from(["cozy", "explain", "--catalog", "--guide", "sdxl:pony-v6"]).is_err());
+
+        // List output in Markdown and JSON.
+        let mut list_md = Vec::new();
+        assert_eq!(write_guide_request(false, "", &mut list_md), ExitCode::SUCCESS);
+        let list_md_str = String::from_utf8(list_md).unwrap();
+        assert!(list_md_str.contains("sdxl:pony-v6"));
+        assert!(list_md_str.contains("qwen-image-2"));
+        assert!(list_md_str.contains("video-editing"));
+
+        let mut list_json = Vec::new();
+        assert_eq!(write_guide_request(true, "", &mut list_json), ExitCode::SUCCESS);
+        let parsed_list: serde_json::Value = serde_json::from_slice(&list_json).unwrap();
+        assert_eq!(parsed_list["schema"], api::guides::SCHEMA);
+        assert_eq!(parsed_list["guides"].as_array().unwrap().len(), 19);
+
+        // Single lineage output (including JSON schema hint on ideogram-4-6) and BrokenPipe safety.
+        let mut pony_md = Vec::new();
+        assert_eq!(write_guide_request(false, "sdxl:pony-v6", &mut pony_md), ExitCode::SUCCESS);
+        let pony_md_str = String::from_utf8(pony_md).unwrap();
+        assert!(pony_md_str.contains("sdxl:pony-v6"));
+        assert!(pony_md_str.contains("score_9"));
+
+        let mut ideogram_md = Vec::new();
+        assert_eq!(write_guide_request(false, "ideogram-4-6", &mut ideogram_md), ExitCode::SUCCESS);
+        let ideogram_md_str = String::from_utf8(ideogram_md).unwrap();
+        assert!(ideogram_md_str.contains("JSON Schema Hint"));
+        assert!(ideogram_md_str.contains("high_level_description"));
+
+        let mut pony_json = Vec::new();
+        assert_eq!(write_guide_request(true, "sdxl:pony-v6", &mut pony_json), ExitCode::SUCCESS);
+        let parsed_pony: serde_json::Value = serde_json::from_slice(&pony_json).unwrap();
+        assert_eq!(parsed_pony["lineage"], "sdxl:pony-v6");
+        assert_eq!(parsed_pony["family"], "sdxl");
+        assert_eq!(parsed_pony["prompting"]["dialect"], "pony");
+
+        // Unknown guide returns NOT_FOUND (exit 4).
+        let mut unknown_out = Vec::new();
+        assert_eq!(
+            write_guide_request(false, "unknown", &mut unknown_out),
+            ExitCode::from(api::error::exit_code::NOT_FOUND as u8)
+        );
+
+        // Closed pipe stops cleanly for list and single lineage in both Markdown and JSON.
+        for asked in ["", "sdxl:pony-v6"] {
+            for json in [false, true] {
+                let (reader, mut writer) = std::io::pipe().unwrap();
+                drop(reader);
+                assert_eq!(write_guide_request(json, asked, &mut writer), ExitCode::SUCCESS);
+            }
         }
     }
 }

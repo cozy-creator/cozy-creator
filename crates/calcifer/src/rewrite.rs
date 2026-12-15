@@ -526,75 +526,6 @@ fn normalize_tag(tag: &str) -> String {
     tag.trim().to_ascii_lowercase().replace([':', '_', ' '], "-")
 }
 
-fn has_explicit_dialect_tag(model_tags: &[String], needle: &str) -> bool {
-    let exact = format!("dialect-{needle}");
-    model_tags.iter().any(|tag| normalize_tag(tag) == exact)
-}
-
-fn has_general_dialect_tag(model_tags: &[String], needle: &str) -> bool {
-    let suffix = format!("-{needle}");
-    model_tags.iter().any(|tag| {
-        let norm = normalize_tag(tag);
-        norm == needle
-            || norm.ends_with(&suffix)
-            || (needle == "pony" && matches!(norm.as_str(), "pony-xl" | "ponyxl"))
-            || (needle == "illustrious"
-                && matches!(norm.as_str(), "illustriousxl" | "illustrious-xl"))
-            || (needle == "noobai"
-                && matches!(norm.as_str(), "noob-ai" | "noobai-xl" | "noob-ai-xl"))
-    })
-}
-
-/// Matches `pony` or `ponyxl` on separator or CamelCase boundaries so slugs like
-/// `purplesmartai/pony-diffusion-v6-xl`, `cyberdelia/cyberrealistic-pony`, and
-/// `ponyDiffusionV6XL` match while unrelated words like `ponytail` do not.
-fn contains_pony_token(raw: &str) -> bool {
-    for segment in raw.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if segment.is_empty() {
-            continue;
-        }
-        let lower = segment.to_ascii_lowercase();
-        if lower == "pony" || lower == "ponyxl" {
-            return true;
-        }
-        let bytes = segment.as_bytes();
-        let mut idx = 0;
-        while let Some(rel) = lower[idx..].find("pony") {
-            let start = idx + rel;
-            let end = start + 4;
-            let boundary_before = start == 0
-                || (bytes[start].is_ascii_uppercase() && bytes[start - 1].is_ascii_lowercase());
-            let boundary_after =
-                end == bytes.len() || bytes[end].is_ascii_uppercase() || bytes[end].is_ascii_digit();
-            if boundary_before && boundary_after {
-                return true;
-            }
-            idx = start + 1;
-        }
-    }
-    false
-}
-
-fn slug_dialect_profile(model: &str) -> Option<&'static PromptProfile> {
-    let trimmed = model.trim();
-    let without_pin = trimmed.split('@').next().unwrap_or(trimmed);
-    let (base, _) = ::api::model_ref::components(without_pin);
-    let lower = base.to_ascii_lowercase().replace(['_', ' '], "-");
-
-    if contains_pony_token(base) {
-        Some(&PROFILE_DIALECT_PONY)
-    } else if lower.contains("noobai") || lower.contains("noob-ai") {
-        Some(&PROFILE_DIALECT_NOOBAI)
-    } else if lower.contains("illustrious")
-        || lower.contains("hassaku")
-        || lower.contains("nova-anime")
-    {
-        Some(&PROFILE_DIALECT_ILLUSTRIOUS)
-    } else {
-        None
-    }
-}
-
 /// Detects photorealistic fine-tunes within Pony / Illustrious / SDXL checkpoint lineages
 /// (e.g. `cyberdelia/cyberrealistic-pony`, `stable-yogi/realism-illustrious`, `cyberrealistic-xl`).
 fn is_photoreal_checkpoint(
@@ -638,35 +569,29 @@ fn is_photoreal_checkpoint(
     false
 }
 
-/// Resolves an SDXL checkpoint's prompt dialect using three tiers:
-/// 1. Explicit `dialect-*` tags (highest precedence)
-/// 2. General dialect discovery tags (`pony`, `illustrious`, `noobai`, etc.)
-/// 3. Fallback slug heuristics when no dialect tags are present or cached
+/// Resolves an SDXL checkpoint's prompt dialect via the canonical [`::api::guides::infer_lineage`]
+/// registry (explicit `dialect-*`/`lineage:*` tags -> general dialect tags -> slug heuristics).
 fn sdxl_dialect_profile(
     model: Option<&str>,
     model_tags: &[String],
 ) -> Option<&'static PromptProfile> {
-    if has_explicit_dialect_tag(model_tags, "pony") {
-        return Some(&PROFILE_DIALECT_PONY);
+    match ::api::guides::infer_lineage(Some("sdxl"), model, model_tags) {
+        Some("sdxl:pony-v6") => Some(&PROFILE_DIALECT_PONY),
+        Some("sdxl:illustrious") => Some(&PROFILE_DIALECT_ILLUSTRIOUS),
+        Some("sdxl:noobai") => Some(&PROFILE_DIALECT_NOOBAI),
+        _ => None,
     }
-    if has_explicit_dialect_tag(model_tags, "illustrious") {
-        return Some(&PROFILE_DIALECT_ILLUSTRIOUS);
-    }
-    if has_explicit_dialect_tag(model_tags, "noobai") {
-        return Some(&PROFILE_DIALECT_NOOBAI);
-    }
+}
 
-    if has_general_dialect_tag(model_tags, "pony") {
-        return Some(&PROFILE_DIALECT_PONY);
-    }
-    if has_general_dialect_tag(model_tags, "noobai") {
-        return Some(&PROFILE_DIALECT_NOOBAI);
-    }
-    if has_general_dialect_tag(model_tags, "illustrious") {
-        return Some(&PROFILE_DIALECT_ILLUSTRIOUS);
-    }
-
-    model.and_then(slug_dialect_profile)
+/// Resolves the canonical official lineage ID for `(tool, model, model_tags)`.
+pub(crate) fn lineage_for(
+    tool: &str,
+    model: Option<&str>,
+    model_tags: &[String],
+) -> Option<&'static str> {
+    let (pkg, _) = parse_tool_parts(tool);
+    let family = (!pkg.is_empty()).then_some(pkg.as_str());
+    ::api::guides::infer_lineage(family, model, model_tags)
 }
 
 /// Selects the declarative [`PromptProfile`] for `(tool, model, model_tags, has_edit)`.

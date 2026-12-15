@@ -10,7 +10,7 @@ use std::{
 use api::{
     builtins,
     calcifer::{
-        hub::{ModelDetail, ModelExpert, ModelExpertPrompting},
+        hub::{ModelDetail, ModelExpert},
         node::{self, Applied, Apply as ApplyAsk, Nodes},
         project::{Asset, AssetDeleted, State},
         tool::{
@@ -18,6 +18,7 @@ use api::{
         },
     },
     error::{Error, Kind},
+    guides::{self, LineageGuide},
     model_ref::ModelRef,
 };
 use serde_json::{Map, Value, json};
@@ -37,6 +38,8 @@ const GET: &str = "Examples
   cozy get --all > film.yaml   every node";
 
 const EXPLAIN: &str = "Examples
+  cozy explain --guide                  list all official model lineage prompt guides (offline)
+  cozy explain --guide sdxl:pony-v6     official prompt guide for one model lineage (offline)
   cozy explain --guide video-editing    offline editing workflow for people and agents
   cozy explain --catalog                unified expert catalog of tools, checkpoints, and LoRAs
   cozy explain --catalog --kind image   image tools, fine-tunes, and LoRAs with expert guidance
@@ -71,8 +74,14 @@ pub(crate) struct Get {
 #[derive(clap::Args, Debug)]
 #[command(after_help = EXPLAIN)]
 pub(crate) struct Explain {
-    /// Print the bundled Markdown guide without starting Calcifer or contacting a Hub.
-    #[arg(long, value_name = "GUIDE", value_parser = ["video-editing"], conflicts_with_all = ["path", "schema", "catalog", "kind"])]
+    /// Print an offline guide: omit the value to list all official model lineage guides, pass a lineage (e.g. `sdxl:pony-v6`), or `video-editing`.
+    #[arg(
+        long,
+        value_name = "LINEAGE",
+        num_args = 0..=1,
+        default_missing_value = "",
+        conflicts_with_all = ["path", "schema", "catalog", "kind"]
+    )]
     pub(crate) guide: Option<String>,
     /// Print the unified expert catalog of tools, checkpoints, and LoRAs.
     #[arg(long, conflicts_with_all = ["path", "schema"])]
@@ -154,6 +163,8 @@ const PROMPT_CONTEXT_FIELDS: &[&str] = &[
     "tool",
     "model_key",
     "profile_label",
+    "lineage",
+    "guide",
     "schema_source",
     "source",
     "supports_negative",
@@ -456,73 +467,103 @@ async fn fetch_tool_expert(calcifer: &Client, hub: &str, tool: &Tool) -> Option<
     }
 }
 
-fn offline_builtin_expert(tool_id: &str) -> Option<ModelExpert> {
-    let pkg = node::plain(tool_id).split('/').next().unwrap_or(tool_id);
-    let (summary, caps, dialect, rules, neg) = match pkg {
-        "minimax-h3" => (
-            "Cinematic video + synchronized audio generation and editing",
-            vec!["t2v", "i2v", "ref2v", "edit"],
-            "six_section",
-            "Use vivid cinema prose with concrete camera motion (type, amplitude, speed) and synchronized audio cues; use the 6-section Ref2VA template when <asset> references are present.",
-            false,
-        ),
-        "qwen-image-2" => (
-            "Subject-consistent image generation and targeted in-place editing",
-            vec!["t2i", "i2i", "edit", "text_render"],
-            "natural",
-            "Use <name> for subject reference in a brand-new scene or <edit:name> for in-place edits explicitly naming what changes and what stays preserved.",
-            false,
-        ),
-        "sdxl" => (
-            "SDXL ecosystem base and community fine-tune checkpoints (CFG + LoRAs)",
-            vec!["t2i", "i2i"],
-            "natural",
-            "Keep prompts crisp for CLIP token limits; community Pony/Illustrious/NoobAI checkpoints use Danbooru tag dialect and explicit negative prompts.",
-            true,
-        ),
-        "ideogram-4-6" => (
-            "Graphic design, poster typography, illustration, and photography",
-            vec!["t2i", "edit", "text_render"],
-            "natural",
-            "Specify layout hierarchy, typography style, and keep every quoted text literal (\"...\") verbatim.",
-            false,
-        ),
-        "flux-2" | "flux.3-klein" => (
-            "Modern flow-matching photorealistic and artistic image generation",
-            vec!["t2i", "i2i"],
-            "natural",
-            "Write crisp natural-language visual prose covering subject, materials, composition, lighting, and style; avoid empty buzzwords.",
-            false,
-        ),
-        "moss-image" => (
-            "Detailed descriptive image generation and editing",
-            vec!["t2i", "edit"],
-            "natural",
-            "Explicitly name every subject and object; avoid subjectless edit verbs.",
-            true,
-        ),
-        "fibo-2" => (
-            "Structured visual specification image model",
-            vec!["t2i"],
-            "structured",
-            "Describe subject, materials, spatial framing, environment, lighting, lens, color palette, and style medium concisely.",
-            false,
-        ),
-        _ => return None,
-    };
-    Some(ModelExpert {
-        summary: Some(summary.to_owned()),
-        capabilities: caps.into_iter().map(str::to_owned).collect(),
-        styles: vec![],
-        prompting: Some(ModelExpertPrompting {
-            dialect: Some(dialect.to_owned()),
-            rules: Some(rules.to_owned()),
-            supports_negative_prompt: Some(neg),
-            default_negative_prompt: None,
-            avoid: vec![],
-        }),
-        recommended: None,
-    })
+pub(crate) fn render_lineage_guide_list_markdown(guides: &[LineageGuide]) -> String {
+    let mut out = String::from("# Official Lineage Prompt Guides\n\n");
+    out.push_str("| Lineage | Family | Dialect | Neg | Summary |\n");
+    out.push_str("| --- | --- | --- | --- | --- |\n");
+    for guide in guides {
+        let neg = if guide.prompting.supports_negative_prompt {
+            "yes"
+        } else {
+            "no"
+        };
+        out.push_str(&format!(
+            "| `{}` | `{}` | `{}` | {} | {} |\n",
+            md_cell(&guide.lineage),
+            md_cell(&guide.family),
+            md_cell(&guide.prompting.dialect),
+            neg,
+            md_cell(&guide.summary),
+        ));
+    }
+    out.push_str("\nOther bundled guides: `video-editing` (`cozy explain --guide video-editing`).\n");
+    out.push_str("Run `cozy explain --guide <lineage>` (or add `--json`) for full rules, defaults, and anti-patterns.\n");
+    out
+}
+
+pub(crate) fn render_lineage_guide_markdown(guide: &LineageGuide) -> String {
+    let mut out = format!("# Official Lineage Prompt Guide: `{}`\n\n", guide.lineage);
+    out.push_str(&format!("{}\n\n", guide.summary));
+    out.push_str(&format!("- **Lineage:** `{}`\n", guide.lineage));
+    out.push_str(&format!("- **Family:** `{}`\n", guide.family));
+    out.push_str(&format!("- **Dialect:** `{}`\n", guide.prompting.dialect));
+    out.push_str(&format!(
+        "- **Negative prompt:** {}\n",
+        if guide.prompting.supports_negative_prompt {
+            "supported"
+        } else {
+            "not supported"
+        }
+    ));
+    if !guide.capabilities.is_empty() {
+        out.push_str(&format!(
+            "- **Capabilities:** {}\n",
+            guide.capabilities.join(", ")
+        ));
+    }
+    if !guide.styles.is_empty() {
+        out.push_str(&format!("- **Styles:** {}\n", guide.styles.join(", ")));
+    }
+    out.push_str("\n## Prompting Rules\n\n");
+    out.push_str(&guide.prompting.rules);
+    out.push('\n');
+    if let Some(neg) = guide
+        .prompting
+        .default_negative_prompt
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str("\n## Default Negative Prompt\n\n");
+        out.push_str(&format!("`{neg}`\n"));
+    }
+    if !guide.prompting.avoid.is_empty() {
+        out.push_str("\n## Avoid\n\n");
+        for item in &guide.prompting.avoid {
+            out.push_str(&format!("- {item}\n"));
+        }
+    }
+    if let Some(hint) = guide
+        .prompting
+        .json_schema_hint
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str("\n## JSON Schema Hint\n\n```json\n");
+        out.push_str(hint);
+        out.push_str("\n```\n");
+    }
+    let mut rec = Vec::new();
+    if let Some(cfg) = guide.recommended.cfg {
+        rec.push(format!("cfg={cfg}"));
+    }
+    if let Some(steps) = guide.recommended.steps {
+        rec.push(format!("steps={steps}"));
+    }
+    if let Some(mp) = guide.recommended.megapixels {
+        rec.push(format!("megapixels={mp}"));
+    }
+    if !guide.recommended.aspect_ratios.is_empty() {
+        rec.push(format!(
+            "aspect_ratios={}",
+            guide.recommended.aspect_ratios.join("/")
+        ));
+    }
+    if !rec.is_empty() {
+        out.push_str("\n## Recommended Defaults\n\n");
+        out.push_str(&rec.join(", "));
+        out.push('\n');
+    }
+    out
 }
 
 fn offline_tool_catalog(kind: Option<&str>) -> ToolCatalog {
@@ -575,7 +616,9 @@ fn offline_tool_catalog(kind: Option<&str>) -> ToolCatalog {
                     accept: f.accept.clone(),
                 })
                 .collect();
-            let expert = offline_builtin_expert(&t.id);
+            let guide = guides::for_tool(&t.id, family.as_deref(), default_model.as_deref());
+            let lineage = guide.map(|g| g.lineage.clone());
+            let expert = guide.map(LineageGuide::to_model_expert);
             CatalogTool {
                 id: t.id.clone(),
                 package: t.package.clone(),
@@ -587,6 +630,7 @@ fn offline_tool_catalog(kind: Option<&str>) -> ToolCatalog {
                 supports_negative_prompt: t.fields.iter().any(|f| f.field == "negative_prompt"),
                 default_model,
                 family,
+                lineage,
                 slots,
                 fields,
                 expert,
@@ -713,6 +757,9 @@ fn render_catalog_markdown(catalog: &ToolCatalog, kind: Option<&str>) -> String 
             for t in with_guidance {
                 let Some(exp) = &t.expert else { continue };
                 out.push_str(&format!("- **`{}`**", t.id));
+                if let Some(lineage) = t.lineage.as_deref().filter(|s| !s.is_empty()) {
+                    out.push_str(&format!(" (lineage: `{lineage}`)"));
+                }
                 if let Some(p) = &exp.prompting {
                     if let Some(dialect) = p.dialect.as_deref().filter(|s| !s.is_empty()) {
                         out.push_str(&format!(" (dialect: `{dialect}`)"));
@@ -771,6 +818,13 @@ fn render_catalog_markdown(catalog: &ToolCatalog, kind: Option<&str>) -> String 
                 .and_then(|e| e.summary.as_deref())
                 .unwrap_or("—")
                 .to_owned();
+            if let Some(lineage) = cp
+                .lineage
+                .as_deref()
+                .or_else(|| guides::infer_lineage(cp.family.as_deref(), Some(&cp.model), &cp.tags))
+            {
+                detail.push_str(&format!(" (lineage: `{lineage}`)"));
+            }
             if let Some(dialect) = cp
                 .expert
                 .as_ref()
@@ -1338,6 +1392,7 @@ pub(crate) async fn delete(ctx: &Context, args: Delete) -> Result<ExitCode, Erro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use api::calcifer::hub::ModelExpertPrompting;
 
     #[test]
     fn explain_json_returns_structured_documents_for_file_kind_tool_and_field() {
@@ -1456,6 +1511,7 @@ mod tests {
         catalog.checkpoints.push(tool::CatalogCheckpoint {
             model: "crody/nova-anime-xl".into(),
             family: Some("sdxl".into()),
+            lineage: Some("sdxl:illustrious".into()),
             tags: vec!["anime".into()],
             expert: Some(ModelExpert {
                 summary: Some("Cel-shaded anime fine-tune".into()),
