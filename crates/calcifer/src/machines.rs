@@ -1374,6 +1374,18 @@ impl Machines {
                     .next("cozy machine share --vault-sync"));
                 }
             }
+            MachineKind::Unknown => {
+                return Err(Error::new(
+                    Kind::Forbidden,
+                    "vault_tier_required",
+                    format!(
+                        "{} has an unrecognized machine kind and cannot hold encrypted project vaults.",
+                        row.name
+                    ),
+                )
+                .remedy("Pair a trusted personal machine with vault sync enabled.")
+                .next("cozy machine share --vault-sync"));
+            }
         }
         let endpoint = row.endpoint.as_ref().ok_or_else(|| {
             Error::new(

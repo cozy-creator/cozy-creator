@@ -1422,10 +1422,25 @@ pub(super) fn read_sync_snapshot(path: &Path) -> Result<SyncDbSnapshot, Error> {
     })
 }
 
-/// Persists updated `vault_sync:v1` JSON metadata in `project.db` without changing `seq` or CRDT heads.
-pub(super) fn write_sync_meta(path: &Path, sync_meta_json: &str) -> Result<(), Error> {
-    let conn = open(path)?;
-    set_meta(&conn, path, "vault_sync:v1", Some(sync_meta_json))
+/// Atomically reads and updates `vault_sync:v1` JSON metadata in `project.db` inside an
+/// `Immediate` transaction without changing `seq` or CRDT heads, preserving other peers' cursors.
+pub(super) fn update_sync_meta(
+    path: &Path,
+    update: impl FnOnce(Option<&str>) -> Result<String, Error>,
+) -> Result<(), Error> {
+    let e = |error: rusqlite::Error| sql(path, error);
+    let mut conn = open(path)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(e)?;
+    let existing = meta(&tx, "vault_sync:v1");
+    let updated = update(existing.as_deref())?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('vault_sync:v1', ?1)",
+        [updated.as_str()],
+    )
+    .map_err(e)?;
+    tx.commit().map_err(e)
 }
 
 /// Merges remote Automerge change chunks and lock metadata atomically into `project.db`,
@@ -1488,6 +1503,13 @@ pub(super) fn apply_synced_merge(
         Arc::make_mut(&mut projected.written).in_stored_order();
         let digest = all_rows(&tx, path, &projected)?;
         rows_written(&tx, path, &projected.written, digest)?;
+        for op in doc.ops()? {
+            tx.execute(
+                "INSERT OR REPLACE INTO ops (id, seq, at_ms, by, words, edits, changes, undone) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![op.id as i64, next_seq as i64, op.at_ms, op.by, op.words, op.edits, op.changes, op.undone],
+            )
+            .map_err(e)?;
+        }
         tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('seq', ?1)",
             [next_seq.to_string()],

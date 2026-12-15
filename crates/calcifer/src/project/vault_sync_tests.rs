@@ -481,3 +481,35 @@ async fn clone_refuses_compute_tier_and_wrong_passphrase() {
     assert_eq!(err.kind, Kind::Credential);
     assert_eq!(err.code, "vault_unlock_failed");
 }
+
+#[test]
+fn scan_local_media_accepts_valid_cas_and_skips_symlinks_and_corrupt_zero_byte_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("proj");
+    let files_dir = dir.join(folder::FILES);
+    fs::create_dir_all(&files_dir).unwrap();
+
+    // Valid regular content-addressed media file.
+    let valid_bytes = b"real image bytes";
+    let valid_sha = write_media(&dir, "png", valid_bytes);
+
+    // Corrupt 0-byte file whose filename claims a non-empty SHA-256 hash.
+    let corrupt_sha = "a".repeat(64);
+    fs::write(files_dir.join(format!("{corrupt_sha}.png")), b"").unwrap();
+
+    // Invalid filename (not 64 hex chars) and dotfile.
+    fs::write(files_dir.join("not-a-sha.png"), b"ignored").unwrap();
+    fs::write(files_dir.join(format!(".{valid_sha}.png")), b"ignored").unwrap();
+
+    #[cfg(unix)]
+    {
+        let outside = temp.path().join("outside.png");
+        fs::write(&outside, b"outside secret").unwrap();
+        let link_sha = "b".repeat(64);
+        std::os::unix::fs::symlink(&outside, files_dir.join(format!("{link_sha}.png"))).unwrap();
+    }
+
+    let found = super::scan_local_media(&dir).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found.get(&valid_sha).map(String::as_str), Some("png"));
+}
