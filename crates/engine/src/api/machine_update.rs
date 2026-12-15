@@ -1,13 +1,10 @@
-//! `Run kind: update` (G/API.md, D2): the payload names the software cohort, `{"runtime": …,
-//! "tensorfs": …}`; the machine's own binary moves only with the `cozy` release. A member is a
-//! published version (fetched from PyPI, digest checked); when an input binds that field to an
-//! object PUT to the machine, that wheel's file name; or `{"url": "https://…/<wheel>", "sha256": …}`,
-//! a wheel the machine fetches itself, held to that digest. The update stages and verifies the
-//! pair, holds new runs behind it and waits for the runs in flight to end (naming them; a halted one
-//! is its user's to cancel), restarts the service on it in place and commits once the new service
-//! proves readiness, or rolls back. Its log is the update's state history, so a client
-//! that lost the stream across the restart follows its events again after its cursor and reads the
-//! outcome.
+//! `Run kind: update` (G/API.md, D2): updates the machine's native `cozy` binary (`engine`),
+//! Strassen runtime binaries/bundle (`strassen`), source build (`source`), or settings
+//! (`gpu_memory_limit`, `mode`). The update stages and verifies the target, holds new runs behind
+//! it and waits for the runs in flight to end (naming them; a halted one is its user's to cancel),
+//! activates in place (or restarts the service and commits once the new service proves readiness,
+//! or rolls back). Its log is the update's state history, so a client that lost the stream across
+//! the restart follows its events again after its cursor and reads the outcome.
 use super::{auth::VerifiedActor, v1, MachineIdentity};
 use crate::runs::{actor_id, Runs};
 use crate::machine::update::{Choice, Request, Status as Update, Updates, BINARY};
@@ -35,28 +32,22 @@ pub(crate) fn owns(
     Ok(reserved || identity.updates.update(id).is_some())
 }
 
-/// An update's payload: each component a release version the machine fetches, or (with its input
-/// file) a dev build the caller staged; a wheel also `{url, sha256}`, a file the machine fetches.
+/// An update's payload: each component a release version/tag the machine fetches, or (with its input
+/// file) a dev build the caller staged.
 #[derive(serde::Deserialize)]
 struct Cohort {
     source: Option<v1::DevTarget>,
-    runtime: Option<serde_json::Value>,
-    tensorfs: Option<serde_json::Value>,
     /// The `cozy` binary, Engine: a release version, or the `engine` input's dev binary.
     engine: Option<String>,
     /// Zero-Python Strassen runtime binaries/bundle: a signed `strassen-v*`/`strassen-rc-*`
     /// release tag, or the `strassen` input's staged binary or `.tar.gz`/`.zip` bundle.
     strassen: Option<String>,
-    /// Retired: legacy Python CUDA build toolchain.
-    toolchain: Option<serde_json::Value>,
     /// The `cozy` release the caller installed at the machine's launch path (`cozy update`).
     cozy: Option<String>,
     /// The most memory each GPU offers, in bytes; 0 lifts it (`--gpu-memory-limit`).
     gpu_memory_limit: Option<u64>,
     /// Categorical sharing policy, applied by the same drain/restart as other machine settings.
     mode: Option<api::config::MachineMode>,
-    /// Retired: legacy PyTorch base version.
-    torch: Option<serde_json::Value>,
     #[serde(flatten)]
     unknown: BTreeMap<String, serde_json::Value>,
 }
@@ -160,6 +151,22 @@ pub(crate) async fn events(
     Ok(super::http::received(receiver))
 }
 
+fn check_unknown_fields(cohort: &Cohort) -> Result<(), Error> {
+    // An instruction this machine cannot carry out fails with 426 Upgrade Required; ignored, it
+    // would succeed unapplied.
+    if let Some(name) = cohort.unknown.keys().next() {
+        let version = ::api::VERSION;
+        return Err(Error::validation(
+            "machine_too_old",
+            format!(
+                "cozy {version} cannot carry out an update's {name:?}: move this machine's cozy first (`cozy machine update <machine>`), then ask again"
+            ),
+        )
+        .with_status(Some(426)));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stage(
     updates: &Arc<Updates>,
@@ -175,36 +182,7 @@ fn stage(
     let cohort: Cohort = serde_json::from_str(payload).map_err(|e| {
         Error::validation("invalid_payload", format!("an update payload is a JSON object: {e}"))
     })?;
-    // An instruction this machine cannot carry out fails; ignored, it would succeed unapplied.
-    if let Some(name) = cohort.unknown.keys().next() {
-        let version = ::api::VERSION;
-        return Err(Error::validation("update_field_unknown", format!(
-            "cozy {version} cannot carry out an update's {name:?}: move this machine's cozy first (`cozy machine update <machine>`), then ask again"
-        )));
-    }
-    // Legacy Python/PyTorch/toolchain fields are retired: fail loudly with `legacy_python_update_retired`.
-    let mut retired = Vec::new();
-    if cohort.runtime.is_some() {
-        retired.push("runtime");
-    }
-    if cohort.tensorfs.is_some() {
-        retired.push("tensorfs");
-    }
-    if cohort.torch.is_some() {
-        retired.push("torch");
-    }
-    if cohort.toolchain.is_some() {
-        retired.push("toolchain");
-    }
-    if !retired.is_empty() {
-        return Err(Error::conflict(
-            "legacy_python_update_retired",
-            format!(
-                "legacy Python wheel/PyTorch/toolchain updates ({}) are retired; use `engine` (`--engine`) or `strassen` (`--strassen`) instead",
-                retired.join(", ")
-            ),
-        ));
-    }
+    check_unknown_fields(&cohort)?;
     // A build no release vouches for (a staged file) only the machine's owner installs (xs-196): its own
     // Calcifer or a rental owner's devices, never a controller `cozy machine authorize` let in.
     if !owns && !spec.inputs.is_empty() {
@@ -277,16 +255,12 @@ fn stage(
     let request = Request {
         operation: id.into(),
         pin: None,
-        runtime: None,
-        tensorfs: None,
         cozy: cohort.cozy,
         gpu_memory_limit: limit,
         mode: cohort.mode,
         binary,
         source,
         strassen,
-        toolchain: false,
-        torch: None,
         notes,
     };
     updates
@@ -464,5 +438,14 @@ mod tests {
         );
         assert_eq!(err_py.code, "legacy_python_update_retired");
         assert_eq!(err_py.kind, api::error::Kind::Conflict);
+    }
+
+    #[test]
+    fn unknown_update_field_returns_426_machine_too_old() {
+        let cohort: Cohort = serde_json::from_str(r#"{"future_field": true}"#).unwrap();
+        let err = check_unknown_fields(&cohort).unwrap_err();
+        assert_eq!(err.code, "machine_too_old");
+        assert_eq!(err.http_status(), 426);
+        assert!(err.message.contains("future_field"));
     }
 }

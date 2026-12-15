@@ -773,7 +773,7 @@ jobs:
           export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
           git -C .tensorhub rev-parse HEAD > "$RUNNER_TEMP/e2e/provenance/hub-source.txt"
           bash .creator/e2e/skew/run.sh --hub-src .tensorhub --cozy-bin "$BINARY" \
-            --runtime "$RUNTIME" --tensorfs "$TENSORFS" --out "$RUNNER_TEMP/e2e" \
+            --out "$RUNNER_TEMP/e2e" \
             --command .creator/e2e/cli/projectvault-isolated.sh 2>&1 | node .creator/e2e/publish/scrub.js
       - name: The installed proof used the exact archive binary
         if: always() && steps.archive.outputs.binary_sha256 != ''
@@ -1452,11 +1452,8 @@ jobs:
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           until [ -S "$XDG_RUNTIME_DIR/bus" ]; do sleep 1; done
           export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
-          sdk=()
-          [ -z "$RUNTIME" ] || sdk+=(--runtime "$RUNTIME")
-          [ -z "$TENSORFS" ] || sdk+=(--tensorfs "$TENSORFS")
           bash .creator/e2e/skew/run.sh --hub-src .tensorhub --client "$CLIENT" --cozy-min "$MIN" \
-            "${sdk[@]}" --out "$RUNNER_TEMP/e2e"
+            --out "$RUNNER_TEMP/e2e"
       - if: always()
         uses: ./.creator/e2e/publish
         with:

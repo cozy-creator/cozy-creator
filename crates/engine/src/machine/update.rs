@@ -1,12 +1,10 @@
-//! A software update, as `Run kind: update` on `cozy.machine.v1` and (until cutover)
-//! `runtime-update/1` behind the CLI's maintenance routes: stage and verify a Runtime/TensorFS
-//! pair, wait for measured idleness, then restart the service on it in place. Executors' package
-//! environments take the new pair. A `cozy` binary renamed over the launch path (`cozy update`)
-//! activates with any update: the parent execs it (`super::binary`). The previous pair and
-//! binary stay; a candidate that never proves readiness is rolled back by the parent. Boot id,
-//! leaf, journal and outputs are kept. A cancel ends an update
-//! that has not begun activating (`canceled`); a pair the machine already runs is unchanged:
-//! the same version, or for a wheel file the same bytes (sha256), never just the same version.
+//! A software update, as `Run kind: update` on `cozy.machine.v1`: stage and verify a `cozy`
+//! binary, Strassen runtime binary/bundle, source build, or machine settings, wait for measured
+//! idleness, then activate in place (or restart the service on it). A `cozy` binary renamed over
+//! the launch path (`cozy update`) activates with any update: the parent execs it
+//! (`super::binary`). The previous binary and Strassen files stay; a candidate that never proves
+//! readiness is rolled back by the parent. Boot id, leaf, journal and outputs are kept. A cancel
+//! ends an update that has not begun activating (`canceled`).
 mod source;
 
 use serde::{Deserialize, Serialize};
@@ -34,13 +32,6 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Pair {
-    pub runtime: String,
-    pub tensorfs: String,
-    /// Each wheel's content digest (hex sha256), in an update's from/to only.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub runtime_sha256: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub tensorfs_sha256: String,
     /// The `cozy` binary's release, in an update's from/to only.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cozy: String,
@@ -79,12 +70,6 @@ pub(crate) struct Status {
     pub to: Pair,
     #[serde(default)]
     pub pinned: bool,
-    /// A toolchain install, not a software pair.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub toolchain: bool,
-    /// While it installs the machine's PyTorch: the bytes that has written so far.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub bytes: u64,
     /// While `waiting_activation`: the runs in flight it waits for, by their callers' ids.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_on: Vec<String>,
@@ -176,8 +161,6 @@ pub(crate) struct Request {
     pub operation: String,
     #[serde(default)]
     pub pin: Option<bool>,
-    pub runtime: Option<Choice>,
-    pub tensorfs: Option<Choice>,
     /// The `cozy` release the caller installed at the launch path (`cozy update`): a guard,
     /// checked before anything drains. A swapped binary activates with or without it.
     #[serde(default)]
@@ -190,7 +173,7 @@ pub(crate) struct Request {
     #[serde(default)]
     pub mode: Option<api::config::MachineMode>,
     /// The `cozy` binary to run (`cozy machine update --engine`): a release it fetches, or a
-    /// staged dev build, like a wheel.
+    /// staged dev build.
     #[serde(default)]
     pub binary: Option<Choice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -199,13 +182,6 @@ pub(crate) struct Request {
     /// `strassen-v*`/`strassen-rc-*` release tag, or a staged binary / `.tar.gz` / `.zip` bundle.
     #[serde(default)]
     pub strassen: Option<Choice>,
-    /// Install the build toolchain (`super::toolchain`) instead of a software pair.
-    #[serde(default)]
-    pub toolchain: bool,
-    /// The PyTorch base a machine with no image holds (`Publisher::prepare_torch`), at this version (empty: the newest),
-    /// installed first, beside the software or alone.
-    #[serde(default)]
-    pub torch: Option<String>,
     /// What its caller noted of the ask, for its outcome (`Status::notes`).
     #[serde(default)]
     pub notes: Vec<String>,
@@ -214,9 +190,12 @@ pub(crate) struct Request {
 impl Request {
     /// Whether it changes the machine's software or settings.
     fn software(&self) -> bool {
-        self.runtime.is_some() || self.tensorfs.is_some() || self.cozy.is_some() || self.binary.is_some()
-            || self.source.is_some() || self.strassen.is_some()
-            || self.gpu_memory_limit.is_some() || self.mode.is_some()
+        self.cozy.is_some()
+            || self.binary.is_some()
+            || self.source.is_some()
+            || self.strassen.is_some()
+            || self.gpu_memory_limit.is_some()
+            || self.mode.is_some()
     }
 }
 
@@ -1006,11 +985,6 @@ impl Updates {
         Ok(canceled)
     }
 
-    /// Legacy wire shim: Python Runtime/TensorFS pair is retired (always empty).
-    pub(crate) fn software(&self) -> Pair {
-        Pair::default()
-    }
-
     /// Stage a `cozy` binary or Strassen runtime binary/bundle: kept as `staged/<sha256>/<file>`.
     /// Legacy Python wheels (`.whl`) are refused unconditionally with `legacy_python_update_retired`.
     pub(crate) fn stage(&self, file: &str, body: &mut dyn Read) -> Result<(String, u64), (u16, String)> {
@@ -1068,7 +1042,6 @@ impl Updates {
         ready: bool,
         exit: fn(i32),
     ) -> Result<Status, (u16, String)> {
-        refuse_legacy_python_update(&request)?;
         let valid = !request.operation.is_empty()
             && request.operation.len() <= 128
             && request
@@ -1091,7 +1064,6 @@ impl Updates {
         if !ready || self.building.load(std::sync::atomic::Ordering::Acquire) || current.as_ref().is_some_and(|s| !s.terminal()) || !queued.is_empty() {
             let mut status = Status {
                 operation: request.operation.clone(),
-                toolchain: request.toolchain,
                 pinned: request.pin.unwrap_or(false),
                 ..Status::default()
             };
@@ -1168,7 +1140,6 @@ impl Updates {
         from.strassen_sha256 = self.strassen_sha256();
         let mut status = Status {
             operation: request.operation.clone(),
-            toolchain: request.toolchain,
             from,
             pinned: request.pin.unwrap_or(false),
             history,
@@ -1190,10 +1161,7 @@ impl Updates {
                 if let Err(error) = updates.run(&request, exit) {
                     let failed = updates.set(|s| {
                         if !s.terminal() {
-                            s.error = match request.software() && (!s.from.runtime.is_empty() || !s.from.tensorfs.is_empty()) {
-                                true => format!("{error}; it keeps Runtime {} and TensorFS {}", s.from.runtime, s.from.tensorfs),
-                                false => error.to_string(),
-                            };
+                            s.error = error.to_string();
                             s.code = error.get_ref().and_then(|e| e.downcast_ref::<Coded>()).map_or("", |c| c.code).into();
                             s.enter("failed");
                         }
@@ -1233,12 +1201,6 @@ impl Updates {
     }
 
     fn run(self: &Arc<Self>, request: &Request, exit: fn(i32)) -> io::Result<()> {
-        if let Err((_, message)) = refuse_legacy_python_update(request) {
-            return Err(io::Error::other(Coded {
-                code: "legacy_python_update_retired",
-                message,
-            }));
-        }
         // Resolve an owner-authorized source update into ordinary staged artifacts before
         // draining. The activation, validation and rollback paths below remain identical.
         let built;
@@ -2023,35 +1985,6 @@ fn server(error: io::Error) -> (u16, String) {
     (500, error.to_string())
 }
 
-/// Unconditionally refuses legacy Python wheel (`runtime`/`tensorfs`), PyTorch (`torch`), and
-/// Python CUDA build `toolchain` update requests (`legacy_python_update_retired`).
-pub(crate) fn refuse_legacy_python_update(request: &Request) -> Result<(), (u16, String)> {
-    let mut blocked = Vec::new();
-    if request.runtime.is_some() {
-        blocked.push("runtime");
-    }
-    if request.tensorfs.is_some() {
-        blocked.push("tensorfs");
-    }
-    if request.torch.is_some() {
-        blocked.push("torch");
-    }
-    if request.toolchain {
-        blocked.push("toolchain");
-    }
-    if blocked.is_empty() {
-        return Ok(());
-    }
-    Err((
-        409,
-        format!(
-            "legacy_python_update_retired: Python wheel/PyTorch/toolchain updates ({}) are retired; \
-             use `--engine` (native `cozy` binary) or `--strassen` (native Strassen runtime) instead",
-            blocked.join(", ")
-        ),
-    ))
-}
-
 /// Unconditionally refuses staging legacy Python wheel files (`.whl`); staging the native `cozy`
 /// binary and Strassen runtime binaries/bundles remains permitted.
 fn refuse_legacy_python_stage(file: &str) -> Result<(), (u16, String)> {
@@ -2078,95 +2011,14 @@ mod tests {
         Request {
             operation: "op-test-1".into(),
             pin: None,
-            runtime: None,
-            tensorfs: None,
             cozy: None,
             gpu_memory_limit: None,
             mode: None,
             binary: None,
             source: None,
             strassen: None,
-            toolchain: false,
-            torch: None,
             notes: vec![],
         }
-    }
-
-    #[test]
-    fn legacy_python_updates_are_unconditionally_refused() {
-        let choice = || Choice {
-            version: "0.49.0".into(),
-            ..Default::default()
-        };
-
-        // `runtime` wheel update refused loudly.
-        let mut req_runtime = empty_request();
-        req_runtime.runtime = Some(choice());
-        let (code, msg) = refuse_legacy_python_update(&req_runtime).unwrap_err();
-        assert_eq!(code, 409);
-        assert!(msg.contains("legacy_python_update_retired"));
-        assert!(msg.contains("runtime"));
-
-        // `tensorfs` wheel update refused loudly.
-        let mut req_tensorfs = empty_request();
-        req_tensorfs.tensorfs = Some(choice());
-        let (code, msg) = refuse_legacy_python_update(&req_tensorfs).unwrap_err();
-        assert_eq!(code, 409);
-        assert!(msg.contains("tensorfs"));
-
-        // `torch` update refused loudly.
-        let mut req_torch = empty_request();
-        req_torch.torch = Some("2.15.0".into());
-        let (code, msg) = refuse_legacy_python_update(&req_torch).unwrap_err();
-        assert_eq!(code, 409);
-        assert!(msg.contains("torch"));
-
-        // `toolchain` update refused loudly.
-        let mut req_toolchain = empty_request();
-        req_toolchain.toolchain = true;
-        let (code, msg) = refuse_legacy_python_update(&req_toolchain).unwrap_err();
-        assert_eq!(code, 409);
-        assert!(msg.contains("toolchain"));
-
-        // Mixed `binary` + `runtime` update MUST refuse loudly (never silently drop `runtime`).
-        let mut req_mixed = empty_request();
-        req_mixed.binary = Some(Choice {
-            version: "0.29.0".into(),
-            ..Default::default()
-        });
-        req_mixed.runtime = Some(choice());
-        req_mixed.tensorfs = Some(choice());
-        let (code, msg) = refuse_legacy_python_update(&req_mixed).unwrap_err();
-        assert_eq!(code, 409);
-        assert!(msg.contains("runtime, tensorfs"));
-
-        // Native `cozy` binary-only, Strassen runtime, and machine settings updates are permitted.
-        let mut req_binary = empty_request();
-        req_binary.binary = Some(Choice {
-            version: "0.29.0".into(),
-            ..Default::default()
-        });
-        assert!(refuse_legacy_python_update(&req_binary).is_ok());
-
-        let mut req_strassen = empty_request();
-        req_strassen.strassen = Some(Choice {
-            file: "cozy-runtime".into(),
-            sha256: "a".repeat(64),
-            ..Default::default()
-        });
-        assert!(refuse_legacy_python_update(&req_strassen).is_ok());
-
-        // Mixed `strassen` + `runtime` must still refuse loudly.
-        let mut req_strassen_mixed = req_strassen.clone();
-        req_strassen_mixed.runtime = Some(choice());
-        let (code, msg) = refuse_legacy_python_update(&req_strassen_mixed).unwrap_err();
-        assert_eq!(code, 409);
-        assert!(msg.contains("legacy_python_update_retired"));
-        assert!(msg.contains("runtime"));
-
-        let mut req_settings = empty_request();
-        req_settings.gpu_memory_limit = Some(0);
-        assert!(refuse_legacy_python_update(&req_settings).is_ok());
     }
 
     #[test]

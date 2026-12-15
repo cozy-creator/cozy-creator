@@ -130,19 +130,21 @@ pub struct Environment {
     pub tensorhub_ca_der_b64url: Option<String>,
 }
 
-/// The Runtime, TensorFS, cozy and PyTorch versions machines run (`GET /v1/software`).
+/// The software versions and protocol capabilities machines run (`GET /v1/software`).
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Software {
-    pub runtime: String,
-    pub tensorfs: String,
-    /// Absent: a machine keeps its binary.
-    pub cozy: Option<String>,
+    pub protocol_version: u32,
+    pub min_cozy: String,
+    #[serde(deserialize_with = "null_is_empty")]
+    pub cozy: String,
+    #[serde(deserialize_with = "null_is_empty")]
+    pub strassen: String,
+    pub executor_backend: String,
     /// The operator's pin, not the current worker image's.
     pub pinned: bool,
-    /// The PyTorch a machine with no image installs packages on (`2.15.0`); absent (an older
-    /// Hub): each keeps the newest it holds.
-    pub torch: Option<String>,
+    #[serde(deserialize_with = "null_is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 /// The keys whose signatures a rental's machine accepts, for `lease_seconds` before it asks again.
@@ -392,7 +394,6 @@ pub struct ModelCard {
     pub releases: Vec<ModelRelease>,
     /// Every checkpoint, newest first, to the model's members; empty to anyone else.
     #[serde(default, deserialize_with = "null_is_empty")]
-    #[serde(alias = "commits")]
     pub checkpoints: Vec<ModelCheckpoint>,
 }
 
@@ -420,7 +421,6 @@ pub struct ModelRelease {
 pub struct ModelReleaseLane {
     /// `sha256:<hex>`
     #[serde(default)]
-    #[serde(alias = "commit")]
     pub checkpoint: String,
     #[serde(default)]
     pub length: i64,
@@ -1167,27 +1167,55 @@ mod model_representation_tests {
     use super::*;
 
     #[test]
-    fn canonical_and_supported_legacy_cards_preserve_checkpoint_identity() {
-        for (collection, lane_field) in [("checkpoints", "checkpoint"), ("commits", "commit")] {
-            let card = serde_json::json!({
-                "model": {"org": "author", "name": "adapter", "kind": "lora"},
-                "releases": [{"version": "1.0", "visibility": "private", "lanes": {"bf16": {
-                    (lane_field): "sha256:abc", "header": {"sha256": "def", "length": 12}
-                }}}],
-                (collection): [{"id": "sha256:abc", "lane": "bf16", "header": {"sha256": "def", "length": 12}}]
-            });
-            let parsed: ModelCard = serde_json::from_value(card).unwrap();
-            assert_eq!(parsed.model.kind, Some(crate::model_ref::ModelKind::Lora));
-            assert_eq!(parsed.checkpoints[0].id, "sha256:abc");
-            assert_eq!(parsed.releases[0].visibility, crate::model_ref::ReleaseVisibility::Private);
-            assert_eq!(parsed.releases[0].lanes["bf16"].checkpoint, "sha256:abc");
-        }
+    fn canonical_cards_preserve_checkpoint_identity() {
+        let card = serde_json::json!({
+            "model": {"org": "author", "name": "adapter", "kind": "lora"},
+            "releases": [{"version": "1.0", "visibility": "private", "lanes": {"bf16": {
+                "checkpoint": "sha256:abc", "header": {"sha256": "def", "length": 12}
+            }}}],
+            "checkpoints": [{"id": "sha256:abc", "lane": "bf16", "header": {"sha256": "def", "length": 12}}]
+        });
+        let parsed: ModelCard = serde_json::from_value(card).unwrap();
+        assert_eq!(parsed.model.kind, Some(crate::model_ref::ModelKind::Lora));
+        assert_eq!(parsed.checkpoints[0].id, "sha256:abc");
+        assert_eq!(parsed.releases[0].visibility, crate::model_ref::ReleaseVisibility::Private);
+        assert_eq!(parsed.releases[0].lanes["bf16"].checkpoint, "sha256:abc");
     }
 
     #[test]
-    fn conflicting_new_and_old_checkpoint_fields_are_not_silently_combined() {
-        let value = serde_json::json!({"model": {"org": "author", "name": "adapter"}, "checkpoints": [], "commits": []});
-        assert!(serde_json::from_value::<ModelCard>(value).is_err());
+    fn software_deserializes_v1_skew_fields_and_defaults_missing_or_null() {
+        let full = serde_json::json!({
+            "protocol_version": 1,
+            "min_cozy": "0.1.0",
+            "cozy": "0.1.0",
+            "strassen": "strassen-v0.1.0",
+            "executor_backend": "strassen",
+            "pinned": true,
+            "capabilities": ["remote_build", "strassen_hotswap"],
+        });
+        let parsed: Software = serde_json::from_value(full).unwrap();
+        assert_eq!(parsed.protocol_version, 1);
+        assert_eq!(parsed.min_cozy, "0.1.0");
+        assert_eq!(parsed.cozy, "0.1.0");
+        assert_eq!(parsed.strassen, "strassen-v0.1.0");
+        assert_eq!(parsed.executor_backend, "strassen");
+        assert!(parsed.pinned);
+        assert_eq!(parsed.capabilities, vec!["remote_build", "strassen_hotswap"]);
+
+        // Missing or null optional/list fields default cleanly; retired legacy fields are ignored.
+        let minimal = serde_json::json!({
+            "runtime": "0.49.0",
+            "tensorfs": "0.29.0",
+            "cozy": null,
+            "strassen": null,
+            "capabilities": null,
+        });
+        let fallback: Software = serde_json::from_value(minimal).unwrap();
+        assert_eq!(fallback.protocol_version, 0);
+        assert!(fallback.cozy.is_empty());
+        assert!(fallback.strassen.is_empty());
+        assert!(fallback.capabilities.is_empty());
+        assert!(!fallback.pinned);
     }
 
     #[test]

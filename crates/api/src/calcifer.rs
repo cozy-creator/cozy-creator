@@ -2358,17 +2358,12 @@ pub enum LogEvent {
     Lines { after: String, text: String },
 }
 
-/// `POST /v1/machines/{name}/update` (with an `Idempotency-Key`): the machine's Runtime, TensorFS
-/// and engine (its `cozy` binary) in one update run and one restart. Each is a release, or a file
-/// on this computer (a dev build: a wheel, or a `cozy` binary). With none named, each moves to its
-/// Hub's target.
+/// `POST /v1/machines/{name}/update` (with an `Idempotency-Key`): the machine's engine (its `cozy`
+/// binary), Strassen runtime, and settings in one update run. Each is a release, or a file on this
+/// computer (a dev build). With none named, each moves to its Hub's target.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct MachineUpdate {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runtime: Option<Component>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tensorfs: Option<Component>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<Component>,
     /// Zero-Python Strassen runtime binaries/bundle (`strassen-v*`/`strassen-rc-*` release tag or dev build).
@@ -2380,10 +2375,6 @@ pub struct MachineUpdate {
     /// Shared/Dedicated category, applied after the ordinary drain and restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<crate::config::MachineMode>,
-    /// The machine's own PyTorch base at the version its Hub names, installed now rather than at its first run
-    /// (`cozy doctor --fix`, `cozy update`; cl-1030). An update naming nothing asks it too.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub torch: bool,
 }
 
 /// One component of a `MachineUpdate`: `{"version": "0.33.1"}`, or a dev build sent first

@@ -4,9 +4,8 @@
 //! `GET /v1/tools` returns **only installed tools**:
 //! 1. Built-in `cozy/edit`,
 //! 2. Project local code (when `project` is specified),
-//! 3. Dev-home checkout overrides (when configured),
-//! 4. Embedded built-in Strassen and native LLM packages (`api::builtins`), and
-//! 5. Locally installed `.wasm` packages from `~/.cozy/packages/<sha256>/`.
+//! 3. Embedded built-in Strassen and native LLM packages (`api::builtins`), and
+//! 4. Locally installed `.wasm` packages from `~/.cozy/packages/<sha256>/`.
 //!
 //! TensorHub catalog browsing stays separated under `GET /v1/tools/browse` so uninstalled Hub
 //! packages (including legacy Python-only packages) never leak into the canvas tool menu.
@@ -49,7 +48,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     api::{Api, Refusal, parse},
-    checkout, local_code,
+    local_code,
     packages_store::{InstallInput, MAX_WASM_BYTES, PackagesStore},
     private_io,
     project::{self, vault},
@@ -129,17 +128,8 @@ async fn list_tools(api: &Arc<Api>, asked: Asked) -> Result<Json<Tools>, Refusal
         }
         None => vec![],
     };
-    // A dev home's checkout overrides matching first-party built-ins (xs-195).
-    let source = crate::source_tools::listed(api, &hub);
-    let source_packages: BTreeSet<String> = source.iter().map(|tool| tool.package.clone()).collect();
-    let built_in: Vec<Tool> = builtins::tools()
-        .into_iter()
-        .filter(|tool| !checkout::holds(&tool.package) && !source_packages.contains(&tool.package))
-        .collect();
-    let seen_packages: BTreeSet<String> = source_packages
-        .into_iter()
-        .chain(built_in.iter().map(|tool| tool.package.clone()))
-        .collect();
+    let built_in: Vec<Tool> = builtins::tools();
+    let seen_packages: BTreeSet<String> = built_in.iter().map(|tool| tool.package.clone()).collect();
     let wasm_tools: Vec<Tool> = api
         .packages
         .tools()
@@ -150,7 +140,6 @@ async fn list_tools(api: &Arc<Api>, asked: Asked) -> Result<Json<Tools>, Refusal
     let mut tools: Vec<Tool> = [tool::edit(), tool::auto_tool("image")]
         .into_iter()
         .chain(local)
-        .chain(source)
         .chain(built_in)
         .chain(wasm_tools)
         .collect();
@@ -1038,11 +1027,6 @@ fn says(tool: &Tool, q: &str) -> bool {
         .all(|word| text.contains(word))
 }
 
-/// A Hub's one spelling.
-pub(crate) fn canonical(hub: &str) -> String {
-    Origin::parse(hub).map_or_else(|_| hub.to_owned(), String::from)
-}
-
 /// What a box of `tool` asks for, read as `read` reads it. None: it can't be read.
 pub(crate) async fn fields_of(api: &Arc<Api>, tool: &str, dir: &Path) -> Option<Vec<tool::ToolField>> {
     tool_of(api, tool, dir).await.ok().map(|held| held.fields)
@@ -1075,13 +1059,7 @@ pub(crate) fn installed_tool(api: &Api, tool: &str) -> Option<Tool> {
 pub(crate) fn installed_tool_for_kind(api: &Api, tool: &str, kind: Option<&str>) -> Option<Tool> {
     declared_here_for_kind(tool, kind)
         .or_else(|| api.packages.tool_of(tool))
-        .or_else(|| {
-            if checkout::named(tool).is_none() {
-                builtins::tool_of(tool)
-            } else {
-                None
-            }
-        })
+        .or_else(|| builtins::tool_of(tool))
 }
 
 /// `tool` as `GET /v1/tools` lists it, resolved from `cozy/edit`, installed `.wasm` packages,
@@ -1146,8 +1124,7 @@ pub(crate) async fn validate_models(
         && let Some((_, interface)) = api.packages.interface_of(&parsed.package)
     {
         Some((interface, parsed.function))
-    } else if checkout::named(target).is_none()
-        && let Ok(parsed) = Published::parse(api::calcifer::node::plain(target.trim()))
+    } else if let Ok(parsed) = Published::parse(api::calcifer::node::plain(target.trim()))
         && let Some(builtin) = builtins::find(&parsed.package)
     {
         Some((builtin.interface(), parsed.function))
@@ -1200,9 +1177,7 @@ pub(crate) async fn read(api: &Arc<Api>, tool: &str, dir: &Path) -> Result<(Stri
     if let Some(wasm) = api.packages.tool_of(tool) {
         return Ok((wasm.makes, wasm.name));
     }
-    if checkout::named(tool).is_none()
-        && let Some(builtin) = builtins::tool_of(tool)
-    {
+    if let Some(builtin) = builtins::tool_of(tool) {
         return Ok((builtin.makes, builtin.name));
     }
     let hub = api.machines.hubs.default_origin();

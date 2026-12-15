@@ -179,8 +179,7 @@ fn local(api: &Api, text: &str, code: Option<&LocalCode>, cwd: Option<&Path>) ->
             // A public repository's URL, fetched here at its commit (cl-1127).
             Some(found) => Some(found.and_then(|(path, function)| Ok((crate::local_code::own(api, &path)?, function)))),
             None if api::target::written_as_path(text) => Some(Err(by_path(text))),
-            // A first-party package the dev home's checkout holds is its source there (xs-195).
-            None => crate::checkout::named(text).map(|(path, function)| Ok((crate::local_code::own(api, &path)?, function))),
+            None => None,
         },
     }
 }
@@ -273,10 +272,7 @@ async fn describe_scoped(api: &Arc<Api>, hub: &str, text: &str, code: Option<&Lo
             Some(function) => Some(super::callable(&package, &interface, &function)?.name.clone()),
             None => None,
         };
-        let (release, from, summary) = match crate::checkout::of(&code) {
-            Some(from) => (from.said(), ReleaseFrom::Source, from.summary),
-            None => ("local".into(), ReleaseFrom::Local, String::new()),
-        };
+        let (release, from, summary) = ("local".into(), ReleaseFrom::Local, String::new());
         return Ok(answer(package, function, release, from, summary, document, &interface));
     }
     let Resolved::Release { package, function, card, from, .. } = published(api, hub, text, Some(on), false).await? else {
