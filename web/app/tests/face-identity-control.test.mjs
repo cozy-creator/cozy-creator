@@ -62,15 +62,24 @@ function loadTs(rel) {
 
 const {
   FACE_IDENTITY_FIELD,
+  FACE_IDENTITY_LABELS,
   FACE_IDENTITY_LOCK_TOOLTIP,
+  FACE_IDENTITY_MODES,
+  FACE_IDENTITY_OFF_TOOLTIP,
   FACE_IDENTITY_REFINE_TOOLTIP,
+  activeFaceReferences,
+  faceIdentityWriteValue,
   hasPlainImageReference,
+  isFaceIdentityTool,
   isMatchFacesOn,
   isStrongLockOn,
   parseFaceIdentity,
   plainPromptMentions,
+  primaryImagePromptTarget,
+  projectMediaCandidates,
   shouldShowFaceIdentity,
   supportsFaceIdentity,
+  toggleFaceReferenceInText,
   toggleMatchFaces,
   toggleStrongLock,
 } = await loadTs("canvas/faceIdentity.ts")
@@ -193,9 +202,42 @@ const videoTool = {
   function: "generate",
   release: "1.0.0",
   name: "shot_1",
-  label: "Generate",
+  label: "Shot",
   makes: "video",
-  fields: [{ field: "summary", type: "prompt", label: "Summary", takes: ["image", "video"] }],
+  fields: [
+    { field: "summary", type: "prompt", label: "Summary", takes: ["audio", "image", "video"] },
+    {
+      field: "beats",
+      type: "group",
+      list: true,
+      label: "Beats",
+      members: [{ field: "description", type: "prompt", label: "Description", takes: ["audio", "image", "video"] }],
+    },
+  ],
+}
+
+const orbitTool = {
+  id: "orbit/orbit",
+  package: "orbit",
+  package_title: "Orbit",
+  function: "orbit",
+  release: "1.0.0",
+  name: "orbit_1",
+  label: "Orbit",
+  makes: "video",
+  fields: [{ field: "instructions", type: "prompt", label: "Instructions", takes: ["image"] }],
+}
+
+const relayVsrTool = {
+  id: "relayvsr/upscale",
+  package: "relayvsr",
+  package_title: "RelayVSR",
+  function: "upscale",
+  release: "1.0.0",
+  name: "video_1",
+  label: "Upscale",
+  makes: "video",
+  fields: [{ field: "video", type: "slot", label: "Video", accept: "video", required: true }],
 }
 
 const kinds = new Map([
@@ -211,8 +253,13 @@ const kinds = new Map([
 ])
 const resolveKind = (mention) => kinds.get(mention)
 
-test("parseFaceIdentity, state helpers, and toggle transitions cover off -> refine -> lock -> refine -> off", () => {
+test("parseFaceIdentity, state helpers, and mode write values cover off -> refine -> lock -> refine -> off", () => {
   assert.equal(FACE_IDENTITY_FIELD, "face_identity")
+  assert.deepEqual(FACE_IDENTITY_MODES, ["off", "refine", "lock"])
+  assert.deepEqual(FACE_IDENTITY_LABELS, { off: "Off", refine: "Refine", lock: "Lock" })
+  assert.equal(faceIdentityWriteValue("off"), null)
+  assert.equal(faceIdentityWriteValue("refine"), "refine")
+  assert.equal(faceIdentityWriteValue("lock"), "lock")
 
   assert.equal(parseFaceIdentity(undefined), "off")
   assert.equal(parseFaceIdentity(null), "off")
@@ -432,9 +479,16 @@ test("saved non-off face_identity stays visible without plain refs so users can 
   )
 })
 
-test("supportsFaceIdentity includes prompt-bearing image generators and excludes post-processors, upscalers, and non-image tools", () => {
+test("supportsFaceIdentity includes prompt-bearing image & video generators and excludes post-processors, upscalers, and unsupported tools", () => {
   assert.equal(supportsFaceIdentity(fluxTool), true)
   assert.equal(supportsFaceIdentity(qwenImageTool), true)
+  assert.equal(supportsFaceIdentity(videoTool), true)
+
+  assert.equal(isFaceIdentityTool(refineFacesTool), true)
+  assert.equal(isFaceIdentityTool(swapFaceTool), true)
+  assert.equal(isFaceIdentityTool("face-identity/refine_faces"), true)
+  assert.equal(isFaceIdentityTool("face-identity/swap_face"), true)
+  assert.equal(isFaceIdentityTool(fluxTool), false)
 
   assert.equal(supportsFaceIdentity(undefined), false)
   assert.equal(supportsFaceIdentity(refineFacesTool), false)
@@ -442,23 +496,65 @@ test("supportsFaceIdentity includes prompt-bearing image generators and excludes
   assert.equal(supportsFaceIdentity(birefnetTool), false)
   assert.equal(supportsFaceIdentity(upscaleTool), false)
   assert.equal(supportsFaceIdentity(qwenUpscaleTool), false)
-  assert.equal(supportsFaceIdentity(videoTool), false)
+  assert.equal(supportsFaceIdentity(orbitTool), false)
+  assert.equal(supportsFaceIdentity(relayVsrTool), false)
 
-  // Even if a card holds face_identity="lock", switching to refine_faces/birefnet/upscale hides the toggle.
-  for (const unsupported of [refineFacesTool, swapFaceTool, birefnetTool, upscaleTool, qwenUpscaleTool, videoTool]) {
+  // Video generation cards show Face: Off / Refine / Lock when mentioning an image ref or when image candidates exist.
+  assert.equal(
+    shouldShowFaceIdentity({
+      view: focusComposing,
+      tool: videoTool,
+      values: { summary: "Tracking shot of <person_1> walking through a market" },
+      resolveKind,
+    }),
+    true,
+  )
+  assert.equal(
+    shouldShowFaceIdentity({
+      view: focusComposing,
+      tool: videoTool,
+      values: { beats: [{ description: "Close-up on <hero> smiling" }] },
+      resolveKind,
+    }),
+    true,
+  )
+  assert.equal(
+    shouldShowFaceIdentity({
+      view: focusComposing,
+      tool: videoTool,
+      values: { summary: "Empty street in rain" },
+      resolveKind,
+      hasImageCandidates: true,
+    }),
+    true,
+  )
+  assert.equal(
+    shouldShowFaceIdentity({
+      view: focusComposing,
+      tool: videoTool,
+      values: { summary: "Empty street in rain" },
+      resolveKind,
+      hasImageCandidates: false,
+    }),
+    false,
+  )
+
+  // Even if a card holds face_identity="lock", switching to refine_faces/birefnet/upscale/orbit/relayvsr hides the toggle.
+  for (const unsupported of [refineFacesTool, swapFaceTool, birefnetTool, upscaleTool, qwenUpscaleTool, orbitTool, relayVsrTool]) {
     assert.equal(
       shouldShowFaceIdentity({
         view: focusComposing,
         tool: unsupported,
         values: { instructions: "<person_1>", prompt: "<person_1>", face_identity: "lock" },
         resolveKind,
+        hasImageCandidates: true,
       }),
       false,
-      `${unsupported.id} must never show Match faces toggle`,
+      `${unsupported.id} must never show Face identity toggle`,
     )
   }
 
-  // Verify against real builtin image manifests on disk.
+  // Verify against real builtin image and video manifests on disk.
   for (const [manifest, ep, expected] of [
     ["flux-2.json", "image", true],
     ["flux.3-klein.json", "image", true],
@@ -472,6 +568,16 @@ test("supportsFaceIdentity includes prompt-bearing image generators and excludes
     ["krea-2.json", "image", true],
     ["moss-image.json", "image", true],
     ["hunyuan-image-3.json", "image", true],
+    ["minimax-h3.json", "generate", true],
+    ["minimax-h3.json", "edit", true],
+    ["minimax-h3.json", "retake", true],
+    ["minimax-h3.json", "upscale", false],
+    ["orbit.json", "orbit", false],
+    ["hy-nomas.json", "generate", false],
+    ["kandinsky-6.json", "generate", false],
+    ["relayvsr.json", "upscale", false],
+    ["face-identity.json", "refine_faces", false],
+    ["face-identity.json", "swap_face", false],
     ["birefnet.json", "remove_background", false],
     ["upscale-models.json", "upscale_image", false],
     ["qwen-image-2.json", "upscale", false],
@@ -481,25 +587,107 @@ test("supportsFaceIdentity includes prompt-bearing image generators and excludes
     const entry = doc.entrypoints.find((e) => e.name === ep)
     assert.ok(entry, `${manifest} missing ${ep}`)
     const pkg = manifest.replace(/\.json$/, "")
-    const fields = entry.request.fields.map((f) => {
+    const mapField = (f) => {
       const t = f.type?.union ? f.type.union.find((b) => b !== "null") : f.type
       if (t?.prompt) return { field: f.name, type: "prompt", label: f.name, takes: t.prompt }
       if (t?.asset) return { field: f.name, type: "slot", label: f.name, accept: t.asset, required: f.wire === "required" }
+      if (t?.list?.fields) {
+        return { field: f.name, type: "group", list: true, label: f.name, members: t.list.fields.map(mapField) }
+      }
       return { field: f.name, type: "words", label: f.name }
-    })
+    }
+    const fields = entry.request.fields.map(mapField)
+    const named = entry.tool?.named ?? "image"
+    const makes = named === "shot" || named === "edit" || named === "retake" || named === "upscale" ? "video" : named
     const tool = {
       id: `${pkg}/${ep}`,
       package: pkg,
       package_title: pkg,
       function: ep,
       release: "1",
-      name: "image_1",
+      name: `${named}_1`,
       label: entry.tool?.label ?? ep,
-      makes: entry.tool?.named ?? "image",
+      makes,
       fields,
     }
     assert.equal(supportsFaceIdentity(tool), expected, `${manifest}/${ep} supportsFaceIdentity`)
   }
+})
+
+test("reference face picker helpers toggle <name> mentions cleanly without clobbering <edit:name> and list project image candidates", () => {
+  assert.deepEqual(primaryImagePromptTarget(fluxTool.fields), { field: "instructions" })
+  assert.deepEqual(primaryImagePromptTarget(videoTool.fields), { field: "summary" })
+  assert.deepEqual(
+    primaryImagePromptTarget([
+      {
+        field: "beats",
+        type: "group",
+        list: true,
+        label: "Beats",
+        members: [{ field: "description", type: "prompt", label: "Description", takes: ["image"] }],
+      },
+    ]),
+    { field: "beats", member: "description" },
+  )
+
+  // Adding a reference appends cleanly.
+  assert.deepEqual(toggleFaceReferenceInText("", "person_1"), { next: "<person_1>", added: true })
+  assert.deepEqual(toggleFaceReferenceInText("Golden hour portrait", "person_1"), {
+    next: "Golden hour portrait <person_1>",
+    added: true,
+  })
+  // Removing strips only plain <person_1>, keeping surrounding text and <edit:person_1> intact!
+  assert.deepEqual(toggleFaceReferenceInText("Relight <edit:person_1> with <person_1> smiling", "person_1"), {
+    next: "Relight <edit:person_1> with smiling",
+    added: false,
+  })
+  // Case-insensitive removal matching nameKey.
+  assert.deepEqual(toggleFaceReferenceInText("Studio portrait <Person_1>", "person_1"), {
+    next: "Studio portrait",
+    added: false,
+  })
+  // Adding when only <edit:person_1> is present still adds plain <person_1>.
+  assert.deepEqual(toggleFaceReferenceInText("Relight <edit:person_1>", "person_1"), {
+    next: "Relight <edit:person_1> <person_1>",
+    added: true,
+  })
+
+  // activeFaceReferences returns only plain image refs, deduplicated by base name.
+  assert.deepEqual(
+    activeFaceReferences(
+      fluxTool.fields,
+      { instructions: "<edit:scene> <person_1> <script_text> <hero> <person_1.2>" },
+      resolveKind,
+    ),
+    ["person_1", "hero"],
+  )
+
+  // projectMediaCandidates filters to matching media kind, ignores edit:/slot: prefixes, and supports optional self.N.
+  const files = new Map([
+    ["person_1", { field: "image", sha256: "aaa111", absent: false }],
+    ["hero", { field: "image", sha256: "bbb222", absent: false }],
+    ["clip_video", { field: "video", sha256: "ccc333", absent: false }],
+  ])
+  const candidates = projectMediaCandidates({
+    names: ["person_1", "hero", "script_text", "clip_video", "edit:person_1", "first-frame:hero"],
+    kindOf: resolveKind,
+    fileOf: (m) => files.get(m) ?? null,
+    accept: "image",
+    selfAsset: {
+      name: "card_1",
+      kind: "image",
+      prefixes: [{ number: 2, prefix: "ddd444", main: { field: "image", sha256: "ddd444", absent: false } }],
+    },
+    includeSelfVersion: true,
+  })
+  assert.deepEqual(
+    candidates.map((c) => ({ mention: c.mention, label: c.label, sha256: c.sha256, isSelf: Boolean(c.isSelf) })),
+    [
+      { mention: "self.2", label: "This image (v2)", sha256: "ddd444", isSelf: true },
+      { mention: "person_1", label: "person_1", sha256: "aaa111", isSelf: false },
+      { mention: "hero", label: "hero", sha256: "bbb222", isSelf: false },
+    ],
+  )
 })
 
 test("controls.OWN preserves face_identity across image model switches and prevents raw HeldLine in AssetEdit", () => {
@@ -558,17 +746,39 @@ test("palette groups face-identity/refine_faces and face-identity/swap_face clea
   assert.equal(toolFitsNode(swapFaceTool, videoAsset), false)
 })
 
-test("FaceIdentityControl.tsx and ToolLine.tsx wire Match faces, Strong lock, and tooltips cleanly", () => {
+test("FaceIdentityControl.tsx, AssetEdit.tsx, ToolLine.tsx, and CSS wire Face: Off / Refine / Lock and project pickers cleanly", () => {
   const controlSrc = fs.readFileSync(path.join(srcDir, "canvas/FaceIdentityControl.tsx"), "utf8")
+  const assetEditSrc = fs.readFileSync(path.join(srcDir, "canvas/AssetEdit.tsx"), "utf8")
   const toolLineSrc = fs.readFileSync(path.join(srcDir, "canvas/ToolLine.tsx"), "utf8")
+  const cssSrc = fs.readFileSync(path.join(srcDir, "canvas/FocusParameters.css"), "utf8")
 
   assert.ok(toolLineSrc.includes("FaceIdentityControl"), "ToolLine imports and mounts FaceIdentityControl")
   assert.ok(toolLineSrc.includes("<FaceIdentityControl name={name} view={view} />"))
-  assert.ok(controlSrc.includes("Match faces"), "primary toggle renders Match faces label")
-  assert.ok(controlSrc.includes("Strong lock"), "secondary pill renders Strong lock label")
-  assert.ok(controlSrc.includes("aria-pressed"), "toggle buttons expose aria-pressed")
-  assert.ok(controlSrc.includes("FACE_IDENTITY_REFINE_TOOLTIP"))
-  assert.ok(controlSrc.includes("FACE_IDENTITY_LOCK_TOOLTIP"))
+  assert.ok(controlSrc.includes("FACE_IDENTITY_MODES"), "Focus control iterates Off / Refine / Lock modes")
+  assert.ok(controlSrc.includes('role="radiogroup"'), "Focus control exposes radiogroup role")
+  assert.ok(controlSrc.includes("data-face-mode={option}"), "Mode buttons expose data-face-mode attribute")
+  assert.ok(controlSrc.includes("Reference face"), "Focus control exposes reference face image picker")
+  assert.ok(controlSrc.includes("data-face-ref={candidate.mention}"), "Picker options expose data-face-ref")
+  assert.ok(controlSrc.includes("useClosesInPlace"), "Reference face picker closes cleanly on outside click / Escape")
+
+  assert.ok(assetEditSrc.includes("projectMediaCandidates"), "SlotField uses projectMediaCandidates for inline picking")
+  assert.ok(assetEditSrc.includes("data-slot-picker={place}"), "SlotField exposes data-slot-picker button")
+  assert.ok(assetEditSrc.includes("data-slot-option={candidate.mention}"), "SlotField picker options expose data-slot-option")
+
+  for (const selector of [
+    ".face-id-bar",
+    ".face-id-seg",
+    ".face-id-ref-btn",
+    ".face-id-picker",
+    ".slot-picker-btn",
+    ".slot-picker-menu",
+    ".focus-card > .image-controls:has(.face-id-picker)",
+    ':root[data-theme="dark"] .face-id-bar',
+  ]) {
+    assert.ok(cssSrc.includes(selector), `FocusParameters.css defines ${selector}`)
+  }
+
+  assert.equal(FACE_IDENTITY_OFF_TOOLTIP, "Off: standard generation without face post-pass")
   assert.equal(FACE_IDENTITY_REFINE_TOOLTIP, "Refine: zoomed face detailer (natural lighting)")
-  assert.equal(FACE_IDENTITY_LOCK_TOOLTIP, "Strong lock: post-gen face swap for strict likeness")
+  assert.equal(FACE_IDENTITY_LOCK_TOOLTIP, "Lock: post-gen face swap for strict likeness")
 })

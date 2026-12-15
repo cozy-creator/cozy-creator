@@ -740,8 +740,9 @@
   background: var(--tint);
 }
 
-/* Compact universal Face Identity toggle in the Focus model bar beside Megapixels / Overrides. */
+/* Focus-bar Face: Off / Refine / Lock control with inline reference face image picker (#4347). */
 .face-id-bar {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 3px;
@@ -751,65 +752,36 @@
   padding: 3px;
   border: 1px solid var(--line);
   border-radius: var(--round);
-  background: var(--float);
+  background: var(--tint);
   white-space: nowrap;
   transition: border-color 120ms ease, background 120ms ease;
 }
 .face-id-bar.is-on {
   border-color: color-mix(in srgb, var(--ember) 45%, var(--line));
-  background: var(--tint);
 }
-.face-id-toggle {
+.face-id-label {
+  padding: 0 5px 0 6px;
+  color: var(--mute);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  user-select: none;
+  white-space: nowrap;
+}
+.face-id-modes {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 2px;
+}
+.face-id-seg {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   height: 32px;
   padding: 0 9px;
   border: 1px solid transparent;
   border-radius: calc(var(--round) - 2px);
   background: transparent;
-  color: var(--mute);
-  font-size: 15px;
-  font-weight: 500;
-  line-height: 1;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
-}
-.face-id-toggle:hover:not(.on) {
-  color: var(--ink);
-  background: color-mix(in srgb, var(--card) 55%, transparent);
-}
-.face-id-toggle.on {
-  color: var(--ink);
-  font-weight: var(--w-heading);
-}
-.face-id-check {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 15px;
-  height: 15px;
-  flex: none;
-  border: 1.5px solid var(--line2);
-  border-radius: 4px;
-  background: var(--field);
-  color: var(--on-ember);
-  transition: background 120ms ease, border-color 120ms ease;
-}
-.face-id-check.checked {
-  border-color: var(--ember);
-  background: var(--ember);
-}
-.face-id-lock {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 32px;
-  padding: 0 9px;
-  border: 1px solid var(--line);
-  border-radius: calc(var(--round) - 2px);
-  background: var(--card);
   color: var(--mute);
   font-size: 14px;
   font-weight: 500;
@@ -818,42 +790,277 @@
   cursor: pointer;
   transition: background 120ms ease, color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
 }
-.face-id-lock:hover:not(.on) {
+.face-id-seg:hover:not(.on) {
   color: var(--ink);
-  border-color: var(--line2);
+  background: color-mix(in srgb, var(--card) 55%, transparent);
 }
-.face-id-lock.on {
-  background: var(--ember);
-  border-color: var(--ember);
-  color: var(--on-ember);
+.face-id-seg.on {
+  background: var(--card);
+  border-color: var(--line);
+  color: var(--ink);
   font-weight: var(--w-heading);
   box-shadow: 0 1px 2px var(--shadow);
 }
-.face-id-toggle:focus-visible,
-.face-id-lock:focus-visible {
+.face-id-seg.on.is-lock {
+  background: var(--ember);
+  border-color: var(--ember);
+  color: var(--on-ember);
+}
+.face-id-ref-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 170px;
+  height: 32px;
+  padding: 0 8px 0 6px;
+  border: 1px solid var(--line);
+  border-radius: calc(var(--round) - 2px);
+  background: var(--card);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.face-id-ref-btn:hover,
+.face-id-ref-btn[aria-expanded="true"] {
+  border-color: var(--line2);
+  background: var(--float);
+}
+.face-id-ref-btn.needs-ref {
+  border-color: color-mix(in srgb, var(--ember) 55%, var(--line));
+  color: var(--ember);
+}
+.face-id-ref-btn .icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+.face-id-ref-thumb {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--well);
+}
+.face-id-ref-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.face-id-ref-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.face-id-caret {
+  flex: none;
+  color: var(--mute);
+  font-size: 0.72em;
+  line-height: 1;
+  transition: transform 120ms ease;
+}
+.face-id-ref-btn[aria-expanded="true"] .face-id-caret {
+  transform: rotate(180deg);
+}
+.face-id-picker,
+.slot-picker-menu {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  right: 0;
+  width: min(280px, 84vw);
+  max-height: min(46vh, 320px);
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--line2);
+  border-radius: var(--round2);
+  background: var(--float);
+  box-shadow: 0 10px 32px var(--shadow);
+  z-index: 14;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  text-align: left;
+  white-space: normal;
+}
+.face-id-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 6px 6px;
+  border-bottom: 1px solid var(--line);
+}
+.face-id-picker-title {
+  font: var(--w-heading) 13px / 1.2 var(--sans);
+  color: var(--ink);
+}
+.face-id-picker-hint {
+  font: 500 11.5px / 1.2 var(--sans);
+  color: var(--mute);
+}
+.face-id-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.face-id-picker-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--round);
+  background: transparent;
+  color: var(--ink);
+  font: 500 13.5px / 1.25 var(--sans);
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.face-id-picker-option:hover {
+  background: var(--tint);
+}
+.face-id-picker-option.selected {
+  background: color-mix(in srgb, var(--ember) 12%, var(--card));
+  border-color: color-mix(in srgb, var(--ember) 36%, var(--line));
+}
+.face-id-picker-thumb {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border-radius: 5px;
+  overflow: hidden;
+  background: var(--well);
+  color: var(--mute);
+}
+.face-id-picker-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.face-id-picker-thumb .icon {
+  width: 15px;
+  height: 15px;
+}
+.face-id-picker-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.face-id-picker-check {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  color: var(--ember);
+}
+.face-id-picker-check .icon {
+  width: 14px;
+  height: 14px;
+}
+.face-id-picker-empty {
+  margin: 0;
+  padding: 8px 6px;
+  color: var(--mute);
+  font: 12.5px / 1.4 var(--sans);
+}
+.face-id-seg:focus-visible,
+.face-id-ref-btn:focus-visible,
+.face-id-picker-option:focus-visible,
+.slot-picker-btn:focus-visible {
   outline: 2px solid var(--ember);
   outline-offset: -2px;
 }
-:root[data-theme="dark"] .face-id-bar.is-on {
+
+/* Inline project asset picker inside SlotField (used by Refine faces, Swap face, and media slots in Focus). */
+.slot-picker-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.slot-picker-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  background: var(--card);
+  color: var(--ink);
+  font: 500 12.5px / 1 var(--sans);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.slot-picker-btn:hover,
+.slot-picker-btn[aria-expanded="true"] {
+  border-color: var(--line2);
+  background: var(--float);
+}
+.slot-picker-btn .icon {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: var(--mute);
+}
+.in-frame .slot-picker-menu {
+  bottom: auto;
+  top: calc(100% + 6px);
+  right: 0;
+}
+
+:root[data-theme="dark"] .face-id-bar {
   background: var(--well);
+  border-color: var(--line);
+}
+:root[data-theme="dark"] .face-id-bar.is-on {
   border-color: color-mix(in srgb, var(--ember) 50%, var(--line));
 }
-:root[data-theme="dark"] .face-id-toggle:hover:not(.on) {
+:root[data-theme="dark"] .face-id-seg:hover:not(.on) {
   color: var(--ink);
   background: var(--tint2);
 }
-:root[data-theme="dark"] .face-id-lock:not(.on) {
+:root[data-theme="dark"] .face-id-seg.on:not(.is-lock) {
+  background: color-mix(in srgb, var(--ink) 18%, var(--card2));
+  border-color: var(--line2);
+  color: var(--ink);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.45);
+}
+:root[data-theme="dark"] .face-id-ref-btn,
+:root[data-theme="dark"] .slot-picker-btn {
   background: var(--card2);
   border-color: var(--line2);
-  color: var(--mute);
-}
-:root[data-theme="dark"] .face-id-lock:not(.on):hover {
   color: var(--ink);
+}
+:root[data-theme="dark"] .face-id-ref-btn.needs-ref {
+  border-color: color-mix(in srgb, var(--ember) 60%, var(--line2));
+  color: var(--ember2);
+}
+:root[data-theme="dark"] .face-id-picker-option.selected {
+  background: color-mix(in srgb, var(--ember) 18%, var(--card2));
+  border-color: color-mix(in srgb, var(--ember) 46%, var(--line2));
+}
+:root[data-theme="dark"] .face-id-picker-check {
+  color: var(--ember2);
 }
 
 /* Opt-in Auto model selector & Take Provenance Inspector (#4504). */
 .focus-card > .image-controls:has(.tool-switcher-menu),
-.focus-card > .image-controls:has(.auto-route-drawer) {
+.focus-card > .image-controls:has(.auto-route-drawer),
+.focus-card > .image-controls:has(.face-id-picker) {
   z-index: 12;
 }
 .focus-card .image-tool {
@@ -1297,7 +1504,7 @@
   .prompt-rewrite-btn, .desc-auto, .desc-done, .asset-description .desc-line { transition: none; }
   .prompt-accordion-bar, .prompt-negative-input { transition: none; }
   .mp-seg, .mp-bar-trigger, .mp-bar-trigger .mp-caret { transition: none; }
-  .face-id-bar, .face-id-toggle, .face-id-lock, .face-id-check { transition: none; }
+  .face-id-bar, .face-id-seg, .face-id-ref-btn, .face-id-caret, .face-id-picker-option, .slot-picker-btn { transition: none; }
   .focus-card .image-tool > .tool-switcher-trigger,
   .tool-switcher-caret,
   .image-tool .tool-switcher-option,

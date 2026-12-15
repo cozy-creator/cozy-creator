@@ -722,9 +722,10 @@ test("cozy/auto image cards support MegapixelsBarControl and FaceIdentityControl
     "face_identity never appears in AssetEdit parameters on cozy/auto video",
   )
 
-  // FaceIdentityControl compatibility on cozy/auto image vs video cards
+  // FaceIdentityControl compatibility on cozy/auto image & video cards (Owner decision 2026-12-15:
+  // expose Face: Off / Refine / Lock on supported image & video generation cards, never audio).
   assert.equal(supportsFaceIdentity(autoImageTool), true)
-  assert.equal(supportsFaceIdentity(autoVideoTool), false)
+  assert.equal(supportsFaceIdentity(autoVideoTool), true)
   assert.equal(supportsFaceIdentity(autoAudioTool), false)
 
   const resolveKind = (mention) => (mention === "hero" ? "image" : mention === "notes" ? "text" : undefined)
@@ -738,7 +739,7 @@ test("cozy/auto image cards support MegapixelsBarControl and FaceIdentityControl
       resolveKind,
     }),
     true,
-    "shows Match faces when cozy/auto image prompt mentions a plain <name> image ref",
+    "shows Face identity control when cozy/auto image prompt mentions a plain <name> image ref",
   )
   assert.equal(
     shouldShowFaceIdentity({
@@ -749,7 +750,7 @@ test("cozy/auto image cards support MegapixelsBarControl and FaceIdentityControl
       resolveKind,
     }),
     false,
-    "hides Match faces on pure T2I cozy/auto prompt",
+    "hides Face identity control on pure T2I cozy/auto prompt when no project image candidates exist",
   )
   assert.equal(
     shouldShowFaceIdentity({
@@ -760,7 +761,7 @@ test("cozy/auto image cards support MegapixelsBarControl and FaceIdentityControl
       resolveKind,
     }),
     false,
-    "hides Match faces when only <edit:name> target is present",
+    "hides Face identity control when only <edit:name> target is present and no picker candidates passed",
   )
   assert.equal(
     shouldShowFaceIdentity({
@@ -770,8 +771,19 @@ test("cozy/auto image cards support MegapixelsBarControl and FaceIdentityControl
       values: { instructions: "<hero> walks down the street" },
       resolveKind,
     }),
+    true,
+    "shows Face identity control on cozy/auto video cards with a plain <name> image ref",
+  )
+  assert.equal(
+    shouldShowFaceIdentity({
+      view: focusVideoComposing,
+      tool: autoVideoTool,
+      fields: vidFields,
+      values: { instructions: "Rain falling over neon alleys" },
+      resolveKind,
+    }),
     false,
-    "hides Match faces on cozy/auto video cards",
+    "hides Face identity control on cozy/auto video cards with no image refs and no project image candidates",
   )
 })
 
