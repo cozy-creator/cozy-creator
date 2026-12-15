@@ -2429,6 +2429,36 @@ pub struct Authorized {
     pub image: bool,
 }
 
+/// `POST /v1/machines/share`: creates a single-use pairing token for this computer's machine.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ShareMachine {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<PeerTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
+/// The answer to `POST /v1/machines/share`: a single-use pairing token and its reach addresses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct MachineShare {
+    pub token: String,
+    pub expires_at_ms: i64,
+    pub tier: PeerTier,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<String>,
+}
+
+/// `POST /v1/machines/join`: pairs this computer with another machine using a single-use pairing token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct JoinMachine {
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 /// `GET /v1/rental-skus[?hub=]`: what is for rent now, cheapest first by its fewest GPUs, as the
 /// Hub offers it. A product the Hub cannot sell now, for whatever reason, is not listed.
 #[derive(Debug, Default, Serialize, Deserialize)]

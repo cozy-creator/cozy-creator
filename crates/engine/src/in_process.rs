@@ -511,6 +511,8 @@ impl InProcessHost {
                 stuck: crate::machine::stuck::Before::watch(stuck, paths, false),
                 broken,
                 reach_addresses: Arc::default(),
+                home: grant.home.clone(),
+                pairing: Arc::new(crate::machine::pair::PairingStore::new()),
             };
             let measured = crate::machine::receipt::Measured {
                 boot_id: &identity.authority.boot_id,
@@ -602,6 +604,7 @@ impl InProcessHost {
             let stop_service = service.clone();
             let warm = service;
             let home_for_idle = home_for_host.clone();
+            let pairing_for_idle = identity.pairing.clone();
             std::thread::Builder::new()
                 .name("local-lifecycle".into())
                 .spawn(move || {
@@ -616,7 +619,8 @@ impl InProcessHost {
                             let swapped = crate::machine::binary::launch()
                                 .is_some_and(|launch| launch.swapped());
                             (crate::machine::grant::authorized(&home_for_idle)
-                                || warm.keeps_warm())
+                                || warm.keeps_warm()
+                                || pairing_for_idle.has_active())
                                 && !swapped
                         },
                         move || {
@@ -686,14 +690,57 @@ impl InProcessHost {
     }
 
     /// Starts or stops the optional remote pinned-TLS HTTP listener to match whether another
-    /// computer's controller is currently authorized (or `listen_host` was explicitly configured).
-    /// When neither is true, zero HTTP listener sockets are bound.
+    /// computer's controller is currently authorized, a pairing offer is active, or `listen_host`
+    /// was explicitly configured. When none of those hold, zero HTTP listener sockets are bound.
     pub fn sync_remote_listener(&self) -> io::Result<()> {
+        self.sync_remote_listener_with(false)
+    }
+
+    /// Ensures the remote pinned-TLS HTTP listener is bound and mints a single-use pairing offer
+    /// (`cozy-pair://v1/...`) for this local machine.
+    pub fn create_pair_offer(
+        &self,
+        req: v1::PairOfferRequest,
+    ) -> Result<v1::PairOfferResponse, InProcessError> {
+        if self.is_stopped() {
+            return Err(Error::unavailable(
+                "machine_stopped",
+                "this computer's machine is stopped",
+            )
+            .into());
+        }
+        crate::machine::pair::validate_offer_request(&req)?;
+        self.sync_remote_listener_with(true).map_err(|e| {
+            Error::unavailable(
+                "remote_listener_failed",
+                format!("could not start remote listener for pairing: {e}"),
+            )
+        })?;
+        let addresses = self.reach_addresses();
+        let fingerprint = ::api::ids::Digest::from_bytes(self.cert_pin);
+        let offer = match self.machine.identity.pairing.create_offer(
+            &req,
+            &self.worker_id,
+            &fingerprint,
+            addresses,
+        ) {
+            Ok(offer) => offer,
+            Err(err) => {
+                let _ = self.sync_remote_listener();
+                return Err(err.into());
+            }
+        };
+        self.machine.runs.service.engine.notify_activity();
+        Ok(offer)
+    }
+
+    fn sync_remote_listener_with(&self, force: bool) -> io::Result<()> {
         if !self.enable_remote_listener || self.is_stopped() {
             return Ok(());
         }
         let authorized = crate::machine::grant::authorized(&self.home);
-        let want_listener = self.listen_configured || authorized;
+        let has_pairing = self.machine.identity.pairing.has_active();
+        let want_listener = force || self.listen_configured || authorized || has_pairing;
         let mut remote = self.remote_listener.lock().unwrap();
         if !want_listener {
             if let Some(handle) = remote.take() {
@@ -1704,6 +1751,8 @@ mod tests {
             stuck: Before::watch(Vec::new(), paths, false),
             broken: None,
             reach_addresses: Arc::default(),
+            home: Home::under(dir),
+            pairing: Arc::new(crate::machine::pair::PairingStore::new()),
         });
         let runs = Arc::new(Runs {
             service,

@@ -124,6 +124,27 @@ impl Keys {
             Err(error) => tracing::warn!("authorized keys unreadable: {error}"),
         }
     }
+    /// Unconditionally reloads the home's key files (`peers.json`, `authorized`, `owner.pem`)
+    /// so a newly paired peer takes effect immediately regardless of filesystem mtime granularity.
+    pub(crate) fn reload(&self) {
+        let Some(source) = &self.source else { return };
+        let at = self.stamp.as_ref().map(|stamp| stamp());
+        match source() {
+            Ok(home) => {
+                if let Some(at) = at {
+                    *self.stamped.write().unwrap() = at;
+                }
+                let keys_changed = home.keys != *self.home.read().unwrap();
+                let tiers_changed = home.tiers != *self.tiers.read().unwrap();
+                if keys_changed || tiers_changed {
+                    *self.home.write().unwrap() = home.keys;
+                    *self.tiers.write().unwrap() = home.tiers;
+                    self.changed();
+                }
+            }
+            Err(error) => tracing::warn!("authorized keys unreadable: {error}"),
+        }
+    }
     /// Told each time the admitted set changes.
     pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
         self.changes.subscribe()

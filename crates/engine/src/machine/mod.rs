@@ -9,6 +9,7 @@ pub(crate) mod identity;
 pub(crate) mod lifecycle;
 pub(crate) mod local_sidecars;
 pub(crate) mod net;
+pub(crate) mod pair;
 pub(crate) mod player;
 pub(crate) mod probe;
 pub(crate) mod provider;

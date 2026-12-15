@@ -4,7 +4,10 @@ use std::process::ExitCode;
 
 use clap::Subcommand;
 use api::{
-    calcifer::{Machine, MachineKind, MachineList, NewMachine, clock},
+    calcifer::{
+        JoinMachine, Machine, MachineKind, MachineList, MachineShare, NewMachine, PeerTier,
+        ShareMachine, clock,
+    },
     error::{Error, Kind},
     ids::Digest,
 };
@@ -151,6 +154,23 @@ enum Verb {
         #[arg(long)]
         remove: bool,
     },
+    /// Create a short-lived single-use pairing token to share this computer's machine.
+    Share {
+        /// Trust tier granted to the joining peer (`compute` or `vault`).
+        #[arg(long, default_value = "compute", value_name = "compute|vault", value_parser = peer_tier)]
+        tier: PeerTier,
+        /// Token lifetime in seconds (default 300, max 900).
+        #[arg(long, default_value_t = 300, value_name = "SECONDS")]
+        ttl: u64,
+    },
+    /// Pair with another computer's machine using a single-use token from `cozy machine share`.
+    Join {
+        /// Pairing token (`cozy-pair://v1/...`) printed by `cozy machine share`.
+        token: String,
+        /// Local alias to use for this paired machine.
+        #[arg(long, value_name = "ALIAS")]
+        name: Option<String>,
+    },
 }
 
 pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
@@ -197,6 +217,8 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             .await
         }
         Verb::Authorize { public_key, remove } => local::authorize(ctx, &public_key, remove).await,
+        Verb::Share { tier, ttl } => share(ctx, tier, ttl).await,
+        Verb::Join { token, name } => join(ctx, token, name).await,
         Verb::Use { machines } => use_machines(ctx, machines).await,
     }
 }
@@ -225,6 +247,14 @@ fn machine_mode(text: &str) -> Result<api::config::MachineMode, String> {
         "shared" => Ok(api::config::MachineMode::Shared),
         "dedicated" => Ok(api::config::MachineMode::Dedicated),
         _ => Err("mode must be shared or dedicated".into()),
+    }
+}
+
+fn peer_tier(text: &str) -> Result<PeerTier, String> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "compute" => Ok(PeerTier::Compute),
+        "vault" | "vault_peer" => Ok(PeerTier::VaultPeer),
+        _ => Err("tier must be compute or vault".into()),
     }
 }
 
@@ -304,6 +334,73 @@ async fn add(
         &[
             &format!("cozy run <[org/]package/function> --on {}", added.name),
             &format!("cozy machine show {}", added.name),
+        ],
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn share(ctx: &Context, tier: PeerTier, ttl: u64) -> Result<ExitCode, Error> {
+    let ask = ShareMachine {
+        tier: Some(tier),
+        ttl_secs: Some(ttl),
+    };
+    let shared: MachineShare = ctx
+        .calcifer()
+        .await?
+        .post("/v1/machines/share", &ask, None)
+        .await?;
+    if ctx.json {
+        output::json(&shared);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let expires = clock((shared.expires_at_ms - now_ms()).max(0));
+    let addresses = if shared.addresses.is_empty() {
+        "—".to_owned()
+    } else {
+        shared.addresses.join(", ")
+    };
+    output::Record::new()
+        .field("tier", shared.tier.as_str())
+        .field("expires in", expires)
+        .field("addresses", addresses)
+        .field("token", &shared.token)
+        .note(format!(
+            "on the other computer: cozy machine join {}",
+            shared.token
+        ))
+        .print(ctx);
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn join(ctx: &Context, token: String, name: Option<String>) -> Result<ExitCode, Error> {
+    if let Some(ref alias) = name {
+        route(alias)?;
+    }
+    let ask = JoinMachine { token, name };
+    let joined: Machine = ctx
+        .calcifer()
+        .await?
+        .post("/v1/machines/join", &ask, None)
+        .await?;
+    if ctx.json {
+        output::json(&joined);
+        return Ok(ExitCode::SUCCESS);
+    }
+    output::Record::new()
+        .field("machine", &joined.name)
+        .field("tier", joined.tier.map_or("—", |t| t.as_str()))
+        .field("address", joined.address.as_deref().unwrap_or("—"))
+        .field(
+            "fingerprint",
+            joined.fingerprint.map_or("—".into(), |f| f.to_string()),
+        )
+        .field("state", list::state_cell(&joined))
+        .print(ctx);
+    output::next(
+        ctx,
+        &[
+            &format!("cozy run <[org/]package/function> --on {}", joined.name),
+            &format!("cozy machine show {}", joined.name),
         ],
     );
     Ok(ExitCode::SUCCESS)
@@ -478,6 +575,51 @@ mod tests {
                 tensorfs: Some(_),
                 ..
             } if name == "ryuk"
+        ));
+    }
+
+    #[test]
+    fn machine_share_and_join_parse_expected_flags() {
+        let default_share = MachineCli::try_parse_from(["machine", "share"]).unwrap();
+        assert!(matches!(
+            default_share.args.verb,
+            Verb::Share {
+                tier: api::calcifer::PeerTier::Compute,
+                ttl: 300
+            }
+        ));
+
+        let vault_share = MachineCli::try_parse_from([
+            "machine", "share", "--tier", "vault", "--ttl", "600",
+        ])
+        .unwrap();
+        assert!(matches!(
+            vault_share.args.verb,
+            Verb::Share {
+                tier: api::calcifer::PeerTier::VaultPeer,
+                ttl: 600
+            }
+        ));
+
+        let join_default =
+            MachineCli::try_parse_from(["machine", "join", "cozy-pair://v1/abc"]).unwrap();
+        assert!(matches!(
+            join_default.args.verb,
+            Verb::Join { ref token, name: None } if token == "cozy-pair://v1/abc"
+        ));
+
+        let join_named = MachineCli::try_parse_from([
+            "machine",
+            "join",
+            "cozy-pair://v1/abc",
+            "--name",
+            "studio",
+        ])
+        .unwrap();
+        assert!(matches!(
+            join_named.args.verb,
+            Verb::Join { ref token, name: Some(ref alias) }
+                if token == "cozy-pair://v1/abc" && alias == "studio"
         ));
     }
 }
