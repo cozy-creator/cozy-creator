@@ -8,6 +8,10 @@ use executor_api::base64_bytes;
 use serde::{Deserialize, Serialize};
 
 pub mod capability;
+pub mod pair;
+pub use pair::{
+    PairClaimRequest, PairClaimResponse, PairOfferRequest, PairOfferResponse, PairingToken,
+};
 
 /// A dev update installs only these fixed Cargo products. No caller-supplied build commands.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -210,6 +214,10 @@ pub mod path {
     pub const MODELS_REMOVE: &str = "/v1/models/remove";
     /// `GET` as SSE: `gpus` events, a [`super::GpuUse`] each second while the caller stays, its GPUs read only then (cl-1100).
     pub const GPUS: &str = "/v1/gpus";
+    /// `POST` by this machine's owner: mints a short-lived single-use pairing token (`cozy-pair://v1/...`).
+    pub const PAIR_OFFER: &str = "/v1/pair/offer";
+    /// `POST` unauthenticated over pinned TLS: redeems a single-use pairing token with Ed25519 proof of possession.
+    pub const PAIR_CLAIM: &str = "/v1/pair/claim";
 }
 
 /// A preview's step, `<position>/<total>` (`path::PREVIEW`).

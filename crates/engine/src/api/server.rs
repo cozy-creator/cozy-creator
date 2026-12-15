@@ -85,6 +85,10 @@ pub(crate) struct MachineIdentity {
     /// Non-loopback candidate `host:port` endpoints where peers can reach this machine
     /// (LAN first, then Tailscale/WireGuard CGNAT, then optional public address).
     pub reach_addresses: Arc<std::sync::RwLock<Vec<String>>>,
+    /// Cozy home (`~/.cozy`), used to persist paired peers to `keys/peers.json`.
+    pub home: platform::paths::Home,
+    /// In-memory single-use pairing offers (`POST /v1/pair/offer`, `POST /v1/pair/claim`).
+    pub pairing: Arc<crate::machine::pair::PairingStore>,
 }
 
 pub(crate) async fn serve(

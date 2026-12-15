@@ -85,6 +85,8 @@ fn routes() -> Router<Machine> {
         .route(path::PREPARE, put(prepare))
         .route(path::MODELS_REMOVE, post(remove_model))
         .route(path::GPUS, get(gpus))
+        .route(path::PAIR_OFFER, post(pair_offer).layer(DefaultBodyLimit::max(64 << 10)))
+        .route(path::PAIR_CLAIM, post(pair_claim).layer(DefaultBodyLimit::max(64 << 10)))
         .route(path::HEALTH, get(health))
         .fallback(|| async { Refusal::from(Error::not_found("route_not_found", "this machine serves no such path")) })
         .method_not_allowed_fallback(|| async {
@@ -141,8 +143,8 @@ async fn private_request(State(m): State<Machine>, Path((project, rest)): Path<(
         let headers = request.headers().clone();
         return crate::private_io::request(descriptor, close_private(State(m), headers)).await.into_response();
     }
-    // A private scope is data execution, never software updates or global machine log access.
-    if rest.starts_with("logs/") || rest == "keepalive" || (rest == "runs" && request.method() != axum::http::Method::GET) {
+    // A private scope is data execution, never software updates, pairing, or global machine log access.
+    if rest.starts_with("logs/") || rest.starts_with("pair/") || rest == "keepalive" || (rest == "runs" && request.method() != axum::http::Method::GET) {
         return Refusal::from(Error::forbidden("private_storage_operation", "this operation is not part of private project execution")).into_response();
     }
     let uri = format!("/v1/{rest}{}", request.uri().query().map(|query| format!("?{query}")).unwrap_or_default());
@@ -466,6 +468,98 @@ async fn keepalive(State(m): State<Machine>, headers: HeaderMap) -> Answer {
     m.call(move |_| lifecycle.renew()).await?;
     let frame = super::machine_status::frame(&m.identity, &m.runs, caller.actor).await?;
     Ok(json(StatusCode::OK, &frame))
+}
+
+/// `POST /v1/pair/offer`: owner-only endpoint that mints a short-lived single-use pairing token.
+async fn pair_offer(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> Answer {
+    let caller = m.caller(&headers)?;
+    caller.machine()?;
+    if !m.identity.authority.keys.owns(&caller.actor.public_key) {
+        return Err(Error::forbidden(
+            "pair_owner_only",
+            "only this machine's owner may create pairing offers",
+        )
+        .into());
+    }
+    let req: v1::PairOfferRequest = if body.is_empty() {
+        v1::PairOfferRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| {
+            Error::validation(
+                "invalid_request",
+                format!("Cannot read pairing offer request: {e}"),
+            )
+        })?
+    };
+    let addresses = m.identity.reach_addresses.read().unwrap().clone();
+    let fingerprint = api::ids::Digest::of(&m.identity.cert_der);
+    let offer = m.identity.pairing.create_offer(
+        &req,
+        &m.identity.authority.worker_id,
+        &fingerprint,
+        addresses,
+    )?;
+    m.runs.service.engine.notify_activity();
+    Ok(json(StatusCode::OK, &offer))
+}
+
+/// `POST /v1/pair/claim`: unauthenticated over pinned TLS; redeems a single-use pairing secret
+/// with Ed25519 proof of possession, persists the peer to `peers.json`, and reloads `Keys`.
+async fn pair_claim(State(m): State<Machine>, body: Bytes) -> Answer {
+    let req: v1::PairClaimRequest = serde_json::from_slice(&body).map_err(|_| {
+        Refusal(
+            Error::forbidden("pair_invalid", "invalid pairing claim"),
+            Some(StatusCode::FORBIDDEN),
+        )
+    })?;
+    let pairing = m.identity.pairing.clone();
+    let worker_id = m.identity.authority.worker_id.clone();
+    let worker_for_claim = worker_id.clone();
+    let fingerprint = api::ids::Digest::of(&m.identity.cert_der);
+    let home = m.identity.home.clone();
+    let keys = m.identity.authority.keys.clone();
+    let claimed = tokio::task::spawn_blocking(move || {
+        pairing.claim(&req, &worker_for_claim, &fingerprint, &home, &keys)
+    })
+    .await
+    .map_err(|_| Error::internal("pair_claim_stopped", "pairing claim operation stopped"))?;
+    let tier = match claimed {
+        Ok(tier) => tier,
+        Err(crate::machine::pair::ClaimError::Invalid) => {
+            return Err(Refusal(
+                Error::forbidden("pair_invalid", "the pairing token or signature is invalid"),
+                Some(StatusCode::FORBIDDEN),
+            ));
+        }
+        Err(crate::machine::pair::ClaimError::Expired) => {
+            return Err(Refusal(
+                Error::new(
+                    api::error::Kind::Conflict,
+                    "pair_expired",
+                    "the pairing token has expired",
+                )
+                .with_status(Some(410)),
+                Some(StatusCode::GONE),
+            ));
+        }
+        Err(crate::machine::pair::ClaimError::Io(e)) => {
+            return Err(Error::internal(
+                "pair_persist_failed",
+                format!("could not persist paired peer: {e}"),
+            )
+            .into());
+        }
+    };
+    m.runs.service.engine.notify_activity();
+    let addresses = m.identity.reach_addresses.read().unwrap().clone();
+    Ok(json(
+        StatusCode::OK,
+        &v1::PairClaimResponse {
+            worker_id,
+            tier,
+            addresses,
+        },
+    ))
 }
 
 /// Removes a model's downloaded copies from this machine's store, never its origin. One a run here not ended reads is refused,

@@ -176,7 +176,7 @@ pub struct InProcessHost {
     /// joined and `agent.lock`/`owner.lock`/`store_claim` are released.
     torn_down: Mutex<bool>,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
-    remote_listener: Mutex<Option<tokio::task::AbortHandle>>,
+    remote_listener: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
     lifecycle_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     locks: Mutex<Option<HeldLocks>>,
 }
@@ -511,6 +511,8 @@ impl InProcessHost {
                 stuck: crate::machine::stuck::Before::watch(stuck, paths, false),
                 broken,
                 reach_addresses: Arc::default(),
+                home: grant.home.clone(),
+                pairing: Arc::new(crate::machine::pair::PairingStore::new()),
             };
             let measured = crate::machine::receipt::Measured {
                 boot_id: &identity.authority.boot_id,
@@ -592,6 +594,8 @@ impl InProcessHost {
         );
 
         let stopped = Arc::new(AtomicBool::new(false));
+        let reach: Arc<Mutex<Option<String>>> = Arc::default();
+        let remote_listener: Arc<Mutex<Option<tokio::task::AbortHandle>>> = Arc::default();
         let lifecycle_thread = {
             let lifecycle = identity.lifecycle.clone();
             let engine = runs.service.engine.clone();
@@ -602,6 +606,10 @@ impl InProcessHost {
             let stop_service = service.clone();
             let warm = service;
             let home_for_idle = home_for_host.clone();
+            let pairing_for_idle = identity.pairing.clone();
+            let remote_for_idle = remote_listener.clone();
+            let reach_for_idle = reach.clone();
+            let reach_addrs_for_idle = identity.reach_addresses.clone();
             std::thread::Builder::new()
                 .name("local-lifecycle".into())
                 .spawn(move || {
@@ -613,11 +621,21 @@ impl InProcessHost {
                         move || parents.release_parents(),
                         move || stop_service.stop(),
                         move || {
+                            let authorized = crate::machine::grant::authorized(&home_for_idle);
+                            let has_pairing = pairing_for_idle.has_active();
+                            if !authorized && !has_pairing {
+                                close_remote_listener_if_unused(
+                                    listen_configured,
+                                    &home_for_idle,
+                                    &pairing_for_idle,
+                                    &remote_for_idle,
+                                    &reach_for_idle,
+                                    &reach_addrs_for_idle,
+                                );
+                            }
                             let swapped = crate::machine::binary::launch()
                                 .is_some_and(|launch| launch.swapped());
-                            (crate::machine::grant::authorized(&home_for_idle)
-                                || warm.keeps_warm())
-                                && !swapped
+                            (authorized || warm.keeps_warm() || has_pairing) && !swapped
                         },
                         move || {
                             if let Some(callback) = on_idle_stop {
@@ -642,11 +660,11 @@ impl InProcessHost {
             worker_port,
             enable_remote_listener,
             runtime,
-            reach: Arc::default(),
+            reach,
             stopped,
             torn_down: Mutex::new(false),
             tasks: Mutex::new(tasks),
-            remote_listener: Mutex::default(),
+            remote_listener,
             lifecycle_thread: Mutex::new(Some(lifecycle_thread)),
             locks: Mutex::new(Some(locks)),
         });
@@ -686,23 +704,135 @@ impl InProcessHost {
     }
 
     /// Starts or stops the optional remote pinned-TLS HTTP listener to match whether another
-    /// computer's controller is currently authorized (or `listen_host` was explicitly configured).
-    /// When neither is true, zero HTTP listener sockets are bound.
+    /// computer's controller is currently authorized, a pairing offer is active, or `listen_host`
+    /// was explicitly configured. When none of those hold, zero HTTP listener sockets are bound.
     pub fn sync_remote_listener(&self) -> io::Result<()> {
         if !self.enable_remote_listener || self.is_stopped() {
             return Ok(());
         }
+        let mut remote = self
+            .remote_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let authorized = crate::machine::grant::authorized(&self.home);
-        let want_listener = self.listen_configured || authorized;
-        let mut remote = self.remote_listener.lock().unwrap();
+        let has_pairing = self.machine.identity.pairing.has_active();
+        let want_listener = self.listen_configured || authorized || has_pairing;
         if !want_listener {
             if let Some(handle) = remote.take() {
                 handle.abort();
             }
-            *self.reach.lock().unwrap() = None;
-            self.machine.identity.reach_addresses.write().unwrap().clear();
+            *self.reach.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.machine
+                .identity
+                .reach_addresses
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             return Ok(());
         }
+        self.ensure_remote_listener_locked(&mut remote)
+    }
+
+    /// Ensures the remote pinned-TLS HTTP listener is bound and mints a single-use pairing offer
+    /// (`cozy-pair://v1/...`) for this local machine.
+    pub fn create_pair_offer(
+        &self,
+        req: v1::PairOfferRequest,
+    ) -> Result<v1::PairOfferResponse, InProcessError> {
+        if self.is_stopped() {
+            return Err(Error::unavailable(
+                "machine_stopped",
+                "this computer's machine is stopped",
+            )
+            .into());
+        }
+        let ttl_secs = crate::machine::pair::validate_offer_request(&req)?;
+        let offer = {
+            let mut remote = self
+                .remote_listener
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.enable_remote_listener {
+                self.ensure_remote_listener_locked(&mut remote)
+                    .map_err(|e| {
+                        Error::unavailable(
+                            "remote_listener_failed",
+                            format!("could not start remote listener for pairing: {e}"),
+                        )
+                    })?;
+            }
+            let addresses = self.reach_addresses();
+            let fingerprint = ::api::ids::Digest::from_bytes(self.cert_pin);
+            match self.machine.identity.pairing.create_offer(
+                &req,
+                &self.worker_id,
+                &fingerprint,
+                addresses,
+            ) {
+                Ok(offer) => offer,
+                Err(err) => {
+                    let still_needed = self.listen_configured
+                        || crate::machine::grant::authorized(&self.home)
+                        || self.machine.identity.pairing.has_active();
+                    if !still_needed {
+                        if let Some(handle) = remote.take() {
+                            handle.abort();
+                        }
+                        *self.reach.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        self.machine
+                            .identity
+                            .reach_addresses
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clear();
+                    }
+                    return Err(err.into());
+                }
+            }
+        };
+        // Close the temporary `0.0.0.0` listener cleanly when this offer expires unclaimed and no
+        // peers are authorized.
+        let stopped = self.stopped.clone();
+        let listen_configured = self.listen_configured;
+        let home = self.home.clone();
+        let pairing = self.machine.identity.pairing.clone();
+        let remote_listener = self.remote_listener.clone();
+        let reach = self.reach.clone();
+        let reach_addresses = self.machine.identity.reach_addresses.clone();
+        let engine = self.machine.runs.service.engine.clone();
+        let expiry_task = self
+            .runtime
+            .spawn(async move {
+                tokio::time::sleep(Duration::from_secs(ttl_secs) + Duration::from_millis(250))
+                    .await;
+                if stopped.load(Ordering::Acquire) {
+                    return;
+                }
+                if close_remote_listener_if_unused(
+                    listen_configured,
+                    &home,
+                    &pairing,
+                    &remote_listener,
+                    &reach,
+                    &reach_addresses,
+                ) {
+                    engine.notify_activity();
+                }
+            })
+            .abort_handle();
+        {
+            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            tasks.retain(|handle| !handle.is_finished());
+            tasks.push(expiry_task);
+        }
+        self.machine.runs.service.engine.notify_activity();
+        Ok(offer)
+    }
+
+    fn ensure_remote_listener_locked(
+        &self,
+        remote: &mut Option<tokio::task::AbortHandle>,
+    ) -> io::Result<()> {
         if remote.as_ref().is_some_and(|handle| !handle.is_finished()) {
             return Ok(());
         }
@@ -735,8 +865,13 @@ impl InProcessHost {
             })
             .abort_handle();
         *remote = Some(handle);
-        *self.reach.lock().unwrap() = reach;
-        *self.machine.identity.reach_addresses.write().unwrap() = reach_addrs;
+        *self.reach.lock().unwrap_or_else(|e| e.into_inner()) = reach;
+        *self
+            .machine
+            .identity
+            .reach_addresses
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = reach_addrs;
         Ok(())
     }
 
@@ -796,6 +931,40 @@ impl Drop for InProcessHost {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Aborts the optional remote pinned-TLS HTTP listener and clears its advertised reach addresses
+/// when `listen_host` was not explicitly configured, no peers are authorized, and no pairing
+/// offers remain active. Returns `true` if a live listener was closed.
+fn close_remote_listener_if_unused(
+    listen_configured: bool,
+    home: &Home,
+    pairing: &crate::machine::pair::PairingStore,
+    remote_listener: &Mutex<Option<tokio::task::AbortHandle>>,
+    reach: &Mutex<Option<String>>,
+    reach_addresses: &std::sync::RwLock<Vec<String>>,
+) -> bool {
+    let mut remote = remote_listener.lock().unwrap_or_else(|e| e.into_inner());
+    if listen_configured
+        || crate::machine::grant::authorized(home)
+        || pairing.has_active()
+    {
+        return false;
+    }
+    let had = remote
+        .take()
+        .map(|handle| {
+            handle.abort();
+        })
+        .is_some();
+    if had {
+        *reach.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        reach_addresses
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+    had
 }
 
 impl InProcessMachine {
@@ -1704,6 +1873,8 @@ mod tests {
             stuck: Before::watch(Vec::new(), paths, false),
             broken: None,
             reach_addresses: Arc::default(),
+            home: Home::under(dir),
+            pairing: Arc::new(crate::machine::pair::PairingStore::new()),
         });
         let runs = Arc::new(Runs {
             service,

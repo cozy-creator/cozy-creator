@@ -351,9 +351,11 @@ fn run_machine(
             tracing::warn!("importing the installed environments: {error}");
         }
     }
+    let pairing = Arc::new(crate::machine::pair::PairingStore::new());
     if !rental {
         let (lifecycle, engine, home) = (lifecycle.clone(), service.engine.clone(), grant.home.clone());
         let (released, parents, stopped, warm) = (service.clone(), service.clone(), service.clone(), service.clone());
+        let pairing_for_idle = pairing.clone();
         // A change of its controllers (`cozy machine authorize`, `--remove`) wakes its lifecycle.
         let (mut changes, woken) = (keys.subscribe(), service.engine.clone());
         runtime.spawn(async move {
@@ -373,7 +375,10 @@ fn run_machine(
                 // `cozy update` replaced its binary: it exits idle and Calcifer starts the new one.
                 move || {
                     let swapped = crate::machine::binary::launch().is_some_and(|launch| launch.swapped());
-                    (crate::machine::grant::authorized(&home) || warm.keeps_warm()) && !swapped
+                    (crate::machine::grant::authorized(&home)
+                        || warm.keeps_warm()
+                        || pairing_for_idle.has_active())
+                        && !swapped
                 },
                 // On every interface exactly while another computer's controller is authorized.
                 move || !configured && open != crate::machine::grant::authorized(&authorizes),
@@ -448,6 +453,8 @@ fn run_machine(
         stuck: crate::machine::stuck::Before::watch(stuck, paths.clone(), broken.is_some()),
         broken,
         reach_addresses: Arc::new(std::sync::RwLock::new(reach_addrs.clone())),
+        home: grant.home.clone(),
+        pairing,
     };
     // The boot answer ends before the API takes its listener: one server answers at a time.
     booting.abort();

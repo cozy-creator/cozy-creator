@@ -288,6 +288,35 @@ impl Machine {
         json(send(self.request(Method::POST, path::MODELS_REMOVE, &[]).json(asked)).await?).await
     }
 
+    /// Mints a short-lived single-use pairing offer on this machine (`POST /v1/pair/offer`).
+    pub(crate) async fn pair_offer(
+        &self,
+        req: &api::machine::PairOfferRequest,
+    ) -> Result<api::machine::PairOfferResponse, Error> {
+        json(send(self.request(Method::POST, path::PAIR_OFFER, &[]).json(req)).await?).await
+    }
+
+    /// Races pinned-TLS connects across all configured candidate endpoints (verifying leaf cert
+    /// SHA-256 == `self.pin` BEFORE sending credentials) and redeems `req` via `POST /v1/pair/claim`.
+    /// Returns the winning `host:port` endpoint alongside the machine's claim answer.
+    pub(crate) async fn pair_claim(
+        &self,
+        req: &api::machine::PairClaimRequest,
+    ) -> Result<(String, api::machine::PairClaimResponse), Error> {
+        let winner = race_pinned_connect(
+            &self.candidates,
+            self.pin,
+            HAPPY_EYEBALLS_DELAY,
+            CONNECT_PROBE_TIMEOUT,
+        )
+        .await?;
+        let url = Url::parse(&format!("https://{winner}/"))
+            .map_err(|e| Error::Unreachable(format!("the machine's address {winner}: {e}")))?;
+        *self.origin.write().unwrap_or_else(|e| e.into_inner()) = url;
+        let answer = json(send(self.request(Method::POST, path::PAIR_CLAIM, &[]).json(req)).await?).await?;
+        Ok((winner, answer))
+    }
+
     /// Submits a run; its state, also when it was accepted before.
     pub(crate) async fn submit(&self, run: &RunRequest) -> Result<RunState, Error> {
         json(send(self.request(Method::POST, path::RUNS, &[]).json(run)).await?).await
@@ -689,6 +718,12 @@ fn authorized(request: RequestBuilder, auth: &Auth) -> RequestBuilder {
         Some(value) => request.header(header::AUTHORIZATION, value),
         None => request,
     }
+}
+
+/// This computer's sanitized host name, or `None` when empty.
+pub(crate) fn local_device_name() -> Option<String> {
+    let name = client_name().trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 /// This computer as its machines say it sent each run (`api::machine::CLIENT`, cl-1193): its host name.

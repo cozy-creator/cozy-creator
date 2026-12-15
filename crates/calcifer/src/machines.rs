@@ -602,6 +602,264 @@ impl Machines {
         self.picture(&row)
     }
 
+    fn name_taken(&self, name: &str) -> Result<bool, Error> {
+        let rows = self.store().machines_named(name).map_err(internal)?;
+        Ok(rows
+            .iter()
+            .any(|row| row.state != MachineState::Ended || row.kind != MachineKind::Peer))
+    }
+
+    fn choose_peer_name(&self, token_name: Option<&str>, worker_id: &str) -> Result<String, Error> {
+        let hint = token_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let w = worker_id.trim();
+                (!w.is_empty() && !w.eq_ignore_ascii_case("local")).then_some(w)
+            })
+            .unwrap_or("peer");
+        let base = sanitize_peer_name(hint);
+        if !self.name_taken(&base)? {
+            return Ok(base);
+        }
+        for n in 2..=999u32 {
+            let suffix = format!("-{n}");
+            let max_base = 32usize.saturating_sub(suffix.len());
+            let mut prefix = base.clone();
+            if prefix.len() > max_base {
+                prefix.truncate(max_base);
+                prefix = prefix.trim_end_matches('-').to_owned();
+            }
+            let candidate = format!("{prefix}{suffix}");
+            if valid_name(&candidate).is_ok() && !self.name_taken(&candidate)? {
+                return Ok(candidate);
+            }
+        }
+        Err(Error::new(
+            Kind::Conflict,
+            "machine_name_taken",
+            format!("There's already a machine named {base}."),
+        )
+        .remedy("Pass `--name <alias>` to choose a unique machine name."))
+    }
+
+    /// Creates a short-lived single-use pairing token (`cozy-pair://v1/...`) for this computer's
+    /// local machine, ensuring its pinned-TLS remote listener is active.
+    pub(crate) async fn share(
+        self: &Arc<Self>,
+        ask: wire::ShareMachine,
+    ) -> Result<wire::MachineShare, Error> {
+        api::calcifer::local_usable("local")?;
+        let tier = ask.tier.unwrap_or(wire::PeerTier::Compute);
+        if !tier.is_known() {
+            return Err(Error::validation(
+                "pair_tier_invalid",
+                "Peer trust tier must be `compute` or `vault_peer`.",
+            ));
+        }
+        if let Some(ttl) = ask.ttl_secs
+            && (ttl == 0 || ttl > v1::pair::MAX_TTL_SECS)
+        {
+            return Err(Error::validation(
+                "pair_ttl_invalid",
+                format!(
+                    "Pairing TTL must be between 1 and {} seconds.",
+                    v1::pair::MAX_TTL_SECS
+                ),
+            ));
+        }
+        self.local_up().await?;
+        let req = v1::PairOfferRequest {
+            tier,
+            ttl_secs: ask.ttl_secs,
+            machine_name: crate::machine_client::local_device_name(),
+        };
+        let offer = if let Some((_, host)) = self.local.in_process() {
+            host.create_pair_offer(req).map_err(|e| e.error)?
+        } else {
+            let endpoint = self.local.endpoint()?;
+            let key = signer(&self.owner_key()?)?;
+            let auth = crate::machine_client::Auth::Key {
+                key: Arc::new(key),
+                worker: endpoint.worker_id.clone(),
+            };
+            let client =
+                crate::machine_client::Machine::new(&endpoint.address, endpoint.pin, auth)
+                    .map_err(|e| {
+                        Error::unavailable(
+                            "machine_unreachable",
+                            format!("This computer's machine couldn't be reached: {e}."),
+                        )
+                    })?;
+            client.pair_offer(&req).await.map_err(|e| match e {
+                crate::machine_client::Error::Refused { error, .. } => *error,
+                other => Error::unavailable(
+                    "machine_unreachable",
+                    format!("This computer's machine couldn't create a pairing offer: {other}."),
+                ),
+            })?
+        };
+        self.calcifer.machine_changed();
+        Ok(wire::MachineShare {
+            token: offer.token,
+            expires_at_ms: offer.expires_at_ms,
+            tier: offer.tier,
+            addresses: offer.addresses,
+        })
+    }
+
+    /// Pairs this computer with another machine using a single-use `cozy-pair://v1/...` token:
+    /// races pinned-TLS connects verifying the leaf SHA-256 == `fp` BEFORE sending credentials,
+    /// signs an Ed25519 claim with this controller's key, calls `POST /v1/pair/claim`, and
+    /// persists the new `MachineKind::Peer` record in the store.
+    pub(crate) async fn join(
+        self: &Arc<Self>,
+        ask: wire::JoinMachine,
+    ) -> Result<Machine, Error> {
+        let parsed = v1::pair::PairingToken::decode(&ask.token).map_err(|e| {
+            Error::validation("pair_token_invalid", format!("Invalid pairing token: {e}"))
+        })?;
+        let secret_bytes = parsed.secret_bytes().map_err(|e| {
+            Error::validation("pair_token_invalid", format!("Invalid pairing token: {e}"))
+        })?;
+        let local = self
+            .store()
+            .machine("local")
+            .map_err(internal)?
+            .and_then(|row| row.endpoint);
+        if local.is_some_and(|endpoint| &endpoint.pin == parsed.fp.bytes()) {
+            return Err(Error::new(
+                Kind::Conflict,
+                "machine_is_local",
+                "This pairing token belongs to this computer, which Cozy already uses.",
+            )
+            .next("cozy machine show local"));
+        }
+        let explicit_name = match ask.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let name = raw.to_ascii_lowercase();
+                valid_name(&name)?;
+                if self.name_taken(&name)? {
+                    return Err(Error::new(
+                        Kind::Conflict,
+                        "machine_name_taken",
+                        format!("There's already a machine named {name}."),
+                    )
+                    .next(format!("cozy machine show {name}")));
+                }
+                Some(name)
+            }
+            None => None,
+        };
+        let first = parsed.addrs.first().ok_or_else(|| {
+            Error::validation("pair_token_invalid", "Pairing token carries no addresses.")
+        })?;
+        let pair_client = crate::machine_client::Machine::with_addresses(
+            first,
+            &parsed.addrs[1..],
+            *parsed.fp.bytes(),
+            crate::machine_client::Auth::None,
+        )
+        .map_err(|e| {
+            Error::validation(
+                "pair_token_invalid",
+                format!("Invalid address in pairing token: {e}"),
+            )
+        })?;
+
+        let key_path = self.owner_key()?;
+        let signing_key = signer(&key_path)?;
+        let public_key = URL_SAFE_NO_PAD.encode(signing_key.verifying_key().to_bytes());
+        let signature =
+            v1::pair::sign_claim(&signing_key, &parsed.worker_id, &parsed.fp, &secret_bytes);
+        let device_name =
+            crate::machine_client::local_device_name().unwrap_or_else(|| "cozy-client".into());
+        let claim_req = v1::PairClaimRequest {
+            secret: parsed.secret.clone(),
+            public_key,
+            device_name,
+            signature,
+        };
+
+        let (winner, claimed) = pair_client.pair_claim(&claim_req).await.map_err(|e| match e {
+            crate::machine_client::Error::Refused { status: 410, error } => {
+                Error::new(Kind::Conflict, "pair_expired", error.into_message())
+                    .with_status(Some(410))
+                    .remedy("Run `cozy machine share` again on the host machine to generate a fresh token.")
+            }
+            crate::machine_client::Error::Refused { status: 403, error } => {
+                Error::new(Kind::Forbidden, "pair_invalid", error.into_message()).remedy(
+                    "Check that you copied the full pairing token and that it has not already been used.",
+                )
+            }
+            crate::machine_client::Error::Refused { error, .. } => *error,
+            crate::machine_client::Error::Unreachable(why) => Error::new(
+                Kind::Unavailable,
+                "machine_unreachable",
+                format!("Cozy couldn't reach the peer machine: {why}."),
+            )
+            .remedy(
+                "Check that both machines are on the same LAN or Tailscale network and the host machine is running.",
+            ),
+            other => Error::new(
+                Kind::Unavailable,
+                "pair_claim_failed",
+                format!("Pairing claim failed: {other}."),
+            ),
+        })?;
+
+        let name = match explicit_name {
+            Some(name) => name,
+            None => self.choose_peer_name(parsed.name.as_deref(), &claimed.worker_id)?,
+        };
+        let ordered_addresses = v1::order_peer_addresses(
+            std::iter::once(winner.clone())
+                .chain(claimed.addresses.iter().cloned())
+                .chain(parsed.addrs.iter().cloned()),
+        );
+        let mut row = MachineRow {
+            name: name.clone(),
+            kind: MachineKind::Peer,
+            hub: String::new(),
+            rental_id: None,
+            endpoint: Some(Endpoint {
+                worker_id: claimed.worker_id,
+                address: winner,
+                addresses: ordered_addresses,
+                pin: *parsed.fp.bytes(),
+            }),
+            key: key_path,
+            state: MachineState::Ready,
+            served: true,
+            reason: None,
+            tier: Some(claimed.tier),
+        };
+        let link = Link::new(row.endpoint.as_ref().expect("set"), signing_key).map_err(|e| {
+            Error::new(
+                Kind::Unavailable,
+                "machine_unreachable",
+                format!("Paired with {name}, but couldn't connect to it: {e}."),
+            )
+        })?;
+        if let Ok(frame) = link.status().await {
+            if let Some(endpoint) = &mut row.endpoint {
+                endpoint.addresses = v1::order_peer_addresses(
+                    endpoint
+                        .addresses
+                        .iter()
+                        .cloned()
+                        .chain(frame.reach_addresses.iter().cloned()),
+                );
+            }
+            self.calcifer.put_machine(&row).map_err(internal)?;
+            self.observe(&name, frame);
+        } else {
+            self.calcifer.put_machine(&row).map_err(internal)?;
+        }
+        self.watch(&row);
+        self.picture(&row)
+    }
+
     /// Records this computer's machine where its engine serves (none before its first start),
     /// signed with this controller's owner key (minted on first use: a pod's Engine the image
     /// started reads it from the home when it first signs), and follows it while it serves.
@@ -2493,6 +2751,28 @@ pub(crate) async fn create(
     }
 }
 
+/// `POST /v1/machines/share`: creates a single-use pairing token for this computer's machine.
+pub(crate) async fn share(
+    State(api): State<Arc<Api>>,
+    body: Bytes,
+) -> Result<Json<wire::MachineShare>, Refusal> {
+    let ask: wire::ShareMachine = if body.is_empty() {
+        wire::ShareMachine::default()
+    } else {
+        parse(&body)?
+    };
+    Ok(Json(api.machines.share(ask).await.map_err(Refusal)?))
+}
+
+/// `POST /v1/machines/join`: pairs this computer with another machine using a single-use token.
+pub(crate) async fn join(
+    State(api): State<Arc<Api>>,
+    body: Bytes,
+) -> Result<Json<Machine>, Refusal> {
+    let ask: wire::JoinMachine = parse(&body)?;
+    Ok(Json(api.machines.join(ask).await.map_err(Refusal)?))
+}
+
 /// 202 while its Hub has not affirmed the end, 200 once it is over.
 #[derive(Deserialize)]
 pub(crate) struct Force {
@@ -2891,6 +3171,41 @@ fn deadline(frame: &v1::StatusFrame) -> Option<i64> {
     (frame.idle_deadline_unix_ms > 0).then_some(frame.idle_deadline_unix_ms)
 }
 
+/// Sanitizes an arbitrary host name into a valid Cozy machine name (`1-32` of `a-z0-9-`,
+/// starting with a letter, never `local`, `any`, or `new`).
+fn sanitize_peer_name(raw: &str) -> String {
+    let stem = raw.trim().split('.').next().unwrap_or("");
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in stem.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            out.push(lower);
+            last_dash = false;
+        } else if (lower == '-' || lower == '_' || lower == ' ') && !out.is_empty() && !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    let mut candidate = if trimmed.is_empty() {
+        "peer".to_owned()
+    } else if !trimmed.as_bytes()[0].is_ascii_lowercase() {
+        format!("peer-{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    if candidate.len() > 32 {
+        candidate.truncate(32);
+        candidate = candidate.trim_end_matches('-').to_owned();
+    }
+    if candidate.is_empty() || matches!(candidate.as_str(), "local" | "any" | "new") {
+        "peer".to_owned()
+    } else {
+        candidate
+    }
+}
+
 /// A machine name: 1-32 of `a-z0-9-`, a letter first; `local`, `any` and `new` are taken.
 pub(crate) fn valid_name(name: &str) -> Result<(), Error> {
     let mut chars = name.chars();
@@ -3228,5 +3543,25 @@ mod fitting_tests {
 
         // Ready always beats booting even if ready is saturated.
         assert!(fitting_rank(true, 2, 1, "busy") < fitting_rank(false, 0, 8, "booting"));
+    }
+
+    #[test]
+    fn sanitize_peer_name_always_produces_valid_machine_names() {
+        for raw in [
+            "Studio-MacBook.local",
+            "4090_box",
+            "local",
+            "any",
+            "new",
+            "   ",
+            "a-very-long-hostname-that-exceeds-thirty-two-characters-easily",
+            "RTX 5090 Rig!",
+        ] {
+            let name = super::sanitize_peer_name(raw);
+            super::valid_name(&name).unwrap_or_else(|e| panic!("invalid name {name:?} for {raw:?}: {e}"));
+        }
+        assert_eq!(super::sanitize_peer_name("Studio-MacBook.local"), "studio-macbook");
+        assert_eq!(super::sanitize_peer_name("4090_box"), "peer-4090-box");
+        assert_eq!(super::sanitize_peer_name("local"), "peer");
     }
 }

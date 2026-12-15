@@ -100,6 +100,8 @@ const ANNOTATIONS: &[(&str, Annotation)] = &[
     ("machine add", meta(Mutability::MutatesLocal, Cost::None, false, false)),
     ("machine use", meta(Mutability::MutatesProject, Cost::None, true, false)),
     ("machine authorize", meta(Mutability::MutatesLocal, Cost::None, false, false)),
+    ("machine share", meta(Mutability::MutatesLocal, Cost::None, false, false)),
+    ("machine join", meta(Mutability::MutatesLocal, Cost::None, false, false)),
     ("model", meta(Mutability::ReadOnly, Cost::None, false, false)),
     ("model ls", meta(Mutability::ReadOnly, Cost::None, false, false)),
     ("model show", meta(Mutability::ReadOnly, Cost::None, false, false)),

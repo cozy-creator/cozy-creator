@@ -243,6 +243,59 @@ paths:
         '503':
           description: '`machine_updating` or `machine_released`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+  /v1/pair/offer:
+    post:
+      summary: Mint a short-lived single-use home-farm pairing token (`cozy-pair://v1/...`).
+      description: >-
+        Requires an owner-scoped machine `Cozy-Cap`. Creates an in-memory, single-use, TTL-bounded
+        pairing challenge (default 5 min, max 15 min, max 16 active offers) and returns the encoded
+        token together with this machine's reach addresses and TLS leaf fingerprint.
+      operationId: pair_offer
+      requestBody:
+        required: false
+        content: {application/json: {schema: {$ref: '#/components/schemas/PairOfferRequest'}}}
+      responses:
+        '200':
+          description: The minted pairing offer and token
+          content: {application/json: {schema: {$ref: '#/components/schemas/PairOfferResponse'}}}
+        '400':
+          description: '`invalid_request`, `pair_tier_invalid`, or `pair_ttl_invalid`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '403':
+          description: '`capability_scope` or `pair_owner_only`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '409':
+          description: '`pair_offers_full`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '503':
+          description: '`pair_no_reach_address`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+  /v1/pair/claim:
+    post:
+      summary: Redeem a single-use pairing token over pinned TLS with Ed25519 proof of possession.
+      description: >-
+        Unauthenticated (`security: [{}]`) over the machine's pinned-TLS listener. Verifies the
+        single-use secret in constant time, verifies the Ed25519 signature bound to `worker_id`,
+        the machine's TLS leaf fingerprint, and the secret bytes, consumes the offer, atomically
+        persists the peer into `keys/peers.json`, and reloads authorized keys immediately.
+      operationId: pair_claim
+      security: [{}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/PairClaimRequest'}}}
+      responses:
+        '200':
+          description: Peer authorized and persisted
+          content: {application/json: {schema: {$ref: '#/components/schemas/PairClaimResponse'}}}
+        '403':
+          description: '`pair_invalid`: unknown secret, invalid signature, or offer invalidated'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '410':
+          description: '`pair_expired`: pairing offer expired'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '500':
+          description: '`pair_persist_failed`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
   /v1/runs:
     get:
       summary: >-
@@ -1122,6 +1175,41 @@ components:
         commit: {type: string, description: '`sha256:<hex>`: a commit or header.'}
         bytes: {type: integer, format: int64, minimum: 0, description: Its weights' bytes as the catalog lists them.}
         model: {type: string, description: 'Its repository (`org/name`), as a queued run downloading it names it.'}
+    PairClaimRequest:
+      type: object
+      required: [secret, public_key, signature]
+      properties:
+        secret: {type: string, description: Unpadded base64url 32-byte pairing secret.}
+        public_key: {type: string, description: Unpadded base64url 32-byte Ed25519 verifying key.}
+        device_name: {type: string, description: Human-readable device name recorded in peers.json.}
+        signature: {type: string, description: 'Unpadded base64url Ed25519 signature over `"cozy-pair-claim/1\0" || worker_id || "\0" || fingerprint || "\0" || secret_bytes`.'}
+    PairClaimResponse:
+      type: object
+      required: [worker_id, tier]
+      properties:
+        worker_id: {type: string}
+        tier: {$ref: '#/components/schemas/PeerTier'}
+        addresses: {type: array, items: {type: string}}
+    PairOfferRequest:
+      type: object
+      properties:
+        tier: {$ref: '#/components/schemas/PeerTier'}
+        ttl_secs: {type: integer, format: int64, minimum: 1, maximum: 900}
+        machine_name: {type: string, description: Optional suggested host name embedded into the pairing token.}
+    PairOfferResponse:
+      type: object
+      required: [token, expires_at_ms, tier, addresses, fingerprint, worker_id]
+      properties:
+        token: {type: string, description: 'Single-use `cozy-pair://v1/...` pairing URI.'}
+        expires_at_ms: {type: integer, format: int64}
+        tier: {$ref: '#/components/schemas/PeerTier'}
+        addresses: {type: array, items: {type: string}}
+        fingerprint: {type: string, description: '`sha256:<64 lowercase hex>` of the machine TLS leaf.'}
+        worker_id: {type: string}
+    PeerTier:
+      type: string
+      enum: [compute, vault_peer, unknown]
+      description: Trust tier of an authorized peer machine.
     Quote:
       type: object
       description: When one job would run here, in ms from the answer.

@@ -59,6 +59,9 @@ fn main() {
     v.visit::<calcifer::MachineUpdate>();
     v.visit::<calcifer::Updating>();
     v.visit::<calcifer::NewMachine>();
+    v.visit::<calcifer::ShareMachine>();
+    v.visit::<calcifer::MachineShare>();
+    v.visit::<calcifer::JoinMachine>();
     v.visit::<calcifer::Rented>();
     v.visit::<calcifer::Ended>();
     v.visit::<calcifer::Keepalive>();

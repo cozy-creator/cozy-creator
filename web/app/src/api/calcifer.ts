@@ -1320,6 +1320,11 @@ error?: ErrorBody | null, };
  */
 export type JobState = "running" | "done" | "failed" | "canceled" | "not_sent" | "waiting";
 
+/**
+ * `POST /v1/machines/join`: pairs this computer with another machine using a single-use pairing token.
+ */
+export type JoinMachine = { token: string, name?: string | null, };
+
 export type JsonValue = unknown
 
 /**
@@ -1561,6 +1566,11 @@ rentals: LiveRentals, };
  * How a machine shares its computer (`machine.mode`).
  */
 export type MachineMode = "shared" | "dedicated";
+
+/**
+ * The answer to `POST /v1/machines/share`: a single-use pairing token and its reach addresses.
+ */
+export type MachineShare = { token: string, expires_at_ms: number, tier: PeerTier, addresses?: Array<string>, };
 
 /**
  * Where a machine is in its life, as Calcifer sees it.
@@ -3313,6 +3323,11 @@ export type Settings = {
  * outputs or names, and nothing that says who ran it (cl-1006).
  */
 send_performance_data: boolean, };
+
+/**
+ * `POST /v1/machines/share`: creates a single-use pairing token for this computer's machine.
+ */
+export type ShareMachine = { tier?: PeerTier | null, ttl_secs?: number | null, };
 
 /**
  * `DELETE /v1/account`, or a finished `SignOutEverywhere`: this computer's key is erased,
