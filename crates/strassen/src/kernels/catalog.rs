@@ -398,8 +398,10 @@ pub fn windows_cudnn_gqa_candidate_groups() -> Vec<Vec<PathBuf>> {
 /// 2. Executable directory (`<exe_dir>/<sidecar_filename>`)
 /// 3. Adjacent library directory (`<exe_dir>/../lib/cozy/strassen/<sidecar_filename>`)
 /// 4. System library directory on Unix (`/usr/local/lib/cozy/strassen/<sidecar_filename>`)
-/// 5. User runtime cache (`<home>/.cozy/runtime/strassen/<sidecar_filename>`)
-/// 6. Workspace checkout (`crates/strassen/kernels/<sidecar_filename>`)
+/// 5. Canonical Cozy user bin directory (`<home>/.cozy/bin/<sidecar_filename>`)
+/// 6. Versioned Cozy user sidecar directory (`<home>/.cozy/sidecars/v<CARGO_PKG_VERSION>/<sidecar_filename>`)
+/// 7. User runtime cache (`<home>/.cozy/runtime/strassen/<sidecar_filename>`)
+/// 8. Workspace checkout (`crates/strassen/kernels/<sidecar_filename>`)
 pub fn sidecar_search_candidates_with(
     arch: SmArch,
     is_windows: bool,
@@ -450,6 +452,13 @@ pub fn sidecar_search_candidates_with(
     }
 
     if let Some(home) = home_dir {
+        push_unique(home.join(".cozy").join("bin").join(&filename));
+        push_unique(
+            home.join(".cozy")
+                .join("sidecars")
+                .join(format!("v{}", env!("CARGO_PKG_VERSION")))
+                .join(&filename),
+        );
         push_unique(
             home.join(".cozy")
                 .join("runtime")
@@ -470,8 +479,8 @@ pub fn sidecar_search_candidates_with(
 
 /// Ordered candidate filesystem paths for locating `arch`'s Strassen kernel sidecar on the
 /// current host (`STRASSEN_SIDECAR_PATH`, exe directory, `<exe_dir>/../lib/cozy/strassen/`,
-/// `/usr/local/lib/cozy/strassen/` on Unix, `~/.cozy/runtime/strassen/`, and
-/// `crates/strassen/kernels/`).
+/// `/usr/local/lib/cozy/strassen/` on Unix, `~/.cozy/bin/`, `~/.cozy/sidecars/v<version>/`,
+/// `~/.cozy/runtime/strassen/`, and `crates/strassen/kernels/`).
 pub fn sidecar_search_candidates(arch: SmArch) -> Vec<PathBuf> {
     let env_override = std::env::var_os("STRASSEN_SIDECAR_PATH")
         .filter(|v| !v.is_empty())
@@ -1198,6 +1207,15 @@ mod tests {
                     .join("strassen_kernels_sm89.dll"),
                 win_home
                     .join(".cozy")
+                    .join("bin")
+                    .join("strassen_kernels_sm89.dll"),
+                win_home
+                    .join(".cozy")
+                    .join("sidecars")
+                    .join(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    .join("strassen_kernels_sm89.dll"),
+                win_home
+                    .join(".cozy")
                     .join("runtime")
                     .join("strassen")
                     .join("strassen_kernels_sm89.dll"),
@@ -1228,6 +1246,15 @@ mod tests {
                 PathBuf::from("/usr/local/lib/cozy/strassen/libstrassen_kernels_sm90.so"),
                 linux_home
                     .join(".cozy")
+                    .join("bin")
+                    .join("libstrassen_kernels_sm90.so"),
+                linux_home
+                    .join(".cozy")
+                    .join("sidecars")
+                    .join(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    .join("libstrassen_kernels_sm90.so"),
+                linux_home
+                    .join(".cozy")
                     .join("runtime")
                     .join("strassen")
                     .join("libstrassen_kernels_sm90.so"),
@@ -1237,6 +1264,24 @@ mod tests {
                     .join("libstrassen_kernels_sm90.so"),
             ]
         );
+
+        // Standalone binary (exe_dir outside ~/.cozy) still discovers ~/.cozy/bin and
+        // ~/.cozy/sidecars/v<version> without requiring STRASSEN_SIDECAR_PATH.
+        let standalone_paths = sidecar_search_candidates_with(
+            SmArch::Sm120,
+            false,
+            None,
+            Some(Path::new("/tmp/my-rust-app/target/release")),
+            Some(linux_home),
+        );
+        assert!(standalone_paths.contains(&linux_home.join(".cozy/bin/libstrassen_kernels_sm120.so")));
+        assert!(standalone_paths.contains(
+            &linux_home
+                .join(".cozy")
+                .join("sidecars")
+                .join(format!("v{}", env!("CARGO_PKG_VERSION")))
+                .join("libstrassen_kernels_sm120.so")
+        ));
 
         // Directory override appends the target OS sidecar filename.
         let dir = tempfile::tempdir().unwrap();

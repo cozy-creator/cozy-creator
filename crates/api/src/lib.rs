@@ -26,6 +26,7 @@ pub mod names;
 pub mod node_status;
 pub mod prerelease;
 pub mod release;
+pub mod sidecars;
 pub mod stage;
 pub mod target;
 #[cfg(feature = "tools")]

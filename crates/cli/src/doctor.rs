@@ -44,6 +44,10 @@ pub(crate) struct Args {
     /// otherwise fetches when a feature first needs them. The installers run it.
     #[arg(long)]
     fix: bool,
+    /// Install or repair missing local GPU runtime sidecars (per-SM CUDA kernels, libvarena,
+    /// cozy-llama, or Apple Metal shaders) without requiring the CUDA Toolkit.
+    #[arg(long)]
+    install_gpu: bool,
 }
 
 /// One finding: what was looked at, what it is, and what doctor did about it.
@@ -107,6 +111,11 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     }
     if let Some((m, status)) = machine.as_ref().and_then(|m| Some((m, m.status.as_ref()?))).filter(|(_, status)| status.disk_total_bytes > 0) {
         checks.push(disk(&m.name, status));
+    }
+    if args.install_gpu || args.on.as_deref().is_none_or(|name| name == "local") {
+        if let Some(check) = gpu_sidecars_check(ctx, args.install_gpu, args.fix).await {
+            checks.push(check);
+        }
     }
     let healthy = checks.iter().all(|c| c.ok);
     let code = if healthy { ExitCode::SUCCESS } else { ExitCode::FAILURE };
@@ -461,6 +470,136 @@ fn machine_check(m: &Machine) -> Check {
     }
 }
 
+/// Checks local GPU sidecar health and, when `--install-gpu` (or `--fix` on a GPU host with
+/// missing sidecars) is set, downloads, verifies, and atomically installs missing native sidecars.
+/// CPU-only machines perform zero network traffic and emit no GPU check unless `--install-gpu` was
+/// requested explicitly.
+async fn gpu_sidecars_check(ctx: &Context, install_gpu: bool, fix: bool) -> Option<Check> {
+    let exe = installed(&ctx.home).ok();
+    let status = api::sidecars::inspect_local(&ctx.home, exe.as_deref());
+    let needs_install = status
+        .completeness
+        .as_ref()
+        .is_some_and(|c| !c.is_complete());
+
+    if install_gpu || (fix && needs_install) {
+        let bar = crate::progress::Transfer::stderr(ctx.term.stderr, "GPU sidecars");
+        let mut moved = |asset: &str, at: u64| {
+            bar.phase(&format!("Downloading {asset}"));
+            bar.update(crate::progress::TransferCounts {
+                files_done: 0,
+                files_total: None,
+                bytes_done: at,
+                bytes_total: None,
+                bytes_moved: at,
+            });
+        };
+        let json = ctx.json;
+        let say = |line: &str| {
+            if !json {
+                anstream::eprintln!("{line}");
+            }
+        };
+        let opts = api::sidecars::ProvisionOptions {
+            target_tag: None,
+            hub_origin: Some(ctx.hub().as_str().to_owned()),
+            force: false,
+            dev: ctx.config.dev,
+        };
+        let outcome =
+            api::sidecars::provision_local(&ctx.home, exe.as_deref(), &opts, &mut moved, &say)
+                .await;
+        bar.finish_and_clear();
+        return match outcome {
+            Ok(out) => match out.status {
+                api::sidecars::ProvisionStatus::NoGpu => {
+                    install_gpu.then(|| {
+                        Check::ok(
+                            "gpu sidecars",
+                            out.note.unwrap_or_else(|| {
+                                "no local NVIDIA or Apple Silicon GPU detected; nothing to install"
+                                    .to_owned()
+                            }),
+                        )
+                    })
+                }
+                api::sidecars::ProvisionStatus::UpToDate => Some(Check::ok(
+                    "gpu sidecars",
+                    format_gpu_ready(out.backend.as_ref(), out.lib_dir.as_deref()),
+                )),
+                api::sidecars::ProvisionStatus::Installed => {
+                    let tag = out.release_tag.as_deref().unwrap_or("Strassen release");
+                    let fixed = format!(
+                        "installed {} from {tag}",
+                        out.installed_items.join(", ")
+                    );
+                    Some(Check::fixed(
+                        "gpu sidecars",
+                        format_gpu_ready(out.backend.as_ref(), out.lib_dir.as_deref()),
+                        fixed,
+                    ))
+                }
+            },
+            Err(err) => {
+                let mut detail = err.message.clone();
+                if let Some(remedy) = err.remedy.as_deref() {
+                    detail.push_str(&format!(" ({remedy})"));
+                }
+                Some(Check::bad("gpu sidecars", detail))
+            }
+        };
+    }
+
+    if let Some(backend) = status.probe.backend.as_ref()
+        && let Some(comp) = status.completeness.as_ref()
+    {
+        if comp.is_complete() {
+            let lib_dir = status.dirs.as_ref().map(|d| d.lib_dir.as_path());
+            return Some(Check::ok(
+                "gpu sidecars",
+                format_gpu_ready(Some(backend), lib_dir),
+            ));
+        }
+        let missing = comp.missing_summary(api::sidecars::CURRENT_TARGET);
+        return Some(Check::bad(
+            "gpu sidecars",
+            format!(
+                "missing {}; run `cozy doctor --install-gpu` or `cozy update --sidecars`",
+                missing.join(", ")
+            ),
+        ));
+    }
+
+    if !status.probe.unsupported_sm_arches.is_empty() {
+        return Some(Check::bad(
+            "gpu sidecars",
+            status.probe.note.unwrap_or_else(|| {
+                format!(
+                    "detected GPU architecture(s) [{}] are not supported by prebuilt Strassen CUDA sidecars",
+                    status.probe.unsupported_sm_arches.join(", ")
+                )
+            }),
+        ));
+    }
+
+    None
+}
+
+fn format_gpu_ready(backend: Option<&api::sidecars::GpuBackend>, lib_dir: Option<&Path>) -> String {
+    let label = match backend {
+        Some(api::sidecars::GpuBackend::Cuda(arches)) if !arches.is_empty() => {
+            format!("ready (CUDA {})", arches.join(", "))
+        }
+        Some(api::sidecars::GpuBackend::Cuda(_)) => "ready (CUDA)".to_owned(),
+        Some(api::sidecars::GpuBackend::Metal) => "ready (Apple Metal)".to_owned(),
+        None => "ready".to_owned(),
+    };
+    match lib_dir {
+        Some(dir) => format!("{label} in {}", dir.display()),
+        None => label,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,5 +631,18 @@ mod tests {
         let check = machine_check(&m);
         assert!(!check.ok, "unreachable machine must mark doctor unhealthy even with cached status");
         assert!(check.state.contains("connection refused"));
+    }
+
+    #[test]
+    fn format_gpu_ready_renders_cuda_and_metal_labels() {
+        let cuda = api::sidecars::GpuBackend::Cuda(vec!["sm89".into(), "sm120".into()]);
+        assert_eq!(
+            format_gpu_ready(Some(&cuda), Some(Path::new("/home/u/.cozy/bin"))),
+            "ready (CUDA sm89, sm120) in /home/u/.cozy/bin"
+        );
+        assert_eq!(
+            format_gpu_ready(Some(&api::sidecars::GpuBackend::Metal), None),
+            "ready (Apple Metal)"
+        );
     }
 }

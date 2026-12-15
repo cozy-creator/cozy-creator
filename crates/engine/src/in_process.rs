@@ -253,6 +253,7 @@ impl InProcessHost {
                 display_pace,
                 logs,
                 gpu_samples,
+                hub_url,
                 dev,
                 vault_enabled,
                 vault_quota_bytes,
@@ -409,6 +410,7 @@ impl InProcessHost {
                     &updates,
                     &gpus,
                     &runtime_for_sidecars,
+                    Some(hub_url.as_str()),
                     dev,
                 )
             } else {

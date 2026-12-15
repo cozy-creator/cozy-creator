@@ -486,4 +486,16 @@ mod guide_tests {
             }
         }
     }
+
+    #[test]
+    fn gpu_sidecar_cli_flags_parse_cleanly() {
+        let doctor = Cli::try_parse_from(["cozy", "doctor", "--install-gpu"]).unwrap();
+        assert!(matches!(doctor.command, Some(Command::Doctor(_))));
+
+        let update = Cli::try_parse_from(["cozy", "update", "--sidecars"]).unwrap();
+        assert!(matches!(update.command, Some(Command::Update(_))));
+
+        let pinned = Cli::try_parse_from(["cozy", "update", "--sidecars", "strassen-v0.1.0"]).unwrap();
+        assert!(matches!(pinned.command, Some(Command::Update(_))));
+    }
 }

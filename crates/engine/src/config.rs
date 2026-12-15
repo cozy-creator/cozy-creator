@@ -67,6 +67,8 @@ pub(crate) struct Config {
     /// Tests only: recorded GPU readings every call reads (`machine.gpu_samples`).
     pub gpu_samples: Option<PathBuf>,
     /// A dev machine (a top-level `dev = true`): its executors audit their CUDA graphs' replays.
+    /// Configured TensorHub origin (for `GET /v1/software` Strassen version lookup on local GPU boot).
+    pub hub_url: String,
     pub dev: bool,
     /// Whether this local machine serves zero-knowledge encrypted project vault sync (`machine.vault_enabled`).
     /// Always false on ephemeral rentals.
@@ -100,6 +102,7 @@ pub(crate) fn for_local(home: &platform::paths::Home, config: &shared::Config) -
         grant,
         warnings: Vec::new(),
         gpu_samples: machine.gpu_samples.clone(),
+        hub_url: config.hub_url.as_str().to_owned(),
         dev: config.dev,
         vault_enabled: machine.vault_enabled,
         vault_quota_bytes: machine.vault_quota_bytes,
@@ -115,6 +118,7 @@ pub(crate) fn reread(config: &mut Config) -> io::Result<()> {
     config.mode = mode(config.grant.lifetime, &loaded.config.machine);
     config.display_pace = display_pace(config.mode, &loaded.config.machine);
     config.gpu_samples.clone_from(&loaded.config.machine.gpu_samples);
+    config.hub_url = loaded.config.hub_url.as_str().to_owned();
     config.dev = loaded.config.dev;
     config.vault_enabled =
         config.grant.lifetime == Lifetime::Local && loaded.config.machine.vault_enabled;
@@ -164,6 +168,7 @@ fn from_loaded(lifetime: Lifetime, loaded: Loaded, environment: &BTreeMap<String
         grant,
         warnings,
         gpu_samples: machine.gpu_samples.clone(),
+        hub_url: loaded.config.hub_url.as_str().to_owned(),
         dev: loaded.config.dev,
         vault_enabled: !rental && machine.vault_enabled,
         vault_quota_bytes: machine.vault_quota_bytes,
