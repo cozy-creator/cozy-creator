@@ -1736,18 +1736,26 @@ impl Publisher {
                 components: vec![],
                 adapted: None,
             };
-            Ok((grant, (!named.model.starts_with("local/")).then_some(named), warnings))
+            Ok((grant, (!named.model.starts_with("local/")).then_some(named), warnings, free_vram))
         };
         // One slot bound: its grant, its checkpoint's structure landed (what of it comes, and when,
         // its calls direct), its components and its adapters; and its warnings.
         let bind = |slot: &Value| -> Result<(ModelGrant, Vec<String>), Failure> {
-            let (mut grant, named, mut warnings) = pick(slot)?;
+            let (mut grant, named, mut warnings, free_vram) = pick(slot)?;
             // Only a Hub names a checkpoint here (`pick` refused it without the run's access).
             if let Some(named) = named {
                 let began = std::time::Instant::now();
                 self.structure(request.hub("a Hub model")?, &named, job)?;
                 if crate::ahead::hidden(&job.caller) {
                     tracing::info!("{}: {}: its structure landed in {} ms", job.caller, grant.slot, began.elapsed().as_millis());
+                }
+            }
+            if !warnings.is_empty() {
+                if let Some(free) = free_vram {
+                    if let Ok((_, header)) = storage::structure(&self.store, &grant.manifest) {
+                        let profile = crate::precision::Profile::of(&header);
+                        filter_cpu_resident_fit_warnings(&mut warnings, &profile, free);
+                    }
                 }
             }
             if grant.components.is_empty() && !grant.model.is_empty() {
@@ -1861,6 +1869,23 @@ fn machine_row(gpu: &Pool, multi_gpu_group: bool) -> String {
     } else {
         format!("{}x{:?}", gpu.width(), gpu.gpus(gpu.width() as u32))
     }
+}
+
+/// Drop false-positive Hub VRAM-fit warnings (`"no lane of ... fits ... free ..."`) when the
+/// resolved checkpoint carries CPU-resident PLE / Engram tables (`profile.gpu_bytes < profile.bytes`)
+/// and its actual GPU-resident weights (`profile.gpu_bytes`) fit within `free_vram`.
+fn filter_cpu_resident_fit_warnings(
+    warnings: &mut Vec<String>,
+    profile: &crate::precision::Profile,
+    free_vram: u64,
+) {
+    if profile.gpu_bytes < profile.bytes && profile.gpu_bytes <= free_vram {
+        warnings.retain(|w| !is_hub_vram_fit_warning(w));
+    }
+}
+
+fn is_hub_vram_fit_warning(warning: &str) -> bool {
+    warning.contains("no lane of ") && warning.contains(" fits ") && warning.contains(" free ")
 }
 
 /// Where a held resolution's precision warnings are journaled.
@@ -4223,5 +4248,43 @@ mod tests {
 
         pool_2gpu.stop().expect("stop 2gpu pool");
         pool_1gpu.stop().expect("stop 1gpu pool");
+    }
+
+    #[test]
+    fn filter_cpu_resident_fit_warnings_suppresses_false_positive_for_ple_models_that_fit() {
+        const GIB: u64 = 1 << 30;
+        let fit_warn = "openuncensored/qwen4-35b-a3b-uncensored: no lane of openuncensored/qwen4-35b-a3b-uncensored@0.2.0 fits 31.4 GiB free on sm120; served q4_k_m, first for 4 bits, 34.4 GiB, streaming the rest".to_string();
+        let other_warn = "openuncensored/qwen4-35b-a3b-uncensored: mirror fallback".to_string();
+
+        // 1. Qwen4 with ~21 GiB GPU weights + ~13 GiB CPU PLE on 31.4 GiB free GPU: suppress fit
+        //    warning while preserving unrelated warnings.
+        let ple_profile = crate::precision::Profile {
+            bits: 4,
+            family: "q4_k".into(),
+            bytes: 34 * GIB,
+            gpu_bytes: 21 * GIB,
+            kinds: vec!["ggml.q4_k".into()],
+        };
+        let mut warnings = vec![fit_warn.clone(), other_warn.clone()];
+        filter_cpu_resident_fit_warnings(&mut warnings, &ple_profile, 31 * GIB);
+        assert_eq!(warnings, vec![other_warn.clone()]);
+
+        // 2. Same PLE model on a 16 GiB GPU where GPU-resident weights truly exceed free VRAM:
+        //    keep the warning!
+        let mut tight = vec![fit_warn.clone()];
+        filter_cpu_resident_fit_warnings(&mut tight, &ple_profile, 16 * GIB);
+        assert_eq!(tight, vec![fit_warn.clone()]);
+
+        // 3. Non-PLE model (`gpu_bytes == bytes`): keep the warning untouched.
+        let non_ple = crate::precision::Profile {
+            bits: 4,
+            family: "q4_k".into(),
+            bytes: 34 * GIB,
+            gpu_bytes: 34 * GIB,
+            kinds: vec!["ggml.q4_k".into()],
+        };
+        let mut kept = vec![fit_warn.clone()];
+        filter_cpu_resident_fit_warnings(&mut kept, &non_ple, 35 * GIB);
+        assert_eq!(kept, vec![fit_warn]);
     }
 }

@@ -508,6 +508,18 @@ impl Fibo2Pipeline {
         }
     }
 
+    /// Release ephemeral GPU buffers owned by the VAE execution context (`vae_ctx` + non-VMM
+    /// `vae_engine` scratch slabs / cuDNN workspace) without invalidating the DiT's cached
+    /// `StepGraph`s (`warm_states`).
+    pub fn release_vae_ephemera(&self) {
+        if let Ok(mut guard) = self.vae_ctx.lock() {
+            *guard = None;
+        }
+        if let Some(vae_engine) = &self.vae_engine {
+            vae_engine.release_ephemeral_buffers();
+        }
+    }
+
     /// Number of warm geometry states currently resident in the LRU graph cache.
     pub fn cached_graph_count(&self) -> usize {
         self.warm_states.len()

@@ -414,7 +414,9 @@ fn precision(store: &Store, manifest: &str) -> String {
     crate::storage::structure(store, manifest).map(|(_, header)| crate::precision::Profile::of(&header).family).unwrap_or_default()
 }
 
-/// `components` of the checkpoint `manifest`: their encoded bytes, and its header's length. Read off disk (cl-1202).
+/// `components` of the checkpoint `manifest`: their GPU-resident encoded bytes (excluding
+/// CPU-resident PLE / Engram embedding tables such as `per_layer_token_embd.*` that stay in host
+/// RAM / mmap rather than GPU VRAM), and its header's length. Read off disk (cl-1202).
 fn selected_bytes(store: &Store, manifest: &str, components: &[String]) -> io::Result<(u64, u64)> {
     let (object, header) = crate::storage::structure(store, manifest)?;
     let mut encoded = 0;
@@ -422,9 +424,29 @@ fn selected_bytes(store: &Store, manifest: &str, components: &[String]) -> io::R
         let component = header.component(name).ok_or_else(|| {
             io::Error::new(io::ErrorKind::PermissionDenied, format!("selected component {name} is absent"))
         })?;
-        encoded += (component.tensors.iter()).flat_map(|t| t.locations().into_iter().map(|(_, at)| at.length)).sum::<u64>();
+        encoded += component
+            .tensors
+            .iter()
+            .filter(|t| !crate::precision::is_cpu_resident_tensor(&t.key))
+            .flat_map(|t| t.locations().into_iter().map(|(_, at)| at.length))
+            .sum::<u64>();
     }
     Ok((encoded, object.length))
+}
+
+/// Total GPU-resident encoded bytes for a plan's eager slots (or all slots when none are eager).
+fn plan_gpu_bytes(plan: &Plan) -> u64 {
+    let eager: u64 = plan
+        .slots
+        .iter()
+        .filter(|s| !s.on_demand)
+        .map(|s| s.selected_encoded_bytes)
+        .sum();
+    if eager > 0 {
+        eager
+    } else {
+        plan.slots.iter().map(|s| s.selected_encoded_bytes).sum()
+    }
 }
 
 /// A checkpoint a plan reads, and the components of it its slots read.
@@ -636,6 +658,11 @@ impl Session {
     }
     fn is_native(&self) -> bool {
         matches!(self.launch.mode, "native" | "node_daemon")
+    }
+    fn is_standalone_cozy_llama(&self) -> bool {
+        self.started
+            && !self.executor.is_lane_attached()
+            && self.executor.hello.runtime_version.starts_with("cozy-llama/")
     }
 }
 
@@ -1454,6 +1481,37 @@ pub(crate) struct Foreign {
 
 /// What a GPU uses with nothing on it (the driver's own reserve) stays under this.
 const IDLE_USE: u64 = 1 << 30;
+/// Reserve for an idle standalone `cozy-llama` CUDA primary context after `Map(Level::Ram)`
+/// (~430 MiB observed on RTX 4090/5090) when deciding whether to keep the process alive for
+/// fast `PinnedGgufHostCache` swap-back instead of terminating the PID.
+const COZY_LLAMA_IDLE_CONTEXT_BYTES: u64 = 512 * 1024 * 1024;
+/// Minimum GPU VRAM headroom (beyond `incoming_gpu_bytes + COZY_LLAMA_IDLE_CONTEXT_BYTES`)
+/// required to keep a demoted standalone `cozy-llama` daemon alive on an overlapping GPU.
+const COZY_LLAMA_DEMOTE_VRAM_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Minimum available host RAM required to retain a demoted standalone `cozy-llama`
+/// `PinnedGgufHostCache` across cross-executor swaps.
+const COZY_LLAMA_DEMOTE_MIN_HOST_RAM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Whether a conflicting idle standalone `cozy-llama` process should be demoted via
+/// `Command::Map(Level::Ram)` (retaining its `PinnedGgufHostCache` in host RAM and ~430 MiB CUDA
+/// context) instead of being terminated outright.
+fn should_keep_demoted_cozy_llama(
+    gpu_total_bytes: Option<u64>,
+    incoming_gpu_bytes: u64,
+    host_available_bytes: u64,
+) -> bool {
+    let total = match gpu_total_bytes {
+        Some(total) if total > 0 => total,
+        _ => return false,
+    };
+    if host_available_bytes < COZY_LLAMA_DEMOTE_MIN_HOST_RAM_BYTES {
+        return false;
+    }
+    let needed = incoming_gpu_bytes
+        .saturating_add(COZY_LLAMA_IDLE_CONTEXT_BYTES)
+        .saturating_add(COZY_LLAMA_DEMOTE_VRAM_HEADROOM_BYTES);
+    total >= needed
+}
 /// The most an executor ended for disk is waited on to exit (a rank's CUDA teardown took 14.5 s on an A40).
 const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -1979,19 +2037,56 @@ impl Pool {
         true
     }
 
+    /// Returns total usable VRAM bytes for GPU `index` from inventory (clamped by
+    /// `gpu_memory_limit` when configured), or `None` when unknown.
+    fn gpu_total_bytes(&self, index: usize) -> Option<u64> {
+        let device = self.devices.get(index)?;
+        let inv = memory::row(&device.entry, &self.config.inventory)
+            .map(|row| row.memory_bytes)
+            .filter(|&bytes| bytes > 0);
+        let limit = (self.config.gpu_memory_limit > 0).then_some(self.config.gpu_memory_limit);
+        match (inv, limit) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Returns `true` when `session` currently owns any GPU-resident construction (either in
+    /// `session.loaded` or in `self.levels`).
+    fn session_holds_gpu_vram(&self, session: &Session) -> bool {
+        if session.loaded.values().any(|&level| level == Level::Gpu) {
+            return true;
+        }
+        let levels = self.levels.lock().unwrap();
+        levels
+            .values()
+            .any(|entry| entry.owner == session.executor.birth && entry.level == Level::Gpu)
+    }
+
     /// Retire every idle GPU executor in [`Self::sessions`] overlapping `incoming.lane()` that
     /// belongs to a different OS process / executor family (for example standalone `cozy-llm`
     /// holding 20–38 GiB of raw `cuMemAlloc_v2` VRAM before `cozy-runtime` runs, or an idle
     /// `cozy-runtime` lane before standalone `cozy-llm` runs).
     ///
+    /// When `fail_on_error` is `false` (single-GPU / non-NCCL transition) and the conflicting idle
+    /// executor is a standalone `cozy-llama` daemon, demote it in place via `Command::Map(Level::Ram)`
+    /// whenever GPU VRAM headroom (covering its ~430 MiB idle CUDA context) and host RAM allow —
+    /// preserving its `PinnedGgufHostCache` for fast PCIe swap-back instead of killing the PID.
+    /// Falls back to process termination whenever VRAM/RAM is too tight or `Map(Level::Ram)` does
+    /// not retain a host-RAM cache entry.
+    ///
     /// Sibling idle lanes owned by the SAME multi-lane `cozy-runtime` node daemon stay alive
     /// untouched so in-process `GpuLaneScheduler` + `GpuMemoryAuthority` can demote them to
     /// shared Host RAM without process teardown or CUDA context destruction.
+    #[allow(clippy::too_many_arguments)]
     fn retire_conflicting_idle_executors(
         &self,
         engine: &Engine,
         id: &str,
         incoming: &Session,
+        incoming_gpu_bytes: u64,
         stage_message: &str,
         note_event: &str,
         fail_on_error: bool,
@@ -2006,23 +2101,149 @@ impl Pool {
             .then_some(&incoming.executor.birth);
         let mut retired_count = 0usize;
         let mut retired_lane_attached = false;
+        let mut kept_demoted = std::collections::HashSet::<String>::new();
         loop {
-            let previous = {
+            let popped = {
                 let mut sessions = self.sessions.lock().unwrap();
                 let key = sessions
                     .iter()
-                    .find(|(_, session)| {
-                        Self::is_conflicting_idle_executor(
-                            session,
-                            &lane,
-                            &incoming.executor.birth,
-                            incoming_daemon,
-                        )
+                    .find(|(key, session)| {
+                        !kept_demoted.contains(key.as_str())
+                            && Self::is_conflicting_idle_executor(
+                                session,
+                                &lane,
+                                &incoming.executor.birth,
+                                incoming_daemon,
+                            )
                     })
                     .map(|(key, _)| key.clone());
-                key.and_then(|key| sessions.remove(&key))
+                key.and_then(|key| sessions.remove(&key).map(|session| (key, session)))
             };
-            let Some(previous) = previous else { break };
+            let Some((key, mut previous)) = popped else { break };
+
+            // Standalone `cozy-llama`: prefer `Command::Map(Level::Ram)` over killing the PID when
+            // GPU VRAM headroom (beyond `incoming_gpu_bytes` + idle CUDA context) and host RAM allow,
+            // so `PinnedGgufHostCache` stays warm in host RAM across `cozy-runtime <-> cozy-llama` swaps.
+            if !fail_on_error && previous.is_standalone_cozy_llama() {
+                let mut min_gpu_total: Option<u64> = None;
+                let mut all_known = true;
+                for gpu in previous.lane().filter(|g| lane.contains(g)) {
+                    match self.gpu_total_bytes(gpu) {
+                        Some(total) => {
+                            min_gpu_total = Some(match min_gpu_total {
+                                Some(cur) => cur.min(total),
+                                None => total,
+                            });
+                        }
+                        None => {
+                            all_known = false;
+                            break;
+                        }
+                    }
+                }
+                let gpu_total = if all_known { min_gpu_total } else { None };
+                let host_avail = u64::try_from(host_memory::read().available).unwrap_or(0);
+                if should_keep_demoted_cozy_llama(gpu_total, incoming_gpu_bytes, host_avail) {
+                    let holds_gpu = self.session_holds_gpu_vram(&previous);
+                    let keep_alive = if !holds_gpu {
+                        !self.stopped.load(Ordering::Acquire) && previous.executor.idle()
+                    } else {
+                        if !id.is_empty() {
+                            say(engine, id, stage_message);
+                        }
+                        let demote_reply = previous.executor.command(
+                            &Command::Map(Map {
+                                construction: "*".into(),
+                                level: executor_api::Level::Ram,
+                                request_id: String::new(),
+                                entrypoint: String::new(),
+                                payload: None,
+                                build: Vec::new(),
+                            }),
+                            &mut device_executor::Baseline,
+                        );
+                        match demote_reply {
+                            Ok(ref reply)
+                                if reply.ok
+                                    && reply.poisoned.is_empty()
+                                    && !is_reply_cuda_poisoned(reply)
+                                    && !self.stopped.load(Ordering::Acquire)
+                                    && previous.executor.idle() =>
+                            {
+                                match reply.resident_models.as_deref() {
+                                    Some(snapshot) => {
+                                        let has_gpu = snapshot
+                                            .iter()
+                                            .any(|m| m.tier == executor_api::ResidencyTier::Gpu);
+                                        let has_ram = snapshot
+                                            .iter()
+                                            .any(|m| m.tier == executor_api::ResidencyTier::Ram);
+                                        if !has_gpu && has_ram {
+                                            self.reconcile_resident_models(&mut previous, snapshot);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                    None => false,
+                                }
+                            }
+                            Ok(ref reply) => {
+                                tracing::info!(
+                                    plan = %previous.env,
+                                    pid = previous.executor.birth.pid,
+                                    ok = reply.ok,
+                                    code = %reply.code,
+                                    "cross-executor cozy-llama Map(Level::Ram) declined; terminating PID"
+                                );
+                                false
+                            }
+                            Err(ref error) => {
+                                tracing::warn!(
+                                    plan = %previous.env,
+                                    pid = previous.executor.birth.pid,
+                                    "cross-executor cozy-llama Map(Level::Ram) failed ({error}); terminating PID"
+                                );
+                                false
+                            }
+                        }
+                    };
+                    if keep_alive {
+                        let pid = previous.executor.birth.pid;
+                        let plan = previous.env.clone();
+                        let leftover = {
+                            let mut sessions = self.sessions.lock().unwrap();
+                            if !self.stopped.load(Ordering::Acquire) && !sessions.contains_key(&key) {
+                                sessions.insert(key.clone(), previous);
+                                None
+                            } else {
+                                Some(previous)
+                            }
+                        };
+                        if let Some(stale) = leftover {
+                            let lane_attached = stale.executor.is_lane_attached();
+                            let birth = stale.executor.birth.clone();
+                            let _ = stale.executor.terminate();
+                            self.retire_lane_session(&plan, stale.start, &birth, lane_attached);
+                            self.idle_changed();
+                            continue;
+                        }
+                        self.idle_changed();
+                        if holds_gpu {
+                            self.notes.note(serde_json::json!({
+                                "event": "cross_executor_demoted_idle_to_ram",
+                                "pid": pid,
+                                "plan": plan,
+                                "incoming": incoming.env,
+                                "gpus": lane,
+                            }));
+                        }
+                        kept_demoted.insert(key);
+                        continue;
+                    }
+                }
+            }
+
             if !id.is_empty() {
                 say(engine, id, stage_message);
             }
@@ -2056,31 +2277,41 @@ impl Pool {
         Ok((retired_count, retired_lane_attached))
     }
 
-    /// Proactively retire idle sibling executors from a different OS process / executor family on
-    /// overlapping GPUs before starting or invoking a single-GPU (or already-started) GPU session.
-    ///
-    /// Standalone `cozy-llm` (`qwen4/ask`, `qwen3.6/ask`) allocates 20–38 GiB via raw
-    /// `cuMemAlloc_v2` outside the `varena` ledger, so `cozy-runtime` cannot evict it via ledger
-    /// asks. Retiring conflicting idle cross-executor processes here ensures both
-    /// `cozy-llm -> cozy-runtime` and `cozy-runtime -> cozy-llm` transitions start with clean VRAM.
+    /// Proactively retire (or demote standalone `cozy-llama` to `Level::Ram`) idle sibling
+    /// executors from a different OS process / executor family on overlapping GPUs before starting
+    /// or invoking a single-GPU (or already-started) GPU session.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn prepare_gpu_call(&self, engine: &Engine, id: &str, incoming: &Session) -> io::Result<usize> {
+        self.prepare_gpu_call_for_bytes(engine, id, incoming, 0)
+    }
+
+    fn prepare_gpu_call_for_bytes(
+        &self,
+        engine: &Engine,
+        id: &str,
+        incoming: &Session,
+        incoming_gpu_bytes: u64,
+    ) -> io::Result<usize> {
         let (retired_count, retired_lane_attached) = self.retire_conflicting_idle_executors(
             engine,
             id,
             incoming,
+            incoming_gpu_bytes,
             "freeing GPUs from an idle executor",
             "cross_executor_retired_idle",
             false,
         )?;
-        // When a non-daemon standalone executor (e.g. `cozy-llm`) just closed an idle
-        // `lane_attached` `cozy-runtime` lane on a dedicated host, give the daemon's async
-        // `ExecutorSession::drop` a short bounded window to release VMM slabs/VAE/sidecar VRAM
-        // back to CUDA before `Load` runs (non-fatal on timeout because the live node daemon
-        // retains its primary CUDA context).
+        // When a non-daemon standalone executor (e.g. `cozy-llm`, either fresh spawn OR reloading
+        // after `Map(Level::Ram)`) just closed an idle `lane_attached` `cozy-runtime` lane on a
+        // dedicated host, give the daemon's async `ExecutorSession::drop` a short bounded window
+        // to release VMM slabs/VAE/sidecar VRAM back to CUDA before `Load` runs (non-fatal on
+        // timeout because the live node daemon retains its primary CUDA context).
+        let incoming_needs_gpu_load =
+            !incoming.started || !incoming.loaded.values().any(|&level| level == Level::Gpu);
         if retired_count > 0
             && retired_lane_attached
             && !incoming.executor.is_lane_attached()
-            && !incoming.started
+            && incoming_needs_gpu_load
             && self.config.host.mode == HostMode::Dedicated
         {
             let lane = incoming.lane();
@@ -2148,6 +2379,7 @@ impl Pool {
             engine,
             id,
             incoming,
+            0,
             "freeing GPUs for the new group",
             "group_start_retired_idle",
             true,
@@ -6483,7 +6715,7 @@ impl Pool {
             if !session.started && ranks > 1 {
                 self.prepare_group_start(engine, id, session)?;
             } else {
-                self.prepare_gpu_call(engine, id, session)?;
+                self.prepare_gpu_call_for_bytes(engine, id, session, plan_gpu_bytes(&plan))?;
             }
         }
         let construction = plan.construction.clone();
@@ -7111,9 +7343,14 @@ struct Dispatched<'a> {
 }
 
 /// One GPU's row of an Invoke reply's `memory.varena`: its figures, never its trace.
+///
+/// Accepts both multi-rank array entries (`[{"gpu": 0, "stats": {"request": ..., "host": ...}}]`)
+/// and single-device `cozy-llama` snapshot objects (`{"device": 0, "room": ..., "stats": ...}`).
 #[derive(Deserialize)]
 struct GpuMeasurement {
+    #[serde(alias = "device")]
     gpu: i64,
+    #[serde(default)]
     stats: RequestFigures,
 }
 
@@ -7122,6 +7359,15 @@ struct GpuMeasurement {
 struct RequestFigures {
     request: String,
     host: Option<u64>,
+}
+
+fn parse_varena_measurements(
+    value: &serde_json::Value,
+) -> Result<Vec<GpuMeasurement>, serde_json::Error> {
+    match value {
+        serde_json::Value::Object(_) => GpuMeasurement::deserialize(value).map(|row| vec![row]),
+        _ => Vec::<GpuMeasurement>::deserialize(value),
+    }
 }
 
 impl<'a> Dispatched<'a> {
@@ -7134,7 +7380,7 @@ impl<'a> Dispatched<'a> {
     /// under the call's key before the key goes.
     fn record(&self, reply: &Frame, inventory: &[crate::machine::receipt::Gpu]) {
         let Some(value) = reply.memory.as_ref().and_then(|m| m.get("varena")) else { return };
-        let rows = match Vec::<GpuMeasurement>::deserialize(value) {
+        let rows = match parse_varena_measurements(value) {
             Ok(rows) => rows,
             Err(error) => return tracing::warn!("memory: request {}'s final figures unread: {error}", self.id),
         };
@@ -9052,6 +9298,113 @@ mod gpu_affinity_tests {
 
         pool.stop().expect("stop pool");
     }
+
+    #[test]
+    fn parse_varena_measurements_accepts_array_and_cozy_llama_object() {
+        // 1. Multi-rank array payload (legacy/torch per-rank figures)
+        let array_val = serde_json::json!([
+            {"gpu": 0, "stats": {"request": "req-1", "host": 4096}},
+            {"gpu": 1, "stats": {"request": "req-1"}}
+        ]);
+        let rows = parse_varena_measurements(&array_val).expect("parse array");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].gpu, 0);
+        assert_eq!(rows[0].stats.request, "req-1");
+        assert_eq!(rows[0].stats.host, Some(4096));
+        assert_eq!(rows[1].gpu, 1);
+        assert_eq!(rows[1].stats.host, None);
+
+        // 2. Single-device `cozy-llama` `VarenaBackend::telemetry_json` map payload
+        let llama_obj = serde_json::json!({
+            "device": 0,
+            "room": {
+                "capacity": 34_000_000_000u64,
+                "working_live": 0,
+                "pinned": 0,
+                "weights_resident": 22_000_000_000u64,
+                "free": 12_000_000_000u64
+            },
+            "stats": {
+                "weights_resident": 22_000_000_000u64,
+                "working_live": 0,
+                "allocations": 10,
+                "frees": 10
+            }
+        });
+        let llama_rows = parse_varena_measurements(&llama_obj).expect("parse cozy-llama map");
+        assert_eq!(llama_rows.len(), 1);
+        assert_eq!(llama_rows[0].gpu, 0);
+        assert_eq!(llama_rows[0].stats.host, None);
+
+        // 3. Invalid primitive still returns an error.
+        let invalid = serde_json::json!("not-a-row-or-array");
+        assert!(parse_varena_measurements(&invalid).is_err());
+    }
+
+    #[test]
+    fn selected_bytes_excludes_cpu_resident_ple_tensors() {
+        use tensorfs::format::{Body, Component, Dtype, Header, Location, Tensor};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        let chunk = store.put_bytes(&vec![0u8; 16384]).expect("put chunk");
+        let header = Header::new(
+            vec![chunk],
+            None,
+            vec![Component {
+                name: "model".into(),
+                tensors: vec![
+                    Tensor {
+                        key: "blk.0.attn_q.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![1024],
+                        body: Body::Data(Location { chunk: 0, offset: 0, length: 2048 }),
+                    },
+                    Tensor {
+                        key: "per_layer_token_embd.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4096],
+                        body: Body::Data(Location { chunk: 0, offset: 4096, length: 8192 }),
+                    },
+                    Tensor {
+                        key: "per_layer_token_embd.scale".into(),
+                        dtype: Dtype::F32,
+                        shape: vec![1],
+                        body: Body::Data(Location { chunk: 0, offset: 12288, length: 4 }),
+                    },
+                ],
+                ..Component::default()
+            }],
+            Default::default(),
+        )
+        .expect("header");
+        let manifest = store
+            .put_bytes(&header.to_cbor().expect("cbor"))
+            .expect("put header")
+            .id();
+
+        let (gpu_encoded, _) =
+            selected_bytes(&store, &manifest, &["model".to_owned()]).expect("selected_bytes");
+        assert_eq!(
+            gpu_encoded, 2048,
+            "selected_bytes must exclude CPU-resident PLE tensors from GPU weight estimate"
+        );
+    }
+
+    #[test]
+    fn should_keep_demoted_cozy_llama_checks_vram_and_host_ram_headroom() {
+        const GIB: u64 = 1 << 30;
+        // 32 GB RTX 5090 + 18 GB DiT + 64 GB host RAM -> keep demoted cozy-llama alive.
+        assert!(should_keep_demoted_cozy_llama(Some(32 * GIB), 18 * GIB, 64 * GIB));
+        // 24 GB RTX 4090 + 16 GB DiT + 64 GB host RAM -> keep demoted cozy-llama alive.
+        assert!(should_keep_demoted_cozy_llama(Some(24 * GIB), 16 * GIB, 64 * GIB));
+        // 24 GB RTX 4090 + 22 GB DiT -> tight VRAM, must kill PID for the last ~430 MiB.
+        assert!(!should_keep_demoted_cozy_llama(Some(24 * GIB), 22 * GIB, 64 * GIB));
+        // Tight host RAM (< 4 GiB available) -> must kill PID.
+        assert!(!should_keep_demoted_cozy_llama(Some(32 * GIB), 18 * GIB, 2 * GIB));
+        // Unknown GPU capacity -> conservative kill fallback.
+        assert!(!should_keep_demoted_cozy_llama(None, 0, 64 * GIB));
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -10922,5 +11275,235 @@ finally:
         let over_hw = check_insufficient_gpus(4, 1, 2, true).expect("4 > 2 devices must refuse");
         assert!(over_hw.contains("2 GPUs in service"));
         assert!(over_hw.contains("4 GPUs"));
+    }
+
+    fn write_mock_cozy_llama(
+        dir: &Path,
+        name: &str,
+        keep_in_ram: bool,
+        map_log_path: &Path,
+    ) -> PathBuf {
+        let path = dir.join(name);
+        let ram_models = if keep_in_ram {
+            r#"[{"construction": "qwen4-ask", "gpu": 0, "tier": "ram", "needs_load": True}]"#
+        } else {
+            "[]"
+        };
+        let script = format!(
+            r#"#!/usr/bin/python3
+import json, os, socket, struct, sys
+
+SEALED_NAMES = [
+    "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "OMP_NUM_THREADS",
+    "COZY_HOME", "TMPDIR", "CUDA_CACHE_PATH", "COZY_KERNEL_CACHE",
+    "TENSORFS_HOME", "TENSORFS_LOCAL_ORIGINS", "NCCL_NVLS_ENABLE",
+]
+MAP_LOG = {map_log:?}
+
+def recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+def read_frame(sock):
+    hdr = recv_exact(sock, 4)
+    if hdr is None:
+        return None
+    (length,) = struct.unpack(">I", hdr)
+    body = recv_exact(sock, length)
+    if body is None:
+        return None
+    return json.loads(body.decode("utf-8"))
+
+def write_frame(sock, obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sock.sendall(struct.pack(">I", len(raw)) + raw)
+
+def main():
+    endpoint = None
+    args = sys.argv[1:]
+    for i, a in enumerate(args):
+        if a in ("--socket", "--connect") and i + 1 < len(args):
+            endpoint = args[i + 1]
+    if not endpoint:
+        sys.exit(2)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(endpoint)
+    try:
+        while True:
+            cmd = read_frame(s)
+            if cmd is None:
+                break
+            name = cmd.get("cmd", "")
+            if name == "hello":
+                sealed = {{k: os.environ.get(k, "") for k in SEALED_NAMES}}
+                write_frame(s, {{
+                    "reply": "hello",
+                    "ok": True,
+                    "pid": os.getpid(),
+                    "ppid": os.getppid(),
+                    "pgid": os.getpgrp(),
+                    "runtime_version": "cozy-llama/0.29.0-test",
+                    "tensorfs_version": "0.28.0",
+                    "sealed": sealed,
+                    "previews": 0,
+                    "releases": 1,
+                }})
+            elif name == "map":
+                with open(MAP_LOG, "a") as fh:
+                    fh.write(json.dumps(cmd) + "\n")
+                write_frame(s, {{
+                    "reply": "map",
+                    "ok": True,
+                    "quiescent": True,
+                    "resident_models": {ram_models},
+                }})
+            elif name in ("start", "load"):
+                write_frame(s, {{"reply": name, "ok": True, "quiescent": True}})
+            elif name in ("cancel", "release", "preview", "prewarm"):
+                pass
+            else:
+                write_frame(s, {{"reply": name, "ok": False, "code": "unsupported", "detail": name}})
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+if __name__ == "__main__":
+    main()
+"#,
+            map_log = map_log_path.to_string_lossy(),
+            ram_models = ram_models,
+        );
+        fs::write(&path, script).expect("write mock cozy-llama");
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).expect("chmod +x");
+        path
+    }
+
+    #[test]
+    fn prepare_gpu_call_demotes_standalone_cozy_llama_to_ram_and_falls_back_when_tight() {
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let map_log = dir.path().join("map.log");
+        let llama_bin = write_mock_cozy_llama(dir.path(), "mock-cozy-llama", true, &map_log);
+        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+        let mut cfg: GpuConfig =
+            serde_json::from_value(serde_json::json!({ "devices": "0" })).expect("gpu config");
+        cfg.inventory = vec![crate::machine::receipt::Gpu {
+            device_index: 0,
+            device_name: "Mock RTX 5090".into(),
+            device_uuid: "GPU-mock-0".into(),
+            driver_version: "570.0".into(),
+            memory_bytes: 32 * GIB,
+            pci_bus_id: "0000:01:00.0".into(),
+            compute_cap: "12.0".into(),
+            memory_class: "discrete".into(),
+        }];
+        let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
+        let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
+
+        let gens_dir = dir.path().join("gens-llm");
+        fs::create_dir_all(&gens_dir).unwrap();
+        let qwen4_builtin = api::builtins::find("qwen4").expect("qwen4 builtin");
+        let gen_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        crate::published::publish_native_generation(
+            &gens_dir,
+            gen_id,
+            "_/qwen4",
+            "0.1.0",
+            &qwen4_builtin.interface_value(),
+            "sha256:qwen4-test",
+            &crate::native_executor::NativeExecutor::Llm(llama_bin.clone()),
+        )
+        .expect("publish llm gen");
+        let catalog = crate::catalog::Catalog::new(&gens_dir).unwrap();
+        let held_llm = catalog.resolve(gen_id).expect("resolve llm gen");
+        let llm_plan = Plan {
+            id: "plan-qwen4".into(),
+            construction: "qwen4-ask".into(),
+            executor: "env-qwen4-ask".into(),
+            executor_binary: None,
+            installation: "qwen4".into(),
+            generation: held_llm.record.identity.clone(),
+            entrypoint: "ask".into(),
+            slots: vec![],
+            sources: vec![],
+            unbound: BTreeMap::new(),
+            degree: 1,
+        };
+        let mut llm_session = pool
+            .new_session(&engine, &held_llm, &llm_plan, 0, |_, _| Ok(()))
+            .expect("spawn mock cozy-llama");
+        llm_session.started = true;
+        llm_session.loaded.insert("qwen4-ask".into(), Level::Gpu);
+        llm_session
+            .loaded_manifests
+            .insert("qwen4-ask".into(), vec!["sha256:qwen4".into()]);
+        let llm_birth = llm_session.executor.birth.clone();
+        assert!(matches!(
+            pool.keep_idle(&engine, llm_session).expect("keep llm idle"),
+            Disposition::Cached
+        ));
+
+        // 1. Incoming `cozy-runtime` job needing 14 GiB on 32 GiB GPU: demotes standalone
+        //    `cozy-llama` via `Command::Map(Level::Ram)` instead of killing the PID!
+        let dit_bin = write_mock_cozy_runtime(dir.path(), "mock-cozy-runtime-demote", 1);
+        let held_dit = make_held_strassen_gen(&dir.path().join("dit-gens"), dit_bin.clone());
+        let dit_plan = make_strassen_plan(&held_dit, &dit_bin, 1);
+        let incoming_dit = pool
+            .new_session(&engine, &held_dit, &dit_plan, 0, |_, _| Ok(()))
+            .expect("open cozy-runtime lane 0");
+        let retired = pool
+            .prepare_gpu_call_for_bytes(&engine, "", &incoming_dit, 14 * GIB)
+            .expect("prepare_gpu_call demotes cozy-llama");
+        assert_eq!(retired, 0, "cozy-llama should be demoted, not killed");
+        assert!(
+            !llm_birth.ended().unwrap_or(true),
+            "demoted standalone cozy-llama PID must stay alive for PinnedGgufHostCache reload"
+        );
+        assert_eq!(pool.gpu_affinity("qwen4-ask").ram_lanes, vec![0..1]);
+        assert!(pool.warm_gpu_constructions().is_empty());
+        let logged_maps = fs::read_to_string(&map_log).expect("read map log");
+        let map_lines: Vec<&str> = logged_maps.lines().collect();
+        assert_eq!(map_lines.len(), 1);
+        let map_cmd: serde_json::Value =
+            serde_json::from_str(map_lines[0]).expect("parse logged map command");
+        assert_eq!(map_cmd["cmd"], "map");
+        assert_eq!(map_cmd["construction"], "*");
+        assert_eq!(map_cmd["level"], "ram");
+
+        // 2. Second DiT call on the same 32 GiB GPU leaves the already-demoted `cozy-llama` alone
+        //    with zero duplicate `Map` IPC and zero PID kill.
+        let retired2 = pool
+            .prepare_gpu_call_for_bytes(&engine, "", &incoming_dit, 16 * GIB)
+            .expect("second DiT call keeps demoted cozy-llama");
+        assert_eq!(retired2, 0);
+        assert!(!llm_birth.ended().unwrap_or(true));
+        assert_eq!(
+            fs::read_to_string(&map_log).expect("read map log").lines().count(),
+            1,
+            "already-demoted cozy-llama must not receive duplicate Map(Ram) commands"
+        );
+
+        // 3. Incoming huge job needing 31 GiB on 32 GiB GPU: VRAM too tight for ~430 MiB context,
+        //    so `prepare_gpu_call_for_bytes` falls back to terminating the PID!
+        let retired3 = pool
+            .prepare_gpu_call_for_bytes(&engine, "", &incoming_dit, 31 * GIB)
+            .expect("tight VRAM kills demoted cozy-llama");
+        assert_eq!(retired3, 1);
+        assert!(
+            llm_birth.ended().unwrap_or(false),
+            "tight VRAM fallback must terminate standalone cozy-llama PID"
+        );
+
+        drop(incoming_dit);
+        pool.stop().expect("stop pool");
     }
 }
