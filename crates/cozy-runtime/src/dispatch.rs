@@ -622,14 +622,6 @@ pub fn infer_arcface_config_from_component(
     {
         cfg.model_name = name.to_owned();
     }
-    cfg.license_class = match component
-        .config
-        .get("license_class")
-        .and_then(serde_json::Value::as_str)
-    {
-        Some("non_commercial_research") => face_swap::WeightLicenseClass::NonCommercialResearch,
-        _ => face_swap::WeightLicenseClass::CommercialSafe,
-    };
     cfg.validate().map_err(|e| Error::Config(e.to_string()))?;
     Ok((cfg, key_prefix))
 }
@@ -652,10 +644,6 @@ pub fn looks_like_adain_swapper_component(component: &Component) -> bool {
 
 /// Infer [`face_swap::AdaInSwapperConfig`] and tensor key prefix (`""`, `"face_swapper."`, or
 /// `"model."`) from a `cozytensors/1` component.
-///
-/// Fails closed on license provenance: defaults to
-/// [`face_swap::WeightLicenseClass::NonCommercialResearch`] unless the checkpoint config
-/// explicitly declares `"license_class": "commercial_safe"`.
 pub fn infer_adain_swapper_config_from_component(
     component: &Component,
 ) -> Result<(face_swap::AdaInSwapperConfig, String)> {
@@ -719,14 +707,6 @@ pub fn infer_adain_swapper_config_from_component(
                 "adain-swapper".to_owned()
             }
         });
-    let license_class = match component
-        .config
-        .get("license_class")
-        .and_then(serde_json::Value::as_str)
-    {
-        Some("commercial_safe") => face_swap::WeightLicenseClass::CommercialSafe,
-        _ => face_swap::WeightLicenseClass::NonCommercialResearch,
-    };
     let input_size = component
         .config
         .get("input_size")
@@ -749,7 +729,6 @@ pub fn infer_adain_swapper_config_from_component(
 
     let cfg = face_swap::AdaInSwapperConfig {
         model_name,
-        license_class,
         input_size,
         align_template,
         embedding_dim,
@@ -1268,12 +1247,9 @@ mod tests {
         let arc_resolved = resolve_model(&arc_header).unwrap();
         assert_eq!(arc_resolved.family(), ModelFamily::FaceIdentity);
 
-        let swap_manifest = face_swap::AdaInSwapperConfig::tiny(
-            "cozy-adain-tiny",
-            face_swap::WeightLicenseClass::CommercialSafe,
-        )
-        .canonical_manifest()
-        .unwrap();
+        let swap_manifest = face_swap::AdaInSwapperConfig::tiny("cozy-adain-tiny")
+            .canonical_manifest()
+            .unwrap();
         let swap_header = header_from_manifest("face_swapper", "AdaInSwapperNet", &swap_manifest);
         let swap_resolved = resolve_model(&swap_header).unwrap();
         assert_eq!(swap_resolved.family(), ModelFamily::FaceIdentity);

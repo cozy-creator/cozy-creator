@@ -16,7 +16,6 @@ use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor
 use strassen_media::{RgbImage, RoundingMode, resize_bilinear_rgb8, rgb8_to_nchw_neg1_1};
 
 use crate::align::{AlignTemplate, warp_face_align};
-use crate::swapper::WeightLicenseClass;
 use crate::{FaceSwapError, Result};
 
 /// Canonical TensorFS component name for the ArcFace face identity encoder weights.
@@ -114,8 +113,6 @@ pub(crate) fn load_linear_f32(
 pub struct ArcFaceConfig {
     /// Human-readable checkpoint identifier (e.g. `"arcface-ir-se50"`).
     pub model_name: String,
-    /// Commercial license classification carried by the loaded checkpoint.
-    pub license_class: WeightLicenseClass,
     /// Square aligned input resolution (`112` for standard ArcFace; must be divisible by `16`).
     pub input_size: usize,
     /// Stem output channels (standard `64`).
@@ -143,7 +140,6 @@ impl ArcFaceConfig {
     pub fn ir_se50() -> Self {
         Self {
             model_name: "arcface-ir-se50".to_owned(),
-            license_class: WeightLicenseClass::CommercialSafe,
             input_size: 112,
             stem_channels: 64,
             stage_channels: [64, 128, 256, 512],
@@ -167,7 +163,6 @@ impl ArcFaceConfig {
     pub fn resnet18() -> Self {
         Self {
             model_name: "arcface-r18".to_owned(),
-            license_class: WeightLicenseClass::CommercialSafe,
             input_size: 112,
             stem_channels: 64,
             stage_channels: [64, 128, 256, 512],
@@ -182,7 +177,6 @@ impl ArcFaceConfig {
     pub fn tiny() -> Self {
         Self {
             model_name: "arcface-ir-se-tiny".to_owned(),
-            license_class: WeightLicenseClass::CommercialSafe,
             input_size: 112,
             stem_channels: 8,
             stage_channels: [8, 16, 32, 64],

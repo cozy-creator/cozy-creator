@@ -30,8 +30,7 @@ use face_detailer::{YuNetConfig, YuNetDetector};
 use face_swap::{
     AdaInLatentSwapper, AdaInSwapperConfig, AlignTemplate, AlignedDiffusionRefiner, ArcFaceConfig,
     ArcFaceEmbedder, DiffusionFaceSwapBackend, FaceOccluder, FaceSwapBackend, FaceSwapConfig,
-    FaceSwapError, FaceSwapPipeline, SourceIdentity, SwapPolicy, VideoFrameSwapOutput,
-    WeightLicenseClass,
+    FaceSwapError, FaceSwapPipeline, SourceIdentity, VideoFrameSwapOutput,
 };
 #[cfg(any(feature = "cuda", feature = "metal", test))]
 use face_swap::{AdaInSwapperNet, ArcFaceResNet};
@@ -219,7 +218,7 @@ pub fn extract_face_identity_bindings<'a>(
 }
 
 // ============================================================================
-// Pluggable Borrowed Adapters & Commercial-Safe Reference-Guided Tile Refiner
+// Pluggable Borrowed Adapters & Reference-Guided Tile Refiner
 // ============================================================================
 
 struct BorrowedDetector<'a, D: ?Sized>(&'a D);
@@ -249,10 +248,6 @@ impl<B: FaceSwapBackend + ?Sized> FaceSwapBackend for BorrowedSwapBackend<'_, B>
         self.0.name()
     }
 
-    fn license_class(&self) -> WeightLicenseClass {
-        self.0.license_class()
-    }
-
     fn align_template(&self) -> AlignTemplate {
         self.0.align_template()
     }
@@ -272,8 +267,8 @@ impl<B: FaceSwapBackend + ?Sized> FaceSwapBackend for BorrowedSwapBackend<'_, B>
     }
 }
 
-/// Commercially clean pure-Rust tile refiner used when refining or locking faces without a
-/// dedicated second-pass diffusion callback or AdaIN swapper checkpoint.
+/// Pure-Rust tile refiner used when refining or locking faces without a dedicated second-pass
+/// diffusion callback or AdaIN swapper checkpoint.
 ///
 /// Resizes the matched tight reference face crop to the zoomed tile resolution, aligns skin tone
 /// and lighting via CIE L*a*b* border-ring color transfer (`color_match_tile`), and blends
@@ -371,9 +366,6 @@ pub struct FaceIdentityPostPassOptions {
     pub strength: f32,
     /// Maximum number of target faces refined/swapped per image/frame.
     pub max_faces: usize,
-    /// Explicit local/research opt-in for non-commercial swap weights (`false` by default = strict
-    /// commercial-safe policy).
-    pub allow_non_commercial_research: bool,
 }
 
 impl FaceIdentityPostPassOptions {
@@ -386,7 +378,6 @@ impl FaceIdentityPostPassOptions {
             mode,
             strength,
             max_faces: DEFAULT_MAX_FACES,
-            allow_non_commercial_research: false,
         }
     }
 }
@@ -407,9 +398,6 @@ pub struct FaceIdentityPostPassResult {
 
 fn calm_face_swap_error(err: FaceSwapError) -> String {
     match err {
-        FaceSwapError::LicenseRefused { model, .. } => format!(
-            "Face swap model `{model}` is marked for non-commercial research use only and cannot run under the default commercial policy."
-        ),
         FaceSwapError::Config(msg)
         | FaceSwapError::Geometry(msg)
         | FaceSwapError::Backend(msg) => format!("Face identity processing failed: {msg}"),
@@ -511,13 +499,7 @@ where
 }
 
 fn build_face_swap_config(opts: &FaceIdentityPostPassOptions) -> FaceSwapConfig {
-    let policy = if opts.allow_non_commercial_research {
-        SwapPolicy::allow_non_commercial_research()
-    } else {
-        SwapPolicy::commercial_only()
-    };
     FaceSwapConfig {
-        policy,
         max_faces_to_swap: opts.max_faces.clamp(1, MAX_ALLOWED_FACES),
         composite: CompositeConfig {
             blend_strength: opts.strength.clamp(0.0, 1.0),
@@ -527,8 +509,7 @@ fn build_face_swap_config(opts: &FaceIdentityPostPassOptions) -> FaceSwapConfig 
     }
 }
 
-/// Phase 2 (`"lock"`): post-gen occluder-aware multi-face swap/lock with commercial-license
-/// provenance gating and bystander protection.
+/// Phase 2 (`"lock"`): post-gen occluder-aware multi-face swap/lock with bystander protection.
 ///
 /// Guaranteed no-op when `opts.mode == FaceIdentityMode::Off` or `references.is_empty()`.
 pub fn run_face_lock_pass<D, E, B>(
@@ -554,9 +535,6 @@ where
     }
 
     let cfg = build_face_swap_config(opts);
-    cfg.policy
-        .check_backend(&BorrowedSwapBackend(backend))
-        .map_err(calm_face_swap_error)?;
 
     let pipeline = FaceSwapPipeline::new(
         BorrowedDetector(detector),
@@ -616,9 +594,6 @@ where
     }
 
     let cfg = build_face_swap_config(opts);
-    cfg.policy
-        .check_backend(&BorrowedSwapBackend(backend))
-        .map_err(calm_face_swap_error)?;
 
     let pipeline = FaceSwapPipeline::new(
         BorrowedDetector(detector),
@@ -1117,7 +1092,6 @@ pub struct FaceIdentityRequest {
     pub references: Vec<ImageInputSource>,
     pub strength: f32,
     pub max_faces: usize,
-    pub allow_non_commercial_research: bool,
     pub output_format: ImageFormat,
 }
 
@@ -1200,11 +1174,6 @@ impl FaceIdentityRequest {
             }
         };
 
-        let allow_non_commercial_research = obj
-            .get("allow_non_commercial_research")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
         let output_format = match obj.get("output_format").and_then(Value::as_str) {
             Some(s) => ImageFormat::parse(s)?,
             None => ImageFormat::Webp,
@@ -1216,7 +1185,6 @@ impl FaceIdentityRequest {
             references,
             strength,
             max_faces,
-            allow_non_commercial_research,
             output_format,
         })
     }
@@ -1244,7 +1212,6 @@ impl FaceIdentityRequest {
             mode: self.entrypoint.mode(),
             strength: self.strength,
             max_faces: self.max_faces,
-            allow_non_commercial_research: self.allow_non_commercial_research,
         }
     }
 }
@@ -1762,7 +1729,7 @@ mod tests {
     }
 
     #[test]
-    fn phase2_lock_enforces_commercial_license_policy_and_runs_video_temporal_lock() {
+    fn phase2_lock_runs_single_image_and_video_temporal_lock() {
         let mut ref_a = solid_rgb(120, 120, [220, 170, 140]);
         paint_rect(&mut ref_a, 24, 24, 96, 96, [235, 180, 150]);
         let mut generated = solid_rgb(160, 160, [60, 60, 60]);
@@ -1774,32 +1741,9 @@ mod tests {
         let detector = StubDetector { faces_by_width: map };
         let embedder = HistogramGeometryEmbedder::default();
 
-        // 1. Non-commercial research backend is refused calmly under default commercial policy.
-        let non_comm_backend = DiffusionFaceSwapBackend::new(
-            "research-swapper",
-            128,
-            ReferenceGuidedTileRefiner::new(1.0),
-        )
-        .unwrap()
-        .with_license_class(WeightLicenseClass::NonCommercialResearch);
         let default_opts = FaceIdentityPostPassOptions::for_mode(FaceIdentityMode::Lock);
-        let err = run_face_lock_pass(
-            &generated,
-            &[ref_a.clone()],
-            &detector,
-            &embedder,
-            &non_comm_backend,
-            None,
-            &default_opts,
-        )
-        .unwrap_err();
-        assert!(err.contains("non-commercial"));
-        assert!(!err.contains("#4347"));
-        assert!(!err.to_ascii_lowercase().contains("owner decision"));
-
-        // 2. Commercially safe backend succeeds on both single image and multi-frame video sequence.
-        let safe_backend = DiffusionFaceSwapBackend::new(
-            "cozy-commercial-swap",
+        let backend = DiffusionFaceSwapBackend::new(
+            "cozy-face-swap",
             128,
             ReferenceGuidedTileRefiner::new(1.0),
         )
@@ -1809,7 +1753,7 @@ mod tests {
             &[ref_a.clone()],
             &detector,
             &embedder,
-            &safe_backend,
+            &backend,
             None,
             &default_opts,
         )
@@ -1822,7 +1766,7 @@ mod tests {
             &[ref_a],
             &detector,
             &embedder,
-            &safe_backend,
+            &backend,
             None,
             &default_opts,
         )
@@ -1890,11 +1834,9 @@ mod tests {
         let arc_wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 29);
         let arcface = ArcFaceResNet::from_loader(&arc_wl, ArcFaceConfig::tiny()).unwrap();
         let swap_wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 41);
-        let swap_net = AdaInSwapperNet::from_loader(
-            &swap_wl,
-            AdaInSwapperConfig::tiny("cozy-adain-tiny", WeightLicenseClass::CommercialSafe),
-        )
-        .unwrap();
+        let swap_net =
+            AdaInSwapperNet::from_loader(&swap_wl, AdaInSwapperConfig::tiny("cozy-adain-tiny"))
+                .unwrap();
         let models = LoadedFaceIdentityModels {
             detector: YuNetDetector::new(yunet, Arc::clone(&engine)),
             embedder: Some(ArcFaceEmbedder::new(arcface, Arc::clone(&engine))),
