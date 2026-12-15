@@ -99,7 +99,7 @@ struct RewriteHttpRequest {
     #[serde(default)]
     asset: Option<String>,
     /// Optional checkpoint/model identifier (e.g. `"pony-diffusion-v6-xl"`).
-    #[serde(default)]
+    #[serde(default, alias = "checkpoint")]
     model: Option<String>,
     /// Optional checkpoint/model discovery tags (e.g. `["dialect-pony"]`).
     #[serde(default)]
@@ -208,6 +208,8 @@ fn asset_image_file(
 
 fn infer_asset_model(asset: &format::Asset) -> Option<String> {
     rewrite::primary_model_ref(asset.made.get("models"))
+        .or_else(|| rewrite::primary_model_ref(asset.inputs.get("checkpoint")))
+        .or_else(|| rewrite::primary_model_ref(asset.inputs.get("model")))
 }
 
 /// Resolves checkpoint discovery tags for a rewrite request without any blocking network call:
@@ -642,7 +644,8 @@ fn rewrite_done_payload(
     model_key: &str,
     supports_negative: bool,
 ) -> Value {
-    let (pos, neg) = rewrite::parse_split_output(accumulated, supports_negative);
+    let (pos, neg) =
+        rewrite::parse_split_output_for_profile(accumulated, supports_negative, Some(profile_id));
     let missing = rewrite::verify_preserved_mentions(original_prompt, &pos);
     let warnings: Vec<String> = if missing.is_empty() {
         Vec::new()
@@ -1406,6 +1409,33 @@ mod tests {
         assert!(done_single["negative_prompt"].is_null());
         assert_eq!(done_single["model_key"], json!("flux.3-klein/image"));
         assert_eq!(done_single["supports_negative"], json!(false));
+
+        let done_ideogram = rewrite_done_payload(
+            "Poster reading \"ALPINE\"",
+            "```json\n{\"compositional_deconstruction\":{\"elements\":[{\"desc\":\"Headline\",\"text\":\"ALPINE\",\"type\":\"text\"}],\"background\":\"Snowy peaks\"},\"high_level_description\":\"Mountain poster\"}\n```",
+            "ideogram-4-6",
+            "Ideogram 4.6",
+            "ideogram-4-6/image",
+            false,
+        );
+        assert_eq!(
+            done_ideogram["prompt"],
+            json!(
+                r#"{"high_level_description":"Mountain poster","compositional_deconstruction":{"background":"Snowy peaks","elements":[{"type":"text","text":"ALPINE","desc":"Headline"}]}}"#
+            )
+        );
+        assert!(done_ideogram["negative_prompt"].is_null());
+
+        let with_checkpoint: RewriteHttpRequest = serde_json::from_value(json!({
+            "tool": "sdxl/image",
+            "checkpoint": "cyberdelia/cyberrealistic-pony",
+            "prompt": "A woman in a neon alley"
+        }))
+        .unwrap();
+        assert_eq!(
+            with_checkpoint.model.as_deref(),
+            Some("cyberdelia/cyberrealistic-pony")
+        );
     }
 
     #[test]
