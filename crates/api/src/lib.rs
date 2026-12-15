@@ -15,6 +15,7 @@ pub mod contract;
 pub mod digests;
 pub mod error;
 pub mod estimate;
+pub mod guides;
 #[cfg(feature = "hub")]
 pub mod hub;
 pub mod interface;

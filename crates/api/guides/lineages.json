@@ -1,0 +1,446 @@
+{
+  "schema": "cozy.lineage.guides/1",
+  "version": 1,
+  "guides": [
+    {
+      "lineage": "qwen-image-2",
+      "family": "qwen-image-2",
+      "summary": "Subject-consistent text-to-image, multi-reference synthesis, typography, and targeted in-place editing with Qwen-Image 2.1.",
+      "capabilities": ["t2i", "edit", "ref", "typography"],
+      "styles": ["realistic", "illustration", "typography", "editorial"],
+      "prompting": {
+        "dialect": "natural",
+        "rules": "Write concrete visual prose organized across three depth layers (tactile foreground anchor, active midground, atmospheric background). Use <name> for subject identity in a brand-new composed scene without copying studio backdrops, or <edit:name> for targeted in-place edits explicitly naming both what changes and what stays preserved. Keep exact requested text literals in double quotes; avoid unsolicited signage or extra taglines.",
+        "supports_negative_prompt": false,
+        "avoid": [
+          "copying studio cutouts or poses when using <name> subject references",
+          "unsolicited background signage, menus, or invented slogans",
+          "empty quality buzzwords such as 8k or trending on artstation"
+        ]
+      },
+      "recommended": {
+        "steps": 28,
+        "megapixels": 4.0,
+        "aspect_ratios": ["1:1", "3:4", "4:3", "16:9", "9:16"]
+      }
+    },
+    {
+      "lineage": "ideogram-4-6",
+      "family": "ideogram-4-6",
+      "summary": "Graphic design, poster typography, illustration, photography, and multi-reference editing with Ideogram 4.6.",
+      "capabilities": ["t2i", "edit", "ref", "typography"],
+      "styles": ["typography", "illustration", "graphic-design", "realistic"],
+      "prompting": {
+        "dialect": "json",
+        "rules": "For text-to-image, emit Ideogram 4.6's native compact JSON object with high_level_description and compositional_deconstruction (background and elements of type obj or text) without aspect_ratio or bbox keys. Include type:text elements only for exact quoted strings requested by the user, preserving spelling, casing, and punctuation verbatim. For <edit:name> edits, write concise plain-text edit instructions naming exact modifications and preserved regions.",
+        "supports_negative_prompt": false,
+        "avoid": [
+          "aspect_ratio or bbox keys inside the JSON prompt",
+          "invented slogans, dates, or unsolicited text elements",
+          "JSON wrappers when performing in-place <edit:name> edits"
+        ],
+        "json_schema_hint": "{\"high_level_description\":\"...\",\"compositional_deconstruction\":{\"background\":\"...\",\"elements\":[{\"type\":\"obj\",\"desc\":\"...\"},{\"type\":\"text\",\"text\":\"EXACT TEXT\",\"desc\":\"...\"}]}}"
+      },
+      "recommended": {
+        "steps": 12,
+        "megapixels": 4.0,
+        "aspect_ratios": ["1:1", "2:3", "3:4", "4:5", "16:9", "9:16"]
+      }
+    },
+    {
+      "lineage": "fibo-2",
+      "family": "fibo-2",
+      "summary": "Structured visual-specification text-to-image and instruction-based editing with Bria Fibo 2.0.",
+      "capabilities": ["t2i", "edit", "ref", "typography"],
+      "styles": ["realistic", "commercial", "illustration", "typography"],
+      "prompting": {
+        "dialect": "json",
+        "rules": "For pure text-to-image, emit Fibo 2.0's canonical structured JSON specification covering short_description, objects, background_setting, lighting, aesthetics, photographic_characteristics, style_medium, text_render, context, and artistic_style. Populate text_render only with exact requested quoted strings (use [] when no text is requested). When editing or conditioning on reference images, switch to concise plain-text edit instructions stating what changes and what stays preserved.",
+        "supports_negative_prompt": true,
+        "default_negative_prompt": "plastic skin, airbrushed, smooth featureless surface, oversaturated, lens flare, motion blur, soft out-of-focus haze, deformed anatomy, bad hands, watermark, unsolicited text",
+        "avoid": [
+          "markdown code fences or commentary around the JSON object",
+          "sending T2I JSON prompts on image-conditioned edit calls",
+          "isolated sticker framing when a full-bleed poster or scene was requested"
+        ],
+        "json_schema_hint": "{\"short_description\":\"...\",\"objects\":[{\"description\":\"...\",\"location\":\"...\",\"relationship\":\"...\",\"relative_size\":\"...\",\"shape_and_color\":\"...\",\"texture\":\"...\",\"appearance_details\":\"...\"}],\"background_setting\":\"...\",\"lighting\":{\"conditions\":\"...\",\"direction\":\"...\",\"shadows\":\"...\"},\"aesthetics\":{\"composition\":\"...\",\"color_scheme\":\"...\",\"mood_atmosphere\":\"...\"},\"photographic_characteristics\":{\"depth_of_field\":\"...\",\"focus\":\"...\",\"camera_angle\":\"...\",\"lens_focal_length\":\"...\"},\"style_medium\":\"...\",\"text_render\":[],\"context\":\"...\",\"artistic_style\":\"...\"}"
+      },
+      "recommended": {
+        "cfg": 5.0,
+        "steps": 28,
+        "megapixels": 1.0,
+        "aspect_ratios": ["1:1", "3:4", "4:3", "16:9", "9:16"]
+      }
+    },
+    {
+      "lineage": "flux-2",
+      "family": "flux-2",
+      "summary": "Fast flow-matching photorealistic and artistic image generation and reference editing with FLUX.2 Klein.",
+      "capabilities": ["t2i", "edit", "ref"],
+      "styles": ["realistic", "cinematic", "illustration", "editorial"],
+      "prompting": {
+        "dialect": "natural",
+        "rules": "Write crisp, concrete natural-language prose describing subject identity, pose, expression, wardrobe, surface textures, spatial composition, lighting direction and color temperature, lens framing, and artistic medium. Rephrase exclusions positively since FLUX.2 Klein runs CFG-free without a separate negative prompt.",
+        "supports_negative_prompt": false,
+        "avoid": [
+          "booru tag soup or Pony score_9 prefixes",
+          "buzzword filler such as 8k, masterpiece, or award-winning",
+          "contradictory lighting or time-of-day cues"
+        ]
+      },
+      "recommended": {
+        "steps": 28,
+        "megapixels": 4.0,
+        "aspect_ratios": ["1:1", "3:2", "2:3", "3:4", "4:3", "16:9", "9:16"]
+      }
+    },
+    {
+      "lineage": "flux-3-klein",
+      "family": "flux-3-klein",
+      "summary": "Next-generation FLUX.3 Klein text-to-image, reference editing, and regional layout control (distilled and base).",
+      "capabilities": ["t2i", "edit", "ref", "typography"],
+      "styles": ["realistic", "cinematic", "illustration", "typography"],
+      "prompting": {
+        "dialect": "natural",
+        "rules": "Write clear, grounded visual prose specifying subject appearance, action, materials, three-layer scene depth, lighting direction, camera lens, and style medium. Keep quoted typography literals exact and concise. Use negative_prompt only on the base CFG entrypoint; on distilled turbo runs express constraints positively.",
+        "supports_negative_prompt": true,
+        "default_negative_prompt": "blurry, low quality, deformed anatomy, bad hands, extra fingers, plastic skin, watermark, unsolicited text, jpeg artifacts",
+        "avoid": [
+          "danbooru tag lists or weighted parentheses syntax",
+          "empty quality filler words",
+          "unrequested text or logos in the background"
+        ]
+      },
+      "recommended": {
+        "cfg": 4.0,
+        "steps": 28,
+        "megapixels": 4.0,
+        "aspect_ratios": ["1:1", "3:2", "2:3", "3:4", "4:3", "16:9", "9:16"]
+      }
+    },
+    {
+      "lineage": "minimax-h3-image",
+      "family": "minimax-h3-image",
+      "summary": "High-resolution 6-step text-to-image and multi-image editing (up to 16 references, 4 MP default) with MiniMax-H3-Image.",
+      "capabilities": ["t2i", "edit", "ref", "typography"],
+      "styles": ["realistic", "cinematic", "illustration", "editorial"],
+      "prompting": {
+        "dialect": "natural",
+        "rules": "Expand prompts into vivid photographic or artistic prose structured in three explicit depth layers (tactile foreground anchor, active midground, atmospheric background) with concrete lighting direction, color temperature, textures, and lens depth of field. For <edit:name> edits, state exact changes and explicitly name all preserved regions, pose, framing, and background continuity.",
+        "supports_negative_prompt": false,
+        "avoid": [
+          "unsolicited background signs, menus, or invented poster taglines",
+          "copying studio backgrounds from <name> subject references",
+          "vague quality buzzwords instead of concrete visual detail"
+        ]
+      },
+      "recommended": {
+        "steps": 6,
+        "megapixels": 4.0,
+        "aspect_ratios": ["1:1", "3:4", "4:3", "16:9", "9:16"]
+      }
+    },
+    {
+      "lineage": "p-h3-image",
+      "family": "p-h3-image",
+      "summary": "Ultra-fast 8-step high-resolution text-to-image and multi-reference editing (up to 8 pictures, 4-8 MP) with P-H3-Image.",
+      "capabilities": ["t2i", "edit", "ref"],
+      "styles": ["realistic", "cinematic", "illustration"],
+      "prompting": {
+        "dialect": "natural",
+        "rules": "Write direct, vivid visual prose focusing on primary subject traits, action, surface textures, spatial layout, lighting mood, and camera framing. Keep edit instructions explicit about what changes versus what remains untouched on referenced images.",
+        "supports_negative_prompt": false,
+        "avoid": [
+          "tag-list syntax or numeric prompt weights",
+          "keyword spam or conflicting style terms",
+          "vague subjectless edit verbs"
+        ]
+      },
+      "recommended": {
+        "steps": 8,
+        "megapixels": 4.0,
+        "aspect_ratios": ["1:1", "3:4", "4:3", "16:9", "9:16"]
+      }
+    },
+    {
+      "lineage": "krea-2",
+      "family": "krea-2",
+      "summary": "Aesthetic photography, editorial styling, and adapter-driven editing with Krea 2 (Raw and Turbo).",
+      "capabilities": ["t2i", "edit", "ref"],
+      "styles": ["realistic", "editorial", "cinematic", "artistic"],
+      "prompting": {
+        "dialect": "natural",
+        "rules": "Write evocative, physically grounded photographic or art-direction prose highlighting authentic skin and surface texture, natural filmic lighting, lens characteristics, color harmony, and composition. Reserve negative_prompt for the base CFG entrypoint when suppressing synthetic sheen or anatomical artifacts.",
+        "supports_negative_prompt": true,
+        "default_negative_prompt": "plastic skin, airbrushed, cgi, 3d render, oversaturated, deformed anatomy, bad hands, extra fingers, blurry, watermark, unsolicited text",
+        "avoid": [
+          "over-processed HDR or synthetic airbrushed descriptors",
+          "booru tag syntax",
+          "redundant quality buzzwords"
+        ]
+      },
+      "recommended": {
+        "cfg": 4.5,
+        "steps": 28,
+        "megapixels": 4.0,
+        "aspect_ratios": ["1:1", "3:2", "2:3", "4:5", "16:9", "9:16"]
+      }
+    },
+    {
+      "lineage": "hidream-o1",
+      "family": "hidream-o1",
+      "summary": "High-detail text-to-image and reference editing with HiDream-O1-Image (Full CFG and Dev).",
+      "capabilities": ["t2i", "edit", "ref", "typography"],
+      "styles": ["realistic", "illustration", "cinematic", "typography"],
+      "prompting": {
+        "dialect": "natural",
+        "rules": "Write thorough, well-structured natural-language descriptions covering subject identity, gesture, clothing, material detail, scene depth, directional lighting, atmosphere, and style. Use negative_prompt on the full CFG model to suppress anatomical distortions, blurry details, and unsolicited text.",
+        "supports_negative_prompt": true,
+        "default_negative_prompt": "blurry, low quality, deformed, distorted anatomy, bad hands, extra fingers, plastic skin, watermark, unsolicited text, jpeg artifacts",
+        "avoid": [
+          "fragmented tag soup when natural prose is expected",
+          "ambiguous spatial relationships between multiple subjects",
+          "unrequested text overlays"
+        ]
+      },
+      "recommended": {
+        "cfg": 5.0,
+        "steps": 28,
+        "megapixels": 2.0,
+        "aspect_ratios": ["1:1", "3:4", "4:3", "16:9", "9:16"]
+      }
+    },
+    {
+      "lineage": "hunyuan-image-3",
+      "family": "hunyuan-image-3",
+      "summary": "83B MoE think-and-paint text-to-image and multi-picture editing with HunyuanImage 3.0 Instruct and Distil.",
+      "capabilities": ["t2i", "edit", "ref", "typography"],
+      "styles": ["realistic", "illustration", "cinematic", "typography"],
+      "prompting": {
+        "dialect": "natural",
+        "rules": "Write rich, unambiguous scene descriptions with explicit subject roles, composition, lighting, materials, cultural or historical accuracy, and exact quoted strings for any requested text. For multi-picture edits, specify each referenced asset's role and exact visual changes clearly.",
+        "supports_negative_prompt": false,
+        "avoid": [
+          "contradictory instructions across multiple sentences",
+          "tag spam or Pony/Danbooru quality prefixes",
+          "unsolicited lettering or logos"
+        ]
+      },
+      "recommended": {
+        "steps": 20,
+        "megapixels": 2.0,
+        "aspect_ratios": ["1:1", "3:4", "4:3", "16:9", "9:16"]
+      }
+    },
+    {
+      "lineage": "anima",
+      "family": "anima",
+      "summary": "Dedicated Danbooru-tag anime and stylized illustration generation with Anima.",
+      "capabilities": ["t2i", "edit", "ref"],
+      "styles": ["anime", "nsfw-anime", "illustration"],
+      "prompting": {
+        "dialect": "danbooru",
+        "rules": "Format prompts strictly in Anima's Danbooru tag dialect: lead with masterpiece, best quality, newest, followed by crisp comma-separated tags ordered by subject count (1girl/1boy), character traits, hair/eyes, outfit, pose, expression, lighting/color palette, environment, and camera framing. Keep any <name> or <edit:name> mention tokens verbatim inside the tag list.",
+        "supports_negative_prompt": true,
+        "default_negative_prompt": "worst quality, low quality, score_1, score_2, score_3, bad anatomy, bad hands, extra digits, missing fingers, artist name, blurry, watermark, jpeg artifacts, chromatic aberration",
+        "avoid": [
+          "Pony score_9 or score_8_up positive prefixes",
+          "verbose multi-paragraph prose",
+          "markdown headings or code fences"
+        ]
+      },
+      "recommended": {
+        "cfg": 5.0,
+        "steps": 28,
+        "megapixels": 2.25,
+        "aspect_ratios": ["3:4", "2:3", "1:1", "4:3", "16:9", "9:16"]
+      }
+    },
+    {
+      "lineage": "moss-image",
+      "family": "moss-image",
+      "summary": "Descriptive text-to-image and layout-aware object/text placement with MOSS-Image.",
+      "capabilities": ["t2i", "edit", "typography"],
+      "styles": ["realistic", "illustration", "typography", "editorial"],
+      "prompting": {
+        "dialect": "natural",
+        "rules": "Write detailed, concrete descriptive prose that explicitly names every subject, object, and surface (never use vague subjectless verbs such as make it red). When typography or layout text is requested, quote exact text literals and describe clean placement, font style, and surface material.",
+        "supports_negative_prompt": true,
+        "default_negative_prompt": "blurry, low quality, deformed anatomy, bad hands, extra fingers, oversaturated, plastic skin, watermark, unsolicited text, jpeg artifacts",
+        "avoid": [
+          "vague subjectless edit verbs or ambiguous pronouns",
+          "unsolicited menus, signage, or extra taglines",
+          "booru tag syntax"
+        ]
+      },
+      "recommended": {
+        "cfg": 5.0,
+        "steps": 28,
+        "megapixels": 2.0,
+        "aspect_ratios": ["1:1", "3:4", "4:3", "16:9", "9:16"]
+      }
+    },
+    {
+      "lineage": "sdxl:base",
+      "family": "sdxl",
+      "summary": "General-purpose Stable Diffusion XL base and artistic fine-tune checkpoints (CLIP 77-token window, CFG + LoRAs).",
+      "capabilities": ["t2i", "edit", "ref"],
+      "styles": ["illustration", "realistic", "artistic"],
+      "prompting": {
+        "dialect": "natural",
+        "rules": "Write a crisp, front-loaded natural-language prompt of 40-55 words so all key details fit comfortably inside CLIP's 77-token window: lead with primary subject, physical traits, action, medium/style, lighting direction, composition, and lens or brushwork cues. Place exclusions in negative_prompt.",
+        "supports_negative_prompt": true,
+        "default_negative_prompt": "blurry, lowres, bad anatomy, deformed hands, extra fingers, watermark, signature, text, jpeg artifacts, worst quality, low quality",
+        "avoid": [
+          "exceeding CLIP's 77-token window with long rambling paragraphs",
+          "Pony score_9 or Danbooru tag prefixes on base SDXL checkpoints",
+          "unsolicited background signs or keyword spam (8k, masterpiece)"
+        ]
+      },
+      "recommended": {
+        "cfg": 7.0,
+        "steps": 30,
+        "megapixels": 4.0,
+        "aspect_ratios": ["1:1", "3:4", "4:3", "2:3", "3:2", "16:9", "9:16"]
+      }
+    },
+    {
+      "lineage": "sdxl:photoreal",
+      "family": "sdxl",
+      "summary": "Photorealistic SDXL checkpoints (Juggernaut XL, RealVisXL, epiCRealism XL, CyberRealistic XL) tuned for lifelike photography.",
+      "capabilities": ["t2i", "edit", "ref"],
+      "styles": ["realistic", "nsfw-realistic", "cinematic", "editorial"],
+      "prompting": {
+        "dialect": "natural",
+        "rules": "Write a crisp, front-loaded natural photography prompt of strictly 40-55 words inside CLIP's 77-token window: front-load the primary subject, concrete physical traits and expression, natural skin/fabric texture, directional lighting and mood, camera lens/aperture, and clean framing. Use zero booru or Pony score tags and put CGI/plastic exclusions in negative_prompt.",
+        "supports_negative_prompt": true,
+        "default_negative_prompt": "cgi, 3d render, plastic skin, airbrushed, bad anatomy, deformed hands, extra fingers, blurry, watermark, text, lowres",
+        "avoid": [
+          "booru/Danbooru tags or Pony score_9 prefixes",
+          "empty keyword spam (8k, masterpiece, ultra detailed)",
+          "unsolicited readable signs, menus, or extra taglines"
+        ]
+      },
+      "recommended": {
+        "cfg": 5.5,
+        "steps": 30,
+        "megapixels": 4.0,
+        "aspect_ratios": ["3:4", "2:3", "1:1", "4:3", "3:2", "16:9", "9:16"]
+      }
+    },
+    {
+      "lineage": "sdxl:illustrious",
+      "family": "sdxl",
+      "summary": "Illustrious-XL community checkpoints (WAI-Illustrious, Hassaku XL, Nova Anime XL, Realism Illustrious) using Danbooru tag dialect.",
+      "capabilities": ["t2i", "edit", "ref"],
+      "styles": ["anime", "nsfw-anime", "illustration", "nsfw-realistic"],
+      "prompting": {
+        "dialect": "danbooru",
+        "rules": "Format prompts in Illustrious Danbooru tag dialect within ~55-65 CLIP tokens: lead with masterpiece, best quality, newest (add very aesthetic for anime/illustration; omit flat anime tags for photoreal Illustrious mixes), followed by structured comma-separated Danbooru tags ordered by subject count (1girl/1boy), character traits, hair/eyes, outfit, pose, expression, lighting, setting, and camera angle.",
+        "supports_negative_prompt": true,
+        "default_negative_prompt": "worst quality, low quality, lowres, bad anatomy, bad hands, extra digits, missing fingers, blurry, watermark, signature, jpeg artifacts",
+        "avoid": [
+          "Pony score_9, score_8_up, or score_6 tags",
+          "long natural-language prose paragraphs that overflow CLIP's 77-token limit",
+          "missing subject count tags such as 1girl or 1boy"
+        ]
+      },
+      "recommended": {
+        "cfg": 5.5,
+        "steps": 28,
+        "megapixels": 4.0,
+        "aspect_ratios": ["3:4", "2:3", "1:1", "4:3", "16:9", "9:16"]
+      }
+    },
+    {
+      "lineage": "sdxl:pony-v6",
+      "family": "sdxl",
+      "summary": "Pony Diffusion V6 XL checkpoints and community mixes (Pony V6, CyberRealistic Pony) using score-tag Booru syntax.",
+      "capabilities": ["t2i", "edit", "ref"],
+      "styles": ["anime", "nsfw-anime", "nsfw-realistic", "illustration"],
+      "prompting": {
+        "dialect": "pony",
+        "rules": "Format prompts strictly in Pony V6 Booru tag syntax within ~55-65 CLIP tokens: always begin with score_9, score_8_up, score_7_up (never place score_6_up or lower in the positive prompt). Add source_anime, source_cartoon, or source_pony only for stylized/anime checkpoints and omit source_* tags on photorealistic Pony fine-tunes. Follow with comma-separated tags ordered by subject count, appearance, clothing, pose, expression, setting, lighting, and framing.",
+        "supports_negative_prompt": true,
+        "default_negative_prompt": "score_6, score_5, score_4, worst quality, low quality, bad anatomy, bad hands, extra digits, missing fingers, blurry, watermark",
+        "avoid": [
+          "putting score_6_up, score_5_up, or score_4_up in the positive prompt",
+          "adding source_anime or source_cartoon on photorealistic Pony checkpoints",
+          "prose paragraphs exceeding CLIP's 77-token window"
+        ]
+      },
+      "recommended": {
+        "cfg": 6.5,
+        "steps": 28,
+        "megapixels": 4.0,
+        "aspect_ratios": ["3:4", "2:3", "1:1", "4:3", "16:9", "9:16"]
+      }
+    },
+    {
+      "lineage": "sdxl:noobai",
+      "family": "sdxl",
+      "summary": "NoobAI-XL (v-pred / eps) anime and illustration checkpoints using structured Danbooru tag dialect.",
+      "capabilities": ["t2i", "edit", "ref"],
+      "styles": ["anime", "nsfw-anime", "illustration"],
+      "prompting": {
+        "dialect": "danbooru",
+        "rules": "Format prompts in NoobAI Danbooru tag dialect within ~55-65 CLIP tokens: lead with masterpiece, best quality, newest (plus very aesthetic for anime/illustration), followed by concise comma-separated Danbooru tags ordered by subject count (1girl/1boy), identity, hair/eyes, outfit, pose, expression, lighting/shading, environment, and framing/perspective.",
+        "supports_negative_prompt": true,
+        "default_negative_prompt": "worst quality, low quality, lowres, bad anatomy, bad hands, extra digits, missing fingers, blurry, watermark, signature, jpeg artifacts",
+        "avoid": [
+          "Pony score_9 or score_8_up prefixes",
+          "verbose prose paragraphs beyond CLIP's 77-token window",
+          "markdown formatting or commentary"
+        ]
+      },
+      "recommended": {
+        "cfg": 5.5,
+        "steps": 28,
+        "megapixels": 4.0,
+        "aspect_ratios": ["3:4", "2:3", "1:1", "4:3", "16:9", "9:16"]
+      }
+    },
+    {
+      "lineage": "minimax-h3",
+      "family": "minimax-h3",
+      "summary": "Cinematic synchronized video and audio generation, reference-to-video, and video plate editing with MiniMax H3.",
+      "capabilities": ["t2v", "i2v", "ref2v", "edit"],
+      "styles": ["cinematic", "realistic", "anime", "commercial"],
+      "prompting": {
+        "dialect": "six_section",
+        "rules": "Write physically grounded cinema prose detailing concrete subject action, expressions, lighting, materials, camera movement (motion type + amplitude + speed, e.g. slow medium dolly in), pacing, and synchronized soundscape cues. Use the 6-section Ref2VA format (subject_definitions, summary, retention_analysis, detailed_description, overall_soundscape, non_diegetic_music) whenever <asset> references are present, or shot-by-shot [Shot 1] prose with soundscape/music for pure T2VA. On plate edits, specify timestamped changes and preserved continuity.",
+        "supports_negative_prompt": false,
+        "avoid": [
+          "vague cinematic filler such as masterpiece, 8k, or award-winning",
+          "omitting camera motion speed/amplitude or audio cues",
+          "freezing a referenced <asset> instead of stating retention_analysis for motion"
+        ]
+      },
+      "recommended": {
+        "steps": 30,
+        "aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "2.39:1"]
+      }
+    },
+    {
+      "lineage": "ltx-2.5",
+      "family": "ltx-2.5",
+      "summary": "Synchronized audio-video generation from text or a first frame, shot continuation, and range retakes with LTX-2.5.",
+      "capabilities": ["t2v", "i2v", "edit"],
+      "styles": ["cinematic", "realistic", "illustration"],
+      "prompting": {
+        "dialect": "cinematic",
+        "rules": "Write continuous present-tense temporal motion prose describing subject choreography, camera trajectory (dolly, tracking, crane, pan, handheld, speed, framing), lighting transitions, physical atmospheric motion (wind, rain, reflections), and synchronized ambient audio or dialogue cues.",
+        "supports_negative_prompt": false,
+        "avoid": [
+          "static image-only descriptions with no temporal motion",
+          "empty quality buzzwords",
+          "disconnected bullet fragments instead of fluid shot choreography"
+        ]
+      },
+      "recommended": {
+        "steps": 30,
+        "aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:2"]
+      }
+    }
+  ]
+}

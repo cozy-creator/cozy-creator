@@ -64,6 +64,8 @@ pub struct CatalogTool {
     pub default_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slots: Vec<CatalogToolSlot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -102,6 +104,8 @@ pub struct CatalogCheckpoint {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

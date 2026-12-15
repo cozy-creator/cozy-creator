@@ -274,7 +274,7 @@ test = "pr: agent, two nodes deleted as one edit and brought back by the page's 
 [explain]
 test = "pr: agent, the file, a kind, a tool's block and one field of it in words; a field's typo refused with its fix"
 "--schema" = "pr: agent, JSON Schema 2020-12 of the file and of a tool's block"
-"--guide" = "pr: editorial-skill, the bundled offline editing guide as Markdown and JSON without config or Calcifer"
+"--guide" = "pr: editorial-skill, the bundled offline editing guide (`video-editing`) and official model lineage prompt guides (`--guide [LINEAGE]`) as Markdown and JSON without config or Calcifer"
 "--catalog" = "pending: unified expert catalog discovery (unit-tested in crates/calcifer/src/toolbox.rs and crates/cli/src/node/mod.rs)"
 "--kind" = "pending: filters explain --catalog by media kind (unit-tested in crates/calcifer/src/toolbox.rs and crates/cli/src/node/mod.rs)"
 

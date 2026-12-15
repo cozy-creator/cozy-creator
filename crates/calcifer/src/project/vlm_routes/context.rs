@@ -283,6 +283,28 @@ fn context(
     let is_auto = tool::is_auto(&prepared.request.tool);
     let tool_id = prepared.request.tool.clone();
     let expert = prepared.request.expert.clone();
+    let effective_tags = {
+        let mut tags = prepared.request.model_tags.clone();
+        if let Some(dialect) = expert
+            .as_ref()
+            .and_then(|e| e.prompting.as_ref())
+            .and_then(|p| p.dialect.as_deref())
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            let tag = if dialect.to_ascii_lowercase().starts_with("dialect-") {
+                dialect.to_owned()
+            } else {
+                format!("dialect-{dialect}")
+            };
+            tags.insert(0, tag);
+        }
+        tags
+    };
+    let lineage = (!is_auto)
+        .then(|| rewrite::lineage_for(&tool_id, prepared.request.model.as_deref(), &effective_tags))
+        .flatten();
+    let guide = lineage.and_then(::api::guides::find);
     let images: Vec<_> = prepared.image_targets.iter().map(|(sha, _)| sha).collect();
     let mut payload = json!({
         "rev": rev, "name": asset.name,
@@ -311,6 +333,17 @@ fn context(
     });
     if let Some(expert) = expert {
         payload["expert"] = json!(expert);
+    }
+    if let Some(lineage) = lineage {
+        payload["lineage"] = json!(lineage);
+    }
+    if let Some(guide) = guide {
+        payload["guide"] = json!({
+            "lineage": guide.lineage,
+            "family": guide.family,
+            "summary": guide.summary,
+            "dialect": guide.prompting.dialect,
+        });
     }
     Ok(payload)
 }
@@ -658,6 +691,9 @@ mod tests {
         );
         assert_eq!(saved["effective"], saved["enhanced"]);
         assert_eq!(saved["profile"], "dialect-illustrious");
+        assert_eq!(saved["lineage"], "sdxl:illustrious");
+        assert_eq!(saved["guide"]["lineage"], "sdxl:illustrious");
+        assert_eq!(saved["guide"]["dialect"], "danbooru");
         assert_eq!(saved["expert"]["summary"], "Cel-shaded anime checkpoint");
         assert_eq!(saved["expert"]["prompting"]["dialect"], "illustrious");
         assert_eq!(saved["request"]["expert"], saved["expert"]);
@@ -695,6 +731,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(qwen_saved["model_key"], "qwen-image-2/image");
+        assert_eq!(qwen_saved["lineage"], "qwen-image-2");
+        assert_eq!(qwen_saved["guide"]["lineage"], "qwen-image-2");
         assert_eq!(qwen_saved["supports_negative"], false);
         assert_eq!(qwen_saved["expert"]["summary"], "Qwen Image 2.1 base");
         assert!(
