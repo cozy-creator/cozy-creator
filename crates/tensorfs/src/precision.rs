@@ -87,7 +87,7 @@ impl Profile {
     }
 }
 
-/// A family's weight width (16, 8 or 4; the table's `families`), 0 for one it does not name.
+/// A family's weight width (16, 8, 6, 5 or 4; the table's `families`), 0 for one it does not name.
 pub fn bits(family: &str) -> u32 {
     TABLE.families.get(family).map_or(0, |f| f.bits)
 }
@@ -96,4 +96,140 @@ pub fn bits(family: &str) -> u32 {
 fn family(kind: &str) -> (&'static str, u32) {
     let found = TABLE.kinds.iter().find(|k| !k.kind.is_empty() && k.kind == kind || !k.prefix.is_empty() && kind.starts_with(&k.prefix));
     found.map_or(("", 0), |k| (k.family.as_str(), TABLE.families.get(&k.family).map_or(0, |f| f.bits)))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::format::{Body, Component, Dtype, Header, Location, ObjectRef, Part, Tensor};
+    use crate::format::decode::ggml::Type as GgmlType;
+
+    use super::{Profile, bits, family};
+
+    fn chunk() -> ObjectRef {
+        ObjectRef { sha256: "0".repeat(64), length: 1 << 20 }
+    }
+
+    fn plain_tensor(key: &str, dtype: Dtype, elems: u64) -> Tensor {
+        let length = dtype.byte_len(&[elems]).expect("plain byte length");
+        Tensor {
+            key: key.into(),
+            dtype,
+            shape: vec![elems],
+            body: Body::Data(Location { chunk: 0, offset: 0, length }),
+        }
+    }
+
+    fn ggml_tensor(key: &str, ggml_name: &str, rows: u64, cols: u64) -> Tensor {
+        let ty = GgmlType::by_name(ggml_name).expect("known ggml type");
+        let blocks = cols / ty.block;
+        let length = rows * blocks * ty.size;
+        Tensor {
+            key: key.into(),
+            dtype: Dtype::BF16,
+            shape: vec![rows, cols],
+            body: Body::Encoded {
+                encoding: ty.encoding(),
+                parts: vec![Part {
+                    role: "blocks".into(),
+                    dtype: Dtype::U8,
+                    shape: vec![rows, blocks, ty.size],
+                    chunk: 0,
+                    offset: 0,
+                    length,
+                }],
+            },
+        }
+    }
+
+    fn header_of(tensors: Vec<Tensor>) -> Header {
+        Header::new(
+            vec![chunk()],
+            None,
+            vec![Component {
+                name: "model".into(),
+                tensors,
+                ..Component::default()
+            }],
+            Default::default(),
+        )
+        .expect("valid test header")
+    }
+
+    #[test]
+    fn selection_rule_8_maps_all_ggml_schemes_and_families() {
+        let raw: serde_json::Value =
+            serde_json::from_str(include_str!("../spec/selection.json")).expect("valid selection.json");
+        assert_eq!(raw["rule"], 8);
+
+        assert_eq!(bits("q8_0"), 8);
+        assert_eq!(bits("q6_k"), 6);
+        assert_eq!(bits("q5_k"), 5);
+        assert_eq!(bits("q4_k"), 4);
+        assert_eq!(bits("ggml-fp4"), 4);
+
+        let ggml_schemes: Vec<&str> = raw["schemes"]
+            .as_array()
+            .expect("schemes array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .filter(|s| s.starts_with("ggml."))
+            .collect();
+        assert_eq!(ggml_schemes.len(), 14);
+        for scheme in ggml_schemes {
+            let (fam, width) = family(scheme);
+            assert!(!fam.is_empty() && width > 0, "{scheme} must map to a family in selection.json");
+        }
+    }
+
+    #[test]
+    fn profile_of_ggml_q8_0_checkpoint() {
+        let h = header_of(vec![
+            ggml_tensor("layers.0.self_attn.q_proj.weight", "q8_0", 16, 256),
+            plain_tensor("model.visual.patch_embed.weight", Dtype::BF16, 64),
+            plain_tensor("layers.0.input_layernorm.weight", Dtype::F32, 64),
+        ]);
+        let profile = Profile::of(&h);
+        assert_eq!(profile.family, "q8_0");
+        assert_eq!(profile.bits, 8);
+        assert_eq!(profile.kinds, vec!["BF16", "F32", "ggml.q8_0"]);
+    }
+
+    #[test]
+    fn profile_of_mixed_q4_k_m_checkpoint() {
+        let h = header_of(vec![
+            ggml_tensor("layers.0.self_attn.q_proj.weight", "q4_k", 16, 256),
+            ggml_tensor("layers.0.self_attn.v_proj.weight", "q5_0", 16, 256),
+            ggml_tensor("lm_head.weight", "q6_k", 16, 256),
+            plain_tensor("model.visual.patch_embed.weight", Dtype::BF16, 64),
+            plain_tensor("layers.0.input_layernorm.weight", Dtype::F32, 64),
+        ]);
+        let profile = Profile::of(&h);
+        assert_eq!(profile.family, "q4_k");
+        assert_eq!(profile.bits, 4);
+        assert_eq!(
+            profile.kinds,
+            vec!["BF16", "F32", "ggml.q4_k", "ggml.q5_0", "ggml.q6_k"]
+        );
+    }
+
+    #[test]
+    fn profile_of_ggml_fp4_q6_k_and_q5_k_checkpoints() {
+        let fp4 = Profile::of(&header_of(vec![
+            ggml_tensor("layers.0.mlp.down_proj.weight", "mxfp4", 16, 256),
+            plain_tensor("layers.0.norm.weight", Dtype::BF16, 64),
+        ]));
+        assert_eq!((fp4.family.as_str(), fp4.bits), ("ggml-fp4", 4));
+
+        let q6 = Profile::of(&header_of(vec![
+            ggml_tensor("layers.0.mlp.down_proj.weight", "q6_k", 16, 256),
+            plain_tensor("layers.0.norm.weight", Dtype::BF16, 64),
+        ]));
+        assert_eq!((q6.family.as_str(), q6.bits), ("q6_k", 6));
+
+        let q5 = Profile::of(&header_of(vec![
+            ggml_tensor("layers.0.mlp.down_proj.weight", "q5_k", 16, 256),
+            plain_tensor("layers.0.norm.weight", Dtype::BF16, 64),
+        ]));
+        assert_eq!((q5.family.as_str(), q5.bits), ("q5_k", 5));
+    }
 }

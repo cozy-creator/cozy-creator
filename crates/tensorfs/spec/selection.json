@@ -1,5 +1,5 @@
 {
- "rule": 7,
+ "rule": 8,
  "features": {
   "mma": {"min": "8.0"},
   "int8": {"min": "8.0", "except": ["10.3"]},
@@ -18,7 +18,21 @@
   {"kind": "mxfp4", "family": "mxfp4"},
   {"prefix": "int4.", "family": "int4"},
   {"kind": "w4a8.convrot", "family": "w4a8", "since": 4},
-  {"kind": "svdq.nvfp4", "family": "svdq-nvfp4", "since": 5}
+  {"kind": "svdq.nvfp4", "family": "svdq-nvfp4", "since": 5},
+  {"kind": "ggml.q8_0", "family": "q8_0", "since": 8},
+  {"kind": "ggml.q6_k", "family": "q6_k", "since": 8},
+  {"kind": "ggml.q5_k", "family": "q5_k", "since": 8},
+  {"kind": "ggml.q5_1", "family": "q5_k", "since": 8},
+  {"kind": "ggml.q5_0", "family": "q5_k", "since": 8},
+  {"kind": "ggml.q4_k", "family": "q4_k", "since": 8},
+  {"kind": "ggml.q4_1", "family": "q4_k", "since": 8},
+  {"kind": "ggml.q4_0", "family": "q4_k", "since": 8},
+  {"kind": "ggml.q3_k", "family": "q4_k", "since": 8},
+  {"kind": "ggml.q2_k", "family": "q4_k", "since": 8},
+  {"kind": "ggml.q2_0", "family": "q4_k", "since": 8},
+  {"kind": "ggml.q1_0", "family": "q4_k", "since": 8},
+  {"kind": "ggml.mxfp4", "family": "ggml-fp4", "since": 8},
+  {"kind": "ggml.nvfp4", "family": "ggml-fp4", "since": 8}
  ],
  "families": {
   "bf16": {"bits": 16},
@@ -30,13 +44,18 @@
   "mxfp4": {"bits": 4, "needs": "mma", "compute": [{"when": "fp4", "width": 4}], "rank": "nvfp4"},
   "int4": {"bits": 4, "needs": "mma", "rank": "nvfp4"},
   "w4a8": {"bits": 4, "needs": "int8", "compute": [{"width": 8}]},
-  "svdq-nvfp4": {"bits": 4, "needs": "mma", "compute": [{"when": "fp4", "width": 4}]}
+  "svdq-nvfp4": {"bits": 4, "needs": "mma", "compute": [{"when": "fp4", "width": 4}]},
+  "q8_0": {"bits": 8, "compute": [{"width": 8}]},
+  "q6_k": {"bits": 6, "compute": [{"width": 8}], "rank": "q8_0"},
+  "q5_k": {"bits": 5, "compute": [{"width": 8}], "rank": "q4_k"},
+  "q4_k": {"bits": 4, "compute": [{"width": 8}]},
+  "ggml-fp4": {"bits": 4, "compute": [{"width": 8}], "rank": "q4_k"}
  },
  "order": [
-  {"bits": 4, "decode": true, "lanes": ["nvfp4", "svdq-nvfp4", "w4a8", "int8", "fp8"]},
-  {"bits": 4, "when": "fp4", "lanes": ["svdq-nvfp4", "nvfp4", "w4a8", "int8", "fp8"]},
-  {"bits": 4, "lanes": ["w4a8", "nvfp4", "svdq-nvfp4", "int8", "fp8"]},
-  {"bits": 8, "lanes": ["int8", "fp8"]},
+  {"bits": 4, "decode": true, "lanes": ["q4_k", "nvfp4", "svdq-nvfp4", "w4a8", "q8_0", "int8", "fp8"]},
+  {"bits": 4, "when": "fp4", "lanes": ["svdq-nvfp4", "nvfp4", "w4a8", "q4_k", "q8_0", "int8", "fp8"]},
+  {"bits": 4, "lanes": ["w4a8", "nvfp4", "svdq-nvfp4", "q4_k", "q8_0", "int8", "fp8"]},
+  {"bits": 8, "lanes": ["q8_0", "int8", "fp8"]},
   {"bits": 16, "lanes": []}
  ],
  "plain": [

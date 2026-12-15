@@ -1487,7 +1487,7 @@ impl GgufMetadataPlan {
                 Err(err) => return Err(err),
             };
             let mut ty = resolved.ggml_type;
-            let extras = resolved.companions;
+            let mut extras = resolved.companions;
             if (tensor.shape.len() > GGML_MAX_DIMS
                 || matches!(tensor.dtype, Dtype::F8_E4M3 | Dtype::F8_E5M2))
                 && is_vision_only_tensor_key(&tensor.key)
@@ -1523,13 +1523,13 @@ impl GgufMetadataPlan {
             // `ffn_gate_inp.weight` & `ffn_gate_inp_shexp.weight`) must be `GGML_TYPE_F32` (never
             // quantized/BF16/F16); keeping them as `BF16` or quantized triggers `GGML_ABORT` or
             // degraded routing accuracy.
-            let promote_to_f32 = skip_all_vision
+            let force_f32 = skip_all_vision
                 && (tensor.shape.len() == 1
                     || is_qwen35_ssm_conv1d
                     || is_qwen35_ssm_a
                     || is_qwen35_zero_norm
-                    || is_moe_gate_f32)
-                && matches!(tensor.dtype, Dtype::BF16 | Dtype::F16);
+                    || is_moe_gate_f32);
+            let promote_to_f32 = force_f32 && matches!(tensor.dtype, Dtype::BF16 | Dtype::F16);
             let f32_transform = if is_qwen35_ssm_a {
                 F32ElementTransform::NegExp
             } else if is_qwen35_zero_norm {
@@ -1547,7 +1547,7 @@ impl GgufMetadataPlan {
                             found: loc.length,
                         });
                     }
-                    if promote_to_f32 {
+                    if promote_to_f32 && matches!(tensor.body, Body::Data(_)) {
                         let f32_ty = GgmlType::by_name("f32").expect("f32 is a built-in ggml type");
                         nbytes = f32_ty.bytes(numel).ok_or_else(|| LoadError::InvalidShape {
                             tensor: tensor.key.clone(),
@@ -1562,6 +1562,43 @@ impl GgufMetadataPlan {
                                 source_dtype: tensor.dtype.clone(),
                             },
                         )
+                    } else if force_f32 && !matches!(tensor.body, Body::Data(_)) {
+                        let f32_ty = GgmlType::by_name("f32").expect("f32 is a built-in ggml type");
+                        nbytes = f32_ty.bytes(numel).ok_or_else(|| LoadError::InvalidShape {
+                            tensor: tensor.key.clone(),
+                            shape: effective_shape.clone(),
+                            ggml_type: f32_ty.name.to_owned(),
+                            detail: "promoted f32 byte length overflows u64".into(),
+                        })?;
+                        ty = f32_ty;
+                        extras.clear();
+                        if matches!(tensor.dtype, Dtype::BF16 | Dtype::F16) {
+                            (
+                                Vec::new(),
+                                TensorReadMode::PromoteEncodedToF32 {
+                                    component: component.name.clone(),
+                                    cozy_key: tensor.key.clone(),
+                                    logical_dtype: tensor.dtype.clone(),
+                                },
+                            )
+                        } else if tensor.dtype == Dtype::F32 {
+                            (
+                                Vec::new(),
+                                TensorReadMode::DecodeEncodedLogical {
+                                    component: component.name.clone(),
+                                    cozy_key: tensor.key.clone(),
+                                    logical_dtype: tensor.dtype.clone(),
+                                },
+                            )
+                        } else {
+                            return Err(LoadError::UnsupportedEncoding {
+                                tensor: tensor.key.clone(),
+                                detail: format!(
+                                    "cannot force encoded logical dtype {} to f32 for `{llama_name}`",
+                                    tensor.dtype
+                                ),
+                            });
+                        }
                     } else {
                         (vec![loc], TensorReadMode::Direct)
                     }
@@ -2204,19 +2241,8 @@ impl GgufMetadataPlan {
                             detail: format!("unknown ggml type `{}`", info.ggml_type_name),
                         }
                     })?;
-                    let elem_bytes = (ty.block == 1)
-                        .then(|| ty.bytes(1))
-                        .flatten()
-                        .and_then(|b| usize::try_from(b).ok())
-                        .ok_or_else(|| LoadError::UnsupportedEncoding {
-                            tensor: llama_name.to_owned(),
-                            detail: format!(
-                                "qwen35 V-head reorder requires unblocked direct dtype, got `{}`",
-                                ty.name
-                            ),
-                        })?;
                     let reordered =
-                        reorder_qwen35_v_heads(dst, &info.ne, elem_bytes, reorder, llama_name)?;
+                        reorder_qwen35_v_heads_ggml(dst, &info.ne, ty, reorder, llama_name)?;
                     dst.copy_from_slice(&reordered);
                 }
             }
@@ -5362,6 +5388,111 @@ pub fn reorder_qwen35_v_heads(
                 }
             }
             Ok(out)
+        }
+    }
+}
+
+/// Apply Qwen3.5 `_LinearAttentionVReorderBase` V-head reordering on either an unblocked `ggml`
+/// dtype (`ty.block == 1`) or a blocked `ggml.*` format (`ty.block > 1`):
+/// - `Qwen35VReorder::Rows`: permutes whole rows of `(cols / ty.block) * ty.size` bytes for any
+///   blocked `ggml.*` type (rows never share quantization blocks).
+/// - `Qwen35VReorder::Cols`: permutes contiguous `(head_dim / ty.block) * ty.size`-byte head
+///   chunks when `head_dim` is a positive multiple of `ty.block` (e.g. `ggml.q8_0` with
+///   `ty.block = 32` and `head_dim = 128`, 4 blocks per head).
+pub fn reorder_qwen35_v_heads_ggml(
+    src: &[u8],
+    ne: &[u64],
+    ty: GgmlType,
+    reorder: Qwen35VReorder,
+    tensor_name: &str,
+) -> Result<Vec<u8>> {
+    if ty.block == 1 {
+        let elem_bytes = ty
+            .bytes(1)
+            .and_then(|b| usize::try_from(b).ok())
+            .ok_or_else(|| LoadError::UnsupportedEncoding {
+                tensor: tensor_name.to_owned(),
+                detail: format!("invalid unblocked ggml element size for `{}`", ty.name),
+            })?;
+        return reorder_qwen35_v_heads(src, ne, elem_bytes, reorder, tensor_name);
+    }
+    let [cols, rows] = *ne else {
+        return Err(LoadError::InvalidShape {
+            tensor: tensor_name.to_owned(),
+            shape: ne.to_vec(),
+            ggml_type: ty.name.to_owned(),
+            detail: format!(
+                "blocked ggml type `{}` qwen35 V-head reorder requires a 2D tensor",
+                ty.name
+            ),
+        });
+    };
+    if cols == 0 || !cols.is_multiple_of(ty.block) {
+        return Err(LoadError::InvalidShape {
+            tensor: tensor_name.to_owned(),
+            shape: ne.to_vec(),
+            ggml_type: ty.name.to_owned(),
+            detail: format!(
+                "blocked ggml type `{}` requires ne[0]={cols} to be a positive multiple of block={}",
+                ty.name, ty.block
+            ),
+        });
+    }
+    match reorder {
+        Qwen35VReorder::Rows { .. } => {
+            let row_bytes = (cols / ty.block)
+                .checked_mul(ty.size)
+                .and_then(|b| usize::try_from(b).ok())
+                .ok_or_else(|| {
+                    LoadError::Metadata(format!("row_bytes overflow for `{tensor_name}`"))
+                })?;
+            reorder_qwen35_v_heads(src, &[1, rows], row_bytes, reorder, tensor_name)
+        }
+        Qwen35VReorder::Cols {
+            num_k_heads,
+            num_v_per_k,
+            head_dim,
+        } => {
+            if head_dim == 0 || !head_dim.is_multiple_of(ty.block) {
+                return Err(LoadError::UnsupportedEncoding {
+                    tensor: tensor_name.to_owned(),
+                    detail: format!(
+                        "qwen35 column V-head reorder for blocked ggml type `{}` requires head_dim={head_dim} to be a multiple of block={}",
+                        ty.name, ty.block
+                    ),
+                });
+            }
+            let total_heads = num_k_heads.checked_mul(num_v_per_k).ok_or_else(|| {
+                LoadError::Metadata(format!("total_heads overflow for `{tensor_name}`"))
+            })?;
+            let v_cols = total_heads.checked_mul(head_dim).ok_or_else(|| {
+                LoadError::Metadata(format!("v_cols overflow for `{tensor_name}`"))
+            })?;
+            if cols != v_cols {
+                return Err(LoadError::InvalidShape {
+                    tensor: tensor_name.to_owned(),
+                    shape: ne.to_vec(),
+                    ggml_type: ty.name.to_owned(),
+                    detail: format!("expected ne[0] == {v_cols}, got {cols}"),
+                });
+            }
+            let head_bytes = (head_dim / ty.block)
+                .checked_mul(ty.size)
+                .and_then(|b| usize::try_from(b).ok())
+                .ok_or_else(|| {
+                    LoadError::Metadata(format!("head_bytes overflow for `{tensor_name}`"))
+                })?;
+            reorder_qwen35_v_heads(
+                src,
+                &[total_heads, rows],
+                head_bytes,
+                Qwen35VReorder::Cols {
+                    num_k_heads,
+                    num_v_per_k,
+                    head_dim: 1,
+                },
+                tensor_name,
+            )
         }
     }
 }
@@ -10495,5 +10626,577 @@ mod tests {
         assert_eq!(plan.tensor("blk.0.ffn_gate_exps.weight").unwrap().ne, vec![32, 4, 2]);
         assert_eq!(plan.tensor("blk.0.ffn_up_exps.weight").unwrap().ne, vec![32, 4, 2]);
         assert_eq!(plan.tensor("blk.0.ffn_down_exps.weight").unwrap().ne, vec![4, 32, 2]);
+    }
+
+    fn encode_ggml_parts(
+        ggml_name: &str,
+        shape: &[u64],
+        logical_dtype: &Dtype,
+        values: &[f32],
+    ) -> (Encoding, Vec<tensorfs::format::encode::OwnedPart>) {
+        use tensorfs::format::decode::PartBytes;
+        use tensorfs::format::encode::{GGML_REF_STRATEGY, Input, quantize_measured};
+
+        let ty = GgmlType::by_name(ggml_name).expect("known ggml type");
+        let encoding = ty.encoding();
+        let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let arrays = BTreeMap::from([(
+            "values",
+            PartBytes {
+                dtype: &Dtype::F32,
+                shape,
+                bytes: &raw,
+            },
+        )]);
+        let input = Input {
+            dtype: logical_dtype,
+            shape,
+            encoding: &encoding,
+            arrays: &arrays,
+        };
+        let parts = quantize_measured(&input, GGML_REF_STRATEGY)
+            .expect("ggml encode")
+            .parts;
+        (encoding, parts)
+    }
+
+    #[test]
+    fn promote_to_f32_falls_back_to_decode_for_ggml_encoded_tensors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("store");
+        let mut chunk = Vec::new();
+        let mut tensors = Vec::new();
+
+        let hidden = 64usize;
+        let experts = 8usize;
+
+        // Plain BF16 embedding.
+        let emb_bytes: Vec<u8> = vec![0.25f32; 8 * hidden]
+            .into_iter()
+            .flat_map(|v| decode::bf16(v).to_le_bytes())
+            .collect();
+        let emb_part = append_aligned_part(
+            &mut chunk,
+            "data",
+            Dtype::BF16,
+            vec![8, hidden as u64],
+            &emb_bytes,
+        );
+        tensors.push(Tensor {
+            key: "model.language_model.embed_tokens.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![8, hidden as u64],
+            body: Body::Data(emb_part.at()),
+        });
+
+        // 1. BF16 MoE router gate accidentally stored as `ggml.q8_0` (`Body::Encoded`):
+        //    must NOT use `PromoteDirectToF32`; must decode via `PromoteEncodedToF32`.
+        let gate_vals: Vec<f32> = (0..experts * hidden)
+            .map(|i| (((i % 31) as f32) - 15.0) * 0.05)
+            .collect();
+        let (gate_enc, gate_parts) = encode_ggml_parts(
+            "q8_0",
+            &[experts as u64, hidden as u64],
+            &Dtype::BF16,
+            &gate_vals,
+        );
+        let gate_stored: Vec<Part> = gate_parts
+            .into_iter()
+            .map(|p| append_aligned_part(&mut chunk, &p.role, p.dtype, p.shape, &p.bytes))
+            .collect();
+        tensors.push(Tensor {
+            key: "model.language_model.layers.0.mlp.gate.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![experts as u64, hidden as u64],
+            body: Body::Encoded {
+                encoding: gate_enc,
+                parts: gate_stored,
+            },
+        });
+
+        // 2. F32 MoE shared-expert gate accidentally stored as `ggml.q8_0`:
+        //    must decode to F32 via `DecodeEncodedLogical`.
+        let shexp_vals: Vec<f32> = (0..hidden).map(|i| ((i as f32) - 32.0) * 0.03).collect();
+        let (shexp_enc, shexp_parts) =
+            encode_ggml_parts("q8_0", &[1, hidden as u64], &Dtype::F32, &shexp_vals);
+        let shexp_stored: Vec<Part> = shexp_parts
+            .into_iter()
+            .map(|p| append_aligned_part(&mut chunk, &p.role, p.dtype, p.shape, &p.bytes))
+            .collect();
+        tensors.push(Tensor {
+            key: "model.language_model.layers.0.mlp.shared_expert_gate.weight".into(),
+            dtype: Dtype::F32,
+            shape: vec![1, hidden as u64],
+            body: Body::Encoded {
+                encoding: shexp_enc,
+                parts: shexp_stored,
+            },
+        });
+
+        // 3. 1D BF16 norm accidentally stored as `ggml.q8_0`:
+        //    must decode via `PromoteEncodedToF32` (never `PromoteDirectToF32`).
+        let norm_vals: Vec<f32> = (0..hidden).map(|i| 0.5 + (i as f32) * 0.02).collect();
+        let (norm_enc, norm_parts) =
+            encode_ggml_parts("q8_0", &[1, hidden as u64], &Dtype::BF16, &norm_vals);
+        let norm_block_bytes = &norm_parts[0].bytes;
+        let norm_stored = vec![append_aligned_part(
+            &mut chunk,
+            "blocks",
+            Dtype::U8,
+            vec![(hidden / 32) as u64, 34],
+            norm_block_bytes,
+        )];
+        tensors.push(Tensor {
+            key: "model.language_model.layers.0.input_layernorm.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![hidden as u64],
+            body: Body::Encoded {
+                encoding: norm_enc,
+                parts: norm_stored,
+            },
+        });
+
+        let chunk_ref = store.put_bytes(&chunk).expect("put chunk");
+        let tok_json = serde_json::to_vec(&serde_json::json!({
+            "model": { "vocab": {"a": 0, "b": 1}, "merges": ["a b"] }
+        }))
+        .unwrap();
+        let mut assets = BTreeMap::new();
+        assets.insert("tokenizer.json".into(), store.put_bytes(&tok_json).unwrap());
+
+        let mut cfg = Config::new();
+        cfg.insert(
+            "architectures".into(),
+            serde_json::json!(["Qwen3_5MoeForConditionalGeneration"]),
+        );
+        cfg.insert("model_type".into(), serde_json::json!("qwen3_5_moe"));
+        cfg.insert(
+            "text_config".into(),
+            serde_json::json!({
+                "model_type": "qwen3_5_moe_text",
+                "vocab_size": 8,
+                "hidden_size": hidden,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "rms_norm_eps": 1e-6,
+                "max_position_embeddings": 64,
+                "linear_conv_kernel_dim": 4,
+                "linear_key_head_dim": 16,
+                "linear_num_key_heads": 2,
+                "linear_num_value_heads": 4,
+                "linear_value_head_dim": 16,
+                "full_attention_interval": 4,
+                "layer_types": ["linear_attention"],
+                "num_experts": experts,
+                "num_experts_per_tok": 2,
+                "moe_intermediate_size": 16,
+                "shared_expert_intermediate_size": 32
+            }),
+        );
+
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("transformers", "4", "Qwen3_5MoeForConditionalGeneration"),
+                config: cfg,
+                tensors,
+                assets,
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .expect("header");
+        let ck = store
+            .checkpoint(&store.put_bytes(&header.to_cbor().unwrap()).unwrap())
+            .expect("checkpoint");
+        let plan = GgufMetadataPlan::from_checkpoint(&ck, Some("model")).expect("plan");
+
+        let read_f32 = |name: &str| -> Vec<f32> {
+            let info = plan.tensor(name).expect("tensor");
+            assert_eq!(info.ggml_type_name, "f32");
+            let mut buf = vec![0u8; info.nbytes as usize];
+            plan.read_tensor_bytes(&ck, name, &mut buf)
+                .expect("read promoted encoded tensor");
+            buf.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()
+        };
+
+        assert!(matches!(
+            plan.tensor("blk.0.ffn_gate_inp.weight").unwrap().read_mode,
+            TensorReadMode::PromoteEncodedToF32 { .. }
+        ));
+        let got_gate = read_f32("blk.0.ffn_gate_inp.weight");
+        let gate_err = got_gate
+            .iter()
+            .zip(&gate_vals)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(gate_err < 0.02, "gate max_err={gate_err}");
+
+        assert!(matches!(
+            plan.tensor("blk.0.ffn_gate_inp_shexp.weight")
+                .unwrap()
+                .read_mode,
+            TensorReadMode::DecodeEncodedLogical { .. }
+        ));
+        let got_shexp = read_f32("blk.0.ffn_gate_inp_shexp.weight");
+        let shexp_err = got_shexp
+            .iter()
+            .zip(&shexp_vals)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(shexp_err < 0.02, "shexp max_err={shexp_err}");
+
+        assert!(matches!(
+            plan.tensor("blk.0.attn_norm.weight").unwrap().read_mode,
+            TensorReadMode::PromoteEncodedToF32 { .. }
+        ));
+        let got_norm = read_f32("blk.0.attn_norm.weight");
+        let norm_err = got_norm
+            .iter()
+            .zip(&norm_vals)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        // `attn_norm.weight` in Qwen3.5 also applies `F32ElementTransform::AddOne` (+1.0).
+        let norm_err_add_one = got_norm
+            .iter()
+            .zip(&norm_vals)
+            .map(|(a, b)| (a - (b + 1.0)).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            norm_err_add_one < 0.02,
+            "norm add-one max_err={norm_err_add_one} (raw={norm_err})"
+        );
+    }
+
+    #[test]
+    fn qwen35_v_reorder_supports_blocked_ggml_rows_and_cols_end_to_end() {
+        let q8 = GgmlType::by_name("q8_0").expect("q8_0");
+        let q4k = GgmlType::by_name("q4_k").expect("q4_k");
+
+        let num_k_heads = 2usize;
+        let num_v_per_k = 3usize;
+        let num_v_heads = num_k_heads * num_v_per_k; // 6
+        let head_k_dim = 16usize;
+        let head_v_dim = 128usize; // real Qwen3.5 head_dim=128 (4 x 32-element q8_0 blocks)
+        let qk_rows = 2 * num_k_heads * head_k_dim; // 64
+        let value_dim = num_v_heads * head_v_dim; // 768
+        let qkv_rows = qk_rows + value_dim; // 832
+        let hidden = 256usize; // multiple of both 32 (q8_0) and 256 (q4_k)
+
+        let reorder_rows = Qwen35VReorder::Rows {
+            row_offset: qk_rows as u64,
+            num_k_heads: num_k_heads as u64,
+            num_v_per_k: num_v_per_k as u64,
+            head_dim: head_v_dim as u64,
+        };
+        let reorder_cols = Qwen35VReorder::Cols {
+            num_k_heads: num_k_heads as u64,
+            num_v_per_k: num_v_per_k as u64,
+            head_dim: head_v_dim as u64,
+        };
+
+        // 1. Direct unit check of `reorder_qwen35_v_heads_ggml` on `q8_0` and `q4_k` Rows:
+        //    reordering packed blocks must be bit-for-bit identical to reordering F32 rows then quantizing.
+        let qkv_vals: Vec<f32> = (0..qkv_rows * hidden)
+            .map(|i| {
+                let r = i / hidden;
+                let c = i % hidden;
+                if r < qk_rows {
+                    -0.5 + (r as f32) * 0.005 + (c as f32) * 0.001
+                } else {
+                    let head = (r - qk_rows) / head_v_dim;
+                    ((head as f32) - 2.5) * 0.15
+                        + ((r % head_v_dim) as f32) * 0.002
+                        + (c as f32) * 0.0005
+                }
+            })
+            .collect();
+        let qkv_f32_raw: Vec<u8> = qkv_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let qkv_reordered_f32_bytes = reorder_qwen35_v_heads(
+            &qkv_f32_raw,
+            &[hidden as u64, qkv_rows as u64],
+            4,
+            reorder_rows,
+            "blk.0.attn_qkv.weight",
+        )
+        .expect("f32 row reorder");
+        let qkv_reordered_f32: Vec<f32> = qkv_reordered_f32_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+
+        for (ggml_name, ty) in [("q8_0", q8), ("q4_k", q4k)] {
+            let (_, packed_parts) = encode_ggml_parts(
+                ggml_name,
+                &[qkv_rows as u64, hidden as u64],
+                &Dtype::BF16,
+                &qkv_vals,
+            );
+            let (_, expected_parts) = encode_ggml_parts(
+                ggml_name,
+                &[qkv_rows as u64, hidden as u64],
+                &Dtype::BF16,
+                &qkv_reordered_f32,
+            );
+            let got = reorder_qwen35_v_heads_ggml(
+                &packed_parts[0].bytes,
+                &[hidden as u64, qkv_rows as u64],
+                ty,
+                reorder_rows,
+                "blk.0.attn_qkv.weight",
+            )
+            .expect("blocked row reorder");
+            assert_eq!(
+                got, expected_parts[0].bytes,
+                "{ggml_name} blocked row reorder must match pre-reordered quantization bit-for-bit"
+            );
+        }
+
+        // 2. Direct unit check of `reorder_qwen35_v_heads_ggml` on `q8_0` Cols (head_dim=128):
+        //    bit-for-bit identical to reordering F32 cols then quantizing to `q8_0`.
+        let out_rows = 16usize;
+        let out_vals: Vec<f32> = (0..out_rows * value_dim)
+            .map(|i| {
+                let r = i / value_dim;
+                let c = i % value_dim;
+                let head = c / head_v_dim;
+                ((head as f32) - 2.5) * 0.14
+                    + ((c % head_v_dim) as f32) * 0.002
+                    + (r as f32) * 0.003
+            })
+            .collect();
+        let out_f32_raw: Vec<u8> = out_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let out_reordered_f32_bytes = reorder_qwen35_v_heads(
+            &out_f32_raw,
+            &[value_dim as u64, out_rows as u64],
+            4,
+            reorder_cols,
+            "blk.0.ssm_out.weight",
+        )
+        .expect("f32 col reorder");
+        let out_reordered_f32: Vec<f32> = out_reordered_f32_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+
+        let (q8_out_enc, q8_out_parts) = encode_ggml_parts(
+            "q8_0",
+            &[out_rows as u64, value_dim as u64],
+            &Dtype::BF16,
+            &out_vals,
+        );
+        let (_, q8_out_expected) = encode_ggml_parts(
+            "q8_0",
+            &[out_rows as u64, value_dim as u64],
+            &Dtype::BF16,
+            &out_reordered_f32,
+        );
+        let got_cols = reorder_qwen35_v_heads_ggml(
+            &q8_out_parts[0].bytes,
+            &[value_dim as u64, out_rows as u64],
+            q8,
+            reorder_cols,
+            "blk.0.ssm_out.weight",
+        )
+        .expect("q8_0 blocked col reorder");
+        assert_eq!(
+            got_cols, q8_out_expected[0].bytes,
+            "q8_0 blocked col reorder must match pre-reordered quantization bit-for-bit"
+        );
+
+        // 3. `q4_k` (block=256) with head_dim=128 cannot permute half-blocks in place and must refuse cleanly.
+        let (_, q4k_out_parts) = encode_ggml_parts(
+            "q4_k",
+            &[out_rows as u64, value_dim as u64],
+            &Dtype::BF16,
+            &out_vals,
+        );
+        let err = reorder_qwen35_v_heads_ggml(
+            &q4k_out_parts[0].bytes,
+            &[value_dim as u64, out_rows as u64],
+            q4k,
+            reorder_cols,
+            "blk.0.ssm_out.weight",
+        )
+        .expect_err("q4_k col reorder with head_dim=128 must error");
+        assert!(
+            matches!(err, LoadError::UnsupportedEncoding { .. }),
+            "err: {err}"
+        );
+
+        // 4. End-to-end `GgufMetadataPlan` + `read_tensor_bytes` via `TensorReadMode::Direct`
+        //    on native `ggml.q8_0` Qwen3.5 `in_proj_qkv.weight` (Rows) and `out_proj.weight` (Cols).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("store");
+        let mut chunk = Vec::new();
+        let mut tensors = Vec::new();
+
+        let (q8_qkv_enc, q8_qkv_parts) = encode_ggml_parts(
+            "q8_0",
+            &[qkv_rows as u64, hidden as u64],
+            &Dtype::BF16,
+            &qkv_vals,
+        );
+        let (_, q8_qkv_expected) = encode_ggml_parts(
+            "q8_0",
+            &[qkv_rows as u64, hidden as u64],
+            &Dtype::BF16,
+            &qkv_reordered_f32,
+        );
+        let stored_qkv: Vec<Part> = q8_qkv_parts
+            .into_iter()
+            .map(|p| append_aligned_part(&mut chunk, &p.role, p.dtype, p.shape, &p.bytes))
+            .collect();
+        tensors.push(Tensor {
+            key: "model.language_model.layers.0.linear_attn.in_proj_qkv.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![qkv_rows as u64, hidden as u64],
+            body: Body::Encoded {
+                encoding: q8_qkv_enc,
+                parts: stored_qkv,
+            },
+        });
+
+        let full_out_vals: Vec<f32> = (0..hidden * value_dim)
+            .map(|i| {
+                let r = i / value_dim;
+                let c = i % value_dim;
+                let head = c / head_v_dim;
+                ((head as f32) - 2.5) * 0.14
+                    + ((c % head_v_dim) as f32) * 0.002
+                    + (r as f32) * 0.001
+            })
+            .collect();
+        let full_out_f32_raw: Vec<u8> =
+            full_out_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let full_out_reordered: Vec<f32> = reorder_qwen35_v_heads(
+            &full_out_f32_raw,
+            &[value_dim as u64, hidden as u64],
+            4,
+            reorder_cols,
+            "blk.0.ssm_out.weight",
+        )
+        .unwrap()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+        let (full_out_enc, full_out_parts) = encode_ggml_parts(
+            "q8_0",
+            &[hidden as u64, value_dim as u64],
+            &Dtype::BF16,
+            &full_out_vals,
+        );
+        let (_, full_out_expected) = encode_ggml_parts(
+            "q8_0",
+            &[hidden as u64, value_dim as u64],
+            &Dtype::BF16,
+            &full_out_reordered,
+        );
+        let stored_out: Vec<Part> = full_out_parts
+            .into_iter()
+            .map(|p| append_aligned_part(&mut chunk, &p.role, p.dtype, p.shape, &p.bytes))
+            .collect();
+        tensors.push(Tensor {
+            key: "model.language_model.layers.0.linear_attn.out_proj.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![hidden as u64, value_dim as u64],
+            body: Body::Encoded {
+                encoding: full_out_enc,
+                parts: stored_out,
+            },
+        });
+        // Unused variable guard for `q8_out_enc`.
+        assert_eq!(q8_out_enc.scheme, "ggml.q8_0");
+
+        let chunk_ref = store.put_bytes(&chunk).expect("put chunk");
+        let tok_json = serde_json::to_vec(&serde_json::json!({
+            "model": { "vocab": {"<|endoftext|>": 0, "a": 1}, "merges": [] }
+        }))
+        .unwrap();
+        let mut assets = BTreeMap::new();
+        assets.insert("tokenizer.json".into(), store.put_bytes(&tok_json).unwrap());
+
+        let mut cfg = Config::new();
+        cfg.insert(
+            "architectures".into(),
+            serde_json::json!(["Qwen3_5ForConditionalGeneration"]),
+        );
+        cfg.insert("model_type".into(), serde_json::json!("qwen3_5"));
+        cfg.insert(
+            "text_config".into(),
+            serde_json::json!({
+                "model_type": "qwen3_5_text",
+                "vocab_size": 8,
+                "hidden_size": hidden,
+                "intermediate_size": 64,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "rms_norm_eps": 1e-6,
+                "max_position_embeddings": 64,
+                "linear_conv_kernel_dim": 4,
+                "linear_key_head_dim": head_k_dim,
+                "linear_value_head_dim": head_v_dim,
+                "linear_num_key_heads": num_k_heads,
+                "linear_num_value_heads": num_v_heads,
+                "layer_types": ["linear_attention"],
+                "rope_parameters": {
+                    "rope_theta": 1000000.0,
+                    "partial_rotary_factor": 0.5,
+                    "mrope_section": [2, 2, 0]
+                }
+            }),
+        );
+
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("transformers", "4", "Qwen3_5ForConditionalGeneration"),
+                config: cfg,
+                tensors,
+                assets,
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .expect("header");
+        let ck = store
+            .checkpoint(&store.put_bytes(&header.to_cbor().unwrap()).unwrap())
+            .expect("checkpoint");
+        let plan = GgufMetadataPlan::from_checkpoint(&ck, Some("model")).expect("plan");
+
+        for (llama_name, expected_bytes) in [
+            ("blk.0.attn_qkv.weight", &q8_qkv_expected[0].bytes),
+            ("blk.0.ssm_out.weight", &full_out_expected[0].bytes),
+        ] {
+            let info = plan.tensor(llama_name).expect("tensor");
+            assert_eq!(info.ggml_type_name, "q8_0");
+            assert_eq!(info.read_mode, TensorReadMode::Direct);
+            assert!(info.qwen35_v_reorder.is_some());
+            let mut dst = vec![0u8; info.nbytes as usize];
+            plan.read_tensor_bytes(&ck, llama_name, &mut dst)
+                .expect("read direct ggml.q8_0 reordered tensor");
+            assert_eq!(
+                &dst, expected_bytes,
+                "direct ggml.q8_0 read of {llama_name} must match pre-reordered q8_0 bit-for-bit"
+            );
+        }
     }
 }
