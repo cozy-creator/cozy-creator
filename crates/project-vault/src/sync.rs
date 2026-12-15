@@ -821,7 +821,7 @@ mod tests {
 
     #[test]
     fn derive_from_unlocked_project_secret_roundtrip() {
-        let created = Keybag::create("proj-real", SecretString::from("passphrase-123".into()))
+        let created = Keybag::create("proj-real", SecretString::from("passphrase-123".to_owned()))
             .expect("create keybag");
         let unlocked = created
             .keybag
