@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{Digest, RunId};
 
+pub mod inspect;
 pub mod hub;
 pub mod project;
 pub use crate::machine::{GpuReading, GpuUse, HeldAnswer, HeldObject, HeldRequest, RemoveModel, RemovedModel};

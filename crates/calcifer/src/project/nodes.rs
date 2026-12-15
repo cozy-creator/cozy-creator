@@ -322,7 +322,7 @@ pub(super) async fn tools(api: &Arc<Api>, ids: impl IntoIterator<Item = String>,
 }
 
 /// Which nodes a read names: `shot_2`, or `shot_2.12` for one take of it.
-fn named(written: &Written, asked: &str) -> Result<(String, Option<u32>), Error> {
+pub(super) fn named(written: &Written, asked: &str) -> Result<(String, Option<u32>), Error> {
     let found = |name: &str| written.get(name).map(|held| held.name.clone());
     if let Some(name) = found(asked) {
         return Ok((name, None));

@@ -2223,6 +2223,7 @@ HOLDER=$(web_path "$HOME/.cozy/calcifer/calcifer.lock.holder") COZY=$(web_path "
 [ "$code" = 0 ] || check "agent: failed $(jq -c .failures "$json" 2> /dev/null): $(jq -c '(.failures // []) as $f | .seen | with_entries(select(.key as $k | $f | index($k)))' "$json" 2> /dev/null | head -c 2000) $(tail -c 500 "$OUT/agent.err")"
 for folder in $(jq -r '.seen.project.folder // empty, .seen.pier // empty' "$json" 2> /dev/null || true); do drop_folder "$folder"; done
 step "take identity and media facts across import, edit, reuse and YAML (cl-1336)"
+ARGV_LOG="$OUT/argv.log" COZY="$COZY" bash "$here/inspect-take.sh" "$OUT" || check "inspect take: public API check failed"
 COZY="$COZY" bash "$here/take-provenance.sh" "$OUT" || check "take provenance: public API check failed"
 }
 

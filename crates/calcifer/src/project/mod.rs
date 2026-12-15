@@ -28,6 +28,7 @@ mod retired_storage_tests;
 #[cfg(test)]
 mod web_seed_tests;
 pub(crate) mod host;
+mod inspect;
 mod jobs;
 pub(crate) mod journal;
 pub(crate) mod key;
@@ -294,6 +295,8 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route_layer(axum::middleware::from_fn(history::record))
         // Outside the history's: a write answered again is no edit of its own.
         .route_layer(axum::middleware::from_fn_with_state(api.clone(), keyed::answered))
+        // Inspection only needs local media. Do not attach a journal or resume jobs for this read.
+        .route("/v1/projects/{id}/inspect", get(inspect::inspect))
         .route_layer(axum::middleware::from_fn_with_state(api.clone(), vault::privacy))
         .route("/v1/projects/{id}/vault", get(vault::read).post(vault::write))
         .route("/v1/projects/{id}/vault/operations/{operation}", axum::routing::put(vault_operation::write).delete(vault_operation::acknowledge))

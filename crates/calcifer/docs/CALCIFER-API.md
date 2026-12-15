@@ -807,6 +807,28 @@ read settles and on `approve`, reading each asset's state, else its newest versi
 - `GET /v1/projects/{id}/canvas`: `{seq, cards: {name: {x, y, w?}}}`, the rows and the revision they're of. A name with no row isn't listed, and the page places it. `PATCH` `{cards: {name: {x, y, w?} | null}, placed?: {name: seq}}`: `{seq, kept?}`, these rows set and a null one gone, last move wins, to a hundredth, in one transaction, and `canvas` on `GET /v1/events`. A row in `placed` is the client's own working, a new box's place or a box pushed off another, with the revision of what it was worked out from (a read's `seq`, or the newest `canvas` it had heard): it is set only if no other client wrote that row after it, checked in the transaction (cl-800); one that was stands, and is answered in `kept` with its row now. A person's move goes unplaced. Nothing in it is an input. Each row records the revision and client (`Cozy-Client`) that wrote it.
 - `GET|HEAD /v1/projects/{id}/thumbs/{sha256}?w=&strip=&preview=`: a thumbnail, with `Cache-Control: immutable`, `sha256` with or without its `sha256:`. A picture keeps its alpha (PNG; JPEG with none); a video gives a poster, or with `strip=<n>` (1 to 32) one JPEG of `n` frames side by side; a sound gives a waveform (PNG). `w` (default 480, 16 to 2048) is its width, or each frame's, and it is never wider than the file. A video's poster is the first of its frames at 20, 35, 50, 65 and 80% whose luma isn't flat (a spread under 12 of 255, so not black), else the busiest of them. `preview=true` gives a video's preview, whatever `w` and `strip`: 3 s from its poster's frame on, or to its end, at most 480 px on its longer side, silent, as H.264 MP4 with Range, for a page to loop on a hover. It is made once per file, as the video lands or is imported, else on its first ask. For an audio file, `preview=true` asks for a FLAC playback copy when the browser can't decode the original. This copy is generated on demand and keeps the source sample rate and channel count. `404 file_missing` when the project has no such file here, `400 thumb_failed` when ffmpeg can't read it, which is kept for a day. Made by Calcifer's own ffmpeg, a few at a time, and kept in the project's `.thumbs/`.
 
+### Inspect a local take
+
+`GET /v1/projects/{id}/inspect?take=leap.1&at=0,1.5s,3s&audio=true&motion=true` reads one existing
+take under the project vault gate. A bare node resolves once to its approved take or newest completed take.
+The reply includes the resolved take, take ID, media digest and project revision. Files missing locally stay
+missing. The call never submits a model job or changes approvals.
+
+Choose one of `at` (up to 32 source times in seconds), `frames` (1–32 spread across the picture stream) or
+`frame` (one zero-based index). Without options, sample up to six pictures or analyze an audio-only file.
+Each sample reports the frame, time in seconds from the first decoded presentation timestamp, requested
+time where applicable and cell in the PNG sheet. Requests stay in input order, while distinct frames occupy
+cells in chronological row-major order, starting at zero. Timestamps use ffprobe's microsecond precision.
+An invalid selector or unavailable frame refuses the request. No clamping or silent substitution.
+
+`audio=true` checks the first audio stream. `present=false` indicates no such stream. Measurements include
+integrated LUFS, sample peak in dBFS when finite, and seconds of silence at or below −50 dB for at least
+250 ms. The waveform is a mono preview. `motion=true` measures mean absolute luma change at 32 × 18 on
+a 0–1 scale. Up to 32 local peaks exceeding 0.12 and three times the mean are possible cuts. Flashes and
+fast motion can also cause peaks. Sheets and waveforms are local paths under the project's `.thumbs`
+directory and are only usable while that view is available. Use short clips for review. The decoder scans
+presentation timestamps and limits analysis to 30 minutes and 60,000 video frames.
+
 ### Tools and Calcifer
 Calcifer fetches the tools it runs on first need, pinned builds held to their sha256, into `~/.cozy/tools`:
 ffmpeg (cuts, frames, clips) and uv (local code). No route asks for them.
