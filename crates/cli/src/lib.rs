@@ -17,6 +17,7 @@ mod daemon;
 mod dataset;
 mod dev;
 mod doctor;
+mod inspect;
 mod machine;
 mod model;
 mod node;
@@ -83,6 +84,8 @@ enum Command {
     Delete(node::Delete),
     /// What a file of nodes can hold: kinds, tools and their fields.
     Explain(node::Explain),
+    /// Inspect an existing take locally: exact frames, audio and motion, without a render.
+    Inspect(inspect::Args),
     /// Render only the named nodes, using current takes for their inputs.
     Render(render::Args),
     /// Show the current project's health and warnings.
@@ -238,6 +241,7 @@ async fn dispatch(ctx: &Context, command: Command) -> Result<ExitCode, Error> {
         Command::Run(args) => run::exec(ctx, args).await,
         Command::Get(args) => node::get(ctx, args).await,
         Command::Explain(args) => node::explain(ctx, args).await,
+        Command::Inspect(args) => inspect::exec(ctx, args).await,
         Command::Render(args) => render::exec(ctx, args).await,
         Command::Apply(args) => node::apply(ctx, args).await,
         Command::Diff(args) => node::diff(ctx, args).await,

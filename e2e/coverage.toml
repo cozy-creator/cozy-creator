@@ -238,6 +238,14 @@ test = "pr: run ls filters"
 test = "pr: a run followed, a snapshot, a cancel"
 ["run retry"]
 test = "pr: retry_elsewhere, a run its stand-in's end cut short completed on local as its second attempt: nothing to retry"
+[inspect]
+test = "pr: inspect-take, resolve a published take without any generation"
+"--frames" = "pr: inspect-take, evenly spaced samples and invalid counts"
+"--at" = "pr: inspect-take, out-of-order times, duplicates and frame-rate changes"
+"--frame" = "pr: inspect-take, exact zero-based cut frame and refusal past the end"
+"--audio" = "pr: inspect-take, measure a tone and detect an absent stream"
+"--motion" = "pr: inspect-take, detect the synthetic black-to-white change"
+
 ["render"]
 test = "pr: agent_render, only the named render (cl-1192): one with no take read says to render it first, a chain named in order, -n 2 as --json, an input changed and not rendered read as it stands, a joined render, a killed CLI, a failure stopping its readers"
 "--on" = "pr: agent_render, on local; without it, where Calcifer places it once the local-fit question says nothing; render_on_new, new:cpu: one rental quoted, agreed and rendered on (cl-1066)"
