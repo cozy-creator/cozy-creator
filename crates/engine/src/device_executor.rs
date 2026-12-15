@@ -201,7 +201,7 @@ impl std::error::Error for AbandonedPreparation {}
 
 /// Environment variable overriding the no-progress silence watchdog (in seconds) for executor
 /// commands.
-const ENV_EXEC_SILENCE_TIMEOUT_S: &str = "COZY_EXEC_SILENCE_TIMEOUT_S";
+pub(crate) const ENV_EXEC_SILENCE_TIMEOUT_S: &str = "COZY_EXEC_SILENCE_TIMEOUT_S";
 /// Default silence window (20 minutes) before a silent executor is considered wedged and stopped.
 const DEFAULT_EXEC_SILENCE_TIMEOUT_S: u64 = 20 * 60;
 /// Minimum allowed configured silence window (60 seconds) so cold loads are not prematurely killed.

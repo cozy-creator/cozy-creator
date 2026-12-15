@@ -130,10 +130,6 @@ use strassen::{Error, Result};
 
 /// Default consumer-GPU VRAM budget (6 GiB) when TensorD does not supply a cap.
 pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
-/// Fallback host-RAM budget (64 GiB) for retaining demoted `Map(Level::Ram)` warm runners when
-/// `varena::ledger::host::budget()` is unavailable (e.g. non-CUDA builds); live CUDA workers derive
-/// the safe budget dynamically from `varena::ledger::host::budget()`.
-pub const DEFAULT_HOST_RAM_RESIDENCY_BUDGET_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 /// Optional in-process hook handling `cozy:package/host.call-builtin` when running outside
 /// Engine's `ChildCall` broker (for example in standalone socket mode or contract tests).
@@ -163,9 +159,10 @@ pub struct ServerConfig {
     /// wire contract without a CUDA GPU. Defaults to `false` so production never fakes GPU runs.
     pub cpu_smoke_mode: bool,
     /// Optional explicit host-RAM cap (bytes) for retaining demoted `Map(Level::Ram)` warm
-    /// runners in host memory for fast PCIe reload. When `None`, live CUDA workers derive a safe
-    /// budget from `varena::ledger::host::budget()` (evicting LRU host-RAM runners whenever room
-    /// is tight); non-CUDA builds default to [`DEFAULT_HOST_RAM_RESIDENCY_BUDGET_BYTES`].
+    /// runners in host memory for fast PCIe/unified-memory reload. When `None`, workers derive a
+    /// safe budget dynamically from `varena::ledger::host::budget()` across CUDA, Metal, and CPU
+    /// builds (evicting LRU host-RAM runners whenever room is tight, or returning `0` if host
+    /// memory telemetry is unreadable).
     pub host_ram_budget_bytes: Option<u64>,
     /// `cozy-llama` IPC client & precomputed hidden-state override configuration (`minimax-h3`,
     /// `flux-2`). Refuses silent fallback to random embeddings unless `allow_synthetic_fallback`
@@ -5758,25 +5755,18 @@ impl ExecutorSession {
         if let Some(explicit) = self.config.host_ram_budget_bytes {
             return explicit;
         }
-        #[cfg(feature = "cuda")]
-        {
-            let host = varena::ledger::host::budget();
-            if host.total > 0 {
-                // Keep retained host-RAM warm runners within half of usable host memory and never
-                // exceed currently available host headroom (preserving >= 4 GiB OS reserve).
-                let half_total = (host.total / 2).max(0) as u64;
-                if host.room() <= 0 {
-                    return 0;
-                }
-                let retained_now = self.retained_host_ram_bytes();
-                let room_plus_retained = (host.room() as u64).saturating_add(retained_now);
-                return half_total.min(room_plus_retained);
-            }
+        let host = varena::ledger::host::budget();
+        if host.total <= 0 || host.room() <= 0 {
+            return 0;
         }
-        DEFAULT_HOST_RAM_RESIDENCY_BUDGET_BYTES
+        // Keep retained host-RAM warm runners within half of usable host memory and never
+        // exceed currently available host headroom (preserving >= 4 GiB OS reserve).
+        let half_total = (host.total / 2).max(0) as u64;
+        let retained_now = self.retained_host_ram_bytes();
+        let room_plus_retained = (host.room() as u64).saturating_add(retained_now);
+        half_total.min(room_plus_retained)
     }
 
-    #[cfg(feature = "cuda")]
     fn retained_host_ram_bytes(&self) -> u64 {
         self.constructions
             .values()

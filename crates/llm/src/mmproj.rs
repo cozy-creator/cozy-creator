@@ -45,45 +45,89 @@ use crate::vision::{MtmdVisionContext, VisionError};
 /// Subdirectory under the trusted executor `root` holding synthesized `mmproj` GGUF files.
 pub const MMPROJ_CACHE_DIR: &str = "mmproj-cache";
 
-/// Default maximum total size of cached `mmproj` `.gguf` files under `<root>/mmproj-cache/` (8 GiB).
+/// Default minimum free disk headroom preserved by `<root>/mmproj-cache/` (8 GiB, matching
+/// [`crate::gguf_cache::DEFAULT_MIN_FREE_HEADROOM_BYTES`]).
 ///
-/// Override via `COZY_LLM_MMPROJ_CACHE_MAX_BYTES` or `COZY_LLM_MMPROJ_CACHE_MAX_GIB`.
-pub const DEFAULT_MAX_MMPROJ_CACHE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// By default (`max_cache_bytes: None`), `<root>/mmproj-cache/` has no arbitrary fixed GiB ceiling
+/// and is governed dynamically by real free disk headroom (`platform::durable::space`): older
+/// cached `mmproj` files are LRU-evicted only when needed to preserve this free disk headroom (or
+/// when an operator explicitly sets `COZY_LLM_MMPROJ_CACHE_MAX_BYTES` /
+/// `COZY_LLM_MMPROJ_CACHE_MAX_GIB`).
+pub const DEFAULT_MIN_MMPROJ_FREE_HEADROOM_BYTES: u64 =
+    crate::gguf_cache::DEFAULT_MIN_FREE_HEADROOM_BYTES;
 
-/// Environment variable configuring the byte cap of `<root>/mmproj-cache/`.
+/// Environment variable configuring an optional explicit byte cap of `<root>/mmproj-cache/`.
 pub const ENV_MMPROJ_CACHE_MAX_BYTES: &str = "COZY_LLM_MMPROJ_CACHE_MAX_BYTES";
 
 /// Orphaned `.tmp-mmproj-*` files older than this age (15 minutes) are removed during pruning.
 const STALE_MMPROJ_TMP_AGE: Duration = Duration::from_secs(900);
 
-/// Configuration governing `<root>/mmproj-cache/` bounded LRU disk retention.
+/// Configuration governing `<root>/mmproj-cache/` disk headroom guards and optional byte ceiling.
+///
+/// By default (`max_cache_bytes: None`), there is no arbitrary hardcoded GiB cap:
+/// `<root>/mmproj-cache/` grows freely while preserving at least `min_free_headroom_bytes` of free
+/// filesystem space and LRU-evicts oldest entries only when free disk headroom requires it.
+/// Operators may optionally set `COZY_LLM_MMPROJ_CACHE_MAX_BYTES` /
+/// `COZY_LLM_MMPROJ_CACHE_MAX_GIB` (`Some(bytes)`) to enforce an explicit byte cap.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MmprojCacheConfig {
-    pub max_cache_bytes: u64,
+    pub max_cache_bytes: Option<u64>,
+    pub min_free_headroom_bytes: u64,
 }
 
 impl Default for MmprojCacheConfig {
     fn default() -> Self {
         Self {
-            max_cache_bytes: DEFAULT_MAX_MMPROJ_CACHE_BYTES,
+            max_cache_bytes: None,
+            min_free_headroom_bytes: DEFAULT_MIN_MMPROJ_FREE_HEADROOM_BYTES,
         }
     }
 }
 
 impl MmprojCacheConfig {
     /// Load configuration from defaults plus optional environment overrides:
-    /// - `COZY_LLM_MMPROJ_CACHE_MAX_BYTES`
-    /// - `COZY_LLM_MMPROJ_CACHE_MAX_GIB`
+    /// - `COZY_LLM_MMPROJ_CACHE_MAX_BYTES` / `COZY_LLM_MMPROJ_CACHE_MAX_GIB`: optional explicit cap
+    ///   (unset = no fixed GiB cap, governed by real free disk headroom).
+    /// - `COZY_LLM_MMPROJ_CACHE_MIN_FREE_BYTES` / `COZY_LLM_MMPROJ_CACHE_MIN_FREE_GIB`
     pub fn from_env() -> Self {
+        Self::from_env_values(
+            std::env::var(ENV_MMPROJ_CACHE_MAX_BYTES).ok().as_deref(),
+            std::env::var("COZY_LLM_MMPROJ_CACHE_MAX_GIB")
+                .ok()
+                .as_deref(),
+            std::env::var("COZY_LLM_MMPROJ_CACHE_MIN_FREE_BYTES")
+                .ok()
+                .as_deref(),
+            std::env::var("COZY_LLM_MMPROJ_CACHE_MIN_FREE_GIB")
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    fn from_env_values(
+        max_bytes_raw: Option<&str>,
+        max_gib_raw: Option<&str>,
+        min_free_bytes_raw: Option<&str>,
+        min_free_gib_raw: Option<&str>,
+    ) -> Self {
         let mut cfg = Self::default();
-        if let Ok(raw) = std::env::var(ENV_MMPROJ_CACHE_MAX_BYTES)
+        if let Some(raw) = max_bytes_raw
             && let Ok(bytes) = raw.trim().parse::<u64>()
         {
-            cfg.max_cache_bytes = bytes;
-        } else if let Ok(raw) = std::env::var("COZY_LLM_MMPROJ_CACHE_MAX_GIB")
+            cfg.max_cache_bytes = Some(bytes);
+        } else if let Some(raw) = max_gib_raw
             && let Ok(gib) = raw.trim().parse::<u64>()
         {
-            cfg.max_cache_bytes = gib.saturating_mul(1024 * 1024 * 1024);
+            cfg.max_cache_bytes = Some(gib.saturating_mul(1024 * 1024 * 1024));
+        }
+        if let Some(raw) = min_free_bytes_raw
+            && let Ok(bytes) = raw.trim().parse::<u64>()
+        {
+            cfg.min_free_headroom_bytes = bytes;
+        } else if let Some(raw) = min_free_gib_raw
+            && let Ok(gib) = raw.trim().parse::<u64>()
+        {
+            cfg.min_free_headroom_bytes = gib.saturating_mul(1024 * 1024 * 1024);
         }
         cfg
     }
@@ -334,10 +378,6 @@ pub fn checkpoint_has_vision_encoder(ck: &Checkpoint, component_name: Option<&st
     };
     comp.is_some_and(has_vision_encoder)
 }
-
-/// Hard upper bound (`4 GiB`) on a bundled `mmproj*.gguf` file materialized from a TensorFS
-/// checkpoint into `<root>/mmproj-cache/`.
-pub const MAX_BUNDLED_MMPROJ_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Maximum GGUF alignment accepted when materializing an imported `mmproj` GGUF component.
 const MAX_BUNDLED_GGUF_ALIGNMENT: u64 = 64 * 1024;
@@ -674,29 +714,48 @@ fn cleanup_stale_mmproj_temps_at(cache_dir: &Path, now: SystemTime, max_age: Dur
     removed
 }
 
-/// Enforce a bounded LRU byte cap over `<root>/mmproj-cache/` (oldest `mtime` evicted first),
-/// removing orphaned stale `.tmp-mmproj-*` files while NEVER evicting `protect` (the currently
-/// requested or newly written `mmproj` file).
+fn nearest_existing_ancestor(path: &Path) -> Option<&Path> {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.exists() {
+            return Some(p);
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+fn default_mmproj_free_space_bytes(path: &Path) -> Option<u64> {
+    let probe = nearest_existing_ancestor(path)?;
+    platform::durable::space(probe).ok().map(|s| s.free)
+}
+
+/// Enforce `config.max_cache_bytes` (when set) and `config.min_free_headroom_bytes` over
+/// `<root>/mmproj-cache/` via LRU eviction (oldest `mtime` first), removing orphaned stale
+/// `.tmp-mmproj-*` files while NEVER evicting `protect` (the currently requested or newly written
+/// `mmproj` file).
 pub fn prune_mmproj_cache(
     cache_dir: &Path,
     protect: Option<&Path>,
-    max_cache_bytes: u64,
+    config: &MmprojCacheConfig,
 ) -> MmprojCachePruneResult {
-    prune_mmproj_cache_at(
+    prune_mmproj_cache_with_free_at(
         cache_dir,
         protect,
-        max_cache_bytes,
+        config,
         SystemTime::now(),
         STALE_MMPROJ_TMP_AGE,
+        default_mmproj_free_space_bytes,
     )
 }
 
-fn prune_mmproj_cache_at(
+fn prune_mmproj_cache_with_free_at(
     cache_dir: &Path,
     protect: Option<&Path>,
-    max_cache_bytes: u64,
+    config: &MmprojCacheConfig,
     now: SystemTime,
     stale_tmp_age: Duration,
+    free_bytes_fn: impl FnOnce(&Path) -> Option<u64>,
 ) -> MmprojCachePruneResult {
     let Ok(dir_meta) = fs::symlink_metadata(cache_dir) else {
         return MmprojCachePruneResult::default();
@@ -758,24 +817,35 @@ fn prune_mmproj_cache_at(
     evictable.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
     let mut total_bytes: u64 = protected_bytes
         .saturating_add(evictable.iter().map(|e| e.bytes).sum::<u64>());
+    let mut effective_free = free_bytes_fn(cache_dir);
     let mut evicted_files = 0usize;
     let mut evicted_bytes = 0u64;
 
+    let constraints_met = |bytes: u64, free: Option<u64>| -> bool {
+        let within_budget = config.max_cache_bytes.is_none_or(|cap| bytes <= cap);
+        let enough_disk = free.is_none_or(|f| f >= config.min_free_headroom_bytes);
+        within_budget && enough_disk
+    };
+
     for entry in evictable {
-        if total_bytes <= max_cache_bytes {
+        if constraints_met(total_bytes, effective_free) {
             break;
         }
         match fs::remove_file(&entry.path) {
             Ok(()) => {
                 total_bytes = total_bytes.saturating_sub(entry.bytes);
+                if let Some(ref mut f) = effective_free {
+                    *f = f.saturating_add(entry.bytes);
+                }
                 evicted_files += 1;
                 evicted_bytes = evicted_bytes.saturating_add(entry.bytes);
                 tracing::info!(
                     evicted_path = %entry.path.display(),
                     evicted_mib = entry.bytes / (1024 * 1024),
                     remaining_mib = total_bytes / (1024 * 1024),
-                    max_cache_mib = max_cache_bytes / (1024 * 1024),
-                    "evicted LRU mmproj cache entry to stay within cache budget"
+                    max_cache_mib = ?config.max_cache_bytes.map(|b| b / (1024 * 1024)),
+                    min_free_headroom_mib = config.min_free_headroom_bytes / (1024 * 1024),
+                    "evicted LRU mmproj cache entry to stay within disk/cache budget"
                 );
             }
             Err(err) => {
@@ -794,6 +864,52 @@ fn prune_mmproj_cache_at(
         removed_stale_tmps,
         remaining_bytes: total_bytes,
     }
+}
+
+/// Ensure sufficient free disk space before materializing an `mmproj` file of `needed_bytes`,
+/// LRU-evicting older unprotected entries when needed to preserve `config.min_free_headroom_bytes`,
+/// and failing cleanly before writing if available space cannot fit `needed_bytes`.
+fn ensure_mmproj_disk_space_with_free(
+    cache_dir: &Path,
+    protect: Option<&Path>,
+    needed_bytes: u64,
+    config: &MmprojCacheConfig,
+    free_bytes_fn: impl FnOnce(&Path) -> Option<u64>,
+) -> Result<()> {
+    let Some(initial_free) = free_bytes_fn(cache_dir) else {
+        return Ok(());
+    };
+    let target_free = needed_bytes.saturating_add(config.min_free_headroom_bytes);
+    if initial_free >= target_free {
+        return Ok(());
+    }
+    let pre_prune_cfg = MmprojCacheConfig {
+        max_cache_bytes: config.max_cache_bytes,
+        min_free_headroom_bytes: target_free,
+    };
+    let pruned = prune_mmproj_cache_with_free_at(
+        cache_dir,
+        protect,
+        &pre_prune_cfg,
+        SystemTime::now(),
+        STALE_MMPROJ_TMP_AGE,
+        |_| Some(initial_free),
+    );
+    let effective_free = initial_free.saturating_add(pruned.evicted_bytes);
+    if effective_free < needed_bytes {
+        return Err(MmprojError::Io(format!(
+            "insufficient free disk space for mmproj ({needed_bytes} bytes needed, {effective_free} bytes free after LRU eviction)"
+        )));
+    }
+    if effective_free < target_free {
+        tracing::warn!(
+            needed_mib = needed_bytes / (1024 * 1024),
+            free_mib = effective_free / (1024 * 1024),
+            headroom_mib = config.min_free_headroom_bytes / (1024 * 1024),
+            "materializing mmproj below configured free-disk headroom after evicting older cache entries"
+        );
+    }
+    Ok(())
 }
 
 /// Materialize and cache a bundled raw `mmproj*.gguf` asset or TensorFS-imported `mmproj` GGUF
@@ -821,11 +937,6 @@ pub fn ensure_cached_bundled_mmproj(
                     "bundled mmproj asset `{component}/{asset_name}` is too small ({length} bytes)"
                 )));
             }
-            if length > MAX_BUNDLED_MMPROJ_BYTES {
-                return Err(MmprojError::Metadata(format!(
-                    "bundled mmproj asset `{component}/{asset_name}` ({length} bytes) exceeds max allowed size ({MAX_BUNDLED_MMPROJ_BYTES} bytes)"
-                )));
-            }
             if sha256.is_empty() || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(MmprojError::Metadata(format!(
                     "bundled mmproj asset `{component}/{asset_name}` has invalid sha256 `{sha256}`"
@@ -837,14 +948,21 @@ pub fn ensure_cached_bundled_mmproj(
             let cache_dir = root.join(MMPROJ_CACHE_DIR);
             let dest = cache_dir.join(format!("{digest}_bundled_{short_sha}_{safe_asset}.gguf"));
             let source_label = format!("{component}/{asset_name}");
-            let max_cache_bytes = MmprojCacheConfig::from_env().max_cache_bytes;
+            let cache_cfg = MmprojCacheConfig::from_env();
 
             if let Some(hit) = try_validate_cached_bundled_file(&dest, length, &source_label) {
-                let _ = prune_mmproj_cache(&cache_dir, Some(&hit.path), max_cache_bytes);
+                let _ = prune_mmproj_cache(&cache_dir, Some(&hit.path), &cache_cfg);
                 return Ok(hit);
             }
 
             let _ = cleanup_stale_mmproj_temps_at(&cache_dir, SystemTime::now(), STALE_MMPROJ_TMP_AGE);
+            ensure_mmproj_disk_space_with_free(
+                &cache_dir,
+                Some(&dest),
+                length,
+                &cache_cfg,
+                default_mmproj_free_space_bytes,
+            )?;
 
             // Stream asset in bounded 4 MiB chunks with a hard `length + 1` cap so a multi-GiB
             // bundled mmproj never buffers fully in RAM, validating the 24-byte GGUF magic header
@@ -897,7 +1015,7 @@ pub fn ensure_cached_bundled_mmproj(
                 Ok(())
             })?;
             touch_mmproj_lru_mtime(&res.path);
-            let _ = prune_mmproj_cache(&cache_dir, Some(&res.path), max_cache_bytes);
+            let _ = prune_mmproj_cache(&cache_dir, Some(&res.path), &cache_cfg);
             Ok(res)
         }
         BundledMmprojSource::ImportedComponent { component } => {
@@ -912,11 +1030,9 @@ pub fn ensure_cached_bundled_mmproj(
                     "failed to encode GGUF header for bundled mmproj component `{component}`: {e}"
                 ))
             })?;
-            if layout.expected_total_len < MIN_GGUF_HEADER_BYTES
-                || layout.expected_total_len > MAX_BUNDLED_MMPROJ_BYTES
-            {
+            if layout.expected_total_len < MIN_GGUF_HEADER_BYTES {
                 return Err(MmprojError::Metadata(format!(
-                    "bundled mmproj component `{component}` size {} bytes is outside allowed bounds ({MIN_GGUF_HEADER_BYTES}..={MAX_BUNDLED_MMPROJ_BYTES})",
+                    "bundled mmproj component `{component}` size {} bytes is smaller than minimum GGUF header ({MIN_GGUF_HEADER_BYTES} bytes)",
                     layout.expected_total_len
                 )));
             }
@@ -932,16 +1048,23 @@ pub fn ensure_cached_bundled_mmproj(
             let cache_dir = root.join(MMPROJ_CACHE_DIR);
             let dest = cache_dir.join(format!("{digest}_bundled_comp_{safe_comp}.gguf"));
             let source_label = format!("component:{component}");
-            let max_cache_bytes = MmprojCacheConfig::from_env().max_cache_bytes;
+            let cache_cfg = MmprojCacheConfig::from_env();
 
             if let Some(hit) =
                 try_validate_cached_bundled_file(&dest, layout.expected_total_len, &source_label)
             {
-                let _ = prune_mmproj_cache(&cache_dir, Some(&hit.path), max_cache_bytes);
+                let _ = prune_mmproj_cache(&cache_dir, Some(&hit.path), &cache_cfg);
                 return Ok(hit);
             }
 
             let _ = cleanup_stale_mmproj_temps_at(&cache_dir, SystemTime::now(), STALE_MMPROJ_TMP_AGE);
+            ensure_mmproj_disk_space_with_free(
+                &cache_dir,
+                Some(&dest),
+                layout.expected_total_len,
+                &cache_cfg,
+                default_mmproj_free_space_bytes,
+            )?;
 
             let res = write_bundled_bytes_atomic(
                 &dest,
@@ -1029,7 +1152,7 @@ pub fn ensure_cached_bundled_mmproj(
                 Ok(())
             })?;
             touch_mmproj_lru_mtime(&res.path);
-            let _ = prune_mmproj_cache(&cache_dir, Some(&res.path), max_cache_bytes);
+            let _ = prune_mmproj_cache(&cache_dir, Some(&res.path), &cache_cfg);
             Ok(res)
         }
     }
@@ -2270,14 +2393,21 @@ pub fn ensure_cached_mmproj_with_lora(
         .ok_or_else(|| MmprojError::Metadata("mmproj total file length overflow".into()))?;
 
     let cache_dir = root.join(MMPROJ_CACHE_DIR);
-    let max_cache_bytes = MmprojCacheConfig::from_env().max_cache_bytes;
+    let cache_cfg = MmprojCacheConfig::from_env();
 
     if let Some(hit) = try_validate_cached_file(&dest, &plan, expected_total_len) {
-        let _ = prune_mmproj_cache(&cache_dir, Some(&hit.path), max_cache_bytes);
+        let _ = prune_mmproj_cache(&cache_dir, Some(&hit.path), &cache_cfg);
         return Ok(hit);
     }
 
     let _ = cleanup_stale_mmproj_temps_at(&cache_dir, SystemTime::now(), STALE_MMPROJ_TMP_AGE);
+    ensure_mmproj_disk_space_with_free(
+        &cache_dir,
+        Some(&dest),
+        expected_total_len,
+        &cache_cfg,
+        default_mmproj_free_space_bytes,
+    )?;
 
     let res = write_mmproj_atomic(
         ck,
@@ -2288,7 +2418,7 @@ pub fn ensure_cached_mmproj_with_lora(
         expected_total_len,
     )?;
     touch_mmproj_lru_mtime(&res.path);
-    let _ = prune_mmproj_cache(&cache_dir, Some(&res.path), max_cache_bytes);
+    let _ = prune_mmproj_cache(&cache_dir, Some(&res.path), &cache_cfg);
     Ok(res)
 }
 
@@ -4429,11 +4559,19 @@ mod tests {
 
     #[test]
     fn mmproj_cache_lru_pruning_protects_active_entry_touches_mtime_and_cleans_stale_tmps() {
+        let default_cfg = MmprojCacheConfig::default();
         assert_eq!(
-            MmprojCacheConfig::default().max_cache_bytes,
-            8 * 1024 * 1024 * 1024,
-            "default mmproj-cache cap must be bounded at 8 GiB"
+            default_cfg.max_cache_bytes, None,
+            "default mmproj-cache must have no hardcoded GiB ceiling"
         );
+        assert_eq!(
+            default_cfg.min_free_headroom_bytes,
+            DEFAULT_MIN_MMPROJ_FREE_HEADROOM_BYTES,
+            "default mmproj-cache must preserve 8 GiB free disk headroom"
+        );
+        let env_capped = MmprojCacheConfig::from_env_values(None, Some("12"), None, Some("4"));
+        assert_eq!(env_capped.max_cache_bytes, Some(12 * 1024 * 1024 * 1024));
+        assert_eq!(env_capped.min_free_headroom_bytes, 4 * 1024 * 1024 * 1024);
 
         let (_store_dir, ck) =
             make_qwen3vl_fixture("Qwen3VLForConditionalGeneration", 2, &[], false);
@@ -4476,17 +4614,21 @@ mod tests {
         assert!(!stale_tmp.exists(), "stale .tmp-mmproj-* must be cleaned");
         assert!(fresh_tmp.exists(), "fresh in-flight .tmp-mmproj-* must be preserved");
 
-        // Plant another stale tmp to verify `prune_mmproj_cache_at` counter directly too.
+        // Plant another stale tmp to verify `prune_mmproj_cache_with_free_at` counter directly too.
         let stale_tmp2 = make_file(".tmp-mmproj-88888-2.gguf", 512, 1500);
 
-        // 4. Prune with budget fitting `first` + `newer_unused` (evicting `older_unused` only).
+        // 4. Prune with explicit cap fitting `first` + `newer_unused` (evicting `older_unused` only).
         let cap_two = first.bytes_on_disk + 4096;
-        let res = prune_mmproj_cache_at(
+        let res = prune_mmproj_cache_with_free_at(
             &cache_dir,
             None,
-            cap_two,
+            &MmprojCacheConfig {
+                max_cache_bytes: Some(cap_two),
+                min_free_headroom_bytes: 0,
+            },
             SystemTime::now(),
             STALE_MMPROJ_TMP_AGE,
+            |_| Some(64 * 1024 * 1024 * 1024),
         );
         assert_eq!(res.removed_stale_tmps, 1);
         assert!(!stale_tmp2.exists());
@@ -4500,20 +4642,45 @@ mod tests {
             "recently-hit mmproj entry must survive LRU eviction"
         );
 
-        // 5. Tight cap (`1` byte) with `protect = Some(&first.path)` MUST evict `newer_unused`
-        //    while NEVER evicting the protected active / newly written mmproj file!
-        let res_protected = prune_mmproj_cache_at(
+        // 5. Free-disk headroom eviction (with `max_cache_bytes: None`) while protecting `first.path`
+        //    MUST evict `newer_unused` and NEVER evict the protected active entry.
+        let res_headroom = prune_mmproj_cache_with_free_at(
             &cache_dir,
             Some(&first.path),
-            1,
+            &MmprojCacheConfig {
+                max_cache_bytes: None,
+                min_free_headroom_bytes: 8192,
+            },
             SystemTime::now(),
             STALE_MMPROJ_TMP_AGE,
+            |_| Some(4096),
         );
-        assert_eq!(res_protected.evicted_files, 1);
-        assert!(!newer_unused.exists(), "unprotected sibling must be evicted");
+        assert_eq!(res_headroom.evicted_files, 1);
+        assert!(!newer_unused.exists(), "unprotected sibling must be evicted for disk headroom");
         assert!(
             first.path.exists(),
             "protected active/newly written mmproj entry must NEVER be evicted"
+        );
+
+        // 6. Pre-write disk space guard rejects an entry larger than free disk (no 4 GiB hard cap).
+        let oos = ensure_mmproj_disk_space_with_free(
+            &cache_dir,
+            Some(&first.path),
+            6 * 1024 * 1024 * 1024,
+            &default_cfg,
+            |_| Some(2 * 1024 * 1024 * 1024),
+        );
+        assert!(oos.is_err(), "must reject mmproj exceeding available disk space");
+        assert!(
+            ensure_mmproj_disk_space_with_free(
+                &cache_dir,
+                Some(&first.path),
+                6 * 1024 * 1024 * 1024,
+                &default_cfg,
+                |_| Some(32 * 1024 * 1024 * 1024),
+            )
+            .is_ok(),
+            "must allow > 4 GiB mmproj when disk headroom is sufficient"
         );
     }
 

@@ -25,7 +25,6 @@ default = ["wasm"]
 wasm = ["dep:wasmtime"]
 # Real CUDA Driver / cuBLASLt / NCCL / Strassen kernel sidecar + varena VMM GPU execution across all Tier-1 + Tier-2 models.
 cuda = [
-    "dep:varena",
     "varena/cuda",
     "strassen/cuda",
     "strassen-components/cuda",
@@ -53,7 +52,6 @@ cuda = [
 ]
 # Real Apple Silicon Metal / MPS GPU execution for SDXL and FLUX.2 (`flux-2-klein-4b`, etc.).
 metal = [
-    "dep:varena",
     "varena/metal",
     "strassen/metal",
     "strassen-components/metal",
@@ -97,7 +95,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-varena = { workspace = true, optional = true }
+varena.workspace = true
 wasmtime = { version = "51.0.1", optional = true, default-features = false, features = ["cranelift", "runtime", "std", "component-model"] }
 
 [dev-dependencies]

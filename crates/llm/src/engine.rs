@@ -94,14 +94,17 @@ pub fn resolved_cpu_threads(configured: i32) -> i32 {
 /// when budgeting transformer layer offload (`1.5 GiB`).
 pub const DEFAULT_COMPUTE_SCRATCH_RESERVE_BYTES: u64 = 1536 * 1024 * 1024;
 
-/// Upper bound on automatic on-demand `n_ctx` growth when a request's prompt + `max_tokens`
-/// exceeds the default `4096` context window (e.g. `MiniMax-H3-Image-PE` T2I's 15.8 KiB
-/// `task_prompt.txt` ~3,800 tokens + 4,096 decode -> 8,192, and Edit's 38.4 KiB
-/// `edit/task_prompt.txt` ~9,500 tokens + multi-reference 1 MP images + 4,096 decode -> 18k-32k).
+/// Safe default cap on automatic on-demand `n_ctx` growth when live VRAM is tight or unavailable
+/// (e.g. 24 GB GPUs: `MiniMax-H3-Image-PE` T2I's 15.8 KiB `task_prompt.txt` ~3,800 tokens + 4,096
+/// decode -> 8,192, and Edit's 38.4 KiB `edit/task_prompt.txt` ~9,500 tokens + multi-reference 1 MP
+/// images + 4,096 decode -> 18k-32k). On larger GPUs (80–141 GB), [`dynamic_max_n_ctx`] scales
+/// above this cap up to the model's GGUF `context_length` whenever live free VRAM fits the KV cache.
 pub const AUTO_MAX_N_CTX: u32 = 32768;
 
-/// Maximum explicit per-request `n_ctx` allowed via IPC payload.
-pub const MAX_EXPLICIT_N_CTX: u32 = 32768;
+/// Maximum explicit per-request `n_ctx` accepted via IPC payload (`256K` tokens); runtime
+/// allocation is further bounded by the model's GGUF `context_length` and live free VRAM via
+/// [`dynamic_max_n_ctx`].
+pub const MAX_EXPLICIT_N_CTX: u32 = 262_144;
 
 /// Estimate F16 KV-cache VRAM bytes for `plan` at context length `n_ctx`.
 pub fn estimate_kv_cache_bytes(plan: &crate::loader::GgufMetadataPlan, n_ctx: u32) -> u64 {
@@ -520,6 +523,47 @@ impl GpuLayerBudget {
         }
         Some(next_ngl)
     }
+}
+
+/// Compute the dynamic upper bound on `n_ctx` growth given the loaded model's metadata
+/// `context_length` (`model_train_n_ctx`), an optional per-request explicit `n_ctx`, the estimated
+/// F16 KV-cache size per 4096 tokens (`kv_bytes_at_4k`), live available GPU VRAM, and the current
+/// context length (whose KV cache is freed before reallocation).
+///
+/// - When live VRAM is tight or unavailable, keeps [`AUTO_MAX_N_CTX`] (`32768`) as the safe
+///   default auto-growth floor (preserving 24 GB GPU safety).
+/// - On high-VRAM GPUs (80–141 GB) where live free VRAM comfortably fits larger KV caches beside
+///   [`DEFAULT_COMPUTE_SCRATCH_RESERVE_BYTES`], dynamically unlocks contexts up to
+///   `min(model_train_n_ctx, MAX_EXPLICIT_N_CTX)`.
+pub fn dynamic_max_n_ctx(
+    model_train_n_ctx: Option<u32>,
+    explicit_n_ctx: Option<u32>,
+    kv_bytes_at_4k: u64,
+    available_vram_bytes: Option<u64>,
+    current_n_ctx: u32,
+) -> u32 {
+    let model_cap = model_train_n_ctx
+        .filter(|&n| n > 0)
+        .map_or(MAX_EXPLICIT_N_CTX, |t| t.min(MAX_EXPLICIT_N_CTX));
+    let safe_floor = AUTO_MAX_N_CTX.min(model_cap);
+    let Some(avail) = available_vram_bytes else {
+        let requested = explicit_n_ctx.unwrap_or(0).min(model_cap);
+        return safe_floor.max(requested);
+    };
+
+    let kv_per_4k = kv_bytes_at_4k.max(128 * 1024 * 1024);
+    let current_kv = if current_n_ctx > 0 {
+        u64::from(current_n_ctx)
+            .saturating_mul(kv_per_4k)
+            .div_ceil(4096)
+    } else {
+        0
+    };
+    let kv_budget = avail
+        .saturating_add(current_kv)
+        .saturating_sub(DEFAULT_COMPUTE_SCRATCH_RESERVE_BYTES);
+    let vram_max_ctx = ((kv_budget / kv_per_4k).saturating_mul(4096)).min(u64::from(model_cap)) as u32;
+    vram_max_ctx.max(safe_floor).min(model_cap)
 }
 
 /// Compute a grown `n_ctx` when a request's required token count (`prompt + max_tokens`, or
@@ -3003,12 +3047,12 @@ pub mod live {
     use tensorfs::store::Checkpoint;
 
     use super::{
-        build_sampler_plan, check_final_norm_ith_fallback, compute_grown_n_ctx,
-        plan_text_hidden_state_batch, resolve_effective_drop_idx, validate_ggml_2d_tensor_layout,
-        EngineConfig, EngineError, GenerationOutput, GenerationStats, GpuLayerBudget,
-        HiddenStateCaptureState, HiddenStateOutput, HiddenStateSpec, HiddenStateStats,
-        HiddenStateTarget, LoadTimings, SamplerStep, StopStreamBuffer, TextHiddenStateBatchPlan,
-        AUTO_MAX_N_CTX, MAX_EXPLICIT_N_CTX, MAX_GPU_LOAD_ATTEMPTS,
+        build_sampler_plan, check_final_norm_ith_fallback, compute_grown_n_ctx, dynamic_max_n_ctx,
+        estimate_kv_cache_bytes, plan_text_hidden_state_batch, resolve_effective_drop_idx,
+        validate_ggml_2d_tensor_layout, EngineConfig, EngineError, GenerationOutput,
+        GenerationStats, GpuLayerBudget, HiddenStateCaptureState, HiddenStateOutput,
+        HiddenStateSpec, HiddenStateStats, HiddenStateTarget, LoadTimings, SamplerStep,
+        StopStreamBuffer, TextHiddenStateBatchPlan, MAX_GPU_LOAD_ATTEMPTS,
     };
     use crate::allocator::AllocatorBridge;
     use crate::ffi;
@@ -3325,6 +3369,7 @@ pub mod live {
         use_gpu: bool,
         offload_kqv: bool,
         flash_attn: ffi::LlamaFlashAttnType,
+        kv_bytes_at_4k: u64,
         load_timings: LoadTimings,
         // Keep the bridge alive at least as long as `ctx` and `model` so `ggml-cuda` free
         // callbacks invoked during `Drop` always observe a live `AllocatorBridge`.
@@ -3562,6 +3607,7 @@ pub mod live {
                     timings,
                     &attempt_cfg,
                     allocator.clone(),
+                    Some(estimate_kv_cache_bytes(plan, 4096)),
                 ) {
                     Ok(engine) => return Ok(engine),
                     Err(err @ EngineError::ContextInit(_)) if budget.allow_retry => {
@@ -3727,6 +3773,7 @@ pub mod live {
                     timings,
                     &attempt_cfg,
                     allocator.clone(),
+                    Some(estimate_kv_cache_bytes(plan, 4096)),
                 ) {
                     Ok(engine) => return Ok(engine),
                     Err(err @ EngineError::ContextInit(_)) if budget.allow_retry => {
@@ -3878,6 +3925,7 @@ pub mod live {
                     timings,
                     &attempt_cfg,
                     allocator.clone(),
+                    Some(estimate_kv_cache_bytes(plan, 4096)),
                 ) {
                     Ok(engine) => return Ok(engine),
                     Err(err @ EngineError::ContextInit(_)) if budget.allow_retry => {
@@ -3966,7 +4014,7 @@ pub mod live {
                 weight_bytes_loaded: model_size,
                 load_gbps,
             };
-            Self::finish_init(model, model_size, timings, config, allocator)
+            Self::finish_init(model, model_size, timings, config, allocator, None)
         }
 
         fn finish_init(
@@ -3975,6 +4023,7 @@ pub mod live {
             mut load_timings: LoadTimings,
             config: &EngineConfig,
             allocator: Option<Arc<AllocatorBridge>>,
+            kv_bytes_at_4k: Option<u64>,
         ) -> Result<Self, EngineError> {
             // SAFETY: `model` is non-null.
             let vocab = unsafe { ffi::llama_model_get_vocab(model) };
@@ -4070,6 +4119,7 @@ pub mod live {
                 use_gpu: config.n_gpu_layers != 0,
                 offload_kqv: cparams.offload_kqv,
                 flash_attn: config.flash_attn,
+                kv_bytes_at_4k: kv_bytes_at_4k.unwrap_or(512 * 1024 * 1024),
                 load_timings,
                 _allocator: allocator,
             };
@@ -4101,10 +4151,20 @@ pub mod live {
             // SAFETY: `self.model` is valid for the lifetime of `self`.
             let train_raw = unsafe { ffi::llama_model_n_ctx_train(self.model) };
             let train_n_ctx = (train_raw > 0).then_some(train_raw as u32);
-            let hard_cap = AUTO_MAX_N_CTX.max(
-                explicit_n_ctx
-                    .unwrap_or(0)
-                    .min(MAX_EXPLICIT_N_CTX),
+            let avail_vram = if self.use_gpu {
+                self._allocator
+                    .as_deref()
+                    .and_then(|alloc| alloc.device_vram_room(self.device))
+                    .map(|(free, cap)| free.min(cap))
+            } else {
+                None
+            };
+            let hard_cap = dynamic_max_n_ctx(
+                train_n_ctx,
+                explicit_n_ctx,
+                self.kv_bytes_at_4k,
+                avail_vram,
+                self.n_ctx,
             );
             if self.ctx.is_null() {
                 let cap = train_n_ctx
@@ -6978,6 +7038,46 @@ mod tests {
         assert_eq!(
             compute_grown_n_ctx(AUTO_MAX_N_CTX, 40000, Some(262144), AUTO_MAX_N_CTX),
             None
+        );
+    }
+
+    #[test]
+    fn dynamic_max_n_ctx_unlocks_long_context_on_large_vram_and_respects_tight_vram_and_model_cap()
+    {
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+        let kv_4k = 256 * mib;
+
+        // Tight 24 GB GPU (~2.5 GiB free): stays safely at AUTO_MAX_N_CTX (32768).
+        assert_eq!(
+            dynamic_max_n_ctx(Some(262_144), None, kv_4k, Some(2560 * mib), 4096),
+            AUTO_MAX_N_CTX
+        );
+
+        // 80 GB H100 (~56 GiB free): unlocks full model metadata context_length up to MAX_EXPLICIT_N_CTX.
+        assert_eq!(
+            dynamic_max_n_ctx(Some(262_144), None, kv_4k, Some(56 * gib), 4096),
+            262_144
+        );
+        assert_eq!(
+            dynamic_max_n_ctx(Some(65_536), Some(131_072), kv_4k, Some(120 * gib), 4096),
+            65_536
+        );
+
+        // Intermediate free VRAM (~6 GiB free + 256 MiB current KV - 1.5 GiB scratch = 4.75 GiB -> 19 * 4096 = 77824).
+        assert_eq!(
+            dynamic_max_n_ctx(Some(262_144), None, kv_4k, Some(6 * gib), 4096),
+            77_824
+        );
+
+        // Without VRAM telemetry (CPU-only): keeps AUTO_MAX_N_CTX for auto, honors explicit up to model cap.
+        assert_eq!(
+            dynamic_max_n_ctx(Some(262_144), None, kv_4k, None, 4096),
+            AUTO_MAX_N_CTX
+        );
+        assert_eq!(
+            dynamic_max_n_ctx(Some(262_144), Some(131_072), kv_4k, None, 4096),
+            131_072
         );
     }
 

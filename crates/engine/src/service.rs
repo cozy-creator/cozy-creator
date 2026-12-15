@@ -71,7 +71,7 @@ pub(crate) struct Service {
 }
 
 const SWEEP_EVERY: std::time::Duration = crate::reclaim::IDLE;
-const ENV_GPU_FENCE_TIMEOUT_S: &str = "COZY_GPU_FENCE_TIMEOUT_S";
+pub(crate) const ENV_GPU_FENCE_TIMEOUT_S: &str = "COZY_GPU_FENCE_TIMEOUT_S";
 const DEFAULT_GPU_FENCE_TIMEOUT_S: u64 = 10 * 60;
 const MIN_GPU_FENCE_TIMEOUT_S: u64 = 60;
 

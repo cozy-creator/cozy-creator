@@ -33,7 +33,7 @@ const LIFECYCLE_HEARTBEAT_TICK: Duration = Duration::from_secs(15);
 const LIFECYCLE_HEARTBEAT_MIN_STALE: Duration = Duration::from_secs(60);
 /// Environment variable overriding the maximum cumulative idle keepalive extension (in seconds)
 /// without a real job executing.
-const ENV_KEEPALIVE_MAX_EXTENSION_S: &str = "COZY_KEEPALIVE_MAX_EXTENSION_S";
+pub(crate) const ENV_KEEPALIVE_MAX_EXTENSION_S: &str = "COZY_KEEPALIVE_MAX_EXTENSION_S";
 /// Default cumulative idle keepalive cap (60 minutes) without a real job executing.
 const DEFAULT_KEEPALIVE_MAX_EXTENSION_S: i64 = 60 * 60;
 /// Minimum allowed configured keepalive cap (60 seconds).
