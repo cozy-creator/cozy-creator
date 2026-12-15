@@ -979,18 +979,14 @@ fn try_repair_unclosed_json_object(candidate: &str) -> Option<Map<String, Value>
             } else if ch == '"' {
                 in_string = false;
             }
-        } else {
-            match ch {
-                '"' => in_string = true,
-                '{' => expected_closers.push('}'),
-                '[' => expected_closers.push(']'),
-                '}' | ']' => {
-                    if expected_closers.pop() != Some(ch) {
-                        return None;
-                    }
-                }
-                _ => {}
-            }
+        } else if ch == '"' {
+            in_string = true;
+        } else if ch == '{' {
+            expected_closers.push('}');
+        } else if ch == '[' {
+            expected_closers.push(']');
+        } else if matches!(ch, '}' | ']') && expected_closers.pop() != Some(ch) {
+            return None;
         }
     }
     if in_string || expected_closers.is_empty() || expected_closers.len() > 2 {
@@ -1221,7 +1217,7 @@ pub fn parse_split_rewrite_output(
     let pos = clean_rewritten_prompt_for_profile(&trimmed[..split_at], profile_id);
     let neg_raw = match neg_parts {
         Some((head, tail)) if head.is_empty() => tail.to_owned(),
-        Some((head, tail)) if tail.is_empty() => head,
+        Some((head, "")) => head,
         Some((head, tail)) => format!("{head}\n{tail}"),
         None => String::new(),
     };
@@ -3607,6 +3603,7 @@ fn build_track_summaries(
     Ok(out)
 }
 
+#[allow(clippy::type_complexity)]
 fn build_arm_pairwise_matrix(
     active_arms: &[PromptExpanderArm],
     matches: &[ArenaMatchRecord],
@@ -6747,12 +6744,12 @@ mod tests {
             assert!(!it.dpg_questions.is_empty());
         }
 
-        // Verify deterministic contiguous sharding covers all 144 items with zero overlap
+        // Verify deterministic sharding covers all 144 items with zero overlap
         let all_refs: Vec<&PromptExpanderItem> = corpus.items.iter().collect();
         let mut combined = Vec::new();
         for shard_idx in 1..=4 {
             let (s, t) = parse_shard_spec(&format!("{shard_idx}/4")).unwrap();
-            let slice = apply_item_shard(&all_refs, s, t);
+            let slice = apply_item_shard(&all_refs, Some((s, t)));
             assert_eq!(slice.len(), 36);
             combined.extend(slice.into_iter().map(|i| i.id.clone()));
         }
@@ -6764,17 +6761,16 @@ mod tests {
     #[test]
     fn rewrite_profile_4561_json_repair_negative_split_and_pony_prefix_work() {
         // 1. Fibo-2 JSON EOF-brace repair
-        let fibo_profile = resolve_rewrite_profile("fibo-2", "fibo-2/generate", None, &[], false);
+        let fibo_profile = resolve_rewrite_profile("fibo-2/generate", None, &[], false);
         assert!(fibo_profile.json_output);
         let repaired = clean_rewritten_prompt_for_profile(
             r#"{"short_description":"red mug on table","objects":[{"description":"mug"}]"#,
-            &fibo_profile,
+            Some(&fibo_profile.id),
         );
         assert!(serde_json::from_str::<Value>(&repaired).is_ok());
 
         // 2. Pony V6 split POSITIVE / NEGATIVE + positive-prefix contract check
         let pony_profile = resolve_rewrite_profile(
-            "sdxl-pony",
             "sdxl/generate",
             Some("purplesmartai/pony-diffusion-v6-xl@0.1.0"),
             &["dialect-pony".to_owned()],
@@ -6782,8 +6778,8 @@ mod tests {
         );
         let (pos, neg) = parse_split_rewrite_output(
             "POSITIVE:\nscore_9, score_8_up, score_7_up, source_anime, 1girl, cyber samurai\n\nNEGATIVE:\nscore_6, score_5, score_4, worst quality, blurry",
-            &pony_profile,
             true,
+            Some(&pony_profile.id),
         );
         assert!(pos.starts_with("score_9, score_8_up, score_7_up"));
         assert!(neg.as_deref().is_some_and(|n| n.contains("score_6")));

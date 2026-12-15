@@ -309,6 +309,7 @@ pub fn apply_item_shard<'a>(
 ///   24 OCR/Typography (posters, manga speech bubbles, signs, book covers) + 16 Aesthetic/SDXL-dialect.
 /// - **Track 2 (`edit`, 16 items):** All 7 official GEdit-Bench edit categories (`<edit:ref1>`).
 /// - **Track 3 (`ref`, 16 items):** Subject/character/animal/product/outfit recontextualization (`<ref1>`).
+#[allow(clippy::vec_init_then_push)]
 pub fn large_n_prompt_expander_corpus() -> PromptExpanderCorpus {
     let mut items = Vec::with_capacity(144);
 

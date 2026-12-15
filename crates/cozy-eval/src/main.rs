@@ -2359,7 +2359,7 @@ fn run_cli() -> Result<ExitCode> {
                 loaded_corpus.filter_items(cat_filter.as_deref(), item_filter.as_deref());
             if let Some(ref shard_spec) = shard {
                 let (shard_idx, shard_total) = parse_shard_spec(shard_spec)?;
-                filtered_items = apply_item_shard(&filtered_items, shard_idx, shard_total);
+                filtered_items = apply_item_shard(&filtered_items, Some((shard_idx, shard_total)));
             }
             if filtered_items.is_empty() {
                 return Err(EvalError::Config(

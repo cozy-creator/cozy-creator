@@ -250,15 +250,13 @@ pub fn resolve_dpg_questions(item: &EvalItem) -> Vec<DpgQuestion> {
 /// Return whether a [`DpgQuestion`] expects a `Yes` (`true`, default) or `No` (`false`,
 /// absence/negative-constraint check when `expected` is `"no"`, `"false"`, `"absent"`, or `"0"`).
 pub fn dpg_expected_yes(q: &DpgQuestion) -> bool {
-    match q
-        .expected
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("no" | "false" | "absent" | "0") => false,
-        _ => true,
-    }
+    !matches!(
+        q.expected
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("no" | "false" | "absent" | "0")
+    )
 }
 
 /// Evaluate the official DPG-Bench VQA dependency graph over `questions` and raw VLM `Yes`/`No`
