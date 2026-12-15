@@ -11481,11 +11481,20 @@ if __name__ == "__main__":
         llm_session
             .loaded_manifests
             .insert("qwen4-ask".into(), vec!["sha256:qwen4".into()]);
+        if let Some(entry) = pool.models.lock().unwrap().get_mut(&llm_session.executor.birth.pid) {
+            entry
+                .constructions
+                .insert("qwen4-ask".into(), vec!["sha256:qwen4".into()]);
+        }
         let llm_birth = llm_session.executor.birth.clone();
         assert!(matches!(
             pool.keep_idle(&engine, llm_session).expect("keep llm idle"),
             Disposition::Cached
         ));
+        assert!(
+            pool.warm_gpu_constructions().contains("qwen4-ask"),
+            "idle cozy-llama must be tracked as GPU-warm before cross-executor demotion"
+        );
 
         // 1. Incoming `cozy-runtime` job needing 14 GiB on 32 GiB GPU: demotes standalone
         //    `cozy-llama` via `Command::Map(Level::Ram)` instead of killing the PID!
