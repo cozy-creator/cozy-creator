@@ -227,7 +227,7 @@ def main() -> None:
         assert relative["created"] is True and Path(relative["path"]).resolve() == case / "nested" / "film"
         # cl-980: `cozy new` and the page's New are one create, Calcifer's `POST /v1/projects {path}`: what the CLI made is in the index
         # the page lists, and a create by name alone, the page's old second way, is gone.
-        holder = json.loads((Path.home() / ".cozy" / "calcifer" / "calcifer.lock.holder").read_text())
+        holder = json.loads(next((p for p in ([Path(os.environ["XDG_RUNTIME_DIR"]) / "cozy/calcifer.lock.holder"] if os.environ.get("XDG_RUNTIME_DIR") else []) + [Path.home() / ".cozy/run/calcifer.lock.holder", Path.home() / ".cozy/calcifer/calcifer.lock.holder"] if p.exists()), Path.home() / ".cozy/run/calcifer.lock.holder").read_text())
         def calcifer(method: str, path: str, body: object = None) -> tuple[int, str]:
             request = urllib.request.Request(f"http://{holder['address']}{path}", method=method,
                 data=None if body is None else json.dumps(body).encode(),

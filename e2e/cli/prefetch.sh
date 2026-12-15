@@ -15,7 +15,7 @@
 # pre_page: a page's events stream, held open ($PRE_PAGE), as the page's own fetch asks it (cl-985); pre_show <project folder>: what
 # it shows now; pre_end: the page gone, the link as it was.
 pre_page() {
-  local lock=$HOME/.cozy/calcifer/calcifer.lock.holder
+  local lock=$(calcifer_holder_path)
   [ -z "${PRE_PAGE:-}" ] || return 0
   PRE_HEADERS=(-H "Host: $(jq -r .address "$lock")" -H 'Sec-Fetch-Site: same-origin' -H 'Sec-Fetch-Mode: cors' -H 'Sec-Fetch-Dest: empty' -H 'cozy-project-storage: 3')
   curl -sSN "${PRE_HEADERS[@]}" -H 'Accept: text/event-stream' "http://$(jq -r .address "$lock")/v1/events" > "$OUT/pre-page.sse" 2>&1 & PRE_PAGE=$!
@@ -24,7 +24,7 @@ pre_page() {
   [ -n "$PRE_STREAM" ] || { check "prefetch: the page's stream said no hello: $(head -c 300 "$OUT/pre-page.sse")"; pre_end; return 1; }
 }
 pre_show() {
-  local lock=$HOME/.cozy/calcifer/calcifer.lock.holder id
+  local lock=$(calcifer_holder_path) id
   id=$(status "$1" | jq -r '.id // empty')
   [ -n "$id" ] || { check "prefetch: $1 has no id: $(head -c 300 "$OUT/status.err")"; return 1; }
   curl -fsS -X PUT "${PRE_HEADERS[@]}" -H "Origin: http://$(jq -r .address "$lock")" -H 'Content-Type: application/json' \
@@ -215,7 +215,7 @@ began=$(date -u +%s%3N)
 # The page, open on the project: its box says so beside Render, which it presses.
 chrome=$(web_chrome)
 if [ -n "$chrome" ] && [ -x "$chrome" ] && pw=$(web_playwright core "$pw" "$OUT/pre-npm.log"); then
-  HOLDER=$HOME/.cozy/calcifer/calcifer.lock.holder CHROME=$chrome PLAYWRIGHT=$pw/node_modules/playwright-core SHOT=$OUT/pre-ready-page LAST_LOOK=$OUT/pre-ready-page \
+  HOLDER=$(calcifer_holder_path) CHROME=$chrome PLAYWRIGHT=$pw/node_modules/playwright-core SHOT=$OUT/pre-ready-page LAST_LOOK=$OUT/pre-ready-page \
     node "$here/web/ready.js" "$P" made 'this computer' > "$OUT/pre-ready-page.json" 2> "$OUT/pre-ready-page.err" || code=$?
   [ "$code" = 0 ] || check "prefetch ready: the page: $(jq -c '{failures, seen}' "$OUT/pre-ready-page.json" 2> /dev/null | head -c 1500) $(tail -c 400 "$OUT/pre-ready-page.err")"
 else
@@ -1039,7 +1039,7 @@ sealed_end
 }
 # sealed_show <ids JSON>: the page shows those projects. sealed_end: the page gone, stand-s ended, the encrypted project locked.
 sealed_show() {
-  local lock=$HOME/.cozy/calcifer/calcifer.lock.holder
+  local lock=$(calcifer_holder_path)
   curl -fsS -X PUT "${PRE_HEADERS[@]}" -H "Origin: http://$(jq -r .address "$lock")" -H 'Content-Type: application/json' \
     -d "$(jq -nc --argjson ids "$1" '{projects: $ids}')" "http://$(jq -r .address "$lock")/v1/events/$PRE_STREAM" > "$OUT/sealed-show.json" 2>&1 \
     || { check "sealed: the page couldn't show $1: $(tail -c 300 "$OUT/sealed-show.json")"; return 1; }

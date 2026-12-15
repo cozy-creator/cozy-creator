@@ -12,6 +12,20 @@ require_ci_rental_hub "${HUB:-isolated}" || exit 2
 MODEL_DETAILS=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../e2e" && pwd)/model-details.py
 LEDGER=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/ledger.py
 model_details() { python3 "$MODEL_DETAILS" "$1"; }
+calcifer_holder_path() {
+  local p
+  for p in \
+    "${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/cozy/calcifer.lock.holder}" \
+    "$HOME/.cozy/run/calcifer.lock.holder" \
+    "$HOME/.cozy/calcifer/calcifer.lock.holder"; do
+    [ -n "$p" ] && [ -e "$p" ] && { printf '%s\n' "$p"; return 0; }
+  done
+  if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
+    printf '%s\n' "$XDG_RUNTIME_DIR/cozy/calcifer.lock.holder"
+  else
+    printf '%s\n' "$HOME/.cozy/run/calcifer.lock.holder"
+  fi
+}
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd); R=$OUT/results.txt
 say() { echo "$(date -u +%T) $*" | tee -a "$R"; }
 # Made up, and here so each published session shows its scrub ran (e2e/publish): in its log, results.txt and this file it reads `Bearer [scrubbed]`.

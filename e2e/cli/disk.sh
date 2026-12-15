@@ -389,7 +389,7 @@ J '[.board.said[]? | .message] | any(test("^roomless: This computer needs [0-9.]
 # The page, open on the project: its box says so, on the canvas and opened.
 chrome=$(web_chrome)
 if [ -n "$chrome" ] && [ -x "$chrome" ] && pw=$(web_playwright core "$pw" "$OUT/room-npm.log"); then
-  HOLDER=$HOME/.cozy/calcifer/calcifer.lock.holder CHROME=$chrome PLAYWRIGHT=$pw/node_modules/playwright-core SHOT=$OUT/room-page LAST_LOOK=$OUT/room-page \
+  HOLDER=$(calcifer_holder_path) CHROME=$chrome PLAYWRIGHT=$pw/node_modules/playwright-core SHOT=$OUT/room-page LAST_LOOK=$OUT/room-page \
     node "$here/web/room.js" "$P" roomless > "$OUT/room-page.json" 2> "$OUT/room-page.err" || code=$?
   J '.failures | length == 0' "$OUT/room-page.json" 2> /dev/null \
     || check "disk room: the page: $(jq -c '{failures, seen}' "$OUT/room-page.json" 2> /dev/null | head -c 1500) $(tail -c 400 "$OUT/room-page.err")"

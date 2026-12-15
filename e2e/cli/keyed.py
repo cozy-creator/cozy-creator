@@ -49,7 +49,7 @@ def main() -> int:
     if made.returncode != 0:
         print(json.dumps({"failures": ["new"], "seen": made.stderr[-1000:]}))
         return 1
-    holder = json.loads((Path.home() / ".cozy/calcifer/calcifer.lock.holder").read_text())
+    holder = json.loads(next((p for p in ([Path(os.environ["XDG_RUNTIME_DIR"]) / "cozy/calcifer.lock.holder"] if os.environ.get("XDG_RUNTIME_DIR") else []) + [Path.home() / ".cozy/run/calcifer.lock.holder", Path.home() / ".cozy/calcifer/calcifer.lock.holder"] if p.exists()), Path.home() / ".cozy/run/calcifer.lock.holder").read_text())
     address = urlsplit(f"http://{holder['address']}")
     host, port = address.hostname or "127.0.0.1", address.port or 80
     at = f"/v1/projects/{quote(str(project.absolute()), safe='')}"

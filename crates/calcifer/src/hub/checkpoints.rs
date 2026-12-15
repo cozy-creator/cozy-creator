@@ -130,10 +130,15 @@ struct DefaultModel {
 
 static NAMED: OnceLock<Mutex<HashMap<String, (Instant, DefaultModel)>>> = OnceLock::new();
 
-/// What was read so far, kept across a restart in Calcifer's home (`kept-families.json`): a restart's first list says them (cl-1010).
+/// What was read so far, kept across a restart in Cozy's cache (`kept-families.json`): a restart's first list says them (cl-1010).
 fn named_so_far(api: &Api) -> &'static Mutex<HashMap<String, (Instant, DefaultModel)>> {
     NAMED.get_or_init(|| {
-        let kept: HashMap<String, (i64, DefaultModel)> = std::fs::read(kept_families(api)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        let primary = kept_families(api);
+        let legacy = api.machines.hubs.home().calcifer().join("kept-families.json");
+        let raw = std::fs::read(&primary)
+            .ok()
+            .or_else(|| (legacy != primary).then(|| std::fs::read(&legacy).ok()).flatten());
+        let kept: HashMap<String, (i64, DefaultModel)> = raw.and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
         let now = crate::store::now_ms();
         let at = |ms: i64| Instant::now().checked_sub(Duration::from_millis((now - ms).max(0) as u64)).unwrap_or_else(Instant::now);
         Mutex::new(kept.into_iter().map(|(key, (ms, model))| (key, (at(ms), model))).collect())
@@ -141,7 +146,7 @@ fn named_so_far(api: &Api) -> &'static Mutex<HashMap<String, (Instant, DefaultMo
 }
 
 fn kept_families(api: &Api) -> std::path::PathBuf {
-    api.machines.hubs.home().calcifer().join("kept-families.json")
+    api.machines.hubs.home().cache_dir().join("kept-families.json")
 }
 
 /// Keeps what was read so far for the next start, each with when (Unix ms).
@@ -149,7 +154,16 @@ fn keep_families(api: &Api) {
     let now = (crate::store::now_ms(), Instant::now());
     let kept: HashMap<String, (i64, DefaultModel)> = named_so_far(api).lock().expect("named lock").iter()
         .map(|(key, (at, model))| (key.clone(), (now.0 - now.1.duration_since(*at).as_millis() as i64, model.clone()))).collect();
-    let _ = platform::durable::replace(&kept_families(api), &serde_json::to_vec(&kept).expect("serializes"), 0o600);
+    let path = kept_families(api);
+    if let Some(parent) = path.parent() {
+        let _ = platform::durable::private_dir(parent);
+    }
+    if platform::durable::replace(&path, &serde_json::to_vec(&kept).expect("serializes"), 0o600).is_ok() {
+        let legacy = api.machines.hubs.home().calcifer().join("kept-families.json");
+        if legacy != path {
+            let _ = std::fs::remove_file(&legacy);
+        }
+    }
 }
 
 /// A declared default: its family label or header, its real checkpoint kind, and its card for tag caching.

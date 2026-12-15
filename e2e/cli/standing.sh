@@ -36,7 +36,7 @@ fi
 
 protocol_free() {
 step "a project route answers a client sending no protocol header, and there's no protocol proof to ask (cl-1066)"
-local dir=$OUT/standing-plain holder=$HOME/.cozy/calcifer/calcifer.lock.holder encoded code
+local dir=$OUT/standing-plain holder=$(calcifer_holder_path) encoded code
 cozy --json new --unencrypted "$dir" > "$OUT/standing-plain-new.json" 2>&1 || { check "protocol_free: cozy new: $(tail -c 300 "$OUT/standing-plain-new.json")"; return; }
 encoded=$(python3 -c 'from urllib.parse import quote; import os,sys; print(quote(os.path.abspath(sys.argv[1]), safe=""))' "$dir")
 code=$(curl -sS -o "$OUT/standing-plain-state.json" -w '%{http_code}' -H "Authorization: Bearer $(jq -r .token "$holder")" \

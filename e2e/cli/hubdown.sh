@@ -154,7 +154,7 @@ git_url() {
   said=$(jq -r '[.packages[] | select(.package == "local/ci-hub-pkg") | .source | select(startswith("git+"))] | unique | join(" ")' "$OUT/git-moved.json") || said=
   [ "$said" = "git+$repo@$now#subdirectory=$folder" ] || check "git url: installed again at $now, it's listed from '${said:-nothing}'"
   # A repository's tools are in the canvas's list (`GET /v1/tools`) once installed, named at their commit and said from it.
-  local boxed=e2e/cli/project/boxed holder=$HOME/.cozy/calcifer/calcifer.lock.holder id
+  local boxed=e2e/cli/project/boxed holder=$(calcifer_holder_path) id
   cozy --json package install "$repo/tree/$now/$boxed" --on local > "$OUT/git-tools.ndjson" 2> "$OUT/git-tools.err" \
     || { check "git url: installing $boxed at $now failed: $(hd_said "$OUT/git-tools.ndjson" "$OUT/git-tools.err")"; return; }
   id="$repo@$now/$boxed/plain"
@@ -211,7 +211,7 @@ hub_down_install() {
     [ -n "$held" ] && break
     sleep 1
   done
-  [ -n "$held" ] || check "hub down install: this computer didn't hold $E2E_RELAY 0.1.0 two minutes after its install: $(grep -a 'held here' "$HOME/.cozy/calcifer/diagnostics.log" 2> /dev/null | tail -2)"
+  [ -n "$held" ] || check "hub down install: this computer didn't hold $E2E_RELAY 0.1.0 two minutes after its install: $(grep -a 'held here' "$(calcifer_diagnostics_path)" 2> /dev/null | tail -2)"
   # Local code calling the same root package, locked and run here with the Hub up: what uv holds for a lock with it down.
   hd_relay "$OUT/hdi-warm" hdi_warm
   cell hdi-warm "$OUT/hdi-warm/relay" "text=warm" || true

@@ -183,7 +183,7 @@ step "a machine's GPU use is followed across its restart, never refused for it (
 local holder follower stand_holder stand_pid
 cozy --json machine show local > "$OUT/set-local.json" || { check "gpu use: machine show local"; return; }
 stand_in stand-g || return
-holder=$HOME/.cozy/calcifer/calcifer.lock.holder
+holder=$(calcifer_holder_path)
 curl -sS -N -o "$OUT/gpus.sse" -w '%{http_code}' -H "Authorization: Bearer $(jq -r .token "$holder")" -H 'Accept: text/event-stream' \
   "http://$(jq -r .address "$holder")/v1/machines/stand-g/gpus" > "$OUT/gpus.code" 2> "$OUT/gpus.err" & follower=$!
 for _ in $(seq 60); do [ "$(gpus_read)" -ge 1 ] && break; sleep 0.5; done

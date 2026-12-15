@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import urllib.error
@@ -34,7 +35,7 @@ def main() -> int:
     parser.add_argument("--file", action="append", default=[], help="NAME=FILE")
     parser.add_argument("--count", type=int, default=1)
     args = parser.parse_args()
-    holder = json.loads((Path.home() / ".cozy/calcifer/calcifer.lock.holder").read_text())
+    holder = json.loads(next((p for p in ([Path(os.environ["XDG_RUNTIME_DIR"]) / "cozy/calcifer.lock.holder"] if os.environ.get("XDG_RUNTIME_DIR") else []) + [Path.home() / ".cozy/run/calcifer.lock.holder", Path.home() / ".cozy/calcifer/calcifer.lock.holder"] if p.exists()), Path.home() / ".cozy/run/calcifer.lock.holder").read_text())
     base = "http://" + holder["address"]
     headers = {"Authorization": "Bearer " + holder["token"]}
     files: list[dict[str, str]] = []

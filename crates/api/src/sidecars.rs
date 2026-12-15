@@ -582,26 +582,38 @@ fn parse_strassen_rc_semver(tag: &str) -> Option<(u64, u64, u64)> {
 }
 
 /// Resolves writable destination directories and fallback search directories matching
-/// Engine's `local_sidecars::resolve_dirs` conventions (`~/.cozy/bin` for user installs and
-/// read-only system-install fallback).
+/// Engine's `local_sidecars::resolve_dirs` conventions.
+///
+/// Reserves `~/.cozy/sidecars/v<ver>/` strictly for native GPU sidecars on standard user installs
+/// (`~/.local/bin/cozy`, legacy `~/.cozy/bin/cozy`, or read-only system installs such as
+/// `/usr/local/bin` / Homebrew). Dedicated writable pod/custom prefixes keep their split layout.
 pub fn resolve_dirs(home: &Home, installed_exe: Option<&Path>) -> io::Result<SidecarDirs> {
-    let user_bin = home.root().join("bin");
+    let sidecars_dir = home.sidecars_versioned(env!("CARGO_PKG_VERSION"));
+    let legacy_user_bin = home.root().join("bin");
+    let canonical_user_bin = home.binary().parent().map(Path::to_path_buf);
     let primary_bin = installed_exe.and_then(|p| p.parent().map(Path::to_path_buf));
     let primary_lib = primary_bin.as_deref().map(resolve_strassen_lib_dir);
 
-    let primary_writable = match (&primary_bin, &primary_lib) {
-        (Some(bin), Some(lib)) => is_dir_writable(bin) && is_dir_writable(lib),
-        _ => false,
-    };
+    let is_user_bin = primary_bin.as_ref().is_some_and(|bin| {
+        *bin == legacy_user_bin
+            || canonical_user_bin
+                .as_ref()
+                .is_some_and(|local| local == bin)
+    });
+    let primary_writable = !is_user_bin
+        && match (&primary_bin, &primary_lib) {
+            (Some(bin), Some(lib)) => is_dir_writable(bin) && is_dir_writable(lib),
+            _ => false,
+        };
 
     let (bin_dir, lib_dir) = if primary_writable {
         (
-            primary_bin.clone().unwrap_or_else(|| user_bin.clone()),
-            primary_lib.clone().unwrap_or_else(|| user_bin.clone()),
+            primary_bin.clone().unwrap_or_else(|| sidecars_dir.clone()),
+            primary_lib.clone().unwrap_or_else(|| sidecars_dir.clone()),
         )
     } else {
-        fs::create_dir_all(&user_bin)?;
-        (user_bin.clone(), user_bin.clone())
+        fs::create_dir_all(&sidecars_dir)?;
+        (sidecars_dir.clone(), sidecars_dir.clone())
     };
 
     let mut extra_bin_dirs = Vec::new();
@@ -613,7 +625,8 @@ pub fn resolve_dirs(home: &Home, installed_exe: Option<&Path>) -> io::Result<Sid
     if let Some(dir) = primary_bin {
         push_bin(dir);
     }
-    push_bin(user_bin.clone());
+    push_bin(sidecars_dir.clone());
+    push_bin(legacy_user_bin.clone());
 
     let mut extra_lib_dirs = Vec::new();
     let mut push_lib = |dir: PathBuf| {
@@ -624,17 +637,13 @@ pub fn resolve_dirs(home: &Home, installed_exe: Option<&Path>) -> io::Result<Sid
     if let Some(dir) = primary_lib {
         push_lib(dir);
     }
-    push_lib(user_bin);
+    push_lib(sidecars_dir);
+    push_lib(legacy_user_bin);
     #[cfg(unix)]
     {
         push_lib(PathBuf::from("/usr/local/lib/cozy/strassen"));
         push_lib(PathBuf::from("/usr/local/lib"));
     }
-    push_lib(
-        home.root()
-            .join("sidecars")
-            .join(format!("v{}", env!("CARGO_PKG_VERSION"))),
-    );
     push_lib(home.root().join("runtime").join("strassen"));
 
     Ok(SidecarDirs {
@@ -1173,23 +1182,24 @@ mod provision {
         let signer =
             release::strassen_sums(&tag, &sums, &bundles_url, &bundles).map_err(refused)?;
 
-        fs::create_dir_all(home.root()).map_err(|e| {
+        let tmp_dir = home.tmp_dir();
+        fs::create_dir_all(&tmp_dir).map_err(|e| {
             Error::new(
                 Kind::Internal,
                 "sidecar_staging_failed",
                 format!(
-                    "Cannot create Cozy home directory {}: {e}",
-                    home.root().display()
+                    "Cannot create Cozy temp staging directory {}: {e}",
+                    tmp_dir.display()
                 ),
             )
         })?;
-        let staging_root = tempfile::tempdir_in(home.root()).map_err(|e| {
+        let staging_root = tempfile::tempdir_in(&tmp_dir).map_err(|e| {
             Error::new(
                 Kind::Internal,
                 "sidecar_staging_failed",
                 format!(
                     "Cannot create staging directory in {}: {e}",
-                    home.root().display()
+                    tmp_dir.display()
                 ),
             )
         })?;
@@ -2010,5 +2020,20 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".previous"))
             .collect();
         assert!(leftovers.is_empty(), "leftover backups: {leftovers:?}");
+    }
+
+    #[test]
+    fn resolve_dirs_uses_versioned_sidecars_dir_for_user_installs() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        let local_exe = home.binary();
+        fs::create_dir_all(local_exe.parent().unwrap()).unwrap();
+        fs::write(&local_exe, b"cozy").unwrap();
+
+        let expected = home.sidecars_versioned(env!("CARGO_PKG_VERSION"));
+        let dirs = resolve_dirs(&home, Some(&local_exe)).unwrap();
+        assert_eq!(dirs.bin_dir, expected);
+        assert_eq!(dirs.lib_dir, expected);
+        assert!(expected.is_dir());
     }
 }

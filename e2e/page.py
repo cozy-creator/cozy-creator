@@ -29,6 +29,7 @@ no `cozy project` verbs). Each prints JSON on stdout; a refusal goes to stderr a
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -39,7 +40,7 @@ import urllib.request
 import uuid
 
 Json = dict[str, object]
-HOLDER = json.loads((Path.home() / ".cozy/calcifer/calcifer.lock.holder").read_text())
+HOLDER = json.loads(next((p for p in ([Path(os.environ["XDG_RUNTIME_DIR"]) / "cozy/calcifer.lock.holder"] if os.environ.get("XDG_RUNTIME_DIR") else []) + [Path.home() / ".cozy/run/calcifer.lock.holder", Path.home() / ".cozy/calcifer/calcifer.lock.holder"] if p.exists()), Path.home() / ".cozy/run/calcifer.lock.holder").read_text())
 BASE, AUTH = "http://" + HOLDER["address"], {"Authorization": "Bearer " + HOLDER["token"]}
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 # A render whose names show no run and no new version for this long made nothing.

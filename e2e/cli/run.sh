@@ -77,7 +77,7 @@ if [ "$SHARD" = containment ] || [ "$SHARD" = containment-web ]; then
   step candidates; candidates
   systemctl --user stop cozy-calcifer.service
   mkdir -p "$OUT/containment"
-  python3 - "$HOME/.cozy/bin/cozy" "$OUT/containment/ready.json" "$SHARD" "${CAND_RT:-}" "${CAND_TFS:-}" <<'PY'
+  python3 - "$COZY" "$OUT/containment/ready.json" "$SHARD" "${CAND_RT:-}" "${CAND_TFS:-}" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
 binary, ready = map(Path, sys.argv[1:3])
@@ -113,7 +113,7 @@ calcifer_diagnostics() {
   awk '/^diagnostics *=/ { next } { print } /^\[calcifer\]/ { print "diagnostics = true"; put = 1 } END { if (!put) printf "\n[calcifer]\ndiagnostics = true\n" }' "$config" > "$config.next" && mv "$config.next" "$config"
   # `cozy restart`, not a signal: Git Bash's kill reaches no Windows pid (cl-989).
   cozy --json restart > "$OUT/diagnostics-restart.json" 2>&1 || fail "Calcifer did not start again with its diagnostics: $(tail -c 300 "$OUT/diagnostics-restart.json")"
-  [ -f "$HOME/.cozy/calcifer/diagnostics.log" ] || fail "Calcifer kept no diagnostics log"
+  [ -f "$(calcifer_diagnostics_path)" ] || fail "Calcifer kept no diagnostics log"
 }
 
 # The candidate set end to end: a request through Engine, the Runtime and TensorFS to the reply, no model.
@@ -346,7 +346,7 @@ fi
 watch_restart() {
 [ "$RUNNER_OS" = Linux ] || return 0
 step "a run watched across Calcifer restarts, one whose lock record lands 5 s late (cl-885)"
-local holder=$HOME/.cozy/calcifer/calcifer.lock.holder dropin=$HOME/.config/systemd/user/cozy-calcifer.service.d/cl885-slow-record.conf
+local holder=$(calcifer_holder_path) dropin=$HOME/.config/systemd/user/cozy-calcifer.service.d/cl885-slow-record.conf
 local n pid submitter watcher lister code=0 slowed once
 cc -std=c11 -O2 -Wall -Wextra -Werror -shared -fPIC -o "$OUT/slow-record.so" "$here/slow-record.c" -ldl || { check "watch restart: slow-record.c didn't build"; return; }
 (cd "$here" && in_project "$RUN_PROJECT" --json run "$here/weightless/wait" seconds:=45 --on local > "$OUT/watched-run.ndjson" 2> "$OUT/watched-run.err") & submitter=$!
@@ -369,7 +369,7 @@ for slow in yes no; do
   [ "$(jq -r .pid "$holder" 2> /dev/null)" != "$pid" ] || check "watch restart: no new Calcifer's record 60 s after a restart"
 done
 # Calcifer's start steps are in its closed health log.
-slowed=$(grep -a 'started step="record"' "$HOME/.cozy/calcifer/health.log" 2> /dev/null | tail -2 | head -1 | grep -oE 'ms=[0-9]+' | cut -d= -f2) || slowed=
+slowed=$(grep -a 'started step="record"' "$(calcifer_health_path)" 2> /dev/null | tail -2 | head -1 | grep -oE 'ms=[0-9]+' | cut -d= -f2) || slowed=
 [ "${slowed:-0}" -ge 4000 ] || check "watch restart: the first restart's record wasn't slowed (record step ${slowed:-?} ms): the cell proves nothing"
 wait "$watcher" || code=$?
 [ "$code" = 0 ] && J -s 'any(.[]; .type == "run.completed" and .run.status == "completed")' "$OUT/watch.ndjson" \
@@ -392,7 +392,7 @@ wait "$submitter" || true
 restart_resumes() {
 [ "$RUNNER_OS" = Linux ] || return 0
 step "a project's run going across a Calcifer restart, its client gone, settles with nothing opening the project (cl-1028)"
-local holder=$HOME/.cozy/calcifer/calcifer.lock.holder db=$RUN_PROJECT/project.db n client pid state=
+local holder=$(calcifer_holder_path) db=$RUN_PROJECT/project.db n client pid state=
 (cd "$RUN_PROJECT" && exec cozy --json run "$here/weightless/wait" seconds:=30 --on local) > "$OUT/resume-run.ndjson" 2> "$OUT/resume-run.err" & client=$!
 for _ in $(seq 240); do grep -q '"run.in_progress"' "$OUT/resume-run.ndjson" 2> /dev/null && break; sleep 0.5; done
 n=$(grep -m1 -oE '"number": *[0-9]+' "$OUT/resume-run.ndjson" | grep -oE '[0-9]+$') || n=
@@ -411,7 +411,7 @@ print("/".join(map(str, c.execute("SELECT state, status FROM runs WHERE number =
   sleep 1
 done
 [ "$state" = settled/completed ] \
-  || check "restart resumes: run $n is ${state:-unread} 150 s after Calcifer restarted, with nothing opening its project: $(grep -a 'resum' "$HOME/.cozy/calcifer/health.log" 2> /dev/null | tail -3)"
+  || check "restart resumes: run $n is ${state:-unread} 150 s after Calcifer restarted, with nothing opening its project: $(grep -a 'resum' "$(calcifer_health_path)" 2> /dev/null | tail -3)"
 }
 
 # cl-716 B: a run followed while Calcifer restarts goes on being followed to its end; a burst of restarts past

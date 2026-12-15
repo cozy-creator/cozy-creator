@@ -8,17 +8,37 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Home {
     root: PathBuf,
+    explicit_root: bool,
 }
+
+/// Alias for [`Home`], exposing Cozy's persistent, runtime (`$XDG_RUNTIME_DIR/cozy` / `run/`),
+/// and cache (`~/.cache/cozy` / `cache/`) directory layout.
+pub type CozyDirs = Home;
 
 impl Home {
     /// The home at `.cozy` in `user_home`.
     pub fn under(user_home: &Path) -> Self {
-        Self::at(user_home.join(".cozy"))
+        Self {
+            root: user_home.join(".cozy"),
+            explicit_root: false,
+        }
     }
 
-    /// A root the config names instead.
-    pub(crate) fn at(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+    /// A root the config or `COZY_HOME` names instead.
+    pub fn at(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            explicit_root: true,
+        }
+    }
+
+    /// Resolves the active Cozy home from the process environment: explicit `COZY_HOME` via
+    /// [`Home::at`], else `<user_home>/.cozy` via [`Home::under`].
+    pub fn from_env() -> Option<Self> {
+        if let Some(cozy_home) = std::env::var_os("COZY_HOME").filter(|v| !v.is_empty()) {
+            return Some(Self::at(cozy_home));
+        }
+        std::env::home_dir().map(|user_home| Self::under(&user_home))
     }
 
     /// Creates the root, private to this user: it holds keys, tokens and run payloads.
@@ -30,13 +50,82 @@ impl Home {
         &self.root
     }
 
-    pub(crate) fn bin(&self) -> PathBuf {
-        self.root.join("bin")
+    /// Whether this home is the OS login user's default `~/.cozy` and `COZY_HOME` is not explicitly
+    /// overriding it. Isolated homes (tests, CI sandboxes, explicit `COZY_HOME`) keep runtime and
+    /// cache state under `<root>/run` and `<root>/cache` for 100% isolation.
+    fn uses_os_dirs(&self) -> bool {
+        if self.explicit_root || std::env::var_os("COZY_HOME").is_some_and(|v| !v.is_empty()) {
+            return false;
+        }
+        let Some(login) = login_home() else {
+            return false;
+        };
+        let default_root = login.join(".cozy");
+        canonical_or_parent(&self.root) == canonical_or_parent(&default_root)
     }
 
-    /// Where the installer puts `cozy`.
+    /// Ephemeral runtime directory for daemon locks (`calcifer*.lock`, `calcifer.lock.holder`) and
+    /// live detached vault mount records/sockets (`vault-mounts/`):
+    /// - Isolated / explicit `COZY_HOME`: `<root>/run`
+    /// - Default Linux login home: `$XDG_RUNTIME_DIR/cozy` (0700, fallback `<root>/run` if unset or
+    ///   unwritable)
+    /// - Default macOS/Windows login home: `<root>/run`
+    pub fn runtime_dir(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        if self.uses_os_dirs()
+            && let Some(dir) = linux_xdg_runtime_dir()
+        {
+            return dir;
+        }
+        self.root.join("run")
+    }
+
+    /// Regenerable cache directory (`kept-*.json`, `update-offer.json`, `logs/`, `tmp/`, digests,
+    /// clips):
+    /// - Isolated / explicit `COZY_HOME`: `<root>/cache`
+    /// - Default login home: `$XDG_CACHE_HOME/cozy` / `~/.cache/cozy` on Linux,
+    ///   `~/Library/Caches/cozy` on macOS, `%LOCALAPPDATA%\cozy\cache` on Windows (fallback
+    ///   `<root>/cache`).
+    pub fn cache_dir(&self) -> PathBuf {
+        if self.uses_os_dirs()
+            && let Some(dir) = cache()
+        {
+            return dir;
+        }
+        self.root.join("cache")
+    }
+
+    /// Regenerable service logs directory (`<cache_dir>/logs`).
+    pub fn logs_dir(&self) -> PathBuf {
+        self.cache_dir().join("logs")
+    }
+
+    /// Regenerable temporary staging directory (`<cache_dir>/tmp`).
+    pub fn tmp_dir(&self) -> PathBuf {
+        self.cache_dir().join("tmp")
+    }
+
+    /// Cached release update-offer state (`<cache_dir>/update-offer.json`).
+    pub fn update_offer(&self) -> PathBuf {
+        self.cache_dir().join("update-offer.json")
+    }
+
+    /// Legacy `<root>/bin` directory used before unifying on `~/.local/bin/cozy`.
+    pub fn legacy_binary(&self) -> PathBuf {
+        self.root.join("bin").join(exe("cozy"))
+    }
+
+    /// Canonical installer binary path: `<user_home>/.local/bin/cozy` for a standard `<user_home>/.cozy`
+    /// home (matching `cargo-dist`), staying inside `<COZY_HOME>/bin/cozy` when `COZY_HOME` /
+    /// [`Home::at`] overrides the home root.
     pub fn binary(&self) -> PathBuf {
-        self.bin().join(exe("cozy"))
+        if !self.explicit_root
+            && std::env::var_os("COZY_HOME").is_none_or(|v| v.is_empty())
+            && let Some(user_home) = self.root.parent()
+        {
+            return user_home.join(".local").join("bin").join(exe("cozy"));
+        }
+        self.legacy_binary()
     }
 
     /// The path of the installed `cozy`, which Calcifer and the machine run, wherever its
@@ -45,12 +134,34 @@ impl Home {
         self.root.join("installed")
     }
 
-    /// The installed `cozy` as a file that is there: the one `installed` records, else the
-    /// installer's `binary`.
+    /// The installed `cozy` as a file that is there: the one `installed` records (migrating a
+    /// legacy `~/.cozy/bin/cozy` recording to `~/.local/bin/cozy` once present), else the
+    /// canonical installer `binary`, else `legacy_binary`.
     pub fn launcher(&self) -> Option<PathBuf> {
-        let recorded = std::fs::read_to_string(self.installed()).ok();
-        let recorded = recorded.map(|text| PathBuf::from(text.trim_end()));
-        recorded.into_iter().chain([self.binary()]).find(|path| path.is_file())
+        let canonical = self.binary();
+        let legacy = self.legacy_binary();
+        let recorded = std::fs::read_to_string(self.installed())
+            .ok()
+            .map(|text| PathBuf::from(text.trim_end()))
+            .filter(|path| path.is_file());
+        if let Some(path) = recorded {
+            if path == legacy && canonical != legacy && canonical.is_file() {
+                return Some(canonical);
+            }
+            return Some(path);
+        }
+        [canonical, legacy].into_iter().find(|path| path.is_file())
+    }
+
+    /// Directory reserved strictly for native GPU sidecars (`~/.cozy/sidecars`).
+    pub fn sidecars(&self) -> PathBuf {
+        self.root.join("sidecars")
+    }
+
+    /// Versioned directory reserved strictly for native GPU sidecars (`~/.cozy/sidecars/v<ver>`).
+    pub fn sidecars_versioned(&self, version: &str) -> PathBuf {
+        self.sidecars()
+            .join(format!("v{}", version.trim_start_matches('v')))
     }
 
     pub fn config(&self) -> PathBuf {
@@ -59,6 +170,16 @@ impl Home {
 
     pub fn keys(&self) -> PathBuf {
         self.root.join("keys")
+    }
+
+    /// Per-rental SSH known_hosts directory (`~/.cozy/ssh`).
+    pub fn ssh(&self) -> PathBuf {
+        self.root.join("ssh")
+    }
+
+    /// One rental's SSH known_hosts file (`~/.cozy/ssh/<rental_id>.known_hosts`).
+    pub fn ssh_known_hosts(&self, rental_id: &str) -> PathBuf {
+        self.ssh().join(format!("{rental_id}.known_hosts"))
     }
 
     /// This controller's Ed25519 signer for the local machine and added machines.
@@ -76,21 +197,55 @@ impl Home {
         self.root.join("calcifer")
     }
 
-    /// The closed service-health record; legacy mixed logs are never served as health.
+    /// The closed service-health record (`<cache_dir>/logs/health.log`); legacy mixed logs are
+    /// never served as health.
     pub fn calcifer_health(&self) -> PathBuf {
+        self.logs_dir().join("health.log")
+    }
+
+    /// Legacy `<home>/calcifer/health.log` location kept for upgrade fallback reads.
+    pub fn legacy_calcifer_health(&self) -> PathBuf {
         self.calcifer().join("health.log")
     }
 
     pub fn calcifer_log(&self) -> PathBuf {
-        self.calcifer().join("calcifer.log")
+        self.logs_dir().join("calcifer.log")
     }
 
+    /// Primary Calcifer instance lock (`<runtime_dir>/calcifer.lock`; holder at
+    /// `<runtime_dir>/calcifer.lock.holder`).
     pub fn calcifer_lock(&self) -> PathBuf {
+        self.runtime_dir().join("calcifer.lock")
+    }
+
+    /// Legacy `<home>/calcifer/calcifer.lock` path checked during upgrades.
+    pub fn legacy_calcifer_lock(&self) -> PathBuf {
         self.calcifer().join("calcifer.lock")
     }
 
-    /// Live detached vault mount records (socket path, birth, deadlines, auth token; no keys).
+    /// Serializes concurrent CLI Calcifer starts (`<runtime_dir>/calcifer-start.lock`).
+    pub fn calcifer_start_lock(&self) -> PathBuf {
+        self.runtime_dir().join("calcifer-start.lock")
+    }
+
+    /// Serializes Calcifer port switches (`<runtime_dir>/calcifer-port.lock`).
+    pub fn calcifer_port_lock(&self) -> PathBuf {
+        self.runtime_dir().join("calcifer-port.lock")
+    }
+
+    /// Startup refusal handoff written when Calcifer fails to boot (`<runtime_dir>/refused.json`).
+    pub fn calcifer_refused(&self) -> PathBuf {
+        self.runtime_dir().join("refused.json")
+    }
+
+    /// Live detached vault mount records (socket path, birth, deadlines, auth token; no keys)
+    /// under `<runtime_dir>/vault-mounts`.
     pub fn vault_mounts(&self) -> PathBuf {
+        self.runtime_dir().join("vault-mounts")
+    }
+
+    /// Legacy `<home>/calcifer/vault-mounts` path checked at startup to adopt live pre-upgrade mounts.
+    pub fn legacy_vault_mounts(&self) -> PathBuf {
         self.calcifer().join("vault-mounts")
     }
 
@@ -162,6 +317,52 @@ pub fn cache() -> Option<PathBuf> {
         return login_home().map(|home| home.join("Library").join("Caches").join("cozy"));
     }
     absolute("XDG_CACHE_HOME").or_else(|| Some(login_home()?.join(".cache"))).map(|dir| dir.join("cozy"))
+}
+
+/// Canonicalizes `path`, or its parent + leaf when `path` does not exist yet.
+fn canonical_or_parent(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| {
+        path.parent()
+            .and_then(|parent| std::fs::canonicalize(parent).ok())
+            .and_then(|parent| Some(parent.join(path.file_name()?)))
+            .unwrap_or_else(|| path.to_path_buf())
+    })
+}
+
+/// Validates `$XDG_RUNTIME_DIR` on Linux (absolute, real directory, owned by euid, strict owner-only
+/// mode `0700` with no group/other bits, writable filesystem) and returns `$XDG_RUNTIME_DIR/cozy`
+/// when safe to use. Fails closed on any metadata or `statvfs` error.
+#[cfg(target_os = "linux")]
+fn linux_xdg_runtime_dir() -> Option<PathBuf> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())?;
+    let euid = rustix::process::geteuid().as_raw();
+    let meta = std::fs::metadata(&xdg).ok()?;
+    let mode = meta.permissions().mode();
+    if !meta.is_dir()
+        || meta.uid() != euid
+        || (mode & 0o700) != 0o700
+        || (mode & 0o077) != 0
+        || !rustix::fs::statvfs(&xdg)
+            .is_ok_and(|stat| !stat.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY))
+    {
+        return None;
+    }
+    let cozy = xdg.join("cozy");
+    if let Ok(cozy_meta) = std::fs::symlink_metadata(&cozy) {
+        let cozy_mode = cozy_meta.permissions().mode();
+        if cozy_meta.file_type().is_symlink()
+            || !cozy_meta.is_dir()
+            || cozy_meta.uid() != euid
+            || (cozy_mode & 0o700) != 0o700
+            || (cozy_mode & 0o077) != 0
+        {
+            return None;
+        }
+    }
+    Some(cozy)
 }
 
 /// Whether `user_home` is this OS user's own home.
@@ -246,5 +447,111 @@ mod login {
         }
         let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
         Some(PathBuf::from(std::ffi::OsString::from_wide(&wide[..len])))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cozy-platform-paths-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn isolated_home_keeps_runtime_and_cache_under_root() {
+        let dir = scratch_dir("isolated");
+        let home: CozyDirs = Home::under(&dir);
+        assert_eq!(home.root(), dir.join(".cozy"));
+        assert_eq!(home.runtime_dir(), dir.join(".cozy/run"));
+        assert_eq!(home.cache_dir(), dir.join(".cozy/cache"));
+        assert_eq!(home.logs_dir(), dir.join(".cozy/cache/logs"));
+        assert_eq!(home.tmp_dir(), dir.join(".cozy/cache/tmp"));
+        assert_eq!(home.calcifer_lock(), dir.join(".cozy/run/calcifer.lock"));
+        assert_eq!(
+            home.legacy_calcifer_lock(),
+            dir.join(".cozy/calcifer/calcifer.lock")
+        );
+        assert_eq!(
+            home.calcifer_start_lock(),
+            dir.join(".cozy/run/calcifer-start.lock")
+        );
+        assert_eq!(
+            home.calcifer_port_lock(),
+            dir.join(".cozy/run/calcifer-port.lock")
+        );
+        assert_eq!(home.vault_mounts(), dir.join(".cozy/run/vault-mounts"));
+        assert_eq!(
+            home.calcifer_health(),
+            dir.join(".cozy/cache/logs/health.log")
+        );
+        assert_eq!(
+            home.update_offer(),
+            dir.join(".cozy/cache/update-offer.json")
+        );
+        assert_eq!(home.binary(), dir.join(".local/bin").join(exe("cozy")));
+        assert_eq!(
+            home.legacy_binary(),
+            dir.join(".cozy/bin").join(exe("cozy"))
+        );
+        assert_eq!(
+            home.sidecars_versioned("0.29.0"),
+            dir.join(".cozy/sidecars/v0.29.0")
+        );
+        assert_eq!(
+            home.sidecars_versioned("v0.29.0"),
+            dir.join(".cozy/sidecars/v0.29.0")
+        );
+        assert_eq!(
+            home.ssh_known_hosts("r-123"),
+            dir.join(".cozy/ssh/r-123.known_hosts")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launcher_migrates_legacy_recording_to_canonical_local_bin() {
+        let dir = scratch_dir("launcher");
+        let home = Home::under(&dir);
+        let legacy = home.legacy_binary();
+        let canonical = home.binary();
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, b"old").unwrap();
+        std::fs::write(home.installed(), legacy.to_string_lossy().as_bytes()).unwrap();
+        // Before ~/.local/bin/cozy exists, launcher falls back to legacy ~/.cozy/bin/cozy.
+        assert_eq!(home.launcher().as_deref(), Some(legacy.as_path()));
+
+        // Once ~/.local/bin/cozy exists, launcher prefers it over legacy ~/.cozy/bin/cozy.
+        std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
+        std::fs::write(&canonical, b"new").unwrap();
+        assert_eq!(home.launcher().as_deref(), Some(canonical.as_path()));
+
+        // A custom recorded path (e.g. Homebrew or dev binary) is preserved as-is.
+        let custom = dir.join("homebrew/bin").join(exe("cozy"));
+        std::fs::create_dir_all(custom.parent().unwrap()).unwrap();
+        std::fs::write(&custom, b"brew").unwrap();
+        std::fs::write(home.installed(), custom.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(home.launcher().as_deref(), Some(custom.as_path()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_cozy_home_stays_inside_root_even_when_named_dot_cozy() {
+        let dir = scratch_dir("explicit-cozy-home");
+        let explicit = Home::at(dir.join(".cozy"));
+        assert_eq!(explicit.binary(), dir.join(".cozy/bin").join(exe("cozy")));
+        assert_eq!(explicit.runtime_dir(), dir.join(".cozy/run"));
+        assert_eq!(explicit.cache_dir(), dir.join(".cozy/cache"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

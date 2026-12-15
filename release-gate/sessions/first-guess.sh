@@ -46,7 +46,7 @@ say "cozy $V on this runner's own machine; qwen-image-2 from $TREE $(git -C "$SO
 STREAM=''
 show() {
   local addr id headers
-  addr=$(jq -r .address "$HOME/.cozy/calcifer/calcifer.lock.holder")
+  addr=$(jq -r .address "$(calcifer_holder_path)")
   headers=(-H "Host: $addr" -H 'Sec-Fetch-Site: same-origin' -H 'Sec-Fetch-Mode: cors' -H 'Sec-Fetch-Dest: empty' -H 'cozy-project-storage: 3')
   if [ -z "$STREAM" ]; then
     curl -sSN "${headers[@]}" -H 'Accept: text/event-stream' "http://$addr/v1/events" > "$OUT/page.sse" 2>&1 & BG="$BG $!"

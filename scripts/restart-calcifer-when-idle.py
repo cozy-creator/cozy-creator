@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import time
 import urllib.error
@@ -25,9 +26,33 @@ def say(line: str) -> None:
     print(f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} {line}", flush=True)
 
 
+def calcifer_holder_path() -> Path:
+    """Locate Calcifer's active holder record (XDG runtime dir, ~/.cozy/run, or legacy ~/.cozy/calcifer)."""
+    candidates: list[Path] = []
+    cozy_home = os.environ.get("COZY_HOME")
+    if cozy_home:
+        base = Path(cozy_home)
+        candidates.extend([
+            base / "run/calcifer.lock.holder",
+            base / "calcifer/calcifer.lock.holder",
+        ])
+    else:
+        xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
+        if xdg_runtime:
+            candidates.append(Path(xdg_runtime) / "cozy/calcifer.lock.holder")
+        candidates.extend([
+            Path.home() / ".cozy/run/calcifer.lock.holder",
+            Path.home() / ".cozy/calcifer/calcifer.lock.holder",
+        ])
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return candidates[0]
+
+
 def busy() -> str | None:
     """What keeps Calcifer from restarting now, or None when it is idle. One that can't say is busy."""
-    holder_file = Path.home() / ".cozy/calcifer/calcifer.lock.holder"
+    holder_file = calcifer_holder_path()
     try:
         holder = json.loads(holder_file.read_text())
         address = urlsplit(f"http://{holder['address']}")

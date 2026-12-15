@@ -6,9 +6,11 @@
 interface ProcessLike {
   env?: Record<string, string | undefined>;
   pid?: number;
+  platform?: string;
 }
 
 interface FsPromisesLike {
+  access(path: string): Promise<void>;
   readFile(path: string, encoding: "utf8"): Promise<string>;
   readFile(path: string): Promise<Uint8Array>;
   writeFile(path: string, data: Uint8Array): Promise<void>;
@@ -20,6 +22,7 @@ interface OsLike {
 }
 
 interface PathLike {
+  isAbsolute(path: string): boolean;
   join(...parts: string[]): string;
   dirname(path: string): string;
   extname(path: string): string;
@@ -59,9 +62,36 @@ export async function defaultHolderPath(): Promise<string | undefined> {
   if (!pathMod || !osMod) {
     return undefined;
   }
+  const fsMod = await importBuiltin<FsPromisesLike>("node:fs/promises");
   const cozyHome = getEnv("COZY_HOME");
-  const base = cozyHome ?? pathMod.join(osMod.homedir(), ".cozy");
-  return pathMod.join(base, "calcifer", "calcifer.lock.holder");
+  const candidates: string[] = [];
+  if (cozyHome) {
+    candidates.push(
+      pathMod.join(cozyHome, "run", "calcifer.lock.holder"),
+      pathMod.join(cozyHome, "calcifer", "calcifer.lock.holder"),
+    );
+  } else {
+    const xdgRuntime = getEnv("XDG_RUNTIME_DIR");
+    if (getProcess()?.platform === "linux" && xdgRuntime && pathMod.isAbsolute(xdgRuntime)) {
+      candidates.push(pathMod.join(xdgRuntime, "cozy", "calcifer.lock.holder"));
+    }
+    const base = pathMod.join(osMod.homedir(), ".cozy");
+    candidates.push(
+      pathMod.join(base, "run", "calcifer.lock.holder"),
+      pathMod.join(base, "calcifer", "calcifer.lock.holder"),
+    );
+  }
+  if (fsMod) {
+    for (const candidate of candidates) {
+      try {
+        await fsMod.access(candidate);
+        return candidate;
+      } catch {
+        // try next candidate
+      }
+    }
+  }
+  return candidates[0];
 }
 
 export async function readTextFile(filePath: string): Promise<string> {

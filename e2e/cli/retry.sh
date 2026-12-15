@@ -45,7 +45,7 @@ fi
 project_api "$P" "/runs/$cut?detail=full" > "$OUT/retry-cut-before.json" 2>&1
 
 # The page open on the project as stand-r ends: no failure said, and paged's take lands.
-HOLDER=$HOME/.cozy/calcifer/calcifer.lock.holder CHROME=$chrome PLAYWRIGHT=$pw/node_modules/playwright-core COZY=$COZY SHOT=$OUT/retry-page LAST_LOOK=$OUT/retry-page \
+HOLDER=$(calcifer_holder_path) CHROME=$chrome PLAYWRIGHT=$pw/node_modules/playwright-core COZY=$COZY SHOT=$OUT/retry-page LAST_LOOK=$OUT/retry-page \
   node "$here/web/retry.js" "$P" stand-r "$paged" "$cut" > "$OUT/retry-page.json" 2> "$OUT/retry-page.err" || code=$?
 [ "$code" = 0 ] || check "retry elsewhere: the page: $(jq -c '{failures, seen}' "$OUT/retry-page.json" 2> /dev/null | head -c 2000) $(tail -c 500 "$OUT/retry-page.err")"
 timeout 60 "$COZY" --json machine end stand-r --force -y > /dev/null 2>&1 || true

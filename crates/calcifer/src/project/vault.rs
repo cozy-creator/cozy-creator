@@ -1566,14 +1566,21 @@ fn valid_record_paths(record: &MountRecord) -> bool {
     }
 }
 
-/// Adopts live detached vault supervisors from `<home>/calcifer/vault-mounts/*.json` at startup
-/// (before Calcifer publishes readiness), reaps dead records/sockets, and performs `cl-984` index
-/// scrubbing for any encrypted project in `state.db` that was NOT adopted.
+/// Adopts live detached vault supervisors from `<runtime_dir>/vault-mounts/*.json` (plus legacy
+/// `<home>/calcifer/vault-mounts/*.json` during upgrade) at startup (before Calcifer publishes
+/// readiness), reaps dead records/sockets, and performs `cl-984` index scrubbing for any encrypted
+/// project in `state.db` that was NOT adopted.
 pub(crate) fn adopt_live(api: &Arc<Api>) {
-    let mounts_dir = api.machines.hubs.home().vault_mounts();
+    let primary = api.machines.hubs.home().vault_mounts();
+    let legacy = api.machines.hubs.home().legacy_vault_mounts();
+    let mut dirs = vec![primary.clone()];
+    if legacy != primary && legacy.is_dir() {
+        dirs.push(legacy);
+    }
     let mut adopted_roots = BTreeSet::new();
-    let mut live_nonces = BTreeSet::new();
-    if let Ok(entries) = fs::read_dir(&mounts_dir) {
+    for mounts_dir in dirs {
+        let mut live_nonces = BTreeSet::new();
+        if let Ok(entries) = fs::read_dir(&mounts_dir) {
         let mut record_paths: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
@@ -1778,6 +1785,7 @@ pub(crate) fn adopt_live(api: &Arc<Api>) {
                 }
             }
         }
+    }
     }
     // Startup `cl-984` index scrub: any encrypted project in `state.db` that is NOT currently
     // adopted (e.g. its detached supervisor timed out while Calcifer was down, or the machine

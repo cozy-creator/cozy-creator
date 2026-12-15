@@ -129,7 +129,7 @@ def main() -> None:
     parser.add_argument("--passphrase", required=True, type=Path)
     parser.add_argument("--image", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--cli", type=Path, default=Path.home() / ".cozy/bin/cozy")
+    parser.add_argument("--cli", type=Path, default=Path.home() / ".local/bin/cozy")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     since = time.time_ns() - 2_000_000_000

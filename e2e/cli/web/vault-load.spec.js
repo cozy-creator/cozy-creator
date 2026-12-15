@@ -302,8 +302,16 @@ test('vault-load', { tag: '@solo' }, async ({ project, api, cli, removeAfter }, 
       writeFileSync(join(work, 'calcifer-files.json'), JSON.stringify(files, null, 2));
       const locked_ms = await until('locked', FORCE_MS + 60_000);
       const mounted = readFileSync('/proc/self/mountinfo', 'utf8').split('\n').some((line) => line.includes(view));
-      // Calcifer's own log, where it says what it did to a vault (`~/.cozy/calcifer/diagnostics.log`).
-      const logged = readFileSync(join(homedir(), '.cozy', 'calcifer', 'diagnostics.log'), 'utf8');
+      // Calcifer's own log, where it says what it did to a vault (`~/.cache/cozy/logs/diagnostics.log` or legacy `~/.cozy/calcifer/diagnostics.log`).
+      const diagCandidates = [
+        process.env.XDG_CACHE_HOME ? join(process.env.XDG_CACHE_HOME, 'cozy', 'logs', 'diagnostics.log') : null,
+        join(homedir(), '.cache', 'cozy', 'logs', 'diagnostics.log'),
+        join(homedir(), 'Library', 'Caches', 'cozy', 'logs', 'diagnostics.log'),
+        join(homedir(), '.cozy', 'cache', 'logs', 'diagnostics.log'),
+        join(homedir(), '.cozy', 'calcifer', 'diagnostics.log'),
+      ].filter(Boolean);
+      const diagPath = diagCandidates.find((p) => existsSync(p)) || diagCandidates[0];
+      const logged = readFileSync(diagPath, 'utf8');
       const forced = logged.split('\n').filter((line) => line.includes('had to force it closed') && line.includes(basename(folder)));
       seen.forced = { idle_s: 5, locked_after_unlock_ms: locked_ms === null ? null : Date.now() - unlocked, providers_before: before.length, providers_after: providers().length, mounted, error_lines: forced.length, line: forced[0]?.slice(0, 400) ?? null, calcifer_files: files };
       keep();

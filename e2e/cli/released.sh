@@ -29,7 +29,7 @@ else
   check "released project: $released made none: $(tail -c 300 "$OUT/released-new.json")"
 fi
 # The release's Calcifer and any machine it started end before the candidate starts on its store.
-pid=$(jq -r '.pid // empty' "$HOME/.cozy/calcifer/calcifer.lock.holder" 2> /dev/null) || pid=
+pid=$(jq -r '.pid // empty' "$(calcifer_holder_path)" 2> /dev/null) || pid=
 systemctl --user stop cozy-calcifer > /dev/null 2>&1 || true
 [ -z "$pid" ] || kill "$pid" 2> /dev/null || true
 for _ in $(seq 30); do [ -z "$pid" ] || ! kill -0 "$pid" 2> /dev/null && break; sleep 1; done

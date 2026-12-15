@@ -631,48 +631,80 @@ pub(crate) struct ModelTags {
 }
 
 impl ModelTags {
-    /// Loads previously kept model catalog entries from `calcifer_dir/kept-model-catalog.json`,
+    /// Loads previously kept model catalog entries from `dir/kept-model-catalog.json`,
     /// falling back to migrating legacy `kept-model-tags.json` if present.
-    pub(crate) fn load(calcifer_dir: &FsPath) -> Self {
-        let path = calcifer_dir.join("kept-model-catalog.json");
-        let legacy_path = calcifer_dir.join("kept-model-tags.json");
-        let mut kept: HashMap<String, CatalogModelEntry> = if path.exists() {
-            std::fs::metadata(&path)
+    pub(crate) fn load(dir: &FsPath) -> Self {
+        Self::load_with_legacy(dir, dir)
+    }
+
+    /// Loads previously kept model catalog entries from `cache_dir/kept-model-catalog.json`,
+    /// migrating seamlessly from `legacy_dir` (`<home>/calcifer/`) or legacy `kept-model-tags.json`
+    /// when upgrading.
+    pub(crate) fn load_with_legacy(cache_dir: &FsPath, legacy_dir: &FsPath) -> Self {
+        let path = cache_dir.join("kept-model-catalog.json");
+        let legacy_catalog = legacy_dir.join("kept-model-catalog.json");
+        let cache_legacy_tags = cache_dir.join("kept-model-tags.json");
+        let legacy_tags = legacy_dir.join("kept-model-tags.json");
+
+        let read_catalog = |p: &FsPath| -> Option<HashMap<String, CatalogModelEntry>> {
+            std::fs::metadata(p)
                 .ok()
                 .filter(|meta| meta.is_file() && meta.len() <= MAX_KEPT_CATALOG_BYTES)
-                .and_then(|_| std::fs::read(&path).ok())
+                .and_then(|_| std::fs::read(p).ok())
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                .unwrap_or_default()
-        } else {
-            let legacy: HashMap<String, Vec<String>> = std::fs::metadata(&legacy_path)
+        };
+        let read_tags = |p: &FsPath| -> Option<HashMap<String, CatalogModelEntry>> {
+            let legacy: HashMap<String, Vec<String>> = std::fs::metadata(p)
                 .ok()
                 .filter(|meta| meta.is_file() && meta.len() <= MAX_KEPT_TAGS_BYTES)
-                .and_then(|_| std::fs::read(&legacy_path).ok())
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                .unwrap_or_default();
-            legacy
-                .into_iter()
-                .filter(|(_, tags)| !tags.is_empty())
-                .map(|(key, tags)| {
-                    let model = model_from_cache_key(&key);
-                    (
-                        key,
-                        CatalogModelEntry {
-                            model,
-                            tags,
-                            ..Default::default()
-                        },
-                    )
-                })
-                .collect()
+                .and_then(|_| std::fs::read(p).ok())
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())?;
+            Some(
+                legacy
+                    .into_iter()
+                    .filter(|(_, tags)| !tags.is_empty())
+                    .map(|(key, tags)| {
+                        let model = model_from_cache_key(&key);
+                        (
+                            key,
+                            CatalogModelEntry {
+                                model,
+                                tags,
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect(),
+            )
+        };
+
+        let mut migrated_from_legacy_dir = false;
+        let mut kept: HashMap<String, CatalogModelEntry> = if path.exists() {
+            read_catalog(&path).unwrap_or_default()
+        } else if legacy_dir != cache_dir && legacy_catalog.exists() {
+            migrated_from_legacy_dir = true;
+            read_catalog(&legacy_catalog).unwrap_or_default()
+        } else if cache_legacy_tags.exists() {
+            read_tags(&cache_legacy_tags).unwrap_or_default()
+        } else if legacy_dir != cache_dir && legacy_tags.exists() {
+            migrated_from_legacy_dir = true;
+            read_tags(&legacy_tags).unwrap_or_default()
+        } else {
+            HashMap::new()
         };
         evict_excess(&mut kept, &BTreeSet::new());
-        Self {
+        let store = Self {
             path,
             kept: Mutex::new(kept),
             last_sync: Mutex::new(HashMap::new()),
             persist: Mutex::new(()),
+        };
+        if migrated_from_legacy_dir {
+            store.persist();
+            let _ = std::fs::remove_file(&legacy_catalog);
+            let _ = std::fs::remove_file(&legacy_tags);
         }
+        store
     }
 
     /// Records catalog metadata from one Hub model card, persisting to disk only when the cache changes.

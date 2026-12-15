@@ -751,6 +751,43 @@ describe("@cozy-creator/sdk", () => {
     }
   });
 
+  it("probes XDG_RUNTIME_DIR/cozy, <home>/run, and legacy <home>/calcifer for calcifer.lock.holder", async () => {
+    const { defaultHolderPath } = await import("../src/runtime.ts");
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cozy-ts-holder-"));
+    const prevCozyHome = process.env.COZY_HOME;
+    const prevXdg = process.env.XDG_RUNTIME_DIR;
+    try {
+      const cozyHome = path.join(tmpDir, "sandbox");
+      const xdgDir = path.join(tmpDir, "xdg");
+      process.env.COZY_HOME = cozyHome;
+      process.env.XDG_RUNTIME_DIR = xdgDir;
+
+      const legacy = path.join(cozyHome, "calcifer", "calcifer.lock.holder");
+      await fs.mkdir(path.dirname(legacy), { recursive: true });
+      await fs.writeFile(legacy, "{}", "utf8");
+      assert.equal(await defaultHolderPath(), legacy);
+
+      const primary = path.join(cozyHome, "run", "calcifer.lock.holder");
+      await fs.mkdir(path.dirname(primary), { recursive: true });
+      await fs.writeFile(primary, "{}", "utf8");
+      assert.equal(await defaultHolderPath(), primary);
+
+      if (process.platform === "linux") {
+        delete process.env.COZY_HOME;
+        const xdgHolder = path.join(xdgDir, "cozy", "calcifer.lock.holder");
+        await fs.mkdir(path.dirname(xdgHolder), { recursive: true });
+        await fs.writeFile(xdgHolder, "{}", "utf8");
+        assert.equal(await defaultHolderPath(), xdgHolder);
+      }
+    } finally {
+      if (prevCozyHome !== undefined) process.env.COZY_HOME = prevCozyHome;
+      else delete process.env.COZY_HOME;
+      if (prevXdg !== undefined) process.env.XDG_RUNTIME_DIR = prevXdg;
+      else delete process.env.XDG_RUNTIME_DIR;
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("enforces project scoping on run()/rewrite(), supports projectDir & warm non-project runs", async () => {
     // Auto-discovers project from GET /v1/projects when project is omitted.
     const autoClient = makeClient({ project: undefined });

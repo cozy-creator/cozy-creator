@@ -326,7 +326,7 @@ class ArtifactRef:
 
 @dataclass(frozen=True)
 class HolderInfo:
-    """Parsed `~/.cozy/calcifer/calcifer.lock.holder` record."""
+    """Parsed `calcifer.lock.holder` record (`$XDG_RUNTIME_DIR/cozy/`, `~/.cozy/run/`, or legacy `~/.cozy/calcifer/`)."""
 
     address: str
     token: str = field(repr=False)

@@ -1121,12 +1121,12 @@ async fn call(
     if let Some(pin) = &ask.attention_kernel {
         api::calcifer::attention_pin(pin).map_err(|why| Error::new(Kind::Usage, "attention_kernel_invalid", why))?;
     }
-    let home = api.machines.hubs.home().root().to_path_buf();
+    let cache = api.machines.hubs.home().cache_dir();
     let mut notes = vec![];
     let project = project_of(api, ask)?;
     let scope = crate::private_io::current();
-    let digests = crate::private_io::cache(scope.as_ref(), home.join("cache").join("digests"), "digests")?;
-    let clips = crate::private_io::cache(scope.as_ref(), home.join("cache").join("clips"), "clips")?;
+    let digests = crate::private_io::cache(scope.as_ref(), cache.join("digests"), "digests")?;
+    let clips = crate::private_io::cache(scope.as_ref(), cache.join("clips"), "clips")?;
     let terms = Terms {
         input: ask.input.clone(),
         inputs: ask.terms.clone(),

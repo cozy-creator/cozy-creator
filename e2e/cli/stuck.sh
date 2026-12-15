@@ -41,7 +41,7 @@ stuck_diagnose() {
     echo "== runs"; timeout 30 cozy --json run ls --all --limit 10 2>&1 | head -c 4000
     echo "== local's jobs"; timeout 30 cozy --json machine show local 2>&1 | jq -c '[.jobs[]? | {id, kind, target, status, waiting}]' 2>&1 | head -c 4000
     echo "== engine log"; stuck_log | tail -40
-    echo "== calcifer"; tail -40 "$HOME/.cozy/calcifer/diagnostics.log" 2>&1
+    echo "== calcifer"; tail -40 "$(calcifer_diagnostics_path)" 2>&1
   } > "$OUT/stuck-$1.diag" 2>&1
 }
 # The connections to the machine's port every 20 s while <pid> lives, into $OUT/stuck-<name>.ss.

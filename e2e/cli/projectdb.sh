@@ -29,11 +29,11 @@ PY
 }
 # sql1 <project> <query>: its first row's first value, plain.
 sql1() { sql "$1" "$2" | head -1 | jq -r '.[0] // empty'; }
-db_calcifer() { local lock=$HOME/.cozy/calcifer/calcifer.lock.holder; ADDR=$(jq -r .address "$lock") TOKEN=$(jq -r .token "$lock"); }
+db_calcifer() { local lock=$(calcifer_holder_path); ADDR=$(jq -r .address "$lock") TOKEN=$(jq -r .token "$lock"); }
 id_of() { status "$1" | jq -r .id; }
 # kill9 Calcifer by its lock's pid, and wait for it gone.
 kill9() {
-  local pid; pid=$(jq -r .pid < "$HOME/.cozy/calcifer/calcifer.lock.holder")
+  local pid; pid=$(jq -r .pid < "$(calcifer_holder_path)")
   kill -9 "$pid" 2> /dev/null || true
   while kill -0 "$pid" 2> /dev/null; do sleep 0.1; done
 }
@@ -60,7 +60,7 @@ undo_window() {
 # gone. One still running 120 s on is a failure, not a hang.
 calcifer_halt() {
   local pid waited=0
-  pid=$(jq -r .pid < "$HOME/.cozy/calcifer/calcifer.lock.holder")
+  pid=$(jq -r .pid < "$(calcifer_holder_path)")
   kill -TERM "$pid" 2> /dev/null || true
   while kill -0 "$pid" 2> /dev/null; do
     [ "$waited" -lt 600 ] || { check "Calcifer $pid still runs 120 s after SIGTERM"; kill -9 "$pid" 2> /dev/null || true; return 1; }
@@ -92,7 +92,7 @@ closes_busy() {
 }
 db_deleted_gc() {
 step "deleted boxes: resolve nowhere, Undo in the window, their files gone after it, across a stopped Calcifer too (cl-919)"
-local lock=$HOME/.cozy/calcifer/calcifer.lock.holder P=$OUT/deleted-gc window=40 pic twin late entry began code=0 said='' before after c
+local lock=$(calcifer_holder_path) P=$OUT/deleted-gc window=40 pic twin late entry began code=0 said='' before after c
 undo_window "$lock" "$window"
 run_project "$P" > "$OUT/deleted-gc-new.log" 2>&1 || { check "deleted gc: no project: $(tail -c 300 "$OUT/deleted-gc-new.log")"; undo_window "$lock" ''; return; }
 for c in red blue green; do ffmpeg -v error -y -f lavfi -i "color=c=$c:size=64x48" -frames:v 1 "$OUT/deleted-gc-$c.png"; done
@@ -269,7 +269,7 @@ drop_folder "$P"
 # that picks up from a take deleted while it waits, past the take's window, still goes, and the take's files go once it has (pickup_kept.py).
 db_pickup_kept() {
 step "a render asked for still picks up from a take deleted while it waits, past the take's window (cl-1093)"
-local lock=$HOME/.cozy/calcifer/calcifer.lock.holder
+local lock=$(calcifer_holder_path)
 undo_window "$lock" 20
 COZY=$COZY python3 "$here/pickup_kept.py" "$OUT/pickup-kept" "$OUT" > "$OUT/pickup-kept.json" 2> "$OUT/pickup-kept.err" \
   || check "pickup kept: $(jq -c '{failures, render: .seen.render.err[-400:], next: .seen.next_version}' "$OUT/pickup-kept.json" 2> /dev/null || tail -c 600 "$OUT/pickup-kept.err")"
@@ -286,8 +286,8 @@ db_closes() {
 step "projects closed once nothing reads them: by the CLI and a page's stream, memory back, a reopen as quick, a render holding its own (cl-823)"
 [ "${RUNNER_OS:-}" = Linux ] || { echo "closes: Calcifer's open files are read on Linux"; return 0; }
 CLOSES=$OUT/closes CLOSES_PREV='' CLOSES_OPENS=() CLOSES_REOPENS=() CLOSES_OPEN=() CLOSES_HELD=()
-CLOSES_PAGE=(-H "Host: $(jq -r .address "$HOME/.cozy/calcifer/calcifer.lock.holder")" -H 'Sec-Fetch-Site: same-origin' -H 'Sec-Fetch-Mode: cors' -H 'Sec-Fetch-Dest: empty')
-local lock=$HOME/.cozy/calcifer/calcifer.lock.holder n=12 start later pid first second update run_first look queued=0 held_first=0 held_second=0 P a b h1 h2 busy again=0
+CLOSES_PAGE=(-H "Host: $(jq -r .address "$(calcifer_holder_path)")" -H 'Sec-Fetch-Site: same-origin' -H 'Sec-Fetch-Mode: cors' -H 'Sec-Fetch-Dest: empty')
+local lock=$(calcifer_holder_path) n=12 start later pid first second update run_first look queued=0 held_first=0 held_second=0 P a b h1 h2 busy again=0
   local dropped=() looks=()
 mkdir -p "$CLOSES"
 ffmpeg -v error -y -f lavfi -i 'color=c=gray:size=32x18' -frames:v 1 "$CLOSES/seed.png"
@@ -369,18 +369,18 @@ closes_shut "$first" && closes_shut "$second" || check "closes: a render's proje
 drop_folder "$CLOSES"
 }
 # closes_heap: Calcifer's heap, MiB, as its status says.
-closes_heap() { local lock=$HOME/.cozy/calcifer/calcifer.lock.holder; curl -fsS -H "Authorization: Bearer $(jq -r .token "$lock")" "http://$(jq -r .address "$lock")/v1/status" | jq '.heap_bytes / 1048576 * 10 | round / 10'; }
+closes_heap() { local lock=$(calcifer_holder_path); curl -fsS -H "Authorization: Bearer $(jq -r .token "$lock")" "http://$(jq -r .address "$lock")/v1/status" | jq '.heap_bytes / 1048576 * 10 | round / 10'; }
 # closes_open <project>: Calcifer has its project.db open, by what find prints, never its status: find fails when any of Calcifer's
 # descriptors closes as it reads them, which pipefail made a miss of a project held open (e2e 44430404935). Calcifer stays dumpable
 # since cl-984, so its descriptors read without root.
 closes_open() {
-  [ -n "$(find "/proc/$(jq -r .pid "$HOME/.cozy/calcifer/calcifer.lock.holder")/fd" -lname "$(realpath "$1")/project.db" -print -quit 2> /dev/null || true)" ]
+  [ -n "$(find "/proc/$(jq -r .pid "$(calcifer_holder_path)")/fd" -lname "$(realpath "$1")/project.db" -print -quit 2> /dev/null || true)" ]
 }
 # closes_shut <project>: it closes within 10 s.
 closes_shut() { local _; for _ in $(seq 50); do closes_open "$1" || return 0; sleep 0.2; done; return 1; }
 # closes_show <id, or nothing>: what the page on the stream shows now.
 closes_show() {
-  local lock=$HOME/.cozy/calcifer/calcifer.lock.holder
+  local lock=$(calcifer_holder_path)
   curl -fsS -X PUT "${CLOSES_PAGE[@]}" -H "Origin: http://$(jq -r .address "$lock")" -H 'Content-Type: application/json' \
     -d "$(jq -n --arg id "$1" '{projects: (if $id == "" then [] else [$id] end)}')" "http://$(jq -r .address "$lock")/v1/events/$CLOSES_STREAM"
 }
@@ -944,11 +944,11 @@ STREAM_PROOF
 # The existing suite's real fresh-runner crash/restart path, with no second home or daemon.
 local prior pid
 prior=$(id_of "$P")
-pid=$(jq -r .pid "$HOME/.cozy/calcifer/calcifer.lock.holder")
+pid=$(jq -r .pid "$(calcifer_holder_path)")
 kill9
 in_project "$P" --json --full status > "$OUT/crdt-restart.json" 2> "$OUT/crdt-restart.err" || check "CRDT: status did not restart Calcifer"
 J --arg id "$prior" '($id | length > 0) and .project.id == $id' "$OUT/crdt-restart.json" || check "CRDT: native appended identity changed across daemon restart"
-[ "$(jq -r .pid "$HOME/.cozy/calcifer/calcifer.lock.holder")" != "$pid" ] || check "CRDT: Calcifer PID did not change"
+[ "$(jq -r .pid "$(calcifer_holder_path)")" != "$pid" ] || check "CRDT: Calcifer PID did not change"
 db_calcifer
 python3 - "$P/project.db" "$OUT/crdt-stream-after.am" <<'STREAM_RESTART' || check "CRDT: native appended stream changed on readonly restart"
 import sqlite3,sys
@@ -1122,7 +1122,7 @@ mkdir -p "$D"
 for p in "$N" "$B"; do
   cozy --json new --unencrypted "$p" > "$p.new.json" 2>&1 || { check "numbered: cozy new $p: $(tail -c 300 "$p.new.json")"; return; }
 done
-pid=$(jq -r .pid < "$HOME/.cozy/calcifer/calcifer.lock.holder") && term_calcifer "$pid" || return
+pid=$(jq -r .pid < "$(calcifer_holder_path)") && term_calcifer "$pid" || return
 python3 "$here/numbered.py" fixture "$N/project.db" "$(sql1 "$N" "SELECT value FROM meta WHERE key = 'id'")" \
   && python3 "$here/numbered.py" fixture "$B/project.db" "$(sql1 "$B" "SELECT value FROM meta WHERE key = 'id'")" bad \
   || { check "numbered: its fixtures"; return; }
@@ -1145,9 +1145,9 @@ for p in 1 2; do
   in_project "$B" --json status > "$OUT/numbered-unheld.json" 2>&1 || check "numbered: one that can't move doesn't open ($p): $(tail -c 300 "$OUT/numbered-unheld.json")"
 done
 python3 "$here/numbered.py" kept "$B/project.db" "$was" > "$OUT/numbered-kept.json" || check "numbered: one that can't move changed: $(head -c 800 "$OUT/numbered-kept.json")"
-[ "$(grep -ac 'runs_not_renumbered' "$HOME/.cozy/calcifer/health.log")" = 1 ] && grep -a 'runs_not_renumbered' "$HOME/.cozy/calcifer/health.log" | grep -q 'versions' \
-  || check "numbered: Calcifer didn't say once why its numbers stayed: $(grep -a 'runs_not_renumbered' "$HOME/.cozy/calcifer/health.log" | tail -c 600)"
-echo "numbered: $key-1 is $(jq -r .id "$OUT/numbered-1.json"); kept: $(grep -a 'runs_not_renumbered' "$HOME/.cozy/calcifer/health.log" | tail -1 | head -c 300)"
+[ "$(grep -ac 'runs_not_renumbered' "$(calcifer_health_path)")" = 1 ] && grep -a 'runs_not_renumbered' "$(calcifer_health_path)" | grep -q 'versions' \
+  || check "numbered: Calcifer didn't say once why its numbers stayed: $(grep -a 'runs_not_renumbered' "$(calcifer_health_path)" | tail -c 600)"
+echo "numbered: $key-1 is $(jq -r .id "$OUT/numbered-1.json"); kept: $(grep -a 'runs_not_renumbered' "$(calcifer_health_path)" | tail -1 | head -c 300)"
 }
 
 # db_keys (cl-1075): a run's KEY-N names only its own project. A key keeps its name's digits (lab2 is LAB2, lab3_2 LAB32, where they
@@ -1176,7 +1176,7 @@ local first_a first_b
 first_a=$(jq -r 'first(.runs[]? | select(.name == "LAB2-1") | .id) // empty' "$D/a-runs.json") first_b=$(jq -r 'first(.runs[]? | .id) // empty' "$D/b-runs.json")
 # As Paul's were: lab2 locked, so its key in no index, and lab3_2 holding LAB2, its project.db of schema 6.
 ida=$(sql1 "$a" "SELECT value FROM meta WHERE key = 'id'") idb=$(sql1 "$b" "SELECT value FROM meta WHERE key = 'id'")
-pid=$(jq -r .pid < "$HOME/.cozy/calcifer/calcifer.lock.holder") && term_calcifer "$pid" || return
+pid=$(jq -r .pid < "$(calcifer_holder_path)") && term_calcifer "$pid" || return
 python3 - "$HOME/.cozy/calcifer/state.db" "$b/project.db" "$ida" "$idb" <<'PY' || { check "keys: Paul's state"; return; }
 import sqlite3, sys
 store, project, a, b = sys.argv[1:5]
@@ -1210,7 +1210,7 @@ local P=$OUT/remote-custody pid
 cozy --json new --unencrypted "$P" > "$OUT/remote-custody-new.json" 2>&1 || { check "remote custody: new: $(tail -c 300 "$OUT/remote-custody-new.json")"; return; }
 in_project "$P" --json run minimax-h3-tools/echo text=first > "$OUT/remote-custody-1.ndjson" 2> "$OUT/remote-custody-1.err" \
   || { check "remote custody: first run: $(tail -c 300 "$OUT/remote-custody-1.err")"; return; }
-pid=$(jq -r .pid < "$HOME/.cozy/calcifer/calcifer.lock.holder") && term_calcifer "$pid" || return
+pid=$(jq -r .pid < "$(calcifer_holder_path)") && term_calcifer "$pid" || return
 python3 - "$P/project.db" <<'PY' || { check "remote custody: lab's state"; return; }
 import sqlite3, sys
 db = sqlite3.connect(sys.argv[1], isolation_level=None)
@@ -1241,7 +1241,7 @@ for i in 1 2 3; do
 done
 large_read "$L" before || { check "migrate large: what it holds"; return; }
 [ "$(jq length "$OUT/migrate-large-before-boxes")" = "$n" ] || check "migrate large: $(jq length "$OUT/migrate-large-before-boxes") boxes, not $n"
-pid=$(jq -r .pid "$HOME/.cozy/calcifer/calcifer.lock.holder")
+pid=$(jq -r .pid "$(calcifer_holder_path)")
 kill -TERM "$pid"; while kill -0 "$pid" 2> /dev/null; do sleep 0.1; done
 python3 - "$L/project.db" <<'PY' || { check "migrate large: made schema 3"; return; }
 import sqlite3, sys
@@ -1290,7 +1290,7 @@ large_read() {
 # service manager stops one, and started by the next verb. An older cozy refuses this one's newer state.db, as its release
 # would never meet it: it keeps one of its own while it serves, and this one's comes back with this cozy ($OUT/cozy-now).
 in_cozy() {
-  local lock=$HOME/.cozy/calcifer/calcifer.lock.holder pid
+  local lock=$(calcifer_holder_path) pid
   pid=$(jq -r .pid < "$lock" 2> /dev/null) || pid=''
   [ -z "$pid" ] || term_calcifer "$pid" || return
   if [ "$1" -ef "$OUT/cozy-now" ]; then state_back; else state_aside; fi

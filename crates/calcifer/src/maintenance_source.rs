@@ -140,7 +140,7 @@ pub(crate) async fn capture(State(api): State<Arc<Api>>, headers: HeaderMap, Jso
 /// with its copy here, is taken as it is.
 pub(crate) fn admit_fetched(api: &Api, dir: &Path) -> Result<LocalCode, Error> {
     let home = api.machines.hubs.home();
-    let memo = home.root().join("cache").join("digests");
+    let memo = home.cache_dir().join("digests");
     let staged = api::code::stage(dir, Some(memo.as_path()))?;
     let code = staged.code();
     crate::git_code::noted(dir, &code.tree);

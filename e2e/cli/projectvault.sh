@@ -261,7 +261,7 @@ vault_no_fuse() (
       and (.error.message | contains($i)) and ((.error.next | index($i)) != null) and ((.error.next | index("cozy new --unencrypted <directory>")) != null)' "$work/new.json" > /dev/null \
     || check "no FUSE: cozy new --passphrase-file: exit $code, not the refusal naming \`$install\`: $(head -c 500 "$work/new.json") $(tail -c 200 "$work/new.err")"
   # The page's ask, as the page sends it: a typed 409, never a 503.
-  holder=$HOME/.cozy/calcifer/calcifer.lock.holder
+  holder=$(calcifer_holder_path)
   status=$(curl -s -o "$work/http.json" -w '%{http_code}' -H "Authorization: Bearer $(jq -r .token "$holder")" \
     -H 'Content-Type: application/json' --data "$(jq -nc --arg p "$work/q" '{path: $p, passphrase: "synthetic no-fuse passphrase"}')" \
     "http://$(jq -r .address "$holder")/v1/projects")
@@ -476,7 +476,7 @@ vault_times() (
   by_recovery=$(($(ms) - at))
   jq -cn --argjson c "$create" --argjson p "$by_passphrase" --argjson r "$by_recovery" \
     '{create_ms: $c, unlock_passphrase_ms: $p, unlock_recovery_ms: $r}' | tee "$OUT/vault-times.json" | sed 's/^/vault times: /'
-  grep 'task="vault' "$HOME/.cozy/calcifer/health.log" 2> /dev/null | tail -n 12 || echo "vault times: no vault phase took a second"
+  grep 'task="vault' "$(calcifer_health_path)" 2> /dev/null | tail -n 12 || echo "vault times: no vault phase took a second"
 )
 
 # A lock queued on an encrypted project waits for nothing long, and holds up no other project (cl-1025): `cozy vault lock` beside a
@@ -647,7 +647,7 @@ kept_latents() (
   step "a local run's latents are a file of its take in its project, read after the machine's copy is gone, gone with the take (cl-1046)"
   [ -n "$LOCAL" ] || exit 0
   [ "${RUNNER_OS:-Linux}" = Linux ] || { echo "kept latents: Linux runners only"; exit 0; }
-  local work secrets lock=$HOME/.cozy/calcifer/calcifer.lock.holder
+  local work secrets lock=$(calcifer_holder_path)
   work=$(mktemp -d "$OUT/kept-latents.XXXXXX") secrets=$(mktemp -d "$OUT/kept-latents-credentials.XXXXXX")
   trap 'undo_window "$lock" ""; rm -rf -- "$secrets"' EXIT
   printf '%s\n' 'synthetic kept latents passphrase' > "$secrets/passphrase" && chmod 600 "$secrets/passphrase"
@@ -692,7 +692,7 @@ vault_swapped() (
   # Since cl-984 Calcifer only sets a zero core limit (`limit_own_cores`) and stays dumpable: its /proc links read without root, so
   # the `sudo` on Calcifer's links here is left from #2858 and not needed. Only the vault supervisor is non-dumpable
   # (`disable_project_parent_dumps` in project-mount's `supervise`): its `exe` link below reads as root only; its cmdline reads as anyone.
-  pid=$(jq -r .pid "$HOME/.cozy/calcifer/calcifer.lock.holder") || fail "vault swapped: no Calcifer lock record"
+  pid=$(jq -r .pid "$(calcifer_holder_path)") || fail "vault swapped: no Calcifer lock record"
   exe=$(sudo -n readlink "/proc/$pid/exe") || fail "vault swapped: Calcifer ($pid)'s program can't be read"
   [ -f "$exe" ] || fail "vault swapped: Calcifer ($pid) runs $exe, not a file"
   # The update: a new file renamed over Calcifer's while it runs.
@@ -702,7 +702,7 @@ vault_swapped() (
   in_project "$S" --json vault unlock --passphrase-file "$secrets/pass" --idle 0 > "$work/unlocked.json" 2> "$work/unlocked.err" \
     || check "vault swapped: unlock after Calcifer's binary was replaced: $(head -c 400 "$work/unlocked.json") $(tail -c 200 "$work/unlocked.err")"
   J '.vault.state == "unlocked"' "$work/unlocked.json" || check "vault swapped: not unlocked: $(head -c 300 "$work/unlocked.json")"
-  [ "$(jq -r .pid "$HOME/.cozy/calcifer/calcifer.lock.holder")" = "$pid" ] || check "vault swapped: Calcifer restarted, so the swap went unseen"
+  [ "$(jq -r .pid "$(calcifer_holder_path)")" = "$pid" ] || check "vault swapped: Calcifer restarted, so the swap went unseen"
   # Its supervisor runs Calcifer's own build: the deleted file, not the new one.
   for p in $(pgrep -f __cozy_vault_provider || true); do
     if sudo -n cat "/proc/$p/cmdline" 2> /dev/null | tr '\0' '\n' | grep -qF "$S/"; then sup=$p; fi

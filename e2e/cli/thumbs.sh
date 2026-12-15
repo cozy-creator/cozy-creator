@@ -29,7 +29,7 @@ stored() { find "$out/$1/.thumbs" -type f ! -name '.making*' 2> /dev/null | wc -
     echo "$(date -u +%T) one:$(stored one) two:$(stored two) $(ps -axo pid=,etime=,command= 2> /dev/null | grep -E '[f]fmpeg|[f]fprobe' | awk '{print $1"/"$2"/"$3}' | tr '\n' ' ')"
     sleep 1
   done ) > "$out/progress.txt" 2>&1 & watcher=$!
-local holder=$HOME/.cozy/calcifer/calcifer.lock.holder pager slow
+local holder=$(calcifer_holder_path) pager slow
 ( while :; do
     echo "$(date -u +%T) $(curl -sS -o /dev/null -m 5 -w '%{http_code} %{time_total}' "http://$(jq -r .address "$holder")/" 2>&1)"
     sleep 1
@@ -62,7 +62,7 @@ echo "thumbs: $((SECONDS - began)) s after the last import, short of $n:${short:
 check "thumbs: thumbnails stored 60 s after the last import, short of $n:$short"
 # What says why: Calcifer's threads, the folders, cozy's ffmpeg and what it encodes, the thumbnail route, Calcifer's warnings.
 local P=$out/one ffmpeg hex pid
-pid=$(jq -r .pid "$HOME/.cozy/calcifer/calcifer.lock.holder" 2> /dev/null) || pid=
+pid=$(jq -r .pid "$(calcifer_holder_path)" 2> /dev/null) || pid=
 [ -z "$pid" ] || ! command -v sample > /dev/null || sample "$pid" 3 -file "$out/calcifer.sample" > /dev/null 2>&1 || true
 { ls -la "$P" "$P/files" "$P/.thumbs" 2>&1; ls -laR "$HOME/.cozy/tools" 2>&1 | head -60; } > "$out/folders.txt"
 cozy --json doctor > "$out/doctor.json" 2>&1 || true
@@ -71,7 +71,7 @@ ffmpeg=$(find "$HOME/.cozy/tools" -name ffmpeg -type f 2> /dev/null | head -1)
   time "$ffmpeg" -y -v error -i "$out/pictures/pic_0.png" -vf "scale='min(iw,512)':-2" -q:v 3 -frames:v 1 "$out/by-hand.jpg" 2>&1; ls -la "$out/by-hand.jpg" 2>&1; }; } > "$out/ffmpeg.txt" 2>&1
 hex=$(shasum -a 256 "$out/pictures/pic_0.png" 2> /dev/null | cut -c1-64) || hex=
 [ -z "$hex" ] || project_api "$P" "/thumbs/sha256:$hex" -o "$out/thumb-0.bin" -D "$out/thumb-0.headers" -w '%{http_code}\n' > "$out/thumb-0.code" 2>&1 || true
-cp "$HOME/.cozy/calcifer/diagnostics.log" "$out/diagnostics.log" 2> /dev/null || true
+cp "$(calcifer_diagnostics_path)" "$out/diagnostics.log" 2> /dev/null || true
 echo "thumbs: progress: $(head -3 "$out/progress.txt" | tr '\n' '|') … $(tail -3 "$out/progress.txt" | tr '\n' '|')"
 echo "thumbs: ffmpeg: $(head -2 "$out/ffmpeg.txt" | tr '\n' ' ') route: $(cat "$out/thumb-0.code" 2> /dev/null) $(head -c 300 "$out/thumb-0.bin" 2> /dev/null)"
 echo "thumbs: Calcifer's warnings: $(grep -i 'thumb\|ffmpeg\|measur' "$out/diagnostics.log" 2> /dev/null | tail -5)"

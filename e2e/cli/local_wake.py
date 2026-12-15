@@ -98,7 +98,7 @@ class Proof:
     def __init__(self, cli: Path, installed: Path, output: Path) -> None:
         self.cli, self.installed, self.out = cli, installed, output
         self.home = Path.home() / ".cozy"
-        holder = load(self.home / "calcifer/calcifer.lock.holder")
+        holder = load(self._holder_path())
         self.context = Context(text(holder["address"]), text(holder["token"]))
         pid = holder["pid"]
         if not isinstance(pid, int):
@@ -117,7 +117,7 @@ class Proof:
         if not self.root.is_relative_to(self.home.resolve()):
             raise ValueError("the fixture machine root must belong to this fresh runner's Cozy home")
         # Calcifer's closed health log names each in-process start of this computer's machine (`serves in-process`).
-        self.log = self.home / "calcifer/health.log"
+        self.log = self._health_path()
         if not self.log.is_file():
             raise ValueError("Calcifer keeps no health log to read its machine starts from")
         self.start_log = self.root / "var/lib/cozy/machine/start.log"
@@ -136,9 +136,27 @@ class Proof:
         return (hashlib.sha256(self.installed.read_bytes()).hexdigest() == self.candidate_sha
                 and status.status == 200 and row(status.body).get("version") == self.candidate_version)
 
+    def _holder_path(self) -> Path:
+        xdg = os.environ.get("XDG_RUNTIME_DIR")
+        candidates = ([Path(xdg) / "cozy/calcifer.lock.holder"] if xdg else []) + [
+            self.home / "run/calcifer.lock.holder",
+            self.home / "calcifer/calcifer.lock.holder",
+        ]
+        return next((p for p in candidates if p.exists()), candidates[0])
+
+    def _health_path(self) -> Path:
+        xdg = os.environ.get("XDG_CACHE_HOME")
+        candidates = ([Path(xdg) / "cozy/logs/health.log"] if xdg else []) + [
+            Path.home() / ".cache/cozy/logs/health.log",
+            Path.home() / "Library/Caches/cozy/logs/health.log",
+            self.home / "cache/logs/health.log",
+            self.home / "calcifer/health.log",
+        ]
+        return next((p for p in candidates if p.exists()), candidates[0])
+
     def refresh_context(self) -> bool:
         try:
-            holder = load(self.home / "calcifer/calcifer.lock.holder")
+            holder = load(self._holder_path())
             self.context = Context(text(holder["address"]), text(holder["token"]))
             return True
         except (OSError, ValueError, KeyError):

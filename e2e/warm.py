@@ -28,7 +28,7 @@ def main() -> int:
     if any(not term.startswith("model.") or "=" not in term for term in args.terms):
         parser.error("warming accepts only model.<slot>=<ref> terms")
 
-    holder = json.loads((Path.home() / ".cozy/calcifer/calcifer.lock.holder").read_text())
+    holder = json.loads(next((p for p in ([Path(os.environ["XDG_RUNTIME_DIR"]) / "cozy/calcifer.lock.holder"] if os.environ.get("XDG_RUNTIME_DIR") else []) + [Path.home() / ".cozy/run/calcifer.lock.holder", Path.home() / ".cozy/calcifer/calcifer.lock.holder"] if p.exists()), Path.home() / ".cozy/run/calcifer.lock.holder").read_text())
     base = "http://" + holder["address"]
     headers = {"Authorization": "Bearer " + holder["token"]}
     request: dict[str, object] = {"target": args.target, "warm": args.level, "on": [args.on], "terms": args.terms, "loras": args.lora}

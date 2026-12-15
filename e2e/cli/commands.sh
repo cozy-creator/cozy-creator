@@ -573,7 +573,7 @@ brew uninstall cozy > /dev/null 2>&1 || check "brew uninstall cozy failed"
 # refused as outdated. Fixtures by ffmpeg (the job's, on this shell's PATH).
 bound_runs() {
 step "a run Calcifer binds: a clip cut, a picture, a folder"
-local dir=$OUT/bound lock=$HOME/.cozy/calcifer/calcifer.lock.holder addr token hex size code before
+local dir=$OUT/bound lock=$(calcifer_holder_path) addr token hex size code before
 mkdir -p "$dir/folder/sub"; echo one > "$dir/folder/a.txt"; echo two > "$dir/folder/sub/b.txt"
 ffmpeg -v error -y -f lavfi -i testsrc2=size=320x240:rate=24:duration=8 -c:v libx264 -pix_fmt yuv420p -g 24 "$dir/clip.mp4"
 ffmpeg -v error -y -f lavfi -i "color=c=teal:size=64x64" -frames:v 1 "$dir/still.png"
@@ -607,7 +607,7 @@ before=$(cozy --json run ls --limit 0 | jq '.runs | length')
 step "the release's CLI against this Calcifer"
 # Only a cozy before 0.16.3 builds its run itself. A release dispatch installs the candidate straight away and keeps no
 # previous cozy, and from 0.16.3 on the previous one asks as this one does: then there is nothing to refuse.
-local previous=$HOME/.cozy/bin/.cozy-previous old=''
+local previous=$(dirname "$COZY")/.cozy-previous old=''
 [ -x "$previous" ] && old=$("$previous" --version 2>/dev/null | cut -d' ' -f2) || true
 if [ -z "$old" ] || [ "$(printf '%s\n0.16.3\n' "${old%%+*}" | sort -V | head -1)" = 0.16.3 ]; then
   echo "skipped: no cozy here that builds its own run (previous: ${old:-none})"
@@ -940,14 +940,14 @@ inside() {
   else
     printf '%s\x1f' "$@" >> "$OUT/argv.log"; printf '\x1e' >> "$OUT/argv.log"  # docker runs the binary itself
   fi
-  cp "$HOME/.cozy/calcifer/calcifer.lock.holder" "$HOME/.cozy/config.toml" "$seen/"
+  cp "$(calcifer_holder_path)" "$HOME/.cozy/config.toml" "$seen/"
   docker run --rm --network host --pid host -u "$(id -u):$(id -g)" -e HOME=/home/cli -e COZY_HUB_URL="${COZY_HUB_URL:-}" \
     -e PROJECT_DIRECTORY="$seen/project" -e AFTER="${AFTER:-}" -e DIR="${DIR:-.}" -e LOCK_FIXTURE="${LOCK_FIXTURE:-}" \
     -e CI="${CI:-}" -e GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" -e COZY_TEST_HUB_ORIGIN="${COZY_TEST_HUB_ORIGIN:-}" \
     --tmpfs "/home/cli:rw,exec,uid=$(id -u),gid=$(id -g),mode=0700" --tmpfs "$seen/project:rw,exec,uid=$(id -u),gid=$(id -g),mode=0700" \
     -v "$seen:/seen:ro" -v "$COZY:/usr/local/bin/cozy:ro" -v "$src:/src:ro" -v /etc/ssl/certs:/etc/ssl/certs:ro \
     "${extra[@]}" ${CAND_RT:+-v "$(dirname "$CAND_RT"):/wheels:ro"} -w "$seen/project" "$container" \
-    sh -c 'mkdir -p ~/.cozy/calcifer && cp /seen/calcifer.lock.holder ~/.cozy/calcifer/ && cp /seen/config.toml ~/.cozy/ \
+    sh -c 'mkdir -p ~/.cozy/run && cp /seen/calcifer.lock.holder ~/.cozy/run/ && cp /seen/config.toml ~/.cozy/ \
       && cp -r /src/. "$PROJECT_DIRECTORY" && cd "$PROJECT_DIRECTORY/$DIR" \
       && { if [ -n "$LOCK_FIXTURE" ]; then python3 /e2e/package-lock.py --stage-code /usr/local/bin/stage-code . "$@"; else cozy "$@"; fi; } \
       && { [ -z "$AFTER" ] || sh -c "$AFTER" >&2; }' sh "$@" \
@@ -1004,7 +1004,7 @@ if [ -f "${CAND_RT:-}" ]; then
   inside runtime --json machine update local --runtime "/wheels/$(basename "$CAND_RT")" -y || true
 fi
 # Local code is a project's or goes by content: a path to your tool list is refused, as no client's folder is Calcifer's.
-local lock=$HOME/.cozy/calcifer/calcifer.lock.holder
+local lock=$(calcifer_holder_path)
 [ "$(curl -sS -o "$OUT/unseen-list.json" -w '%{http_code}' -H "Authorization: Bearer $(jq -r .token "$lock")" -H 'Content-Type: application/json' \
   -d '{"add": "/work/weightless"}' "http://$(jq -r .address "$lock")/v1/tools/list")" = 400 ] && J '.error.code == "tool_list_local"' "$OUT/unseen-list.json" \
   || check "unseen: a path added to the tool list: $(cat "$OUT/unseen-list.json")"
@@ -1052,7 +1052,7 @@ uv_at_once() {
 step "local codes at once on a fresh computer: one uv fetch, all of them run"
 [ -n "$LOCAL" ] || return 0
 local fetched=$HOME/.cozy/tools/uv pid dir found='' at=$OUT/at-once i pids=() code
-pid=$(jq -r .pid "$HOME/.cozy/calcifer/calcifer.lock.holder")
+pid=$(jq -r .pid "$(calcifer_holder_path)")
 while IFS= read -r dir; do [ ! -x "$dir/uv" ] || found=$dir/uv; done < <(tr '\0' '\n' < "/proc/$pid/environ" | sed -n 's/^PATH=//p' | tr ':' '\n')
 [ -z "$found" ] || { check "uv at once: Calcifer finds uv on its PATH ($found), so it never fetches one"; return; }
 rm -rf "$fetched"
@@ -1251,7 +1251,7 @@ machine_ready
 
 # unpinned_final: cl-1109's checks (held_prerelease's header), on e2e-final.
 unpinned_final() {
-local holder=$HOME/.cozy/calcifer/calcifer.lock.holder tool=$E2E_FINAL/echo said
+local holder=$(calcifer_holder_path) tool=$E2E_FINAL/echo said
 # listed <name>: the releases the palette (`GET /v1/tools`) lists e2e-final at on local, its answer in $OUT/<name>.json; up to 30 s for it to list it.
 listed() {
   local _
@@ -2051,7 +2051,7 @@ run_playback() {
 step "run playback API"
 # The player link hands a browser the output straight from its machine: a plaintext project's too (cl-1066), its link naming the run
 # and the output; web/play-link plays it. Before, a project's was refused project_play_unavailable. The output is a weightless still.
-local holder=$HOME/.cozy/calcifer/calcifer.lock.holder base id project
+local holder=$(calcifer_holder_path) base id project
 base="http://$(jq -r .address "$holder")"
 (cd "$here" && cell play-still ./project/draw.py/draw "instructions=play $RANDOM") || true
 first=$(cat "$OUT/play-still.number")
@@ -2219,7 +2219,7 @@ if [ "${RUNNER_OS:-Linux}" = Linux ]; then
 fi
 step "the agent API: nodes listed and read whole, files applied, a conflict with the page's edit settled, undone from the page; explain (cl-956)"
 local json=$OUT/agent.json code=0 folder
-HOLDER=$(web_path "$HOME/.cozy/calcifer/calcifer.lock.holder") COZY=$(web_path "$COZY") ARGV_LOG=$(web_path "$OUT/argv.log") \
+HOLDER=$(web_path "$(calcifer_holder_path)") COZY=$(web_path "$COZY") ARGV_LOG=$(web_path "$OUT/argv.log") \
   node "$(web_path "$here/agent.js")" > "$json" 2> "$OUT/agent.err" || code=$?
 [ "$code" = 0 ] || check "agent: failed $(jq -c .failures "$json" 2> /dev/null): $(jq -c '(.failures // []) as $f | .seen | with_entries(select(.key as $k | $f | index($k)))' "$json" 2> /dev/null | head -c 2000) $(tail -c 500 "$OUT/agent.err")"
 for folder in $(jq -r '.seen.project.folder // empty, .seen.pier // empty' "$json" 2> /dev/null || true); do drop_folder "$folder"; done
@@ -2352,7 +2352,7 @@ install_retry() {
 # and the next command, and nothing of the run is made.
 outside_refuses() {
 step "a run outside a project refuses before anything is done, naming the next command (cl-1028)"
-local out=$OUT/outside lock=$HOME/.cozy/calcifer/calcifer.lock.holder began code=0 addr token made
+local out=$OUT/outside lock=$(calcifer_holder_path) began code=0 addr token made
 mkdir -p "$out/folder"
 began=$(date +%s%3N)
 (cd "$out/folder" && cozy run "$here/weightless/reverse" text=outside) > "$out/run.txt" 2>&1 || code=$?
@@ -2382,7 +2382,7 @@ PY
 # after it (the review of #3423: one outcome or job type never takes another's).
 jobs_kept() {
 step "jobs are their machine's, not run history: its last of each job type and outcome (cl-1028)"
-local out=$OUT/jobs lock=$HOME/.cozy/calcifer/calcifer.lock.holder code=0 addr token i pids=()
+local out=$OUT/jobs lock=$(calcifer_holder_path) code=0 addr token i pids=()
 mkdir -p "$out"
 [ -s "$OUT/tiny.safetensors" ] || safetensors_file "$OUT/tiny.safetensors"
 rm -rf "$out/nomodule" && cp -r "$here/weightless" "$out/nomodule"

@@ -78,7 +78,12 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     }
     let mut checks = calcifer(ctx).await;
     let up = checks.iter().all(|c| c.ok);
-    checks.push(service(ctx));
+    let svc = service(ctx);
+    let service_ready = svc.ok;
+    checks.push(svc);
+    if let Some(check) = duplicate_binary(ctx, args.fix, service_ready) {
+        checks.push(check);
+    }
     if up {
         checks.extend(folders(ctx).await);
     }
@@ -202,7 +207,7 @@ async fn calcifer(ctx: &Context) -> Vec<Check> {
     // What it needs, and why.
     let (stop, why) = match client.lock_state() {
         Lock::Free => (false, "not running".to_owned()),
-        Lock::Captive => match captive(ctx, &mut checks, None) {
+        Lock::Captive => match captive(&client, &mut checks, None) {
             Some(why) => (false, why),
             None => return checks,
         },
@@ -221,7 +226,7 @@ async fn calcifer(ctx: &Context) -> Vec<Check> {
                 // A Calcifer born after it is its replacement (systemd's Restart=on-failure starts
                 // one at once), which holds the lock before it publishes its record: never ended.
                 if let Lock::Captive = client.lock_state()
-                    && captive(ctx, &mut checks, stuck.as_ref()).is_none()
+                    && captive(&client, &mut checks, stuck.as_ref()).is_none()
                 {
                     return checks;
                 }
@@ -247,7 +252,7 @@ async fn calcifer(ctx: &Context) -> Vec<Check> {
         }
         // A stopped Calcifer that lingers holding the home would keep the next one out.
         if let Lock::Captive = client.lock_state()
-            && captive(ctx, &mut checks, None).is_none()
+            && captive(&client, &mut checks, None).is_none()
         {
             return checks;
         }
@@ -262,8 +267,8 @@ async fn calcifer(ctx: &Context) -> Vec<Check> {
 /// follows. `None` (and a problem said) when one could not be ended. A lock this OS cannot name a
 /// holder of (Windows) is waited for. A Calcifer born after `ended` (a stuck one just ended) is its
 /// replacement starting, not captive: it is left to publish its record.
-fn captive(ctx: &Context, checks: &mut Vec<Check>, ended: Option<&Birth>) -> Option<String> {
-    let lock = ctx.home.calcifer_lock();
+fn captive(client: &Client, checks: &mut Vec<Check>, ended: Option<&Birth>) -> Option<String> {
+    let lock = client.active_lock_path();
     let replacement = |pid: u32, command: &str| {
         command.contains(" calcifer")
             && ended.is_some_and(|ended| {
@@ -453,6 +458,69 @@ fn service(ctx: &Context) -> Check {
         Ok(_) => Check::fixed("service", "defined for the installed cozy", "rewrote its definition"),
         Err(e) => Check::bad("service", format!("not defined for the installed cozy, and writing it failed: {e}")),
     }
+}
+
+/// Detects a legacy duplicate `~/.cozy/bin/cozy` alongside the canonical `~/.local/bin/cozy`
+/// (or Homebrew) installation; `--fix` removes the stale duplicate only once the OS service check
+/// succeeded (`service_ok`) and confirmed the service no longer points at `~/.cozy/bin/cozy`, and
+/// the duplicate is neither the active installed path nor the currently running executable.
+fn duplicate_binary(ctx: &Context, fix: bool, service_ok: bool) -> Option<Check> {
+    let canonical = ctx.home.binary();
+    let legacy = ctx.home.legacy_binary();
+    if canonical == legacy || !canonical.is_file() || !legacy.is_file() {
+        return None;
+    }
+    let same_file = match (canonical.canonicalize(), legacy.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if same_file {
+        return None;
+    }
+    let active = installed(&ctx.home).ok();
+    let current = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
+    let legacy_canonical = legacy.canonicalize().ok();
+    let running_legacy = current.is_some() && current == legacy_canonical;
+    let active_is_legacy = active.as_deref() == Some(legacy.as_path());
+    if fix && service_ok && !running_legacy && !active_is_legacy {
+        match std::fs::remove_file(&legacy) {
+            Ok(()) => {
+                return Some(Check::fixed(
+                    "binary",
+                    format!("using canonical {}", canonical.display()),
+                    format!("removed legacy duplicate {}", legacy.display()),
+                ));
+            }
+            Err(e) => {
+                return Some(Check::ok(
+                    "binary",
+                    format!(
+                        "legacy duplicate {} could not be removed ({e}); canonical binary is {}",
+                        legacy.display(),
+                        canonical.display()
+                    ),
+                ));
+            }
+        }
+    }
+    if fix && !service_ok {
+        return Some(Check::ok(
+            "binary",
+            format!(
+                "kept legacy duplicate {} because the service definition is not updated to {} yet",
+                legacy.display(),
+                canonical.display()
+            ),
+        ));
+    }
+    Some(Check::ok(
+        "binary",
+        format!(
+            "legacy duplicate {} found alongside {}; run `cozy doctor --fix` to remove it",
+            legacy.display(),
+            canonical.display()
+        ),
+    ))
 }
 
 fn machine_check(m: &Machine) -> Check {

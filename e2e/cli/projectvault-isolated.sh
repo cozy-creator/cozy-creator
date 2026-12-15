@@ -8,8 +8,8 @@ set -euo pipefail
 vault_gate_out=$1 vault_gate_binary=$2 vault_gate_runtime=$3 vault_gate_tensorfs=$4
 [ -n "$vault_gate_runtime" ] && [ -n "$vault_gate_tensorfs" ] \
   || { echo "the vault archive suite requires the exact Runtime and TensorFS pair" >&2; exit 2; }
-[ "$(realpath "$vault_gate_binary")" = "$(realpath "$HOME/.cozy/bin/cozy")" ] \
-  || { echo "the fixture binary must be installed in the default home" >&2; exit 2; }
+[ "$(realpath "$vault_gate_binary")" = "$(realpath "$HOME/.local/bin/cozy")" ] \
+  || { echo "the fixture binary must be installed in the default ~/.local/bin/cozy" >&2; exit 2; }
 . "$(dirname "$0")/../lib.sh"
 parse --out "$vault_gate_out" --installed --engine "$vault_gate_binary" \
   --runtime "$vault_gate_runtime" --tensorfs "$vault_gate_tensorfs"

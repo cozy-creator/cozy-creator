@@ -10,6 +10,7 @@ import os
 import re
 import socket
 import ssl
+import sys
 import time
 import urllib.parse
 import uuid
@@ -87,10 +88,34 @@ def _validate_http_url(raw: str, *, allow_implicit_http: bool = False) -> urllib
 
 
 def default_holder_path() -> Path:
-    """Return the canonical path to Calcifer's `calcifer.lock.holder` file."""
+    """Return the active path to Calcifer's `calcifer.lock.holder` file.
+
+    Probe order:
+    1. `$XDG_RUNTIME_DIR/cozy/calcifer.lock.holder` (on Linux when `COZY_HOME` is unset)
+    2. `<home>/run/calcifer.lock.holder`
+    3. Legacy `<home>/calcifer/calcifer.lock.holder`
+    """
     cozy_home = os.environ.get("COZY_HOME", "").strip()
-    base = Path(cozy_home).expanduser() if cozy_home else Path.home() / ".cozy"
-    return base / "calcifer" / "calcifer.lock.holder"
+    candidates: list[Path] = []
+    if cozy_home:
+        base = Path(cozy_home).expanduser()
+        candidates.extend([
+            base / "run" / "calcifer.lock.holder",
+            base / "calcifer" / "calcifer.lock.holder",
+        ])
+    else:
+        xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+        if sys.platform.startswith("linux") and xdg_runtime and Path(xdg_runtime).is_absolute():
+            candidates.append(Path(xdg_runtime) / "cozy" / "calcifer.lock.holder")
+        base = Path.home() / ".cozy"
+        candidates.extend([
+            base / "run" / "calcifer.lock.holder",
+            base / "calcifer" / "calcifer.lock.holder",
+        ])
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0]
 
 
 def read_holder(path: Path | None = None) -> HolderInfo:

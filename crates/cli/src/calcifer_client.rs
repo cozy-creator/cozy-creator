@@ -208,17 +208,47 @@ impl Client {
         }))
     }
 
-    /// What this home's lock says of its Calcifer, starting nothing.
+    /// What this home's lock says of its Calcifer, starting nothing. Checks the primary
+    /// `<runtime_dir>/calcifer.lock` first and falls back to legacy `<home>/calcifer/calcifer.lock`
+    /// during upgrades.
     pub(crate) fn lock_state(&self) -> Lock {
-        let free = self.lock_free();
-        let raw = LockFile::new(self.0.home.calcifer_lock()).holder().ok().flatten();
+        let primary = self.0.home.calcifer_lock();
+        let legacy = self.0.home.legacy_calcifer_lock();
         let alive = |pid: u32| {
             process::Birth::of(pid).and_then(|birth| birth.state()).is_ok_and(|s| s != process::State::Gone)
         };
-        match (free, raw.map(|raw| serde_json::from_slice::<Holder>(&raw))) {
-            (true, _) => Lock::Free,
-            (false, Some(Ok(holder))) if alive(holder.pid) => Lock::Held(holder),
-            (false, _) => Lock::Captive,
+        let probe = |path: &Path| -> Lock {
+            if !path.exists() {
+                return Lock::Free;
+            }
+            let lock = LockFile::new(path);
+            let free = matches!(lock.try_lock(LockKind::Shared), Ok(Some(_)));
+            if free {
+                return Lock::Free;
+            }
+            match lock.holder().ok().flatten().map(|raw| serde_json::from_slice::<Holder>(&raw)) {
+                Some(Ok(holder)) if alive(holder.pid) => Lock::Held(holder),
+                _ => Lock::Captive,
+            }
+        };
+        match probe(&primary) {
+            Lock::Free if legacy != primary => probe(&legacy),
+            state => state,
+        }
+    }
+
+    /// The lock file currently held for this home: primary `<runtime_dir>/calcifer.lock`, or
+    /// legacy `<home>/calcifer/calcifer.lock` if a pre-upgrade Calcifer holds it.
+    pub(crate) fn active_lock_path(&self) -> PathBuf {
+        let primary = self.0.home.calcifer_lock();
+        let legacy = self.0.home.legacy_calcifer_lock();
+        let is_free = |path: &Path| -> bool {
+            !path.exists() || matches!(LockFile::new(path).try_lock(LockKind::Shared), Ok(Some(_)))
+        };
+        if is_free(&primary) && legacy != primary && !is_free(&legacy) {
+            legacy
+        } else {
+            primary
         }
     }
 
@@ -969,8 +999,19 @@ impl Client {
     }
 
     fn record(&self) -> Option<Holder> {
-        let raw = LockFile::new(self.0.home.calcifer_lock()).holder().ok()??;
-        serde_json::from_slice(&raw).ok()
+        let read_holder = |path: &Path| -> Option<Holder> {
+            let raw = LockFile::new(path).holder().ok()??;
+            serde_json::from_slice(&raw).ok()
+        };
+        let primary = self.0.home.calcifer_lock();
+        if let Some(holder) = read_holder(&primary) {
+            return Some(holder);
+        }
+        let legacy = self.0.home.legacy_calcifer_lock();
+        if legacy != primary {
+            return read_holder(&legacy);
+        }
+        None
     }
 
     /// Whether the Calcifer that published `holder` still holds the home. A record its holder
@@ -980,10 +1021,19 @@ impl Client {
     }
 
     /// Checks whether `calcifer.lock` is free using a shared lock probe so this never unlinks
-    /// `calcifer.lock.holder` or conflicts with other readers.
+    /// `calcifer.lock.holder` or conflicts with other readers. Checks both primary
+    /// `<runtime_dir>/calcifer.lock` and legacy `<home>/calcifer/calcifer.lock` (without creating
+    /// a missing lock file).
     fn lock_free(&self) -> bool {
-        let lock = LockFile::new(self.0.home.calcifer_lock());
-        matches!(lock.try_lock(LockKind::Shared), Ok(Some(_)))
+        let is_free = |path: &Path| -> bool {
+            !path.exists() || matches!(LockFile::new(path).try_lock(LockKind::Shared), Ok(Some(_)))
+        };
+        let primary = self.0.home.calcifer_lock();
+        if !is_free(&primary) {
+            return false;
+        }
+        let legacy = self.0.home.legacy_calcifer_lock();
+        legacy == primary || is_free(&legacy)
     }
 
     /// Starts Calcifer and waits for its record or its refusal. Concurrent CLI startups serialize
@@ -998,7 +1048,8 @@ impl Client {
         };
         home.open().map_err(failed)?;
         platform::durable::private_dir(&home.calcifer()).map_err(failed)?;
-        let start_lock = LockFile::new(home.calcifer().join("calcifer-start.lock"));
+        platform::durable::private_dir(&home.runtime_dir()).map_err(failed)?;
+        let start_lock = LockFile::new(home.calcifer_start_lock());
         let began = Instant::now();
         let mut reported = began;
         let _start_guard = loop {
@@ -1030,15 +1081,18 @@ impl Client {
         if let Some(holder) = self.live().await {
             return Ok(holder);
         }
-        let refused = home.calcifer().join(REFUSED);
-        if let Err(e) = std::fs::remove_file(&refused)
-            && e.kind() != io::ErrorKind::NotFound
-        {
-            return Err(failed(platform::Error::Io {
-                op: "remove",
-                path: refused,
-                source: e,
-            }));
+        let refused = home.calcifer_refused();
+        let legacy_refused = home.calcifer().join(REFUSED);
+        for path in [&refused, &legacy_refused] {
+            if let Err(e) = std::fs::remove_file(path)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(failed(platform::Error::Io {
+                    op: "remove",
+                    path: path.clone(),
+                    source: e,
+                }));
+            }
         }
         let services = Services::new(home, &self.0.user_home);
         // Another cozy (a build, a copy) never writes the service: it starts it only as already
@@ -1075,7 +1129,7 @@ impl Client {
                 };
             }
             tokio::time::sleep(SAMPLE).await;
-            if let Some(error) = refusal(&refused) {
+            if let Some(error) = refusal(&refused).or_else(|| refusal(&legacy_refused)) {
                 return Err(error);
             }
             if let Some(holder) = self.live().await {
@@ -1085,7 +1139,9 @@ impl Client {
                 && let Some(status) = tree.try_wait().map_err(failed)?
             {
                 if !status.success() {
-                    return Err(refusal(&refused).unwrap_or_else(|| {
+                    return Err(refusal(&refused)
+                        .or_else(|| refusal(&legacy_refused))
+                        .unwrap_or_else(|| {
                         Error::new(
                             Kind::Unavailable,
                             "calcifer_start_failed",
@@ -1587,23 +1643,36 @@ fn other_version(holder: &Holder, lacks: &str, why: &str) -> Error {
 }
 
 /// The home's installed `cozy`, the only one Calcifer and the machine run: the path the home
-/// records. With none recorded, or a recorded file gone (a package manager moved it), it is the
-/// installer's `<home>/bin/cozy` when that is there, else this cozy (Homebrew's stable path, winget,
-/// a distro package), and that is recorded. One rule for every installer; another cozy never
-/// replaces a recorded one that is there.
+/// records. With none recorded, or a recorded file gone (a package manager moved it), it prefers
+/// the canonical installer path (`~/.local/bin/cozy`), falling back to legacy `~/.cozy/bin/cozy`
+/// if only that exists, else this cozy (Homebrew's stable path, winget, a distro package), and
+/// records it. If a legacy `~/.cozy/bin/cozy` recording is present alongside a canonical
+/// `~/.local/bin/cozy`, migrates the recording to `~/.local/bin/cozy` so services unify on one
+/// binary without duplicating `cozy` into `~/.cozy/bin/`.
 pub(crate) fn installed(home: &Home) -> Result<PathBuf, Error> {
     let record = home.installed();
-    let recorded = std::fs::read_to_string(&record).ok().map(|text| PathBuf::from(text.trim_end()));
+    let failed = |e: String| Error::new(Kind::Internal, "installed_unrecorded", e);
+    let canonical_bin = home.binary();
+    let legacy_bin = home.legacy_binary();
+    let recorded = std::fs::read_to_string(&record)
+        .ok()
+        .map(|text| PathBuf::from(text.trim_end()));
     if let Some(recorded) = recorded.filter(|path| path.is_file()) {
+        if recorded == legacy_bin && canonical_bin != legacy_bin && canonical_bin.is_file() {
+            home.open().map_err(|e| failed(e.to_string()))?;
+            platform::durable::replace(&record, canonical_bin.to_string_lossy().as_bytes(), 0o600)
+                .map_err(|e| failed(e.to_string()))?;
+            return Ok(canonical_bin);
+        }
         return Ok(recorded);
     }
-    let failed = |e: String| Error::new(Kind::Internal, "installed_unrecorded", e);
-    let chosen = match home.binary() {
-        binary if binary.is_file() => binary,
-        _ => {
-            let exe = std::env::current_exe().map_err(|e| failed(e.to_string()))?;
-            exe.canonicalize().ok().and_then(|exe| homebrew(&exe)).unwrap_or(exe)
-        }
+    let chosen = if canonical_bin.is_file() {
+        canonical_bin
+    } else if legacy_bin.is_file() {
+        legacy_bin
+    } else {
+        let exe = std::env::current_exe().map_err(|e| failed(e.to_string()))?;
+        exe.canonicalize().ok().and_then(|exe| homebrew(&exe)).unwrap_or(exe)
     };
     home.open().map_err(|e| failed(e.to_string()))?;
     platform::durable::replace(&record, chosen.to_string_lossy().as_bytes(), 0o600)

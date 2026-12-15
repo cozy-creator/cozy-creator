@@ -11,7 +11,7 @@ in_project() { local directory=$1; shift; (cd "$directory" && cozy "$@"); }
 project_api() {
   local directory=$1 suffix=$2; shift 2
   cozy --json machine ls > /dev/null || return
-  local holder=$HOME/.cozy/calcifer/calcifer.lock.holder encoded arg wrote=
+  local holder=$(calcifer_holder_path) encoded arg wrote=
   encoded=$(python3 -c 'from urllib.parse import quote; import os,sys; print(quote(os.path.abspath(sys.argv[1]), safe=""))' "$directory")
   curl --fail-with-body -sS -H "Authorization: Bearer $(jq -r .token "$holder")" "$@" "http://$(jq -r .address "$holder")/v1/projects/$encoded$suffix" || return
   for arg in "$@"; do case $arg in POST|PATCH|PUT|DELETE|-d|--data*) wrote=1 ;; esac; done
@@ -20,7 +20,7 @@ project_api() {
 # The rows a read takes against the document they were written with (cl-885): after any write, nowhere different. A Calcifer from
 # before the check (0.24.0's, in the cells that make a project with it) serves no such route, and is no Calcifer under test.
 project_integrity() {
-  local directory=$1 after=${2:-a write} holder=$HOME/.cozy/calcifer/calcifer.lock.holder encoded found code
+  local directory=$1 after=${2:-a write} holder=$(calcifer_holder_path) encoded found code
   encoded=$(python3 -c 'from urllib.parse import quote; import os,sys; print(quote(os.path.abspath(sys.argv[1]), safe=""))' "$directory")
   found=$(curl -sS -w '\n%{http_code}' -H "Authorization: Bearer $(jq -r .token "$holder")" "http://$(jq -r .address "$holder")/v1/projects/$encoded/integrity") \
     || { check "rows_equal_document after $after in $directory: the integrity read failed: $found"; return 0; }
@@ -36,7 +36,7 @@ project_integrity() {
 }
 # project_upload <folder> <file>: the file into that project's own content store, as the page sends it; its sha256:.
 project_upload() {
-  local directory=$1 file=$2 source holder=$HOME/.cozy/calcifer/calcifer.lock.holder encoded address token said code
+  local directory=$1 file=$2 source holder=$(calcifer_holder_path) encoded address token said code
   cozy --json machine ls > /dev/null || return
   source="sha256:$(sha "$file")"
   encoded=$(python3 -c 'from urllib.parse import quote; import os,sys; print(quote(os.path.abspath(sys.argv[1]), safe=""))' "$directory")
@@ -63,7 +63,7 @@ project_history_step() { project_api "$1" "/history/$2" -X POST -H 'Content-Type
 
 # Controller health is read through its API; `cozy status` describes project assets.
 fixture_calcifer() {
-  local machines holder=$HOME/.cozy/calcifer/calcifer.lock.holder status
+  local machines holder=$(calcifer_holder_path) status
   machines=$(cozy --json machine ls) || return
   status=$(curl -fsS -H "Authorization: Bearer $(jq -r .token "$holder")" "http://$(jq -r .address "$holder")/v1/status") || return
   jq -n --argjson status "$status" --argjson machines "$machines" '{calcifer: ($status + {running: true}), machines: $machines.machines}'
@@ -71,12 +71,12 @@ fixture_calcifer() {
 # The projects Calcifer knows.
 fixture_projects() {
   cozy --json machine ls > /dev/null || return
-  local holder=$HOME/.cozy/calcifer/calcifer.lock.holder
+  local holder=$(calcifer_holder_path)
   curl -fsS -H "Authorization: Bearer $(jq -r .token "$holder")" "http://$(jq -r .address "$holder")/v1/projects"
 }
 # The starter film is fixture data, created through Calcifer's existing project API.
 starter_project() {
-  local directory=$1 holder=$HOME/.cozy/calcifer/calcifer.lock.holder
+  local directory=$1 holder=$(calcifer_holder_path)
   mkdir -p "$directory" || return
   directory=$(cd "$directory" && pwd)
   [ "${RUNNER_OS:-}" != Windows ] || directory=$(cygpath -w "$directory")
@@ -101,7 +101,7 @@ version_skew() {
 # have just restarted it); empty when there is none. (`held` is a project asset's, below.)
 calcifer_record() {
   cozy --json machine ls > /dev/null 2>&1 || true
-  jq -r ".$1 // empty" "$HOME/.cozy/calcifer/calcifer.lock.holder" 2> /dev/null || true
+  jq -r ".$1 // empty" "$(calcifer_holder_path)" 2> /dev/null || true
 }
 
 # open_page: a page as the browser makes one, against the running Calcifer: its events stream asked as the page's own fetch asks it
@@ -136,7 +136,7 @@ close_page() { [ -z "${PAGE_PID:-}" ] || kill "$PAGE_PID" 2> /dev/null || true; 
 busy_skew() {
   [ -f "$CAND_COZY" ] || return 0
   step "version skew: the candidate CLI leaves a Calcifer with an open page running"
-  local holder=$HOME/.cozy/calcifer/calcifer.lock.holder pid code=0 release candidate
+  local holder=$(calcifer_holder_path) pid code=0 release candidate
   pid=$(calcifer_record pid) release=$(cozy --version) candidate=$("$CAND_COZY" --version)
   open_page || return
   (cd "$OUT/project" && "$CAND_COZY" machine use local) > "$OUT/skew-busy.txt" 2>&1 || code=$?
@@ -156,7 +156,7 @@ busy_skew() {
 # versions meet. A real skew is busy_skew's; this one runs wherever the installed cozy is the candidate (isolated CI).
 kept_calcifer() {
   step "the installed cozy keeps a Calcifer of another version that a page uses, and says nothing of it"
-  local holder=$HOME/.cozy/calcifer/calcifer.lock.holder pid code words
+  local holder=$(calcifer_holder_path) pid code words
   pid=$(calcifer_record pid)
   open_page || return
   cp "$holder" "$OUT/holder.saved"
@@ -183,7 +183,7 @@ kept_calcifer() {
 # under a new pid, the page's stream ends (its page reconnects), and the next command is served.
 explicit_restart() {
   step "cozy restart"
-  local holder=$HOME/.cozy/calcifer/calcifer.lock.holder pid
+  local holder=$(calcifer_holder_path) pid
   pid=$(calcifer_record pid)
   open_page || return
   cozy --json restart > "$OUT/restart.json" 2> "$OUT/restart.err" || { check "cozy restart failed: $(tail -c 300 "$OUT/restart.err")"; close_page; return; }
@@ -212,7 +212,7 @@ slow_upload() {
 # the systemd user unit cozy-calcifer.
 idle_restart() {
   [ "$RUNNER_OS" = Linux ] || return 0
-  local holder=$HOME/.cozy/calcifer/calcifer.lock.holder restart=$E2E/../scripts/restart-calcifer-when-idle.py pid code t0
+  local holder=$(calcifer_holder_path) restart=$E2E/../scripts/restart-calcifer-when-idle.py pid code t0
   step "a Calcifer restart waits for an upload in flight"
   pid=$(calcifer_record pid) t0=$SECONDS
   slow_upload 3000000
@@ -356,7 +356,7 @@ show_events() {
 }
 
 project_stream() {
-  local holder=$HOME/.cozy/calcifer/calcifer.lock.holder ADDR TOKEN
+  local holder=$(calcifer_holder_path) ADDR TOKEN
   ADDR=$(jq -er .address "$holder") && TOKEN=$(jq -er .token "$holder") || fail "project stream: no Calcifer lock record"
   walking
   event_stream
@@ -460,7 +460,7 @@ if [ -z "${ALONE:-}" ] && [ "$RUNNER_OS" = Linux ]; then
   (cd "$R" && in_project "$R" run "$here/project/draw.py" instructions=restarted) > "$OUT/live-restarted.txt" 2>&1 || check "live: a run after the restart: $(tail -c 300 "$OUT/live-restarted.txt")"
   n=$(cd "$R" && in_project "$R" --json run ls --limit 1 | jq -r '.runs[0].number') || check "live: run ls after the restart failed"
   soon screen_says "$OUT/top.screen" "^│? *[A-Z][A-Z0-9]*-$n +completed" || check "live: past a restart, cozy top does not show run $n: $(cat "$OUT/top.screen")"
-  ADDR=$(jq -r .address "$HOME/.cozy/calcifer/calcifer.lock.holder") TOKEN=$(jq -r .token "$HOME/.cozy/calcifer/calcifer.lock.holder")
+  ADDR=$(jq -r .address "$(calcifer_holder_path)") TOKEN=$(jq -r .token "$(calcifer_holder_path)")
 fi
 
 before=$(running "$OUT/top.screen")

@@ -133,7 +133,10 @@ impl Api {
         token: &str,
     ) -> Arc<Self> {
         let packages_dir = machines.hubs.home().packages();
-        let model_tags = crate::hub::ModelTags::load(&machines.hubs.home().calcifer());
+        let model_tags = crate::hub::ModelTags::load_with_legacy(
+            &machines.hubs.home().cache_dir(),
+            &machines.hubs.home().calcifer(),
+        );
         let api = Arc::new(Self {
             browser_address: std::sync::OnceLock::new(),
             development_web: std::sync::OnceLock::new(),

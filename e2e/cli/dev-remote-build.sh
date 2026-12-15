@@ -115,8 +115,15 @@ def holder_ready(holder_path, pid):
 
 def start_controller():
     child = launch([binary, "calcifer"], env, "calcifer.log")
-    holder = control / ".cozy/calcifer/calcifer.lock.holder"
-    wait_for(lambda: holder_ready(holder, child.pid), child, label="calcifer HTTP readiness")
+    holders = (
+        control / ".cozy/run/calcifer.lock.holder",
+        control / ".cozy/calcifer/calcifer.lock.holder",
+    )
+    wait_for(
+        lambda: any(holder_ready(holder, child.pid) for holder in holders),
+        child,
+        label="calcifer HTTP readiness",
+    )
     return child
 
 
@@ -315,6 +322,9 @@ def exercise():
 def dump_diagnostics():
     paths = list(work.glob("*.log"))
     for extra in (
+        control / ".cozy/cache/logs/health.log",
+        control / ".cozy/cache/logs/diagnostics.log",
+        control / ".cozy/run/refused.json",
         control / ".cozy/calcifer/health.log",
         control / ".cozy/calcifer/diagnostics.log",
         control / ".cozy/calcifer/refused.json",

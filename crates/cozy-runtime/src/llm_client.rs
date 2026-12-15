@@ -7618,11 +7618,30 @@ fn home_directory() -> Option<PathBuf> {
 /// 2. `env_bin` (`COZY_NATIVE_LLM_BIN`),
 /// 3. sibling `cozy-llama` -> sibling `cozy-llm` next to `current_exe()`,
 /// 4. `~/.cozy/bin/cozy-llama` -> `~/.cozy/bin/cozy-llm`.
+#[cfg(test)]
 pub(crate) fn discover_companion_llama_binary_with(
     explicit_bin: Option<&Path>,
     env_bin: Option<&Path>,
     exe_dir: Option<&Path>,
     home_dir: Option<&Path>,
+    bin_names: &[&str],
+) -> Result<PathBuf> {
+    discover_companion_llama_binary_with_cozy_home(
+        explicit_bin,
+        env_bin,
+        exe_dir,
+        home_dir,
+        None,
+        bin_names,
+    )
+}
+
+fn discover_companion_llama_binary_with_cozy_home(
+    explicit_bin: Option<&Path>,
+    env_bin: Option<&Path>,
+    exe_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    cozy_home: Option<&Path>,
     bin_names: &[&str],
 ) -> Result<PathBuf> {
     if let Some(p) = explicit_bin {
@@ -7655,14 +7674,28 @@ pub(crate) fn discover_companion_llama_binary_with(
             searched.push(candidate);
         }
     }
+    let mut search_roots: Vec<PathBuf> = Vec::new();
+    if let Some(root) = cozy_home {
+        search_roots.push(root.to_path_buf());
+    }
     if let Some(home) = home_dir {
-        let bin_dir = home.join(".cozy").join("bin");
-        for &name in bin_names {
-            let candidate = bin_dir.join(name);
-            if is_executable_file(&candidate) {
-                return Ok(candidate);
+        let default_cozy = home.join(".cozy");
+        if !search_roots.contains(&default_cozy) {
+            search_roots.push(default_cozy);
+        }
+    }
+    let version_dir = format!("v{}", env!("CARGO_PKG_VERSION"));
+    for root in search_roots {
+        let sidecars_dir = root.join("sidecars").join(&version_dir);
+        let legacy_bin_dir = root.join("bin");
+        for bin_dir in [sidecars_dir, legacy_bin_dir] {
+            for &name in bin_names {
+                let candidate = bin_dir.join(name);
+                if is_executable_file(&candidate) {
+                    return Ok(candidate);
+                }
+                searched.push(candidate);
             }
-            searched.push(candidate);
         }
     }
 
@@ -7688,11 +7721,15 @@ fn discover_companion_llama_binary(config: &LlmClientConfig) -> Result<PathBuf> 
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
     let home_dir = home_directory();
-    discover_companion_llama_binary_with(
+    let cozy_home = std::env::var_os("COZY_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    discover_companion_llama_binary_with_cozy_home(
         config.companion_bin.as_deref(),
         env_bin.as_deref(),
         exe_dir.as_deref(),
         home_dir.as_deref(),
+        cozy_home.as_deref(),
         COMPANION_BIN_NAMES,
     )
 }

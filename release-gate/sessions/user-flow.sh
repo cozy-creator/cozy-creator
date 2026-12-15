@@ -82,7 +82,7 @@ GUARD_ALSO=own
 say "the flow on cozy $V$(grep -qxE 'dev *= *true' "$HOME/.cozy/config.toml" 2> /dev/null && echo ', a dev home')$([ -z "$SOURCE" ] || echo ", packages from $TREE $(git -C "$SOURCE" rev-parse --short=8 HEAD 2> /dev/null), minimax-h3 $(sed -n 's/^version = "\(.*\)"/\1/p' "$SOURCE/minimax-h3/pyproject.toml" | head -1)"): A $SKU x1, B $SKU_B x$GPUS_B, a ${PLATE_S} s plate$([ "$RENTING" = true ] || echo '; pre-flight: the page up to its quotes, nothing ordered')"
 
 COZY_VERSION=$V FLOW_OUT=$FLOW FLOW_RENT=$RENTING SKU=$SKU SKU_B=$SKU_B GPUS_B=$GPUS_B PLATE=$FLOW/plate.mp4 PLATE_S=$PLATE_S \
-  QUIET_MIN=$(param quiet_min 20) HOLDER=$HOME/.cozy/calcifer/calcifer.lock.holder COZY=$(command -v cozy) \
+  QUIET_MIN=$(param quiet_min 20) HOLDER=$(calcifer_holder_path) COZY=$(command -v cozy) \
   CHROME=$(command -v google-chrome) OUT=$OUT ARGV_LOG=$OUT/argv.log NODE_PATH=$PW/node_modules \
   node "$PW/node_modules/@playwright/test/cli.js" test -c "$WEB/flow.config.js" > "$OUT/flow.log" 2>&1 & node=$!
 BG="$BG $node"

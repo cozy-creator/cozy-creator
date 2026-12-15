@@ -127,7 +127,7 @@ def observed_run(body: bytes) -> Run:
 def history(path: str, query: dict[str, object]) -> tuple[int, dict[str, object]]:
     # Use the installed Calcifer's ordinary authenticated API. Never save its bearer
     # or a complete private response in the proof's artifacts.
-    holder = json.loads((Path.home() / ".cozy/calcifer/calcifer.lock.holder").read_text())
+    holder = json.loads(next((p for p in ([Path(os.environ["XDG_RUNTIME_DIR"]) / "cozy/calcifer.lock.holder"] if os.environ.get("XDG_RUNTIME_DIR") else []) + [Path.home() / ".cozy/run/calcifer.lock.holder", Path.home() / ".cozy/calcifer/calcifer.lock.holder"] if p.exists()), Path.home() / ".cozy/run/calcifer.lock.holder").read_text())
     request = urllib.request.Request(
         f"http://{holder['address']}{path}?{urllib.parse.urlencode(query)}",
         headers={"Authorization": f"Bearer {holder['token']}"},
@@ -192,7 +192,7 @@ def main() -> None:
     parser.add_argument("--project", required=True, type=Path)
     parser.add_argument("--view", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--cli", type=Path, default=Path.home() / ".cozy/bin/cozy")
+    parser.add_argument("--cli", type=Path, default=Path.home() / ".local/bin/cozy")
     args = parser.parse_args()
     if os.name != "posix" or not Path("/proc").is_dir():
         raise SystemExit("private local execution is qualified on Linux; other OSes use trusted remote execution")

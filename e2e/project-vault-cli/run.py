@@ -142,10 +142,13 @@ class Proof:
         if 'COZY_HOME' in os.environ:
             raise RuntimeError('the proof requires the normal default home')
         self.home = Path.home() / '.cozy'
-        self.binary = self.home / 'bin' / ('cozy.exe' if os.name == 'nt' else 'cozy')
+        exe = 'cozy.exe' if os.name == 'nt' else 'cozy'
+        canonical_bin = Path.home() / '.local' / 'bin' / exe
+        legacy_bin = self.home / 'bin' / exe
+        self.binary = canonical_bin if canonical_bin.exists() or not legacy_bin.exists() else legacy_bin
         found = shutil.which('cozy')
         if not found or Path(found).resolve() != self.binary.resolve():
-            raise RuntimeError('PATH must select the installed default ~/.cozy/bin/cozy')
+            raise RuntimeError('PATH must select the installed default ~/.local/bin/cozy')
         self.out = artifacts.resolve()
         if self.out == self.home or self.home in self.out.parents:
             raise RuntimeError('proof inputs/evidence must live outside ~/.cozy')
@@ -153,7 +156,11 @@ class Proof:
         self.credentials = self.out / 'credentials'
         self.credentials.mkdir(mode=0o700)
         self.project = self.out / 'project'
-        self.holder_file = self.home / 'calcifer' / 'calcifer.lock.holder'
+        holder_candidates = ([Path(os.environ['XDG_RUNTIME_DIR']) / 'cozy/calcifer.lock.holder'] if os.environ.get('XDG_RUNTIME_DIR') else []) + [
+            self.home / 'run' / 'calcifer.lock.holder',
+            self.home / 'calcifer' / 'calcifer.lock.holder',
+        ]
+        self.holder_file = next((p for p in holder_candidates if p.exists()), holder_candidates[0])
         self.direct = urllib.request.build_opener(urllib.request.ProxyHandler({}), LocalOnly())
         self.source = source
         self.commands: list[dict[str, object]] = []
@@ -735,7 +742,7 @@ foreach ($rule in $allowed) {
             {'name': path.name, 'bytes': path.stat().st_size}
             for path in sorted(cache.parent.glob('.ffmpeg-*.part'))[:4] if path.is_file()]
         # Calcifer's closed health log: its tool fetches. A project's own errors are never kept outside it.
-        log = self.home / 'calcifer' / 'health.log'
+        log = self._health_log()
         if log.is_file():
             with log.open('rb') as handle:
                 handle.seek(max(0, log.stat().st_size - 65536))
@@ -746,6 +753,20 @@ foreach ($rule in $allowed) {
                 for line in tail.splitlines() for marker in markers if marker in line][-12:]
         diagnostic['seconds'] = round(time.monotonic() - (deadline - 10), 3)
         self.flush()
+
+    def _health_log(self) -> Path:
+        candidates: list[Path] = []
+        if os.name == 'nt' and os.environ.get('LOCALAPPDATA'):
+            candidates.append(Path(os.environ['LOCALAPPDATA']) / 'cozy/cache/logs/health.log')
+        if os.environ.get('XDG_CACHE_HOME'):
+            candidates.append(Path(os.environ['XDG_CACHE_HOME']) / 'cozy/logs/health.log')
+        candidates.extend([
+            Path.home() / '.cache/cozy/logs/health.log',
+            Path.home() / 'Library/Caches/cozy/logs/health.log',
+            self.home / 'cache/logs/health.log',
+            self.home / 'calcifer/health.log',
+        ])
+        return next((p for p in candidates if p.exists()), candidates[0])
 
     def diagnose_winarm_png(self, diagnostic: dict[str, object], ffprobe: Path, deadline: float) -> None:
         def remaining() -> float:
@@ -879,7 +900,7 @@ foreach ($rule in $allowed) {
         assert pid > 1
         digest = self.digest(media)
         # Calcifer's closed health log says each stop (`event="stopped"`).
-        log = self.home / 'calcifer/health.log'
+        log = self._health_log()
         stopped = 'event="stopped"'
         assert log.is_file(), 'Calcifer keeps no health log to read its stop from'
         stopped_before = log.read_text(errors='replace').count(stopped)

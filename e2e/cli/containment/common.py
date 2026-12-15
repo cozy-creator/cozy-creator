@@ -326,7 +326,7 @@ class Native:
         return cast(dict[str, object], json.loads(self.command(*words, cwd=cwd, stdin=stdin)))  # cast: the CLI's --json document
 
     def holder(self) -> Holder:
-        return cast(Holder, json.loads((Path.home() / ".cozy/calcifer/calcifer.lock.holder").read_bytes()))  # cast: the holder record's JSON
+        return cast(Holder, json.loads(next((p for p in ([Path(os.environ["XDG_RUNTIME_DIR"]) / "cozy/calcifer.lock.holder"] if os.environ.get("XDG_RUNTIME_DIR") else []) + [Path.home() / ".cozy/run/calcifer.lock.holder", Path.home() / ".cozy/calcifer/calcifer.lock.holder"] if p.exists()), Path.home() / ".cozy/run/calcifer.lock.holder").read_bytes()))  # cast: the holder record's JSON
 
     def raw(self, method: str, path: str, body: bytes | dict[str, object] | None = None, *, auth: bool = True, extra: dict[str, str] | None = None) -> Reply:
         holder = self.holder()

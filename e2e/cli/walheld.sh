@@ -51,7 +51,7 @@ PY
   grep -q "another program (python3, pid [0-9]*) has this computer's project index open, so the project's id stays in the index's write log until that program closes" "$OUT/wal-lock.json" \
     || check "wal held: the lock didn't say another program holds the index open: $(tail -c 400 "$OUT/wal-lock.json")"
   cozy machine logs local engine -n 400 > "$OUT/wal-engine.log" 2>&1
-  cp "$HOME/.cozy/calcifer/diagnostics.log" "$OUT/wal-calcifer.log" 2> /dev/null || true
+  cp "$(calcifer_diagnostics_path)" "$OUT/wal-calcifer.log" 2> /dev/null || true
   grep -q "the machine journal: its WAL still holds deleted rows' pages" "$OUT/wal-engine.log" \
     || check "wal held: Engine didn't say its WAL's emptying is owed: $(grep -i -E 'wal|journal' "$OUT/wal-engine.log" | tail -3 | cut -c1-300)"
   grep -q "state.db: its WAL still holds deleted rows' pages" "$OUT/wal-calcifer.log" \
@@ -81,8 +81,9 @@ PY
   grep -q "the machine journal: its WAL, owed an emptying, is empty" "$OUT/wal-engine-after.log" \
     || check "wal held: Engine's next write didn't empty its owed WAL: $(grep -i -E 'wal|journal' "$OUT/wal-engine-after.log" | tail -3 | cut -c1-300)"
   # Nothing rebuilt or recovered the index under Calcifer, and it still writes.
-  ! grep -aiE "recovered [0-9]+ frames|rebuil|disk image is malformed|SQLITE_CORRUPT" "$HOME/.cozy/calcifer/diagnostics.log" 2> /dev/null \
-    || check "wal held: Calcifer's diagnostics show its index recovered or damaged: $(grep -aiE 'recovered [0-9]+ frames|rebuil|disk image is malformed|SQLITE_CORRUPT' "$HOME/.cozy/calcifer/diagnostics.log" | tail -2 | cut -c1-300)"
+  local diag=$(calcifer_diagnostics_path)
+  ! grep -aiE "recovered [0-9]+ frames|rebuil|disk image is malformed|SQLITE_CORRUPT" "$diag" 2> /dev/null \
+    || check "wal held: Calcifer's diagnostics show its index recovered or damaged: $(grep -aiE 'recovered [0-9]+ frames|rebuil|disk image is malformed|SQLITE_CORRUPT' "$diag" | tail -2 | cut -c1-300)"
   cozy --json machine ls > "$OUT/wal-status-after.json" 2>&1 || check "wal held: Calcifer's status at the end: $(tail -c 300 "$OUT/wal-status-after.json")"
   echo "wal held: the lock took ${took} s beside the outside reader; the next writes emptied both WALs ($(stat -c %s "$journal-wal" 2> /dev/null || echo 0) and $(stat -c %s "$state-wal" 2> /dev/null || echo 0) bytes)"
 )

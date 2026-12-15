@@ -93,6 +93,7 @@ impl Fixture {
         let paths = Home::under(home.path());
         paths.open().unwrap();
         std::fs::create_dir_all(paths.calcifer()).unwrap();
+        std::fs::create_dir_all(paths.runtime_dir()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let holder = Holder { address: listener.local_addr().unwrap(), token: "first-token".into(), pid: std::process::id(), version: ::api::VERSION.into(), started_at_ms: 1 };
@@ -544,6 +545,7 @@ async fn download_progress_writes_atomically_and_cleans_up_on_truncated_body() {
     let paths = Home::under(dir.path());
     paths.open().unwrap();
     std::fs::create_dir_all(paths.calcifer()).unwrap();
+    std::fs::create_dir_all(paths.runtime_dir()).unwrap();
     let holder = Holder {
         address,
         token: "tok".into(),

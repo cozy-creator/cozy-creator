@@ -162,7 +162,9 @@ def main() -> int:
     args = parser.parse_args()
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_OS") == "Linux" and sys.platform == "linux", "hosted_linux_only")
     require_test_hub(os.environ.get("COZY_HUB_URL", ""), os.environ.get("COZY_TEST_HUB_ORIGIN", ""))
-    cli = Path.home() / ".cozy/bin/cozy"
+    canonical_cli = Path.home() / ".local/bin/cozy"
+    legacy_cli = Path.home() / ".cozy/bin/cozy"
+    cli = canonical_cli if canonical_cli.exists() or not legacy_cli.exists() else legacy_cli
     ready = json.loads(args.ready_file.read_bytes())
     candidate = sha(cli.read_bytes())
     require(ready.get("ready") is True and ready.get("sha256") == candidate, "composed_candidate_not_ready")
@@ -312,7 +314,7 @@ def main() -> int:
         receipt.add("cold_restart", new_authority=True)
         scanner.identity(b["folder"], b["id"], b["folder"].name)
         scan_case(scanner, receipt, "all_locked_outside_scan", roots, [], located)
-        health = (Path.home() / ".cozy/calcifer/health.log").read_bytes()
+        health = next((p for p in ([Path(os.environ["XDG_CACHE_HOME"]) / "cozy/logs/health.log"] if os.environ.get("XDG_CACHE_HOME") else []) + [Path.home() / ".cache/cozy/logs/health.log", Path.home() / "Library/Caches/cozy/logs/health.log", Path.home() / ".cozy/cache/logs/health.log", Path.home() / ".cozy/calcifer/health.log"] if p.exists()), Path.home() / ".cache/cozy/logs/health.log").read_bytes()
         require(b"started" in health and all(marker not in health for marker in scanner.markers), "closed_health_sink")
         receipt.add("health_sink", events=health.count(b"INFO"), canaries=0)
         receipt.value["complete"] = True

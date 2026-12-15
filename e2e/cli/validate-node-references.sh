@@ -6,6 +6,7 @@ set -euo pipefail
 python3 - "$COZY" <<'PY'
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -67,7 +68,11 @@ with tempfile.TemporaryDirectory(prefix="validate-refs-", dir=Path.home()) as tm
     asset.write_bytes(png)
     digest = "sha256:" + hashlib.sha256(png).hexdigest()
     cli("new", str(project), "--unencrypted", "--no-open")
-    holder = json.loads((Path.home() / ".cozy/calcifer/calcifer.lock.holder").read_text())
+    candidates = ([Path(os.environ["XDG_RUNTIME_DIR"]) / "cozy/calcifer.lock.holder"] if os.environ.get("XDG_RUNTIME_DIR") else []) + [
+        Path.home() / ".cozy/run/calcifer.lock.holder",
+        Path.home() / ".cozy/calcifer/calcifer.lock.holder",
+    ]
+    holder = json.loads(next((p for p in candidates if p.exists()), candidates[0]).read_text())
     url = "http://" + holder["address"]
     scope = urllib.parse.quote(str(project.resolve()), safe="")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))

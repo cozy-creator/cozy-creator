@@ -16,7 +16,10 @@ pub(crate) fn diagnostics() -> bool {
 pub(crate) fn install(home: &Home, diagnostics: bool, engine_logs: Option<&std::path::Path>) -> Result<(), ::api::error::Error> {
     DIAGNOSTICS.store(diagnostics, std::sync::atomic::Ordering::Relaxed);
     let failed = || ::api::error::Error::new(::api::error::Kind::Internal, "calcifer_health", "Cozy can't open its health record.");
-    home.open().and_then(|()| durable::private_dir(&home.calcifer())).map_err(|_| failed())?;
+    home.open()
+        .and_then(|()| durable::private_dir(&home.calcifer()))
+        .and_then(|()| durable::private_dir(&home.logs_dir()))
+        .map_err(|_| failed())?;
     cleared(&home.calcifer());
     let open = |path: std::path::PathBuf| -> Result<std::fs::File, ::api::error::Error> {
         let mut options = OpenOptions::new();
@@ -39,7 +42,7 @@ pub(crate) fn install(home: &Home, diagnostics: bool, engine_logs: Option<&std::
         .with_target(false)
         .with_writer(Mutex::new(open(home.calcifer_health())?))
         .with_filter(tracing_subscriber::filter::filter_fn(|meta| matches!(meta.target(), "cozy.service_health" | crate::took::TARGET | crate::prefetch::TARGET)));
-    let warnings = diagnostics.then(|| open(home.calcifer().join("diagnostics.log"))).transpose()?.map(|file| {
+    let warnings = diagnostics.then(|| open(home.logs_dir().join("diagnostics.log"))).transpose()?.map(|file| {
         tracing_subscriber::fmt::layer()
             .with_ansi(false)
             .with_writer(Mutex::new(file))

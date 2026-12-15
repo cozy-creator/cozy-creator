@@ -31,8 +31,8 @@ set -euo pipefail
 E2E=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$E2E/test-hub.sh"
 OUT='' CAND_COZY='' POD_ENGINE='' CAND_TFS='' CAND_RT='' PACKAGES='' PUBLISHED='' KEY='' SKU='' INSTALLED='' SHARD='' MODEL='' RELEASE='' MAX_HOURLY=1.00 MAX_USD=0.80 QUOTE='' RENT_WAIT=1200 RENT_LOCK='' PUBLICATION_LOG=''
-COZY=$HOME/.cozy/bin/cozy
-[ "${RUNNER_OS:-}" != Windows ] || COZY=$HOME/.cozy/bin/cozy.exe
+COZY=$HOME/.local/bin/cozy
+[ "${RUNNER_OS:-}" != Windows ] || COZY=$HOME/.local/bin/cozy.exe
 # Whether this OS runs models on its own machine, `local` (platform::Os::local_inference): Linux. macOS and Windows
 # run on rented Linux GPUs, and every verb that would use `local` refuses `local_unavailable`.
 LOCAL=1
@@ -126,12 +126,17 @@ install_cozy() {
     export PATH="$(dirname "$COZY"):$PATH"
   elif [ "$RUNNER_OS" = Windows ]; then
     $ps -NoProfile -ExecutionPolicy Bypass -c 'irm https://tensorhub.com/install.ps1 | iex' || fail "the installer failed"
+    [ -x "$COZY" ] || [ ! -x "$HOME/.cozy/bin/cozy.exe" ] || COZY=$HOME/.cozy/bin/cozy.exe
     found=$(powershell -NoProfile -c '[Environment]::GetEnvironmentVariable("Path", "User")' | tr ';' '\n' | tr -d '\r' | grep -Fix "$(cygpath -w "$(dirname "$COZY")")" || true)
     [ -n "$found" ] || fail "the user's PATH does not hold $(dirname "$COZY")"
   else
     curl -LsSf --retry 3 --retry-all-errors https://tensorhub.com/install.sh | sh || fail "the installer failed"
     found=$(env -i HOME="$HOME" PATH=/usr/bin:/bin sh -lc 'command -v cozy' || true)
-    [ "$found" = "$COZY" ] || fail "a login shell finds '$found', not $COZY"
+    if [ "$found" = "$HOME/.local/bin/cozy" ] || [ "$found" = "$HOME/.cozy/bin/cozy" ]; then
+      COZY=$found
+    else
+      fail "a login shell finds '$found', not $COZY"
+    fi
   fi
   [ -n "$ci" ] || cozy --version
   # A source candidate's cozy goes in place of the released one.
@@ -148,9 +153,12 @@ install_cozy() {
   want="cozy $(sed -n 's/^APP_VERSION="\(.*\)"$/\1/p' "$RELEASE/cozy-installer.sh")"
   if [ "$RUNNER_OS" = Windows ]; then
     $ps -NoProfile -ExecutionPolicy Bypass -c "& '$(cygpath -w "$RELEASE")\cozy-installer.ps1'" || fail "the release's installer failed over a running cozy"
+    [ ! -x "$HOME/.local/bin/cozy.exe" ] || COZY=$HOME/.local/bin/cozy.exe
   else
     sh "$RELEASE/cozy-installer.sh" || fail "the release's installer failed over a running cozy"
+    [ ! -x "$HOME/.local/bin/cozy" ] || COZY=$HOME/.local/bin/cozy
   fi
+  export PATH="$(dirname "$COZY"):$PATH"
   [ "$(cozy --version)" = "$want" ] || fail "cozy is $(cozy --version) after the release's installer, not $want"
   native
   cozy --json doctor > "$OUT/doctor-release.json" || check "cozy doctor is not healthy after the release's installer"
@@ -339,10 +347,77 @@ candidate_cozy() {
   grep -q "cozy ${want#cozy }," "$OUT/doctor-candidate.json" || check "Calcifer is not the candidate ${want#cozy }"
 }
 
+# Calcifer's active holder record ($XDG_RUNTIME_DIR/cozy, ~/.cozy/run, or legacy ~/.cozy/calcifer).
+calcifer_holder_path() {
+  local p
+  if [ -n "${COZY_HOME:-}" ]; then
+    for p in "$COZY_HOME/run/calcifer.lock.holder" "$COZY_HOME/calcifer/calcifer.lock.holder"; do
+      [ -e "$p" ] && { printf '%s\n' "$p"; return 0; }
+    done
+    printf '%s\n' "$COZY_HOME/run/calcifer.lock.holder"
+    return 0
+  fi
+  for p in \
+    "${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/cozy/calcifer.lock.holder}" \
+    "$HOME/.cozy/run/calcifer.lock.holder" \
+    "$HOME/.cozy/calcifer/calcifer.lock.holder"; do
+    [ -n "$p" ] && [ -e "$p" ] && { printf '%s\n' "$p"; return 0; }
+  done
+  if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
+    printf '%s\n' "$XDG_RUNTIME_DIR/cozy/calcifer.lock.holder"
+  else
+    printf '%s\n' "$HOME/.cozy/run/calcifer.lock.holder"
+  fi
+}
+
+# Calcifer's closed health log ($XDG_CACHE_HOME/cozy/logs/health.log, ~/.cache/cozy/logs/health.log,
+# ~/Library/Caches/cozy/logs/health.log, ~/.cozy/cache/logs/health.log, or legacy ~/.cozy/calcifer/health.log).
+calcifer_health_path() {
+  local p
+  if [ -n "${COZY_HOME:-}" ]; then
+    for p in "$COZY_HOME/cache/logs/health.log" "$COZY_HOME/calcifer/health.log"; do
+      [ -e "$p" ] && { printf '%s\n' "$p"; return 0; }
+    done
+    printf '%s\n' "$COZY_HOME/cache/logs/health.log"
+    return 0
+  fi
+  for p in \
+    "${XDG_CACHE_HOME:+$XDG_CACHE_HOME/cozy/logs/health.log}" \
+    "$HOME/.cache/cozy/logs/health.log" \
+    "$HOME/Library/Caches/cozy/logs/health.log" \
+    "$HOME/.cozy/cache/logs/health.log" \
+    "$HOME/.cozy/calcifer/health.log"; do
+    [ -n "$p" ] && [ -e "$p" ] && { printf '%s\n' "$p"; return 0; }
+  done
+  printf '%s\n' "${XDG_CACHE_HOME:-$HOME/.cache}/cozy/logs/health.log"
+}
+
+# Calcifer's test diagnostics log ($XDG_CACHE_HOME/cozy/logs/diagnostics.log, ~/.cache/cozy/logs/diagnostics.log,
+# ~/Library/Caches/cozy/logs/diagnostics.log, ~/.cozy/cache/logs/diagnostics.log, or legacy ~/.cozy/calcifer/diagnostics.log).
+calcifer_diagnostics_path() {
+  local p
+  if [ -n "${COZY_HOME:-}" ]; then
+    for p in "$COZY_HOME/cache/logs/diagnostics.log" "$COZY_HOME/calcifer/diagnostics.log"; do
+      [ -e "$p" ] && { printf '%s\n' "$p"; return 0; }
+    done
+    printf '%s\n' "$COZY_HOME/cache/logs/diagnostics.log"
+    return 0
+  fi
+  for p in \
+    "${XDG_CACHE_HOME:+$XDG_CACHE_HOME/cozy/logs/diagnostics.log}" \
+    "$HOME/.cache/cozy/logs/diagnostics.log" \
+    "$HOME/Library/Caches/cozy/logs/diagnostics.log" \
+    "$HOME/.cozy/cache/logs/diagnostics.log" \
+    "$HOME/.cozy/calcifer/diagnostics.log"; do
+    [ -n "$p" ] && [ -e "$p" ] && { printf '%s\n' "$p"; return 0; }
+  done
+  printf '%s\n' "${XDG_CACHE_HOME:-$HOME/.cache}/cozy/logs/diagnostics.log"
+}
+
 # The controller's process belongs to its holder record; project status reports assets.
 calcifer_pid() {
   cozy --json machine ls > /dev/null || return
-  jq -er .pid "$HOME/.cozy/calcifer/calcifer.lock.holder"
+  jq -er .pid "$(calcifer_holder_path)"
 }
 
 # Calcifer stuck: its process stopped (SIGSTOP), so it answers nothing and makes no progress. `cozy doctor`
@@ -350,7 +425,7 @@ calcifer_pid() {
 calcifer_stuck() {
   [ "$RUNNER_OS" != Windows ] || return 0
   local pid
-  pid=$(grep -o '"pid": *[0-9]*' "$HOME/.cozy/calcifer/calcifer.lock.holder" 2> /dev/null | grep -o '[0-9]*$')
+  pid=$(grep -o '"pid": *[0-9]*' "$(calcifer_holder_path)" 2> /dev/null | grep -o '[0-9]*$')
   [ -n "$pid" ] || pid=$(calcifer_pid)
   [ -n "$pid" ] || { check "no Calcifer pid to stop"; return 1; }
   kill -STOP "$pid" || { check "SIGSTOP $pid failed"; return 1; }
@@ -369,7 +444,7 @@ calcifer_orphaned() {
   [ "$RUNNER_OS" != Windows ] || return 0
   local pid began
   machine_ready
-  pid=$(grep -o '"pid": *[0-9]*' "$HOME/.cozy/calcifer/calcifer.lock.holder" 2> /dev/null | grep -o '[0-9]*$')
+  pid=$(grep -o '"pid": *[0-9]*' "$(calcifer_holder_path)" 2> /dev/null | grep -o '[0-9]*$')
   [ -n "$pid" ] || { check "no Calcifer pid to stop"; return 1; }
   kill -TERM "$pid" || { check "SIGTERM $pid failed"; return 1; }
   for _ in $(seq 60); do kill -0 "$pid" 2> /dev/null || break; sleep 1; done
@@ -388,13 +463,13 @@ remove_cozy() {
     Linux)
       systemctl --user disable --now cozy-calcifer > "$OUT/remove.log" 2>&1 || true
       pkill -f "$process_pattern" || true; sleep 2
-      rm -rf ~/.cozy ~/.config/cozy ~/.local/share/bash-completion/completions/cozy ~/.config/fish/completions/cozy.fish ;;
+      rm -rf ~/.local/bin/cozy ~/.cozy ~/.cache/cozy "${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/cozy}" ~/.config/cozy ~/.local/share/bash-completion/completions/cozy ~/.config/fish/completions/cozy.fish ;;
     macOS)
       launchctl bootout "gui/$(id -u)/com.cozy-creator.calcifer" > "$OUT/remove.log" 2>&1 || true
       pkill -f "$process_pattern" || true; sleep 2
-      rm -rf ~/.cozy ~/.config/cozy ~/Library/LaunchAgents/com.cozy-creator.*.plist ;;
+      rm -rf ~/.local/bin/cozy ~/.cozy ~/Library/Caches/cozy ~/.config/cozy ~/Library/LaunchAgents/com.cozy-creator.*.plist ;;
     Windows)
-      powershell -NoProfile -c 'Remove-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run cozy-calcifer -ErrorAction SilentlyContinue; Get-Process cozy -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2; Remove-Item -Recurse -Force ~\.cozy, $env:LOCALAPPDATA\cozy -ErrorAction SilentlyContinue; $path = ([Environment]::GetEnvironmentVariable("Path", "User") -split ";") -ne "$HOME\.cozy\bin"; [Environment]::SetEnvironmentVariable("Path", $path -join ";", "User")' > "$OUT/remove.log" 2>&1 || true ;;
+      powershell -NoProfile -c 'Remove-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run cozy-calcifer -ErrorAction SilentlyContinue; Get-Process cozy -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2; Remove-Item -Recurse -Force ~\.local\bin\cozy.exe, ~\.cozy, $env:LOCALAPPDATA\cozy -ErrorAction SilentlyContinue; $path = ([Environment]::GetEnvironmentVariable("Path", "User") -split ";") -ne "$HOME\.local\bin" -ne "$HOME\.cozy\bin"; [Environment]::SetEnvironmentVariable("Path", $path -join ";", "User")' > "$OUT/remove.log" 2>&1 || true ;;
   esac
   [ ! -e "$COZY" ] || check "removing cozy left $COZY"
   [ ! -e "$HOME/.cozy" ] || check "removing cozy left ~/.cozy"

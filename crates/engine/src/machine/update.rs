@@ -295,11 +295,12 @@ impl Paths {
         } else {
             root.join("opt/cozy/wheels")
         };
-        let home = std::env::home_dir().unwrap_or_else(|| root.into());
+        let cozy_home = platform::paths::Home::from_env()
+            .unwrap_or_else(|| platform::paths::Home::under(root));
         Self {
             engine: engine.into(),
             image_wheels,
-            config: platform::paths::Home::under(&home).config(),
+            config: cozy_home.config(),
             strassen_bin: None,
             strassen_lib: None,
         }

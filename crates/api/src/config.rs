@@ -15,6 +15,8 @@ use crate::error::{Error, Kind};
 
 pub(crate) const DEFAULT_HUB_URL: &str = "https://tensorhub.com";
 pub const DEFAULT_CALCIFER_PORT: u16 = 8818;
+/// Environment variable overriding Cozy's home directory (`~/.cozy`).
+pub const HOME_ENV: &str = "COZY_HOME";
 
 /// Every environment variable the load reads, with its key: credentials for model sources, by the
 /// names their own tools use; the Hub (dev and CI point one command elsewhere with it) and the
@@ -474,7 +476,11 @@ pub fn load() -> Result<Loaded, Error> {
 
 /// The load over a given environment and user home (what tests drive).
 pub(crate) fn load_from(environment: &BTreeMap<String, String>, user_home: PathBuf) -> Result<Loaded, Error> {
-    let home = Home::under(&user_home);
+    let home = environment
+        .get(HOME_ENV)
+        .filter(|value| !value.is_empty())
+        .map(Home::at)
+        .unwrap_or_else(|| Home::under(&user_home));
     let path = home.config();
     let file = path.display().to_string();
     let mut table = match std::fs::read_to_string(&path) {
@@ -690,5 +696,17 @@ mod tests {
         assert!(warnings.is_empty());
         assert!(cfg.machine.vault_enabled);
         assert_eq!(cfg.machine.vault_quota_bytes, Some(25u64 << 30));
+    }
+
+    #[test]
+    fn cozy_home_env_isolates_root_runtime_and_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom = dir.path().join("sandbox-cozy");
+        let mut env = BTreeMap::new();
+        env.insert("COZY_HOME".to_owned(), custom.to_string_lossy().into_owned());
+        let loaded = load_from(&env, dir.path().to_path_buf()).unwrap();
+        assert_eq!(loaded.home.root(), custom);
+        assert_eq!(loaded.home.runtime_dir(), custom.join("run"));
+        assert_eq!(loaded.home.cache_dir(), custom.join("cache"));
     }
 }

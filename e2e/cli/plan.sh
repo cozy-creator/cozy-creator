@@ -116,7 +116,7 @@ went=$(plan_machine near)
 plan_published() {
 step "plan (cl-967): each job of a published tool is planned, and its run says where it went"
 [ "${RUNNER_OS:-}" = Linux ] && [ "${GITHUB_ACTIONS:-}" = true ] || { echo "plan: its stand-in is another user of a fresh GitHub runner"; return; }
-local P=$OUT/plan tool=$here/project/weighted.py/weighted r=$RANDOM at on key job run placed keys=() log=$HOME/.cozy/calcifer/diagnostics.log
+local P=$OUT/plan tool=$here/project/weighted.py/weighted r=$RANDOM at on key job run placed keys=() log=$(calcifer_diagnostics_path)
 [ -f "$log" ] || { check "plan: Calcifer kept no diagnostics log"; return; }
 jq -n --arg t "$tool" --arg r "$r" '[range(1; 4) as $i | (
   {name: "still_\($i)", tool: $t, kind: "image", fields: {instructions: "Still \($i), \($r).", seconds: 0}},

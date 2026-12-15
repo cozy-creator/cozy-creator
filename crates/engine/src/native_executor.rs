@@ -388,6 +388,7 @@ impl NativeDiscovery {
             .and_then(Path::parent)
             .map(Path::to_path_buf);
         let home_dir = home_directory();
+        let cozy_home = cozy_home_directory();
         let multi_call_enabled = is_multi_call_runtime_enabled();
         let manual_override = if multi_call_enabled {
             manual_runtime_override()
@@ -395,7 +396,7 @@ impl NativeDiscovery {
             None
         };
 
-        let runtime_bin = locate_runtime_with_policy(
+        let runtime_bin = locate_runtime_with_policy_and_cozy_home(
             env::var(ENV_RUNTIME_BIN),
             exe_dir.as_deref(),
             if multi_call_enabled {
@@ -405,11 +406,13 @@ impl NativeDiscovery {
             },
             manual_override.as_deref(),
             home_dir.as_deref(),
+            cozy_home.as_deref(),
         );
-        let llm_bin = locate_binary_candidates(
+        let llm_bin = locate_binary_candidates_with_cozy_home(
             env::var(ENV_LLM_BIN),
             exe_dir.as_deref(),
             home_dir.as_deref(),
+            cozy_home.as_deref(),
             LLM_BIN_CANDIDATES,
             ENV_LLM_BIN,
         );
@@ -660,12 +663,31 @@ fn missing_binary_refusal(
 /// 1. Explicit `COZY_NATIVE_RUNTIME_BIN` env var (validated loudly),
 /// 2. Standalone sibling `cozy-runtime` next to the current executable,
 /// 3. Standalone `~/.cozy/bin/cozy-runtime`.
+#[cfg(test)]
 pub(crate) fn locate_runtime_with_policy(
     override_env_val: Result<String, VarError>,
     exe_dir: Option<&Path>,
     multi_call_exe: Option<&Path>,
     manual_override: Option<&Path>,
     home_dir: Option<&Path>,
+) -> Result<Option<ResolvedRuntime>, NativeRefusal> {
+    locate_runtime_with_policy_and_cozy_home(
+        override_env_val,
+        exe_dir,
+        multi_call_exe,
+        manual_override,
+        home_dir,
+        None,
+    )
+}
+
+fn locate_runtime_with_policy_and_cozy_home(
+    override_env_val: Result<String, VarError>,
+    exe_dir: Option<&Path>,
+    multi_call_exe: Option<&Path>,
+    manual_override: Option<&Path>,
+    home_dir: Option<&Path>,
+    cozy_home: Option<&Path>,
 ) -> Result<Option<ResolvedRuntime>, NativeRefusal> {
     if let Some(explicit) = validate_explicit_override(override_env_val, ENV_RUNTIME_BIN)? {
         return Ok(Some(ResolvedRuntime::standalone(explicit)));
@@ -686,11 +708,12 @@ pub(crate) fn locate_runtime_with_policy(
         }
     }
 
-    if let Some(standalone) = locate_binary(
+    if let Some(standalone) = locate_binary_candidates_with_cozy_home(
         Err(VarError::NotPresent),
         exe_dir,
         home_dir,
-        RUNTIME_BIN_NAME,
+        cozy_home,
+        &[RUNTIME_BIN_NAME],
         ENV_RUNTIME_BIN,
     )? {
         return Ok(Some(ResolvedRuntime::standalone(standalone)));
@@ -712,6 +735,7 @@ fn current_executable() -> Option<PathBuf> {
 ///    `native_executor_config_invalid` (never silently falling back to Python),
 /// 2. Sibling of the current executable,
 /// 3. `~/.cozy/bin/<bin_name>`.
+#[cfg(test)]
 pub(crate) fn locate_binary(
     override_env_val: Result<String, VarError>,
     exe_dir: Option<&Path>,
@@ -787,10 +811,29 @@ fn validate_explicit_override(
 /// Locate and canonicalize the first matching native executor binary among `bin_names` in priority
 /// order (explicit override env var, sibling of current executable checking `bin_names` in order,
 /// then `~/.cozy/bin/` checking `bin_names` in order).
+#[cfg(test)]
 pub(crate) fn locate_binary_candidates(
     override_env_val: Result<String, VarError>,
     exe_dir: Option<&Path>,
     home_dir: Option<&Path>,
+    bin_names: &[&str],
+    override_env: &str,
+) -> Result<Option<PathBuf>, NativeRefusal> {
+    locate_binary_candidates_with_cozy_home(
+        override_env_val,
+        exe_dir,
+        home_dir,
+        None,
+        bin_names,
+        override_env,
+    )
+}
+
+fn locate_binary_candidates_with_cozy_home(
+    override_env_val: Result<String, VarError>,
+    exe_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    cozy_home: Option<&Path>,
     bin_names: &[&str],
     override_env: &str,
 ) -> Result<Option<PathBuf>, NativeRefusal> {
@@ -809,19 +852,39 @@ pub(crate) fn locate_binary_candidates(
         }
     }
 
+    let mut search_roots: Vec<PathBuf> = Vec::new();
+    if let Some(root) = cozy_home {
+        search_roots.push(root.to_path_buf());
+    }
     if let Some(home) = home_dir {
-        let bin_dir = home.join(".cozy").join("bin");
-        for &bin_name in bin_names {
-            let installed = bin_dir.join(bin_name);
-            if is_executable_file(&installed) {
-                if let Ok(canonical) = fs::canonicalize(&installed) {
-                    return Ok(Some(canonical));
+        let default_cozy = home.join(".cozy");
+        if !search_roots.contains(&default_cozy) {
+            search_roots.push(default_cozy);
+        }
+    }
+    let version_dir = format!("v{}", env!("CARGO_PKG_VERSION"));
+    for root in search_roots {
+        let sidecars_dir = root.join("sidecars").join(&version_dir);
+        let legacy_bin_dir = root.join("bin");
+        for dir in [sidecars_dir, legacy_bin_dir] {
+            for &bin_name in bin_names {
+                let installed = dir.join(bin_name);
+                if is_executable_file(&installed) {
+                    if let Ok(canonical) = fs::canonicalize(&installed) {
+                        return Ok(Some(canonical));
+                    }
                 }
             }
         }
     }
 
     Ok(None)
+}
+
+fn cozy_home_directory() -> Option<PathBuf> {
+    env::var_os("COZY_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 fn home_directory() -> Option<PathBuf> {

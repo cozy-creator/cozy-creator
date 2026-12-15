@@ -123,7 +123,8 @@ fn reserve_port(port: u16) -> Result<TcpListener, Error> {
 async fn select_port(ctx: &Context, port: u16, directory: Option<&Path>) -> Result<(Client, Option<Address>), Error> {
     let port_error = |error: platform::Error| Error::new(Kind::Unavailable, "calcifer_port", error.to_string());
     ctx.home.open().map_err(port_error)?;
-    let _held = LockFile::new(ctx.home.root().join("calcifer-port.lock"))
+    platform::durable::private_dir(&ctx.home.runtime_dir()).map_err(port_error)?;
+    let _held = LockFile::new(ctx.home.calcifer_port_lock())
         .lock(LockKind::Exclusive).map_err(port_error)?;
     let unconnected = Client::unconnected(ctx)?;
     let running = match unconnected.lock_state() {

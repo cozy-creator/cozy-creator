@@ -108,6 +108,7 @@ mod tests {
             let error = unpublish(&ctx, Unpublish { model }, "model").await.unwrap_err();
             assert_eq!(error.code, "model_release_required");
         }
-        assert!(!root.path().join("calcifer/calcifer.lock.holder").exists());
+        assert!(!root.path().join(".cozy/run/calcifer.lock.holder").exists());
+        assert!(!root.path().join(".cozy/calcifer/calcifer.lock.holder").exists());
     }
 }

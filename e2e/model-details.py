@@ -11,7 +11,7 @@ import urllib.request
 def main() -> int:
     name, _, release = sys.argv[1].partition("@")
     org, model = name.split("/", 1) if "/" in name else ("_", name)
-    holder: dict[str, str] = json.loads((Path.home() / ".cozy/calcifer/calcifer.lock.holder").read_text())
+    holder: dict[str, str] = json.loads(next((p for p in ([Path(os.environ["XDG_RUNTIME_DIR"]) / "cozy/calcifer.lock.holder"] if os.environ.get("XDG_RUNTIME_DIR") else []) + [Path.home() / ".cozy/run/calcifer.lock.holder", Path.home() / ".cozy/calcifer/calcifer.lock.holder"] if p.exists()), Path.home() / ".cozy/run/calcifer.lock.holder").read_text())
     query = {"hub": os.environ.get("COZY_HUB_URL", "")}
     if release:
         query["release"] = release
