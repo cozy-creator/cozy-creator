@@ -15676,7 +15676,7 @@ mod tests {
             build_header_cbor_for_dit(&qwen_image_2::QwenImage2Model::base_21()),
         )
         .unwrap();
-        load_and_assert(&mut session, "c-qwen2", &qwen_path, "qwen-image2");
+        load_and_assert(&mut session, "c-qwen2", &qwen_path, "qwen-image-2");
         let q_prep = session
             .handle_command(make_test_prepare(
                 "req-qwen2",

@@ -24,7 +24,7 @@ use crate::dist::{UlyssesCrossPlan, UlyssesPlan};
 use crate::kernels::SmArch;
 use crate::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 use crate::v1::ctx::DEFAULT_VRAM_BUDGET_BYTES;
-use crate::v1::tensor::{DType, PersistentBacking, StorageRef, Tensor};
+use crate::v1::tensor::{DType, DimVec, PersistentBacking, StorageRef, Tensor};
 use crate::v1::weights::WeightTensor;
 use crate::{Error, Result};
 
@@ -575,7 +575,7 @@ impl EngineConfig {
 }
 
 type CpuWeightMap = HashMap<(String, String), Arc<Vec<u8>>>;
-type CpuWeightSeedMap = HashMap<(String, String), u64>;
+type CpuWeightSeedMap = HashMap<(String, String), (u64, DimVec)>;
 
 /// Engine-level CUDA graph slot key `(slot_namespace, block_id, phase_id, seg_idx)`.
 pub(crate) type GraphSlotKey = (u16, usize, u16, u16);
@@ -2671,12 +2671,18 @@ impl Engine {
         }
     }
 
-    /// Register deterministic synthetic fallback seed for `(group, key)` on a CPU engine.
-    pub(crate) fn register_cpu_weight_seed(&self, group: String, key: String, seed: u64) {
+    /// Register deterministic synthetic fallback seed and declared shape for `(group, key)` on a CPU engine.
+    pub(crate) fn register_cpu_weight_seed(
+        &self,
+        group: String,
+        key: String,
+        seed: u64,
+        shape: DimVec,
+    ) {
         match &self.backend {
             EngineBackend::Cpu(cpu) => {
                 let mut map = cpu.weight_seeds.lock().unwrap_or_else(|e| e.into_inner());
-                map.insert((group, key), seed);
+                map.insert((group, key), (seed, shape));
             }
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(_) => {}
@@ -3979,15 +3985,15 @@ fn read_contiguous_bytes_cpu(
                 });
             }
             drop(map);
-            let seed = cpu
+            let (seed, synth_shape) = cpu
                 .weight_seeds
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&(slice.group.clone(), slice.key.clone()))
                 .copied()
-                .unwrap_or(0x57A5_5E11);
+                .unwrap_or((0x57A5_5E11, tensor.dim_vec()));
             let total_elems = slice.byte_len / tensor.dtype().byte_size().max(1);
-            let vals = synthesize_weight_f32(&slice.key, seed, total_elems, tensor.shape());
+            let vals = synthesize_weight_f32(&slice.key, seed, total_elems, synth_shape.as_slice());
             let synth_bytes = encode_f32_to_bytes(&vals, tensor.dtype())?;
             let end = view_off + byte_len;
             synth_bytes
@@ -4084,15 +4090,15 @@ fn read_strided_f32_cpu(cpu: &CpuEngineInner, tensor: &Tensor) -> Result<Vec<f32
                 return extract(buf, 0);
             }
             drop(map);
-            let seed = cpu
+            let (seed, synth_shape) = cpu
                 .weight_seeds
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&(slice.group.clone(), slice.key.clone()))
                 .copied()
-                .unwrap_or(0x57A5_5E11);
+                .unwrap_or((0x57A5_5E11, tensor.dim_vec()));
             let total_elems = slice.byte_len / dtype.byte_size().max(1);
-            let vals = synthesize_weight_f32(&slice.key, seed, total_elems, shape);
+            let vals = synthesize_weight_f32(&slice.key, seed, total_elems, synth_shape.as_slice());
             let synth_bytes = encode_f32_to_bytes(&vals, dtype)?;
             extract(&synth_bytes, 0)
         }

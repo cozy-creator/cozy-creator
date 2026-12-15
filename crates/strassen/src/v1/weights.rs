@@ -1406,7 +1406,7 @@ impl WeightLoader {
         if let (Some(engine), Some(bytes)) = (&st.engine, &host_data) {
             engine.register_cpu_weight(group_name.clone(), key.clone(), Arc::clone(bytes));
         } else if let (Some(engine), Some(seed)) = (&st.engine, synthetic_seed) {
-            engine.register_cpu_weight_seed(group_name.clone(), key.clone(), seed);
+            engine.register_cpu_weight_seed(group_name.clone(), key.clone(), seed, shape);
         }
 
         let slice = WeightSlice {
