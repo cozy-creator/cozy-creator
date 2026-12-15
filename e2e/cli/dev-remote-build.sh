@@ -186,7 +186,7 @@ def register():
     cli(*source_both, refused="dev_rental_required")
     cli(*source, refused="dev_rental_required")
     control_process.terminate()
-    control_process.wait()
+    control_process.wait(timeout=30)
     with sqlite3.connect(control / ".cozy/calcifer/state.db") as db:
         assert db.execute(
             """UPDATE machines SET kind='rental', rental_id='dev-build-fixture',
@@ -282,7 +282,7 @@ def exercise():
         if j["kind"] == "update" and j["status"] in ("in_progress", "queued")
     )
     observer.terminate()
-    observer.wait()
+    observer.wait(timeout=30)
     edit(3)
     queued = launch([*controller, *source], env, "queued.log")
     wait_for(
@@ -292,7 +292,7 @@ def exercise():
     )
     (workspace / "resume").touch()
     cli("run", "watch", job["id"])
-    assert queued.wait() == 0
+    assert queued.wait(timeout=120) == 0
     before = serving(3)
     assert before != first["executor_sha256"]
     (src / "crates/cozy-runtime/src/main.rs").write_text('compile_error!("intentional failure");')
@@ -336,7 +336,17 @@ except BaseException:
 finally:
     for child in reversed(running):
         if child.poll() is None:
-            os.killpg(child.pid, signal.SIGTERM)
-            child.wait()
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                continue
+            try:
+                child.wait(timeout=15)
+            except sp.TimeoutExpired:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.wait(timeout=10)
     scratch.cleanup()
 PY

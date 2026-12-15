@@ -218,6 +218,16 @@ pub(super) async fn archive(ctx: &crate::Context, root: &Path) -> Result<NamedTe
 }
 
 pub(super) fn list(ctx: &crate::Context, archive: &NamedTempFile) -> Result<(), Error> {
+    list_to(ctx.json, archive, &mut anstream::stdout().lock())
+}
+
+fn list_to(json: bool, archive: &NamedTempFile, out: &mut impl Write) -> Result<(), Error> {
+    let write_failed = |error: io::Error| {
+        Error::internal(
+            "stdout_write",
+            format!("Could not write the source listing: {error}"),
+        )
+    };
     let bytes = archive.as_file().metadata().map_err(failed)?.len();
     let digest = api::digests::of(None, archive.path())?;
     let mut zip = zip::ZipArchive::new(archive.as_file()).map_err(failed)?;
@@ -225,19 +235,26 @@ pub(super) fn list(ctx: &crate::Context, archive: &NamedTempFile) -> Result<(), 
     for i in 0..zip.len() {
         let file = zip.by_index(i).map_err(failed)?;
         let path = file.name().map_err(failed)?;
-        if ctx.json {
+        if json {
             entries.push(serde_json::json!({"path": path, "bytes": file.size()}));
-        } else {
-            println!("{:>10}  {path}", file.size());
+        } else if crate::output::stdout_state(writeln!(out, "{:>10}  {path}", file.size()))
+            .map_err(write_failed)?
+            == crate::output::StdoutState::Closed
+        {
+            return Ok(());
         }
     }
-    if ctx.json {
-        crate::output::json(
-            &serde_json::json!({"files": entries, "archive_bytes": bytes, "digest": digest}),
-        );
+    let final_write = if json {
+        let doc = serde_json::json!({"files": entries, "archive_bytes": bytes, "digest": digest});
+        writeln!(out, "{}", crate::output::format_json(&doc))
     } else {
-        println!("{} entries, {bytes} compressed bytes, {digest}", zip.len());
-    }
+        writeln!(
+            out,
+            "{} entries, {bytes} compressed bytes, {digest}",
+            zip.len()
+        )
+    };
+    crate::output::stdout_result(final_write.and_then(|()| out.flush())).map_err(write_failed)?;
     Ok(())
 }
 
@@ -620,5 +637,30 @@ mod tests {
         fs::rename(root.join("crates"), root.join("outside")).unwrap();
         symlink("outside", root.join("crates")).unwrap();
         assert!(pack_checkout(root).is_err());
+    }
+
+    #[test]
+    fn list_handles_closed_pipe_and_propagates_other_write_errors() {
+        struct FailWriter(io::ErrorKind);
+        impl Write for FailWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(self.0, "simulated write failure"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let repo = checkout();
+        let archive = pack_checkout(repo.path()).unwrap();
+        for json in [false, true] {
+            list_to(json, &archive, &mut FailWriter(io::ErrorKind::BrokenPipe)).unwrap();
+            let err = list_to(
+                json,
+                &archive,
+                &mut FailWriter(io::ErrorKind::PermissionDenied),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "stdout_write");
+        }
     }
 }

@@ -190,7 +190,7 @@ jobs:
 
   dev-remote:
     name: Dev updates on a disposable loopback rental (cl-1350)
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/rc/')
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/rc/')) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:

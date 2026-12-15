@@ -266,6 +266,9 @@ test = "pr: agent, the file, a kind, a tool's block and one field of it in words
 # Hidden (`hide = true`, in no --help): probed in the binary; `coverage.py --source` finds any not listed here.
 [hidden]
 "machine rent --provider" = "pending: dev-only (`dev = true`, crates/cli/DEV.md); release-gate/suites/hub rents cpu once per provider where the config has it, ended and checked gone"
+"machine update --source" = "pending: dev-only (`dev = true`, crates/cli/DEV.md); exercised in e2e/cli/dev-remote-build.sh (cl-1350)"
+"machine update --remote-build" = "pending: dev-only (`dev = true`, crates/cli/DEV.md); unit-tested in crates/cli/src/dev.rs and crates/cli/src/machine/end.rs (cl-1350)"
+"machine update --list-source" = "pending: dev-only (`dev = true`, crates/cli/DEV.md); exercised in e2e/cli/dev-remote-build.sh (cl-1350)"
 "run --attention-capture" = "manual: dev-only (`dev = true`, crates/cli/DEV.md); release-gate/suites/attention-corpus captures with it on a rented pod (xs-171 M-B)"
 "model show --gpu" = "pending: dev-only (`dev = true`, crates/cli/DEV.md); the cpu suite's lanes cell (e2e/cpu/lanes.py, cl-1076) resolves every first-party slot's default per GPU family on each run, which the cli suite's coverage doesn't read"
 "model show --components" = "pending: dev-only; the cpu suite's lanes cell (e2e/cpu/lanes.py, cl-1076) gives each slot's components, which the cli suite's coverage doesn't read"

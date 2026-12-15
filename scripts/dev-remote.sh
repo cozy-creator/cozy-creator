@@ -61,6 +61,41 @@ run_remote_ssh() {
     fi
 }
 
+# Filter NUL-delimited `git ls-files` paths before piping into `tar`:
+# - skip unstaged deletions (paths absent from the worktree so `tar` never aborts), and
+# - exclude sensitive local credential filenames so secrets never leave the workstation over SSH.
+filter_sync_files() {
+    python3 -c '
+import os
+import sys
+
+def is_sensitive(path: str) -> bool:
+    for part in path.replace("\\", "/").split("/"):
+        low = part.lower()
+        if low in (".ssh", ".aws", ".env") or low.endswith(".env") or low.startswith(".env."):
+            return True
+        if low.endswith((".pem", ".key")):
+            return True
+        if low.startswith(("credentials", "secrets", "id_rsa", "id_ed25519")):
+            return True
+    return False
+
+raw = sys.stdin.buffer.read()
+out = bytearray()
+for entry in raw.split(b"\0"):
+    if not entry:
+        continue
+    if not os.path.lexists(entry):
+        continue
+    text = entry.decode("utf-8", errors="surrogateescape")
+    if is_sensitive(text):
+        continue
+    out.extend(entry)
+    out.append(0)
+sys.stdout.buffer.write(out)
+'
+}
+
 # Sync tracked + non-ignored untracked workspace sources to `$remote_src` while preserving mtimes
 # of unchanged files so incremental Cargo builds/tests stay fast (~20s).
 sync_remote_source() {
@@ -132,6 +167,7 @@ else
 fi' \
         "$remote_src" "$remote_target" "$remote_stage")
     git ls-files -z --cached --others --exclude-standard \
+        | filter_sync_files \
         | tar --null -T - -cf - \
         | run_remote_ssh "$target" "$sync_cmd"
 }
@@ -171,6 +207,7 @@ run_remote_test_subcommand() {
                 cozy_bin=$1
                 ;;
             --)
+                cargo_args+=("--")
                 passthrough=1
                 ;;
             *)
@@ -208,6 +245,9 @@ run_remote_test_subcommand() {
     local has_locked=0
     local arg
     for arg in "${cargo_args[@]}"; do
+        if [[ $arg == -- ]]; then
+            break
+        fi
         if [[ $arg == --locked || $arg == --offline ]]; then
             has_locked=1
             break
