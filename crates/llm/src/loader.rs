@@ -8785,7 +8785,7 @@ mod tests {
                 "rope_parameters": {
                     "rope_theta": 1000000.0,
                     "partial_rotary_factor": 0.5,
-                    "mrope_section": [2, 2, 0]
+                    "mrope_section": [1, 1, 0]
                 }
             }),
         );

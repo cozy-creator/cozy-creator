@@ -31,8 +31,8 @@ mod enabled {
 
     use crate::{object, Args, Done};
 
-    /// Default tensor key globs excluded when quantizing with any `ggml.*` scheme so vision
-    /// encoders/projectors (synthesized separately into `mmproj`) and MoE router/shared-expert
+    /// Default tensor key globs excluded when quantizing with any `ggml.*` scheme so vision/audio
+    /// encoders & projectors (synthesized separately into `mmproj`) and MoE router/shared-expert
     /// gates (required in F32 by `llama.cpp`) stay plain BF16/F32 unless explicitly included.
     const GGML_DEFAULT_EXCLUDES: &[&str] = &[
         "*visual.*",
@@ -40,23 +40,18 @@ mod enabled {
         "*vision_model.*",
         "*multi_modal_projector.*",
         "*mm_projector.*",
+        "*embed_vision.*",
+        "*embed_audio.*",
         "*mlp.gate.weight",
         "*shared_expert_gate.weight",
         "*block_sparse_moe.gate.weight",
     ];
 
-    /// For 256-element super-block `ggml.*` schemes (`ggml.q4_k`, `ggml.q5_k`, `ggml.q6_k`), also
-    /// keep Qwen3.5 linear-attention output projections plain by default because their V-head
-    /// column reorder (`head_dim = 128`) cannot permute half of a 256-element block in place.
-    const GGML_BLOCK256_DEFAULT_EXCLUDES: &[&str] = &[
-        "*visual.*",
-        "*vision_tower.*",
-        "*vision_model.*",
-        "*multi_modal_projector.*",
-        "*mm_projector.*",
-        "*mlp.gate.weight",
-        "*shared_expert_gate.weight",
-        "*block_sparse_moe.gate.weight",
+    /// Additional default excludes for 256-element super-block `ggml.*` schemes (`ggml.q4_k`,
+    /// `ggml.q5_k`, `ggml.q6_k`), keeping Qwen3.5 linear-attention output projections plain by
+    /// default because their V-head column reorder (`head_dim = 128`) cannot permute half of a
+    /// 256-element block in place.
+    const GGML_BLOCK256_EXTRA_EXCLUDES: &[&str] = &[
         "*linear_attn.out_proj.weight",
         "*ssm_out.weight",
     ];
@@ -68,7 +63,7 @@ mod enabled {
         strategy: &'static str,
         block: u64,
         default_lane: &'static str,
-        default_excludes: &'static [&'static str],
+        default_excludes: &'static [&'static [&'static str]],
     }
 
     impl SchemeSpec {
@@ -118,7 +113,7 @@ mod enabled {
                         strategy: encode::GGML_REF_STRATEGY,
                         block: ty.block,
                         default_lane: "q8_0",
-                        default_excludes: GGML_DEFAULT_EXCLUDES,
+                        default_excludes: &[GGML_DEFAULT_EXCLUDES],
                     })
                 }
                 "ggml.q4_k" => {
@@ -129,7 +124,7 @@ mod enabled {
                         strategy: encode::GGML_REF_STRATEGY,
                         block: ty.block,
                         default_lane: "q4_k",
-                        default_excludes: GGML_BLOCK256_DEFAULT_EXCLUDES,
+                        default_excludes: &[GGML_DEFAULT_EXCLUDES, GGML_BLOCK256_EXTRA_EXCLUDES],
                     })
                 }
                 "ggml.q5_k" => {
@@ -140,7 +135,7 @@ mod enabled {
                         strategy: encode::GGML_REF_STRATEGY,
                         block: ty.block,
                         default_lane: "q5_k",
-                        default_excludes: GGML_BLOCK256_DEFAULT_EXCLUDES,
+                        default_excludes: &[GGML_DEFAULT_EXCLUDES, GGML_BLOCK256_EXTRA_EXCLUDES],
                     })
                 }
                 "ggml.q6_k" => {
@@ -151,7 +146,7 @@ mod enabled {
                         strategy: encode::GGML_REF_STRATEGY,
                         block: ty.block,
                         default_lane: "q6_k",
-                        default_excludes: GGML_BLOCK256_DEFAULT_EXCLUDES,
+                        default_excludes: &[GGML_DEFAULT_EXCLUDES, GGML_BLOCK256_EXTRA_EXCLUDES],
                     })
                 }
                 other => fail(
@@ -352,16 +347,16 @@ mod enabled {
         includes: &[&'a str],
         excludes: &[&'a str],
     ) -> Vec<&'a str> {
-        let mut out = Vec::with_capacity(
-            excludes.len()
-                + if includes.is_empty() {
-                    scheme.default_excludes.len()
-                } else {
-                    0
-                },
-        );
+        let default_count: usize = if includes.is_empty() {
+            scheme.default_excludes.iter().map(|s| s.len()).sum()
+        } else {
+            0
+        };
+        let mut out = Vec::with_capacity(excludes.len() + default_count);
         if includes.is_empty() {
-            out.extend_from_slice(scheme.default_excludes);
+            for group in scheme.default_excludes {
+                out.extend_from_slice(group);
+            }
         }
         out.extend_from_slice(excludes);
         out
@@ -1098,6 +1093,8 @@ mod enabled {
                     "vision_model.encoder.layers.0.fc1.weight",
                     "multi_modal_projector.linear_1.weight",
                     "model.mm_projector.0.weight",
+                    "model.embed_vision.embedding_projection.weight",
+                    "model.embed_audio.embedding_projection.weight",
                     "model.language_model.layers.0.mlp.gate.weight",
                     "model.language_model.layers.0.block_sparse_moe.gate.weight",
                 ];
