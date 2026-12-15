@@ -86,7 +86,16 @@ export function autoToolForKind(kind?: string | null): Tool {
   if (makes === "image") {
     fields.push(
       { field: "aspect_ratio", type: "shape", label: "Aspect ratio", auto: true },
-      { field: "megapixels", type: "number", label: "Megapixels", auto: true, min: 0.25, max: 4, step: 0.25 },
+      {
+        field: "megapixels",
+        type: "number",
+        label: "Megapixels",
+        auto: true,
+        min: 1,
+        max: 4,
+        step: 0.25,
+        unit: "MP",
+      },
       {
         field: "face_identity",
         type: "choice",

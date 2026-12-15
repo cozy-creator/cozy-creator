@@ -554,9 +554,10 @@ pub fn auto_tool(kind: &str) -> Tool {
                 ty: FieldType::Number,
                 label: "Megapixels".to_owned(),
                 auto: true,
-                min: Some(0.25),
+                min: Some(1.0),
                 max: Some(4.0),
                 step: Some(0.25),
+                unit: Some("MP".to_owned()),
                 ..ToolField::default()
             });
             fields.push(ToolField {
@@ -1095,7 +1096,14 @@ mod tests {
         assert_eq!(img.label, "Auto");
         assert_eq!(main_text(&img.fields).map(|f| f.field.as_str()), Some("instructions"));
         assert!(img.fields.iter().any(|f| f.field == "aspect_ratio" && f.ty == FieldType::Shape));
-        assert!(img.fields.iter().any(|f| f.field == "megapixels" && f.ty == FieldType::Number));
+        let mp = img.fields.iter().find(|f| f.field == "megapixels").expect("cozy/auto image exposes megapixels");
+        assert_eq!(mp.ty, FieldType::Number);
+        assert!(mp.auto);
+        assert_eq!(mp.default, None);
+        assert_eq!(mp.min, Some(1.0));
+        assert_eq!(mp.max, Some(4.0));
+        assert_eq!(mp.step, Some(0.25));
+        assert_eq!(mp.unit.as_deref(), Some("MP"));
         assert!(img.fields.iter().any(|f| f.field == "face_identity"));
 
         let vid = auto_tool("video");

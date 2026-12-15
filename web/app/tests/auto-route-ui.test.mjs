@@ -662,10 +662,22 @@ test("cozy/auto image cards support MegapixelsBarControl and FaceIdentityControl
   const focusVideoComposing = { here: true, hereWords: true, placing: false, asset: videoAsset }
   const mpField = megapixelsFieldOf(imgFields)
   assert.ok(mpField, "cozy/auto image exposes promotable megapixels field")
+  assert.equal(mpField.auto, true)
+  assert.equal(mpField.min, 1)
+  assert.equal(mpField.max, 4)
+  assert.equal(mpField.unit, "MP")
   assert.equal(shouldPromoteMegapixels(focusComposing, mpField), true)
   const mpSpec = resolveMegapixelsBarSpec(mpField, undefined)
   assert.equal(mpSpec?.mode, "continuous")
   assert.equal(mpSpec?.isAuto, true)
+  assert.equal(mpSpec?.fallback, 1)
+  assert.equal(mpSpec?.shown, 1)
+  assert.equal(mpSpec?.pillLabel, "Auto · 1 MP")
+  assert.equal(mpSpec?.triggerAriaLabel, "Megapixels: Auto · 1 MP")
+  const mpOverrideSpec = resolveMegapixelsBarSpec(mpField, 2)
+  assert.equal(mpOverrideSpec?.mode, "continuous")
+  assert.equal(mpOverrideSpec?.isAuto, false)
+  assert.equal(mpOverrideSpec?.pillLabel, "2 MP")
 
   // Even when raw autoToolForKind("image" | "video").fields (which include face_identity) are passed directly,
   // partitionAssetEditFields must never emit face_identity in .shown or .parameters!

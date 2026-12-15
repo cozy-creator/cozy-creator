@@ -217,6 +217,15 @@ test("continuous range MP models resolve to compact popover mode with bounds and
   assert.equal(ph3UpscaleSpec.shown, 8)
   assert.equal(ph3UpscaleSpec.pillLabel, "8 MP")
 
+  // Sub-1 MP lower bound with auto=true and no explicit default still falls back to 1 MP when 1 is in range
+  const subOneAuto = { field: "megapixels", type: "number", label: "Megapixels", auto: true, min: 0.25, max: 4, step: 0.25 }
+  const subOneSpec = resolveMegapixelsBarSpec(subOneAuto, undefined)
+  assert.equal(subOneSpec.mode, "continuous")
+  assert.equal(subOneSpec.isAuto, true)
+  assert.equal(subOneSpec.fallback, 1)
+  assert.equal(subOneSpec.shown, 1)
+  assert.equal(subOneSpec.pillLabel, "Auto · 1 MP")
+
   // Unbounded float fallback (e.g. custom or future HiDream O1 float field)
   const unbounded = { field: "megapixels", type: "number", label: "Megapixels", auto: true }
   const unboundedSpec = resolveMegapixelsBarSpec(unbounded, undefined)
