@@ -159,9 +159,13 @@ async fn checkpoint(api: &Api, hub: &Origin, model: &ModelRef, lane: &str) -> Re
             (checkpoint, picked.header.clone(), picked.kinds.clone())
         }
     };
-    if matches!(lane, "nvfp4" | "w4a8" | "svdq-nvfp4") && !original(&kinds) {
+    if matches!(
+        lane,
+        "nvfp4" | "w4a8" | "svdq-nvfp4" | "q4_k" | "q4_k_m" | "q5_k" | "q6_k" | "q8_0"
+    ) && !original(&kinds)
+    {
         let message = format!(
-            "{model_id}@{} holds no original weights ({}): a {lane} lane from them stacks two rounds of 4-bit error",
+            "{model_id}@{} holds no original weights ({}): a {lane} lane from them stacks two rounds of quantization error",
             checkpoint.id(),
             kinds.join(", ")
         );
