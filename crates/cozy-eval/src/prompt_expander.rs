@@ -3472,9 +3472,9 @@ fn summarize_arm(arm: PromptExpanderArm, outcomes: &[(EvalTrack, &ArmOutcome)]) 
         }
         if track == EvalTrack::ImageEdit
             && let Some(ref cp) = o.copy_paste
-            && cp.ssim.is_finite()
+            && cp.ssim_luma.is_finite()
         {
-            edit_ssims.push(cp.ssim);
+            edit_ssims.push(cp.ssim_luma);
         }
         if let Some(ref ge) = o.geneval {
             geneval_scores.push(ge.item_score);
@@ -6154,7 +6154,7 @@ fn render_arm_card_html(
     if let Some(ref cp) = arm.copy_paste {
         h.push_str(&format!(
             "<span class=\"pill pill-muted\">SSIM {:.3}</span>",
-            cp.ssim
+            cp.ssim_luma
         ));
     }
     if let Some(ref c) = arm.contracts {
