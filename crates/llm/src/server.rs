@@ -1016,11 +1016,12 @@ impl PinnedGgufHostCache {
         device: i32,
     ) -> Option<PinnedModelWeightsBuilder> {
         let needed = PinnedModelWeightsBuilder::packed_byte_len(plan)?;
+        let pre_alloc_admission = self.current_host_admission();
         let buf = self.try_alloc_for_entry(needed, device)?;
         let mut builder = PinnedModelWeightsBuilder::new(plan, buf)?;
         let ple_bytes = crate::engine::ple_cpu_resident_bytes(plan);
         if ple_bytes > 0
-            && host_admission_allows_pageable_ple(self.current_host_admission(), needed, ple_bytes)
+            && host_admission_allows_pageable_ple(pre_alloc_admission, needed, ple_bytes)
             && let Ok(ple_usize) = usize::try_from(ple_bytes)
         {
             builder = builder.with_pageable_budget(ple_usize);

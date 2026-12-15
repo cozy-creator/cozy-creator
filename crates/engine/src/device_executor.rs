@@ -309,7 +309,6 @@ impl LaneStreamRegistry {
         }
     }
 
-    #[cfg(all(test, unix))]
     fn len(&self) -> usize {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).streams.len()
     }
@@ -1266,7 +1265,6 @@ impl DeviceExecutor {
         }
     }
 
-    #[cfg(all(test, unix))]
     pub(crate) fn registered_lane_stream_count(&self) -> usize {
         self.lane_streams.len()
     }

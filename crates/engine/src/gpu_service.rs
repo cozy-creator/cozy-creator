@@ -1531,9 +1531,10 @@ const COZY_RUNTIME_DAEMON_IDLE_CONTEXT_BYTES: u64 = 1536 * 1024 * 1024;
 /// compute scratch, and NVIDIA driver reserve; combined with idle context = 4 GiB).
 const COZY_RUNTIME_DAEMON_KEEP_VRAM_HEADROOM_BYTES: u64 = 2560 * 1024 * 1024;
 /// Graceful EOF shutdown wait when terminating an idle `cozy-runtime` node daemon so its
-/// `ExecutorSession::drop` terminates any detached shared `cozy-llama` sidecar before exit.
+/// `ExecutorSession::drop` terminates any detached shared `cozy-llama` sidecar (including its
+/// 2s `SIGTERM` -> `SIGKILL` fallback) before Engine kills `cozy-runtime`.
 const NODE_DAEMON_GRACEFUL_SHUTDOWN_WAIT: std::time::Duration =
-    std::time::Duration::from_secs(2);
+    std::time::Duration::from_secs(5);
 
 /// Whether GPU VRAM is tight enough for `incoming_gpu_bytes` (e.g. Qwen4-35B ~22.8 GB on a
 /// 24 GB RTX 4090) that any idle `cozy-runtime` node daemon (and its companion `cozy-llama`
@@ -2389,8 +2390,8 @@ impl Pool {
         // merely closing idle `cozy-runtime` lanes leaves ~950 MiB of daemon CUDA primary context
         // + ~430 MiB of sidecar `cozy-llama` CUDA context on the GPU, forcing partial CPU spill.
         // When VRAM headroom is tight for a standalone incoming job, gracefully terminate any
-        // completely idle (`registered_lanes() == 0`) node-wide `cozy-runtime` daemon so both
-        // processes exit cleanly and return 100% of VRAM (`0 MiB` residual).
+        // completely idle (`registered_lane_stream_count() == 0`) node-wide `cozy-runtime` daemon
+        // so both processes exit cleanly and return 100% of VRAM (`0 MiB` residual).
         let mut terminated_idle_daemons = 0usize;
         if incoming.degree > 0 && !incoming.executor.is_lane_attached() {
             let mut min_gpu_total: Option<u64> = None;
@@ -6304,10 +6305,10 @@ impl Pool {
     }
 
     /// Gracefully terminate every active node-wide `cozy-runtime` daemon that has zero attached
-    /// lanes (`registered_lanes() == 0`) so tight-VRAM GPUs (e.g. 24 GB RTX 4090 loading a
-    /// ~22.8 GB standalone LLM) reclaim 100% of VRAM (daemon primary CUDA context + sidecar
-    /// `cozy-llama` CUDA context). Transitions each retired daemon entry back to `MultiLaneKnown`
-    /// so the next `cozy-runtime` call respawns cleanly without re-probing.
+    /// lanes (`registered_lane_stream_count() == 0`) so tight-VRAM GPUs (e.g. 24 GB RTX 4090
+    /// loading a ~22.8 GB standalone LLM) reclaim 100% of VRAM (daemon primary CUDA context +
+    /// sidecar `cozy-llama` CUDA context). Transitions each retired daemon entry back to
+    /// `MultiLaneKnown` so the next `cozy-runtime` call respawns cleanly without re-probing.
     fn retire_idle_node_daemons(
         &self,
         engine: &Engine,
@@ -6327,7 +6328,7 @@ impl Pool {
                 match guard.as_ref() {
                     Some(NodeDaemonState::Active { control, .. })
                         if control.birth != incoming.executor.birth
-                            && control.registered_lanes() == 0 =>
+                            && control.registered_lane_stream_count() == 0 =>
                     {
                         std::mem::replace(&mut *guard, Some(NodeDaemonState::MultiLaneKnown))
                     }
