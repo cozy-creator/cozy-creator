@@ -39,8 +39,8 @@ use crate::face_identity_app::{
     FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass,
 };
 use crate::llm_client::{
-    SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig, LlmRefMedia, LlmRgbImage,
-    resolve_qwen_image_2_hidden_states_cached,
+    ExtractedHiddenStates, LlmClientConfig, LlmRefMedia, LlmRgbImage, SharedLlmClientCache,
+    resolve_qwen_image_2_expander_caption, resolve_qwen_image_2_hidden_states_cached,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, encode_rgb_with_format,
@@ -48,7 +48,7 @@ use crate::media_io::{
     record_edit_reference_index,
 };
 use crate::sdxl_app::deterministic_gaussian_f32;
-use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
+use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
 #[cfg(feature = "cuda")]
 use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
@@ -141,6 +141,8 @@ pub struct QwenImage2RequestExtras {
     pub edit_frame: Option<EditFrame>,
     /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
     pub face_identity: FaceIdentityMode,
+    /// Opt-in official Qwen-Image 2.1 Prompt Enhancer (`expander_t2i` / `expander_i2i`, default `false`).
+    pub prompt_upsampling: bool,
 }
 
 impl Default for QwenImage2RequestExtras {
@@ -163,6 +165,7 @@ impl Default for QwenImage2RequestExtras {
             explicit_dimensions: true,
             edit_frame: None,
             face_identity: FaceIdentityMode::Off,
+            prompt_upsampling: false,
         }
     }
 }
@@ -520,6 +523,18 @@ impl QwenImage2RequestExtras {
 
         let edit_frame = EditFrame::parse_field(obj)?;
         let face_identity = FaceIdentityMode::parse_field(obj)?;
+        let prompt_upsampling = match obj.get("prompt_upsampling").filter(|v| !v.is_null()) {
+            None => false,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| "`prompt_upsampling` must be a boolean".to_owned())?,
+        };
+        if upscale && prompt_upsampling {
+            return Err(
+                "Qwen-Image 2.1 `upscale` does not support `prompt_upsampling: true`; omit it or pass `false`"
+                    .to_owned(),
+            );
+        }
         let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
 
         Ok(Self {
@@ -540,6 +555,7 @@ impl QwenImage2RequestExtras {
             explicit_dimensions,
             edit_frame,
             face_identity,
+            prompt_upsampling,
         })
     }
 
@@ -757,8 +773,234 @@ pub fn prepare_qwen_image_2_conditioning_cached(
     Ok(hs)
 }
 
+/// Bound Qwen-Image 2.1 Prompt Enhancer slot (`expander_t2i` or `expander_i2i`) with its official
+/// `system_prompt.txt` asset loaded from the TensorFS checkpoint.
+#[derive(Debug, Clone)]
+pub struct QwenImage2ExpanderSlot {
+    pub snapshot: PathBuf,
+    pub store: Option<PathBuf>,
+    pub component: String,
+    pub estimated_weight_bytes: u64,
+    pub system_prompt: String,
+}
+
+impl QwenImage2ExpanderSlot {
+    /// Load Qwen's official `system_prompt.txt` asset from an opened enhancer [`Checkpoint`].
+    pub fn from_checkpoint(
+        snapshot: PathBuf,
+        store: Option<PathBuf>,
+        component: String,
+        checkpoint: &Checkpoint,
+    ) -> Result<Self> {
+        let wanted = qwen_image_2::QWEN2_PE_SYSTEM_PROMPT_ASSET;
+        let mut system_prompt: Option<String> = None;
+        if let Ok(bytes) = checkpoint.asset(&component, wanted) {
+            let text = String::from_utf8(bytes).map_err(|e| {
+                Error::Config(format!(
+                    "qwen-image-2 expander asset `{wanted}` invalid UTF-8: {e}"
+                ))
+            })?;
+            system_prompt = Some(text);
+        } else {
+            let suffix = format!("/{wanted}");
+            for (comp_name, asset_name, _) in checkpoint.header().assets() {
+                if asset_name == wanted || asset_name.ends_with(&suffix) {
+                    let bytes = checkpoint.asset(comp_name, asset_name).map_err(|e| {
+                        Error::Weights(format!(
+                            "read qwen-image-2 expander asset `{asset_name}`: {e}"
+                        ))
+                    })?;
+                    let text = String::from_utf8(bytes).map_err(|e| {
+                        Error::Config(format!(
+                            "qwen-image-2 expander asset `{asset_name}` invalid UTF-8: {e}"
+                        ))
+                    })?;
+                    system_prompt = Some(text);
+                    break;
+                }
+            }
+        }
+        let system_prompt = system_prompt
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                Error::Config(format!(
+                    "qwen-image-2 expander checkpoint is missing required non-empty asset `{wanted}`"
+                ))
+            })?;
+        let estimated_weight_bytes =
+            crate::llm_client::estimate_llm_component_stored_bytes(checkpoint, Some(&component));
+        Ok(Self {
+            snapshot,
+            store,
+            component,
+            estimated_weight_bytes,
+            system_prompt,
+        })
+    }
+}
+
+/// Optional bound `expander_t2i` and `expander_i2i` slots for Qwen-Image 2.1 prompt expansion.
+#[derive(Debug, Clone, Default)]
+pub struct QwenImage2ExpanderSlots {
+    pub t2i: Option<QwenImage2ExpanderSlot>,
+    pub i2i: Option<QwenImage2ExpanderSlot>,
+}
+
+impl QwenImage2ExpanderSlots {
+    pub fn select(&self, has_references: bool) -> Option<&QwenImage2ExpanderSlot> {
+        if has_references {
+            self.i2i.as_ref()
+        } else {
+            self.t2i.as_ref()
+        }
+    }
+}
+
+#[cfg_attr(not(any(test, feature = "cuda")), allow(dead_code))]
+pub(crate) fn qwen2_expander_llm_config(
+    base: &LlmClientConfig,
+    slot: &QwenImage2ExpanderSlot,
+    is_edit: bool,
+) -> LlmClientConfig {
+    let mut cfg = base.clone();
+    cfg.model_snapshot = Some(slot.snapshot.clone());
+    cfg.model_store = slot.store.clone();
+    cfg.model_component = Some(slot.component.clone());
+    // Clear inherited text-encoder `weights_fingerprint` and `estimated_weight_bytes` so
+    // switching between PE-T2I / PE-I2I and the Qwen3-VL text encoder always releases the
+    // prior model cleanly and sizes pre-LLM VRAM relief from the expander's own checkpoint.
+    cfg.weights_fingerprint = None;
+    cfg.estimated_weight_bytes =
+        (slot.estimated_weight_bytes > 0).then_some(slot.estimated_weight_bytes);
+    cfg.construction = if is_edit {
+        "qwen-image-2-expander-i2i".to_owned()
+    } else {
+        "qwen-image-2-expander-t2i".to_owned()
+    };
+    cfg
+}
+
+/// Resolve output canvas dimensions honoring optional enhancer-selected `wh_ratio` / `ratio_follow`
+/// when `width`, `height`, and `aspect_ratio` were omitted on a non-upscale, non-edit-framed run.
+pub fn resolve_qwen_image_2_expanded_dimensions(
+    params_w: u32,
+    params_h: u32,
+    extras: &QwenImage2RequestExtras,
+    edit_src_dims: Option<(u32, u32)>,
+    ref_dims: &[(u32, u32)],
+    rewrite: Option<&qwen_image_2::Qwen2PromptRewrite>,
+) -> std::result::Result<(u32, u32), String> {
+    if !extras.explicit_dimensions
+        && !extras.upscale
+        && !extras.has_edit_target
+        && extras.edit_frame.is_none()
+        && let Some(rw) = rewrite
+    {
+        let target_mp = extras.megapixels.unwrap_or_else(|| {
+            (f64::from(params_w) * f64::from(params_h) / (1024.0 * 1024.0)).clamp(1.0, 4.0)
+        });
+        if let Some(ref wh) = rw.wh_ratio
+            && let Ok((aw, ah)) = strassen_media::aspect::parse_aspect_pair(wh)
+        {
+            let aw_u32 = ((aw * 1000.0).round() as u32).max(1);
+            let ah_u32 = ((ah * 1000.0).round() as u32).max(1);
+            return resolve_qwen_image_2_size(aw_u32, ah_u32, target_mp);
+        }
+        if let Some(follow_idx) = rw.ratio_follow
+            && let Some(&(rw_px, rh_px)) = ref_dims.get(follow_idx.saturating_sub(1))
+        {
+            return resolve_qwen_image_2_size(rw_px, rh_px, target_mp);
+        }
+    }
+    resolve_qwen_image_2_upscale_dimensions(params_w, params_h, extras, edit_src_dims)
+}
+
+/// Optionally expand `params.prompt` via Qwen's official `expander_t2i` / `expander_i2i`
+/// (`QwenLM/Qwen-Image-2.1@ab96caa9` `prompt_rewrite/pe_core.py`). Propagates `Error::Cancelled`
+/// immediately while falling back to `Ok(None)` on non-cancellation expander failures.
+#[cfg_attr(not(any(test, feature = "cuda")), allow(dead_code))]
+fn maybe_expand_qwen_image_2_prompt(
+    params: &GenerationParams,
+    extras: &QwenImage2RequestExtras,
+    ref_decoded_rgba: &[(u32, u32, Vec<u8>)],
+    llm_cfg: &LlmClientConfig,
+    expander_slots: &QwenImage2ExpanderSlots,
+    llm_cache: Option<&SharedLlmClientCache>,
+) -> Result<Option<qwen_image_2::Qwen2PromptRewrite>> {
+    if !extras.prompt_upsampling
+        || extras.upscale
+        || params.prompt.trim().is_empty()
+        || extras.hidden_states_path.is_some()
+    {
+        return Ok(None);
+    }
+    let is_edit = !ref_decoded_rgba.is_empty();
+    let Some(slot) = expander_slots.select(is_edit) else {
+        tracing::warn!(
+            is_edit,
+            "qwen-image-2 prompt_upsampling=true requested but no matching expander slot was bound; rendering prompt as written"
+        );
+        return Ok(None);
+    };
+    let asked = rewrite_qwen_image_2_prompt_mentions(&params.prompt, &extras.reference_keys);
+    let mut pe_images = Vec::with_capacity(ref_decoded_rgba.len());
+    for (w, h, rgba) in ref_decoded_rgba {
+        let (pw, ph) = qwen_image_2::bound_qwen2_pe_image_size(*w, *h);
+        let rgb = if pw == *w && ph == *h {
+            composite_rgba_over_white_rgb8(rgba)
+        } else {
+            match resize_rgba8_and_rgb8(rgba, *w, *h, pw, ph) {
+                Ok((_, rgb)) => rgb,
+                Err(err) => {
+                    tracing::warn!(
+                        "qwen-image-2 prompt enhancer image prep failed ({err}); rendering prompt as written"
+                    );
+                    return Ok(None);
+                }
+            }
+        };
+        match LlmRgbImage::new(pw, ph, rgb) {
+            Ok(img) => pe_images.push(img),
+            Err(err) => {
+                tracing::warn!(
+                    "qwen-image-2 prompt enhancer image prep failed ({err}); rendering prompt as written"
+                );
+                return Ok(None);
+            }
+        }
+    }
+    let chat_prompt =
+        qwen_image_2::format_qwen2_pe_prompt(&asked, &slot.system_prompt, pe_images.len());
+    let exp_cfg = qwen2_expander_llm_config(llm_cfg, slot, is_edit);
+    match resolve_qwen_image_2_expander_caption(
+        &exp_cfg,
+        llm_cache,
+        &chat_prompt,
+        &pe_images,
+        params.seed,
+    ) {
+        Ok(Some(found)) => Ok(Some(found)),
+        Ok(None) => {
+            tracing::warn!(
+                "qwen-image-2 prompt enhancer produced no JSON rewrite; rendering prompt as written"
+            );
+            Ok(None)
+        }
+        Err(Error::Cancelled) => Err(Error::Cancelled),
+        Err(err) => {
+            tracing::warn!(
+                "qwen-image-2 prompt enhancer failed ({err}); rendering prompt as written"
+            );
+            Ok(None)
+        }
+    }
+}
+
 /// Execute Qwen-Image 2.1 end-to-end against an already-constructed [`QwenImage2Pipeline`]
 /// (with wired [`qwen_image_2::QwenImage21Vae`]). Works identically on both CPU and CUDA engines.
+///
+/// Returns `(images, rewritten_prompt, cancelled, peak_vram_bytes)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
     request_id: &str,
@@ -767,19 +1009,21 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
     extras: &QwenImage2RequestExtras,
     face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
+    expander_slots: &QwenImage2ExpanderSlots,
     llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
-) -> Result<(Vec<GeneratedImage>, bool, u64)> {
+) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
     let cfg = pipeline.config().clone();
     let vae_scale = pipeline
         .vae()
         .map(|v| v.config.spatial_scale_factor())
         .unwrap_or(QWEN2_VAE_SCALE_FACTOR);
     let align = vae_scale.max(QWEN2_SIZE_MULTIPLE.min(vae_scale * 2));
-    // 1. Decode optional reference images & img2img init canvas upfront so we can resolve the
-    //    effective target canvas (honoring `edit_frame` / input aspect ratio when dimensions were
-    //    omitted) and prepare edit inputs with zero aspect distortion via `prepare_edit_frame`.
+    // 1. Decode optional reference images & img2img init canvas upfront so we can expand the
+    //    prompt (when `prompt_upsampling == true`), resolve the effective target canvas (honoring
+    //    `edit_frame`, enhancer `wh_ratio`/`ratio_follow`, or input aspect ratio when dimensions
+    //    were omitted), and prepare edit inputs with zero aspect distortion via `prepare_edit_frame`.
     let mut ref_decoded: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(extras.reference_images.len());
     for src in &extras.reference_images {
         ref_decoded.push(src.decode_rgba()?);
@@ -789,6 +1033,28 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
         None => None,
     };
 
+    // 1b. Optionally expand the prompt via official `Qwen-Image-2.1-PE-T2I` / `PE-I2I`.
+    if extras.prompt_upsampling
+        && !extras.upscale
+        && !params.prompt.trim().is_empty()
+        && extras.hidden_states_path.is_none()
+        && expander_slots.select(!ref_decoded.is_empty()).is_some()
+    {
+        let _ = send_stage_frame(writer, request_id, "upsampling prompt");
+    }
+    let expansion = maybe_expand_qwen_image_2_prompt(
+        params,
+        extras,
+        &ref_decoded,
+        llm_cfg,
+        expander_slots,
+        llm_cache,
+    )?;
+    let rewritten_prompt = expansion.as_ref().map(|e| e.prompt.clone());
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok((Vec::new(), rewritten_prompt, true, 0));
+    }
+
     let edit_src_raw_dims: Option<(u32, u32)> = if extras.edit_from_init_image {
         init_decoded.as_ref().map(|(w, h, _)| (*w, *h))
     } else {
@@ -797,13 +1063,16 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
             .map(|(w, h, _)| (*w, *h))
             .or_else(|| init_decoded.as_ref().map(|(w, h, _)| (*w, *h)))
     };
+    let ref_dims: Vec<(u32, u32)> = ref_decoded.iter().map(|&(w, h, _)| (w, h)).collect();
 
     let mut effective_params = params.clone();
-    let (eff_w, eff_h) = resolve_qwen_image_2_upscale_dimensions(
+    let (eff_w, eff_h) = resolve_qwen_image_2_expanded_dimensions(
         params.width,
         params.height,
         extras,
         edit_src_raw_dims,
+        &ref_dims,
+        expansion.as_ref(),
     )
     .map_err(Error::Config)?;
     effective_params.width = eff_w;
@@ -943,9 +1212,13 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
         None => None,
     };
 
-    // 2. Rewrite `<key>` prompt mentions, append cached `reference_descriptions`, apply role-aware
-    //    Reference framing on plain `<name>` runs, and extract real Qwen3-VL conditioning.
-    let effective_prompt = format_qwen_image_2_effective_prompt(&params.prompt, extras);
+    // 2. Use the expanded prompt when `prompt_upsampling` succeeded; otherwise rewrite `<key>`
+    //    prompt mentions, append cached `reference_descriptions`, and apply role-aware Reference
+    //    framing on plain `<name>` runs before extracting real Qwen3-VL conditioning.
+    let effective_prompt = match rewritten_prompt.as_ref() {
+        Some(expanded) => expanded.clone(),
+        None => format_qwen_image_2_effective_prompt(&params.prompt, extras),
+    };
     let text_hs = prepare_qwen_image_2_conditioning_cached(
         &effective_prompt,
         &ref_rgb_for_llm,
@@ -1005,7 +1278,7 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
 
     for img_idx in 0..num_images {
         if cancel_flag.load(Ordering::Acquire) {
-            return Ok((Vec::new(), true, peak_vram_bytes));
+            return Ok((Vec::new(), rewritten_prompt, true, peak_vram_bytes));
         }
         let img_seed = params.seed.wrapping_add(u64::from(img_idx));
         let noise_f32 = deterministic_gaussian_f32(img_seed ^ 0x5157_454e_3200_0001, img_tokens * in_c);
@@ -1054,13 +1327,13 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
             return Err(Error::Io(io_err));
         }
         if cancel_flag.load(Ordering::Acquire) {
-            return Ok((Vec::new(), true, peak_vram_bytes));
+            return Ok((Vec::new(), rewritten_prompt, true, peak_vram_bytes));
         }
         let (denoised_latents, _step_ms, telemetry, _kv_spec) = denoise_res?;
         peak_vram_bytes = peak_vram_bytes.max(telemetry.scratch_high_water_bytes as u64);
 
         if cancel_flag.load(Ordering::Acquire) {
-            return Ok((Vec::new(), true, peak_vram_bytes));
+            return Ok((Vec::new(), rewritten_prompt, true, peak_vram_bytes));
         }
 
         let decode_t0 = Instant::now();
@@ -1207,7 +1480,7 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
         };
         let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
         if cancel_flag.load(Ordering::Acquire) {
-            return Ok((Vec::new(), true, peak_vram_bytes));
+            return Ok((Vec::new(), rewritten_prompt, true, peak_vram_bytes));
         }
         send_progress_frame(
             writer,
@@ -1226,7 +1499,7 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
         });
     }
 
-    Ok((images, false, peak_vram_bytes))
+    Ok((images, rewritten_prompt, false, peak_vram_bytes))
 }
 
 /// Build the deterministic runtime adapter fingerprint list for hot-swapping
@@ -1415,10 +1688,11 @@ pub(crate) fn run_qwen_image_2_real_gpu_pipeline<W: Write + Send>(
     extras: &QwenImage2RequestExtras,
     face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
+    expander_slots: &QwenImage2ExpanderSlots,
     llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
-) -> Result<(Vec<GeneratedImage>, bool, u64)> {
+) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
     let vae_source = vae_checkpoint
         .or_else(|| {
             primary_checkpoint
@@ -1537,6 +1811,7 @@ pub(crate) fn run_qwen_image_2_real_gpu_pipeline<W: Write + Send>(
         extras,
         face_identity_bindings,
         llm_cfg,
+        expander_slots,
         llm_cache,
         cancel_flag,
         writer,
@@ -1755,13 +2030,14 @@ mod tests {
         let extras = QwenImage2RequestExtras::default();
         let cancel = Arc::new(AtomicBool::new(false));
         let mut sink = Vec::new();
-        let (images, cancelled, _peak) = execute_qwen_image_2_with_pipeline(
+        let (images, rewritten_prompt, cancelled, _peak) = execute_qwen_image_2_with_pipeline(
             "req-qwen2-1",
             &mut pipeline,
             &params,
             &extras,
             &FaceIdentityBindings::default(),
             &llm_cfg,
+            &QwenImage2ExpanderSlots::default(),
             None,
             cancel,
             &mut sink,
@@ -1770,6 +2046,7 @@ mod tests {
         srv.join().unwrap();
 
         assert!(!cancelled);
+        assert!(rewritten_prompt.is_none());
         assert_eq!(images.len(), 1);
         assert_eq!((images[0].width, images[0].height), (32, 32));
         assert_eq!(&images[0].png_bytes[..4], b"RIFF");
@@ -2608,6 +2885,194 @@ mod tests {
                 &inputs,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn qwen_image_2_prompt_upsampling_parsing_expander_slot_and_expanded_dimensions() {
+        use crate::llm_client::LlmGenerateQuery;
+        use qwen_image_2::{
+            QWEN2_PE_I2I_MAX_TOKENS, QWEN2_PE_I2I_PRESENCE_PENALTY, QWEN2_PE_T2I_MAX_TOKENS,
+            QWEN2_PE_T2I_PRESENCE_PENALTY, QWEN2_PE_TEMPERATURE, QWEN2_PE_TOP_K, QWEN2_PE_TOP_P,
+            Qwen2PromptRewrite,
+        };
+        use serde_json::json;
+        use tensorfs::format::{ClassRef, Component, Config, Header};
+        use tensorfs::store::Store;
+
+        // 1. `prompt_upsampling` defaults false, toggles on, rejects non-bool, and rejects upscale+true.
+        let def = QwenImage2RequestExtras::from_payload(&json!({}), &BTreeMap::new()).unwrap();
+        assert!(!def.prompt_upsampling);
+        let null_val = QwenImage2RequestExtras::from_payload(
+            &json!({"prompt_upsampling": null}),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(!null_val.prompt_upsampling);
+        let on = QwenImage2RequestExtras::from_payload(
+            &json!({"prompt_upsampling": true}),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(on.prompt_upsampling);
+        assert!(
+            QwenImage2RequestExtras::from_payload(
+                &json!({"prompt_upsampling": "true"}),
+                &BTreeMap::new(),
+            )
+            .is_err()
+        );
+        assert!(
+            QwenImage2RequestExtras::from_payload_with_entrypoint(
+                &json!({"prompt_upsampling": true}),
+                "upscale",
+                &BTreeMap::new(),
+            )
+            .is_err()
+        );
+
+        // 2. `QwenImage2ExpanderSlot::from_checkpoint` loads `system_prompt.txt` and isolates
+        //    `LlmClientConfig` construction keys + clears inherited `weights_fingerprint`.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let sys_ref = store.put_bytes(b"  Official Qwen PE System Prompt\n").unwrap();
+        let mut assets = BTreeMap::new();
+        assets.insert("system_prompt.txt".to_owned(), sys_ref);
+        let hdr = Header::new(
+            vec![],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::default(),
+                config: Config::new(),
+                tensors: vec![],
+                assets,
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let hdr_ref = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&hdr_ref).unwrap();
+
+        let slot = QwenImage2ExpanderSlot::from_checkpoint(
+            PathBuf::from(format!("sha256:{}", ck.id().sha256)),
+            Some(dir.path().to_path_buf()),
+            "model".into(),
+            &ck,
+        )
+        .unwrap();
+        assert_eq!(slot.system_prompt, "Official Qwen PE System Prompt");
+
+        let base_cfg = LlmClientConfig {
+            weights_fingerprint: Some("te-fp-1234".into()),
+            ..LlmClientConfig::default()
+        };
+        let t2i_cfg = qwen2_expander_llm_config(&base_cfg, &slot, false);
+        let i2i_cfg = qwen2_expander_llm_config(&base_cfg, &slot, true);
+        assert_eq!(t2i_cfg.construction, "qwen-image-2-expander-t2i");
+        assert_eq!(i2i_cfg.construction, "qwen-image-2-expander-i2i");
+        assert!(t2i_cfg.weights_fingerprint.is_none());
+        assert!(i2i_cfg.weights_fingerprint.is_none());
+
+        // Missing `system_prompt.txt` fails cleanly.
+        let empty_hdr = Header::new(
+            vec![],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::default(),
+                config: Config::new(),
+                tensors: vec![],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let empty_ref = store.put_bytes(&empty_hdr.to_cbor().unwrap()).unwrap();
+        let empty_ck = store.checkpoint(&empty_ref).unwrap();
+        assert!(
+            QwenImage2ExpanderSlot::from_checkpoint(
+                PathBuf::from("sha256:empty"),
+                None,
+                "model".into(),
+                &empty_ck,
+            )
+            .is_err()
+        );
+
+        // 3. Official upstream sampling settings in `LlmGenerateQuery::qwen_image_2_expander`.
+        let q_t2i = LlmGenerateQuery::qwen_image_2_expander("chat".into(), vec![], 42);
+        assert_eq!(q_t2i.max_tokens, QWEN2_PE_T2I_MAX_TOKENS);
+        assert_eq!(q_t2i.temperature, QWEN2_PE_TEMPERATURE);
+        assert_eq!(q_t2i.top_p, QWEN2_PE_TOP_P);
+        assert_eq!(q_t2i.top_k, Some(QWEN2_PE_TOP_K));
+        assert_eq!(q_t2i.presence_penalty, Some(QWEN2_PE_T2I_PRESENCE_PENALTY));
+
+        let img = LlmRgbImage::new(4, 4, vec![128; 4 * 4 * 3]).unwrap();
+        let q_i2i = LlmGenerateQuery::qwen_image_2_expander("chat".into(), vec![img], 42);
+        assert_eq!(q_i2i.max_tokens, QWEN2_PE_I2I_MAX_TOKENS);
+        assert_eq!(q_i2i.presence_penalty, Some(QWEN2_PE_I2I_PRESENCE_PENALTY));
+
+        // 4. `resolve_qwen_image_2_expanded_dimensions` honors `wh_ratio` & `ratio_follow` when
+        //    explicit dimensions were omitted, and respects explicit dimensions otherwise.
+        let implicit_extras = QwenImage2RequestExtras {
+            explicit_dimensions: false,
+            megapixels: Some(2.0),
+            prompt_upsampling: true,
+            ..QwenImage2RequestExtras::default()
+        };
+        let rw_wide = Qwen2PromptRewrite {
+            prompt: "cinematic valley".into(),
+            wh_ratio: Some("16:9".into()),
+            ratio_follow: None,
+        };
+        let (w_wide, h_wide) = resolve_qwen_image_2_expanded_dimensions(
+            1440,
+            1440,
+            &implicit_extras,
+            None,
+            &[],
+            Some(&rw_wide),
+        )
+        .unwrap();
+        assert!(w_wide > h_wide, "16:9 wh_ratio must yield landscape, got {w_wide}x{h_wide}");
+        assert_eq!(w_wide % QWEN2_SIZE_MULTIPLE, 0);
+        assert_eq!(h_wide % QWEN2_SIZE_MULTIPLE, 0);
+
+        let rw_follow = Qwen2PromptRewrite {
+            prompt: "edit portrait".into(),
+            wh_ratio: None,
+            ratio_follow: Some(2),
+        };
+        let (w_fol, h_fol) = resolve_qwen_image_2_expanded_dimensions(
+            1440,
+            1440,
+            &implicit_extras,
+            None,
+            &[(1280, 720), (600, 1200)],
+            Some(&rw_follow),
+        )
+        .unwrap();
+        assert!(h_fol > w_fol, "ratio_follow <image2> (600x1200) must yield portrait, got {w_fol}x{h_fol}");
+
+        let explicit_extras = QwenImage2RequestExtras {
+            explicit_dimensions: true,
+            prompt_upsampling: true,
+            ..QwenImage2RequestExtras::default()
+        };
+        assert_eq!(
+            resolve_qwen_image_2_expanded_dimensions(
+                1024,
+                1024,
+                &explicit_extras,
+                None,
+                &[],
+                Some(&rw_wide),
+            )
+            .unwrap(),
+            (1024, 1024)
         );
     }
 }

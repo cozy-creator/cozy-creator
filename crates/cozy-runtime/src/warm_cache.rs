@@ -1055,9 +1055,10 @@ mod tests {
         let ck_a = make_dummy_ck("adapter-a");
         let ck_b = make_dummy_ck("adapter-b");
 
-        // 1. FLUX.2: decoupled LoRAs & turbo hit the resident base WarmRunnerKey (0 base reload),
+        // 1. FLUX.2: decoupled LoRAs, turbo, resolution, and `txt_tokens` hit the resident base
+        //    WarmRunnerKey (0 base reload via `Flux2GpuRunner::ensure_geometry` & `set_loras`),
         //    while `flux2_adapter_keys` strictly tracks LoRA SHA changes for <50 ms hot-swap,
-        //    and resolution/quant/base SHA changes still invalidate WarmRunnerKey!
+        //    and variant/quant/base SHA/VAE changes still invalidate WarmRunnerKey!
         let lora_a = vec![Flux2LoraSlot {
             slot_name: "turbo_lora".into(),
             checkpoint: Arc::clone(&ck_a),
@@ -1115,6 +1116,19 @@ mod tests {
             "vae",
             768,
             1024,
+            256,
+            true,
+            &lora_a,
+            QuantPolicy::auto(),
+        );
+        let f2_diff_variant = build_flux2_warm_key(
+            0,
+            24 << 30,
+            "flux-2-klein-9b",
+            "prim",
+            "vae",
+            1024,
+            1024,
             512,
             true,
             &lora_a,
@@ -1128,7 +1142,14 @@ mod tests {
             f2_turbo, f2_diff_lora,
             "FLUX.2 LoRA swap must hit resident base WarmRunnerKey"
         );
-        assert_ne!(f2_turbo, f2_diff_res, "FLUX.2 resolution change must invalidate key");
+        assert_eq!(
+            f2_turbo, f2_diff_res,
+            "FLUX.2 aspect/resolution/txt_tokens change must hit resident base WarmRunnerKey (rebound in place)"
+        );
+        assert_ne!(
+            f2_turbo, f2_diff_variant,
+            "FLUX.2 variant change must invalidate WarmRunnerKey"
+        );
         assert_ne!(
             flux2_adapter_keys(&lora_a),
             flux2_adapter_keys(&lora_b),

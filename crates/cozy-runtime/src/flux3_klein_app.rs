@@ -343,6 +343,19 @@ impl Flux3KleinRequestExtras {
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
 
+        if let Some(pu_val) = obj.get("prompt_upsampling").filter(|v| !v.is_null()) {
+            let enabled = pu_val
+                .as_bool()
+                .ok_or_else(|| "FLUX.3 Klein `prompt_upsampling` must be a boolean".to_owned())?;
+            if enabled {
+                return Err(
+                    "FLUX.3 Klein does not support built-in `prompt_upsampling: true`; \
+                     use the universal prompt enhancer or omit `prompt_upsampling` (or pass `false`)"
+                        .to_owned(),
+                );
+            }
+        }
+
         let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
 
         let face_identity = FaceIdentityMode::parse_field(obj)?;
@@ -1031,6 +1044,48 @@ mod tests {
             resolve_flux3_klein_canvas_dimensions(2048, 2048, &explicit, Some((1280, 720)), 1)
                 .unwrap(),
             (2048, 2048)
+        );
+    }
+
+    #[test]
+    fn flux3_klein_rejects_prompt_upsampling_true_and_allows_false_or_null() {
+        assert!(
+            Flux3KleinRequestExtras::from_payload(&json!({}), "generate", &BTreeMap::new())
+                .is_ok()
+        );
+        assert!(
+            Flux3KleinRequestExtras::from_payload(
+                &json!({"prompt_upsampling": null}),
+                "generate",
+                &BTreeMap::new(),
+            )
+            .is_ok()
+        );
+        assert!(
+            Flux3KleinRequestExtras::from_payload(
+                &json!({"prompt_upsampling": false}),
+                "image",
+                &BTreeMap::new(),
+            )
+            .is_ok()
+        );
+        let err = Flux3KleinRequestExtras::from_payload(
+            &json!({"prompt_upsampling": true}),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("prompt_upsampling"),
+            "expected explicit prompt_upsampling refusal, got: {err}"
+        );
+        assert!(
+            Flux3KleinRequestExtras::from_payload(
+                &json!({"prompt_upsampling": 1}),
+                "generate",
+                &BTreeMap::new(),
+            )
+            .is_err()
         );
     }
 }
