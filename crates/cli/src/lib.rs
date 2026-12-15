@@ -27,6 +27,7 @@ mod open;
 mod output;
 mod package;
 mod plan;
+mod prefetch;
 mod progress;
 mod project;
 mod render;
@@ -101,6 +102,8 @@ enum Command {
     Status(daemon::Status),
     /// Preview named render targets, inputs, blockers and estimates without submitting.
     Plan(plan::Args),
+    /// Prefetch upcoming models or functions on a machine.
+    Prefetch(prefetch::Args),
     /// Show or change the current project's key: its runs are KEY-N.
     Key(project::KeyArgs),
     /// Encrypt, lock or recover the current project.
@@ -324,6 +327,7 @@ async fn dispatch(ctx: &Context, command: Command) -> Result<ExitCode, Error> {
         Command::New(args) => project::create(ctx, args).await,
         Command::Status(args) => daemon::status(ctx, args).await,
         Command::Plan(args) => plan::exec(ctx, args).await,
+        Command::Prefetch(args) => prefetch::exec(ctx, args).await,
         Command::Key(args) => project::key(ctx, args).await,
         Command::Vault(args) => project::vault::exec(ctx, args).await,
         Command::Open(args) => open::exec(ctx, args).await,

@@ -435,6 +435,16 @@ pub(crate) fn cache_root(ordinary: PathBuf, name: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// All currently verified live private project scopes (for background lease expiry sweeps).
+pub(crate) fn verified_scopes() -> Vec<LocalPrivateStorage> {
+    VERIFIED
+        .lock()
+        .unwrap()
+        .values()
+        .map(|value| value.descriptor.clone())
+        .collect()
+}
+
 /// Private generations are resolved only from verified live mounts. Background engine
 /// reads have no HTTP task scope, so they may locate an already-authorized generation;
 /// admissions and metadata authorization still require the explicit request namespace.

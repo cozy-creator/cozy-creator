@@ -24,6 +24,8 @@ pub mod node_cap {
     pub const VAULT_SYNC: &str = "vault_sync";
     /// Supports detached sandboxed `.wasm` workflow execution (`WORKFLOWS_V1`).
     pub const WORKFLOWS_V1: &str = "workflows_v1";
+    /// Supports lease-aware zero-round-trip remote artifact retention (`POST /v1/artifacts/lease`, `DELETE /v1/artifacts/lease/{id}`).
+    pub const REMOTE_ARTIFACTS_V1: &str = "remote_artifacts_v1";
 }
 
 /// Lifecycle phase of a node.
@@ -271,6 +273,7 @@ mod tests {
                 node_cap::CARRIED_OBJECTS.into(),
                 node_cap::OBJECTS_BATCH.into(),
                 node_cap::REMOTE_BUILD.into(),
+                node_cap::REMOTE_ARTIFACTS_V1.into(),
             ],
             executor_backend: "strassen".into(),
             executor_sha256: "a".repeat(64),
@@ -302,7 +305,7 @@ mod tests {
         assert_eq!(frame_wire["phase"], "ready");
         assert_eq!(
             frame_wire["capabilities"],
-            serde_json::json!(["carried_objects", "objects_batch", "remote_build"])
+            serde_json::json!(["carried_objects", "objects_batch", "remote_build", "remote_artifacts_v1"])
         );
         assert_eq!(frame_wire["executor_sha256"], "a".repeat(64));
         assert_eq!(frame_wire["started_at_ms"], 1_700_000_000_000i64);
@@ -312,6 +315,7 @@ mod tests {
         assert!(parsed_frame.node.has_capability(node_cap::CARRIED_OBJECTS));
         assert!(parsed_frame.node.has_capability(node_cap::OBJECTS_BATCH));
         assert!(parsed_frame.node.has_capability(node_cap::REMOTE_BUILD));
+        assert!(parsed_frame.node.has_capability(node_cap::REMOTE_ARTIFACTS_V1));
         assert!(!parsed_frame.node.has_capability(node_cap::WEBRTC_PLAYER));
         assert_eq!(node_cap::WORKFLOWS_V1, "workflows_v1");
 
@@ -329,7 +333,7 @@ mod tests {
         assert_eq!(status_wire["phase"], "ready");
         assert_eq!(
             status_wire["capabilities"],
-            serde_json::json!(["carried_objects", "objects_batch", "remote_build"])
+            serde_json::json!(["carried_objects", "objects_batch", "remote_build", "remote_artifacts_v1"])
         );
         assert_eq!(status_wire["executor_sha256"], "a".repeat(64));
         assert_eq!(status_wire["started_at_ms"], 1_700_000_000_000i64);

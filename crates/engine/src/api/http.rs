@@ -77,6 +77,8 @@ fn routes() -> Router<Machine> {
         .route(path::EVENTS, get(events))
         .route(path::CANCEL, post(cancel))
         .route(path::RUN_ARTIFACTS, delete(delete_run_artifacts))
+        .route(path::ARTIFACTS_LEASE, post(lease_artifact))
+        .route(path::ARTIFACT_LEASE, delete(release_artifact_lease))
         .route(path::OUTPUT, get(output))
         .route(path::PREVIEW, get(preview))
         .route(path::LOG, get(log))
@@ -804,6 +806,40 @@ async fn delete_run_artifacts(
     run_id(&id)?;
     let actor = caller.actor;
     m.call(move |runs| runs.purge_artifacts(actor, &id)).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `POST /v1/artifacts/lease`: create or extend a TTL-capped lease on a retained artifact (`REMOTE_ARTIFACTS_V1`).
+async fn lease_artifact(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> Answer {
+    let caller = m.caller(&headers)?;
+    caller.machine()?;
+    let req: v1::ArtifactLeaseRequest = serde_json::from_slice(&body).map_err(|e| {
+        Error::validation(
+            "invalid_request",
+            format!("the artifact lease request is not JSON: {e}"),
+        )
+    })?;
+    let actor = caller.actor;
+    let (created, lease) = m.call(move |runs| runs.lease_artifact(actor, &req)).await?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok(json(status, &lease))
+}
+
+/// `DELETE /v1/artifacts/lease/{id}`: explicitly releases an artifact lease early, unlinking its
+/// bytes immediately when zero active leases remain.
+async fn release_artifact_lease(
+    State(m): State<Machine>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Answer {
+    let caller = m.caller(&headers)?;
+    caller.machine()?;
+    let actor = caller.actor;
+    m.call(move |runs| runs.release_artifact_lease(actor, &id)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

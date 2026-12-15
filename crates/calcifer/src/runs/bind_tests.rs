@@ -22,6 +22,7 @@ async fn shape_term(raw: &str, nullable: bool) -> Result<Bound, Error> {
         digests: None,
         clips: Clips { dir: dir.path().join("clips"), home: platform::paths::Home::under(dir.path()) },
         project: None,
+        artifacts: ArtifactResolver::None,
     };
     bind("fixture/canvas", None, "", &interface, &interface.callables[0], &terms).await
 }
@@ -79,6 +80,7 @@ async fn cozy_run_passes_through_and_validates_edit_frame_and_face_identity() {
         digests: None,
         clips: Clips { dir: dir.path().join("clips"), home: platform::paths::Home::under(dir.path()) },
         project: None,
+        artifacts: ArtifactResolver::None,
     };
 
     // Valid edit_frame + face_identity pass through without being stripped or warned as ignored.
@@ -130,4 +132,156 @@ async fn cozy_run_passes_through_and_validates_edit_frame_and_face_identity() {
     .await
     .unwrap_err();
     assert_eq!(bad_face.code, "request_payload_invalid");
+}
+
+#[tokio::test]
+async fn bind_resolves_artifact_digest_and_run_output_handles_without_local_file() {
+    let callable: Callable = serde_json::from_value(json!({
+        "name": "remove_background",
+        "accelerator": true,
+        "request": {"fields": [{"name": "image", "type": {"asset": "image"}}]}
+    }))
+    .unwrap();
+    let interface = Interface { callables: vec![callable], ..Default::default() };
+    let dir = tempfile::tempdir().unwrap();
+    let digest = api::ids::Digest::of(b"remote-png-bytes");
+    let resolved = crate::artifacts::ResolvedArtifact {
+        digest,
+        length: 2048,
+        media_type: "image/png".into(),
+        project_id: Some("proj-alpha".into()),
+        machine: Some("pod-gpu-1".into()),
+        run_id: Some(api::ids::RunId::try_from("run-abc123".to_owned()).unwrap()),
+        sent_id: Some(crate::store::Sent::for_test("run-abc123")),
+        output: Some(("image".into(), 0)),
+        lease_id: Some("lease-xyz".into()),
+        local_path: None,
+    };
+
+    // 1. Bind via `artifact:sha256:<hex>` in `--file`.
+    let terms_digest = Terms {
+        input: None,
+        inputs: vec![],
+        input_text: None,
+        assets: vec![FileTerm {
+            name: Some("image".into()),
+            file: api::ids::artifact_handle(&digest),
+        }],
+        fidelities: vec![],
+        loras: vec![],
+        key: "chain-digest".into(),
+        paths: BTreeMap::new(),
+        digests: None,
+        clips: Clips { dir: dir.path().join("clips"), home: platform::paths::Home::under(dir.path()) },
+        project: None,
+        artifacts: ArtifactResolver::Mock(vec![resolved.clone()]),
+    };
+    let bound_digest = bind(
+        "_/birefnet/remove_background",
+        None,
+        "",
+        &interface,
+        &interface.callables[0],
+        &terms_digest,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bound_digest.payload["image"], json!(digest.to_string()));
+    assert_eq!(bound_digest.files.len(), 1);
+    assert_eq!(
+        bound_digest.files[0].remote.as_ref().and_then(|r| r.machine.as_deref()),
+        Some("pod-gpu-1")
+    );
+
+    // 2. Bind via `run:<id>/<output>` in `key=value` term.
+    let terms_run = Terms {
+        input: None,
+        inputs: vec!["image=run:run-abc123/image".into()],
+        input_text: None,
+        assets: vec![],
+        fidelities: vec![],
+        loras: vec![],
+        key: "chain-run".into(),
+        paths: BTreeMap::new(),
+        digests: None,
+        clips: Clips { dir: dir.path().join("clips"), home: platform::paths::Home::under(dir.path()) },
+        project: None,
+        artifacts: ArtifactResolver::Mock(vec![resolved.clone()]),
+    };
+    let bound_run = bind(
+        "_/birefnet/remove_background",
+        None,
+        "",
+        &interface,
+        &interface.callables[0],
+        &terms_run,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bound_run.payload["image"], json!(digest.to_string()));
+    assert_eq!(bound_run.files[0].digest, digest);
+    assert_eq!(
+        bound_run.files[0].remote.as_ref().and_then(|r| r.lease_id.as_deref()),
+        Some("lease-xyz")
+    );
+
+    // 3. Bind positional `artifact:sha256:<hex>` directly to the free media input.
+    let terms_positional = Terms {
+        input: None,
+        inputs: vec![api::ids::artifact_handle(&digest)],
+        input_text: None,
+        assets: vec![],
+        fidelities: vec![],
+        loras: vec![],
+        key: "chain-positional".into(),
+        paths: BTreeMap::new(),
+        digests: None,
+        clips: Clips { dir: dir.path().join("clips"), home: platform::paths::Home::under(dir.path()) },
+        project: None,
+        artifacts: ArtifactResolver::Mock(vec![resolved]),
+    };
+    let bound_positional = bind(
+        "_/birefnet/remove_background",
+        None,
+        "",
+        &interface,
+        &interface.callables[0],
+        &terms_positional,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bound_positional.payload["image"], json!(digest.to_string()));
+    assert_eq!(bound_positional.files.len(), 1);
+    assert_eq!(bound_positional.files[0].digest, digest);
+    assert_eq!(
+        bound_positional.files[0].remote.as_ref().and_then(|r| r.machine.as_deref()),
+        Some("pod-gpu-1")
+    );
+
+    // 4. Unknown artifact ref fails loudly with `artifact_not_found`.
+    let terms_missing = Terms {
+        input: None,
+        inputs: vec!["image=run:run-missing/image".into()],
+        input_text: None,
+        assets: vec![],
+        fidelities: vec![],
+        loras: vec![],
+        key: "chain-missing".into(),
+        paths: BTreeMap::new(),
+        digests: None,
+        clips: Clips { dir: dir.path().join("clips"), home: platform::paths::Home::under(dir.path()) },
+        project: None,
+        artifacts: ArtifactResolver::Mock(vec![]),
+    };
+    let err = bind(
+        "_/birefnet/remove_background",
+        None,
+        "",
+        &interface,
+        &interface.callables[0],
+        &terms_missing,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "artifact_not_found");
 }

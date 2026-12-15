@@ -145,7 +145,10 @@ fn since(age: Duration) -> i64 {
 /// that no run needs, is let go, least recently used first, until those let go cover `room`
 /// bytes: the store then keeps it as cache. Called with the object custody held.
 fn root(engine: &Engine, unused: Duration, room: u64) -> io::Result<Vec<ObjectRef>> {
-    let store = engine.run_store();
+    let store = match crate::private_io::current() {
+        Some(scope) => crate::private_io::store(&scope)?,
+        None => engine.run_store().clone(),
+    };
     let encrypted = crate::private_io::current().is_none() && engine.is_encrypted_fallback();
     let mut keep = engine.with_journal(|j| j.needed_objects(since(crate::reclaim::IDLE)))?;
     let mut spare = vec![];
@@ -263,9 +266,10 @@ impl Objects {
         self.root_current(objects)
     }
 
-    /// Holds what is needed now, and lets go of outputs nothing used for the TTL: the store
-    /// expires those with the rest of its cache.
+    /// Holds what is needed now, expires stale artifact leases, and lets go of outputs nothing
+    /// used for the TTL: the store expires those with the rest of its cache.
     pub(crate) fn sweep(&self) -> io::Result<()> {
+        self.engine.purge_expired_artifact_leases()?;
         if self.engine.is_zero_trace() {
             self.engine
                 .purge_expired_zero_trace(crate::reclaim::ZERO_TRACE_TTL)?;

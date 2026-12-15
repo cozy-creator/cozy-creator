@@ -470,14 +470,29 @@ impl Service {
     fn reclaim_loop(weak: std::sync::Weak<Self>, stop: Arc<std::sync::atomic::AtomicBool>) {
         platform::process::background_thread(); // nice 19, idle I/O: a big cleanup never crowds out work
         let mut swept: Option<std::time::Instant> = None;
+        let mut lease_backoff = false;
         loop {
             if stop.load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
-            let mut asked = crate::reclaim::wait_asked_or_stopped(
-                swept.map(|at| SWEEP_EVERY.saturating_sub(at.elapsed())),
-                &stop,
-            );
+            let sweep_wait = swept.map(|at| SWEEP_EVERY.saturating_sub(at.elapsed()));
+            let lease_wait = weak.upgrade().and_then(|service| {
+                if *service.stopped.lock().unwrap() {
+                    return None;
+                }
+                service.engine.next_artifact_lease_wait().map(|wait| {
+                    if lease_backoff {
+                        wait.max(std::time::Duration::from_secs(1))
+                    } else {
+                        wait
+                    }
+                })
+            });
+            let wait = match (sweep_wait, lease_wait) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let mut asked = crate::reclaim::wait_asked_or_stopped(wait, &stop);
             if stop.load(std::sync::atomic::Ordering::Acquire)
                 || weak.upgrade().is_none_or(|service| *service.stopped.lock().unwrap())
             {
@@ -493,6 +508,7 @@ impl Service {
             }
             match weak.upgrade() {
                 Some(service) if !*service.stopped.lock().unwrap() => {
+                    lease_backoff = service.engine.purge_expired_artifact_leases().is_err();
                     let due = swept.map_or_else(|| service.publisher.lock().unwrap().is_some(), |at| at.elapsed() >= SWEEP_EVERY);
                     if due {
                         service.reclaim();

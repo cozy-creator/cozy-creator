@@ -319,6 +319,19 @@ impl Link {
         Ok(self.machine.cancel_workflow(id).await?)
     }
 
+    /// Creates or extends a remote artifact lease (`POST /v1/artifacts/lease`).
+    pub(crate) async fn lease_artifact(
+        &self,
+        req: &v1::ArtifactLeaseRequest,
+    ) -> Result<v1::ArtifactLease, LinkError> {
+        Ok(self.machine.lease_artifact(req).await?)
+    }
+
+    /// Explicitly releases a remote artifact lease early (`DELETE /v1/artifacts/lease/{id}`).
+    pub(crate) async fn release_artifact_lease(&self, id: &str) -> Result<(), LinkError> {
+        Ok(self.machine.release_artifact_lease(id).await?)
+    }
+
     /// How many bytes of the object the machine holds for this signer.
     pub(crate) async fn held(&self, digest: &Digest, length: u64) -> Result<u64, LinkError> {
         let held = self.machine.held(&digest.to_string()).await?;

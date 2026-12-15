@@ -1884,6 +1884,54 @@ macro_rules! journal_methods {
         Ok(self.run(&run)?.zip(self.output(&run, &name, index as u32)?))
     }
 
+    /// The newest completed output matching `digest` (`sha256:<hex>`) on any machine.
+    pub(crate) fn find_output_by_digest(&self, digest: &str) -> Result<Option<(RunRow, OutputRow)>> {
+        let found: Option<(String, String, i64)> = self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT outputs.run, outputs.name, outputs.idx FROM outputs JOIN runs ON runs.id = outputs.run
+                     WHERE outputs.digest = ?1 AND outputs.done ORDER BY runs.number DESC LIMIT 1",
+                    params![digest],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?)
+        })?;
+        let Some((run, name, index)) = found else { return Ok(None) };
+        Ok(self.run(&run)?.zip(self.output(&run, &name, index as u32)?))
+    }
+
+    /// Finds an output of a run identified by its ID, its own project's `KEY-N` handle (only when
+    /// `project_key` matches `KEY`), or a bare numeric run number in this store.
+    pub(crate) fn find_run_output(
+        &self,
+        run_ref: &str,
+        project_key: Option<&str>,
+        output: &str,
+        index: u32,
+    ) -> Result<Option<(RunRow, OutputRow)>> {
+        let row = match self.run(run_ref)? {
+            Some(row) => Some(row),
+            None => {
+                let number = run_ref.parse::<u64>().ok().or_else(|| {
+                    let expected = project_key?;
+                    let (prefix, num) = run_ref.rsplit_once('-')?;
+                    prefix.eq_ignore_ascii_case(expected).then(|| num.parse::<u64>().ok()).flatten()
+                });
+                match number {
+                    Some(n) => self.run_by_number(n)?,
+                    None => None,
+                }
+            }
+        };
+        let Some(row) = row else { return Ok(None) };
+        let item = match self.output(row.id.as_str(), output, index)? {
+            Some(item) => Some(item),
+            None if index == 0 => self.output(row.id.as_str(), output, 1)?,
+            None => None,
+        };
+        Ok(item.map(|item| (row, item)))
+    }
+
     /// Whether a run here owes Calcifer a file of these bytes: their output's file neither landed nor given up (cl-1108).
     pub(crate) fn owes_file(&self, digest: &str) -> Result<bool> {
         self.read(|conn| {
@@ -2741,7 +2789,8 @@ fn export_settled(tx: &Transaction, run: &str, name: &str, index: u32, rev: u64,
 /// machine. A local run's latents land in its project like any output (cl-1046): an ordinary file of its take, there as long as the
 /// take is, which purge takes with it; still unlisted to a person (`STAYS`).
 pub(super) const OWED: &str = "outputs.exported_rev IS NOT outputs.rev AND outputs.failed_rev IS NOT outputs.rev AND outputs.checkpoint IS NULL
-    AND NOT EXISTS (SELECT 1 FROM runs held, json_each(held.stays) WHERE held.id = outputs.run AND json_each.value = outputs.name
+    AND NOT EXISTS (SELECT 1 FROM runs held, json_each(held.stays) WHERE held.id = outputs.run
+        AND (json_each.value = outputs.name OR json_each.value = '*')
         AND held.machine IS NOT 'local')";
 
 const OUTPUT_COLUMNS: &str = "name, idx, rev, length, digest, media_type, done, path, exported_rev,
@@ -3596,9 +3645,17 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
             (true, true) => ItemStatus::Completed,
             (true, false) => ItemStatus::Incomplete,
         };
-        let stays = stays.contains(&name);
+        let stays = stays.iter().any(|entry| entry == "*" || entry == &name);
         let label = sql_text(r, 6, &output_context(row.id.as_str(), &name, index, rev, "label"))?;
         let export_error = sql_optional_text(r, 9, &output_context(row.id.as_str(), &name, index, rev, "export_error"))?;
+        let sha256: Option<api::ids::Digest> = (status == ItemStatus::Completed && checkpoint.is_none())
+            .then(|| digest.parse().ok())
+            .flatten();
+        let artifact = (stays && checkpoint.is_none())
+            .then(|| sha256.as_ref().map(api::ids::artifact_handle))
+            .flatten();
+        let run_ref = (stays && checkpoint.is_none() && status == ItemStatus::Completed)
+            .then(|| api::ids::run_output_ref(row.id.as_str(), &name, index));
         Ok(OutputItem {
             id,
             name,
@@ -3611,13 +3668,15 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
             length: r.get::<_, i64>(3)? as u64,
             media_type,
             label,
-            sha256: (status == ItemStatus::Completed && checkpoint.is_none())
-                .then(|| digest.parse().ok())
-                .flatten(),
+            sha256,
             status,
             path: path.filter(|_| checkpoint.is_none()),
             export_error: export_error.filter(|_| checkpoint.is_none()),
             stays,
+            artifact,
+            run_ref,
+            lease_id: None,
+            lease_expires_at_ms: None,
             checkpoint,
         })
     })?;

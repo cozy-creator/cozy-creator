@@ -53,6 +53,8 @@ pub(crate) struct Job {
     pub source: Option<std::path::PathBuf>,
     /// Its request as its function's estimate reads it (cl-1286): its size, and its cost on each machine (`formula`). None: no request.
     pub cost: Option<Arc<::needs::Cost>>,
+    /// Machines already holding remote artifact inputs referenced by this job (`REMOTE_ARTIFACTS_V1`).
+    pub preferred_machines: Vec<String>,
 }
 
 /// When one machine would run one job, on this computer's clock.
@@ -88,6 +90,8 @@ pub(crate) struct Offer {
     pub formula_ms: Option<f64>,
     /// When its machine should serve, for one on its way (cl-915); none for one that serves.
     pub ready_at_ms: Option<i64>,
+    /// Number of referenced remote artifacts already held on this `REMOTE_ARTIFACTS_V1`-capable machine.
+    pub colocation_hits: u32,
 }
 
 impl Offer {
@@ -476,6 +480,7 @@ pub(crate) fn quote(picture: &Picture, jobs: &[v1::EstimateJob], now: i64) -> Ve
             ready_at_ms: picture.ready_at_ms,
             size: job.size.clone(),
             formula_ms: job.formula_ms,
+            colocation_hits: 0,
         })
         .collect()
 }
@@ -558,7 +563,18 @@ async fn offered(api: &Arc<Api>, jobs: &[Job], machines: &[On], pictured: &[Resu
                     api::estimate::learn_reads(frames, &mut ask);
                     asks.push(ask);
                 }
-                Ok(quote(picture, &asks, now))
+                let supports_remote = picture.frame.node.has_capability(v1::node_cap::REMOTE_ARTIFACTS_V1);
+                let mut quotes = quote(picture, &asks, now);
+                if supports_remote {
+                    for (&at, offer) in mine.iter().zip(&mut quotes) {
+                        offer.colocation_hits = jobs[at]
+                            .preferred_machines
+                            .iter()
+                            .filter(|name| name.eq_ignore_ascii_case(&picture.name))
+                            .count() as u32;
+                    }
+                }
+                Ok(quotes)
             }
             Err(why) => Err(why.clone()),
         };
@@ -590,6 +606,12 @@ pub(crate) fn soonest(offers: &[Offer], now: i64) -> Option<&Offer> {
     let (pool, when): (Vec<&Offer>, fn(&Offer) -> Option<i64>) = match timed.is_empty() {
         false => (timed, |offer| offer.finish_at_ms),
         true => (fits().collect(), |offer| offer.start_at_ms),
+    };
+    let max_hits = pool.iter().map(|offer| offer.colocation_hits).max().unwrap_or(0);
+    let pool: Vec<&Offer> = if max_hits > 0 {
+        pool.into_iter().filter(|offer| offer.colocation_hits == max_hits).collect()
+    } else {
+        pool
     };
     let rank = |offer: &&Offer| {
         let gpus = offer.serving_gpus;
@@ -831,6 +853,7 @@ mod tests {
             size: JobSize::default(),
             formula_ms: None,
             ready_at_ms: None,
+            colocation_hits: 0,
         }
     }
 
@@ -904,5 +927,26 @@ mod tests {
         assert!(line.contains("lower --gpus"));
         let err = cant(&[refused]).expect("cant error");
         assert_eq!(err.code, api::estimate::INSUFFICIENT_GPUS);
+    }
+
+    #[test]
+    fn soonest_prefers_machine_colocated_with_remote_artifact_when_it_fits() {
+        let mut fast_other = offer("alpha");
+        fast_other.finish_at_ms = Some(8_000);
+        fast_other.colocation_hits = 0;
+
+        let mut colocated = offer("beta");
+        colocated.finish_at_ms = Some(12_000);
+        colocated.colocation_hits = 1;
+
+        let offers = [fast_other.clone(), colocated.clone()];
+        let picked = soonest(&offers, 1_000).expect("picked");
+        assert_eq!(picked.machine, On::Machine("beta".into()));
+
+        // If the colocated machine cannot fit the downstream model, placement falls back to `alpha`.
+        colocated.fits = false;
+        let fallback_offers = [fast_other, colocated];
+        let fallback = soonest(&fallback_offers, 1_000).expect("fallback");
+        assert_eq!(fallback.machine, On::Machine("alpha".into()));
     }
 }

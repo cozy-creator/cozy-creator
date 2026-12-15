@@ -514,6 +514,9 @@ impl<'s, 'a> Paths<'s, 'a> {
     /// than it did is refused: the request can carry one.
     pub(crate) async fn add(&mut self, written: &str, base: &Path, folders: bool, by: &str) -> Result<(), Error> {
         let key = path_key(written).to_owned();
+        if api::ids::ArtifactRef::parse(&key).is_some() {
+            return Ok(());
+        }
         let Some((path, sent)) = self.sender.sent(written, base, folders).await? else { return Ok(()) };
         match self.named.get(&key) {
             Some((was, _)) if *was != path => Err(Error::new(

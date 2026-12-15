@@ -653,13 +653,35 @@ pub(crate) struct Journal {
     in_memory: bool,
 }
 
-/// Result of purging one or more executions (or releasing terminal inputs) from the journal.
+/// Result of purging one or more executions (or releasing terminal inputs / expired leases) from the journal.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PurgedExecution {
     pub execution_ids: Vec<String>,
     pub candidate_objects: Vec<tensorfs::format::ObjectRef>,
     pub owned_uses: Vec<String>,
     pub purged: bool,
+}
+
+/// One persisted remote artifact lease row (`artifact_leases`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ArtifactLeaseRow {
+    pub id: String,
+    pub actor: String,
+    pub sha256: String,
+    pub length: u64,
+    pub expires_at_ms: i64,
+}
+
+/// Outcome of deleting a lease by ID for an actor.
+#[derive(Clone, Debug)]
+pub(crate) enum DeleteLeaseOutcome {
+    NotFound,
+    Forbidden,
+    Deleted {
+        sha256: String,
+        purged: PurgedExecution,
+        native_candidates: Vec<(String, String, tensorfs::format::ObjectRef, String)>,
+    },
 }
 
 /// The record layout this machine writes. A newer journal still opens: unknown fields are
@@ -831,6 +853,9 @@ fn init_schema(connection: &Connection) -> io::Result<String> {
             CREATE TABLE IF NOT EXISTS held_memos(actor TEXT NOT NULL,computation TEXT NOT NULL,record BLOB NOT NULL,used_ms INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(actor,computation));
             CREATE TABLE IF NOT EXISTS held_memo_objects(actor TEXT NOT NULL,computation TEXT NOT NULL,sha256 TEXT NOT NULL,PRIMARY KEY(actor,computation,sha256));
             CREATE INDEX IF NOT EXISTS held_memo_objects_digest ON held_memo_objects(sha256);
+            CREATE TABLE IF NOT EXISTS artifact_leases(id TEXT PRIMARY KEY,actor TEXT NOT NULL,sha256 TEXT NOT NULL,length INTEGER NOT NULL,expires_at_ms INTEGER NOT NULL,created_at_ms INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS artifact_leases_sha256 ON artifact_leases(sha256);
+            CREATE INDEX IF NOT EXISTS artifact_leases_expires ON artifact_leases(expires_at_ms);
             CREATE UNIQUE INDEX IF NOT EXISTS executions_actor_request ON executions(actor,request_id) WHERE actor IS NOT NULL;
             CREATE UNIQUE INDEX IF NOT EXISTS executions_actor_submission ON executions(actor,submission_id) WHERE actor IS NOT NULL;
             CREATE INDEX IF NOT EXISTS executions_actor_order ON executions(actor,id) WHERE actor IS NOT NULL; COMMIT;").map_err(db_error)?;
@@ -1326,18 +1351,20 @@ impl Journal {
         rows.collect::<Result<_, _>>().map_err(db_error)
     }
 
-    /// The objects something needs now: used (a Write, a new run) since `since_ms`, or named by
-    /// a run that is unfinished or ended since.
+    /// The objects something needs now: used (a Write, a new run) since `since_ms`, named by
+    /// a run that is unfinished or ended since, or held by an unexpired artifact lease.
     pub(crate) fn needed_objects(&self, since_ms: i64) -> io::Result<Vec<tensorfs::format::ObjectRef>> {
         if let Some(scope) = crate::private_io::current() {
             let live = self.live_runs(&scope.project_id, since_ms)?;
             return crate::project_objects::needed(&crate::project_objects::open(&scope)?, since_ms, &live);
         }
+        let now_ms = timestamp();
         let mut statement = self.connection.prepare("SELECT sha256,length FROM object_uses WHERE used_ms>=?1
             UNION SELECT r.sha256,r.length FROM run_objects r JOIN executions e ON e.id=r.execution
               WHERE json_extract(e.invocation,'$.local_private.project_id') IS NULL
-                AND (e.updated_ms>=?1 OR e.state NOT IN ('completed','failed','canceled'))").map_err(db_error)?;
-        let rows = statement.query_map(params![since_ms], |row| Ok(tensorfs::format::ObjectRef { sha256: row.get(0)?, length: row.get(1)? })).map_err(db_error)?;
+                AND (e.updated_ms>=?1 OR e.state NOT IN ('completed','failed','canceled'))
+            UNION SELECT sha256,length FROM artifact_leases WHERE expires_at_ms>?2").map_err(db_error)?;
+        let rows = statement.query_map(params![since_ms, now_ms], |row| Ok(tensorfs::format::ObjectRef { sha256: row.get(0)?, length: row.get(1)? })).map_err(db_error)?;
         rows.collect::<Result<_, _>>().map_err(db_error)
     }
 
@@ -1357,12 +1384,24 @@ impl Journal {
     }
 
     /// Whether nothing needs this object's root: no use (a Write, a new run) since
-    /// `before_ms`, and no run naming it that is unfinished (any state but the three
-    /// terminal ones) or ended since then.
+    /// `before_ms`, no active artifact lease, and no run naming it that is unfinished (any state
+    /// but the three terminal ones) or ended since then.
     pub(crate) fn object_releasable(&self, sha256: &str, before_ms: i64) -> io::Result<bool> {
         if let Some(scope) = crate::private_io::current() {
             let live = self.live_runs(&scope.project_id, before_ms)?;
             return crate::project_objects::releasable(&crate::project_objects::open(&scope)?, sha256, before_ms, &live);
+        }
+        let now_ms = timestamp();
+        let active_lease: bool = self
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM artifact_leases WHERE sha256=?1 AND expires_at_ms>?2)",
+                params![sha256, now_ms],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        if active_lease {
+            return Ok(false);
         }
         self.connection.query_row("SELECT
           NOT EXISTS(SELECT 1 FROM object_uses WHERE sha256=?1 AND used_ms>=?2)
@@ -1608,13 +1647,15 @@ impl Journal {
             if hex.len() != 64 || keep_digests.contains(hex) {
                 continue;
             }
+            let now_ms = timestamp();
             let other_live: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM run_objects r JOIN executions e ON e.id=r.execution \
                        WHERE r.sha256=?1 AND CAST(e.id AS TEXT)!=?2 \
                          AND e.state NOT IN ('completed','failed','canceled')) \
-                     OR EXISTS(SELECT 1 FROM held_memo_objects WHERE sha256=?1)",
-                    params![hex, id],
+                     OR EXISTS(SELECT 1 FROM held_memo_objects WHERE sha256=?1) \
+                     OR EXISTS(SELECT 1 FROM artifact_leases WHERE sha256=?1 AND expires_at_ms>?3)",
+                    params![hex, id, now_ms],
                     |row| row.get(0),
                 )
                 .map_err(db_error)?;
@@ -1678,11 +1719,16 @@ impl Journal {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
+        let now_ms = timestamp();
         let ids: Vec<(i64, Option<String>)> = {
             let mut stmt = tx
                 .prepare(
                     "SELECT id, actor FROM executions \
                      WHERE state IN ('completed','failed','canceled') AND updated_ms < ?1 \
+                       AND NOT EXISTS ( \
+                           SELECT 1 FROM run_objects ro JOIN artifact_leases al ON al.sha256 = ro.sha256 \
+                           WHERE ro.execution = executions.id AND al.expires_at_ms > ?2 \
+                       ) \
                        AND (json_extract(invocation,'$.root') IS NULL \
                             OR json_extract(invocation,'$.root') = '' \
                             OR NOT EXISTS ( \
@@ -1693,7 +1739,7 @@ impl Journal {
                 )
                 .map_err(db_error)?;
             let rows = stmt
-                .query_map([before_ms], |row| Ok((row.get(0)?, row.get(1)?)))
+                .query_map(params![before_ms, now_ms], |row| Ok((row.get(0)?, row.get(1)?)))
                 .map_err(db_error)?;
             rows.collect::<Result<_, _>>().map_err(db_error)?
         };
@@ -1703,6 +1749,398 @@ impl Journal {
         let purged = purge_execution_ids(&tx, &ids)?;
         tx.commit().map_err(db_error)?;
         Ok(purged)
+    }
+
+    /// Creates a new remote artifact lease for `actor` on `object` expiring at `expires_at_ms`.
+    /// Under a `local-private:` scope, persists exclusively in `.vault-machine/objects.sqlite3`.
+    pub(crate) fn create_artifact_lease(
+        &mut self,
+        id: &str,
+        actor: &str,
+        object: &tensorfs::format::ObjectRef,
+        expires_at_ms: i64,
+        now_ms: i64,
+    ) -> io::Result<ArtifactLeaseRow> {
+        if let Some(scope) = crate::private_io::current() {
+            let mut project = crate::project_objects::open(&scope)?;
+            return crate::project_objects::create_lease(
+                &mut project,
+                id,
+                actor,
+                object,
+                expires_at_ms,
+                now_ms,
+            );
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        crate::project_objects::bind(&tx, actor, object)?;
+        crate::project_objects::touch(&tx, object)?;
+        tx.execute(
+            "INSERT INTO artifact_leases(id,actor,sha256,length,expires_at_ms,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![id, actor, &object.sha256, object.length as i64, expires_at_ms, now_ms],
+        )
+        .map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
+        Ok(ArtifactLeaseRow {
+            id: id.to_owned(),
+            actor: actor.to_owned(),
+            sha256: object.sha256.clone(),
+            length: object.length,
+            expires_at_ms,
+        })
+    }
+
+    /// Looks up a lease row by `id` in the active scope.
+    pub(crate) fn get_artifact_lease(&self, id: &str) -> io::Result<Option<ArtifactLeaseRow>> {
+        if let Some(scope) = crate::private_io::current() {
+            let project = crate::project_objects::open(&scope)?;
+            return crate::project_objects::get_lease(&project, id);
+        }
+        self.connection
+            .query_row(
+                "SELECT id,actor,sha256,length,expires_at_ms FROM artifact_leases WHERE id=?1",
+                [id],
+                |row| {
+                    Ok(ArtifactLeaseRow {
+                        id: row.get(0)?,
+                        actor: row.get(1)?,
+                        sha256: row.get(2)?,
+                        length: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                        expires_at_ms: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db_error)
+    }
+
+    /// Extends an unexpired lease `id` owned by `actor` to `expires_at_ms`.
+    pub(crate) fn extend_artifact_lease(
+        &mut self,
+        id: &str,
+        actor: &str,
+        expires_at_ms: i64,
+        now_ms: i64,
+    ) -> io::Result<Option<ArtifactLeaseRow>> {
+        if let Some(scope) = crate::private_io::current() {
+            let mut project = crate::project_objects::open(&scope)?;
+            return crate::project_objects::extend_lease(
+                &mut project,
+                id,
+                actor,
+                expires_at_ms,
+                now_ms,
+            );
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let existing: Option<(String, String, i64, i64)> = tx
+            .query_row(
+                "SELECT actor,sha256,length,expires_at_ms FROM artifact_leases WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let Some((owner, sha256, length_i64, current_exp)) = existing else {
+            return Ok(None);
+        };
+        if owner != actor {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "artifact lease belongs to another actor",
+            ));
+        }
+        if current_exp <= now_ms {
+            tx.execute("DELETE FROM artifact_leases WHERE id=?1", [id])
+                .map_err(db_error)?;
+            tx.commit().map_err(db_error)?;
+            return Ok(None);
+        }
+        let length = u64::try_from(length_i64).unwrap_or(0);
+        let object = tensorfs::format::ObjectRef {
+            sha256: sha256.clone(),
+            length,
+        };
+        tx.execute(
+            "UPDATE artifact_leases SET expires_at_ms=?2 WHERE id=?1",
+            params![id, expires_at_ms],
+        )
+        .map_err(db_error)?;
+        crate::project_objects::touch(&tx, &object)?;
+        tx.commit().map_err(db_error)?;
+        Ok(Some(ArtifactLeaseRow {
+            id: id.to_owned(),
+            actor: owner,
+            sha256,
+            length,
+            expires_at_ms,
+        }))
+    }
+
+    /// Earliest `expires_at_ms` among artifact leases in the current scope, if any exist.
+    pub(crate) fn next_artifact_lease_expiry_ms(&self) -> io::Result<Option<i64>> {
+        if let Some(scope) = crate::private_io::current() {
+            let project = crate::project_objects::open(&scope)?;
+            return crate::project_objects::next_lease_expiry(&project);
+        }
+        self.connection
+            .query_row("SELECT MIN(expires_at_ms) FROM artifact_leases", [], |row| {
+                row.get(0)
+            })
+            .map_err(db_error)
+    }
+
+    fn unfinished_project_runs(&self, project_id: &str) -> io::Result<std::collections::HashSet<i64>> {
+        let mut stmt = self
+            .connection
+            .prepare(
+                "SELECT id FROM executions \
+                 WHERE json_extract(invocation,'$.local_private.project_id')=?1 \
+                   AND state NOT IN ('completed','failed','canceled')",
+            )
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map([project_id], |row| row.get(0))
+            .map_err(db_error)?;
+        rows.collect::<Result<_, _>>().map_err(db_error)
+    }
+
+    fn terminal_project_runs_by_actor(
+        &self,
+        project_id: &str,
+    ) -> io::Result<std::collections::HashMap<String, std::collections::HashSet<i64>>> {
+        let mut stmt = self
+            .connection
+            .prepare(
+                "SELECT id, actor FROM executions \
+                 WHERE json_extract(invocation,'$.local_private.project_id')=?1 \
+                   AND state IN ('completed','failed','canceled') \
+                   AND actor IS NOT NULL",
+            )
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map([project_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(db_error)?;
+        let mut by_actor: std::collections::HashMap<String, std::collections::HashSet<i64>> =
+            std::collections::HashMap::new();
+        for row in rows {
+            let (id, raw_actor) = row.map_err(db_error)?;
+            by_actor
+                .entry(metadata_actor(&raw_actor))
+                .or_default()
+                .insert(id);
+        }
+        Ok(by_actor)
+    }
+
+    /// Deletes a lease by `id` for `actor` and returns objects eligible for immediate unlink
+    /// when zero active leases / unfinished runs / held memos remain for the artifact.
+    pub(crate) fn delete_artifact_lease(
+        &mut self,
+        id: &str,
+        actor: &str,
+        now_ms: i64,
+    ) -> io::Result<DeleteLeaseOutcome> {
+        if let Some(scope) = crate::private_io::current() {
+            let live_runs = self.unfinished_project_runs(&scope.project_id)?;
+            let terminal_by_actor = self.terminal_project_runs_by_actor(&scope.project_id)?;
+            let mut project = crate::project_objects::open(&scope)?;
+            return match crate::project_objects::delete_lease(
+                &mut project,
+                id,
+                actor,
+                now_ms,
+                &live_runs,
+                &terminal_by_actor,
+            )? {
+                crate::project_objects::ProjectLeaseDelete::NotFound => {
+                    Ok(DeleteLeaseOutcome::NotFound)
+                }
+                crate::project_objects::ProjectLeaseDelete::Forbidden => {
+                    Ok(DeleteLeaseOutcome::Forbidden)
+                }
+                crate::project_objects::ProjectLeaseDelete::Deleted {
+                    sha256,
+                    released_actors,
+                    candidate_objects,
+                    owned_uses,
+                } => {
+                    let mut native_candidates = Vec::new();
+                    for (rel_actor, rel_sha) in &released_actors {
+                        if let Some(execs) = terminal_by_actor.get(rel_actor) {
+                            let exec_vec: Vec<i64> = execs.iter().copied().collect();
+                            collect_native_candidates_for_execs(
+                                &self.connection,
+                                rel_actor,
+                                &exec_vec,
+                                rel_sha,
+                                &mut native_candidates,
+                            )?;
+                        }
+                    }
+                    let purged = !candidate_objects.is_empty();
+                    Ok(DeleteLeaseOutcome::Deleted {
+                        sha256,
+                        purged: PurgedExecution {
+                            execution_ids: Vec::new(),
+                            candidate_objects,
+                            owned_uses,
+                            purged,
+                        },
+                        native_candidates,
+                    })
+                }
+            };
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let existing: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT actor,sha256,length FROM artifact_leases WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let Some((owner, sha256, length_i64)) = existing else {
+            return Ok(DeleteLeaseOutcome::NotFound);
+        };
+        if owner != actor {
+            return Ok(DeleteLeaseOutcome::Forbidden);
+        }
+        tx.execute("DELETE FROM artifact_leases WHERE id=?1", [id])
+            .map_err(db_error)?;
+        let length = u64::try_from(length_i64).unwrap_or(0);
+        let (purged, native_candidates) =
+            release_unleased_objects(&tx, &[(owner, sha256.clone(), length)], now_ms)?;
+        tx.commit().map_err(db_error)?;
+        Ok(DeleteLeaseOutcome::Deleted {
+            sha256,
+            purged,
+            native_candidates,
+        })
+    }
+
+    /// Purges all expired leases (`expires_at_ms <= now_ms`) in the current scope and releases
+    /// unreferenced artifacts.
+    pub(crate) fn purge_expired_leases(
+        &mut self,
+        now_ms: i64,
+    ) -> io::Result<(
+        PurgedExecution,
+        Vec<(String, String, tensorfs::format::ObjectRef, String)>,
+    )> {
+        if let Some(scope) = crate::private_io::current() {
+            let live_runs = self.unfinished_project_runs(&scope.project_id)?;
+            let terminal_by_actor = self.terminal_project_runs_by_actor(&scope.project_id)?;
+            let mut project = crate::project_objects::open(&scope)?;
+            let (released_actors, candidate_objects, owned_uses) =
+                crate::project_objects::purge_expired_leases(
+                    &mut project,
+                    now_ms,
+                    &live_runs,
+                    &terminal_by_actor,
+                )?;
+            let mut native_candidates = Vec::new();
+            for (rel_actor, rel_sha) in &released_actors {
+                if let Some(execs) = terminal_by_actor.get(rel_actor) {
+                    let exec_vec: Vec<i64> = execs.iter().copied().collect();
+                    collect_native_candidates_for_execs(
+                        &self.connection,
+                        rel_actor,
+                        &exec_vec,
+                        rel_sha,
+                        &mut native_candidates,
+                    )?;
+                }
+            }
+            let purged = !candidate_objects.is_empty();
+            return Ok((
+                PurgedExecution {
+                    execution_ids: Vec::new(),
+                    candidate_objects,
+                    owned_uses,
+                    purged,
+                },
+                native_candidates,
+            ));
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let expired: Vec<(String, String, String, u64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id,actor,sha256,length FROM artifact_leases WHERE expires_at_ms<=?1",
+                )
+                .map_err(db_error)?;
+            let rows = stmt
+                .query_map([now_ms], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                    ))
+                })
+                .map_err(db_error)?;
+            rows.collect::<Result<_, _>>().map_err(db_error)?
+        };
+        if expired.is_empty() {
+            return Ok((PurgedExecution::default(), Vec::new()));
+        }
+        let mut released = Vec::with_capacity(expired.len());
+        for (id, actor, sha256, length) in expired {
+            tx.execute("DELETE FROM artifact_leases WHERE id=?1", [&id])
+                .map_err(db_error)?;
+            released.push((actor, sha256, length));
+        }
+        let (purged, native_candidates) = release_unleased_objects(&tx, &released, now_ms)?;
+        tx.commit().map_err(db_error)?;
+        Ok((purged, native_candidates))
+    }
+
+    /// Removes specific `native_outputs` rows whose tree payload was unlinked on lease release/expiry.
+    pub(crate) fn delete_native_outputs(&mut self, rows: &[(String, String)]) -> io::Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        for (actor, owner) in rows {
+            tx.execute(
+                "DELETE FROM native_outputs WHERE actor=?1 AND owner=?2",
+                params![actor, owner],
+            )
+            .map_err(db_error)?;
+            tx.execute(
+                "DELETE FROM run_native_outputs WHERE actor=?1 AND owner=?2",
+                params![actor, owner],
+            )
+            .map_err(db_error)?;
+        }
+        tx.commit().map_err(db_error)
+    }
+
+    /// Clears all in-memory/persisted artifact lease rows (e.g. on ephemeral wipe).
+    pub(crate) fn clear_artifact_leases(&mut self) -> io::Result<()> {
+        self.connection
+            .execute("DELETE FROM artifact_leases", [])
+            .map_err(db_error)?;
+        Ok(())
     }
 
     pub(crate) fn commit_public_terminal(
@@ -2105,12 +2543,14 @@ fn purge_execution_ids(
         delete_execution(tx, *exec_id)?;
     }
     let mut candidate_objects = Vec::new();
+    let now_ms = timestamp();
     for (sha256, length) in candidates {
         let still_referenced: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM run_objects WHERE sha256=?1) \
-                   OR EXISTS(SELECT 1 FROM held_memo_objects WHERE sha256=?1)",
-                [&sha256],
+                   OR EXISTS(SELECT 1 FROM held_memo_objects WHERE sha256=?1) \
+                   OR EXISTS(SELECT 1 FROM artifact_leases WHERE sha256=?1 AND expires_at_ms>?2)",
+                params![&sha256, now_ms],
                 |row| row.get(0),
             )
             .map_err(db_error)?;
@@ -2145,6 +2585,146 @@ fn purge_execution_ids(
         owned_uses: owned_uses.into_iter().collect(),
         purged: true,
     })
+}
+
+fn collect_native_candidates_for_execs(
+    conn: &Connection,
+    actor: &str,
+    exec_ids: &[i64],
+    sha256: &str,
+    out: &mut Vec<(String, String, tensorfs::format::ObjectRef, String)>,
+) -> io::Result<()> {
+    for &exec_id in exec_ids {
+        let native_rows: Vec<(String, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT actor, owner FROM run_native_outputs WHERE execution=?1 AND actor=?2")
+                .map_err(db_error)?;
+            let rows = stmt
+                .query_map(params![exec_id, actor], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(db_error)?;
+            rows.collect::<Result<_, _>>().map_err(db_error)?
+        };
+        for (na, no) in native_rows {
+            let source: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT source FROM native_outputs WHERE actor=?1 AND owner=?2",
+                    params![&na, &no],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_error)?;
+            if let Some(source) = source {
+                if let Ok(bytes) =
+                    private_journal::read_scoped(&format!("native:{na}:{no}"), &source)
+                {
+                    if let Ok(req) =
+                        crate::stored::decode::<crate::stored::NativeByteRetentionRequest>(&bytes)
+                    {
+                        if let Some(manifest) = req.source.and_then(|s| s.manifest) {
+                            let manifest_ref = tensorfs::format::ObjectRef {
+                                sha256: tensorfs::sha256::hex(&manifest.digest),
+                                length: manifest.length,
+                            };
+                            out.push((na, no, manifest_ref, sha256.to_owned()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Drops journal ownership and `run_objects` rows belonging strictly to `actor` for released or
+/// expired leased artifacts, never touching another actor's `run_objects`, `objects`, or
+/// `native_outputs`. Returns unreferenced objects only when zero actors/leases/runs/memos remain.
+fn release_unleased_objects(
+    tx: &rusqlite::Transaction<'_>,
+    released: &[(String, String, u64)],
+    now_ms: i64,
+) -> io::Result<(
+    PurgedExecution,
+    Vec<(String, String, tensorfs::format::ObjectRef, String)>,
+)> {
+    let mut candidate_objects = Vec::new();
+    let mut owned_uses = std::collections::BTreeSet::<String>::new();
+    let mut native_candidates = Vec::new();
+    let mut seen_sha = std::collections::BTreeSet::<String>::new();
+    for (actor, sha256, length) in released {
+        let actor_held: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM artifact_leases WHERE actor=?1 AND sha256=?2 AND expires_at_ms>?3) \
+                   OR EXISTS(SELECT 1 FROM run_objects r JOIN executions e ON e.id=r.execution \
+                             WHERE e.actor=?1 AND r.sha256=?2 AND e.state NOT IN ('completed','failed','canceled')) \
+                   OR EXISTS(SELECT 1 FROM held_memo_objects WHERE actor=?1 AND sha256=?2)",
+                params![actor, sha256, now_ms],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        if actor_held {
+            continue;
+        }
+        // Collect native_outputs only from this actor's own terminal executions.
+        let exec_ids: Vec<i64> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT r.execution FROM run_objects r JOIN executions e ON e.id=r.execution \
+                     WHERE r.sha256=?1 AND e.actor=?2 AND e.state IN ('completed','failed','canceled')",
+                )
+                .map_err(db_error)?;
+            let rows = stmt
+                .query_map(params![sha256, actor], |row| row.get(0))
+                .map_err(db_error)?;
+            rows.collect::<Result<_, _>>().map_err(db_error)?
+        };
+        collect_native_candidates_for_execs(tx, actor, &exec_ids, sha256, &mut native_candidates)?;
+        // Delete run_objects ONLY for this actor's own terminal executions.
+        tx.execute(
+            "DELETE FROM run_objects \
+             WHERE sha256=?1 \
+               AND execution IN (SELECT id FROM executions WHERE actor=?2 AND state IN ('completed','failed','canceled'))",
+            params![sha256, actor],
+        )
+        .map_err(db_error)?;
+        tx.execute(
+            "DELETE FROM objects WHERE actor=?1 AND sha256=?2",
+            params![actor, sha256],
+        )
+        .map_err(db_error)?;
+        let still_referenced: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM artifact_leases WHERE sha256=?1 AND expires_at_ms>?2) \
+                   OR EXISTS(SELECT 1 FROM run_objects WHERE sha256=?1) \
+                   OR EXISTS(SELECT 1 FROM objects WHERE sha256=?1) \
+                   OR EXISTS(SELECT 1 FROM held_memo_objects WHERE sha256=?1)",
+                params![sha256, now_ms],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        if !still_referenced && seen_sha.insert(sha256.clone()) {
+            tx.execute("DELETE FROM object_uses WHERE sha256=?1", [sha256])
+                .map_err(db_error)?;
+            if sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                owned_uses.insert(sha256.clone());
+            }
+            candidate_objects.push(tensorfs::format::ObjectRef {
+                sha256: sha256.clone(),
+                length: *length,
+            });
+        }
+    }
+    let purged = !candidate_objects.is_empty();
+    Ok((
+        PurgedExecution {
+            execution_ids: Vec::new(),
+            candidate_objects,
+            owned_uses: owned_uses.into_iter().collect(),
+            purged,
+        },
+        native_candidates,
+    ))
 }
 
 /// A run's held memo, in its project's bookkeeping when it has one.

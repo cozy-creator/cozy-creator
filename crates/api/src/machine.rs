@@ -197,6 +197,10 @@ pub mod path {
     pub const CANCEL: &str = "/v1/runs/{id}/cancel";
     /// `DELETE`: immediately purges all artifacts, blobs, staging/scratch, and journal rows for terminal run `{id}`.
     pub const RUN_ARTIFACTS: &str = "/v1/runs/{id}/artifacts";
+    /// `POST`: creates or extends a lease on a retained remote artifact (`REMOTE_ARTIFACTS_V1`).
+    pub const ARTIFACTS_LEASE: &str = "/v1/artifacts/lease";
+    /// `DELETE`: explicitly releases a remote artifact lease early, unlinking its bytes when zero active leases remain.
+    pub const ARTIFACT_LEASE: &str = "/v1/artifacts/lease/{id}";
     /// `GET` with `Range` and `If-Match`; `?index=&member=`.
     pub const OUTPUT: &str = "/v1/runs/{id}/outputs/{output}";
     /// `GET`: the run's newest preview (cr-282), `ETag: "p<n>"`, its step in `Cozy-Preview-Step`; 204
@@ -268,6 +272,48 @@ pub struct RemovedModel {
     pub cache_bytes_removed: u64,
     /// Candidate bytes kept because they are in use, shared, or could not safely be removed.
     pub retained_bytes: u64,
+}
+
+/// Hard cap on a remote artifact lease lifetime (1 hour).
+pub const ARTIFACT_LEASE_MAX_TTL_SECS: u64 = 3600;
+/// Default remote artifact lease lifetime when `ttl_secs` is omitted (15 minutes).
+pub const ARTIFACT_LEASE_DEFAULT_TTL_SECS: u64 = 900;
+
+/// `POST /v1/artifacts/lease`: create or extend a lease on a retained artifact (`REMOTE_ARTIFACTS_V1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArtifactLeaseRequest {
+    /// Existing lease ID to extend; absent creates a new lease.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<String>,
+    /// Content digest (`artifact:sha256:<hex>` or `sha256:<hex>`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
+    /// Run ID on this machine whose output to lease (optional when `artifact` is already adopted).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Output field name within `run_id`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// 1-based list output index, or 0 for a single output.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub index: u32,
+    /// Requested lease TTL in seconds; capped to [`ARTIFACT_LEASE_MAX_TTL_SECS`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
+/// Response to `POST /v1/artifacts/lease`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactLease {
+    pub id: String,
+    /// Canonical zero-round-trip artifact handle (`artifact:sha256:<hex>`).
+    pub artifact: String,
+    /// Raw content digest (`sha256:<hex>`).
+    pub digest: String,
+    pub length: u64,
+    /// Unix timestamp (ms) when this lease expires.
+    pub expires_at_ms: i64,
 }
 
 /// The header naming the byte ranges of an object the machine holds: `0-1048575,2097152-4194303`
@@ -2265,5 +2311,30 @@ mod tests {
         );
         let parsed: StatusFrame = serde_json::from_value(wire).unwrap();
         assert_eq!(parsed.reach_addresses, with_addrs.reach_addresses);
+    }
+
+    #[test]
+    fn artifact_lease_wire_roundtrip() {
+        let req = ArtifactLeaseRequest {
+            artifact: Some(format!("artifact:sha256:{}", "a".repeat(64))),
+            ttl_secs: Some(600),
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&req).unwrap();
+        assert!(wire.get("lease_id").is_none());
+        assert!(wire.get("index").is_none());
+        let parsed: ArtifactLeaseRequest = serde_json::from_value(wire).unwrap();
+        assert_eq!(parsed, req);
+
+        let lease = ArtifactLease {
+            id: "lease-123".into(),
+            artifact: format!("artifact:sha256:{}", "a".repeat(64)),
+            digest: format!("sha256:{}", "a".repeat(64)),
+            length: 4096,
+            expires_at_ms: 1_700_000_900_000,
+        };
+        let lease_wire = serde_json::to_value(&lease).unwrap();
+        let parsed_lease: ArtifactLease = serde_json::from_value(lease_wire).unwrap();
+        assert_eq!(parsed_lease, lease);
     }
 }

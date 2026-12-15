@@ -259,6 +259,204 @@ impl Runs {
                 _ => problem(error),
             })
     }
+
+    /// Creates or extends a remote artifact lease (`POST /v1/artifacts/lease`).
+    /// Returns `(created, lease)` where `created` is `true` for a new lease and `false` for an extension.
+    pub(crate) fn lease_artifact(
+        &self,
+        actor: VerifiedActor,
+        req: &v1::ArtifactLeaseRequest,
+    ) -> Result<(bool, v1::ArtifactLease), Error> {
+        let _ = self.service.engine.purge_expired_artifact_leases();
+        if req.ttl_secs == Some(0) {
+            return Err(Error::validation(
+                "invalid_ttl",
+                "ttl_secs must be greater than zero",
+            ));
+        }
+        let ttl_secs = req
+            .ttl_secs
+            .unwrap_or(v1::ARTIFACT_LEASE_DEFAULT_TTL_SECS)
+            .min(v1::ARTIFACT_LEASE_MAX_TTL_SECS);
+        let now_ms = crate::machine::lifecycle::now_ms();
+        let expires_at_ms = now_ms.saturating_add((ttl_secs as i64).saturating_mul(1000));
+        let raw_actor = actor_id(actor);
+        let actor_key = crate::private_io::resource_key(&raw_actor);
+
+        if let Some(lease_id) = req.lease_id.as_deref() {
+            let lease_id = lease_id.trim();
+            if lease_id.is_empty() || lease_id.len() > 256 {
+                return Err(Error::validation(
+                    "invalid_lease_id",
+                    "a lease id is 1-256 bytes",
+                ));
+            }
+            let _custody = self.objects.guard();
+            let existing = self
+                .service
+                .engine
+                .read_journal(|j| j.get_artifact_lease(lease_id))
+                .map_err(problem)?;
+            let Some(existing) = existing else {
+                return Err(Error::not_found(
+                    "lease_not_found",
+                    "this machine holds no such artifact lease",
+                ));
+            };
+            if existing.actor != actor_key {
+                return Err(Error::forbidden(
+                    "lease_forbidden",
+                    "this artifact lease belongs to another actor",
+                ));
+            }
+            if existing.expires_at_ms <= now_ms {
+                drop(_custody);
+                let _ = self.service.engine.purge_expired_artifact_leases_at(now_ms);
+                return Err(Error::not_found(
+                    "lease_expired",
+                    "this artifact lease has already expired",
+                ));
+            }
+            let digest = format!("sha256:{}", existing.sha256);
+            if self.objects.path(&raw_actor, &digest).map_err(problem)?.is_none() {
+                drop(_custody);
+                let _ = self.service.engine.release_artifact_lease(&actor_key, lease_id);
+                return Err(Error::not_found(
+                    "artifact_not_found",
+                    "the leased artifact bytes are no longer held",
+                ));
+            }
+            // Extend BEFORE calling `retain` so an already-expired lease is never re-touched or re-rooted.
+            let updated = self
+                .service
+                .engine
+                .with_journal(|j| j.extend_artifact_lease(lease_id, &actor_key, expires_at_ms, now_ms))
+                .map_err(|err| match err.kind() {
+                    io::ErrorKind::PermissionDenied => Error::forbidden(
+                        "lease_forbidden",
+                        "this artifact lease belongs to another actor",
+                    ),
+                    _ => problem(err),
+                })?;
+            let Some(row) = updated else {
+                drop(_custody);
+                let _ = self.service.engine.purge_expired_artifact_leases_at(now_ms);
+                return Err(Error::not_found(
+                    "lease_expired",
+                    "this artifact lease has already expired",
+                ));
+            };
+            let object = ObjectRef {
+                sha256: row.sha256.clone(),
+                length: row.length,
+            };
+            self.objects.retain(std::slice::from_ref(&object)).map_err(gone(problem))?;
+            crate::reclaim::wake_all();
+            return Ok((
+                false,
+                v1::ArtifactLease {
+                    id: row.id,
+                    artifact: format!("artifact:sha256:{}", row.sha256),
+                    digest: format!("sha256:{}", row.sha256),
+                    length: row.length,
+                    expires_at_ms: row.expires_at_ms,
+                },
+            ));
+        }
+
+        let (hex, length) = if let (Some(run_id), Some(output)) =
+            (req.run_id.as_deref(), req.output.as_deref())
+        {
+            let index = (req.index > 0).then_some(req.index);
+            let snapshot = self.open_output(actor, run_id, output, index)?;
+            let Some(digest) = snapshot.sha256 else {
+                return Err(Error::conflict(
+                    "artifact_not_ready",
+                    "the run output is not finished yet",
+                ));
+            };
+            let hex = parse_artifact_hex(&digest)?;
+            if let Some(asked) = req.artifact.as_deref() {
+                let asked_hex = parse_artifact_hex(asked)?;
+                if asked_hex != hex {
+                    return Err(Error::validation(
+                        "artifact_digest_mismatch",
+                        "artifact digest does not match the named run output",
+                    ));
+                }
+            }
+            (hex, snapshot.length)
+        } else if let Some(asked) = req.artifact.as_deref() {
+            let hex = parse_artifact_hex(asked)?;
+            let digest = format!("sha256:{hex}");
+            let Some((_, length)) = self.objects.path(&raw_actor, &digest).map_err(problem)? else {
+                return Err(Error::not_found(
+                    "artifact_not_found",
+                    format!("this machine does not hold artifact:{digest} for this caller"),
+                ));
+            };
+            (hex, length)
+        } else {
+            return Err(Error::validation(
+                "invalid_request",
+                "specify lease_id, artifact, or run_id and output",
+            ));
+        };
+
+        let object = ObjectRef {
+            sha256: hex.clone(),
+            length,
+        };
+        let _custody = self.objects.guard();
+        self.objects
+            .retain(std::slice::from_ref(&object))
+            .map_err(gone(problem))?;
+        let lease_id = format!("lease-{}", &crate::uuid::simple()[..24]);
+        let row = self
+            .service
+            .engine
+            .with_journal(|j| {
+                j.create_artifact_lease(&lease_id, &actor_key, &object, expires_at_ms, now_ms)
+            })
+            .map_err(problem)?;
+        crate::reclaim::wake_all();
+        Ok((
+            true,
+            v1::ArtifactLease {
+                id: row.id,
+                artifact: format!("artifact:sha256:{}", row.sha256),
+                digest: format!("sha256:{}", row.sha256),
+                length: row.length,
+                expires_at_ms: row.expires_at_ms,
+            },
+        ))
+    }
+
+    /// Explicitly releases a remote artifact lease early (`DELETE /v1/artifacts/lease/{id}`).
+    /// Idempotent when the lease does not exist.
+    pub(crate) fn release_artifact_lease(&self, actor: VerifiedActor, id: &str) -> Result<(), Error> {
+        let id = id.trim();
+        if id.is_empty() || id.len() > 256 {
+            return Err(Error::validation(
+                "invalid_lease_id",
+                "a lease id is 1-256 bytes",
+            ));
+        }
+        let actor_key = crate::private_io::resource_key(&actor_id(actor));
+        match self
+            .service
+            .engine
+            .release_artifact_lease(&actor_key, id)
+            .map_err(problem)?
+        {
+            crate::journal::DeleteLeaseOutcome::NotFound
+            | crate::journal::DeleteLeaseOutcome::Deleted { .. } => Ok(()),
+            crate::journal::DeleteLeaseOutcome::Forbidden => Err(Error::forbidden(
+                "lease_forbidden",
+                "this artifact lease belongs to another actor",
+            )),
+        }
+    }
     /// The run's journaled log: its published products, its memoized calls' results and its
     /// settled calls, as events with their journaled sequences.
     fn product_events(&self, record: &Execution) -> Result<Vec<stored::LogEvent>, Error> {
@@ -585,6 +783,7 @@ impl Runs {
         output: &str,
         index: Option<u32>,
     ) -> Result<OutputSnapshot, Error> {
+        let _ = self.service.engine.purge_expired_artifact_leases();
         let absent = || Error::not_found("output_not_found", "this machine has no such run or output");
         let record = self.record(actor, id)?;
         let terminal = record.state.terminal();
@@ -1389,5 +1588,38 @@ impl Runs {
         let at = events.iter().position(|event| matches!(event.event, v1::Event::Outcome(_))).unwrap_or(events.len());
         events.splice(at..at, said);
         Ok(events)
+    }
+}
+
+fn parse_artifact_hex(raw: &str) -> Result<String, Error> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("artifact:").unwrap_or(trimmed);
+    let Some(hex) = rest.strip_prefix("sha256:") else {
+        return Err(Error::validation(
+            "invalid_artifact_ref",
+            "an artifact is named by artifact:sha256:<64 lowercase hex> or sha256:<64 lowercase hex>",
+        ));
+    };
+    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(Error::validation(
+            "invalid_artifact_ref",
+            "an artifact digest must be 64 lowercase hex characters",
+        ));
+    }
+    Ok(hex.to_owned())
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+
+    #[test]
+    fn parse_artifact_hex_accepts_canonical_and_raw_digests_only() {
+        let hex = "0123456789abcdef".repeat(4);
+        assert_eq!(parse_artifact_hex(&format!("artifact:sha256:{hex}")).unwrap(), hex);
+        assert_eq!(parse_artifact_hex(&format!("sha256:{hex}")).unwrap(), hex);
+        assert!(parse_artifact_hex(&format!("artifact:sha256:{}", hex.to_uppercase())).is_err());
+        assert!(parse_artifact_hex("artifact:sha256:deadbeef").is_err());
+        assert!(parse_artifact_hex("run:123/image").is_err());
     }
 }

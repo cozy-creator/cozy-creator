@@ -8,7 +8,7 @@ use std::{
 use clap::ValueHint;
 use clap_complete::ArgValueCompleter;
 use api::{
-    calcifer::{FileTerm, On, ReleaseFrom, Run, RunRequest, Status, Target},
+    calcifer::{FileTerm, On, ReleaseArtifactRequest, ReleaseFrom, ReleasedArtifact, Run, RunRequest, Status, Target},
     code::LocalCode,
     error::{Error, Kind},
 };
@@ -39,7 +39,7 @@ model.<slot>= inputs and the request file.
 A run is kept in its project: run these inside one (`cozy new <folder>` makes one).";
 
 #[derive(clap::Args, Debug)]
-#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true, arg_required_else_help = true, subcommand_value_name = "ls|show|watch|wait|cancel|retry", after_help = EXAMPLES)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true, arg_required_else_help = true, subcommand_value_name = "ls|show|watch|wait|cancel|retry|release", after_help = EXAMPLES)]
 pub(crate) struct Args {
     #[command(subcommand)]
     verb: Option<Verb>,
@@ -99,6 +99,9 @@ struct RunArgs {
     /// Submit the run and return its ID immediately without waiting for it to finish.
     #[arg(short = 'd', long, conflicts_with_all = ["output", "previews"])]
     detach: bool,
+    /// Keep all outputs on the executing machine without downloading them locally.
+    #[arg(long, conflicts_with = "output")]
+    stays: bool,
 }
 
 impl RunArgs {
@@ -193,6 +196,15 @@ enum Verb {
         /// The run's name (`SE-5`, from any folder), its number in this project, or its id.
         run: String,
     },
+    /// Release a retained remote artifact lease early (`artifact:sha256:...`, `run:<id>/<output>`, or lease ID).
+    Release {
+        /// Artifact handle (`artifact:sha256:<hex>`), run output (`run:<id>/<output>`), or lease ID.
+        #[arg(value_name = "REF")]
+        reference: String,
+        /// Machine holding the lease (optional when Calcifer tracks it).
+        #[arg(long = "on", value_name = "MACHINE")]
+        on: Option<String>,
+    },
 }
 
 /// A state `run ls` filters on, in any case, with its plain synonyms.
@@ -240,6 +252,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             Ok(ExitCode::SUCCESS)
         }
         Some(Verb::Retry { run }) => retry(ctx, &run).await,
+        Some(Verb::Release { reference, on }) => release(ctx, &reference, on.as_deref()).await,
         None => run(ctx, *args.run).await,
     }
 }
@@ -277,6 +290,35 @@ async fn retry(ctx: &Context, run: &str) -> Result<ExitCode, Error> {
 }
 
 
+/// `cozy run release <ref>`: explicitly release a remote artifact lease early (`DELETE /v1/artifacts/lease/{id}`).
+async fn release(ctx: &Context, reference: &str, on: Option<&str>) -> Result<ExitCode, Error> {
+    let calcifer = ctx.calcifer().await?;
+    let project = crate::project::identity(ctx).await.ok().map(|p| p.id);
+    let req = ReleaseArtifactRequest {
+        reference: reference.to_owned(),
+        machine: on.map(str::to_owned),
+        project,
+    };
+    let released: ReleasedArtifact = calcifer.post("/v1/artifacts/release", &req, None).await?;
+    if ctx.json {
+        output::json(&released);
+    } else {
+        for lease in &released.released {
+            match &lease.artifact {
+                Some(artifact) => output::say(
+                    ctx,
+                    &format!("Released {artifact} (lease {}) on {}", lease.lease_id, lease.machine),
+                ),
+                None => output::say(
+                    ctx,
+                    &format!("Released lease {} on {}", lease.lease_id, lease.machine),
+                ),
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 async fn run(ctx: &Context, args: RunArgs) -> Result<ExitCode, Error> {
     let cwd = std::env::current_dir()
         .map_err(|e| Error::new(Kind::Internal, "cwd", format!("the working directory: {e}")))?;
@@ -294,7 +336,8 @@ async fn run(ctx: &Context, args: RunArgs) -> Result<ExitCode, Error> {
             || args.attention_capture.is_some()
             || args.output.is_some()
             || args.previews.is_some()
-            || args.detach;
+            || args.detach
+            || args.stays;
         if for_a_run {
             output::warn(&format!("--describe runs nothing, so Cozy ignored what was given to run it with. Leave out --describe to run {written}."));
         }
@@ -420,6 +463,7 @@ async fn request(ctx: &Context, args: &RunArgs, target: String, code: Option<Loc
         project: Some(project),
         recipes: false,
         agreed: None,
+        stays: args.stays,
     })
 }
 
@@ -655,6 +699,24 @@ mod tests {
         assert!(matches!(
             parsed.args.verb,
             Some(Verb::Show { ref run, output: Some(ref dir) }) if run == "SE-5" && dir == Path::new("./out")
+        ));
+    }
+
+    #[test]
+    fn stays_flag_parses_and_conflicts_with_output() {
+        let parsed = Command::try_parse_from(["run", "sdxl/generate", "--stays", "prompt=a fox"]).unwrap();
+        assert!(parsed.args.run.stays);
+        let err = Command::try_parse_from(["run", "sdxl/generate", "--stays", "-o", "./out"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn run_release_subcommand_parses() {
+        let parsed = Command::try_parse_from(["run", "release", "lease-abc123", "--on", "pod-a"]).unwrap();
+        assert!(matches!(
+            parsed.args.verb,
+            Some(Verb::Release { ref reference, on: Some(ref machine) })
+                if reference == "lease-abc123" && machine == "pod-a"
         ));
     }
 }
