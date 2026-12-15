@@ -34,6 +34,7 @@ pub mod tools;
 pub mod tree;
 #[cfg(feature = "update")]
 pub mod update;
+pub mod workflow;
 pub mod yaml;
 
 /// The commit this build is from (`build.rs`).

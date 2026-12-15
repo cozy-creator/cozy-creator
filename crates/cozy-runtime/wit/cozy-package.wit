@@ -31,6 +31,7 @@ interface host {
 /// Core world implemented by every Cozy `.wasm` package component.
 world plugin {
     import host;
+    import cozy:media/ops@0.1.0;
 
     /// Invoke a declared tool entrypoint with a JSON request object string, returning
     /// a JSON result object string or an error message.
@@ -41,6 +42,7 @@ world plugin {
 /// `cozy.package.interface/1` JSON metadata via `describe()`.
 world describable-plugin {
     import host;
+    import cozy:media/ops@0.1.0;
 
     /// Invoke a declared tool entrypoint with a JSON request object string, returning
     /// a JSON result object string or an error message.
@@ -48,4 +50,90 @@ world describable-plugin {
 
     /// Optional self-description returning a `cozy.package.interface/1` JSON document.
     export describe: func() -> string;
+}
+
+/// Native-speed media operations backed by `strassen-media` so `.wasm` packages and
+/// workflows keep pixel and audio buffers in host memory behind opaque handles instead of
+/// running slow decode/encode/resize loops in Wasm linear memory.
+package cozy:media@0.1.0 {
+    interface ops {
+        /// Opaque host-managed decoded RGB8 image handle.
+        type image-handle = u32;
+        /// Opaque host-managed decoded stereo f32 audio handle.
+        type audio-handle = u32;
+
+        record image-info {
+            width: u32,
+            height: u32,
+            channels: u8,
+        }
+
+        record audio-info {
+            sample-rate: u32,
+            channels: u16,
+            frames: u64,
+        }
+
+        /// Decode PNG, lossless WebP, or PPM (`P6`) bytes into an opaque host image handle.
+        decode-image: func(bytes: list<u8>) -> result<image-handle, string>;
+        /// Query dimensions and channel count of a decoded image handle.
+        image-meta: func(handle: image-handle) -> result<image-info, string>;
+        /// Resize a decoded image using `"lanczos3"` (default) or `"bilinear"`, returning a new handle.
+        resize-image: func(handle: image-handle, width: u32, height: u32, filter: string) -> result<image-handle, string>;
+        /// Encode a decoded image handle into `"png"`, `"webp"`, or `"ppm"` bytes.
+        encode-image: func(handle: image-handle, format: string) -> result<list<u8>, string>;
+        /// Release an opaque image handle and reclaim its host buffer early.
+        drop-image: func(handle: image-handle);
+
+        /// Decode uncompressed RIFF/WAVE PCM16 or float32 bytes into an opaque host audio handle.
+        decode-audio: func(bytes: list<u8>) -> result<audio-handle, string>;
+        /// Query sample rate, channel count, and frame length of a decoded audio handle.
+        audio-meta: func(handle: audio-handle) -> result<audio-info, string>;
+        /// Encode a decoded audio handle into `"wav"` (RIFF/WAVE PCM16 stereo) bytes.
+        encode-audio: func(handle: audio-handle, format: string) -> result<list<u8>, string>;
+        /// Release an opaque audio handle and reclaim its host buffer early.
+        drop-audio: func(handle: audio-handle);
+    }
+}
+
+/// Detached sandboxed `.wasm` workflow contract (`WORKFLOWS_V1`, `#4590`).
+///
+/// Workflows execute on Engine inside an isolated Wasmtime sandbox with zero WASI filesystem,
+/// network, process, or environment capabilities and orchestrate local Cozy tools at 0ms hop latency.
+package cozy:workflow@0.1.0 {
+    interface host {
+        /// Invoke a Cozy tool locally (`org/package-name/function` or `package-name/function`).
+        /// `stays` hints whether the model weights should stay warm after the call.
+        call-tool: func(target: string, json-input: string, stays: bool) -> result<string, string>;
+
+        /// Rewrite or expand a prompt for the specified target model.
+        rewrite: func(prompt: string, model: string) -> result<string, string>;
+
+        /// Fetch the prompting/lineage guide JSON for `model`.
+        guide: func(model: string) -> result<string, string>;
+
+        /// Discover models, LoRAs, or tools matching `query-json`.
+        discover: func(query-json: string) -> result<string, string>;
+
+        /// Register a named workflow output referencing an artifact (`asset_ref` or digest).
+        emit-output: func(name: string, artifact-ref: string) -> result<_, string>;
+
+        /// Emit a structured log line to the workflow's RAM-only SSE stream.
+        log: func(level: string, msg: string);
+
+        /// Read a named parameter passed to the workflow (`--param k=v`).
+        get-param: func(name: string) -> option<string>;
+
+        /// Read a named input asset reference passed to the workflow (`--input k=path`).
+        get-input: func(name: string) -> option<string>;
+    }
+
+    /// World implemented by detached sandboxed `.wasm` workflows.
+    world runtime {
+        import host;
+        import cozy:media/ops@0.1.0;
+
+        /// Execute the workflow, returning a JSON summary string or an error message.
+        export run: func() -> result<string, string>;
+    }
 }

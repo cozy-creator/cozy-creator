@@ -525,6 +525,7 @@ pub(crate) fn wire_runs(
             .map_err(|e| io::Error::other(e.0))?,
         contexts: Default::default(),
         projection: Default::default(),
+        workflows: Arc::new(crate::workflows::WorkflowManager::new()),
     });
     service.engine.on_settled(Box::new({
         let runs = Arc::downgrade(&runs);

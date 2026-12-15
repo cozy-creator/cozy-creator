@@ -89,6 +89,8 @@ fn routes() -> Router<Machine> {
         .route(path::GPUS, get(gpus))
         .route(path::PAIR_OFFER, post(pair_offer).layer(DefaultBodyLimit::max(64 << 10)))
         .route(path::PAIR_CLAIM, post(pair_claim).layer(DefaultBodyLimit::max(64 << 10)))
+        .route(path::WORKFLOWS, post(create_workflow).layer(DefaultBodyLimit::max(48 << 20)).get(list_workflows))
+        .route(path::WORKFLOW, get(get_workflow).delete(cancel_workflow))
         .route(path::HEALTH, get(health))
         .fallback(|| async { Refusal::from(Error::not_found("route_not_found", "this machine serves no such path")) })
         .method_not_allowed_fallback(|| async {
@@ -1313,6 +1315,85 @@ fn span(headers: &HeaderMap) -> Result<(u64, u64, u64), Error> {
             Ok((0, length, length))
         }
     }
+}
+
+/// `POST /v1/workflows`: launch a detached sandboxed `.wasm` workflow (`WORKFLOWS_V1`).
+async fn create_workflow(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> Answer {
+    let caller = m.caller(&headers)?;
+    caller.machine()?;
+    let request: v1::WorkflowRequest = serde_json::from_slice(&body).map_err(|e| {
+        Error::validation("invalid_request", format!("the workflow request is not JSON: {e}"))
+    })?;
+    let admitted = m.admit()?;
+    let actor = caller.actor;
+    let state = m
+        .call(move |runs| runs.workflows.launch(runs.clone(), actor, request))
+        .await?;
+    drop(admitted);
+    Ok(json(StatusCode::CREATED, &state))
+}
+
+/// `GET /v1/workflows`: list active and recent detached `.wasm` workflows.
+async fn list_workflows(State(m): State<Machine>, headers: HeaderMap) -> Answer {
+    let caller = m.caller(&headers)?;
+    caller.machine()?;
+    let actor = caller.actor;
+    let list = m.call(move |runs| Ok(runs.workflows.list(actor))).await?;
+    Ok(json(StatusCode::OK, &list))
+}
+
+/// `GET /v1/workflows/{id}`: current snapshot JSON, or RAM-only SSE stream when
+/// `Accept: text/event-stream` is requested.
+async fn get_workflow(
+    State(m): State<Machine>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    after: Result<Query<After>, QueryRejection>,
+) -> Answer {
+    let caller = m.caller(&headers)?;
+    caller.machine()?;
+    if !wants_events(&headers) {
+        let actor = caller.actor;
+        let state = m.call(move |runs| runs.workflows.get(actor, &id)).await?;
+        return Ok(json(StatusCode::OK, &state));
+    }
+    let last = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let after = last.unwrap_or(query(after)?.after);
+    let stream = m.runs.workflows.follow(caller.actor, &id, after)?;
+    let events = stream.map(|item| {
+        item.and_then(|ev| {
+            let name = match &ev.kind {
+                v1::WorkflowEventKind::Status { .. } => "status",
+                v1::WorkflowEventKind::Log { .. } => "log",
+                v1::WorkflowEventKind::Step { .. } => "step",
+                v1::WorkflowEventKind::Output { .. } => "output",
+                v1::WorkflowEventKind::Done { .. } => "done",
+            };
+            Event::default()
+                .id(ev.seq.to_string())
+                .event(name)
+                .json_data(&ev)
+                .map_err(|e| Error::internal("event_unencodable", e.to_string()))
+        })
+    });
+    Ok(sse(m.authority(&caller), events))
+}
+
+/// `DELETE /v1/workflows/{id}`: cancel workflow, propagate cancellation to active child runs,
+/// and scrub `/dev/shm` intermediates.
+async fn cancel_workflow(
+    State(m): State<Machine>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Answer {
+    let caller = m.caller(&headers)?;
+    caller.machine()?;
+    let actor = caller.actor;
+    let state = m.call(move |runs| runs.workflows.cancel(actor, &id)).await?;
+    Ok(json(StatusCode::OK, &state))
 }
 
 /// `/v1/health`: answers a bare probe, refuses one that carries a credential.

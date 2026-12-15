@@ -62,6 +62,7 @@ mod toolbox;
 mod took;
 mod update;
 mod vlm;
+mod workflows;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},

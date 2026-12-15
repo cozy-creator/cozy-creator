@@ -123,6 +123,76 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// Launches a detached sandboxed `.wasm` workflow (`WORKFLOWS_V1`).
+    fn create_workflow<'a>(
+        &'a self,
+        _req: &'a v1::WorkflowRequest,
+    ) -> BoxFuture<'a, Result<v1::WorkflowState, MachineError>> {
+        Box::pin(async {
+            Err(MachineError::Refused {
+                status: 404,
+                error: Box::new(api::error::Error::not_found(
+                    "workflows_unsupported",
+                    "this machine does not support detached .wasm workflows (workflows_v1)",
+                )),
+            })
+        })
+    }
+
+    /// Lists active and recent detached `.wasm` workflows.
+    fn list_workflows(&self) -> BoxFuture<'_, Result<v1::WorkflowList, MachineError>> {
+        Box::pin(async { Ok(v1::WorkflowList::default()) })
+    }
+
+    /// Fetches the current snapshot of detached `.wasm` workflow `id`.
+    fn get_workflow<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<v1::WorkflowState, MachineError>> {
+        let id = id.to_owned();
+        Box::pin(async move {
+            Err(MachineError::Refused {
+                status: 404,
+                error: Box::new(api::error::Error::not_found(
+                    "workflow_not_found",
+                    format!("no workflow named {id:?}"),
+                )),
+            })
+        })
+    }
+
+    /// Follows detached `.wasm` workflow `id`'s RAM-only SSE event stream after `after`.
+    fn follow_workflow<'a>(
+        &'a self,
+        id: &'a str,
+        _after: u64,
+    ) -> BoxFuture<'a, Result<MachineStream<v1::WorkflowEvent>, MachineError>> {
+        let id = id.to_owned();
+        Box::pin(async move {
+            Err(MachineError::Refused {
+                status: 404,
+                error: Box::new(api::error::Error::not_found(
+                    "workflow_not_found",
+                    format!("no workflow named {id:?}"),
+                )),
+            })
+        })
+    }
+
+    /// Cancels detached `.wasm` workflow `id`.
+    fn cancel_workflow<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<v1::WorkflowState, MachineError>> {
+        let id = id.to_owned();
+        Box::pin(async move {
+            Err(MachineError::Refused {
+                status: 404,
+                error: Box::new(api::error::Error::not_found(
+                    "workflow_not_found",
+                    format!("no workflow named {id:?}"),
+                )),
+            })
+        })
+    }
+
     /// Queries held byte ranges for a single object digest.
     fn held<'a>(&'a self, digest: &'a str) -> BoxFuture<'a, Result<v1::Ranges, MachineError>>;
 
@@ -298,6 +368,39 @@ impl ComputeMachine for RemoteMachine {
 
     fn purge_artifacts<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), MachineError>> {
         Box::pin(self.machine.purge_artifacts(id))
+    }
+
+    fn create_workflow<'a>(
+        &'a self,
+        req: &'a v1::WorkflowRequest,
+    ) -> BoxFuture<'a, Result<v1::WorkflowState, MachineError>> {
+        Box::pin(self.machine.create_workflow(req))
+    }
+
+    fn list_workflows(&self) -> BoxFuture<'_, Result<v1::WorkflowList, MachineError>> {
+        Box::pin(self.machine.list_workflows())
+    }
+
+    fn get_workflow<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<v1::WorkflowState, MachineError>> {
+        Box::pin(self.machine.get_workflow(id))
+    }
+
+    fn follow_workflow<'a>(
+        &'a self,
+        id: &'a str,
+        after: u64,
+    ) -> BoxFuture<'a, Result<MachineStream<v1::WorkflowEvent>, MachineError>> {
+        Box::pin(async move {
+            let stream = self.machine.follow_workflow(id, after).await?;
+            Ok(Box::pin(stream) as MachineStream<v1::WorkflowEvent>)
+        })
+    }
+
+    fn cancel_workflow<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<v1::WorkflowState, MachineError>> {
+        Box::pin(self.machine.cancel_workflow(id))
     }
 
     fn held<'a>(&'a self, digest: &'a str) -> BoxFuture<'a, Result<v1::Ranges, MachineError>> {
@@ -635,6 +738,65 @@ impl ComputeMachine for InProcessMachine {
 
     fn cancel<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<v1::RunState, MachineError>> {
         Box::pin(async move { self.inner.cancel(id).await.map_err(map_in_process_error) })
+    }
+
+    fn create_workflow<'a>(
+        &'a self,
+        req: &'a v1::WorkflowRequest,
+    ) -> BoxFuture<'a, Result<v1::WorkflowState, MachineError>> {
+        let req = req.clone();
+        Box::pin(async move {
+            self.inner
+                .create_workflow(req)
+                .await
+                .map_err(map_in_process_error)
+        })
+    }
+
+    fn list_workflows(&self) -> BoxFuture<'_, Result<v1::WorkflowList, MachineError>> {
+        Box::pin(async move {
+            self.inner
+                .list_workflows()
+                .await
+                .map_err(map_in_process_error)
+        })
+    }
+
+    fn get_workflow<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<v1::WorkflowState, MachineError>> {
+        Box::pin(async move {
+            self.inner
+                .get_workflow(id)
+                .await
+                .map_err(map_in_process_error)
+        })
+    }
+
+    fn follow_workflow<'a>(
+        &'a self,
+        id: &'a str,
+        after: u64,
+    ) -> BoxFuture<'a, Result<MachineStream<v1::WorkflowEvent>, MachineError>> {
+        Box::pin(async move {
+            let stream = self
+                .inner
+                .follow_workflow(id, after)
+                .await
+                .map_err(map_in_process_error)?;
+            Ok(Box::pin(stream.map(|item| item.map_err(map_in_process_error)))
+                as MachineStream<v1::WorkflowEvent>)
+        })
+    }
+
+    fn cancel_workflow<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<v1::WorkflowState, MachineError>> {
+        Box::pin(async move {
+            self.inner
+                .cancel_workflow(id)
+                .await
+                .map_err(map_in_process_error)
+        })
     }
 
     fn held<'a>(&'a self, digest: &'a str) -> BoxFuture<'a, Result<v1::Ranges, MachineError>> {

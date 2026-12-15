@@ -1526,6 +1526,52 @@ impl InProcessMachine {
         .await
     }
 
+    /// Launches a detached sandboxed `.wasm` workflow (`WORKFLOWS_V1`).
+    pub async fn create_workflow(
+        &self,
+        request: v1::WorkflowRequest,
+    ) -> Result<v1::WorkflowState, InProcessError> {
+        let actor = self.actor;
+        let state = blocking(&self.runs, move |runs| {
+            runs.workflows.launch(runs.clone(), actor, request)
+        })
+        .await?;
+        Ok(state)
+    }
+
+    /// Lists active and recent detached `.wasm` workflows.
+    pub async fn list_workflows(&self) -> Result<v1::WorkflowList, InProcessError> {
+        let actor = self.actor;
+        let list = blocking(&self.runs, move |runs| Ok(runs.workflows.list(actor))).await?;
+        Ok(list)
+    }
+
+    /// Reads the current snapshot of detached `.wasm` workflow `id`.
+    pub async fn get_workflow(&self, id: &str) -> Result<v1::WorkflowState, InProcessError> {
+        let actor = self.actor;
+        let id = id.to_owned();
+        let state = blocking(&self.runs, move |runs| runs.workflows.get(actor, &id)).await?;
+        Ok(state)
+    }
+
+    /// Follows detached `.wasm` workflow `id`'s RAM-only event stream after `after` sequence.
+    pub async fn follow_workflow(
+        &self,
+        id: &str,
+        after: u64,
+    ) -> Result<InProcessStream<v1::WorkflowEvent>, InProcessError> {
+        let stream = self.runs.workflows.follow(self.actor, id, after)?;
+        Ok(Box::pin(stream.map(|item| item.map_err(InProcessError::from))))
+    }
+
+    /// Cancels detached `.wasm` workflow `id` and propagates cancellation to active child runs.
+    pub async fn cancel_workflow(&self, id: &str) -> Result<v1::WorkflowState, InProcessError> {
+        let actor = self.actor;
+        let id = id.to_owned();
+        let state = blocking(&self.runs, move |runs| runs.workflows.cancel(actor, &id)).await?;
+        Ok(state)
+    }
+
     /// Queries held byte ranges for each digest in `digests`, preserving order.
     pub async fn held_many(&self, digests: &[String]) -> Result<Vec<v1::HeldObject>, InProcessError> {
         let digests = digests.to_vec();
@@ -2019,6 +2065,7 @@ mod tests {
             own_hub: None,
             contexts: Default::default(),
             projection: Default::default(),
+            workflows: Arc::new(crate::workflows::WorkflowManager::new()),
         });
         InProcessMachine::new(identity, runs, verifying.to_bytes())
     }
@@ -2034,6 +2081,8 @@ mod tests {
         assert_eq!(frame.node.worker_id, "local-test-worker");
         assert_eq!(frame.boot_id, "boot-test-1");
         assert!(!frame.node.has_capability(api::machine::node_cap::VAULT_SYNC));
+        #[cfg(feature = "wasm")]
+        assert!(frame.node.has_capability(api::machine::node_cap::WORKFLOWS_V1));
 
         // Keepalive renews idle clock and returns a frame.
         let kept = machine.keepalive().await.unwrap();

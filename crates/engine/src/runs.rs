@@ -123,6 +123,8 @@ pub(crate) struct Runs {
     pub contexts: Mutex<HashMap<String, RunContext>>,
     /// Held while a finished run's log is made: one maker of an output's custody at a time.
     pub projection: Mutex<()>,
+    /// Detached sandboxed `.wasm` workflow manager (`WORKFLOWS_V1`, RAM-only).
+    pub workflows: Arc<crate::workflows::WorkflowManager>,
 }
 
 /// What a run's children prepare with: its installation, Hub access, owner, attention pin, lane

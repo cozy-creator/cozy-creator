@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 use cozy_runtime::server::{ServerConfig, resolve_builtin_target, serve_listen_once};
 use cozy_runtime::wasm_host::{
-    BuiltinCaller, CompiledWasmPlugin, EventSink, NullEventSink, UnavailableBuiltinCaller,
-    WasmError, WasmHostEvent, WasmInvokeContext, WasmSandboxConfig,
+    BuiltinCaller, CompiledWasmPlugin, CompiledWasmWorkflow, EventSink, MediaHandleTable,
+    NullEventSink, UnavailableBuiltinCaller, WasmError, WasmHostEvent, WasmInvokeContext,
+    WasmSandboxConfig, WasmWorkflowContext, WorkflowHost,
 };
 use executor_api::{
     Answer, Binding, Cancel, Command, Event, Frame, InputFile, Invoke, Json, Kind, Load,
@@ -1076,4 +1077,357 @@ fn wasm_sandbox_enforces_cumulative_memory_cap_across_multiple_memories() {
         matches!(err, WasmError::MemoryLimitExceeded(_)),
         "expected cumulative MemoryLimitExceeded, got {err:?}"
     );
+}
+
+fn build_full_workflow_component() -> Vec<u8> {
+    compile_component_wat(
+        r#"
+(component
+  (import "cozy:workflow/host@0.1.0" (instance $wf
+    (export "call-tool" (func (param "target" string) (param "json-input" string) (param "stays" bool) (result (result string (error string)))))
+    (export "rewrite" (func (param "prompt" string) (param "model" string) (result (result string (error string)))))
+    (export "guide" (func (param "model" string) (result (result string (error string)))))
+    (export "discover" (func (param "query-json" string) (result (result string (error string)))))
+    (export "emit-output" (func (param "name" string) (param "artifact-ref" string) (result (result (error string)))))
+    (export "log" (func (param "level" string) (param "msg" string)))
+    (export "get-param" (func (param "name" string) (result (option string))))
+    (export "get-input" (func (param "name" string) (result (option string))))
+  ))
+  (import "cozy:media/ops@0.1.0" (instance $media
+    (type $image-info (record (field "width" u32) (field "height" u32) (field "channels" u8)))
+    (export "decode-image" (func (param "bytes" (list u8)) (result (result u32 (error string)))))
+    (export "image-meta" (func (param "handle" u32) (result (result $image-info (error string)))))
+    (export "resize-image" (func (param "handle" u32) (param "width" u32) (param "height" u32) (param "filter" string) (result (result u32 (error string)))))
+    (export "encode-image" (func (param "handle" u32) (param "format" string) (result (result (list u8) (error string)))))
+    (export "drop-image" (func (param "handle" u32)))
+  ))
+
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 16384))
+    (func (export "cabi_realloc") (param $old i32) (param $old_sz i32) (param $align i32) (param $new_sz i32) (result i32)
+      (local $ptr i32)
+      (local.set $ptr (global.get $bump))
+      (global.set $bump (i32.add (local.get $ptr) (i32.and (i32.add (local.get $new_sz) (i32.const 7)) (i32.const -8))))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $mem))
+  (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+
+  (alias export $wf "call-tool" (func $f_call_tool))
+  (alias export $wf "rewrite" (func $f_rewrite))
+  (alias export $wf "guide" (func $f_guide))
+  (alias export $wf "discover" (func $f_discover))
+  (alias export $wf "emit-output" (func $f_emit))
+  (alias export $wf "log" (func $f_log))
+  (alias export $wf "get-param" (func $f_param))
+  (alias export $wf "get-input" (func $f_input))
+  (alias export $media "decode-image" (func $f_dec_img))
+  (alias export $media "image-meta" (func $f_img_meta))
+  (alias export $media "resize-image" (func $f_res_img))
+  (alias export $media "encode-image" (func $f_enc_img))
+  (alias export $media "drop-image" (func $f_drop_img))
+
+  (core func $c_call_tool (canon lower (func $f_call_tool) (memory $mem) (realloc $realloc)))
+  (core func $c_rewrite (canon lower (func $f_rewrite) (memory $mem) (realloc $realloc)))
+  (core func $c_guide (canon lower (func $f_guide) (memory $mem) (realloc $realloc)))
+  (core func $c_discover (canon lower (func $f_discover) (memory $mem) (realloc $realloc)))
+  (core func $c_emit (canon lower (func $f_emit) (memory $mem) (realloc $realloc)))
+  (core func $c_log (canon lower (func $f_log) (memory $mem)))
+  (core func $c_param (canon lower (func $f_param) (memory $mem) (realloc $realloc)))
+  (core func $c_input (canon lower (func $f_input) (memory $mem) (realloc $realloc)))
+  (core func $c_dec_img (canon lower (func $f_dec_img) (memory $mem) (realloc $realloc)))
+  (core func $c_img_meta (canon lower (func $f_img_meta) (memory $mem) (realloc $realloc)))
+  (core func $c_res_img (canon lower (func $f_res_img) (memory $mem) (realloc $realloc)))
+  (core func $c_enc_img (canon lower (func $f_enc_img) (memory $mem) (realloc $realloc)))
+  (core func $c_drop_img (canon lower (func $f_drop_img)))
+
+  (core instance $wf_core
+    (export "call-tool" (func $c_call_tool))
+    (export "rewrite" (func $c_rewrite))
+    (export "guide" (func $c_guide))
+    (export "discover" (func $c_discover))
+    (export "emit-output" (func $c_emit))
+    (export "log" (func $c_log))
+    (export "get-param" (func $c_param))
+    (export "get-input" (func $c_input))
+  )
+  (core instance $media_core
+    (export "decode-image" (func $c_dec_img))
+    (export "image-meta" (func $c_img_meta))
+    (export "resize-image" (func $c_res_img))
+    (export "encode-image" (func $c_enc_img))
+    (export "drop-image" (func $c_drop_img))
+  )
+
+  (core module $wf_mod
+    (import "mem" "memory" (memory 2))
+    (import "wf" "call-tool" (func $call_tool (param i32 i32 i32 i32 i32 i32)))
+    (import "wf" "rewrite" (func $rewrite (param i32 i32 i32 i32 i32)))
+    (import "wf" "guide" (func $guide (param i32 i32 i32)))
+    (import "wf" "discover" (func $discover (param i32 i32 i32)))
+    (import "wf" "emit-output" (func $emit (param i32 i32 i32 i32 i32)))
+    (import "wf" "log" (func $log (param i32 i32 i32 i32)))
+    (import "wf" "get-param" (func $get_param (param i32 i32 i32)))
+    (import "wf" "get-input" (func $get_input (param i32 i32 i32)))
+    (import "media" "decode-image" (func $decode_image (param i32 i32 i32)))
+    (import "media" "image-meta" (func $image_meta (param i32 i32)))
+    (import "media" "resize-image" (func $resize_image (param i32 i32 i32 i32 i32 i32)))
+    (import "media" "encode-image" (func $encode_image (param i32 i32 i32 i32)))
+    (import "media" "drop-image" (func $drop_image (param i32)))
+
+    (data (i32.const 100) "info")
+    (data (i32.const 110) "workflow starting")
+    (data (i32.const 140) "style")
+    (data (i32.const 160) "hero")
+    (data (i32.const 180) "a cat")
+    (data (i32.const 200) "flux-2")
+    (data (i32.const 220) "{\"kind\":\"image\"}")
+    (data (i32.const 250) "flux-2/generate")
+    (data (i32.const 280) "{\"prompt\":\"cat\"}")
+    (data (i32.const 320) "final_image")
+    (data (i32.const 340) "attempt:step1/image/0")
+    (data (i32.const 380) "{\"ok\":true,\"workflow\":\"v1\"}")
+    (data (i32.const 420) "P6\n2 2\n255\n\ff\00\00\00\ff\00\00\00\ff\ff\ff\ff")
+    (data (i32.const 460) "lanczos3")
+    (data (i32.const 480) "png")
+    (data (i32.const 500) "step_failed")
+
+    (func (export "run") (result i32)
+      (local $h1 i32)
+      (local $h2 i32)
+      (call $log (i32.const 100) (i32.const 4) (i32.const 110) (i32.const 17))
+
+      ;; Verify param and input lookups return Some (tag == 1)
+      (call $get_param (i32.const 140) (i32.const 5) (i32.const 2048))
+      (if (i32.ne (i32.load8_u (i32.const 2048)) (i32.const 1)) (then (br 0)))
+      (call $get_input (i32.const 160) (i32.const 4) (i32.const 2064))
+      (if (i32.ne (i32.load8_u (i32.const 2064)) (i32.const 1)) (then (br 0)))
+
+      ;; Call rewrite, guide, discover, call-tool (stays=true), emit-output
+      (call $rewrite (i32.const 180) (i32.const 5) (i32.const 200) (i32.const 6) (i32.const 2080))
+      (call $guide (i32.const 200) (i32.const 6) (i32.const 2096))
+      (call $discover (i32.const 220) (i32.const 16) (i32.const 2112))
+      (call $call_tool (i32.const 250) (i32.const 15) (i32.const 280) (i32.const 16) (i32.const 1) (i32.const 2128))
+      (if (i32.ne (i32.load8_u (i32.const 2128)) (i32.const 0))
+        (then
+          (i32.store8 (i32.const 4200) (i32.const 1))
+          (i32.store (i32.const 4204) (i32.const 500))
+          (i32.store (i32.const 4208) (i32.const 11))
+          (return (i32.const 4200))
+        )
+      )
+      (call $emit (i32.const 320) (i32.const 11) (i32.const 340) (i32.const 21) (i32.const 2144))
+
+      ;; Exercise cozy:media/ops: decode 2x2 PPM -> meta -> resize 4x4 lanczos3 -> encode png -> drop
+      (call $decode_image (i32.const 420) (i32.const 23) (i32.const 2160))
+      (if (i32.ne (i32.load8_u (i32.const 2160)) (i32.const 0))
+        (then
+          (i32.store8 (i32.const 4200) (i32.const 1))
+          (i32.store (i32.const 4204) (i32.const 500))
+          (i32.store (i32.const 4208) (i32.const 11))
+          (return (i32.const 4200))
+        )
+      )
+      (local.set $h1 (i32.load (i32.const 2164)))
+      (call $image_meta (local.get $h1) (i32.const 2176))
+      (call $resize_image (local.get $h1) (i32.const 4) (i32.const 4) (i32.const 460) (i32.const 8) (i32.const 2208))
+      (if (i32.ne (i32.load8_u (i32.const 2208)) (i32.const 0))
+        (then
+          (i32.store8 (i32.const 4200) (i32.const 1))
+          (i32.store (i32.const 4204) (i32.const 500))
+          (i32.store (i32.const 4208) (i32.const 11))
+          (return (i32.const 4200))
+        )
+      )
+      (local.set $h2 (i32.load (i32.const 2212)))
+      (call $encode_image (local.get $h2) (i32.const 480) (i32.const 3) (i32.const 2224))
+      (if (i32.ne (i32.load8_u (i32.const 2224)) (i32.const 0))
+        (then
+          (i32.store8 (i32.const 4200) (i32.const 1))
+          (i32.store (i32.const 4204) (i32.const 500))
+          (i32.store (i32.const 4208) (i32.const 11))
+          (return (i32.const 4200))
+        )
+      )
+      (call $drop_image (local.get $h1))
+      (call $drop_image (local.get $h2))
+
+      (i32.store8 (i32.const 4200) (i32.const 0))
+      (i32.store (i32.const 4204) (i32.const 380))
+      (i32.store (i32.const 4208) (i32.const 27))
+      (i32.const 4200)
+    )
+  )
+
+  (core instance $wf_inst (instantiate $wf_mod
+    (with "mem" (instance $mem_inst))
+    (with "wf" (instance $wf_core))
+    (with "media" (instance $media_core))
+  ))
+  (alias core export $wf_inst "run" (core func $c_run))
+  (func (export "run") (result (result string (error string)))
+    (canon lift (core func $c_run) (memory $mem) (realloc $realloc))
+  )
+)
+"#,
+    )
+}
+
+#[derive(Default)]
+struct RecordingWorkflowHost {
+    tool_calls: Vec<(String, String, bool)>,
+    rewrites: Vec<(String, String)>,
+    guides: Vec<String>,
+    discovers: Vec<String>,
+    outputs: Vec<(String, String)>,
+    logs: Vec<(&'static str, String)>,
+}
+
+struct SharedWorkflowHost(Arc<Mutex<RecordingWorkflowHost>>);
+
+impl WorkflowHost for SharedWorkflowHost {
+    fn call_tool(
+        &mut self,
+        target: &str,
+        json_input: &str,
+        stays: bool,
+    ) -> Result<String, String> {
+        self.0.lock().unwrap().tool_calls.push((
+            target.to_owned(),
+            json_input.to_owned(),
+            stays,
+        ));
+        Ok(json!({ "ok": true, "asset_ref": "attempt:step1/image/0" }).to_string())
+    }
+
+    fn rewrite(&mut self, prompt: &str, model: &str) -> Result<String, String> {
+        self.0
+            .lock()
+            .unwrap()
+            .rewrites
+            .push((prompt.to_owned(), model.to_owned()));
+        Ok(format!("{prompt} (rewritten for {model})"))
+    }
+
+    fn guide(&mut self, model: &str) -> Result<String, String> {
+        self.0.lock().unwrap().guides.push(model.to_owned());
+        Ok(json!({ "lineage": model }).to_string())
+    }
+
+    fn discover(&mut self, query_json: &str) -> Result<String, String> {
+        self.0.lock().unwrap().discovers.push(query_json.to_owned());
+        Ok(json!({ "matches": ["flux-2"] }).to_string())
+    }
+
+    fn emit_output(&mut self, name: &str, artifact_ref: &str) -> Result<(), String> {
+        self.0
+            .lock()
+            .unwrap()
+            .outputs
+            .push((name.to_owned(), artifact_ref.to_owned()));
+        Ok(())
+    }
+
+    fn log(&mut self, level: &'static str, msg: String) {
+        self.0.lock().unwrap().logs.push((level, msg));
+    }
+}
+
+#[test]
+fn wasm_workflow_runtime_exercises_all_host_ops_and_media_handles() {
+    let wasm = build_full_workflow_component();
+    let wf = CompiledWasmWorkflow::from_bytes(&wasm, None, WasmSandboxConfig::default())
+        .expect("compile workflow component");
+    let rec = Arc::new(Mutex::new(RecordingWorkflowHost::default()));
+    let mut params = BTreeMap::new();
+    params.insert("style".into(), "cinematic".into());
+    let mut inputs = BTreeMap::new();
+    inputs.insert("hero".into(), "sha256:abc".into());
+
+    let res = wf
+        .run(
+            WasmWorkflowContext {
+                workflow_id: "wf-e2e-1".into(),
+                params,
+                inputs,
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+                deadline: None,
+            },
+            Box::new(SharedWorkflowHost(Arc::clone(&rec))),
+        )
+        .expect("workflow run succeeded");
+
+    let doc: Value = serde_json::from_str(&res.response_json).expect("valid workflow JSON");
+    assert_eq!(doc["ok"], true);
+    assert_eq!(doc["workflow"], "v1");
+    assert!(res.fuel_consumed > 0);
+
+    let g = rec.lock().unwrap();
+    assert_eq!(g.logs, vec![("info", "workflow starting".into())]);
+    assert_eq!(g.rewrites, vec![("a cat".into(), "flux-2".into())]);
+    assert_eq!(g.guides, vec!["flux-2".to_owned()]);
+    assert_eq!(g.discovers, vec![r#"{"kind":"image"}"#.to_owned()]);
+    assert_eq!(
+        g.tool_calls,
+        vec![("flux-2/generate".into(), r#"{"prompt":"cat"}"#.into(), true)]
+    );
+    assert_eq!(
+        g.outputs,
+        vec![("final_image".into(), "attempt:step1/image/0".into())]
+    );
+}
+
+#[test]
+fn media_handle_table_roundtrips_images_and_wav_audio() {
+    let mut table = MediaHandleTable::new();
+    let ppm = b"P6\n2 2\n255\n\xff\x00\x00\x00\xff\x00\x00\x00\xff\xff\xff\xff";
+    let h1 = table.decode_image(ppm).expect("decode ppm");
+    let meta = table.image_meta(h1).expect("meta");
+    assert_eq!((meta.width, meta.height, meta.channels), (2, 2, 3));
+
+    let h2 = table
+        .resize_image(h1, 4, 4, "bilinear")
+        .expect("resize bilinear");
+    let meta2 = table.image_meta(h2).expect("meta2");
+    assert_eq!((meta2.width, meta2.height, meta2.channels), (4, 4, 3));
+
+    let png = table.encode_image(h2, "png").expect("encode png");
+    let h3 = table.decode_image(&png).expect("re-decode png");
+    assert_eq!(table.image_meta(h3).unwrap().width, 4);
+
+    let webp = table.encode_image(h2, "webp").expect("encode webp");
+    let h4 = table.decode_image(&webp).expect("re-decode webp");
+    assert_eq!(table.image_meta(h4).unwrap().height, 4);
+
+    table.drop_image(h1);
+    assert!(table.image_meta(h1).is_err());
+
+    // Build a valid 4-frame 48kHz stereo PCM16 WAV and round-trip it.
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36u32 + 16u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    for s in [0i16, 1000, -1000, 2000, -2000, 3000, -3000, 0] {
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    let a1 = table.decode_audio(&wav).expect("decode wav");
+    let ameta = table.audio_meta(a1).expect("audio meta");
+    assert_eq!((ameta.sample_rate, ameta.channels, ameta.frames), (48_000, 2, 4));
+    let reencoded = table.encode_audio(a1, "wav").expect("encode wav");
+    assert_eq!(&reencoded[0..4], b"RIFF");
+    assert_eq!(&reencoded[8..12], b"WAVE");
+    table.drop_audio(a1);
+    assert!(table.audio_meta(a1).is_err());
 }
