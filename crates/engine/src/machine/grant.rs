@@ -225,17 +225,21 @@ pub(crate) fn home_keys_with_tiers(home: &Home) -> io::Result<crate::api::auth::
     let mut keys: Vec<VerifyingKey> = Vec::new();
     let mut tiers: HashMap<String, PeerTier> = HashMap::new();
 
-    if let Some(owner) = home_owner(home)? {
-        tiers.insert(encode_public_key(&owner), PeerTier::VaultPeer);
-        keys.push(owner);
-    }
-
     for entry in peer_entries(home)? {
         let vk = public_key(entry.public_key.trim())?;
         let encoded = encode_public_key(&vk);
         tiers.insert(encoded, entry.tier);
         if !keys.contains(&vk) {
             keys.push(vk);
+        }
+    }
+
+    // Apply the local owner key after `peers.json` so a manual `peers.json` entry can never
+    // accidentally downgrade `owner.pem` below `PeerTier::VaultPeer`.
+    if let Some(owner) = home_owner(home)? {
+        tiers.insert(encode_public_key(&owner), PeerTier::VaultPeer);
+        if !keys.contains(&owner) {
+            keys.push(owner);
         }
     }
 

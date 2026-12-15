@@ -412,7 +412,7 @@ fn peer_addresses_and_tier_persist_and_upgrade_cleanly_from_legacy_v9_schema() {
         .unwrap();
     let updated = store.machine("desktop-5090").unwrap().unwrap();
     assert_eq!(
-        updated.endpoint.unwrap().addresses,
+        updated.endpoint.as_ref().unwrap().addresses,
         vec![
             "192.168.1.50:8443".to_owned(),
             "100.88.12.34:8443".to_owned(),
