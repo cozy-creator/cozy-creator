@@ -2,7 +2,7 @@
 //! every request carrying `authorization: Cozy-Cap <token>`. Live state and run events are SSE;
 //! files move by ranged `PUT`/`GET`. Refusals are [`crate::error::Envelope`]. Unknown fields
 //! are ignored, and clients skip SSE events they do not know.
-pub use crate::node_status::{NODE_PROTOCOL_VERSION, NodePhase, NodeStatus, node_cap};
+pub use crate::node_status::{NODE_PROTOCOL_VERSION, NodePhase, NodeStatus, PeerTier, node_cap};
 pub use executor_api::TensorFSOptions;
 use executor_api::base64_bytes;
 use serde::{Deserialize, Serialize};
@@ -1446,6 +1446,79 @@ pub struct StatusFrame {
     /// gone (cl-1012). On a stream, absent: as its last frame said.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub machine_log: Option<String>,
+    /// Non-loopback candidate `host:port` endpoints where peers can reach this machine
+    /// (LAN first, then Tailscale/WireGuard CGNAT `100.64.0.0/10`, then optional public address).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reach_addresses: Vec<String>,
+}
+
+/// Whether `ip` falls in RFC 6598 CGNAT (`100.64.0.0/10`), used by Tailscale and WireGuard meshes.
+pub fn is_tailscale_cgnat(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 100 && (64..=127).contains(&b)
+}
+
+/// Dialing priority tier for a candidate `host:port` peer address:
+/// `0` = private LAN (RFC 1918 / IPv6 ULA),
+/// `1` = Tailscale / WireGuard CGNAT (`100.64.0.0/10`),
+/// `2` = public IP or hostname,
+/// `3` = loopback or link-local.
+pub fn peer_address_rank(address: &str) -> u8 {
+    let ip = address
+        .parse::<std::net::SocketAddr>()
+        .map(|addr| addr.ip())
+        .ok()
+        .or_else(|| address.parse::<std::net::IpAddr>().ok());
+    match ip {
+        Some(std::net::IpAddr::V4(v4)) => {
+            if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() {
+                3
+            } else if v4.is_private() {
+                0
+            } else if is_tailscale_cgnat(v4) {
+                1
+            } else {
+                2
+            }
+        }
+        Some(std::net::IpAddr::V6(v6)) => {
+            if v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                3
+            } else if (v6.segments()[0] & 0xfe00) == 0xfc00 {
+                0
+            } else {
+                2
+            }
+        }
+        None => 2,
+    }
+}
+
+/// Orders and deduplicates candidate `host:port` peer endpoints: LAN first, then Tailscale/CGNAT
+/// (`100.64.0.0/10`), then public/other addresses, preserving relative order within each tier.
+pub fn order_peer_addresses<I, S>(candidates: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut unique = Vec::new();
+    for candidate in candidates {
+        let addr = candidate.into();
+        let trimmed = addr.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let owned = if trimmed.len() == addr.len() {
+            addr
+        } else {
+            trimmed.to_owned()
+        };
+        if !unique.contains(&owned) {
+            unique.push(owned);
+        }
+    }
+    unique.sort_by_key(|addr| peer_address_rank(addr));
+    unique
 }
 
 /// What `cozy machine logs` prints by default: what Calcifer keeps of a machine's own lines (`StatusFrame::machine_log`).
@@ -1990,5 +2063,55 @@ mod tests {
         let parsed: StatusFrame = serde_json::from_value(wire).unwrap();
         assert_eq!(parsed.node.executor_backend, "strassen");
         assert_eq!(parsed.node.executor_sha256, "a".repeat(64));
+    }
+
+    #[test]
+    fn order_peer_addresses_prioritizes_lan_then_tailscale_then_public_and_dedups() {
+        assert!(is_tailscale_cgnat(std::net::Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(is_tailscale_cgnat(std::net::Ipv4Addr::new(100, 127, 255, 254)));
+        assert!(!is_tailscale_cgnat(std::net::Ipv4Addr::new(100, 63, 255, 255)));
+        assert!(!is_tailscale_cgnat(std::net::Ipv4Addr::new(100, 128, 0, 1)));
+
+        let ordered = order_peer_addresses([
+            "203.0.113.10:8443",
+            "100.88.12.34:8443",
+            "192.168.1.50:8443",
+            "127.0.0.1:8443",
+            "100.88.12.34:8443",
+            "10.0.0.5:8443",
+            "desktop.example.com:8443",
+            "  ",
+            "192.168.1.50:8443",
+        ]);
+        assert_eq!(
+            ordered,
+            vec![
+                "192.168.1.50:8443",
+                "10.0.0.5:8443",
+                "100.88.12.34:8443",
+                "203.0.113.10:8443",
+                "desktop.example.com:8443",
+                "127.0.0.1:8443",
+            ]
+        );
+    }
+
+    #[test]
+    fn status_frame_reach_addresses_roundtrips_and_omits_when_empty() {
+        let empty = StatusFrame::default();
+        let wire_empty = serde_json::to_value(&empty).unwrap();
+        assert!(wire_empty.get("reach_addresses").is_none());
+
+        let with_addrs = StatusFrame {
+            reach_addresses: vec!["192.168.1.50:8443".into(), "100.88.12.34:8443".into()],
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&with_addrs).unwrap();
+        assert_eq!(
+            wire["reach_addresses"],
+            serde_json::json!(["192.168.1.50:8443", "100.88.12.34:8443"])
+        );
+        let parsed: StatusFrame = serde_json::from_value(wire).unwrap();
+        assert_eq!(parsed.reach_addresses, with_addrs.reach_addresses);
     }
 }

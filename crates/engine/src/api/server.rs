@@ -82,6 +82,9 @@ pub(crate) struct MachineIdentity {
     pub stuck: Arc<crate::machine::stuck::Before>,
     /// Why nothing can run here (cl-977).
     pub broken: Option<api::machine::Broken>,
+    /// Non-loopback candidate `host:port` endpoints where peers can reach this machine
+    /// (LAN first, then Tailscale/WireGuard CGNAT, then optional public address).
+    pub reach_addresses: Arc<std::sync::RwLock<Vec<String>>>,
 }
 
 pub(crate) async fn serve(

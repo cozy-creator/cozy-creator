@@ -142,6 +142,33 @@ impl Local {
         ready.reach.filter(|_| self.external_running())
     }
 
+    /// All non-loopback candidate `host:port` endpoints where peers can reach this computer's
+    /// machine (LAN first, then Tailscale/CGNAT, then optional public address).
+    pub(crate) fn reach_addresses(&self) -> Vec<String> {
+        if let Some((_, host)) = self.in_process() {
+            return host.reach_addresses();
+        }
+        #[derive(serde::Deserialize)]
+        struct Ready {
+            #[serde(default)]
+            reach_addresses: Vec<String>,
+            reach: Option<String>,
+        }
+        let Ok(bytes) = std::fs::read(self.ready()) else {
+            return vec![];
+        };
+        let Ok(ready) = serde_json::from_slice::<Ready>(&bytes) else {
+            return vec![];
+        };
+        if !self.external_running() {
+            return vec![];
+        }
+        if !ready.reach_addresses.is_empty() {
+            return ready.reach_addresses;
+        }
+        ready.reach.into_iter().collect()
+    }
+
     /// Where an already-running external Engine serves; none when none runs externally. One that
     /// holds the root and hasn't written where yet is waited for at most `START`, by its answer's file.
     pub(crate) async fn serving(&self) -> Result<Option<Endpoint>, Error> {
@@ -185,11 +212,17 @@ impl Local {
         stuck_now(self.root.clone(), self.start_log(), pid)
     }
 
-    /// Another computer's controller is authorized to use this machine (`cozy machine
-    /// authorize`): Calcifer starts it with itself, at login, and it stays up.
+    /// Another computer's controller is authorized to use this machine (`keys/authorized` or
+    /// `keys/peers.json`): Calcifer starts it with itself, at login, and it stays up.
     pub(crate) fn authorized(&self) -> bool {
         let text = std::fs::read_to_string(self.home.keys().join("authorized")).unwrap_or_default();
-        text.lines().any(|line| !line.split('#').next().unwrap_or_default().trim().is_empty())
+        if text.lines().any(|line| !line.split('#').next().unwrap_or_default().trim().is_empty()) {
+            return true;
+        }
+        std::fs::read(self.home.keys().join("peers.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).ok())
+            .is_some_and(|entries| !entries.is_empty())
     }
 
     /// Starts `local` in-process inside Calcifer via [`InProcessHost::boot_local`], or attaches
@@ -326,6 +359,7 @@ fn endpoint_of_host(host: &InProcessHost) -> Endpoint {
     Endpoint {
         worker_id: host.worker_id().to_owned(),
         address: host.machine().identity(),
+        addresses: vec![],
         pin: host.cert_pin(),
     }
 }

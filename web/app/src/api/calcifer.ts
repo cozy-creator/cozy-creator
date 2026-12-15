@@ -517,7 +517,11 @@ home: string,
  * The OS account Calcifer runs as (uid, or SID on Windows): the CLI and the page read it before a passphrase or recovery secret
  * leaves, which goes only to their own account's Calcifer (cl-1066).
  */
-os_user: string, };
+os_user: string,
+/**
+ * This controller's Ed25519 public key (unpadded base64url): always available even when `local` is disabled.
+ */
+controller_key?: string, };
 
 /**
  * One settled call of a run (the run's own function or a child call).
@@ -1424,6 +1428,14 @@ placeholder?: string | null, kind: MachineKind, state: MachineState, hub?: strin
  */
 alias?: string | null, address?: string | null,
 /**
+ * Candidate `host:port` endpoints for a peer machine (e.g. LAN, Tailscale, public), tried in order.
+ */
+addresses?: Array<string>,
+/**
+ * Trust tier for a peer machine (`compute` or `vault_peer`); absent for local and rental machines.
+ */
+tier?: PeerTier | null,
+/**
  * The sha256 of its pinned TLS leaf: what `cozy machine add … --fingerprint` takes.
  */
 fingerprint?: Digest | null,
@@ -1520,9 +1532,9 @@ held?: string | null,
 unheld?: string | null, };
 
 /**
- * What a machine is to Calcifer: this computer's, a rental, or another computer's added by address.
+ * What a machine is to Calcifer: this computer's, a rental, or another computer's paired or added peer.
  */
-export type MachineKind = "local" | "rental" | "added" | "unknown";
+export type MachineKind = "local" | "rental" | "peer" | "unknown";
 
 /**
  * `GET /v1/machines` (`?refresh=true` lists every Hub again first).
@@ -2307,6 +2319,11 @@ older: number, };
  * Where an installed package comes from (`GET /v1/packages/installed`).
  */
 export type PackageSource = "builtin" | "wasm";
+
+/**
+ * Trust tier of an authorized peer machine.
+ */
+export type PeerTier = "compute" | "vault_peer" | "unknown";
 
 /**
  * Pick up from here: a take, by mention, and the frame its new part starts at. Never written to its box; the take it makes records it.

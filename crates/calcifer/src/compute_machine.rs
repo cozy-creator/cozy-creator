@@ -165,7 +165,7 @@ impl RemoteMachine {
             worker: endpoint.worker_id.clone(),
         };
         Ok(Self {
-            machine: Machine::new(&endpoint.address, endpoint.pin, auth)?,
+            machine: Machine::with_addresses(&endpoint.address, &endpoint.addresses, endpoint.pin, auth)?,
             lanes: Arc::new(Mutex::new(vec![None; LANES])),
         })
     }

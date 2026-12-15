@@ -510,6 +510,7 @@ impl InProcessHost {
                 // Pass `broken = false` so `Before::watch` never calls `supervise::leave` inside Calcifer.
                 stuck: crate::machine::stuck::Before::watch(stuck, paths, false),
                 broken,
+                reach_addresses: Arc::default(),
             };
             let measured = crate::machine::receipt::Measured {
                 boot_id: &identity.authority.boot_id,
@@ -678,6 +679,12 @@ impl InProcessHost {
         self.reach.lock().unwrap().clone()
     }
 
+    /// All non-loopback candidate `host:port` endpoints where peers can reach this machine
+    /// (LAN first, then Tailscale/CGNAT, then optional public address); empty when purely in-process.
+    pub fn reach_addresses(&self) -> Vec<String> {
+        self.machine.identity.reach_addresses.read().unwrap().clone()
+    }
+
     /// Starts or stops the optional remote pinned-TLS HTTP listener to match whether another
     /// computer's controller is currently authorized (or `listen_host` was explicitly configured).
     /// When neither is true, zero HTTP listener sockets are bound.
@@ -693,6 +700,7 @@ impl InProcessHost {
                 handle.abort();
             }
             *self.reach.lock().unwrap() = None;
+            self.machine.identity.reach_addresses.write().unwrap().clear();
             return Ok(());
         }
         if remote.as_ref().is_some_and(|handle| !handle.is_finished()) {
@@ -708,7 +716,11 @@ impl InProcessHost {
             host,
             self.worker_port,
         )?;
-        let reach = crate::serve::reach(&listener, self.worker_port, None);
+        let reach_addrs = crate::serve::reach_addresses(&listener, self.worker_port, None);
+        let reach = reach_addrs
+            .first()
+            .cloned()
+            .or_else(|| crate::serve::reach(&listener, self.worker_port, None));
         listener.set_nonblocking(true)?;
         let _guard = self.runtime.enter();
         let listener = tokio::net::TcpListener::from_std(listener)?;
@@ -724,6 +736,7 @@ impl InProcessHost {
             .abort_handle();
         *remote = Some(handle);
         *self.reach.lock().unwrap() = reach;
+        *self.machine.identity.reach_addresses.write().unwrap() = reach_addrs;
         Ok(())
     }
 
@@ -755,6 +768,12 @@ impl InProcessHost {
             remote.abort();
         }
         *self.reach.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.machine
+            .identity
+            .reach_addresses
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         if let Err(error) = self.machine.runs.service.force_stop() {
             tracing::warn!("stopping in-process local machine: {error}");
         }
@@ -1684,6 +1703,7 @@ mod tests {
             mode: "shared",
             stuck: Before::watch(Vec::new(), paths, false),
             broken: None,
+            reach_addresses: Arc::default(),
         });
         let runs = Arc::new(Runs {
             service,

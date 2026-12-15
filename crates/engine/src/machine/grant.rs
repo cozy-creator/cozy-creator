@@ -1,15 +1,30 @@
 //! The machine's launch grant: what a Hub (rental) or this computer's home (local) gives
 //! it, judged once from [`crate::config`]'s load.
-use api::config::MachineConfig;
+use api::{config::MachineConfig, machine::PeerTier};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use platform::paths::Home;
 use ed25519_dalek::VerifyingKey;
+use platform::paths::Home;
+use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs,
     io,
     net::IpAddr,
     path::{Path, PathBuf},
 };
+
+/// One structured peer authorization entry persisted in `~/.cozy/keys/peers.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct PeerEntry {
+    pub(crate) public_key: String,
+    #[serde(default)]
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) tier: PeerTier,
+    #[serde(default)]
+    pub(crate) added_at_ms: i64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lifetime {
@@ -171,25 +186,68 @@ impl Grant {
     pub(crate) fn keys(&self, leased: Vec<VerifyingKey>) -> io::Result<crate::api::auth::Keys> {
         let (home, stamped) = (self.home.clone(), self.home.clone());
         let owner = self.home.clone();
-        let keys = crate::api::auth::Keys::read(leased, move || home_keys(&home), move || home_stamp(&stamped))?;
+        let keys = crate::api::auth::Keys::read(
+            leased,
+            move || home_keys_with_tiers(&home),
+            move || home_stamp(&stamped),
+        )?;
         Ok(keys.with_home_owner(move || home_owner(&owner).ok().flatten()))
     }
 }
 
-/// When the home's key files last changed: a removed key is refused at its next call.
-fn home_stamp(home: &Home) -> [Option<std::time::SystemTime>; 2] {
-    let at = |name: &str| fs::metadata(home.keys().join(name)).and_then(|m| m.modified()).ok();
-    [at("owner.pem"), at("authorized")]
+/// Path to the structured peer ACL file (`~/.cozy/keys/peers.json`).
+pub(crate) fn peers_file(home: &Home) -> PathBuf {
+    home.keys().join("peers.json")
 }
 
-/// The controllers the home admits, besides a rental's lease: the public half of its owner
-/// key (`keys/owner.pem`, this computer's Calcifer's signer) and one unpadded base64url Ed25519
-/// key per line of `keys/authorized` (`cozy machine authorize`; `#` starts a comment). Either
-/// may be absent.
-pub(crate) fn home_keys(home: &Home) -> io::Result<Vec<VerifyingKey>> {
-    let mut keys: Vec<VerifyingKey> = home_owner(home)?.into_iter().collect();
-    keys.extend(authorized_keys(home)?);
-    Ok(keys)
+/// When the home's key files last changed (size + mtime): a removed or updated key takes effect
+/// on its next call without restarting the engine.
+fn home_stamp(home: &Home) -> crate::api::auth::Stamp {
+    let at = |path: PathBuf| {
+        fs::metadata(path)
+            .map(|meta| (meta.len(), meta.modified().ok()))
+            .unwrap_or((0, None))
+    };
+    [
+        at(home.keys().join("owner.pem")),
+        at(home.keys().join("authorized")),
+        at(peers_file(home)),
+    ]
+}
+
+/// The controllers the home admits, besides a rental's lease, together with their trust tiers:
+/// - `keys/owner.pem` (this computer's own Calcifer): `PeerTier::VaultPeer`
+/// - `keys/peers.json`: structured `PeerEntry` records with explicit `PeerTier`
+/// - `keys/authorized` (legacy): bare unpadded base64url Ed25519 keys, loaded as `PeerTier::Compute`
+///
+/// When a key appears in both `peers.json` and `authorized`, its structured `peers.json` tier wins.
+pub(crate) fn home_keys_with_tiers(home: &Home) -> io::Result<crate::api::auth::HomeKeys> {
+    let mut keys: Vec<VerifyingKey> = Vec::new();
+    let mut tiers: HashMap<String, PeerTier> = HashMap::new();
+
+    if let Some(owner) = home_owner(home)? {
+        tiers.insert(encode_public_key(&owner), PeerTier::VaultPeer);
+        keys.push(owner);
+    }
+
+    for entry in peer_entries(home)? {
+        let vk = public_key(entry.public_key.trim())?;
+        let encoded = encode_public_key(&vk);
+        tiers.insert(encoded, entry.tier);
+        if !keys.contains(&vk) {
+            keys.push(vk);
+        }
+    }
+
+    for vk in authorized_keys(home)? {
+        let encoded = encode_public_key(&vk);
+        tiers.entry(encoded).or_insert(PeerTier::Compute);
+        if !keys.contains(&vk) {
+            keys.push(vk);
+        }
+    }
+
+    Ok(crate::api::auth::HomeKeys { keys, tiers })
 }
 
 /// The public half of the home's owner key (`keys/owner.pem`), when it has one.
@@ -203,7 +261,37 @@ fn home_owner(home: &Home) -> io::Result<Option<VerifyingKey>> {
     }
 }
 
-/// The keys of `keys/authorized`: other computers' controllers.
+/// Structured peer entries from `keys/peers.json`. Missing file returns an empty list.
+pub(crate) fn peer_entries(home: &Home) -> io::Result<Vec<PeerEntry>> {
+    let path = peers_file(home);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e),
+    };
+    if text.trim().is_empty() {
+        return Ok(vec![]);
+    }
+    let entries: Vec<PeerEntry> = serde_json::from_str(&text)
+        .map_err(|e| invalid(&format!("{}: {e}", path.display())))?;
+    for entry in &entries {
+        let _ = public_key(entry.public_key.trim())?;
+    }
+    Ok(entries)
+}
+
+/// Atomically writes structured peer entries to `keys/peers.json` with mode 0600.
+#[allow(dead_code)]
+pub(crate) fn write_peer_entries(home: &Home, entries: &[PeerEntry]) -> io::Result<()> {
+    let path = peers_file(home);
+    if let Some(dir) = path.parent() {
+        platform::durable::private_dir(dir).map_err(io::Error::other)?;
+    }
+    let bytes = serde_json::to_vec_pretty(entries).map_err(io::Error::other)?;
+    platform::durable::replace(&path, &bytes, 0o600).map_err(io::Error::other)
+}
+
+/// The keys of `keys/authorized`: other computers' controllers (legacy flat file, `PeerTier::Compute`).
 fn authorized_keys(home: &Home) -> io::Result<Vec<VerifyingKey>> {
     let text = match fs::read_to_string(home.keys().join("authorized")) {
         Ok(text) => text,
@@ -214,10 +302,16 @@ fn authorized_keys(home: &Home) -> io::Result<Vec<VerifyingKey>> {
     lines.filter(|line| !line.is_empty()).map(public_key).collect()
 }
 
-/// Whether another computer's controller is authorized to use this computer's machine, which
-/// then stays up when idle. An unreadable file authorizes nobody.
+/// Whether another computer's controller is authorized to use this computer's machine (via
+/// either `keys/authorized` or `keys/peers.json`), which then stays up when idle.
+/// An unreadable file authorizes nobody.
 pub(crate) fn authorized(home: &Home) -> bool {
     authorized_keys(home).is_ok_and(|keys| !keys.is_empty())
+        || peer_entries(home).is_ok_and(|entries| !entries.is_empty())
+}
+
+fn encode_public_key(key: &VerifyingKey) -> String {
+    URL_SAFE_NO_PAD.encode(key.to_bytes())
 }
 
 fn public_key(spelled: &str) -> io::Result<VerifyingKey> {
@@ -260,4 +354,121 @@ fn clean_absolute(path: &Path, name: &str) -> io::Result<()> {
 
 fn invalid(detail: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, detail.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+
+    fn key_pair(seed: u8) -> (VerifyingKey, String) {
+        let vk = SigningKey::from_bytes(&[seed; 32]).verifying_key();
+        let encoded = encode_public_key(&vk);
+        (vk, encoded)
+    }
+
+    #[test]
+    fn peers_json_and_legacy_authorized_load_with_expected_tiers_and_hot_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        fs::create_dir_all(home.keys()).unwrap();
+
+        let (vk_legacy, key_legacy) = key_pair(1);
+        let (vk_vault, key_vault) = key_pair(2);
+        let (vk_compute, key_compute) = key_pair(3);
+        let (_vk_unknown, key_unknown) = key_pair(4);
+
+        // Legacy `authorized` alone: loads bare key as `PeerTier::Compute`.
+        fs::write(
+            home.keys().join("authorized"),
+            format!("# legacy controller\n{key_legacy}\n{key_vault}\n"),
+        )
+        .unwrap();
+        assert!(authorized(&home));
+
+        // Structured `peers.json`: overrides `key_vault` to `VaultPeer` and adds `key_compute`.
+        write_peer_entries(
+            &home,
+            &[
+                PeerEntry {
+                    public_key: key_vault.clone(),
+                    name: "macbook".into(),
+                    tier: PeerTier::VaultPeer,
+                    added_at_ms: 1_700_000_000_000,
+                },
+                PeerEntry {
+                    public_key: key_compute.clone(),
+                    name: "render-box".into(),
+                    tier: PeerTier::Compute,
+                    added_at_ms: 1_700_000_001_000,
+                },
+            ],
+        )
+        .unwrap();
+
+        let home_for_source = home.clone();
+        let home_for_stamp = home.clone();
+        let keys = crate::api::auth::Keys::read(
+            vec![],
+            move || home_keys_with_tiers(&home_for_source),
+            move || home_stamp(&home_for_stamp),
+        )
+        .unwrap();
+
+        let admitted = keys.admitted();
+        assert_eq!(admitted.len(), 3, "duplicate key across peers.json and authorized must be deduplicated");
+        assert!(admitted.contains(&vk_legacy));
+        assert!(admitted.contains(&vk_vault));
+        assert!(admitted.contains(&vk_compute));
+
+        assert_eq!(keys.tier_for(&key_legacy), Some(PeerTier::Compute));
+        assert_eq!(keys.tier_for(&key_vault), Some(PeerTier::VaultPeer));
+        assert_eq!(keys.tier_for(&key_compute), Some(PeerTier::Compute));
+        assert_eq!(keys.tier_for(&key_unknown), None);
+
+        // Hot-reload: remove `key_compute` from `peers.json` and promote `key_legacy` to `VaultPeer`.
+        write_peer_entries(
+            &home,
+            &[
+                PeerEntry {
+                    public_key: key_vault.clone(),
+                    name: "macbook".into(),
+                    tier: PeerTier::VaultPeer,
+                    added_at_ms: 1_700_000_000_000,
+                },
+                PeerEntry {
+                    public_key: key_legacy.clone(),
+                    name: "studio-laptop".into(),
+                    tier: PeerTier::VaultPeer,
+                    added_at_ms: 1_700_000_002_000,
+                },
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(keys.tier_for(&key_legacy), Some(PeerTier::VaultPeer));
+        assert_eq!(keys.tier_for(&key_compute), None);
+        assert_eq!(keys.tier_for(&key_vault), Some(PeerTier::VaultPeer));
+    }
+
+    #[test]
+    fn authorized_returns_true_when_only_peers_json_is_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        fs::create_dir_all(home.keys()).unwrap();
+        assert!(!authorized(&home));
+
+        let (_, key_peer) = key_pair(9);
+        write_peer_entries(
+            &home,
+            &[PeerEntry {
+                public_key: key_peer,
+                name: "desktop".into(),
+                tier: PeerTier::VaultPeer,
+                added_at_ms: 1_700_000_000_000,
+            }],
+        )
+        .unwrap();
+        assert!(authorized(&home));
+    }
 }

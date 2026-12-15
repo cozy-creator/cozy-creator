@@ -94,7 +94,7 @@ export const stateClass = (machine: Machine) =>
           : "s-queued"
 
 export const kindWords = (machine: Machine) =>
-  machine.kind === "local" ? "This computer" : machine.kind === "added" ? "Added computer" : "Rental"
+  machine.kind === "local" ? "This computer" : machine.kind === "peer" ? "Peer computer" : "Rental"
 
 /** When an idle machine ends itself; a rental with work names no deadline and ends after it. */
 export function endsWords(machine: Machine, now: number): string {

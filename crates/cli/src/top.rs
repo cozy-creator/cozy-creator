@@ -1467,6 +1467,8 @@ mod tests {
             rental_id: (kind == MachineKind::Rental).then(|| format!("rent-{name}")),
             alias: None,
             address: None,
+            addresses: vec![],
+            tier: None,
             fingerprint: None,
             reason: None,
             broken: None,

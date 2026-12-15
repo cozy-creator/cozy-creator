@@ -696,6 +696,7 @@ mod tests {
                 state: MachineState::Ready,
                 served: true,
                 reason: None,
+                tier: None,
             })
             .unwrap();
     }

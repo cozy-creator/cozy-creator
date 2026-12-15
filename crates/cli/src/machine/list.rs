@@ -630,7 +630,7 @@ fn older(version: &str, floor: &str) -> bool {
 fn kind(m: &Machine) -> &'static str {
     match m.kind {
         MachineKind::Local => "local",
-        MachineKind::Added => "added",
+        MachineKind::Peer => "peer",
         MachineKind::Rental => "rental",
         MachineKind::Unknown => "unknown",
     }

@@ -1,14 +1,16 @@
 //! Authorized signing keys and the lifetimes of capability-authenticated streams.
+use api::{error::Error, machine::PeerTier};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ed25519_dalek::VerifyingKey;
+use futures_util::Stream;
 use std::{
+    collections::HashMap,
     future::Future,
     pin::Pin,
     sync::{Arc, RwLock},
     task::{Context, Poll},
     time::Duration,
 };
-use api::error::Error;
-use futures_util::Stream;
 
 #[derive(Clone)]
 pub(crate) struct Authority {
@@ -17,31 +19,41 @@ pub(crate) struct Authority {
     pub keys: Keys,
 }
 
+/// Home-sourced keys and their peer trust tiers, loaded from `owner.pem`, `peers.json`, and `authorized`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HomeKeys {
+    pub(crate) keys: Vec<VerifyingKey>,
+    /// Unpadded base64url Ed25519 public key -> trust tier.
+    pub(crate) tiers: HashMap<String, PeerTier>,
+}
+
 /// The signing keys this machine admits, shared by every clone of its Authority: the granted
 /// ones and its home's. A rental's granted set is the Hub's: the boot keys hold until the Hub
 /// answers, and each answer holds until the next. Only the Hub's answer changes it: a Hub this
 /// machine cannot reach is weather and changes nothing, a denial revokes at once. The home's are
-/// this computer's own controllers (its Calcifer's owner key, `cozy machine authorize`'s keys), on
-/// a laptop and on a pod alike, read again when a signer is unknown. Losing authority never
+/// this computer's own controllers (its Calcifer's owner key, `peers.json` and `authorized` keys),
+/// on a laptop and on a pod alike, read again when a signer is unknown. Losing authority never
 /// cancels accepted work.
 #[derive(Clone)]
 pub(crate) struct Keys {
     granted: Arc<RwLock<Vec<VerifyingKey>>>,
     home: Arc<RwLock<Vec<VerifyingKey>>>,
+    tiers: Arc<RwLock<HashMap<String, PeerTier>>>,
     changes: Arc<tokio::sync::watch::Sender<u64>>,
-    source: Option<Arc<dyn Fn() -> std::io::Result<Vec<VerifyingKey>> + Send + Sync>>,
+    source: Option<Arc<dyn Fn() -> std::io::Result<HomeKeys> + Send + Sync>>,
     /// When the home's files changed last, as `stamp` reads it, and as it was when read.
     stamp: Option<Arc<dyn Fn() -> Stamp + Send + Sync>>,
     stamped: Arc<RwLock<Stamp>>,
     /// The home's owner key (`keys/owner.pem`: this computer's Calcifer, a pod's own shell), as it reads now.
     home_owner: Option<Arc<dyn Fn() -> Option<VerifyingKey> + Send + Sync>>,
 }
-type Stamp = [Option<std::time::SystemTime>; 2];
+pub(crate) type Stamp = [(u64, Option<std::time::SystemTime>); 3];
 impl Keys {
     pub(crate) fn fixed(keys: Vec<VerifyingKey>) -> Self {
         Self {
             granted: Arc::new(RwLock::new(keys)),
             home: Arc::default(),
+            tiers: Arc::default(),
             changes: Arc::new(tokio::sync::watch::channel(0).0),
             source: None,
             stamp: None,
@@ -59,17 +71,35 @@ impl Keys {
         self.granted.read().unwrap().iter().any(|k| k.as_bytes() == key)
             || self.home_owner.as_ref().and_then(|owner| owner()).is_some_and(|k| k.as_bytes() == key)
     }
+    /// Trust tier for `public_key` (unpadded base64url Ed25519 key), reloading home key files
+    /// when `peers.json`, `authorized`, or `owner.pem` changed.
+    #[allow(dead_code)]
+    pub(crate) fn tier_for(&self, public_key: &str) -> Option<PeerTier> {
+        self.fresh();
+        let trimmed = public_key.trim();
+        if let Some(&tier) = self.tiers.read().unwrap().get(trimmed) {
+            return Some(tier);
+        }
+        if let Ok(raw) = URL_SAFE_NO_PAD.decode(trimmed) {
+            if let Ok(bytes) = <[u8; 32]>::try_from(raw) {
+                if self.granted.read().unwrap().iter().any(|k| k.as_bytes() == &bytes) {
+                    return Some(PeerTier::Compute);
+                }
+            }
+        }
+        None
+    }
     /// `granted`, and the home's keys `source` reads: read again when `stamp` says the home's
-    /// files changed (`cozy machine authorize`, `--remove`: the next call), and when a signer is
-    /// unknown.
+    /// files changed (`peers.json`, `authorized`, `owner.pem`), and when a signer is unknown.
     pub(crate) fn read(
         granted: Vec<VerifyingKey>,
-        source: impl Fn() -> std::io::Result<Vec<VerifyingKey>> + Send + Sync + 'static,
+        source: impl Fn() -> std::io::Result<HomeKeys> + Send + Sync + 'static,
         stamp: impl Fn() -> Stamp + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
         let (at, home) = (stamp(), source()?);
         let keys = Self { source: Some(Arc::new(source)), stamp: Some(Arc::new(stamp)), ..Self::fixed(granted) };
-        *keys.home.write().unwrap() = home;
+        *keys.home.write().unwrap() = home.keys;
+        *keys.tiers.write().unwrap() = home.tiers;
         *keys.stamped.write().unwrap() = at;
         Ok(keys)
     }
@@ -83,8 +113,11 @@ impl Keys {
         match source() {
             Ok(home) => {
                 *self.stamped.write().unwrap() = at;
-                if home != *self.home.read().unwrap() {
-                    *self.home.write().unwrap() = home;
+                let keys_changed = home.keys != *self.home.read().unwrap();
+                let tiers_changed = home.tiers != *self.tiers.read().unwrap();
+                if keys_changed || tiers_changed {
+                    *self.home.write().unwrap() = home.keys;
+                    *self.tiers.write().unwrap() = home.tiers;
                     self.changed();
                 }
             }
@@ -100,13 +133,21 @@ impl Keys {
     /// first calls, as its key is written): the set read decides, not the one refused.
     pub(crate) fn check<T, E>(&self, check: impl Fn(&[VerifyingKey]) -> Result<T, E>) -> Result<T, E> {
         self.fresh();
-        let before = self.home.read().unwrap().clone();
+        let before_keys = self.home.read().unwrap().clone();
+        let before_tiers = self.tiers.read().unwrap().clone();
         let first = check(&self.admitted());
         let (Err(_), Some(source)) = (&first, &self.source) else { return first };
+        let at = self.stamp.as_ref().map(|stamp| stamp());
         match source() {
-            Ok(home) if home != before => {
-                if home != *self.home.read().unwrap() {
-                    *self.home.write().unwrap() = home;
+            Ok(home) if home.keys != before_keys || home.tiers != before_tiers => {
+                if let Some(at) = at {
+                    *self.stamped.write().unwrap() = at;
+                }
+                let keys_changed = home.keys != *self.home.read().unwrap();
+                let tiers_changed = home.tiers != *self.tiers.read().unwrap();
+                if keys_changed || tiers_changed {
+                    *self.home.write().unwrap() = home.keys;
+                    *self.tiers.write().unwrap() = home.tiers;
                     self.changed();
                 }
                 check(&self.admitted())

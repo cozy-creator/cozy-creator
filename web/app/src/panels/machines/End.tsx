@@ -31,7 +31,7 @@ export function End({ machine }: { machine: Machine }) {
     })
 
   if (machine.kind === "local" || machine.state === "ended") return null
-  if (machine.kind === "added") {
+  if (machine.kind === "peer") {
     return (
       <>
         <Confirm

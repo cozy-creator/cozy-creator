@@ -12,7 +12,7 @@ use std::{
 
 use crate::project::vault;
 use api::{
-    calcifer::{Agreed, Call, Event, ItemStatus, Kind, Machine, MachineKind, MachineState, Memo, OutputItem, Reason, Retry, Run, Status, Warning},
+    calcifer::{Agreed, Call, Event, ItemStatus, Kind, Machine, MachineKind, MachineState, Memo, OutputItem, PeerTier, Reason, Retry, Run, Status, Warning},
     config::Origin,
     ids::{Digest, RunId},
     machine as v1,
@@ -30,7 +30,7 @@ pub(crate) const VERSION: i64 = 9;
 const SCHEMA: &str = "
     CREATE TABLE machines (
         name TEXT PRIMARY KEY,
-        kind TEXT NOT NULL CHECK (kind IN ('local', 'rental', 'added')),
+        kind TEXT NOT NULL CHECK (kind IN ('local', 'rental', 'added', 'peer')),
         hub TEXT NOT NULL DEFAULT '',
         rental_id TEXT,
         worker_id TEXT,
@@ -43,7 +43,9 @@ const SCHEMA: &str = "
         created_at INTEGER NOT NULL,
         alias TEXT,
         held TEXT,
-        ended_at INTEGER
+        ended_at INTEGER,
+        addresses TEXT NOT NULL DEFAULT '[]',
+        tier TEXT
     ) STRICT;
     CREATE UNIQUE INDEX machines_rental ON machines (rental_id) WHERE rental_id IS NOT NULL;
     CREATE UNIQUE INDEX machines_alias ON machines (alias) WHERE alias IS NOT NULL;
@@ -136,6 +138,25 @@ fn task_column(writer: &mut Connection) -> Result<()> {
     let has: bool = writer.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('runs') WHERE name = 'task')", [], |r| r.get(0))?;
     if !has {
         writer.execute_batch("ALTER TABLE runs ADD COLUMN task TEXT NOT NULL DEFAULT ''")?;
+    }
+    Ok(())
+}
+
+/// Multi-address peer endpoints and trust tiers (Issue #4559): additive columns on `machines` so
+/// existing `state.db` files upgrade cleanly with zero data loss.
+fn machine_columns(writer: &mut Connection) -> Result<()> {
+    let has = |column: &str| -> rusqlite::Result<bool> {
+        writer.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('machines') WHERE name = ?1)",
+            [column],
+            |r| r.get(0),
+        )
+    };
+    if !has("addresses")? {
+        writer.execute_batch("ALTER TABLE machines ADD COLUMN addresses TEXT NOT NULL DEFAULT '[]'")?;
+    }
+    if !has("tier")? {
+        writer.execute_batch("ALTER TABLE machines ADD COLUMN tier TEXT")?;
     }
     Ok(())
 }
@@ -505,6 +526,8 @@ impl Task {
 pub struct Endpoint {
     pub worker_id: String,
     pub address: String,
+    /// Ordered candidate `host:port` endpoints for a peer machine (LAN, Tailscale, public).
+    pub addresses: Vec<String>,
     pub pin: [u8; 32],
 }
 
@@ -521,6 +544,8 @@ pub struct MachineRow {
     /// It had an endpoint once: runs it never confirmed may be placed elsewhere.
     pub served: bool,
     pub reason: Option<String>,
+    /// Trust tier for a peer machine; `None` for local and rental machines.
+    pub tier: Option<PeerTier>,
 }
 
 /// Durable effects of a run of machine frames, recorded in one transaction.
@@ -2090,8 +2115,12 @@ impl Store {
                 tx.pragma_update(None, "user_version", VERSION)?;
                 tx.commit()?;
             }
-            // One an RC build cut before cl-1028 has no job type on its runs.
-            VERSION => task_column(&mut writer)?,
+            // One an RC build cut before cl-1028 has no job type on its runs; stores from before #4559
+            // gain `addresses` and `tier` on `machines` additively with zero data loss.
+            VERSION => {
+                task_column(&mut writer)?;
+                machine_columns(&mut writer)?;
+            }
             older if older < VERSION => return Err(StoreError::Older(older)),
             newer => return Err(StoreError::Version(newer)),
         }
@@ -2314,6 +2343,15 @@ impl Store {
 
     pub(crate) fn put_machine(&self, machine: &MachineRow) -> Result<()> {
         self.write(|tx| put_machine_in(tx, machine))
+    }
+
+    /// Persists updated candidate `addresses` (JSON array) for a machine without touching its other fields.
+    pub(crate) fn update_machine_addresses(&self, name: &str, addresses: &[String]) -> Result<()> {
+        let json = serde_json::to_string(addresses).unwrap_or_else(|_| "[]".into());
+        self.write(|tx| {
+            tx.execute("UPDATE machines SET addresses = ?2 WHERE name = ?1", params![name, json])?;
+            Ok(())
+        })
     }
 
     /// Keeps `text` as the newest of the machine's own lines, in place of those kept before (cl-1012).
@@ -2739,10 +2777,16 @@ const MACHINE_LOGS: &str = "
     ) STRICT;";
 
 fn put_machine_in(tx: &Transaction, machine: &MachineRow) -> Result<()> {
-    let (worker, address, pin) = match &machine.endpoint {
-        Some(e) => (Some(&e.worker_id), Some(&e.address), Some(e.pin.to_vec())),
-        None => (None, None, None),
+    let (worker, address, pin, addresses_json) = match &machine.endpoint {
+        Some(e) => (
+            Some(&e.worker_id),
+            Some(&e.address),
+            Some(e.pin.to_vec()),
+            serde_json::to_string(&e.addresses).unwrap_or_else(|_| "[]".into()),
+        ),
+        None => (None, None, None, "[]".to_owned()),
     };
+    let tier = machine.tier.map(PeerTier::as_str);
     // A new machine under an ended one's name keeps none of its lines.
     if machine.state != MachineState::Ended {
         tx.execute(
@@ -2752,11 +2796,12 @@ fn put_machine_in(tx: &Transaction, machine: &MachineRow) -> Result<()> {
     }
     tx.execute(
         "INSERT INTO machines (name, kind, hub, rental_id, worker_id, address, pin, key, state,
-             served, reason, created_at, ended_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, CASE WHEN ?9 = 'ended' THEN ?12 END)
+             served, reason, created_at, ended_at, addresses, tier)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, CASE WHEN ?9 = 'ended' THEN ?12 END, ?13, ?14)
          ON CONFLICT (name) DO UPDATE SET kind = ?2, hub = ?3, rental_id = ?4, worker_id = ?5,
              address = ?6, pin = ?7, key = ?8, state = ?9, served = served OR ?10, reason = ?11,
-             held = CASE WHEN rental_id IS ?4 THEN held END, ended_at = CASE WHEN ?9 = 'ended' THEN coalesce(ended_at, ?12) END",
+             held = CASE WHEN rental_id IS ?4 THEN held END, ended_at = CASE WHEN ?9 = 'ended' THEN coalesce(ended_at, ?12) END,
+             addresses = ?13, tier = ?14",
         params![
             machine.name,
             machine_kind(machine.kind),
@@ -2770,6 +2815,8 @@ fn put_machine_in(tx: &Transaction, machine: &MachineRow) -> Result<()> {
             machine.served || machine.endpoint.is_some(),
             machine.reason,
             now_ms(),
+            addresses_json,
+            tier,
         ],
     )?;
     Ok(())
@@ -2990,7 +3037,7 @@ fn run_in(conn: &Connection, id: &str) -> Result<Option<RunRow>> {
         .transpose()
 }
 
-const MACHINE_COLUMNS: &str = "name, kind, hub, rental_id, worker_id, address, pin, key, state, served, reason";
+const MACHINE_COLUMNS: &str = "name, kind, hub, rental_id, worker_id, address, pin, key, state, served, reason, addresses, tier";
 
 fn machine_row(r: &Row) -> rusqlite::Result<Result<MachineRow>> {
     let kind: String = r.get(1)?;
@@ -2999,8 +3046,21 @@ fn machine_row(r: &Row) -> rusqlite::Result<Result<MachineRow>> {
     let pin: Option<Vec<u8>> = r.get(6)?;
     let key: String = r.get(7)?;
     let state: String = r.get(8)?;
+    let addresses_json: String = r.get(11)?;
+    let addresses: Vec<String> = serde_json::from_str(&addresses_json).unwrap_or_default();
+    let tier: Option<String> = r.get(12)?;
+    let tier = tier.map(|value| match value.as_str() {
+        "compute" => PeerTier::Compute,
+        "vault_peer" => PeerTier::VaultPeer,
+        _ => PeerTier::Unknown,
+    });
     let endpoint = match (worker, address, pin.map(<[u8; 32]>::try_from)) {
-        (Some(worker_id), Some(address), Some(Ok(pin))) => Some(Endpoint { worker_id, address, pin }),
+        (Some(worker_id), Some(address), Some(Ok(pin))) => Some(Endpoint {
+            worker_id,
+            address,
+            addresses,
+            pin,
+        }),
         (None, None, None) => None,
         _ => return Ok(Err(StoreError::Corrupt("a machine endpoint".into()))),
     };
@@ -3009,7 +3069,8 @@ fn machine_row(r: &Row) -> rusqlite::Result<Result<MachineRow>> {
         kind: match kind.as_str() {
             "local" => MachineKind::Local,
             "rental" => MachineKind::Rental,
-            _ => MachineKind::Added,
+            "peer" | "added" => MachineKind::Peer,
+            _ => MachineKind::Peer,
         },
         hub: r.get(2)?,
         rental_id: r.get(3)?,
@@ -3022,6 +3083,7 @@ fn machine_row(r: &Row) -> rusqlite::Result<Result<MachineRow>> {
         },
         served: r.get(9)?,
         reason: r.get(10)?,
+        tier,
     }))
 }
 
@@ -3035,8 +3097,9 @@ fn move_machine(tx: &Transaction, from: &str, to: &str, alias: Option<&str>) -> 
     tx.execute("UPDATE machines SET rental_id = NULL, alias = NULL WHERE name = ?1", [from])?;
     tx.execute(
         "INSERT INTO machines (name, kind, hub, rental_id, worker_id, address, pin, key, state, served,
-             reason, created_at, alias)
-         SELECT ?2, kind, hub, ?3, worker_id, address, pin, key, state, served, reason, created_at, ?4
+             reason, created_at, alias, addresses, tier)
+         SELECT ?2, kind, hub, ?3, worker_id, address, pin, key, state, served, reason, created_at, ?4,
+             addresses, tier
          FROM machines WHERE name = ?1",
         params![from, to, rental, held.as_deref().or(alias)],
     )?;
@@ -3138,7 +3201,9 @@ fn machine_kind(kind: MachineKind) -> &'static str {
     match kind {
         MachineKind::Local => "local",
         MachineKind::Rental => "rental",
-        MachineKind::Added => "added",
+        // Stored as 'added' in SQLite so existing v9 stores whose `machines` table has
+        // `CHECK (kind IN ('local', 'rental', 'added'))` accept peer rows without a table rebuild.
+        MachineKind::Peer => "added",
         MachineKind::Unknown => "unknown",
     }
 }
@@ -3165,6 +3230,8 @@ impl From<&MachineRow> for Machine {
             rental_id: row.rental_id.clone(),
             alias: None,
             address: row.endpoint.as_ref().map(|e| e.address.clone()),
+            addresses: row.endpoint.as_ref().map(|e| e.addresses.clone()).unwrap_or_default(),
+            tier: row.tier,
             fingerprint: row.endpoint.as_ref().map(|e| Digest::from_bytes(e.pin)),
             reason: row.reason.clone(),
             broken: None,

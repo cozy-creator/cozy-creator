@@ -22,7 +22,7 @@ pub mod inspect;
 pub mod hub;
 pub mod project;
 pub use crate::machine::{GpuReading, GpuUse, HeldAnswer, HeldObject, HeldRequest, RemoveModel, RemovedModel};
-pub use crate::node_status::{NODE_PROTOCOL_VERSION, NodePhase, NodeStatus, node_cap};
+pub use crate::node_status::{NODE_PROTOCOL_VERSION, NodePhase, NodeStatus, PeerTier, node_cap};
 pub mod report;
 pub mod render_plan;
 pub mod node;
@@ -1318,7 +1318,7 @@ pub enum StreamEvent {
     Resync,
 }
 
-/// What a machine is to Calcifer: this computer's, a rental, or another computer's added by address.
+/// What a machine is to Calcifer: this computer's, a rental, or another computer's paired or added peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
@@ -1327,8 +1327,9 @@ pub enum MachineKind {
     Local,
     /// A machine rented through a Hub.
     Rental,
-    /// Another computer's machine, added by address.
-    Added,
+    /// Another computer's machine, paired or added by address.
+    #[serde(alias = "added")]
+    Peer,
     /// A machine kind this reader does not know.
     #[serde(other)]
     Unknown,
@@ -1373,6 +1374,12 @@ pub struct Machine {
     pub alias: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
+    /// Candidate `host:port` endpoints for a peer machine (e.g. LAN, Tailscale, public), tried in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<String>,
+    /// Trust tier for a peer machine (`compute` or `vault_peer`); absent for local and rental machines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<PeerTier>,
     /// The sha256 of its pinned TLS leaf: what `cozy machine add … --fingerprint` takes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<Digest>,
@@ -2137,16 +2144,16 @@ pub fn render_set(machines: &[Machine]) -> Vec<On> {
         })
         .collect();
     rented.sort_by_key(load_key);
-    let mut added: Vec<&Machine> = machines
+    let mut peers: Vec<&Machine> = machines
         .iter()
         .filter(|machine| {
-            machine.kind == MachineKind::Added
+            machine.kind == MachineKind::Peer
                 && machine.state == MachineState::Ready
                 && healthy(machine)
         })
         .collect();
-    added.sort_by_key(load_key);
-    let mut set: Vec<On> = rented.into_iter().chain(added).map(|machine| On::Machine(machine.name.clone())).collect();
+    peers.sort_by_key(load_key);
+    let mut set: Vec<On> = rented.into_iter().chain(peers).map(|machine| On::Machine(machine.name.clone())).collect();
     if set.is_empty() || platform::Os::CURRENT.local_inference() {
         set.push(On::Machine("local".into()));
     }
@@ -2635,6 +2642,9 @@ pub struct CalciferStatus {
     /// leaves, which goes only to their own account's Calcifer (cl-1066).
     #[serde(default)]
     pub os_user: String,
+    /// This controller's Ed25519 public key (unpadded base64url): always available even when `local` is disabled.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub controller_key: String,
 }
 
 /// `GET /v1/cut`: what the legacy cut (cl-1003) still keeps for projects on this computer, for `cozy doctor`.
@@ -2963,11 +2973,77 @@ mod tests {
         target.unreachable = Some("disconnected".into());
         assert!(target.require_remote_build().is_err());
         target.unreachable = None;
-        target.kind = MachineKind::Added;
+        target.kind = MachineKind::Peer;
         assert!(target.require_remote_build().is_err());
         target.kind = MachineKind::Rental;
         target.state = MachineState::Ended;
         assert!(target.require_remote_build().is_err());
+    }
+
+    #[test]
+    fn machine_kind_peer_accepts_peer_and_legacy_added_and_serializes_peer() {
+        assert_eq!(
+            serde_json::from_str::<MachineKind>(r#""peer""#).unwrap(),
+            MachineKind::Peer
+        );
+        assert_eq!(
+            serde_json::from_str::<MachineKind>(r#""added""#).unwrap(),
+            MachineKind::Peer
+        );
+        assert_eq!(
+            serde_json::to_string(&MachineKind::Peer).unwrap(),
+            r#""peer""#
+        );
+
+        let peer_machine: Machine = serde_json::from_value(serde_json::json!({
+            "name": "desktop-5090",
+            "kind": "added",
+            "state": "ready",
+            "address": "192.168.1.50:8443",
+            "addresses": ["192.168.1.50:8443", "100.64.12.34:8443"],
+            "tier": "vault_peer"
+        }))
+        .unwrap();
+        assert_eq!(peer_machine.kind, MachineKind::Peer);
+        assert_eq!(peer_machine.tier, Some(PeerTier::VaultPeer));
+        assert_eq!(
+            peer_machine.addresses,
+            vec!["192.168.1.50:8443", "100.64.12.34:8443"]
+        );
+
+        let wire = serde_json::to_value(&peer_machine).unwrap();
+        assert_eq!(wire["kind"], "peer");
+        assert_eq!(wire["tier"], "vault_peer");
+        assert_eq!(
+            wire["addresses"],
+            serde_json::json!(["192.168.1.50:8443", "100.64.12.34:8443"])
+        );
+    }
+
+    #[test]
+    fn calcifer_status_controller_key_is_optional_on_wire_and_roundtrips() {
+        let legacy: CalciferStatus = serde_json::from_value(serde_json::json!({
+            "version": "0.29.0",
+            "os": "macos",
+            "local_usable": false,
+            "signed_in": true
+        }))
+        .unwrap();
+        assert!(legacy.controller_key.is_empty());
+        let wire_empty = serde_json::to_value(&legacy).unwrap();
+        assert!(wire_empty.get("controller_key").is_none());
+
+        let with_key = CalciferStatus {
+            controller_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            ..legacy
+        };
+        let wire = serde_json::to_value(&with_key).unwrap();
+        assert_eq!(
+            wire["controller_key"],
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        );
+        let parsed: CalciferStatus = serde_json::from_value(wire).unwrap();
+        assert_eq!(parsed.controller_key, with_key.controller_key);
     }
 
     #[test]

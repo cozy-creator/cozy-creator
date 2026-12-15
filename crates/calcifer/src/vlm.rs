@@ -325,7 +325,7 @@ pub(crate) struct VlmMachineCandidate {
 /// Additional routing constraints derived from the project and environment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct VlmSelectionOptions {
-    /// When `true`, the project is encrypted and must never route onto `MachineKind::Added`
+    /// When `true`, the project is encrypted and must never route onto `MachineKind::Peer`
     /// machines (which may belong to another user/host).
     pub(crate) project_encrypted: bool,
     /// When `true`, `COZY_VLM_MODEL` was explicitly overridden, bypassing the default 16 GiB
@@ -551,7 +551,7 @@ fn gpu_load(frame: &v1::StatusFrame) -> (u8, u64, usize) {
 ///
 /// Only selects among already-ready GPU candidates (never triggers a rental):
 /// 1. Safety filters: excludes broken, non-ready, `serving_gpus == 0`, out-of-service, and
-///    VRAM-capped test pods (`memory_limit_bytes > 0`); skips `MachineKind::Added` for encrypted
+///    VRAM-capped test pods (`memory_limit_bytes > 0`); skips `MachineKind::Peer` for encrypted
 ///    projects; and enforces a 16 GiB VRAM floor on cold GPUs for the default Qwen4-35B
 ///    checkpoint unless already warm/cached there or `COZY_VLM_MODEL` is overridden.
 /// 2. Scope filter: when `pinned` (from the project's configured machines) is non-empty,
@@ -585,7 +585,7 @@ pub(crate) fn select_vlm_machine<'a>(
             {
                 return false;
             }
-            if options.project_encrypted && c.kind == MachineKind::Added {
+            if options.project_encrypted && c.kind == MachineKind::Peer {
                 return false;
             }
             if enforce_vram_floor
@@ -623,7 +623,7 @@ pub(crate) fn select_vlm_machine<'a>(
         } else {
             ready_gpus
                 .into_iter()
-                .filter(|c| c.kind != MachineKind::Added)
+                .filter(|c| c.kind != MachineKind::Peer)
                 .collect()
         }
     };
@@ -639,7 +639,7 @@ pub(crate) fn select_vlm_machine<'a>(
                 2
             };
             let locality_tier: u8 = match c.kind {
-                MachineKind::Rental | MachineKind::Added => 0,
+                MachineKind::Rental | MachineKind::Peer => 0,
                 MachineKind::Local | MachineKind::Unknown => 1,
             };
             let (saturated_tier, load_per_gpu_milli, active_runs) = gpu_load(&c.frame);
@@ -2105,8 +2105,8 @@ mod tests {
         );
 
         // When none of the pinned machines are currently ready, fall back to a ready rental
-        // (and never to an unnamed Added machine).
-        let stranger = ready_gpu_candidate("alpha-added", MachineKind::Added);
+        // (and never to an unnamed Peer machine).
+        let stranger = ready_gpu_candidate("alpha-peer", MachineKind::Peer);
         let rental = ready_gpu_candidate("gremmy", MachineKind::Rental);
         assert_eq!(
             select_vlm_machine(
@@ -2363,8 +2363,8 @@ mod tests {
             None
         );
 
-        // Encrypted projects must never route onto `MachineKind::Added` machines.
-        let added = ready_gpu_candidate("alpha-added", MachineKind::Added);
+        // Encrypted projects must never route onto `MachineKind::Peer` machines.
+        let added = ready_gpu_candidate("alpha-peer", MachineKind::Peer);
         let rental = ready_gpu_candidate("zodd", MachineKind::Rental);
         let encrypted_opts = VlmSelectionOptions {
             project_encrypted: true,

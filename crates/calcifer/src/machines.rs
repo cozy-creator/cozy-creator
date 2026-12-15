@@ -518,7 +518,7 @@ impl Machines {
         let name = &name.to_ascii_lowercase();
         valid_name(name)?;
         let rows = self.store().machines_named(name).map_err(internal)?;
-        if (rows.iter()).any(|row| row.state != MachineState::Ended || row.kind != MachineKind::Added) {
+        if (rows.iter()).any(|row| row.state != MachineState::Ended || row.kind != MachineKind::Peer) {
             return Err(Error::new(
                 Kind::Conflict,
                 "machine_name_taken",
@@ -559,20 +559,22 @@ impl Machines {
         }
         let identity = Link::identity(address, leaf).await.map_err(unreachable)?;
         let key = self.owner_key()?;
-        let row = MachineRow {
+        let mut row = MachineRow {
             name: name.into(),
-            kind: MachineKind::Added,
+            kind: MachineKind::Peer,
             hub: String::new(),
             rental_id: None,
             endpoint: Some(Endpoint {
                 worker_id: identity.node.worker_id,
                 address: address.into(),
+                addresses: vec![address.into()],
                 pin: leaf,
             }),
             key: key.clone(),
             state: MachineState::Ready,
             served: true,
             reason: None,
+            tier: Some(wire::PeerTier::Compute),
         };
         let link =
             Link::new(row.endpoint.as_ref().expect("set"), signer(&key)?).map_err(unreachable)?;
@@ -589,6 +591,11 @@ impl Machines {
             },
             e => unreachable(e),
         })?;
+        if let Some(endpoint) = &mut row.endpoint {
+            endpoint.addresses = v1::order_peer_addresses(
+                std::iter::once(address.to_owned()).chain(frame.reach_addresses.iter().cloned()),
+            );
+        }
         self.calcifer.put_machine(&row).map_err(internal)?;
         self.observe(name, frame);
         self.watch(&row);
@@ -609,6 +616,7 @@ impl Machines {
             state: MachineState::Ready,
             served: true,
             reason: None,
+            tier: None,
         };
         lock(&self.seen).entry(row.name.clone()).or_default().stopped = !serving;
         self.calcifer.put_machine(&row).map_err(internal)?;
@@ -635,6 +643,7 @@ impl Machines {
             state: MachineState::Ready,
             served: true,
             reason: None,
+            tier: None,
         };
         lock(&self.seen).entry(row.name.clone()).or_default().stopped = false;
         self.calcifer
@@ -662,6 +671,7 @@ impl Machines {
             let endpoint = Endpoint {
                 worker_id: host.worker_id().to_owned(),
                 address: host.machine().identity(),
+                addresses: vec![],
                 pin: host.cert_pin(),
             };
             return self.put_local_in_process(endpoint, host.machine());
@@ -1091,6 +1101,7 @@ impl Machines {
         if row.kind == MachineKind::Local {
             machine.controller_key = self.controller_key().ok();
             machine.reach = self.local.reach();
+            machine.addresses = self.local.reach_addresses();
         }
         machine.alias = store.alias(&row.name).map_err(internal)?;
         let load = self.calcifer.machine_load().map_err(internal)?;
@@ -1519,6 +1530,20 @@ impl Machines {
     fn observe(&self, name: &str, mut frame: v1::StatusFrame) {
         if let Some(text) = frame.machine_log.take() {
             self.keep_log(name, &text);
+        }
+        if !frame.reach_addresses.is_empty()
+            && let Ok(Some(row)) = self.store().machine(name)
+            && row.kind == MachineKind::Peer
+            && let Some(endpoint) = &row.endpoint
+        {
+            let merged = v1::order_peer_addresses(
+                std::iter::once(endpoint.address.clone()).chain(frame.reach_addresses.iter().cloned()),
+            );
+            if merged != endpoint.addresses
+                && let Err(e) = self.store().update_machine_addresses(name, &merged)
+            {
+                warn!(machine = name, "updating peer addresses: {e}");
+            }
         }
         self.calcifer.observe_warm(name, frame.warm.clone());
         self.calcifer.observe_downloads(name, &frame.activity);
@@ -2150,10 +2175,10 @@ impl Machines {
     }
 
     /// Where a job goes instead when the machines it names are gone or can't take it (cl-920, cl-1066): as `automatic`, but this
-    /// computer and this account's rentals alone, never an added machine, which may be someone else's computer.
+    /// computer and this account's rentals alone, never a peer machine, which may be someone else's computer.
     pub(crate) fn fallback(&self) -> Vec<On> {
-        let added = |name: &str| self.store().machine(name).ok().flatten().is_some_and(|row| row.kind == MachineKind::Added);
-        let set: Vec<On> = self.automatic().into_iter().filter(|on| !matches!(on, On::Machine(name) if added(name))).collect();
+        let peer = |name: &str| self.store().machine(name).ok().flatten().is_some_and(|row| row.kind == MachineKind::Peer);
+        let set: Vec<On> = self.automatic().into_iter().filter(|on| !matches!(on, On::Machine(name) if peer(name))).collect();
         match set.is_empty() {
             true => vec![On::Machine("local".into())],
             false => set,
@@ -2693,6 +2718,7 @@ pub(crate) fn endpoint_of(path: &Path) -> Result<Endpoint, Error> {
     Ok(Endpoint {
         worker_id: ready.worker_id,
         address: ready.address,
+        addresses: vec![],
         pin: pin_of(&ready.cert_pem).ok_or_else(|| unreadable("no certificate".into()))?,
     })
 }

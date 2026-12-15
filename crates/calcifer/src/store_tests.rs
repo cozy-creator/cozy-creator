@@ -117,6 +117,7 @@ fn cancel_unsent_settles_canceled_sent_run_and_ignores_uncanceled() {
             state: MachineState::Ready,
             served: true,
             reason: None,
+            tier: None,
         })
         .unwrap();
     store.submit("key-sent-cancel", "digest-1", new).unwrap();
@@ -200,6 +201,7 @@ fn request_cancel_emits_lifecycle_events_and_machine_stop_eligibility() {
             state: MachineState::Ready,
             served: true,
             reason: None,
+            tier: None,
         })
         .unwrap();
     store
@@ -234,4 +236,194 @@ fn request_cancel_emits_lifecycle_events_and_machine_stop_eligibility() {
         event,
         Event::Queued { run, .. } | Event::InProgress { run, .. } if run.cancel_requested
     )));
+}
+
+#[test]
+fn peer_addresses_and_tier_persist_and_upgrade_cleanly_from_legacy_v9_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy-state.db");
+
+    // Simulate a pre-#4559 v9 store whose `machines` table lacks `addresses` and `tier`
+    // and enforces the legacy `CHECK (kind IN ('local', 'rental', 'added'))` constraint.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE machines (
+                name TEXT PRIMARY KEY,
+                kind TEXT NOT NULL CHECK (kind IN ('local', 'rental', 'added')),
+                hub TEXT NOT NULL DEFAULT '',
+                rental_id TEXT,
+                worker_id TEXT,
+                address TEXT,
+                pin BLOB,
+                key TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('booting', 'ready', 'ended')),
+                served INTEGER NOT NULL DEFAULT 0,
+                reason TEXT,
+                created_at INTEGER NOT NULL,
+                alias TEXT,
+                held TEXT,
+                ended_at INTEGER
+            ) STRICT;
+            CREATE UNIQUE INDEX machines_rental ON machines (rental_id) WHERE rental_id IS NOT NULL;
+            CREATE UNIQUE INDEX machines_alias ON machines (alias) WHERE alias IS NOT NULL;
+            CREATE TABLE runs (
+                id TEXT PRIMARY KEY,
+                number INTEGER NOT NULL UNIQUE,
+                idempotency_key TEXT NOT NULL UNIQUE,
+                digest TEXT NOT NULL,
+                hub TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                target TEXT NOT NULL,
+                machine TEXT REFERENCES machines (name),
+                pinned INTEGER NOT NULL,
+                spec BLOB NOT NULL,
+                out_dir TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('queued', 'sent', 'accepted', 'settled')),
+                cancel_requested INTEGER NOT NULL DEFAULT 0,
+                cursor INTEGER NOT NULL DEFAULT 0,
+                machine_number INTEGER,
+                machine_state TEXT,
+                status TEXT CHECK (status IN ('completed', 'failed', 'canceled')),
+                reason_code TEXT,
+                reason TEXT,
+                outcome BLOB,
+                seq INTEGER NOT NULL DEFAULT 1,
+                state_seq INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                accepted_at INTEGER,
+                settled_at INTEGER,
+                warnings TEXT NOT NULL DEFAULT '[]',
+                inputs TEXT NOT NULL DEFAULT '[]',
+                wants TEXT,
+                agreed TEXT,
+                started_at INTEGER,
+                stays TEXT NOT NULL DEFAULT '[]',
+                batch TEXT NOT NULL DEFAULT '',
+                job BLOB,
+                owner TEXT NOT NULL DEFAULT '',
+                attempt INTEGER NOT NULL DEFAULT 1,
+                task TEXT NOT NULL DEFAULT ''
+            ) STRICT;
+            CREATE TABLE outputs (
+                run TEXT NOT NULL REFERENCES runs (id),
+                name TEXT NOT NULL,
+                idx INTEGER NOT NULL,
+                rev INTEGER NOT NULL,
+                length INTEGER NOT NULL,
+                digest TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
+                duration_us INTEGER NOT NULL DEFAULT 0,
+                width INTEGER NOT NULL DEFAULT 0,
+                height INTEGER NOT NULL DEFAULT 0,
+                measured_ms INTEGER NOT NULL DEFAULT 0,
+                done INTEGER NOT NULL DEFAULT 0,
+                path TEXT,
+                exported_rev INTEGER,
+                created_seq INTEGER NOT NULL,
+                seq INTEGER NOT NULL,
+                failed_rev INTEGER,
+                export_error TEXT,
+                checkpoint TEXT,
+                PRIMARY KEY (run, name, idx)
+            ) STRICT, WITHOUT ROWID;
+            CREATE TABLE run_logs (
+                run TEXT NOT NULL REFERENCES runs (id),
+                seq INTEGER NOT NULL,
+                at_ms INTEGER NOT NULL,
+                level TEXT NOT NULL,
+                text TEXT NOT NULL,
+                PRIMARY KEY (run, seq)
+            ) STRICT, WITHOUT ROWID;
+            CREATE TABLE asks (
+                key TEXT PRIMARY KEY,
+                hub TEXT NOT NULL,
+                digest TEXT NOT NULL,
+                body BLOB NOT NULL,
+                machine TEXT,
+                state TEXT NOT NULL CHECK (state IN ('pending', 'done', 'failed')),
+                reason TEXT,
+                created_at INTEGER NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'rent' CHECK (kind IN ('rent', 'end')),
+                run TEXT REFERENCES runs (id)
+            ) STRICT;
+            PRAGMA user_version = 9;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO machines (name, kind, hub, worker_id, address, pin, key, state, served, created_at)
+             VALUES (?1, 'added', '', 'w-old', '192.168.1.20:8443', ?2, '/tmp/owner.pem', 'ready', 1, 1000)",
+            params!["legacy-box", vec![0xABu8; 32]],
+        )
+        .unwrap();
+    }
+
+    // Opening with the upgraded `Store` adds `addresses` and `tier` cleanly with zero data loss.
+    let store = Store::open(&db_path).unwrap();
+    let legacy = store.machine("legacy-box").unwrap().expect("legacy row preserved");
+    assert_eq!(legacy.kind, MachineKind::Peer);
+    assert_eq!(legacy.tier, None);
+    let legacy_ep = legacy.endpoint.expect("legacy endpoint preserved");
+    assert_eq!(legacy_ep.address, "192.168.1.20:8443");
+    assert!(legacy_ep.addresses.is_empty());
+
+    // Inserting a new Peer row into the upgraded legacy table satisfies the existing CHECK constraint
+    // and persists `addresses` and `tier` faithfully.
+    let peer = MachineRow {
+        name: "desktop-5090".into(),
+        kind: MachineKind::Peer,
+        hub: String::new(),
+        rental_id: None,
+        endpoint: Some(Endpoint {
+            worker_id: "w-5090".into(),
+            address: "192.168.1.50:8443".into(),
+            addresses: vec!["192.168.1.50:8443".into(), "100.88.12.34:8443".into()],
+            pin: [0x11u8; 32],
+        }),
+        key: dir.path().join("owner.pem"),
+        state: MachineState::Ready,
+        served: true,
+        reason: None,
+        tier: Some(PeerTier::VaultPeer),
+    };
+    store.put_machine(&peer).unwrap();
+
+    let loaded = store.machine("desktop-5090").unwrap().expect("peer row stored");
+    assert_eq!(loaded.kind, MachineKind::Peer);
+    assert_eq!(loaded.tier, Some(PeerTier::VaultPeer));
+    let ep = loaded.endpoint.expect("peer endpoint stored");
+    assert_eq!(ep.address, "192.168.1.50:8443");
+    assert_eq!(
+        ep.addresses,
+        vec!["192.168.1.50:8443".to_owned(), "100.88.12.34:8443".to_owned()]
+    );
+
+    // `update_machine_addresses` updates candidate addresses cleanly.
+    store
+        .update_machine_addresses(
+            "desktop-5090",
+            &[
+                "192.168.1.50:8443".into(),
+                "100.88.12.34:8443".into(),
+                "203.0.113.5:8443".into(),
+            ],
+        )
+        .unwrap();
+    let updated = store.machine("desktop-5090").unwrap().unwrap();
+    assert_eq!(
+        updated.endpoint.unwrap().addresses,
+        vec![
+            "192.168.1.50:8443".to_owned(),
+            "100.88.12.34:8443".to_owned(),
+            "203.0.113.5:8443".to_owned(),
+        ]
+    );
+    assert_eq!(updated.tier, Some(PeerTier::VaultPeer));
+
+    // Wire projection (`From<&MachineRow> for Machine`) carries `kind`, `addresses`, and `tier`.
+    let wire = Machine::from(&updated);
+    assert_eq!(wire.kind, MachineKind::Peer);
+    assert_eq!(wire.tier, Some(PeerTier::VaultPeer));
+    assert_eq!(wire.addresses.len(), 3);
 }

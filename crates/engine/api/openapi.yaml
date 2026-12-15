@@ -1399,6 +1399,10 @@ components:
           type: string
           format: byte
           description: This boot's readiness facts (JSON, base64), which a Hub binds to the leaf it pinned at the provider's address; empty until measured.
+        reach_addresses:
+          type: array
+          items: {type: string}
+          description: Non-loopback candidate `host:port` endpoints where peers can reach this machine (LAN first, then Tailscale/WireGuard CGNAT, then optional public address).
         runs:
           type: array
           items: {$ref: '#/components/schemas/RunState'}
