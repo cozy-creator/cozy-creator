@@ -403,8 +403,9 @@ impl SyncKeys {
 }
 
 fn expand_subkey(prk: &hkdf::Prk, info: &'static [u8]) -> Result<[u8; 32]> {
+    let info_slices = [info];
     let okm = prk
-        .expand(&[info], hkdf::HKDF_SHA256)
+        .expand(&info_slices, hkdf::HKDF_SHA256)
         .map_err(|_| Error::Encrypt)?;
     let mut key = [0u8; 32];
     okm.fill(&mut key).map_err(|_| Error::Encrypt)?;
