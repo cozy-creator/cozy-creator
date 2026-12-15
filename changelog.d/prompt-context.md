@@ -1,0 +1,1 @@
+`cozy get NAME --prompt-context FIELD` shows a saved prompt’s rewrite mode, profile, TensorHub expert metadata and references without calling a model. Use `--json` for the exact prepared messages or `--prompt-source original` to inspect the original draft.

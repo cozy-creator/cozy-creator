@@ -41,7 +41,7 @@ pub(super) const STARRED: &str = "starred";
 /// Per-model enhanced prompt map (`enhanced[model_key] -> { prompt, negative_prompt }`).
 pub(super) const ENHANCED: &str = "enhanced";
 /// Primary positive prompt field names recognized by `Doc` without a loaded tool schema.
-const PRIMARY_PROMPT_FIELDS: [&str; 3] = ["summary", INSTRUCTIONS, "prompt"];
+pub(super) const PRIMARY_PROMPT_FIELDS: [&str; 3] = ["summary", INSTRUCTIONS, "prompt"];
 /// Negative prompt field name recognized by `Doc` and `Binder`.
 const NEGATIVE_PROMPT_FIELD: &str = "negative_prompt";
 

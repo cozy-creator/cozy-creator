@@ -2,6 +2,7 @@
 //! the same merge shown by `cozy diff`, gone by `cozy delete`, and what a file can hold by `cozy explain`. One file of nodes, edited with
 //! the agent's own editor; Calcifer merges each node against the rev it was read at, so a person's edits on the page meanwhile stand.
 use std::{
+    io::Write,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -28,6 +29,8 @@ mod yaml;
 const GET: &str = "Examples
   cozy get                     one line per node
   cozy get shot_1 shot_2       each node's every field, as a file apply takes
+  cozy get shot_1 --prompt-context summary   inspect the saved rewrite input without running a model
+  cozy get shot_1 --prompt-context beats.0.description --full --json   exact messages for a beat
   cozy get shot_1 --takes      every take, not only the approved, the newest and what's going
   cozy get shot_1.12           take 12 of it
   cozy get shot_1.12 --full --json   include its saved fields and output digests
@@ -56,6 +59,12 @@ pub(crate) struct Get {
     /// Every take of each node.
     #[arg(long)]
     takes: bool,
+    /// Read one saved prompt's rewrite context without inference. --full or --json includes exact messages.
+    #[arg(long, value_name = "FIELD", requires = "names", conflicts_with_all = ["takes", "all"])]
+    prompt_context: Option<String>,
+    /// Inspect the Original draft or the current model's Enhanced draft. Defaults to Enhanced when nonblank.
+    #[arg(long, value_name = "SOURCE", requires = "prompt_context", value_parser = ["original", "enhanced"])]
+    prompt_source: Option<String>,
 }
 
 /// What a file of nodes can hold: a kind, a tool's block, a field of it.
@@ -139,7 +148,94 @@ impl Project {
     }
 }
 
+const PROMPT_CONTEXT_FIELDS: &[&str] = &[
+    "name",
+    "rev",
+    "tool",
+    "model_key",
+    "profile_label",
+    "schema_source",
+    "source",
+    "supports_negative",
+    "request.tool",
+    "request.field",
+    "request.prompt",
+    "request.mode",
+    "request.aspect_ratio",
+    "request.supports_negative",
+    "effective.negative_prompt",
+    "preserve",
+    "workflow",
+    "expert",
+];
+
+fn write_prompt_context(
+    ctx: &Context,
+    context: &Value,
+    name: &str,
+    field: &str,
+    prompt_source: Option<&str>,
+    out: &mut impl Write,
+) -> Result<ExitCode, Error> {
+    let written = if ctx.json {
+        let document = output::format_json(context);
+        writeln!(out, "{document}")
+    } else {
+        let view = output::format_view(ctx, context, PROMPT_CONTEXT_FIELDS)?;
+        writeln!(out, "{view}").and_then(|()| {
+            if !ctx.full {
+                let option = prompt_source
+                    .map_or_else(String::new, |source| format!(" --prompt-source {source}"));
+                let next =
+                    format!("cozy get {name} --prompt-context {field}{option} --full --json");
+                writeln!(out, "{}", output::next_line(&next))
+            } else {
+                Ok(())
+            }
+        })
+    };
+    output::stdout_result(written.and_then(|()| out.flush())).map_err(|error| {
+        Error::internal(
+            "stdout_write",
+            format!("Could not write prompt context: {error}"),
+        )
+    })?;
+    Ok(ExitCode::SUCCESS)
+}
+
 pub(crate) async fn get(ctx: &Context, args: Get) -> Result<ExitCode, Error> {
+    if let Some(field) = args.prompt_context {
+        let [name] = args.names.as_slice() else {
+            return Err(Error::new(
+                Kind::Usage,
+                "prompt_context_node",
+                "--prompt-context needs exactly one node",
+            )
+            .next("cozy get NAME --prompt-context FIELD"));
+        };
+        let project = Project::current(ctx).await?;
+        let path = project.at(&["assets", name, "prompt-context"]);
+        let source = args.prompt_source.as_deref().unwrap_or("active");
+        let context: Value = project
+            .calcifer
+            .get_query(&path, &[("field", field.as_str()), ("source", source)])
+            .await?;
+        let result = write_prompt_context(
+            ctx,
+            &context,
+            name,
+            &field,
+            args.prompt_source.as_deref(),
+            &mut anstream::stdout().lock(),
+        );
+        return match result {
+            // The usual JSON refusal uses stdout, which has just failed.
+            Err(error) if ctx.json && error.code == "stdout_write" => {
+                Ok(output::refuse(false, &error))
+            }
+            other => other,
+        };
+    }
     let project = Project::current(ctx).await?;
     if args.names.is_empty() && !args.all {
         if args.takes {
@@ -1419,5 +1515,163 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("summary: Fast composition")));
         assert!(lines.iter().any(|l| l.contains("prompting.dialect: natural")));
         assert!(lines.iter().any(|l| l.contains("recommended: cfg=5, steps=25")));
+    }
+
+    #[test]
+    fn get_prompt_context_flags_parse_and_enforce_conflicts() {
+        use clap::Parser as _;
+
+        #[derive(clap::Parser, Debug)]
+        struct GetCmd {
+            #[command(flatten)]
+            args: Get,
+        }
+
+        let plain = GetCmd::try_parse_from(["get", "shot_1", "--prompt-context", "summary"]).unwrap();
+        assert_eq!(plain.args.names, vec!["shot_1"]);
+        assert_eq!(plain.args.prompt_context.as_deref(), Some("summary"));
+        assert_eq!(plain.args.prompt_source, None);
+
+        let orig = GetCmd::try_parse_from([
+            "get",
+            "shot_1",
+            "--prompt-context",
+            "instructions",
+            "--prompt-source",
+            "original",
+        ])
+        .unwrap();
+        assert_eq!(orig.args.prompt_source.as_deref(), Some("original"));
+
+        // --prompt-context requires NAME and conflicts with --takes and --all.
+        assert!(GetCmd::try_parse_from(["get", "--prompt-context", "summary"]).is_err());
+        assert!(
+            GetCmd::try_parse_from(["get", "shot_1", "--prompt-context", "summary", "--takes"])
+                .is_err()
+        );
+        assert!(
+            GetCmd::try_parse_from(["get", "shot_1", "--prompt-context", "summary", "--all"])
+                .is_err()
+        );
+        // --prompt-source requires --prompt-context and accepts only original or enhanced.
+        assert!(GetCmd::try_parse_from(["get", "shot_1", "--prompt-source", "original"]).is_err());
+        assert!(
+            GetCmd::try_parse_from([
+                "get",
+                "shot_1",
+                "--prompt-context",
+                "summary",
+                "--prompt-source",
+                "active",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn prompt_context_closed_pipe_stops_cleanly_but_write_errors_propagate() {
+        use std::io;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        let mut ctx = Context::new(
+            false,
+            false,
+            false,
+            api::config::Loaded {
+                config: Default::default(),
+                home: platform::paths::Home::under(&path),
+                user_home: path,
+                warnings: vec![],
+            },
+            output::Term::detect(),
+        );
+        let payload = json!({
+            "name": "still",
+            "rev": "abc123",
+            "tool": "sdxl/image",
+            "model_key": "sdxl/image",
+            "source": "original",
+            "supports_negative": true,
+            "request": {
+                "tool": "sdxl/image",
+                "field": "instructions",
+                "prompt": "A fox in snow",
+                "mode": "auto",
+                "supports_negative": true
+            },
+            "messages": {
+                "system": "System instructions",
+                "user": "A fox in snow"
+            }
+        });
+
+        for (json_mode, full) in [(false, false), (false, true), (true, false), (true, true)] {
+            ctx.json = json_mode;
+            ctx.full = full;
+
+            let (reader, mut writer) = io::pipe().unwrap();
+            drop(reader);
+            assert_eq!(
+                write_prompt_context(&ctx, &payload, "still", "instructions", None, &mut writer)
+                    .unwrap(),
+                ExitCode::SUCCESS
+            );
+
+            // A buffered writer surfaces BrokenPipe only on flush.
+            let mut buffered = io::BufWriter::with_capacity(65536, writer);
+            assert_eq!(
+                write_prompt_context(
+                    &ctx,
+                    &payload,
+                    "still",
+                    "instructions",
+                    Some("original"),
+                    &mut buffered
+                )
+                .unwrap(),
+                ExitCode::SUCCESS
+            );
+
+            let mut full_device = &mut [][..];
+            assert_eq!(
+                write_prompt_context(
+                    &ctx,
+                    &payload,
+                    "still",
+                    "instructions",
+                    None,
+                    &mut full_device
+                )
+                .unwrap_err()
+                .code,
+                "stdout_write"
+            );
+
+            let mut bytes = Vec::new();
+            assert_eq!(
+                write_prompt_context(
+                    &ctx,
+                    &payload,
+                    "still",
+                    "instructions",
+                    Some("original"),
+                    &mut bytes
+                )
+                .unwrap(),
+                ExitCode::SUCCESS
+            );
+            let rendered = String::from_utf8(bytes).unwrap();
+            if json_mode {
+                let parsed: Value = serde_json::from_str(rendered.trim()).unwrap();
+                assert_eq!(parsed, payload);
+            } else {
+                assert!(rendered.contains("sdxl/image"));
+                assert_eq!(
+                    rendered.contains("--prompt-source original --full --json"),
+                    !full
+                );
+            }
+        }
     }
 }
