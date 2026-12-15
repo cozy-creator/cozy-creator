@@ -113,7 +113,11 @@ impl Package {
 
     /// The typed inputs of `function`.
     pub(crate) fn callable(&self, function: &str) -> Option<api::interface::Callable> {
-        self.interface().callables.into_iter().find(|callable| callable.name == function)
+        let mut callable = self.interface().callables.into_iter().find(|callable| callable.name == function)?;
+        if let Some(builtin) = self.builtin_override {
+            crate::runs::merge_builtin_callable_fields(builtin, &mut callable);
+        }
+        Some(callable)
     }
 
     fn interface(&self) -> Interface {

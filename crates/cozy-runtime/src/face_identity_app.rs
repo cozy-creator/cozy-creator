@@ -725,6 +725,89 @@ impl LoadedFaceIdentityModels {
             }
         }
     }
+
+    /// Execute either Phase 1 (`Refine`, per-frame) or Phase 2 (`Lock`, temporally smoothed EMA
+    /// video sequence via [`run_face_lock_video_pass`]) across contiguous RGB8 video frames.
+    ///
+    /// Returns `(processed_frames, total_faces_detected, total_faces_processed)`.
+    pub fn apply_video_post_pass(
+        &self,
+        frames: &[RgbImage],
+        references: &[RgbImage],
+        opts: &FaceIdentityPostPassOptions,
+    ) -> std::result::Result<(Vec<RgbImage>, usize, usize), String> {
+        if !opts.mode.is_enabled() || frames.is_empty() || references.is_empty() {
+            return Ok((frames.to_vec(), 0, 0));
+        }
+        let fallback_embedder = HistogramGeometryEmbedder::default();
+        let embedder_ref: &dyn FaceEmbedder = match self.embedder.as_ref() {
+            Some(arc) => arc,
+            None => &fallback_embedder,
+        };
+
+        match opts.mode {
+            FaceIdentityMode::Off => Ok((frames.to_vec(), 0, 0)),
+            FaceIdentityMode::Refine => {
+                let mut refiner = ReferenceGuidedTileRefiner::new(opts.strength);
+                let mut out_frames = Vec::with_capacity(frames.len());
+                let mut detected = 0usize;
+                let mut processed = 0usize;
+                for frame in frames {
+                    let res = run_face_refine_pass(
+                        frame,
+                        references,
+                        &self.detector,
+                        embedder_ref,
+                        &mut refiner,
+                        opts,
+                    )?;
+                    detected = detected.saturating_add(res.faces_detected);
+                    processed = processed.saturating_add(res.faces_processed);
+                    out_frames.push(res.image);
+                }
+                Ok((out_frames, detected, processed))
+            }
+            FaceIdentityMode::Lock => {
+                let seq = if let Some(ref swapper) = self.swapper {
+                    run_face_lock_video_pass(
+                        frames,
+                        references,
+                        &self.detector,
+                        embedder_ref,
+                        swapper,
+                        None,
+                        opts,
+                    )?
+                } else {
+                    let refiner = ReferenceGuidedTileRefiner::new(opts.strength);
+                    let backend = DiffusionFaceSwapBackend::new(
+                        "cozy-reference-diffusion-swap",
+                        256,
+                        refiner,
+                    )
+                    .map_err(calm_face_swap_error)?;
+                    run_face_lock_video_pass(
+                        frames,
+                        references,
+                        &self.detector,
+                        embedder_ref,
+                        &backend,
+                        None,
+                        opts,
+                    )?
+                };
+                let mut detected = 0usize;
+                let mut processed = 0usize;
+                let mut out_frames = Vec::with_capacity(seq.len());
+                for frame_out in seq {
+                    detected = detected.saturating_add(frame_out.tracked_detections.len());
+                    processed = processed.saturating_add(frame_out.swapped_faces.len());
+                    out_frames.push(frame_out.image);
+                }
+                Ok((out_frames, detected, processed))
+            }
+        }
+    }
 }
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -882,6 +965,90 @@ pub fn apply_image_face_identity_post_pass_rgb_images(
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
     {
         let _ = (generated_rgb, width, height, bindings, engine, model_label);
+        Err(Error::Config(
+            "Face identity preservation requires GPU execution with face detector model weights loaded.".into(),
+        ))
+    }
+}
+
+/// Apply the universal `face_identity` (`"off" | "refine" | "lock"`) video post-pass to a tightly
+/// packed flat RGB8 video buffer (`num_frames * height * width * 3`).
+///
+/// Guaranteed zero-overhead no-op when `mode == FaceIdentityMode::Off`, `num_frames == 0`, or
+/// `references.is_empty()`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_video_face_identity_post_pass_flat_rgb(
+    mode: FaceIdentityMode,
+    frames_rgb: Vec<u8>,
+    num_frames: u32,
+    width: u32,
+    height: u32,
+    references: &[RgbImage],
+    bindings: &FaceIdentityBindings,
+    engine: Option<Arc<Engine>>,
+    model_label: &str,
+) -> Result<Vec<u8>> {
+    if !mode.is_enabled() || num_frames == 0 || references.is_empty() {
+        return Ok(frames_rgb);
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let nf = num_frames as usize;
+    let frame_bytes = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| Error::Media("Video frame dimensions overflow RGB8 buffer size".into()))?;
+    let expected_bytes = frame_bytes
+        .checked_mul(nf)
+        .ok_or_else(|| Error::Media("Video sequence dimensions overflow RGB8 buffer size".into()))?;
+    if frames_rgb.len() != expected_bytes {
+        return Err(Error::Media(format!(
+            "{model_label} face_identity video buffer length mismatch: expected {expected_bytes} bytes for {num_frames}x{width}x{height}x3, got {}",
+            frames_rgb.len()
+        )));
+    }
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    {
+        let active_engine = match engine {
+            Some(e) => e,
+            None => {
+                return Err(Error::Config(
+                    "Face identity video post-processing requires an active GPU engine.".into(),
+                ));
+            }
+        };
+        let mut frames = Vec::with_capacity(nf);
+        for f_idx in 0..nf {
+            let start = f_idx * frame_bytes;
+            let end = start + frame_bytes;
+            frames.push(
+                RgbImage::new(w, h, frames_rgb[start..end].to_vec())
+                    .map_err(|e| Error::Media(format!("Video frame {f_idx} buffer error: {e}")))?,
+            );
+        }
+        drop(frames_rgb);
+        let models = load_face_identity_models_from_bindings(active_engine, bindings)?;
+        let opts = FaceIdentityPostPassOptions::for_mode(mode);
+        let (processed_frames, faces_detected, faces_processed) = models
+            .apply_video_post_pass(&frames, references, &opts)
+            .map_err(Error::Config)?;
+        let mut flat_out = Vec::with_capacity(expected_bytes);
+        for frame in processed_frames {
+            flat_out.extend_from_slice(&frame.data);
+        }
+        tracing::info!(
+            model = model_label,
+            mode = mode.as_str(),
+            num_frames,
+            faces_detected,
+            faces_processed,
+            "face_identity video post-pass complete"
+        );
+        Ok(flat_out)
+    }
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
+    {
+        let _ = (frames_rgb, bindings, engine, model_label);
         Err(Error::Config(
             "Face identity preservation requires GPU execution with face detector model weights loaded.".into(),
         ))
@@ -1944,5 +2111,372 @@ mod tests {
             FaceIdentityMode::Lock
         );
         assert!(crate::sdxl_app::SdxlRequestExtras::from_payload(&bad_payload, &empty).is_err());
+
+        // 7. FLUX.3 Klein
+        assert_eq!(
+            crate::flux3_klein_app::Flux3KleinRequestExtras::from_payload(
+                &default_payload,
+                "image",
+                &empty,
+            )
+            .unwrap()
+            .face_identity,
+            FaceIdentityMode::Off
+        );
+        assert_eq!(
+            crate::flux3_klein_app::Flux3KleinRequestExtras::from_payload(
+                &refine_payload,
+                "image",
+                &empty,
+            )
+            .unwrap()
+            .face_identity,
+            FaceIdentityMode::Refine
+        );
+        assert_eq!(
+            crate::flux3_klein_app::Flux3KleinRequestExtras::from_payload(
+                &lock_payload,
+                "image",
+                &empty,
+            )
+            .unwrap()
+            .face_identity,
+            FaceIdentityMode::Lock
+        );
+        assert!(
+            crate::flux3_klein_app::Flux3KleinRequestExtras::from_payload(
+                &bad_payload,
+                "image",
+                &empty,
+            )
+            .is_err()
+        );
+
+        // 8. Krea 2
+        assert_eq!(
+            crate::krea2_app::Krea2RequestExtras::from_payload(&default_payload, "image", &empty)
+                .unwrap()
+                .face_identity,
+            FaceIdentityMode::Off
+        );
+        assert_eq!(
+            crate::krea2_app::Krea2RequestExtras::from_payload(&refine_payload, "image", &empty)
+                .unwrap()
+                .face_identity,
+            FaceIdentityMode::Refine
+        );
+        assert_eq!(
+            crate::krea2_app::Krea2RequestExtras::from_payload(&lock_payload, "image", &empty)
+                .unwrap()
+                .face_identity,
+            FaceIdentityMode::Lock
+        );
+        assert!(
+            crate::krea2_app::Krea2RequestExtras::from_payload(&bad_payload, "image", &empty)
+                .is_err()
+        );
+
+        // 9. MOSS-Image
+        assert_eq!(
+            crate::moss_image_app::MossImageRequestExtras::from_payload(
+                &default_payload,
+                "image",
+                &empty,
+            )
+            .unwrap()
+            .face_identity,
+            FaceIdentityMode::Off
+        );
+        assert_eq!(
+            crate::moss_image_app::MossImageRequestExtras::from_payload(
+                &refine_payload,
+                "image",
+                &empty,
+            )
+            .unwrap()
+            .face_identity,
+            FaceIdentityMode::Refine
+        );
+        assert_eq!(
+            crate::moss_image_app::MossImageRequestExtras::from_payload(
+                &lock_payload,
+                "image",
+                &empty,
+            )
+            .unwrap()
+            .face_identity,
+            FaceIdentityMode::Lock
+        );
+        assert!(
+            crate::moss_image_app::MossImageRequestExtras::from_payload(
+                &bad_payload,
+                "image",
+                &empty,
+            )
+            .is_err()
+        );
+
+        // 10. P-H3-Image
+        assert_eq!(
+            crate::p_h3_image_app::PH3ImageRequest::from_payload(
+                &default_payload,
+                "generate",
+                &empty,
+            )
+            .unwrap()
+            .face_identity,
+            FaceIdentityMode::Off
+        );
+        assert_eq!(
+            crate::p_h3_image_app::PH3ImageRequest::from_payload(
+                &refine_payload,
+                "generate",
+                &empty,
+            )
+            .unwrap()
+            .face_identity,
+            FaceIdentityMode::Refine
+        );
+        assert_eq!(
+            crate::p_h3_image_app::PH3ImageRequest::from_payload(&lock_payload, "generate", &empty)
+                .unwrap()
+                .face_identity,
+            FaceIdentityMode::Lock
+        );
+        assert!(
+            crate::p_h3_image_app::PH3ImageRequest::from_payload(&bad_payload, "generate", &empty)
+                .is_err()
+        );
+
+        // 11. HunyuanImage 3.0
+        assert_eq!(
+            crate::hunyuan_image_3_app::HunyuanImage3RequestExtras::from_payload(
+                &default_payload,
+                &empty,
+            )
+            .unwrap()
+            .face_identity,
+            FaceIdentityMode::Off
+        );
+        assert_eq!(
+            crate::hunyuan_image_3_app::HunyuanImage3RequestExtras::from_payload(
+                &refine_payload,
+                &empty,
+            )
+            .unwrap()
+            .face_identity,
+            FaceIdentityMode::Refine
+        );
+        assert_eq!(
+            crate::hunyuan_image_3_app::HunyuanImage3RequestExtras::from_payload(
+                &lock_payload,
+                &empty,
+            )
+            .unwrap()
+            .face_identity,
+            FaceIdentityMode::Lock
+        );
+        assert!(
+            crate::hunyuan_image_3_app::HunyuanImage3RequestExtras::from_payload(
+                &bad_payload,
+                &empty,
+            )
+            .is_err()
+        );
+
+        // 12. HiDream-O1
+        assert_eq!(
+            crate::hidream_o1_app::HiDreamO1RequestExtras::from_payload(
+                &default_payload,
+                "generate",
+                &empty,
+            )
+            .unwrap()
+            .face_identity,
+            FaceIdentityMode::Off
+        );
+        assert_eq!(
+            crate::hidream_o1_app::HiDreamO1RequestExtras::from_payload(
+                &refine_payload,
+                "generate",
+                &empty,
+            )
+            .unwrap()
+            .face_identity,
+            FaceIdentityMode::Refine
+        );
+        assert_eq!(
+            crate::hidream_o1_app::HiDreamO1RequestExtras::from_payload(
+                &lock_payload,
+                "generate",
+                &empty,
+            )
+            .unwrap()
+            .face_identity,
+            FaceIdentityMode::Lock
+        );
+        assert!(
+            crate::hidream_o1_app::HiDreamO1RequestExtras::from_payload(
+                &bad_payload,
+                "generate",
+                &empty,
+            )
+            .is_err()
+        );
+
+        // 13. Anima
+        assert_eq!(
+            crate::anima_app::AnimaRequestExtras::from_payload(&default_payload, "image", &empty)
+                .unwrap()
+                .face_identity,
+            FaceIdentityMode::Off
+        );
+        assert_eq!(
+            crate::anima_app::AnimaRequestExtras::from_payload(&refine_payload, "image", &empty)
+                .unwrap()
+                .face_identity,
+            FaceIdentityMode::Refine
+        );
+        assert_eq!(
+            crate::anima_app::AnimaRequestExtras::from_payload(&lock_payload, "image", &empty)
+                .unwrap()
+                .face_identity,
+            FaceIdentityMode::Lock
+        );
+        assert!(
+            crate::anima_app::AnimaRequestExtras::from_payload(&bad_payload, "image", &empty)
+                .is_err()
+        );
+
+        // 14. MiniMax-H3 (video)
+        assert_eq!(
+            crate::minimax_h3_app::MinimaxH3Request::from_payload(
+                &default_payload,
+                "generate",
+                &empty,
+            )
+            .unwrap()
+            .face_identity,
+            FaceIdentityMode::Off
+        );
+        assert_eq!(
+            crate::minimax_h3_app::MinimaxH3Request::from_payload(
+                &refine_payload,
+                "generate",
+                &empty,
+            )
+            .unwrap()
+            .face_identity,
+            FaceIdentityMode::Refine
+        );
+        assert_eq!(
+            crate::minimax_h3_app::MinimaxH3Request::from_payload(
+                &lock_payload,
+                "generate",
+                &empty,
+            )
+            .unwrap()
+            .face_identity,
+            FaceIdentityMode::Lock
+        );
+        assert!(
+            crate::minimax_h3_app::MinimaxH3Request::from_payload(
+                &bad_payload,
+                "generate",
+                &empty,
+            )
+            .is_err()
+        );
+
+        // 15. LTX-2.5 (video)
+        assert_eq!(
+            crate::ltx25_app::Ltx25Request::from_payload(&default_payload, "generate", &empty)
+                .unwrap()
+                .face_identity,
+            FaceIdentityMode::Off
+        );
+        assert_eq!(
+            crate::ltx25_app::Ltx25Request::from_payload(&refine_payload, "generate", &empty)
+                .unwrap()
+                .face_identity,
+            FaceIdentityMode::Refine
+        );
+        assert_eq!(
+            crate::ltx25_app::Ltx25Request::from_payload(&lock_payload, "generate", &empty)
+                .unwrap()
+                .face_identity,
+            FaceIdentityMode::Lock
+        );
+        assert!(
+            crate::ltx25_app::Ltx25Request::from_payload(&bad_payload, "generate", &empty).is_err()
+        );
+    }
+
+    #[test]
+    fn apply_video_face_identity_post_pass_flat_rgb_noop_and_validation() {
+        let bindings = FaceIdentityBindings::default();
+        let ref_img = RgbImage::new(8, 8, vec![128u8; 8 * 8 * 3]).unwrap();
+        let frames = vec![42u8; 2 * 8 * 8 * 3];
+
+        // 1. Off mode is a strict zero-overhead no-op.
+        let out_off = apply_video_face_identity_post_pass_flat_rgb(
+            FaceIdentityMode::Off,
+            frames.clone(),
+            2,
+            8,
+            8,
+            std::slice::from_ref(&ref_img),
+            &bindings,
+            None,
+            "minimax-h3",
+        )
+        .unwrap();
+        assert_eq!(out_off, frames);
+
+        // 2. Empty references is a strict no-op even when Lock/Refine is enabled.
+        let out_no_refs = apply_video_face_identity_post_pass_flat_rgb(
+            FaceIdentityMode::Lock,
+            frames.clone(),
+            2,
+            8,
+            8,
+            &[],
+            &bindings,
+            None,
+            "ltx-2.5",
+        )
+        .unwrap();
+        assert_eq!(out_no_refs, frames);
+
+        // 3. Zero frames is a strict no-op.
+        let out_zero = apply_video_face_identity_post_pass_flat_rgb(
+            FaceIdentityMode::Refine,
+            Vec::new(),
+            0,
+            8,
+            8,
+            std::slice::from_ref(&ref_img),
+            &bindings,
+            None,
+            "minimax-h3",
+        )
+        .unwrap();
+        assert!(out_zero.is_empty());
+
+        // 4. Mismatched buffer length fails loudly instead of silently truncating or panicking.
+        assert!(
+            apply_video_face_identity_post_pass_flat_rgb(
+                FaceIdentityMode::Lock,
+                vec![0u8; 10],
+                2,
+                8,
+                8,
+                std::slice::from_ref(&ref_img),
+                &bindings,
+                None,
+                "minimax-h3",
+            )
+            .is_err()
+        );
     }
 }

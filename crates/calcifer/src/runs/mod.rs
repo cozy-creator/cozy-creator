@@ -508,10 +508,15 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     // Given something to run with, a package of one function runs it; given nothing, it is listed.
     let given = !ask.terms.is_empty() || ask.input.is_some() || ask.input_text.is_some() || !ask.files.is_empty() || ask.warm.is_some();
     // A run resolves on its machine; a quote or an estimate only reads, installing, starting, moving or updating nothing (cl-1115).
-    let resolved = match purpose {
+    let mut resolved = match purpose {
         For::Run => Box::pin(target::resolve(api, &hub, &ask.target, ask.code.as_ref(), &on, ask.warm.is_some(), given, key, agreed)).await?,
         For::Quote | For::Estimate(_) => Box::pin(target::foreseen(api, &hub, &ask.target, ask.code.as_ref(), &on)).await?,
     };
+    if let Resolved::Release { package, card, release, wasm, .. } = &mut resolved
+        && let Some(builtin) = builtin_override_for(package, &card.release, release.as_deref(), wasm.is_some())
+    {
+        merge_builtin_interface_fields(builtin, &mut card.interface);
+    }
     // cozy updates itself first for a release only a newer cozy's line runs (cl-978); a quote or an estimate says so.
     let cozy = match &resolved {
         Resolved::Release { cozy: Some(wanted), .. } if purpose == For::Run => {
@@ -972,6 +977,59 @@ pub(crate) fn builtin_override_for(
     release_at_most(hub_release, builtin.release).then_some(builtin)
 }
 
+/// Merge any request fields declared by a newer embedded built-in interface (`crates/api/builtins/*.json`)
+/// that are missing from a lagging published Hub release callable (e.g. `megapixels` on `hunyuan-image-3`
+/// or `edit_frame` on edit-capable image tools) without altering or removing existing Hub fields.
+pub(crate) fn merge_builtin_callable_fields(
+    builtin: &api::builtins::BuiltinPackage,
+    callable: &mut Callable,
+) {
+    let builtin_iface = builtin.interface();
+    let Some(builtin_callable) = builtin_iface.callables.iter().find(|c| c.name == callable.name) else {
+        return;
+    };
+    for field in &builtin_callable.request.fields {
+        if callable.field(&field.name).is_none() {
+            callable.request.fields.push(field.clone());
+            let default_key = format!("request/{}", field.name);
+            if let Some(default_val) = builtin_callable.invocable.defaults.get(&default_key) {
+                callable
+                    .invocable
+                    .defaults
+                    .entry(default_key)
+                    .or_insert_with(|| default_val.clone());
+            }
+        }
+    }
+}
+
+/// Merge missing request fields from a newer embedded built-in interface across every matching
+/// callable of a lagging Hub release's [`Interface`].
+pub(crate) fn merge_builtin_interface_fields(
+    builtin: &api::builtins::BuiltinPackage,
+    interface: &mut Interface,
+) {
+    let builtin_iface = builtin.interface();
+    for callable in &mut interface.callables {
+        let Some(builtin_callable) = builtin_iface.callables.iter().find(|c| c.name == callable.name) else {
+            continue;
+        };
+        for field in &builtin_callable.request.fields {
+            if callable.field(&field.name).is_none() {
+                callable.request.fields.push(field.clone());
+                let default_key = format!("request/{}", field.name);
+                if let Some(default_val) = builtin_callable.invocable.defaults.get(&default_key) {
+                    callable
+                        .invocable
+                        .defaults
+                        .entry(default_key)
+                        .or_insert_with(|| default_val.clone());
+                }
+            }
+        }
+    }
+}
+
 /// When a built-in tool's embedded interface (`crates/api/builtins/*.json`) updates a slot's
 /// default model ahead of the published Hub package release (e.g. `_/flux-2/image` switching
 /// its default from `flux-2-dev` to `flux-2-klein-9b`), materialize that built-in default as an
@@ -1142,7 +1200,10 @@ mod tests {
     use api::choices::{Adapter, Choice};
     use api::interface::Slot;
 
-    use super::{apply_builtin_default_overrides, builtin_override_for};
+    use super::{
+        apply_builtin_default_overrides, builtin_override_for, merge_builtin_callable_fields,
+        merge_builtin_interface_fields,
+    };
 
     fn hub_slot(path: &str, param: &str, default: Option<&str>) -> Slot {
         Slot {
@@ -1247,6 +1308,43 @@ mod tests {
         assert_eq!(
             with_empty[1].reference.as_deref(),
             Some("black-forest-labs/flux-2-klein-9b@0.1.0")
+        );
+    }
+
+    #[test]
+    fn merge_builtin_interface_fields_exposes_megapixels_and_edit_frame_on_lagging_hub_cards() {
+        let hy = builtin_override_for("_/hunyuan-image-3", "0.13.1", None, false)
+            .expect("hunyuan-image-3@0.13.1 must be eligible for builtin override");
+        let stale_hy_doc = serde_json::json!({
+            "format": "cozy.package.interface/1",
+            "entrypoints": [{
+                "name": "generate",
+                "request": {"fields": [{"name": "prompt", "type": "str"}]}
+            }]
+        });
+        let mut stale_hy = api::interface::Interface::parse(&stale_hy_doc).unwrap();
+        assert!(stale_hy.callables[0].field("megapixels").is_none());
+        merge_builtin_interface_fields(hy, &mut stale_hy);
+        assert!(
+            stale_hy.callables[0].field("megapixels").is_some(),
+            "hunyuan-image-3/generate must inherit megapixels from builtin schema"
+        );
+
+        let qwen = builtin_override_for("_/qwen-image-2", "0.17.0", None, false)
+            .expect("qwen-image-2@0.17.0 must be eligible for builtin override");
+        let stale_qwen_doc = serde_json::json!({
+            "format": "cozy.package.interface/1",
+            "entrypoints": [{
+                "name": "image",
+                "request": {"fields": [{"name": "instructions", "type": {"prompt": ["image"]}}]}
+            }]
+        });
+        let mut stale_qwen = api::interface::Interface::parse(&stale_qwen_doc).unwrap();
+        assert!(stale_qwen.callables[0].field("edit_frame").is_none());
+        merge_builtin_callable_fields(qwen, &mut stale_qwen.callables[0]);
+        assert!(
+            stale_qwen.callables[0].field("edit_frame").is_some(),
+            "qwen-image-2/image must inherit edit_frame from builtin schema"
         );
     }
 }

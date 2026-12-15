@@ -56,3 +56,78 @@ fn xs159_shape_union_keeps_json_primitives_and_text_precedence() {
     assert_eq!(scalar(&ty, "True"), Some(json!("True")));
     assert_eq!(scalar(&ty, "20.0"), Some(json!(20)));
 }
+
+#[tokio::test]
+async fn cozy_run_passes_through_and_validates_edit_frame_and_face_identity() {
+    let callable: Callable = serde_json::from_value(json!({
+        "name": "image",
+        "accelerator": false,
+        "request": {"fields": [{"name": "prompt", "type": "str"}]}
+    }))
+    .unwrap();
+    let interface = Interface { callables: vec![callable], ..Default::default() };
+    let dir = tempfile::tempdir().unwrap();
+    let mk_terms = |inputs: Vec<String>| Terms {
+        input: None,
+        inputs,
+        input_text: None,
+        assets: vec![],
+        fidelities: vec![],
+        loras: vec![],
+        key: "universal-fields".into(),
+        paths: BTreeMap::new(),
+        digests: None,
+        clips: Clips { dir: dir.path().join("clips"), home: platform::paths::Home::under(dir.path()) },
+        project: None,
+    };
+
+    // Valid edit_frame + face_identity pass through without being stripped or warned as ignored.
+    let ok = bind(
+        "_/qwen-image-2/image",
+        None,
+        "",
+        &interface,
+        &interface.callables[0],
+        &mk_terms(vec![
+            "prompt=extend sky".into(),
+            r#"edit_frame:={"x":-0.5,"y":0,"w":2,"h":1}"#.into(),
+            "face_identity=Refine".into(),
+        ]),
+    )
+    .await
+    .unwrap();
+    assert!(ok.ignored.is_empty(), "universal fields must not be ignored: {:?}", ok.ignored);
+    assert_eq!(ok.payload["edit_frame"], json!({"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}));
+    assert_eq!(ok.payload["face_identity"], json!("refine"));
+
+    // Non-overlapping edit_frame and invalid face_identity fail loudly instead of silently dropping.
+    let bad_frame = bind(
+        "_/qwen-image-2/image",
+        None,
+        "",
+        &interface,
+        &interface.callables[0],
+        &mk_terms(vec![
+            "prompt=extend sky".into(),
+            r#"edit_frame:={"x":1.5,"y":0,"w":1,"h":1}"#.into(),
+        ]),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(bad_frame.code, "request_payload_invalid");
+
+    let bad_face = bind(
+        "_/qwen-image-2/image",
+        None,
+        "",
+        &interface,
+        &interface.callables[0],
+        &mk_terms(vec![
+            "prompt=portrait".into(),
+            "face_identity=turbo".into(),
+        ]),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(bad_face.code, "request_payload_invalid");
+}

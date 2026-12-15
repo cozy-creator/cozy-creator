@@ -1646,6 +1646,26 @@ fn validate(
             }
             return true;
         }
+        if name == crate::project::binder::EDIT_FRAME_FIELD {
+            if value.is_null() {
+                return true;
+            }
+            match crate::project::binder::validate_edit_frame_value(target, value) {
+                Ok(normalized) => *value = normalized,
+                Err(err) => problems.push(err.message.clone()),
+            }
+            return true;
+        }
+        if name == crate::project::binder::FACE_IDENTITY_FIELD {
+            if value.is_null() {
+                return true;
+            }
+            match crate::project::binder::validate_face_identity_value(target, value) {
+                Ok(normalized) => *value = Value::String(normalized.to_owned()),
+                Err(err) => problems.push(err.message.clone()),
+            }
+            return true;
+        }
         ignored.push(name.clone());
         false
     });
@@ -1654,6 +1674,15 @@ fn validate(
             None if field.wire == Wire::Required => missing.push(describe::signature(field)),
             None => {}
             Some(value) => problems.extend(check_field(field, value, &field.name, &mut ignored)),
+        }
+    }
+    if problems.is_empty()
+        && let Some(value) = document.get_mut(crate::project::binder::EDIT_FRAME_FIELD)
+        && !value.is_null()
+    {
+        match crate::project::binder::validate_edit_frame_value(target, value) {
+            Ok(normalized) => *value = normalized,
+            Err(err) => problems.push(err.message.clone()),
         }
     }
     ignored.sort();

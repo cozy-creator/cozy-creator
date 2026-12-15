@@ -29,6 +29,9 @@ use strassen::{Error, Result};
 use strassen_media::image::RgbImage;
 use tensorfs::store::Checkpoint;
 
+use crate::face_identity_app::{
+    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass_rgb_images,
+};
 use crate::media_io::{ImageFormat, ImageInputSource, encode_rgb_with_format};
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
 use crate::warm_cache::WarmRunnerKey;
@@ -69,6 +72,8 @@ pub struct HiDreamO1RequestExtras {
     pub output_format: ImageFormat,
     /// Optional explicit path override for `tokenizer.json`.
     pub tokenizer_path: Option<PathBuf>,
+    /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
+    pub face_identity: FaceIdentityMode,
 }
 
 impl Default for HiDreamO1RequestExtras {
@@ -84,6 +89,7 @@ impl Default for HiDreamO1RequestExtras {
             guidance_explicit: None,
             output_format: ImageFormat::Webp,
             tokenizer_path: None,
+            face_identity: FaceIdentityMode::Off,
         }
     }
 }
@@ -449,6 +455,7 @@ impl HiDreamO1RequestExtras {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let face_identity = FaceIdentityMode::parse_field(obj)?;
 
         Ok(Self {
             pictures,
@@ -461,6 +468,7 @@ impl HiDreamO1RequestExtras {
             guidance_explicit,
             output_format,
             tokenizer_path,
+            face_identity,
         })
     }
 
@@ -575,11 +583,14 @@ pub(crate) fn build_hidream_o1_warm_key(
 }
 
 /// Shared HiDream-O1 execution helper used by both live CUDA GPU runners and CPU unit tests.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_hidream_o1_with_pipeline<W: Write + Send>(
     request_id: &str,
     pipeline: &mut HiDreamO1Pipeline,
     params: &GenerationParams,
     extras: &HiDreamO1RequestExtras,
+    face_identity_bindings: &FaceIdentityBindings,
+    face_identity_engine: Option<Arc<strassen::engine::Engine>>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {
@@ -595,6 +606,12 @@ pub(crate) fn execute_hidream_o1_with_pipeline<W: Write + Send>(
             box_norm: pic.box_norm,
         });
     }
+    let face_ref_images: Vec<RgbImage> =
+        if extras.face_identity.is_enabled() && !placed_refs.is_empty() {
+            placed_refs.iter().map(|r| r.image.clone()).collect()
+        } else {
+            Vec::new()
+        };
 
     let prompt = render_hidream_prompt(&params.prompt, &extras.pictures);
     let num_images = params.num_images.max(1);
@@ -644,9 +661,23 @@ pub(crate) fn execute_hidream_o1_with_pipeline<W: Write + Send>(
             tracing::warn!(request_id, "hidream-o1 adjustment: {w}");
         }
 
-        let encoded = match extras.output_format {
-            ImageFormat::Png => out.png_bytes,
-            other => encode_rgb_with_format(&out.image.data, out.width, out.height, other)?,
+        let encoded = if !face_ref_images.is_empty() {
+            let rgb = apply_image_face_identity_post_pass_rgb_images(
+                extras.face_identity,
+                out.image.data,
+                out.width,
+                out.height,
+                &face_ref_images,
+                face_identity_bindings,
+                face_identity_engine.clone(),
+                "hidream-o1",
+            )?;
+            encode_rgb_with_format(&rgb, out.width, out.height, extras.output_format)?
+        } else {
+            match extras.output_format {
+                ImageFormat::Png => out.png_bytes,
+                other => encode_rgb_with_format(&out.image.data, out.width, out.height, other)?,
+            }
         };
         images.push(GeneratedImage {
             png_bytes: encoded,
@@ -703,6 +734,7 @@ pub(crate) fn run_hidream_o1_real_gpu_pipeline<W: Write + Send>(
     sidecar_path: &Path,
     params: &GenerationParams,
     extras: &HiDreamO1RequestExtras,
+    face_identity_bindings: &FaceIdentityBindings,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {
@@ -750,6 +782,8 @@ pub(crate) fn run_hidream_o1_real_gpu_pipeline<W: Write + Send>(
         &mut warm.pipeline,
         params,
         extras,
+        face_identity_bindings,
+        Some(Arc::clone(&warm.engine)),
         cancel_flag,
         writer,
     );
@@ -885,6 +919,8 @@ mod tests {
             &mut pipe,
             &params,
             &t2i_extras,
+            &FaceIdentityBindings::default(),
+            None,
             Arc::new(AtomicBool::new(false)),
             &mut sink,
         )
