@@ -525,6 +525,21 @@ fn fields_after(ctx: &Context, run: &Run, wrote: Option<&str>) -> output::Record
     if let Some(placed) = &run.placed {
         record = record.field("placed", placed_words(placed));
     }
+    if let Some(routed) = &run.routed {
+        let mut summary = routed.tool.clone();
+        if let Some(ckpt) = routed.checkpoint.as_deref() {
+            summary.push_str(&format!(" ({ckpt})"));
+        }
+        if !routed.loras.is_empty() {
+            let loras: Vec<String> = routed
+                .loras
+                .iter()
+                .map(|l| format!("{}@{:.2}", l.model, l.strength.unwrap_or(1.0)))
+                .collect();
+            summary.push_str(&format!(" + [{}]", loras.join(", ")));
+        }
+        record = record.field("routed", summary);
+    }
     if let Some(gpu) = &run.gpu {
         record = record.field("gpu", gpu);
     }

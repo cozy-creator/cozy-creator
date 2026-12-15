@@ -548,6 +548,9 @@ pub struct Run {
     /// Past its first attempt (cl-1173): which it is and why the one before stopped. None on its first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<Retry>,
+    /// Auto-routing provenance when the run was routed via `model: "auto"` or `cozy/auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routed: Option<crate::calcifer::project::AutoRouteProvenance>,
 }
 
 impl Run {
@@ -603,6 +606,7 @@ impl Run {
             gpu: None,
             placed: None,
             retry: None,
+            routed: None,
         }
     }
 }

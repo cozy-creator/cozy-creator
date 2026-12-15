@@ -287,6 +287,124 @@ impl Client {
             .await
     }
 
+    /// Fetches official Cozy lineage prompt guides from TensorHub (`GET /v1/guides`).
+    pub async fn lineage_guides(
+        &self,
+        lineage: Option<&str>,
+        family: Option<&str>,
+    ) -> Result<crate::guides::LineageGuideRegistry, Error> {
+        let mut params: Vec<(&str, &str)> = Vec::new();
+        if let Some(lineage) = lineage.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("lineage", lineage));
+        }
+        if let Some(family) = family.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("family", family));
+        }
+        let request = self.at(Method::GET, "/v1/guides", &[]).query(&params);
+        self.json(request).await
+    }
+
+    /// Fetches official lineage prompt guides from TensorHub, falling back gracefully to the
+    /// embedded offline `crates/api/guides/lineages.json` registry if the Hub is unreachable or
+    /// predates `GET /v1/guides`.
+    pub async fn lineage_guides_or_embedded(
+        &self,
+        lineage: Option<&str>,
+        family: Option<&str>,
+    ) -> (crate::guides::LineageGuideRegistry, bool) {
+        if let Ok(live) = self.lineage_guides(lineage, family).await {
+            return (live, true);
+        }
+        let embedded = crate::guides::registry();
+        let want_lineage = lineage
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| {
+                crate::guides::find(raw)
+                    .map(|g| g.lineage.as_str())
+                    .unwrap_or(raw)
+                    .to_ascii_lowercase()
+            });
+        let want_family = family
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let guides = embedded
+            .guides
+            .iter()
+            .filter(|g| {
+                want_lineage
+                    .as_deref()
+                    .is_none_or(|want| g.lineage.eq_ignore_ascii_case(want))
+                    && want_family
+                        .as_deref()
+                        .is_none_or(|want| g.family.eq_ignore_ascii_case(want))
+            })
+            .cloned()
+            .collect();
+        (
+            crate::guides::LineageGuideRegistry {
+                schema: embedded.schema.clone(),
+                version: embedded.version,
+                guides,
+            },
+            false,
+        )
+    }
+
+    /// Fetches benchmark-driven `(capability, style) -> score` routing rankings (`GET /v1/routing`).
+    pub async fn routing_scores(
+        &self,
+        query: &RoutingQuery<'_>,
+    ) -> Result<RoutingScoresResponse, Error> {
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(cap) = query.capability.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("capability", cap.to_owned()));
+        }
+        if let Some(style) = query.style.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("style", style.to_owned()));
+        }
+        if let Some(max_vram) = query.max_vram_gb.filter(|&v| v > 0) {
+            params.push(("max_vram_gb", max_vram.to_string()));
+        }
+        if let Some(limit) = query.limit.filter(|&v| v > 0) {
+            params.push(("limit", limit.to_string()));
+        }
+        let request = self.at(Method::GET, "/v1/routing", &[]).query(&params);
+        self.json(request).await
+    }
+
+    /// Lightweight keyword search over models and LoRAs (`GET /v1/discover`).
+    pub async fn discover_models(
+        &self,
+        query: &DiscoverQuery<'_>,
+    ) -> Result<DiscoverResponse, Error> {
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(q) = query.q.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("q", q.to_owned()));
+        }
+        if let Some(cap) = query.capability.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("capability", cap.to_owned()));
+        }
+        if let Some(style) = query.style.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("style", style.to_owned()));
+        }
+        if let Some(kind) = query.kind.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("kind", kind.to_owned()));
+        }
+        if let Some(lineage) = query.lineage.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("lineage", lineage.to_owned()));
+        }
+        if let Some(nsfw) = query.nsfw.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("nsfw", nsfw.to_owned()));
+        }
+        if let Some(limit) = query.limit.filter(|&v| v > 0) {
+            params.push(("limit", limit.to_string()));
+        }
+        let request = self.at(Method::GET, "/v1/discover", &[]).query(&params);
+        self.json(request).await
+    }
+
     /// Its owner's edit of a model: its discovery family (empty clears it) and its tags, each field given set.
     pub async fn update_model(&self, org: &str, name: &str, edit: &ModelUpdate) -> Result<ModelAnswer, Error> {
         let request = self.at(Method::PATCH, "/v1/models/{org}/{name}", &[org, name]);

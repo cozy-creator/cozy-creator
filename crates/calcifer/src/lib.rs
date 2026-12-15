@@ -46,6 +46,7 @@ mod rc;
 pub(crate) mod private_io;
 mod play;
 mod project;
+mod prompts_route;
 mod rentals;
 mod reports;
 mod responses;
@@ -2103,6 +2104,13 @@ impl Calcifer {
     pub(crate) fn placed(&self, project: &str, id: &RunId, placed: &::api::calcifer::Placed) {
         if let Err(error) = self.project_store(project).and_then(|store| store.record_placement(id, placed)) {
             tracing::warn!("run {id}: where it was placed isn't kept: {error}");
+        }
+    }
+
+    /// Persists Qwen4 auto-routing provenance on run `id` so `GET /v1/runs/{id}` and `cozy run show` expose it.
+    pub(crate) fn record_auto_route(&self, id: &RunId, routed: &::api::calcifer::project::AutoRouteProvenance) {
+        if let Err(error) = self.with_run_store(id.as_str(), |store| store.record_route(id, routed)) {
+            tracing::warn!("run {id}: auto-routing provenance isn't kept: {error}");
         }
     }
 

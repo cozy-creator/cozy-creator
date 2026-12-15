@@ -316,6 +316,8 @@ pub(crate) const PLACEMENTS: &str = "CREATE TABLE IF NOT EXISTS run_placements (
 /// Why a run's attempt before its current one stopped (cl-1173), its record's `retry`: kept beside `runs`, so a project.db or store an
 /// older Calcifer wrote opens as it was, and one never retried has no row.
 pub(crate) const RETRIES: &str = "CREATE TABLE IF NOT EXISTS run_retries (run TEXT PRIMARY KEY, why TEXT NOT NULL) STRICT, WITHOUT ROWID;";
+/// Auto-routing provenance (`AutoRouteProvenance`) when a run was routed via `model: "auto"` or `cozy/auto`.
+pub(crate) const ROUTES: &str = "CREATE TABLE IF NOT EXISTS run_routes (run TEXT PRIMARY KEY, routed TEXT NOT NULL) STRICT, WITHOUT ROWID;";
 
 pub(super) const UNSEEN_SCHEMA:&str="CREATE TABLE IF NOT EXISTS project_unseen (
     project TEXT NOT NULL, box TEXT NOT NULL, number INTEGER NOT NULL,
