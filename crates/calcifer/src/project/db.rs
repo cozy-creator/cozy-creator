@@ -1392,6 +1392,270 @@ pub(crate) fn checkpoint(path: &Path) {
     }
 }
 
+/// Canonical project state read for zero-knowledge vault sync.
+pub(super) struct SyncDbSnapshot {
+    pub(super) doc: crdt::Document,
+    pub(super) lock: Lock,
+    pub(super) project_code: Option<String>,
+    pub(super) project_key: Option<String>,
+    pub(super) sync_meta: Option<String>,
+    pub(super) local_deltas: u64,
+}
+
+/// Reads the current CRDT document, lock metadata, project code/key, and sync cursor in one read transaction.
+pub(super) fn read_sync_snapshot(path: &Path) -> Result<SyncDbSnapshot, Error> {
+    let conn = open(path)?;
+    let tx = conn.unchecked_transaction().map_err(|e| sql(path, e))?;
+    let mut doc = read_document(&tx, path)?;
+    let local_deltas = doc.change_count();
+    let lock = read_lock(&tx, path)?;
+    let project_code = meta(&tx, "code");
+    let project_key = keys(&tx).last().cloned();
+    let sync_meta = meta(&tx, "vault_sync:v1");
+    Ok(SyncDbSnapshot {
+        doc,
+        lock,
+        project_code,
+        project_key,
+        sync_meta,
+        local_deltas,
+    })
+}
+
+/// Persists updated `vault_sync:v1` JSON metadata in `project.db` without changing `seq` or CRDT heads.
+pub(super) fn write_sync_meta(path: &Path, sync_meta_json: &str) -> Result<(), Error> {
+    let conn = open(path)?;
+    set_meta(&conn, path, "vault_sync:v1", Some(sync_meta_json))
+}
+
+/// Merges remote Automerge change chunks and lock metadata atomically into `project.db`,
+/// re-projecting SQLite read rows so `integrity` holds cleanly.
+pub(super) fn apply_synced_merge(
+    path: &Path,
+    automerge_chunks: &[Vec<u8>],
+    remote_assets: &BTreeMap<String, Asset>,
+    remote_files: &BTreeMap<String, File>,
+    project_code: Option<&str>,
+    project_key: Option<&str>,
+    sync_meta_json: Option<&str>,
+) -> Result<SyncDbSnapshot, Error> {
+    let e = |error: rusqlite::Error| sql(path, error);
+    let mut conn = open(path)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(e)?;
+    let mut doc = read_document(&tx, path)?;
+    let before_lock = read_lock(&tx, path)?;
+    let seq = meta(&tx, "seq")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+
+    let crdt_changed = doc.merge_incremental(automerge_chunks)?;
+    let mut after_lock = before_lock.clone();
+    let mut lock_changed = false;
+    for (sha256, file) in remote_files {
+        if !super::folder::valid_sha256(sha256) || !super::folder::valid_ext(&file.ext) {
+            continue;
+        }
+        if !after_lock.files.contains_key(sha256) {
+            after_lock
+                .files
+                .insert(sha256.clone(), File { row: true, ..file.clone() });
+            lock_changed = true;
+        }
+    }
+    for (key, remote_asset) in remote_assets {
+        match after_lock.assets.get_mut(key) {
+            None => {
+                after_lock.assets.insert(key.clone(), remote_asset.clone());
+                lock_changed = true;
+            }
+            Some(local_asset) => {
+                if merge_asset(local_asset, remote_asset) {
+                    lock_changed = true;
+                }
+            }
+        }
+    }
+
+    if crdt_changed {
+        let next_seq = seq + 1;
+        save_document(&tx, path, &mut doc, next_seq, None)?;
+        if let Some((id, name)) = doc.identity() {
+            identity_rows(&tx, &id, &name).map_err(e)?;
+        }
+        let mut projected = from_document(doc.clone())?;
+        Arc::make_mut(&mut projected.written).in_stored_order();
+        let digest = all_rows(&tx, path, &projected)?;
+        rows_written(&tx, path, &projected.written, digest)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('seq', ?1)",
+            [next_seq.to_string()],
+        )
+        .map_err(e)?;
+    }
+    if lock_changed {
+        lock_written(&tx, &before_lock, &after_lock).map_err(e)?;
+    }
+    if let Some(code) = project_code
+        && !code.is_empty()
+        && meta(&tx, "code").is_none()
+    {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('code', ?1)",
+            [code],
+        )
+        .map_err(e)?;
+    }
+    if let Some(key) = project_key
+        && !key.is_empty()
+        && keys(&tx).is_empty()
+    {
+        tx.execute(
+            "INSERT OR IGNORE INTO project_keys (key, ord) VALUES (?1, 1)",
+            [key],
+        )
+        .map_err(e)?;
+    }
+    if let Some(sync_meta) = sync_meta_json {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('vault_sync:v1', ?1)",
+            [sync_meta],
+        )
+        .map_err(e)?;
+    }
+
+    let local_deltas = doc.change_count();
+    let project_code = meta(&tx, "code");
+    let project_key = keys(&tx).last().cloned();
+    let sync_meta = meta(&tx, "vault_sync:v1");
+    tx.commit().map_err(e)?;
+    Ok(SyncDbSnapshot {
+        doc,
+        lock: after_lock,
+        project_code,
+        project_key,
+        sync_meta,
+        local_deltas,
+    })
+}
+
+fn merge_asset(local: &mut Asset, remote: &Asset) -> bool {
+    let mut changed = false;
+    if remote.numbered > local.numbered {
+        local.numbered = remote.numbered;
+        changed = true;
+    }
+    for version in &remote.versions {
+        let seen = local.versions.iter().any(|v| v.number == version.number)
+            || local.discarded.iter().any(|v| v.number == version.number);
+        if !seen {
+            local.versions.push(version.clone());
+            changed = true;
+        }
+    }
+    for version in &remote.discarded {
+        let seen = local.versions.iter().any(|v| v.number == version.number)
+            || local.discarded.iter().any(|v| v.number == version.number);
+        if !seen {
+            local.discarded.push(version.clone());
+            changed = true;
+        }
+    }
+    if changed {
+        local.versions.sort_by_key(|v| v.number);
+        local.discarded.sort_by_key(|v| v.number);
+    }
+    changed
+}
+
+/// Exclusively creates a fresh `project.db` from a synced/cloned Automerge document and lock metadata.
+pub(super) fn create_from_synced(
+    path: &Path,
+    mut doc: crdt::Document,
+    lock: &Lock,
+    project_code: Option<&str>,
+    project_key: Option<&str>,
+    sync_meta_json: &str,
+) -> Result<(), Error> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                Error::new(
+                    Kind::Conflict,
+                    "project_db_exists",
+                    format!(
+                        "{} already exists. Keep it, and choose a new path for the database.",
+                        path.display()
+                    ),
+                )
+            } else {
+                err(path, error)
+            }
+        })?;
+    let e = |error: rusqlite::Error| sql(path, error);
+    let mut conn = connect(path, false)?;
+    configure(&mut conn, path)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(e)?;
+    tx.execute_batch(SCHEMA).map_err(e)?;
+    tx.execute_batch(CRDT_SCHEMA).map_err(e)?;
+    tx.execute_batch(super::journal::SCHEMA).map_err(e)?;
+    tx.execute_batch(KEYS).map_err(e)?;
+    tx.execute("INSERT INTO meta VALUES ('seq', '1')", [])
+        .map_err(e)?;
+    save_document(&tx, path, &mut doc, 1, None)?;
+    if let Some((id, name)) = doc.identity() {
+        identity_rows(&tx, &id, &name).map_err(e)?;
+    }
+    let mut projected = from_document(doc.clone())?;
+    Arc::make_mut(&mut projected.written).in_stored_order();
+    let digest = all_rows(&tx, path, &projected)?;
+    rows_written(&tx, path, &projected.written, digest)?;
+    let mut cleaned_lock = lock.clone();
+    cleaned_lock.mark_rows();
+    lock_written(&tx, &Lock::default(), &cleaned_lock).map_err(e)?;
+    for op in doc.ops()? {
+        tx.execute(
+            "INSERT OR REPLACE INTO ops (id, seq, at_ms, by, words, edits, changes, undone) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![op.id as i64, op.at_ms, op.by, op.words, op.edits, op.changes, op.undone],
+        )
+        .map_err(e)?;
+    }
+    if let Some(code) = project_code
+        && !code.is_empty()
+    {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('code', ?1)",
+            [code],
+        )
+        .map_err(e)?;
+    }
+    if let Some(key) = project_key
+        && !key.is_empty()
+    {
+        tx.execute(
+            "INSERT OR IGNORE INTO project_keys (key, ord) VALUES (?1, 1)",
+            [key],
+        )
+        .map_err(e)?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('vault_sync:v1', ?1)",
+        [sync_meta_json],
+    )
+    .map_err(e)?;
+    tx.pragma_update(None, "user_version", VERSION).map_err(e)?;
+    tx.commit().map_err(e)?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .map_err(|error| err(path, error))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod busy_timeout_tests {
     use super::*;

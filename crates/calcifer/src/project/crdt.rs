@@ -267,6 +267,57 @@ impl Document {
         }
     }
 
+    /// Wraps a decoded/reconstructed [`AutoCommit`] document as a validated local replica.
+    pub(super) fn from_automerge(doc: AutoCommit, at: &Path) -> Result<Self, Error> {
+        let mut doc = doc.with_actor(actor(at));
+        let heads = Arc::new(doc.get_heads());
+        let mut found = Vec::new();
+        let projection = project(&doc, &mut found)?;
+        if root_value(&projection, "schema").and_then(Value::as_u64) != Some(FORMAT as u64) {
+            return Err(invalid(
+                "unsupported logical project schema; update cozy before opening this project",
+            ));
+        }
+        Ok(Self {
+            doc,
+            projection: Arc::new(projection),
+            conflicts: Arc::new(OnceLock::from(found)),
+            heads,
+        })
+    }
+
+    /// Merges raw Automerge snapshot/delta chunks into this document via [`AutoCommit::load_incremental`].
+    /// Returns `true` if the document's heads moved.
+    pub(super) fn merge_incremental(&mut self, chunks: &[Vec<u8>]) -> Result<bool, Error> {
+        let before: BTreeSet<ChangeHash> = self.doc.get_heads().into_iter().collect();
+        for chunk in chunks {
+            if !chunk.is_empty() {
+                self.doc.load_incremental(chunk).map_err(invalid)?;
+            }
+        }
+        let after_heads = self.doc.get_heads();
+        let after: BTreeSet<ChangeHash> = after_heads.iter().copied().collect();
+        if after == before {
+            return Ok(false);
+        }
+        let mut found = Vec::new();
+        let projection = project(&self.doc, &mut found)?;
+        if root_value(&projection, "schema").and_then(Value::as_u64) != Some(FORMAT as u64) {
+            return Err(invalid(
+                "unsupported logical project schema; update cozy before opening this project",
+            ));
+        }
+        self.heads = Arc::new(after_heads);
+        self.projection = Arc::new(projection);
+        self.conflicts = Arc::new(OnceLock::from(found));
+        Ok(true)
+    }
+
+    /// Total number of Automerge changes in this document's causal history.
+    pub(super) fn change_count(&mut self) -> u64 {
+        self.doc.get_changes_meta(&[]).len() as u64
+    }
+
     /// The complete initial state of a freshly created or migrated document.
     pub(super) fn initialize(&mut self, value: Value) -> Result<(), Error> {
         let Value::Object(fields) = value else {

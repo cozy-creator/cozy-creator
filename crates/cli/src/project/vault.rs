@@ -1,6 +1,13 @@
 //! Local encryption credentials are read from a terminal or an explicit file/stdin, never argv or environment variables.
 use std::{io::{IsTerminal as _, Read as _, Write as _}, path::{Path, PathBuf}, process::ExitCode};
-use api::{calcifer::project::{VaultAsk, VaultChanged, VaultStatus}, error::{Error, Kind}};
+use api::{
+    calcifer::project::{
+        VaultAsk, VaultChanged, VaultCloneRequest, VaultCloneResult, VaultStatus,
+        VaultSyncRequest, VaultSyncResult, VaultSyncStatus,
+    },
+    error::{Error, Kind},
+};
+use serde::Serialize;
 use crate::{Context, output};
 
 #[derive(clap::Args, Debug)]
@@ -34,6 +41,45 @@ struct Unlock {
 }
 
 #[derive(clap::Args, Debug)]
+struct SyncArgs {
+    /// Paired VaultPeer machine name to sync with.
+    machine: String,
+    /// Project directory or project ID when working from elsewhere.
+    #[arg(long, value_name = "PATH_OR_ID")]
+    project: Option<String>,
+}
+
+#[derive(clap::Args, Debug)]
+struct StatusArgs {
+    /// Project directory or project ID when working from elsewhere.
+    #[arg(long, value_name = "PATH_OR_ID")]
+    project: Option<String>,
+    /// Also query a specific paired VaultPeer machine for live remote vault usage.
+    #[arg(long, value_name = "MACHINE")]
+    machine: Option<String>,
+}
+
+#[derive(clap::Args, Debug)]
+struct CloneArgs {
+    /// Paired VaultPeer machine holding the encrypted vault.
+    machine: String,
+    /// Opaque 64-character hex vault identifier on the peer machine.
+    vault_id: String,
+    /// Destination directory for the cloned local Cozy project.
+    #[arg(value_hint = clap::ValueHint::DirPath)]
+    dest_dir: PathBuf,
+    /// Read the project passphrase from this file instead of prompting. Use - for stdin.
+    #[arg(long, value_name = "FILE", conflicts_with = "recovery_file")]
+    passphrase_file: Option<PathBuf>,
+    /// Read the saved recovery secret from this file instead of prompting. Use - for stdin.
+    #[arg(long, value_name = "FILE")]
+    recovery_file: Option<PathBuf>,
+    /// Materialize the cloned project without local encrypted mount storage.
+    #[arg(long)]
+    unencrypted: bool,
+}
+
+#[derive(clap::Args, Debug)]
 pub(crate) struct Args {
     /// A project directory when working from elsewhere. On Windows, leave the project directory before encrypting, decrypting or rotating.
     #[arg(long, value_name = "DIRECTORY", value_hint = clap::ValueHint::DirPath)]
@@ -52,8 +98,12 @@ enum Command {
     Lock,
     /// Decrypt the unlocked project in place, returning it to ordinary local storage.
     Decrypt,
-    /// Encryption status and the readable mount path, if unlocked.
-    Status,
+    /// Encryption and zero-knowledge peer sync status, plus the readable mount path if unlocked.
+    Status(StatusArgs),
+    /// Sync encrypted CRDT deltas and media blobs with a paired VaultPeer machine.
+    Sync(SyncArgs),
+    /// Clone an encrypted project from a paired VaultPeer machine into a local directory.
+    Clone(CloneArgs),
     /// Change the passphrase of an unlocked project without rewriting its files.
     Passphrase {
         #[arg(long, value_name = "FILE")]
@@ -431,28 +481,268 @@ async fn unlock(ctx: &Context, path: &str, args: Unlock) -> Result<ExitCode, Err
     change(ctx, path, request, None).await
 }
 
+fn resolve_project_target(
+    directory: Option<PathBuf>,
+    project: Option<String>,
+) -> Result<String, Error> {
+    if let Some(raw) = project {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(Error::new(
+                Kind::Usage,
+                "project_path",
+                "project path or ID must not be empty",
+            ));
+        }
+        if api::target::written_as_path(trimmed) || Path::new(trimmed).exists() {
+            return std::path::absolute(trimmed)
+                .map_err(|e| Error::new(Kind::Usage, "project_path", e.to_string()))?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| {
+                    Error::new(
+                        Kind::Usage,
+                        "project_path",
+                        "the project directory is not a UTF-8 path",
+                    )
+                });
+        }
+        return Ok(trimmed.to_owned());
+    }
+    match directory {
+        Some(directory) => std::path::absolute(directory)
+            .map_err(|e| Error::new(Kind::Usage, "project_path", e.to_string()))?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| {
+                Error::new(
+                    Kind::Usage,
+                    "project_path",
+                    "the directory is not a UTF-8 path",
+                )
+            }),
+        None => super::directory(),
+    }
+}
+
+#[derive(Serialize)]
+struct CombinedVaultStatus {
+    #[serde(flatten)]
+    vault: VaultStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sync: Option<VaultSyncStatus>,
+}
+
+fn show_sync_status(ctx: &Context, sync: &VaultSyncStatus) {
+    if !sync.encrypted {
+        return;
+    }
+    let mut record = output::Record::new()
+        .field("vault id", &sync.vault_id)
+        .field("generation", sync.generation)
+        .field(
+            "local",
+            format!("{} delta(s), {} blob(s)", sync.local_deltas, sync.local_blobs),
+        );
+    match (&sync.last_sync_machine, sync.last_sync_at_ms) {
+        (Some(machine), Some(at_ms)) => {
+            record = record.field(
+                "last sync",
+                format!("{machine} ({}, seq {})", output::age(at_ms), sync.last_synced_seq),
+            );
+        }
+        _ => {
+            record = record.field("last sync", "never");
+        }
+    }
+    record.print(ctx);
+    for peer in &sync.peers {
+        let mut details = vec![format!("synced seq {}", peer.last_synced_seq)];
+        if let Some(remote_seq) = peer.remote_latest_seq {
+            details.push(format!("remote seq {remote_seq}"));
+        }
+        if let (Some(bytes), Some(quota)) = (peer.remote_bytes, peer.remote_quota_bytes) {
+            details.push(format!("usage {}", output::byte_progress(bytes, quota, " / ")));
+        }
+        if let Some(err) = &peer.remote_error {
+            details.push(format!("peer error: {err}"));
+        }
+        output::say(ctx, &format!("peer {}: {}", peer.machine, details.join(", ")));
+    }
+}
+
+async fn status_cmd(
+    ctx: &Context,
+    directory: Option<PathBuf>,
+    args: StatusArgs,
+) -> Result<ExitCode, Error> {
+    let target = resolve_project_target(directory, args.project)?;
+    let vault_route = crate::calcifer_client::path(&["v1", "projects", &target, "vault"]);
+    let sync_route = crate::calcifer_client::path(&["v1", "projects", &target, "vault", "status"]);
+    let client = ctx.calcifer().await?;
+    let local: VaultStatus = client.get(&vault_route).await?;
+    let sync: Option<VaultSyncStatus> = match args.machine.as_deref() {
+        Some(machine) => client
+            .get_query(&sync_route, &[("machine", machine)])
+            .await
+            .ok(),
+        None => client.get(&sync_route).await.ok(),
+    };
+    if ctx.json {
+        output::json(&CombinedVaultStatus { vault: local, sync });
+        return Ok(ExitCode::SUCCESS);
+    }
+    show(ctx, &local);
+    if let Some(sync) = &sync {
+        show_sync_status(ctx, sync);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn sync_cmd(
+    ctx: &Context,
+    directory: Option<PathBuf>,
+    args: SyncArgs,
+) -> Result<ExitCode, Error> {
+    let target = resolve_project_target(directory, args.project)?;
+    let route = crate::calcifer_client::path(&["v1", "projects", &target, "vault", "sync"]);
+    let client = ctx.calcifer().await?;
+    let request = VaultSyncRequest {
+        machine: args.machine.clone(),
+    };
+    let result: VaultSyncResult = client.post(&route, &request, None).await?;
+    if ctx.json {
+        output::json(&result);
+        return Ok(ExitCode::SUCCESS);
+    }
+    output::say(
+        ctx,
+        &format!(
+            "Synced encrypted vault with {} (seq {}).",
+            result.machine, result.remote_latest_seq
+        ),
+    );
+    output::Record::new()
+        .field("vault id", &result.vault_id)
+        .field("generation", result.generation)
+        .field(
+            "deltas",
+            format!("{} pushed, {} pulled", result.pushed_deltas, result.pulled_deltas),
+        )
+        .field(
+            "blobs",
+            format!(
+                "{} uploaded, {} downloaded",
+                result.uploaded_blobs, result.downloaded_blobs
+            ),
+        )
+        .field(
+            "remote usage",
+            output::byte_progress(result.remote_bytes, result.remote_quota_bytes, " / "),
+        )
+        .print(ctx);
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn clone_cmd(ctx: &Context, args: CloneArgs) -> Result<ExitCode, Error> {
+    let dest_dir = std::path::absolute(&args.dest_dir)
+        .map_err(|e| Error::new(Kind::Usage, "project_path", e.to_string()))?;
+    let (passphrase, recovery_secret) = if let Some(path) = &args.recovery_file {
+        (None, Some(credential(Some(path), "Recovery secret: ", false)?))
+    } else if let Some(path) = &args.passphrase_file {
+        (Some(credential(Some(path), "Project passphrase: ", false)?), None)
+    } else {
+        if ctx.json || !std::io::stdin().is_terminal() || !ctx.term.stderr {
+            return Err(Error::new(
+                Kind::Usage,
+                "vault_credential",
+                "cloning with --json or without an interactive terminal requires a credential file",
+            )
+            .next("cozy vault clone <machine> <vault_id> <dest_dir> --passphrase-file <file>")
+            .next("cozy vault clone <machine> <vault_id> <dest_dir> --recovery-file <file>"));
+        }
+        let typed = credential(None, "Project passphrase or recovery secret: ", false)?;
+        if recovery_shaped(&typed) {
+            (None, Some(typed))
+        } else {
+            (Some(typed), None)
+        }
+    };
+    let client = ctx.calcifer().await?;
+    client.own_account().await?;
+    let request = VaultCloneRequest {
+        machine: args.machine,
+        vault_id: args.vault_id,
+        dest_dir,
+        passphrase,
+        recovery_secret,
+        unencrypted: args.unencrypted,
+    };
+    let result: VaultCloneResult = client.private_post("/v1/vaults/clone", &request).await?;
+    if ctx.json {
+        output::json(&result);
+        return Ok(ExitCode::SUCCESS);
+    }
+    output::say(
+        ctx,
+        &format!(
+            "Cloned vault {} from {} into {}.",
+            result.vault_id,
+            result.machine,
+            result.path.display()
+        ),
+    );
+    let mut record = output::Record::new()
+        .field("project", &result.project_id)
+        .field(
+            "storage",
+            if result.encrypted { "encrypted" } else { "unencrypted" },
+        )
+        .field("deltas", result.deltas_applied)
+        .field("blobs", result.blobs_downloaded);
+    if !result.code.is_empty() {
+        record = record.field("code", &result.code);
+    }
+    record.print(ctx);
+    output::next(ctx, &[&super::next_open_hint(&args.dest_dir)]);
+    Ok(ExitCode::SUCCESS)
+}
+
 pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
-    let path = vault_path(args.directory)?;
     match args.command {
-        Command::Encrypt(args) => encrypt(ctx, &path, args).await,
-        Command::Unlock(args) => unlock(ctx, &path, args).await,
-        Command::Lock => change(ctx, &path, ask("lock"), None).await,
-        Command::Decrypt => change(ctx, &path, ask("decrypt"), None).await,
-        Command::Status => {
-                let status: VaultStatus = ctx.calcifer().await?.get(&path).await?;
-            if ctx.json { output::json(&status); } else { show(ctx, &status); }
-            Ok(ExitCode::SUCCESS)
-        }
-        Command::Passphrase { passphrase_file } => {
-            let mut request = ask("passphrase");
-            request.passphrase = Some(credential(passphrase_file.as_ref(), "New project passphrase: ", true)?);
-            change(ctx, &path, request, None).await
-        }
-        Command::Recovery { recovery_out } => change(ctx, &path, ask("recovery"), recovery_out).await,
-        Command::Rotate { passphrase_file, recovery_out } => {
-            let mut request = ask("rotate");
-            request.passphrase = Some(credential(passphrase_file.as_ref(), "Passphrase for the new key generation: ", true)?);
-            change(ctx, &path, request, recovery_out).await
+        Command::Status(status_args) => status_cmd(ctx, args.directory, status_args).await,
+        Command::Sync(sync_args) => sync_cmd(ctx, args.directory, sync_args).await,
+        Command::Clone(clone_args) => clone_cmd(ctx, clone_args).await,
+        other => {
+            let path = vault_path(args.directory)?;
+            match other {
+                Command::Encrypt(args) => encrypt(ctx, &path, args).await,
+                Command::Unlock(args) => unlock(ctx, &path, args).await,
+                Command::Lock => change(ctx, &path, ask("lock"), None).await,
+                Command::Decrypt => change(ctx, &path, ask("decrypt"), None).await,
+                Command::Passphrase { passphrase_file } => {
+                    let mut request = ask("passphrase");
+                    request.passphrase =
+                        Some(credential(passphrase_file.as_ref(), "New project passphrase: ", true)?);
+                    change(ctx, &path, request, None).await
+                }
+                Command::Recovery { recovery_out } => {
+                    change(ctx, &path, ask("recovery"), recovery_out).await
+                }
+                Command::Rotate {
+                    passphrase_file,
+                    recovery_out,
+                } => {
+                    let mut request = ask("rotate");
+                    request.passphrase = Some(credential(
+                        passphrase_file.as_ref(),
+                        "Passphrase for the new key generation: ",
+                        true,
+                    )?);
+                    change(ctx, &path, request, recovery_out).await
+                }
+                Command::Status(_) | Command::Sync(_) | Command::Clone(_) => unreachable!(),
+            }
         }
     }
 }
@@ -520,5 +810,88 @@ mod tests {
         assert!(!super::is_unlockable(&status(true, "storage_update_required")));
         assert!(!super::is_unlockable(&status(false, "plain")));
         assert!(!super::is_unlockable(&status(false, "locking")));
+    }
+
+    #[test]
+    fn vault_sync_status_and_clone_cli_arguments_parse() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct VaultCli {
+            #[command(flatten)]
+            args: super::Args,
+        }
+
+        let sync = VaultCli::try_parse_from(["vault", "sync", "home-nas", "--project", "proj-123"])
+            .unwrap()
+            .args;
+        match sync.command {
+            super::Command::Sync(args) => {
+                assert_eq!(args.machine, "home-nas");
+                assert_eq!(args.project.as_deref(), Some("proj-123"));
+            }
+            other => panic!("expected sync, got {other:?}"),
+        }
+
+        let status = VaultCli::try_parse_from([
+            "vault",
+            "status",
+            "--project",
+            "./film",
+            "--machine",
+            "home-nas",
+        ])
+        .unwrap()
+        .args;
+        match status.command {
+            super::Command::Status(args) => {
+                assert_eq!(args.project.as_deref(), Some("./film"));
+                assert_eq!(args.machine.as_deref(), Some("home-nas"));
+            }
+            other => panic!("expected status, got {other:?}"),
+        }
+
+        let vault_id = "a".repeat(64);
+        let cloned = VaultCli::try_parse_from([
+            "vault",
+            "clone",
+            "home-nas",
+            &vault_id,
+            "./dest",
+            "--passphrase-file",
+            "./pass.txt",
+            "--unencrypted",
+        ])
+        .unwrap()
+        .args;
+        match cloned.command {
+            super::Command::Clone(args) => {
+                assert_eq!(args.machine, "home-nas");
+                assert_eq!(args.vault_id, vault_id);
+                assert_eq!(args.dest_dir, std::path::PathBuf::from("./dest"));
+                assert_eq!(
+                    args.passphrase_file,
+                    Some(std::path::PathBuf::from("./pass.txt"))
+                );
+                assert!(args.recovery_file.is_none());
+                assert!(args.unencrypted);
+            }
+            other => panic!("expected clone, got {other:?}"),
+        }
+
+        assert!(
+            VaultCli::try_parse_from([
+                "vault",
+                "clone",
+                "home-nas",
+                &"b".repeat(64),
+                "./dest",
+                "--passphrase-file",
+                "a.txt",
+                "--recovery-file",
+                "b.txt",
+            ])
+            .is_err()
+        );
     }
 }

@@ -354,19 +354,13 @@ impl Keybag {
         Ok(())
     }
 
-    /// Load a bounded, fully validated ciphertext-only keybag.
-    pub fn load(path: &Path) -> Result<Self> {
-        let input = File::open(path)?;
-        if input.metadata()?.len() > MAX_KEYBAG_BYTES {
-            return Err(Error::Format("keybag is too large"));
-        }
-        let mut bytes = Vec::new();
-        input.take(MAX_KEYBAG_BYTES + 1).read_to_end(&mut bytes)?;
+    /// Parse and validate a bounded, ciphertext-only keybag from JSON bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         if bytes.len() as u64 > MAX_KEYBAG_BYTES {
             return Err(Error::Format("keybag is too large"));
         }
         let document: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|_| Error::Format("invalid keybag JSON"))?;
+            serde_json::from_slice(bytes).map_err(|_| Error::Format("invalid keybag JSON"))?;
         let version = document.get("format_version").and_then(serde_json::Value::as_u64);
         if version != Some(u64::from(FORMAT_VERSION)) && version != Some(u64::from(LEGACY_FORMAT)) {
             return Err(Error::Unsupported);
@@ -377,16 +371,33 @@ impl Keybag {
         Ok(keybag)
     }
 
-    /// Atomically replace this keybag after syncing its ciphertext bytes.
-    /// The caller must serialize project mutation and retain the prior generation until
-    /// the matching replacement filesystem has been verified.
-    pub fn save(&self, path: &Path) -> Result<()> {
+    /// Serialize this validated, ciphertext-only keybag to pretty JSON bytes.
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
         self.validate()?;
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|_| Error::Format("cannot serialize keybag"))?;
         if bytes.len() as u64 > MAX_KEYBAG_BYTES {
             return Err(Error::Format("keybag is too large"));
         }
+        Ok(bytes)
+    }
+
+    /// Load a bounded, fully validated ciphertext-only keybag.
+    pub fn load(path: &Path) -> Result<Self> {
+        let input = File::open(path)?;
+        if input.metadata()?.len() > MAX_KEYBAG_BYTES {
+            return Err(Error::Format("keybag is too large"));
+        }
+        let mut bytes = Vec::new();
+        input.take(MAX_KEYBAG_BYTES + 1).read_to_end(&mut bytes)?;
+        Self::from_bytes(&bytes)
+    }
+
+    /// Atomically replace this keybag after syncing its ciphertext bytes.
+    /// The caller must serialize project mutation and retain the prior generation until
+    /// the matching replacement filesystem has been verified.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let bytes = self.to_bytes()?;
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())

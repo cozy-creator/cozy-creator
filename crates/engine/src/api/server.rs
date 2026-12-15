@@ -268,7 +268,7 @@ pub(crate) fn booting(
 }
 
 /// The machine's leaf, offering HTTP/2 for control and HTTP/1.1 for bulk lanes.
-fn tls(key_pem: &str, cert_der: &[u8]) -> std::io::Result<rustls::ServerConfig> {
+pub(crate) fn tls(key_pem: &str, cert_der: &[u8]) -> std::io::Result<rustls::ServerConfig> {
     use rustls::pki_types::{pem::PemObject, PrivateKeyDer};
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
         .map_err(|e| std::io::Error::other(format!("the machine leaf's private key: {e}")))?;

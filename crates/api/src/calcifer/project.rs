@@ -1796,3 +1796,107 @@ pub enum VaultEvent {
     Completed { changed: VaultChanged },
     Failed { error: Error },
 }
+
+/// `POST /v1/projects/{id}/vault/sync`: sync an unlocked encrypted project with a paired `VaultPeer` machine.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultSyncRequest {
+    /// Paired peer machine name (must hold `PeerTier::VaultPeer`).
+    pub machine: String,
+}
+
+/// `POST /v1/projects/{id}/vault/sync` response.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultSyncResult {
+    pub project_id: String,
+    pub vault_id: String,
+    pub machine: String,
+    pub generation: u64,
+    pub pushed_deltas: u64,
+    pub pulled_deltas: u64,
+    pub uploaded_blobs: u64,
+    pub downloaded_blobs: u64,
+    pub uploaded_bytes: u64,
+    pub downloaded_bytes: u64,
+    pub remote_latest_seq: u64,
+    pub local_deltas: u64,
+    pub local_blobs: u64,
+    pub remote_bytes: u64,
+    pub remote_quota_bytes: u64,
+    pub synced_at_ms: i64,
+}
+
+/// Per-peer sync cursor and remote usage summary reported by `GET /v1/projects/{id}/vault/status`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultPeerSyncState {
+    pub machine: String,
+    pub last_synced_seq: u64,
+    pub last_sync_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_latest_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_quota_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_error: Option<String>,
+}
+
+/// `GET /v1/projects/{id}/vault/status` response: local vs remote encrypted vault sync state.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultSyncStatus {
+    pub project_id: String,
+    pub vault_id: String,
+    pub encrypted: bool,
+    pub state: String,
+    pub generation: u64,
+    pub local_deltas: u64,
+    pub local_blobs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_at_ms: Option<i64>,
+    pub last_synced_seq: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<VaultPeerSyncState>,
+}
+
+/// `POST /v1/vaults/clone`: pull an encrypted project vault from a paired `VaultPeer` and materialize it locally.
+/// Credentials are deliberately not `Debug`.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultCloneRequest {
+    /// Paired peer machine name (must hold `PeerTier::VaultPeer`).
+    pub machine: String,
+    /// Opaque 64-hex-char vault identifier on the peer.
+    pub vault_id: String,
+    /// Destination directory for the cloned local project.
+    pub dest_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_secret: Option<String>,
+    /// Materialize into an unencrypted local folder (skips encrypted mount provider).
+    #[serde(default)]
+    pub unencrypted: bool,
+}
+
+/// `POST /v1/vaults/clone` response.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultCloneResult {
+    pub project_id: String,
+    pub code: String,
+    pub key: String,
+    pub vault_id: String,
+    pub machine: String,
+    pub path: PathBuf,
+    pub encrypted: bool,
+    pub generation: u64,
+    pub deltas_applied: u64,
+    pub blobs_downloaded: u64,
+    pub bytes_downloaded: u64,
+}
