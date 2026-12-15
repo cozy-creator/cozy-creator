@@ -30,7 +30,8 @@ use api::{
     error::{Envelope, Kind},
     machine::{
         Event, GpuUse, HELD, HeldAnswer, HeldBytes, HeldObject, HeldRequest, LogLines, Ranges,
-        PREVIEW_STEP, RunBatch, RunBatchAnswer, RunEvent, RunList, RunRequest, RunState, SERVER_NAME, StatusFrame, capability, parse_held,
+        PREVIEW_STEP, RunBatch, RunBatchAnswer, RunEvent, RunList, RunRequest, RunState, SERVER_NAME, StatusFrame,
+        WorkflowEvent, WorkflowList, WorkflowRequest, WorkflowState, capability, parse_held,
         path,
     },
 };
@@ -520,6 +521,55 @@ impl Machine {
             Err(Error::Refused { status: 404, .. }) => Ok(()),
             Err(error) => Err(error),
         }
+    }
+
+    /// Launches a detached sandboxed `.wasm` workflow (`POST /v1/workflows`).
+    pub(crate) async fn create_workflow(&self, req: &WorkflowRequest) -> Result<WorkflowState, Error> {
+        json(send(self.request(Method::POST, path::WORKFLOWS, &[]).json(req)).await?).await
+    }
+
+    /// Lists active and recent detached `.wasm` workflows (`GET /v1/workflows`).
+    pub(crate) async fn list_workflows(&self) -> Result<WorkflowList, Error> {
+        json(send(self.request(Method::GET, path::WORKFLOWS, &[])).await?).await
+    }
+
+    /// Fetches the current snapshot of detached `.wasm` workflow `id` (`GET /v1/workflows/{id}`).
+    pub(crate) async fn get_workflow(&self, id: &str) -> Result<WorkflowState, Error> {
+        json(send(self.request(Method::GET, path::WORKFLOW, &[id])).await?).await
+    }
+
+    /// Follows detached `.wasm` workflow `id`'s RAM-only SSE event stream after `after`.
+    pub(crate) async fn follow_workflow(
+        &self,
+        id: &str,
+        after: u64,
+    ) -> Result<impl Stream<Item = Result<WorkflowEvent, Error>> + Send + 'static, Error> {
+        let mut request = self
+            .request(Method::GET, path::WORKFLOW, &[id])
+            .header(header::ACCEPT, "text/event-stream");
+        if after > 0 {
+            request = request.header("last-event-id", after.to_string());
+        }
+        let events = sse(send(request).await?)?;
+        Ok(events.filter_map(|event| async move {
+            match event {
+                Ok(event)
+                    if matches!(
+                        event.event.as_str(),
+                        "status" | "log" | "step" | "output" | "done" | ""
+                    ) =>
+                {
+                    Some(parse::<WorkflowEvent>(&event.data))
+                }
+                Ok(_) => None,
+                Err(e) => Some(Err(e)),
+            }
+        }))
+    }
+
+    /// Cancels detached `.wasm` workflow `id` (`DELETE /v1/workflows/{id}`).
+    pub(crate) async fn cancel_workflow(&self, id: &str) -> Result<WorkflowState, Error> {
+        json(send(self.request(Method::DELETE, path::WORKFLOW, &[id])).await?).await
     }
 
     /// The newest `lines` whole lines (0: all) of a log the machine keeps, of those the ones from `since_ms` on, asked for

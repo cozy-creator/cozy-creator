@@ -22,6 +22,8 @@ pub mod node_cap {
     pub const WEBRTC_PLAYER: &str = "webrtc_player";
     /// Supports vault sync operations.
     pub const VAULT_SYNC: &str = "vault_sync";
+    /// Supports detached sandboxed `.wasm` workflow execution (`WORKFLOWS_V1`).
+    pub const WORKFLOWS_V1: &str = "workflows_v1";
 }
 
 /// Lifecycle phase of a node.
@@ -311,6 +313,7 @@ mod tests {
         assert!(parsed_frame.node.has_capability(node_cap::OBJECTS_BATCH));
         assert!(parsed_frame.node.has_capability(node_cap::REMOTE_BUILD));
         assert!(!parsed_frame.node.has_capability(node_cap::WEBRTC_PLAYER));
+        assert_eq!(node_cap::WORKFLOWS_V1, "workflows_v1");
 
         let machine_status = MachineStatus {
             node: node.clone(),

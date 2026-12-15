@@ -286,6 +286,39 @@ impl Link {
         Ok(self.machine.purge_artifacts(id.as_str()).await?)
     }
 
+    /// Launches a detached sandboxed `.wasm` workflow (`WORKFLOWS_V1`).
+    pub(crate) async fn create_workflow(
+        &self,
+        req: &v1::WorkflowRequest,
+    ) -> Result<v1::WorkflowState, LinkError> {
+        Ok(self.machine.create_workflow(req).await?)
+    }
+
+    /// Lists active and recent detached `.wasm` workflows on this machine.
+    pub(crate) async fn list_workflows(&self) -> Result<v1::WorkflowList, LinkError> {
+        Ok(self.machine.list_workflows().await?)
+    }
+
+    /// Reads the current snapshot of detached `.wasm` workflow `id`.
+    pub(crate) async fn get_workflow(&self, id: &str) -> Result<v1::WorkflowState, LinkError> {
+        Ok(self.machine.get_workflow(id).await?)
+    }
+
+    /// Follows detached `.wasm` workflow `id`'s RAM-only SSE event stream after `after`.
+    pub(crate) async fn follow_workflow(
+        &self,
+        id: &str,
+        after: u64,
+    ) -> Result<Live<v1::WorkflowEvent>, LinkError> {
+        let events = self.machine.follow_workflow(id, after).await?;
+        Ok(Box::pin(events.map_err(LinkError::from)))
+    }
+
+    /// Cancels detached `.wasm` workflow `id`.
+    pub(crate) async fn cancel_workflow(&self, id: &str) -> Result<v1::WorkflowState, LinkError> {
+        Ok(self.machine.cancel_workflow(id).await?)
+    }
+
     /// How many bytes of the object the machine holds for this signer.
     pub(crate) async fn held(&self, digest: &Digest, length: u64) -> Result<u64, LinkError> {
         let held = self.machine.held(&digest.to_string()).await?;

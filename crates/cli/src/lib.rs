@@ -39,6 +39,7 @@ mod tools;
 mod top;
 mod update;
 mod util;
+mod workflow;
 
 use context::Context;
 
@@ -80,6 +81,8 @@ enum Command {
     Compare(compare::Args),
     /// Run a function in the current project.
     Run(run::Args),
+    /// Run and monitor detached sandboxed `.wasm` workflows.
+    Workflow(workflow::Args),
     /// List the current project's nodes, or print named ones whole as a file.
     Get(node::Get),
     /// Merge a file of nodes into the current project.
@@ -301,6 +304,7 @@ fn usage_error(error: &clap::Error, arguments: &[std::ffi::OsString]) -> Error {
 async fn dispatch(ctx: &Context, command: Command) -> Result<ExitCode, Error> {
     match command {
         Command::Run(args) => run::exec(ctx, args).await,
+        Command::Workflow(args) => workflow::exec(ctx, args).await,
         Command::Get(args) => node::get(ctx, args).await,
         Command::Explain(args) => node::explain(ctx, args).await,
         Command::Inspect(args) => inspect::exec(ctx, args).await,

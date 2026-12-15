@@ -1596,6 +1596,7 @@ dependencies = [
  "sha2 0.11.1",
  "socket2",
  "str0m",
+ "strassen-media",
  "tempfile",
  "tensorfs",
  "tokio",
@@ -1606,6 +1607,8 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "varena",
+ "wasmtime",
+ "wat",
  "webpki-roots",
  "zip",
 ]

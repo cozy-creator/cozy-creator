@@ -79,6 +79,8 @@ pub(crate) struct Api {
     pub(crate) model_tags: crate::hub::ModelTags,
     /// Locally installed `.wasm` packages under `~/.cozy/packages/<sha256>/`.
     pub(crate) packages: Arc<crate::packages_store::PackagesStore>,
+    /// In-memory map from detached workflow id to the machine name running it.
+    pub(crate) workflow_machines: Mutex<HashMap<String, String>>,
     /// Emailed codes waiting for what arrived (`POST /v1/account/codes`).
     pub(crate) codes: crate::hub::Codes,
     pub(crate) browser_address: std::sync::OnceLock<std::net::SocketAddr>,
@@ -141,6 +143,7 @@ impl Api {
             releases: Default::default(),
             model_tags,
             packages: Arc::new(crate::packages_store::PackagesStore::new(packages_dir)),
+            workflow_machines: Mutex::new(HashMap::new()),
             codes: Default::default(),
             activity: Activity::default(),
             bearer: Sha256::digest(token).into(),
@@ -269,6 +272,16 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
         .route("/v1/runs/{id}/outputs/{name}", get(crate::outputs::serve))
         .route("/v1/runs/{id}/preview", get(crate::previews::serve))
         .route("/v1/runs/{id}/play", get(crate::play::play))
+        .route(
+            "/v1/workflows",
+            post(crate::workflows::create)
+                .layer(DefaultBodyLimit::max(crate::workflows::MAX_WORKFLOW_BODY))
+                .get(crate::workflows::list),
+        )
+        .route(
+            "/v1/workflows/{id}",
+            get(crate::workflows::show).delete(crate::workflows::cancel),
+        )
         // OpenAI's API, under its own base (`/v1/openai`): its paths (`models`, `files`) are Cozy's own under `/v1` (xs-209).
         .route("/v1/openai/responses", post(crate::responses::create).layer(DefaultBodyLimit::max(crate::responses::MAX_BODY)))
         .route("/v1/openai/models", get(crate::responses::models))
