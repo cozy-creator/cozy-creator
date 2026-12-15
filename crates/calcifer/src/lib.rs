@@ -3398,7 +3398,10 @@ impl Calcifer {
         let source = update && run.spec.inputs.iter().any(|i| i.field == "source");
         if source {
             let status = link.status().await?;
-            if !status.dev || !status.remote_build || status.phase != "ready" {
+            if !status.node.dev
+                || !status.node.has_capability(v1::node_cap::REMOTE_BUILD)
+                || status.node.phase != v1::NodePhase::Ready
+            {
                 return Err(Stop::Refused(Reason {
                     code: "dev_rental_required".into(),
                     message: format!("{machine} no longer accepts source from this controller. Update its development Engine first."),
@@ -3418,7 +3421,11 @@ impl Calcifer {
         let mut inputs: Vec<(Digest, u64)> = vec![];
         // An update travels alone on link.update, which has no carried-object
         // field. Even a tiny source archive must land through the object API.
-        let carries = !update && self.machines().and_then(|machines| machines.live_frame(machine)).is_some_and(|frame| frame.carried_objects);
+        let carries = !update
+            && self
+                .machines()
+                .and_then(|machines| machines.live_frame(machine))
+                .is_some_and(|frame| frame.node.has_capability(v1::node_cap::CARRIED_OBJECTS));
         for (digest, length) in run.inputs.iter().copied() {
             let room = room.saturating_sub(carried.iter().map(|object: &v1::CarriedObject| object.data.len() as u64).sum());
             let read = match carries && length > 0 && length <= CARRIED_EACH.min(room) {
@@ -3690,7 +3697,10 @@ impl Calcifer {
     /// machine, goes alone, in `carry`'s parts, one write of an object at a time (`writing`, run `number`'s while it writes).
     /// `waiting` hears what it does.
     async fn lacking_to(&self, link: &Link, machine: &str, lacking: Vec<Lacking>, number: u64, carry: Carry, waiting: &(dyn Fn(String) + Sync)) -> Result<(), LinkError> {
-        let batches = self.machines().and_then(|machines| machines.live_frame(machine)).is_some_and(|frame| frame.objects_batch);
+        let batches = self
+            .machines()
+            .and_then(|machines| machines.live_frame(machine))
+            .is_some_and(|frame| frame.node.has_capability(v1::node_cap::OBJECTS_BATCH));
         let (batched, alone): (Vec<Lacking>, Vec<Lacking>) = lacking.into_iter().partition(|object| batches && object.length > 0 && object.length <= carry.batched_each);
         if !batched.is_empty() {
             let size = bytes(batched.iter().map(|object| object.length).sum::<u64>() as f64);

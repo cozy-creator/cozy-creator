@@ -318,9 +318,9 @@ impl Calcifer {
         let frame = self.machines().and_then(|machines| machines.frame(machine));
         // Each slowed GPU, its share, and the power limit and default it was held to (none: heat).
         let mut hot: Vec<(u32, f32, Option<(u64, u64)>)> = (frame.iter())
-            .flat_map(|frame| frame.heat.iter().map(|hot| (hot.gpu, hot.share, (hot.power_limit_w > 0).then_some((hot.power_limit_w.into(), hot.power_default_w.into())))))
+            .flat_map(|frame| frame.node.heat.iter().map(|hot| (hot.gpu, hot.share, (hot.power_limit_w > 0).then_some((hot.power_limit_w.into(), hot.power_default_w.into())))))
             .collect();
-        let mut without = codes.contains(&"runtime_without_kernels") || frame.as_ref().is_some_and(|frame| !frame.runtime_kernels.is_empty());
+        let mut without = codes.contains(&"runtime_without_kernels");
         let mut degree = width;
         let mut building = 0u64;
         let mut compiled = 0usize;

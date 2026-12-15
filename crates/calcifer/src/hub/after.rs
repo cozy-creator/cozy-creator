@@ -98,7 +98,7 @@ impl Calcifer {
                 // Local code is listed as its kept interface says, a public repository's too (cl-1127): a reading kept anew is told.
                 if let Some(runtime) = row
                     .and_then(|row| machines.frame(&row.name))
-                    .and_then(|frame| crate::local_code::runtime_cache_key(&frame.executor_backend, &frame.version, &frame.runtime))
+                    .and_then(|frame| crate::local_code::runtime_cache_key(&frame.node.executor_backend, &frame.node.version, ""))
                     && crate::local_code::keep(machines.hubs.home(), &filed, &runtime, &result["interface"])
                 {
                     crate::events::tools_changed();

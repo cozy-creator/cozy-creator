@@ -18,8 +18,6 @@ pub(crate) const RUNTIME_WITHOUT_KERNELS: &str = "runtime_without_kernels";
 
 /// The machine's slowed GPUs, by index.
 static HEAT: LazyLock<Mutex<BTreeMap<u32, GpuHeat>>> = LazyLock::new(Mutex::default);
-/// Why its Runtime serves its GPUs no native kernels, as its latest executor on GPUs said.
-static KERNELS: Mutex<String> = Mutex::new(String::new());
 /// The roots already told, by code.
 static WARNED: LazyLock<Mutex<HashSet<(String, &'static str)>>> = LazyLock::new(Mutex::default);
 
@@ -28,15 +26,8 @@ pub(crate) fn heat() -> Vec<GpuHeat> {
     HEAT.lock().unwrap().values().cloned().collect()
 }
 
-/// Why its Runtime serves its GPUs none of its kernels; empty: it does.
-pub(crate) fn runtime_kernels() -> String {
-    KERNELS.lock().unwrap().clone()
-}
-
 /// An executor on GPUs started, saying why its Runtime serves them none of its kernels (empty: it does).
-pub(crate) fn started(absent: &str) {
-    absent.clone_into(&mut KERNELS.lock().unwrap());
-}
+pub(crate) fn started(_absent: &str) {}
 
 /// Run `id` runs on GPUs whose Runtime said `absent`.
 pub(crate) fn without_kernels(engine: &Engine, id: &str, absent: &str) {

@@ -148,7 +148,7 @@ fn inspect(
     let frame = machine
         .as_ref()
         .and_then(|name| api.machines.frame(name))
-        .filter(|frame| frame.booting.is_none() && !frame.phase.is_empty());
+        .filter(|frame| frame.booting.is_none() && frame.node.phase.is_known());
     let mut warnings: Vec<_> = asking
         .doc
         .warnings
@@ -215,13 +215,13 @@ fn nonempty(value: &str) -> Option<String> {
 fn report(frame: &StatusFrame) -> wire::MachineReport {
     let memory = api::estimate::card_memory(frame);
     wire::MachineReport {
-        engine: frame.version.clone(),
-        backend: nonempty(&frame.executor_backend),
-        runtime: nonempty(&frame.runtime),
-        strassen_sha256: nonempty(&frame.strassen_sha256),
+        engine: frame.node.version.clone(),
+        backend: nonempty(&frame.node.executor_backend),
+        runtime: None,
+        strassen_sha256: nonempty(&frame.node.executor_sha256),
         gpu: frame.gpus.first().map(|gpu| gpu.name.clone()),
         vram_bytes: (memory > 0).then_some(memory),
-        ram_bytes: (frame.memory_bytes > 0).then_some(frame.memory_bytes),
+        ram_bytes: (frame.node.memory_bytes > 0).then_some(frame.node.memory_bytes),
         disk_free_bytes: frame.disk.as_ref().map(|disk| disk.free_bytes),
     }
 }
@@ -783,7 +783,7 @@ fn estimate(
         .map(|gpu| gpu.name.clone())
         .unwrap_or_default();
     let memory = if gpu.is_empty() {
-        frame.memory_bytes
+        frame.node.memory_bytes
     } else {
         api::estimate::card_memory(frame)
     };

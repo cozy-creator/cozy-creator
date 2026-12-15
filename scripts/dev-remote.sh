@@ -448,7 +448,7 @@ ok = (
     and doc.get("state") == "ready"
     and not doc.get("unreachable")
     and bool(status.get("dev"))
-    and bool(status.get("remote_build"))
+    and ("remote_build" in (status.get("capabilities") or []) or bool(status.get("remote_build")))
     and status.get("phase") == "ready"
 )
 sys.exit(0 if ok else 1)

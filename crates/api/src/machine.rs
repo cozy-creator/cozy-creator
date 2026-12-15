@@ -2,6 +2,7 @@
 //! every request carrying `authorization: Cozy-Cap <token>`. Live state and run events are SSE;
 //! files move by ranged `PUT`/`GET`. Refusals are [`crate::error::Envelope`]. Unknown fields
 //! are ignored, and clients skip SSE events they do not know.
+pub use crate::node_status::{NODE_PROTOCOL_VERSION, NodePhase, NodeStatus, node_cap};
 pub use executor_api::TensorFSOptions;
 use executor_api::base64_bytes;
 use serde::{Deserialize, Serialize};
@@ -423,8 +424,8 @@ pub struct RunBatch {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub follow: String,
     /// Small objects its runs read, whole (cl-1172): written here as `PUT /v1/objects/{digest}` writes them, before the runs are
-    /// admitted, so a run's small inputs take no round trip of their own. Sent only to a machine whose Status says it takes
-    /// them (`StatusFrame::carried_objects`).
+    /// admitted, so a run's small inputs take no round trip of their own. Sent only to a machine whose Status advertises
+    /// `node_cap::CARRIED_OBJECTS`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub objects: Vec<CarriedObject>,
 }
@@ -499,6 +500,9 @@ pub enum WarmLevel {
     Host,
     /// Its weights on the GPU.
     Gpu,
+    /// A warm level this reader does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// What a run runs.
@@ -1352,6 +1356,9 @@ pub enum Basis {
     /// Nothing measured relates to it: its time is unknown.
     #[default]
     None,
+    /// A basis this reader does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 // ---- Status ---------------------------------------------------------------------------------
@@ -1363,23 +1370,10 @@ pub enum Basis {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StatusFrame {
-    pub worker_id: String,
+    /// Shared node status fields flattened at the top level of the JSON frame.
+    #[serde(flatten)]
+    pub node: NodeStatus,
     pub boot_id: String,
-    /// This machine's release.
-    pub version: String,
-    /// The commit its `cozy` binary was built from.
-    pub commit: String,
-    /// Its binary arrived by a dev update (`cozy machine update --engine <path>`), not a release.
-    pub dev: bool,
-    /// The owner can submit development source through an update.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub remote_build: bool,
-    /// SHA-256 of the running Engine image on a development rental.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub engine_sha256: String,
-    /// SHA-256 of the executable selected for Strassen, including unified Engine dispatch.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub executor_sha256: String,
     /// The RFC 7638 thumbprint of this engine's workload key, made at its start and held in memory
     /// only: what its runs' capabilities bind (cl-675).
     pub workload_key: String,
@@ -1393,42 +1387,14 @@ pub struct StatusFrame {
     /// When a keepalive last restarted that idle clock, while the clock counts from it (no job ended since); 0: none (cl-1193).
     #[serde(skip_serializing_if = "is_zero_i64")]
     pub kept_alive_unix_ms: i64,
-    /// SSH sessions open on it now, a development rental's (`cozy machine ssh`): use that holds no job (cl-1193).
-    #[serde(skip_serializing_if = "is_zero_u32")]
-    pub ssh_sessions: u32,
     /// The caller's live runs.
     pub runs: Vec<RunState>,
     /// An update in progress here; none without one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<RunState>,
-    /// booting, ready, releasing
-    pub phase: String,
-    /// os/arch
-    pub platform: String,
-    /// Its distribution and kernel major.minor (`Ubuntu 24.04 (6.8)`); empty: unread.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub os_release: String,
-    /// Its host's memory; 0: unread.
-    #[serde(skip_serializing_if = "is_zero")]
-    pub memory_bytes: u64,
-    pub started_at_unix_ms: i64,
     /// Measured at boot.
     pub gpus: Vec<Gpu>,
     pub hubs: Vec<Hub>,
-    /// The executors' cozy-runtime.
-    pub runtime: String,
-    pub tensorfs: String,
-    /// The PyTorch its packages use (`2.15.0+cu132`): its image's, else its own base's; empty while a machine with no
-    /// image holds none.
-    pub torch: String,
-    /// Native executor backend advertised by this machine (`"strassen"` on zero-Python Strassen
-    /// pods); empty from older machines or default Python/auto machines.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub executor_backend: String,
-    /// SHA-256 hex digest of the active Strassen runtime binary/bundle on this machine; empty when
-    /// none is installed or reported.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub strassen_sha256: String,
     /// The caller's held package installations.
     pub environments: Vec<Environment>,
     /// The filesystem holding the machine's store.
@@ -1436,54 +1402,23 @@ pub struct StatusFrame {
     pub disk: Option<Disk>,
     /// The models the machine's store holds.
     pub models: Vec<Model>,
-    /// Their bytes together, shared content counted once.
-    pub models_bytes: u64,
     /// The direct player endpoint, when the machine listens.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub webrtc: Option<WebRtc>,
     /// The caller's warm set, each with what it holds now.
     pub warm: Vec<WarmItem>,
-    /// `shared` or `dedicated`: how it shares its computer (`machine.mode`); empty from an older one.
-    #[serde(default)]
-    pub mode: String,
-    /// The oldest NVIDIA driver this machine's kernels run on; empty: no GPU stack.
-    pub driver_floor: String,
-    /// Why a GPU of this computer is not among `gpus`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub gpu_problems: Vec<String>,
-    /// What builds kernels here when no prebuilt one serves the card.
-    pub toolchain: Toolchain,
-    /// Its batch admission writes the small objects a batch carries (`RunBatch::objects`, cl-1172); false from an older one.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub carried_objects: bool,
-    /// It takes many whole objects in one `PUT /v1/objects` (cl-1123); false from an older one.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub objects_batch: bool,
-    /// Each native kernel's verdict on this machine's cards, as the Runtime keeps it.
-    pub kernels: Vec<KernelVerdict>,
     /// The engine service's process (not its stable parent, a pod's PID 1).
     pub engine_pid: u32,
     /// While the machine starts: the step it is on, answered before anything else, so a
     /// watcher tells a slow start from none. Absent once it serves.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub booting: Option<Booting>,
-    /// Killed processes stuck in the kernel: nothing waits on them, and what each holds stays
-    /// held until it exits.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub stuck: Vec<StuckProcess>,
     /// Why nothing can run here: it takes no work, and a rental releases itself once nothing works there (cl-977).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub broken: Option<Broken>,
     /// What it does for the caller's runs besides their own work, each once however many wait on it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub activity: Vec<Operation>,
-    /// Its GPUs the driver held back for heat most of their last loaded run (cl-913): the machine is hot, and its runs slow.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub heat: Vec<GpuHeat>,
-    /// Why the executors' Runtime serves its GPUs none of its native kernels (`this cozy-runtime wheel carries no kernels
-    /// (the pure wheel)`), as its latest executor said; empty: it does, or none has started.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub runtime_kernels: String,
     /// Every root here not ended, every caller's, in acceptance order: what a job sent now waits behind (cl-967). On a stream,
     /// absent: as its last frame said.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1492,9 +1427,6 @@ pub struct StatusFrame {
     /// last frame said.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub times: Option<Vec<Timed>>,
-    /// Idle executors' loaded models: a job of them loads nothing.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub resident: Vec<Resident>,
     /// Weights' arrival, bytes a second, once 1 GiB came; 0 before.
     pub link_bytes_per_s: f64,
     /// What its downloads read off its datacenter's NFS drive, which they read before their origin (cl-1282), bytes a second, once
@@ -1793,40 +1725,6 @@ pub struct Booting {
     pub on_step_ms: Option<u64>,
 }
 
-/// The machine's build toolchain: CUDA's compiler and a host C/C++ compiler.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[serde(default)]
-pub struct Toolchain {
-    /// ready, absent, installing, failed
-    pub state: String,
-    /// `nvcc --version`'s release line; empty: none found.
-    pub nvcc: String,
-    /// The host compiler's first version line; empty: none found.
-    pub host_compiler: String,
-    /// What it lacks: `nvcc`, `cc`, `ninja`.
-    pub missing: Vec<String>,
-    /// The OS's own command for a missing host compiler; empty when none is missing or known.
-    pub install: String,
-    /// Why the last install failed.
-    pub detail: String,
-}
-
-/// One kernel's verification on this machine (the Runtime's `verify_op`), keyed by its
-/// artifact, the card's architecture and the driver.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[serde(default)]
-pub struct KernelVerdict {
-    pub kernel: String,
-    pub artifact: String,
-    pub sm: u32,
-    pub driver: String,
-    pub ok: bool,
-    /// What was measured, or why it failed.
-    pub detail: String,
-}
-
 /// The direct player endpoint: its port, the addresses to dial and its DTLS fingerprint.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -2067,27 +1965,30 @@ mod tests {
             "phase": "ready"
         });
         let legacy: StatusFrame = serde_json::from_value(legacy_json).unwrap();
-        assert_eq!(legacy.worker_id, "w-legacy");
-        assert!(legacy.executor_backend.is_empty());
+        assert_eq!(legacy.node.worker_id, "w-legacy");
+        assert!(legacy.node.executor_backend.is_empty());
 
         // Empty `executor_backend` is omitted on the wire.
         let default_wire = serde_json::to_value(&legacy).unwrap();
         assert!(default_wire.get("executor_backend").is_none());
 
-        // `"strassen"` and `strassen_sha256` serialize and round-trip faithfully.
+        // `"strassen"` and `executor_sha256` serialize and round-trip faithfully.
         let strassen = StatusFrame {
-            worker_id: "w-strassen".into(),
-            version: "0.29.0-dev".into(),
-            phase: "ready".into(),
-            executor_backend: "strassen".into(),
-            strassen_sha256: "a".repeat(64),
+            node: NodeStatus {
+                worker_id: "w-strassen".into(),
+                version: "0.29.0-dev".into(),
+                phase: NodePhase::Ready,
+                executor_backend: "strassen".into(),
+                executor_sha256: "a".repeat(64),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let wire = serde_json::to_value(&strassen).unwrap();
         assert_eq!(wire["executor_backend"], "strassen");
-        assert_eq!(wire["strassen_sha256"], "a".repeat(64));
+        assert_eq!(wire["executor_sha256"], "a".repeat(64));
         let parsed: StatusFrame = serde_json::from_value(wire).unwrap();
-        assert_eq!(parsed.executor_backend, "strassen");
-        assert_eq!(parsed.strassen_sha256, "a".repeat(64));
+        assert_eq!(parsed.node.executor_backend, "strassen");
+        assert_eq!(parsed.node.executor_sha256, "a".repeat(64));
     }
 }

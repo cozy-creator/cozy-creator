@@ -540,15 +540,15 @@ mod tests {
 
         // `status` directly in-process.
         let frame = link.status().await.unwrap();
-        assert_eq!(frame.worker_id, "local");
-        assert_eq!(frame.phase, "ready");
+        assert_eq!(frame.node.worker_id, "local");
+        assert_eq!(frame.node.phase, v1::NodePhase::Ready);
         assert!(frame.webrtc.is_some(), "str0m WebRTC player listener remains available");
 
         // `machines.show("local")` observes the live in-process status.
         let shown = machines.show("local").await.unwrap();
         assert_eq!(shown.name, "local");
         assert_eq!(shown.address.as_deref(), Some("in-process://local"));
-        assert_eq!(shown.status.as_ref().map(|s| s.phase.as_str()), Some("ready"));
+        assert_eq!(shown.status.as_ref().map(|s| s.node.phase), Some(v1::NodePhase::Ready));
 
         // `runs` directly in-process.
         let listed = link.runs(0, 10).await.unwrap();
@@ -595,7 +595,7 @@ mod tests {
         );
         machines2.local_up().await.unwrap();
         let frame2 = calcifer2.link("local").unwrap().unwrap().status().await.unwrap();
-        assert_eq!(frame2.phase, "ready");
+        assert_eq!(frame2.node.phase, v1::NodePhase::Ready);
         assert_eq!(frame2.boot_id, frame.boot_id);
         machines2.close();
         calcifer2.close();
@@ -639,7 +639,7 @@ mod tests {
         assert!(machines.local_runs());
         assert_eq!(machines.local.host_generation(), Some(gen2));
         let frame = calcifer.link("local").unwrap().unwrap().status().await.unwrap();
-        assert_eq!(frame.phase, "ready");
+        assert_eq!(frame.node.phase, v1::NodePhase::Ready);
 
         // Stopping with Host #2's matching generation tears it down cleanly and releases agent.lock.
         assert!(machines.local_stopped_if(Some(gen2)).await);

@@ -121,13 +121,13 @@ impl Machines {
         };
         let own = this_release();
         let held = self.held_by_hand(name).is_some();
-        if !held && self.follows(name).is_some() && !crate::rc::on_rc(&frame.version) {
+        if !held && self.follows(name).is_some() && !crate::rc::on_rc(&frame.node.version) {
             return Ok(self.bootstrap_rc(name, &frame).await);
         }
-        if same_minor(&frame.version, own) || rc_version() {
+        if same_minor(&frame.node.version, own) || rc_version() {
             return Ok(self.rc_moving(name));
         }
-        if !older_minor(&frame.version, own) {
+        if !older_minor(&frame.node.version, own) {
             return Ok(None);
         }
         let row = self.named(name)?;
@@ -138,7 +138,7 @@ impl Machines {
         let id = row.as_ref().and_then(|row| row.rental_id.clone()).unwrap_or_else(|| name.to_owned());
         let key = format!("minor-{id}-{}-{own}", frame.boot_id);
         let as_is = |why: String| {
-            tracing::warn!(machine = name, "work goes to it as it is, on cozy {}: {why}", frame.version);
+            tracing::warn!(machine = name, "work goes to it as it is, on cozy {}: {why}", frame.node.version);
             Ok(None)
         };
         if let Some(row) = self.store().keyed(&key).map_err(internal)? {
@@ -160,7 +160,7 @@ impl Machines {
         let engine = match placed(self, &m).await {
             Some(installed) => Component::Version(installed),
             None if !dev_build() => Component::Version(own.into()),
-            None if m.status.as_ref().is_some_and(|status| status.platform == format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH)) => {
+            None if m.status.as_ref().is_some_and(|status| status.node.platform == format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH)) => {
                 Component::File(this_build().await?)
             }
             None => return as_is("this cozy is a dev build of another platform, with no release to fetch".into()),
@@ -218,7 +218,7 @@ impl Machines {
             let local = m.kind == MachineKind::Local;
             if self.dev && m.kind == MachineKind::Rental {
                 let sums = self.rc.now().await?;
-                for (member, version) in sums.behind(&status.platform, status.version.as_str(), local) {
+                for (member, version) in sums.behind(&status.node.platform, status.node.version.as_str(), local) {
                     asked.push((member, Component::Version(version)));
                 }
             } else {
@@ -236,7 +236,7 @@ impl Machines {
                     }
                 };
                 let moves = |running: &str, wanted: &str| running != wanted && (target.pinned || newer(wanted, running));
-                if let Some(cozy) = target.cozy.as_deref().filter(|cozy| moves(&status.version, cozy) && placed.is_none()) {
+                if let Some(cozy) = target.cozy.as_deref().filter(|cozy| moves(&status.node.version, cozy) && placed.is_none()) {
                     asked.push(("engine", Component::Version(cozy.into())));
                 }
             }
@@ -248,7 +248,7 @@ impl Machines {
             }
             return Ok((Updating { machine: m, run: None, target: String::new() }, true));
         }
-        let platform = m.status.as_ref().map(|s| s.platform.clone()).unwrap_or_default();
+        let platform = m.status.as_ref().map(|s| s.node.platform.clone()).unwrap_or_default();
         let hub_target = if flagless { " (Hub)" } else { "" };
         let (mut payload, mut inputs, mut staged, mut named) = (serde_json::Map::new(), vec![], vec![], vec![]);
         if asked.iter().any(|(_, c)| matches!(c, Component::Source(_))) {
@@ -322,7 +322,7 @@ impl Machines {
             // A v0.28 rental only recognizes its previous wire key for this first
             // engine upgrade. Keep both the payload and its staged input in sync.
             let field = if member == "engine" && self.dev && m.kind == MachineKind::Rental {
-                bootstrap_field(m.status.as_ref().map_or("", |s| s.version.as_str()))
+                bootstrap_field(m.status.as_ref().map_or("", |s| s.node.version.as_str()))
             } else { member };
             inputs.push(v1::InputFile {
                 field: field.into(),
@@ -447,7 +447,7 @@ impl Machines {
                 want.push(("executor_sha256", expected("executor_sha256").into()));
             }
         }
-        if !want.iter().any(|(field, _)| *field == "strassen_sha256") {
+        if !want.iter().any(|(field, _)| *field == "executor_sha256") {
             let asked_strassen = row
                 .spec
                 .payload
@@ -455,8 +455,12 @@ impl Machines {
                 .and_then(|p| serde_json::from_str::<Value>(p.0.get()).ok())
                 .is_some_and(|v| v.get("strassen").is_some_and(|s| !s.is_null()));
             if asked_strassen {
-                if let Some(sha) = to.as_ref().and_then(|to| to["strassen_sha256"].as_str()).filter(|s| !s.is_empty()) {
-                    want.push(("strassen_sha256", Value::from(sha)));
+                if let Some(sha) = to
+                    .as_ref()
+                    .and_then(|to| to["executor_sha256"].as_str().or_else(|| to["strassen_sha256"].as_str()))
+                    .filter(|s| !s.is_empty())
+                {
+                    want.push(("executor_sha256", Value::from(sha)));
                 }
             }
         }
@@ -477,10 +481,15 @@ impl Machines {
         if m.unreachable.is_none() && runs(&status, &want) {
             return outcome;
         }
-        let left = to.map(|to| MachineStatus {
-            version: to["cozy"].as_str().unwrap_or_default().into(),
-            strassen_sha256: to["strassen_sha256"].as_str().unwrap_or_default().into(),
-            ..status.clone()
+        let left = to.map(|to| {
+            let mut left = status.clone();
+            left.node.version = to["cozy"].as_str().unwrap_or_default().into();
+            left.node.executor_sha256 = to["executor_sha256"]
+                .as_str()
+                .or_else(|| to["strassen_sha256"].as_str())
+                .unwrap_or_default()
+                .into();
+            left
         });
         let named: Vec<_> = want.iter().filter(|(field, _)| *field != "dev").cloned().collect();
         if source.is_none() && !want.iter().any(|(field, _)| *field == "mode")
@@ -539,7 +548,7 @@ pub(crate) async fn update(
 }
 
 async fn placed(machines: &Machines, m: &Machine) -> Option<String> {
-    let running = m.status.as_ref().filter(|_| m.kind == MachineKind::Local)?.version.clone();
+    let running = m.status.as_ref().filter(|_| m.kind == MachineKind::Local)?.node.version.clone();
     installed(machines).await.filter(|version| *version != running)
 }
 
@@ -620,7 +629,7 @@ pub(crate) fn wanted(spec: &v1::RunSpec) -> Vec<(&'static str, Value)> {
             .strip_prefix("sha256:")
             .unwrap_or(&strassen_input.digest);
         if !hex.is_empty() {
-            want.push(("strassen_sha256", Value::from(hex)));
+            want.push(("executor_sha256", Value::from(hex)));
         }
     }
     if let Some(mode) = payload["mode"].as_str() {
@@ -630,24 +639,32 @@ pub(crate) fn wanted(spec: &v1::RunSpec) -> Vec<(&'static str, Value)> {
 }
 
 fn runs(status: &MachineStatus, want: &[(&str, Value)]) -> bool {
-    let status = serde_json::to_value(status).unwrap_or_default();
-    want.iter().all(|(field, value)| status[*field] == *value)
+    let json = serde_json::to_value(status).unwrap_or_default();
+    want.iter().all(|(field, value)| match (*field, value.as_bool()) {
+        ("remote_build", Some(want_remote)) => {
+            status.node.has_capability(v1::node_cap::REMOTE_BUILD) == want_remote
+        }
+        _ => json[*field] == *value,
+    })
 }
 
 fn unapplied(m: &Machine, s: &MachineStatus, want: &[(&str, Value)], line: Option<&str>) -> String {
     let asked: Vec<String> = (want.iter())
         .map(|(field, value)| match (*field, value.as_str()) {
             ("version", Some(version)) => format!("cozy {version}"),
-            ("strassen_sha256", Some(sha)) => format!("strassen {}", sha.get(..12).unwrap_or(sha)),
+            ("executor_sha256", Some(sha)) => format!("strassen {}", sha.get(..12).unwrap_or(sha)),
             (field, Some(version)) => format!("{field} {version}"),
             _ => "dev build".into(),
         })
         .collect();
-    let build = if s.dev { "dev build" } else { "release" };
+    let build = if s.node.dev { "dev build" } else { "release" };
     let message = format!(
         "{}'s update finished, but it still runs cozy {} ({build} {}) and mode {}, not the requested {}",
-        m.name, s.version, s.commit.get(..12).unwrap_or(&s.commit),
-        if s.mode.is_empty() { "unknown" } else { &s.mode }, asked.join(", ")
+        m.name,
+        s.node.version,
+        s.node.commit.get(..12).unwrap_or(&s.node.commit),
+        if s.node.mode.is_empty() { "unknown" } else { &s.node.mode },
+        asked.join(", ")
     );
     match line {
         Some(line) => format!("{message}: {}", line.trim()),
@@ -703,11 +720,11 @@ mod tests {
             ..Default::default()
         };
         let want = wanted(&spec);
-        assert_eq!(want, vec![("strassen_sha256", Value::from(digest.clone()))]);
+        assert_eq!(want, vec![("executor_sha256", Value::from(digest.clone()))]);
 
         let mut status = MachineStatus::default();
         assert!(!runs(&status, &want));
-        status.strassen_sha256 = digest;
+        status.node.executor_sha256 = digest;
         assert!(runs(&status, &want));
     }
 

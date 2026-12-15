@@ -154,7 +154,7 @@ pub(crate) fn exit_code(run: &Run) -> ExitCode {
         Status::Completed if !owed(run) => ExitCode::SUCCESS,
         Status::Completed => ExitCode::from(UNFOLLOWED),
         Status::Failed | Status::Canceled => ExitCode::FAILURE,
-        Status::Queued | Status::InProgress => ExitCode::from(UNFOLLOWED),
+        Status::Queued | Status::InProgress | Status::Unknown => ExitCode::from(UNFOLLOWED),
     }
 }
 
@@ -653,6 +653,7 @@ pub(super) fn status_word(status: Status) -> &'static str {
         Status::Completed => "completed",
         Status::Failed => "failed",
         Status::Canceled => "canceled",
+        Status::Unknown => "unknown",
     }
 }
 

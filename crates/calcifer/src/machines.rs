@@ -164,7 +164,7 @@ fn live_state(state: &str) -> bool {
 
 /// A ready machine's frame shows this computer's runs (or an update) queued or running there.
 fn working(frame: &v1::StatusFrame) -> bool {
-    frame.phase == "ready"
+    frame.node.phase == v1::NodePhase::Ready
         && (frame.runs.iter().any(|run| live_state(&run.state))
             || frame.update.as_ref().is_some_and(|u| live_state(&u.state)))
 }
@@ -174,7 +174,7 @@ fn working(frame: &v1::StatusFrame) -> bool {
 /// run on the rental is already stalled, we stop vouching so TensorHub is not kept extending a
 /// wedged pod indefinitely.
 fn should_vouch_frame(frame: &v1::StatusFrame, mut is_stalled: impl FnMut(&str) -> bool) -> bool {
-    if frame.phase != "ready" {
+    if frame.node.phase != v1::NodePhase::Ready {
         return false;
     }
     if frame.update.as_ref().is_some_and(|u| live_state(&u.state)) {
@@ -565,7 +565,7 @@ impl Machines {
             hub: String::new(),
             rental_id: None,
             endpoint: Some(Endpoint {
-                worker_id: identity.worker_id,
+                worker_id: identity.node.worker_id,
                 address: address.into(),
                 pin: leaf,
             }),
@@ -1213,13 +1213,13 @@ impl Machines {
             environment.warning.clear();
         }
         visible.warm = self.calcifer.maintenance_warm(name, std::mem::take(&mut visible.warm));
-        visible.kernels.clear();
-        for process in visible.stuck.iter_mut().filter(|process| process.command != v1::STUCK_ENGINE) {
+        for process in visible.node.stuck.iter_mut().filter(|process| process.command != v1::STUCK_ENGINE) {
             process.command.clear();
         }
-        visible.toolchain.detail.clear();
         let mut status = status(&visible, &self.hubs);
-        status.remote_build &= self.dev;
+        if !self.dev {
+            status.node.capabilities.retain(|cap| cap != v1::node_cap::REMOTE_BUILD);
+        }
         // When its GPUs are free of what it holds, as placement counts it (cl-1107): to 10 s, so a countdown isn't a change.
         status.busy_until_ms = crate::placement::busy_ms(self, frame).map(|ms| (crate::store::now_ms() + ms as i64 + 9_999) / 10_000 * 10_000);
         // An update says what it waits for by this controller's run numbers.
@@ -1499,7 +1499,7 @@ impl Machines {
             match next {
                 Some(Ok(frame)) => {
                     *pause = Duration::ZERO;
-                    let released = frame.phase == "releasing";
+                    let released = frame.node.phase == v1::NodePhase::Releasing;
                     busy = working(&frame);
                     self.observe(name, frame);
                     self.vouch(name);
@@ -1538,7 +1538,8 @@ impl Machines {
                     frame.times = last.times.clone();
                 }
             }
-            let ready = frame.phase == "ready" && seen.frame.as_ref().is_none_or(|f| f.phase != "ready");
+            let ready = frame.node.phase == v1::NodePhase::Ready
+                && seen.frame.as_ref().is_none_or(|f| f.node.phase != v1::NodePhase::Ready);
             if ready {
                 self.placing.notify_one();
             }
@@ -1549,11 +1550,13 @@ impl Machines {
             }
             // Ready on a boot not seen ready before (it came up, or started again on new software): plans count it now, and the RC's
             // follower looks at it (cl-1201).
-            if frame.phase == "ready" && seen.frame.as_ref().is_none_or(|f| f.phase != "ready" || f.boot_id != frame.boot_id) {
+            if frame.node.phase == v1::NodePhase::Ready
+                && seen.frame.as_ref().is_none_or(|f| f.node.phase != v1::NodePhase::Ready || f.boot_id != frame.boot_id)
+            {
                 self.arrivals.send_modify(|n| *n += 1);
                 self.rc_ready.notify_one();
             }
-            seen.stopped &= frame.phase == "releasing";
+            seen.stopped &= frame.node.phase == v1::NodePhase::Releasing;
             seen.streaming = true;
             // What this computer has installed is in the tool list: a change there is told (cl-1126).
             // A public repository's code moved to another commit is another install (cl-1127).
@@ -2087,7 +2090,7 @@ impl Machines {
         let seen = lock(&self.seen);
         let count = |row: &MachineRow| match seen.get(&row.name).and_then(|s| s.frame.as_ref()) {
             // GPUs out of service (cl-935) don't count; prefer contiguous serving_gpus when reported.
-            Some(frame) if frame.phase == "ready" => Some(if frame.serving_gpus > 0 {
+            Some(frame) if frame.node.phase == v1::NodePhase::Ready => Some(if frame.serving_gpus > 0 {
                 frame.serving_gpus
             } else if frame.gpus.iter().all(|g| !g.out_of_service.is_empty()) {
                 0
@@ -2756,24 +2759,11 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
         v1::WarmLevel::Imported => "imported",
         v1::WarmLevel::Host => "host",
         v1::WarmLevel::Gpu => "gpu",
+        v1::WarmLevel::Unknown => "unknown",
     };
     MachineStatus {
-        worker_id: frame.worker_id.clone(),
-        version: frame.version.clone(),
-        commit: frame.commit.clone(),
-        dev: frame.dev,
-        remote_build: frame.remote_build,
-        engine_sha256: frame.engine_sha256.clone(),
-        executor_sha256: frame.executor_sha256.clone(),
-        platform: frame.platform.clone(),
-        phase: frame.phase.clone(),
+        node: frame.node.clone(),
         update: String::new(),
-        runtime: frame.runtime.clone(),
-        tensorfs: frame.tensorfs.clone(),
-        torch: frame.torch.clone(),
-        executor_backend: frame.executor_backend.clone(),
-        strassen_sha256: frame.strassen_sha256.clone(),
-        started_at_ms: frame.started_at_unix_ms,
         idle_deadline_ms: deadline(frame),
         gpus: frame
             .gpus
@@ -2790,15 +2780,6 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
                 out_of_service: gpu.out_of_service.clone(),
             })
             .collect(),
-        mode: frame.mode.clone(),
-        driver_floor: frame.driver_floor.clone(),
-        gpu_problems: frame.gpu_problems.clone(),
-        toolchain: Some(frame.toolchain.clone()).filter(|t| !t.state.is_empty()),
-        kernels: frame.kernels.clone(),
-        stuck: frame.stuck.clone(),
-        resident: frame.resident.clone(),
-        heat: frame.heat.clone(),
-        runtime_kernels: frame.runtime_kernels.clone(),
         busy_until_ms: None,
         ahead: (frame.ahead.iter())
             .map(|item| wire::Readied { id: item.id.clone(), state: item.state.clone(), readiness: item.readiness.clone() })
@@ -2836,7 +2817,6 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
                     .collect(),
             })
             .collect(),
-        models_bytes: frame.models_bytes,
         environments: frame.environments.iter().map(|env| environment(env, hubs)).collect(),
         warm: frame
             .warm
@@ -2855,7 +2835,6 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
             })
             .collect(),
         others: vec![],
-        ssh_sessions: frame.ssh_sessions,
         kept_alive_ms: (frame.kept_alive_unix_ms > 0).then_some(frame.kept_alive_unix_ms),
     }
 }
@@ -3158,9 +3137,9 @@ fn fitting_rank(ready: bool, total_load: u32, serving_gpus: u32, name: &str) -> 
 mod tests {
     use super::*;
 
-    fn frame_with_runs(phase: &str, runs: &[(&str, &str)]) -> v1::StatusFrame {
+    fn frame_with_runs(phase: v1::NodePhase, runs: &[(&str, &str)]) -> v1::StatusFrame {
         v1::StatusFrame {
-            phase: phase.into(),
+            node: v1::NodeStatus { phase, ..Default::default() },
             runs: runs
                 .iter()
                 .map(|(id, state)| v1::RunState {
@@ -3175,7 +3154,7 @@ mod tests {
 
     #[test]
     fn should_vouch_skips_when_all_active_runs_are_stalled() {
-        let frame = frame_with_runs("ready", &[("run-1", "running"), ("run-2", "starting")]);
+        let frame = frame_with_runs(v1::NodePhase::Ready, &[("run-1", "running"), ("run-2", "starting")]);
         assert!(working(&frame));
         assert!(!should_vouch_frame(&frame, |_| true));
     }
@@ -3183,7 +3162,7 @@ mod tests {
     #[test]
     fn should_vouch_continues_when_any_active_run_is_not_stalled() {
         let frame = frame_with_runs(
-            "ready",
+            v1::NodePhase::Ready,
             &[("run-stalled", "running"), ("run-healthy", "running")],
         );
         assert!(should_vouch_frame(&frame, |id| id == "run-stalled"));
@@ -3191,13 +3170,13 @@ mod tests {
 
     #[test]
     fn should_vouch_handles_idle_terminal_not_ready_and_updates() {
-        let terminal = frame_with_runs("ready", &[("run-done", "succeeded")]);
+        let terminal = frame_with_runs(v1::NodePhase::Ready, &[("run-done", "succeeded")]);
         assert!(!should_vouch_frame(&terminal, |_| false));
 
-        let releasing = frame_with_runs("releasing", &[("run-1", "running")]);
+        let releasing = frame_with_runs(v1::NodePhase::Releasing, &[("run-1", "running")]);
         assert!(!should_vouch_frame(&releasing, |_| false));
 
-        let mut with_update = frame_with_runs("ready", &[("run-stalled", "running")]);
+        let mut with_update = frame_with_runs(v1::NodePhase::Ready, &[("run-stalled", "running")]);
         with_update.update = Some(v1::RunState {
             state: "running".into(),
             ..Default::default()

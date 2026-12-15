@@ -403,7 +403,7 @@ impl Clock {
             Basis::Measured => Some(EtaBasis::Machine),
             Basis::Prior | Basis::Reference => Some(EtaBasis::Gpu),
             Basis::Scaled => Some(EtaBasis::Card),
-            Basis::None => None,
+            Basis::None | Basis::Unknown => None,
         };
         if let (None, Some(basis), Some(start), Some(finish)) = (&self.prior, basis, quoted.start_at, quoted.finish_at) {
             self.prior = Some(Prior::whole((finish - start).max(0.0), basis));

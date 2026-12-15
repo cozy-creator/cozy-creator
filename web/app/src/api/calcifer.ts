@@ -374,7 +374,7 @@ export type AutoRouteProvenance = { router_model?: string | null, tool: string, 
 /**
  * What a quote's run time stands on.
  */
-export type Basis = "measured" | "prior" | "reference" | "scaled" | "none";
+export type Basis = "measured" | "prior" | "reference" | "scaled" | "none" | "unknown";
 
 /**
  * A render as a view draws it: everything it covers, what has ended first, then what is going, then what waits. It is
@@ -805,7 +805,7 @@ export type ErrorKind = "usage" | "validation" | "not_found" | "credential" | "f
 /**
  * What a time left stands on.
  */
-export type EtaBasis = "machine" | "gpu" | "card" | "steps" | "bytes" | "first_run";
+export type EtaBasis = "machine" | "gpu" | "card" | "steps" | "bytes" | "first_run" | "unknown";
 
 /**
  * A key for another computer: its file, which the client writes owner-only.
@@ -1228,7 +1228,7 @@ export type InstalledPackages = { packages: Array<InstalledPackage>, };
 /**
  * Where an output is: still arriving, complete, or final in a run that did not complete.
  */
-export type ItemStatus = "in_progress" | "completed" | "incomplete";
+export type ItemStatus = "in_progress" | "completed" | "incomplete" | "unknown";
 
 /**
  * One version of one asset being made.
@@ -1326,16 +1326,6 @@ export type Keepalive = { acknowledged_at_ms: number,
  * None while a job is queued or running there.
  */
 idle_deadline_ms?: number | null, };
-
-/**
- * One kernel's verification on this machine (the Runtime's `verify_op`), keyed by its
- * artifact, the card's architecture and the driver.
- */
-export type KernelVerdict = { kernel: string, artifact: string, sm: number, driver: string, ok: boolean,
-/**
- * What was measured, or why it failed.
- */
-detail: string, };
 
 /**
  * One project in the index.
@@ -1532,7 +1522,7 @@ unheld?: string | null, };
 /**
  * What a machine is to Calcifer: this computer's, a rental, or another computer's added by address.
  */
-export type MachineKind = "local" | "rental" | "added";
+export type MachineKind = "local" | "rental" | "added" | "unknown";
 
 /**
  * `GET /v1/machines` (`?refresh=true` lists every Hub again first).
@@ -1568,49 +1558,11 @@ export type MachineState = "booting" | "ready" | "ending" | "ended" | "stopped" 
 /**
  * A machine's `Status`, as it last sent it.
  */
-export type MachineStatus = { worker_id: string, version: string,
-/**
- * The commit its `cozy` binary was built from.
- */
-commit: string,
-/**
- * Its binary arrived by a dev update, not a release.
- */
-dev: boolean,
-/**
- * The owner can submit development source through an update.
- */
-remote_build?: boolean,
-/**
- * SHA-256 of the running Engine image on a development rental.
- */
-engine_sha256?: string,
-/**
- * SHA-256 of the executable selected for Strassen, including unified Engine dispatch.
- */
-executor_sha256?: string, platform: string,
-/**
- * `booting`, `ready` or `releasing`.
- */
-phase: string,
+export type MachineStatus = {
 /**
  * An update in progress there: what it waits for, else its state.
  */
-update?: string, runtime: string, tensorfs: string,
-/**
- * The PyTorch its packages use; empty from an older machine (`v1::StatusFrame::torch`).
- */
-torch: string,
-/**
- * Native executor backend advertised by this machine (`"strassen"` on zero-Python Strassen
- * pods); empty from older machines or default Python/auto machines.
- */
-executor_backend?: string,
-/**
- * SHA-256 hex digest of the active Strassen runtime binary/bundle on this machine; empty when
- * none is installed or reported.
- */
-strassen_sha256?: string, started_at_ms: number,
+update?: string,
 /**
  * When a rental releases itself, or this computer's machine exits, if it stays idle; none
  * while it works or is kept up.
@@ -1632,43 +1584,11 @@ disk_needs_bytes: number,
 /**
  * This controller's queued, preparing or running runs there, as the machine says.
  */
-runs: Array<LiveRun>, models: Array<Model>, models_bytes: number, environments: Array<Environment>, warm: Array<WarmItem>,
-/**
- * Opportunistically warm idle executors currently holding checkpoints in GPU VRAM or host RAM.
- */
-resident?: Array<Resident>,
-/**
- * `shared` or `dedicated` (`machine.mode`); empty from an older machine.
- */
-mode?: string,
-/**
- * The oldest NVIDIA driver its kernels run on; empty: no GPU stack.
- */
-driver_floor?: string,
-/**
- * Why a GPU of that computer is not among `gpus`.
- */
-gpu_problems?: Array<string>,
-/**
- * Its build toolchain.
- */
-toolchain?: Toolchain | null, kernels?: Array<KernelVerdict>,
-/**
- * Killed processes stuck in the kernel there.
- */
-stuck?: Array<StuckProcess>,
+runs: Array<LiveRun>, models: Array<Model>, environments: Array<Environment>, warm: Array<WarmItem>,
 /**
  * What it does for this controller's runs besides their own work, each once however many wait on it.
  */
 activity?: Array<Operation>,
-/**
- * Its GPUs held back for heat (cl-913) or at a power limit its host set (cl-1161) most of their last loaded run: its runs are slow.
- */
-heat?: Array<GpuHeat>,
-/**
- * Why its Runtime serves its GPUs none of its native kernels; empty: it does.
- */
-runtime_kernels?: string,
 /**
  * When its GPUs are free of the runs it holds, on this computer's clock to 10 s, as placement's quotes count them
  * (`api::estimate::busy_ms`, cl-1107); none: none holds or waits for one.
@@ -1683,13 +1603,89 @@ ahead?: Array<Readied>,
  */
 others?: Array<ClientRun>,
 /**
- * SSH sessions open there now (cl-1193).
- */
-ssh_sessions: number,
-/**
  * When a keepalive last restarted its idle clock, while the clock counts from it (cl-1193).
  */
-kept_alive_ms?: number | null, };
+kept_alive_ms?: number | null,
+/**
+ * Shared status protocol version ([`NODE_PROTOCOL_VERSION`]); 0 from older nodes.
+ */
+protocol_version?: number, worker_id: string,
+/**
+ * This machine's release.
+ */
+version: string,
+/**
+ * The commit its `cozy` binary was built from.
+ */
+commit: string,
+/**
+ * Its binary arrived by a dev update, not a release.
+ */
+dev: boolean,
+/**
+ * Capability tokens advertised by this node (`node_cap::*`).
+ */
+capabilities?: Array<string>,
+/**
+ * Native executor backend advertised by this machine (`"strassen"`).
+ */
+executor_backend?: string,
+/**
+ * SHA-256 hex digest of the active executor binary/bundle on this machine.
+ */
+executor_sha256?: string,
+/**
+ * SHA-256 hex digest of the running Engine binary on a development rental.
+ */
+engine_sha256?: string,
+/**
+ * `os/arch`.
+ */
+platform: string,
+/**
+ * Distribution and kernel major.minor (`Ubuntu 24.04 (6.8)`); empty when unread.
+ */
+os_release?: string,
+/**
+ * Host memory in bytes; 0 when unread.
+ */
+memory_bytes?: number, phase: NodePhase,
+/**
+ * When the node started, Unix ms.
+ */
+started_at_ms: number,
+/**
+ * `shared` or `dedicated` (`machine.mode`); empty from an older machine.
+ */
+mode?: string,
+/**
+ * The oldest NVIDIA driver this machine's kernels run on; empty: no GPU stack.
+ */
+driver_floor?: string,
+/**
+ * Why a GPU of this computer is not among `gpus`.
+ */
+gpu_problems?: Array<string>,
+/**
+ * Killed processes stuck in the kernel.
+ */
+stuck?: Array<StuckProcess>,
+/**
+ * Idle executors' loaded models in GPU VRAM or host RAM.
+ */
+resident?: Array<Resident>,
+/**
+ * GPUs held back for heat or at a power limit most of their last loaded run.
+ */
+heat?: Array<GpuHeat>,
+/**
+ * SSH sessions open on this node now.
+ */
+ssh_sessions?: number,
+/**
+ * Bytes of held models together, shared content counted once.
+ */
+models_bytes: number, };
 
 /**
  * `POST /v1/machines/{name}/update` (with an `Idempotency-Key`): the machine's Runtime, TensorFS
@@ -2090,6 +2086,11 @@ line: string,
  * What the disk of the machine it would go to lacks for them, after all its store could free, as the line says it: `671MB`.
  */
 short: string, };
+
+/**
+ * Lifecycle phase of a node.
+ */
+export type NodePhase = "booting" | "ready" | "releasing" | "unknown";
 
 /**
  * Something a request's handling said.
@@ -3250,7 +3251,7 @@ agreed?: Agreed | null, };
 /**
  * Where a run is: queued, in progress, or completed, failed or canceled.
  */
-export type RunStatus = "queued" | "in_progress" | "completed" | "failed" | "canceled";
+export type RunStatus = "queued" | "in_progress" | "completed" | "failed" | "canceled" | "unknown";
 
 /**
  * `POST /v1/projects/{id}/runs`: `n` new versions of each of `names`, with new seeds, a pinned one's to look at, and nothing else: each
@@ -3684,35 +3685,6 @@ class?: string | null,
 weights?: boolean, };
 
 /**
- * The machine's build toolchain: CUDA's compiler and a host C/C++ compiler.
- */
-export type Toolchain = {
-/**
- * ready, absent, installing, failed
- */
-state: string,
-/**
- * `nvcc --version`'s release line; empty: none found.
- */
-nvcc: string,
-/**
- * The host compiler's first version line; empty: none found.
- */
-host_compiler: string,
-/**
- * What it lacks: `nvcc`, `cc`, `ninja`.
- */
-missing: Array<string>,
-/**
- * The OS's own command for a missing host compiler; empty when none is missing or known.
- */
-install: string,
-/**
- * Why the last install failed.
- */
-detail: string, };
-
-/**
  * `GET /v1/tools`: the same for every machine, and told changed on `/v1/events` (`tools.changed`).
  */
 export type Tools = { tools: Array<Tool>, };
@@ -3979,7 +3951,7 @@ export type VideoSegmentProgress = { from_frame: number, to_frame: number, statu
 /**
  * Completed means this segment's output was published, not an estimated elapsed share.
  */
-export type VideoSegmentStatus = "pending" | "in_progress" | "completed";
+export type VideoSegmentStatus = "pending" | "in_progress" | "completed" | "unknown";
 
 /**
  * One member of this controller's warm set on the machine.
@@ -3997,7 +3969,7 @@ level: string, holds: string, held_back?: string, };
 /**
  * How far a function is kept ready; each level includes the ones before it.
  */
-export type WarmLevel = "off" | "installed" | "downloaded" | "imported" | "host" | "gpu";
+export type WarmLevel = "off" | "installed" | "downloaded" | "imported" | "host" | "gpu" | "unknown";
 
 /**
  * Something noticed about a run that did not stop it: a stable code and a message.

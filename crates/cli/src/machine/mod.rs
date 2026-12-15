@@ -394,7 +394,7 @@ async fn no_login(ctx: &Context, m: &Machine) -> Error {
 
 /// Whether a machine advertises the zero-Python Strassen native executor.
 pub(crate) fn is_strassen(status: &api::calcifer::MachineStatus) -> bool {
-    status.executor_backend.eq_ignore_ascii_case("strassen")
+    status.node.executor_backend.eq_ignore_ascii_case("strassen")
 }
 
 /// The line `machine ls` and `status` show where this OS runs no models itself (no `local`).

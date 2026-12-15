@@ -213,11 +213,15 @@ pub(crate) fn booting(
     use axum::{http::StatusCode, routing::get, Json, Router};
     let tls = TlsAcceptor::from(Arc::new(tls(&identity.key_pem, &identity.cert_der)?));
     let frame = super::v1::StatusFrame {
-        worker_id: identity.authority.worker_id.clone(),
+        node: super::v1::NodeStatus {
+            protocol_version: super::v1::NODE_PROTOCOL_VERSION,
+            worker_id: identity.authority.worker_id.clone(),
+            version: ::api::VERSION.into(),
+            commit: api::COMMIT.into(),
+            phase: super::v1::NodePhase::Booting,
+            ..Default::default()
+        },
         boot_id: identity.authority.boot_id.clone(),
-        version: ::api::VERSION.into(),
-        commit: api::COMMIT.into(),
-        phase: "booting".into(),
         ..Default::default()
     };
     let app = Router::new()

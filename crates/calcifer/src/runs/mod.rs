@@ -1085,8 +1085,8 @@ async fn gpuless(api: &Api, on: &On, gpu: bool, target: &str) -> Option<String> 
     }
     // What its open Status stream last said, else asked now (cl-1172: a round trip a GPU run).
     let gpuless = match api.machines.named(name).ok().flatten().and_then(|row| api.machines.live_frame(&row.name)) {
-        Some(frame) => frame.phase == "ready" && frame.gpus.is_empty(),
-        None => api.machines.show(name).await.ok()?.status.is_some_and(|s| s.phase == "ready" && s.gpus.is_empty()),
+        Some(frame) => frame.node.phase == v1::NodePhase::Ready && frame.gpus.is_empty(),
+        None => api.machines.show(name).await.ok()?.status.is_some_and(|s| s.node.phase == v1::NodePhase::Ready && s.gpus.is_empty()),
     };
     gpuless.then(|| {
         format!(

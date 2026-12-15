@@ -394,7 +394,7 @@ pub(crate) fn card(picture: &Picture, models: &[v1::ModelRef]) -> ::needs::Card 
     ::needs::Card {
         gpu: frame.gpus.first().map(|gpu| gpu.name.clone()).unwrap_or_default(),
         gpus: frame.serving_gpus,
-        memory_bytes: if frame.gpus.is_empty() { frame.memory_bytes } else { api::estimate::card_memory(frame) },
+        memory_bytes: if frame.gpus.is_empty() { frame.node.memory_bytes } else { api::estimate::card_memory(frame) },
         lane: runs.lane.to_owned(),
         model: runs.model.to_owned(),
         picked: runs.picked,
@@ -528,7 +528,7 @@ fn last_picture(api: &Arc<Api>, on: &On, name: &str) -> Result<Picture, String> 
 /// (`booting`), no GPUs, queue or installs (cl-1107, the user-flow: cibo, starting at 01:38:15 and again at 01:46:46 for an update, was
 /// quoted from that as a machine with no GPU and nothing held, a minute of work, and took request 3, then request 4's move).
 fn whole(frame: &v1::StatusFrame) -> bool {
-    frame.booting.is_none() && !frame.phase.is_empty()
+    frame.booting.is_none() && frame.node.phase.is_known()
 }
 
 /// `frame` with the link its machine would download at where it hasn't measured one: what this account's rentals beside it measured
@@ -684,7 +684,7 @@ async fn picture(api: &Arc<Api>, on: &On, update: bool) -> Result<Picture, Strin
     // Any version takes work (cl-1069); one on an older minor this computer may move is updated first, and placed once it's done.
     let own = this_release();
     if update
-        && !same_minor(&frame.version, own)
+        && !same_minor(&frame.node.version, own)
         && !rc_version()
         && let Some(run) = machines.current(&row.name).await.map_err(|e| e.into_message())?
     {

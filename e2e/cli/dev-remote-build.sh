@@ -202,7 +202,7 @@ def register():
     assert not (state / "dev-build").exists()
     cli(*update, "--engine", str(binary))
     status = cli("machine", "show", "fixture")["status"]
-    assert status["remote_build"] and status["engine_sha256"] == status["executor_sha256"], status
+    assert "remote_build" in (status.get("capabilities") or []) and status["engine_sha256"] == status["executor_sha256"], status
     return engine
 
 

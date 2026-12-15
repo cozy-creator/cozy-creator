@@ -351,7 +351,7 @@ pub(crate) fn record(ctx: &Context, m: &Machine, gpus: Option<&GpuUse>) -> outpu
                 record = record.field(&format!("warm {}/{}", item.source, item.entrypoint), held);
             }
             // Opportunistically warm idle executors currently holding models in VRAM/RAM.
-            for item in &status.resident {
+            for item in &status.node.resident {
                 let gpus = item.gpus.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
                 let label = if gpus.is_empty() {
                     "resident".to_owned()
@@ -486,26 +486,26 @@ pub(crate) fn status_fields(status: &MachineStatus) -> Vec<(String, String)> {
     let mut fields = vec![
         (
             "version".into(),
-            match status.dev {
-                true => format!("{} (dev)", status.version),
-                false => status.version.clone(),
+            match status.node.dev {
+                true => format!("{} (dev)", status.node.version),
+                false => status.node.version.clone(),
             },
         ),
-        ("platform".into(), status.platform.clone()),
-        ("phase".into(), status.phase.clone()),
+        ("platform".into(), status.node.platform.clone()),
+        ("phase".into(), status.node.phase.as_str().into()),
     ];
-    if !status.executor_backend.is_empty() {
-        fields.push(("executor".into(), status.executor_backend.clone()));
+    if !status.node.executor_backend.is_empty() {
+        fields.push(("executor".into(), status.node.executor_backend.clone()));
     }
-    if status.remote_build {
+    if status.node.has_capability(api::calcifer::node_cap::REMOTE_BUILD) {
         fields.push(("remote build".into(), "supported".into()));
-        fields.push(("engine sha256".into(), status.engine_sha256.clone()));
-        fields.push(("executor sha256".into(), status.executor_sha256.clone()));
+        fields.push(("engine sha256".into(), status.node.engine_sha256.clone()));
+        fields.push(("executor sha256".into(), status.node.executor_sha256.clone()));
     }
     if !status.update.is_empty() {
         fields.push(("update".into(), status.update.clone()));
     }
-    for stuck in &status.stuck {
+    for stuck in &status.node.stuck {
         let wchan = Some(&stuck.wchan).filter(|w| !w.is_empty()).map(|w| format!(" in {w}")).unwrap_or_default();
         let gpus = match stuck.gpus.as_slice() {
             [] => String::new(),
@@ -523,14 +523,8 @@ pub(crate) fn status_fields(status: &MachineStatus) -> Vec<(String, String)> {
             ),
         ));
     }
-    let commit = [("commit", &status.commit)];
-    for (key, value) in commit
-        .into_iter()
-        .chain([("runtime", &status.runtime), ("tensorfs", &status.tensorfs), ("torch", &status.torch)])
-    {
-        if !value.is_empty() {
-            fields.push((key.into(), value.clone()));
-        }
+    if !status.node.commit.is_empty() {
+        fields.push(("commit".into(), status.node.commit.clone()));
     }
     if status.gpus.is_empty() {
         fields.push(("gpus".into(), "none: runs use the CPU".into()));
@@ -595,20 +589,20 @@ pub(crate) fn status_fields(status: &MachineStatus) -> Vec<(String, String)> {
     fields.extend(status.activity.iter().map(operation_line));
     fields.extend(status.runs.iter().map(live_run));
     fields.extend(status.others.iter().map(other_run));
-    if status.ssh_sessions > 0 {
-        fields.push(("ssh sessions".into(), format!("{} open", status.ssh_sessions)));
+    if status.node.ssh_sessions > 0 {
+        fields.push(("ssh sessions".into(), format!("{} open", status.node.ssh_sessions)));
     }
     if let Some(at) = status.kept_alive_ms {
         fields.push(("kept alive".into(), format!("by a keepalive {} ago", clock(now_ms() - at))));
     }
-    if !status.mode.is_empty() {
-        fields.push(("mode".into(), status.mode.clone()));
+    if !status.node.mode.is_empty() {
+        fields.push(("mode".into(), status.node.mode.clone()));
     }
-    if !status.driver_floor.is_empty() {
+    if !status.node.driver_floor.is_empty() {
         let old: Vec<String> = status
             .gpus
             .iter()
-            .filter(|gpu| older(&gpu.driver, &status.driver_floor))
+            .filter(|gpu| older(&gpu.driver, &status.node.driver_floor))
             .map(|gpu| {
                 format!(
                     "GPU {}'s driver {} is older: update it",
@@ -617,43 +611,12 @@ pub(crate) fn status_fields(status: &MachineStatus) -> Vec<(String, String)> {
             })
             .collect();
         let floor = match old.is_empty() {
-            true => format!("{} (met)", status.driver_floor),
-            false => format!("{}; {}", status.driver_floor, old.join("; ")),
+            true => format!("{} (met)", status.node.driver_floor),
+            false => format!("{}; {}", status.node.driver_floor, old.join("; ")),
         };
         fields.push(("driver floor".into(), floor));
     }
-    fields.extend(status.gpu_problems.iter().map(|problem| ("GPU problem".to_owned(), problem.clone())));
-    if let Some(toolchain) = &status.toolchain {
-        let cell = match toolchain.state.as_str() {
-            "ready" => format!("ready: {} · {}", toolchain.nvcc, toolchain.host_compiler),
-            "installing" => "installing".into(),
-            state => {
-                let mut cell = format!(
-                    "{state}: missing {}; cards without a prebuilt kernel use the slower SDPA/kitchen path",
-                    toolchain.missing.join(", ")
-                );
-                if !toolchain.detail.is_empty() {
-                    cell += &format!(" ({})", toolchain.detail);
-                }
-                cell += "; it is fetched when a kernel first needs it";
-                if !toolchain.install.is_empty() {
-                    cell += &format!(", and for a host compiler: {}", toolchain.install);
-                }
-                cell
-            }
-        };
-        fields.push(("toolchain".into(), cell));
-    }
-    for kernel in &status.kernels {
-        let verdict = match kernel.ok {
-            true => format!("verified: {}", kernel.detail),
-            false => format!("refused: {}", kernel.detail),
-        };
-        fields.push((
-            format!("kernel {} sm{}", kernel.kernel, kernel.sm),
-            format!("{verdict} (driver {})", kernel.driver),
-        ));
-    }
+    fields.extend(status.node.gpu_problems.iter().map(|problem| ("GPU problem".to_owned(), problem.clone())));
     fields
 }
 
@@ -669,6 +632,7 @@ fn kind(m: &Machine) -> &'static str {
         MachineKind::Local => "local",
         MachineKind::Added => "added",
         MachineKind::Rental => "rental",
+        MachineKind::Unknown => "unknown",
     }
 }
 
@@ -700,7 +664,7 @@ pub(crate) fn state_cell(m: &Machine) -> String {
     if m.state != MachineState::Ended && m.status.as_ref().is_some_and(|status| !status.slowed().is_empty()) {
         cell += " · slow";
     }
-    if let Some(stuck) = m.status.as_ref().map(|status| status.stuck.len()).filter(|n| *n > 0 && m.state != MachineState::Ended) {
+    if let Some(stuck) = m.status.as_ref().map(|status| status.node.stuck.len()).filter(|n| *n > 0 && m.state != MachineState::Ended) {
         cell += &format!(" · {stuck} stuck");
     }
     match m.unreachable_since_ms {
@@ -792,7 +756,7 @@ fn uptime(m: &Machine) -> String {
         .rental
         .as_ref()
         .map(|r| r.rented_at_ms)
-        .or(m.status.as_ref().map(|s| s.started_at_ms));
+        .or(m.status.as_ref().map(|s| s.node.started_at_ms));
     since.map_or("—".into(), |at| clock(now_ms() - at))
 }
 
@@ -810,7 +774,7 @@ pub(crate) fn ends_cell(m: &Machine) -> String {
 fn holds(m: &Machine) -> String {
     let Some(status) = &m.status else { return String::new() };
     let kept = status.kept_alive_ms.map(|_| " · kept alive");
-    let ssh = (status.ssh_sessions > 0).then_some(" · ssh open");
+    let ssh = (status.node.ssh_sessions > 0).then_some(" · ssh open");
     [kept, ssh].into_iter().flatten().collect()
 }
 
@@ -831,7 +795,7 @@ fn end_failed(m: &Machine) -> Option<String> {
 pub(crate) fn broken(m: &Machine) -> Option<String> {
     let broken = m.broken.as_ref().filter(|_| m.state != MachineState::Ended)?;
     let then = match m.kind {
-        MachineKind::Rental if m.status.as_ref().is_some_and(|s| s.phase == "releasing") => "it is releasing itself",
+        MachineKind::Rental if m.status.as_ref().is_some_and(|s| s.node.phase == api::calcifer::NodePhase::Releasing) => "it is releasing itself",
         MachineKind::Rental if broken.code == "silent_after_update" => "Cozy ends it",
         MachineKind::Rental => "it releases itself once nothing runs there",
         _ => "it takes no work, stops after 2 idle minutes, and its next use starts it and checks again",
@@ -852,7 +816,7 @@ fn closing(m: &Machine) -> Option<String> {
 
 /// Its kind, `dev` for a dev build, and the Hub it is from when that is not this one.
 fn kind_cell(ctx: &Context, m: &Machine) -> String {
-    let dev = match m.status.as_ref().is_some_and(|s| s.dev) {
+    let dev = match m.status.as_ref().is_some_and(|s| s.node.dev) {
         true => " dev",
         false => "",
     };
@@ -958,14 +922,14 @@ mod tests {
     fn strassen_machine_show_displays_executor_preserves_rc_and_omits_zero_python_disk_buckets() {
         let ctx = test_ctx();
         let status = MachineStatus {
-            version: "0.29.0".into(),
-            platform: "linux-x86_64".into(),
-            phase: "ready".into(),
-            commit: "abc1234".into(),
-            executor_backend: "strassen".into(),
-            runtime: String::new(),
-            tensorfs: String::new(),
-            torch: String::new(),
+            node: api::calcifer::NodeStatus {
+                version: "0.29.0".into(),
+                platform: "linux-x86_64".into(),
+                phase: api::calcifer::NodePhase::Ready,
+                commit: "abc1234".into(),
+                executor_backend: "strassen".into(),
+                ..Default::default()
+            },
             disk_total_bytes: 100 << 30,
             disk_free_bytes: 80 << 30,
             disk_models_bytes: 10 << 30,
@@ -1016,11 +980,14 @@ mod tests {
     fn machine_show_renders_opportunistically_warm_resident_executors() {
         let ctx = test_ctx();
         let status = MachineStatus {
-            resident: vec![api::machine::Resident {
-                checkpoints: vec!["sha256:abcdef0123456789abcdef0123456789".into()],
-                gpus: vec![0],
-                level: "gpu".into(),
-            }],
+            node: api::calcifer::NodeStatus {
+                resident: vec![api::machine::Resident {
+                    checkpoints: vec!["sha256:abcdef0123456789abcdef0123456789".into()],
+                    gpus: vec![0],
+                    level: "gpu".into(),
+                }],
+                ..Default::default()
+            },
             ..Default::default()
         };
         let m = Machine {
