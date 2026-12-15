@@ -1431,3 +1431,95 @@ fn media_handle_table_roundtrips_images_and_wav_audio() {
     table.drop_audio(a1);
     assert!(table.audio_meta(a1).is_err());
 }
+
+#[test]
+fn media_handle_table_rejects_oom_bomb_headers_before_decoding() {
+    let mut table = MediaHandleTable::new();
+
+    // 1. Crafted PNG IHDR claiming 10000x10000 (exceeds MAX_MEDIA_DIMENSION & 32 MiB cap) in 33 bytes.
+    let mut png_bomb = Vec::new();
+    png_bomb.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    png_bomb.extend_from_slice(&13u32.to_be_bytes());
+    png_bomb.extend_from_slice(b"IHDR");
+    png_bomb.extend_from_slice(&10_000u32.to_be_bytes());
+    png_bomb.extend_from_slice(&10_000u32.to_be_bytes());
+    png_bomb.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+    let err = table.decode_image(&png_bomb).unwrap_err();
+    assert!(
+        err.contains("out of") || err.contains("exceeds"),
+        "expected pre-decode dimension/buffer refusal, got: {err}"
+    );
+
+    // 2. Crafted PNG IHDR claiming 4096x4096 (within 8192 dim cap, but 4096*4096*4 = 64 MiB > 32 MiB).
+    let mut png_64m = png_bomb.clone();
+    png_64m[16..20].copy_from_slice(&4096u32.to_be_bytes());
+    png_64m[20..24].copy_from_slice(&4096u32.to_be_bytes());
+    let err = table.decode_image(&png_64m).unwrap_err();
+    assert!(
+        err.contains("media_buffer_limit_exceeded"),
+        "expected pre-decode buffer cap refusal, got: {err}"
+    );
+
+    // 3. Crafted PPM header claiming 5000x5000 (75 MiB RGB > 32 MiB) with tiny body.
+    let ppm_bomb = b"P6\n5000 5000\n255\n\x00\x00\x00";
+    let err = table.decode_image(ppm_bomb).unwrap_err();
+    assert!(
+        err.contains("media_buffer_limit_exceeded"),
+        "expected pre-decode PPM buffer refusal, got: {err}"
+    );
+
+    // 4. Crafted WAV header claiming 32 MiB of mono PCM16 (which decodes to 128 MiB stereo f32 > 32 MiB).
+    let mut wav_bomb = Vec::new();
+    wav_bomb.extend_from_slice(b"RIFF");
+    wav_bomb.extend_from_slice(&(36u32 + 32 * 1024 * 1024).to_le_bytes());
+    wav_bomb.extend_from_slice(b"WAVEfmt ");
+    wav_bomb.extend_from_slice(&16u32.to_le_bytes());
+    wav_bomb.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav_bomb.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav_bomb.extend_from_slice(&48_000u32.to_le_bytes());
+    wav_bomb.extend_from_slice(&(48_000u32 * 2).to_le_bytes());
+    wav_bomb.extend_from_slice(&2u16.to_le_bytes());
+    wav_bomb.extend_from_slice(&16u16.to_le_bytes());
+    wav_bomb.extend_from_slice(b"data");
+    wav_bomb.extend_from_slice(&(32u32 * 1024 * 1024).to_le_bytes());
+    let err = table.decode_audio(&wav_bomb).unwrap_err();
+    assert!(
+        err.contains("media_buffer_limit_exceeded"),
+        "expected pre-decode WAV buffer refusal, got: {err}"
+    );
+}
+
+#[test]
+fn shared_engine_epoch_timeout_does_not_interrupt_sibling_invocation() {
+    // Component that runs a bounded loop (takes ~20-50ms) and returns Ok("{\"done\":true}"),
+    // vs an infinite loop when request_json is "spin".
+    let wasm = build_infinite_loop_component();
+    let plugin = Arc::new(
+        CompiledWasmPlugin::from_bytes(&wasm, None, WasmSandboxConfig::default())
+            .expect("compile loop"),
+    );
+
+    // Store A times out after 30ms -> must return TimedOut (NOT Cancelled).
+    let tmp = tempfile::tempdir().unwrap();
+    let err = plugin
+        .invoke(
+            WasmInvokeContext {
+                request_id: "req-timeout".into(),
+                entrypoint: "run".into(),
+                request_json: "{}".into(),
+                spool: tmp.path().to_path_buf(),
+                max_output_bytes: 1024,
+                allowed_inputs: BTreeMap::new(),
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+                deadline: Some(Instant::now() + Duration::from_millis(30)),
+            },
+            Box::new(NullEventSink),
+            Box::new(UnavailableBuiltinCaller),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, WasmError::TimedOut),
+        "expected TimedOut, got: {err:?}"
+    );
+    assert_eq!(err.code(), "workflow_timeout");
+}

@@ -151,10 +151,6 @@ async fn resolve_workflow_machine(
             return Ok((row.name, link));
         }
     }
-    // Fallback to local if started.
-    if let Ok((name, link)) = resolve_target_machine(api, Some("local")).await {
-        return Ok((name, link));
-    }
     Err(Error::not_found(
         "workflow_not_found",
         format!("no workflow named {id:?}"),

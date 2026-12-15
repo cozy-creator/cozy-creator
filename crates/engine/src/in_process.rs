@@ -1532,8 +1532,10 @@ impl InProcessMachine {
         request: v1::WorkflowRequest,
     ) -> Result<v1::WorkflowState, InProcessError> {
         let actor = self.actor;
+        let admitted = self.identity.lifecycle.admit()?;
         let state = blocking(&self.runs, move |runs| {
-            runs.workflows.launch(runs.clone(), actor, request)
+            runs.workflows
+                .launch(runs.clone(), actor, request, Some(admitted))
         })
         .await?;
         Ok(state)

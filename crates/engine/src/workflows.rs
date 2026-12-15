@@ -6,19 +6,17 @@
 //! - Zero WASI capabilities (`wasi:filesystem/*`, `wasi:sockets/*`, `wasi:cli/*`, etc. are refused
 //!   at `instantiate_pre` link time).
 //! - Strict memory (`ResourceLimiter`), deterministic fuel, and epoch interruption limits.
-//! - Native-speed `cozy:media/ops@0.1.0` backed by `strassen-media`.
+//! - Native-speed `cozy:media/ops@0.1.0` backed by `strassen-media` with pre-decode header bounds.
 //! - Local 0ms-hop `call-tool` dispatch into Engine's own `Runs` service, RAM-only SSE event ring
-//!   buffer (zero workflow logs persisted to disk), cooperative cancellation propagating to active
-//!   child runs, and ephemeral `/dev/shm` scratch scrubbed on exit or cancellation.
+//!   buffer (zero workflow logs persisted to disk), cooperative cancellation & timeout propagating
+//!   to active child runs, and zero-trace child-run cleanup on exit.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use api::error::Error;
+use api::error::{Error, Kind};
 use api::machine as v1;
 use api::workflow::{
     decode_workflow_wasm, validate_workflow_id, WorkflowEvent, WorkflowEventKind, WorkflowList,
@@ -26,13 +24,14 @@ use api::workflow::{
 };
 use futures_util::Stream;
 use strassen_media::{
-    decode_webp_lossless_rgba, encode_png_rgb, encode_ppm_rgb, encode_webp_rgb,
-    resize_bilinear_rgb8, resize_lanczos3_rgb8, try_decode_ppm_p6, try_decode_wav_stereo_f32,
-    RoundingMode,
+    decode_webp_lossless_header, decode_webp_lossless_rgba, encode_png_rgb, encode_ppm_rgb,
+    encode_webp_rgb, resize_bilinear_rgb8, resize_lanczos3_rgb8, try_decode_ppm_p6,
+    try_decode_wav_stereo_f32, RoundingMode,
 };
 use tokio::sync::broadcast;
 
 use crate::api::auth::VerifiedActor;
+use crate::machine::lifecycle::Admission;
 use crate::runs::{actor_id, Log as RunLog, Runs};
 
 /// Maximum retained recent workflows in RAM.
@@ -54,18 +53,26 @@ const DEFAULT_MAX_TOOL_CALLS: u32 = 256;
 /// Maximum emitted outputs per workflow.
 const DEFAULT_MAX_OUTPUTS: usize = 256;
 /// Maximum result JSON size returned by `run()` (16 MiB).
+#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
 const MAX_RESULT_JSON_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum single log message length (16 KiB).
+#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
 const MAX_LOG_BYTES: usize = 16 * 1024;
 /// Epoch watchdog poll interval in milliseconds.
 const EPOCH_POLL_INTERVAL_MS: u64 = 10;
+/// Bounded wait for a cancelled child run to settle before purging its artifacts.
+const CHILD_PURGE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum live opaque media handles per workflow store.
+#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
 const MAX_MEDIA_HANDLES: usize = 64;
 /// Maximum single decoded media buffer (32 MiB).
+#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
 const MAX_MEDIA_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum total decoded media buffers per workflow store (128 MiB).
+#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
 const MAX_TOTAL_MEDIA_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum image width/height in `cozy:media/ops`.
+#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
 const MAX_MEDIA_DIMENSION: u32 = 8192;
 
 fn now_ms() -> i64 {
@@ -122,7 +129,7 @@ pub(crate) fn parse_tool_target(target: &str) -> Result<(String, String, Option<
     if trimmed.is_empty() {
         return Err("call-tool target must not be empty".into());
     }
-    let parsed = api::target::Published::parse(trimmed).map_err(|e| e.message)?;
+    let parsed = api::target::Published::parse(trimmed).map_err(|e| e.into_message())?;
     let function = parsed.function.ok_or_else(|| {
         format!(
             "call-tool target {trimmed:?} must include a function (expected [org/]package/function)"
@@ -145,53 +152,16 @@ fn stringify_params(params: &BTreeMap<String, serde_json::Value>) -> BTreeMap<St
         .collect()
 }
 
-/// RAII ephemeral `/dev/shm` scratch directory scrubbed automatically on drop or cancellation.
-struct ScratchGuard {
-    path: PathBuf,
-}
-
-impl ScratchGuard {
-    fn create(workflow_id: &str) -> Self {
-        let base = Self::scratch_root();
-        let path = base.join(format!("cozy-wf-{workflow_id}-{}", crate::uuid::simple()));
-        let _ = fs::create_dir_all(&path);
-        Self { path }
-    }
-
-    fn scratch_root() -> PathBuf {
-        #[cfg(target_os = "linux")]
-        {
-            let shm = Path::new("/dev/shm");
-            if shm.is_dir() {
-                return shm.to_path_buf();
-            }
-        }
-        std::env::temp_dir()
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn scrub(&self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-impl Drop for ScratchGuard {
-    fn drop(&mut self) {
-        self.scrub();
-    }
-}
-
 /// Sandbox resource caps for a detached workflow execution.
 #[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
 pub(crate) struct WorkflowLimits {
     pub(crate) max_memory_bytes: usize,
     pub(crate) max_fuel: u64,
     pub(crate) max_table_elements: usize,
     pub(crate) max_tool_calls: u32,
     pub(crate) max_outputs: usize,
+    pub(crate) max_retained_workflows: usize,
     pub(crate) epoch_poll_interval: Duration,
 }
 
@@ -203,6 +173,7 @@ impl Default for WorkflowLimits {
             max_table_elements: DEFAULT_MAX_TABLE_ELEMENTS,
             max_tool_calls: DEFAULT_MAX_TOOL_CALLS,
             max_outputs: DEFAULT_MAX_OUTPUTS,
+            max_retained_workflows: MAX_RETAINED_WORKFLOWS,
             epoch_poll_interval: Duration::from_millis(EPOCH_POLL_INTERVAL_MS),
         }
     }
@@ -211,6 +182,7 @@ impl Default for WorkflowLimits {
 /// Host dispatch backend invoked by a running workflow for `call-tool`, `rewrite`, `guide`,
 /// `discover`, and child-run cancellation/cleanup.
 pub(crate) trait WorkflowDispatcher: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
     fn call_tool(
         &self,
         workflow_id: &str,
@@ -219,7 +191,8 @@ pub(crate) trait WorkflowDispatcher: Send + Sync {
         json_input: &str,
         stays: bool,
         cancel_flag: &AtomicBool,
-        on_started: &dyn Fn(&str),
+        timed_out: &AtomicBool,
+        on_starting: &dyn Fn(&str) -> Result<(), String>,
     ) -> Result<(String, String), String>;
 
     fn rewrite(&self, prompt: &str, model: &str) -> Result<String, String>;
@@ -262,14 +235,14 @@ pub(crate) trait WorkflowDispatcher: Send + Sync {
                 None => true,
                 Some(q) => {
                     g.lineage.to_ascii_lowercase().contains(q)
-                        || g.name.to_ascii_lowercase().contains(q)
+                        || g.family.to_ascii_lowercase().contains(q)
                         || g.summary.to_ascii_lowercase().contains(q)
                 }
             })
             .map(|g| {
                 serde_json::json!({
                     "lineage": g.lineage,
-                    "name": g.name,
+                    "family": g.family,
                     "summary": g.summary,
                 })
             })
@@ -303,10 +276,14 @@ impl WorkflowDispatcher for EngineRunsDispatcher {
         json_input: &str,
         _stays: bool,
         cancel_flag: &AtomicBool,
-        on_started: &dyn Fn(&str),
+        timed_out: &AtomicBool,
+        on_starting: &dyn Fn(&str) -> Result<(), String>,
     ) -> Result<(String, String), String> {
         if cancel_flag.load(Ordering::Acquire) {
             return Err("cancelled: workflow cancelled before call-tool".into());
+        }
+        if timed_out.load(Ordering::Acquire) {
+            return Err("workflow_timeout: workflow deadline exceeded before call-tool".into());
         }
         let (package, entrypoint, release) = parse_tool_target(target)?;
         let payload = if json_input.trim().is_empty() {
@@ -321,6 +298,8 @@ impl WorkflowDispatcher for EngineRunsDispatcher {
             "{workflow_id}-step-{step_index}-{}",
             &crate::uuid::simple()[..8]
         );
+        // Pre-register `child_id` BEFORE `accept()` so a concurrent cancel/timeout cannot miss it.
+        on_starting(&child_id)?;
         let req = v1::RunRequest {
             id: child_id.clone(),
             spec: v1::RunSpec {
@@ -344,13 +323,18 @@ impl WorkflowDispatcher for EngineRunsDispatcher {
             .next()
             .ok_or_else(|| "call-tool admission returned no result".to_owned())?;
         first.map_err(|e| format!("call-tool refused ({}): {}", e.code, e.message))?;
-        on_started(&child_id);
 
         let mut log = RunLog::default();
         loop {
             if cancel_flag.load(Ordering::Acquire) {
                 let _ = self.runs.cancel(self.actor, &child_id);
                 return Err("cancelled: workflow cancelled while waiting on child run".into());
+            }
+            if timed_out.load(Ordering::Acquire) {
+                let _ = self.runs.cancel(self.actor, &child_id);
+                return Err(
+                    "workflow_timeout: workflow timed out while waiting on child run".into(),
+                );
             }
             let events = self
                 .runs
@@ -421,7 +405,43 @@ impl WorkflowDispatcher for EngineRunsDispatcher {
     }
 
     fn purge_child_run(&self, child_run_id: &str) {
-        let _ = self.runs.purge_artifacts(self.actor, child_run_id);
+        // Ensure the child run has reached a terminal state before calling `purge_artifacts`.
+        let deadline = Instant::now() + CHILD_PURGE_WAIT_TIMEOUT;
+        loop {
+            match self.runs.state(self.actor, child_run_id) {
+                Ok(st) => {
+                    if matches!(st.state.as_str(), "succeeded" | "failed" | "canceled") {
+                        break;
+                    }
+                    let _ = self.runs.cancel(self.actor, child_run_id);
+                }
+                Err(e) if e.kind == Kind::NotFound => return,
+                Err(_) => break,
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // Retry boundedly if custody finalization is still settling (409 conflict / busy).
+        for attempt in 0..10u32 {
+            match self.runs.purge_artifacts(self.actor, child_run_id) {
+                Ok(()) => return,
+                Err(e) if e.kind == Kind::NotFound => return,
+                Err(e) if e.kind == Kind::Conflict && attempt < 9 => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        child_run = %child_run_id,
+                        code = %e.code,
+                        "workflow child run purge failed: {}",
+                        e.message
+                    );
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -432,8 +452,8 @@ struct WorkflowRecord {
     events: VecDeque<WorkflowEvent>,
     next_seq: u64,
     active_child_runs: Vec<String>,
-    scratch_path: PathBuf,
     cancel_flag: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
     dispatcher: Arc<dyn WorkflowDispatcher>,
     tx: broadcast::Sender<WorkflowEvent>,
 }
@@ -467,6 +487,32 @@ struct WorkflowStore {
     records: HashMap<String, Arc<Mutex<WorkflowRecord>>>,
 }
 
+impl WorkflowStore {
+    /// Evict the oldest terminal workflows until fewer than `max_retained` entries remain.
+    /// Returns `true` if a slot is available, `false` if all `max_retained` slots are `Running`.
+    fn evict_terminal_for_slot(&mut self, max_retained: usize) -> bool {
+        let cap = max_retained.max(1);
+        while self.records.len() >= cap {
+            let pos = self.order.iter().position(|id| match self.records.get(id) {
+                Some(entry) => {
+                    let guard = entry.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.state.status.is_terminal()
+                }
+                None => true,
+            });
+            match pos {
+                Some(idx) => {
+                    if let Some(evicted_id) = self.order.remove(idx) {
+                        self.records.remove(&evicted_id);
+                    }
+                }
+                None => return false,
+            }
+        }
+        true
+    }
+}
+
 impl WorkflowManager {
     pub(crate) fn new() -> Self {
         Self::with_limits(WorkflowLimits::default())
@@ -479,16 +525,18 @@ impl WorkflowManager {
         }
     }
 
-    /// Launch a detached `.wasm` workflow wired to Engine's own `Runs` service.
+    /// Launch a detached `.wasm` workflow wired to Engine's own `Runs` service, holding
+    /// `admission` alive for the full lifetime of the detached workflow.
     pub(crate) fn launch(
         self: &Arc<Self>,
         runs: Arc<Runs>,
         actor: VerifiedActor,
         request: WorkflowRequest,
+        admission: Option<Admission>,
     ) -> Result<WorkflowState, Error> {
         let dispatcher: Arc<dyn WorkflowDispatcher> =
             Arc::new(EngineRunsDispatcher::new(runs, actor));
-        self.launch_with_dispatcher(actor_id(actor), dispatcher, request)
+        self.launch_with_dispatcher(actor_id(actor), dispatcher, request, admission)
     }
 
     /// Launch a detached `.wasm` workflow with a custom [`WorkflowDispatcher`] (also used by tests).
@@ -497,6 +545,7 @@ impl WorkflowManager {
         owner_actor: String,
         dispatcher: Arc<dyn WorkflowDispatcher>,
         request: WorkflowRequest,
+        admission: Option<Admission>,
     ) -> Result<WorkflowState, Error> {
         let (wasm_bytes, sha256) =
             decode_workflow_wasm(&request.wasm_base64, request.wasm_sha256.as_deref())
@@ -521,9 +570,8 @@ impl WorkflowManager {
         let deadline = Some(Instant::now() + Duration::from_secs(timeout_s));
         let params = stringify_params(&request.params);
         let inputs = request.inputs;
-        let scratch = ScratchGuard::create(&id);
-        let scratch_path = scratch.path().to_path_buf();
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let timed_out = Arc::new(AtomicBool::new(false));
         let started_at_ms = now_ms();
 
         let state = WorkflowState {
@@ -549,8 +597,8 @@ impl WorkflowManager {
             events: VecDeque::new(),
             next_seq: 0,
             active_child_runs: Vec::new(),
-            scratch_path,
             cancel_flag: Arc::clone(&cancel_flag),
+            timed_out: Arc::clone(&timed_out),
             dispatcher: Arc::clone(&dispatcher),
             tx,
         };
@@ -567,22 +615,15 @@ impl WorkflowManager {
                     format!("workflow {id:?} already exists"),
                 ));
             }
-            while store.order.len() >= MAX_RETAINED_WORKFLOWS {
-                if let Some(oldest) = store.order.pop_front() {
-                    let removable = match store.records.get(&oldest) {
-                        Some(entry) => {
-                            let guard = entry.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.state.status.is_terminal()
-                        }
-                        None => true,
-                    };
-                    if removable {
-                        store.records.remove(&oldest);
-                    } else {
-                        store.order.push_back(oldest);
-                        break;
-                    }
-                }
+            if !store.evict_terminal_for_slot(self.limits.max_retained_workflows) {
+                return Err(Error::new(
+                    Kind::Capacity,
+                    "workflow_capacity_exceeded",
+                    format!(
+                        "maximum {} concurrent running workflows reached",
+                        self.limits.max_retained_workflows
+                    ),
+                ));
             }
             store.order.push_back(id.clone());
             store.records.insert(id.clone(), Arc::clone(&record));
@@ -591,21 +632,24 @@ impl WorkflowManager {
         let id_bg = id.clone();
         let record_bg = Arc::clone(&record);
         let dispatcher_bg = Arc::clone(&dispatcher);
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name(format!("cozy-wf-{id}"))
             .spawn(move || {
-                let _scratch = scratch;
+                // Keep the rental/local `Lifecycle::Admission` lease alive until execution AND
+                // child-run cleanup finish so a rental pod never idle-releases mid-workflow.
+                let _admission = admission;
                 let run_outcome = compiled.execute(
                     &id_bg,
                     params,
                     inputs,
                     Arc::clone(&cancel_flag),
+                    Arc::clone(&timed_out),
                     deadline,
                     Arc::clone(&record_bg),
                     Arc::clone(&dispatcher_bg),
                 );
                 let finished_at_ms = now_ms();
-                let (children_to_purge, emitted_refs) = {
+                let (final_status, children_to_purge, emitted_refs) = {
                     let mut guard = record_bg.lock().unwrap_or_else(|e| e.into_inner());
                     guard.active_child_runs.clear();
                     if !guard.state.status.is_terminal() {
@@ -620,6 +664,13 @@ impl WorkflowManager {
                                 guard.state.status = WorkflowStatus::Canceled;
                                 guard.state.error_code = Some("cancelled".into());
                                 guard.state.error_message = Some("workflow cancelled".into());
+                                guard.state.finished_at_ms = Some(finished_at_ms);
+                            }
+                            Err(WorkflowRunError::TimedOut) => {
+                                guard.state.status = WorkflowStatus::Failed;
+                                guard.state.error_code = Some("workflow_timeout".into());
+                                guard.state.error_message =
+                                    Some("workflow execution timed out".into());
                                 guard.state.finished_at_ms = Some(finished_at_ms);
                             }
                             Err(WorkflowRunError::Failed { code, message }) => {
@@ -639,24 +690,30 @@ impl WorkflowManager {
                         .map(|o| o.artifact_ref.clone())
                         .collect();
                     let children = guard.state.child_runs.clone();
-                    (children, emitted)
+                    (guard.state.status, children, emitted)
                 };
-                // Zero-trace cleanup of ephemeral intermediate child runs that were not emitted
-                // as final workflow outputs.
+                // Zero-trace cleanup:
+                // - On Failed or Canceled workflows, purge ALL child runs unconditionally.
+                // - On Succeeded workflows, preserve only child runs referenced by an exact
+                //   `run:{child_id}/outputs/` emitted output ref.
                 for child_id in children_to_purge {
-                    let keep = emitted_refs.iter().any(|r| r.contains(&child_id));
+                    let keep = final_status == WorkflowStatus::Succeeded
+                        && should_preserve_child_run(&child_id, &emitted_refs);
                     if !keep {
                         dispatcher_bg.purge_child_run(&child_id);
                     }
                 }
-                // `_scratch` drops here and removes the `/dev/shm` scratch directory.
-            })
-            .map_err(|e| {
-                Error::internal(
-                    "workflow_spawn_failed",
-                    format!("failed to spawn workflow thread: {e}"),
-                )
-            })?;
+            });
+
+        if let Err(e) = spawned {
+            let mut store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            store.records.remove(&id);
+            store.order.retain(|existing| existing != &id);
+            return Err(Error::internal(
+                "workflow_spawn_failed",
+                format!("failed to spawn workflow thread: {e}"),
+            ));
+        }
 
         Ok(state)
     }
@@ -762,16 +819,14 @@ impl WorkflowManager {
         Ok(stream)
     }
 
-    /// Cancel workflow `id`, propagate cancellation to every active child run, and scrub `/dev/shm`
-    /// scratch intermediates immediately.
+    /// Cancel workflow `id` and propagate cancellation to every active child run.
     pub(crate) fn cancel(&self, actor: VerifiedActor, id: &str) -> Result<WorkflowState, Error> {
         let rec = self.lookup(actor, id)?;
-        let (state, active_children, dispatcher, scratch_path) = {
+        let (state, active_children, dispatcher) = {
             let mut guard = rec.lock().unwrap_or_else(|e| e.into_inner());
             guard.cancel_flag.store(true, Ordering::Release);
             let active = guard.active_child_runs.clone();
             let dispatcher = Arc::clone(&guard.dispatcher);
-            let scratch_path = guard.scratch_path.clone();
             if !guard.state.status.is_terminal() {
                 guard.state.status = WorkflowStatus::Canceled;
                 guard.state.error_code = Some("cancelled".into());
@@ -780,19 +835,25 @@ impl WorkflowManager {
                 let final_state = guard.state.clone();
                 guard.push_event(WorkflowEventKind::Done { state: final_state });
             }
-            (guard.state.clone(), active, dispatcher, scratch_path)
+            (guard.state.clone(), active, dispatcher)
         };
         for child_id in active_children {
             dispatcher.cancel_child_run(&child_id);
         }
-        let _ = fs::remove_dir_all(&scratch_path);
         Ok(state)
     }
+}
+
+/// Exact prefix check deciding whether `child_id` is referenced by any emitted output ref.
+fn should_preserve_child_run(child_id: &str, emitted_refs: &[String]) -> bool {
+    let prefix = format!("run:{child_id}/outputs/");
+    emitted_refs.iter().any(|r| r.starts_with(&prefix))
 }
 
 #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
 enum WorkflowRunError {
     Cancelled,
+    TimedOut,
     Failed { code: &'static str, message: String },
 }
 
@@ -847,16 +908,55 @@ impl MediaHandleTable {
     fn reserve_bytes(&mut self, bytes: usize) -> Result<(), String> {
         if bytes > MAX_MEDIA_BUFFER_BYTES {
             return Err(format!(
-                "media buffer {bytes} bytes exceeds {MAX_MEDIA_BUFFER_BYTES} byte limit"
+                "media_buffer_limit_exceeded: media buffer {bytes} bytes exceeds {MAX_MEDIA_BUFFER_BYTES} byte limit"
             ));
         }
         let next = self.total_bytes.saturating_add(bytes);
         if next > MAX_TOTAL_MEDIA_BYTES {
             return Err(format!(
-                "aggregate media buffers {next} bytes exceed {MAX_TOTAL_MEDIA_BYTES} byte limit"
+                "media_memory_limit_exceeded: aggregate media buffers {next} bytes exceed {MAX_TOTAL_MEDIA_BYTES} byte limit"
             ));
         }
         self.total_bytes = next;
+        Ok(())
+    }
+
+    fn check_image_budget(
+        &self,
+        width: u32,
+        height: u32,
+        decode_channels: usize,
+    ) -> Result<(), String> {
+        if width == 0 || height == 0 || width > MAX_MEDIA_DIMENSION || height > MAX_MEDIA_DIMENSION
+        {
+            return Err(format!(
+                "decode_image: dimensions {width}x{height} out of 1..={MAX_MEDIA_DIMENSION} range"
+            ));
+        }
+        let count = self.images.len().saturating_add(self.audios.len());
+        if count >= MAX_MEDIA_HANDLES {
+            return Err(format!(
+                "media_handle_limit_exceeded: at most {MAX_MEDIA_HANDLES} live media handles permitted"
+            ));
+        }
+        let decode_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(decode_channels))
+            .ok_or_else(|| "decode_image: pixel buffer size overflow".to_owned())?;
+        if decode_bytes > MAX_MEDIA_BUFFER_BYTES {
+            return Err(format!(
+                "media_buffer_limit_exceeded: decoded image {width}x{height} ({decode_bytes} bytes) exceeds {MAX_MEDIA_BUFFER_BYTES} byte limit"
+            ));
+        }
+        let rgb_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| "decode_image: RGB buffer size overflow".to_owned())?;
+        if self.total_bytes.saturating_add(rgb_bytes) > MAX_TOTAL_MEDIA_BYTES {
+            return Err(format!(
+                "media_memory_limit_exceeded: decoded image would exceed {MAX_TOTAL_MEDIA_BYTES} byte aggregate media limit"
+            ));
+        }
         Ok(())
     }
 
@@ -864,11 +964,15 @@ impl MediaHandleTable {
         if bytes.is_empty() || bytes.len() > MAX_MEDIA_BUFFER_BYTES {
             return Err("invalid image payload size".into());
         }
-        let (width, height, rgb) = if let Some(decoded) =
+        let (width, height, rgb) = if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+            let (w, h) = precheck_png_header(bytes)?;
+            self.check_image_budget(w, h, 4)?;
             strassen_media::image::try_decode_png(bytes, false)
-        {
-            decoded
+                .ok_or_else(|| "decode_image: unsupported or corrupt PNG payload".to_owned())?
         } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            let header = decode_webp_lossless_header(bytes)
+                .map_err(|e| format!("decode_image (webp header): {e}"))?;
+            self.check_image_budget(header.width, header.height, 4)?;
             let (rgba, w, h) = decode_webp_lossless_rgba(bytes)
                 .map_err(|e| format!("decode_image (webp): {e}"))?;
             let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
@@ -876,8 +980,11 @@ impl MediaHandleTable {
                 rgb.extend_from_slice(&px[..3]);
             }
             (w, h, rgb)
-        } else if let Some(decoded) = try_decode_ppm_p6(bytes) {
-            decoded
+        } else if bytes.starts_with(b"P6") {
+            let (w, h) = precheck_ppm_header(bytes)?;
+            self.check_image_budget(w, h, 3)?;
+            try_decode_ppm_p6(bytes)
+                .ok_or_else(|| "decode_image: corrupt PPM P6 payload".to_owned())?
         } else {
             return Err("unsupported image format (expected PNG, lossless WebP, or PPM P6)".into());
         };
@@ -993,7 +1100,23 @@ impl MediaHandleTable {
         if bytes.is_empty() || bytes.len() > MAX_MEDIA_BUFFER_BYTES {
             return Err("invalid audio payload size".into());
         }
-        let sample_rate = parse_wav_sample_rate(bytes).unwrap_or(44_100);
+        let count = self.images.len().saturating_add(self.audios.len());
+        if count >= MAX_MEDIA_HANDLES {
+            return Err(format!(
+                "media_handle_limit_exceeded: at most {MAX_MEDIA_HANDLES} live media handles permitted"
+            ));
+        }
+        let (sample_rate, estimated_bytes) = precheck_wav_header(bytes)?;
+        if estimated_bytes > MAX_MEDIA_BUFFER_BYTES {
+            return Err(format!(
+                "media_buffer_limit_exceeded: decoded audio {estimated_bytes} bytes exceeds {MAX_MEDIA_BUFFER_BYTES} byte limit"
+            ));
+        }
+        if self.total_bytes.saturating_add(estimated_bytes) > MAX_TOTAL_MEDIA_BYTES {
+            return Err(format!(
+                "media_memory_limit_exceeded: decoded audio would exceed {MAX_TOTAL_MEDIA_BYTES} byte aggregate media limit"
+            ));
+        }
         let (left, right) = try_decode_wav_stereo_f32(bytes)
             .ok_or_else(|| "unsupported audio format (expected RIFF/WAVE PCM16/f32)".to_owned())?;
         let byte_len = (left.len().saturating_add(right.len())).saturating_mul(4);
@@ -1044,26 +1167,118 @@ impl MediaHandleTable {
 }
 
 #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
-fn parse_wav_sample_rate(bytes: &[u8]) -> Option<u32> {
+fn precheck_png_header(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+        return Err("decode_image: malformed PNG IHDR header".into());
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Ok((width, height))
+}
+
+#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
+fn precheck_ppm_header(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if !bytes.starts_with(b"P6") {
+        return Err("decode_image: expected PPM P6 header".into());
+    }
+    let mut pos = 2usize;
+    let mut nums = [0u32; 3];
+    for slot in &mut nums {
+        while pos < bytes.len() {
+            let b = bytes[pos];
+            if b.is_ascii_whitespace() {
+                pos += 1;
+            } else if b == b'#' {
+                while pos < bytes.len() && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        let start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() && pos - start < 16 {
+            pos += 1;
+        }
+        if start == pos {
+            return Err("decode_image: malformed PPM P6 dimensions".into());
+        }
+        let token = std::str::from_utf8(&bytes[start..pos])
+            .map_err(|_| "decode_image: invalid PPM header UTF-8".to_owned())?;
+        *slot = token
+            .parse::<u32>()
+            .map_err(|_| "decode_image: PPM dimension overflow".to_owned())?;
+    }
+    if nums[2] != 255 {
+        return Err(format!(
+            "decode_image: unsupported PPM maxval {} (expected 255)",
+            nums[2]
+        ));
+    }
+    Ok((nums[0], nums[1]))
+}
+
+#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
+fn precheck_wav_header(bytes: &[u8]) -> Result<(u32, usize), String> {
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return None;
+        return Err("decode_audio: expected RIFF/WAVE header".into());
     }
     let mut pos = 12usize;
+    let mut audio_fmt = 0u16;
+    let mut channels = 0u16;
+    let mut sample_rate = 0u32;
+    let mut bits_per_sample = 0u16;
+    let mut data_size: Option<usize> = None;
     while pos + 8 <= bytes.len() {
         let id = &bytes[pos..pos + 4];
-        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
         let body_start = pos + 8;
-        let body_end = body_start.checked_add(size)?;
+        let body_end = body_start
+            .checked_add(size)
+            .ok_or_else(|| "decode_audio: WAV chunk size overflow".to_owned())?;
+        if id == b"fmt " && size >= 16 && body_end <= bytes.len() {
+            audio_fmt = u16::from_le_bytes([bytes[body_start], bytes[body_start + 1]]);
+            channels = u16::from_le_bytes([bytes[body_start + 2], bytes[body_start + 3]]);
+            sample_rate = u32::from_le_bytes([
+                bytes[body_start + 4],
+                bytes[body_start + 5],
+                bytes[body_start + 6],
+                bytes[body_start + 7],
+            ]);
+            bits_per_sample = u16::from_le_bytes([bytes[body_start + 14], bytes[body_start + 15]]);
+        } else if id == b"data" {
+            data_size = Some(size);
+        }
         if body_end > bytes.len() {
-            return None;
+            if data_size.is_some() {
+                break;
+            }
+            return Err("decode_audio: truncated WAV chunk".into());
         }
-        if id == b"fmt " && size >= 16 {
-            let sr = u32::from_le_bytes(bytes[body_start + 4..body_start + 8].try_into().ok()?);
-            return (sr > 0).then_some(sr);
-        }
-        pos = body_end.checked_add(size & 1)?;
+        pos = body_end
+            .checked_add(size & 1)
+            .ok_or_else(|| "decode_audio: WAV offset overflow".to_owned())?;
     }
-    None
+    let data_bytes = data_size.ok_or_else(|| "decode_audio: missing WAV data chunk".to_owned())?;
+    if !matches!(channels, 1 | 2) || !matches!((audio_fmt, bits_per_sample), (1, 16) | (3, 32)) {
+        return Err(
+            "decode_audio: unsupported WAV format (expected mono/stereo PCM16 or float32)".into(),
+        );
+    }
+    let bytes_per_frame = usize::from(channels) * usize::from(bits_per_sample / 8);
+    let frames = data_bytes / bytes_per_frame.max(1);
+    let decoded_bytes = frames
+        .checked_mul(8)
+        .ok_or_else(|| "decode_audio: decoded audio buffer overflow".to_owned())?;
+    Ok((
+        if sample_rate > 0 { sample_rate } else { 44_100 },
+        decoded_bytes,
+    ))
 }
 
 #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
@@ -1112,6 +1327,7 @@ mod runtime {
     use wasmtime::component::{Component, InstancePre, Linker};
     use wasmtime::{
         Config, Engine, OptLevel, ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder, Trap,
+        UpdateDeadline,
     };
 
     #[allow(unreachable_pub)]
@@ -1211,6 +1427,7 @@ mod runtime {
         max_outputs: usize,
         emitted_outputs: usize,
         cancel_flag: Arc<AtomicBool>,
+        timed_out: Arc<AtomicBool>,
         record: Arc<Mutex<WorkflowRecord>>,
         dispatcher: Arc<dyn WorkflowDispatcher>,
         media: MediaHandleTable,
@@ -1225,6 +1442,9 @@ mod runtime {
         ) -> Result<String, String> {
             if self.cancel_flag.load(Ordering::Acquire) {
                 return Err("cancelled: workflow cancellation requested".into());
+            }
+            if self.timed_out.load(Ordering::Acquire) {
+                return Err("workflow_timeout: workflow deadline exceeded".into());
             }
             let target_trimmed = target.trim().to_owned();
             if target_trimmed.is_empty() {
@@ -1250,10 +1470,17 @@ mod runtime {
                 &json_input,
                 stays,
                 &self.cancel_flag,
+                &self.timed_out,
                 &move |run_id: &str| {
+                    let mut guard = rec_for_start.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.cancel_flag.load(Ordering::Acquire) {
+                        return Err("cancelled: workflow cancellation requested".into());
+                    }
+                    if guard.timed_out.load(Ordering::Acquire) {
+                        return Err("workflow_timeout: workflow deadline exceeded".into());
+                    }
                     *started_id_cb.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some(run_id.to_owned());
-                    let mut guard = rec_for_start.lock().unwrap_or_else(|e| e.into_inner());
                     guard.active_child_runs.push(run_id.to_owned());
                     guard.state.child_runs.push(run_id.to_owned());
                     guard.push_event(WorkflowEventKind::Step {
@@ -1261,6 +1488,7 @@ mod runtime {
                         run_id: run_id.to_owned(),
                         status: "running".into(),
                     });
+                    Ok(())
                 },
             );
 
@@ -1268,6 +1496,7 @@ mod runtime {
             let final_status = match &res {
                 Ok(_) => "succeeded",
                 Err(_) if self.cancel_flag.load(Ordering::Acquire) => "canceled",
+                Err(_) if self.timed_out.load(Ordering::Acquire) => "timed_out",
                 Err(_) => "failed",
             };
             {
@@ -1287,6 +1516,9 @@ mod runtime {
         fn rewrite(&mut self, prompt: String, model: String) -> Result<String, String> {
             if self.cancel_flag.load(Ordering::Acquire) {
                 return Err("cancelled: workflow cancellation requested".into());
+            }
+            if self.timed_out.load(Ordering::Acquire) {
+                return Err("workflow_timeout: workflow deadline exceeded".into());
             }
             self.dispatcher.rewrite(&prompt, model.trim())
         }
@@ -1406,7 +1638,10 @@ mod runtime {
         fn spawn(
             engine: Engine,
             cancel_flag: Arc<AtomicBool>,
+            timed_out: Arc<AtomicBool>,
             deadline: Option<Instant>,
+            record: Arc<Mutex<WorkflowRecord>>,
+            dispatcher: Arc<dyn WorkflowDispatcher>,
             poll_interval: Duration,
         ) -> Result<Self, WorkflowRunError> {
             let done = Arc::new(AtomicBool::new(false));
@@ -1415,8 +1650,20 @@ mod runtime {
                 .name("cozy-wf-epoch".into())
                 .spawn(move || {
                     while !done_bg.load(Ordering::Relaxed) {
-                        let timed_out = deadline.is_some_and(|dl| Instant::now() >= dl);
-                        if cancel_flag.load(Ordering::Relaxed) || timed_out {
+                        let expired = deadline.is_some_and(|dl| Instant::now() >= dl);
+                        if expired {
+                            timed_out.store(true, Ordering::Release);
+                            let active = {
+                                let guard = record.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.active_child_runs.clone()
+                            };
+                            for child_id in active {
+                                dispatcher.cancel_child_run(&child_id);
+                            }
+                            engine.increment_epoch();
+                            break;
+                        }
+                        if cancel_flag.load(Ordering::Acquire) {
                             engine.increment_epoch();
                             break;
                         }
@@ -1488,12 +1735,17 @@ mod runtime {
             params: BTreeMap<String, String>,
             inputs: BTreeMap<String, String>,
             cancel_flag: Arc<AtomicBool>,
+            timed_out: Arc<AtomicBool>,
             deadline: Option<Instant>,
             record: Arc<Mutex<WorkflowRecord>>,
             dispatcher: Arc<dyn WorkflowDispatcher>,
         ) -> Result<(String, u64), WorkflowRunError> {
             if cancel_flag.load(Ordering::Acquire) {
                 return Err(WorkflowRunError::Cancelled);
+            }
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                timed_out.store(true, Ordering::Release);
+                return Err(WorkflowRunError::TimedOut);
             }
             let state = HostState {
                 limits: TrackingLimits::new(
@@ -1508,8 +1760,9 @@ mod runtime {
                 max_outputs: self.limits.max_outputs,
                 emitted_outputs: 0,
                 cancel_flag: Arc::clone(&cancel_flag),
-                record,
-                dispatcher,
+                timed_out: Arc::clone(&timed_out),
+                record: Arc::clone(&record),
+                dispatcher: Arc::clone(&dispatcher),
                 media: MediaHandleTable::new(),
             };
             let mut store = Store::new(&self.engine, state);
@@ -1521,16 +1774,38 @@ mod runtime {
                     message: format!("set_fuel: {e}"),
                 })?;
             store.set_epoch_deadline(1);
+            let cb_cancel = Arc::clone(&cancel_flag);
+            let cb_timed_out = Arc::clone(&timed_out);
+            store.epoch_deadline_callback(move |_| {
+                if cb_cancel.load(Ordering::Acquire) {
+                    return Ok(UpdateDeadline::Interrupt);
+                }
+                if cb_timed_out.load(Ordering::Acquire)
+                    || deadline.is_some_and(|dl| Instant::now() >= dl)
+                {
+                    cb_timed_out.store(true, Ordering::Release);
+                    return Ok(UpdateDeadline::Interrupt);
+                }
+                Ok(UpdateDeadline::Continue(1))
+            });
 
             let _watchdog = WatchdogGuard::spawn(
                 self.engine.clone(),
                 Arc::clone(&cancel_flag),
+                Arc::clone(&timed_out),
                 deadline,
+                record,
+                dispatcher,
                 self.limits.epoch_poll_interval,
             )?;
 
             let instance = self.instance_pre.instantiate(&mut store).map_err(|e| {
-                classify_error(&store.data().limits, e, cancel_flag.load(Ordering::Acquire))
+                classify_error(
+                    &store.data().limits,
+                    e,
+                    cancel_flag.load(Ordering::Acquire),
+                    timed_out.load(Ordering::Acquire),
+                )
             })?;
             let rt = workflow_bindings::Runtime::new(&mut store, &instance).map_err(|e| {
                 WorkflowRunError::Failed {
@@ -1540,15 +1815,19 @@ mod runtime {
             })?;
 
             let call_res = rt.call_run(&mut store);
-            let cancelled = cancel_flag.load(Ordering::Acquire)
+            let cancelled = cancel_flag.load(Ordering::Acquire);
+            let expired = timed_out.load(Ordering::Acquire)
                 || deadline.is_some_and(|dl| Instant::now() >= dl);
             drop(_watchdog);
 
             if cancelled {
                 return Err(WorkflowRunError::Cancelled);
             }
-            let guest_res =
-                call_res.map_err(|e| classify_error(&store.data().limits, e, cancelled))?;
+            if expired {
+                return Err(WorkflowRunError::TimedOut);
+            }
+            let guest_res = call_res
+                .map_err(|e| classify_error(&store.data().limits, e, cancelled, expired))?;
             let response_json = guest_res.map_err(|msg| WorkflowRunError::Failed {
                 code: "wasm_guest_error",
                 message: msg,
@@ -1573,9 +1852,13 @@ mod runtime {
         limits: &TrackingLimits,
         err: wasmtime::Error,
         cancelled: bool,
+        timed_out: bool,
     ) -> WorkflowRunError {
         if cancelled {
             return WorkflowRunError::Cancelled;
+        }
+        if timed_out {
+            return WorkflowRunError::TimedOut;
         }
         if let Some(trap) = err.downcast_ref::<Trap>() {
             match trap {
@@ -1626,7 +1909,7 @@ mod runtime {
     impl CompiledWorkflow {
         pub(super) fn from_bytes(_bytes: &[u8], _limits: WorkflowLimits) -> Result<Self, Error> {
             Err(Error::new(
-                api::error::Kind::Unavailable,
+                Kind::Unavailable,
                 "wasm_runtime_disabled",
                 "detached .wasm workflows are disabled in this Engine build (compile with `--features wasm`)",
             ))
@@ -1639,6 +1922,7 @@ mod runtime {
             _params: BTreeMap<String, String>,
             _inputs: BTreeMap<String, String>,
             _cancel_flag: Arc<AtomicBool>,
+            _timed_out: Arc<AtomicBool>,
             _deadline: Option<Instant>,
             _record: Arc<Mutex<WorkflowRecord>>,
             _dispatcher: Arc<dyn WorkflowDispatcher>,
@@ -1668,7 +1952,7 @@ mod tests {
         calls: Mutex<Vec<(String, String, bool)>>,
         canceled: Mutex<Vec<String>>,
         purged: Mutex<Vec<String>>,
-        block_until_cancel: AtomicBool,
+        block_until_stop: AtomicBool,
     }
 
     impl WorkflowDispatcher for MockDispatcher {
@@ -1680,19 +1964,20 @@ mod tests {
             json_input: &str,
             stays: bool,
             cancel_flag: &AtomicBool,
-            on_started: &dyn Fn(&str),
+            timed_out: &AtomicBool,
+            on_starting: &dyn Fn(&str) -> Result<(), String>,
         ) -> Result<(String, String), String> {
             let run_id = format!("{workflow_id}-mock-{step_index}");
-            on_started(&run_id);
+            on_starting(&run_id)?;
             self.calls
                 .lock()
                 .unwrap()
                 .push((target.to_owned(), json_input.to_owned(), stays));
-            if self.block_until_cancel.load(Ordering::Acquire) {
-                while !cancel_flag.load(Ordering::Acquire) {
+            if self.block_until_stop.load(Ordering::Acquire) {
+                while !cancel_flag.load(Ordering::Acquire) && !timed_out.load(Ordering::Acquire) {
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                return Err("cancelled".into());
+                return Err("stopped".into());
             }
             Ok((
                 run_id.clone(),
@@ -1737,6 +2022,54 @@ mod tests {
     }
 
     #[test]
+    fn preserve_child_run_matches_exact_output_ref_prefix() {
+        let emitted = vec!["run:wf-1-mock-10/outputs/image".to_owned()];
+        assert!(should_preserve_child_run("wf-1-mock-10", &emitted));
+        // Must NOT match substring prefix collision `wf-1-mock-1` against `wf-1-mock-10`.
+        assert!(!should_preserve_child_run("wf-1-mock-1", &emitted));
+    }
+
+    #[test]
+    fn media_prechecks_reject_oom_bombs_before_decoding() {
+        let mut table = MediaHandleTable::new();
+        let mut png_bomb = Vec::new();
+        png_bomb.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png_bomb.extend_from_slice(&13u32.to_be_bytes());
+        png_bomb.extend_from_slice(b"IHDR");
+        png_bomb.extend_from_slice(&4096u32.to_be_bytes());
+        png_bomb.extend_from_slice(&4096u32.to_be_bytes());
+        png_bomb.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(table
+            .decode_image(&png_bomb)
+            .unwrap_err()
+            .contains("media_buffer_limit_exceeded"));
+
+        let ppm_bomb = b"P6\n5000 5000\n255\n\x00\x00\x00";
+        assert!(table
+            .decode_image(ppm_bomb)
+            .unwrap_err()
+            .contains("media_buffer_limit_exceeded"));
+
+        let mut wav_bomb = Vec::new();
+        wav_bomb.extend_from_slice(b"RIFF");
+        wav_bomb.extend_from_slice(&(36u32 + 32 * 1024 * 1024).to_le_bytes());
+        wav_bomb.extend_from_slice(b"WAVEfmt ");
+        wav_bomb.extend_from_slice(&16u32.to_le_bytes());
+        wav_bomb.extend_from_slice(&1u16.to_le_bytes());
+        wav_bomb.extend_from_slice(&1u16.to_le_bytes());
+        wav_bomb.extend_from_slice(&48_000u32.to_le_bytes());
+        wav_bomb.extend_from_slice(&(48_000u32 * 2).to_le_bytes());
+        wav_bomb.extend_from_slice(&2u16.to_le_bytes());
+        wav_bomb.extend_from_slice(&16u16.to_le_bytes());
+        wav_bomb.extend_from_slice(b"data");
+        wav_bomb.extend_from_slice(&(32u32 * 1024 * 1024).to_le_bytes());
+        assert!(table
+            .decode_audio(&wav_bomb)
+            .unwrap_err()
+            .contains("media_buffer_limit_exceeded"));
+    }
+
+    #[test]
     fn rejects_non_wasm_python_and_shell_uploads_with_400() {
         let mgr = Arc::new(WorkflowManager::new());
         let dispatcher: Arc<dyn WorkflowDispatcher> = Arc::new(MockDispatcher::default());
@@ -1751,9 +2084,9 @@ mod tests {
                 ..Default::default()
             };
             let err = mgr
-                .launch_with_dispatcher("actor-1".into(), Arc::clone(&dispatcher), req)
+                .launch_with_dispatcher("actor-1".into(), Arc::clone(&dispatcher), req, None)
                 .unwrap_err();
-            assert_eq!(err.kind, api::error::Kind::Validation);
+            assert_eq!(err.kind, Kind::Validation);
             assert_eq!(err.code, "wasm_module_invalid");
             assert_eq!(err.http_status(), 400);
         }
@@ -1767,7 +2100,7 @@ mod tests {
     #[cfg(feature = "wasm")]
     fn wait_terminal(mgr: &WorkflowManager, id: &str) -> WorkflowState {
         let actor = owner_actor();
-        for _ in 0..200 {
+        for _ in 0..300 {
             let st = mgr.get(actor, id).unwrap();
             if st.status.is_terminal() {
                 return st;
@@ -1808,7 +2141,7 @@ mod tests {
             ..Default::default()
         };
         let err = mgr
-            .launch_with_dispatcher(actor_id(owner_actor()), dispatcher, req)
+            .launch_with_dispatcher(actor_id(owner_actor()), dispatcher, req, None)
             .unwrap_err();
         assert_eq!(err.code, "wasm_instantiate_failed");
         assert_eq!(err.http_status(), 400);
@@ -1853,6 +2186,7 @@ mod tests {
                     wasm_base64: base64::engine::general_purpose::STANDARD.encode(&loop_wasm),
                     ..Default::default()
                 },
+                None,
             )
             .unwrap();
         let done = wait_terminal(&mgr, &launched.id);
@@ -1891,6 +2225,7 @@ mod tests {
                     wasm_base64: base64::engine::general_purpose::STANDARD.encode(&mem_bomb),
                     ..Default::default()
                 },
+                None,
             )
             .unwrap();
         let done_mem = wait_terminal(&mgr, &launched_mem.id);
@@ -1987,6 +2322,7 @@ mod tests {
                     wasm_base64: base64::engine::general_purpose::STANDARD.encode(&wasm),
                     ..Default::default()
                 },
+                None,
             )
             .unwrap();
         let done = wait_terminal(&mgr, &launched.id);
@@ -2010,7 +2346,7 @@ mod tests {
 
     #[cfg(feature = "wasm")]
     #[test]
-    fn wasm_workflow_cancellation_propagates_to_active_child_run() {
+    fn wasm_workflow_cancellation_and_timeout_propagate_to_active_child_run_and_purge_all() {
         let wasm = wat_bytes(
             r#"
 (component
@@ -2054,9 +2390,10 @@ mod tests {
 )
 "#,
         );
+        // 1. Explicit cancellation
         let mgr = Arc::new(WorkflowManager::new());
         let mock = Arc::new(MockDispatcher::default());
-        mock.block_until_cancel.store(true, Ordering::Release);
+        mock.block_until_stop.store(true, Ordering::Release);
         let dispatcher: Arc<dyn WorkflowDispatcher> = mock.clone();
 
         mgr.launch_with_dispatcher(
@@ -2067,10 +2404,10 @@ mod tests {
                 wasm_base64: base64::engine::general_purpose::STANDARD.encode(&wasm),
                 ..Default::default()
             },
+            None,
         )
         .unwrap();
 
-        // Wait until the child run has started.
         for _ in 0..100 {
             if !mock.calls.lock().unwrap().is_empty() {
                 break;
@@ -2081,7 +2418,152 @@ mod tests {
 
         let canceled = mgr.cancel(owner_actor(), "wf-cancel").unwrap();
         assert_eq!(canceled.status, WorkflowStatus::Canceled);
-        let propagated = mock.canceled.lock().unwrap();
-        assert_eq!(*propagated, vec!["wf-cancel-mock-1".to_owned()]);
+        assert_eq!(
+            *mock.canceled.lock().unwrap(),
+            vec!["wf-cancel-mock-1".to_owned()]
+        );
+
+        // Wait for background thread to run zero-trace purge on canceled workflow.
+        for _ in 0..100 {
+            if !mock.purged.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            *mock.purged.lock().unwrap(),
+            vec!["wf-cancel-mock-1".to_owned()]
+        );
+
+        // 2. Timeout expires blocked call_tool -> Failed with `workflow_timeout`, cancels + purges child.
+        let mock_to = Arc::new(MockDispatcher::default());
+        mock_to.block_until_stop.store(true, Ordering::Release);
+        mgr.launch_with_dispatcher(
+            actor_id(owner_actor()),
+            mock_to.clone(),
+            WorkflowRequest {
+                id: "wf-timeout".into(),
+                wasm_base64: base64::engine::general_purpose::STANDARD.encode(&wasm),
+                timeout_s: Some(1),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let done_to = wait_terminal(&mgr, "wf-timeout");
+        assert_eq!(done_to.status, WorkflowStatus::Failed);
+        assert_eq!(done_to.error_code.as_deref(), Some("workflow_timeout"));
+        assert_eq!(
+            *mock_to.canceled.lock().unwrap(),
+            vec!["wf-timeout-mock-1".to_owned()]
+        );
+        for _ in 0..100 {
+            if !mock_to.purged.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            *mock_to.purged.lock().unwrap(),
+            vec!["wf-timeout-mock-1".to_owned()]
+        );
+    }
+
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn retention_eviction_skips_running_and_evicts_oldest_terminal_workflow() {
+        let fast_wasm = wat_bytes(
+            r#"
+(component
+  (core module $m
+    (memory (export "memory") 1)
+    (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
+    (data (i32.const 100) "{}")
+    (func (export "run") (result i32)
+      (i32.store8 (i32.const 200) (i32.const 0))
+      (i32.store (i32.const 204) (i32.const 100))
+      (i32.store (i32.const 208) (i32.const 2))
+      (i32.const 200)
+    )
+  )
+  (core instance $i (instantiate $m))
+  (alias core export $i "memory" (core memory $mem))
+  (alias core export $i "cabi_realloc" (core func $realloc))
+  (alias core export $i "run" (core func $c_run))
+  (func (export "run") (result (result string (error string)))
+    (canon lift (core func $c_run) (memory $mem) (realloc $realloc))
+  )
+)
+"#,
+        );
+        let spin_wasm = wat_bytes(
+            r#"
+(component
+  (core module $m
+    (memory (export "memory") 1)
+    (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
+    (func (export "run") (result i32) (loop $s (br $s)) (i32.const 0))
+  )
+  (core instance $i (instantiate $m))
+  (alias core export $i "memory" (core memory $mem))
+  (alias core export $i "cabi_realloc" (core func $realloc))
+  (alias core export $i "run" (core func $c_run))
+  (func (export "run") (result (result string (error string)))
+    (canon lift (core func $c_run) (memory $mem) (realloc $realloc))
+  )
+)
+"#,
+        );
+        let mgr = Arc::new(WorkflowManager::with_limits(WorkflowLimits {
+            max_retained_workflows: 2,
+            ..WorkflowLimits::default()
+        }));
+        let dispatcher: Arc<dyn WorkflowDispatcher> = Arc::new(MockDispatcher::default());
+
+        // Slot 1: long-running workflow at head of order queue.
+        mgr.launch_with_dispatcher(
+            actor_id(owner_actor()),
+            Arc::clone(&dispatcher),
+            WorkflowRequest {
+                id: "wf-running-1".into(),
+                wasm_base64: base64::engine::general_purpose::STANDARD.encode(&spin_wasm),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        // Slot 2: fast workflow that becomes terminal behind `wf-running-1`.
+        mgr.launch_with_dispatcher(
+            actor_id(owner_actor()),
+            Arc::clone(&dispatcher),
+            WorkflowRequest {
+                id: "wf-done-2".into(),
+                wasm_base64: base64::engine::general_purpose::STANDARD.encode(&fast_wasm),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        wait_terminal(&mgr, "wf-done-2");
+
+        // Slot 3: must skip `wf-running-1` and evict `wf-done-2`!
+        mgr.launch_with_dispatcher(
+            actor_id(owner_actor()),
+            Arc::clone(&dispatcher),
+            WorkflowRequest {
+                id: "wf-done-3".into(),
+                wasm_base64: base64::engine::general_purpose::STANDARD.encode(&fast_wasm),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        wait_terminal(&mgr, "wf-done-3");
+        assert!(mgr.get(owner_actor(), "wf-running-1").is_ok());
+        assert!(mgr.get(owner_actor(), "wf-done-2").is_err());
+        assert!(mgr.get(owner_actor(), "wf-done-3").is_ok());
+
+        // Cleanup the spinning workflow.
+        let _ = mgr.cancel(owner_actor(), "wf-running-1");
     }
 }

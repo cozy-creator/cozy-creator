@@ -147,8 +147,14 @@ async fn private_request(State(m): State<Machine>, Path((project, rest)): Path<(
         let headers = request.headers().clone();
         return crate::private_io::request(descriptor, close_private(State(m), headers)).await.into_response();
     }
-    // A private scope is data execution, never software updates, pairing, or global machine log access.
-    if rest.starts_with("logs/") || rest.starts_with("pair/") || rest == "keepalive" || (rest == "runs" && request.method() != axum::http::Method::GET) {
+    // A private scope is data execution, never software updates, pairing, detached global workflows, or global machine log access.
+    if rest.starts_with("logs/")
+        || rest.starts_with("pair/")
+        || rest == "keepalive"
+        || rest == "workflows"
+        || rest.starts_with("workflows/")
+        || (rest == "runs" && request.method() != axum::http::Method::GET)
+    {
         return Refusal::from(Error::forbidden("private_storage_operation", "this operation is not part of private project execution")).into_response();
     }
     let uri = format!("/v1/{rest}{}", request.uri().query().map(|query| format!("?{query}")).unwrap_or_default());
@@ -1327,9 +1333,8 @@ async fn create_workflow(State(m): State<Machine>, headers: HeaderMap, body: Byt
     let admitted = m.admit()?;
     let actor = caller.actor;
     let state = m
-        .call(move |runs| runs.workflows.launch(runs.clone(), actor, request))
+        .call(move |runs| runs.workflows.launch(runs.clone(), actor, request, Some(admitted)))
         .await?;
-    drop(admitted);
     Ok(json(StatusCode::CREATED, &state))
 }
 
@@ -1379,7 +1384,7 @@ async fn get_workflow(
                 .map_err(|e| Error::internal("event_unencodable", e.to_string()))
         })
     });
-    Ok(sse(m.authority(&caller), events))
+    Ok(sse(m.authority(&caller), followed(&m.identity, events)))
 }
 
 /// `DELETE /v1/workflows/{id}`: cancel workflow, propagate cancellation to active child runs,

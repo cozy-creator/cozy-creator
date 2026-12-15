@@ -262,10 +262,16 @@ async fn watch_stream(
             break;
         }
     }
-    Ok(match final_status {
-        Some(WorkflowStatus::Succeeded) | None => ExitCode::SUCCESS,
-        Some(_) => ExitCode::from(exit_code::INTERNAL as u8),
-    })
+    match final_status {
+        Some(WorkflowStatus::Succeeded) => Ok(ExitCode::SUCCESS),
+        Some(_) => Ok(ExitCode::from(exit_code::INTERNAL as u8)),
+        None => Err(Error::new(
+            Kind::Unavailable,
+            "workflow_stream_closed",
+            format!("workflow {id} stream closed before reporting a final status"),
+        )
+        .next(format!("cozy workflow watch {id}"))),
+    }
 }
 
 fn render_event(ev: &WorkflowEvent) {

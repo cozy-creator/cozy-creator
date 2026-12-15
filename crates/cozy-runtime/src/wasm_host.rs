@@ -29,8 +29,9 @@ use std::time::{Duration, Instant};
 use executor_api::Output;
 use platform::durable;
 use strassen_media::{
-    RoundingMode, decode_webp_lossless_rgba, encode_png_rgb, encode_ppm_rgb, encode_webp_rgb,
-    resize_bilinear_rgb8, resize_lanczos3_rgb8, try_decode_ppm_p6, try_decode_wav_stereo_f32,
+    RoundingMode, decode_webp_lossless_header, decode_webp_lossless_rgba, encode_png_rgb,
+    encode_ppm_rgb, encode_webp_rgb, resize_bilinear_rgb8, resize_lanczos3_rgb8, try_decode_ppm_p6,
+    try_decode_wav_stereo_f32,
 };
 use tensorfs::sha256::hex_digest;
 use thiserror::Error;
@@ -125,6 +126,8 @@ pub enum WasmError {
     OutputLimitExceeded(String),
     #[error("wasm execution cancelled")]
     Cancelled,
+    #[error("wasm execution timed out")]
+    TimedOut,
     #[error("wasm plugin returned error: {0}")]
     GuestError(String),
     #[error("wasm plugin trapped: {0}")]
@@ -147,6 +150,7 @@ impl WasmError {
             Self::MemoryLimitExceeded(_) => "wasm_memory_limit_exceeded",
             Self::OutputLimitExceeded(_) => "wasm_output_limit_exceeded",
             Self::Cancelled => "cancelled",
+            Self::TimedOut => "workflow_timeout",
             Self::GuestError(_) => "wasm_guest_error",
             Self::Trap(_) => "wasm_trap",
             Self::Io(_) => "wasm_io_error",
@@ -328,6 +332,45 @@ impl MediaHandleTable {
         Ok(())
     }
 
+    fn check_image_budget(
+        &self,
+        width: u32,
+        height: u32,
+        decode_channels: usize,
+    ) -> Result<usize, String> {
+        if width == 0 || height == 0 || width > MAX_MEDIA_DIMENSION || height > MAX_MEDIA_DIMENSION
+        {
+            return Err(format!(
+                "decode_image: dimensions {width}x{height} out of 1..={MAX_MEDIA_DIMENSION} range"
+            ));
+        }
+        let count = self.images.len().saturating_add(self.audios.len());
+        if count >= MAX_MEDIA_HANDLES {
+            return Err(format!(
+                "media_handle_limit_exceeded: at most {MAX_MEDIA_HANDLES} live media handles permitted"
+            ));
+        }
+        let decode_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(decode_channels))
+            .ok_or_else(|| "decode_image: pixel buffer size overflow".to_owned())?;
+        if decode_bytes > MAX_MEDIA_BUFFER_BYTES {
+            return Err(format!(
+                "media_buffer_limit_exceeded: decoded image {width}x{height} ({decode_bytes} bytes) exceeds {MAX_MEDIA_BUFFER_BYTES} byte limit"
+            ));
+        }
+        let rgb_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| "decode_image: RGB buffer size overflow".to_owned())?;
+        if self.total_bytes.saturating_add(rgb_bytes) > MAX_TOTAL_MEDIA_BYTES {
+            return Err(format!(
+                "media_memory_limit_exceeded: decoded image would exceed {MAX_TOTAL_MEDIA_BYTES} byte aggregate media limit"
+            ));
+        }
+        Ok(rgb_bytes)
+    }
+
     pub fn decode_image(&mut self, bytes: &[u8]) -> Result<u32, String> {
         if bytes.is_empty() {
             return Err("decode_image: empty image payload".into());
@@ -338,11 +381,15 @@ impl MediaHandleTable {
                 bytes.len()
             ));
         }
-        let (width, height, rgb) = if let Some(decoded) =
+        let (width, height, rgb) = if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+            let (w, h) = precheck_png_header(bytes)?;
+            let _ = self.check_image_budget(w, h, 4)?;
             strassen_media::image::try_decode_png(bytes, false)
-        {
-            decoded
+                .ok_or_else(|| "decode_image: unsupported or corrupt PNG payload".to_owned())?
         } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            let header = decode_webp_lossless_header(bytes)
+                .map_err(|e| format!("decode_image (webp header): {e}"))?;
+            let _ = self.check_image_budget(header.width, header.height, 4)?;
             let (rgba, w, h) = decode_webp_lossless_rgba(bytes)
                 .map_err(|e| format!("decode_image (webp): {e}"))?;
             let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
@@ -350,8 +397,11 @@ impl MediaHandleTable {
                 rgb.extend_from_slice(&px[..3]);
             }
             (w, h, rgb)
-        } else if let Some(decoded) = try_decode_ppm_p6(bytes) {
-            decoded
+        } else if bytes.starts_with(b"P6") {
+            let (w, h) = precheck_ppm_header(bytes)?;
+            let _ = self.check_image_budget(w, h, 3)?;
+            try_decode_ppm_p6(bytes)
+                .ok_or_else(|| "decode_image: corrupt PPM P6 payload".to_owned())?
         } else {
             return Err(
                 "decode_image: unsupported image format (expected 8-bit PNG, lossless WebP, or PPM P6)"
@@ -497,7 +547,23 @@ impl MediaHandleTable {
                 bytes.len()
             ));
         }
-        let sample_rate = parse_wav_sample_rate(bytes).unwrap_or(44_100);
+        let count = self.images.len().saturating_add(self.audios.len());
+        if count >= MAX_MEDIA_HANDLES {
+            return Err(format!(
+                "media_handle_limit_exceeded: at most {MAX_MEDIA_HANDLES} live media handles permitted"
+            ));
+        }
+        let (sample_rate, estimated_bytes) = precheck_wav_header(bytes)?;
+        if estimated_bytes > MAX_MEDIA_BUFFER_BYTES {
+            return Err(format!(
+                "media_buffer_limit_exceeded: decoded audio {estimated_bytes} bytes exceeds {MAX_MEDIA_BUFFER_BYTES} byte limit"
+            ));
+        }
+        if self.total_bytes.saturating_add(estimated_bytes) > MAX_TOTAL_MEDIA_BYTES {
+            return Err(format!(
+                "media_memory_limit_exceeded: decoded audio would exceed {MAX_TOTAL_MEDIA_BYTES} byte aggregate media limit"
+            ));
+        }
         let (left, right) = try_decode_wav_stereo_f32(bytes)
             .ok_or_else(|| "decode_audio: unsupported audio format (expected uncompressed RIFF/WAVE PCM16 or float32)".to_owned())?;
         let byte_len = (left.len().saturating_add(right.len())).saturating_mul(4);
@@ -553,26 +619,116 @@ impl MediaHandleTable {
     }
 }
 
-fn parse_wav_sample_rate(bytes: &[u8]) -> Option<u32> {
+fn precheck_png_header(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+        return Err("decode_image: malformed PNG IHDR header".into());
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Ok((width, height))
+}
+
+fn precheck_ppm_header(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if !bytes.starts_with(b"P6") {
+        return Err("decode_image: expected PPM P6 header".into());
+    }
+    let mut pos = 2usize;
+    let mut nums = [0u32; 3];
+    for slot in &mut nums {
+        while pos < bytes.len() {
+            let b = bytes[pos];
+            if b.is_ascii_whitespace() {
+                pos += 1;
+            } else if b == b'#' {
+                while pos < bytes.len() && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        let start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() && pos - start < 16 {
+            pos += 1;
+        }
+        if start == pos {
+            return Err("decode_image: malformed PPM P6 dimensions".into());
+        }
+        let token = std::str::from_utf8(&bytes[start..pos])
+            .map_err(|_| "decode_image: invalid PPM header UTF-8".to_owned())?;
+        *slot = token
+            .parse::<u32>()
+            .map_err(|_| "decode_image: PPM dimension overflow".to_owned())?;
+    }
+    if nums[2] != 255 {
+        return Err(format!(
+            "decode_image: unsupported PPM maxval {} (expected 255)",
+            nums[2]
+        ));
+    }
+    Ok((nums[0], nums[1]))
+}
+
+fn precheck_wav_header(bytes: &[u8]) -> Result<(u32, usize), String> {
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return None;
+        return Err("decode_audio: expected RIFF/WAVE header".into());
     }
     let mut pos = 12usize;
+    let mut audio_fmt = 0u16;
+    let mut channels = 0u16;
+    let mut sample_rate = 0u32;
+    let mut bits_per_sample = 0u16;
+    let mut data_size: Option<usize> = None;
     while pos + 8 <= bytes.len() {
         let id = &bytes[pos..pos + 4];
-        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
         let body_start = pos + 8;
-        let body_end = body_start.checked_add(size)?;
+        let body_end = body_start
+            .checked_add(size)
+            .ok_or_else(|| "decode_audio: WAV chunk size overflow".to_owned())?;
+        if id == b"fmt " && size >= 16 && body_end <= bytes.len() {
+            audio_fmt = u16::from_le_bytes([bytes[body_start], bytes[body_start + 1]]);
+            channels = u16::from_le_bytes([bytes[body_start + 2], bytes[body_start + 3]]);
+            sample_rate = u32::from_le_bytes([
+                bytes[body_start + 4],
+                bytes[body_start + 5],
+                bytes[body_start + 6],
+                bytes[body_start + 7],
+            ]);
+            bits_per_sample = u16::from_le_bytes([bytes[body_start + 14], bytes[body_start + 15]]);
+        } else if id == b"data" {
+            data_size = Some(size);
+        }
         if body_end > bytes.len() {
-            return None;
+            if data_size.is_some() {
+                break;
+            }
+            return Err("decode_audio: truncated WAV chunk".into());
         }
-        if id == b"fmt " && size >= 16 {
-            let sr = u32::from_le_bytes(bytes[body_start + 4..body_start + 8].try_into().ok()?);
-            return (sr > 0).then_some(sr);
-        }
-        pos = body_end.checked_add(size & 1)?;
+        pos = body_end
+            .checked_add(size & 1)
+            .ok_or_else(|| "decode_audio: WAV offset overflow".to_owned())?;
     }
-    None
+    let data_bytes = data_size.ok_or_else(|| "decode_audio: missing WAV data chunk".to_owned())?;
+    if !matches!(channels, 1 | 2) || !matches!((audio_fmt, bits_per_sample), (1, 16) | (3, 32)) {
+        return Err(
+            "decode_audio: unsupported WAV format (expected mono/stereo PCM16 or float32)".into(),
+        );
+    }
+    let bytes_per_frame = usize::from(channels) * usize::from(bits_per_sample / 8);
+    let frames = data_bytes / bytes_per_frame.max(1);
+    let decoded_bytes = frames
+        .checked_mul(8)
+        .ok_or_else(|| "decode_audio: decoded audio buffer overflow".to_owned())?;
+    Ok((
+        if sample_rate > 0 { sample_rate } else { 44_100 },
+        decoded_bytes,
+    ))
 }
 
 fn encode_wav_stereo_pcm16(
@@ -778,6 +934,7 @@ mod runtime {
     use wasmtime::component::{Component, InstancePre, Linker};
     use wasmtime::{
         Config, Engine, OptLevel, ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder, Trap,
+        UpdateDeadline,
     };
 
     #[allow(unreachable_pub)]
@@ -1070,6 +1227,7 @@ mod runtime {
         max_outputs: usize,
         emitted_outputs: usize,
         cancel_flag: Arc<AtomicBool>,
+        timed_out: Arc<AtomicBool>,
         host: Box<dyn WorkflowHost>,
         media: MediaHandleTable,
     }
@@ -1083,6 +1241,9 @@ mod runtime {
         ) -> Result<String, String> {
             if self.cancel_flag.load(Ordering::Acquire) {
                 return Err("cancelled: workflow cancellation requested".into());
+            }
+            if self.timed_out.load(Ordering::Acquire) {
+                return Err("workflow_timeout: workflow deadline exceeded".into());
             }
             if target.trim().is_empty() {
                 return Err("call-tool target must not be empty".into());
@@ -1100,6 +1261,9 @@ mod runtime {
         fn rewrite(&mut self, prompt: String, model: String) -> Result<String, String> {
             if self.cancel_flag.load(Ordering::Acquire) {
                 return Err("cancelled: workflow cancellation requested".into());
+            }
+            if self.timed_out.load(Ordering::Acquire) {
+                return Err("workflow_timeout: workflow deadline exceeded".into());
             }
             self.host.rewrite(&prompt, model.trim())
         }
@@ -1212,6 +1376,7 @@ mod runtime {
         fn spawn(
             engine: Engine,
             cancel_flag: Arc<AtomicBool>,
+            timed_out: Arc<AtomicBool>,
             deadline: Option<Instant>,
             poll_interval: Duration,
         ) -> Result<Self, WasmError> {
@@ -1221,8 +1386,11 @@ mod runtime {
                 .name("cozy-wasm-epoch".into())
                 .spawn(move || {
                     while !done_bg.load(Ordering::Relaxed) {
-                        let timed_out = deadline.is_some_and(|dl| Instant::now() >= dl);
-                        if cancel_flag.load(Ordering::Relaxed) || timed_out {
+                        let expired = deadline.is_some_and(|dl| Instant::now() >= dl);
+                        if expired {
+                            timed_out.store(true, Ordering::Release);
+                        }
+                        if cancel_flag.load(Ordering::Acquire) || expired {
                             engine.increment_epoch();
                             break;
                         }
@@ -1347,17 +1515,19 @@ mod runtime {
                 .set_fuel(self.config.max_fuel.min(100_000_000))
                 .map_err(|e| WasmError::Instantiate(format!("set_fuel: {e}")))?;
             store.set_epoch_deadline(1);
+            // Isolate `describe()` from sibling stores' epoch increments on this shared Engine.
+            store.epoch_deadline_callback(|_| Ok(UpdateDeadline::Continue(1)));
 
             let instance = self
                 .instance_pre
                 .instantiate(&mut store)
-                .map_err(|e| classify_error(&store.data().limits, e, false))?;
+                .map_err(|e| classify_error(&store.data().limits, e, false, false))?;
             let Ok(func) = instance.get_typed_func::<(), (String,)>(&mut store, "describe") else {
                 return Ok(None);
             };
             let (doc,) = func
                 .call(&mut store, ())
-                .map_err(|e| classify_error(&store.data().limits, e, false))?;
+                .map_err(|e| classify_error(&store.data().limits, e, false, false))?;
             Ok(Some(doc))
         }
 
@@ -1368,9 +1538,13 @@ mod runtime {
             sink: Box<dyn EventSink>,
             builtins: Box<dyn BuiltinCaller>,
         ) -> Result<WasmInvokeResult, WasmError> {
-            if ctx.cancel_flag.load(Ordering::Relaxed) {
+            if ctx.cancel_flag.load(Ordering::Acquire) {
                 return Err(WasmError::Cancelled);
             }
+            if ctx.deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return Err(WasmError::TimedOut);
+            }
+            let timed_out = Arc::new(AtomicBool::new(false));
             let max_output_bytes = if ctx.max_output_bytes > 0 {
                 ctx.max_output_bytes.min(self.config.max_output_bytes)
             } else {
@@ -1401,10 +1575,28 @@ mod runtime {
                 .set_fuel(self.config.max_fuel)
                 .map_err(|e| WasmError::Instantiate(format!("set_fuel: {e}")))?;
             store.set_epoch_deadline(1);
+            // Per-store epoch callback: only interrupt THIS store when ITS cancel_flag or deadline
+            // fired, so concurrent stores sharing `self.engine` never interrupt each other.
+            let cb_cancel = Arc::clone(&ctx.cancel_flag);
+            let cb_timed_out = Arc::clone(&timed_out);
+            let cb_deadline = ctx.deadline;
+            store.epoch_deadline_callback(move |_| {
+                if cb_cancel.load(Ordering::Acquire) {
+                    return Ok(UpdateDeadline::Interrupt);
+                }
+                if cb_timed_out.load(Ordering::Acquire)
+                    || cb_deadline.is_some_and(|dl| Instant::now() >= dl)
+                {
+                    cb_timed_out.store(true, Ordering::Release);
+                    return Ok(UpdateDeadline::Interrupt);
+                }
+                Ok(UpdateDeadline::Continue(1))
+            });
 
             let _watchdog = WatchdogGuard::spawn(
                 self.engine.clone(),
                 Arc::clone(&ctx.cancel_flag),
+                Arc::clone(&timed_out),
                 ctx.deadline,
                 self.config.epoch_poll_interval,
             )?;
@@ -1413,22 +1605,27 @@ mod runtime {
                 classify_error(
                     &store.data().limits,
                     e,
-                    ctx.cancel_flag.load(Ordering::Relaxed),
+                    ctx.cancel_flag.load(Ordering::Acquire),
+                    timed_out.load(Ordering::Acquire),
                 )
             })?;
             let plugin = plugin_bindings::Plugin::new(&mut store, &instance)
                 .map_err(|e| WasmError::Instantiate(format!("{e}")))?;
 
             let call_res = plugin.call_invoke(&mut store, &ctx.entrypoint, &ctx.request_json);
-            let cancelled = ctx.cancel_flag.load(Ordering::Acquire)
+            let cancelled = ctx.cancel_flag.load(Ordering::Acquire);
+            let expired = timed_out.load(Ordering::Acquire)
                 || ctx.deadline.is_some_and(|dl| Instant::now() >= dl);
             drop(_watchdog);
 
             if cancelled {
                 return Err(WasmError::Cancelled);
             }
-            let guest_result =
-                call_res.map_err(|e| classify_error(&store.data().limits, e, cancelled))?;
+            if expired {
+                return Err(WasmError::TimedOut);
+            }
+            let guest_result = call_res
+                .map_err(|e| classify_error(&store.data().limits, e, cancelled, expired))?;
             let response_json = guest_result.map_err(WasmError::GuestError)?;
             if response_json.len() > self.config.max_result_json_bytes {
                 return Err(WasmError::OutputLimitExceeded(format!(
@@ -1509,9 +1706,13 @@ mod runtime {
             host: Box<dyn WorkflowHost>,
         ) -> Result<WasmWorkflowResult, WasmError> {
             let _ = &ctx.workflow_id;
-            if ctx.cancel_flag.load(Ordering::Relaxed) {
+            if ctx.cancel_flag.load(Ordering::Acquire) {
                 return Err(WasmError::Cancelled);
             }
+            if ctx.deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return Err(WasmError::TimedOut);
+            }
+            let timed_out = Arc::new(AtomicBool::new(false));
             let state = WorkflowHostState {
                 limits: TrackingLimits::new(
                     self.config.max_memory_bytes,
@@ -1524,6 +1725,7 @@ mod runtime {
                 max_outputs: self.config.max_output_count,
                 emitted_outputs: 0,
                 cancel_flag: Arc::clone(&ctx.cancel_flag),
+                timed_out: Arc::clone(&timed_out),
                 host,
                 media: MediaHandleTable::new(),
             };
@@ -1533,10 +1735,26 @@ mod runtime {
                 .set_fuel(self.config.max_fuel)
                 .map_err(|e| WasmError::Instantiate(format!("set_fuel: {e}")))?;
             store.set_epoch_deadline(1);
+            let cb_cancel = Arc::clone(&ctx.cancel_flag);
+            let cb_timed_out = Arc::clone(&timed_out);
+            let cb_deadline = ctx.deadline;
+            store.epoch_deadline_callback(move |_| {
+                if cb_cancel.load(Ordering::Acquire) {
+                    return Ok(UpdateDeadline::Interrupt);
+                }
+                if cb_timed_out.load(Ordering::Acquire)
+                    || cb_deadline.is_some_and(|dl| Instant::now() >= dl)
+                {
+                    cb_timed_out.store(true, Ordering::Release);
+                    return Ok(UpdateDeadline::Interrupt);
+                }
+                Ok(UpdateDeadline::Continue(1))
+            });
 
             let _watchdog = WatchdogGuard::spawn(
                 self.engine.clone(),
                 Arc::clone(&ctx.cancel_flag),
+                Arc::clone(&timed_out),
                 ctx.deadline,
                 self.config.epoch_poll_interval,
             )?;
@@ -1545,22 +1763,27 @@ mod runtime {
                 classify_error(
                     &store.data().limits,
                     e,
-                    ctx.cancel_flag.load(Ordering::Relaxed),
+                    ctx.cancel_flag.load(Ordering::Acquire),
+                    timed_out.load(Ordering::Acquire),
                 )
             })?;
             let runtime = workflow_bindings::Runtime::new(&mut store, &instance)
                 .map_err(|e| WasmError::Instantiate(format!("{e}")))?;
 
             let call_res = runtime.call_run(&mut store);
-            let cancelled = ctx.cancel_flag.load(Ordering::Acquire)
+            let cancelled = ctx.cancel_flag.load(Ordering::Acquire);
+            let expired = timed_out.load(Ordering::Acquire)
                 || ctx.deadline.is_some_and(|dl| Instant::now() >= dl);
             drop(_watchdog);
 
             if cancelled {
                 return Err(WasmError::Cancelled);
             }
-            let guest_result =
-                call_res.map_err(|e| classify_error(&store.data().limits, e, cancelled))?;
+            if expired {
+                return Err(WasmError::TimedOut);
+            }
+            let guest_result = call_res
+                .map_err(|e| classify_error(&store.data().limits, e, cancelled, expired))?;
             let response_json = guest_result.map_err(WasmError::GuestError)?;
             if response_json.len() > self.config.max_result_json_bytes {
                 return Err(WasmError::OutputLimitExceeded(format!(
@@ -1579,9 +1802,17 @@ mod runtime {
         }
     }
 
-    fn classify_error(limits: &TrackingLimits, err: wasmtime::Error, cancelled: bool) -> WasmError {
+    fn classify_error(
+        limits: &TrackingLimits,
+        err: wasmtime::Error,
+        cancelled: bool,
+        timed_out: bool,
+    ) -> WasmError {
         if cancelled {
             return WasmError::Cancelled;
+        }
+        if timed_out {
+            return WasmError::TimedOut;
         }
         if let Some(trap) = err.downcast_ref::<Trap>() {
             match trap {
