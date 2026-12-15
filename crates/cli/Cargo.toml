@@ -38,7 +38,7 @@ zip.workspace = true
 toon-format = { version = "0.7.0", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["termios"] }
+rustix = { workspace = true, features = ["fs", "termios"] }
 
 [target.'cfg(windows)'.dependencies]
 rpassword = "7"

@@ -187,3 +187,19 @@ jobs:
       - if: steps.scope.outputs.run == 'true'
         name: Fast deterministic Rust unit tests (api, platform, engine)
         run: cargo test --locked -p api -p platform -p engine --lib --tests
+
+  dev-remote:
+    name: Dev updates on a disposable loopback rental (cl-1350)
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/rc/')) || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: dev-remote
+      - run: cargo build --locked -p cozy --bin cozy
+      - run: cargo test --locked -p api -p cli -p engine -p calcifer --lib -- dev_source machine::source machine::update::source dev_bootstrap commit_pending_engine_update
+      - run: COZY="$PWD/target/debug/cozy" e2e/cli/dev-remote-build.sh

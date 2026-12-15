@@ -497,6 +497,11 @@ pub(crate) fn status_fields(status: &MachineStatus) -> Vec<(String, String)> {
     if !status.executor_backend.is_empty() {
         fields.push(("executor".into(), status.executor_backend.clone()));
     }
+    if status.remote_build {
+        fields.push(("remote build".into(), "supported".into()));
+        fields.push(("engine sha256".into(), status.engine_sha256.clone()));
+        fields.push(("executor sha256".into(), status.executor_sha256.clone()));
+    }
     if !status.update.is_empty() {
         fields.push(("update".into(), status.update.clone()));
     }

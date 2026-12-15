@@ -438,6 +438,20 @@ async fn project_input(ctx: &Context, path: &Path, tree: bool) -> Result<Option<
         paths.extend(api::tree::walk(path, true)
             .map_err(|error| Error::new(Kind::Usage, "tree_unreadable", error.to_string()))?.into_values());
     }
+    project_input_owner(ctx, paths).await
+}
+
+/// A remote build sends its source outside project storage. Even plain projects
+/// require a separate checkout. Check the actual input paths before zipping.
+pub(crate) async fn independent_build_sources(ctx: &Context, paths: impl Iterator<Item = PathBuf>) -> Result<(), Error> {
+    if project_input_owner(ctx, paths).await?.is_some() {
+        return Err(Error::new(Kind::Forbidden, "project_source_scope", "Remote build source belongs to a Cozy project")
+            .remedy("Use a separate checkout outside any Cozy project"));
+    }
+    Ok(())
+}
+
+async fn project_input_owner(ctx: &Context, paths: impl IntoIterator<Item = PathBuf>) -> Result<Option<String>, Error> {
     let mut directories = BTreeSet::new();
     for path in paths {
         for path in [std::path::absolute(&path).map_err(|error| unreadable(&path, error))?,

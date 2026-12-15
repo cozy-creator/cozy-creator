@@ -1219,6 +1219,7 @@ impl Machines {
         }
         visible.toolchain.detail.clear();
         let mut status = status(&visible, &self.hubs);
+        status.remote_build &= self.dev;
         // When its GPUs are free of what it holds, as placement counts it (cl-1107): to 10 s, so a countdown isn't a change.
         status.busy_until_ms = crate::placement::busy_ms(self, frame).map(|ms| (crate::store::now_ms() + ms as i64 + 9_999) / 10_000 * 10_000);
         // An update says what it waits for by this controller's run numbers.
@@ -2761,6 +2762,9 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
         version: frame.version.clone(),
         commit: frame.commit.clone(),
         dev: frame.dev,
+        remote_build: frame.remote_build,
+        engine_sha256: frame.engine_sha256.clone(),
+        executor_sha256: frame.executor_sha256.clone(),
         platform: frame.platform.clone(),
         phase: frame.phase.clone(),
         update: String::new(),
