@@ -117,13 +117,29 @@ fn left(birth: &Birth, before: u64) -> Vec<Birth> {
 }
 impl Service {
     pub(crate) fn open(root: &Path, generations: &Path, parallelism: usize, store: Arc<crate::storage::Store>) -> io::Result<Arc<Self>> {
+        Self::open_with_zero_trace(root, generations, parallelism, store, false, false)
+    }
+
+    pub(crate) fn open_with_zero_trace(
+        root: &Path,
+        generations: &Path,
+        parallelism: usize,
+        store: Arc<crate::storage::Store>,
+        zero_trace: bool,
+        register_global_ephemeral: bool,
+    ) -> io::Result<Arc<Self>> {
         if parallelism == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "CPU parallelism must be positive",
             ));
         }
-        let engine = Engine::open(&root.join("execution"), store)?;
+        let engine = Engine::open_with_zero_trace(
+            &root.join("execution"),
+            store,
+            zero_trace,
+            register_global_ephemeral,
+        )?;
         // A project whose folder went while this machine wasn't running leaves nothing here (cl-1031).
         engine.forget_gone_projects();
         // A completed request does not prove its retained CUDA context ended. A prior
@@ -380,6 +396,7 @@ impl Service {
         if let Some(pool) = self.pool() {
             pool.stop()?;
         }
+        self.engine.wipe_ephemeral();
         self.engine.notify_activity();
         crate::reclaim::wake_all();
         Ok(true)
@@ -415,6 +432,7 @@ impl Service {
                 let _ = handle.join();
             }
         }
+        self.engine.wipe_ephemeral();
         pool_result
     }
     fn dispatch_loop(self: Arc<Self>) {
@@ -787,13 +805,18 @@ impl Service {
             let pool = self.pool().filter(|_| all);
             let bound = self.engine.bound_generations()?;
             let kernels = self.gpu().filter(|_| all).map(|gpu| gpu.kernel_caches());
-            let disk = || crate::reclaim::measure(&self.engine.root).map(|d| crate::reclaim::Disk { available: d.available.saturating_sub(incoming), ..d });
+            let disk_root = if self.engine.root.exists() {
+                self.engine.root.as_path()
+            } else {
+                self.engine.root.parent().unwrap_or_else(|| self.engine.run_data_root())
+            };
+            let disk = || crate::reclaim::measure(disk_root).map(|d| crate::reclaim::Disk { available: d.available.saturating_sub(incoming), ..d });
             let mut swept = crate::reclaim::sweep(&crate::reclaim::Caches {
                 engine: &self.engine,
                 catalog: &self.catalog,
                 bound: &bound,
                 kernels: kernels.as_ref(),
-                memo: pool.as_ref().map(|pool| pool.memo()),
+                memo: pool.as_ref().and_then(|pool| pool.memo()),
                 disk: &disk,
             })?;
             if let Some(calls) = self.calls().filter(|_| all) {

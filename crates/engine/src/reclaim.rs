@@ -30,6 +30,8 @@ use std::{
 use platform::durable::{self, FileId};
 
 pub(crate) const TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Short fallback TTL for un-purged artifacts in remote zero-trace mode (10 minutes).
+pub(crate) const ZERO_TRACE_TTL: Duration = Duration::from_secs(10 * 60);
 /// Installed or used within one sweep period counts as in use, even on a low disk: an
 /// install is never evicted between its creation and its first run or binding.
 pub(crate) const IDLE: Duration = Duration::from_secs(10 * 60);
@@ -409,29 +411,35 @@ pub(crate) fn sweep(caches: &Caches) -> io::Result<Swept> {
     let mut swept = Swept::default();
     let engine = caches.engine;
     let root = &engine.root;
-    let filesystem = FileId::at(root)?.dev;
+    let run_root = engine.run_data_root();
+    let filesystem = FileId::at(root).or_else(|_| FileId::at(run_root))?.dev;
+    let run_filesystem = FileId::at(run_root).map_or(filesystem, |id| id.dev);
     let open = open_files();
     // Spools of settled or unknown runs are leftovers of a crash, never needed again.
-    for entry in fs::read_dir(root.join("staging"))?.flatten() {
-        let id = entry.file_name().to_string_lossy().into_owned();
-        let settled = match engine.get(&id) {
-            Ok(record) => record.state.terminal(),
-            Err(error) => error.kind() == io::ErrorKind::NotFound,
-        };
-        let bytes = releasable(&entry.path(), filesystem, &open).unwrap_or(0);
-        if settled && remove(&entry.path()) {
-            swept.add(Kind::Staging, 1, bytes);
+    if let Ok(staging) = fs::read_dir(run_root.join("staging")) {
+        for entry in staging.flatten() {
+            let id = entry.file_name().to_string_lossy().into_owned();
+            let settled = match engine.get(&id) {
+                Ok(record) => record.state.terminal(),
+                Err(error) => error.kind() == io::ErrorKind::NotFound,
+            };
+            let bytes = releasable(&entry.path(), run_filesystem, &open).unwrap_or(0);
+            if settled && remove(&entry.path()) {
+                swept.add(Kind::Staging, 1, bytes);
+            }
         }
     }
     let mut entries = vec![];
     let mut add = |kind, path: PathBuf, used, guard| entries.push(Entry { kind, path, used, hold: None, guard });
     // Result copies, once what they were kept for has them; until then they are durable outputs.
-    for entry in fs::read_dir(root.join("results"))?.flatten() {
-        let id = entry.file_name().to_string_lossy().into_owned();
-        if engine.result_copies_spent(&id).unwrap_or(false) {
-            let bytes = releasable(&entry.path(), filesystem, &open).unwrap_or(0);
-            if remove(&entry.path()) {
-                swept.add(Kind::Result, 1, bytes);
+    if let Ok(results) = fs::read_dir(run_root.join("results")) {
+        for entry in results.flatten() {
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if engine.result_copies_spent(&id).unwrap_or(false) {
+                let bytes = releasable(&entry.path(), run_filesystem, &open).unwrap_or(0);
+                if remove(&entry.path()) {
+                    swept.add(Kind::Result, 1, bytes);
+                }
             }
         }
     }

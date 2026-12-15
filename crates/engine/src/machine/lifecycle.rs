@@ -722,6 +722,7 @@ pub(crate) async fn release_when_idle(
         // Read at each wake, not at each ask: an ask can wait as long as the Hub last said to.
         if lifecycle.released() && on_its_own(hub.contact_ms(), lifecycle.deadline_ms(), lifecycle.grace, now_ms()) {
             tracing::warn!(target: crate::config::MACHINE, "released, and Tensorhub has not ended this rental: silent for a whole idle window, or a whole window past the deadline; ending it itself");
+            engine.wipe_ephemeral();
             end_itself(provider.as_ref()).await;
             return;
         }

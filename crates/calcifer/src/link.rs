@@ -280,6 +280,12 @@ impl Link {
         Ok(self.machine.cancel(id.as_str()).await?)
     }
 
+    /// Asks a remote machine to immediately purge a terminal run's artifacts, blobs,
+    /// staging/scratch, and journal rows once all outputs have landed locally.
+    pub(crate) async fn purge_artifacts(&self, id: &store::Sent) -> Result<(), LinkError> {
+        Ok(self.machine.purge_artifacts(id.as_str()).await?)
+    }
+
     /// How many bytes of the object the machine holds for this signer.
     pub(crate) async fn held(&self, digest: &Digest, length: u64) -> Result<u64, LinkError> {
         let held = self.machine.held(&digest.to_string()).await?;

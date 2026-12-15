@@ -185,6 +185,8 @@ pub mod path {
     pub const EVENTS: &str = "/v1/runs/{id}/events";
     /// `POST`: cancels the run; answers its [`super::RunState`].
     pub const CANCEL: &str = "/v1/runs/{id}/cancel";
+    /// `DELETE`: immediately purges all artifacts, blobs, staging/scratch, and journal rows for terminal run `{id}`.
+    pub const RUN_ARTIFACTS: &str = "/v1/runs/{id}/artifacts";
     /// `GET` with `Range` and `If-Match`; `?index=&member=`.
     pub const OUTPUT: &str = "/v1/runs/{id}/outputs/{output}";
     /// `GET`: the run's newest preview (cr-282), `ETag: "p<n>"`, its step in `Cozy-Preview-Step`; 204

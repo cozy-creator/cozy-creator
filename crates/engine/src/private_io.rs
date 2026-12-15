@@ -477,7 +477,7 @@ pub(crate) fn protect_command(command: &mut std::process::Command) -> io::Result
 /// Global machine logs keep only opaque run identity for protected (or unresolved)
 /// storage. Detailed failures remain in the authenticated run's private journal.
 pub(crate) fn warning(engine: &crate::execution::Engine, run: &str, detail: impl std::fmt::Display) {
-    if current().is_none() && matches!(engine.private_storage(run), Ok(None)) {
+    if !engine.is_zero_trace() && current().is_none() && matches!(engine.private_storage(run), Ok(None)) {
         tracing::warn!(run, "{detail}");
     } else {
         tracing::warn!(run, "execution warning; open the authorized run history for details");
@@ -486,7 +486,7 @@ pub(crate) fn warning(engine: &crate::execution::Engine, run: &str, detail: impl
 
 /// What a run's work says, kept out of the global subscriber the same way.
 pub(crate) fn info(engine: &crate::execution::Engine, run: &str, detail: impl std::fmt::Display) {
-    if current().is_none() && matches!(engine.private_storage(run), Ok(None)) {
+    if !engine.is_zero_trace() && current().is_none() && matches!(engine.private_storage(run), Ok(None)) {
         tracing::info!(run, "{detail}");
     }
 }

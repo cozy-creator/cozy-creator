@@ -1,7 +1,7 @@
 //! Durable acceptance and transitions. Observation has no lifecycle side effects.
 use platform::process::Birth;
 use crate::private_journal;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -649,6 +649,17 @@ pub(crate) struct Journal {
     /// no host crash outlives), as its store flushes nothing there (tfs-122). A commit there waited behind the whole download's
     /// writeback while it held the journal every request reads (cl-1202: 46 s on an A40, 44219244039).
     synchronous: &'static str,
+    /// True in zero-trace mode where the journal lives exclusively in shared in-memory SQLite.
+    in_memory: bool,
+}
+
+/// Result of purging one or more executions (or releasing terminal inputs) from the journal.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PurgedExecution {
+    pub execution_ids: Vec<String>,
+    pub candidate_objects: Vec<tensorfs::format::ObjectRef>,
+    pub owned_uses: Vec<String>,
+    pub purged: bool,
 }
 
 /// The record layout this machine writes. A newer journal still opens: unknown fields are
@@ -771,16 +782,10 @@ fn timestamp() -> i64 {
         .min(i64::MAX as u128) as i64
 }
 
-impl Journal {
-    pub(crate) fn open(root: &Path) -> io::Result<Self> {
-        fs::create_dir_all(root)?;
-        let connection = Connection::open(root.join(FILE)).map_err(db_error)?;
-        // It holds runs' Hub capabilities (`run_specs`); its WAL and index take this mode too.
-        platform::durable::set_mode(&root.join(FILE), 0o600)?;
-        connection
-            .execute_batch(
-                "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;
-            CREATE TABLE IF NOT EXISTS executions (
+fn init_schema(connection: &Connection) -> io::Result<String> {
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS executions (
               id INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT NOT NULL UNIQUE,
               invocation TEXT NOT NULL, record TEXT NOT NULL, state TEXT NOT NULL,
               updated_ms INTEGER NOT NULL, actor TEXT, request_id TEXT, submission_id TEXT);
@@ -791,9 +796,9 @@ impl Journal {
             CREATE INDEX IF NOT EXISTS executions_ready ON executions(id)
               WHERE state='queued' AND json_extract(record,'$.waiting_reason') IS NULL;
             CREATE INDEX IF NOT EXISTS executions_updated ON executions(updated_ms);",
-            )
-            .map_err(db_error)?;
-        connection.execute_batch("BEGIN; CREATE TABLE IF NOT EXISTS machine_metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        )
+        .map_err(db_error)?;
+    connection.execute_batch("BEGIN; CREATE TABLE IF NOT EXISTS machine_metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS update_run_ids(actor TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(actor,id));
             CREATE TABLE IF NOT EXISTS installations(actor TEXT NOT NULL,alias TEXT NOT NULL,record TEXT NOT NULL,PRIMARY KEY(actor,alias));
             CREATE TABLE IF NOT EXISTS preparations(actor TEXT NOT NULL,id TEXT NOT NULL,record TEXT NOT NULL,PRIMARY KEY(actor,id));
@@ -807,6 +812,7 @@ impl Journal {
             CREATE TABLE IF NOT EXISTS package_log_dropped(execution INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS run_calls(execution INTEGER NOT NULL REFERENCES executions(id),sequence INTEGER NOT NULL,at_ms INTEGER NOT NULL,call TEXT NOT NULL,record BLOB NOT NULL,PRIMARY KEY(execution,sequence),UNIQUE(execution,call));
             CREATE TABLE IF NOT EXISTS native_outputs(actor TEXT NOT NULL,owner TEXT NOT NULL,source BLOB NOT NULL,PRIMARY KEY(actor,owner));
+            CREATE TABLE IF NOT EXISTS run_native_outputs(execution INTEGER NOT NULL REFERENCES executions(id),actor TEXT NOT NULL,owner TEXT NOT NULL,PRIMARY KEY(execution,actor,owner));
             CREATE TABLE IF NOT EXISTS triage(execution INTEGER PRIMARY KEY REFERENCES executions(id),record TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS resolutions(actor TEXT NOT NULL,key TEXT NOT NULL,package TEXT NOT NULL,preparation TEXT NOT NULL,PRIMARY KEY(actor,key));
             DROP TABLE IF EXISTS names;
@@ -828,52 +834,66 @@ impl Journal {
             CREATE UNIQUE INDEX IF NOT EXISTS executions_actor_request ON executions(actor,request_id) WHERE actor IS NOT NULL;
             CREATE UNIQUE INDEX IF NOT EXISTS executions_actor_submission ON executions(actor,submission_id) WHERE actor IS NOT NULL;
             CREATE INDEX IF NOT EXISTS executions_actor_order ON executions(actor,id) WHERE actor IS NOT NULL; COMMIT;").map_err(db_error)?;
-        let existing: Option<String> = connection
-            .query_row(
-                "SELECT value FROM machine_metadata WHERE key='workspace_id'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_error)?;
-        if existing.is_none() {
-            connection
-                .execute(
-                    "INSERT OR IGNORE INTO machine_metadata(key,value) VALUES('workspace_id',?1)",
-                    [crate::uuid::hyphenated()],
-                )
-                .map_err(db_error)?;
-            // Born with `secure_delete`: no older copy of any row is in its free space (`compact`).
-            connection.execute("INSERT OR IGNORE INTO machine_metadata(key,value) VALUES('secure_delete','1')", []).map_err(db_error)?;
-        }
+    let existing: Option<String> = connection
+        .query_row(
+            "SELECT value FROM machine_metadata WHERE key='workspace_id'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    if existing.is_none() {
         connection
             .execute(
-                "INSERT OR IGNORE INTO machine_metadata(key,value) VALUES('journal_format',?1)",
-                [JOURNAL_FORMAT.to_string()],
+                "INSERT OR IGNORE INTO machine_metadata(key,value) VALUES('workspace_id',?1)",
+                [crate::uuid::hyphenated()],
             )
             .map_err(db_error)?;
-        let format: String = connection
-            .query_row(
-                "SELECT value FROM machine_metadata WHERE key='journal_format'",
-                [],
-                |row| row.get(0),
-            )
+        // Born with `secure_delete`: no older copy of any row is in its free space (`compact`).
+        connection
+            .execute("INSERT OR IGNORE INTO machine_metadata(key,value) VALUES('secure_delete','1')", [])
             .map_err(db_error)?;
-        if format
-            .parse::<u32>()
-            .map_or(true, |format| format > JOURNAL_FORMAT)
-        {
-            tracing::warn!(
-                "journal: format {format} is newer than {JOURNAL_FORMAT}; reading what it can"
-            );
-        }
-        let workspace_id = connection
-            .query_row(
-                "SELECT value FROM machine_metadata WHERE key='workspace_id'",
-                [],
-                |row| row.get(0),
-            )
+    }
+    connection
+        .execute(
+            "INSERT OR IGNORE INTO machine_metadata(key,value) VALUES('journal_format',?1)",
+            [JOURNAL_FORMAT.to_string()],
+        )
+        .map_err(db_error)?;
+    let format: String = connection
+        .query_row(
+            "SELECT value FROM machine_metadata WHERE key='journal_format'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    if format
+        .parse::<u32>()
+        .map_or(true, |format| format > JOURNAL_FORMAT)
+    {
+        tracing::warn!(
+            "journal: format {format} is newer than {JOURNAL_FORMAT}; reading what it can"
+        );
+    }
+    connection
+        .query_row(
+            "SELECT value FROM machine_metadata WHERE key='workspace_id'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(db_error)
+}
+
+impl Journal {
+    pub(crate) fn open(root: &Path) -> io::Result<Self> {
+        fs::create_dir_all(root)?;
+        let connection = Connection::open(root.join(FILE)).map_err(db_error)?;
+        // It holds runs' Hub capabilities (`run_specs`); its WAL and index take this mode too.
+        platform::durable::set_mode(&root.join(FILE), 0o600)?;
+        connection
+            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")
             .map_err(db_error)?;
+        let workspace_id = init_schema(&connection)?;
         platform::durable::sync_dir(root)?;
         let synchronous = match platform::durable::DiskClass::of(root) {
             platform::durable::DiskClass::Ephemeral => "OFF",
@@ -884,6 +904,58 @@ impl Journal {
             connection,
             workspace_id,
             synchronous,
+            in_memory: false,
+        })
+    }
+
+    /// Opens a shared in-memory SQLite journal (`file:cozy_engine_journal_<id>?mode=memory&cache=shared`)
+    /// with `PRAGMA temp_store=MEMORY` so zero SQLite files (`executions.sqlite3`, `-wal`, `-shm`)
+    /// ever touch disk. Used in remote zero-trace mode.
+    pub(crate) fn open_in_memory(uri: &str) -> io::Result<Self> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let connection = Connection::open_with_flags(uri, flags).map_err(db_error)?;
+        connection
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(db_error)?;
+        connection
+            .execute_batch("PRAGMA temp_store=MEMORY; PRAGMA synchronous=OFF; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")
+            .map_err(db_error)?;
+        let workspace_id = init_schema(&connection)?;
+        Ok(Self {
+            connection,
+            workspace_id,
+            synchronous: "OFF",
+            in_memory: true,
+        })
+    }
+
+    /// Opens a reader connection attached to the same unique shared in-memory URI as [`Self::open_in_memory`].
+    pub(crate) fn open_reader_in_memory(uri: &str) -> io::Result<Self> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let connection = Connection::open_with_flags(uri, flags).map_err(db_error)?;
+        connection
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(db_error)?;
+        connection
+            .execute_batch("PRAGMA temp_store=MEMORY; PRAGMA read_uncommitted=ON;")
+            .map_err(db_error)?;
+        let workspace_id: String = connection
+            .query_row(
+                "SELECT value FROM machine_metadata WHERE key='workspace_id'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        Ok(Self {
+            connection,
+            workspace_id,
+            synchronous: "OFF",
+            in_memory: true,
         })
     }
 
@@ -897,7 +969,7 @@ impl Journal {
         let workspace_id: String = connection
             .query_row("SELECT value FROM machine_metadata WHERE key='workspace_id'", [], |row| row.get(0))
             .map_err(db_error)?;
-        Ok(Self { connection, workspace_id, synchronous: "OFF" })
+        Ok(Self { connection, workspace_id, synchronous: "OFF", in_memory: false })
     }
 
     /// A locking project leaves nothing here (cl-984): every row of its runs and every row its scope keyed goes, their
@@ -961,6 +1033,9 @@ impl Journal {
     /// journal as it was); its scratch copy stays in RAM. Once done,
     /// the journal holds no such copy and a lock's retirement no longer rewrites it.
     fn compact(&self) {
+        if self.in_memory {
+            return;
+        }
         self.empty_wal();
         match self.connection.execute_batch("PRAGMA temp_store=MEMORY; VACUUM; INSERT OR REPLACE INTO machine_metadata(key,value) VALUES('secure_delete','1');") {
             Ok(()) => {}
@@ -972,6 +1047,9 @@ impl Journal {
     /// The WAL emptied (`platform::durable::wal`): no page image it held outlives this, or the emptying is owed to the next
     /// write. False while a reader holds an older snapshot or a write is in flight.
     pub(crate) fn empty_wal(&self) -> bool {
+        if self.in_memory {
+            return true;
+        }
         WAL.empty(&self.connection)
     }
 
@@ -1383,6 +1461,225 @@ impl Journal {
         Ok(())
     }
 
+    /// Binds a retained output to both `native_outputs` and `run_native_outputs` so purging
+    /// `execution_id` can immediately delete its `native_outputs` rows and retire their tree
+    /// manifests and payload objects.
+    pub(crate) fn bind_native_output_for(
+        &mut self,
+        execution_id: &str,
+        actor: &str,
+        owner: &str,
+        source: &[u8],
+    ) -> io::Result<()> {
+        self.bind_native_output(actor, owner, source)?;
+        let (stored_actor, stored_owner) = (metadata_actor(actor), metadata_actor(owner));
+        self.connection
+            .execute(
+                "INSERT OR IGNORE INTO run_native_outputs(execution,actor,owner) VALUES(?1,?2,?3)",
+                params![execution_id, stored_actor, stored_owner],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    /// Drops a completed/purged run and all of its dependent rows (`executions`, `run_specs`,
+    /// `public_terminals`, `run_products`, `run_logs`, `run_calls`, `triage`, `run_objects`,
+    /// `native_outputs`, etc.) from the journal. Used to keep RAM bounded in zero-trace mode and
+    /// immediately purge artifacts once Calcifer confirms retrieval.
+    pub(crate) fn purge_execution(&mut self, request_id: &str) -> io::Result<PurgedExecution> {
+        self.purge_execution_for_actor(None, request_id)
+    }
+
+    /// Actor-scoped variant of [`Self::purge_execution`]. When `actor` is `Some`, only a run owned
+    /// by that actor with matching `request_id` is purged.
+    pub(crate) fn purge_execution_for_actor(
+        &mut self,
+        actor: Option<&str>,
+        request_id: &str,
+    ) -> io::Result<PurgedExecution> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let stored_req = stored_id(crate::private_io::current().as_ref(), request_id);
+        let target: Option<(i64, Option<String>, String)> = tx
+            .query_row(
+                "SELECT id, actor, state FROM executions \
+                 WHERE ((actor=?1 OR (?1 IS NULL AND actor IS NOT NULL)) AND request_id=?2) \
+                    OR (?1 IS NULL AND CAST(id AS TEXT)=?3) \
+                 LIMIT 1",
+                params![actor, stored_req, request_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let Some((root_id, root_actor, root_state)) = target else {
+            return Ok(PurgedExecution::default());
+        };
+        if !matches!(root_state.as_str(), "completed" | "failed" | "canceled") {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "cannot purge artifacts of an unfinished run",
+            ));
+        }
+        let root_id_str = root_id.to_string();
+        let mut all_ids: Vec<(i64, Option<String>)> = vec![(root_id, root_actor)];
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, actor, state FROM executions \
+                     WHERE id!=?1 AND (json_extract(invocation,'$.root')=?2 OR json_extract(invocation,'$.parent')=?2)",
+                )
+                .map_err(db_error)?;
+            let rows = stmt
+                .query_map(params![root_id, &root_id_str], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(db_error)?;
+            for row in rows {
+                let (cid, cactor, cstate) = row.map_err(db_error)?;
+                if !matches!(cstate.as_str(), "completed" | "failed" | "canceled") {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ResourceBusy,
+                        "cannot purge artifacts while a child run is unfinished",
+                    ));
+                }
+                all_ids.push((cid, cactor));
+            }
+        }
+        let purged = purge_execution_ids(&tx, &all_ids)?;
+        tx.commit().map_err(db_error)?;
+        Ok(purged)
+    }
+
+    /// Immediately drops input object references for terminal run `id` when no other live/queued
+    /// run references those digests, excluding `keep_digests` (such as the run's own outputs).
+    pub(crate) fn release_terminal_inputs(
+        &mut self,
+        id: &str,
+        inputs: &[InputFile],
+        keep_digests: &std::collections::HashSet<String>,
+    ) -> io::Result<PurgedExecution> {
+        if inputs.is_empty() {
+            return Ok(PurgedExecution::default());
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let actor: Option<String> = tx
+            .query_row("SELECT actor FROM executions WHERE id=?1", [id], |row| row.get(0))
+            .optional()
+            .map_err(db_error)?
+            .flatten();
+        let mut candidates = std::collections::BTreeMap::<String, u64>::new();
+        let mut owned_uses = std::collections::BTreeSet::<String>::new();
+        for input in inputs {
+            let hex = input.digest.trim_start_matches("sha256:");
+            if hex.len() != 64 || keep_digests.contains(hex) {
+                continue;
+            }
+            let other_live: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM run_objects r JOIN executions e ON e.id=r.execution \
+                       WHERE r.sha256=?1 AND CAST(e.id AS TEXT)!=?2 \
+                         AND e.state NOT IN ('completed','failed','canceled')) \
+                     OR EXISTS(SELECT 1 FROM held_memo_objects WHERE sha256=?1)",
+                    params![hex, id],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            if other_live {
+                continue;
+            }
+            tx.execute(
+                "DELETE FROM run_objects WHERE execution=?1 AND sha256=?2",
+                params![id, hex],
+            )
+            .map_err(db_error)?;
+            let still_named: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM run_objects WHERE sha256=?1)",
+                    [hex],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            if !still_named {
+                if let Some(ref actor) = actor {
+                    tx.execute(
+                        "DELETE FROM objects WHERE actor=?1 AND sha256=?2",
+                        params![actor, hex],
+                    )
+                    .map_err(db_error)?;
+                }
+                let any_owner: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM objects WHERE sha256=?1)",
+                        [hex],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_error)?;
+                if !any_owner {
+                    tx.execute("DELETE FROM object_uses WHERE sha256=?1", [hex])
+                        .map_err(db_error)?;
+                    if hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        owned_uses.insert(hex.to_owned());
+                    }
+                    candidates.insert(hex.to_owned(), input.length);
+                }
+            }
+        }
+        tx.commit().map_err(db_error)?;
+        let candidate_objects: Vec<tensorfs::format::ObjectRef> = candidates
+            .into_iter()
+            .map(|(sha256, length)| tensorfs::format::ObjectRef { sha256, length })
+            .collect();
+        let purged = !candidate_objects.is_empty();
+        Ok(PurgedExecution {
+            execution_ids: Vec::new(),
+            candidate_objects,
+            owned_uses: owned_uses.into_iter().collect(),
+            purged,
+        })
+    }
+
+    /// Purges terminal executions older than `before_ms` (fallback TTL in zero-trace mode).
+    pub(crate) fn purge_expired_terminal(&mut self, before_ms: i64) -> io::Result<PurgedExecution> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let ids: Vec<(i64, Option<String>)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, actor FROM executions \
+                     WHERE state IN ('completed','failed','canceled') AND updated_ms < ?1 \
+                       AND (json_extract(invocation,'$.root') IS NULL \
+                            OR json_extract(invocation,'$.root') = '' \
+                            OR NOT EXISTS ( \
+                                SELECT 1 FROM executions parent \
+                                WHERE CAST(parent.id AS TEXT) = json_extract(executions.invocation,'$.root') \
+                                  AND parent.state NOT IN ('completed','failed','canceled') \
+                            ))",
+                )
+                .map_err(db_error)?;
+            let rows = stmt
+                .query_map([before_ms], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(db_error)?;
+            rows.collect::<Result<_, _>>().map_err(db_error)?
+        };
+        if ids.is_empty() {
+            return Ok(PurgedExecution::default());
+        }
+        let purged = purge_execution_ids(&tx, &ids)?;
+        tx.commit().map_err(db_error)?;
+        Ok(purged)
+    }
+
     pub(crate) fn commit_public_terminal(
         &mut self,
         id: &str,
@@ -1710,11 +2007,121 @@ fn named_digests(value: &Value, found: &mut std::collections::BTreeSet<String>) 
 
 fn delete_execution(tx: &rusqlite::Transaction<'_>, id: i64) -> io::Result<()> {
     for table in ["public_terminals", "run_products", "run_measurements", "run_logs", "attention_applied", "run_log_lengths",
-        "package_log_dropped", "run_calls", "triage", "run_objects", "run_specs", "root_times", "cold_times"] {
+        "package_log_dropped", "run_calls", "triage", "run_objects", "run_native_outputs", "run_specs", "root_times", "cold_times"] {
         tx.execute(&format!("DELETE FROM {table} WHERE execution=?1"), [id]).map_err(db_error)?;
     }
     tx.execute("DELETE FROM executions WHERE id=?1", [id]).map_err(db_error)?;
     Ok(())
+}
+
+fn purge_execution_ids(
+    tx: &rusqlite::Transaction<'_>,
+    ids: &[(i64, Option<String>)],
+) -> io::Result<PurgedExecution> {
+    let mut candidates = std::collections::BTreeMap::<String, u64>::new();
+    let mut owned_uses = std::collections::BTreeSet::<String>::new();
+    let mut actors = std::collections::BTreeSet::<String>::new();
+    let mut execution_ids = Vec::with_capacity(ids.len());
+    for (exec_id, exec_actor) in ids {
+        execution_ids.push(exec_id.to_string());
+        if let Some(actor) = exec_actor {
+            actors.insert(actor.clone());
+        }
+        {
+            let mut stmt = tx
+                .prepare("SELECT sha256, length FROM run_objects WHERE execution=?1")
+                .map_err(db_error)?;
+            let rows = stmt
+                .query_map([exec_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+                .map_err(db_error)?;
+            for row in rows {
+                let (sha256, length) = row.map_err(db_error)?;
+                if let Ok(length) = u64::try_from(length) {
+                    candidates.insert(sha256, length);
+                }
+            }
+        }
+        let native_rows: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT actor, owner FROM run_native_outputs WHERE execution=?1")
+                .map_err(db_error)?;
+            let rows = stmt
+                .query_map([exec_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                .map_err(db_error)?;
+            rows.collect::<Result<_, _>>().map_err(db_error)?
+        };
+        for (na, no) in native_rows {
+            let source: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT source FROM native_outputs WHERE actor=?1 AND owner=?2",
+                    params![&na, &no],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_error)?;
+            if let Some(source) = source {
+                if let Ok(bytes) = private_journal::read_scoped(&format!("native:{na}:{no}"), &source) {
+                    if let Ok(request) = crate::stored::decode::<crate::stored::NativeByteRetentionRequest>(&bytes) {
+                        if let Some(manifest) = request.source.and_then(|s| s.manifest) {
+                            let sha = tensorfs::sha256::hex(&manifest.digest);
+                            candidates.insert(sha, manifest.length);
+                        }
+                    }
+                }
+            }
+            let raw_owner = crate::private_io::unscoped_key(&no);
+            owned_uses.insert(crate::trees::name(&raw_owner));
+            tx.execute(
+                "DELETE FROM native_outputs WHERE actor=?1 AND owner=?2",
+                params![&na, &no],
+            )
+            .map_err(db_error)?;
+        }
+        delete_execution(tx, *exec_id)?;
+    }
+    for sha256 in candidates.keys() {
+        let still_referenced: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM run_objects WHERE sha256=?1) \
+                   OR EXISTS(SELECT 1 FROM held_memo_objects WHERE sha256=?1)",
+                [sha256],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        if !still_referenced {
+            for actor in &actors {
+                tx.execute(
+                    "DELETE FROM objects WHERE actor=?1 AND sha256=?2",
+                    params![actor, sha256],
+                )
+                .map_err(db_error)?;
+            }
+            let any_owner: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM objects WHERE sha256=?1)",
+                    [sha256],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            if !any_owner {
+                tx.execute("DELETE FROM object_uses WHERE sha256=?1", [sha256])
+                    .map_err(db_error)?;
+                if sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    owned_uses.insert(sha256.clone());
+                }
+            }
+        }
+    }
+    let candidate_objects: Vec<tensorfs::format::ObjectRef> = candidates
+        .into_iter()
+        .map(|(sha256, length)| tensorfs::format::ObjectRef { sha256, length })
+        .collect();
+    Ok(PurgedExecution {
+        execution_ids,
+        candidate_objects,
+        owned_uses: owned_uses.into_iter().collect(),
+        purged: true,
+    })
 }
 
 /// A run's held memo, in its project's bookkeeping when it has one.

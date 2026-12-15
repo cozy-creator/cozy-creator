@@ -14,10 +14,8 @@ use super::{
 use crate::runs::{actor_id, OutputSnapshot, Runs};
 use api::error::{Error, Kind};
 use serde_json::{json, Value};
-use platform::durable::FileAt;
 use std::{
     collections::{HashMap, VecDeque},
-    fs::File,
     future::Future,
     io,
     net::{IpAddr, SocketAddr},
@@ -414,7 +412,7 @@ enum Item {
 
 /// An output's bytes at one revision: its parts concatenated.
 struct Body {
-    parts: Vec<(File, u64)>,
+    parts: Vec<(crate::ephemeral::Part, u64)>,
 }
 impl Body {
     fn read_at(&self, mut offset: u64, buffer: &mut [u8]) -> io::Result<()> {

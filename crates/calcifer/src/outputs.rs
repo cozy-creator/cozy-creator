@@ -107,6 +107,8 @@ pub(crate) struct Exports {
     seen: Mutex<HashMap<RunId, (u64, Instant)>>,
     /// Each exporter's task: a lock that goes on past a stalled one ends it, and with it its open files in the project.
     tasks: Mutex<HashMap<RunId, tokio::task::AbortHandle>>,
+    /// Terminal remote runs whose artifacts Calcifer already requested to purge (`DELETE /v1/runs/{id}/artifacts`).
+    purged: Mutex<std::collections::HashSet<RunId>>,
 }
 
 /// What a run's results coming here are called, as its progress says them.
@@ -155,6 +157,7 @@ impl Calcifer {
         lock(&self.exports.runs).retain(|id,wake| { if ids.contains(id.as_str()) { wake.notify_waiters(); false } else { true } });
         lock(&self.exports.seen).retain(|id, _| !ids.contains(id.as_str()));
         lock(&self.exports.tasks).retain(|id, task| { if ids.contains(id.as_str()) { task.abort(); false } else { true } });
+        lock(&self.exports.purged).retain(|id| !ids.contains(id.as_str()));
     }
 
     /// Starts an exporter for each run that owes one, then for each run whose outputs change.
@@ -385,7 +388,10 @@ impl Calcifer {
         loop {
             let (run, items) = match self.next_exports(id) {
                 Ok(Some(next)) => next,
-                Ok(None) => return self.release_run(id),
+                Ok(None) => {
+                    self.purge_remote_artifacts(id).await;
+                    return self.release_run(id);
+                }
                 Err(StoreError::Locked(code)) if code!="project_busy" => return,
                 Err(e) => {
                     warn!(run = %id, "{e}");
@@ -512,6 +518,48 @@ impl Calcifer {
             _ => {}
         }
         next
+    }
+
+    /// On non-local machines, immediately purges a settled run's artifacts, blobs, staging/scratch,
+    /// and journal rows once all non-`stays` outputs have landed locally (and no `stays` output is
+    /// intentionally left remote). Tolerates `404` for older engines without the endpoint.
+    async fn purge_remote_artifacts(&self, id: &RunId) {
+        let Ok(Some(row)) = self.with_run_store(id.as_str(), |store| store.run(id.as_str())) else {
+            return;
+        };
+        if row.state != RunState::Settled {
+            return;
+        }
+        let Some(machine_name) = row.machine.as_deref() else {
+            return;
+        };
+        if machine_name == "local" {
+            return;
+        }
+        let Ok(record) = self.record(&row) else {
+            return;
+        };
+        if record.output.iter().any(|item| item.stays && item.path.is_none()) {
+            return;
+        }
+        {
+            let mut purged = lock(&self.exports.purged);
+            if purged.len() > 4096 {
+                purged.clear();
+            }
+            if !purged.insert(id.clone()) {
+                return;
+            }
+        }
+        let Ok((machine, Some(link), _, _)) = self.machine(machine_name) else {
+            return;
+        };
+        if machine.state == MachineState::Ended {
+            return;
+        }
+        if let Err(error) = link.purge_artifacts(&row.sent_id()).await {
+            export_warning(&row, format_args!("remote artifact purge failed: {error}"));
+        }
     }
 
     /// The run's machine's connection, whose bulk lanes read; `changed` is told when the

@@ -40,6 +40,9 @@ pub(crate) struct ExecutorConfig {
     /// Give the executor its own scope in this namespace: a cgroup when the host delegates
     /// one, else a token its descendants inherit.
     pub cgroup_namespace: Option<String>,
+    /// Delete executor `stdout.log` / `stderr.log` and root directory immediately on exit
+    /// (zero-trace mode).
+    pub ephemeral_logs: bool,
 }
 
 /// A refusal of one executor request, its detail bounded.
@@ -346,6 +349,7 @@ pub(crate) struct DeviceExecutor {
     call_log: Option<PathBuf>,
     memo: Option<Arc<crate::memo::Memo>>,
     lookahead: Arc<Mutex<LookaheadState>>,
+    ephemeral_logs: bool,
 }
 
 /// A cancel ends the call. An invoke alone in its process (`stoppable`) that has reported a step is
@@ -1066,6 +1070,7 @@ impl DeviceExecutor {
             call_log: None,
             memo: None,
             lookahead: Arc::default(),
+            ephemeral_logs: config.ephemeral_logs,
         };
         end_channel_at_exit(executor.exact.try_clone()?, executor.stream.try_clone()?, lane_streams)?;
         let _ = executor.cancellation.line.set(executor.line());
@@ -1203,6 +1208,7 @@ impl DeviceExecutor {
             call_log: None,
             memo: None,
             lookahead: Arc::default(),
+            ephemeral_logs: self.ephemeral_logs,
         };
         let _ = lane.cancellation.line.set(lane.line());
 
@@ -1234,9 +1240,9 @@ impl DeviceExecutor {
     pub(crate) fn is_alive(&self) -> bool {
         !self.exact.ended()
     }
-    /// The machine tier this executor's memoized stages look up and store in.
-    pub(crate) fn keep_memo(&mut self, memo: Arc<crate::memo::Memo>) {
-        self.memo = Some(memo);
+    /// The machine tier this executor's memoized stages look up and store in (`None` in zero-trace mode).
+    pub(crate) fn keep_memo(&mut self, memo: Option<Arc<crate::memo::Memo>>) {
+        self.memo = memo;
     }
     pub(crate) fn root_path(&self) -> &Path {
         &self.root
@@ -1559,6 +1565,7 @@ impl DeviceExecutor {
             lane_attached: std::mem::take(&mut self.lane_attached),
             retained: std::mem::take(&mut self.retained),
             socket: std::mem::take(&mut self.socket),
+            ephemeral_root: self.ephemeral_logs.then(|| std::mem::take(&mut self.root)),
         }
     }
 }
@@ -1604,6 +1611,7 @@ impl DeviceExecutor {
             call_log: None,
             memo: None,
             lookahead: Arc::default(),
+            ephemeral_logs: false,
         })
     }
 }
@@ -1683,6 +1691,7 @@ struct Ending {
     lane_attached: bool,
     retained: Vec<Box<dyn Send>>,
     socket: PathBuf,
+    ephemeral_root: Option<PathBuf>,
 }
 impl Ending {
     fn end(mut self) -> io::Result<Ended> {
@@ -1691,6 +1700,9 @@ impl Ending {
                 let _ = fs::remove_file(&self.socket);
             }
             drop(std::mem::take(&mut self.retained));
+            if let Some(root) = self.ephemeral_root.take().filter(|p| !p.as_os_str().is_empty()) {
+                let _ = fs::remove_dir_all(&root);
+            }
             // If the shared node-wide daemon OS process itself actually crashed/exited, preserve
             // its real exit status and cgroup `oom_killed` evidence for triage instead of
             // fabricating a clean exit(0).
@@ -1754,6 +1766,11 @@ impl Ending {
             let _ = fs::remove_file(&self.socket);
         }
         drop(std::mem::take(&mut self.retained));
+        if let Some(root) = self.ephemeral_root.take().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = fs::remove_file(root.join("stdout.log"));
+            let _ = fs::remove_file(root.join("stderr.log"));
+            let _ = fs::remove_dir_all(&root);
+        }
         Ok(ended)
     }
 }
@@ -2341,6 +2358,7 @@ mod tests {
             call_log: None,
             memo: None,
             lookahead: Arc::new(Mutex::new(LookaheadState::default())),
+            ephemeral_logs: false,
         };
         (executor, exec_stream)
     }

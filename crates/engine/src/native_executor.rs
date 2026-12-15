@@ -2127,6 +2127,7 @@ mod tests {
             seal,
             generation_hold: Some(held.retention()),
             cgroup_namespace: None,
+            ephemeral_logs: false,
         };
         let launcher = ChildLauncher::new().unwrap();
         let mut saw_birth = false;

@@ -17,6 +17,7 @@ pub mod config;
 mod child_launcher;
 mod device_executor;
 mod disk;
+mod ephemeral;
 mod execution;
 mod gpu_allocation;
 mod gpu_service;

@@ -118,6 +118,11 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
     /// Requests cancellation of run `id`.
     fn cancel<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<v1::RunState, MachineError>>;
 
+    /// Purges a terminal run's artifacts, blobs, staging/scratch, and journal rows on remote machines.
+    fn purge_artifacts<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<(), MachineError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Queries held byte ranges for a single object digest.
     fn held<'a>(&'a self, digest: &'a str) -> BoxFuture<'a, Result<v1::Ranges, MachineError>>;
 
@@ -289,6 +294,10 @@ impl ComputeMachine for RemoteMachine {
 
     fn cancel<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<v1::RunState, MachineError>> {
         Box::pin(self.machine.cancel(id))
+    }
+
+    fn purge_artifacts<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), MachineError>> {
+        Box::pin(self.machine.purge_artifacts(id))
     }
 
     fn held<'a>(&'a self, digest: &'a str) -> BoxFuture<'a, Result<v1::Ranges, MachineError>> {

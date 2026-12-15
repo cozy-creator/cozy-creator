@@ -36,13 +36,12 @@ pub(crate) fn retain(
     actor: &str,
     run: &str,
     owner: &str,
-    source: &mut File,
+    source: &mut dyn io::Read,
     object: &ObjectRef,
 ) -> io::Result<stored::NativeByteRetentionRequest> {
     // Bytes already held (a product published while the run made it, a memoized or child
     // result) are not read again.
-    let store = engine.store_for(run)?;
-    crate::storage::put(&store, source, Some(object))?;
+    engine.put_run_object(Some(run), source, Some(object))?;
     let tree = crate::trees::put_for(engine, run, owner, [("payload".to_string(), object.clone())].into())?;
     let native = stored::NativeByteRetentionRequest {
         source: Some(stored::NativeByteTreeRef {
@@ -57,7 +56,7 @@ pub(crate) fn retain(
         retention_id: owner.into(),
     };
     crate::private_io::within(engine.private_storage(run)?, || {
-        engine.bind_native_output(actor, owner, &crate::stored::encode(&native))
+        engine.bind_native_output_for(run, actor, owner, &crate::stored::encode(&native))
     })?;
     // The signer's own, so a later run of it may name these bytes by their hash, with nothing written.
     engine.with_journal(|j| j.adopt_object(actor, run, object))?;

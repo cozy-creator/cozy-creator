@@ -96,6 +96,7 @@ fn bounded(text: &str, max: usize) -> String {
 struct Journaled<'a> {
     journal: Option<std::sync::MutexGuard<'a, Journal>>,
     reader: &'a Mutex<Journal>,
+    zero_trace: bool,
 }
 
 impl std::ops::Deref for Journaled<'_> {
@@ -114,7 +115,7 @@ impl std::ops::DerefMut for Journaled<'_> {
 impl Drop for Journaled<'_> {
     fn drop(&mut self) {
         drop(self.journal.take());
-        if Journal::wal_retry() {
+        if !self.zero_trace && Journal::wal_retry() {
             self.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).empty_wal();
         }
     }
@@ -122,7 +123,14 @@ impl Drop for Journaled<'_> {
 
 pub(crate) struct Engine {
     pub root: PathBuf,
-    /// The machine's one store: its runs' objects live there with its models.
+    /// True on remote/rental machines (`!lifecycle.is_local()`): in-memory SQLite journal,
+    /// RAM-first / AES-256-GCM ephemeral run-data root, no disk triage/memos, immediate purge.
+    zero_trace: bool,
+    /// Separate per-process ephemeral run-data root and run-objects store when `zero_trace` is true.
+    ephemeral: Option<Arc<crate::ephemeral::EphemeralRoot>>,
+    /// RAM-only triage bundles in `zero_trace` mode (never written to `<root>/triage/`).
+    triage_memory: Mutex<HashMap<String, (crate::triage::TriageRef, Vec<u8>)>>,
+    /// The machine's persistent model-weights store (also holds run objects in local mode).
     pub(crate) store: Arc<crate::storage::Store>,
     roots: Mutex<crate::storage::Roots>,
     private_roots: Mutex<HashMap<String, crate::storage::Roots>>,
@@ -261,22 +269,78 @@ const ENDED_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 type Settled = Box<dyn Fn(&Execution) + Send + Sync>;
 
 impl Engine {
-
     pub(crate) fn open(root: &Path, store: Arc<crate::storage::Store>) -> io::Result<Arc<Self>> {
-        fs::create_dir_all(root)?;
-        platform::durable::set_mode(root, 0o700)?;
-        for name in ["staging", "results"] {
-            fs::create_dir_all(root.join(name))?;
+        Self::open_with_zero_trace(root, store, false, false)
+    }
+
+    pub(crate) fn open_with_zero_trace(
+        root: &Path,
+        store: Arc<crate::storage::Store>,
+        zero_trace: bool,
+        register_global: bool,
+    ) -> io::Result<Arc<Self>> {
+        let ephemeral = if zero_trace {
+            Some(Arc::new(crate::ephemeral::EphemeralRoot::open(
+                root,
+                register_global,
+            )?))
+        } else {
+            crate::ephemeral::sweep_stale(root);
+            None
+        };
+        Self::init(root, store, zero_trace, ephemeral)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_zero_trace_encrypted_fallback(
+        root: &Path,
+        store: Arc<crate::storage::Store>,
+    ) -> io::Result<Arc<Self>> {
+        let ephemeral = Some(Arc::new(
+            crate::ephemeral::EphemeralRoot::open_encrypted_fallback(root)?,
+        ));
+        Self::init(root, store, true, ephemeral)
+    }
+
+    fn init(
+        root: &Path,
+        store: Arc<crate::storage::Store>,
+        zero_trace: bool,
+        ephemeral: Option<Arc<crate::ephemeral::EphemeralRoot>>,
+    ) -> io::Result<Arc<Self>> {
+        let (mut journal, reader) = if zero_trace {
+            let uri = format!(
+                "file:cozy_engine_journal_{}?mode=memory&cache=shared",
+                crate::uuid::simple()
+            );
+            let mut journal = Journal::open_in_memory(&uri)?;
+            journal.forget_lists()?;
+            journal.interrupt_preparations()?;
+            let reader = Journal::open_reader_in_memory(&uri)?;
+            (journal, reader)
+        } else {
+            fs::create_dir_all(root)?;
+            platform::durable::set_mode(root, 0o700)?;
+            for name in ["staging", "results"] {
+                fs::create_dir_all(root.join(name))?;
+            }
+            platform::durable::sync_dir(root)?;
+            let mut journal = Journal::open(root)?;
+            journal.forget_lists()?;
+            journal.interrupt_preparations()?;
+            let reader = Journal::open_reader(root)?;
+            // What an earlier run owed its WAL (a reader outside Engine held a retirement's pages) goes now, before any reader here.
+            journal.empty_wal();
+            (journal, reader)
+        };
+        if zero_trace {
+            journal.empty_wal();
         }
-        platform::durable::sync_dir(root)?;
-        let mut journal = Journal::open(root)?;
-        journal.forget_lists()?;
-        journal.interrupt_preparations()?;
-        let reader = Journal::open_reader(root)?;
-        // What an earlier run owed its WAL (a reader outside Engine held a retirement's pages) goes now, before any reader here.
-        journal.empty_wal();
         Ok(Arc::new(Self {
             root: root.to_path_buf(),
+            zero_trace,
+            ephemeral,
+            triage_memory: Mutex::new(HashMap::new()),
             store,
             roots: Mutex::default(),
             private_roots: Mutex::default(),
@@ -296,6 +360,52 @@ impl Engine {
             previews: Mutex::new(HashMap::new()),
             texts: Mutex::new(HashMap::new()),
         }))
+    }
+
+    pub(crate) fn is_zero_trace(&self) -> bool {
+        self.zero_trace
+    }
+
+    pub(crate) fn is_encrypted_fallback(&self) -> bool {
+        self.ephemeral
+            .as_ref()
+            .is_some_and(|ephemeral| ephemeral.cipher().is_some())
+    }
+
+    /// Root directory for per-run files (`staging/`, `results/`, `scratch/`, `tmp/`, `executors/`).
+    /// Points into `/dev/shm` tmpfs (or encrypted fallback dir) in zero-trace mode, else `self.root`.
+    pub(crate) fn run_data_root(&self) -> &Path {
+        self.ephemeral
+            .as_ref()
+            .map_or(self.root.as_path(), |ephemeral| ephemeral.root())
+    }
+
+    /// TensorFS store for per-run input/output objects. Separate from persistent model weights
+    /// (`self.store`) in zero-trace mode so checkpoints stay cached while run data stays ephemeral.
+    pub(crate) fn run_store(&self) -> &Arc<crate::storage::Store> {
+        self.ephemeral
+            .as_ref()
+            .map_or(&self.store, |ephemeral| ephemeral.store())
+    }
+
+    pub(crate) fn ephemeral(&self) -> Option<&Arc<crate::ephemeral::EphemeralRoot>> {
+        self.ephemeral.as_ref()
+    }
+
+    pub(crate) fn wipe_ephemeral(&self) {
+        if let Some(ephemeral) = &self.ephemeral {
+            ephemeral.wipe();
+        }
+    }
+
+    /// Read connection: in zero-trace mode serializes on the in-memory SQLite connection to avoid
+    /// shared-cache `SQLITE_LOCKED` contention; in local WAL mode uses the dedicated reader.
+    fn read_conn(&self) -> std::sync::MutexGuard<'_, Journal> {
+        if self.zero_trace {
+            self.journal.lock().unwrap()
+        } else {
+            self.reader.lock().unwrap()
+        }
     }
 
     /// Registers run `id`'s preparation until the answer is dropped. A cancel journaled before
@@ -327,16 +437,16 @@ impl Engine {
     pub(crate) fn get(&self, id: &str) -> io::Result<Execution> {
         let owned = self.owned.shown();
         let progress = self.progress.shown();
-        let mut record = self.reader.lock().unwrap().get(id)?;
+        let mut record = self.read_conn().get(id)?;
         overlay_observation(&mut record, &owned, &progress);
         Ok(record)
     }
     pub(crate) fn workspace_id(&self) -> String {
-        self.reader.lock().unwrap().workspace_id().into()
+        self.read_conn().workspace_id().into()
     }
 
     pub(crate) fn private_storage(&self, id: &str) -> io::Result<Option<api::machine::LocalPrivateStorage>> {
-        let scope = self.reader.lock().unwrap().private_descriptor(id)?;
+        let scope = self.read_conn().private_descriptor(id)?;
         scope.map(|scope| crate::private_io::resolve(&scope)).transpose()
     }
     pub(crate) fn private_root(&self, id: &str) -> io::Result<Option<PathBuf>> {
@@ -345,12 +455,12 @@ impl Engine {
     pub(crate) fn store_for(&self, id: &str) -> io::Result<Arc<crate::storage::Store>> {
         match self.private_storage(id)? {
             Some(scope) => crate::private_io::store(&scope),
-            None => Ok(self.store.clone()),
+            None => Ok(self.run_store().clone()),
         }
     }
     /// Filesystem custody is scoped independently of the machine's one GPU admission root.
     pub(crate) fn custody_root(&self, id: &str) -> io::Result<PathBuf> {
-        Ok(self.private_root(id)?.unwrap_or_else(|| self.root.clone()))
+        Ok(self.private_root(id)?.unwrap_or_else(|| self.run_data_root().to_path_buf()))
     }
     pub(crate) fn root_objects_for(&self, id: &str, objects: &[tensorfs::format::ObjectRef]) -> io::Result<()> {
         match self.private_storage(id)? {
@@ -362,7 +472,7 @@ impl Engine {
         }
     }
     pub(crate) fn assert_private_idle(&self, project_id: &str) -> io::Result<()> {
-        if self.reader.lock().unwrap().private_active(project_id)? {
+        if self.read_conn().private_active(project_id)? {
             return Err(io::Error::new(io::ErrorKind::ResourceBusy, "private executions must finish or cancel before closing their storage"));
         }
         Ok(())
@@ -377,11 +487,17 @@ impl Engine {
     /// After a retirement: the WAL emptied on the status reader's connection, so that reader is held off and only one outside
     /// Engine can hold an older snapshot of the retired pages. One that does leaves it owed, said once, to the next write.
     fn empty_wal(&self) {
-        self.reader.lock().unwrap().empty_wal();
+        if !self.zero_trace {
+            self.reader.lock().unwrap().empty_wal();
+        }
     }
     /// The journal, for a write: once it lets go, an emptying its WAL owes is done (`Journaled`).
     fn journal(&self) -> Journaled<'_> {
-        Journaled { journal: Some(self.journal.lock().unwrap()), reader: &self.reader }
+        Journaled {
+            journal: Some(self.journal.lock().unwrap()),
+            reader: &self.reader,
+            zero_trace: self.zero_trace,
+        }
     }
     /// A project whose folder is gone (deleted, moved, its drive away): every record of it here goes, as a lock's does (cl-1031).
     /// Refused while a folder it ran in still holds it. Its runs still going are canceled, as a lock ends them, and it goes as
@@ -392,12 +508,12 @@ impl Engine {
     /// [`Engine::forget_project`], `ended` (a view a lock ended without this machine, cl-1064) not counted as holding it: its
     /// sealed mount point refuses every read, which reads as held.
     fn forget_project_but(&self, project_id: &str, actor: &str, ended: Option<&std::path::Path>) -> io::Result<bool> {
-        let roots = self.reader.lock().unwrap().project_roots()?.remove(project_id);
+        let roots = self.read_conn().project_roots()?.remove(project_id);
         if roots.is_some_and(|roots| roots.iter().any(|root| ended != Some(root.as_ref()) && holds_project(root, project_id))) {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "a folder this project ran in still holds it"));
         }
         self.gone.lock().unwrap().insert(project_id.to_owned());
-        let active = self.reader.lock().unwrap().private_active_ids(project_id)?;
+        let active = self.read_conn().private_active_ids(project_id)?;
         for id in active {
             if let Err(error) = self.cancel(&id, actor) { tracing::warn!("run {id} of a project whose folder is gone: {error}"); }
         }
@@ -412,7 +528,7 @@ impl Engine {
         if self.forget_project_but(project_id, actor, Some(view))? {
             return Ok(());
         }
-        let active = self.reader.lock().unwrap().private_active_ids(project_id)?;
+        let active = self.read_conn().private_active_ids(project_id)?;
         let mut stopped = 0;
         for id in &active {
             let stop = self.active.lock().unwrap().get(id).cloned();
@@ -442,12 +558,12 @@ impl Engine {
     }
     /// The projects journaled here as having run in vault view `view` (cl-1064).
     pub(crate) fn projects_at(&self, view: &std::path::Path) -> io::Result<Vec<String>> {
-        let projects = self.reader.lock().unwrap().project_roots()?;
+        let projects = self.read_conn().project_roots()?;
         Ok(projects.into_iter().filter(|(_, roots)| roots.iter().any(|root| root == view)).map(|(project, _)| project).collect())
     }
     /// A project `forget_project` was told is gone goes once none of its runs is active. Answers whether it went.
     fn retire_if_gone(&self, project_id: &str) -> io::Result<bool> {
-        if !self.gone.lock().unwrap().contains(project_id) || self.reader.lock().unwrap().private_active(project_id)? {
+        if !self.gone.lock().unwrap().contains(project_id) || self.read_conn().private_active(project_id)? {
             return Ok(false);
         }
         self.private_roots.lock().unwrap().remove(project_id);
@@ -460,7 +576,7 @@ impl Engine {
     /// At start: every project journaled here none of whose folders holds it any more is forgotten (cl-1031), as Calcifer
     /// asks when it finds a folder gone and this machine wasn't running to hear it.
     pub(crate) fn forget_gone_projects(&self) {
-        let projects = match self.reader.lock().unwrap().project_roots() {
+        let projects = match self.read_conn().project_roots() {
             Ok(projects) => projects,
             Err(error) => return tracing::warn!("the projects journaled here could not be read: {error}"),
         };
@@ -477,7 +593,7 @@ impl Engine {
                 let store = crate::private_io::store(&scope)?;
                 self.private_roots.lock().unwrap().entry(scope.project_id).or_default().add(&store, objects)
             }
-            None => self.roots.lock().unwrap().add(&self.store, objects),
+            None => self.roots.lock().unwrap().add(self.run_store(), objects),
         }
     }
     /// Keeps exactly `objects` from the store's eviction from now on.
@@ -487,31 +603,123 @@ impl Engine {
                 let store = crate::private_io::store(&scope)?;
                 self.private_roots.lock().unwrap().entry(scope.project_id).or_default().reset(&store, objects)
             }
-            None => self.roots.lock().unwrap().reset(&self.store, objects),
+            None => self.roots.lock().unwrap().reset(self.run_store(), objects),
         }
     }
+
+    /// Writes a run object (input/output/tree manifest) into the appropriate run store, sealing
+    /// it with the per-process AES-256-GCM key when zero-trace fell back off `/dev/shm`.
+    pub(crate) fn put_run_object(
+        &self,
+        run: Option<&str>,
+        mut src: impl Read,
+        expect: Option<&tensorfs::format::ObjectRef>,
+    ) -> io::Result<tensorfs::format::ObjectRef> {
+        let scope = match run {
+            Some(id) => self.private_storage(id)?,
+            None => crate::private_io::current(),
+        };
+        if scope.is_none() {
+            if let Some(ephemeral) = self.ephemeral.as_ref() {
+                if ephemeral.cipher().is_some() {
+                    let mut bytes = Vec::new();
+                    src.read_to_end(&mut bytes)?;
+                    let actual = tensorfs::format::ObjectRef {
+                        sha256: tensorfs::sha256::hex(&tensorfs::sha256::digest(&bytes)),
+                        length: bytes.len() as u64,
+                    };
+                    if let Some(expected) = expect {
+                        if *expected != actual {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("object {} differs from expected digest", expected.id()),
+                            ));
+                        }
+                    }
+                    ephemeral.seal_object(&actual, &bytes)?;
+                    return Ok(actual);
+                }
+            }
+        }
+        let store = match scope {
+            Some(scope) => crate::private_io::store(&scope)?,
+            None => self.run_store().clone(),
+        };
+        crate::storage::put(&store, src, expect)
+    }
+
+    /// Reads a run object's plaintext bytes into memory, decrypting when zero-trace fell back
+    /// off `/dev/shm`.
+    pub(crate) fn read_run_object(
+        &self,
+        run: Option<&str>,
+        object: &tensorfs::format::ObjectRef,
+    ) -> io::Result<Vec<u8>> {
+        let scope = match run {
+            Some(id) => self.private_storage(id)?,
+            None => crate::private_io::current(),
+        };
+        if scope.is_none() {
+            if let Some(ephemeral) = self.ephemeral.as_ref() {
+                if ephemeral.cipher().is_some() {
+                    return ephemeral.open_object(object);
+                }
+            }
+        }
+        let store = match scope {
+            Some(scope) => crate::private_io::store(&scope)?,
+            None => self.run_store().clone(),
+        };
+        store.read(object).map_err(crate::storage::io_error)
+    }
+
+    /// Opens a run object as a [`crate::ephemeral::Part`] for streaming or staging, decrypting in
+    /// RAM when zero-trace fell back off `/dev/shm`.
+    pub(crate) fn open_run_part(
+        &self,
+        run: Option<&str>,
+        object: &tensorfs::format::ObjectRef,
+    ) -> io::Result<crate::ephemeral::Part> {
+        let scope = match run {
+            Some(id) => self.private_storage(id)?,
+            None => crate::private_io::current(),
+        };
+        if scope.is_none() {
+            if let Some(ephemeral) = self.ephemeral.as_ref() {
+                if ephemeral.cipher().is_some() {
+                    return Ok(crate::ephemeral::Part::Bytes(io::Cursor::new(
+                        ephemeral.open_object(object)?,
+                    )));
+                }
+            }
+        }
+        let store = match scope {
+            Some(scope) => crate::private_io::store(&scope)?,
+            None => self.run_store().clone(),
+        };
+        Ok(crate::ephemeral::Part::File(crate::storage::file(&store, object)?))
+    }
+
     pub(crate) fn installation(
         &self,
         actor: &str,
         alias: &str,
     ) -> io::Result<Option<crate::journal::Installation>> {
-        self.reader.lock().unwrap().installation(actor, alias)
+        self.read_conn().installation(actor, alias)
     }
     pub(crate) fn installation_for_generation(
         &self,
         actor: &str,
         generation: &str,
     ) -> io::Result<Option<crate::journal::Installation>> {
-        self.reader
-            .lock()
-            .unwrap()
+        self.read_conn()
             .installation_for_generation(actor, generation)
     }
     pub(crate) fn bound_generations(&self) -> io::Result<std::collections::HashSet<String>> {
-        self.reader.lock().unwrap().bound_generations()
+        self.read_conn().bound_generations()
     }
     pub(crate) fn installations(&self, actor: &str) -> io::Result<Vec<crate::journal::Installation>> {
-        self.reader.lock().unwrap().installations(actor)
+        self.read_conn().installations(actor)
     }
     /// Short journal reads and writes that need no execution state transition.
     pub(crate) fn with_journal<T>(&self, f: impl FnOnce(&mut Journal) -> io::Result<T>) -> io::Result<T> {
@@ -520,7 +728,7 @@ impl Engine {
     /// `f` on the status reader's connection: the last committed state, never waiting on a writer (cl-1202). Reads only: what
     /// writes, even a use, takes `with_journal` (cl-1225).
     pub(crate) fn read_journal<T>(&self, f: impl FnOnce(&Journal) -> io::Result<T>) -> io::Result<T> {
-        f(&self.reader.lock().unwrap())
+        f(&self.read_conn())
     }
     pub(crate) fn bind_installation(
         &self,
@@ -534,7 +742,7 @@ impl Engine {
         actor: &str,
         id: &str,
     ) -> io::Result<Option<crate::journal::Preparation>> {
-        self.reader.lock().unwrap().preparation(actor, id)
+        self.read_conn().preparation(actor, id)
     }
 
     pub(crate) fn bind_preparation(
@@ -552,13 +760,17 @@ impl Engine {
         Ok(record.state == State::Starting)
     }
     pub(crate) fn public_terminal(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
-        self.reader.lock().unwrap().public_terminal(id)
+        self.read_conn().public_terminal(id)
     }
-    pub(crate) fn bind_native_output(&self, actor: &str, owner: &str, source: &[u8]) -> io::Result<()> {
-        self.journal
-            .lock()
-            .unwrap()
-            .bind_native_output(actor, owner, source)
+    pub(crate) fn bind_native_output_for(
+        &self,
+        execution_id: &str,
+        actor: &str,
+        owner: &str,
+        source: &[u8],
+    ) -> io::Result<()> {
+        self.journal()
+            .bind_native_output_for(execution_id, actor, owner, source)
     }
     /// Journal one product. `decide` sees the run's earlier products and returns the product
     /// to append, or `None` when it would change nothing (sequence 0).
@@ -579,7 +791,7 @@ impl Engine {
         Ok(sequence)
     }
     pub(crate) fn products(&self, id: &str) -> io::Result<Vec<crate::journal::StoredProduct>> {
-        self.reader.lock().unwrap().products(id)
+        self.read_conn().products(id)
     }
     /// A line the machine writes to the run's log (`{"level", "text"}`).
     pub(crate) fn append_log(&self, id: &str, level: &str, text: &str) -> io::Result<u64> {
@@ -677,7 +889,7 @@ impl Engine {
         self.journal().apply_attention(id)
     }
     pub(crate) fn logs(&self, id: &str) -> io::Result<Vec<crate::journal::StoredProduct>> {
-        self.reader.lock().unwrap().logs(id)
+        self.read_conn().logs(id)
     }
     /// A settled call of the run (`call` names it), recorded in the run's log once.
     pub(crate) fn append_call(&self, id: &str, call: &str, body: &[u8]) -> io::Result<Option<u64>> {
@@ -694,17 +906,29 @@ impl Engine {
         Ok(sequence)
     }
     pub(crate) fn calls(&self, id: &str) -> io::Result<Vec<crate::journal::StoredProduct>> {
-        self.reader.lock().unwrap().calls(id)
+        self.read_conn().calls(id)
     }
     pub(crate) fn commit_public_terminal(
         &self,
         id: &str,
         events: Vec<u8>,
     ) -> io::Result<Vec<u8>> {
-        self.journal
+        let committed = self
+            .journal
             .lock()
             .unwrap()
-            .commit_public_terminal(id, events)
+            .commit_public_terminal(id, events)?;
+        // Once the public terminal is committed, every output has been retained in the object
+        // store; unlink `results/<id>/` immediately instead of waiting for `reclaim::sweep`.
+        if let Ok(root) = self.custody_root(id) {
+            let dir = root.join("results").join(id);
+            if let Err(error) = fs::remove_dir_all(&dir) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    tracing::warn!(run = %id, "result copies were not removed immediately: {error}");
+                }
+            }
+        }
+        Ok(committed)
     }
 
     /// See `Journal::accept_runs`: one admission, which the dispatcher sees whole.
@@ -774,7 +998,7 @@ impl Engine {
     /// one lock so concurrent registration probes cannot start duplicate preparation threads.
     pub(crate) fn interrupted_for(&self, project_id: Option<&str>) -> io::Result<Vec<(String, String, Vec<u8>)>> {
         let mut owned = self.owned.lock();
-        let mut runs = self.reader.lock().unwrap().interrupted_for(project_id)?;
+        let mut runs = self.read_conn().interrupted_for(project_id)?;
         runs.retain(|(id, _, _)| !owned.contains(id));
         owned.extend(runs.iter().map(|(id, _, _)| id.clone()));
         Ok(runs)
@@ -817,7 +1041,7 @@ impl Engine {
     pub(crate) fn get_public(&self, actor: Option<&str>, request_id: &str) -> io::Result<Execution> {
         let owned = self.owned.shown();
         let progress = self.progress.shown();
-        let mut record = self.reader.lock().unwrap().get_public(actor, request_id)?;
+        let mut record = self.read_conn().get_public(actor, request_id)?;
         overlay_observation(&mut record, &owned, &progress);
         Ok(record)
     }
@@ -835,7 +1059,7 @@ impl Engine {
     }
     /// See `Journal::jobs`.
     pub(crate) fn jobs(&self, since: i64) -> io::Result<(bool, i64)> {
-        self.reader.lock().unwrap().jobs(since)
+        self.read_conn().jobs(since)
     }
     /// Whether this machine run supervises `id`.
     pub(crate) fn owns(&self, id: &str) -> bool {
@@ -852,27 +1076,27 @@ impl Engine {
 
     /// Every run ready to dispatch, by its root's acceptance, then its own.
     pub(crate) fn ready(&self) -> io::Result<Vec<Execution>> {
-        self.reader.lock().unwrap().ready()
+        self.read_conn().ready()
     }
     pub(crate) fn gpu_births_after(
         &self,
         after: u64,
         limit: usize,
     ) -> io::Result<Vec<(u64, Birth)>> {
-        self.reader.lock().unwrap().gpu_births_after(after, limit)
+        self.read_conn().gpu_births_after(after, limit)
     }
     /// See `Journal::run_times`.
     pub(crate) fn run_times(&self, function: &str, limit: usize) -> io::Result<Vec<crate::journal::RunTime>> {
-        self.reader.lock().unwrap().run_times(function, limit)
+        self.read_conn().run_times(function, limit)
     }
     pub(crate) fn all_run_times(&self, limit: usize) -> io::Result<Vec<api::machine::Timed>> {
-        self.reader.lock().unwrap().all_run_times(limit)
+        self.read_conn().all_run_times(limit)
     }
     pub(crate) fn record_reads(&self, function: &str, reads: &[crate::journal::FunctionRead]) -> io::Result<()> {
         self.journal().record_reads(function, reads)
     }
     pub(crate) fn function_reads(&self) -> io::Result<Vec<(String, crate::journal::FunctionRead)>> {
-        self.reader.lock().unwrap().function_reads()
+        self.read_conn().function_reads()
     }
     pub(crate) fn nonterminal(&self, limit: usize) -> io::Result<Vec<Execution>> {
         self.select(|journal| journal.nonterminal(limit))
@@ -886,7 +1110,7 @@ impl Engine {
     ) -> io::Result<Vec<Execution>> {
         let owned = self.owned.shown();
         let progress = self.progress.shown();
-        let mut records = query(&self.reader.lock().unwrap())?;
+        let mut records = query(&self.read_conn())?;
         for record in &mut records {
             overlay_observation(record, &owned, &progress);
         }
@@ -980,10 +1204,10 @@ impl Engine {
             .name(format!("execution-{id}"))
             .spawn(move || {
                 if let Err(error) = run(engine.clone(), thread_id.clone()) {
-                    if matches!(engine.private_storage(&thread_id), Ok(None)) {
+                    if !engine.is_zero_trace() && matches!(engine.private_storage(&thread_id), Ok(None)) {
                         tracing::warn!("execution {thread_id}: {error}");
                     } else {
-                        tracing::warn!(execution = %thread_id, "private execution failed; diagnostic details stay in its protected journal");
+                        tracing::warn!(execution = %thread_id, "execution failed; diagnostic details stay out of machine logs");
                     }
                 }
                 if engine
@@ -1071,12 +1295,12 @@ impl Engine {
     }
 
     pub(crate) fn children(&self, parent: &str) -> io::Result<Vec<Execution>> {
-        self.reader.lock().unwrap().children(parent)
+        self.read_conn().children(parent)
     }
 
     /// When root `root`'s first call on a GPU took it, ended or not; 0: none has yet (cl-1107).
     pub(crate) fn first_gpu_claim(&self, root: &str) -> io::Result<u64> {
-        self.reader.lock().unwrap().first_gpu_claim(root)
+        self.read_conn().first_gpu_claim(root)
     }
 
     /// Run `id` as its caller names it (the id it was submitted under), else as this machine does.
@@ -1441,10 +1665,10 @@ impl Engine {
     fn faulted(&self, id: &str, outcome: Outcome) -> Outcome {
         match (self.faults.lock().unwrap().remove(id), outcome) {
             (Some(fault), Outcome::Failed(said)) => {
-                if matches!(self.private_storage(id), Ok(None)) {
+                if !self.zero_trace && matches!(self.private_storage(id), Ok(None)) {
                     tracing::warn!("run {id}: after its fault, {}: {}", said.code, said.message);
                 } else {
-                    tracing::warn!(run = %id, "private run ended after a device fault");
+                    tracing::warn!(run = %id, code = %said.code, "run ended after a device fault");
                 }
                 Outcome::Failed(fault)
             }
@@ -1460,10 +1684,10 @@ impl Engine {
         if matches!(outcome, Outcome::Completed(_)) {
             // A warning never stands between a run and its result.
             if let Err(error) = journal.warn_unapplied_attention(id, progress.get(id)) {
-                if journal.private_descriptor(id).is_ok_and(|scope| scope.is_none()) {
+                if !self.zero_trace && journal.private_descriptor(id).is_ok_and(|scope| scope.is_none()) {
                     tracing::warn!("run {id}: attention pin warning not logged: {error}");
                 } else {
-                    tracing::warn!(run = %id, "private run attention warning could not be journaled");
+                    tracing::warn!(run = %id, "run attention warning could not be journaled");
                 }
             }
         }
@@ -1482,6 +1706,13 @@ impl Engine {
         self.notify_activity();
         if let Some(settled) = self.settled.get().filter(|_| record.state.terminal() && record.invocation.parent.is_empty()) {
             settled(&record);
+        }
+        // In zero-trace mode, immediately drop & unlink input object blobs on terminal completion
+        // if no other live/queued run references them (outputs stay until client retrieval/purge).
+        if self.zero_trace && record.state.terminal() {
+            if let Err(error) = self.release_terminal_inputs(&record) {
+                tracing::warn!(run = %id, "zero-trace terminal input cleanup failed: {error}");
+            }
         }
         // The last run of a project whose folder is gone takes its records with it (cl-1031).
         if let Some(scope) = record.invocation.local_private.as_ref().filter(|_| record.state.terminal()) {
@@ -1511,6 +1742,9 @@ impl Engine {
     /// A memoizable run's success, its files kept for its signer, to hold as it completes: a
     /// later call of the same computation is answered from it the moment this one is done.
     fn held_memo(&self, id: &str, outcome: &Outcome) -> Option<crate::journal::HeldMemo> {
+        if self.zero_trace {
+            return None;
+        }
         let (Outcome::Completed(result), Some(objects)) = (outcome, self.memo.get().and_then(Weak::upgrade)) else {
             return None;
         };
@@ -1523,6 +1757,97 @@ impl Engine {
             }
             None
         })
+    }
+
+    /// Immediately drops input object references & unlinks input blobs for a completed run when no
+    /// other live/queued run references them (keeping any digest that is also an output of `record`).
+    fn release_terminal_inputs(&self, record: &Execution) -> io::Result<()> {
+        if record.invocation.inputs.is_empty() {
+            return Ok(());
+        }
+        let mut keep_outputs = HashSet::new();
+        if let Some(result) = &record.result {
+            for artifact in &result.artifacts {
+                keep_outputs.insert(artifact.sha256.clone());
+            }
+        }
+        let _custody = self.object_custody.lock().unwrap();
+        let purged = self
+            .journal()
+            .release_terminal_inputs(&record.id, &record.invocation.inputs, &keep_outputs)?;
+        if purged.purged {
+            self.reclaim_purged_artifacts(&purged)?;
+        }
+        Ok(())
+    }
+
+    /// Immediately unlinks all output/input blobs, `results/<id>/`, `staging/<id>/`, `scratch/<id>/`,
+    /// in-memory triage/previews/texts, and purges the run's journal rows. Idempotent if already purged.
+    pub(crate) fn purge_run_artifacts(&self, actor: Option<&str>, request_id: &str) -> io::Result<bool> {
+        let _custody = self.object_custody.lock().unwrap();
+        let purged = match actor {
+            Some(actor) => self.journal().purge_execution_for_actor(Some(actor), request_id)?,
+            None => self.journal().purge_execution(request_id)?,
+        };
+        if !purged.purged {
+            return Ok(false);
+        }
+        self.reclaim_purged_artifacts(&purged)?;
+        self.notify_activity();
+        Ok(true)
+    }
+
+    /// Fallback TTL sweep for zero-trace mode: purges terminal runs older than `ttl` whose clients
+    /// disconnected before calling `DELETE /v1/runs/{id}/artifacts`.
+    pub(crate) fn purge_expired_zero_trace(&self, ttl: Duration) -> io::Result<()> {
+        if !self.zero_trace {
+            return Ok(());
+        }
+        let before_ms = crate::machine::lifecycle::now_ms().saturating_sub(ttl.as_millis() as i64);
+        let _custody = self.object_custody.lock().unwrap();
+        let purged = self.journal().purge_expired_terminal(before_ms)?;
+        if purged.purged {
+            self.reclaim_purged_artifacts(&purged)?;
+            self.notify_activity();
+        }
+        Ok(())
+    }
+
+    /// Removes filesystem directories, in-memory state, and unreferenced store blobs after a
+    /// journal purge. Caller MUST hold `self.object_custody`.
+    fn reclaim_purged_artifacts(&self, purged: &crate::journal::PurgedExecution) -> io::Result<()> {
+        let run_root = self.run_data_root();
+        for exec_id in &purged.execution_ids {
+            self.triage_memory.lock().unwrap().remove(exec_id);
+            self.previews.lock().unwrap().remove(exec_id);
+            self.texts.lock().unwrap().remove(exec_id);
+            self.progress.lock().remove(exec_id);
+            self.faults.lock().unwrap().remove(exec_id);
+            for sub in ["results", "staging", "scratch"] {
+                let dir = run_root.join(sub).join(exec_id);
+                if let Err(error) = fs::remove_dir_all(&dir) {
+                    if error.kind() != io::ErrorKind::NotFound {
+                        tracing::warn!(run = %exec_id, "purge could not remove {sub} dir: {error}");
+                    }
+                }
+            }
+        }
+        let keep = crate::objects::reroot_live(self)?;
+        if !purged.candidate_objects.is_empty() {
+            let keep_set: HashSet<&str> = keep.iter().map(|o| o.sha256.as_str()).collect();
+            if let Some(ephemeral) = self.ephemeral.as_ref() {
+                if ephemeral.cipher().is_some() {
+                    for obj in &purged.candidate_objects {
+                        if !keep_set.contains(obj.sha256.as_str()) {
+                            ephemeral.remove_sealed(&obj.sha256);
+                        }
+                    }
+                }
+            }
+            let store = self.run_store();
+            let _ = store.retire_objects(&purged.candidate_objects, &purged.owned_uses, &keep);
+        }
+        Ok(())
     }
 
     pub(crate) fn watch_process(
@@ -1633,29 +1958,45 @@ impl Engine {
     /// keep it is reported, never fatal to the settlement.
     pub(crate) fn record_triage(&self, id: &str, facts: &crate::triage::Facts) {
         let executor = self.get(id).ok().and_then(|record| record.executor);
-        let result = self.custody_root(id).and_then(|root| crate::triage::write(&root, facts, executor.as_ref()))
-            .and_then(|triage| self.journal().bind_triage(id, &triage));
+        let result = if self.zero_trace {
+            crate::triage::build(facts, executor.as_ref()).and_then(|(triage_ref, bytes)| {
+                self.triage_memory
+                    .lock()
+                    .unwrap()
+                    .insert(id.to_owned(), (triage_ref.clone(), bytes));
+                self.journal().bind_triage(id, &triage_ref)
+            })
+        } else {
+            self.custody_root(id)
+                .and_then(|root| crate::triage::write(&root, facts, executor.as_ref()))
+                .and_then(|triage| self.journal().bind_triage(id, &triage))
+        };
         let private = !matches!(self.private_storage(id), Ok(None));
         if let Err(error) = result {
-            if private {
-                tracing::warn!(run = %id, "private triage bundle could not be retained");
+            if private || self.zero_trace {
+                tracing::warn!(run = %id, code = %facts.code, "triage bundle could not be retained");
             } else {
                 tracing::warn!("execution {id}: triage bundle not kept: {error}");
             }
         }
         // The whole failure stays in the machine's log (`cozy machine logs`); the run carries its
-        // reason and a short detail.
-        let text = format!("{}\n{}\n{}", facts.fault, facts.traceback, facts.stderr_tail);
-        if private {
+        // reason and a short detail. In zero-trace or private mode, log only opaque run ID + code.
+        if self.zero_trace {
+            tracing::warn!(run = %id, code = %facts.code, "run failed; triage details are kept in memory only");
+        } else if private {
             tracing::warn!(run = %id, "private run failed; details are retained in its protected journal");
         } else {
+            let text = format!("{}\n{}\n{}", facts.fault, facts.traceback, facts.stderr_tail);
             tracing::warn!("run {id}: {} ({}), executor {}:\n{}", facts.message, facts.code, facts.executor_pid,
                 crate::triage::masked(text.trim()));
         }
     }
     /// The run's triage bundle bytes and their reference, if it kept one.
     pub(crate) fn triage(&self, id: &str) -> io::Result<Option<(crate::triage::TriageRef, Vec<u8>)>> {
-        let Some(triage) = self.reader.lock().unwrap().triage(id)? else {
+        if self.zero_trace {
+            return Ok(self.triage_memory.lock().unwrap().get(id).cloned());
+        }
+        let Some(triage) = self.read_conn().triage(id)? else {
             return Ok(None);
         };
         let bytes = crate::triage::read(&self.custody_root(id)?, &triage)?;
@@ -1811,9 +2152,31 @@ impl Engine {
         let storage_root = self.custody_root(id)?;
         let destination = storage_root.join("results").join(id);
         fs::create_dir_all(&destination)?;
+        let encrypt = self.private_storage(id)?.is_none() && self.is_encrypted_fallback();
         let mut artifacts = Vec::new();
         for (index, name) in paths.into_iter().enumerate() {
             let mut source = open_artifact(output_root, Path::new(&name))?;
+            if encrypt {
+                let cipher = self
+                    .ephemeral
+                    .as_ref()
+                    .and_then(|ephemeral| ephemeral.cipher())
+                    .expect("encrypted fallback requires ephemeral cipher");
+                let mut plaintext = Vec::new();
+                source.read_to_end(&mut plaintext)?;
+                let length = plaintext.len() as u64;
+                let digest = tensorfs::sha256::hex(&tensorfs::sha256::digest(&plaintext));
+                let filename = format!("{index}-{digest}");
+                let rel = format!("results/{id}/{filename}");
+                cipher.seal_file(&destination.join(&filename), &format!("result:{rel}"), &plaintext)?;
+                artifacts.push(Artifact {
+                    name,
+                    path: rel,
+                    sha256: digest,
+                    length,
+                });
+                continue;
+            }
             let temporary = destination.join(format!("{index}.pending"));
             let mut output =
                 platform::durable::Mode::mode(OpenOptions::new().write(true).create_new(true), 0o600)
@@ -1832,7 +2195,9 @@ impl Engine {
             }
             let digest = tensorfs::sha256::hex(&hash.finish());
             platform::durable::set_file_mode(&output, 0o400)?;
-            output.sync_all()?;
+            if !self.zero_trace {
+                output.sync_all()?;
+            }
             let filename = format!("{index}-{digest}");
             fs::rename(&temporary, destination.join(&filename))?;
             artifacts.push(Artifact {
@@ -1842,8 +2207,10 @@ impl Engine {
                 length,
             });
         }
-        platform::durable::sync_dir(&destination)?;
-        platform::durable::sync_dir(&storage_root.join("results"))?;
+        if !self.zero_trace {
+            platform::durable::sync_dir(&destination)?;
+            platform::durable::sync_dir(&storage_root.join("results"))?;
+        }
         Ok(ResultRecord {
             value,
             artifacts,
@@ -1866,7 +2233,7 @@ impl Engine {
         }
     }
 
-    pub(crate) fn open_result(&self, id: &str, index: usize) -> io::Result<File> {
+    pub(crate) fn open_result(&self, id: &str, index: usize) -> io::Result<crate::ephemeral::Part> {
         let record = self.get(id)?;
         let artifact = record
             .result
@@ -1877,14 +2244,31 @@ impl Engine {
                     "durable result artifact is unavailable",
                 )
             })?;
-        let file = open_artifact(&self.custody_root(id)?, Path::new(&artifact.path))?;
+        let mut file = open_artifact(&self.custody_root(id)?, Path::new(&artifact.path))?;
+        if self.private_storage(id)?.is_none() && self.is_encrypted_fallback() {
+            let cipher = self
+                .ephemeral
+                .as_ref()
+                .and_then(|ephemeral| ephemeral.cipher())
+                .expect("encrypted fallback requires ephemeral cipher");
+            let mut ciphertext = Vec::new();
+            file.read_to_end(&mut ciphertext)?;
+            let plaintext = cipher.open_bytes(&format!("result:{}", artifact.path), &ciphertext)?;
+            if plaintext.len() as u64 != artifact.length {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "durable result content changed",
+                ));
+            }
+            return Ok(crate::ephemeral::Part::Bytes(io::Cursor::new(plaintext)));
+        }
         if file.metadata()?.len() != artifact.length {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "durable result content changed",
             ));
         }
-        Ok(file)
+        Ok(crate::ephemeral::Part::File(file))
     }
 }
 
@@ -2122,5 +2506,297 @@ mod tests {
         assert_eq!(after.completed_units, 396);
         assert_eq!(after.progress.as_deref(), Some(done_detail.as_str()));
         assert!(after.revision > rev_mid);
+    }
+
+    fn scan_dir_for_canaries(root: &Path, canaries: &[&[u8]]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let mut canary_hits = Vec::new();
+        let mut sqlite_hits = Vec::new();
+        if !root.exists() {
+            return (canary_hits, sqlite_hits);
+        }
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with("executions.sqlite3") {
+                        sqlite_hits.push(path.clone());
+                    }
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(bytes) = fs::read(&path) {
+                    if canaries
+                        .iter()
+                        .any(|needle| bytes.windows(needle.len()).any(|w| w == *needle))
+                    {
+                        canary_hits.push(path);
+                    }
+                }
+            }
+        }
+        (canary_hits, sqlite_hits)
+    }
+
+    fn exercise_zero_trace_canary(encrypted_fallback: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("weights-store");
+        let engine_root = dir.path().join("engine");
+        let store = crate::storage::open(&store_dir).unwrap();
+        let engine = if encrypted_fallback {
+            Engine::open_zero_trace_encrypted_fallback(&engine_root, store).unwrap()
+        } else {
+            Engine::open_with_zero_trace(&engine_root, store, true, false).unwrap()
+        };
+        assert!(engine.is_zero_trace());
+        assert_eq!(engine.is_encrypted_fallback(), encrypted_fallback);
+
+        let canary_prompt = "CANARY_PROMPT_ZERO_TRACE_9f81c2e7";
+        let canary_input = b"CANARY_INPUT_IMAGE_BYTES_4b29a1d0";
+        let canary_output = b"CANARY_OUTPUT_RENDER_BYTES_7c30e8a5";
+        let canaries: &[&[u8]] = &[canary_prompt.as_bytes(), canary_input, canary_output];
+
+        let actor = "actor-zero-trace";
+        let req_id = "req-canary-1";
+
+        // 1. Upload canary input blob into the run-objects store (separate from weights store).
+        let objects = Arc::new(crate::objects::Objects::new(engine.clone()));
+        engine.hold_memos(&objects);
+        let input_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(canary_input));
+        let input_digest = format!("sha256:{input_hex}");
+        objects.carried(actor, &input_digest, canary_input).unwrap();
+        assert_eq!(
+            objects.read(actor, &input_digest).unwrap().as_deref(),
+            Some(canary_input.as_slice())
+        );
+
+        let input_ref = tensorfs::format::ObjectRef {
+            sha256: input_hex.clone(),
+            length: canary_input.len() as u64,
+        };
+        let invocation = Invocation {
+            package: "test/pkg".into(),
+            entrypoint: "generate".into(),
+            input: json!({ "prompt": canary_prompt }),
+            inputs: vec![crate::journal::InputFile {
+                input_id: "image".into(),
+                digest: input_digest.clone(),
+                length: canary_input.len() as u64,
+                media_type: "image/png".into(),
+                order: 0,
+            }],
+            ..Invocation::default()
+        };
+        let spec_bytes = format!("{{\"prompt\":\"{canary_prompt}\"}}").into_bytes();
+        let accepting = crate::journal::Accepting {
+            id: req_id,
+            digest: "sha256:canary-req",
+            invocation,
+            objects: std::slice::from_ref(&input_ref),
+            spec: &spec_bytes,
+        };
+        let (record, created) = engine
+            .accept_runs(actor, vec![accepting], false)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert!(created);
+        let exec_id = record.id.clone();
+
+        // 2. Record a triage bundle with the canary prompt: must remain in RAM only (zero triage/*.json).
+        engine.record_triage(
+            &exec_id,
+            &crate::triage::Facts {
+                request_id: req_id,
+                attempt: 1,
+                terminal: "failed",
+                origin: "runtime",
+                code: "test_code",
+                message: canary_prompt,
+                traceback: canary_prompt,
+                executor_pid: 42,
+                stderr_tail: canary_prompt,
+                fault: "",
+            },
+        );
+        let (_, triage_bytes) = engine.triage(&exec_id).unwrap().expect("RAM triage present");
+        assert!(
+            triage_bytes
+                .windows(canary_prompt.len())
+                .any(|w| w == canary_prompt.as_bytes()),
+            "in-memory triage should still serve authorized readers before purge"
+        );
+        assert!(!engine_root.join("triage").exists());
+        assert!(!engine.run_data_root().join("triage").exists());
+
+        // 3. Stage canary output, take into custody, retain as product, finish run, commit terminal.
+        let spool = engine.staging(&exec_id).unwrap();
+        fs::write(spool.join("out.bin"), canary_output).unwrap();
+        let output_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(canary_output));
+        let output_obj = tensorfs::format::ObjectRef {
+            sha256: output_hex.clone(),
+            length: canary_output.len() as u64,
+        };
+        let result = engine
+            .managed_result_record(
+                &exec_id,
+                &spool,
+                json!({ "text": canary_prompt }),
+                vec![crate::journal::AssetBinding {
+                    relative_path: "out.bin".into(),
+                    asset_ref: "asset:out".into(),
+                    media_type: "application/octet-stream".into(),
+                    length: canary_output.len() as u64,
+                }],
+                vec![],
+            )
+            .unwrap();
+        // Drop staging spool as execution does once custody succeeds.
+        drop(Spool(spool));
+
+        // held_memos must be disabled in zero_trace mode.
+        assert!(objects.keep(&record, &result).unwrap().is_none());
+
+        // Claim & finish the run -> stores `result` in the in-memory journal and immediately
+        // drops & unlinks unshared input blobs on terminal completion.
+        assert!(engine.with_journal(|j| j.claim(&exec_id, 0)).unwrap());
+        engine.finish(&exec_id, Outcome::Completed(result)).unwrap();
+        assert!(
+            objects.read(actor, &input_digest).unwrap().is_none(),
+            "unshared input blob must be unlinked immediately on terminal completion"
+        );
+
+        // Retain output into run-objects store from custody result (as `Runs::terminal` does).
+        let mut opened = engine.open_result(&exec_id, 0).unwrap();
+        crate::products::retain(
+            &engine,
+            actor,
+            &exec_id,
+            "owner:canary-out",
+            &mut opened,
+            &output_obj,
+        )
+        .unwrap();
+        drop(opened);
+
+        // Commit public terminal -> results/<id>/ is immediately unlinked.
+        engine
+            .commit_public_terminal(&exec_id, b"terminal-events".to_vec())
+            .unwrap();
+        assert!(
+            !engine.run_data_root().join("results").join(&exec_id).exists(),
+            "results/<id>/ must be unlinked immediately after commit_public_terminal"
+        );
+
+        // Verify output still reads back cleanly until client purges (decrypting in fallback mode).
+        let mut round_trip = Vec::new();
+        engine
+            .open_run_part(Some(&exec_id), &output_obj)
+            .unwrap()
+            .read_to_end(&mut round_trip)
+            .unwrap();
+        assert_eq!(round_trip, canary_output);
+
+        // Even BEFORE purge, neither persistent engine_root nor persistent weights store may hold
+        // any plaintext canary or executions.sqlite3!
+        let (engine_hits, engine_sqlite) = scan_dir_for_canaries(&engine_root, canaries);
+        let (store_hits, store_sqlite) = scan_dir_for_canaries(&store_dir, canaries);
+        assert!(
+            engine_hits.is_empty(),
+            "found plaintext canary in engine_root before purge: {engine_hits:?}"
+        );
+        assert!(
+            store_hits.is_empty(),
+            "found plaintext canary in persistent weights store: {store_hits:?}"
+        );
+        assert!(
+            engine_sqlite.is_empty() && store_sqlite.is_empty(),
+            "executions.sqlite3 must never touch disk in zero_trace mode"
+        );
+
+        // 4. Purge run artifacts (as `DELETE /v1/runs/{id}/artifacts` does).
+        assert!(engine.purge_run_artifacts(Some(actor), req_id).unwrap());
+        // Idempotent second purge.
+        assert!(!engine.purge_run_artifacts(Some(actor), req_id).unwrap());
+        assert_eq!(
+            engine.get_public(Some(actor), req_id).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(engine.triage(&exec_id).unwrap().is_none());
+        assert!(engine.open_run_part(Some(&exec_id), &output_obj).is_err());
+
+        // 5. Wipe ephemeral root (as shutdown/rental release does) and assert zero traces anywhere.
+        let ephemeral_path = engine.run_data_root().to_path_buf();
+        engine.wipe_ephemeral();
+        assert!(!ephemeral_path.exists());
+
+        let (post_engine_hits, post_engine_sqlite) = scan_dir_for_canaries(&engine_root, canaries);
+        let (post_store_hits, post_store_sqlite) = scan_dir_for_canaries(&store_dir, canaries);
+        assert!(post_engine_hits.is_empty());
+        assert!(post_store_hits.is_empty());
+        assert!(post_engine_sqlite.is_empty());
+        assert!(post_store_sqlite.is_empty());
+    }
+
+    #[test]
+    fn zero_trace_forensic_canary_leaves_zero_disk_traces_in_ram_and_encrypted_modes() {
+        exercise_zero_trace_canary(false);
+        exercise_zero_trace_canary(true);
+    }
+
+    #[test]
+    fn zero_trace_parallel_in_memory_journals_do_not_collide() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let store_a = crate::storage::open(&dir_a.path().join("store")).unwrap();
+        let store_b = crate::storage::open(&dir_b.path().join("store")).unwrap();
+        let engine_a = Engine::open_with_zero_trace(&dir_a.path().join("engine"), store_a, true, false).unwrap();
+        let engine_b = Engine::open_with_zero_trace(&dir_b.path().join("engine"), store_b, true, false).unwrap();
+
+        let accepting = crate::journal::Accepting {
+            id: "req-a",
+            digest: "sha256:a",
+            invocation: Invocation::default(),
+            objects: &[],
+            spec: b"{}",
+        };
+        engine_a.accept_runs("actor", vec![accepting], false).unwrap();
+        assert!(engine_a.get_public(Some("actor"), "req-a").is_ok());
+        assert_eq!(
+            engine_b.get_public(Some("actor"), "req-a").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        // Shared-URI reader connection sees writer's workspace_id and rows.
+        let uri = format!(
+            "file:cozy_engine_journal_test_{}?mode=memory&cache=shared",
+            crate::uuid::simple()
+        );
+        let writer = Journal::open_in_memory(&uri).unwrap();
+        let reader = Journal::open_reader_in_memory(&uri).unwrap();
+        assert_eq!(writer.workspace_id(), reader.workspace_id());
+    }
+
+    #[test]
+    fn ephemeral_cipher_round_trip_and_tamper_detection() {
+        let cipher = crate::ephemeral::EphemeralCipher::generate().unwrap();
+        for payload in [
+            Vec::new(),
+            b"small-secret-prompt".to_vec(),
+            vec![0xABu8; (1 << 20) + 137],
+        ] {
+            let sealed = cipher.seal_bytes("aad-key", &payload).unwrap();
+            assert_eq!(cipher.open_bytes("aad-key", &sealed).unwrap(), payload);
+            assert!(cipher.open_bytes("wrong-aad", &sealed).is_err());
+            let mut tampered = sealed.clone();
+            let last = tampered.len() - 1;
+            tampered[last] ^= 0xFF;
+            assert!(cipher.open_bytes("aad-key", &tampered).is_err());
+        }
     }
 }

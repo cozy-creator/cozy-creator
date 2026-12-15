@@ -326,6 +326,16 @@ impl Machine {
         json(send(self.request(Method::POST, path::CANCEL, &[id])).await?).await
     }
 
+    /// Immediately purges a terminal run's artifacts, input/output blobs, staging/scratch, and
+    /// journal rows on the machine. Tolerates `404` for older engines that do not serve this route.
+    pub(crate) async fn purge_artifacts(&self, id: &str) -> Result<(), Error> {
+        match send(self.request(Method::DELETE, path::RUN_ARTIFACTS, &[id])).await {
+            Ok(_) => Ok(()),
+            Err(Error::Refused { status: 404, .. }) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The newest `lines` whole lines (0: all) of a log the machine keeps, of those the ones from `since_ms` on, asked for
     /// as gzip: a machine that knows no gzip answers them plain, and one that knows no `since_ms` answers them all.
     pub(crate) async fn log(&self, name: &str, lines: u64, since_ms: Option<i64>) -> Result<Bytes, Error> {
