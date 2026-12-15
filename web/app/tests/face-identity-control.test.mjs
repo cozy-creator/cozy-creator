@@ -68,7 +68,11 @@ const {
   FACE_IDENTITY_OFF_TOOLTIP,
   FACE_IDENTITY_REFINE_TOOLTIP,
   activeFaceReferences,
+  buildFaceRefTogglePatch,
+  computeAnchoredMenuPlacement,
+  effectiveFaceValues,
   faceIdentityWriteValue,
+  faceRefKey,
   hasPlainImageReference,
   isFaceIdentityTool,
   isMatchFacesOn,
@@ -688,6 +692,171 @@ test("reference face picker helpers toggle <name> mentions cleanly without clobb
       { mention: "hero", label: "hero", sha256: "bbb222", isSelf: false },
     ],
   )
+
+  // Versioned refs normalize to the same box key so SlotField & FaceIdentityControl recognize <person_1.2> as selected.
+  assert.equal(faceRefKey("person_1.2"), faceRefKey("person_1"))
+  assert.equal(faceRefKey("Person_1"), faceRefKey("person_1"))
+})
+
+test("buildFaceRefTogglePatch syncs active enhanced[modelKey].prompt, removes across all non-negative fields, and seeds newRow defaults", () => {
+  // 1. P1: Active enhanced prompt takes precedence for activeFaceReferences and is updated alongside Original on add/remove.
+  const enhancedValues = {
+    instructions: "Woman in a cafe",
+    enhanced: {
+      "flux-2/image": {
+        prompt: "Cinematic portrait of a woman in a warm Parisian cafe",
+        negative_prompt: "blurry, <person_1>",
+      },
+      "sdxl/image": { prompt: "Other model entry stays intact" },
+    },
+  }
+  const eff = effectiveFaceValues(fluxTool.fields, enhancedValues, "flux-2/image")
+  assert.equal(eff.instructions, "Cinematic portrait of a woman in a warm Parisian cafe")
+  assert.deepEqual(activeFaceReferences(fluxTool.fields, eff, resolveKind), [])
+
+  const addPatch = buildFaceRefTogglePatch({
+    fields: fluxTool.fields,
+    values: enhancedValues,
+    toolId: "flux-2/image",
+    mention: "person_1",
+    isSelected: false,
+  })
+  assert.equal(addPatch.instructions, "Woman in a cafe <person_1>")
+  assert.equal(
+    addPatch.enhanced["flux-2/image"].prompt,
+    "Cinematic portrait of a woman in a warm Parisian cafe <person_1>",
+  )
+  assert.equal(addPatch.enhanced["flux-2/image"].negative_prompt, "blurry, <person_1>")
+  assert.equal(addPatch.enhanced["sdxl/image"].prompt, "Other model entry stays intact")
+
+  // Adding when Original already has <person_1> but Enhanced lacks it updates Enhanced without duplicating Original.
+  const origAlreadyHas = {
+    instructions: "Woman <person_1> in a cafe",
+    enhanced: { "flux-2/image": { prompt: "Cinematic portrait in a warm Parisian cafe" } },
+  }
+  const addOnlyEnhanced = buildFaceRefTogglePatch({
+    fields: fluxTool.fields,
+    values: origAlreadyHas,
+    toolId: "flux-2/image",
+    mention: "person_1",
+    isSelected: false,
+  })
+  assert.equal("instructions" in addOnlyEnhanced, false)
+  assert.equal(
+    addOnlyEnhanced.enhanced["flux-2/image"].prompt,
+    "Cinematic portrait in a warm Parisian cafe <person_1>",
+  )
+
+  // Removing strips from BOTH Enhanced and Original while leaving negative_prompt untouched.
+  const withRef = {
+    instructions: "Woman <person_1> in a cafe",
+    enhanced: {
+      "flux-2/image": {
+        prompt: "Cinematic portrait of <person_1> in a cafe",
+        negative_prompt: "blurry, <person_1>",
+      },
+    },
+  }
+  const removePatch = buildFaceRefTogglePatch({
+    fields: fluxTool.fields,
+    values: withRef,
+    toolId: "flux-2/image",
+    mention: "person_1",
+    isSelected: true,
+  })
+  assert.equal(removePatch.instructions, "Woman in a cafe")
+  assert.equal(removePatch.enhanced["flux-2/image"].prompt, "Cinematic portrait of in a cafe")
+  assert.equal(removePatch.enhanced["flux-2/image"].negative_prompt, "blurry, <person_1>")
+
+  // 2. P2a: Removing cleans ALL non-negative image-accepting prompt fields (top-level + non-list group + all list rows), never negative_prompt.
+  const multiFieldSpec = [
+    { field: "summary", type: "prompt", label: "Summary", takes: ["image"] },
+    { field: "negative_prompt", type: "prompt", label: "Negative", takes: ["image"] },
+    {
+      field: "framing",
+      type: "group",
+      label: "Framing",
+      members: [{ field: "note", type: "prompt", label: "Note", takes: ["image"] }],
+    },
+    {
+      field: "beats",
+      type: "group",
+      list: true,
+      label: "Beats",
+      members: [
+        { field: "duration", type: "number", label: "Duration", default: 15 },
+        { field: "description", type: "prompt", label: "Description", takes: ["image"] },
+      ],
+    },
+  ]
+  const multiRemove = buildFaceRefTogglePatch({
+    fields: multiFieldSpec,
+    values: {
+      summary: "Scene with <person_1>",
+      negative_prompt: "never strip <person_1>",
+      framing: { note: "Keep <person_1> centered" },
+      beats: [
+        { duration: 10, description: "Beat 1 <person_1>" },
+        { duration: 5, description: "Beat 2 <person_1> smiling" },
+      ],
+    },
+    toolId: "minimax-h3/generate",
+    mention: "person_1",
+    isSelected: true,
+  })
+  assert.equal(multiRemove.summary, "Scene with")
+  assert.equal("negative_prompt" in multiRemove, false)
+  assert.deepEqual(multiRemove.framing, { note: "Keep centered" })
+  assert.deepEqual(multiRemove.beats, [
+    { duration: 10, description: "Beat 1" },
+    { duration: 5, description: "Beat 2 smiling" },
+  ])
+
+  // 3. P2b: Inserting into an empty list-group seeds defaults via newRow(group).
+  const beatsOnlyFields = [
+    {
+      field: "beats",
+      type: "group",
+      list: true,
+      label: "Beats",
+      members: [
+        { field: "duration", type: "number", label: "Duration", default: 15 },
+        { field: "description", type: "prompt", label: "Description", takes: ["image"] },
+      ],
+    },
+  ]
+  const seeded = buildFaceRefTogglePatch({
+    fields: beatsOnlyFields,
+    values: {},
+    toolId: "custom/beats",
+    mention: "person_1",
+    isSelected: false,
+  })
+  assert.deepEqual(seeded.beats, [{ duration: 15, description: "<person_1>" }])
+})
+
+test("computeAnchoredMenuPlacement clamps to viewport and flips above when near bottom edge", () => {
+  // Plenty of room below -> opens downward, right-aligned to anchor, clamped inside viewport.
+  const below = computeAnchoredMenuPlacement(
+    { left: 400, right: 480, top: 200, bottom: 228 },
+    { width: 1280, height: 800 },
+  )
+  assert.equal(below.flipped, false)
+  assert.equal(below.top, 234)
+  assert.equal(below.bottom, undefined)
+  assert.equal(below.left, 200)
+  assert.equal(below.maxHeight, 320)
+
+  // Near bottom of viewport -> flips above anchor cleanly.
+  const above = computeAnchoredMenuPlacement(
+    { left: 100, right: 160, top: 720, bottom: 748 },
+    { width: 1280, height: 800 },
+  )
+  assert.equal(above.flipped, true)
+  assert.equal(above.top, undefined)
+  assert.equal(above.bottom, 86)
+  assert.equal(above.left, 12, "clamps left to viewport margin when anchor is near left edge")
+  assert.equal(above.maxHeight, 320)
 })
 
 test("controls.OWN preserves face_identity across image model switches and prevents raw HeldLine in AssetEdit", () => {
@@ -762,8 +931,14 @@ test("FaceIdentityControl.tsx, AssetEdit.tsx, ToolLine.tsx, and CSS wire Face: O
   assert.ok(controlSrc.includes("useClosesInPlace"), "Reference face picker closes cleanly on outside click / Escape")
 
   assert.ok(assetEditSrc.includes("projectMediaCandidates"), "SlotField uses projectMediaCandidates for inline picking")
+  assert.ok(assetEditSrc.includes("createPortal("), "SlotField portals .slot-picker-menu to document.body")
+  assert.ok(assetEditSrc.includes("pickerMenu.current?.contains(element)"), "SlotField includes portaled menu ref in useClosesInPlace")
+  assert.ok(assetEditSrc.includes("computeAnchoredMenuPlacement"), "SlotField clamps and flips portaled picker menu")
+  assert.ok(assetEditSrc.includes("faceRefKey(one)"), "SlotField uses faceRefKey for versioned ref selection")
   assert.ok(assetEditSrc.includes("data-slot-picker={place}"), "SlotField exposes data-slot-picker button")
   assert.ok(assetEditSrc.includes("data-slot-option={candidate.mention}"), "SlotField picker options expose data-slot-option")
+  assert.ok(controlSrc.includes("effectiveFaceValues"), "FaceIdentityControl reads active enhanced prompt via effectiveFaceValues")
+  assert.ok(controlSrc.includes("buildFaceRefTogglePatch"), "FaceIdentityControl updates prompts/enhanced atomically via buildFaceRefTogglePatch")
 
   for (const selector of [
     ".face-id-bar",
@@ -772,6 +947,8 @@ test("FaceIdentityControl.tsx, AssetEdit.tsx, ToolLine.tsx, and CSS wire Face: O
     ".face-id-picker",
     ".slot-picker-btn",
     ".slot-picker-menu",
+    "position: fixed;",
+    "z-index: 60;",
     ".focus-card > .image-controls:has(.face-id-picker)",
     ':root[data-theme="dark"] .face-id-bar',
   ]) {

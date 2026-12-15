@@ -7,6 +7,8 @@ import { useCanvasStore } from "./context"
 import { fieldsOf } from "./controls"
 import {
   activeFaceReferences,
+  buildFaceRefTogglePatch,
+  effectiveFaceValues,
   FACE_IDENTITY_FIELD,
   FACE_IDENTITY_LABELS,
   FACE_IDENTITY_MODES,
@@ -18,13 +20,11 @@ import {
   primaryImagePromptTarget,
   projectMediaCandidates,
   shouldShowFaceIdentity,
-  toggleFaceReferenceInText,
   type FaceIdentityMode,
 } from "./faceIdentity"
 import { Thumb } from "./Media"
 import { useClosesInPlace } from "./RenderOnNew"
 import { valuesOf } from "./shown"
-import { rowsIn } from "./text"
 import "./FocusParameters.css"
 
 /** Focus model-bar `Face: Off / Refine / Lock` control with inline reference face image picker.
@@ -51,6 +51,7 @@ export function FaceIdentityControl({ name, view }: { name: string; view: Elemen
   const tool = isAutoTool(view.asset.tool) ? autoToolForKind(view.asset.kind) : tools.get(view.asset.tool)
   const fields = fieldsOf(view.asset, tools)
   const values = valuesOf(view)
+  const effectiveValues = effectiveFaceValues(fields, values, view.asset.tool)
   const resolveKind = (mention: string) => {
     const ref = store.mentionOf(mention, name)
     if (!ref || ref.gone) return undefined
@@ -64,14 +65,23 @@ export function FaceIdentityControl({ name, view }: { name: string; view: Elemen
     accept: "image",
   })
 
-  if (!shouldShowFaceIdentity({ view, tool, fields, values, resolveKind, hasImageCandidates: candidates.length > 0 })) {
+  if (
+    !shouldShowFaceIdentity({
+      view,
+      tool,
+      fields,
+      values: effectiveValues,
+      resolveKind,
+      hasImageCandidates: candidates.length > 0,
+    })
+  ) {
     return null
   }
 
   const rawValue = values[FACE_IDENTITY_FIELD]
   const mode = parseFaceIdentity(rawValue)
   const matchOn = isMatchFacesOn(mode)
-  const activeRefs = activeFaceReferences(fields, values, resolveKind)
+  const activeRefs = activeFaceReferences(fields, effectiveValues, resolveKind)
   const activeKeys = new Set(activeRefs.map((ref) => faceRefKey(ref)))
   const primaryRefFile = activeRefs.length > 0 ? store.fileOf(activeRefs[0], name) : null
   const primarySha = primaryRefFile && !primaryRefFile.absent && primaryRefFile.field === "image" ? primaryRefFile.sha256 : undefined
@@ -92,53 +102,17 @@ export function FaceIdentityControl({ name, view }: { name: string; view: Elemen
   }
 
   const toggleFaceRef = (mention: string) => {
-    const key = faceRefKey(mention)
-    const isSelected = activeKeys.has(key)
-
-    if (isSelected) {
-      for (const field of fields) {
-        if (field.type === "prompt" && typeof values[field.field] === "string") {
-          const { next, added } = toggleFaceReferenceInText(values[field.field] as string, mention)
-          if (!added) {
-            void store.setField(name, field.field, next)
-            return
-          }
-        } else if (field.type === "group" && field.list && field.members?.length) {
-          const rows = rowsIn(values[field.field])
-          let changed = false
-          const nextRows = rows.map((row) => {
-            let nextRow = row
-            for (const member of field.members ?? []) {
-              if (member.type !== "prompt" || typeof row[member.field] !== "string") continue
-              const { next, added } = toggleFaceReferenceInText(row[member.field] as string, mention)
-              if (!added) {
-                changed = true
-                nextRow = { ...nextRow, [member.field]: next }
-              }
-            }
-            return nextRow
-          })
-          if (changed) {
-            void store.setField(name, field.field, nextRows)
-            return
-          }
-        }
-      }
+    const isSelected = activeKeys.has(faceRefKey(mention))
+    const patch = buildFaceRefTogglePatch({
+      fields,
+      values,
+      toolId: view.asset?.tool,
+      mention,
+      isSelected,
+    })
+    if (Object.keys(patch).length > 0) {
+      void store.setFields(name, patch)
     }
-
-    if (!promptTarget) return
-    if (!promptTarget.member) {
-      const current = typeof values[promptTarget.field] === "string" ? (values[promptTarget.field] as string) : ""
-      const { next } = toggleFaceReferenceInText(current, mention)
-      void store.setField(name, promptTarget.field, next)
-      return
-    }
-    const rows = rowsIn(values[promptTarget.field])
-    const firstRow = rows[0] ?? {}
-    const current = typeof firstRow[promptTarget.member] === "string" ? (firstRow[promptTarget.member] as string) : ""
-    const { next } = toggleFaceReferenceInText(current, mention)
-    const nextRows = rows.length ? [{ ...firstRow, [promptTarget.member]: next }, ...rows.slice(1)] : [{ [promptTarget.member]: next }]
-    void store.setField(name, promptTarget.field, nextRows)
   }
 
   const refButtonLabel =

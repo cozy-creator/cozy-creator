@@ -869,9 +869,6 @@
 }
 .face-id-picker,
 .slot-picker-menu {
-  position: absolute;
-  bottom: calc(100% + 8px);
-  right: 0;
   width: min(280px, 84vw);
   max-height: min(46vh, 320px);
   overflow-y: auto;
@@ -880,12 +877,21 @@
   border-radius: var(--round2);
   background: var(--float);
   box-shadow: 0 10px 32px var(--shadow);
-  z-index: 14;
   display: flex;
   flex-direction: column;
   gap: 4px;
   text-align: left;
   white-space: normal;
+}
+.face-id-picker {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  right: 0;
+  z-index: 14;
+}
+.slot-picker-menu {
+  position: fixed;
+  z-index: 60;
 }
 .face-id-picker-head {
   display: flex;
@@ -1015,11 +1021,6 @@
   height: 13px;
   flex: none;
   color: var(--mute);
-}
-.in-frame .slot-picker-menu {
-  bottom: auto;
-  top: calc(100% + 6px);
-  right: 0;
 }
 
 :root[data-theme="dark"] .face-id-bar {

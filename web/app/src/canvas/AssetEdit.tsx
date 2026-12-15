@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query"
-import { createContext, type Dispatch, type DragEvent, type FocusEvent, type PointerEvent, type ReactNode, type SetStateAction, useContext, useEffect, useId, useRef, useState } from "react"
+import { createContext, type Dispatch, type DragEvent, type FocusEvent, type PointerEvent, type ReactNode, type SetStateAction, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
+import { createPortal } from "react-dom"
 import type { ToolField } from "../api/calcifer"
 import { runFullQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
@@ -14,12 +15,11 @@ import { carriedAt, carriedFile, LET_GO } from "./carry"
 import { ClipRange } from "./ClipRange"
 import { useCanvasStore, useElement } from "./context"
 import { atDefault, fieldsOf, fieldWords, fullRows, mainText, newRow, optionWord, timedList, totalOf, WANTED } from "./controls"
-import { projectMediaCandidates } from "./faceIdentity"
+import { type AnchoredMenuPlacement, computeAnchoredMenuPlacement, faceRefKey, projectMediaCandidates } from "./faceIdentity"
 import { sortChoiceOptions } from "./fieldOptions"
 import { Answer, Spread, Thumb, useWords } from "./Media"
 import { partitionAssetEditFields } from "./megapixelsBar"
 import { MentionText } from "./MentionText"
-import { nameKey } from "./names"
 import { PromptRewriteField } from "./PromptRewriteBar"
 import { promptPlaceholder, promptStarter } from "./promptTemplates"
 import { effectivePromptText, toolSupportsNegativePrompt } from "./enhancedPrompts"
@@ -452,8 +452,11 @@ function SlotField({ name, field, bound, view, label, place, siblings }: Drawn &
   useSignal(store.names)
   const slot = useRef<HTMLDivElement>(null)
   const pickerWrap = useRef<HTMLSpanElement>(null)
+  const pickerBtn = useRef<HTMLButtonElement>(null)
+  const pickerMenu = useRef<HTMLDivElement>(null)
   const [typed, setTyped] = useState("")
   const [pickerOpen, setPickerOpen] = useState(false)
+  const [menuPos, setMenuPos] = useState<AnchoredMenuPlacement | null>(null)
   const value = bound.value
   const held = (Array.isArray(value) ? value : [value]).flatMap((item) => (typeof item === "string" ? mentionsIn(item) : []))
   const write = (mentions: string[]) => {
@@ -470,12 +473,30 @@ function SlotField({ name, field, bound, view, label, place, siblings }: Drawn &
   }
   useClosesInPlace(
     pickerOpen,
-    (element) => Boolean(pickerWrap.current?.contains(element)),
+    (element) => Boolean(pickerWrap.current?.contains(element) || pickerMenu.current?.contains(element)),
     () => setPickerOpen(false),
   )
   useEffect(() => {
     setPickerOpen(false)
   }, [name, place])
+  useLayoutEffect(() => {
+    if (!pickerOpen) {
+      setMenuPos(null)
+      return
+    }
+    const update = () => {
+      const rect = pickerBtn.current?.getBoundingClientRect()
+      if (!rect) return
+      setMenuPos(computeAnchoredMenuPlacement(rect, { width: window.innerWidth, height: window.innerHeight }))
+    }
+    update()
+    window.addEventListener("resize", update)
+    window.addEventListener("scroll", update, true)
+    return () => {
+      window.removeEventListener("resize", update)
+      window.removeEventListener("scroll", update, true)
+    }
+  }, [pickerOpen, held.length])
   useEffect(() => {
     const el = slot.current
     if (!el) return
@@ -522,11 +543,11 @@ function SlotField({ name, field, bound, view, label, place, siblings }: Drawn &
     selfAsset: view.asset,
     includeSelfVersion: !field.multiple,
   })
-  const heldKeys = new Set(held.map((one) => nameKey(baseOf(one))))
+  const heldKeys = new Set(held.map((one) => faceRefKey(one)))
   const togglePicked = (mention: string) => {
-    const key = nameKey(baseOf(mention))
+    const key = faceRefKey(mention)
     if (field.multiple && heldKeys.has(key)) {
-      write(held.filter((other) => nameKey(baseOf(other)) !== key))
+      write(held.filter((other) => faceRefKey(other) !== key))
       return
     }
     take([mention])
@@ -569,6 +590,7 @@ function SlotField({ name, field, bound, view, label, place, siblings }: Drawn &
           {candidates.length > 0 && (
             <span ref={pickerWrap} className="slot-picker-wrap">
               <button
+                ref={pickerBtn}
                 type="button"
                 className="slot-picker-btn canvas-control"
                 data-slot-picker={place}
@@ -581,41 +603,50 @@ function SlotField({ name, field, bound, view, label, place, siblings }: Drawn &
                 <Icon name={pickerIcon} />
                 <span>{field.multiple && held.length ? "+ Pick" : "Pick"}</span>
               </button>
-              {pickerOpen && (
-                <div
-                  className="slot-picker-menu canvas-control"
-                  role="listbox"
-                  aria-label={`Choose ${field.label.toLowerCase()}`}
-                  aria-multiselectable={field.multiple || undefined}
-                  onPointerDown={(event) => event.stopPropagation()}
-                  onClick={(event) => event.stopPropagation()}
-                >
-                  {candidates.map((candidate) => {
-                    const selected = heldKeys.has(nameKey(baseOf(candidate.mention)))
-                    return (
-                      <button
-                        key={candidate.mention}
-                        type="button"
-                        role="option"
-                        aria-selected={selected}
-                        data-slot-option={candidate.mention}
-                        className={`face-id-picker-option canvas-control ${selected ? "selected" : ""}`}
-                        onClick={() => togglePicked(candidate.mention)}
-                      >
-                        <span className="face-id-picker-thumb" aria-hidden="true">
-                          {candidate.sha256 ? <Thumb sha256={candidate.sha256} cardWidth={64} /> : <Icon name={pickerIcon} />}
-                        </span>
-                        <span className="face-id-picker-name">{candidate.label}</span>
-                        {selected && (
-                          <span className="face-id-picker-check" aria-hidden="true">
-                            <Icon name="check" />
+              {pickerOpen &&
+                menuPos &&
+                createPortal(
+                  <div
+                    ref={pickerMenu}
+                    className="slot-picker-menu canvas-control"
+                    style={{
+                      left: menuPos.left,
+                      ...(menuPos.bottom !== undefined ? { bottom: menuPos.bottom } : { top: menuPos.top }),
+                      maxHeight: menuPos.maxHeight,
+                    }}
+                    role="listbox"
+                    aria-label={`Choose ${field.label.toLowerCase()}`}
+                    aria-multiselectable={field.multiple || undefined}
+                    onPointerDown={(event) => event.stopPropagation()}
+                    onClick={(event) => event.stopPropagation()}
+                  >
+                    {candidates.map((candidate) => {
+                      const selected = heldKeys.has(faceRefKey(candidate.mention))
+                      return (
+                        <button
+                          key={candidate.mention}
+                          type="button"
+                          role="option"
+                          aria-selected={selected}
+                          data-slot-option={candidate.mention}
+                          className={`face-id-picker-option canvas-control ${selected ? "selected" : ""}`}
+                          onClick={() => togglePicked(candidate.mention)}
+                        >
+                          <span className="face-id-picker-thumb" aria-hidden="true">
+                            {candidate.sha256 ? <Thumb sha256={candidate.sha256} cardWidth={64} /> : <Icon name={pickerIcon} />}
                           </span>
-                        )}
-                      </button>
-                    )
-                  })}
-                </div>
-              )}
+                          <span className="face-id-picker-name">{candidate.label}</span>
+                          {selected && (
+                            <span className="face-id-picker-check" aria-hidden="true">
+                              <Icon name="check" />
+                            </span>
+                          )}
+                        </button>
+                      )
+                    })}
+                  </div>,
+                  document.body,
+                )}
             </span>
           )}
         </>

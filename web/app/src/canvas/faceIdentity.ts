@@ -1,8 +1,11 @@
 import type { Asset, Tool, ToolField } from "../api/calcifer"
 import { isAutoTool } from "./autoRoute"
+import { newRow } from "./controls"
+import { effectivePromptText, getEnhancedEntry, hasActiveEnhanced, withEnhancedEntry } from "./enhancedPrompts"
 import { nameKey } from "./names"
 import { operationOf } from "./palette"
 import { baseOf, splitRolePrefix } from "./ranges"
+import { enhancedModelKey } from "./rewrite"
 import { madeHere, type Shown } from "./shown"
 import { mentionsIn, rowsIn, withMentions } from "./text"
 import { numbersOf, SELF, versionIn, versionOf } from "./versions"
@@ -24,6 +27,42 @@ export interface MediaPickerCandidate {
   label: string
   sha256?: string
   isSelf?: boolean
+}
+
+export interface AnchoredMenuPlacement {
+  left: number
+  top?: number
+  bottom?: number
+  maxHeight: number
+  flipped: boolean
+}
+
+/** Computes viewport-clamped `position: fixed` placement for a portaled picker menu anchored to a trigger button,
+ *  flipping cleanly above the trigger when space below is tight. */
+export function computeAnchoredMenuPlacement(
+  anchor: { left: number; right: number; top: number; bottom: number },
+  viewport: { width: number; height: number },
+  menuWidth = 280,
+  preferredMaxHeight = 320,
+  gap = 6,
+  margin = 12,
+): AnchoredMenuPlacement {
+  const width = Math.min(menuWidth, Math.max(180, viewport.width - margin * 2))
+  const maxLeft = Math.max(margin, viewport.width - margin - width)
+  const left = Math.round(Math.min(maxLeft, Math.max(margin, anchor.right - width)))
+  const spaceBelow = Math.max(0, viewport.height - anchor.bottom - gap - margin)
+  const spaceAbove = Math.max(0, anchor.top - gap - margin)
+  const flipThreshold = Math.min(preferredMaxHeight, 180)
+
+  if (spaceBelow < flipThreshold && spaceAbove > spaceBelow) {
+    const bottom = Math.round(Math.max(margin, viewport.height - anchor.top + gap))
+    const maxHeight = Math.round(Math.max(120, Math.min(preferredMaxHeight, viewport.height - bottom - margin)))
+    return { left, bottom, maxHeight, flipped: true }
+  }
+
+  const top = Math.round(Math.max(margin, anchor.bottom + gap))
+  const maxHeight = Math.round(Math.max(120, Math.min(preferredMaxHeight, viewport.height - top - margin)))
+  return { left, top, maxHeight, flipped: false }
 }
 
 export const FACE_IDENTITY_OFF_TOOLTIP = "Off: standard generation without face post-pass"
@@ -96,7 +135,7 @@ export function isFaceIdentityTool(tool: Tool | string | undefined | null): bool
 }
 
 function acceptsImagePrompt(field: ToolField): boolean {
-  return field.type === "prompt" && (!field.takes || field.takes.includes("image"))
+  return !NEGATIVE_FIELD.test(field.field) && field.type === "prompt" && (!field.takes || field.takes.includes("image"))
 }
 
 function hasImagePromptField(fields: readonly ToolField[]): boolean {
@@ -182,6 +221,138 @@ export function activeFaceReferences(
     active.push(mention)
   }
   return active
+}
+
+/** Whether plain `<refName>` (ignoring `<edit:refName>` and `<slot:...>`) already appears in `text`. */
+export function hasPlainFaceRefInText(text: string, refName: string): boolean {
+  const targetKey = faceRefKey(refName)
+  return withMentions(text).some((part) => {
+    if (!part.mention) return false
+    const inner = part.text.slice(1, -1)
+    return splitRolePrefix(inner).role.kind === "reference" && faceRefKey(inner) === targetKey
+  })
+}
+
+/** Returns `values` overlaid with the active `enhanced[modelKey].prompt` on the primary prompt field
+ *  (matching `crates/calcifer/src/project/binder.rs` effective-prompt resolution). */
+export function effectiveFaceValues(
+  fields: readonly ToolField[],
+  values: Record<string, unknown>,
+  toolId?: string | null,
+): Record<string, unknown> {
+  const modelKey = enhancedModelKey(toolId, values.models) ?? ""
+  if (!modelKey) return values
+  const entry = getEnhancedEntry(values.enhanced, modelKey)
+  if (!hasActiveEnhanced(entry)) return values
+  const primary = primaryImagePromptTarget(fields)
+  if (!primary || primary.member) return values
+  const original = typeof values[primary.field] === "string" ? (values[primary.field] as string) : ""
+  const effective = effectivePromptText(original, values.enhanced, modelKey)
+  return { ...values, [primary.field]: effective }
+}
+
+/** Recursively removes plain `<mention>` across all non-negative image-accepting prompt fields (top-level, non-list groups, and list groups). */
+function removeFaceRefAcrossFields(
+  fields: readonly ToolField[],
+  bag: Record<string, unknown>,
+  mention: string,
+): Record<string, unknown> {
+  const patch: Record<string, unknown> = {}
+  for (const field of fields) {
+    if (acceptsImagePrompt(field)) {
+      const current = bag[field.field]
+      if (typeof current !== "string") continue
+      const { next, added } = toggleFaceReferenceInText(current, mention)
+      if (!added) patch[field.field] = next
+    } else if (field.type === "group" && field.members?.length) {
+      const current = bag[field.field]
+      if (field.list) {
+        const rows = rowsIn(current)
+        let changed = false
+        const nextRows = rows.map((row) => {
+          const rowPatch = removeFaceRefAcrossFields(field.members ?? [], row, mention)
+          if (Object.keys(rowPatch).length > 0) {
+            changed = true
+            return { ...row, ...rowPatch }
+          }
+          return row
+        })
+        if (changed) patch[field.field] = nextRows
+      } else if (current && typeof current === "object" && !Array.isArray(current)) {
+        const nested = current as Record<string, unknown>
+        const nestedPatch = removeFaceRefAcrossFields(field.members, nested, mention)
+        if (Object.keys(nestedPatch).length > 0) {
+          patch[field.field] = { ...nested, ...nestedPatch }
+        }
+      }
+    }
+  }
+  return patch
+}
+
+/** Builds an atomic `store.setFields` patch for toggling a reference face `<mention>` from the Focus picker.
+ *  - When `enhanced[modelKey].prompt` is active, keeps `enhanced[modelKey].prompt` synced so `binder.rs` binds
+ *    the reference and forwards `face_identity` on Render (and keeps Original synced cleanly).
+ *  - When removing (`isSelected === true`), removes `<mention>` across ALL non-negative image-accepting prompt
+ *    fields (top-level, non-list groups, and list groups).
+ *  - When inserting into an empty list-group (e.g. `beats`), seeds row defaults with `newRow(group)`. */
+export function buildFaceRefTogglePatch({
+  fields,
+  values,
+  toolId,
+  mention,
+  isSelected,
+}: {
+  fields: readonly ToolField[]
+  values: Record<string, unknown>
+  toolId?: string | null
+  mention: string
+  isSelected: boolean
+}): Record<string, unknown> {
+  const modelKey = enhancedModelKey(toolId, values.models) ?? ""
+  const enhancedEntry = modelKey ? getEnhancedEntry(values.enhanced, modelKey) : undefined
+  const enhancedActive = hasActiveEnhanced(enhancedEntry)
+  const promptTarget = primaryImagePromptTarget(fields)
+  const patch: Record<string, unknown> = {}
+
+  if (isSelected) {
+    Object.assign(patch, removeFaceRefAcrossFields(fields, values, mention))
+    if (enhancedActive && promptTarget && !promptTarget.member) {
+      const currentEnhanced = enhancedEntry?.prompt ?? ""
+      const { next, added } = toggleFaceReferenceInText(currentEnhanced, mention)
+      if (!added) {
+        patch.enhanced = withEnhancedEntry(values.enhanced, modelKey, { prompt: next })
+      }
+    }
+    return patch
+  }
+
+  if (!promptTarget) return patch
+
+  if (!promptTarget.member) {
+    const currentOriginal = typeof values[promptTarget.field] === "string" ? (values[promptTarget.field] as string) : ""
+    if (!hasPlainFaceRefInText(currentOriginal, mention)) {
+      patch[promptTarget.field] = toggleFaceReferenceInText(currentOriginal, mention).next
+    }
+    if (enhancedActive) {
+      const currentEnhanced = enhancedEntry?.prompt ?? ""
+      if (!hasPlainFaceRefInText(currentEnhanced, mention)) {
+        const nextEnhanced = toggleFaceReferenceInText(currentEnhanced, mention).next
+        patch.enhanced = withEnhancedEntry(values.enhanced, modelKey, { prompt: nextEnhanced })
+      }
+    }
+    return patch
+  }
+
+  const group = fields.find((field) => field.field === promptTarget.field)
+  const rows = rowsIn(values[promptTarget.field])
+  const firstRow = rows[0] ?? (group ? newRow(group) : {})
+  const current = typeof firstRow[promptTarget.member] === "string" ? (firstRow[promptTarget.member] as string) : ""
+  const { next } = toggleFaceReferenceInText(current, mention)
+  patch[promptTarget.field] = rows.length
+    ? [{ ...firstRow, [promptTarget.member]: next }, ...rows.slice(1)]
+    : [{ ...firstRow, [promptTarget.member]: next }]
+  return patch
 }
 
 /** Toggles a plain `<refName>` reference mention in prompt `text` without touching `<edit:refName>` or other mentions. */
