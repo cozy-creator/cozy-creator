@@ -53,6 +53,7 @@ pub mod warm_cache;
 pub mod wasm_host;
 
 pub use cli::{MULTI_CALL_SUBCOMMAND, run_from_args};
+pub use dispatch::ModelFamily;
 
 /// Parse optional `"profile"` (`exact | quality | fast | aggressive`) and
 /// `"attention_backend"` (or alias `"attention_kernel"`) from a JSON request payload, falling back
@@ -126,7 +127,7 @@ pub fn parse_inference_profile_and_attention(
 pub fn resolve_image_attention_policy(
     profile: strassen::adapter::InferenceProfile,
     explicit_backend: Option<strassen::adapter::AttentionBackend>,
-    arch: strassen::kernels::SmArch,
+    arch: strassen::SmArch,
 ) -> strassen::Result<strassen::adapter::AttentionPolicy> {
     let policy = strassen::adapter::AttentionPolicy::for_image_model(profile, arch);
     match explicit_backend {

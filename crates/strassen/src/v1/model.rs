@@ -13,7 +13,6 @@ use std::sync::atomic::AtomicBool;
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
-use crate::models::ModelFamily;
 use crate::v1::adapter::{AttentionPolicy, LoraFormat, QuantPolicy};
 use crate::v1::ctx::{StepCtx, StepTelemetry};
 use crate::v1::tensor::Tensor;
@@ -369,7 +368,8 @@ impl GenerateOutput {
 /// Standard end-to-end inference pipeline contract implemented by every flagship model crate
 /// and consumed by `cozy-runtime`.
 pub trait Pipeline: Send {
-    fn family(&self) -> ModelFamily;
+    /// Canonical model family identifier slug (e.g. `"flux2"`, `"minimax-h3"`, `"sdxl"`).
+    fn family(&self) -> &'static str;
     fn variant(&self) -> &str;
     fn supported_tasks(&self) -> &[TaskKind];
 
@@ -422,8 +422,8 @@ mod tests {
     struct MockPipeline;
 
     impl Pipeline for MockPipeline {
-        fn family(&self) -> ModelFamily {
-            ModelFamily::MinimaxH3
+        fn family(&self) -> &'static str {
+            "minimax-h3"
         }
 
         fn variant(&self) -> &str {
@@ -458,7 +458,7 @@ mod tests {
     #[test]
     fn pipeline_contract_and_multimodal_request_types() {
         let mut pipe = MockPipeline;
-        assert_eq!(pipe.family(), ModelFamily::MinimaxH3);
+        assert_eq!(pipe.family(), "minimax-h3");
         assert!(pipe.supports_task(TaskKind::VideoRetake));
         assert!(!pipe.supports_task(TaskKind::Cutout));
 

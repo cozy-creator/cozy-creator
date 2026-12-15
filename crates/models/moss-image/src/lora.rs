@@ -14,10 +14,10 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::Value;
-use strassen::v1::adapter::{
+use strassen::adapter::{
     LoraAdapter, LoraFormat, LoraLayerDelta, LoraTensorRole, parse_lora_key,
 };
-use strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
+use strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
 use strassen_components::fixture::convert_bytes_to_f32;
 use tensorfs::format::{Component, config_json};
 use tensorfs::store::Checkpoint;

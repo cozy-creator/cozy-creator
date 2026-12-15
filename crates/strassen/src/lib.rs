@@ -1,77 +1,107 @@
 //! Pure-Rust PyTorch-replacement library for Cozy native GPU inference (`crates/strassen`,
 //! Cargo package `strassen`).
 //!
-//! Architecture invariants (Owner decisions 2026-12-06 & 2026-12-07):
-//! - **Pure library boundary**: `crates/strassen` provides tensors ([`tensor`]), SM-aware ops
-//!   ([`ops`]), per-SM C-ABI sidecar CUDA kernels loaded via `dlopen` ([`kernels`], never
-//!   `include_bytes!`), `cuGraph` + `varena` VMM streaming ([`graph`]), multi-GPU NCCL Ulysses
-//!   sequence parallelism ([`dist`]), `cozytensors/1` weight layout & resolution ([`weights`]),
-//!   flow-matching schedulers ([`scheduler`]), and the [`models::DitArchitecture`] trait.
-//!   It has ZERO `executor-api`, ZERO CLI binary, and ZERO model-specific implementations.
-//! - **Bottom-layer VMM & CPU ledger (`strassen::alloc`)**: `crates/varena` (`varena` / `libvarena.so`)
-//!   remains the shared bottom-layer VMM + CPU ledger crate underneath `calcifer`, `tensorfs`,
-//!   `llm`, and `strassen`, and is re-exported here as `strassen::alloc` under `#[cfg(feature = "cuda")]`
-//!   (note: `varena::ledger` becomes unconditional once `#4155` lands).
+//! Architecture invariants (Owner decisions 2026-12-06, 2026-12-07 & 2026-12-15):
+//! - **Pure model-agnostic library boundary**: `crates/strassen` exposes a `#![forbid(unsafe_code)]`
+//!   PyTorch-style developer surface at the crate root ([`tensor`], [`engine`], [`ctx`],
+//!   [`weights`], [`nn`], [`graph`], [`adapter`], [`model`], [`scheduler`], and [`prelude`]).
+//!   It has ZERO `executor-api`, ZERO CLI binary, and ZERO hardcoded Cozy model families.
+//! - **Internal FFI & v0 compatibility (`strassen::internal`)**: Low-level CUDA Driver / cuBLASLt
+//!   / NCCL / Metal FFI, `varena` VMM allocator re-export (`internal::alloc`), per-SM C-ABI kernel
+//!   sidecar loader (`internal::kernels`), raw v0 tensor/weight/graph plumbing, and tokenizer
+//!   live behind `#[doc(hidden)] pub mod internal`.
 //! - **Model separation**: Flagship model topologies & GPU runners live under `crates/models/*`
-//!   (`flux-2`, `minimax-h3`, `ltx-2-5`, `qwen-image-2`, `sdxl`) and depend only on `strassen`.
+//!   and depend only on `strassen` (plus `strassen-components` / `strassen-media`).
 //! - **Worker separation**: The persistent `executor-api` GPU worker process lives in
-//!   `crates/cozy-runtime` (`cozy-runtime`), cleanly separated from `crates/strassen` and from the
-//!   separate `libllama` LLM worker (`crates/llm`).
+//!   `crates/cozy-runtime` (`cozy-runtime`).
 //! - **Localized FFI**: Crate root denies `unsafe_code`; all dynamic CUDA Driver / cuBLASLt /
-//!   NCCL / sidecar C-ABI FFI is confined strictly to [`cuda_ffi`], [`nccl_ffi`], and
-//!   [`kernels::abi`].
+//!   NCCL / Metal / sidecar C-ABI FFI is confined strictly to `cuda_ffi`, `metal_ffi`, `nccl_ffi`,
+//!   and `kernels::abi`.
 
 #![deny(unsafe_code)]
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-/// Re-export of the shared bottom-layer `varena` CUDA VMM allocator crate (`strassen::alloc`).
-///
-/// Hidden from public v1 developer docs: model crates MUST use `strassen::v1` (`Engine`,
-/// `StepCtx`, `WeightLoader`, `StreamedBlocks`, `nn`) and never depend on `varena` directly.
-#[cfg(feature = "cuda")]
-#[doc(hidden)]
-pub use varena as alloc;
+mod v1;
 
-pub mod cuda_errors;
-#[cfg(feature = "cuda")]
-#[doc(hidden)]
-pub mod cuda_ffi;
-#[cfg(feature = "metal")]
-#[doc(hidden)]
-pub mod metal_ffi;
-pub mod dist;
-pub mod graph;
-pub mod kernels;
-pub mod models;
-#[cfg(feature = "cuda")]
-#[doc(hidden)]
-pub mod nccl_ffi;
-pub mod ops;
 pub mod scheduler;
-pub mod tensor;
-pub mod tokenizer;
-pub mod v1;
-pub mod weights;
+pub use v1::{adapter, ctx, engine, graph, model, nn, tensor, weights};
 
-pub use v1::{adapter, ctx, engine, model, nn};
+pub use crate::ctx::StepCtx;
+pub use crate::engine::{Engine, EngineConfig};
+pub use crate::graph::StepGraph;
+pub use crate::internal::kernels::{QuantLane, SmArch};
+pub use crate::internal::models::{DenoiseGeometry, DitArchitecture};
+pub use crate::tensor::{DType, Layout, Tensor};
+pub use crate::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
+
+/// Convenient prelude of core `strassen` types and traits.
+pub mod prelude {
+    pub use crate::adapter::{AttentionPolicy, InferenceProfile, LoraSet, QuantPolicy};
+    pub use crate::ctx::{Scope, StepCtx};
+    pub use crate::engine::{Engine, EngineConfig};
+    pub use crate::graph::StepGraph;
+    pub use crate::internal::kernels::{QuantLane, SmArch};
+    pub use crate::model::{GenerateOutput, GenerateRequest, Pipeline, RunCallbacks, TaskKind};
+    pub use crate::tensor::{DType, Layout, Tensor};
+    pub use crate::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
+    pub use crate::{Error, Result};
+}
+
+/// Internal low-level runtime, FFI, and v0 compatibility modules.
+///
+/// Not part of the stable public `strassen` API; subject to change without notice.
+#[doc(hidden)]
+#[path = "."]
+pub mod internal {
+    /// Re-export of the shared bottom-layer `varena` CUDA VMM allocator crate.
+    #[cfg(feature = "cuda")]
+    pub use varena as alloc;
+
+    pub mod cuda_errors;
+    #[cfg(feature = "cuda")]
+    pub mod cuda_ffi;
+    pub mod dist;
+    pub mod graph;
+    pub mod kernels;
+    #[cfg(feature = "metal")]
+    pub mod metal_ffi;
+    pub mod models;
+    #[cfg(feature = "cuda")]
+    pub mod nccl_ffi;
+    pub mod ops;
+    pub mod tensor;
+    pub mod tokenizer;
+    pub mod weights;
+}
+
+// Crate-internal aliases so existing submodules continue addressing `crate::{kernels,models,...}`
+// and `crate::{raw_graph,raw_tensor,raw_weights}` cleanly while only exposing the flipped v1
+// surface at the public crate root.
+#[cfg(feature = "metal")]
+pub(crate) use crate::internal::metal_ffi;
+#[cfg(feature = "cuda")]
+pub(crate) use crate::internal::{cuda_errors, cuda_ffi, nccl_ffi};
+pub(crate) use crate::internal::{
+    dist, graph as raw_graph, kernels, models, ops, tensor as raw_tensor, weights as raw_weights,
+};
 
 use serde::{Deserialize, Serialize};
 use tensorfs::format::Header;
 
-use crate::graph::{
+use crate::kernels::KernelRegistry;
+use crate::raw_graph::{
     BlockStreamSchedule, ScheduleVerification, StreamingPlanSummary, VmmBudget,
     build_block_stream_schedule, verify_schedule,
 };
-use crate::kernels::{KernelRegistry, QuantLane, SmArch};
-use crate::models::{DenoiseGeometry, DitArchitecture, ModelFamily};
-use crate::weights::CheckpointResolver;
+use crate::raw_weights::CheckpointResolver;
 
 /// Crate-wide result alias for `strassen`.
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Typed error surface for `strassen`.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("invalid configuration: {0}")]
     Config(String),
@@ -109,8 +139,9 @@ pub enum Error {
 
 /// Offline inspection report produced by `--inspect-plan` on a `tensorfs` checkpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct InspectPlanReport {
-    pub family: ModelFamily,
+    pub family: String,
     pub variant: String,
     pub component: String,
     pub target_arch: SmArch,
@@ -166,7 +197,7 @@ pub fn inspect_header_with_architecture(
     let linear = registry.select_linear(arch, weights.dominant_lane)?;
 
     Ok(InspectPlanReport {
-        family: arch_ref.family(),
+        family: arch_ref.family().to_owned(),
         variant: arch_ref.variant_name(),
         component: arch_ref.component_name().to_owned(),
         target_arch: arch,

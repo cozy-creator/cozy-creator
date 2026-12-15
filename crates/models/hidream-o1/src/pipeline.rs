@@ -11,13 +11,13 @@ use std::time::Instant;
 use strassen::adapter::{AttentionPolicy, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::kernels::QuantLane;
+use strassen::QuantLane;
 use strassen::nn::{RopeLayout, RopeTable, add_in_place, cat, copy_into};
 use strassen::scheduler::f32_to_bf16_bits;
-use strassen::tokenizer::Tokenizer;
-use strassen::v1::graph::{StepGraph, geometry_hash};
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader};
+use strassen::internal::tokenizer::Tokenizer;
+use strassen::graph::{StepGraph, geometry_hash};
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader};
 use strassen::{Error, Result};
 use strassen_media::image::{RgbImage, encode_png_rgb};
 #[cfg(feature = "cuda")]

@@ -5,10 +5,10 @@
 //! Training-only supervision heads (`conv_ms_spvn_{4,3,2}` and `gdt_convs_pred_{4,3,2}`) are
 //! intentionally omitted from eval loading and execution.
 
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn::{self, Conv2dConfig};
-use strassen::v1::tensor::Tensor;
-use strassen::v1::weights::WeightLoader;
+use strassen::ctx::StepCtx;
+use strassen::nn::{self, Conv2dConfig};
+use strassen::tensor::Tensor;
+use strassen::weights::WeightLoader;
 use strassen::{Error, Result};
 
 use crate::config::{BiRefNetConfig, DecoderAttention};

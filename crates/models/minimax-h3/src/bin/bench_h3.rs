@@ -22,7 +22,7 @@ use minimax_h3::{
     H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, H3_TURBO_EVALUATIONS, H3SequenceGeometry, KeyframeAnchor,
     MinimaxH3Model, MinimaxH3Variant, frames_for_duration,
 };
-use strassen::kernels::QuantLane;
+use strassen::QuantLane;
 
 #[derive(Debug, Parser)]
 #[command(

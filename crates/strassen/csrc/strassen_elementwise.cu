@@ -2889,4 +2889,8 @@ STRASSEN_EXPORT int strassen_moe_combine_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
+STRASSEN_EXPORT uint32_t cozy_kernels_abi_version() {
+    return 1u;
+}
+
 }  // extern "C"

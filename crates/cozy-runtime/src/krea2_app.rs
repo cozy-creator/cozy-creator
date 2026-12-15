@@ -30,11 +30,11 @@ use strassen::adapter::{
 };
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::models::ModelFamily;
+use crate::dispatch::ModelFamily;
 use strassen::scheduler::f32_to_bf16_bits;
-use strassen::v1::nn;
-use strassen::v1::tensor::{DType, Layout, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader};
+use strassen::nn;
+use strassen::tensor::{DType, Layout, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader};
 use strassen::{Error, Result};
 use strassen_components::fixture::convert_bytes_to_f32;
 use strassen_components::rope::persist_rope;
@@ -395,7 +395,7 @@ pub(crate) fn load_krea2_lora_from_checkpoint(
                 continue;
             };
             let raw = ck.read(&comp.name, &t.key).map_err(|e| {
-                strassen::weights::describe_checkpoint_read_error(
+                strassen::internal::weights::describe_checkpoint_read_error(
                     ck,
                     &comp.name,
                     Some(&format!("Krea 2 LoRA {name}")),
@@ -2074,7 +2074,7 @@ pub(crate) fn run_krea2_real_gpu_pipeline<W: Write + Send>(
 
     let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
     if let Some(ev_dev) = evicted_device {
-        let _ = strassen::alloc::reclaim_idle(ev_dev, true);
+        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
     }
     let mut warm = match cached {
         Some(WarmRunner::Krea2(mut runner)) => {
@@ -2185,8 +2185,8 @@ mod tests {
     use qwen_image_2::{QWEN2_VAE_RMS_NORM_EPS, QwenImage21VaeConfig, QwenImageVaeVariant};
     use serde_json::json;
     use strassen::engine::Engine;
-    use strassen::kernels::{QuantLane, SmArch};
-    use strassen::v1::weights::WeightLoader;
+    use strassen::{QuantLane, SmArch};
+    use strassen::weights::WeightLoader;
 
     use super::*;
 

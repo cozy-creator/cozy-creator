@@ -10,19 +10,18 @@ use serde::{Deserialize, Serialize};
 use strassen::adapter::{AttentionPolicy, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::kernels::QuantLane;
+use strassen::QuantLane;
 use strassen::model::{GenerateOutput, GenerateRequest, Pipeline, RunCallbacks, TaskKind};
-use strassen::models::ModelFamily;
 use strassen::nn::{
     AdalnTable, AttnSpec, Attention, LayerNorm, Linear, LinearPrologue, RMSNorm, RopeLayout,
     RopeTable, UlyssesMode, add_in_place, affine_modulate, copy_into, euler_step_in_place,
     gate_residual_in_place, mul, scale_in_place, silu, to_dtype,
 };
 use strassen::scheduler::f32_to_bf16_bits;
-use strassen::tensor::LatentStats;
-use strassen::v1::graph::{StepGraph, geometry_hash};
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
+use strassen::internal::tensor::LatentStats;
+use strassen::graph::{StepGraph, geometry_hash};
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
 pub use strassen_components::fixture::deterministic_bf16_vec;
 use strassen_components::schedule::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
 
@@ -937,7 +936,7 @@ impl Ltx25Pipeline {
         self.engine.release_ephemeral_buffers();
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            let _ = strassen::alloc::reclaim_idle(self.engine.device_ordinal(), true);
+            let _ = strassen::internal::alloc::reclaim_idle(self.engine.device_ordinal(), true);
         }
     }
 
@@ -1627,8 +1626,8 @@ impl Ltx25Pipeline {
 }
 
 impl Pipeline for Ltx25Pipeline {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::Ltx25
+    fn family(&self) -> &'static str {
+        "ltx25"
     }
 
     fn variant(&self) -> &str {
@@ -1830,7 +1829,7 @@ pub fn run_cuda_benchmark(cfg: &Ltx25BenchConfig) -> Result<Ltx25BenchReport> {
 
     use strassen::engine::EngineConfig;
     use strassen::model::NoopCallbacks;
-    use strassen::tensor::summarize_bf16_latent;
+    use strassen::internal::tensor::summarize_bf16_latent;
     use tensorfs::store::Checkpoint;
 
     if !cfg.synthetic && cfg.store_path.is_none() {
@@ -2022,9 +2021,9 @@ fn resolve_sigmas(config: &Ltx25BenchConfig) -> Result<Vec<f64>> {
 mod tests {
     use std::sync::atomic::AtomicBool;
 
-    use strassen::kernels::SmArch;
+    use strassen::SmArch;
     use strassen::model::NoopCallbacks;
-    use strassen::tensor::summarize_bf16_latent;
+    use strassen::internal::tensor::summarize_bf16_latent;
 
     use super::*;
     use crate::{LTX25_PINNED_TENSOR_COUNT, LTX25_TENSORS_PER_BLOCK, Ltx25Variant};
@@ -2078,7 +2077,7 @@ mod tests {
         let mut p1 = Ltx25Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 42, true)
             .unwrap()
             .with_scratch_bytes(8 * 1024 * 1024);
-        assert_eq!(p1.family(), ModelFamily::Ltx25);
+        assert_eq!(p1.family(), "ltx25");
         assert!(p1.supports_task(TaskKind::TextToVideo));
         assert!(p1.supports_task(TaskKind::ImageToVideo));
         assert!(p1.supports_task(TaskKind::AudioVideo));

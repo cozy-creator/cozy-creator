@@ -11,8 +11,8 @@ use strassen::nn::{
     contiguous, gelu, gelu_tanh,
 };
 use strassen::scheduler::f32_to_bf16_bits;
-use strassen::v1::tensor::Tensor;
-use strassen::v1::weights::{WeightLoader, WeightTensor};
+use strassen::tensor::Tensor;
+use strassen::weights::{WeightLoader, WeightTensor};
 use strassen::{Error, Result};
 use strassen_media::image::RgbImage;
 

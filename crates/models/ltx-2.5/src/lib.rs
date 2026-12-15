@@ -102,16 +102,16 @@ pub use vocoder::{
 };
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::{
+use strassen::internal::graph::{
     BlockGraphSpec, BlockStreamSchedule, ScheduleVerification, VmmBudget,
     build_block_stream_schedule, verify_schedule,
 };
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{
-    BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily,
+use strassen::internal::kernels::{BlockKernelOp, QuantLane};
+use strassen::internal::models::{
+    BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
 use strassen::scheduler::rational_time_shift;
-use strassen::v1::weights::{WeightLoader, WeightManifest};
+use strassen::weights::{WeightLoader, WeightManifest};
 use tensorfs::format::Component;
 
 pub const LTX25_FPS: f64 = 24.0;
@@ -1178,7 +1178,7 @@ impl Ltx25Model {
 
     pub fn estimate_region_bytes_for_lane(&self, lane: QuantLane) -> (u64, u64) {
         let manifest = self.manifest();
-        let bytes_of = |w: &strassen::v1::weights::ExpectedWeight| -> u64 {
+        let bytes_of = |w: &strassen::weights::ExpectedWeight| -> u64 {
             let elems = w.shape.numel().unwrap_or(0) as u64;
             let raw = match ltx25_tensor_lane(lane, &w.key) {
                 QuantLane::Bf16 | QuantLane::Fp16 => elems * 2,
@@ -1188,6 +1188,7 @@ impl Ltx25Model {
                 QuantLane::Nvfp4 | QuantLane::SvdqNvfp4 | QuantLane::W4A8ConvRot => {
                     elems / 2 + elems / 16 + w.shape.as_slice().first().copied().unwrap_or(1) as u64 * 4
                 }
+                _ => elems * 2,
             };
             (raw + 255) & !255
         };
@@ -1297,8 +1298,8 @@ impl Ltx25Model {
 }
 
 impl DitArchitecture for Ltx25Model {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::Ltx25
+    fn family(&self) -> &'static str {
+        "ltx25"
     }
 
     fn variant_name(&self) -> String {
@@ -1368,7 +1369,7 @@ impl DitArchitecture for Ltx25Model {
 mod tests {
     use std::collections::BTreeMap;
 
-    use strassen::graph::ResidencyMode;
+    use strassen::internal::graph::ResidencyMode;
     use tensorfs::format::{Body, ClassRef, Config, Dtype, Location, Tensor};
 
     use super::*;

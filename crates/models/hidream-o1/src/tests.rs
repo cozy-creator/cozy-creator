@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use strassen::engine::Engine;
-use strassen::kernels::{QuantLane, SmArch};
-use strassen::models::{DitArchitecture, ModelFamily};
-use strassen::tokenizer::Tokenizer;
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::weights::WeightLoader;
+use strassen::{QuantLane, SmArch};
+use strassen::DitArchitecture;
+use strassen::internal::tokenizer::Tokenizer;
+use strassen::ctx::StepCtx;
+use strassen::weights::WeightLoader;
 use strassen_media::image::RgbImage;
 use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as TfsTensor};
 
@@ -126,11 +126,7 @@ fn manifest_matches_tensorfs_family_758_keys_and_skips_lm_head() {
     );
 
     let model = HiDreamO1Model::full();
-    assert_eq!(model.family(), ModelFamily::HiDreamO1);
-    assert_eq!(
-        serde_json::to_string(&ModelFamily::HiDreamO1).unwrap(),
-        "\"hidream-o1\""
-    );
+    assert_eq!(model.family(), "hidream-o1");
     assert_eq!(model.component_name(), HIDREAM_O1_COMPONENT_NAME);
     assert_eq!(model.class_names(), &[HIDREAM_O1_CLASS_NAME]);
 

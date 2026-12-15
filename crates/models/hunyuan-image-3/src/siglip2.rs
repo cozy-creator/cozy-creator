@@ -12,9 +12,9 @@
 use strassen::nn::{
     Attention, AttnSpec, LayerNorm, Linear, UlyssesMode, add_in_place, gelu, gelu_tanh,
 };
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader, WeightTensor};
+use strassen::ctx::StepCtx;
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader, WeightTensor};
 use strassen::{Error, Result};
 
 use crate::config::{LightProjectorConfig, Siglip2Config};

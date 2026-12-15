@@ -27,18 +27,18 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use strassen::engine::Engine;
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::QuantLane;
+use strassen::internal::graph::BlockGraphSpec;
+use strassen::QuantLane;
 use strassen::model::RunCallbacks;
-use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily};
+use strassen::internal::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
 use strassen::nn::{
     AdalnTable, AttnSpec, Attention, Linear, RMSNorm, RopeLayout, RopeTable, add_in_place, cat,
     copy_into, gate_residual_in_place, scale_in_place, silu, swiglu, to_dtype,
 };
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::graph::{GraphStats, StepGraph, geometry_hash};
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest, WeightTensor};
+use strassen::ctx::StepCtx;
+use strassen::graph::{GraphStats, StepGraph, geometry_hash};
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest, WeightTensor};
 use tensorfs::format::Component;
 
 use crate::pdd::{AdalnTableLayout, H3_PDD8_HEAD_ROW_CHUNK, PddOutputHeadBank};
@@ -1354,7 +1354,7 @@ impl H3ImageVaeBridge {
         }
         let stats = self.decoder.config.latent_stats()?;
         let z_denorm = stats.denormalize_tensor(ctx, z_normalized_4d)?;
-        let z_cast = strassen::v1::nn::to_dtype(ctx, &z_denorm, self.decoder.weight_dtype())?;
+        let z_cast = strassen::nn::to_dtype(ctx, &z_denorm, self.decoder.weight_dtype())?;
         let decoded = self.decoder.decode_clip(ctx, &z_cast, use_tiling)?;
         let (h, w) = (decoded.dim(2)?, decoded.dim(3)?);
         let vals = ctx.to_host_f32(&decoded.contiguous(ctx)?)?;
@@ -1457,8 +1457,8 @@ impl MinimaxH3ImageModel {
 }
 
 impl DitArchitecture for MinimaxH3ImageModel {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::MinimaxH3Image
+    fn family(&self) -> &'static str {
+        "minimax-h3-image"
     }
 
     fn variant_name(&self) -> String {
@@ -2824,7 +2824,7 @@ mod tests {
 
     #[test]
     fn h3_image_vae_bridge_roundtrips_shared_encoder_and_image2d_decoder() {
-        use strassen::kernels::QuantLane;
+        use strassen::QuantLane;
 
         let enc_cfg = H3VaeEncoderConfig {
             in_channels: 3,
@@ -2908,7 +2908,7 @@ mod tests {
 
     #[test]
     fn h3_image_adaln_pruned_manifest_from_component_and_6step_denoise() {
-        use strassen::kernels::SmArch;
+        use strassen::SmArch;
         use strassen::model::NoopCallbacks;
         use tensorfs::format::{
             Body, ClassRef, Config as TfsConfig, Dtype as TfsDtype, Location, Tensor as TfsTensor,
@@ -3052,7 +3052,7 @@ mod tests {
 
     #[test]
     fn h3_image_denoise_6step_keeps_constant_bounded_scratch_across_blocks_and_steps() {
-        use strassen::kernels::SmArch;
+        use strassen::SmArch;
         use strassen::model::NoopCallbacks;
 
         let engine = Engine::cpu(SmArch::Sm120);
@@ -3142,7 +3142,7 @@ mod tests {
 
     #[test]
     fn h3_image_learned_rmsnorm_weights_affect_denoise_output() {
-        use strassen::kernels::SmArch;
+        use strassen::SmArch;
         use strassen::model::NoopCallbacks;
 
         let engine = Engine::cpu(SmArch::Sm120);
@@ -3218,7 +3218,7 @@ mod tests {
         let target_rows: Vec<f32> = (0..96).map(|i| 0.15 * ((i % 7) as f32 - 3.0)).collect();
 
         let run_with_map =
-            |map: BTreeMap<String, (Vec<u8>, strassen::v1::tensor::DimVec, DType)>| -> Vec<f32> {
+            |map: BTreeMap<String, (Vec<u8>, strassen::tensor::DimVec, DType)>| -> Vec<f32> {
                 let loader =
                     WeightLoader::from_host_bytes_on_engine(Arc::clone(&engine), map).unwrap();
                 let weights = MinimaxH3ImageWeights::load(&cfg, &loader).unwrap();
@@ -3267,7 +3267,7 @@ mod tests {
 
     #[test]
     fn h3_image_gpu_heads_proj_in_and_euler_match_cpu_reference() {
-        use strassen::kernels::SmArch;
+        use strassen::SmArch;
 
         let engine = Engine::cpu(SmArch::Sm90);
         let ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
@@ -3308,7 +3308,7 @@ mod tests {
             "proj_in.weight".into(),
             (
                 encode_f32(&proj_in_w),
-                strassen::v1::tensor::DimVec::from_slice(&[hidden, patch_dim]).unwrap(),
+                strassen::tensor::DimVec::from_slice(&[hidden, patch_dim]).unwrap(),
                 DType::F32,
             ),
         );
@@ -3316,7 +3316,7 @@ mod tests {
             "proj_in.bias".into(),
             (
                 encode_f32(&proj_in_b),
-                strassen::v1::tensor::DimVec::from_slice(&[hidden]).unwrap(),
+                strassen::tensor::DimVec::from_slice(&[hidden]).unwrap(),
                 DType::F32,
             ),
         );
@@ -3331,7 +3331,7 @@ mod tests {
                 format!("pdd_proj_out.{s}.weight"),
                 (
                     encode_f32(&w),
-                    strassen::v1::tensor::DimVec::from_slice(&[patch_dim, hidden]).unwrap(),
+                    strassen::tensor::DimVec::from_slice(&[patch_dim, hidden]).unwrap(),
                     DType::F32,
                 ),
             );
@@ -3339,7 +3339,7 @@ mod tests {
                 format!("pdd_proj_out.{s}.bias"),
                 (
                     encode_f32(&b),
-                    strassen::v1::tensor::DimVec::from_slice(&[patch_dim]).unwrap(),
+                    strassen::tensor::DimVec::from_slice(&[patch_dim]).unwrap(),
                     DType::F32,
                 ),
             );
@@ -3423,7 +3423,7 @@ mod tests {
 
     #[test]
     fn h3_image_step_graph_capture_and_ffn_chunk_policy() {
-        use strassen::kernels::SmArch;
+        use strassen::SmArch;
         use strassen::model::NoopCallbacks;
 
         // 1. Verify `ffn_chunk >= 4096` (full seq when `<= 4096` on standard/large GPUs,
@@ -3561,7 +3561,7 @@ mod tests {
     #[test]
     fn minimax_h3_image_pipeline_set_loras_perturbs_and_restores_output() {
         use strassen::model::NoopCallbacks;
-        use strassen::v1::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
+        use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
 
         let mut cfg = MinimaxH3ImageConfig::canonical();
         cfg.dit.modulation = MinimaxH3Modulation::Full;
@@ -3579,7 +3579,7 @@ mod tests {
         cfg.dit.time_embed_dim = 32;
         cfg.adaln_table_layout = None;
 
-        let engine = Engine::cpu(strassen::kernels::SmArch::Sm90);
+        let engine = Engine::cpu(strassen::SmArch::Sm90);
         let mut pipe =
             MinimaxH3ImagePipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 42)
                 .unwrap()
@@ -3693,7 +3693,7 @@ mod tests {
             cfg.adaln_table_layout = (modulation == MinimaxH3Modulation::AdalnPruned)
                 .then(|| h3_image_adaln_table_layout().unwrap());
 
-            let engine = Engine::cpu(strassen::kernels::SmArch::Sm90);
+            let engine = Engine::cpu(strassen::SmArch::Sm90);
             let mut pipe =
                 MinimaxH3ImagePipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 77)
                     .unwrap()

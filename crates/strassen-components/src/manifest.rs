@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
-use strassen::v1::adapter::QuantPolicy;
+use strassen::adapter::QuantPolicy;
 use tensorfs::format::Component;
 
 use crate::{Error, Result};

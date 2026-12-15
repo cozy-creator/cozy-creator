@@ -25,8 +25,8 @@ use strassen::adapter::{AttentionBackend, InferenceProfile, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::model::{GenerateRequest, Pipeline, ReferenceMedia, ReferenceRole, TaskKind};
-use strassen::models::ModelFamily;
-use strassen::v1::tensor::DType;
+use crate::dispatch::ModelFamily;
+use strassen::tensor::DType;
 use strassen::{Error, Result};
 
 use crate::face_identity_app::{
@@ -53,7 +53,7 @@ use flux_3_klein::{Flux2Vae, Flux3KleinConfig, Flux3Transformer2DModel};
 #[cfg(feature = "cuda")]
 use strassen::engine::EngineConfig;
 #[cfg(feature = "cuda")]
-use strassen::v1::weights::WeightLoader;
+use strassen::weights::WeightLoader;
 #[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
 
@@ -736,7 +736,7 @@ pub(crate) fn run_flux3_klein_real_gpu_pipeline<W: Write + Send>(
 
     let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
     if let Some(ev_dev) = evicted_device {
-        let _ = strassen::alloc::reclaim_idle(ev_dev, true);
+        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
     }
     let mut warm = match cached {
         Some(WarmRunner::Flux3Klein(mut runner)) => {
@@ -847,8 +847,8 @@ mod tests {
     use sdxl::vae::{VaeConfig, VaeDecoder, VaeEncoder};
     use serde_json::json;
     use strassen::engine::Engine;
-    use strassen::kernels::{QuantLane, SmArch};
-    use strassen::v1::weights::WeightLoader;
+    use strassen::{QuantLane, SmArch};
+    use strassen::weights::WeightLoader;
 
     use super::*;
 

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use tensorfs::format::Header;
 
-use crate::graph::{VmmBudget, recommended_varena_lookahead_depth};
+use crate::raw_graph::{VmmBudget, recommended_varena_lookahead_depth};
 use crate::kernels::{QuantLane, SmArch};
 use crate::models::{BlockGroupKind, BlockGroupSpec, ExpectedTensor};
 use crate::v1::adapter::{QuantPolicy, canonicalize_module_key};
@@ -25,7 +25,7 @@ use crate::v1::engine::Engine;
 use crate::v1::graph::{GraphKey, GraphState, StepGraph};
 use crate::v1::nn;
 use crate::v1::tensor::{DType, DimVec, IntoShape, Tensor, WeightSlice};
-use crate::weights::{align_up_256, quant_lane_from_tensor};
+use crate::raw_weights::{align_up_256, quant_lane_from_tensor};
 use crate::{Error, Result};
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -39,9 +39,9 @@ use crate::cuda_ffi::varena_bridge::{VarenaUploadContext, map_varena_err};
 #[cfg(feature = "metal")]
 use crate::metal_ffi::map_metal_err;
 #[cfg(feature = "cuda")]
-use crate::weights::varena_bind::{ActiveRegionPin, BoundBlockRegion};
+use crate::raw_weights::varena_bind::{ActiveRegionPin, BoundBlockRegion};
 #[cfg(feature = "cuda")]
-use crate::weights::{BlockRegionLayout, BoundPart, BoundTensor};
+use crate::raw_weights::{BlockRegionLayout, BoundPart, BoundTensor};
 
 /// Automatic residency / streaming mode chosen for a [`StreamedBlocks`] sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -258,13 +258,13 @@ impl CheckpointSpec {
         })?;
         let is_composed_view = comp
             .assets
-            .contains_key(crate::weights::COMPOSED_ADAPTER_GRAPH_ASSET);
+            .contains_key(crate::raw_weights::COMPOSED_ADAPTER_GRAPH_ASSET);
         let mut available_keys = BTreeSet::new();
         let mut tensor_lanes = BTreeMap::new();
         let mut unsupported_keys = BTreeMap::new();
         for t in &comp.tensors {
             let alias = is_composed_view
-                .then(|| crate::weights::strip_base_layer_alias_key(&t.key))
+                .then(|| crate::raw_weights::strip_base_layer_alias_key(&t.key))
                 .flatten();
             match quant_lane_from_tensor(t) {
                 Ok(lane) => {
@@ -1683,7 +1683,7 @@ impl WeightLoader {
                 ..
             } = mode
                 && let Some(comp) = ck.header().component(&spec.component)
-                && let Some(t_hdr) = crate::weights::resolve_component_tensor(comp, &weight.key)
+                && let Some(t_hdr) = crate::raw_weights::resolve_component_tensor(comp, &weight.key)
             {
                 let src_dtype = match t_hdr.dtype.name().to_ascii_uppercase().as_str() {
                     "BF16" => DType::Bf16,
@@ -2451,7 +2451,7 @@ impl WeightLoader {
                                 spec.component
                             ))
                         })?;
-                        let t_hdr = crate::weights::resolve_component_tensor(comp, &entry.key)
+                        let t_hdr = crate::raw_weights::resolve_component_tensor(comp, &entry.key)
                             .ok_or_else(|| {
                                 Error::Weights(format!(
                                     "Metal weight {:?} missing from component {:?}",
@@ -2686,7 +2686,7 @@ fn try_pack_cuda_concat_group(
                     ..
                 } = mode
                     && let Some(comp) = ck.header().component(&spec.component)
-                    && let Some(t_hdr) = crate::weights::resolve_component_tensor(comp, &e.key)
+                    && let Some(t_hdr) = crate::raw_weights::resolve_component_tensor(comp, &e.key)
                 {
                     let Body::Encoded {
                         parts: enc_parts, ..
@@ -2795,7 +2795,7 @@ fn try_pack_cuda_concat_group(
                     ..
                 } = mode
                     && let Some(comp) = ck.header().component(&spec.component)
-                    && let Some(t_hdr) = crate::weights::resolve_component_tensor(comp, &e.key)
+                    && let Some(t_hdr) = crate::raw_weights::resolve_component_tensor(comp, &e.key)
                 {
                     match &t_hdr.body {
                         Body::Data(loc) => {
@@ -2807,7 +2807,7 @@ fn try_pack_cuda_concat_group(
                                 src_dtype,
                                 e.dtype,
                             )?;
-                            let needs_conv_perm = crate::weights::is_channels_last_conv_perm(
+                            let needs_conv_perm = crate::raw_weights::is_channels_last_conv_perm(
                                 &t_hdr.shape,
                                 &shape_u64,
                             );
@@ -2935,7 +2935,7 @@ fn pack_cuda_single_entry(
         ..
     } = mode
         && let Some(comp) = ck.header().component(&spec.component)
-        && let Some(t_hdr) = crate::weights::resolve_component_tensor(comp, &e.key)
+        && let Some(t_hdr) = crate::raw_weights::resolve_component_tensor(comp, &e.key)
     {
         match &t_hdr.body {
             Body::Data(loc) => {
@@ -2949,7 +2949,7 @@ fn pack_cuda_single_entry(
                     e.dtype,
                 )?;
                 let needs_conv_perm =
-                    crate::weights::is_channels_last_conv_perm(&t_hdr.shape, &shape_u64);
+                    crate::raw_weights::is_channels_last_conv_perm(&t_hdr.shape, &shape_u64);
                 let (role, stored_dtype, len) = if e.dtype == DType::Bf16
                     && (!src_dtype.eq_ignore_ascii_case("BF16") || needs_conv_perm)
                 {
@@ -4709,7 +4709,7 @@ mod tests {
         assert_eq!(bv.region_offset, bk.region_offset + 384);
 
         // DirectChunkPlan MUST accept the packed back-to-back region layout cleanly!
-        let plan = crate::weights::DirectChunkPlan::try_from_layout(
+        let plan = crate::raw_weights::DirectChunkPlan::try_from_layout(
             ck.header(),
             &layout,
             layout.aligned_bytes as usize,

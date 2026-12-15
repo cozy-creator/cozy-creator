@@ -21,7 +21,7 @@
 
 use strassen::ctx::StepCtx;
 use strassen::nn;
-use strassen::v1::tensor::{Layout, Tensor};
+use strassen::tensor::{Layout, Tensor};
 
 /// Megapixel area threshold (`1.5 MiP`) above which SDXL automatically enables HiDiffusion.
 pub const SDXL_HIDIFFUSION_NATIVE_MEGAPIXELS: f64 = 1.5;

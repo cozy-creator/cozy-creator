@@ -18,13 +18,13 @@
 //!     FP64-computed interleaved 3D MRoPE with `RopeLayout::SplitHalf` and `IMAGE_POSITION_OFFSET = 65536`).
 //!   - SwiGLU MLP (`w1, w3: 4608 -> 12288`, `w2: 12288 -> 4608`, no bias).
 
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::graph::{StepGraph, geometry_hash};
-use strassen::v1::nn::{
+use strassen::ctx::StepCtx;
+use strassen::graph::{StepGraph, geometry_hash};
+use strassen::nn::{
     self, Attention, AttnSpec, GateMode, LayerNorm, Linear, RMSNorm, RopeLayout, RopeTable,
 };
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
 use strassen::{Error, Result};
 use strassen_components::rope::persist_tensor;
 

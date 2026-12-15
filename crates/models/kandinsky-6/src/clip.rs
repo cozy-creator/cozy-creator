@@ -10,9 +10,9 @@ use serde_json::{Map, Value, json};
 use strassen::ctx::StepCtx;
 use strassen::nn::{self, AttnSpec, Attention, LayerNorm, Linear, UlyssesMode};
 use strassen::scheduler::f32_to_bf16_bits;
-use strassen::tokenizer::Tokenizer;
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
+use strassen::internal::tokenizer::Tokenizer;
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
 use tensorfs::format::Component;
 
 use crate::{Kandinsky6Error, Result};

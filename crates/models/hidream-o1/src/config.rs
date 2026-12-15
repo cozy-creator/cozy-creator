@@ -4,12 +4,12 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::{BlockGraphSpec, BlockKernelOp};
-use strassen::kernels::QuantLane;
-use strassen::models::{
-    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily,
+use strassen::internal::graph::{BlockGraphSpec, BlockKernelOp};
+use strassen::QuantLane;
+use strassen::internal::models::{
+    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
-use strassen::v1::weights::{WeightLoader, WeightManifest};
+use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
 use tensorfs::format::Component;
 
@@ -648,8 +648,8 @@ impl HiDreamO1Model {
 }
 
 impl DitArchitecture for HiDreamO1Model {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::HiDreamO1
+    fn family(&self) -> &'static str {
+        "hidream-o1"
     }
 
     fn variant_name(&self) -> String {

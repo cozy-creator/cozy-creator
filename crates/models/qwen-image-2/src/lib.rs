@@ -54,14 +54,14 @@ pub use vae::{
 use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::{
+use strassen::internal::graph::{
     BlockGraphSpec, ResidencyMode, ScheduleVerification, StreamingPlanSummary, VmmBudget,
     build_block_stream_schedule, verify_multi_step_schedule,
 };
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily};
+use strassen::internal::kernels::{BlockKernelOp, QuantLane};
+use strassen::internal::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits, quantize_bf16};
-use strassen::v1::weights::{WeightLoader, WeightManifest};
+use strassen::weights::{WeightLoader, WeightManifest};
 pub use strassen_components::schedule::{
     linear_seq_shift as calculate_shift, stretch_shift_to_terminal,
 };
@@ -379,6 +379,7 @@ impl QwenImage2Model {
             QuantLane::Bf16 | QuantLane::Fp16 => 200,
             QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise | QuantLane::Fp8Tensorwise => 102,
             QuantLane::W4A8ConvRot | QuantLane::Nvfp4 | QuantLane::SvdqNvfp4 => 56,
+            _ => 200,
         };
         let manifest = self.manifest();
         manifest
@@ -403,8 +404,8 @@ impl QwenImage2Model {
 }
 
 impl DitArchitecture for QwenImage2Model {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::QwenImage2
+    fn family(&self) -> &'static str {
+        "qwen-image-2"
     }
 
     fn variant_name(&self) -> String {
@@ -1681,22 +1682,8 @@ mod tests {
     #[test]
     fn vmm_decomposition_passes_across_6g_to_180g_for_1mp_and_4mp() {
         let model = QwenImage2Model::base_21();
-        let geom_1mp = DenoiseGeometry {
-            width: 1024,
-            height: 1024,
-            frames: 1,
-            batch: 1,
-            text_tokens: 128,
-            reference_tokens: 0,
-        };
-        let geom_4mp = DenoiseGeometry {
-            width: 2048,
-            height: 2048,
-            frames: 1,
-            batch: 1,
-            text_tokens: 128,
-            reference_tokens: 0,
-        };
+        let geom_1mp = DenoiseGeometry::image(1024, 1024).with_text_tokens(128);
+        let geom_4mp = DenoiseGeometry::image(2048, 2048).with_text_tokens(128);
         for (label, geom) in [("1MP", &geom_1mp), ("4MP", &geom_4mp)] {
             for lane in [QuantLane::Bf16, QuantLane::Int8ConvRot, QuantLane::Nvfp4] {
                 let plans = plan_vmm_matrix(&model, geom, lane).unwrap();

@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 use strassen::ctx::StepCtx;
-use strassen::v1::tensor::{DType, Layout, Tensor};
+use strassen::tensor::{DType, Layout, Tensor};
 pub use strassen_media::mask::{
     DEFAULT_INPAINT_BOX_BLUR_PASSES as SDXL_INPAINT_BOX_BLUR_PASSES,
     DEFAULT_INPAINT_FADE_PX as SDXL_INPAINT_DEFAULT_FADE_PX,
@@ -671,8 +671,8 @@ mod tests {
     use std::sync::Arc;
 
     use strassen::engine::Engine;
-    use strassen::kernels::{QuantLane, SmArch};
-    use strassen::v1::weights::WeightLoader;
+    use strassen::{QuantLane, SmArch};
+    use strassen::weights::WeightLoader;
 
     use super::*;
     use crate::{SdxlStepState, SdxlUnet, deterministic_f32_vec};

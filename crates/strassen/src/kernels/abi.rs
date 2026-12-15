@@ -5,14 +5,20 @@
 
 use std::ffi::{c_int, c_void};
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", test))]
 use std::path::Path;
 
 #[cfg(feature = "cuda")]
 use libloading::Library;
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", test))]
 use crate::{Error, Result};
+
+/// Current C-ABI version expected from precompiled `libstrassen_kernels_sm{arch}.so` sidecars.
+pub const SIDECAR_ABI_VERSION: u32 = 1;
+
+/// C-ABI version probe exported by `strassen_elementwise.cu` (`cozy_kernels_abi_version`).
+pub type FnCozyKernelsAbiVersion = unsafe extern "C" fn() -> u32;
 
 /// CUDA Driver result code (`0 == CUDA_SUCCESS`).
 pub type CuResult = c_int;
@@ -205,55 +211,6 @@ pub type FnStrassenNvfp4Gemm = unsafe extern "C" fn(
     k: c_int,
     stream: CuStream,
 ) -> CuResult;
-
-pub type FnCozyRmsRope = unsafe extern "C" fn(
-    q: *const c_void,
-    k: *const c_void,
-    freqs: *const c_void,
-    q_scale: *const c_void,
-    k_scale: *const c_void,
-    q_out: *mut c_void,
-    k_out: *mut c_void,
-    batch: i64,
-    dim1: i64,
-    dim2: i64,
-    head_dim: i64,
-    rot_dim: i64,
-    freqs_batch: i64,
-    freqs_dim1: i64,
-    freqs_dim2: i64,
-    q_s0: i64,
-    q_s1: i64,
-    q_s2: i64,
-    q_s3: i64,
-    k_s0: i64,
-    k_s1: i64,
-    k_s2: i64,
-    k_s3: i64,
-    qo_s0: i64,
-    qo_s1: i64,
-    qo_s2: i64,
-    qo_s3: i64,
-    ko_s0: i64,
-    ko_s1: i64,
-    ko_s2: i64,
-    ko_s3: i64,
-    f_s0: i64,
-    f_s1: i64,
-    f_s2: i64,
-    f_s3: i64,
-    f_s4: i64,
-    f_s5: i64,
-    qs_stride: i64,
-    ks_stride: i64,
-    epsilon: f32,
-    input_dtype_code: c_int,
-    freqs_dtype_code: c_int,
-    scale_dtype_code: c_int,
-    has_k: bool,
-    split_half: bool,
-    stream: CuStream,
-);
 
 pub type FnCozyInt8MmaSyncGemm = unsafe extern "C" fn(
     q: *const i8,
@@ -2190,14 +2147,13 @@ impl StrassenCudnnBundle {
 }
 
 /// Optional quantized/TMA/SVDQ/Conv8/RMS-RoPE function table resolved from `strassen_cozy_shim.cu`
-/// (and legacy `cozy_*` / `launch_rms_rope_kernel` exports) inside `libstrassen_kernels_sm{arch}.so`.
+/// (and `cozy_*` exports) inside `libstrassen_kernels_sm{arch}.so`.
 ///
 /// Deliberately neither `Clone` nor `Copy` and held privately inside [`KernelSidecarBundle`]
 /// so resolved function pointers can never outlive the loaded `Library`.
 #[cfg(feature = "cuda")]
 pub(crate) struct StrassenQuantOpsBundle {
     pub(crate) rms_rope_c: Option<FnStrassenRmsRope>,
-    pub(crate) rms_rope_legacy: Option<FnCozyRmsRope>,
     pub(crate) int8_rotate_quantize: Option<FnCozyInt8RotateQuantize>,
     pub(crate) int8_rotate_quantize_prologue: Option<FnCozyInt8RotateQuantize>,
     pub(crate) int8_mma_sync_gemm: Option<FnCozyInt8MmaSyncGemm>,
@@ -2364,10 +2320,6 @@ impl StrassenQuantOpsBundle {
             Self {
                 rms_rope_c: lib
                     .get::<FnStrassenRmsRope>(b"strassen_rms_rope\0")
-                    .ok()
-                    .map(|s| *s),
-                rms_rope_legacy: lib
-                    .get::<FnCozyRmsRope>(b"launch_rms_rope_kernel\0")
                     .ok()
                     .map(|s| *s),
                 int8_rotate_quantize,
@@ -2564,6 +2516,34 @@ pub struct KernelSidecarBundle {
     quant: StrassenQuantOpsBundle,
 }
 
+/// Validate the optional `cozy_kernels_abi_version` symbol reported by a loaded sidecar.
+///
+/// - Present and matching [`SIDECAR_ABI_VERSION`]: succeeds.
+/// - Present and mismatched: fails closed with [`Error::Kernel`].
+/// - Absent (legacy `strassen-v0.29.15` sidecars before the `strassen-v0.1.0` rebuild): logs a
+///   one-time warning and allows loading for transitional compatibility.
+#[cfg(any(feature = "cuda", test))]
+fn validate_sidecar_abi_version(version: Option<u32>, path: &Path) -> Result<()> {
+    match version {
+        Some(v) if v == SIDECAR_ABI_VERSION => Ok(()),
+        Some(v) => Err(Error::Kernel(format!(
+            "sidecar ABI mismatch for {}: expected v{SIDECAR_ABI_VERSION}, got v{v}",
+            path.display()
+        ))),
+        None => {
+            static WARNED_MISSING_ABI: std::sync::Once = std::sync::Once::new();
+            WARNED_MISSING_ABI.call_once(|| {
+                tracing::warn!(
+                    path = %path.display(),
+                    expected_abi = SIDECAR_ABI_VERSION,
+                    "loaded legacy Strassen kernel sidecar without `cozy_kernels_abi_version`; rebuild sidecars for strassen v0.1.0"
+                );
+            });
+            Ok(())
+        }
+    }
+}
+
 #[cfg(feature = "cuda")]
 impl KernelSidecarBundle {
     /// Open a precompiled C-ABI kernel sidecar library built from `strassen_elementwise.cu`,
@@ -2577,6 +2557,13 @@ impl KernelSidecarBundle {
                 path.display()
             ))
         })?;
+        // SAFETY: `cozy_kernels_abi_version` takes no arguments and returns a `u32` ABI version.
+        let abi_version = unsafe {
+            lib.get::<FnCozyKernelsAbiVersion>(b"cozy_kernels_abi_version\0")
+                .ok()
+                .map(|f| (*f)())
+        };
+        validate_sidecar_abi_version(abi_version, path)?;
         let elementwise = StrassenElementwiseBundle::try_from_library(&lib);
         let cudnn = StrassenCudnnBundle::try_from_library(&lib);
         let ltx_ops = StrassenLtxOpsBundle::try_from_library(&lib);
@@ -2706,13 +2693,13 @@ impl KernelSidecarBundle {
         self.quant.int8_rotate_quantize_prologue.is_some()
     }
 
-    /// Whether the loaded sidecar exports Cozy's fused `rms_rope` (`strassen_rms_rope` or `launch_rms_rope_kernel`).
+    /// Whether the loaded sidecar exports Cozy's fused `rms_rope` (`strassen_rms_rope`).
     #[inline]
     pub fn has_rms_rope(&self) -> bool {
-        self.quant.rms_rope_c.is_some() || self.quant.rms_rope_legacy.is_some()
+        self.quant.rms_rope_c.is_some()
     }
 
-    /// Whether the loaded sidecar exports `launch_rms_rope_kernel`, `cozy_int8_gemv`,
+    /// Whether the loaded sidecar exports `strassen_rms_rope`, `cozy_int8_gemv`,
     /// `cozy_fp8_quantize`, or `cozy_svdq_*`.
     #[inline]
     pub fn has_optional_cozy_extensions(&self) -> (bool, bool, bool, bool) {
@@ -3099,6 +3086,7 @@ mod tests {
             "STRASSEN_EXPORT int strassen_row_softmax_bf16(",
             "STRASSEN_EXPORT int strassen_gather_rows_bf16(",
             "STRASSEN_EXPORT int strassen_moe_combine_bf16(",
+            "STRASSEN_EXPORT uint32_t cozy_kernels_abi_version(",
         ] {
             assert!(
                 ew_src.contains(sym),
@@ -3397,7 +3385,6 @@ mod tests {
 
             let quant = StrassenQuantOpsBundle::from_library(&this_lib);
             assert!(quant.rms_rope_c.is_none());
-            assert!(quant.rms_rope_legacy.is_none());
             assert!(quant.int8_rotate_quantize.is_none());
             assert!(quant.int8_rotate_quantize_prologue.is_none());
             assert!(quant.int8_mma_sync_gemm.is_none());
@@ -3462,5 +3449,16 @@ mod tests {
                 (false, false, false, false)
             );
         }
+    }
+
+    #[test]
+    fn sidecar_abi_version_validation_fails_closed_on_mismatch() {
+        let p = Path::new("/tmp/libstrassen_kernels_sm120.so");
+        validate_sidecar_abi_version(Some(SIDECAR_ABI_VERSION), p).unwrap();
+        validate_sidecar_abi_version(None, p).unwrap();
+        let err = validate_sidecar_abi_version(Some(SIDECAR_ABI_VERSION + 1), p).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("sidecar ABI mismatch"), "unexpected error: {msg}");
+        assert!(msg.contains("expected v1, got v2"), "unexpected error: {msg}");
     }
 }

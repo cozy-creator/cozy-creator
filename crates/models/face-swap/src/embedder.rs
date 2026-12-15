@@ -8,11 +8,11 @@ use face_detailer::{
     BatchNorm2d, DetectedFace, FaceDetailerError, FaceEmbedder, cosine_similarity,
 };
 use serde::{Deserialize, Serialize};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::engine::Engine;
-use strassen::v1::nn::{self, Conv2dConfig};
-use strassen::v1::tensor::{DType, Layout, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
+use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::nn::{self, Conv2dConfig};
+use strassen::tensor::{DType, Layout, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
 use strassen_media::{RgbImage, RoundingMode, resize_bilinear_rgb8, rgb8_to_nchw_neg1_1};
 
 use crate::align::{AlignTemplate, warp_face_align};
@@ -940,7 +940,7 @@ impl MultiRefIdentity {
 
 #[cfg(test)]
 mod unit_tests {
-    use strassen::kernels::{QuantLane, SmArch};
+    use strassen::{QuantLane, SmArch};
 
     use super::*;
 

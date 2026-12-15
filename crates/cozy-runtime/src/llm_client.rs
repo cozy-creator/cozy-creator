@@ -4213,7 +4213,7 @@ impl SharedLlmClientCache {
             0
         };
 
-        let cu_rt = strassen::cuda_ffi::CudaBlockGraphRuntime::new_on_device(dev, 0).ok();
+        let cu_rt = strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device(dev, 0).ok();
         let query_free = || -> Option<u64> {
             if let Some(ref rt) = cu_rt
                 && let Ok((free, _)) = rt.driver_arc().mem_info()
@@ -4251,9 +4251,9 @@ impl SharedLlmClientCache {
         });
         let pinned_backing_available = unpinned_incoming_vmm_bytes == 0
             || (usize::try_from(unpinned_incoming_vmm_bytes)
-                .is_ok_and(strassen::weights::live_host_admission_allows_pin)
+                .is_ok_and(strassen::internal::weights::live_host_admission_allows_pin)
                 && usize::try_from(total_incoming_vmm_bytes).is_ok_and(|total| {
-                    strassen::weights::global_pinned_host_budget().limit_bytes() >= total
+                    strassen::internal::weights::global_pinned_host_budget().limit_bytes() >= total
                 }));
 
         let stats = relieve_vram_for_llm_load_gated(
@@ -4267,7 +4267,7 @@ impl SharedLlmClientCache {
                     let _ = eng.trim_device_graph_mempool();
                     let _ = eng.release_cudnn_scratch();
                 }
-                strassen::cuda_ffi::release_loaded_cudnn_scratch(dev);
+                strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(dev);
                 if let Some(ref rt) = cu_rt {
                     let _ = rt.driver_arc().device_graph_mem_trim(dev);
                 }
@@ -4307,7 +4307,7 @@ impl SharedLlmClientCache {
                 }
                 freed
             },
-            || strassen::alloc::reclaim_idle(dev, true).unwrap_or(0) as u64,
+            || strassen::internal::alloc::reclaim_idle(dev, true).unwrap_or(0) as u64,
         );
 
         if stats.tiers_executed > 0 {
@@ -8394,7 +8394,7 @@ fn connect_or_spawn_shared_llama(
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     {
         if let Some(dev) = parse_cuda_ordinal_for_llama(&config.devices) {
-            let total_vram = strassen::cuda_ffi::CudaDriver::load()
+            let total_vram = strassen::internal::cuda_ffi::CudaDriver::load()
                 .ok()
                 .and_then(|drv| {
                     drv.device_get(dev)
@@ -8547,7 +8547,7 @@ fn spawn_companion_llama(config: &LlmClientConfig) -> Result<(LocalStream, Manag
             // Ensure this process holds a varena ledger row and ask idle peer executors to release
             // only the VRAM headroom actually needed for this LLM (derived from model weights +
             // KV/scratch, clamped to device usable VRAM) before `llama.cpp` allocates.
-            let total_vram = strassen::cuda_ffi::CudaDriver::load()
+            let total_vram = strassen::internal::cuda_ffi::CudaDriver::load()
                 .ok()
                 .and_then(|drv| {
                     drv.device_get(dev)

@@ -16,7 +16,7 @@ use std::time::Instant;
 use clap::Parser;
 use ltx_2_5::runner::Ltx25BenchConfig;
 use ltx_2_5::{LTX25_FPS, LTX25_GPU_TIERS_GIB, Ltx25LatentGrid, Ltx25Model, Result};
-use strassen::kernels::{QuantLane, SmArch};
+use strassen::{QuantLane, SmArch};
 
 #[derive(Debug, Parser)]
 #[command(

@@ -12,9 +12,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn;
-use strassen::v1::tensor::{DType, Tensor};
+use strassen::ctx::StepCtx;
+use strassen::nn;
+use strassen::tensor::{DType, Tensor};
 use strassen::{Error, Result};
 
 use crate::config::{

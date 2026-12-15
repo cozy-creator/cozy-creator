@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::kernels::{QuantLane, SmArch};
-use strassen::v1::graph::{GraphState, StepGraph};
-use strassen::v1::tensor::DType;
-use strassen::v1::weights::WeightLoader;
+use strassen::{QuantLane, SmArch};
+use strassen::graph::{GraphState, StepGraph};
+use strassen::tensor::DType;
+use strassen::weights::WeightLoader;
 use tensorfs::format::{Body, ClassRef, Component, Dtype as TfsDtype, Location, Tensor as TfsTensor};
 
 use crate::{

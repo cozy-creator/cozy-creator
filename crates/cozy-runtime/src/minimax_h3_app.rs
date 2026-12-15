@@ -90,11 +90,11 @@ use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 #[cfg(feature = "cuda")]
 use strassen::engine::ProcessGroup;
-use strassen::kernels::{QuantLane, SmArch};
+use strassen::{QuantLane, SmArch};
 use strassen::model::RunCallbacks;
-use strassen::models::ModelFamily;
+use crate::dispatch::ModelFamily;
 #[cfg(feature = "cuda")]
-use strassen::v1::weights::WeightLoader;
+use strassen::weights::WeightLoader;
 use strassen::{Error, Result};
 use tensorfs::sha256::hex_digest;
 use tensorfs::store::Checkpoint;
@@ -3443,7 +3443,7 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
     let cached = if let Some(cache) = warm_cache {
         let (hit, evicted_device) = cache.take_matching_or_evict(&warm_key);
         if let Some(ev_dev) = evicted_device {
-            let _ = strassen::alloc::reclaim_idle(ev_dev, true);
+            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
         }
         hit
     } else {
@@ -8537,7 +8537,7 @@ mod tests {
     #[test]
     fn minimax_h3_upscale_payload_parsing_plan_dispatch_and_e2e_cpu_refine() {
         use minimax_h3::regenerate::LatentResizer3DConfig;
-        use strassen::v1::weights::WeightLoader;
+        use strassen::weights::WeightLoader;
 
         // 1. Entrypoint detection & payload parsing (default 1440p, strength 0.7, ShotVideo, mention strip).
         assert!(is_minimax_h3_upscale_entrypoint("upscale"));
@@ -8821,7 +8821,7 @@ mod tests {
     #[test]
     fn minimax_h3_upscale_stage4_latent_resizer_normalizes_and_passes_scale() {
         use minimax_h3::regenerate::LatentResizer3DConfig;
-        use strassen::v1::weights::WeightLoader;
+        use strassen::weights::WeightLoader;
 
         let engine = Engine::cpu(SmArch::Sm120);
         let rz_cfg = LatentResizer3DConfig {
@@ -9068,7 +9068,7 @@ mod tests {
             guided: true,
         };
         let steppe_loader =
-            strassen::v1::weights::WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 23);
+            strassen::weights::WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 23);
         let steppe_model =
             steppe_h3_video::SteppeH3VideoTransformer::load(steppe_cfg, &steppe_loader).unwrap();
         let steppe_pipe = SteppeH3VideoPipeline::new(Arc::clone(&engine), steppe_model);

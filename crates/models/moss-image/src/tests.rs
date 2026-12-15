@@ -4,17 +4,17 @@ use std::sync::Arc;
 use strassen_components::vae::autoencoder_kl::{VaeConfig, VaeDecoder, VaeEncoder, VaeVariant};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::kernels::{QuantLane, SmArch};
+use strassen::{QuantLane, SmArch};
 use strassen::model::{
     GenerateRequest, NoopCallbacks, Pipeline, ReferenceMedia, ReferenceRole, TaskKind,
 };
-use strassen::models::{DenoiseGeometry, DitArchitecture, ModelFamily};
+use strassen::{DenoiseGeometry, DitArchitecture};
 use strassen::nn::{self, AttnSpec, LinearPrologue};
 use strassen::scheduler::MossSnappedSchedule;
 use strassen_components::fixture::{bf16_bytes_to_f32, f32_to_bf16_bytes};
-use strassen::v1::graph::StepGraph;
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::WeightLoader;
+use strassen::graph::StepGraph;
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::WeightLoader;
 use tensorfs::format::{
     Body, ClassRef, Component, Dtype as TfsDtype, Location, Tensor as TfsTensor,
 };
@@ -133,7 +133,7 @@ fn moss_json_463_tensor_manifest_exact_bijection() {
     }
 
     // Verify DitArchitecture metadata & schedule parity.
-    assert_eq!(model.family(), ModelFamily::MossImage);
+    assert_eq!(model.family(), "moss-image");
     assert_eq!(model.variant_name(), "moss-image-sft");
     assert_eq!(model.component_name(), "transformer");
     assert_eq!(model.class_names(), &["MOSSImageTransformer"]);
@@ -147,7 +147,7 @@ fn moss_json_463_tensor_manifest_exact_bijection() {
     assert!(
         spec.ops.iter().any(|op| matches!(
             op,
-            strassen::kernels::BlockKernelOp::QkRmsNormRope {
+            strassen::internal::kernels::BlockKernelOp::QkRmsNormRope {
                 heads: 24,
                 head_dim: 128,
                 interleaved: false,
@@ -870,7 +870,7 @@ fn moss_pipeline_endpoint_router_and_end_to_end_with_asymmetric_vae() {
     .expect("MossVae");
 
     let mut pipe = MossImagePipeline::new(Arc::clone(&engine), transformer, false).with_vae(vae);
-    assert_eq!(pipe.family(), ModelFamily::MossImage);
+    assert_eq!(pipe.family(), "moss-image");
 
     // Build CFG request with distinct cond (5) and uncond (3) text lengths + RGB8 Subject ref!
     let pos_emb = Tensor::from_host_bf16(
@@ -1081,7 +1081,7 @@ fn encode_text_stages_host_context_and_validates_dtype_length_and_guidance() {
     let host_ctx_t = Tensor::from_host_bf16(&raw_bytes, [seq_txt, cfg.text_dim]).expect("host t");
     assert!(matches!(
         host_ctx_t.storage(),
-        strassen::v1::tensor::StorageRef::Host(_)
+        strassen::tensor::StorageRef::Host(_)
     ));
     let dev_ctx_t = ctx
         .from_host_bf16(&raw_bytes, [seq_txt, cfg.text_dim])
@@ -1992,7 +1992,7 @@ fn load_moss_lora_from_checkpoint_honors_tensor_alpha_config_alpha_and_composed_
         .unwrap();
     let mut composed_assets = BTreeMap::new();
     composed_assets.insert(
-        strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(),
+        strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(),
         graph_obj,
     );
     let composed_comp = Component {
@@ -2077,8 +2077,8 @@ fn load_moss_lora_from_checkpoint_honors_tensor_alpha_config_alpha_and_composed_
 fn chinoll_moss_image_edit_model_component_loads_matches_all_dit_projections_and_changes_output() {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use strassen::v1::adapter::LoraSet;
-    use strassen::v1::weights::WeightLoader;
+    use strassen::adapter::LoraSet;
+    use strassen::weights::WeightLoader;
     use strassen_components::fixture::f32_to_bf16_bytes;
     use tensorfs::format::{
         Body, ClassRef, Component, Config, Dtype as TfsDtype, Header, Location, Metadata,
@@ -2409,7 +2409,7 @@ fn moss_dit_block_forward_cfg_batched_shared_qkv_matches_single_stream_forward()
 
 #[test]
 fn moss_prepared_qkv_rope_cfg_packed_and_lora_match_unfused_reference_and_manifest() {
-    use strassen::v1::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+    use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
 
     // 1. Canonical 463-tensor MOSS-Image manifest count and key bijection preserved with separate
     //    Banded-swizzle `proj_q`/`proj_k`/`proj_v` (`N = 3072`).

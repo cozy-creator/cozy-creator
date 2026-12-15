@@ -25,9 +25,9 @@ use face_swap::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strassen::tensor::DType;
-use strassen::v1::engine::Engine;
-use strassen::v1::tensor::DimVec;
-use strassen::v1::weights::WeightLoader;
+use strassen::engine::Engine;
+use strassen::tensor::DimVec;
+use strassen::weights::WeightLoader;
 use strassen_media::{CropRegion, RgbImage, RoundingMode, crop_rgb_u8, resize_bilinear_rgb8};
 
 use crate::{EvalError, Result};

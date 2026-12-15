@@ -5,12 +5,12 @@
 use std::sync::Arc;
 
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
-use strassen::v1::adapter::LoraSet;
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::engine::Engine;
-use strassen::v1::graph::{GraphStats, StepGraph};
-use strassen::v1::nn::{self, RopeTable};
-use strassen::v1::tensor::{DType, Tensor};
+use strassen::adapter::LoraSet;
+use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::graph::{GraphStats, StepGraph};
+use strassen::nn::{self, RopeTable};
+use strassen::tensor::{DType, Tensor};
 use strassen::{Error, Result};
 use strassen_components::rope::persist_rope;
 use strassen_components::vae::autoencoder_kl::{

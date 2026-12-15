@@ -116,16 +116,17 @@ use crate::wasm_host::{
     BuiltinCaller, CompiledWasmPlugin, EventSink, WIT_CONTRACT_VERSION, WasmError, WasmHostEvent,
     WasmInvokeContext, WasmSandboxConfig,
 };
-use strassen::graph::{
+use strassen::internal::graph::{
     BlockStreamSchedule, ScheduleVerification, VmmBudget, build_block_stream_schedule,
     verify_schedule,
 };
-use strassen::kernels::{KernelRegistry, QuantLane, SmArch};
-use strassen::models::{DenoiseGeometry, ModelFamily};
+use strassen::internal::kernels::{KernelRegistry, QuantLane, SmArch};
+use crate::dispatch::ModelFamily;
+use strassen::DenoiseGeometry;
 #[cfg(test)]
-use strassen::models::DitArchitecture;
-use strassen::tokenizer::{EncodeOptions, EncodedSequence, Tokenizer};
-use strassen::weights::{CheckpointResolver, ResolvedModelWeights};
+use strassen::DitArchitecture;
+use strassen::internal::tokenizer::{EncodeOptions, EncodedSequence, Tokenizer};
+use strassen::internal::weights::{CheckpointResolver, ResolvedModelWeights};
 use strassen::{Error, Result};
 
 /// Default consumer-GPU VRAM budget (6 GiB) when TensorD does not supply a cap.
@@ -1433,10 +1434,10 @@ fn te_prewarm_headroom_allows(
 
 struct PrewarmedConstruction {
     #[allow(dead_code)]
-    host: Option<strassen::weights::PrepackedHostWeights>,
+    host: Option<strassen::internal::weights::PrepackedHostWeights>,
     #[cfg(feature = "cuda")]
     #[allow(dead_code)]
-    gpu: Option<strassen::weights::varena_bind::PreuploadedGpuWeights>,
+    gpu: Option<strassen::internal::weights::varena_bind::PreuploadedGpuWeights>,
 }
 
 struct PrewarmPending {
@@ -1891,7 +1892,7 @@ impl BackgroundPrewarmCoordinator {
         // Stage 1: Background CPU weight pre-packing into the content-addressed host-RAM pool
         // (zero GPU contention; shared chunk SHAs hit cache with 0 disk I/O and 0 extra host RAM).
         #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
-        let mut host_prepack = match strassen::weights::prepack_checkpoint_regions_into_host_pool(
+        let mut host_prepack = match strassen::internal::weights::prepack_checkpoint_regions_into_host_pool(
             &primary_ck,
             &resolved_weights,
             &cancel,
@@ -1930,11 +1931,11 @@ impl BackgroundPrewarmCoordinator {
                 None
             } else {
                 match (
-                    strassen::cuda_ffi::CudaBlockGraphRuntime::new_on_device(dev_ord, 0),
+                    strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device(dev_ord, 0),
                     varena::Device::open(dev_ord),
                 ) {
                     (Ok(runtime), Ok(vdev)) => {
-                        strassen::weights::varena_bind::preupload_checkpoint_regions_async(
+                        strassen::internal::weights::varena_bind::preupload_checkpoint_regions_async(
                             &runtime,
                             vdev,
                             &primary_ck,
@@ -1993,7 +1994,7 @@ impl BackgroundPrewarmCoordinator {
             {
                 let dev_ord = parse_first_cuda_device(&ctx.devices);
                 let has_headroom =
-                    strassen::cuda_ffi::CudaBlockGraphRuntime::new_on_device(dev_ord, 0)
+                    strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device(dev_ord, 0)
                         .ok()
                         .and_then(|rt| rt.driver_arc().mem_info().ok())
                         .is_some_and(|(free, total)| {
@@ -2467,7 +2468,7 @@ impl ExecutorSession {
                 .set_host_ram_budget_bytes(self.effective_host_ram_budget_bytes());
             let primary = devs[0];
             let primary_phys_vram =
-                strassen::cuda_ffi::CudaBlockGraphRuntime::query_device_total_mem(primary)
+                strassen::internal::cuda_ffi::CudaBlockGraphRuntime::query_device_total_mem(primary)
                     .unwrap_or(0);
             let primary_total_vram = effective_gpu_capacity_bytes(
                 primary_phys_vram,
@@ -2477,7 +2478,7 @@ impl ExecutorSession {
             self.external_vram_donors.retain(|dev, _| devs.contains(dev));
             for device in devs {
                 let phys_vram =
-                    strassen::cuda_ffi::CudaBlockGraphRuntime::query_device_total_mem(device)
+                    strassen::internal::cuda_ffi::CudaBlockGraphRuntime::query_device_total_mem(device)
                         .unwrap_or(primary_phys_vram);
                 let dev_total = effective_gpu_capacity_bytes(
                     phys_vram,
@@ -3466,55 +3467,27 @@ impl ExecutorSession {
                 Err(e) => return refusal("load", "weight_validation_failed", &e.to_string()),
             };
 
-            let default_geom = match arch.family() {
-                ModelFamily::MinimaxH3 => DenoiseGeometry {
-                    width: minimax_h3::H3_DEFAULT_WIDTH,
-                    height: minimax_h3::H3_DEFAULT_HEIGHT,
-                    frames: minimax_h3::H3_MIN_FRAMES,
-                    batch: 1,
-                    text_tokens: 128,
-                    reference_tokens: 0,
-                },
-                ModelFamily::Ltx25 => DenoiseGeometry {
-                    width: 1280,
-                    height: 704,
-                    frames: 121,
-                    batch: 1,
-                    text_tokens: 128,
-                    reference_tokens: 0,
-                },
-                ModelFamily::HyNomas => DenoiseGeometry {
-                    width: hy_nomas::HY_NOMAS_DEFAULT_WIDTH,
-                    height: hy_nomas::HY_NOMAS_DEFAULT_HEIGHT,
-                    frames: hy_nomas::HY_NOMAS_DEFAULT_FRAMES,
-                    batch: 1,
-                    text_tokens: 128,
-                    reference_tokens: 0,
-                },
-                ModelFamily::Kandinsky6 => DenoiseGeometry {
-                    width: kandinsky_6::KANDINSKY6_DEFAULT_WIDTH,
-                    height: kandinsky_6::KANDINSKY6_DEFAULT_HEIGHT,
-                    frames: kandinsky_6::KANDINSKY6_DEFAULT_FRAMES,
-                    batch: 1,
-                    text_tokens: 128,
-                    reference_tokens: 0,
-                },
-                ModelFamily::MinimaxH3Image | ModelFamily::PH3Image => DenoiseGeometry {
-                    width: 1024,
-                    height: 1024,
-                    frames: 1,
-                    batch: 1,
-                    text_tokens: 128,
-                    reference_tokens: 0,
-                },
-                ModelFamily::RelayVsr => DenoiseGeometry {
-                    width: 512,
-                    height: 512,
-                    frames: 1,
-                    batch: 1,
-                    text_tokens: 0,
-                    reference_tokens: 0,
-                },
+            let default_geom = match model.family() {
+                ModelFamily::MinimaxH3 => DenoiseGeometry::video(
+                    minimax_h3::H3_DEFAULT_WIDTH,
+                    minimax_h3::H3_DEFAULT_HEIGHT,
+                    minimax_h3::H3_MIN_FRAMES,
+                ),
+                ModelFamily::Ltx25 => DenoiseGeometry::video(1280, 704, 121),
+                ModelFamily::HyNomas => DenoiseGeometry::video(
+                    hy_nomas::HY_NOMAS_DEFAULT_WIDTH,
+                    hy_nomas::HY_NOMAS_DEFAULT_HEIGHT,
+                    hy_nomas::HY_NOMAS_DEFAULT_FRAMES,
+                ),
+                ModelFamily::Kandinsky6 => DenoiseGeometry::video(
+                    kandinsky_6::KANDINSKY6_DEFAULT_WIDTH,
+                    kandinsky_6::KANDINSKY6_DEFAULT_HEIGHT,
+                    kandinsky_6::KANDINSKY6_DEFAULT_FRAMES,
+                ),
+                ModelFamily::MinimaxH3Image | ModelFamily::PH3Image => {
+                    DenoiseGeometry::image(1024, 1024).with_text_tokens(128)
+                }
+                ModelFamily::RelayVsr => DenoiseGeometry::image(512, 512).with_text_tokens(0),
                 _ => DenoiseGeometry::image_1024(),
             };
             let act_bytes = arch.estimate_activation_bytes(&default_geom);
@@ -3891,14 +3864,12 @@ impl ExecutorSession {
                 Ok(r) => r,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
             };
-            let geometry = DenoiseGeometry {
-                width: orbit_req.width,
-                height: orbit_req.height,
-                frames: minimax_h3::ORBIT_GENERATED_FRAMES,
-                batch: 1,
-                text_tokens: 128,
-                reference_tokens: 1,
-            };
+            let geometry = DenoiseGeometry::video(
+                orbit_req.width,
+                orbit_req.height,
+                minimax_h3::ORBIT_GENERATED_FRAMES,
+            )
+            .with_reference_tokens(1);
             let timesteps = loaded
                 .model
                 .as_dit()
@@ -3970,14 +3941,7 @@ impl ExecutorSession {
                     Err(detail) => return make_prepare_err(prep.request_id, detail),
                 };
             let (comp_h, comp_w, _kept_h) = up_req.resolution.canonical_16_9();
-            let geometry = DenoiseGeometry {
-                width: comp_w,
-                height: comp_h,
-                frames: minimax_h3::H3_MIN_FRAMES,
-                batch: 1,
-                text_tokens: 128,
-                reference_tokens: 0,
-            };
+            let geometry = DenoiseGeometry::video(comp_w, comp_h, minimax_h3::H3_MIN_FRAMES);
             let timesteps = minimax_h3::regenerate::regenerate_sigmas(up_req.strength)
                 .unwrap_or_default();
             let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
@@ -4046,14 +4010,9 @@ impl ExecutorSession {
                 Ok(r) => r,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
             };
-            let geometry = DenoiseGeometry {
-                width: h3_req.width,
-                height: h3_req.height,
-                frames: h3_req.num_frames,
-                batch: 1,
-                text_tokens: 128,
-                reference_tokens: h3_req.references.len() as u32,
-            };
+            let geometry =
+                DenoiseGeometry::video(h3_req.width, h3_req.height, h3_req.num_frames)
+                    .with_reference_tokens(h3_req.references.len() as u32);
             let timesteps = loaded
                 .model
                 .as_dit()
@@ -4134,18 +4093,13 @@ impl ExecutorSession {
                     ),
                 );
             }
-            let geometry = DenoiseGeometry {
-                width: img_req.width,
-                height: img_req.height,
-                frames: 1,
-                batch: 1,
-                text_tokens: 128,
-                reference_tokens: estimate_reference_tokens(
+            let geometry = DenoiseGeometry::image(img_req.width, img_req.height)
+                .with_text_tokens(128)
+                .with_reference_tokens(estimate_reference_tokens(
                     img_req.width,
                     img_req.height,
                     img_req.references.len() as u32,
-                ),
-            };
+                ));
             let timesteps = loaded
                 .model
                 .as_dit()
@@ -4215,18 +4169,13 @@ impl ExecutorSession {
                     ),
                 );
             }
-            let geometry = DenoiseGeometry {
-                width: ph3_req.width,
-                height: ph3_req.height,
-                frames: 1,
-                batch: 1,
-                text_tokens: 128,
-                reference_tokens: estimate_reference_tokens(
+            let geometry = DenoiseGeometry::image(ph3_req.width, ph3_req.height)
+                .with_text_tokens(128)
+                .with_reference_tokens(estimate_reference_tokens(
                     ph3_req.width,
                     ph3_req.height,
                     ph3_req.references.len() as u32,
-                ),
-            };
+                ));
             let timesteps = loaded
                 .model
                 .as_dit()
@@ -4287,14 +4236,9 @@ impl ExecutorSession {
                 Ok(r) => r,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
             };
-            let geometry = DenoiseGeometry {
-                width: ltx_req.width,
-                height: ltx_req.height,
-                frames: ltx_req.num_frames,
-                batch: 1,
-                text_tokens: 128,
-                reference_tokens: u32::from(ltx_req.first_frame.is_some()),
-            };
+            let geometry =
+                DenoiseGeometry::video(ltx_req.width, ltx_req.height, ltx_req.num_frames)
+                    .with_reference_tokens(u32::from(ltx_req.first_frame.is_some()));
             let timesteps = loaded
                 .model
                 .as_dit()
@@ -4366,15 +4310,10 @@ impl ExecutorSession {
                 Ok(r) => r,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
             };
-            let geometry = DenoiseGeometry {
-                width: k6_req.width,
-                height: k6_req.height,
-                frames: k6_req.num_frames,
-                batch: 1,
-                text_tokens: 128,
-                reference_tokens: u32::from(k6_req.first_frame.is_some())
-                    + u32::from(k6_req.last_frame.is_some()),
-            };
+            let geometry = DenoiseGeometry::video(k6_req.width, k6_req.height, k6_req.num_frames)
+                .with_reference_tokens(
+                    u32::from(k6_req.first_frame.is_some()) + u32::from(k6_req.last_frame.is_some()),
+                );
             let steps = k6_req.steps.unwrap_or(10);
             let timesteps = loaded
                 .model
@@ -4447,14 +4386,8 @@ impl ExecutorSession {
                 Ok(r) => r,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
             };
-            let geometry = DenoiseGeometry {
-                width: hn_req.width,
-                height: hn_req.height,
-                frames: hn_req.num_frames,
-                batch: 1,
-                text_tokens: 128,
-                reference_tokens: u32::from(hn_req.first_frame.is_some()),
-            };
+            let geometry = DenoiseGeometry::video(hn_req.width, hn_req.height, hn_req.num_frames)
+                .with_reference_tokens(u32::from(hn_req.first_frame.is_some()));
             let timesteps = loaded
                 .model
                 .as_dit()
@@ -4960,18 +4893,13 @@ impl ExecutorSession {
             ModelFamily::QwenImage2 => qwen_image_2_extras.reference_images.len() as u32,
             _ => 0,
         };
-        let geometry = DenoiseGeometry {
-            width: params.width,
-            height: params.height,
-            frames: 1,
-            batch: 1,
-            text_tokens,
-            reference_tokens: estimate_reference_tokens(
+        let geometry = DenoiseGeometry::image(params.width, params.height)
+            .with_text_tokens(text_tokens)
+            .with_reference_tokens(estimate_reference_tokens(
                 params.width,
                 params.height,
                 ref_image_count,
-            ),
-        };
+            ));
         let timesteps = loaded
             .model
             .as_dit()
@@ -5845,7 +5773,7 @@ impl ExecutorSession {
             } else {
                 usize::try_from(retained.saturating_sub(budget)).unwrap_or(usize::MAX)
             };
-            let freed_pinned = strassen::weights::evict_pinned_host_slabs_to_fit_excluding_any(
+            let freed_pinned = strassen::internal::weights::evict_pinned_host_slabs_to_fit_excluding_any(
                 target_pinned_trim,
                 &exclude_owners,
             );
@@ -5865,7 +5793,7 @@ impl ExecutorSession {
             }
         } else {
             let freed_pinned =
-                strassen::weights::trim_pinned_host_slabs_to_safety_floor_excluding_any(
+                strassen::internal::weights::trim_pinned_host_slabs_to_safety_floor_excluding_any(
                     &exclude_owners,
                 );
             if freed_pinned > 0 {
@@ -5949,7 +5877,7 @@ impl ExecutorSession {
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         {
             let (live_free, raw_total) = if let Ok(rt) =
-                strassen::cuda_ffi::CudaBlockGraphRuntime::new_on_device(device, 0)
+                strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device(device, 0)
                 && let Ok((free, total)) = rt.driver_arc().mem_info()
             {
                 (Some(free as u64), total as u64)
@@ -6005,7 +5933,7 @@ impl ExecutorSession {
         };
         // Keep one primary-context runtime handle open for the duration of this check so every
         // re-check calls synchronous `cuMemGetInfo_v2` directly (reflecting freed pages immediately).
-        let cu_rt = strassen::cuda_ffi::CudaBlockGraphRuntime::new_on_device(dev, 0).ok();
+        let cu_rt = strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device(dev, 0).ok();
         let llm_cache_for_mem = self.llm_client_cache.clone();
         let query_mem = || -> Option<(u64, u64)> {
             if let Some(ref rt) = cu_rt
@@ -6154,9 +6082,9 @@ impl ExecutorSession {
                     match action {
                         AdmissionAction::TrimCudnnAndGraphMemPool { .. } => {
                             for &d in devs {
-                                strassen::cuda_ffi::release_loaded_cudnn_scratch(d);
+                                strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(d);
                                 if let Ok(rt) =
-                                    strassen::cuda_ffi::CudaBlockGraphRuntime::new_on_device(d, 0)
+                                    strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device(d, 0)
                                 {
                                     let _ = rt.driver_arc().device_graph_mem_trim(d);
                                 }
@@ -6230,7 +6158,7 @@ impl ExecutorSession {
                                     other.warm_runner.last_used_seq().unwrap_or(0),
                                 );
                                 for &d in devs {
-                                    strassen::cuda_ffi::release_loaded_cudnn_scratch(d);
+                                    strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(d);
                                 }
                                 tracing::info!(
                                     evicted_sibling = %model,
@@ -6246,7 +6174,7 @@ impl ExecutorSession {
                             {
                                 demoted_any = true;
                                 for &d in devs {
-                                    strassen::cuda_ffi::release_loaded_cudnn_scratch(d);
+                                    strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(d);
                                 }
                                 tracing::info!(
                                     evicted_sibling = %model,
@@ -6272,7 +6200,7 @@ impl ExecutorSession {
                                     0,
                                 );
                                 for &d in devs {
-                                    let _ = strassen::alloc::reclaim_idle(d, true);
+                                    let _ = strassen::internal::alloc::reclaim_idle(d, true);
                                 }
                                 invalidated_incoming = true;
                                 active_required = active_required.max(full_required_headroom);
@@ -6290,7 +6218,7 @@ impl ExecutorSession {
                             {
                                 demoted_any = true;
                                 for &d in devs {
-                                    strassen::cuda_ffi::release_loaded_cudnn_scratch(d);
+                                    strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(d);
                                 }
                                 tracing::info!(
                                     evicted_sibling = %model,
@@ -6318,8 +6246,8 @@ impl ExecutorSession {
                 // Always run Tier-1 cuDNN/graph/idle-ephemeral trim even when Tier 4 flags a
                 // capacity shortfall so idle scratch/VAE pools yield before fallback sibling eviction.
                 for &d in devs {
-                    strassen::cuda_ffi::release_loaded_cudnn_scratch(d);
-                    if let Ok(rt) = strassen::cuda_ffi::CudaBlockGraphRuntime::new_on_device(d, 0) {
+                    strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(d);
+                    if let Ok(rt) = strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device(d, 0) {
                         let _ = rt.driver_arc().device_graph_mem_trim(d);
                     }
                 }
@@ -6377,7 +6305,7 @@ impl ExecutorSession {
                                     demoted_any = true;
                                 }
                                 for &d in devs {
-                                    strassen::cuda_ffi::release_loaded_cudnn_scratch(d);
+                                    strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(d);
                                 }
                                 false
                             } else {
@@ -6411,7 +6339,7 @@ impl ExecutorSession {
                                 other.clear_warm_runner(false);
                                 other.warm_level = None;
                                 for &d in devs {
-                                    let _ = strassen::alloc::reclaim_idle(d, true);
+                                    let _ = strassen::internal::alloc::reclaim_idle(d, true);
                                 }
                                 invalidated_incoming = true;
                                 true
@@ -8102,14 +8030,7 @@ impl ExecutorSession {
                     )
                     .expect("empty payload uses valid minimax-h3-image defaults");
                     let p = img_req.to_generation_params();
-                    let geom = DenoiseGeometry {
-                        width: p.width,
-                        height: p.height,
-                        frames: 1,
-                        batch: 1,
-                        text_tokens: 128,
-                        reference_tokens: 0,
-                    };
+                    let geom = DenoiseGeometry::image(p.width, p.height).with_text_tokens(128);
                     let ts = loaded
                         .model
                         .as_dit()
@@ -8149,14 +8070,7 @@ impl ExecutorSession {
                         }
                     };
                     let p = ph3_req.to_generation_params();
-                    let geom = DenoiseGeometry {
-                        width: p.width,
-                        height: p.height,
-                        frames: 1,
-                        batch: 1,
-                        text_tokens: 128,
-                        reference_tokens: 0,
-                    };
+                    let geom = DenoiseGeometry::image(p.width, p.height).with_text_tokens(128);
                     let ts = loaded
                         .model
                         .as_dit()
@@ -8191,14 +8105,8 @@ impl ExecutorSession {
                         ModelFamily::Sdxl => sdxl::SDXL_DEFAULT_TEXT_TOKENS,
                         _ => flux_2::FLUX2_MAX_TEXT_TOKENS,
                     };
-                    let geom = DenoiseGeometry {
-                        width: default_params.width,
-                        height: default_params.height,
-                        frames: 1,
-                        batch: 1,
-                        text_tokens,
-                        reference_tokens: 0,
-                    };
+                    let geom = DenoiseGeometry::image(default_params.width, default_params.height)
+                        .with_text_tokens(text_tokens);
                     let ts = loaded
                         .model
                         .as_dit()
@@ -8476,7 +8384,7 @@ impl ExecutorSession {
         {
             let device_ordinal = parse_first_cuda_device(&self.devices);
             if let Ok(sm_code) =
-                strassen::cuda_ffi::CudaBlockGraphRuntime::query_device_sm_code(device_ordinal)
+                strassen::internal::cuda_ffi::CudaBlockGraphRuntime::query_device_sm_code(device_ordinal)
                 && let Ok(live_arch) =
                     resolve_live_sm_arch(sm_code, self.config.target_arch, false)
             {
@@ -8505,7 +8413,7 @@ impl ExecutorSession {
         if !self.config.cpu_smoke_mode && !self.devices.trim().is_empty() {
             let device_ordinal = parse_first_cuda_device(&self.devices);
             if let Ok(total) =
-                strassen::cuda_ffi::CudaBlockGraphRuntime::query_device_total_mem(device_ordinal)
+                strassen::internal::cuda_ffi::CudaBlockGraphRuntime::query_device_total_mem(device_ordinal)
                 && total > 0
             {
                 return Some(total);
@@ -9017,8 +8925,8 @@ pub(crate) fn build_gpu_engine(
 pub(crate) fn reclaim_gpu_idle(device: i32) {
     #[cfg(feature = "cuda")]
     {
-        strassen::cuda_ffi::release_loaded_cudnn_scratch(device);
-        let _ = strassen::alloc::reclaim_idle(device, true);
+        strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(device);
+        let _ = strassen::internal::alloc::reclaim_idle(device, true);
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -9544,7 +9452,7 @@ fn unsupported_on_metal_err(family: ModelFamily) -> InvokeError {
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
 fn probe_metal_runtime_ready(sidecar_override: Option<&Path>) -> (i32, PathBuf) {
     let metallib_path =
-        strassen::metal_ffi::discover_metallib_path(sidecar_override).unwrap_or_default();
+        strassen::internal::metal_ffi::discover_metallib_path(sidecar_override).unwrap_or_default();
     (0, metallib_path)
 }
 
@@ -9565,7 +9473,7 @@ fn probe_cuda_runtime_ready(
         )));
     }
     let device_ordinal = parse_first_cuda_device(devices);
-    let live_sm_code = match strassen::cuda_ffi::CudaBlockGraphRuntime::query_device_sm_code(
+    let live_sm_code = match strassen::internal::cuda_ffi::CudaBlockGraphRuntime::query_device_sm_code(
         device_ordinal,
     ) {
         Ok(code) => code,
@@ -11902,7 +11810,7 @@ fn discover_sidecar_path_with(
     if let Some(found) = cozy_env_override.and_then(|p| resolve_override_sidecar(p, arch)) {
         return Some(found);
     }
-    if let Some(found) = strassen::kernels::catalog::sidecar_search_candidates_with(
+    if let Some(found) = strassen::internal::kernels::catalog::sidecar_search_candidates_with(
         arch,
         cfg!(target_os = "windows"),
         strassen_env_override,
@@ -11940,7 +11848,7 @@ fn discover_sidecar_path(override_path: Option<&Path>, arch: SmArch) -> Option<P
     {
         return Some(found);
     }
-    if let Some(found) = strassen::kernels::catalog::discover_sidecar_path(arch) {
+    if let Some(found) = strassen::internal::kernels::catalog::discover_sidecar_path(arch) {
         return Some(found);
     }
     let filename = arch.sidecar_filename();
@@ -13418,7 +13326,7 @@ fn load_tokenizer_from_checkpoint(
                         }
                     }
                     Err(err) => {
-                        let detail = strassen::weights::describe_checkpoint_asset_error(
+                        let detail = strassen::internal::weights::describe_checkpoint_asset_error(
                             checkpoint,
                             &comp.name,
                             asset_name,
@@ -13472,7 +13380,7 @@ fn load_second_tokenizer_from_checkpoint(
                             }
                         }
                         Err(err) => {
-                            let detail = strassen::weights::describe_checkpoint_asset_error(
+                            let detail = strassen::internal::weights::describe_checkpoint_asset_error(
                                 checkpoint,
                                 &comp.name,
                                 asset_name,
@@ -15516,7 +15424,7 @@ mod tests {
         assert_eq!(resolved.model_component.as_deref(), Some("text_encoder"));
     }
 
-    fn build_header_cbor_for_dit(arch: &dyn strassen::models::DitArchitecture) -> Vec<u8> {
+    fn build_header_cbor_for_dit(arch: &dyn strassen::internal::models::DitArchitecture) -> Vec<u8> {
         let mut cursor = 0u64;
         let align = tensorfs::format::layout::ALIGN;
         let mut tensors = Vec::new();
@@ -15557,7 +15465,7 @@ mod tests {
     fn build_header_cbor_for_manifest(
         comp_name: &str,
         class_name: &str,
-        manifest: &strassen::v1::weights::WeightManifest,
+        manifest: &strassen::weights::WeightManifest,
     ) -> Vec<u8> {
         let mut cursor = 0u64;
         let align = tensorfs::format::layout::ALIGN;
@@ -15788,7 +15696,7 @@ mod tests {
         assert!(h3i_spool.join("image-0").is_file());
 
         // 3. Upscale-DAT2 (non-DiT)
-        let dat2_wl = strassen::v1::weights::WeightLoader::manifest();
+        let dat2_wl = strassen::weights::WeightLoader::manifest();
         let _ = upscale_dat2::Dat2Model::from_loader(&dat2_wl, upscale_dat2::Dat2Config::tiny_test())
             .unwrap();
         let dat2_path = dir.path().join("upscale-dat2.cozytensors");
@@ -19574,7 +19482,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let metallib = dir
             .path()
-            .join(strassen::metal_ffi::DEFAULT_METALLIB_FILENAME);
+            .join(strassen::internal::metal_ffi::DEFAULT_METALLIB_FILENAME);
         fs::write(&metallib, b"MTLBtest").unwrap();
 
         let (dev_file, path_file) = probe_metal_runtime_ready(Some(&metallib));
@@ -20284,26 +20192,26 @@ mod tests {
             .sha256
             .clone();
         let slab_bytes = usize::try_from(one_size).unwrap();
-        let local_budget = strassen::weights::GlobalPinnedHostBudget::with_limit(slab_bytes * 4);
-        let slot_incoming = Arc::new(strassen::weights::EvictablePinnedSlot::new(
-            strassen::weights::direct_pinned_owner_tag(&incoming_sha, "transformer", "denoise"),
+        let local_budget = strassen::internal::weights::GlobalPinnedHostBudget::with_limit(slab_bytes * 4);
+        let slot_incoming = Arc::new(strassen::internal::weights::EvictablePinnedSlot::new(
+            strassen::internal::weights::direct_pinned_owner_tag(&incoming_sha, "transformer", "denoise"),
             slab_bytes,
         ));
-        let slot_other = Arc::new(strassen::weights::EvictablePinnedSlot::new(
-            strassen::weights::direct_pinned_owner_tag(
+        let slot_other = Arc::new(strassen::internal::weights::EvictablePinnedSlot::new(
+            strassen::internal::weights::direct_pinned_owner_tag(
                 "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
                 "transformer",
                 "denoise",
             ),
             slab_bytes,
         ));
-        strassen::weights::global_pinned_slab_registry().register(
+        strassen::internal::weights::global_pinned_slab_registry().register(
             Arc::downgrade(&slot_incoming)
-                as std::sync::Weak<dyn strassen::weights::EvictablePinnedEntry>,
+                as std::sync::Weak<dyn strassen::internal::weights::EvictablePinnedEntry>,
         );
-        strassen::weights::global_pinned_slab_registry().register(
+        strassen::internal::weights::global_pinned_slab_registry().register(
             Arc::downgrade(&slot_other)
-                as std::sync::Weak<dyn strassen::weights::EvictablePinnedEntry>,
+                as std::sync::Weak<dyn strassen::internal::weights::EvictablePinnedEntry>,
         );
         slot_incoming.set(Arc::new(local_budget.try_reserve(slab_bytes).unwrap()));
         slot_other.set(Arc::new(local_budget.try_reserve(slab_bytes).unwrap()));
@@ -22354,10 +22262,8 @@ mod tests {
         let fibo = fibo_2::Fibo2Model::edit_turbo();
 
         let t2i_geom = DenoiseGeometry::image_1024();
-        let ref_geom = DenoiseGeometry {
-            reference_tokens: estimate_reference_tokens(1024, 1024, 1),
-            ..DenoiseGeometry::image_1024()
-        };
+        let ref_geom = DenoiseGeometry::image_1024()
+            .with_reference_tokens(estimate_reference_tokens(1024, 1024, 1));
         assert_eq!(ref_geom.reference_tokens, 4096);
 
         let t2i_act = fibo.estimate_activation_bytes(&t2i_geom);
@@ -22439,11 +22345,9 @@ mod tests {
         );
 
         // High-res T2I (2048x2048) also scales activation + non-VMM VAE headroom above 1024x1024.
-        let hires_geom = DenoiseGeometry {
-            width: 2048,
-            height: 2048,
-            ..DenoiseGeometry::image_1024()
-        };
+        let hires_geom = DenoiseGeometry::image_1024()
+            .with_width(2048)
+            .with_height(2048);
         let hires_act = fibo.estimate_activation_bytes(&hires_geom);
         let hires_delta = request_geometry_peak_delta_bytes(t2i_act, hires_act, &hires_geom);
         let hires_vae = non_vmm_vae_vram_overhead_bytes(

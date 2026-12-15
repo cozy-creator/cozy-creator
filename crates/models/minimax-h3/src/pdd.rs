@@ -32,8 +32,8 @@ use strassen::adapter::{LoraAdapter, LoraDelta, LoraFormat, LoraLayerDelta, Lora
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::nn::{AdalnTable, Linear, contiguous, to_dtype};
-use strassen::v1::tensor::{DType, DimVec, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader, WeightTensor};
+use strassen::tensor::{DType, DimVec, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader, WeightTensor};
 
 use crate::plates::{
     H3AdapterKind, H3AdapterStack, H3LoadedAdapter, ParsedSafetensors,
@@ -1848,7 +1848,7 @@ pub fn build_synthetic_pdd8_lora(
 mod tests {
     use strassen::ctx::StepCtx;
     use strassen::engine::Engine;
-    use strassen::kernels::SmArch;
+    use strassen::SmArch;
     use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 
     use super::*;
@@ -2452,7 +2452,7 @@ mod tests {
 
     #[test]
     fn bound_pdd_head_bank_releases_weight_group_avoids_name_collision_and_refuses_capture() {
-        use strassen::v1::graph::{GraphKey, StepGraph};
+        use strassen::graph::{GraphKey, StepGraph};
 
         let (steps, out_f, in_f, rows) = (2usize, 8usize, 16usize, 4usize);
         let engine = Engine::cpu(SmArch::Sm90);

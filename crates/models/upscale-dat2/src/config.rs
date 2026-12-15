@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use strassen::v1::weights::WeightManifest;
+use strassen::weights::WeightManifest;
 use strassen::{Error, Result};
 
 /// Default single-component checkpoint namespace (`file.safetensors:model`).

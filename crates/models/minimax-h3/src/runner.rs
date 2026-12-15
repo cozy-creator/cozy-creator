@@ -14,19 +14,18 @@ use strassen::adapter::{
     AttentionBackend, AttentionPolicy, InferenceProfile, LoraSet, QuantPolicy, has_outlier_key_gain,
 };
 use strassen::ctx::StepCtx;
-use strassen::dist::UlyssesPlan;
+use strassen::internal::dist::UlyssesPlan;
 use strassen::engine::{Engine, ProcessGroup};
-use strassen::kernels::QuantLane;
+use strassen::QuantLane;
 use strassen::model::{GenerateOutput, GenerateRequest, Pipeline, RunCallbacks, TaskKind};
-use strassen::models::ModelFamily;
 use strassen::nn::{
     AttnSpec, Attention, Linear, RMSNorm, RopeLayout, RopeTable, UlyssesMode, add_in_place, cat,
     copy_into, euler_step_in_place, gate_residual_in_place, silu, to_dtype,
 };
 use strassen::scheduler::f32_to_bf16_bits;
-use strassen::v1::graph::{GraphStats, StepGraph, geometry_hash};
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PhasedWeight, PinnedModule, StreamedBlocks, WeightLoader};
+use strassen::graph::{GraphStats, StepGraph, geometry_hash};
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PhasedWeight, PinnedModule, StreamedBlocks, WeightLoader};
 use strassen_components::fixture::{bf16_bytes_to_f32, convert_bytes_to_bf16};
 pub use strassen_components::fixture::deterministic_bf16_vec;
 
@@ -73,6 +72,7 @@ pub fn lane_report_name(lane: QuantLane) -> &'static str {
         QuantLane::Nvfp4 => "nvfp4",
         QuantLane::SvdqNvfp4 => "svdq.nvfp4",
         QuantLane::W4A8ConvRot => "w4a8.convrot",
+        _ => lane.scheme_name().unwrap_or("bf16"),
     }
 }
 
@@ -2631,8 +2631,8 @@ impl Ref2VaWarmGraphState {
 }
 
 impl Pipeline for MinimaxH3Pipeline {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::MinimaxH3
+    fn family(&self) -> &'static str {
+        "minimax-h3"
     }
 
     fn variant(&self) -> &str {
@@ -3265,7 +3265,7 @@ pub fn run_cuda_benchmark(
 mod tests {
     use std::sync::atomic::AtomicBool;
 
-    use strassen::kernels::SmArch;
+    use strassen::SmArch;
     use strassen::model::NoopCallbacks;
 
     use super::*;
@@ -3313,7 +3313,7 @@ mod tests {
         let main_blocks: Vec<_> = manifest
             .groups
             .iter()
-            .filter(|g| g.kind == strassen::models::BlockGroupKind::StreamedBlock)
+            .filter(|g| g.kind == strassen::internal::models::BlockGroupKind::StreamedBlock)
             .collect();
         assert_eq!(main_blocks.len(), 50);
         for b in main_blocks {
@@ -3511,7 +3511,7 @@ mod tests {
         let mut p_full = MinimaxH3Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 77, true)
             .unwrap()
             .with_scratch_bytes(8 * 1024 * 1024);
-        assert_eq!(p_full.family(), ModelFamily::MinimaxH3);
+        assert_eq!(p_full.family(), "minimax-h3");
         assert!(p_full.supports_task(TaskKind::TextToVideo));
         assert!(p_full.supports_task(TaskKind::AudioVideo));
 
@@ -4209,7 +4209,7 @@ mod tests {
     #[test]
     fn step_graph_geometry_hash_invalidates_at_sol_dense_to_sparse_boundary() {
         use strassen::adapter::InferenceProfile;
-        use strassen::kernels::SmArch;
+        use strassen::SmArch;
 
         // 4+4 Turbo Fast policy on RTX 4090: Steps 0..3 dense, Steps 4..7 Sol sparse.
         let policy = AttentionPolicy::for_h3_turbo(InferenceProfile::Fast, SmArch::Sm89);

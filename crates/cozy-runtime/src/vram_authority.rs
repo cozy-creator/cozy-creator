@@ -216,8 +216,8 @@ impl EphemeralVramPool for CudnnAndGraphPool {
     fn trim(&self) -> u64 {
         #[cfg(feature = "cuda")]
         {
-            strassen::cuda_ffi::release_loaded_cudnn_scratch(self.gpu_id);
-            if let Ok(rt) = strassen::cuda_ffi::CudaBlockGraphRuntime::new_on_device(self.gpu_id, 0)
+            strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(self.gpu_id);
+            if let Ok(rt) = strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device(self.gpu_id, 0)
             {
                 let _ = rt.driver_arc().device_graph_mem_trim(self.gpu_id);
             }
@@ -1327,7 +1327,7 @@ impl GpuMemoryAuthority {
     /// Create a new [`GpuMemoryAuthority`] initialized with Phase 1's global pinned host-RAM
     /// budget (`strassen::weights::global_pinned_host_budget()`).
     pub fn new() -> Self {
-        let default_host_budget = strassen::weights::global_pinned_host_budget().limit_bytes() as u64;
+        let default_host_budget = strassen::internal::weights::global_pinned_host_budget().limit_bytes() as u64;
         Self::with_host_ram_budget_bytes(default_host_budget)
     }
 

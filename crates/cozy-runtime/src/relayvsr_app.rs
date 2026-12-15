@@ -25,7 +25,7 @@ use relayvsr::{
 use serde_json::{Value, json};
 use strassen::adapter::QuantPolicy;
 use strassen::ctx::StepCtx;
-use strassen::models::ModelFamily;
+use crate::dispatch::ModelFamily;
 use strassen::{Error, Result};
 use tensorfs::sha256::hex_digest;
 
@@ -46,9 +46,9 @@ use relayvsr::{
 #[cfg(feature = "cuda")]
 use strassen::engine::{Engine, EngineConfig};
 #[cfg(feature = "cuda")]
-use strassen::v1::tensor::DType;
+use strassen::tensor::DType;
 #[cfg(feature = "cuda")]
-use strassen::v1::weights::WeightLoader;
+use strassen::weights::WeightLoader;
 #[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
 
@@ -545,7 +545,7 @@ pub(crate) fn run_relayvsr_real_gpu_pipeline<W: Write>(
 
     let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
     if let Some(ev_dev) = evicted_device {
-        let _ = strassen::alloc::reclaim_idle(ev_dev, true);
+        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
     }
     let mut warm = match cached {
         Some(WarmRunner::RelayVsr(runner)) => *runner,
@@ -753,9 +753,9 @@ mod tests {
     use strassen_media::mux::ffmpeg_available;
     use relayvsr::{RelayVsrConfig, RelayVsrPipeline};
     use strassen::engine::Engine;
-    use strassen::kernels::{QuantLane, SmArch};
-    use strassen::v1::tensor::DType;
-    use strassen::v1::weights::WeightLoader;
+    use strassen::{QuantLane, SmArch};
+    use strassen::tensor::DType;
+    use strassen::weights::WeightLoader;
 
     use super::*;
     use crate::llm_client::encode_base64;

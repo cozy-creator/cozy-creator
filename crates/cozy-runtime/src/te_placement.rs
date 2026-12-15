@@ -339,7 +339,7 @@ pub fn discover_visible_gpus() -> Vec<VisibleGpuInfo> {
     }
     #[cfg(feature = "cuda")]
     {
-        let Ok(driver) = strassen::cuda_ffi::CudaDriver::load() else {
+        let Ok(driver) = strassen::internal::cuda_ffi::CudaDriver::load() else {
             return Vec::new();
         };
         let Ok(count) = driver.device_count() else {

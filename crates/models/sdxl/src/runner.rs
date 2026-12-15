@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use strassen::v1::adapter::QuantPolicy;
+use strassen::adapter::QuantPolicy;
 
 use crate::options::sdxl_unet_default_quant_policy;
 use crate::png::PixelIntegrityStats;
@@ -120,10 +120,10 @@ pub mod gpu {
 
     use strassen::ctx::StepCtx;
     use strassen::engine::{Engine, EngineConfig};
-    use strassen::kernels::QuantLane;
-    use strassen::tensor::{read_peak_host_rss_bytes, summarize_bf16_latent};
-    use strassen::v1::graph::StepGraph;
-    use strassen::v1::weights::WeightLoader;
+    use strassen::QuantLane;
+    use strassen::internal::tensor::{read_peak_host_rss_bytes, summarize_bf16_latent};
+    use strassen::graph::StepGraph;
+    use strassen::weights::WeightLoader;
 
     use super::{SdxlBenchConfig, SdxlBenchReport};
     use crate::png::write_image_rgb;

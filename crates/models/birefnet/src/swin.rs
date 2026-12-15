@@ -9,10 +9,10 @@
 //! half-precision GPU execution), while `BatchNorm2d`, `WindowAttention`, `deform_conv2d`,
 //! `bilinear_interpolate`, `GELU`, and `sigmoid` evaluate internal arithmetic in FP64/FP32.
 
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn::{self, Conv2dConfig};
-use strassen::v1::tensor::{DType, IntoShape, Tensor};
-use strassen::v1::weights::{WeightLoader, WeightTensor};
+use strassen::ctx::StepCtx;
+use strassen::nn::{self, Conv2dConfig};
+use strassen::tensor::{DType, IntoShape, Tensor};
+use strassen::weights::{WeightLoader, WeightTensor};
 use strassen::{Error, Result};
 
 use crate::config::BiRefNetConfig;

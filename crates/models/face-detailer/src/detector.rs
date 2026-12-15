@@ -10,11 +10,11 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::engine::Engine;
-use strassen::v1::nn::{self, Conv2dConfig};
-use strassen::v1::tensor::{DType, Layout, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
+use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::nn::{self, Conv2dConfig};
+use strassen::tensor::{DType, Layout, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
 use strassen_media::{RgbImage, RoundingMode, resize_bilinear_rgb8};
 
 use crate::{FaceDetailerError, Result};

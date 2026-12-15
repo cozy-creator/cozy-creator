@@ -36,25 +36,25 @@ use tensorfs::store::Checkpoint;
 use strassen::adapter::AttentionBackend;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::{BlockKernelOp, QuantLane};
+use strassen::internal::graph::BlockGraphSpec;
+use strassen::internal::kernels::{BlockKernelOp, QuantLane};
 use strassen::model::{
     GenerateOutput, GenerateRequest, Pipeline, ReferenceMedia, ReferenceRole, RunCallbacks,
     TaskKind,
 };
-use strassen::models::{
-    BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily,
+use strassen::internal::models::{
+    BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
 use strassen::nn::{
     self, AttnSpec, Attention, LayerNorm, Linear, LinearPrologue, RMSNorm, RopeLayout, RopeTable,
 };
 use strassen::scheduler::{FlowScheduleKind, build_schedule};
-use strassen::v1::adapter::{
+use strassen::adapter::{
     LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, LoraTensorRole, parse_lora_key,
 };
-use strassen::v1::graph::{StepGraph, geometry_hash};
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
+use strassen::graph::{StepGraph, geometry_hash};
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
 
 pub use crate::reference::{
     MAX_PIXELS, MAX_REFERENCE_ASPECT, MAX_REFERENCES, MAX_SIDE, MIN_PIXELS, MIN_SIDE,
@@ -1671,8 +1671,8 @@ impl Flux2Pipeline {
 }
 
 impl Pipeline for Flux2Pipeline {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::Flux2
+    fn family(&self) -> &'static str {
+        "flux2"
     }
 
     fn variant(&self) -> &str {
@@ -2223,8 +2223,8 @@ impl Flux2Model {
 }
 
 impl DitArchitecture for Flux2Model {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::Flux2
+    fn family(&self) -> &'static str {
+        "flux2"
     }
 
     fn variant_name(&self) -> String {
@@ -2292,7 +2292,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use strassen::kernels::SmArch;
+    use strassen::SmArch;
     use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 
     use super::*;
@@ -2474,7 +2474,7 @@ mod tests {
 
     #[test]
     fn resolves_flux2_across_bf16_int8_fp8_and_nvfp4_with_256b_alignment() {
-        use strassen::weights::{CheckpointResolver, VARENA_PART_ALIGN};
+        use strassen::internal::weights::{CheckpointResolver, VARENA_PART_ALIGN};
         use tensorfs::format::{
             Body, ClassRef, Config, Dtype, Encoding, Header, Location, Metadata, ObjectRef, Part,
             Tensor as TfTensor, Value,
@@ -2675,7 +2675,7 @@ mod tests {
         let tf = Flux2Transformer::load(cfg.clone(), &loader).unwrap();
         assert_eq!(tf.manifest.dominant_lane(), QuantLane::Bf16);
         let mut pipe = Flux2Pipeline::new(engine, tf, false);
-        assert_eq!(pipe.family(), ModelFamily::Flux2);
+        assert_eq!(pipe.family(), "flux2");
         assert!(pipe.supports_task(TaskKind::TextToImage));
 
         let pe = Tensor::from_host_bf16(&deterministic_bf16_vec(5, 3 * 12, 0.2), [3, 12]).unwrap();

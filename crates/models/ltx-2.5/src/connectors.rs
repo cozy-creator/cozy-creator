@@ -24,14 +24,14 @@
 //!   registers, attention gate logits, QK norms, and all biases remain BF16.
 
 use serde::{Deserialize, Serialize};
-use strassen::kernels::QuantLane;
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn::{
+use strassen::QuantLane;
+use strassen::ctx::StepCtx;
+use strassen::nn::{
     AdalnTable, AttnSpec, Attention, Linear, LinearPrologue, RMSNorm, RopeLayout, RopeTable,
     UlyssesMode, add_in_place, contiguous, copy_into, scale_in_place, to_dtype, to_layout,
 };
-use strassen::v1::tensor::{DType, Layout, Tensor};
-use strassen::v1::weights::{
+use strassen::tensor::{DType, Layout, Tensor};
+use strassen::weights::{
     PinnedModule, StreamedBlocks, WeightLoader, WeightManifest, WeightTensor,
 };
 use tensorfs::format::Component;
@@ -1355,12 +1355,12 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use strassen::kernels::SmArch;
+    use strassen::SmArch;
     use strassen::scheduler::f32_to_bf16_bits;
-    use strassen::v1::adapter::QuantPolicy;
-    use strassen::v1::ctx::align_up_256;
-    use strassen::v1::engine::Engine;
-    use strassen::v1::weights::CheckpointSpec;
+    use strassen::adapter::QuantPolicy;
+    use strassen::ctx::align_up_256;
+    use strassen::engine::Engine;
+    use strassen::weights::CheckpointSpec;
     use tensorfs::format::{Body, ClassRef, Config, Dtype, Location, Tensor as TfsTensor};
 
     use super::*;

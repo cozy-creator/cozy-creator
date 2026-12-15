@@ -28,9 +28,9 @@ use strassen::adapter::{AttentionBackend, InferenceProfile, LoraSet, QuantPolicy
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::model::{GenerateRequest, Pipeline, ReferenceMedia, ReferenceRole, TaskKind};
-use strassen::models::ModelFamily;
-use strassen::v1::tensor::DType;
-use strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
+use crate::dispatch::ModelFamily;
+use strassen::tensor::DType;
+use strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
 use strassen::{Error, Result};
 use tensorfs::store::Checkpoint;
 
@@ -55,7 +55,7 @@ use moss_image::{MOSSImageTransformer, MossImageConfig, MossVae};
 #[cfg(feature = "cuda")]
 use strassen::engine::EngineConfig;
 #[cfg(feature = "cuda")]
-use strassen::v1::weights::WeightLoader;
+use strassen::weights::WeightLoader;
 
 /// Canonical MOSS-Image upscale prompt (`packages/moss-image/moss_image/__init__.py:334`).
 pub const MOSS_UPSCALE_PROMPT: &str = "a high quality, highly detailed, sharp picture";
@@ -970,7 +970,7 @@ pub(crate) fn run_moss_image_real_gpu_pipeline<W: Write + Send>(
 
     let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
     if let Some(ev_dev) = evicted_device {
-        let _ = strassen::alloc::reclaim_idle(ev_dev, true);
+        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
     }
     let mut warm = match cached {
         Some(WarmRunner::MossImage(mut runner)) => {
@@ -1065,8 +1065,8 @@ mod tests {
     use sdxl::vae::{VaeConfig, VaeDecoder, VaeEncoder};
     use serde_json::json;
     use strassen::engine::Engine;
-    use strassen::kernels::{QuantLane, SmArch};
-    use strassen::v1::weights::WeightLoader;
+    use strassen::{QuantLane, SmArch};
+    use strassen::weights::WeightLoader;
 
     use super::*;
 

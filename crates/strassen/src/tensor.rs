@@ -92,6 +92,7 @@ pub fn read_peak_host_rss_bytes() -> u64 {
 /// Scalar element data type supported by Strassen tensors and CUDA kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum DType {
     Bf16,
     Fp16,

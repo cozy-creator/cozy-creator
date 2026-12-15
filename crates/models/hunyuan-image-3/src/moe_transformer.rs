@@ -11,9 +11,9 @@ use strassen::nn::{
     UlyssesMode, add_in_place, cat, contiguous, copy_into, embedding_lookup,
     moe_combine_scatter_add, moe_gather_rows, moe_route_topk,
 };
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{ExpertBank, PinnedModule, WeightLoader, WeightTensor};
+use strassen::ctx::StepCtx;
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{ExpertBank, PinnedModule, WeightLoader, WeightTensor};
 use strassen::{Error, Result};
 use strassen_components::hires::ntk_by_parts_effective_pos;
 

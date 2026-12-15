@@ -16,8 +16,8 @@ use strassen::{Error, Result};
 use strassen_components::rope::flux2_4d_positions;
 use strassen_components::schedule::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
 
-pub use strassen::ops::{AttnBackend, BenchWeightLane};
-pub use strassen::tensor::{LatentStats, read_peak_host_rss_bytes, summarize_bf16_latent};
+pub use strassen::internal::ops::{AttnBackend, BenchWeightLane};
+pub use strassen::internal::tensor::{LatentStats, read_peak_host_rss_bytes, summarize_bf16_latent};
 
 /// FLUX.2 variant selector for `bench_flux2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -425,11 +425,11 @@ pub mod gpu {
     use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
     use strassen::ctx::StepCtx;
     use strassen::engine::{Engine, EngineConfig};
-    use strassen::kernels::QuantLane;
+    use strassen::QuantLane;
     use strassen::nn::{RopeLayout, RopeTable};
     use strassen::scheduler::{FlowScheduleKind, build_schedule};
-    use strassen::v1::graph::StepGraph;
-    use strassen::v1::weights::{StreamingPolicy, WeightLoader};
+    use strassen::graph::StepGraph;
+    use strassen::weights::{StreamingPolicy, WeightLoader};
     use strassen::{Error, Result};
 
     /// Final output of a FLUX.2 GPU denoising run (packed latent + telemetry + cancel flag).
@@ -989,7 +989,7 @@ mod tests {
 
     use super::*;
     use crate::Flux2Model;
-    use strassen::weights::CheckpointResolver;
+    use strassen::internal::weights::CheckpointResolver;
 
     #[test]
     fn rope_4d_tables_have_exact_shape_and_unit_norm() {
@@ -1059,7 +1059,7 @@ mod tests {
         let bf16 = CheckpointResolver::synthetic_bf16(&model).unwrap();
         let int8 = CheckpointResolver::synthetic_int8_convrot(&model).unwrap();
         assert_eq!(int8.blocks.len(), 25);
-        assert_eq!(int8.dominant_lane, strassen::weights::QuantLane::Int8ConvRot);
+        assert_eq!(int8.dominant_lane, strassen::QuantLane::Int8ConvRot);
         assert!(int8.total_stored_bytes * 2 < bf16.total_stored_bytes * 11 / 10);
         for b in &int8.blocks {
             assert_eq!(b.aligned_bytes % 256, 0);

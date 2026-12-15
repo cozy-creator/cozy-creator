@@ -18,10 +18,10 @@
 //!   `depth` `ResBlock3d`s) -> `project_out` (`RMSNorm3d` -> `SiLU` -> `ConvPixelShuffle s=2,t=1`).
 
 use serde::{Deserialize, Serialize};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn::{self, Conv3d, Conv3dConfig, RMSNorm};
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{WeightLoader, WeightTensor};
+use strassen::ctx::StepCtx;
+use strassen::nn::{self, Conv3d, Conv3dConfig, RMSNorm};
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{WeightLoader, WeightTensor};
 use strassen::{Error, Result};
 
 /// Configuration for `DC-AE-V` (`f32t4c32` canonical or tiny test variant).

@@ -15,12 +15,12 @@ use tensorfs::format::Component;
 
 use strassen::adapter::{LoraAdapter, LoraLayerDelta, LoraSet};
 use strassen::ctx::StepCtx;
-use strassen::models::ExpectedTensor;
+use strassen::internal::models::ExpectedTensor;
 use strassen::nn::{self, AttnSpec, Attention, LayerNorm, Linear, UlyssesMode};
 use strassen::scheduler::f32_to_bf16_bits;
-use strassen::tokenizer::Tokenizer;
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
+use strassen::internal::tokenizer::Tokenizer;
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
 
 use crate::{Result, SdxlError};
 
@@ -115,7 +115,7 @@ pub fn apply_clip_activation(
 
 fn f32_slice_to_host_tensor(
     values: &[f32],
-    shape: strassen::v1::tensor::DimVec,
+    shape: strassen::tensor::DimVec,
     dtype: DType,
 ) -> strassen::Result<Tensor> {
     match dtype {
@@ -1275,7 +1275,7 @@ impl ClipTextEncoder {
                 combined.push(tok_row[d] + pos_row[d]);
             }
         }
-        let shape = strassen::v1::tensor::DimVec::from_slice(&[seq_len, hidden])?;
+        let shape = strassen::tensor::DimVec::from_slice(&[seq_len, hidden])?;
         let host = f32_slice_to_host_tensor(&combined, shape, out.dtype())?;
         nn::copy_into(ctx, &host, out)
     }
@@ -1534,7 +1534,7 @@ mod tests {
 
     use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
     use strassen::engine::Engine;
-    use strassen::kernels::{QuantLane, SmArch};
+    use strassen::{QuantLane, SmArch};
     use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as TfTensor};
 
     use super::*;

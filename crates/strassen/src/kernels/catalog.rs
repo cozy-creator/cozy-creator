@@ -38,6 +38,7 @@ pub const TARGET_PER_SM_SIDECAR_MAX_MIB: u64 = 60;
 /// Supported NVIDIA SM target families matching `cozy-runtime/kernels/CMakeLists.txt`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum SmArch {
     Sm80,
     Sm86,

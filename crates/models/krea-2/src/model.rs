@@ -5,13 +5,13 @@
 //! channel-concat control override, `LoraSet` + `StepGraph` integration) on `strassen::v1`.
 
 use serde::{Deserialize, Serialize};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::graph::{StepGraph, geometry_hash};
-use strassen::v1::nn::{
+use strassen::ctx::StepCtx;
+use strassen::graph::{StepGraph, geometry_hash};
+use strassen::nn::{
     self, AttnSpec, Attention, Linear, RMSNorm, RopeLayout, RopeTable,
 };
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
 use strassen::{Error, Result};
 use strassen_components::schedule::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_f32};
 

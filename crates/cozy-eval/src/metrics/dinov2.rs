@@ -31,9 +31,9 @@ use strassen::nn::{
     self, AttnSpec, Attention, Conv2d, Conv2dConfig, LayerNorm, LayerScale, Linear, UlyssesMode,
 };
 use strassen::scheduler::f32_to_bf16_bits;
-use strassen::v1::engine::Engine;
-use strassen::v1::tensor::{DType, DimVec, Layout, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader, WeightTensor};
+use strassen::engine::Engine;
+use strassen::tensor::{DType, DimVec, Layout, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader, WeightTensor};
 use strassen_media::RgbImage;
 
 use crate::manifest::EvalItem;

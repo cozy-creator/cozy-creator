@@ -15,7 +15,7 @@
 //! `ip_adapter_faceid`, `face_adapter`, `face_lora`, `faceid_scale`, `faceid_plus_v2`) retired.
 
 use serde_json::{Map, Value};
-use strassen::v1::adapter::QuantPolicy;
+use strassen::adapter::QuantPolicy;
 
 use crate::{Result, SdxlError};
 
@@ -141,7 +141,7 @@ pub fn parse_sdxl_quant_policy(raw: &str) -> Result<QuantPolicy> {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use strassen::kernels::{QuantLane, SmArch};
+    use strassen::{QuantLane, SmArch};
 
     use super::*;
 

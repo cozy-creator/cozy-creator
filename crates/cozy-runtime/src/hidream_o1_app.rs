@@ -23,8 +23,8 @@ use hidream_o1::{
 };
 use serde_json::Value;
 use strassen::adapter::QuantPolicy;
-use strassen::models::ModelFamily;
-use strassen::tokenizer::Tokenizer;
+use crate::dispatch::ModelFamily;
+use strassen::internal::tokenizer::Tokenizer;
 use strassen::{Error, Result};
 use strassen_media::image::RgbImage;
 use tensorfs::store::Checkpoint;
@@ -748,7 +748,7 @@ pub(crate) fn run_hidream_o1_real_gpu_pipeline<W: Write + Send>(
 
     let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
     if let Some(ev_dev) = evicted_device {
-        let _ = strassen::alloc::reclaim_idle(ev_dev, true);
+        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
     }
 
     let mut warm = match cached {
@@ -801,7 +801,7 @@ mod tests {
     use hidream_o1::HiDreamO1Config;
     use serde_json::json;
     use strassen::engine::Engine;
-    use strassen::kernels::{QuantLane, SmArch};
+    use strassen::{QuantLane, SmArch};
 
     use super::*;
 

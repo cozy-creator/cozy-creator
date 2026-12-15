@@ -3,12 +3,12 @@
 
 use std::sync::Arc;
 
-use strassen::v1::adapter::{AttentionPolicy, LoraSet};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::engine::Engine;
-use strassen::v1::graph::{GraphStats, StepGraph};
-use strassen::v1::nn::{self, RopeTable};
-use strassen::v1::tensor::{DType, Tensor};
+use strassen::adapter::{AttentionPolicy, LoraSet};
+use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::graph::{GraphStats, StepGraph};
+use strassen::nn::{self, RopeTable};
+use strassen::tensor::{DType, Tensor};
 use strassen::{Error, Result};
 use strassen_components::fixture::{DeterministicNormalRng, bf16_bytes_to_f32, f32_to_bf16_bytes};
 use strassen_components::hires::{

@@ -15,14 +15,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub use crate::kernels::abi::{
-    CozyAttn4Call, CozyInt8Prologue, CuFunction, CuModule, CuResult, CuStream, FnCozyFp8Quantize,
-    FnCozyInt8Gemv, FnCozyInt8MmaSyncGemm, FnCozyInt8RotateQuantize, FnCozyRmsRope, FnCozySvdqGemm,
-    FnCozySvdqQuantize, FnStrassenCausalPad3dBf16F32, FnStrassenConv1dF32, FnStrassenConv8,
-    FnStrassenConv8Quant, FnStrassenConvTranspose1dF32, FnStrassenFp8Gemm,
-    FnStrassenFusedTanhGateResidualBf16, FnStrassenInt8TmaGemm,
+    CozyAttn4Call, CozyInt8Prologue, CuFunction, CuModule, CuResult, CuStream,
+    FnCozyFp8Quantize, FnCozyInt8Gemv, FnCozyInt8MmaSyncGemm, FnCozyInt8RotateQuantize,
+    FnCozyKernelsAbiVersion, FnCozySvdqGemm, FnCozySvdqQuantize, FnStrassenCausalPad3dBf16F32,
+    FnStrassenConv1dF32, FnStrassenConv8, FnStrassenConv8Quant, FnStrassenConvTranspose1dF32,
+    FnStrassenFp8Gemm, FnStrassenFusedTanhGateResidualBf16, FnStrassenInt8TmaGemm,
     FnStrassenLayerScaleResidualBf16F32, FnStrassenNvfp4Gemm, FnStrassenRmsNormFp32,
     FnStrassenRmsRope, FnStrassenSnake1dF32, FnStrassenSnakeBetaF32, FnStrassenVitRopeNdF32Bf16,
-    FnStrassenW4A8Gemm, FnStrassenW4A8Unpack, KernelSidecarBundle,
+    FnStrassenW4A8Gemm, FnStrassenW4A8Unpack, KernelSidecarBundle, SIDECAR_ABI_VERSION,
 };
 use crate::kernels::abi::{StrassenConvVaeBundle, StrassenElementwiseBundle, StrassenLtxOpsBundle};
 use libloading::Library;
@@ -1866,7 +1866,7 @@ pub struct PinnedHostBuf {
     bytes: usize,
     owner_device: Option<CuDevice>,
     owner_context: CuContext,
-    budget_reservation: Option<crate::weights::PinnedHostReservation>,
+    budget_reservation: Option<crate::raw_weights::PinnedHostReservation>,
 }
 
 // SAFETY: Page-locked host memory allocated with `CU_MEMHOSTALLOC_PORTABLE` is safely accessible
@@ -1880,7 +1880,7 @@ impl PinnedHostBuf {
     fn alloc_inner(
         driver: Arc<CudaDriver>,
         bytes: usize,
-        budget_reservation: Option<crate::weights::PinnedHostReservation>,
+        budget_reservation: Option<crate::raw_weights::PinnedHostReservation>,
     ) -> Result<Self> {
         let owner_device = driver.current_device();
         let owner_context = driver.current_context().unwrap_or(std::ptr::null_mut());
@@ -1925,7 +1925,7 @@ impl PinnedHostBuf {
     pub fn try_alloc_zeroed_budgeted(
         driver: Arc<CudaDriver>,
         bytes: usize,
-        budget: &Arc<crate::weights::GlobalPinnedHostBudget>,
+        budget: &Arc<crate::raw_weights::GlobalPinnedHostBudget>,
     ) -> Result<Option<Self>> {
         let Some(reservation) = budget.try_reserve_live(bytes) else {
             return Ok(None);
@@ -2025,7 +2025,7 @@ struct RawUninitPinnedHostBuf {
     bytes: usize,
     owner_device: Option<CuDevice>,
     owner_context: CuContext,
-    budget_reservation: Option<crate::weights::PinnedHostReservation>,
+    budget_reservation: Option<crate::raw_weights::PinnedHostReservation>,
 }
 
 impl RawUninitPinnedHostBuf {
@@ -2120,7 +2120,7 @@ impl<G> PinnedDtoHBatch<G> {
         &mut self,
         src_device: CuDevicePtr,
         bytes: usize,
-        budget: &Arc<crate::weights::GlobalPinnedHostBudget>,
+        budget: &Arc<crate::raw_weights::GlobalPinnedHostBudget>,
         guard: G,
     ) -> Result<bool> {
         if bytes == 0 || src_device == 0 || self.stream.raw().is_null() {
@@ -2459,14 +2459,14 @@ impl CudaBlockGraphRuntime {
     }
 
     /// Allocate a zeroed RAII page-locked host buffer bounded by the process-wide
-    /// [`crate::weights::global_pinned_host_budget`], returning `Ok(None)` when capped.
+    /// [`crate::raw_weights::global_pinned_host_budget`], returning `Ok(None)` when capped.
     pub fn try_alloc_pinned_host_zeroed_budgeted(
         &self,
         bytes: usize,
     ) -> Result<Option<PinnedHostBuf>> {
         self.try_alloc_pinned_host_zeroed_with_budget(
             bytes,
-            crate::weights::global_pinned_host_budget(),
+            crate::raw_weights::global_pinned_host_budget(),
         )
     }
 
@@ -2475,7 +2475,7 @@ impl CudaBlockGraphRuntime {
     pub fn try_alloc_pinned_host_zeroed_with_budget(
         &self,
         bytes: usize,
-        budget: &Arc<crate::weights::GlobalPinnedHostBudget>,
+        budget: &Arc<crate::raw_weights::GlobalPinnedHostBudget>,
     ) -> Result<Option<PinnedHostBuf>> {
         PinnedHostBuf::try_alloc_zeroed_budgeted(Arc::clone(&self.driver), bytes, budget)
     }
@@ -6361,62 +6361,8 @@ impl StrassenKernelOps {
                 )
             });
         }
-        if let Some(func) = quant.rms_rope_legacy {
-            // SAFETY: Caller supplies valid strided device buffers matching all dimension/stride parameters.
-            unsafe {
-                func(
-                    q as *const c_void,
-                    k_ptr,
-                    freqs as *const c_void,
-                    q_scale as *const c_void,
-                    ks_ptr,
-                    q_out as *mut c_void,
-                    ko_ptr,
-                    batch,
-                    dim1,
-                    dim2,
-                    head_dim,
-                    rot_dim,
-                    freqs_batch,
-                    freqs_dim1,
-                    freqs_dim2,
-                    q_strides[0],
-                    q_strides[1],
-                    q_strides[2],
-                    q_strides[3],
-                    k_strides[0],
-                    k_strides[1],
-                    k_strides[2],
-                    k_strides[3],
-                    qo_strides[0],
-                    qo_strides[1],
-                    qo_strides[2],
-                    qo_strides[3],
-                    ko_strides[0],
-                    ko_strides[1],
-                    ko_strides[2],
-                    ko_strides[3],
-                    f_strides[0],
-                    f_strides[1],
-                    f_strides[2],
-                    f_strides[3],
-                    f_strides[4],
-                    f_strides[5],
-                    qs_stride,
-                    ks_stride,
-                    epsilon,
-                    input_dtype_code,
-                    freqs_dtype_code,
-                    scale_dtype_code,
-                    has_k,
-                    split_half,
-                    stream.raw(),
-                );
-            }
-            return Ok(());
-        }
         Err(Error::Kernel(
-            "loaded sidecar does not export strassen_rms_rope or launch_rms_rope_kernel; rebuild with COZY_RUNTIME_DIR"
+            "loaded sidecar does not export strassen_rms_rope; rebuild with COZY_RUNTIME_DIR"
                 .into(),
         ))
     }
@@ -8752,7 +8698,7 @@ pub mod varena_bridge {
             PinnedHostBuf::try_alloc_zeroed_budgeted(
                 Arc::clone(&self.driver),
                 bytes,
-                crate::weights::global_pinned_host_budget(),
+                crate::raw_weights::global_pinned_host_budget(),
             )
             .ok()
             .flatten()

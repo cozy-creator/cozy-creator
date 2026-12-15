@@ -3,12 +3,12 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{
-    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily,
+use strassen::internal::graph::BlockGraphSpec;
+use strassen::internal::kernels::{BlockKernelOp, QuantLane};
+use strassen::internal::models::{
+    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
-use strassen::v1::weights::WeightLoader;
+use strassen::weights::WeightLoader;
 use strassen::{Error, Result};
 use tensorfs::format::Component;
 
@@ -776,7 +776,7 @@ impl HunyuanImage3Model {
 
     /// Build the full single-source-of-truth manifest (all loaded weights across transformer,
     /// experts, vision, image heads, embeddings, and 3D VAE).
-    pub fn full_manifest(&self) -> strassen::v1::weights::WeightManifest {
+    pub fn full_manifest(&self) -> strassen::weights::WeightManifest {
         let wl = WeightLoader::manifest();
         let _ = crate::pipeline::HunyuanImage3Pipeline::load_manifest_only(&wl, &self.config);
         wl.finish_manifest()
@@ -784,8 +784,8 @@ impl HunyuanImage3Model {
 }
 
 impl DitArchitecture for HunyuanImage3Model {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::HunyuanImage3
+    fn family(&self) -> &'static str {
+        "hunyuan-image-3"
     }
 
     fn variant_name(&self) -> String {

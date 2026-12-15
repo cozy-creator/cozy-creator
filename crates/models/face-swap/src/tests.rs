@@ -5,10 +5,10 @@ use face_detailer::{
     ColorMatchMode, DetectedFace, FaceDetector, FaceEmbedder, FeatheredMask, MatcherConfig,
     cosine_similarity,
 };
-use strassen::kernels::{QuantLane, SmArch};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::engine::Engine;
-use strassen::v1::weights::WeightLoader;
+use strassen::{QuantLane, SmArch};
+use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::weights::WeightLoader;
 use strassen_media::RgbImage;
 
 use crate::align::{
@@ -399,7 +399,7 @@ fn occluder_mask_zero_borders_and_preserves_glasses_occluder() {
 // 3. Native Strassen `ArcFaceResNet` + `MultiRefIdentity` Tests
 // ============================================================================
 
-fn build_kaiming_host_weights(manifest: &strassen::v1::weights::WeightManifest) -> BTreeMap<String, Vec<u8>> {
+fn build_kaiming_host_weights(manifest: &strassen::weights::WeightManifest) -> BTreeMap<String, Vec<u8>> {
     let mut map = BTreeMap::new();
     let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut next_unit = || -> f32 {

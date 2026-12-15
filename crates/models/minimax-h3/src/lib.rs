@@ -115,12 +115,12 @@ pub use story::{
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{
-    BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily,
+use strassen::internal::graph::BlockGraphSpec;
+use strassen::internal::kernels::{BlockKernelOp, QuantLane};
+use strassen::internal::models::{
+    BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
-use strassen::v1::weights::{WeightLoader, WeightManifest};
+use strassen::weights::{WeightLoader, WeightManifest};
 use tensorfs::format::Component;
 
 /// Fixed frame rate of MiniMax-H3 (24 fps).
@@ -1550,6 +1550,7 @@ fn estimated_tensor_stored_bytes(shape: &[u64], lane: QuantLane) -> u64 {
             let cols = shape.get(1).copied().unwrap_or(1);
             elems.div_ceil(2) + rows * cols.div_ceil(16) + 4
         }
+        _ => elems * 2,
     };
     (raw + 255) & !255
 }
@@ -1945,8 +1946,8 @@ impl MinimaxH3Model {
 
 /// Implement `strassen`'s [`DitArchitecture`] trait cleanly via [`MinimaxH3Model::manifest`].
 impl DitArchitecture for MinimaxH3Model {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::MinimaxH3
+    fn family(&self) -> &'static str {
+        "minimax-h3"
     }
 
     fn variant_name(&self) -> String {

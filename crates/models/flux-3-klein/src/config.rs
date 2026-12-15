@@ -4,11 +4,11 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily};
+use strassen::internal::graph::BlockGraphSpec;
+use strassen::internal::kernels::{BlockKernelOp, QuantLane};
+use strassen::internal::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
 use strassen::scheduler::{FLUX3_DEFAULT_ALPHA, FlowScheduleKind, build_schedule};
-use strassen::v1::weights::{WeightLoader, WeightManifest};
+use strassen::weights::{WeightLoader, WeightManifest};
 use strassen_components::manifest::ComponentInspector;
 use tensorfs::format::Component;
 
@@ -828,8 +828,8 @@ impl Flux3KleinModel {
 }
 
 impl DitArchitecture for Flux3KleinModel {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::Flux3Klein
+    fn family(&self) -> &'static str {
+        "flux3-klein"
     }
 
     fn variant_name(&self) -> String {

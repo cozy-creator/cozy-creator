@@ -29,12 +29,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use strassen::ctx::StepCtx;
-use strassen::models::ExpectedTensor;
+use strassen::internal::models::ExpectedTensor;
 use strassen::nn::{
     self, AttnSpec, Attention, Conv2d, Conv2dConfig, Conv3d, Conv3dConfig, RMSNorm, UlyssesMode,
 };
-use strassen::v1::tensor::{DType, Layout, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader, WeightManifest};
+use strassen::tensor::{DType, Layout, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader, WeightManifest};
 use tensorfs::format::Component;
 
 use crate::vae::autoencoder_kl::pad_bottom_right_zero_2d_nhwc;
@@ -3275,10 +3275,10 @@ impl QwenImage21Vae {
 mod tests {
     use std::collections::BTreeMap;
 
-    use strassen::kernels::QuantLane;
-    use strassen::v1::ctx::StepCtx;
-    use strassen::v1::tensor::DType;
-    use strassen::v1::weights::WeightLoader;
+    use strassen::QuantLane;
+    use strassen::ctx::StepCtx;
+    use strassen::tensor::DType;
+    use strassen::weights::WeightLoader;
     use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as FsTensor};
 
     use super::*;
@@ -3998,7 +3998,7 @@ mod tests {
             .unwrap();
         let out_u = vae.decode_nchw(&ctx_untiled, &z_u).unwrap();
         let untiled_hw = ctx_untiled.scratch().high_water_bytes();
-        let expected_out_aligned = strassen::v1::ctx::align_up_256(out_u.byte_len());
+        let expected_out_aligned = strassen::ctx::align_up_256(out_u.byte_len());
 
         // Measure row-strip tiled cursor & high-water scratch
         let ctx_tiled = StepCtx::new(64 * 1024 * 1024);

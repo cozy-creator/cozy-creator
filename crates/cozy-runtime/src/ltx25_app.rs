@@ -35,8 +35,8 @@ use strassen_media::mux::{Mp4AudioConfig, Mp4StreamWriter, Mp4StreamWriterConfig
 use serde_json::{Value, json};
 use strassen::adapter::{AttentionPolicy, QuantPolicy};
 use strassen::ctx::StepCtx;
-use strassen::models::ModelFamily;
-use strassen::v1::tensor::Tensor;
+use crate::dispatch::ModelFamily;
+use strassen::tensor::Tensor;
 use strassen::{Error, Result};
 use tensorfs::sha256::hex_digest;
 
@@ -66,7 +66,7 @@ use ltx_2_5::{
 #[cfg(feature = "cuda")]
 use strassen::engine::{Engine, EngineConfig};
 #[cfg(feature = "cuda")]
-use strassen::v1::weights::WeightLoader;
+use strassen::weights::WeightLoader;
 #[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
 
@@ -972,7 +972,7 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
 
     let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
     if let Some(ev_dev) = evicted_device {
-        let _ = strassen::alloc::reclaim_idle(ev_dev, true);
+        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
     }
     let mut warm = match cached {
         Some(WarmRunner::Ltx25(runner)) => *runner,
@@ -1410,9 +1410,9 @@ mod tests {
     fn ltx25_short_20_token_gemma_left_pads_to_1024_and_passes_connectors() {
         use ltx_2_5::Ltx25ConnectorsConfig;
         use strassen::engine::Engine;
-        use strassen::kernels::{QuantLane, SmArch};
+        use strassen::{QuantLane, SmArch};
         use strassen::scheduler::f32_to_bf16_bits;
-        use strassen::v1::weights::WeightLoader;
+        use strassen::weights::WeightLoader;
 
         // Tiny-width connectors with the EXACT canonical 128 learnable registers (matching Pass 4).
         let mut cfg = Ltx25ConnectorsConfig::ltx25();

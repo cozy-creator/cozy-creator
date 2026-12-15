@@ -15,13 +15,13 @@ use std::f64::consts::PI;
 use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn::{
+use strassen::ctx::StepCtx;
+use strassen::nn::{
     self, Conv1d, Conv1dConfig, ConvTranspose1d, ConvTranspose1dConfig, PadMode1d, add_in_place,
     clamp_in_place, copy_into, kaiser_sinc_resample1d, scale_in_place, snake_beta,
 };
-use strassen::v1::tensor::{DType, DimVec, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
+use strassen::tensor::{DType, DimVec, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
 use tensorfs::format::Component;
 
 use crate::config::{

@@ -8,12 +8,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use strassen::v1::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::engine::Engine;
-use strassen::v1::graph::StepGraph;
-use strassen::v1::nn;
-use strassen::v1::tensor::{DType, Tensor};
+use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
+use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::graph::StepGraph;
+use strassen::nn;
+use strassen::tensor::{DType, Tensor};
 use strassen::{Error, Result};
 use strassen_media::mux::{Mp4StreamWriter, Mp4StreamWriterConfig};
 

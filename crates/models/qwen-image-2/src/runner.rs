@@ -10,20 +10,19 @@ use serde::{Deserialize, Serialize};
 use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::kernels::QuantLane;
+use strassen::QuantLane;
 use strassen::model::{GenerateOutput, GenerateRequest, Pipeline, RunCallbacks, TaskKind};
-use strassen::models::ModelFamily;
 use strassen::nn::{
     AttnSpec, Attention, GateMode, KvCacheOp, LayerNorm, Linear, RMSNorm, RopeLayout, RopeTable,
     cat, copy_into, euler_step_in_place, gate_residual_in_place_with_mode, gelu_tanh, silu,
     to_dtype,
 };
-use strassen::ops::{AttnBackend, BenchWeightLane};
+use strassen::internal::ops::{AttnBackend, BenchWeightLane};
 use strassen::scheduler::f32_to_bf16_bits;
-use strassen::tensor::{LatentStats, summarize_bf16_latent};
-use strassen::v1::graph::{StepGraph, geometry_hash};
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader};
+use strassen::internal::tensor::{LatentStats, summarize_bf16_latent};
+use strassen::graph::{StepGraph, geometry_hash};
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader};
 
 use crate::keep::{KeepUnchangedConfig, Kept, SourceImage, keep_unchanged_with_config};
 use crate::pdd::{
@@ -667,7 +666,7 @@ pub struct QwenImage2Pipeline {
 impl QwenImage2Pipeline {
     pub fn new(engine: Arc<Engine>, weights: QwenImage2Weights, use_graphs: bool) -> Self {
         let model = QwenImage2Model::new(weights.config.clone());
-        let variant_label = strassen::models::DitArchitecture::variant_name(&model);
+        let variant_label = strassen::internal::models::DitArchitecture::variant_name(&model);
         Self {
             engine,
             weights,
@@ -1351,8 +1350,8 @@ fn source_to_rgba8_bytes(img: &SourceImage) -> Vec<u8> {
 }
 
 impl Pipeline for QwenImage2Pipeline {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::QwenImage2
+    fn family(&self) -> &'static str {
+        "qwen-image-2"
     }
 
     fn variant(&self) -> &str {
@@ -1850,7 +1849,7 @@ pub fn run_cuda_benchmark(cfg: &Qwen2BenchConfig) -> Result<Qwen2BenchReport> {
 mod tests {
     use std::sync::atomic::AtomicBool;
 
-    use strassen::kernels::SmArch;
+    use strassen::SmArch;
     use strassen::model::NoopCallbacks;
 
     use super::*;
@@ -1922,7 +1921,7 @@ mod tests {
         let mut p1 = QwenImage2Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 77, true)
             .unwrap()
             .with_scratch_bytes(4 * 1024 * 1024);
-        assert_eq!(p1.family(), ModelFamily::QwenImage2);
+        assert_eq!(p1.family(), "qwen-image-2");
         assert!(p1.supports_task(TaskKind::TextToImage));
         assert!(p1.supports_task(TaskKind::ImageEdit));
 

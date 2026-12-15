@@ -14,10 +14,10 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::Value;
-use strassen::v1::adapter::{
+use strassen::adapter::{
     LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, LoraTensorRole, parse_lora_key,
 };
-use strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
+use strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
 use strassen::{Error, Result};
 use strassen_components::fixture::convert_bytes_to_f32;
 use tensorfs::format::config_json;

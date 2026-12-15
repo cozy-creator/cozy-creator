@@ -5,16 +5,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{
-    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily,
+use strassen::internal::graph::BlockGraphSpec;
+use strassen::internal::kernels::{BlockKernelOp, QuantLane};
+use strassen::internal::models::{
+    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
 use strassen::scheduler::{
     FlowScheduleKind, MOSS_DEFAULT_SHIFT, MOSS_DEFAULT_TRAIN_TIMESTEPS,
     MOSS_DEFAULT_TRAINING_SHIFT, build_schedule,
 };
-use strassen::v1::weights::{WeightLoader, WeightManifest};
+use strassen::weights::{WeightLoader, WeightManifest};
 use strassen_components::manifest::ComponentInspector;
 use tensorfs::format::Component;
 
@@ -437,16 +437,16 @@ impl MossImageModel {
         let groups = manifest.to_block_group_specs();
         let pinned_count = groups
             .iter()
-            .filter(|g| g.kind == strassen::models::BlockGroupKind::PinnedShared)
+            .filter(|g| g.kind == strassen::internal::models::BlockGroupKind::PinnedShared)
             .map(|g| g.tensor_keys.len())
             .sum();
         let streamed_block_count = groups
             .iter()
-            .filter(|g| g.kind == strassen::models::BlockGroupKind::StreamedBlock)
+            .filter(|g| g.kind == strassen::internal::models::BlockGroupKind::StreamedBlock)
             .count();
         let streamed_tensor_count = groups
             .iter()
-            .filter(|g| g.kind == strassen::models::BlockGroupKind::StreamedBlock)
+            .filter(|g| g.kind == strassen::internal::models::BlockGroupKind::StreamedBlock)
             .map(|g| g.tensor_keys.len())
             .sum();
 
@@ -504,8 +504,8 @@ impl MossImageModel {
 }
 
 impl DitArchitecture for MossImageModel {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::MossImage
+    fn family(&self) -> &'static str {
+        "moss-image"
     }
 
     fn variant_name(&self) -> String {

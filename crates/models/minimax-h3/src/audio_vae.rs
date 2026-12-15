@@ -28,15 +28,15 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::engine::Engine;
-use strassen::v1::nn::{
+use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::nn::{
     Conv1d, Conv1dConfig, ConvTranspose1d, ConvTranspose1dConfig, add_in_place, cat,
     clamp_in_place, copy_into, kaiser_sinc_resample1d, pad_1d_replicate, scale_in_place,
     snake_beta, snake1d,
 };
-use strassen::v1::tensor::{DType, DimVec, Tensor};
-use strassen::v1::weights::{
+use strassen::tensor::{DType, DimVec, Tensor};
+use strassen::weights::{
     BlockGroupManifest, PinnedModule, WeightLoader, WeightManifest, WeightTensor,
 };
 
@@ -2377,7 +2377,7 @@ mod tests {
         assert_eq!(padded.shape(), &[1, 1, 7]);
         assert!(matches!(
             padded.storage(),
-            strassen::v1::tensor::StorageRef::Scratch { .. }
+            strassen::tensor::StorageRef::Scratch { .. }
         ));
         assert_eq!(
             ctx.to_host_f32(&padded).unwrap(),
@@ -2388,14 +2388,14 @@ mod tests {
         let added = f32_add(&ctx, &x, &y).unwrap();
         assert!(matches!(
             added.storage(),
-            strassen::v1::tensor::StorageRef::Scratch { .. }
+            strassen::tensor::StorageRef::Scratch { .. }
         ));
         assert_eq!(ctx.to_host_f32(&added).unwrap(), vec![-1.5, 0.25, 0.0, 2.25]);
 
         let scaled = f32_scale(&ctx, &added, 2.0).unwrap();
         assert!(matches!(
             scaled.storage(),
-            strassen::v1::tensor::StorageRef::Scratch { .. }
+            strassen::tensor::StorageRef::Scratch { .. }
         ));
         assert_eq!(
             ctx.to_host_f32(&scaled).unwrap(),
@@ -2405,7 +2405,7 @@ mod tests {
         let clamped = f32_clamp(&ctx, &scaled, -1.0, 1.0).unwrap();
         assert!(matches!(
             clamped.storage(),
-            strassen::v1::tensor::StorageRef::Scratch { .. }
+            strassen::tensor::StorageRef::Scratch { .. }
         ));
         assert_eq!(
             ctx.to_host_f32(&clamped).unwrap(),
@@ -2430,7 +2430,7 @@ mod tests {
         let dec = vae.decoder().decode_mono(&ctx, &lat).expect("decode_mono");
         assert!(matches!(
             dec.storage(),
-            strassen::v1::tensor::StorageRef::Scratch { .. }
+            strassen::tensor::StorageRef::Scratch { .. }
         ));
         assert_eq!(dec.shape(), &[2, 1, H3_AUDIO_HOP_LENGTH as usize]);
     }
@@ -2484,7 +2484,7 @@ mod tests {
         assert_eq!(y1.shape(), &[1, cfg.latent_channels, seq_len]);
         assert!(matches!(
             y1.storage(),
-            strassen::v1::tensor::StorageRef::Scratch { .. }
+            strassen::tensor::StorageRef::Scratch { .. }
         ));
 
         let v1 = ctx.to_host_f32(&y1).unwrap();
@@ -2604,7 +2604,7 @@ mod tests {
 
     #[test]
     fn dropping_and_reloading_audio_vae_releases_engine_weights_without_breaking_subsequent_calls() {
-        let engine = Engine::cpu(strassen::kernels::SmArch::Sm120);
+        let engine = Engine::cpu(strassen::SmArch::Sm120);
         let ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
         ctx.begin_step();
         let cfg = H3AudioVaeConfig::tiny_hop800();

@@ -6,10 +6,105 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use strassen::kernels::SmArch;
-use strassen::models::{DenoiseGeometry, DitArchitecture, ModelFamily};
-use strassen::{Error, InspectPlanReport, Result, inspect_header_with_architecture};
+use serde::{Deserialize, Serialize};
+use strassen::{
+    DenoiseGeometry, DitArchitecture, Error, InspectPlanReport, Result, SmArch,
+    inspect_header_with_architecture,
+};
 use tensorfs::format::{Component, Header};
+
+/// Flagship model families supported across `crates/models/*` and `cozy-runtime`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelFamily {
+    Flux2,
+    Flux3Klein,
+    MinimaxH3,
+    MinimaxH3Image,
+    #[serde(rename = "p-h3-image")]
+    PH3Image,
+    QwenImage2,
+    Ltx25,
+    Sdxl,
+    Krea2,
+    MossImage,
+    #[serde(rename = "fibo-2")]
+    Fibo2,
+    RelayVsr,
+    BiRefNet,
+    UpscaleDat2,
+    #[serde(rename = "anima")]
+    Anima,
+    #[serde(rename = "ideogram-4-6")]
+    Ideogram46,
+    #[serde(rename = "hidream-o1")]
+    HiDreamO1,
+    #[serde(rename = "kandinsky-6")]
+    Kandinsky6,
+    #[serde(rename = "hunyuan-image-3")]
+    HunyuanImage3,
+    #[serde(rename = "hy-nomas")]
+    HyNomas,
+    #[serde(rename = "face-identity")]
+    FaceIdentity,
+}
+
+impl ModelFamily {
+    /// Canonical kebab-case family slug matching `DitArchitecture::family` / `serde` wire format.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Flux2 => "flux2",
+            Self::Flux3Klein => "flux3-klein",
+            Self::MinimaxH3 => "minimax-h3",
+            Self::MinimaxH3Image => "minimax-h3-image",
+            Self::PH3Image => "p-h3-image",
+            Self::QwenImage2 => "qwen-image-2",
+            Self::Ltx25 => "ltx25",
+            Self::Sdxl => "sdxl",
+            Self::Krea2 => "krea2",
+            Self::MossImage => "moss-image",
+            Self::Fibo2 => "fibo-2",
+            Self::RelayVsr => "relay-vsr",
+            Self::BiRefNet => "bi-ref-net",
+            Self::UpscaleDat2 => "upscale-dat2",
+            Self::Anima => "anima",
+            Self::Ideogram46 => "ideogram-4-6",
+            Self::HiDreamO1 => "hidream-o1",
+            Self::Kandinsky6 => "kandinsky-6",
+            Self::HunyuanImage3 => "hunyuan-image-3",
+            Self::HyNomas => "hy-nomas",
+            Self::FaceIdentity => "face-identity",
+        }
+    }
+
+    /// Parse a canonical kebab-case family slug returned by [`DitArchitecture::family`].
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug {
+            "flux2" => Some(Self::Flux2),
+            "flux3-klein" => Some(Self::Flux3Klein),
+            "minimax-h3" => Some(Self::MinimaxH3),
+            "minimax-h3-image" => Some(Self::MinimaxH3Image),
+            "p-h3-image" => Some(Self::PH3Image),
+            "qwen-image-2" => Some(Self::QwenImage2),
+            "ltx25" => Some(Self::Ltx25),
+            "sdxl" => Some(Self::Sdxl),
+            "krea2" => Some(Self::Krea2),
+            "moss-image" => Some(Self::MossImage),
+            "fibo-2" => Some(Self::Fibo2),
+            "relay-vsr" => Some(Self::RelayVsr),
+            "bi-ref-net" => Some(Self::BiRefNet),
+            "upscale-dat2" => Some(Self::UpscaleDat2),
+            "anima" => Some(Self::Anima),
+            "ideogram-4-6" => Some(Self::Ideogram46),
+            "hidream-o1" => Some(Self::HiDreamO1),
+            "kandinsky-6" => Some(Self::Kandinsky6),
+            "hunyuan-image-3" => Some(Self::HunyuanImage3),
+            "hy-nomas" => Some(Self::HyNomas),
+            "face-identity" => Some(Self::FaceIdentity),
+            _ => None,
+        }
+    }
+}
 
 /// Resolved Tier-1 model from a `cozytensors/1` [`Header`]: either a DiT/UNet architecture
 /// implementing [`DitArchitecture`], or a standalone non-DiT vision model (`upscale-dat2`,
@@ -42,7 +137,12 @@ pub enum ResolvedModel {
 impl ResolvedModel {
     pub fn family(&self) -> ModelFamily {
         match self {
-            Self::Dit(arch) => arch.family(),
+            Self::Dit(arch) => ModelFamily::from_slug(arch.family()).unwrap_or_else(|| {
+                panic!(
+                    "unregistered DitArchitecture family slug {:?}",
+                    arch.family()
+                )
+            }),
             Self::UpscaleDat2 { .. } => ModelFamily::UpscaleDat2,
             Self::BiRefNet { .. } => ModelFamily::BiRefNet,
             Self::FaceIdentity { .. } => ModelFamily::FaceIdentity,
@@ -886,7 +986,7 @@ pub fn inspect_checkpoint(
 mod tests {
     use std::collections::BTreeMap;
 
-    use strassen::v1::weights::{WeightLoader, WeightManifest};
+    use strassen::weights::{WeightLoader, WeightManifest};
     use tensorfs::format::{
         Body, ClassRef, Component, Config, Dtype, Location, Metadata, ObjectRef, Tensor,
     };
@@ -1024,7 +1124,7 @@ mod tests {
         for (expected_family, model) in cases {
             let header = header_for_arch(model.as_ref());
             let resolved = resolve_architecture(&header).unwrap();
-            assert_eq!(resolved.family(), expected_family);
+            assert_eq!(resolved.family(), expected_family.as_str());
             assert_eq!(resolved.component_name(), model.component_name());
             assert_eq!(resolve_model_family(&header).unwrap(), expected_family);
         }
@@ -1060,7 +1160,7 @@ mod tests {
         assert_eq!(resolve_model_family(&ph3_header).unwrap(), ModelFamily::PH3Image);
         assert_eq!(
             resolve_architecture(&ph3_header).unwrap().family(),
-            ModelFamily::PH3Image
+            ModelFamily::PH3Image.as_str()
         );
 
         // Same transformer WITHOUT `text_connector` stays `ModelFamily::MinimaxH3`.
@@ -1091,7 +1191,7 @@ mod tests {
         )
         .unwrap();
         let rvsr_resolved = resolve_architecture(&rvsr_paired).unwrap();
-        assert_eq!(rvsr_resolved.family(), ModelFamily::RelayVsr);
+        assert_eq!(rvsr_resolved.family(), ModelFamily::RelayVsr.as_str());
         assert_eq!(rvsr_resolved.component_name(), relayvsr::WAN_COMPONENT_NAME);
 
         // Non-DiT Tier-1: `upscale-dat2`
@@ -1126,7 +1226,7 @@ mod tests {
         assert!(hidream_resolved.as_dit().is_some());
         assert_eq!(
             resolve_architecture(&hidream_header).unwrap().family(),
-            ModelFamily::HiDreamO1
+            ModelFamily::HiDreamO1.as_str()
         );
 
         // Hunyuan-Image-3 (Distil & Instruct)
@@ -1137,7 +1237,7 @@ mod tests {
             &hy3_distil.full_manifest(),
         );
         let hy3_resolved = resolve_architecture(&hy3_header).unwrap();
-        assert_eq!(hy3_resolved.family(), ModelFamily::HunyuanImage3);
+        assert_eq!(hy3_resolved.family(), ModelFamily::HunyuanImage3.as_str());
         assert_eq!(hy3_resolved.component_name(), hunyuan_image_3::COMPONENT_NAME);
         assert_eq!(
             resolve_model_family(&hy3_header).unwrap(),
@@ -1179,5 +1279,40 @@ mod tests {
         assert_eq!(swap_resolved.family(), ModelFamily::FaceIdentity);
 
         assert_eq!(SUPPORTED_MODEL_FAMILIES.len(), 19);
+    }
+
+    #[test]
+    fn model_family_serde_and_slug_roundtrip() {
+        for (variant, expected_slug) in [
+            (ModelFamily::Flux2, "flux2"),
+            (ModelFamily::Flux3Klein, "flux3-klein"),
+            (ModelFamily::MinimaxH3, "minimax-h3"),
+            (ModelFamily::MinimaxH3Image, "minimax-h3-image"),
+            (ModelFamily::PH3Image, "p-h3-image"),
+            (ModelFamily::QwenImage2, "qwen-image-2"),
+            (ModelFamily::Ltx25, "ltx25"),
+            (ModelFamily::Sdxl, "sdxl"),
+            (ModelFamily::Krea2, "krea2"),
+            (ModelFamily::MossImage, "moss-image"),
+            (ModelFamily::Fibo2, "fibo-2"),
+            (ModelFamily::RelayVsr, "relay-vsr"),
+            (ModelFamily::BiRefNet, "bi-ref-net"),
+            (ModelFamily::UpscaleDat2, "upscale-dat2"),
+            (ModelFamily::Anima, "anima"),
+            (ModelFamily::Ideogram46, "ideogram-4-6"),
+            (ModelFamily::HiDreamO1, "hidream-o1"),
+            (ModelFamily::Kandinsky6, "kandinsky-6"),
+            (ModelFamily::HunyuanImage3, "hunyuan-image-3"),
+            (ModelFamily::HyNomas, "hy-nomas"),
+            (ModelFamily::FaceIdentity, "face-identity"),
+        ] {
+            assert_eq!(variant.as_str(), expected_slug);
+            assert_eq!(ModelFamily::from_slug(expected_slug), Some(variant));
+            let encoded = serde_json::to_string(&variant).unwrap();
+            assert_eq!(encoded, format!("\"{expected_slug}\""));
+            let decoded: ModelFamily = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, variant);
+        }
+        assert_eq!(ModelFamily::from_slug("unknown-model"), None);
     }
 }

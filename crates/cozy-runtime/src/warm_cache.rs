@@ -44,7 +44,7 @@ pub enum WarmResidency {
 }
 
 use strassen::adapter::QuantPolicy;
-use strassen::models::ModelFamily;
+use crate::dispatch::ModelFamily;
 
 /// Canonicalize an `f32` strength/weight into deterministic IEEE-754 bits:
 /// - `-0.0` and `+0.0` map to identical bits (`0.0_f32.to_bits()`)
@@ -798,7 +798,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use strassen::kernels::QuantLane;
+    use strassen::QuantLane;
 
     use super::*;
 

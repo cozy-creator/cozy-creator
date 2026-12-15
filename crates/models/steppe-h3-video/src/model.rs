@@ -18,15 +18,15 @@
 
 use serde::{Deserialize, Serialize};
 use strassen::ctx::StepCtx;
-use strassen::v1::graph::{GraphKey, StepGraph, geometry_hash};
+use strassen::graph::{GraphKey, StepGraph, geometry_hash};
 use strassen::nn::{
     Attention, AttnSpec, Conv2d, Conv2dConfig, GroupNorm, LayerNorm, Linear, RMSNorm, RopeLayout,
     RopeTable, UlyssesMode, add_in_place, broadcast_channel_add_in_place, cat, contiguous,
     copy_into, gate_residual_in_place, gelu_tanh, interpolate_2d_bilinear, mul, pixel_shuffle_2d,
     scale_in_place, silu, to_dtype, to_layout, window_partition_shift, window_unpartition_unshift,
 };
-use strassen::v1::tensor::{DType, Layout, Tensor};
-use strassen::v1::weights::{WeightLoader, WeightTensor};
+use strassen::tensor::{DType, Layout, Tensor};
+use strassen::weights::{WeightLoader, WeightTensor};
 
 use crate::config::{
     STEPPE_NUM_MODES, STEPPE_NUM_PHASES, SteppeH3VideoConfig, SteppeUpscaleMode,

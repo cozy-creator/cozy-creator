@@ -9,7 +9,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::v1::tensor::DType;
+use strassen::tensor::DType;
 
 use crate::config::{
     STEPPE_H3_LATENTS_PER_CHUNK, SteppeH3VideoConfig, SteppeUpscaleMode, pixel_frames_of,

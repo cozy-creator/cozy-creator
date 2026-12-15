@@ -14,13 +14,13 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use strassen::adapter::{AttentionPolicy, QuantPolicy};
 use strassen::ctx::StepCtx;
-use strassen::dist::{
+use strassen::internal::dist::{
     UlyssesPlan, all_to_all_heads_to_seq, all_to_all_seq_to_heads, gather_sequence, shard_sequence,
 };
 use strassen::engine::ProcessGroup;
 use strassen::model::RunCallbacks;
 use strassen::nn::{AttnSpec, Attention, UlyssesMode};
-use strassen::v1::tensor::{DType, Tensor};
+use strassen::tensor::{DType, Tensor};
 use strassen_components::fixture::splitmix64;
 
 use crate::audio_vae::AutoencoderKLLTX2Audio;
@@ -2224,9 +2224,9 @@ pub fn gather_cross_modal_sequence<T: Copy>(plan: &UlyssesPlan, shards: &[Vec<T>
 #[cfg(test)]
 mod tests {
     use strassen::engine::Engine;
-    use strassen::kernels::{QuantLane, SmArch};
+    use strassen::{QuantLane, SmArch};
     use strassen::model::NoopCallbacks;
-    use strassen::v1::weights::WeightLoader;
+    use strassen::weights::WeightLoader;
 
     use super::*;
     use crate::{LTX25_DISTILLED_SIGMAS, LTX25_FPS};

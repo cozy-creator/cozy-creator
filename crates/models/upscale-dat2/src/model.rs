@@ -10,10 +10,10 @@
 //!   and residual tail conv (`1conv` or `3conv` with `LeakyReLU(0.2)`)
 //! - `norm` + `conv_after_body` + residual skip + `PixelShuffle` / `PixelShuffleDirect` head.
 
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn::{self, Conv2dConfig};
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader, WeightTensor};
+use strassen::ctx::StepCtx;
+use strassen::nn::{self, Conv2dConfig};
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader, WeightTensor};
 use strassen::{Error, Result};
 
 use crate::config::{Dat2Config, ResiConnection, Upsampler};

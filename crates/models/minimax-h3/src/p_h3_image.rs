@@ -26,16 +26,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::QuantLane;
-use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily};
+use strassen::internal::graph::BlockGraphSpec;
+use strassen::QuantLane;
+use strassen::internal::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
 use strassen::scheduler::bf16_bits_to_f32;
-use strassen::v1::adapter::f16_bits_to_f32;
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::engine::Engine;
-use strassen::v1::nn::Linear;
-use strassen::v1::tensor::{DType, DimVec, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
+use strassen::adapter::f16_bits_to_f32;
+use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::nn::Linear;
+use strassen::tensor::{DType, DimVec, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
 use tensorfs::format::{Component, Dtype as TensorFsDtype};
 use tensorfs::store::Checkpoint;
 
@@ -242,8 +242,8 @@ impl PH3ImageModel {
 }
 
 impl DitArchitecture for PH3ImageModel {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::PH3Image
+    fn family(&self) -> &'static str {
+        "p-h3-image"
     }
 
     fn variant_name(&self) -> String {
@@ -1498,7 +1498,7 @@ impl PH3ImageVaeBridge {
         }
         let stats = self.decoder.config.latent_stats()?;
         let z_denorm = stats.denormalize_tensor(ctx, z_normalized_5d)?;
-        let z_cast = strassen::v1::nn::to_dtype(ctx, &z_denorm, self.decoder.weight_dtype())?;
+        let z_cast = strassen::nn::to_dtype(ctx, &z_denorm, self.decoder.weight_dtype())?;
         let decoded = self.decoder.decode_clip(ctx, &z_cast, use_tiling)?;
         let (h, w) = (decoded.dim(3)?, decoded.dim(4)?);
         let vals = ctx.to_host_f32(&decoded.contiguous(ctx)?)?;
@@ -1758,7 +1758,7 @@ mod tests {
 
     #[test]
     fn ph3_image_vae_bridge_roundtrips_shared_encoder_and_ph3_3d_decoder() {
-        use strassen::kernels::QuantLane;
+        use strassen::QuantLane;
 
         let enc_cfg = H3VaeEncoderConfig {
             in_channels: 3,
@@ -1868,7 +1868,7 @@ mod tests {
 
         // PH3ImageModel implements DitArchitecture with ModelFamily::PH3Image & 638 H3 tensors.
         let model = PH3ImageModel::canonical();
-        assert_eq!(model.family(), ModelFamily::PH3Image);
+        assert_eq!(model.family(), "p-h3-image");
         assert_eq!(model.variant_name(), "p-h3-image");
         assert_eq!(model.component_name(), "transformer");
         assert_eq!(model.expected_tensors().len(), 638);

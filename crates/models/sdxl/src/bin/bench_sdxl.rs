@@ -12,7 +12,7 @@ use sdxl::runner::SdxlBenchConfig;
 use sdxl::scheduler::{SDXL_DEFAULT_GUIDANCE, SDXL_DEFAULT_STEPS};
 use sdxl::vae::VaeVariant;
 use sdxl::{SDXL_DEFAULT_TEXT_TOKENS, SdxlError, SdxlModel, parse_sdxl_quant_policy};
-use strassen::kernels::{QuantLane, SmArch};
+use strassen::{QuantLane, SmArch};
 
 #[derive(Debug, Parser)]
 #[command(

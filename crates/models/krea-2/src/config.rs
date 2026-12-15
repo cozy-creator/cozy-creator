@@ -5,13 +5,13 @@ use std::collections::BTreeMap;
 
 use strassen_components::vae::qwen_image::QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS;
 use serde::{Deserialize, Serialize};
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{
-    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily,
+use strassen::internal::graph::BlockGraphSpec;
+use strassen::internal::kernels::{BlockKernelOp, QuantLane};
+use strassen::internal::models::{
+    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
-use strassen::v1::scheduler::Krea2ShiftSchedule;
-use strassen::v1::weights::{WeightLoader, WeightManifest};
+use strassen::scheduler::Krea2ShiftSchedule;
+use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
 use strassen_components::manifest::ComponentInspector;
 use tensorfs::format::Component;
@@ -741,6 +741,7 @@ impl Krea2Model {
             QuantLane::Bf16 | QuantLane::Fp16 => 200,
             QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise | QuantLane::Fp8Tensorwise => 102,
             QuantLane::W4A8ConvRot | QuantLane::Nvfp4 | QuantLane::SvdqNvfp4 => 56,
+            _ => 200,
         };
         let manifest = self.manifest();
         manifest
@@ -766,8 +767,8 @@ impl Krea2Model {
 }
 
 impl DitArchitecture for Krea2Model {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::Krea2
+    fn family(&self) -> &'static str {
+        "krea2"
     }
 
     fn variant_name(&self) -> String {

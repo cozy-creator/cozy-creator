@@ -5,10 +5,10 @@ use strassen_components::vae::qwen_image::{
     QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS, QwenImage21VaeConfig,
 };
 use serde::{Deserialize, Serialize};
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{
-    BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily,
+use strassen::internal::graph::BlockGraphSpec;
+use strassen::internal::kernels::{BlockKernelOp, QuantLane};
+use strassen::internal::models::{
+    BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
 use strassen::{Error, Result};
 use strassen_components::manifest::ComponentInspector;
@@ -778,8 +778,8 @@ impl AnimaModel {
 }
 
 impl DitArchitecture for AnimaModel {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::Anima
+    fn family(&self) -> &'static str {
+        "anima"
     }
 
     fn variant_name(&self) -> String {

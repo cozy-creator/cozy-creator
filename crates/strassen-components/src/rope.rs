@@ -1,8 +1,8 @@
 //! Shared 3D/4D RoPE position builders, persistent [`RopeTable`] cloning, and aliasing checks.
 
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn::{self, RopeLayout, RopeTable};
-use strassen::v1::tensor::{StorageRef, Tensor};
+use strassen::ctx::StepCtx;
+use strassen::nn::{self, RopeLayout, RopeTable};
+use strassen::tensor::{StorageRef, Tensor};
 
 use crate::{Error, Result};
 
@@ -248,8 +248,8 @@ pub fn rope_tables_alias(a: &RopeTable, b: &RopeTable) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use strassen::kernels::SmArch;
-    use strassen::v1::engine::Engine;
+    use strassen::SmArch;
+    use strassen::engine::Engine;
 
     use super::*;
 

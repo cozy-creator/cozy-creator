@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use strassen::engine::Engine;
-use strassen::kernels::{QuantLane, SmArch};
-use strassen::models::{DenoiseGeometry, DitArchitecture, ModelFamily};
+use strassen::{QuantLane, SmArch};
+use strassen::{DenoiseGeometry, DitArchitecture};
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::weights::WeightLoader;
+use strassen::ctx::StepCtx;
+use strassen::weights::WeightLoader;
 use strassen_components::vae::autoencoder_kl::flux2_unpatchify_bn_f32;
 use strassen_media::image::RgbImage;
 use tensorfs::format::{Body, ClassRef, Component, Dtype, Location, Tensor as TfsTensor};
@@ -72,11 +72,7 @@ fn deterministic_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
 #[test]
 fn manifest_bijection_529_split_and_461_fused() {
     let model_split = Ideogram46Model::dev();
-    assert_eq!(model_split.family(), ModelFamily::Ideogram46);
-    assert_eq!(
-        serde_json::to_string(&ModelFamily::Ideogram46).unwrap(),
-        "\"ideogram-4-6\""
-    );
+    assert_eq!(model_split.family(), "ideogram-4-6");
     assert_eq!(model_split.variant_name(), "ideogram-4-6-dev");
 
     let split_count = verify_manifest_bijection(&model_split, IDEOGRAM46_FAMILY_JSON)

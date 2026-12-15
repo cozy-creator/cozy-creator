@@ -13,9 +13,9 @@ use strassen::nn::{
     Conv3d, Conv3dConfig, GroupNorm, add_in_place, cat, clamp_in_place, contiguous, silu,
     tiled_single_head_sdpa_bf16,
 };
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader};
+use strassen::ctx::StepCtx;
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader};
 use strassen::{Error, Result};
 use strassen_components::hires::{compute_tile_ranges, raised_cosine_tile_weight_1d};
 

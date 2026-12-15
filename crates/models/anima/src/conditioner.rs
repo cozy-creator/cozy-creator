@@ -18,8 +18,8 @@ use strassen::nn::{
     self, AttnSpec, Attention, LayerNorm, Linear, RMSNorm, RopeLayout, RopeTable,
 };
 use strassen::scheduler::f32_to_bf16_bits;
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
 use strassen::{Error, Result};
 
 use crate::config::{ANIMA_CONDITIONER_COMPONENT, AnimaTextConditionerConfig};

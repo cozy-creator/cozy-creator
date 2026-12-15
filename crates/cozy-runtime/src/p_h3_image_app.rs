@@ -36,7 +36,7 @@ use minimax_h3::{H3DualSchedule, MinimaxH3Scheduler};
 use serde_json::Value;
 use strassen::adapter::{AttentionPolicy, QuantPolicy};
 use strassen::ctx::StepCtx;
-use strassen::models::ModelFamily;
+use crate::dispatch::ModelFamily;
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::{Error, Result};
 
@@ -70,7 +70,7 @@ use minimax_h3::{MinimaxH3Config, MinimaxH3Modulation};
 #[cfg(feature = "cuda")]
 use strassen::engine::{Engine, EngineConfig};
 #[cfg(feature = "cuda")]
-use strassen::v1::weights::WeightLoader;
+use strassen::weights::WeightLoader;
 #[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
 
@@ -971,7 +971,7 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
                     let _ = engine.release_cudnn_scratch();
                 },
                 || {
-                    let _ = strassen::alloc::reclaim_idle(engine.device_ordinal(), true);
+                    let _ = strassen::internal::alloc::reclaim_idle(engine.device_ordinal(), true);
                 },
             );
         }
@@ -1170,7 +1170,7 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
 
     let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
     if let Some(ev_dev) = evicted_device {
-        let _ = strassen::alloc::reclaim_idle(ev_dev, true);
+        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
     }
     let mut warm = match cached {
         Some(WarmRunner::PH3Image(runner)) => *runner,
@@ -1297,8 +1297,8 @@ mod tests {
     use platform::ipc::LocalListener;
     use serde_json::json;
     use strassen::engine::Engine;
-    use strassen::kernels::{QuantLane, SmArch};
-    use strassen::v1::weights::WeightLoader;
+    use strassen::{QuantLane, SmArch};
+    use strassen::weights::WeightLoader;
 
     use super::*;
 
