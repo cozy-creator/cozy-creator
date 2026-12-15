@@ -1,8 +1,7 @@
 //! Post-gen Face Swap & Identity Lock crate on `strassen::v1` (`cozy-creator#4347`, Phase 2).
 //!
 //! Builds directly on [`face_detailer`] (zero code duplication, zero new external crates) with
-//! strict `#![forbid(unsafe_code)]`, `#![deny(unreachable_pub)]`, competing swap backends, and
-//! explicit commercial-license provenance enforcement:
+//! strict `#![forbid(unsafe_code)]`, `#![deny(unreachable_pub)]`, and competing swap backends:
 //! - [`align`]: Closed-form FP64 5-point Umeyama 2D similarity alignment, canonical `112`/`128`/`256`
 //!   templates, bilinear forward warp, analytical inverse, and feathered inverse-warp paste-back.
 //! - [`embedder`]: Native Strassen **IR-SE50 / ArcFace-50** (and compact ResNet-18 / tiny) 512-D
@@ -10,9 +9,8 @@
 //!   outlier-rejecting [`MultiRefIdentity`].
 //! - [`occluder`]: Smooth anatomical landmark-hull blending masks in aligned crop space with
 //!   optional learned [`FaceOccluder`] multiplication (preserving glasses, hands, microphones, hair).
-//! - [`swapper`]: Explicit [`WeightLicenseClass`] + [`SwapPolicy`] license provenance gate and
-//!   pluggable [`FaceSwapBackend`] with two competing native implementations:
-//!   [`DiffusionFaceSwapBackend`] (`CommercialSafe`) and [`AdaInLatentSwapper`] (native Strassen
+//! - [`swapper`]: Pluggable [`FaceSwapBackend`] with two competing native implementations:
+//!   [`DiffusionFaceSwapBackend`] and [`AdaInLatentSwapper`] (native Strassen
 //!   U-Net + AdaIN residual identity injection, `HyperSwap-256` / `InSwapper-128` class).
 //! - [`temporal`]: Video [`TemporalFaceTracker`] with IoU + embedding association, EMA landmark
 //!   smoothing to eliminate frame-to-frame warp jitter, and identity locking across occlusions.
@@ -41,14 +39,6 @@ pub enum FaceSwapError {
     Config(String),
     #[error("face-swap geometry error: {0}")]
     Geometry(String),
-    #[error(
-        "face-swap refused non-commercial backend '{model}' (license={license:?}): {reason}"
-    )]
-    LicenseRefused {
-        model: String,
-        license: swapper::WeightLicenseClass,
-        reason: String,
-    },
     #[error("face-swap backend error: {0}")]
     Backend(String),
     #[error("face-detailer error: {0}")]
@@ -81,7 +71,6 @@ pub use pipeline::{
 pub use swapper::{
     AdaInLatentSwapper, AdaInResBlock, AdaInSwapperConfig, AdaInSwapperNet,
     AlignedDiffusionRefiner, DiffusionFaceSwapBackend, FaceSwapBackend, FnAlignedDiffusionRefiner,
-    SwapPolicy, WeightLicenseClass,
 };
 pub use temporal::{
     FaceTrack, TemporalFaceTracker, TemporalTrackerConfig, TrackedDetection,

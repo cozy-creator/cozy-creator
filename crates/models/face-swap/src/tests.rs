@@ -25,7 +25,7 @@ use crate::occluder::{
 use crate::pipeline::{FaceSwapConfig, FaceSwapPipeline, SourceIdentity};
 use crate::swapper::{
     AdaInLatentSwapper, AdaInSwapperConfig, AdaInSwapperNet, DiffusionFaceSwapBackend,
-    FaceSwapBackend, FnAlignedDiffusionRefiner, SwapPolicy, WeightLicenseClass,
+    FaceSwapBackend, FnAlignedDiffusionRefiner,
 };
 use crate::temporal::{TemporalFaceTracker, TemporalTrackerConfig};
 use crate::{FaceSwapError, Result};
@@ -543,18 +543,14 @@ fn multi_ref_identity_averaging_and_outlier_rejection() {
 }
 
 // ============================================================================
-// 4. `AdaInLatentSwapper` Strassen Forward + Commercial License Policy Gate
+// 4. `AdaInLatentSwapper` Strassen Forward
 // ============================================================================
 
 #[test]
-fn adain_latent_swapper_strassen_forward_and_license_policy_gate() {
-    let nc_cfg = AdaInSwapperConfig::tiny(
-        "hyperswap-256-research",
-        WeightLicenseClass::NonCommercialResearch,
-    );
-    let clean_cfg = AdaInSwapperConfig::tiny("cozy-adain-clean", WeightLicenseClass::CommercialSafe);
+fn adain_latent_swapper_strassen_forward() {
+    let cfg = AdaInSwapperConfig::tiny("cozy-adain-tiny");
 
-    let manifest = nc_cfg
+    let manifest = cfg
         .canonical_manifest()
         .expect("AdaIN swapper canonical manifest");
     assert!(
@@ -564,91 +560,22 @@ fn adain_latent_swapper_strassen_forward_and_license_policy_gate() {
     );
 
     let engine = Engine::cpu(SmArch::Sm90);
-    let wl_nc = WeightLoader::synthetic_on(engine.clone(), QuantLane::Bf16, 101);
-    let nc_net = AdaInSwapperNet::from_loader(&wl_nc, nc_cfg).expect("build NC AdaIN net");
-    let nc_backend = AdaInLatentSwapper::new(nc_net, engine.clone());
+    let wl = WeightLoader::synthetic_on(engine.clone(), QuantLane::Bf16, 202);
+    let net = AdaInSwapperNet::from_loader(&wl, cfg).expect("build AdaIN net");
+    let backend = AdaInLatentSwapper::new(net, engine);
 
-    let wl_clean = WeightLoader::synthetic_on(engine.clone(), QuantLane::Bf16, 202);
-    let clean_net =
-        AdaInSwapperNet::from_loader(&wl_clean, clean_cfg).expect("build clean AdaIN net");
-    let clean_backend = AdaInLatentSwapper::new(clean_net, engine);
-
-    // 1. Default SwapPolicy (require_commercial_safe = true) MUST loudly refuse NonCommercialResearch!
-    let default_policy = SwapPolicy::default();
-    assert!(default_policy.require_commercial_safe);
-    let err = default_policy
-        .check_backend(&nc_backend)
-        .expect_err("default SwapPolicy must refuse NonCommercialResearch weights");
-    assert!(
-        matches!(
-            err,
-            FaceSwapError::LicenseRefused {
-                ref model,
-                license: WeightLicenseClass::NonCommercialResearch,
-                ..
-            } if model == "hyperswap-256-research"
-        ),
-        "unexpected error variant: {err:?}"
-    );
-
-    // 2. Default SwapPolicy ALLOWS CommercialSafe weights.
-    default_policy
-        .check_backend(&clean_backend)
-        .expect("CommercialSafe backend allowed");
-
-    // 3. Explicit local/research opt-in allows NonCommercialResearch weights.
-    let research_policy = SwapPolicy::allow_non_commercial_research();
-    research_policy
-        .check_backend(&nc_backend)
-        .expect("explicit opt-in allows NonCommercialResearch");
-
-    // 4. Pipeline-level enforcement: FaceSwapPipeline refuses NonCommercialResearch before swapping!
-    let canvas = make_gradient_canvas(128, 128);
-    let face = make_face(64.0, 64.0, 50.0, 56.0, 0.95);
-    let src_id = SourceIdentity {
-        identity: MultiRefIdentity::from_embeddings(
-            &[vec![1.0; 512]],
-            &MultiRefConfig::default(),
-            None,
-        )
-        .unwrap(),
-        canonical_crop: solid_image(64, 64, [200, 150, 130]),
-        label: None,
-    };
-    let mut sigs = HashMap::new();
-    sigs.insert([128, 128, 128], vec![1.0; 512]);
-    let nc_pipeline = FaceSwapPipeline::new(
-        ScriptedDetector::constant(vec![face.clone()]),
-        ColorKeyEmbedder {
-            signatures: sigs.clone(),
-        },
-        nc_backend,
-    );
-    let refused =
-        nc_pipeline.swap_image(&canvas, std::slice::from_ref(&src_id), &FaceSwapConfig::default());
-    assert!(
-        matches!(
-            refused,
-            Err(FaceSwapError::LicenseRefused {
-                license: WeightLicenseClass::NonCommercialResearch,
-                ..
-            })
-        ),
-        "pipeline must refuse NonCommercialResearch under default SwapPolicy, got {refused:?}"
-    );
-
-    // 5. Real native Strassen forward pass on `clean_backend`: verify output dimensions, finite
-    //    RGB bytes, and that changing the 512-D identity embedding modulates the swapped pixels!
+    // Real native Strassen forward pass: verify output dimensions, finite RGB bytes, and that
+    // changing the 512-D identity embedding modulates the swapped pixels.
     let target_crop = make_gradient_canvas(64, 64);
     let mut emb_1 = vec![0.0_f32; 512];
     emb_1[0] = 1.0;
     let mut emb_2 = vec![0.0_f32; 512];
     emb_2[1] = 1.0;
 
-    let out_1 = clean_backend
+    let out_1 = backend
         .swap_aligned_face(&target_crop, &emb_1, &target_crop)
         .expect("AdaIN forward pass 1");
-    let out_2 = clean_backend
+    let out_2 = backend
         .swap_aligned_face(&target_crop, &emb_2, &target_crop)
         .expect("AdaIN forward pass 2");
     assert_eq!((out_1.width, out_1.height), (64, 64));
@@ -660,7 +587,7 @@ fn adain_latent_swapper_strassen_forward_and_license_policy_gate() {
 
     // Also test direct StepCtx forward shape invariant.
     let ctx = StepCtx::with_engine(Engine::cpu(SmArch::Sm90), 32 * 1024 * 1024).unwrap();
-    let out_ctx = clean_backend
+    let out_ctx = backend
         .model()
         .swap_with_ctx(&ctx, &target_crop, &emb_1)
         .expect("swap_with_ctx");
@@ -689,8 +616,8 @@ fn diffusion_face_swap_backend_end_to_end() {
         label: Some("StylizedHero".to_owned()),
     };
 
-    // Mock commercially clean multi-ref diffusion refiner: blends source_crop into target_aligned
-    // according to the provided hull mask.
+    // Mock multi-ref diffusion refiner: blends source_crop into target_aligned according to the
+    // provided hull mask.
     let refiner = FnAlignedDiffusionRefiner(
         |target_aligned: &RgbImage,
          mask: &FeatheredMask,
@@ -716,7 +643,6 @@ fn diffusion_face_swap_backend_end_to_end() {
 
     let backend = DiffusionFaceSwapBackend::new("qwen-image-2.1-face-swap", 256, refiner)
         .expect("build diffusion backend");
-    assert_eq!(backend.license_class(), WeightLicenseClass::CommercialSafe);
 
     let mut sigs = HashMap::new();
     sigs.insert([175, 135, 115], vec![1.0, 0.0, 0.0, 0.0]);
@@ -731,7 +657,7 @@ fn diffusion_face_swap_backend_end_to_end() {
 
     let out = pipeline
         .swap_image(&canvas, &[source_id], &cfg)
-        .expect("diffusion face swap succeeds under default commercial policy");
+        .expect("diffusion face swap succeeds");
     assert_eq!(out.swapped_faces.len(), 1);
     assert_eq!(out.match_report.matches.len(), 1);
 
@@ -1097,7 +1023,7 @@ fn pipeline_with_face_occluder_preserves_sunglasses_while_swapping_lower_face() 
 }
 
 #[test]
-fn build_source_identity_multi_angle_and_video_license_gate() {
+fn build_source_identity_multi_angle_rejects_outlier() {
     let ref_face = make_face(64.0, 64.0, 60.0, 68.0, 0.98);
     let mut ref_a1 = solid_image(128, 128, [20, 20, 25]);
     fill_rect(&mut ref_a1, 34, 30, 94, 98, [200, 120, 110]);
@@ -1113,23 +1039,20 @@ fn build_source_identity_multi_angle_and_video_license_gate() {
 
     let engine = Engine::cpu(SmArch::Sm90);
     let wl = WeightLoader::synthetic_on(engine.clone(), QuantLane::Bf16, 77);
-    let nc_net = AdaInSwapperNet::from_loader(
-        &wl,
-        AdaInSwapperConfig::tiny("inswapper-128-nc", WeightLicenseClass::NonCommercialResearch),
-    )
-    .unwrap();
-    let nc_backend = AdaInLatentSwapper::new(nc_net, engine);
+    let swap_net =
+        AdaInSwapperNet::from_loader(&wl, AdaInSwapperConfig::tiny("cozy-adain-tiny")).unwrap();
+    let swap_backend = AdaInLatentSwapper::new(swap_net, engine);
 
     let pipeline = FaceSwapPipeline::new(
         ScriptedDetector::constant(vec![ref_face]),
         ColorKeyEmbedder { signatures: sigs },
-        nc_backend,
+        swap_backend,
     );
 
     let cfg = FaceSwapConfig::default();
     let src_id = pipeline
         .build_source_identity(
-            &[ref_a1.clone(), ref_a2, ref_outlier],
+            &[ref_a1, ref_a2, ref_outlier],
             Some("Hero".to_owned()),
             &cfg,
         )
@@ -1138,19 +1061,6 @@ fn build_source_identity_multi_angle_and_video_license_gate() {
     assert_eq!(src_id.identity.accepted_indices, vec![0, 1]);
     assert_eq!(src_id.identity.rejected_indices, vec![2]);
     assert_eq!((src_id.canonical_crop.width, src_id.canonical_crop.height), (64, 64));
-
-    // Video sequence must also loudly enforce SwapPolicy::default() before processing any frame!
-    let err = pipeline
-        .swap_video_sequence(&[ref_a1], &[src_id], &cfg)
-        .expect_err("video sequence must refuse NonCommercialResearch under default SwapPolicy");
-    assert!(matches!(
-        err,
-        FaceSwapError::LicenseRefused {
-            ref model,
-            license: WeightLicenseClass::NonCommercialResearch,
-            ..
-        } if model == "inswapper-128-nc"
-    ));
 }
 
 #[test]

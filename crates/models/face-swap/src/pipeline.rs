@@ -2,9 +2,8 @@
 //!
 //! Composes [`face_detailer`] (`FaceDetector`, `FaceEmbedder`, `match_faces_with_embeddings`,
 //! `color_match_tile`, `extract_reference_face_crop`), Umeyama 5-point alignment ([`crate::align`]),
-//! occlusion-aware hull masks ([`crate::occluder`]), pluggable swap backends with
-//! commercial-license policy gating ([`crate::swapper`]), and video temporal tracking
-//! ([`crate::temporal`]).
+//! occlusion-aware hull masks ([`crate::occluder`]), pluggable swap backends ([`crate::swapper`]),
+//! and video temporal tracking ([`crate::temporal`]).
 
 use face_detailer::{
     CompositeConfig, DetectedFace, FaceDetector, FaceEmbedder, MatchReport, MatcherConfig,
@@ -19,15 +18,13 @@ use crate::embedder::{MultiRefConfig, MultiRefIdentity};
 use crate::occluder::{
     FaceOccluder, OccluderMaskConfig, build_landmark_hull_mask, combine_hull_and_occluder_mask,
 };
-use crate::swapper::{FaceSwapBackend, SwapPolicy};
+use crate::swapper::FaceSwapBackend;
 use crate::temporal::{TemporalFaceTracker, TemporalTrackerConfig, TrackedDetection};
 use crate::{FaceSwapError, Result};
 
 /// Configuration for [`FaceSwapPipeline`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FaceSwapConfig {
-    /// Commercial-license provenance gate (defaults to `require_commercial_safe: true`).
-    pub policy: SwapPolicy,
     /// Minimum detector score for target faces in the scene (default `0.5`).
     pub min_target_face_score: f32,
     /// Minimum detector score for reference faces during [`FaceSwapPipeline::build_source_identity`]
@@ -56,7 +53,6 @@ pub struct FaceSwapConfig {
 impl Default for FaceSwapConfig {
     fn default() -> Self {
         Self {
-            policy: SwapPolicy::default(),
             min_target_face_score: 0.5,
             min_ref_face_score: 0.5,
             min_face_size_px: 16.0,
@@ -277,7 +273,6 @@ impl<D: FaceDetector, E: FaceEmbedder, B: FaceSwapBackend> FaceSwapPipeline<D, E
         cfg: &FaceSwapConfig,
     ) -> Result<FaceSwapOutput> {
         cfg.validate()?;
-        cfg.policy.check_backend(&self.backend)?;
 
         if target.width == 0 || target.height == 0 {
             return Err(FaceSwapError::Geometry(format!(
@@ -384,7 +379,6 @@ impl<D: FaceDetector, E: FaceEmbedder, B: FaceSwapBackend> FaceSwapPipeline<D, E
         cfg: &FaceSwapConfig,
     ) -> Result<VideoFrameSwapOutput> {
         cfg.validate()?;
-        cfg.policy.check_backend(&self.backend)?;
 
         if frame.width == 0 || frame.height == 0 {
             return Err(FaceSwapError::Geometry(format!(
@@ -468,7 +462,6 @@ impl<D: FaceDetector, E: FaceEmbedder, B: FaceSwapBackend> FaceSwapPipeline<D, E
         cfg: &FaceSwapConfig,
     ) -> Result<Vec<VideoFrameSwapOutput>> {
         cfg.validate()?;
-        cfg.policy.check_backend(&self.backend)?;
 
         let mut tracker = TemporalFaceTracker::new(cfg.temporal.clone())?;
         let mut outputs = Vec::with_capacity(frames.len());

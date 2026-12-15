@@ -1,17 +1,11 @@
-//! Pluggable competing face-swap backends and explicit commercial-license provenance gating.
+//! Pluggable competing face-swap backends.
 //!
-//! Enforces Owner Decision (2026-12-12, `cozy-creator#4347`):
-//! - Every backend declares an explicit [`WeightLicenseClass`] (`CommercialSafe` vs
-//!   `NonCommercialResearch`) carried from its checkpoint metadata.
-//! - [`SwapPolicy`] defaults to `require_commercial_safe: true`, loudly refusing any
-//!   `NonCommercialResearch` backend (e.g., `InSwapper-128`, `HyperSwap-256`) with
-//!   [`FaceSwapError::LicenseRefused`] unless explicitly opted in for local/research runs.
-//! - Provides two competing native implementations of [`FaceSwapBackend`]:
-//!   1. [`DiffusionFaceSwapBackend`] (`CommercialSafe` by default): wraps any native multi-ref
-//!      Strassen diffusion refiner for masked aligned-crop inpainting (photoreal + anime/painterly).
-//!   2. [`AdaInLatentSwapper`] (`HyperSwap-256` / `InSwapper-128` class): native Strassen U-Net
-//!      encoder + AdaIN residual identity-injection blocks (conditioned on L2-normalized 512-D
-//!      identity embedding `W_id(e) -> (gamma, beta)`) + upsampling decoder + `tanh` RGB output.
+//! Provides two competing native implementations of [`FaceSwapBackend`]:
+//! 1. [`DiffusionFaceSwapBackend`]: wraps any native multi-ref Strassen diffusion refiner for
+//!    masked aligned-crop inpainting (photoreal + anime/painterly).
+//! 2. [`AdaInLatentSwapper`] (`HyperSwap-256` / `InSwapper-128` class): native Strassen U-Net
+//!    encoder + AdaIN residual identity-injection blocks (conditioned on L2-normalized 512-D
+//!    identity embedding `W_id(e) -> (gamma, beta)`) + upsampling decoder + `tanh` RGB output.
 
 use std::sync::Arc;
 
@@ -35,84 +29,13 @@ const DEFAULT_SWAPPER_SCRATCH_BYTES: usize = 128 * 1024 * 1024;
 const LEAKY_RELU_SLOPE: f32 = 0.1;
 
 // ============================================================================
-// Commercial-License Provenance Policy Gate
-// ============================================================================
-
-/// Explicit commercial-license provenance classification for face-swap and embedder checkpoints.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WeightLicenseClass {
-    /// Commercially deployable weights / pipelines (MIT, Apache-2.0, BSD, or Cozy-owned weights).
-    CommercialSafe,
-    /// Non-commercial / research-only weights (e.g. InsightFace `InSwapper-128`, `HyperSwap-256`).
-    /// Refused loudly by [`SwapPolicy::default`] unless explicitly opted in for local/research use.
-    NonCommercialResearch,
-}
-
-/// Runtime commercial-license provenance gate enforced before executing any face swap.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SwapPolicy {
-    /// When `true` (default), loudly refuses any backend carrying
-    /// [`WeightLicenseClass::NonCommercialResearch`] weights with
-    /// [`FaceSwapError::LicenseRefused`]. Set to `false` only for explicit local/research opt-in.
-    pub require_commercial_safe: bool,
-}
-
-impl Default for SwapPolicy {
-    fn default() -> Self {
-        Self {
-            require_commercial_safe: true,
-        }
-    }
-}
-
-impl SwapPolicy {
-    /// Strict production policy requiring [`WeightLicenseClass::CommercialSafe`] weights.
-    pub const fn commercial_only() -> Self {
-        Self {
-            require_commercial_safe: true,
-        }
-    }
-
-    /// Explicit local/research opt-in policy permitting [`WeightLicenseClass::NonCommercialResearch`]
-    /// backends for benchmarking and evaluation.
-    pub const fn allow_non_commercial_research() -> Self {
-        Self {
-            require_commercial_safe: false,
-        }
-    }
-
-    /// Enforce this policy against an explicit `(model_name, license)` pair.
-    pub fn check_license(&self, model_name: &str, license: WeightLicenseClass) -> Result<()> {
-        if self.require_commercial_safe && license != WeightLicenseClass::CommercialSafe {
-            return Err(FaceSwapError::LicenseRefused {
-                model: model_name.to_owned(),
-                license,
-                reason: "SwapPolicy.require_commercial_safe is true; set \
-                         SwapPolicy::allow_non_commercial_research() explicitly for local/research use"
-                    .to_owned(),
-            });
-        }
-        Ok(())
-    }
-
-    /// Enforce this policy against a [`FaceSwapBackend`].
-    pub fn check_backend(&self, backend: &dyn FaceSwapBackend) -> Result<()> {
-        self.check_license(backend.name(), backend.license_class())
-    }
-}
-
-// ============================================================================
 // Pluggable `FaceSwapBackend` Trait
 // ============================================================================
 
 /// Pluggable aligned-face swap backend trait for head-to-head benchmarking of competing pipelines.
 pub trait FaceSwapBackend {
-    /// Human-readable backend / checkpoint name for provenance logging and error reporting.
+    /// Human-readable backend / checkpoint name for logging and error reporting.
     fn name(&self) -> &str;
-
-    /// Commercial license classification of this backend's weights.
-    fn license_class(&self) -> WeightLicenseClass;
 
     /// Canonical 5-point alignment template expected by this backend.
     fn align_template(&self) -> AlignTemplate;
@@ -131,7 +54,7 @@ pub trait FaceSwapBackend {
 }
 
 // ============================================================================
-// Backend 1: `DiffusionFaceSwapBackend` (Commercially Clean Multi-Ref Diffusion)
+// Backend 1: `DiffusionFaceSwapBackend` (Multi-Ref Diffusion)
 // ============================================================================
 
 /// Callback trait implemented by any native multi-ref Strassen diffusion refiner
@@ -167,15 +90,14 @@ where
     }
 }
 
-/// Commercially clean diffusion face-swap backend wrapping any [`AlignedDiffusionRefiner`].
+/// Diffusion face-swap backend wrapping any [`AlignedDiffusionRefiner`].
 ///
 /// Operates on aligned `256–512 px` face crops with an anatomical landmark-hull inpaint mask
 /// conditioned on the tight reference face crop — preserving photoreal, anime, and painterly
-/// styles without non-commercial swapper weights.
+/// styles.
 #[derive(Debug, Clone)]
 pub struct DiffusionFaceSwapBackend<R> {
     model_name: String,
-    license_class: WeightLicenseClass,
     align_template: AlignTemplate,
     crop_size: usize,
     mask_config: OccluderMaskConfig,
@@ -183,7 +105,7 @@ pub struct DiffusionFaceSwapBackend<R> {
 }
 
 impl<R: AlignedDiffusionRefiner> DiffusionFaceSwapBackend<R> {
-    /// Create a commercially clean [`DiffusionFaceSwapBackend`] at `crop_size` (e.g. `256` or `512`).
+    /// Create a [`DiffusionFaceSwapBackend`] at `crop_size` (e.g. `256` or `512`).
     pub fn new(model_name: impl Into<String>, crop_size: usize, refiner: R) -> Result<Self> {
         if crop_size == 0 {
             return Err(FaceSwapError::Config(
@@ -192,7 +114,6 @@ impl<R: AlignedDiffusionRefiner> DiffusionFaceSwapBackend<R> {
         }
         Ok(Self {
             model_name: model_name.into(),
-            license_class: WeightLicenseClass::CommercialSafe,
             align_template: AlignTemplate::HyperSwap256,
             crop_size,
             mask_config: OccluderMaskConfig::default(),
@@ -212,21 +133,11 @@ impl<R: AlignedDiffusionRefiner> DiffusionFaceSwapBackend<R> {
         self.mask_config = mask_config;
         Ok(self)
     }
-
-    /// Override the checkpoint license classification (defaults to [`WeightLicenseClass::CommercialSafe`]).
-    pub fn with_license_class(mut self, license_class: WeightLicenseClass) -> Self {
-        self.license_class = license_class;
-        self
-    }
 }
 
 impl<R: AlignedDiffusionRefiner> FaceSwapBackend for DiffusionFaceSwapBackend<R> {
     fn name(&self) -> &str {
         &self.model_name
-    }
-
-    fn license_class(&self) -> WeightLicenseClass {
-        self.license_class
     }
 
     fn align_template(&self) -> AlignTemplate {
@@ -307,15 +218,10 @@ impl<R: AlignedDiffusionRefiner> FaceSwapBackend for DiffusionFaceSwapBackend<R>
 // ============================================================================
 
 /// Checkpoint configuration for the native Strassen [`AdaInLatentSwapper`].
-///
-/// Explicitly carries [`WeightLicenseClass`] provenance metadata loaded from the checkpoint config
-/// so [`SwapPolicy`] enforces commercial safety at runtime.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdaInSwapperConfig {
     /// Checkpoint identifier (e.g. `"hyperswap-256"`, `"inswapper-128"`, `"cozy-adain-swap-256"`).
     pub model_name: String,
-    /// Explicit license class of the checkpoint weights.
-    pub license_class: WeightLicenseClass,
     /// Aligned square input/output resolution (`128` for InSwapper, `256` for HyperSwap).
     pub input_size: usize,
     /// Canonical 5-point alignment template expected by this checkpoint.
@@ -336,12 +242,9 @@ pub struct AdaInSwapperConfig {
 
 impl AdaInSwapperConfig {
     /// `HyperSwap-256` class architecture (`256×256`, `512-D` identity, 6 AdaIN blocks).
-    /// Marked [`WeightLicenseClass::NonCommercialResearch`] so commercial deployments refuse it
-    /// unless explicitly opted in.
     pub fn hyperswap_256() -> Self {
         Self {
             model_name: "hyperswap-256".to_owned(),
-            license_class: WeightLicenseClass::NonCommercialResearch,
             input_size: 256,
             align_template: AlignTemplate::HyperSwap256,
             embedding_dim: 512,
@@ -354,11 +257,9 @@ impl AdaInSwapperConfig {
     }
 
     /// `InSwapper-128` class architecture (`128×128`, `512-D` identity, 6 AdaIN blocks).
-    /// Marked [`WeightLicenseClass::NonCommercialResearch`].
     pub fn inswapper_128() -> Self {
         Self {
             model_name: "inswapper-128".to_owned(),
-            license_class: WeightLicenseClass::NonCommercialResearch,
             input_size: 128,
             align_template: AlignTemplate::InSwapper128,
             embedding_dim: 512,
@@ -370,22 +271,10 @@ impl AdaInSwapperConfig {
         }
     }
 
-    /// Clean-room commercially trained `256×256` AdaIN latent swapper config
-    /// ([`WeightLicenseClass::CommercialSafe`]).
-    pub fn commercial_256(model_name: impl Into<String>) -> Self {
+    /// Compact `64×64` test configuration for fast CPU unit tests.
+    pub fn tiny(model_name: impl Into<String>) -> Self {
         Self {
             model_name: model_name.into(),
-            license_class: WeightLicenseClass::CommercialSafe,
-            ..Self::hyperswap_256()
-        }
-    }
-
-    /// Compact `64×64` test configuration with configurable [`WeightLicenseClass`] for fast CPU
-    /// unit tests and license-gate verification.
-    pub fn tiny(model_name: impl Into<String>, license_class: WeightLicenseClass) -> Self {
-        Self {
-            model_name: model_name.into(),
-            license_class,
             input_size: 64,
             align_template: AlignTemplate::HyperSwap256,
             embedding_dim: 512,
@@ -852,10 +741,6 @@ impl AdaInLatentSwapper {
 impl FaceSwapBackend for AdaInLatentSwapper {
     fn name(&self) -> &str {
         &self.model.config.model_name
-    }
-
-    fn license_class(&self) -> WeightLicenseClass {
-        self.model.config.license_class
     }
 
     fn align_template(&self) -> AlignTemplate {

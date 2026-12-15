@@ -1,6 +1,6 @@
 [package]
 name = "face-swap"
-description = "Post-gen face swap and identity lock across single-face, multi-face, and video sequences with commercial license provenance gating"
+description = "Post-gen face swap and identity lock across single-face, multi-face, and video sequences"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
