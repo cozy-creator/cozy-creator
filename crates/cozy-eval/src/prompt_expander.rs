@@ -183,14 +183,7 @@ pub fn official_pe_for_model(model_name: &str) -> Option<OfficialPeConfig> {
             "qwen-image-2.1-pe-t2i / qwen-image-2.1-pe-i2i",
         ),
         "ideogram-4-6" => ("magic_prompt", "ideogram-4-6-magic-prompt-lora"),
-        "flux-2" | "flux-2-klein-4b" | "flux-2-klein-9b" => {
-            ("prompt_upsampling", "mistral-small-3.2-24b-upsampler")
-        }
-        "flux-3-klein" | "flux-3-klein-base" | "flux.3-klein" => {
-            ("prompt_upsampling", "flux-3-klein-upsampler + qwen3.5-9b-mtp")
-        }
         "minimax-h3-image" => ("prompt_upsampling", "MiniMax-H3-Image-PE (27B thinking)"),
-        "p-h3-image" => ("prompt_upsampling", "prunaai/p-h3-image prompt_upsampler"),
         "fibo-2" | "fibo-2-turbo" => ("prompt_upsampling", "briaai/fibo-vlm / fibo-edit-vlm"),
         "hunyuan-image-3" | "hunyuan-image-3-base" => {
             ("prompt_upsampling", "hunyuan-image-3 built-in prompt_upsampling")
@@ -4884,17 +4877,26 @@ mod tests {
         );
         for m in [
             "qwen-image-2",
-            "flux-2-klein-4b",
-            "flux-3-klein",
             "minimax-h3-image",
-            "p-h3-image",
             "fibo-2",
             "hunyuan-image-3",
         ] {
             let pe = official_pe_for_model(m).expect("expected official PE");
             assert_eq!(pe.flag_name, "prompt_upsampling", "wrong PE flag for {m}");
         }
-        for m in ["minimax-h3", "sdxl", "sdxl-pony", "moss-image", "anima", "ltx-2.5"] {
+        for m in [
+            "flux-2",
+            "flux-2-klein-4b",
+            "flux-2-klein-9b",
+            "flux-3-klein",
+            "p-h3-image",
+            "minimax-h3",
+            "sdxl",
+            "sdxl-pony",
+            "moss-image",
+            "anima",
+            "ltx-2.5",
+        ] {
             assert!(
                 official_pe_for_model(m).is_none(),
                 "{m} should run in 2-arm mode"

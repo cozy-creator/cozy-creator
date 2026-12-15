@@ -1699,6 +1699,41 @@ impl LlmGenerateQuery {
         }
     }
 
+    /// Build a `Qwen-Image-2.1-PE-T2I` / `PE-I2I` prompt-expansion generation query matching
+    /// official upstream `QwenLM/Qwen-Image-2.1@ab96caa9` (`prompt_rewrite/pe_core.py::PROFILES`):
+    /// `temperature=1.0`, `top_p=0.95`, `top_k=20`, `presence_penalty=1.5` (T2I) / `0.0` (I2I),
+    /// `max_tokens=16256` (T2I) / `24000` (I2I).
+    pub fn qwen_image_2_expander(
+        chat_prompt: String,
+        images: Vec<LlmRgbImage>,
+        seed: u64,
+    ) -> Self {
+        let is_edit = !images.is_empty();
+        Self {
+            prompt: chat_prompt,
+            max_tokens: if is_edit {
+                qwen_image_2::QWEN2_PE_I2I_MAX_TOKENS
+            } else {
+                qwen_image_2::QWEN2_PE_T2I_MAX_TOKENS
+            },
+            temperature: qwen_image_2::QWEN2_PE_TEMPERATURE,
+            top_p: qwen_image_2::QWEN2_PE_TOP_P,
+            top_k: Some(qwen_image_2::QWEN2_PE_TOP_K),
+            presence_penalty: Some(if is_edit {
+                qwen_image_2::QWEN2_PE_I2I_PRESENCE_PENALTY
+            } else {
+                qwen_image_2::QWEN2_PE_T2I_PRESENCE_PENALTY
+            }),
+            seed: (seed & 0xFFFF_FFFF) as u32,
+            stop: qwen_image_2::QWEN2_PE_STOP_TOKENS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            images,
+            n_ctx: None,
+        }
+    }
+
     pub fn to_prepare_payload(&self) -> Value {
         let mut obj = serde_json::Map::new();
         obj.insert("mode".into(), json!("generate"));
@@ -6676,6 +6711,50 @@ pub fn resolve_minimax_h3_image_expander_caption(
             "minimax-h3-image prompt expander attempt produced no parseable caption"
         );
     }
+    Ok(None)
+}
+
+/// Invoke `Qwen-Image-2.1-PE-T2I` or `Qwen-Image-2.1-PE-I2I` via `cozy-llama`'s `generate`
+/// endpoint (matching `QwenLM/Qwen-Image-2.1@ab96caa9` `prompt_rewrite/pe_core.py`) and parse its
+/// `{rewritten_prompt, wh_ratio?, ratio_follow?}` JSON answer after `</think>`.
+pub fn resolve_qwen_image_2_expander_caption(
+    config: &LlmClientConfig,
+    client_cache: Option<&SharedLlmClientCache>,
+    chat_prompt: &str,
+    images: &[LlmRgbImage],
+    seed: u64,
+) -> Result<Option<qwen_image_2::Qwen2PromptRewrite>> {
+    let eff = config.with_env_defaults();
+    if eff.endpoint.is_none() && !eff.auto_spawn {
+        return Err(Error::Config(format!(
+            "Qwen-Image 2.1 prompt enhancer requires a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`)"
+        )));
+    }
+    let query =
+        LlmGenerateQuery::qwen_image_2_expander(chat_prompt.to_owned(), images.to_vec(), seed);
+    let raw_text = match client_cache {
+        Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
+            CozyLlamaClient::generate_caption_reusing(c, cfg, &query)
+        })?,
+        None => {
+            let mut client = CozyLlamaClient::connect(&eff)?;
+            client.generate_caption(&query)?
+        }
+    };
+    if let Some(found) = qwen_image_2::parse_qwen2_pe_answer(&raw_text, images.len(), true) {
+        return Ok(Some(found));
+    }
+    let tail_start = raw_text
+        .char_indices()
+        .rev()
+        .nth(240)
+        .map_or(0, |(idx, _)| idx);
+    tracing::warn!(
+        raw_chars = raw_text.chars().count(),
+        has_close_think = raw_text.contains("</think>"),
+        tail = &raw_text[tail_start..],
+        "qwen-image-2 prompt enhancer produced no parseable JSON rewrite"
+    );
     Ok(None)
 }
 

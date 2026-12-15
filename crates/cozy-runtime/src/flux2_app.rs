@@ -24,10 +24,8 @@ use strassen::{Error, Result};
 use serde_json::Value;
 use tensorfs::store::Checkpoint;
 
-use crate::edit_frame::EditFrame;
-#[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::edit_frame::{
-    aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
+    EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
 };
 use crate::face_identity_app::FaceIdentityMode;
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -371,6 +369,18 @@ impl Flux2RequestExtras {
         let hidden_states_path = parse_flux2_precomputed_path(payload);
         let edit_frame = EditFrame::parse_field(obj)?;
         let face_identity = FaceIdentityMode::parse_field(obj)?;
+        if let Some(pu_val) = obj.get("prompt_upsampling").filter(|v| !v.is_null()) {
+            let enabled = pu_val
+                .as_bool()
+                .ok_or_else(|| "FLUX.2 `prompt_upsampling` must be a boolean".to_owned())?;
+            if enabled {
+                return Err(
+                    "FLUX.2 does not support built-in `prompt_upsampling: true`; \
+                     use the universal prompt enhancer or omit `prompt_upsampling` (or pass `false`)"
+                        .to_owned(),
+                );
+            }
+        }
         Ok(Self {
             references,
             reference_keys,
@@ -472,9 +482,12 @@ pub(crate) fn flux2_adapter_keys(loras: &[Flux2LoraSlot]) -> Vec<WarmAdapterKey>
 /// Build the base-only [`WarmRunnerKey`] for FLUX.2 (`Flux2GpuRunner` + co-resident `Flux2Vae` /
 /// `AutoencoderKlGpuDecoder`).
 ///
-/// Owner decision (2026-12-10, #4296): `loras` and `turbo` are intentionally excluded because
-/// `Flux2GpuRunner` keeps base DiT weights immutable and hot-swaps runtime `Arc<LoraSet>` in place
-/// (`<50 ms`, zero 10–30 GB base reload).
+/// - Owner decision (2026-12-10, #4296): `loras` and `turbo` are intentionally excluded because
+///   `Flux2GpuRunner` keeps base DiT weights immutable and hot-swaps runtime `Arc<LoraSet>` in
+///   place (`<50 ms`, zero 10–32 GB base reload).
+/// - #4537: `width`, `height`, and `txt_tokens` are also excluded because
+///   `Flux2GpuRunner::ensure_geometry` dynamically reallocates `Flux2StepState`, rebuilds the 4D
+///   RoPE table, and resets captured `StepGraph`s without reloading `Flux2Transformer` weights.
 #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_flux2_warm_key(
@@ -483,9 +496,9 @@ pub(crate) fn build_flux2_warm_key(
     variant_name: &str,
     primary_sha256: &str,
     vae_weights_fp: &str,
-    width: u32,
-    height: u32,
-    txt_tokens: usize,
+    _width: u32,
+    _height: u32,
+    _txt_tokens: usize,
     _turbo: bool,
     _loras: &[Flux2LoraSlot],
     quant_policy: QuantPolicy,
@@ -499,9 +512,6 @@ pub(crate) fn build_flux2_warm_key(
         quant_policy,
     )
     .with_flag("variant", variant_name)
-    .with_flag("width", width.to_string())
-    .with_flag("height", height.to_string())
-    .with_flag("txt_tokens", txt_tokens.to_string())
 }
 
 /// Resident GPU runner for `ModelFamily::Flux2` cached across warm invokes, holding the
@@ -636,6 +646,47 @@ pub(crate) fn flux2_allows_coresident_vae(vram_budget_bytes: u64) -> bool {
     vram_budget_bytes >= FLUX2_CORESIDENT_VAE_MIN_VRAM
 }
 
+/// Decode `extras.references` to RGB8, resolve the effective FLUX.2 canvas dimensions, and apply
+/// `prepare_edit_frame` crop/outpaint to the primary edit target once up front so both
+/// `coresident_vae` (>= 20 GiB) and constrained-VRAM (`!coresident_vae`, < 20 GiB) execution paths
+/// share the exact same prepared `decoded_refs` and `outpaint_mask`.
+#[cfg_attr(not(any(test, feature = "cuda", feature = "metal")), allow(dead_code))]
+pub(crate) fn prepare_flux2_decoded_references(
+    params_w: u32,
+    params_h: u32,
+    extras: &Flux2RequestExtras,
+) -> Result<(Vec<(u32, u32, Vec<u8>)>, u32, u32, Option<Vec<u8>>)> {
+    let mut decoded_refs: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(extras.references.len());
+    for src in &extras.references {
+        decoded_refs.push(src.decode_rgb()?);
+    }
+    let (eff_w, eff_h) = resolve_flux2_upscale_dimensions(
+        params_w,
+        params_h,
+        extras,
+        decoded_refs.first().map(|(w, h, _)| (*w, *h)),
+    )
+    .map_err(Error::Config)?;
+
+    let mut outpaint_mask: Option<Vec<u8>> = None;
+    if !extras.upscale
+        && (extras.has_edit_target || extras.edit_frame.is_some())
+        && let Some((w0, h0, rgb0)) = decoded_refs.first_mut()
+    {
+        let effective_frame =
+            resolve_effective_edit_frame(extras.edit_frame, *w0, *h0, eff_w, eff_h);
+        if !effective_frame.is_identity() || aspect_ratio_mismatches(*w0, *h0, eff_w, eff_h) {
+            let prepared = prepare_edit_frame(rgb0, *w0, *h0, &effective_frame, eff_w, eff_h)
+                .map_err(Error::Config)?;
+            outpaint_mask = prepared.mask_gray;
+            *w0 = prepared.width;
+            *h0 = prepared.height;
+            *rgb0 = prepared.rgb;
+        }
+    }
+    Ok((decoded_refs, eff_w, eff_h, outpaint_mask))
+}
+
 /// Live CUDA GPU execution for `ModelFamily::Flux2` wired to real `cozy-llama` hidden states +
 /// `AutoencoderKLFlux2` (`sdxl::vae`) + `check_finite_rgb` integrity check!
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -689,41 +740,12 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         precomputed_override,
     )?;
 
-    let mut decoded_refs: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(extras.references.len());
-    for src in &extras.references {
-        decoded_refs.push(src.decode_rgb()?);
-    }
+    let (decoded_refs, eff_w, eff_h, outpaint_mask) =
+        prepare_flux2_decoded_references(params.width, params.height, extras)?;
     let mut effective_params = params.clone();
-    let (eff_w, eff_h) = resolve_flux2_upscale_dimensions(
-        params.width,
-        params.height,
-        extras,
-        decoded_refs.first().map(|(w, h, _)| (*w, *h)),
-    )
-    .map_err(Error::Config)?;
     effective_params.width = eff_w;
     effective_params.height = eff_h;
     let params = &effective_params;
-
-    let mut outpaint_mask: Option<Vec<u8>> = None;
-    if !extras.upscale
-        && (extras.has_edit_target || extras.edit_frame.is_some())
-        && let Some((w0, h0, rgb0)) = decoded_refs.first_mut()
-    {
-        let effective_frame =
-            resolve_effective_edit_frame(extras.edit_frame, *w0, *h0, params.width, params.height);
-        if !effective_frame.is_identity()
-            || aspect_ratio_mismatches(*w0, *h0, params.width, params.height)
-        {
-            let prepared =
-                prepare_edit_frame(rgb0, *w0, *h0, &effective_frame, params.width, params.height)
-                    .map_err(Error::Config)?;
-            outpaint_mask = prepared.mask_gray;
-            *w0 = prepared.width;
-            *h0 = prepared.height;
-            *rgb0 = prepared.rgb;
-        }
-    }
     let raw_edit_source = if extras.has_edit_target && !extras.upscale {
         decoded_refs
             .first()
@@ -867,6 +889,19 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
                              peak: &mut u64,
                              writer: &mut W|
      -> Result<DenoisedLatentBatch> {
+        let ref_grids: &[(u32, u32)] = encoded_refs.map_or(&[], |enc| enc.per_ref_grids.as_slice());
+        let rebound = runner
+            .ensure_geometry(params.width, params.height, txt_tokens as usize, ref_grids)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        if rebound {
+            tracing::info!(
+                width = params.width,
+                height = params.height,
+                txt_tokens,
+                ref_count = ref_grids.len(),
+                "FLUX.2 rebound step state & RoPE on warm base runner (0 base weight reload)"
+            );
+        }
         let mut denoised_latents: Vec<(u64, Vec<f32>)> = Vec::with_capacity(num_images as usize);
         let mut actual_per_img_steps = params.steps.max(1) as u64;
         for img_idx in 0..num_images {
@@ -1063,6 +1098,11 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             },
         };
 
+        // Register the active engine while held out of `warm_cache` so `ensure_vram_for_llm_load`
+        // and `LlmClientCheckout::drop` account for its live DiT VRAM across `cozy-llama` calls.
+        let _incoming_engine_guard = llm_cache
+            .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(warm.runner.engine())));
+
         let run_res = (|| -> Result<(Vec<GeneratedImage>, bool, u64)> {
             // Phase 0b (flux2_edit): Reuse weight-hash-keyed shared `Flux2Vae` across
             // `flux-2`, `fibo-2`, and `flux-3-klein` (0s VAE reload when weights match).
@@ -1215,18 +1255,8 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     // `drop(runner)`!), and reclaim ONLY its VMM weight pages via `reclaim_own_vmm_weights()`
     // before running the temporary VAE encoder/decoder so all 56 pinned host slabs, Turbo LoRA,
     // and captured `StepGraph`s survive across invokes while DiT and VAE never overlap in VRAM.
-    // Decode user reference images BEFORE taking/evicting `warm_cache` so a malformed input image
-    // never drops a healthy cached runner.
-    let decoded_refs: Vec<(u32, u32, Vec<u8>)> = if !extras.references.is_empty() {
-        let mut decoded = Vec::with_capacity(extras.references.len());
-        for src in &extras.references {
-            decoded.push(src.decode_rgb()?);
-        }
-        decoded
-    } else {
-        Vec::new()
-    };
-
+    // Reuse the already-prepared `decoded_refs` (decoded and `prepare_edit_frame`-cropped/outpainted
+    // up front BEFORE taking/evicting `warm_cache`!).
     let warm_key = build_flux2_warm_key(
         device,
         vram_budget_bytes,
@@ -1296,6 +1326,11 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             shared_vae: None,
         },
     };
+
+    // Register the active engine while held out of `warm_cache` so `ensure_vram_for_llm_load`
+    // and `LlmClientCheckout::drop` account for its live DiT VRAM across `cozy-llama` calls.
+    let _incoming_engine_guard = llm_cache
+        .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(warm.runner.engine())));
 
     let run_res = (|| -> Result<(Vec<GeneratedImage>, bool, u64)> {
         let (denoised_latents, actual_per_img_steps, cancelled) = run_denoise_batch(
@@ -1943,6 +1978,107 @@ mod tests {
             QuantPolicy::auto(),
         );
         assert_eq!(k1, k2);
+
+        // Aspect/resolution and `txt_tokens` changes also hit the same resident base key
+        // (`Flux2GpuRunner::ensure_geometry` rebinds step state & RoPE without reloading DiT weights).
+        let k_wide = build_flux2_warm_key(
+            0,
+            rtx_4090_usable,
+            "flux-2-dev",
+            "deadbeef",
+            "vae-fp",
+            1536,
+            896,
+            256,
+            false,
+            &[],
+            QuantPolicy::auto(),
+        );
+        assert_eq!(k1, k_wide);
+    }
+
+    #[test]
+    fn flux2_prepare_decoded_references_applies_edit_frame_and_rejects_prompt_upsampling_true() {
+        use serde_json::json;
+
+        // 1. `prompt_upsampling`: omitted, null, and false are accepted; true and non-boolean fail loudly.
+        assert!(Flux2RequestExtras::from_payload(&json!({}), &BTreeMap::new()).is_ok());
+        assert!(
+            Flux2RequestExtras::from_payload(
+                &json!({"prompt_upsampling": null}),
+                &BTreeMap::new()
+            )
+            .is_ok()
+        );
+        assert!(
+            Flux2RequestExtras::from_payload(
+                &json!({"prompt_upsampling": false}),
+                &BTreeMap::new()
+            )
+            .is_ok()
+        );
+        let err_true = Flux2RequestExtras::from_payload(
+            &json!({"prompt_upsampling": true}),
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            err_true.contains("prompt_upsampling"),
+            "expected explicit prompt_upsampling refusal, got: {err_true}"
+        );
+        assert!(
+            Flux2RequestExtras::from_payload(
+                &json!({"prompt_upsampling": "yes"}),
+                &BTreeMap::new()
+            )
+            .is_err()
+        );
+
+        // 2. `prepare_flux2_decoded_references` applies `edit_frame` crop/outpaint once up front
+        //    (shared by both `coresident_vae` and constrained-VRAM `!coresident_vae` paths so
+        //    `< 20 GiB` GPUs never discard crop/outpaint via a shadowing re-decode!).
+        // Build a 16x16 image whose left half is red (200, 10, 10) and right half is blue (10, 10, 200).
+        let mut src_rgb = Vec::with_capacity(16 * 16 * 3);
+        for _y in 0..16 {
+            for x in 0..16 {
+                if x < 8 {
+                    src_rgb.extend_from_slice(&[200, 10, 10]);
+                } else {
+                    src_rgb.extend_from_slice(&[10, 10, 200]);
+                }
+            }
+        }
+        // Horizontal outpaint frame extending 2x wider (`x = -0.5, w = 2.0`) -> produces an
+        // outpaint mask and resizes `decoded_refs[0]` to the target canvas dimensions.
+        let extras = Flux2RequestExtras {
+            references: vec![ImageInputSource::InlineRgb {
+                width: 16,
+                height: 16,
+                rgb: src_rgb,
+            }],
+            has_edit_target: true,
+            explicit_dimensions: true,
+            edit_frame: Some(EditFrame {
+                x: -0.5,
+                y: 0.0,
+                w: 2.0,
+                h: 1.0,
+            }),
+            ..Flux2RequestExtras::default()
+        };
+        let (decoded_refs, eff_w, eff_h, outpaint_mask) =
+            prepare_flux2_decoded_references(64, 32, &extras).unwrap();
+        assert_eq!((eff_w, eff_h), (64, 32));
+        assert_eq!(decoded_refs.len(), 1);
+        assert_eq!(
+            (decoded_refs[0].0, decoded_refs[0].1),
+            (64, 32),
+            "decoded_refs[0] must carry the prepared 64x32 outpaint frame, not raw 16x16"
+        );
+        let mask = outpaint_mask.expect("outpaint edit_frame must produce outpaint mask");
+        assert_eq!(mask.len(), 64 * 32);
+        assert!(mask.contains(&0), "source interior must be preserved (mask == 0)");
+        assert!(mask.contains(&255), "outpainted wings must be marked editable (mask == 255)");
     }
 
     fn encode_base64_for_test(input: &[u8]) -> String {

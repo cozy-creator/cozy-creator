@@ -383,6 +383,19 @@ impl PH3ImageRequest {
             None => ImageFormat::Webp,
         };
 
+        if let Some(pu_val) = obj.get("prompt_upsampling").filter(|v| !v.is_null()) {
+            let enabled = pu_val
+                .as_bool()
+                .ok_or_else(|| "p-h3-image `prompt_upsampling` must be a boolean".to_owned())?;
+            if enabled {
+                return Err(
+                    "p-h3-image does not support built-in `prompt_upsampling: true`; \
+                     use the universal prompt enhancer or omit `prompt_upsampling` (or pass `false`)"
+                        .to_owned(),
+                );
+            }
+        }
+
         let hidden_states_path = obj
             .get("hidden_states_path")
             .and_then(Value::as_str)
@@ -2111,6 +2124,50 @@ mod tests {
         assert!(
             crate::server::should_preserve_matching_te(true, true, post_te_5090, 0, total_5090),
             "warm GPU-resident incoming model may preserve matching TE until post-TE reclaim check"
+        );
+    }
+
+    #[test]
+    fn ph3_image_rejects_prompt_upsampling_true_and_allows_false_or_null() {
+        use serde_json::json;
+
+        assert!(
+            PH3ImageRequest::from_payload(&json!({"prompt": "a lantern"}), "generate", &BTreeMap::new())
+                .is_ok()
+        );
+        assert!(
+            PH3ImageRequest::from_payload(
+                &json!({"prompt": "a lantern", "prompt_upsampling": null}),
+                "generate",
+                &BTreeMap::new(),
+            )
+            .is_ok()
+        );
+        assert!(
+            PH3ImageRequest::from_payload(
+                &json!({"prompt": "a lantern", "prompt_upsampling": false}),
+                "generate",
+                &BTreeMap::new(),
+            )
+            .is_ok()
+        );
+        let err = PH3ImageRequest::from_payload(
+            &json!({"prompt": "a lantern", "prompt_upsampling": true}),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("prompt_upsampling"),
+            "expected explicit prompt_upsampling refusal, got: {err}"
+        );
+        assert!(
+            PH3ImageRequest::from_payload(
+                &json!({"prompt": "a lantern", "prompt_upsampling": "on"}),
+                "generate",
+                &BTreeMap::new(),
+            )
+            .is_err()
         );
     }
 }

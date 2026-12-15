@@ -566,7 +566,7 @@ pub mod gpu {
                 .map_or(config.text_tokens.max(1) as usize, |li| li.txt_tokens);
 
             let act_est = Flux2Model::new(model_cfg.clone())
-                .estimate_activation_bytes(1, img_tokens + txt_tokens);
+                .estimate_activation_bytes(1, img_tokens.max(4096) + txt_tokens);
             let loader = loader.with_vram_budget(engine.vram_budget_bytes(), act_est);
             let transformer = Flux2Transformer::load(model_cfg.clone(), &loader)?;
             let weight_lane = transformer.manifest.dominant_lane();
@@ -664,6 +664,82 @@ pub mod gpu {
             self.graph = StepGraph::new(self.use_graphs);
         }
 
+        /// Rebind the runner's dynamic geometry (`width`, `height`, `txt_tokens`, `ref_grids`) in
+        /// place without reloading `Flux2Transformer` weights:
+        /// - Returns `Ok(false)` immediately when geometry matches, preserving `state` and all
+        ///   captured CUDA `StepGraph`s.
+        /// - When geometry changes, synchronizes compute, destroys prior `StepGraph` captures
+        ///   before replacing `Flux2StepState`, rebuilds the 4D RoPE table, and reallocates step
+        ///   state buffers (`<50 ms`, zero 10–32 GB base weight reload).
+        pub fn ensure_geometry(
+            &mut self,
+            width: u32,
+            height: u32,
+            txt_tokens: usize,
+            ref_grids: &[(u32, u32)],
+        ) -> Result<bool> {
+            if width == 0
+                || height == 0
+                || !width.is_multiple_of(FLUX2_PATCH_PX)
+                || !height.is_multiple_of(FLUX2_PATCH_PX)
+            {
+                return Err(Error::Config(format!(
+                    "width ({width}) and height ({height}) must be non-zero multiples of {FLUX2_PATCH_PX}"
+                )));
+            }
+            if txt_tokens == 0 {
+                return Err(Error::Config(
+                    "FLUX.2 text token count must be non-zero".into(),
+                ));
+            }
+            let rows = height / FLUX2_PATCH_PX;
+            let cols = width / FLUX2_PATCH_PX;
+            let img_tokens = (rows as usize) * (cols as usize);
+            if self.width == width
+                && self.height == height
+                && self.state.img_tokens == img_tokens
+                && self.state.txt_tokens == txt_tokens
+                && self.ref_grids.as_slice() == ref_grids
+            {
+                return Ok(false);
+            }
+
+            let _ = self.engine.sync_compute();
+            // Tear down captured CUDA graphs BEFORE replacing `self.state` device allocations.
+            self.graph = StepGraph::new(self.use_graphs);
+
+            let new_ref_tokens: usize = ref_grids
+                .iter()
+                .map(|&(r, c)| (r as usize) * (c as usize))
+                .sum();
+            let (cos_host, sin_host) = build_flux2_rope_tables_with_references(
+                rows,
+                cols,
+                txt_tokens as u32,
+                ref_grids,
+            );
+            let s_total = txt_tokens + img_tokens + new_ref_tokens;
+            let half = (self.transformer.config.attention_head_dim / 2) as usize;
+            let rope = RopeTable::from_cos_sin(
+                self.ctx.from_host_f32(&cos_host, [s_total, half])?,
+                self.ctx.from_host_f32(&sin_host, [s_total, half])?,
+                self.transformer.config.attention_head_dim as usize,
+                RopeLayout::Interleaved,
+            )?;
+            self.state = Flux2StepState::allocate_with_references(
+                &self.ctx,
+                &self.transformer.config,
+                img_tokens,
+                new_ref_tokens,
+                txt_tokens,
+                rope,
+            )?;
+            self.width = width;
+            self.height = height;
+            self.ref_grids = ref_grids.to_vec();
+            Ok(true)
+        }
+
         /// Upload fresh BF16 latent noise and text embeddings onto a warm `Flux2GpuRunner`.
         pub fn set_inputs_bf16(&mut self, latent_bf16: &[u8], text_embeds_bf16: &[u8]) -> Result<()> {
             self.set_inputs_with_references_bf16(latent_bf16, text_embeds_bf16, &[], &[])
@@ -692,36 +768,7 @@ pub mod gpu {
                 )));
             }
 
-            if self.ref_grids.as_slice() != ref_grids {
-                let rows = self.height / FLUX2_PATCH_PX;
-                let cols = self.width / FLUX2_PATCH_PX;
-                let img_tokens = self.state.img_tokens;
-                let txt_tokens = self.state.txt_tokens;
-                let (cos_host, sin_host) = build_flux2_rope_tables_with_references(
-                    rows,
-                    cols,
-                    txt_tokens as u32,
-                    ref_grids,
-                );
-                let s_total = txt_tokens + img_tokens + new_ref_tokens;
-                let half = (self.transformer.config.attention_head_dim / 2) as usize;
-                let rope = RopeTable::from_cos_sin(
-                    self.ctx.from_host_f32(&cos_host, [s_total, half])?,
-                    self.ctx.from_host_f32(&sin_host, [s_total, half])?,
-                    self.transformer.config.attention_head_dim as usize,
-                    RopeLayout::Interleaved,
-                )?;
-                self.state = Flux2StepState::allocate_with_references(
-                    &self.ctx,
-                    &self.transformer.config,
-                    img_tokens,
-                    new_ref_tokens,
-                    txt_tokens,
-                    rope,
-                )?;
-                self.graph = StepGraph::new(self.use_graphs);
-                self.ref_grids = ref_grids.to_vec();
-            }
+            let _ = self.ensure_geometry(self.width, self.height, self.state.txt_tokens, ref_grids)?;
 
             self.ctx
                 .upload_bf16_into(&mut self.state.latent_x, latent_bf16)?;

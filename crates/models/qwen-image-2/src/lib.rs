@@ -13,8 +13,18 @@
 
 pub mod keep;
 pub mod pdd;
+pub mod rewriter;
 pub mod runner;
 pub mod vae;
+
+pub use rewriter::{
+    QWEN2_PE_I2I_MAX_TOKENS, QWEN2_PE_I2I_PRESENCE_PENALTY, QWEN2_PE_MAX_IMAGE_PIXELS,
+    QWEN2_PE_MEDIA_MARKER, QWEN2_PE_STOP_TOKENS, QWEN2_PE_SYSTEM_PROMPT_ASSET,
+    QWEN2_PE_T2I_MAX_TOKENS, QWEN2_PE_T2I_PRESENCE_PENALTY, QWEN2_PE_TEMPERATURE, QWEN2_PE_TOP_K,
+    QWEN2_PE_TOP_P, QWEN2_PE_TRANSPARENCY_INSTRUCTION, Qwen2PromptRewrite,
+    bound_qwen2_pe_image_size, format_qwen2_pe_prompt, parse_qwen2_pe_answer,
+    split_qwen2_pe_thinking,
+};
 
 pub use keep::{
     KEEP_ALIGNED_GAIN, KEEP_BLUR_SIGMA, KEEP_CHANGED_DELTA_E, KEEP_GLOBAL_FRACTION,

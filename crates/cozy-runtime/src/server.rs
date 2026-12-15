@@ -4984,6 +4984,10 @@ impl ExecutorSession {
             if qwen_image_2_extras.has_edit_target {
                 features.insert("edit_preserve".into(), Value::from(true));
             }
+            features.insert(
+                "prompt_upsampling".into(),
+                Value::from(qwen_image_2_extras.prompt_upsampling),
+            );
         }
         if family == ModelFamily::Flux3Klein {
             features.insert(
@@ -8443,7 +8447,9 @@ fn build_opportunistic_pre_encode_query(
             Some(LlmHiddenStateQuery::flux2(&effective_prompt, profile))
         }
         ModelFamily::QwenImage2 => {
-            if !prep.qwen_image_2_extras.reference_images.is_empty() {
+            if !prep.qwen_image_2_extras.reference_images.is_empty()
+                || prep.qwen_image_2_extras.prompt_upsampling
+            {
                 return None;
             }
             let effective_prompt = format_qwen_image_2_effective_prompt(
@@ -11013,7 +11019,110 @@ fn run_gpu_pipeline<W: Write + Send>(
                     })
                     .map(|(k, s)| (k.as_str(), &s.checkpoint)),
             );
-            let (images, cancelled, peak_vram_bytes) =
+            let mut expander_slots = crate::qwen_image_2_app::QwenImage2ExpanderSlots::default();
+            if qwen2_extras.prompt_upsampling && !qwen2_extras.upscale {
+                let wanted_leaf = if qwen2_extras.reference_images.is_empty() {
+                    "expander_t2i"
+                } else {
+                    "expander_i2i"
+                };
+                let mut resolved_expander: Option<crate::qwen_image_2_app::QwenImage2ExpanderSlot> =
+                    loaded
+                        .slots
+                        .iter()
+                        .find(|(k, _)| {
+                            slot_leaf_name(k) == wanted_leaf && !is_slot_unbound(invoke, k)
+                        })
+                        .and_then(|(_, s)| {
+                            let comp = s
+                                .checkpoint
+                                .header()
+                                .component("model")
+                                .or_else(|| s.checkpoint.header().components().first())?;
+                            let snap =
+                                PathBuf::from(format!("sha256:{}", s.checkpoint.id().sha256));
+                            let store = s.store_path.clone().or_else(|| loaded.store_root.clone());
+                            match crate::qwen_image_2_app::QwenImage2ExpanderSlot::from_checkpoint(
+                                snap,
+                                store,
+                                comp.name.clone(),
+                                &s.checkpoint,
+                            ) {
+                                Ok(slot) => Some(slot),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        slot = wanted_leaf,
+                                        "qwen-image-2 expander asset load failed ({err}); rendering prompt as written"
+                                    );
+                                    None
+                                }
+                            }
+                        });
+                if resolved_expander.is_none() {
+                    match open_invoke_source_checkpoints(
+                        invoke,
+                        &loaded.slots,
+                        loaded.store_root.as_deref(),
+                    ) {
+                        Ok(source_slots) => {
+                            for (param, ck) in source_slots {
+                                if slot_leaf_name(&param) != wanted_leaf {
+                                    continue;
+                                }
+                                let Some(manifest) = invoke.sources.get(&param) else {
+                                    continue;
+                                };
+                                let Some(comp) = ck
+                                    .header()
+                                    .component("model")
+                                    .or_else(|| ck.header().components().first())
+                                else {
+                                    continue;
+                                };
+                                let store = invoke
+                                    .store
+                                    .clone()
+                                    .or_else(|| {
+                                        loaded
+                                            .slots
+                                            .values()
+                                            .find_map(|s| s.store_path.clone())
+                                    })
+                                    .or_else(|| loaded.store_root.clone());
+                                match crate::qwen_image_2_app::QwenImage2ExpanderSlot::from_checkpoint(
+                                    PathBuf::from(manifest.trim()),
+                                    store,
+                                    comp.name.clone(),
+                                    &ck,
+                                ) {
+                                    Ok(slot) => {
+                                        resolved_expander = Some(slot);
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            slot = wanted_leaf,
+                                            "qwen-image-2 on_demand expander asset load failed ({err}); rendering prompt as written"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                slot = wanted_leaf,
+                                "qwen-image-2 on_demand expander open failed ({err}); rendering prompt as written"
+                            );
+                        }
+                    }
+                }
+                if wanted_leaf == "expander_i2i" {
+                    expander_slots.i2i = resolved_expander;
+                } else {
+                    expander_slots.t2i = resolved_expander;
+                }
+            }
+            let (images, rewritten_prompt, cancelled, peak_vram_bytes) =
                 crate::qwen_image_2_app::run_qwen_image_2_real_gpu_pipeline(
                     &invoke.request_id,
                     active_dit,
@@ -11028,6 +11137,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     qwen2_extras,
                     &loaded.face_identity_bindings,
                     llm_cfg,
+                    &expander_slots,
                     llm_cache,
                     cancel_flag,
                     writer,
@@ -11035,7 +11145,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 .map_err(map_strassen_invoke_err)?;
             Ok(ExecutionOutcome {
                 images,
-                rewritten_prompt: None,
+                rewritten_prompt,
                 cancelled,
                 peak_vram_bytes,
             })

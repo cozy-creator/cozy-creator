@@ -1204,7 +1204,6 @@ mod tests {
             ("ideogram-4-6", "generate", "magic_prompt", &["magic_prompt_lora"][..], &["magic_prompt_lora"][..]),
             ("ideogram-4-6", "image", "magic_prompt", &["magic_prompt_lora"][..], &["magic_prompt_lora"][..]),
             ("minimax-h3-image", "generate", "prompt_upsampling", &["expander"][..], &["expander"][..]),
-            ("p-h3-image", "generate", "prompt_upsampling", &["upsampler"][..], &["upsampler"][..]),
             ("qwen-image-2", "generate", "prompt_upsampling", &["expander_t2i", "expander_i2i"][..], &["expander_t2i"][..]),
             (
                 "qwen-image-2",
@@ -1214,18 +1213,6 @@ mod tests {
                 &["expander_t2i"][..],
             ),
             ("qwen-image-2", "image", "prompt_upsampling", &["expander_t2i", "expander_i2i"][..], &["expander_t2i"][..]),
-            ("flux-2", "generate", "prompt_upsampling", &["upsampler"][..], &["upsampler"][..]),
-            ("flux-2", "generate_turbo", "prompt_upsampling", &["upsampler"][..], &["upsampler"][..]),
-            ("flux-2", "image", "prompt_upsampling", &["upsampler"][..], &["upsampler"][..]),
-            ("flux.3-klein", "generate", "prompt_upsampling", &["upsampler", "drafter"][..], &["upsampler", "drafter"][..]),
-            (
-                "flux.3-klein",
-                "generate_turbo",
-                "prompt_upsampling",
-                &["upsampler", "drafter"][..],
-                &["upsampler", "drafter"][..],
-            ),
-            ("flux.3-klein", "image", "prompt_upsampling", &["upsampler", "drafter"][..], &["upsampler", "drafter"][..]),
         ] {
             let doc = api::builtins::find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}")).interface_value();
             assert_eq!(faults(&doc), Vec::<String>::new(), "{pkg} has needs rule faults");
@@ -1254,12 +1241,33 @@ mod tests {
             }
         }
 
+        // Unwired prompt_upsampling packages must not declare dead upsampler/drafter model downloads (#4537).
+        for (pkg, ep_name) in [
+            ("flux-2", "generate"),
+            ("flux-2", "generate_turbo"),
+            ("flux-2", "image"),
+            ("flux.3-klein", "generate"),
+            ("flux.3-klein", "generate_turbo"),
+            ("flux.3-klein", "image"),
+            ("p-h3-image", "generate"),
+        ] {
+            let doc = api::builtins::find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}")).interface_value();
+            assert_eq!(faults(&doc), Vec::<String>::new(), "{pkg} has needs rule faults");
+            let entry = api::interface::entrypoint(&doc, ep_name).unwrap_or_else(|| panic!("{pkg} missing {ep_name}"));
+            let explicit_on = answers(entry, &json!({ "prompt_upsampling": true }));
+            assert!(explicit_on.unanswered.is_empty(), "{pkg}/{ep_name} unanswered: {:?}", explicit_on.unanswered);
+            assert!(
+                !explicit_on.needed.contains("upsampler") && !explicit_on.needed.contains("drafter"),
+                "{pkg}/{ep_name} must not download unwired upsampler/drafter slots (needed={:?})",
+                explicit_on.needed
+            );
+        }
+
         // Explicit null on `== true` rules must also resolve to unneeded with zero unanswered rules.
         for (pkg, ep_name, field, slot) in [
             ("ideogram-4-6", "generate", "magic_prompt", "magic_prompt_lora"),
             ("ideogram-4-6", "image", "magic_prompt", "magic_prompt_lora"),
             ("minimax-h3-image", "generate", "prompt_upsampling", "expander"),
-            ("flux.3-klein", "generate", "prompt_upsampling", "upsampler"),
         ] {
             let doc = api::builtins::find(pkg).unwrap().interface_value();
             let entry = api::interface::entrypoint(&doc, ep_name).unwrap();
