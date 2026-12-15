@@ -8,7 +8,7 @@ Pure-Rust, `#![forbid(unsafe_code)]` PyTorch-style inference runtime for native 
 
 - **Inference-first**: forward passes, quantized inference lanes (`BF16`, `FP16`, `FP8`, `INT8 ConvRot`, `W4A8`, `NVFP4`, `SVDQ`), runtime LoRA hot-swap, KV-caching, and multi-GPU Ulysses sequence parallelism.
 - **No autograd / training yet**: there is no tape, backward pass, or optimizer in `v0.1`.
-- **Safe public boundary**: the entire public API (`strassen::{tensor, engine, ctx, weights, nn, graph, adapter, model, prelude}`) is `#![forbid(unsafe_code)]`. All dynamic CUDA Driver, `cuBLASLt`, NCCL, Metal, and per-SM kernel sidecar FFI is isolated under `#[doc(hidden)] strassen::internal`.
+- **Safe public boundary**: the entire public API (`strassen::{tensor, engine, ctx, weights, nn, graph, adapter, model, scheduler, prelude}`) is `#![forbid(unsafe_code)]`. All dynamic CUDA Driver, `cuBLASLt`, NCCL, Metal, and per-SM kernel sidecar FFI is isolated under `#[doc(hidden)] strassen::internal`.
 
 ## Quickstart
 

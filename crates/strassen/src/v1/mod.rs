@@ -2,7 +2,7 @@
 //! `xs-237e`).
 //!
 //! Re-exported at the `strassen` crate root (`strassen::{tensor, engine, ctx, weights, nn, graph,
-//! adapter, model, prelude}`):
+//! adapter, model, scheduler, prelude}`):
 //! - [`tensor`]: safe zero-copy strided [`tensor::Tensor`], [`tensor::DimVec`], [`tensor::Layout`],
 //!   and deterministic scratch-epoch escape detection.
 //! - [`engine`]: safe [`engine::Engine`] (live CUDA primary context + `cuBLASLt` + sidecars +

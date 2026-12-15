@@ -2864,9 +2864,7 @@ fn parse_safetensors_bytes(bytes: &[u8]) -> Result<ParsedSafetensors> {
     doc.remove("__metadata__");
 
     let data_len = file_len - data_start_u64;
-    let mut tensors = BTreeMap::new();
-    let mut metadata = BTreeMap::new();
-    let mut spans: Vec<(u64, u64, String)> = Vec::with_capacity(doc.len());
+    let mut descriptors: Vec<(u64, u64, String, DimVec, DType)> = Vec::with_capacity(doc.len());
 
     for (name, value) in doc {
         let entry: SafetensorsEntry = serde_json::from_value(value).map_err(|e| {
@@ -2908,19 +2906,26 @@ fn parse_safetensors_bytes(bytes: &[u8]) -> Result<ParsedSafetensors> {
                 shape.as_slice()
             )));
         }
-        spans.push((start, end, name.clone()));
-        let abs_start = data_start + start as usize;
-        let abs_end = data_start + end as usize;
-        tensors.insert(name.clone(), Arc::new(bytes[abs_start..abs_end].to_vec()));
-        metadata.insert(name, (shape, dtype));
+        descriptors.push((start, end, name, shape, dtype));
     }
 
-    spans.sort_unstable_by_key(|s| (s.0, s.1));
-    if let Some(pair) = spans.windows(2).find(|w| w[0].1 > w[1].0) {
+    // Validate non-overlapping spans BEFORE copying any tensor payload bytes so crafted headers
+    // with many overlapping spans cannot amplify allocations beyond `data_len`.
+    descriptors.sort_unstable_by_key(|d| (d.0, d.1));
+    if let Some(pair) = descriptors.windows(2).find(|w| w[0].1 > w[1].0) {
         return Err(Error::Weights(format!(
             "safetensors overlapping data_offsets: {:?} [{}..{}] overlaps {:?} [{}..{}]",
             pair[0].2, pair[0].0, pair[0].1, pair[1].2, pair[1].0, pair[1].1
         )));
+    }
+
+    let mut tensors = BTreeMap::new();
+    let mut metadata = BTreeMap::new();
+    for (start, end, name, shape, dtype) in descriptors {
+        let abs_start = data_start + start as usize;
+        let abs_end = data_start + end as usize;
+        tensors.insert(name.clone(), Arc::new(bytes[abs_start..abs_end].to_vec()));
+        metadata.insert(name, (shape, dtype));
     }
 
     Ok((tensors, metadata))
@@ -5191,9 +5196,12 @@ mod tests {
             .flat_map(i32::to_le_bytes)
             .collect();
         let u8_raw = [10u8, 20, 30];
+        let scalar_raw = 3.5f32.to_le_bytes();
 
         let buf = build_safetensors_buffer(
             &[
+                ("empty.zero", "F32", &[0, 4], &[]),
+                ("scalar.f32", "F32", &[], &scalar_raw),
                 ("fc1.weight", "F32", &[2, 4], &w1_f32),
                 ("fc1.bias", "F16", &[2], &b1_f16),
                 ("fc2.weight", "BF16", &[2, 2], &w2_bf16),
@@ -5215,7 +5223,9 @@ mod tests {
                 let q_i8 = g.tensor_dtype("quant.i8", [4], DType::I8)?;
                 let m_i32 = g.tensor_dtype("meta.i32", [2], DType::I32)?;
                 let m_u8 = g.tensor_dtype("meta.u8", [3], DType::U8)?;
-                Ok((fc1, fc2, q_fp8, q_i8, m_i32, m_u8))
+                let scalar = g.tensor_dtype("scalar.f32", [0usize; 0], DType::F32)?;
+                let empty = g.tensor_dtype("empty.zero", [0, 4], DType::F32)?;
+                Ok((fc1, fc2, q_fp8, q_i8, m_i32, m_u8, scalar, empty))
             })
             .unwrap();
 
@@ -5223,6 +5233,10 @@ mod tests {
         assert_eq!(model.3.host_bytes().unwrap(), &i8_raw);
         assert_eq!(model.4.host_bytes().unwrap(), i32_raw.as_slice());
         assert_eq!(model.5.host_bytes().unwrap(), &u8_raw);
+        assert!(model.6.shape.is_empty());
+        assert_eq!(model.6.host_f32().unwrap(), vec![3.5]);
+        assert_eq!(model.7.shape.as_slice(), &[0, 4]);
+        assert!(model.7.host_bytes().unwrap().is_empty());
 
         let ctx = StepCtx::with_engine(engine, 256 * 1024).unwrap();
         ctx.begin_step();
