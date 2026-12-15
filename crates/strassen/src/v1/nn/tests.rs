@@ -3179,3 +3179,42 @@ fn broadcast_channel_add_in_place_supports_f32_nchw_and_nhwc() {
         "broadcast_channel_add_in_place F32 NHWC C=1",
     );
 }
+
+#[test]
+fn synthetic_cpu_weight_view_and_narrow_preserve_values() {
+    let eng = Engine::cpu(SmArch::Sm89);
+    let ctx = StepCtx::with_engine(Arc::clone(&eng), 1024 * 1024).unwrap();
+    let wl = WeightLoader::synthetic_on(eng, QuantLane::Bf16, 19);
+    let c = 4usize;
+    let ones = ctx.from_host_f32(&[1.0_f32; 12], [c, 3, 1, 1]).unwrap();
+
+    for name in ["prelu_test", "norm_test"] {
+        let w = wl.pp(name).tensor_dtype("weight", [c], DType::F32).unwrap();
+        let orig = ctx.to_host_f32(w.as_tensor()).unwrap();
+        let viewed = w.as_tensor().view([c, 1, 1, 1]).unwrap();
+        let viewed_vals = ctx.to_host_f32(&viewed).unwrap();
+        assert_eq!(
+            viewed_vals, orig,
+            "view changed synthetic CPU weight {name}"
+        );
+
+        let narrowed = w.as_tensor().narrow(0, 1, 2).unwrap();
+        let narrowed_vals = ctx.to_host_f32(&narrowed).unwrap();
+        assert_eq!(
+            narrowed_vals,
+            &orig[1..3],
+            "narrow changed synthetic CPU weight {name}"
+        );
+
+        let gated = nn::mul_spatial_gate_nchw(&ctx, &ones, &viewed).unwrap();
+        let gated_vals = ctx.to_host_f32(&gated).unwrap();
+        for (ci, &expected) in orig.iter().enumerate() {
+            for j in 0..3 {
+                assert!(
+                    (gated_vals[ci * 3 + j] - expected).abs() <= 1e-6,
+                    "mul_spatial_gate_nchw on viewed synthetic weight {name} mismatch at ({ci},{j})"
+                );
+            }
+        }
+    }
+}

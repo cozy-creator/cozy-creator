@@ -23,6 +23,7 @@ pub enum ModelFamily {
     MinimaxH3Image,
     #[serde(rename = "p-h3-image")]
     PH3Image,
+    #[serde(rename = "qwen-image-2", alias = "qwen-image2")]
     QwenImage2,
     Ltx25,
     Sdxl,
