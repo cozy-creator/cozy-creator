@@ -7337,7 +7337,6 @@ impl Walk {
                 });
                 let prepared = prepared.map_err(named)?;
                 staged.extend(prepared.files);
-                warnings.extend(prepared.from.map(|from| Warning { code: api::calcifer::FROM_SOURCE.into(), message: from.line() }));
                 v1::Source::Local(prepared.source)
             }
         };

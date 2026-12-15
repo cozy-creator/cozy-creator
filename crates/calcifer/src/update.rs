@@ -71,6 +71,10 @@ fn older_minor(machine: &str, own: &str) -> bool {
 
 /// Picks the software components to update on a flagless `cozy machine update`
 /// given the Hub's `GET /v1/software` target and the machine's current status.
+///
+/// Strassen is co-updated only alongside a `cozy` update (`cozy_moves`), so an independent
+/// Strassen patch never causes repeated no-op re-updates while `status.node.version` already
+/// matches `target.cozy` (explicit `--strassen <tag>` handles standalone Strassen hot-swaps).
 fn hub_update_components(
     target: &api::hub::types::Software,
     status: &MachineStatus,
@@ -81,24 +85,19 @@ fn hub_update_components(
     };
     let mut asked = Vec::new();
     let cozy = target.cozy.trim();
-    if !cozy.is_empty() && moves(&status.node.version, cozy) && !placed_cozy {
+    let cozy_moves = !cozy.is_empty() && moves(&status.node.version, cozy);
+    if cozy_moves && !placed_cozy {
         asked.push(("engine", Component::Version(cozy.to_owned())));
     }
     let strassen = target.strassen.trim();
-    if !strassen.is_empty() {
+    if cozy_moves && !strassen.is_empty() {
         let tag = if platform::release::strassen_tag_valid(strassen) {
             strassen.to_owned()
         } else {
             format!("strassen-v{}", strassen.trim_start_matches('v'))
         };
         if platform::release::strassen_tag_valid(&tag) {
-            let wanted = tag
-                .strip_prefix("strassen-v")
-                .or_else(|| tag.strip_prefix("strassen-rc-"))
-                .unwrap_or(&tag);
-            if moves(&status.node.version, wanted) {
-                asked.push(("strassen", Component::Version(tag)));
-            }
+            asked.push(("strassen", Component::Version(tag)));
         }
     }
     asked
@@ -719,7 +718,8 @@ mod tests {
         let mut status = MachineStatus::default();
         status.node.version = "0.1.0".into();
 
-        // Up-to-date on both cozy and strassen -> empty.
+        // Up-to-date on cozy -> empty even if strassen has an independent patch (prevents loop;
+        // standalone Strassen hot-swaps use explicit `--strassen <tag>`).
         let same = api::hub::types::Software {
             protocol_version: 1,
             cozy: "0.1.0".into(),
@@ -728,18 +728,15 @@ mod tests {
         };
         assert!(hub_update_components(&same, &status, false).is_empty());
 
-        // Strassen patch ahead while cozy matches -> strassen-only update.
-        let strassen_only = api::hub::types::Software {
+        let strassen_patch_only = api::hub::types::Software {
             cozy: "0.1.0".into(),
             strassen: "strassen-v0.1.1".into(),
             ..Default::default()
         };
-        assert_eq!(
-            hub_update_components(&strassen_only, &status, false),
-            vec![("strassen", Component::Version("strassen-v0.1.1".into()))]
-        );
+        assert!(hub_update_components(&strassen_patch_only, &status, false).is_empty());
 
-        // Both cozy and bare-semver strassen ahead -> updates both; placed cozy skips engine only.
+        // When cozy advances, strassen co-updates (including bare semver normalization and RC tags);
+        // placed cozy skips engine while still co-updating strassen.
         let both = api::hub::types::Software {
             cozy: "0.2.0".into(),
             strassen: "0.2.0".into(),
@@ -755,6 +752,19 @@ mod tests {
         assert_eq!(
             hub_update_components(&both, &status, true),
             vec![("strassen", Component::Version("strassen-v0.2.0".into()))]
+        );
+
+        let with_rc_tag = api::hub::types::Software {
+            cozy: "0.2.0".into(),
+            strassen: "strassen-rc-0.2.0".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            hub_update_components(&with_rc_tag, &status, false),
+            vec![
+                ("engine", Component::Version("0.2.0".into())),
+                ("strassen", Component::Version("strassen-rc-0.2.0".into())),
+            ]
         );
 
         // Older unpinned target is skipped; pinned target downgrades both.

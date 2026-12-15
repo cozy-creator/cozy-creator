@@ -199,6 +199,13 @@ ORIGIN=$(head -1 ingress.addr | tr -d '\r'); [ -n "$ORIGIN" ] || die hub "the in
 # Machines rent from the docker provider, which hands them the ingress's CA. With no Docker Engine there are none to rent.
 provider=(--set rental.hub_ca_path="$(native "$WORK/ca.pem")" --set provider.kind=docker)
 [ "$OS" = Linux ] || provider=(--set provider.kind=runpod)
+software_flags=()
+if [ -n "$SOFTWARE" ]; then
+  sw_cozy=$(cut -d, -f1 <<< "$SOFTWARE")
+  sw_strassen=$(cut -s -d, -f2 <<< "$SOFTWARE")
+  [ -z "$sw_cozy" ] || software_flags+=(--set "software.cozy=$sw_cozy")
+  [ -z "$sw_strassen" ] || software_flags+=(--set "software.strassen=$sw_strassen")
+fi
 hub=("$WORK/tensorhub$EXE" --config "$(native "$CONFIG")"
   --set env.name=development --set server.host=127.0.0.1 --set server.http_port=$HUB_PORT --set server.public_origin=$ORIGIN
   --set auth.issuer=$ORIGIN/v1/auth "${provider[@]}"
@@ -208,8 +215,7 @@ hub=("$WORK/tensorhub$EXE" --config "$(native "$CONFIG")"
   --set storage.backend.access_key_id=$S3KEY --set storage.backend.secret_access_key=$S3SECRET
   --set storage.repo_cas.bucket=repo --set storage.package_source.bucket=source
   --set package_release.scratch_root="$(native "$WORK/release")" ${MIN:+--set clients.cozy_min=$MIN}
-  ${SOFTWARE:+--set software.cozy=$(cut -d, -f1 <<< "$SOFTWARE")}
-  ${SOFTWARE:+--set software.strassen=$(cut -s -d, -f2 <<< "$SOFTWARE")})
+  "${software_flags[@]}")
 (umask 077; printf '%s\0' "${hub[@]}" > "$WORK/hub-command.argv")
 export COZY_TEST_HUB_COMMAND_FILE=$WORK/hub-command.argv
 # AuthKit requires keys.json inside auth.keys_path (tensorhub v0.44+ / AuthKit v1.65+); keys.go writes

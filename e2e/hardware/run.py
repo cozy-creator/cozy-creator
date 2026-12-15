@@ -279,8 +279,7 @@ def main() -> int:
                           ('UV_CACHE_DIR', Path(original_home) / '.cache/uv')]:
         env[name] = os.environ.get(name, str(default))
     command = ['bash', str(HERE.parent / 'skew/run.sh'), '--hub-src', str(args.hub_src.resolve()),
-               '--cozy-bin', str(args.cozy_bin.resolve()), '--runtime', args.runtime,
-               '--tensorfs', args.tensorfs, '--out', str(args.out / 'hub'),
+               '--cozy-bin', str(args.cozy_bin.resolve()), '--out', str(args.out / 'hub'),
                '--admin', '--command', str(HERE / 'checks.sh')]
     receipt: HarnessReceipt = {'mode': args.mode, 'home': str(home), 'owner': owner, 'device': args.device,
                'gpu_inventory': inventory.splitlines(), 'command': command,
@@ -298,7 +297,6 @@ def main() -> int:
             value, recorded = materialize_component(requested, args.out / 'candidates')
             if component == 'tensorfs' and not Path(value).is_file():
                 raise ValueError('native SDK qualification requires the exact local or SHA-pinned candidate wheel')
-            command[command.index('--' + component) + 1] = value
             receipt['requested_components'][component] = recorded
         status = run_logged(command, env, args.out / 'console.log')
     finally:

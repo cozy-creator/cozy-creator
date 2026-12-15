@@ -139,10 +139,6 @@ pub const MENTION_UNUSED: &str = "mention_unused";
 /// retry` and the page's Retry ask it again where it finishes soonest now.
 pub const MACHINE_LOST: &str = "machine_lost";
 
-/// A run's `Warning` code for a first-party package run from a dev home's packages checkout (xs-195): its branch and commit, a
-/// note.
-pub const FROM_SOURCE: &str = "from_source";
-
 /// A run that has not moved: since when, on which machine, and what that machine costs an hour
 /// (none: not a rental, or its Hub has not said).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
