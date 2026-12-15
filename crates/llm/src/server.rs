@@ -971,6 +971,11 @@ impl PinnedGgufHostCache {
         if !self.make_room_for_entry(needed_bytes) {
             return None;
         }
+        #[cfg(test)]
+        if let Some(ov) = self.admission_override {
+            let _ = device;
+            return PinnedHostBuf::try_alloc_for_test(needed_bytes, ov);
+        }
         PinnedHostBuf::try_alloc_for_device(needed_bytes, device)
     }
 
@@ -998,14 +1003,15 @@ impl PinnedGgufHostCache {
 
     /// Prepare an in-flight [`PinnedModelWeightsBuilder`] for `plan` if budget, live host
     /// admission, and `cuMemHostAlloc` all allow.
+    ///
+    /// CPU-resident PLE / Engram tables (`per_layer_token_embd.*`, `engram_embd.*`) are excluded
+    /// from [`PinnedModelWeightsBuilder`] so Qwen4's GPU decoder weights stay hot in pinned host
+    /// RAM across `Map(Level::Ram)` without page-locking huge CPU-only PLE tables.
     pub fn try_prepare_builder(
         &mut self,
         plan: &GgufMetadataPlan,
         device: i32,
     ) -> Option<PinnedModelWeightsBuilder> {
-        if crate::engine::ple_cpu_resident_bytes(plan) > 0 {
-            return None;
-        }
         let needed = PinnedModelWeightsBuilder::packed_byte_len(plan)?;
         let buf = self.try_alloc_for_entry(needed, device)?;
         PinnedModelWeightsBuilder::new(plan, buf)
@@ -2685,9 +2691,11 @@ impl ExecutorServer {
             //    `Map(Level::Ram)` GPU VRAM unloads) — zero disk I/O, zero mmap page faults,
             //    zero Vec bounce, zero transcoding!
             if let Some(pinned_weights) = self.pinned_host_cache.get(&weights_fingerprint) {
-                match LlamaEngine::load_from_pinned_weights(
+                match LlamaEngine::load_from_pinned_weights_with_fallback(
                     &plan,
                     &pinned_weights,
+                    Some(&checkpoint),
+                    lora_overlay.as_ref(),
                     &load_config,
                     Some(self.allocator.clone()),
                 ) {
@@ -7554,6 +7562,97 @@ mod tests {
                 .expect("ok")
                 .is_none(),
             "try_load_cached_gguf_file must also skip PLE models"
+        );
+    }
+
+    #[test]
+    fn pinned_host_cache_pins_qwen4_gpu_weights_while_excluding_cpu_ple_table() {
+        use crate::loader::{F32ElementTransform, GgufValue, MappedTensor, TensorReadMode};
+
+        let mut cache = PinnedGgufHostCache::with_budget(1024 * 1024 * 1024);
+        cache.set_admission_override(Some(32 * 1024 * 1024 * 1024));
+
+        let mut tensor_index = BTreeMap::new();
+        tensor_index.insert("blk.0.attn_q.weight".into(), 0);
+        tensor_index.insert("per_layer_token_embd.weight".into(), 1);
+        tensor_index.insert("per_layer_token_embd.scale".into(), 2);
+        let plan = GgufMetadataPlan {
+            version: 3,
+            kv: vec![(
+                "general.architecture".into(),
+                GgufValue::String("qwen4exp".into()),
+            )],
+            tensors: vec![
+                MappedTensor {
+                    llama_name: "blk.0.attn_q.weight".into(),
+                    source_key: None,
+                    ggml_type_id: crate::ffi_gen::GGML_TYPE_Q4_K,
+                    ggml_type_name: "q4_k".into(),
+                    ne: vec![256, 16],
+                    nbytes: 2304,
+                    sources: Vec::new(),
+                    permute_heads: None,
+                    read_mode: TensorReadMode::Direct,
+                    f32_transform: F32ElementTransform::None,
+                    qwen35_v_reorder: None,
+                },
+                MappedTensor {
+                    llama_name: "per_layer_token_embd.weight".into(),
+                    source_key: None,
+                    ggml_type_id: crate::ffi::GGML_TYPE_F8_E4M3,
+                    ggml_type_name: "f8_e4m3".into(),
+                    ne: vec![256, 1024],
+                    nbytes: 256 * 1024,
+                    sources: Vec::new(),
+                    permute_heads: None,
+                    read_mode: TensorReadMode::Direct,
+                    f32_transform: F32ElementTransform::None,
+                    qwen35_v_reorder: None,
+                },
+                MappedTensor {
+                    llama_name: "per_layer_token_embd.scale".into(),
+                    source_key: None,
+                    ggml_type_id: crate::ffi::GGML_TYPE_F32,
+                    ggml_type_name: "f32".into(),
+                    ne: vec![1],
+                    nbytes: 4,
+                    sources: Vec::new(),
+                    permute_heads: None,
+                    read_mode: TensorReadMode::Direct,
+                    f32_transform: F32ElementTransform::None,
+                    qwen35_v_reorder: None,
+                },
+            ],
+            tensor_index,
+        };
+
+        let mut builder = cache
+            .try_prepare_builder(&plan, 0)
+            .expect("builder must pin non-PLE GPU decoder weights for Qwen4");
+        assert!(
+            builder.slot_mut("per_layer_token_embd.weight", 256 * 1024).is_none(),
+            "CPU-resident PLE weight must never have a pinned slot"
+        );
+        assert!(
+            builder.slot_mut("per_layer_token_embd.scale", 4).is_none(),
+            "CPU-resident PLE scale must never have a pinned slot"
+        );
+        {
+            let (already, slot) = builder
+                .slot_mut("blk.0.attn_q.weight", 2304)
+                .expect("GPU decoder weight must have a pinned slot");
+            assert!(!already);
+            slot.fill(0x5A);
+        }
+        builder.mark_written("blk.0.attn_q.weight");
+        let weights = builder.finish().expect("pinned weights");
+        assert_eq!(weights.tensor_count(), 1);
+        assert!(weights.tensor_offset_and_len("blk.0.attn_q.weight").is_some());
+        assert!(weights.tensor_offset_and_len("per_layer_token_embd.weight").is_none());
+        assert!(
+            weights.byte_len() < 4096,
+            "pinned buffer ({} B) must exclude 256 KiB PLE table",
+            weights.byte_len()
         );
     }
 

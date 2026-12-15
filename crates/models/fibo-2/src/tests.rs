@@ -882,6 +882,13 @@ fn fibo2_pipeline_warm_lru_caches_alternating_prompts_and_noise_gate_branches() 
     assert_eq!(pipe.cached_graph_count(), 4);
     assert_eq!(pipe.graph_cache_misses(), 5);
 
+    pipe.release_vae_ephemera();
+    assert_eq!(
+        pipe.cached_graph_count(),
+        4,
+        "release_vae_ephemera must preserve cached DiT StepGraphs"
+    );
+
     pipe.clear_graph_cache();
     assert_eq!(pipe.cached_graph_count(), 0);
 }

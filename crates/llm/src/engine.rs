@@ -3656,6 +3656,27 @@ pub mod live {
             config: &EngineConfig,
             allocator: Option<Arc<AllocatorBridge>>,
         ) -> Result<Self, EngineError> {
+            Self::load_from_pinned_weights_with_fallback(
+                plan,
+                pinned_weights,
+                None,
+                None,
+                config,
+                allocator,
+            )
+        }
+
+        /// Same as [`Self::load_from_pinned_weights`], with an optional TensorFS fallback source
+        /// for CPU-resident PLE / Engram embedding tables (`per_layer_token_embd.*`,
+        /// `engram_embd.*`) that are intentionally excluded from pinned host RAM.
+        pub fn load_from_pinned_weights_with_fallback(
+            plan: &GgufMetadataPlan,
+            pinned_weights: &loader::PinnedModelWeights,
+            fallback_checkpoint: Option<&Checkpoint>,
+            fallback_lora: Option<&crate::lora::LoraOverlay>,
+            config: &EngineConfig,
+            allocator: Option<Arc<AllocatorBridge>>,
+        ) -> Result<Self, EngineError> {
             init_backend();
 
             let initial_avail_vram =
@@ -3687,7 +3708,12 @@ pub mod live {
 
                 let t_model = Instant::now();
                 let gguf = loader::live::build_gguf_context(plan)?;
-                let mut fill_ctx = loader::live::PinnedFillContext::new(pinned_weights);
+                let mut fill_ctx = loader::live::PinnedFillContext::new_with_fallback(
+                    pinned_weights,
+                    fallback_checkpoint,
+                    Some(plan),
+                    fallback_lora,
+                );
                 let owned_mparams =
                     OwnedModelParams::new(&attempt_cfg, budget.place_ple_on_cpu, false, true);
                 let mparams = owned_mparams.as_raw();

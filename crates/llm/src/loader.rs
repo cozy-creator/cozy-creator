@@ -5755,11 +5755,16 @@ pub struct PinnedModelWeightsBuilder {
 }
 
 impl PinnedModelWeightsBuilder {
-    /// Compute the exact 32-byte-aligned packed byte size required to cache all tensors in `plan`.
+    /// Compute the exact 32-byte-aligned packed byte size required to cache all GPU-resident
+    /// tensors in `plan`, excluding CPU-resident PLE / Engram tables (`per_layer_token_embd.*`,
+    /// `engram_embd.*`) so huge CPU-only tables are never page-locked in pinned host RAM.
     pub fn packed_byte_len(plan: &GgufMetadataPlan) -> Option<usize> {
         let align = GGUF_DEFAULT_ALIGNMENT as usize;
         let mut cursor = 0usize;
         for t in &plan.tensors {
+            if crate::engine::is_ple_embedding_tensor(&t.llama_name) {
+                continue;
+            }
             let len = usize::try_from(t.nbytes).ok()?;
             cursor = cursor.checked_next_multiple_of(align)?;
             cursor = cursor.checked_add(len)?;
@@ -5768,12 +5773,16 @@ impl PinnedModelWeightsBuilder {
     }
 
     /// Create a builder backed by a pre-allocated [`crate::allocator::PinnedHostBuf`] large enough
-    /// to hold [`Self::packed_byte_len`] bytes for `plan`.
+    /// to hold [`Self::packed_byte_len`] bytes for `plan` (excluding CPU-resident PLE / Engram
+    /// tables).
     pub fn new(plan: &GgufMetadataPlan, buf: crate::allocator::PinnedHostBuf) -> Option<Self> {
         let align = GGUF_DEFAULT_ALIGNMENT as usize;
         let mut cursor = 0usize;
         let mut offsets = std::collections::HashMap::with_capacity(plan.tensors.len());
         for t in &plan.tensors {
+            if crate::engine::is_ple_embedding_tensor(&t.llama_name) {
+                continue;
+            }
             let len = usize::try_from(t.nbytes).ok()?;
             cursor = cursor.checked_next_multiple_of(align)?;
             let end = cursor.checked_add(len)?;
@@ -5782,6 +5791,9 @@ impl PinnedModelWeightsBuilder {
             }
             offsets.insert(t.llama_name.clone(), (cursor, len));
             cursor = end;
+        }
+        if offsets.is_empty() {
+            return None;
         }
         Some(Self {
             buf,
@@ -6591,9 +6603,15 @@ pub mod live {
     }
 
     /// Context passed as `set_tensor_data_ud` to `llama_model_init_from_user` for zero-copy
-    /// warm reloads directly from a cached [`PinnedModelWeights`] buffer in page-locked host RAM.
+    /// warm reloads directly from a cached [`PinnedModelWeights`] buffer in page-locked host RAM,
+    /// with optional TensorFS fallback for CPU-resident PLE / Engram embedding tables excluded
+    /// from page-locking.
     pub struct PinnedFillContext<'a> {
         weights: &'a PinnedModelWeights,
+        fallback_checkpoint: Option<&'a Checkpoint>,
+        fallback_plan: Option<&'a GgufMetadataPlan>,
+        fallback_lora: Option<&'a crate::lora::LoraOverlay>,
+        fallback_staging: Mutex<Vec<u8>>,
         filled_bytes: AtomicU64,
         host_to_device_ns: AtomicU64,
         error: Mutex<Option<String>>,
@@ -6601,8 +6619,21 @@ pub mod live {
 
     impl<'a> PinnedFillContext<'a> {
         pub fn new(weights: &'a PinnedModelWeights) -> Self {
+            Self::new_with_fallback(weights, None, None, None)
+        }
+
+        pub fn new_with_fallback(
+            weights: &'a PinnedModelWeights,
+            fallback_checkpoint: Option<&'a Checkpoint>,
+            fallback_plan: Option<&'a GgufMetadataPlan>,
+            fallback_lora: Option<&'a crate::lora::LoraOverlay>,
+        ) -> Self {
             Self {
                 weights,
+                fallback_checkpoint,
+                fallback_plan,
+                fallback_lora,
+                fallback_staging: Mutex::new(Vec::new()),
                 filled_bytes: AtomicU64::new(0),
                 host_to_device_ns: AtomicU64::new(0),
                 error: Mutex::new(None),
@@ -6668,6 +6699,88 @@ pub mod live {
             // SAFETY: `tensor` is non-null and valid per `llama_model_init_from_user`.
             let nbytes = unsafe { ffi::ggml_nbytes(tensor) };
             let Some((off, len)) = ctx.weights.tensor_offset_and_len(name.as_ref()) else {
+                if crate::engine::is_ple_embedding_tensor(name.as_ref())
+                    && let (Some(checkpoint), Some(plan)) =
+                        (ctx.fallback_checkpoint, ctx.fallback_plan)
+                {
+                    let mut staging = match ctx.fallback_staging.lock() {
+                        Ok(g) => g,
+                        Err(_) => {
+                            ctx.record_error(
+                                "fill_tensor_data_pinned fallback staging mutex poisoned".into(),
+                            );
+                            return;
+                        }
+                    };
+                    if nbytes > super::DIRECT_STREAM_THRESHOLD_BYTES
+                        && plan.can_stream_direct_tensor(name.as_ref(), ctx.fallback_lora)
+                    {
+                        let chunk_cap = super::DIRECT_STREAM_CHUNK_BYTES.min(nbytes);
+                        if staging.len() < chunk_cap {
+                            staging.resize(chunk_cap, 0);
+                        }
+                        let mut copy_ns = 0u64;
+                        let stream_res = plan.stream_direct_tensor_chunks(
+                            checkpoint,
+                            name.as_ref(),
+                            nbytes as u64,
+                            &mut staging[..chunk_cap],
+                            |offset, slice| {
+                                let t_copy = std::time::Instant::now();
+                                // SAFETY: `offset + slice.len() <= nbytes` is guaranteed by
+                                // `stream_direct_tensor_chunks` after checking `info.nbytes`.
+                                unsafe {
+                                    ffi::ggml_backend_tensor_set(
+                                        tensor,
+                                        slice.as_ptr().cast(),
+                                        offset as usize,
+                                        slice.len(),
+                                    );
+                                }
+                                let elapsed =
+                                    u64::try_from(t_copy.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                                copy_ns = copy_ns.saturating_add(elapsed);
+                                Ok(())
+                            },
+                        );
+                        if let Err(err) = stream_res {
+                            ctx.record_error(format!("{name}: {err}"));
+                            return;
+                        }
+                        ctx.host_to_device_ns.fetch_add(copy_ns, Ordering::Relaxed);
+                        ctx.filled_bytes
+                            .fetch_add(nbytes as u64, Ordering::Relaxed);
+                        return;
+                    }
+                    if staging.len() < nbytes {
+                        staging.resize(nbytes, 0);
+                    }
+                    if let Err(err) = plan.read_tensor_bytes_with_lora(
+                        checkpoint,
+                        ctx.fallback_lora,
+                        name.as_ref(),
+                        &mut staging[..nbytes],
+                    ) {
+                        ctx.record_error(format!("{name}: {err}"));
+                        return;
+                    }
+                    let t_copy = std::time::Instant::now();
+                    // SAFETY: `staging[..nbytes]` holds the exact bytes for `tensor`.
+                    unsafe {
+                        ffi::ggml_backend_tensor_set(
+                            tensor,
+                            staging.as_ptr().cast(),
+                            0,
+                            nbytes,
+                        );
+                    }
+                    let copy_ns =
+                        u64::try_from(t_copy.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    ctx.host_to_device_ns.fetch_add(copy_ns, Ordering::Relaxed);
+                    ctx.filled_bytes
+                        .fetch_add(nbytes as u64, Ordering::Relaxed);
+                    return;
+                }
                 ctx.record_error(format!(
                     "tensor `{name}` absent from pinned host-RAM weight cache"
                 ));

@@ -2117,6 +2117,12 @@ impl Drop for ExecutorSession {
         let cuda_poisoned = self.node_state.is_cuda_poisoned();
         // Unregister this lane's cross-lane demotion hooks and cooperative donors first.
         self.node_state.unregister_lane_models(self.lane_id);
+        let session_devs: Vec<i32> = if self.devices.trim().is_empty() {
+            Vec::new()
+        } else {
+            parse_all_cuda_devices(&self.devices)
+        };
+        let dropped_names: Vec<String> = self.constructions.keys().cloned().collect();
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         {
             self.external_vram_donors.clear();
@@ -2127,6 +2133,33 @@ impl Drop for ExecutorSession {
             self.prewarm.shutdown();
         }
         self.constructions.clear();
+        // Remove this lane's dropped constructions from `vram_authority` (matching `on_release`)
+        // BEFORE checking `gpu_model_count == 0` below; otherwise a stale GPU residency entry
+        // keeps `gpu_model_count >= 1` and silently skips `shared_flux2_vae.clear_device`,
+        // `reclaim_gpu_idle`, and idle sidecar reclaim (~532 MiB leaked after Fibo-2 on 24 GB GPUs).
+        for name in &dropped_names {
+            if session_devs.is_empty() {
+                for ctx in self.vram_authority.device_contexts() {
+                    if !self.node_state.has_other_lane_model_on_gpu(
+                        ctx.gpu_id(),
+                        name,
+                        self.lane_id,
+                    ) {
+                        ctx.remove_model(name);
+                    }
+                }
+            } else {
+                for &dev in &session_devs {
+                    if !self
+                        .node_state
+                        .has_other_lane_model_on_gpu(dev, name, self.lane_id)
+                        && let Some(ctx) = self.vram_authority.device(dev)
+                    {
+                        ctx.remove_model(name);
+                    }
+                }
+            }
+        }
         if self.owns_node_state {
             // Root/standalone session owns sidecar shutdown and shared VAE cache teardown.
             drop(self.llm_client_cache.take());
@@ -2143,8 +2176,8 @@ impl Drop for ExecutorSession {
             // never kill sibling GPUs' sidecars and never call `reclaim_gpu_idle` on a poisoned
             // CUDA context.
             #[cfg(any(feature = "cuda", feature = "metal"))]
-            if !cuda_poisoned && !self.devices.trim().is_empty() {
-                for dev in parse_all_cuda_devices(&self.devices) {
+            if !cuda_poisoned && !session_devs.is_empty() {
+                for &dev in &session_devs {
                     if self
                         .node_state
                         .is_gpu_quiescent_across_lanes(dev, Some(self.lane_id))
@@ -21677,6 +21710,108 @@ mod tests {
             }),
             "resident_models must report Cold after zero-budget eviction, got {snap:?}"
         );
+    }
+
+    #[test]
+    fn child_lane_drop_clears_vram_authority_for_quiescent_gpu_reclaim() {
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("fibo2-drop.cozytensors");
+        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+        let node_state = NodeDaemonState::new(&[0]);
+        let mut cfg = ServerConfig::default();
+        cfg.cpu_smoke_mode = true;
+        let lane_a_id = node_state.allocate_lane_id();
+        let lane_b_id = node_state.allocate_lane_id();
+
+        let mut lane_a = ExecutorSession::new_in_daemon(
+            cfg.clone(),
+            Arc::clone(&node_state),
+            lane_a_id,
+            Some("cuda:0".into()),
+        );
+        let mut lane_b = ExecutorSession::new_in_daemon(
+            cfg,
+            Arc::clone(&node_state),
+            lane_b_id,
+            Some("cuda:0".into()),
+        );
+        assert!(lane_a.handle_command(sample_start_command()).unwrap().ok);
+        assert!(lane_b.handle_command(sample_start_command()).unwrap().ok);
+
+        assert!(
+            lane_a
+                .handle_command(Command::Load(Box::new(Load {
+                    tensorfs: None,
+                    actor: String::new(),
+                    construction: "fibo-2-c".into(),
+                    devices: "cuda:0".into(),
+                    sequence_parallel_degree: 1,
+                    models: vec![Binding {
+                        model_class: "Flux2Transformer2DModel".into(),
+                        snapshot: header_path.to_string_lossy().into_owned(),
+                        ..Default::default()
+                    }],
+                    attention_pin: String::new(),
+                })))
+                .unwrap()
+                .ok
+        );
+        assert!(
+            lane_b
+                .handle_command(Command::Load(Box::new(Load {
+                    tensorfs: None,
+                    actor: String::new(),
+                    construction: "qwen-img-c".into(),
+                    devices: "cuda:0".into(),
+                    sequence_parallel_degree: 1,
+                    models: vec![Binding {
+                        model_class: "Flux2Transformer2DModel".into(),
+                        snapshot: header_path.to_string_lossy().into_owned(),
+                        ..Default::default()
+                    }],
+                    attention_pin: String::new(),
+                })))
+                .unwrap()
+                .ok
+        );
+
+        let gpu0 = node_state
+            .vram_authority()
+            .get_or_create_device(0, 24 * 1024 * 1024 * 1024);
+        gpu0.set_model_residency(
+            "fibo-2-c",
+            ModelResidencyTier::Gpu,
+            10 * 1024 * 1024 * 1024,
+            15 * 1024 * 1024 * 1024,
+            10 * 1024 * 1024 * 1024,
+            1,
+        );
+        gpu0.set_model_residency(
+            "qwen-img-c",
+            ModelResidencyTier::Gpu,
+            10 * 1024 * 1024 * 1024,
+            15 * 1024 * 1024 * 1024,
+            10 * 1024 * 1024 * 1024,
+            2,
+        );
+        assert_eq!(gpu0.snapshot().gpu_model_count, 2);
+
+        // Dropping lane_a removes ONLY its own construction from `vram_authority`; sibling lane_b
+        // stays registered (`gpu_model_count == 1`).
+        drop(lane_a);
+        assert!(gpu0.model("fibo-2-c").is_none());
+        assert_eq!(gpu0.snapshot().gpu_model_count, 1);
+        assert_eq!(
+            gpu0.model("qwen-img-c").map(|m| m.residency),
+            Some(ModelResidencyTier::Gpu)
+        );
+
+        // Dropping the last active lane drops `gpu_model_count` to 0 so `shared_flux2_vae` +
+        // `reclaim_gpu_idle` + idle sidecar reclaim run instead of being skipped!
+        drop(lane_b);
+        assert!(gpu0.model("qwen-img-c").is_none());
+        assert_eq!(gpu0.snapshot().gpu_model_count, 0);
+        assert!(node_state.is_gpu_quiescent_across_lanes(0, None));
     }
 
     #[test]

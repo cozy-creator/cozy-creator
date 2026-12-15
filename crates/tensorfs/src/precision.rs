@@ -54,26 +54,48 @@ impl Gpus {
     }
 }
 
+/// Returns `true` when `key` names a CPU-resident Per-Layer N-gram Embedding (PLE / Engram)
+/// table tensor (`per_layer_token_embd.*`, `engram_embd.*`, `embed_tokens_per_layer.*`) that stays
+/// in host RAM / demand-paged mmap rather than GPU VRAM.
+pub fn is_cpu_resident_tensor(key: &str) -> bool {
+    key == "per_layer_token_embd"
+        || key.starts_with("per_layer_token_embd.")
+        || key == "engram_embd"
+        || key.starts_with("engram_embd.")
+        || key == "embed_tokens_per_layer"
+        || key.starts_with("embed_tokens_per_layer.")
+        || key.contains(".embed_tokens_per_layer.")
+        || key.ends_with(".embed_tokens_per_layer")
+}
+
 /// A header as the rule reads it (spec §7): every kind it holds (an encoded tensor's scheme, a
-/// plain one's dtype), its stored bytes, and its family: that of the narrowest kind of the table
-/// it holds, with its width (`""`, 0 when it holds none).
+/// plain one's dtype), its stored bytes, its GPU-resident bytes (excluding CPU-resident PLE /
+/// Engram tables), and its family: that of the narrowest kind of the table it holds, with its
+/// width (`""`, 0 when it holds none).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
     pub bits: u32,
     pub family: String,
     pub bytes: u64,
+    #[serde(default)]
+    pub gpu_bytes: u64,
     pub kinds: Vec<String>,
 }
 
 impl Profile {
     pub fn of(header: &Header) -> Self {
         let mut held: BTreeMap<String, u64> = BTreeMap::new();
+        let mut gpu_bytes = 0u64;
         for (_, tensor) in header.tensors() {
             let kind = match &tensor.body {
                 Body::Encoded { encoding, .. } => encoding.scheme.clone(),
                 Body::Data(_) => tensor.dtype.name().to_owned(),
             };
-            *held.entry(kind).or_default() += tensor.locations().iter().map(|(_, at)| at.length).sum::<u64>();
+            let stored: u64 = tensor.locations().iter().map(|(_, at)| at.length).sum();
+            *held.entry(kind).or_default() += stored;
+            if !is_cpu_resident_tensor(&tensor.key) {
+                gpu_bytes = gpu_bytes.saturating_add(stored);
+            }
         }
         // Its family is the narrowest of the table's widths it holds: an nvfp4 commit that keeps
         // its sensitive layers int8 is 4 bits, however many bytes those layers hold. Of that
@@ -83,7 +105,7 @@ impl Profile {
         let lane = held.iter().filter(|(kind, _)| !untabled && family(kind).1 > 0)
             .min_by_key(|(kind, n)| (family(kind).1, std::cmp::Reverse(**n), kind.as_str()));
         let (family, bits) = lane.map_or(("", 0), |(kind, _)| family(kind));
-        Self { bits, family: family.into(), bytes: held.values().sum(), kinds: held.into_keys().collect() }
+        Self { bits, family: family.into(), bytes: held.values().sum(), gpu_bytes, kinds: held.into_keys().collect() }
     }
 }
 
@@ -103,7 +125,7 @@ mod tests {
     use crate::format::{Body, Component, Dtype, Header, Location, ObjectRef, Part, Tensor};
     use crate::format::decode::ggml::Type as GgmlType;
 
-    use super::{Profile, bits, family};
+    use super::{Profile, bits, family, is_cpu_resident_tensor};
 
     fn chunk() -> ObjectRef {
         ObjectRef { sha256: "0".repeat(64), length: 1 << 20 }
@@ -231,5 +253,30 @@ mod tests {
             plain_tensor("layers.0.norm.weight", Dtype::BF16, 64),
         ]));
         assert_eq!((q5.family.as_str(), q5.bits), ("q5_k", 5));
+        assert_eq!(q5.gpu_bytes, q5.bytes);
+    }
+
+    #[test]
+    fn profile_excludes_cpu_resident_ple_table_from_gpu_bytes() {
+        assert!(is_cpu_resident_tensor("per_layer_token_embd.weight"));
+        assert!(is_cpu_resident_tensor("per_layer_token_embd.scale"));
+        assert!(is_cpu_resident_tensor("engram_embd.weight"));
+        assert!(is_cpu_resident_tensor("model.language_model.embed_tokens_per_layer.weight"));
+        assert!(!is_cpu_resident_tensor("token_embd.weight"));
+        assert!(!is_cpu_resident_tensor("blk.0.attn_q.weight"));
+
+        let decoder = ggml_tensor("blk.0.attn_q.weight", "q4_k", 16, 256);
+        let norm = plain_tensor("blk.0.attn_norm.weight", Dtype::F32, 64);
+        let ple = plain_tensor("per_layer_token_embd.weight", Dtype::BF16, 4096);
+        let ple_scale = plain_tensor("per_layer_token_embd.scale", Dtype::F32, 1);
+
+        let expected_gpu = decoder.locations()[0].1.length + norm.locations()[0].1.length;
+        let expected_ple = ple.locations()[0].1.length + ple_scale.locations()[0].1.length;
+        let profile = Profile::of(&header_of(vec![decoder, norm, ple, ple_scale]));
+
+        assert_eq!(profile.family, "q4_k");
+        assert_eq!(profile.bits, 4);
+        assert_eq!(profile.gpu_bytes, expected_gpu);
+        assert_eq!(profile.bytes, expected_gpu + expected_ple);
     }
 }

@@ -512,6 +512,17 @@ impl Ideogram46Pipeline {
         }
     }
 
+    /// Release ephemeral GPU buffers owned by the VAE execution context (`vae_ctx` + non-VMM
+    /// `vae_engine` scratch slabs / cuDNN workspace).
+    pub fn release_vae_ephemera(&self) {
+        if let Ok(mut guard) = self.vae_ctx.lock() {
+            *guard = None;
+        }
+        if let Some(vae_engine) = &self.vae_engine {
+            vae_engine.release_ephemeral_buffers();
+        }
+    }
+
     pub fn last_graph_stats(&self) -> GraphStats {
         self.last_graph_stats
     }
