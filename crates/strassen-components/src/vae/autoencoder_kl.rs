@@ -19,8 +19,8 @@ use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::nn::{self, AttnSpec, Attention, Conv2d, Conv2dConfig, GroupNorm, Linear};
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
-use strassen::v1::tensor::{DType, Layout, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
+use strassen::tensor::{DType, Layout, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
 use strassen_media::image::{PixelIntegrityStats, encode_png_rgb, f32_chw_to_rgb_u8};
 use strassen_media::resize::{RoundingMode, center_crop_rgb_u8, resize_lanczos3_rgb8};
 
@@ -2445,9 +2445,9 @@ pub mod gpu {
     use strassen::adapter::QuantPolicy;
     use strassen::ctx::StepCtx;
     use strassen::engine::Engine;
-    use strassen::kernels::QuantLane;
-    use strassen::v1::tensor::Layout;
-    use strassen::v1::weights::WeightLoader;
+    use strassen::QuantLane;
+    use strassen::tensor::Layout;
+    use strassen::weights::WeightLoader;
 
     use super::{
         VaeConfig, VaeDecoder, VaeDecoderModel, VaeEncoder, VaeEncoderModel, VaeTileConfig,
@@ -2893,10 +2893,10 @@ mod tests {
 
     use strassen::ctx::StepCtx;
     use strassen::engine::Engine;
-    use strassen::kernels::{QuantLane, SmArch};
+    use strassen::{QuantLane, SmArch};
     use strassen::nn::{Conv2d, Conv2dConfig};
-    use strassen::v1::tensor::Layout;
-    use strassen::v1::weights::WeightLoader;
+    use strassen::tensor::Layout;
+    use strassen::weights::WeightLoader;
     use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as TfTensor};
 
     use super::*;

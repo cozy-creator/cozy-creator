@@ -6,9 +6,9 @@
 use strassen::nn::{
     Conv2d, Conv2dConfig, GroupNorm, Linear, add_in_place, affine_modulate, contiguous, gelu, silu,
 };
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader};
+use strassen::ctx::StepCtx;
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader};
 use strassen::{Error, Result};
 
 use crate::config::HunyuanImage3Config;

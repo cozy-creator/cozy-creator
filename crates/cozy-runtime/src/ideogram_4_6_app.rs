@@ -31,9 +31,9 @@ use ideogram_4_6::{
 };
 use serde_json::Value;
 use strassen::adapter::QuantPolicy;
-use strassen::models::ModelFamily;
+use crate::dispatch::ModelFamily;
 #[cfg(feature = "cuda")]
-use strassen::v1::adapter::{LoraSet, parse_lora_key};
+use strassen::adapter::{LoraSet, parse_lora_key};
 use strassen::{Error, Result};
 use strassen_media::image::RgbImage;
 #[cfg(feature = "cuda")]
@@ -64,7 +64,7 @@ use crate::warm_cache::{
 #[cfg(feature = "cuda")]
 use strassen::engine::{Engine, EngineConfig};
 #[cfg(feature = "cuda")]
-use strassen::v1::weights::WeightLoader;
+use strassen::weights::WeightLoader;
 #[cfg(feature = "cuda")]
 use strassen_components::vae::autoencoder_kl::VaeConfig;
 
@@ -1062,7 +1062,7 @@ pub(crate) fn run_ideogram46_real_gpu_pipeline<W: Write + Send>(
 
     let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
     if let Some(ev_dev) = evicted_device {
-        let _ = strassen::alloc::reclaim_idle(ev_dev, true);
+        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
     }
 
     let t_start = Instant::now();
@@ -1665,8 +1665,8 @@ mod tests {
         use platform::ipc::LocalListener;
         use sdxl::vae::{VaeConfig, VaeDecoder, VaeEncoder};
         use strassen::engine::Engine;
-        use strassen::kernels::{QuantLane, SmArch};
-        use strassen::v1::weights::WeightLoader;
+        use strassen::{QuantLane, SmArch};
+        use strassen::weights::WeightLoader;
 
         use crate::llm_client::{ExtractedHiddenStates, encode_hidden_states_safetensors};
 
@@ -1965,7 +1965,7 @@ mod tests {
     #[test]
     fn ideogram46_register_incoming_engine_scoped_raii_and_dedup() {
         use strassen::engine::Engine;
-        use strassen::kernels::SmArch;
+        use strassen::SmArch;
 
         let cache = SharedLlmClientCache::new();
         let eng1 = Engine::cpu(SmArch::Sm90);

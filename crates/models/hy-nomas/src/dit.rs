@@ -24,15 +24,15 @@
 //! Uses `ctx.scope` per streamed block, `PreparedInt8Input::for_linears` for shared Q/K/V
 //! ConvRot quantization, and `StepGraph::with_slot_namespace` support during denoising steps.
 
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::graph::{StepGraph, geometry_hash};
-use strassen::v1::nn::linear::PreparedInt8Input;
-use strassen::v1::nn::{
+use strassen::ctx::StepCtx;
+use strassen::graph::{StepGraph, geometry_hash};
+use strassen::nn::linear::PreparedInt8Input;
+use strassen::nn::{
     self, Attention, AttnSpec, Conv3d, Conv3dConfig, LayerNorm, Linear, RMSNorm, RopeLayout,
     RopeTable,
 };
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader};
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader};
 use strassen::{Error, Result};
 
 use crate::config::HyNomasConfig;

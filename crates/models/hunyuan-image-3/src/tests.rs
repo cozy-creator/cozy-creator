@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use strassen::kernels::{QuantLane, SmArch};
-use strassen::models::{BlockGroupKind, DitArchitecture, ModelFamily};
+use strassen::{QuantLane, SmArch};
+use strassen::internal::models::{BlockGroupKind, DitArchitecture};
 use strassen::nn::{Attention, RopeLayout, RopeTable};
-use strassen::tokenizer::Tokenizer;
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::engine::Engine;
-use strassen::v1::weights::WeightLoader;
+use strassen::internal::tokenizer::Tokenizer;
+use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::weights::WeightLoader;
 use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as TfsTensor};
 
 use crate::config::{
@@ -139,11 +139,7 @@ fn manifest_completeness_matches_5169_distil_and_5161_base_keys() {
 
     // 1. Distil manifest: 5,158 loaded keys + 11 unused vision_model.head.* = 5,169 exact keys!
     let distil_model = HunyuanImage3Model::distil();
-    assert_eq!(distil_model.family(), ModelFamily::HunyuanImage3);
-    assert_eq!(
-        serde_json::to_string(&ModelFamily::HunyuanImage3).unwrap(),
-        "\"hunyuan-image-3\""
-    );
+    assert_eq!(distil_model.family(), "hunyuan-image-3");
     let distil_manifest = distil_model.full_manifest();
     assert_eq!(
         distil_manifest.weights.len() + SIGLIP2_UNUSED_HEAD_KEYS,

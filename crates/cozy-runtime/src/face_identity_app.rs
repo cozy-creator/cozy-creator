@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use strassen::adapter::QuantPolicy;
 use strassen::engine::Engine;
-use strassen::models::ModelFamily;
+use crate::dispatch::ModelFamily;
 use strassen::{Error, Result};
 use strassen_media::{RgbImage, RoundingMode, resize_bilinear_rgb8};
 use tensorfs::sha256::hex_digest;
@@ -63,7 +63,7 @@ use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 #[cfg(feature = "cuda")]
 use strassen::engine::EngineConfig;
 #[cfg(any(feature = "cuda", feature = "metal"))]
-use strassen::v1::weights::WeightLoader;
+use strassen::weights::WeightLoader;
 
 /// Default blend strength for Phase 1 (`refine` / `refine_faces`).
 pub const DEFAULT_FACE_REFINE_STRENGTH: f32 = 0.45;
@@ -1421,7 +1421,7 @@ pub(crate) fn run_face_identity_real_gpu_pipeline<W: Write>(
     );
     let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
     if let Some(ev_dev) = evicted_device {
-        let _ = strassen::alloc::reclaim_idle(ev_dev, true);
+        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
     }
     let warm = match cached {
         Some(WarmRunner::FaceIdentity(runner)) => *runner,
@@ -1568,8 +1568,8 @@ pub fn write_face_identity_spool_outputs(
 mod tests {
     use super::*;
     use crate::llm_client::encode_base64;
-    use strassen::kernels::{QuantLane, SmArch};
-    use strassen::v1::weights::WeightLoader;
+    use strassen::{QuantLane, SmArch};
+    use strassen::weights::WeightLoader;
 
     struct StubDetector {
         /// Per-image-size scripted detections (width -> faces).

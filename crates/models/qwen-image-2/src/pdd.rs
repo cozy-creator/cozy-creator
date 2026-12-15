@@ -34,8 +34,8 @@ use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::nn::{Linear, add_in_place, scale_in_place, to_dtype};
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader};
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader};
 use tensorfs::format::Dtype as TensorFsDtype;
 use tensorfs::store::Checkpoint;
 
@@ -883,11 +883,11 @@ pub fn load_composed_view_adapters(ck: &Checkpoint) -> Result<Qwen2AdapterStack>
         ))
     })?;
     let graph_bytes = ck
-        .asset("transformer", strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET)
+        .asset("transformer", strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET)
         .map_err(|e| {
             QwenImage2Error::Pdd(format!(
                 "composed adapter view missing `transformer/{}`: {e}",
-                strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET
+                strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET
             ))
         })?;
     let graph: ComposedAdapterGraph = serde_json::from_slice(&graph_bytes).map_err(|e| {
@@ -1523,7 +1523,7 @@ fn read_safetensors_tensor_f32(
 
 #[cfg(test)]
 mod tests {
-    use strassen::kernels::SmArch;
+    use strassen::SmArch;
 
     use super::*;
     use crate::{QwenImage2Model, QwenImage2Variant};

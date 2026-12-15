@@ -6,12 +6,12 @@
 //! Tensor keys match `crates/tensorfs/families/minimax-h3.json` 100% bijectively.
 
 use serde::{Deserialize, Serialize};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn::{
+use strassen::ctx::StepCtx;
+use strassen::nn::{
     Conv3d, Conv3dConfig, GroupNorm, add_in_place, cat, causal_pad3d, copy_into,
 };
-use strassen::v1::tensor::Tensor;
-use strassen::v1::weights::{PinnedModule, WeightLoader};
+use strassen::tensor::Tensor;
+use strassen::weights::{PinnedModule, WeightLoader};
 
 use crate::video_vae::tiling::{
     CLIP_LENGTH, CONDITION_POSTERIOR_SEED, DEFAULT_LATENT_CHANNELS, H3_VIDEO_LATENTS_MEAN,

@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
-use strassen::kernels::{QuantLane, SmArch};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::engine::Engine;
-use strassen::v1::weights::WeightLoader;
+use strassen::{QuantLane, SmArch};
+use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::weights::WeightLoader;
 
 use crate::config::{Dat2Config, ResiConnection, Upsampler};
 use crate::model::{
@@ -404,7 +404,7 @@ fn dat2_tiled_vs_untiled_parity_and_rpe_transposed_refusal() {
     Dat2Model::from_loader(&manifest_wl, cfg.clone()).unwrap();
     let manifest = manifest_wl.finish_manifest();
 
-    let mut host_map: BTreeMap<String, (Vec<u8>, strassen::v1::tensor::DimVec, strassen::v1::tensor::DType)> =
+    let mut host_map: BTreeMap<String, (Vec<u8>, strassen::tensor::DimVec, strassen::tensor::DType)> =
         BTreeMap::new();
     for w in &manifest.weights {
         let numel = w.shape.numel().unwrap();

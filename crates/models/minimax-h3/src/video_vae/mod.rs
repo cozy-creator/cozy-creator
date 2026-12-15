@@ -16,7 +16,7 @@ pub mod decoder;
 pub mod encoder;
 pub mod tiling;
 
-use strassen::v1::weights::{WeightLoader, WeightManifest};
+use strassen::weights::{WeightLoader, WeightManifest};
 
 pub use decoder::{
     H3_VAE_INT8_MIN_TILE_TOKENS, H3DecoderMode, H3ViTDecoder, H3ViTDecoderBlock,
@@ -99,10 +99,10 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
-    use strassen::kernels::QuantLane;
-    use strassen::v1::ctx::StepCtx;
-    use strassen::v1::tensor::DType;
-    use strassen::v1::weights::WeightLoader;
+    use strassen::QuantLane;
+    use strassen::ctx::StepCtx;
+    use strassen::tensor::DType;
+    use strassen::weights::WeightLoader;
 
     use super::*;
 
@@ -1042,7 +1042,7 @@ mod tests {
     #[test]
     fn consumer_int8_h3_video_vae_gating_respects_tokens_mode_arch_and_profile() {
         use strassen::adapter::{InferenceProfile, QuantPolicy, QuantPreference};
-        use strassen::kernels::SmArch;
+        use strassen::SmArch;
 
         assert_eq!(H3_VAE_INT8_MIN_TILE_TOKENS, 1024);
 

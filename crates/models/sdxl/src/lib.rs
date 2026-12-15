@@ -96,23 +96,23 @@ use tensorfs::format::Component;
 
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::graph::{
+use strassen::internal::graph::{
     BlockGraphSpec, BlockStreamSchedule, ScheduleVerification, VmmBudget,
     build_block_stream_schedule, verify_multi_step_schedule,
 };
-use strassen::kernels::{BlockKernelOp, QuantLane};
+use strassen::internal::kernels::{BlockKernelOp, QuantLane};
 use strassen::model::{GenerateOutput, GenerateRequest, Pipeline, RunCallbacks, TaskKind};
-use strassen::models::{
-    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily,
+use strassen::internal::models::{
+    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
 use strassen::nn::{
     self, AttnSpec, Attention, Conv2d, Conv2dConfig, GroupNorm, LayerNorm, Linear, LinearPrologue,
 };
 use strassen::nn::linear::PreparedInt8Input;
-use strassen::v1::graph::{StepGraph, geometry_hash};
-use strassen::v1::tensor::{DType, Layout, Tensor};
-use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
-use strassen::weights::CheckpointResolver;
+use strassen::graph::{StepGraph, geometry_hash};
+use strassen::tensor::{DType, Layout, Tensor};
+use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
+use strassen::internal::weights::CheckpointResolver;
 
 use crate::scheduler::{
     SdxlSchedulerConfig, build_sdxl_schedule, scale_model_input_factor,
@@ -185,6 +185,7 @@ impl From<strassen::Error> for SdxlError {
             strassen::Error::Io(e) => Self::Io(e),
             strassen::Error::Json(e) => Self::Json(e),
             strassen::Error::Cancelled => Self::Config("cancelled".into()),
+            other => Self::Config(other.to_string()),
         }
     }
 }
@@ -1983,8 +1984,8 @@ impl SdxlPipeline {
 }
 
 impl Pipeline for SdxlPipeline {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::Sdxl
+    fn family(&self) -> &'static str {
+        "sdxl"
     }
 
     fn variant(&self) -> &str {
@@ -2164,14 +2165,9 @@ impl SdxlModel {
         lane: QuantLane,
     ) -> Result<SdxlVramPlan> {
         let capacity_bytes = (vram_gib * 1024.0 * 1024.0 * 1024.0) as u64;
-        let geom = DenoiseGeometry {
-            width,
-            height,
-            frames: 1,
-            batch,
-            text_tokens: SDXL_DEFAULT_TEXT_TOKENS,
-            reference_tokens: 0,
-        };
+        let geom = DenoiseGeometry::image(width, height)
+            .with_batch(batch)
+            .with_text_tokens(SDXL_DEFAULT_TEXT_TOKENS);
         let resolved = CheckpointResolver::synthetic_bf16(self)
             .map_err(|e| SdxlError::Weights(e.to_string()))?;
         let activation_bytes = self.estimate_activation_bytes(&geom);
@@ -2205,8 +2201,8 @@ impl SdxlModel {
 }
 
 impl DitArchitecture for SdxlModel {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::Sdxl
+    fn family(&self) -> &'static str {
+        "sdxl"
     }
 
     fn variant_name(&self) -> String {
@@ -2322,8 +2318,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use flate2::read::ZlibDecoder;
-    use strassen::graph::ResidencyMode;
-    use strassen::kernels::SmArch;
+    use strassen::internal::graph::ResidencyMode;
+    use strassen::SmArch;
     use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as TfTensor};
 
     use super::*;
@@ -2616,7 +2612,7 @@ mod tests {
         let engine = Engine::cpu(SmArch::Sm89);
         let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 42);
         let mut pipe = SdxlPipeline::new(engine, SdxlUnet::load(cfg.clone(), &loader).unwrap(), false);
-        assert_eq!(pipe.family(), ModelFamily::Sdxl);
+        assert_eq!(pipe.family(), "sdxl");
         assert!(pipe.supports_task(TaskKind::TextToImage));
         let pe = Tensor::from_host_bf16(&[0u8; 2 * 3 * 8 * 2], [6, 8]).unwrap();
         let req = GenerateRequest::text_to_image(32, 32, 2).with_guidance(7.0).with_prompt_embeds(pe);
@@ -2654,8 +2650,8 @@ mod tests {
 
     #[test]
     fn sdxl_unet_quant_policy_auto_fp8_int8_w4a8_and_vae_clip_safe_bf16() {
-        use strassen::v1::adapter::QuantPolicy;
-        use strassen::v1::weights::CheckpointSpec;
+        use strassen::adapter::QuantPolicy;
+        use strassen::weights::CheckpointSpec;
 
         let cfg = SdxlConfig::base_1_0();
         let base_manifest = SdxlModel::new(cfg.clone()).weight_manifest();

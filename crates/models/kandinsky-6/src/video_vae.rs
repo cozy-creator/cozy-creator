@@ -13,12 +13,12 @@
 //!   `conv_out` (`128 -> 3`).
 
 use serde::{Deserialize, Serialize};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn::{
+use strassen::ctx::StepCtx;
+use strassen::nn::{
     self, AttnSpec, Attention, Conv3d, Conv3dConfig, GroupNorm, Linear, UlyssesMode,
 };
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader, WeightManifest};
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader, WeightManifest};
 use tensorfs::format::Component;
 
 use crate::config::KANDINSKY6_VIDEO_VAE_SCALING_FACTOR;

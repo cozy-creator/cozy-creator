@@ -18,9 +18,9 @@ use strassen::nn::{
     copy_into, silu,
 };
 use strassen::scheduler::f32_to_bf16_bits;
-use strassen::v1::nn::linear::PreparedInt8Input;
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
+use strassen::nn::linear::PreparedInt8Input;
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
 use strassen::{Error, Result};
 
 use crate::config::HiDreamO1Config;

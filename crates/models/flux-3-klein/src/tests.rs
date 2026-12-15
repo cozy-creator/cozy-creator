@@ -5,17 +5,17 @@ use std::sync::atomic::AtomicBool;
 use strassen_components::vae::autoencoder_kl::{VaeConfig, VaeDecoder, VaeEncoder, VaeVariant};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::kernels::{QuantLane, SmArch};
+use strassen::{QuantLane, SmArch};
 use strassen::model::{
     GenerateRequest, NoopCallbacks, Pipeline, ReferenceMedia, ReferenceRole, RunCallbacks,
     TaskKind,
 };
-use strassen::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture, ModelFamily};
+use strassen::internal::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture};
 use strassen::nn::{RopeLayout, RopeTable};
 use strassen::scheduler::{FLUX3_DEFAULT_ALPHA, Flux3AlphaSchedule};
-use strassen::v1::graph::StepGraph;
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::WeightLoader;
+use strassen::graph::StepGraph;
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::WeightLoader;
 use strassen::{Error, inspect_header_with_architecture};
 use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as TfTensor};
 
@@ -101,7 +101,7 @@ fn flux3_klein_manifest_bijection_359_and_357_matches_tensorfs_family_100_percen
     assert_eq!(canonical_distilled.len(), 359);
 
     let distilled = Flux3KleinModel::distilled();
-    assert_eq!(distilled.family(), ModelFamily::Flux3Klein);
+    assert_eq!(distilled.family(), "flux3-klein");
     assert_eq!(distilled.variant_name(), "flux-3-klein-distilled");
     assert_eq!(distilled.component_name(), "transformer");
     assert_eq!(distilled.class_names(), &["Flux3Transformer2DModel"]);
@@ -319,7 +319,7 @@ fn quantize_policy_and_inspect_plan_work_across_all_lanes() {
         SmArch::Sm89,
     )
     .expect("inspect FLUX.3 Klein plan");
-    assert_eq!(report.family, ModelFamily::Flux3Klein);
+    assert_eq!(report.family, "flux3-klein");
     assert_eq!(report.total_tensors, 359);
     assert_eq!(report.block_count, 43);
     assert_eq!(report.timesteps, Flux3AlphaSchedule::default().sigmas(16));
@@ -914,7 +914,7 @@ fn pipeline_euler_distilled_and_base_cfg_and_shared_autoencoder_kl_flux2() {
     )
     .unwrap();
     let mut pipe_flow = Flux3KleinPipeline::new(Arc::clone(&engine), tf_flow, false);
-    assert_eq!(pipe_flow.family(), ModelFamily::Flux3Klein);
+    assert_eq!(pipe_flow.family(), "flux3-klein");
 
     let prompt = Tensor::from_host_bf16(
         &deterministic_bf16_vec(12, 4 * cfg_flow.joint_attention_dim, 0.2),

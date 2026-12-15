@@ -36,7 +36,7 @@ use hy_nomas::{
 };
 use serde_json::{Value, json};
 use strassen::adapter::QuantPolicy;
-use strassen::models::ModelFamily;
+use crate::dispatch::ModelFamily;
 #[cfg(feature = "cuda")]
 use strassen::Error;
 use strassen::Result;
@@ -58,7 +58,7 @@ use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 #[cfg(feature = "cuda")]
 use strassen::engine::{Engine, EngineConfig};
 #[cfg(feature = "cuda")]
-use strassen::v1::weights::WeightLoader;
+use strassen::weights::WeightLoader;
 #[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
 
@@ -620,7 +620,7 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
 
     let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
     if let Some(ev_dev) = evicted_device {
-        let _ = strassen::alloc::reclaim_idle(ev_dev, true);
+        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
     }
 
     let mut warm = match cached {

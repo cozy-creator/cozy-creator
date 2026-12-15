@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
-use strassen::kernels::{QuantLane, SmArch};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::engine::Engine;
-use strassen::v1::tensor::{DType, Layout};
-use strassen::v1::weights::WeightLoader;
+use strassen::{QuantLane, SmArch};
+use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::tensor::{DType, Layout};
+use strassen::weights::WeightLoader;
 use strassen_media::RgbImage;
 
 use crate::composite::{

@@ -16,13 +16,13 @@
 //!   via [`AutoencoderKLLTX2Video::denormalize_latents`] when `latents_normalized = true`.
 
 use serde::{Deserialize, Serialize};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn::{
+use strassen::ctx::StepCtx;
+use strassen::nn::{
     Conv2d, Conv2dConfig, Conv3d, Conv3dConfig, GroupNorm, add_in_place, contiguous, copy_into,
     silu,
 };
-use strassen::v1::tensor::{Layout, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader, WeightManifest};
+use strassen::tensor::{Layout, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader, WeightManifest};
 use tensorfs::format::Component;
 
 use crate::video_vae::AutoencoderKLLTX2Video;
@@ -580,10 +580,10 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use strassen::kernels::{QuantLane, SmArch};
-    use strassen::v1::ctx::StepCtx;
-    use strassen::v1::engine::Engine;
-    use strassen::v1::weights::WeightLoader;
+    use strassen::{QuantLane, SmArch};
+    use strassen::ctx::StepCtx;
+    use strassen::engine::Engine;
+    use strassen::weights::WeightLoader;
     use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as TfsTensor};
 
     use super::*;

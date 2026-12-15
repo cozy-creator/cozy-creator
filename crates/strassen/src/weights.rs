@@ -3824,16 +3824,16 @@ mod tests {
     };
 
     use super::*;
-    use crate::graph::BlockGraphSpec;
-    use crate::models::{BlockGroupSpec, DenoiseGeometry, ExpectedTensor, ModelFamily};
+    use crate::raw_graph::BlockGraphSpec;
+    use crate::models::{BlockGroupSpec, DenoiseGeometry, ExpectedTensor};
 
     struct TestDitArch {
         blocks: usize,
     }
 
     impl DitArchitecture for TestDitArch {
-        fn family(&self) -> ModelFamily {
-            ModelFamily::Flux2
+        fn family(&self) -> &'static str {
+            "flux2"
         }
 
         fn variant_name(&self) -> String {

@@ -6,12 +6,12 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{
-    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily,
+use strassen::internal::graph::BlockGraphSpec;
+use strassen::internal::kernels::{BlockKernelOp, QuantLane};
+use strassen::internal::models::{
+    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
-use strassen::v1::weights::{WeightLoader, WeightManifest};
+use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
 use strassen_components::manifest::ComponentInspector;
 use tensorfs::format::Component;
@@ -778,8 +778,8 @@ impl Ideogram46Model {
 }
 
 impl DitArchitecture for Ideogram46Model {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::Ideogram46
+    fn family(&self) -> &'static str {
+        "ideogram-4-6"
     }
 
     fn variant_name(&self) -> String {

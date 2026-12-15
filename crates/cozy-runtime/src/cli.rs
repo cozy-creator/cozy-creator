@@ -6,10 +6,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use strassen::kernels::{
+use strassen::internal::kernels::{
     KernelRegistry, SmArch, TARGET_BUNDLE_FOOTPRINT_MAX_MIB, TARGET_BUNDLE_FOOTPRINT_MIN_MIB,
 };
-use strassen::models::DenoiseGeometry;
+use strassen::DenoiseGeometry;
 
 use crate::dispatch::inspect_checkpoint;
 use crate::llm_client::LlmClientConfig;
@@ -23,7 +23,7 @@ pub const MULTI_CALL_SUBCOMMAND: &str = "__cozy_runtime";
 #[command(
     name = "cozy-runtime",
     version,
-    about = "Persistent zero-Python Rust executor-api GPU worker (TensorFS + strassen::alloc VMM + per-block cuGraphLaunch)"
+    about = "Persistent zero-Python Rust executor-api GPU worker (TensorFS + varena VMM + per-block cuGraphLaunch)"
 )]
 struct Cli {
     /// Connect to a Calcifer/Engine `executor-api` listener endpoint (Unix domain socket on
@@ -218,14 +218,14 @@ fn run(cli: Cli) -> strassen::Result<()> {
     }
 
     if let Some(path) = cli.inspect_plan {
-        let geom = DenoiseGeometry {
-            width: cli.width,
-            height: cli.height,
-            frames: cli.frames.max(1),
-            batch: 1,
-            text_tokens: cli.text_tokens,
-            reference_tokens: 0,
-        };
+        let geom = DenoiseGeometry::new(
+            cli.width,
+            cli.height,
+            cli.frames.max(1),
+            1,
+            cli.text_tokens,
+            0,
+        );
         let report = inspect_checkpoint(&path, vram_bytes, geom, cli.steps, cli.turbo, arch)?;
         if cli.json {
             println!("{}", serde_json::to_string_pretty(&report)?);

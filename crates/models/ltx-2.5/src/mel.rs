@@ -13,8 +13,8 @@
 use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::tensor::Tensor;
+use strassen::ctx::StepCtx;
+use strassen::tensor::Tensor;
 
 use crate::{LTX25_AUDIO_HOP_LENGTH, LTX25_AUDIO_SAMPLE_RATE, Ltx25Error, Result};
 
@@ -869,8 +869,8 @@ pub fn waveform_to_log_mel_tensor(
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use strassen::kernels::SmArch;
-    use strassen::v1::engine::Engine;
+    use strassen::SmArch;
+    use strassen::engine::Engine;
 
     #[test]
     fn bessel_i0_matches_reference_values() {

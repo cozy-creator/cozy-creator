@@ -18,14 +18,14 @@ use serde::{Deserialize, Serialize};
 use tensorfs::format::Component;
 
 use strassen::ctx::StepCtx;
-use strassen::models::ExpectedTensor;
+use strassen::internal::models::ExpectedTensor;
 use strassen::nn::{
     self, AttnSpec, Attention, Conv2d, Conv2dConfig, LayerNorm, Linear, LinearPrologue,
     UlyssesMode,
 };
 use strassen::scheduler::f32_to_bf16_bits;
-use strassen::v1::tensor::{DType, Layout, Tensor};
-use strassen::v1::weights::{
+use strassen::tensor::{DType, Layout, Tensor};
+use strassen::weights::{
     PinnedModule, StreamedBlocks, WeightLoader, WeightManifest, WeightTensor,
 };
 
@@ -1928,8 +1928,8 @@ mod tests {
     use std::sync::Arc;
 
     use strassen::engine::Engine;
-    use strassen::kernels::{QuantLane, SmArch};
-    use strassen::models::DitArchitecture;
+    use strassen::{QuantLane, SmArch};
+    use strassen::DitArchitecture;
     use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as TfTensor};
 
     use super::*;
@@ -2615,7 +2615,7 @@ mod tests {
         let uploaded = upload_f32_with_dtype(&ctx, &[1.0, -2.0, 0.5, 0.25], [2, 2], DType::Bf16).unwrap();
         assert!(matches!(
             uploaded.storage(),
-            strassen::v1::tensor::StorageRef::Scratch { .. }
+            strassen::tensor::StorageRef::Scratch { .. }
         ));
 
         // 2. Attention-based spatial_mean_nchw matches direct FP32 spatial mean (C=320 & tiny C=4)

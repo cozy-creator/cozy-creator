@@ -21,13 +21,13 @@
 //! - Audio `OutLayerAudio` **double affine-free `LayerNorm`** (`norm(AdaLN(norm, aud, scale, shift))`).
 //! - Optional PiFlow grid reshape (`n_grid = 10`): `[B, ..., n_grid * C]` -> `[B, n_grid, ..., C]`.
 
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::graph::{StepGraph, geometry_hash};
-use strassen::v1::nn::{
+use strassen::ctx::StepCtx;
+use strassen::graph::{StepGraph, geometry_hash};
+use strassen::nn::{
     self, AttnSpec, Attention, LayerNorm, Linear, RMSNorm, RopeLayout, RopeTable, UlyssesMode,
 };
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest, WeightTensor};
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest, WeightTensor};
 
 use crate::config::Kandinsky6Config;
 use crate::{Kandinsky6Error, Result};
@@ -1039,7 +1039,7 @@ pub fn reshape_piflow_grid_first(ctx: &StepCtx, tensor: &Tensor, n_grid: usize) 
     out_shape.push(n_grid);
     out_shape.extend_from_slice(&shape[1..shape.len() - 1]);
     out_shape.push(c);
-    let dv = strassen::v1::tensor::DimVec::from_slice(&out_shape)?;
+    let dv = strassen::tensor::DimVec::from_slice(&out_shape)?;
     Ok(ctx.from_host_f32(&dst, dv)?)
 }
 

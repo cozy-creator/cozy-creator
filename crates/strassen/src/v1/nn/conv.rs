@@ -26,7 +26,7 @@ use crate::kernels::QuantLane;
 #[cfg(feature = "cuda")]
 use crate::ops::gpu as gpu_ops;
 #[cfg(feature = "cuda")]
-use crate::tensor::TensorView;
+use crate::raw_tensor::TensorView;
 #[cfg(feature = "metal")]
 use crate::metal_ffi::{Im2ColParams, MetalBufSlice, MetalDType, to_u32};
 

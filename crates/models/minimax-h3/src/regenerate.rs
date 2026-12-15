@@ -22,8 +22,8 @@ use strassen::nn::{
     Conv1d, Conv1dConfig, Conv3d, Conv3dConfig, GroupNorm, Linear, add_in_place, affine_modulate,
     contiguous, copy_into, silu, to_dtype,
 };
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
 use tensorfs::format::Component;
 
 use crate::pdd::AdalnTableLayout;
@@ -1341,7 +1341,7 @@ mod tests {
     use std::sync::Arc;
 
     use strassen::engine::Engine;
-    use strassen::kernels::{QuantLane, SmArch};
+    use strassen::{QuantLane, SmArch};
 
     use super::*;
 

@@ -7,47 +7,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::graph::BlockGraphSpec;
-use crate::weights::QuantLane;
-
-/// Flagship model families supported across `crates/models/*` and `cozy-runtime`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ModelFamily {
-    Flux2,
-    Flux3Klein,
-    MinimaxH3,
-    MinimaxH3Image,
-    #[serde(rename = "p-h3-image")]
-    PH3Image,
-    QwenImage2,
-    Ltx25,
-    Sdxl,
-    Krea2,
-    MossImage,
-    #[serde(rename = "fibo-2")]
-    Fibo2,
-    RelayVsr,
-    BiRefNet,
-    UpscaleDat2,
-    #[serde(rename = "anima")]
-    Anima,
-    #[serde(rename = "ideogram-4-6")]
-    Ideogram46,
-    #[serde(rename = "hidream-o1")]
-    HiDreamO1,
-    #[serde(rename = "kandinsky-6")]
-    Kandinsky6,
-    #[serde(rename = "hunyuan-image-3")]
-    HunyuanImage3,
-    #[serde(rename = "hy-nomas")]
-    HyNomas,
-    #[serde(rename = "face-identity")]
-    FaceIdentity,
-}
+use crate::raw_graph::BlockGraphSpec;
+use crate::raw_weights::QuantLane;
 
 /// Geometry of a denoising request used to size activations, schedules, and block graphs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct DenoiseGeometry {
     pub width: u32,
     pub height: u32,
@@ -60,15 +25,81 @@ pub struct DenoiseGeometry {
 }
 
 impl DenoiseGeometry {
-    pub fn image_1024() -> Self {
+    /// Construct an explicit denoising geometry.
+    pub const fn new(
+        width: u32,
+        height: u32,
+        frames: u32,
+        batch: u32,
+        text_tokens: u32,
+        reference_tokens: u32,
+    ) -> Self {
         Self {
-            width: 1024,
-            height: 1024,
+            width,
+            height,
+            frames,
+            batch,
+            text_tokens,
+            reference_tokens,
+        }
+    }
+
+    /// Construct a single-frame image geometry (`frames = 1`, `batch = 1`, `text_tokens = 512`).
+    pub const fn image(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
             frames: 1,
             batch: 1,
             text_tokens: 512,
             reference_tokens: 0,
         }
+    }
+
+    /// Construct a video geometry (`batch = 1`, `text_tokens = 128`, `reference_tokens = 0`).
+    pub const fn video(width: u32, height: u32, frames: u32) -> Self {
+        Self {
+            width,
+            height,
+            frames,
+            batch: 1,
+            text_tokens: 128,
+            reference_tokens: 0,
+        }
+    }
+
+    pub const fn image_1024() -> Self {
+        Self::image(1024, 1024)
+    }
+
+    pub const fn with_width(mut self, width: u32) -> Self {
+        self.width = width;
+        self
+    }
+
+    pub const fn with_height(mut self, height: u32) -> Self {
+        self.height = height;
+        self
+    }
+
+    pub const fn with_frames(mut self, frames: u32) -> Self {
+        self.frames = frames;
+        self
+    }
+
+    pub const fn with_batch(mut self, batch: u32) -> Self {
+        self.batch = batch;
+        self
+    }
+
+    pub const fn with_text_tokens(mut self, text_tokens: u32) -> Self {
+        self.text_tokens = text_tokens;
+        self
+    }
+
+    pub const fn with_reference_tokens(mut self, reference_tokens: u32) -> Self {
+        self.reference_tokens = reference_tokens;
+        self
     }
 
     /// Packed image/video latent token count for a given spatial patch stride (e.g. 16 for FLUX.2).
@@ -117,7 +148,8 @@ pub struct BlockGroupSpec {
 
 /// Architecture contract implemented by each flagship model crate under `crates/models/*`.
 pub trait DitArchitecture: Send + Sync {
-    fn family(&self) -> ModelFamily;
+    /// Canonical model family identifier slug (e.g. `"flux2"`, `"minimax-h3"`, `"sdxl"`).
+    fn family(&self) -> &'static str;
     fn variant_name(&self) -> String;
     /// Primary denoiser component name in `cozytensors` (`"transformer"` for DiTs, `"unet"` for SDXL).
     fn component_name(&self) -> &'static str;

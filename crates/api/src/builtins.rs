@@ -3,7 +3,7 @@
 //!
 //! Because the `cozy` binary does not link `cozy-runtime` or `strassen`, these manifests live in
 //! `api` and are shared by `calcifer`, `engine`, and `cozy-runtime` (which enforces 1:1 parity
-//! with `strassen::models::ModelFamily` in its unit tests and falls back to these manifests when
+//! with `cozy_runtime::ModelFamily` in its unit tests and falls back to these manifests when
 //! running built-in packages offline).
 
 use serde_json::Value;
@@ -51,7 +51,7 @@ pub struct BuiltinPackage {
     pub summary: &'static str,
     /// Native runtime that executes this package.
     pub runtime: BuiltinRuntime,
-    /// Matching `strassen::models::ModelFamily` kebab-case name, when backed by a Strassen family.
+    /// Matching `cozy_runtime::ModelFamily` kebab-case name, when backed by a Strassen family.
     pub model_family: Option<&'static str>,
     /// Embedded canonical `cozy.package.interface/1` JSON document.
     pub interface_json: &'static str,

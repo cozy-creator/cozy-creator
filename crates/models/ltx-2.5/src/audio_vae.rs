@@ -21,12 +21,12 @@
 //!     decoder.conv_out (128 -> 2)` -> target crop/zero-pad to `[B, 2, max(4*T - 3, 1), 64]`.
 
 use serde::{Deserialize, Serialize};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn::{
+use strassen::ctx::StepCtx;
+use strassen::nn::{
     Conv3d, Conv3dConfig, GroupNorm, RMSNorm, add_in_place, cat, contiguous, copy_into, silu,
 };
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{CausalPad3d, PinnedModule, WeightLoader, WeightManifest, WeightTensor};
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{CausalPad3d, PinnedModule, WeightLoader, WeightManifest, WeightTensor};
 use tensorfs::format::Component;
 
 use crate::{LTX25_AUDIO_HOP_LENGTH, LTX25_AUDIO_SAMPLE_RATE, Ltx25Error, Ltx25ExpectedTensor, Result};
@@ -1751,8 +1751,8 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::sync::Arc;
-    use strassen::kernels::{QuantLane, SmArch};
-    use strassen::v1::engine::Engine;
+    use strassen::{QuantLane, SmArch};
+    use strassen::engine::Engine;
     use tensorfs::format::{Body, ClassRef, Config, Dtype as TfsDtype, Location, Tensor as TfsTensor};
 
     #[test]

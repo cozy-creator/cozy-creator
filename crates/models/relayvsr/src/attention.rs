@@ -17,9 +17,9 @@
 
 use std::collections::BTreeMap;
 
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn::{self, AttnSpec, Attention, UlyssesMode};
-use strassen::v1::tensor::{DType, Layout, Tensor};
+use strassen::ctx::StepCtx;
+use strassen::nn::{self, AttnSpec, Attention, UlyssesMode};
+use strassen::tensor::{DType, Layout, Tensor};
 use strassen::{Error, Result};
 
 /// Spatial 2D attention window `(rows, cols)`.

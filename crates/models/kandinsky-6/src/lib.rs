@@ -85,12 +85,12 @@ pub use video_vae::{
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use strassen::kernels::SmArch;
-    use strassen::models::{DitArchitecture, ModelFamily};
-    use strassen::v1::ctx::StepCtx;
-    use strassen::v1::engine::Engine;
-    use strassen::v1::weights::WeightLoader;
-    use strassen::weights::QuantLane;
+    use strassen::SmArch;
+    use strassen::DitArchitecture;
+    use strassen::ctx::StepCtx;
+    use strassen::engine::Engine;
+    use strassen::weights::WeightLoader;
+    use strassen::QuantLane;
 
     #[test]
     fn canonical_configs_match_exact_upstream_tensor_counts_and_shapes() {
@@ -127,7 +127,7 @@ mod tests {
 
         // Verify DitArchitecture contract.
         let model = Kandinsky6Model::new(lite_distill.clone()).unwrap();
-        assert_eq!(model.family(), ModelFamily::Kandinsky6);
+        assert_eq!(model.family(), "kandinsky-6");
         assert_eq!(model.block_groups().len(), 1 + 32);
     }
 

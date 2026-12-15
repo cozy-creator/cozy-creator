@@ -21,15 +21,14 @@ use strassen::model::{
     GenerateOutput, GenerateRequest, Pipeline, ReferenceMedia, ReferenceRole, RunCallbacks,
     TaskKind,
 };
-use strassen::models::ModelFamily;
 use strassen::nn::{
     self, AttnSpec, Attention, LayerNorm, Linear, LinearPrologue, RMSNorm, RopeLayout, RopeTable,
 };
 use strassen::scheduler::{Flux3AlphaSchedule, f32_to_bf16_bits};
-use strassen::v1::adapter::{LoraAdapter, LoraSet};
-use strassen::v1::graph::{StepGraph, geometry_hash};
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
+use strassen::adapter::{LoraAdapter, LoraSet};
+use strassen::graph::{StepGraph, geometry_hash};
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
 
 use crate::config::{
     FLUX3_IMAGE_ROPE_SCALE, FLUX3_MAX_REFERENCES, FLUX3_MAX_TEXT_TOKENS, FLUX3_PATCH_PX,
@@ -1702,8 +1701,8 @@ impl Flux3KleinPipeline {
 }
 
 impl Pipeline for Flux3KleinPipeline {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::Flux3Klein
+    fn family(&self) -> &'static str {
+        "flux3-klein"
     }
 
     fn variant(&self) -> &str {

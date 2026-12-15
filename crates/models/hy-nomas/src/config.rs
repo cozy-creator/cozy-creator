@@ -3,12 +3,12 @@
 //! and [`DitArchitecture`] implementation.
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{
-    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily,
+use strassen::internal::graph::BlockGraphSpec;
+use strassen::internal::kernels::{BlockKernelOp, QuantLane};
+use strassen::internal::models::{
+    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
-use strassen::v1::weights::{WeightLoader, WeightManifest};
+use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
 use strassen_components::manifest::ComponentInspector;
 use tensorfs::format::Component;
@@ -697,8 +697,8 @@ impl HyNomasModel {
 }
 
 impl DitArchitecture for HyNomasModel {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::HyNomas
+    fn family(&self) -> &'static str {
+        "hy-nomas"
     }
 
     fn variant_name(&self) -> String {

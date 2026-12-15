@@ -3,11 +3,11 @@
 //! 2×2 latent patch packing/unpacking, and shared 194-tensor `AutoencoderKLQwenImage` VAE hookup.
 
 use serde::{Deserialize, Serialize};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::graph::{GraphStats, StepGraph};
-use strassen::v1::nn::{self, RopeTable};
-use strassen::v1::scheduler::{Krea2ShiftSchedule, krea_cfg_combine};
-use strassen::v1::tensor::{DType, Layout, Tensor};
+use strassen::ctx::StepCtx;
+use strassen::graph::{GraphStats, StepGraph};
+use strassen::nn::{self, RopeTable};
+use strassen::scheduler::{Krea2ShiftSchedule, krea_cfg_combine};
+use strassen::tensor::{DType, Layout, Tensor};
 use strassen::{Error, Result};
 use strassen_components::rope::{persist_rope, persist_tensor};
 use strassen_components::vae::qwen_image::{
@@ -437,8 +437,8 @@ impl Krea2Pipeline {
         latents: &mut Tensor,
         fused_pos: &Tensor,
         fused_neg: Option<&Tensor>,
-        rope_pos: &strassen::v1::nn::RopeTable,
-        rope_neg: Option<&strassen::v1::nn::RopeTable>,
+        rope_pos: &strassen::nn::RopeTable,
+        rope_neg: Option<&strassen::nn::RopeTable>,
         sigma: f64,
         sigma_next: f64,
         guidance: f32,

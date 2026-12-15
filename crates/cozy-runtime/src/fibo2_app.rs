@@ -35,9 +35,9 @@ use fibo_2::{
 };
 use serde_json::Value;
 use strassen::adapter::QuantPolicy;
-use strassen::models::ModelFamily;
+use crate::dispatch::ModelFamily;
 #[cfg(feature = "cuda")]
-use strassen::v1::adapter::{LoraSet, parse_lora_key};
+use strassen::adapter::{LoraSet, parse_lora_key};
 use strassen::{Error, Result};
 use strassen_media::image::RgbImage;
 #[cfg(feature = "cuda")]
@@ -70,7 +70,7 @@ use fibo_2::{BriaFibo2Transformer2DModel, Fibo2Config, Flux2Vae};
 #[cfg(feature = "cuda")]
 use strassen::engine::{Engine, EngineConfig};
 #[cfg(feature = "cuda")]
-use strassen::v1::weights::WeightLoader;
+use strassen::weights::WeightLoader;
 
 /// Fibo 2.0 request extensions parsed alongside [`GenerationParams`] for `generate`,
 /// `generate_turbo`, and the `image` canvas box.
@@ -1022,7 +1022,7 @@ pub(crate) fn run_fibo2_real_gpu_pipeline<W: Write + Send>(
 
     let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
     if let Some(ev_dev) = evicted_device {
-        let _ = strassen::alloc::reclaim_idle(ev_dev, true);
+        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
     }
     let mut warm = match cached {
         Some(WarmRunner::Fibo2(mut runner)) => {
@@ -1143,9 +1143,9 @@ mod tests {
     use sdxl::vae::{VaeConfig, VaeDecoder, VaeEncoder};
     use serde_json::json;
     use strassen::engine::Engine;
-    use strassen::kernels::{QuantLane, SmArch};
+    use strassen::{QuantLane, SmArch};
     use strassen::scheduler::bf16_bits_to_f32;
-    use strassen::v1::weights::WeightLoader;
+    use strassen::weights::WeightLoader;
 
     use super::*;
     use crate::llm_client::{

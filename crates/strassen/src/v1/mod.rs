@@ -29,6 +29,3 @@ pub mod model;
 pub mod nn;
 pub mod tensor;
 pub mod weights;
-
-pub use crate::models::ModelFamily;
-pub use crate::scheduler;

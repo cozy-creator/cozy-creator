@@ -30,14 +30,14 @@ use std::f64::consts::PI;
 use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn::{
+use strassen::ctx::StepCtx;
+use strassen::nn::{
     Conv1d, Conv1dConfig, ConvTranspose1d, ConvTranspose1dConfig, PadMode1d, UnaryOp,
     add_in_place, broadcast_channel_add_in_place, cat, clamp_in_place, contiguous, copy_into,
     kaiser_sinc_resample1d, pad_1d_replicate, scale_in_place, snake_beta, unary,
 };
-use strassen::v1::tensor::{DType, DimVec, Layout, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
+use strassen::tensor::{DType, DimVec, Layout, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
 use tensorfs::format::Component;
 
 use crate::{Ltx25Error, Ltx25ExpectedTensor, Result};
@@ -1581,8 +1581,8 @@ impl LTX2VocoderWithBWE {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use strassen::kernels::{QuantLane, SmArch};
-    use strassen::v1::engine::Engine;
+    use strassen::{QuantLane, SmArch};
+    use strassen::engine::Engine;
     use tensorfs::format::{Body, ClassRef, Config, Dtype as TfsDtype, Location, Tensor as TfsTensor};
 
     #[test]

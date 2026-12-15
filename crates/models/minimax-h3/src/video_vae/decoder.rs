@@ -13,15 +13,15 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 use strassen::adapter::{InferenceProfile, QuantPolicy};
-use strassen::kernels::{QuantLane, SmArch};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn::{
+use strassen::{QuantLane, SmArch};
+use strassen::ctx::StepCtx;
+use strassen::nn::{
     AdalnTable, AttnSpec, Attention, Conv2d, Conv2dConfig, Conv3d, Conv3dConfig, LayerNorm,
     LayerScale, Linear, RMSNorm, RopeLayout, RopeTable, UlyssesMode, cat, copy_into, to_dtype,
     to_layout,
 };
-use strassen::v1::tensor::{DType, Layout, Tensor};
-use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader};
+use strassen::tensor::{DType, Layout, Tensor};
+use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader};
 use tensorfs::format::Component;
 
 use crate::video_vae::tiling::{

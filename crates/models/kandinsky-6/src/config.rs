@@ -2,9 +2,9 @@
 //! canvas/audio geometry helpers, and [`DitArchitecture`] implementation.
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::{BlockGraphSpec, BlockKernelOp};
-use strassen::models::{BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily};
-use strassen::weights::QuantLane;
+use strassen::internal::graph::{BlockGraphSpec, BlockKernelOp};
+use strassen::internal::models::{BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
+use strassen::QuantLane;
 use tensorfs::format::Component;
 
 use crate::{Kandinsky6Error, Result};
@@ -810,8 +810,8 @@ impl Kandinsky6Model {
 }
 
 impl DitArchitecture for Kandinsky6Model {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::Kandinsky6
+    fn family(&self) -> &'static str {
+        "kandinsky-6"
     }
 
     fn variant_name(&self) -> String {
@@ -988,6 +988,7 @@ impl DitArchitecture for Kandinsky6Model {
                         QuantLane::Nvfp4 | QuantLane::SvdqNvfp4 | QuantLane::W4A8ConvRot => {
                             elems.div_ceil(2)
                         }
+                        _ => elems.saturating_mul(2),
                     }
                 } else {
                     elems.saturating_mul(2)

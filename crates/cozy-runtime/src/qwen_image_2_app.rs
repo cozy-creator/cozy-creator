@@ -25,10 +25,10 @@ use qwen_image_2::{
 };
 use serde_json::Value;
 use strassen::adapter::{AttentionBackend, InferenceProfile, QuantPolicy, parse_lora_key};
-use strassen::models::ModelFamily;
+use crate::dispatch::ModelFamily;
 use strassen::scheduler::f32_to_bf16_bits;
-use strassen::v1::adapter::LoraSet;
-use strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
+use strassen::adapter::LoraSet;
+use strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
 use strassen::{Error, Result};
 use tensorfs::store::Checkpoint;
 
@@ -60,7 +60,7 @@ use qwen_image_2::{QwenImage21Vae, QwenImage21VaeConfig, QwenImage2Config};
 #[cfg(feature = "cuda")]
 use strassen::engine::{Engine, EngineConfig};
 #[cfg(feature = "cuda")]
-use strassen::v1::weights::WeightLoader;
+use strassen::weights::WeightLoader;
 
 /// Maximum number of reference images supported by Qwen-Image 2.1
 /// (`packages/qwen-image-2/qwen_image_2/__init__.py:56`).
@@ -1722,7 +1722,7 @@ pub(crate) fn run_qwen_image_2_real_gpu_pipeline<W: Write + Send>(
 
     let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
     if let Some(ev_dev) = evicted_device {
-        let _ = strassen::alloc::reclaim_idle(ev_dev, true);
+        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
     }
     let mut warm = match cached {
         Some(WarmRunner::QwenImage2(mut runner)) => {
@@ -1950,8 +1950,8 @@ mod tests {
         QwenImage2Variant, QwenImageVaeVariant,
     };
     use strassen::engine::Engine;
-    use strassen::kernels::{QuantLane, SmArch};
-    use strassen::v1::weights::WeightLoader;
+    use strassen::{QuantLane, SmArch};
+    use strassen::weights::WeightLoader;
 
     use super::*;
 
@@ -2499,7 +2499,7 @@ mod tests {
 
     #[test]
     fn qwen_image_2_composed_lora_view_routes_pdd_overlay_and_resolves_base_layer_weights() {
-        use strassen::v1::weights::CheckpointSpec;
+        use strassen::weights::CheckpointSpec;
         use tensorfs::format::{
             Body, ClassRef, Component, Config, Dtype as TfDtype, Header, Location, Metadata,
             Tensor as TfTensor,

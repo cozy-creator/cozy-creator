@@ -1148,7 +1148,7 @@ pub mod gpu {
         validate_prepared_int8_linear_shapes, validate_quant_linear_shapes, validate_svdq_shapes,
         validate_w4a8_shapes,
     };
-    use crate::tensor::{DType, TensorView};
+    use crate::raw_tensor::{DType, TensorView};
     use crate::{Error, Result};
 
     /// Execute dense BF16 linear projection `y[m, n] = x[m, k] @ w[n, k]^T (+ bias[n])`.

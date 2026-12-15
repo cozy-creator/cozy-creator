@@ -8,13 +8,13 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::graph::{StepGraph, geometry_hash};
-use strassen::v1::nn::{
+use strassen::ctx::StepCtx;
+use strassen::graph::{StepGraph, geometry_hash};
+use strassen::nn::{
     self, Conv2d, Conv2dConfig, Linear, RMSNorm, RopeLayout, RopeTable,
 };
-use strassen::v1::tensor::{DType, Layout, Tensor};
-use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
+use strassen::tensor::{DType, Layout, Tensor};
+use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
 use strassen::{Error, Result};
 
 use crate::attention::{
@@ -1137,7 +1137,7 @@ impl FlashConditionCache {
     }
 
     /// Return aggregate `StepGraph` statistics for `key`, if currently cached.
-    pub fn graph_stats(&self, key: &FlashConditionKey) -> Option<strassen::v1::graph::GraphStats> {
+    pub fn graph_stats(&self, key: &FlashConditionKey) -> Option<strassen::graph::GraphStats> {
         self.state
             .as_ref()
             .filter(|st| &st.key == key)
@@ -1285,7 +1285,7 @@ impl FlashDecodeCache {
     }
 
     /// Return aggregate `StepGraph` statistics for `key`, if allocated.
-    pub fn graph_stats(&self, key: &FlashDecodeKey) -> Option<strassen::v1::graph::GraphStats> {
+    pub fn graph_stats(&self, key: &FlashDecodeKey) -> Option<strassen::graph::GraphStats> {
         self.states.get(key).map(|st| st.graph.stats())
     }
 

@@ -16,10 +16,10 @@ use std::sync::OnceLock;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn;
-use strassen::v1::tensor::{DType, Layout, Tensor};
-use strassen::v1::weights::WeightLoader;
+use strassen::ctx::StepCtx;
+use strassen::nn;
+use strassen::tensor::{DType, Layout, Tensor};
+use strassen::weights::WeightLoader;
 use strassen::{Error, Result};
 
 use crate::attention::{persist_tensor, upload_f32_in_dtype};

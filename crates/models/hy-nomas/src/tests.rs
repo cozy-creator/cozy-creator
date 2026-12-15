@@ -2,13 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use strassen::engine::Engine;
-use strassen::kernels::{QuantLane, SmArch};
-use strassen::models::{DenoiseGeometry, DitArchitecture, ModelFamily};
+use strassen::{QuantLane, SmArch};
+use strassen::{DenoiseGeometry, DitArchitecture};
 use strassen::scheduler::f32_to_bf16_bits;
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::graph::StepGraph;
-use strassen::v1::tensor::DType;
-use strassen::v1::weights::WeightLoader;
+use strassen::ctx::StepCtx;
+use strassen::graph::StepGraph;
+use strassen::tensor::DType;
+use strassen::weights::WeightLoader;
 use tensorfs::format::{Body, ClassRef, Component, Dtype, Location, Tensor as TfsTensor};
 
 use crate::camera::{
@@ -86,8 +86,7 @@ fn manifest_bijection_2268_dit_340_dcaev_and_476_pixelumm() {
 
     // 1. DiT 2,268-tensor exact bijection against hy-nomas.json.
     let model = HyNomasModel::canonical();
-    assert_eq!(model.family(), ModelFamily::HyNomas);
-    assert_eq!(serde_json::to_string(&ModelFamily::HyNomas).unwrap(), "\"hy-nomas\"");
+    assert_eq!(model.family(), "hy-nomas");
     assert_eq!(model.config.decoder_kind, DecoderKind::DcAeV);
     assert!(model.config.decoder_kind.is_commercial_clean());
     assert!(!DecoderKind::PixelUmm.is_commercial_clean());
@@ -216,14 +215,7 @@ fn manifest_bijection_2268_dit_340_dcaev_and_476_pixelumm() {
     assert!((sigmas[7] - 0.4166667).abs() < 1e-4);
     assert_eq!(sigmas[8], 0.0);
 
-    let geom = DenoiseGeometry {
-        width: 1280,
-        height: 704,
-        frames: 120,
-        batch: 1,
-        text_tokens: 128,
-        reference_tokens: 0,
-    };
+    let geom = DenoiseGeometry::video(1280, 704, 120);
     let spec = model.block_graph_spec(0, &geom, QuantLane::Int8ConvRot);
     assert_eq!(spec.name, "double_blocks.0");
     assert!(spec.region_bytes > 0);

@@ -11,8 +11,8 @@ use strassen::adapter::{AttentionPolicy, LoraSet};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::nn;
-use strassen::v1::graph::StepGraph;
-use strassen::v1::tensor::{DType, Layout, Tensor};
+use strassen::graph::StepGraph;
+use strassen::tensor::{DType, Layout, Tensor};
 use strassen::{Error, Result};
 use strassen_components::fixture::DeterministicNormalRng;
 use strassen_media::image::{RgbImage, check_finite_rgb};
@@ -842,9 +842,9 @@ mod tests {
         QWEN2_VAE_RMS_NORM_EPS, QwenImage21VaeConfig, QwenImageVaeVariant,
     };
     use serde_json::Value;
-    use strassen::kernels::{QuantLane, SmArch};
-    use strassen::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture, ModelFamily};
-    use strassen::v1::weights::WeightLoader;
+    use strassen::{QuantLane, SmArch};
+    use strassen::internal::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture};
+    use strassen::weights::WeightLoader;
     use strassen_media::image::encode_webp_rgb;
 
     use super::*;
@@ -906,7 +906,7 @@ mod tests {
                 serde_json::from_str(&std::fs::read_to_string(&family_path).unwrap()).unwrap();
             let comps = root.get("components").unwrap().as_object().unwrap();
 
-            let check_bijection = |comp_name: &str, got: &[strassen::models::ExpectedTensor]| {
+            let check_bijection = |comp_name: &str, got: &[strassen::internal::models::ExpectedTensor]| {
                 let want: BTreeMap<String, Vec<u64>> = comps
                     .get(comp_name)
                     .unwrap()
@@ -944,7 +944,7 @@ mod tests {
 
         // Verify DitArchitecture trait and quant-lane rules.
         let arch = AnimaModel::canonical();
-        assert_eq!(arch.family(), ModelFamily::Anima);
+        assert_eq!(arch.family(), "anima");
         assert_eq!(arch.component_name(), "transformer");
         assert_eq!(arch.class_names(), &["CosmosTransformer3DModel"]);
         assert_eq!(
@@ -1309,7 +1309,7 @@ mod tests {
     fn cosmos_transformer_and_conditioner_strict_prefixed_key_loading() {
         use std::collections::{BTreeMap, BTreeSet};
 
-        use strassen::v1::tensor::{DType, DimVec};
+        use strassen::tensor::{DType, DimVec};
 
         // 1. Canonical 28-layer CosmosTransformer3DModel manifest MUST match every expected
         //    `transformer_blocks.{0..27}.*` key in `AnimaConfig::canonical().expected_tensors()`.

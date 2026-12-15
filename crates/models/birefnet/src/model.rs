@@ -4,10 +4,10 @@
 //! Matches `packages/birefnet/birefnet/model.py` (`BackgroundRemovalModel.mask`) and
 //! `packages/birefnet/birefnet/__init__.py` (`white_background`, `remove_background`).
 
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn;
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader};
+use strassen::ctx::StepCtx;
+use strassen::nn;
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader};
 use strassen::{Error, Result};
 
 use crate::config::{BiRefNetConfig, MulScaleInput, SqueezeBlock};

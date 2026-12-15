@@ -75,13 +75,13 @@ use strassen::adapter::QuantPolicy;
 use strassen::ctx::StepCtx;
 #[cfg(any(feature = "cuda", feature = "metal", test))]
 use strassen::engine::Engine;
-use strassen::models::ModelFamily;
-use strassen::tokenizer::Tokenizer;
+use crate::dispatch::ModelFamily;
+use strassen::internal::tokenizer::Tokenizer;
 #[cfg(any(feature = "cuda", feature = "metal"))]
-use strassen::v1::nn;
-use strassen::v1::tensor::{Layout, Tensor};
+use strassen::nn;
+use strassen::tensor::{Layout, Tensor};
 #[cfg(any(feature = "cuda", feature = "metal"))]
-use strassen::v1::weights::WeightLoader;
+use strassen::weights::WeightLoader;
 use strassen::{Error, Result};
 use tensorfs::store::Checkpoint;
 
@@ -1566,7 +1566,7 @@ struct WarmSdxlStepCache {
     seq_len: usize,
     ctx: StepCtx,
     state: sdxl::SdxlStepState,
-    graph: strassen::v1::graph::StepGraph,
+    graph: strassen::graph::StepGraph,
 }
 
 /// Build the exact [`WarmRunnerKey`] for SDXL (`SdxlPromptEncoder` + `SdxlUnet` + `VaeDecoder` +
@@ -1857,7 +1857,7 @@ fn build_persistent_controlnet_conditions(
     for (mode, chw, strength) in entries {
         let mut t = ctx.alloc_persistent(
             [1, 3, height as usize, width as usize],
-            strassen::v1::tensor::DType::Bf16,
+            strassen::tensor::DType::Bf16,
         )?;
         ctx.upload_f32_as_bf16_into(&mut t, chw)?;
         out.push(ControlNetCondition::new(
@@ -1898,7 +1898,7 @@ fn run_sdxl_denoise_loop<W: Write>(
     unet: &mut sdxl::SdxlUnet,
     ctx: &mut StepCtx,
     state: &mut sdxl::SdxlStepState,
-    graph: &mut strassen::v1::graph::StepGraph,
+    graph: &mut strassen::graph::StepGraph,
     params: &GenerationParams,
     extras: &SdxlRequestExtras,
     effective_scheduler: SdxlSchedulerKind,
@@ -2388,7 +2388,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {
     use sdxl::options::sdxl_unet_default_quant_policy;
     use sdxl::{SdxlConfig, SdxlModel, SdxlStepState, SdxlUnet};
-    use strassen::v1::graph::StepGraph;
+    use strassen::graph::StepGraph;
 
     // Dual CLIP + SDXL UNet + VAE fit comfortably co-resident in >= 10 GiB VRAM.
     const SDXL_CORESIDENT_MIN_VRAM: u64 = 10 * 1024 * 1024 * 1024;
@@ -2867,7 +2867,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                 Some(tok) => {
                     let mut t = step_cache.ctx.alloc_persistent(
                         [tok.batch, tok.tokens_per_batch, tok.cross_dim],
-                        strassen::v1::tensor::DType::Bf16,
+                        strassen::tensor::DType::Bf16,
                     )?;
                     step_cache
                         .ctx
@@ -3217,7 +3217,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
         Some(tok) => {
             let mut t = ctx.alloc_persistent(
                 [tok.batch, tok.tokens_per_batch, tok.cross_dim],
-                strassen::v1::tensor::DType::Bf16,
+                strassen::tensor::DType::Bf16,
             )?;
             ctx.upload_f32_as_bf16_into(&mut t, &tok.tokens_f32)?;
             Some(t)
@@ -3384,9 +3384,9 @@ mod tests {
     };
     use serde_json::json;
     use strassen::engine::Engine;
-    use strassen::kernels::QuantLane;
-    use strassen::tokenizer::Tokenizer;
-    use strassen::v1::weights::WeightLoader;
+    use strassen::QuantLane;
+    use strassen::internal::tokenizer::Tokenizer;
+    use strassen::weights::WeightLoader;
 
     use super::*;
 
@@ -3416,7 +3416,7 @@ mod tests {
 
     #[test]
     fn sdxl_real_dual_clip_zero_uncond_dpmpp_2m_karras_img2img_and_tiled_vae_decode() {
-        let engine = Engine::cpu(strassen::kernels::SmArch::Sm120);
+        let engine = Engine::cpu(strassen::SmArch::Sm120);
         let ctx = StepCtx::with_engine(Arc::clone(&engine), 32 * 1024 * 1024).unwrap();
 
         // 1. Real `SdxlPromptEncoder` (tiny dual CLIP ViT-L + ViT-bigG) with zero-uncond CFG rule!
@@ -3845,8 +3845,8 @@ mod tests {
             ClipVisionConfig, ClipVisionEncoder, IpAdapterLayout, PerceiverResampler,
             PerceiverResamplerConfig,
         };
-        use strassen::kernels::{QuantLane, SmArch};
-        use strassen::v1::weights::WeightLoader;
+        use strassen::{QuantLane, SmArch};
+        use strassen::weights::WeightLoader;
 
         let engine = Engine::cpu(SmArch::Sm120);
         let vis_cfg = ClipVisionConfig {

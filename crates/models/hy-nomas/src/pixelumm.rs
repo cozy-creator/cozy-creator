@@ -31,10 +31,10 @@
 //!   `w(i) = 0.5 - 0.5 * cos(pi * i / (overlap + 1))`.
 
 use serde::{Deserialize, Serialize};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn::{self, Attention, AttnSpec, Linear, RMSNorm, RopeLayout, RopeTable};
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
+use strassen::ctx::StepCtx;
+use strassen::nn::{self, Attention, AttnSpec, Linear, RMSNorm, RopeLayout, RopeTable};
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
 use strassen::{Error, Result};
 
 /// Canonical PixelUMM tubelet `(pT, pH, pW) = (4, 16, 16)`.
@@ -1081,7 +1081,7 @@ fn next_box_muller(state: &mut u64) -> (f32, f32) {
 #[cfg(test)]
 mod unit_tests {
     use strassen::engine::Engine;
-    use strassen::kernels::{QuantLane, SmArch};
+    use strassen::{QuantLane, SmArch};
 
     use super::*;
 

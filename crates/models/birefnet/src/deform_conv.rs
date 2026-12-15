@@ -3,10 +3,10 @@
 //! Exact port of `DeformableConv2d`, `_ASPPModuleDeformable`, and `ASPPDeformable` from
 //! `packages/birefnet/birefnet/upstream/birefnet.py` and `torchvision.ops.deform_conv2d`.
 
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn::{self, Conv2dConfig};
-use strassen::v1::tensor::Tensor;
-use strassen::v1::weights::WeightLoader;
+use strassen::ctx::StepCtx;
+use strassen::nn::{self, Conv2dConfig};
+use strassen::tensor::Tensor;
+use strassen::weights::WeightLoader;
 use strassen::{Error, Result};
 
 use crate::swin::{

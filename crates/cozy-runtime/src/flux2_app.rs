@@ -19,7 +19,7 @@ use sdxl::vae::VaeConfig;
 use sdxl::vae::{VaeDecoder, VaeTileConfig, check_finite_rgb, flux2_unpatchify_bn_f32};
 use strassen::adapter::{LoraSet, QuantPolicy, parse_lora_key};
 use strassen::ctx::StepCtx;
-use strassen::models::ModelFamily;
+use crate::dispatch::ModelFamily;
 use strassen::{Error, Result};
 use serde_json::Value;
 use tensorfs::store::Checkpoint;
@@ -828,7 +828,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         let encoded = flux2_vae
             .encode_references(&enc_ctx, &ref_slices, true)
             .map_err(|e| Error::Config(format!("FLUX.2 reference VAE encode: {e}")))?;
-        let (_ref_f32, ref_stats) = strassen::tensor::summarize_bf16_latent(&encoded.tokens_bf16);
+        let (_ref_f32, ref_stats) = strassen::internal::tensor::summarize_bf16_latent(&encoded.tokens_bf16);
         if ref_stats.non_finite > 0 {
             return Err(Error::Kernel(format!(
                 "FLUX.2 reference latent contains {} non-finite values",
@@ -1414,7 +1414,7 @@ mod tests {
 
     use platform::ipc::LocalListener;
     use strassen::engine::Engine;
-    use strassen::kernels::QuantLane;
+    use strassen::QuantLane;
 
     use super::*;
 
@@ -1479,14 +1479,14 @@ mod tests {
         );
 
         // 4. AutoencoderKLFlux2 (`sdxl::vae`) unpatchify + tiled decode + `check_finite_rgb` + PNG!
-        let engine = Engine::cpu(strassen::kernels::SmArch::Sm120);
+        let engine = Engine::cpu(strassen::SmArch::Sm120);
         let ctx = StepCtx::with_engine(Arc::clone(&engine), 32 * 1024 * 1024).unwrap();
         let mut vae_cfg = sdxl::vae::VaeConfig::flux2();
         vae_cfg.block_out_channels = vec![8, 8]; // spatial scale = 2 (tiny CPU test)
         vae_cfg.layers_per_block = 1;
         vae_cfg.norm_num_groups = 4;
         vae_cfg.latent_channels = 8; // packed_c = 8 * 4 = 32
-        let vw = strassen::v1::weights::WeightLoader::synthetic_on(
+        let vw = strassen::weights::WeightLoader::synthetic_on(
             Arc::clone(&engine),
             QuantLane::Bf16,
             55,

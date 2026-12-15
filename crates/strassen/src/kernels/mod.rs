@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 /// Supported precision & quantization lanes in `cozytensors/1` headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum QuantLane {
     Bf16,
     Fp16,

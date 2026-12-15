@@ -28,12 +28,12 @@ use serde_json::Value;
 use tensorfs::format::Component;
 
 use strassen::ctx::StepCtx;
-use strassen::models::ExpectedTensor;
+use strassen::internal::models::ExpectedTensor;
 use strassen::nn::{
     self, AttnSpec, Attention, Conv2d, Conv2dConfig, LayerNorm, Linear, UlyssesMode,
 };
-use strassen::v1::tensor::{DType, Layout, Tensor};
-use strassen::v1::weights::{
+use strassen::tensor::{DType, Layout, Tensor};
+use strassen::weights::{
     PinnedModule, StreamedBlocks, WeightLoader, WeightManifest, WeightTensor,
 };
 
@@ -99,7 +99,7 @@ fn apply_vision_activation(
 /// Allocate a zero-filled scratch tensor (`BF16` or `F32`) in `ctx` without persistent allocation churn.
 fn alloc_zero_tensor(
     ctx: &StepCtx,
-    shape: impl strassen::v1::tensor::IntoShape,
+    shape: impl strassen::tensor::IntoShape,
     dtype: DType,
 ) -> strassen::Result<Tensor> {
     let shape = shape.into_shape()?;
@@ -2053,8 +2053,8 @@ mod tests {
     use std::sync::Arc;
 
     use strassen::engine::Engine;
-    use strassen::kernels::{QuantLane, SmArch};
-    use strassen::v1::graph::StepGraph;
+    use strassen::{QuantLane, SmArch};
+    use strassen::graph::StepGraph;
     use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as TfTensor};
 
     use super::*;

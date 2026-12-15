@@ -30,7 +30,7 @@ use minimax_h3::ref2va::DeterministicNormalRng;
 use serde_json::Value;
 use strassen::adapter::{AttentionPolicy, QuantPolicy};
 use strassen::ctx::StepCtx;
-use strassen::models::ModelFamily;
+use crate::dispatch::ModelFamily;
 use strassen::{Error, Result};
 
 use crate::edit_frame::{
@@ -61,7 +61,7 @@ use minimax_h3::video_vae::encoder::{H3VaeEncoder, H3VaeEncoderConfig};
 #[cfg(feature = "cuda")]
 use strassen::engine::{Engine, EngineConfig};
 #[cfg(feature = "cuda")]
-use strassen::v1::weights::WeightLoader;
+use strassen::weights::WeightLoader;
 use tensorfs::store::Checkpoint;
 
 /// Estimate the GPU working-set bytes required by `H3ViTDecoder(Image2d)` for a `(width, height)`
@@ -967,7 +967,7 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
                 {
                     let dev = engine.device_ordinal();
                     if dev >= 0 {
-                        let _ = strassen::alloc::reclaim_idle(dev, true);
+                        let _ = strassen::internal::alloc::reclaim_idle(dev, true);
                         if let Some(cache) = llm_cache {
                             let threshold = if force_llm {
                                 0
@@ -1182,7 +1182,7 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
 
     let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
     if let Some(ev_dev) = evicted_device {
-        let _ = strassen::alloc::reclaim_idle(ev_dev, true);
+        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
     }
     let mut warm = match cached {
         Some(WarmRunner::MinimaxH3Image(mut runner)) => {
@@ -1315,8 +1315,8 @@ mod tests {
     use platform::ipc::LocalListener;
     use serde_json::json;
     use strassen::engine::Engine;
-    use strassen::kernels::{QuantLane, SmArch};
-    use strassen::v1::weights::WeightLoader;
+    use strassen::{QuantLane, SmArch};
+    use strassen::weights::WeightLoader;
 
     use super::*;
 

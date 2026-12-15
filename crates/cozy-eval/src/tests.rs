@@ -6,9 +6,9 @@ use face_detailer::{DetectedFace, FaceDetector, YuNetConfig};
 use face_swap::{ArcFaceConfig, ArcFaceEmbedder, ArcFaceResNet};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use strassen::kernels::{QuantLane, SmArch};
-use strassen::v1::engine::Engine;
-use strassen::v1::weights::WeightLoader;
+use strassen::{QuantLane, SmArch};
+use strassen::engine::Engine;
+use strassen::weights::WeightLoader;
 use strassen_media::{RgbImage, decode_image_file_rgb, write_image_rgb};
 
 use crate::manifest::{
@@ -3609,7 +3609,7 @@ fn judge_batch_results_isolates_per_item_parse_failures_with_item_context() {
 
 #[test]
 fn clip_tensor_shapes_are_authoritative_over_conflicting_sibling_config_json() {
-    use strassen::v1::tensor::{DType, DimVec};
+    use strassen::tensor::{DType, DimVec};
 
     let mut vision_map = BTreeMap::new();
     let dummy = |dims: &[usize]| {

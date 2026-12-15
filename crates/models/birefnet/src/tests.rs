@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
-use strassen::kernels::{QuantLane, SmArch};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::engine::Engine;
-use strassen::v1::nn::{self, Conv2dConfig};
-use strassen::v1::tensor::DType;
-use strassen::v1::weights::WeightLoader;
+use strassen::{QuantLane, SmArch};
+use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::nn::{self, Conv2dConfig};
+use strassen::tensor::DType;
+use strassen::weights::WeightLoader;
 use strassen::Error;
 use strassen_components::fixture::f32_to_bf16_bytes as f32_to_bf16_le_bytes;
 

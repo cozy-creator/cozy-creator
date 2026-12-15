@@ -17,11 +17,11 @@ use std::sync::Arc;
 
 use face_detailer::FeatheredMask;
 use serde::{Deserialize, Serialize};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::engine::Engine;
-use strassen::v1::nn::{self, Conv2dConfig};
-use strassen::v1::tensor::{DType, Layout, Tensor};
-use strassen::v1::weights::{PinnedModule, WeightLoader, WeightManifest};
+use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::nn::{self, Conv2dConfig};
+use strassen::tensor::{DType, Layout, Tensor};
+use strassen::weights::{PinnedModule, WeightLoader, WeightManifest};
 use strassen_media::{
     RgbImage, RoundingMode, nchw_f32_to_rgb8, resize_bilinear_rgb8, rgb8_to_nchw_neg1_1,
 };
@@ -879,7 +879,7 @@ impl FaceSwapBackend for AdaInLatentSwapper {
 
 #[cfg(test)]
 mod unit_tests {
-    use strassen::kernels::SmArch;
+    use strassen::SmArch;
 
     use super::*;
 

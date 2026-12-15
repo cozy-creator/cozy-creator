@@ -13,16 +13,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use strassen_components::vae::qwen_image::{QwenImage21Vae, QwenImage21VaeConfig, QwenImageVaeVariant};
-use strassen::kernels::{QuantLane, SmArch};
-use strassen::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture, ModelFamily};
-use strassen::v1::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::engine::Engine;
-use strassen::v1::graph::StepGraph;
-use strassen::v1::scheduler::{Krea2ShiftSchedule, krea_cfg_combine};
+use strassen::{QuantLane, SmArch};
+use strassen::internal::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture};
+use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::graph::StepGraph;
+use strassen::scheduler::{Krea2ShiftSchedule, krea_cfg_combine};
 use strassen_components::fixture::f32_to_bf16_bytes;
-use strassen::v1::tensor::DType;
-use strassen::v1::weights::WeightLoader;
+use strassen::tensor::DType;
+use strassen::weights::WeightLoader;
 use strassen::Error;
 use tensorfs::format::{Body, ClassRef, Component, Config, Dtype as TfDtype, Location, Tensor as TfTensor};
 
@@ -77,7 +77,7 @@ fn build_tiny_depth_override(
     engine: &Arc<Engine>,
     cfg: &Krea2Config,
     seed: u64,
-) -> strassen::v1::weights::PinnedModule<Krea2ImgInOverride> {
+) -> strassen::weights::PinnedModule<Krea2ImgInOverride> {
     let loader = WeightLoader::synthetic_on(Arc::clone(engine), QuantLane::Bf16, seed);
     Krea2ImgInOverride::load(
         Krea2BuiltinAdapter::Depth,
@@ -96,7 +96,7 @@ fn make_tiny_inputs(
     grid_h: usize,
     grid_w: usize,
     seed_offset: f32,
-) -> (strassen::v1::tensor::Tensor, strassen::v1::tensor::Tensor) {
+) -> (strassen::tensor::Tensor, strassen::tensor::Tensor) {
     let img_seq = grid_h * grid_w;
     let lat_vals: Vec<f32> = (0..batch * img_seq * cfg.in_channels)
         .map(|i| (((i as f32) * 0.13 + seed_offset).sin()) * 0.5)
@@ -218,7 +218,7 @@ fn dit_architecture_component_detection_and_schedule_defaults() {
     };
     assert!(looks_like_krea2_component(&comp));
     let inferred = Krea2Model::from_component(&comp).expect("infer Krea2Model from component");
-    assert_eq!(inferred.family(), ModelFamily::Krea2);
+    assert_eq!(inferred.family(), "krea2");
     assert_eq!(inferred.variant_name(), "krea-2-raw");
     assert_eq!(inferred.component_name(), "transformer");
     assert_eq!(inferred.class_names(), &["Krea2Transformer2DModel"]);
@@ -554,7 +554,7 @@ fn depth_img_in_modules_to_save_edit_refs_row_bias_and_lora_integration() {
     assert!(diff_depth > 1e-4, "depth override should change output");
 
     // Also verify pre-concatenated 2*in_channels latent input works seamlessly when override is attached.
-    let pre_concat = strassen::v1::nn::cat(&ctx, &[&latents, &depth_ctrl], -1).expect("cat");
+    let pre_concat = strassen::nn::cat(&ctx, &[&latents, &depth_ctrl], -1).expect("cat");
     let depth_pre_out = model
         .forward(
             &mut ctx,
@@ -679,13 +679,13 @@ fn step_graph_steady_state_replay_and_conditioning_invalidation() {
     let mut latents = ctx
         .alloc_persistent(latents_tmp.dim_vec(), DType::Bf16)
         .expect("persist latents");
-    strassen::v1::nn::copy_into(&ctx, &latents_tmp, &mut latents).expect("copy latents");
+    strassen::nn::copy_into(&ctx, &latents_tmp, &mut latents).expect("copy latents");
 
     let fused_tmp = model.fuse_text(&ctx, &text_tmp, None).expect("fuse_text");
     let mut fused = ctx
         .alloc_persistent(fused_tmp.dim_vec(), DType::Bf16)
         .expect("persist fused");
-    strassen::v1::nn::copy_into(&ctx, &fused_tmp, &mut fused).expect("copy fused");
+    strassen::nn::copy_into(&ctx, &fused_tmp, &mut fused).expect("copy fused");
 
     let rope_tmp = build_krea2_rope(&ctx, &cfg, 3, 2, 2, &[]).expect("rope");
     let mut cos_p = ctx
@@ -694,9 +694,9 @@ fn step_graph_steady_state_replay_and_conditioning_invalidation() {
     let mut sin_p = ctx
         .alloc_persistent(rope_tmp.sin().dim_vec(), DType::F32)
         .expect("sin_p");
-    strassen::v1::nn::copy_into(&ctx, rope_tmp.cos(), &mut cos_p).expect("copy cos");
-    strassen::v1::nn::copy_into(&ctx, rope_tmp.sin(), &mut sin_p).expect("copy sin");
-    let rope = strassen::v1::nn::RopeTable::from_cos_sin(
+    strassen::nn::copy_into(&ctx, rope_tmp.cos(), &mut cos_p).expect("copy cos");
+    strassen::nn::copy_into(&ctx, rope_tmp.sin(), &mut sin_p).expect("copy sin");
+    let rope = strassen::nn::RopeTable::from_cos_sin(
         cos_p,
         sin_p,
         rope_tmp.rotary_dim(),
@@ -1196,21 +1196,21 @@ fn regression_cfg_single_step_graph_no_slot_collision_and_cpu_no_block_skip() {
     let (_, neg_tmp) = make_tiny_inputs(&ctx, &cfg, 1, 2, 2, 2, 1.3);
 
     let mut latents = ctx.alloc_persistent(lat_tmp.dim_vec(), DType::Bf16).unwrap();
-    strassen::v1::nn::copy_into(&ctx, &lat_tmp, &mut latents).unwrap();
+    strassen::nn::copy_into(&ctx, &lat_tmp, &mut latents).unwrap();
     let fp_tmp = model.fuse_text(&ctx, &pos_tmp, None).unwrap();
     let mut fused_pos = ctx.alloc_persistent(fp_tmp.dim_vec(), DType::Bf16).unwrap();
-    strassen::v1::nn::copy_into(&ctx, &fp_tmp, &mut fused_pos).unwrap();
+    strassen::nn::copy_into(&ctx, &fp_tmp, &mut fused_pos).unwrap();
     let fn_tmp = model.fuse_text(&ctx, &neg_tmp, None).unwrap();
     let mut fused_neg = ctx.alloc_persistent(fn_tmp.dim_vec(), DType::Bf16).unwrap();
-    strassen::v1::nn::copy_into(&ctx, &fn_tmp, &mut fused_neg).unwrap();
+    strassen::nn::copy_into(&ctx, &fn_tmp, &mut fused_neg).unwrap();
 
     let persist_r = |c: &StepCtx, seq_t: usize| {
         let r = build_krea2_rope(c, &cfg, seq_t, 2, 2, &[]).unwrap();
         let mut cp = c.alloc_persistent(r.cos().dim_vec(), DType::F32).unwrap();
         let mut sp = c.alloc_persistent(r.sin().dim_vec(), DType::F32).unwrap();
-        strassen::v1::nn::copy_into(c, r.cos(), &mut cp).unwrap();
-        strassen::v1::nn::copy_into(c, r.sin(), &mut sp).unwrap();
-        strassen::v1::nn::RopeTable::from_cos_sin(cp, sp, r.rotary_dim(), r.layout()).unwrap()
+        strassen::nn::copy_into(c, r.cos(), &mut cp).unwrap();
+        strassen::nn::copy_into(c, r.sin(), &mut sp).unwrap();
+        strassen::nn::RopeTable::from_cos_sin(cp, sp, r.rotary_dim(), r.layout()).unwrap()
     };
     let rope_pos = persist_r(&ctx, 3);
     let rope_neg = persist_r(&ctx, 2);
@@ -1768,7 +1768,7 @@ fn krea2_swiglu_split_prologue_matches_unfused_exact() {
 
     let gate = ff.gate.forward(&ctx, &x).unwrap();
     let up = ff.up.forward(&ctx, &x).unwrap();
-    let act = strassen::v1::nn::swiglu_split(&ctx, &gate, &up).unwrap();
+    let act = strassen::nn::swiglu_split(&ctx, &gate, &up).unwrap();
     let unfused = ff.down.forward(&ctx, &act).unwrap().to_host_f32(&ctx).unwrap();
 
     assert_eq!(fused, unfused);
@@ -2047,7 +2047,7 @@ fn krea2_pipeline_warm_cache_invalidates_on_ref_spec_change() {
 fn krea2_branch_bias_segments_use_deterministic_scratch_storage_for_step_graph_safety() {
     use crate::Krea2RefSpec;
     use crate::model::build_branch_bias_segments;
-    use strassen::v1::tensor::StorageRef;
+    use strassen::tensor::StorageRef;
 
     let engine = tiny_cpu_engine();
     let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();

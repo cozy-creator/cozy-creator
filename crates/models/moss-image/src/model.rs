@@ -25,15 +25,14 @@ use strassen::model::{
     GenerateOutput, GenerateRequest, Pipeline, ReferenceMedia, ReferenceRole, RunCallbacks,
     TaskKind,
 };
-use strassen::models::ModelFamily;
 use strassen::nn::{
     self, AttnSpec, Attention, KvCacheOp, Linear, LinearPrologue, RMSNorm, RopeLayout, RopeTable,
 };
 use strassen::scheduler::MossSnappedSchedule;
-use strassen::v1::adapter::{AttentionPolicy, LoraAdapter, LoraSet, QuantPolicy};
-use strassen::v1::graph::{GraphStats, StepGraph, geometry_hash};
-use strassen::v1::tensor::{DType, StorageRef, Tensor};
-use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest, WeightTensor};
+use strassen::adapter::{AttentionPolicy, LoraAdapter, LoraSet, QuantPolicy};
+use strassen::graph::{GraphStats, StepGraph, geometry_hash};
+use strassen::tensor::{DType, StorageRef, Tensor};
+use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest, WeightTensor};
 use strassen_components::rope::persist_rope;
 
 use crate::config::{MossImageConfig, MossImageModel};
@@ -1532,7 +1531,7 @@ pub struct MossImagePipeline {
 impl MossImagePipeline {
     pub fn new(engine: Arc<Engine>, transformer: MOSSImageTransformer, use_graphs: bool) -> Self {
         let variant_label = MossImageModel::new(transformer.config.clone())
-            .map(|m| strassen::models::DitArchitecture::variant_name(&m))
+            .map(|m| strassen::internal::models::DitArchitecture::variant_name(&m))
             .unwrap_or_else(|_| "moss-image-sft".to_owned());
         let tile_config = VaeTileConfig::for_vram(engine.vram_budget_bytes());
         Self {
@@ -1823,8 +1822,8 @@ impl MossImagePipeline {
 }
 
 impl Pipeline for MossImagePipeline {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::MossImage
+    fn family(&self) -> &'static str {
+        "moss-image"
     }
 
     fn variant(&self) -> &str {

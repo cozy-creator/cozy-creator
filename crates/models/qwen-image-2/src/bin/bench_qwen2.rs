@@ -12,9 +12,9 @@ use qwen_image_2::{
     QWEN2_DEFAULT_STEPS, QwenImage2Error, QwenImage2Model, Result, plan_vmm_for_vram_gib,
     plan_vmm_matrix,
 };
-use strassen::kernels::{QuantLane, SmArch};
-use strassen::models::DenoiseGeometry;
-use strassen::ops::{AttnBackend, BenchWeightLane};
+use strassen::{QuantLane, SmArch};
+use strassen::DenoiseGeometry;
+use strassen::internal::ops::{AttnBackend, BenchWeightLane};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -148,14 +148,7 @@ fn run(cli: Cli) -> Result<()> {
     if cli.inspect_plan {
         let lane = parse_lane(&cli.lane)?;
         let model = QwenImage2Model::base_21();
-        let geom = DenoiseGeometry {
-            width: cli.width,
-            height: cli.height,
-            frames: 1,
-            batch: 1,
-            text_tokens: cli.text_tokens,
-            reference_tokens: 0,
-        };
+        let geom = DenoiseGeometry::image(cli.width, cli.height).with_text_tokens(cli.text_tokens);
         let plans = match cli.vram_gib {
             Some(gib) => vec![plan_vmm_for_vram_gib(&model, gib, &geom, lane)?],
             None => plan_vmm_matrix(&model, &geom, lane)?,

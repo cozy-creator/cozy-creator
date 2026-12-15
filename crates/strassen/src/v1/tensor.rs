@@ -16,7 +16,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 #[cfg(feature = "cuda")]
 use crate::cuda_ffi::DeviceBuf;
-pub use crate::tensor::DType;
+pub use crate::raw_tensor::DType;
 use crate::v1::ctx::{ScratchEpochTracker, StepCtx};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::v1::engine::Engine;

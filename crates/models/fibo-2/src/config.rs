@@ -5,12 +5,12 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{
-    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily,
+use strassen::internal::graph::BlockGraphSpec;
+use strassen::internal::kernels::{BlockKernelOp, QuantLane};
+use strassen::internal::models::{
+    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
-use strassen::v1::weights::{WeightLoader, WeightManifest};
+use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
 use strassen_components::manifest::ComponentInspector;
 use strassen_components::schedule::linear_seq_shift;
@@ -725,8 +725,8 @@ impl Fibo2Model {
 }
 
 impl DitArchitecture for Fibo2Model {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::Fibo2
+    fn family(&self) -> &'static str {
+        "fibo-2"
     }
 
     fn variant_name(&self) -> String {

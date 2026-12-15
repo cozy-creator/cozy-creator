@@ -11,9 +11,9 @@
 //! with CFG) and PiFlow Distill (10-step CFG-free `PiflowScheduler`).
 
 use serde::{Deserialize, Serialize};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::graph::StepGraph;
-use strassen::v1::tensor::Tensor;
+use strassen::ctx::StepCtx;
+use strassen::graph::StepGraph;
+use strassen::tensor::Tensor;
 
 use crate::audio::{MelConverter44k, MmaudioBigVganVocoder, MmaudioVae};
 use crate::config::{

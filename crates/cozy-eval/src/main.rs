@@ -11,10 +11,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use strassen::kernels::SmArch;
-use strassen::v1::engine::Engine;
+use strassen::SmArch;
+use strassen::engine::Engine;
 #[cfg(feature = "cuda")]
-use strassen::v1::engine::EngineConfig;
+use strassen::engine::EngineConfig;
 use strassen_media::{RgbImage, decode_image_file_rgb};
 
 use cozy_eval::arena::{ArenaConfig, render_arena_markdown, run_arena, save_arena_report};

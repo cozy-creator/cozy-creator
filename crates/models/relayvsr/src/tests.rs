@@ -2,12 +2,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use strassen::kernels::{QuantLane, SmArch};
-use strassen::models::{DenoiseGeometry, DitArchitecture, ModelFamily};
-use strassen::v1::adapter::QuantPolicy;
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{CheckpointSpec, WeightLoader};
+use strassen::{QuantLane, SmArch};
+use strassen::{DenoiseGeometry, DitArchitecture};
+use strassen::adapter::QuantPolicy;
+use strassen::ctx::StepCtx;
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::{CheckpointSpec, WeightLoader};
 use strassen::Error;
 use tensorfs::format::{
     Body, ClassRef, Component, Config as TfsConfig, Dtype as TfsDtype, Encoding, Header, Location,
@@ -226,7 +226,7 @@ fn wan_834_and_flash_200_manifests_biject_100_percent_against_relayvsr_headers()
     assert_eq!(flash_hdr.len(), FLASH_VSR_EXPECTED_TENSOR_COUNT);
 
     let model = RelayVsrModel::canonical();
-    assert_eq!(model.family(), ModelFamily::RelayVsr);
+    assert_eq!(model.family(), "relay-vsr");
     assert_eq!(model.component_name(), "wan");
     assert_eq!(model.default_schedule(&DenoiseGeometry::image_1024(), 1, true), vec![1.0]);
 
@@ -296,14 +296,7 @@ fn wan_834_and_flash_200_manifests_biject_100_percent_against_relayvsr_headers()
     );
 
     // 4. Block graph spec & activation bytes smoke check.
-    let geom = DenoiseGeometry {
-        width: 1920,
-        height: 1080,
-        frames: 1,
-        batch: 1,
-        text_tokens: 512,
-        reference_tokens: 0,
-    };
+    let geom = DenoiseGeometry::image(1920, 1080);
     let spec0 = model.block_graph_spec(0, &geom, QuantLane::Bf16);
     assert_eq!(spec0.name, "blocks.0");
     assert!(!spec0.ops.is_empty());
@@ -1162,7 +1155,7 @@ fn flash_decode_cached_step_graph_matches_eager_decode_bit_for_bit() {
     let end = flash.condition(&mut ctx, &lat1).unwrap();
 
     // Decode 4 frames (frame 0: hist=0; frame 1: warmup; frame 2: capture; frame 3: replay)
-    let frames: Vec<strassen::v1::tensor::Tensor> = (0..4usize)
+    let frames: Vec<strassen::tensor::Tensor> = (0..4usize)
         .map(|fi| {
             let vals: Vec<f32> = (0..(3 * h * w))
                 .map(|i| (((i * 13 + fi * 17 + 1) % 31) as f32 - 15.0) * 0.05)
@@ -1561,7 +1554,7 @@ fn relayvsr_finish_frame_to_rgb8_bf16_nhwc_lut_matches_reference_f32_path() {
         .unwrap();
     let ref_chw = ctx
         .scope(|s| {
-            let cropped_ref = strassen::v1::nn::contiguous(
+            let cropped_ref = strassen::nn::contiguous(
                 s,
                 &bf16_tensor
                     .narrow(2, 0, crop_h)?

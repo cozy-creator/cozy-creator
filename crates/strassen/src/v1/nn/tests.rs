@@ -2388,29 +2388,16 @@ fn xs238_weight_loader_from_host_bytes_on_engine_validates_strictly() {
 // ============================================================================
 
 #[test]
-fn xs238_t2_model_family_variants_and_v1_reexports() {
-    use crate::v1::{ModelFamily, scheduler};
+fn xs238_t2_root_scheduler_and_prelude_reexports() {
+    use crate::prelude::*;
+    use crate::scheduler;
 
-    for (variant, expected_json) in [
-        (ModelFamily::PH3Image, "\"p-h3-image\""),
-        (ModelFamily::Flux3Klein, "\"flux3-klein\""),
-        (ModelFamily::Krea2, "\"krea2\""),
-        (ModelFamily::MossImage, "\"moss-image\""),
-        (ModelFamily::RelayVsr, "\"relay-vsr\""),
-        (ModelFamily::BiRefNet, "\"bi-ref-net\""),
-        (ModelFamily::UpscaleDat2, "\"upscale-dat2\""),
-        (ModelFamily::HiDreamO1, "\"hidream-o1\""),
-        (ModelFamily::Kandinsky6, "\"kandinsky-6\""),
-        (ModelFamily::HunyuanImage3, "\"hunyuan-image-3\""),
-        (ModelFamily::FaceIdentity, "\"face-identity\""),
-    ] {
-        let encoded = serde_json::to_string(&variant).unwrap();
-        assert_eq!(encoded, expected_json);
-        let decoded: ModelFamily = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded, variant);
-    }
+    // Verify top-level prelude exposes core model-agnostic v1 types.
+    let _arch = SmArch::Sm120;
+    let _lane = QuantLane::Bf16;
+    let _dtype = DType::Bf16;
 
-    // Verify scheduler re-export through `strassen::v1::scheduler`.
+    // Verify scheduler re-export at crate root.
     let f3 = scheduler::Flux3AlphaSchedule::default().sigmas(4);
     assert_eq!(f3.len(), 5);
     assert_eq!(f3[0], 1.0);

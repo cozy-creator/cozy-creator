@@ -28,7 +28,7 @@ use strassen::adapter::{
 };
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::models::ModelFamily;
+use crate::dispatch::ModelFamily;
 use strassen::{Error, Result};
 
 use crate::face_identity_app::{
@@ -47,9 +47,9 @@ use hunyuan_image_3::HunyuanImage3Config;
 #[cfg(feature = "cuda")]
 use strassen::engine::EngineConfig;
 #[cfg(feature = "cuda")]
-use strassen::tokenizer::Tokenizer;
+use strassen::internal::tokenizer::Tokenizer;
 #[cfg(feature = "cuda")]
-use strassen::v1::weights::WeightLoader;
+use strassen::weights::WeightLoader;
 #[cfg(feature = "cuda")]
 use strassen_components::fixture::convert_bytes_to_f32;
 #[cfg(feature = "cuda")]
@@ -766,7 +766,7 @@ pub(crate) fn run_hunyuan_image_3_real_gpu_pipeline<W: Write + Send>(
 
     let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
     if let Some(ev_dev) = evicted_device {
-        let _ = strassen::alloc::reclaim_idle(ev_dev, true);
+        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
     }
 
     let mut warm = match cached {
@@ -880,8 +880,8 @@ mod tests {
     #[test]
     fn hunyuan_peft_lora_builder_applies_to_qkv_and_o_proj_and_warm_key_decouples_adapters() {
         use hunyuan_image_3::HunyuanImage3Config;
-        use strassen::kernels::{QuantLane, SmArch};
-        use strassen::v1::weights::WeightLoader;
+        use strassen::{QuantLane, SmArch};
+        use strassen::weights::WeightLoader;
 
         let cfg = HunyuanImage3Config::tiny(true);
         let d = cfg.hidden_size;
@@ -978,9 +978,9 @@ mod tests {
     #[test]
     fn hunyuan_image_3_progress_reports_per_step_delta_ms_not_cumulative() {
         use hunyuan_image_3::HunyuanImage3Config;
-        use strassen::kernels::{QuantLane, SmArch};
-        use strassen::tokenizer::Tokenizer;
-        use strassen::v1::weights::WeightLoader;
+        use strassen::{QuantLane, SmArch};
+        use strassen::internal::tokenizer::Tokenizer;
+        use strassen::weights::WeightLoader;
 
         let cfg = HunyuanImage3Config::tiny(true);
         let engine = Engine::cpu(SmArch::Sm89);

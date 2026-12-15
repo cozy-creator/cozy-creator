@@ -8,14 +8,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::graph::{GraphStats, StepGraph, geometry_hash};
-use strassen::v1::nn::{
+use strassen::ctx::StepCtx;
+use strassen::graph::{GraphStats, StepGraph, geometry_hash};
+use strassen::nn::{
     self, AttnSpec, Attention, Conv2d, Conv2dConfig, Conv3d, Conv3dConfig, LayerNorm, Linear,
     LinearPrologue, RMSNorm, RMSNorm2d, RopeLayout, RopeTable, UlyssesMode,
 };
-use strassen::v1::tensor::{DType, Layout, Tensor};
-use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
+use strassen::tensor::{DType, Layout, Tensor};
+use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
 use strassen::{Error, Result};
 
 use crate::attention::{persist_tensor, upload_f32_in_dtype, window_attention};

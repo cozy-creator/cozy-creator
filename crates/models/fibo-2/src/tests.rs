@@ -2,12 +2,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::json;
-use strassen::kernels::{QuantLane, SmArch};
-use strassen::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture, ModelFamily};
+use strassen::{QuantLane, SmArch};
+use strassen::internal::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture};
 use strassen::scheduler::f32_to_bf16_bits;
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::engine::Engine;
-use strassen::v1::weights::WeightLoader;
+use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::weights::WeightLoader;
 use strassen_media::image::RgbImage;
 use tensorfs::format::{Body, ClassRef, Component, Dtype as TfsDtype, Location, Tensor as TfsTensor};
 
@@ -82,8 +82,7 @@ fn make_bundles(seq_len: usize, cap_dim: usize, seed: f32) -> Fibo2TextBundles {
 #[test]
 fn canonical_783_tensor_manifest_is_bijective_with_fibo2_family_json() {
     let model = Fibo2Model::dev();
-    assert_eq!(model.family(), ModelFamily::Fibo2);
-    assert_eq!(serde_json::to_string(&ModelFamily::Fibo2).unwrap(), "\"fibo-2\"");
+    assert_eq!(model.family(), "fibo-2");
     assert_eq!(model.component_name(), "transformer");
     assert_eq!(model.variant_name(), "fibo-2-dev");
 
@@ -497,8 +496,8 @@ fn caption_parsing_upsampler_clean_edit_formatting_and_text_render() {
 
 #[test]
 fn fibo2_gpu_euler_step_graph_lifecycle_geometry_invalidation_and_cfg_parity() {
-    use strassen::v1::graph::StepGraph;
-    use strassen::v1::tensor::DType;
+    use strassen::graph::StepGraph;
+    use strassen::tensor::DType;
     use strassen_components::rope::{persist_rope, persist_tensor};
 
     use crate::config::fibo2_sigmas_with_terminal;
@@ -791,7 +790,7 @@ fn fibo2_ffn_swiglu_split_prologue_matches_unfused_exact() {
 
     let gate = ff.w1.forward(&ctx, &x).unwrap();
     let up = ff.w3.forward(&ctx, &x).unwrap();
-    let act = strassen::v1::nn::swiglu_split(&ctx, &gate, &up).unwrap();
+    let act = strassen::nn::swiglu_split(&ctx, &gate, &up).unwrap();
     let unfused = ff.w2.forward(&ctx, &act).unwrap().to_host_f32(&ctx).unwrap();
 
     assert_eq!(fused, unfused);
@@ -890,8 +889,8 @@ fn fibo2_pipeline_warm_lru_caches_alternating_prompts_and_noise_gate_branches() 
 #[test]
 fn fibo2_prepared_qkv_swiglu_batched_adaln_and_split_slices_match_reference_and_manifest() {
     use crate::model::{TokenModLayout, build_fibo2_joint_rope};
-    use strassen::v1::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile};
-    use strassen::v1::nn::{self, Attention, AttnSpec, GateMode};
+    use strassen::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile};
+    use strassen::nn::{self, Attention, AttnSpec, GateMode};
 
     // 1. Full 783-tensor canonical dev manifest bijection with separate Banded-swizzle Q/K/V and W1/W3.
     let full_loader = WeightLoader::manifest();
@@ -1019,7 +1018,7 @@ fn fibo2_prepared_qkv_swiglu_batched_adaln_and_split_slices_match_reference_and_
     // Unfused reference block forward
     let mn = ref_adaln.forward(&ctx, &adaln_n).unwrap().chunk(4, -1).unwrap();
     let mc = ref_adaln.forward(&ctx, &adaln_c).unwrap().chunk(4, -1).unwrap();
-    let run_split_norm = |norm: &nn::RMSNorm, x: &strassen::v1::tensor::Tensor, sn: &strassen::v1::tensor::Tensor, sc: &strassen::v1::tensor::Tensor| {
+    let run_split_norm = |norm: &nn::RMSNorm, x: &strassen::tensor::Tensor, sn: &strassen::tensor::Tensor, sc: &strassen::tensor::Tensor| {
         let x2 = x.view([seq, d]).unwrap();
         let a = norm.forward_adaln(&ctx, &x2.slice(0, 0..4).unwrap(), &zero_shift, sc).unwrap();
         let b = norm.forward_adaln(&ctx, &x2.slice(0, 4..8).unwrap(), &zero_shift, sn).unwrap();

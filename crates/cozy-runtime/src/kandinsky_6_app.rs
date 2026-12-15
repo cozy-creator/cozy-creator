@@ -30,7 +30,7 @@ use kandinsky_6::{
 };
 use serde_json::{Value, json};
 use strassen::adapter::QuantPolicy;
-use strassen::models::ModelFamily;
+use crate::dispatch::ModelFamily;
 use strassen::{Error, Result};
 use strassen_media::mux::{Mp4AudioConfig, Mp4StreamWriter, Mp4StreamWriterConfig};
 use tensorfs::sha256::hex_digest;
@@ -58,13 +58,13 @@ use kandinsky_6::{
     MmaudioVaeConfig, MmaudioVocoderConfig,
 };
 #[cfg(feature = "cuda")]
-use strassen::v1::ctx::StepCtx;
+use strassen::ctx::StepCtx;
 #[cfg(feature = "cuda")]
-use strassen::v1::engine::{Engine, EngineConfig};
+use strassen::engine::{Engine, EngineConfig};
 #[cfg(feature = "cuda")]
-use strassen::v1::tensor::Tensor;
+use strassen::tensor::Tensor;
 #[cfg(feature = "cuda")]
-use strassen::v1::weights::WeightLoader;
+use strassen::weights::WeightLoader;
 #[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
 
@@ -808,7 +808,7 @@ pub(crate) fn run_kandinsky6_real_gpu_pipeline<W: Write + Send>(
 
     let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
     if let Some(ev_dev) = evicted_device {
-        let _ = strassen::alloc::reclaim_idle(ev_dev, true);
+        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
     }
     let mut warm = match cached {
         Some(WarmRunner::Kandinsky6(runner)) => *runner,

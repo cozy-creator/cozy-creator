@@ -20,9 +20,9 @@ use std::process::ExitCode;
 
 use clap::Parser;
 #[cfg(not(feature = "cuda"))]
-use strassen::dist::UlyssesPlan;
+use strassen::internal::dist::UlyssesPlan;
 #[cfg(feature = "cuda")]
-use strassen::dist::ParityStats;
+use strassen::internal::dist::ParityStats;
 #[cfg(feature = "cuda")]
 use serde::Serialize;
 
@@ -199,7 +199,7 @@ fn run(cli: &Cli) -> Result<(), String> {
         return Err("--mlp-hidden must be >= 1".to_owned());
     }
 
-    let driver = strassen::cuda_ffi::CudaDriver::load().map_err(|e| e.to_string())?;
+    let driver = strassen::internal::cuda_ffi::CudaDriver::load().map_err(|e| e.to_string())?;
     let available_gpus = driver.device_count().map_err(|e| e.to_string())? as usize;
     let max_requested = world_sizes.iter().copied().max().unwrap_or(1);
     if max_requested > available_gpus {
@@ -364,10 +364,10 @@ mod cuda_bench {
     use std::sync::Barrier;
     use std::time::Instant;
 
-    use strassen::cuda_ffi::{CublasLt, CudaBlockGraphRuntime, DeviceBuf, StrassenKernelOps};
-    use strassen::nccl_ffi::NcclWorld;
-    use strassen::dist::gpu::UlyssesRankWorkspace;
-    use strassen::dist::{ParityStats, UlyssesPlan, f32_to_bf16};
+    use strassen::internal::cuda_ffi::{CublasLt, CudaBlockGraphRuntime, DeviceBuf, StrassenKernelOps};
+    use strassen::internal::nccl_ffi::NcclWorld;
+    use strassen::internal::dist::gpu::UlyssesRankWorkspace;
+    use strassen::internal::dist::{ParityStats, UlyssesPlan, f32_to_bf16};
 
     use super::{Cli, UlyssesBenchReport};
 
@@ -1018,9 +1018,9 @@ mod cuda_bench {
         }
         let runtime = CudaBlockGraphRuntime::new_on_device(0, 0).map_err(|e| e.to_string())?;
         let sm = runtime.sm_code().map_err(|e| e.to_string())?;
-        let arch = strassen::kernels::SmArch::from_sm_code(sm);
+        let arch = strassen::SmArch::from_sm_code(sm);
         if let Some(arch) = arch
-            && let Some(found) = strassen::kernels::discover_sidecar_path(arch)
+            && let Some(found) = strassen::internal::kernels::discover_sidecar_path(arch)
         {
             return Ok(found);
         }
@@ -1032,7 +1032,7 @@ mod cuda_bench {
                     format!("libstrassen_kernels_sm{sm}.so")
                 }
             },
-            strassen::kernels::SmArch::sidecar_filename,
+            strassen::SmArch::sidecar_filename,
         );
         for dir in [
             PathBuf::from("."),

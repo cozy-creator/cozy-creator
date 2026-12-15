@@ -32,7 +32,7 @@ use crate::ops::{
     select_int8_gemm_backend, select_w4a8_exec_path,
 };
 #[cfg(feature = "cuda")]
-use crate::tensor::TensorView;
+use crate::raw_tensor::TensorView;
 #[cfg(feature = "cuda")]
 use crate::v1::nn::ops::resolve_rows_per_mod;
 #[cfg(feature = "metal")]

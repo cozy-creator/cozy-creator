@@ -7,9 +7,9 @@
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn::{cat, copy_into, gate_residual_in_place, scale_in_place};
-use strassen::v1::tensor::{DType, Tensor};
+use strassen::ctx::StepCtx;
+use strassen::nn::{cat, copy_into, gate_residual_in_place, scale_in_place};
+use strassen::tensor::{DType, Tensor};
 pub use strassen_components::fixture::{
     DeterministicNormalRng, f16_bits_to_f32, f32_to_f16_bits,
 };

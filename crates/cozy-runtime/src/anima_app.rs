@@ -32,8 +32,8 @@ use strassen::adapter::{
     LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, LoraTensorRole, QuantPolicy, parse_lora_key,
 };
 use strassen::engine::Engine;
-use strassen::models::ModelFamily;
-use strassen::tokenizer::{EncodeOptions, Tokenizer, TokenizerKind};
+use crate::dispatch::ModelFamily;
+use strassen::internal::tokenizer::{EncodeOptions, Tokenizer, TokenizerKind};
 use strassen::{Error, Result};
 use strassen_components::fixture::convert_bytes_to_f32;
 use strassen_media::aspect::{AspectGridSpec, BINARY_MEGAPIXEL, parse_aspect_pair};
@@ -62,7 +62,7 @@ use qwen_image_2::QwenImage21VaeConfig;
 #[cfg(feature = "cuda")]
 use strassen::engine::EngineConfig;
 #[cfg(feature = "cuda")]
-use strassen::v1::weights::WeightLoader;
+use strassen::weights::WeightLoader;
 
 /// Request-level caller LoRA descriptor parsed from `payload.loras`.
 #[derive(Debug, Clone, PartialEq)]
@@ -722,7 +722,7 @@ fn load_anima_lora_adapter_from_checkpoint(
                 continue;
             };
             let raw = ck.read(&comp.name, &t.key).map_err(|e| {
-                strassen::weights::describe_checkpoint_read_error(
+                strassen::internal::weights::describe_checkpoint_read_error(
                     ck,
                     &comp.name,
                     Some(&format!("LoRA {name}")),
@@ -1233,7 +1233,7 @@ pub(crate) fn run_anima_real_gpu_pipeline<W: Write + Send>(
 
     let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
     if let Some(ev_dev) = evicted_device {
-        let _ = strassen::alloc::reclaim_idle(ev_dev, true);
+        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
     }
     let mut warm = match cached {
         Some(WarmRunner::Anima(mut runner)) => {
@@ -1355,8 +1355,8 @@ mod tests {
     use qwen_image_2::{QWEN2_VAE_RMS_NORM_EPS, QwenImage21VaeConfig, QwenImageVaeVariant};
     use serde_json::json;
     use strassen::engine::Engine;
-    use strassen::kernels::{QuantLane, SmArch};
-    use strassen::v1::weights::WeightLoader;
+    use strassen::{QuantLane, SmArch};
+    use strassen::weights::WeightLoader;
 
     use super::*;
 

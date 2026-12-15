@@ -41,7 +41,7 @@ use crate::dist::gpu::UlyssesRankWorkspace;
 #[cfg(feature = "cuda")]
 use crate::nccl_ffi::{NcclDataType, NcclWorld};
 #[cfg(feature = "cuda")]
-use crate::weights::varena_bind::BoundBlockRegion;
+use crate::raw_weights::varena_bind::BoundBlockRegion;
 #[cfg(feature = "metal")]
 use crate::metal_ffi::{MetalContext, map_metal_err};
 #[cfg(feature = "metal")]
@@ -1522,7 +1522,7 @@ impl Engine {
             // `stream_synchronize` across the batch), gated strictly by GlobalPinnedHostBudget
             // AND live `host::admission >= alloc_len + 6 GiB`. Any decline/OOM skips cleanly for
             // remaining regions — never failing the demotion!
-            let pinned_budget = crate::weights::global_pinned_host_budget();
+            let pinned_budget = crate::raw_weights::global_pinned_host_budget();
             let mut batch = PinnedDtoHBatch::new(Arc::clone(&cuda.driver), cuda.copy_stream);
             for bound in &bounds {
                 let Some(alloc_len) = bound.needs_pinned_host_capture() else {
@@ -1531,17 +1531,17 @@ impl Engine {
                 if bound.try_attach_existing_pool_pinned() {
                     continue;
                 }
-                if !crate::weights::live_host_admission_allows_pin(alloc_len) {
-                    let _ = crate::weights::evict_pinned_host_slabs_to_fit_excluding(
+                if !crate::raw_weights::live_host_admission_allows_pin(alloc_len) {
+                    let _ = crate::raw_weights::evict_pinned_host_slabs_to_fit_excluding(
                         alloc_len,
                         bound.pinned_owner_tag(),
                     );
-                    if !crate::weights::live_host_admission_allows_pin(alloc_len) {
+                    if !crate::raw_weights::live_host_admission_allows_pin(alloc_len) {
                         break;
                     }
                 }
                 if pinned_budget.remaining_bytes() < alloc_len {
-                    let _ = crate::weights::evict_pinned_host_slabs_to_fit_excluding(
+                    let _ = crate::raw_weights::evict_pinned_host_slabs_to_fit_excluding(
                         alloc_len,
                         bound.pinned_owner_tag(),
                     );

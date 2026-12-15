@@ -11,15 +11,14 @@ use std::time::Instant;
 
 use strassen::adapter::LoraSet;
 use strassen::model::{GenerateOutput, GenerateRequest, Pipeline, RunCallbacks, TaskKind};
-use strassen::models::ModelFamily;
 use strassen::nn::{
     cat, contiguous, copy_into, euler_step_in_place, scatter_rows_in_place, to_dtype,
 };
-use strassen::tokenizer::Tokenizer;
-use strassen::v1::ctx::StepCtx;
-use strassen::v1::engine::Engine;
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::WeightLoader;
+use strassen::internal::tokenizer::Tokenizer;
+use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::WeightLoader;
 use strassen::{Error, Result};
 use strassen_components::hires::{
     compute_tile_ranges, hiflow_anchor_weight, hiflow_guide_velocity_host_f32,
@@ -2611,8 +2610,8 @@ impl HunyuanImage3Pipeline {
 }
 
 impl Pipeline for HunyuanImage3Pipeline {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::HunyuanImage3
+    fn family(&self) -> &'static str {
+        "hunyuan-image-3"
     }
 
     fn variant(&self) -> &str {

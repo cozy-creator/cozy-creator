@@ -3187,17 +3187,17 @@ pub fn interpolate_2d_bicubic(
                     let x_f32 = to_dtype(s, &x_c, DType::F32)?;
                     let tmp = s.alloc([bc * in_h, out_w], DType::F32)?;
                     // Resolve VAs strictly AFTER scratch allocations.
-                    let x_view = crate::tensor::TensorView::new(
+                    let x_view = crate::raw_tensor::TensorView::new(
                         cuda.resolve_va(&x_f32)?,
                         DType::F32,
                         vec![bc * in_h, in_w],
                     )?;
-                    let wx_view = crate::tensor::TensorView::new(
+                    let wx_view = crate::raw_tensor::TensorView::new(
                         wx_buf.ptr(),
                         DType::F32,
                         vec![out_w, in_w],
                     )?;
-                    let tmp_view = crate::tensor::TensorView::new(
+                    let tmp_view = crate::raw_tensor::TensorView::new(
                         cuda.resolve_va(&tmp)?,
                         DType::F32,
                         vec![bc * in_h, out_w],
@@ -3214,17 +3214,17 @@ pub fn interpolate_2d_bicubic(
                     )?;
                     let tmp_t = contiguous(s, &tmp.view([bc, in_h, out_w])?.transpose(1, 2)?)?;
                     let out_t = s.alloc([bc * out_w, out_h], DType::F32)?;
-                    let tmp_t_view = crate::tensor::TensorView::new(
+                    let tmp_t_view = crate::raw_tensor::TensorView::new(
                         cuda.resolve_va(&tmp_t)?,
                         DType::F32,
                         vec![bc * out_w, in_h],
                     )?;
-                    let wy_view = crate::tensor::TensorView::new(
+                    let wy_view = crate::raw_tensor::TensorView::new(
                         wy_buf.ptr(),
                         DType::F32,
                         vec![out_h, in_h],
                     )?;
-                    let out_t_view = crate::tensor::TensorView::new(
+                    let out_t_view = crate::raw_tensor::TensorView::new(
                         cuda.resolve_va(&out_t)?,
                         DType::F32,
                         vec![bc * out_w, out_h],
@@ -3621,6 +3621,7 @@ pub fn tiled_single_head_sdpa_bf16(
 
 /// Elementwise unary activation opcode shared across BF16 and strict-FP32 vision models.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum UnaryOp {
     Relu,
     GeluErf,
