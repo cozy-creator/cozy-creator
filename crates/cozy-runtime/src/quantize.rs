@@ -186,6 +186,18 @@ fn is_cozy_llama_arch_tag(tag: &str) -> bool {
 /// Whether `comp` is a `cozy-llama`-only LLM/VLM/text-encoder component (as opposed to a native
 /// Strassen DiT, UNet, VAE, CLIP, HiDream-O1, or Hunyuan-Image-3 component).
 fn is_cozy_llama_component(comp: &Component) -> bool {
+    // HiDream-O1 is a pure-Strassen unified diffusion model whose checkpoint component reuses
+    // HuggingFace's `Qwen3VLForConditionalGeneration` class name; detect it via its diffusion keys.
+    if comp.tensors().iter().any(|t| {
+        matches!(
+            t.key.as_str(),
+            "model.x_embedder.proj1.weight"
+                | "model.t_embedder1.mlp.0.weight"
+                | "model.final_layer2.linear.weight"
+        )
+    }) {
+        return false;
+    }
     let cls = comp.cls();
     if cls.library == "cozy" && cls.name == "ggml" {
         return true;
@@ -629,7 +641,7 @@ fn select_for_recipe(
         {
             continue;
         }
-        let comp_is_cozy_llama = is_cozy_llama_component(comp);
+        let comp_is_cozy_llama = entry.model.class != "HiDreamO1" && is_cozy_llama_component(comp);
         for tensor in comp.tensors() {
             let full_key = format!("{}.{}", comp.name(), tensor.key);
             if plan
@@ -1739,6 +1751,242 @@ mod tests {
         assert!(
             err.contains("cozy-llama component") && err.contains("ggml.q8_0"),
             "unexpected refusal message: {err}"
+        );
+    }
+
+    #[test]
+    fn hidream_o1_int8_recipe_allows_int8_convrot_on_qwen3vl_class_component() {
+        let tmp = tempdir().expect("tempdir");
+        let store_dir = tmp.path().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = Client::new(Config {
+            cache_dir: store_dir.clone(),
+            ..Config::from_env()
+        })
+        .unwrap();
+
+        // 1. Real HiDream-O1 layout: `Qwen3VLForConditionalGeneration` + diffusion keys
+        //    (`model.x_embedder.proj1.weight`, etc.) must not be treated as a cozy-llama component.
+        let hidream_ckpt = rt.block_on(async {
+            let mut w = client.writer(WriterOptions::default()).unwrap();
+            {
+                let mut model = w
+                    .component(
+                        "model",
+                        ClassRef::new("transformers", "5.17.0", "Qwen3VLForConditionalGeneration"),
+                        Default::default(),
+                        None,
+                    )
+                    .unwrap();
+                for (key, seed) in [
+                    ("model.language_model.layers.0.self_attn.q_proj.weight", 1),
+                    ("model.language_model.layers.0.mlp.gate_proj.weight", 2),
+                    ("model.x_embedder.proj1.weight", 3),
+                ] {
+                    let bytes = synthetic_bf16_bytes(16, 256, seed);
+                    model
+                        .put(key, Dtype::BF16, &[16, 256], &mut Cursor::new(bytes))
+                        .unwrap();
+                }
+            }
+            w.commit().await.unwrap()
+        });
+        assert!(
+            !is_cozy_llama_component(hidream_ckpt.component("model").unwrap()),
+            "HiDream-O1 component carrying diffusion keys must not be classified as cozy-llama"
+        );
+
+        // 2. Minimal synthetic checkpoint without diffusion keys still succeeds via
+        //    `hidream-o1`'s builtin `HiDreamO1` recipe class exemption.
+        let minimal_ckpt = rt.block_on(async {
+            let mut w = client.writer(WriterOptions::default()).unwrap();
+            {
+                let mut model = w
+                    .component(
+                        "model",
+                        ClassRef::new("transformers", "5.17.0", "Qwen3VLForConditionalGeneration"),
+                        Default::default(),
+                        None,
+                    )
+                    .unwrap();
+                let bytes = synthetic_bf16_bytes(16, 256, 4);
+                model
+                    .put(
+                        "model.language_model.layers.0.self_attn.q_proj.weight",
+                        Dtype::BF16,
+                        &[16, 256],
+                        &mut Cursor::new(bytes),
+                    )
+                    .unwrap();
+            }
+            w.commit().await.unwrap()
+        });
+        let iface = api::builtins::find("hidream-o1")
+            .expect("hidream-o1 builtin")
+            .interface_value();
+        let req = QuantizeRequest {
+            lane: "int8".into(),
+            package: "_/hidream-o1".into(),
+            release: "0.13.2".into(),
+            recipe: String::new(),
+        };
+        validate_request(Some(&iface), &req).expect("hidream-o1 int8 must validate");
+        let mut sink = Vec::new();
+        let out = execute(
+            "req-hidream-int8",
+            &req,
+            Some(&iface),
+            &minimal_ckpt.id().id(),
+            Some(&store_dir),
+            Some(&store_dir),
+            None,
+            0,
+            Arc::new(AtomicBool::new(false)),
+            &mut sink,
+        )
+        .expect("hidream-o1 int8.convrot quantize must succeed");
+        assert_eq!(out.recipe_name, "int8");
+        assert_eq!(out.encoded_keys, 1);
+
+        let quantized = rt
+            .block_on(client.open(
+                &out.tree_id,
+                &Open {
+                    gpus: Some(vec![]),
+                    local_files_only: true,
+                    lazy: true,
+                    ..Open::default()
+                },
+            ))
+            .unwrap();
+        let q_proj = quantized
+            .component("model")
+            .unwrap()
+            .tensors()
+            .iter()
+            .find(|t| t.key == "model.language_model.layers.0.self_attn.q_proj.weight")
+            .unwrap();
+        assert!(
+            matches!(&q_proj.body, Body::Encoded { encoding, .. } if encoding.scheme == "int8.convrot"),
+            "HiDream-O1 q_proj must encode as int8.convrot"
+        );
+    }
+
+    #[test]
+    fn ggml_block256_default_q4_k_excludes_linear_attn_out_proj_and_ssm_out() {
+        let tmp = tempdir().expect("tempdir");
+        let store_dir = tmp.path().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = Client::new(Config {
+            cache_dir: store_dir.clone(),
+            ..Config::from_env()
+        })
+        .unwrap();
+
+        let ckpt = rt.block_on(async {
+            let mut w = client.writer(WriterOptions::default()).unwrap();
+            {
+                let mut model = w
+                    .component(
+                        "model",
+                        ClassRef::new("transformers", "4.56.1", "Qwen3_5ForConditionalGeneration"),
+                        Default::default(),
+                        None,
+                    )
+                    .unwrap();
+                for (key, seed) in [
+                    ("model.language_model.layers.0.self_attn.q_proj.weight", 1),
+                    (
+                        "model.language_model.layers.0.linear_attn.out_proj.weight",
+                        2,
+                    ),
+                    ("model.language_model.layers.0.ssm_out.weight", 3),
+                ] {
+                    let bytes = synthetic_bf16_bytes(16, 256, seed);
+                    model
+                        .put(key, Dtype::BF16, &[16, 256], &mut Cursor::new(bytes))
+                        .unwrap();
+                }
+            }
+            w.commit().await.unwrap()
+        });
+
+        let iface = json!({
+            "recipes": [{
+                "name": "pure_q4_k",
+                "lane": "q4_k",
+                "model": { "class": "VisionLM", "component_use": { "ask": ["model"] } },
+                "plan": {
+                    "kind": "quantization",
+                    "components": ["model"],
+                    "encoding": "ggml.q4_k",
+                    "include": ["model.model.language_model.layers.*.weight"],
+                    "output_precision": "preserve"
+                }
+            }]
+        });
+        let req = QuantizeRequest {
+            lane: "q4_k".into(),
+            package: "_/qwen3.5".into(),
+            release: "0.13.1".into(),
+            recipe: String::new(),
+        };
+        let mut sink = Vec::new();
+        let out = execute(
+            "req-q4k-block256",
+            &req,
+            Some(&iface),
+            &ckpt.id().id(),
+            Some(&store_dir),
+            Some(&store_dir),
+            None,
+            0,
+            Arc::new(AtomicBool::new(false)),
+            &mut sink,
+        )
+        .expect("block-256 ggml.q4_k quantize must succeed");
+        assert_eq!(out.encoded_keys, 1);
+
+        let quantized = rt
+            .block_on(client.open(
+                &out.tree_id,
+                &Open {
+                    gpus: Some(vec![]),
+                    local_files_only: true,
+                    lazy: true,
+                    ..Open::default()
+                },
+            ))
+            .unwrap();
+        let model = quantized.component("model").unwrap();
+        let scheme_of = |key: &str| -> Option<String> {
+            let t = model.tensors().iter().find(|t| t.key == key).unwrap();
+            match &t.body {
+                Body::Data(_) => None,
+                Body::Encoded { encoding, .. } => Some(encoding.scheme.clone()),
+            }
+        };
+        assert_eq!(
+            scheme_of("model.language_model.layers.0.self_attn.q_proj.weight").as_deref(),
+            Some("ggml.q4_k")
+        );
+        assert_eq!(
+            scheme_of("model.language_model.layers.0.linear_attn.out_proj.weight"),
+            None,
+            "block-256 ggml.q4_k must keep linear_attn.out_proj.weight plain BF16"
+        );
+        assert_eq!(
+            scheme_of("model.language_model.layers.0.ssm_out.weight"),
+            None,
+            "block-256 ggml.q4_k must keep ssm_out.weight plain BF16"
         );
     }
 }
