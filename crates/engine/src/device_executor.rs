@@ -1552,6 +1552,14 @@ impl DeviceExecutor {
                                 self.hard_watchdog_timed_out(request, command.name(), limit)
                             );
                         }
+                        if silence_timeout
+                            .checked_sub(last_activity.elapsed())
+                            .is_some_and(|rem| !rem.is_zero())
+                        {
+                            // Kernel socket timer rounded early before `hard_deadline` while
+                            // silence budget remains; loop and re-check cleanly.
+                            continue;
+                        }
                     }
                     return Err(self.silence_timed_out(request, command.name(), silence_timeout));
                 }

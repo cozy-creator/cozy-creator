@@ -6481,6 +6481,16 @@ impl Pool {
             Some(crate::native_executor::NativeExecutor::StrassenMultiCall(path)) => {
                 (path.clone(), true)
             }
+            Some(crate::native_executor::NativeExecutor::StrassenWasm {
+                binary,
+                multi_call,
+                uses_custom_gpu_kernels: false,
+                ..
+            }) => (binary.clone(), *multi_call),
+            Some(crate::native_executor::NativeExecutor::StrassenWasm {
+                uses_custom_gpu_kernels: true,
+                ..
+            }) => return Ok(None),
             _ => (PathBuf::from(binary), false),
         };
         self.ensure_node_daemon_for_binary(
@@ -9632,6 +9642,67 @@ mod gpu_affinity_tests {
         pool.stop().expect("stop pool");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn end_idle_on_evicts_isolated_custom_gpu_kernel_worker_first() {
+        let (dir, pool) = make_pool("0");
+        let engine = Engine::open(&dir.path().join("exec"), pool.store.clone()).expect("engine");
+
+        let strassen = make_stub_session(
+            "env-strassen-unified",
+            0,
+            1,
+            BTreeMap::from([("flux-2".to_owned(), Level::Gpu)]),
+        );
+        let mut llm = make_stub_session(
+            "env-qwen4-ask",
+            0,
+            1,
+            BTreeMap::from([("qwen4-ask".to_owned(), Level::Gpu)]),
+        );
+        llm.executor.hello.runtime_version = "cozy-llama/0.29.0".into();
+
+        let mut custom_wasm = make_stub_session(
+            "env-wasm-custom-kernel",
+            0,
+            1,
+            BTreeMap::from([("acme-custom-kernel".to_owned(), Level::Gpu)]),
+        );
+        custom_wasm.executor.hello.runtime_version = "cozy-wasm-gpu-worker/0.29.0".into();
+
+        let strassen_birth = strassen.executor.birth.clone();
+        let llm_birth = llm.executor.birth.clone();
+        let custom_birth = custom_wasm.executor.birth.clone();
+
+        assert!(matches!(
+            pool.keep_idle(&engine, strassen).expect("cache strassen"),
+            Disposition::Cached
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(matches!(
+            pool.keep_idle(&engine, llm).expect("cache llm"),
+            Disposition::Cached
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // Even though `custom_wasm` is the MOST recently used session, VRAM pressure must reap
+        // the isolated custom-GPU-kernel worker first to free its dedicated ~400 MiB+ context.
+        assert!(matches!(
+            pool.keep_idle(&engine, custom_wasm)
+                .expect("cache custom wasm"),
+            Disposition::Cached
+        ));
+
+        assert!(pool.end_idle_on(0, &[]));
+        assert!(
+            custom_birth.ended().unwrap_or(false),
+            "idle isolated custom-GPU-kernel worker must be reaped first when VRAM is needed"
+        );
+        assert!(!llm_birth.ended().unwrap_or(true));
+        assert!(!strassen_birth.ended().unwrap_or(true));
+
+        pool.stop().expect("stop pool");
+    }
+
     #[test]
     fn parse_varena_measurements_accepts_array_and_cozy_llama_object() {
         // 1. Multi-rank array payload (legacy/torch per-rank figures)
@@ -12130,66 +12201,5 @@ if __name__ == "__main__":
             model_bytes + ISOLATED_WASM_GPU_WORKER_CONTEXT_BYTES,
             "isolated custom-GPU-kernel worker must account for +400 MiB context overhead"
         );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn end_idle_on_evicts_isolated_custom_gpu_kernel_worker_first() {
-        let (dir, pool) = make_pool("0");
-        let engine = Engine::open(&dir.path().join("exec"), pool.store.clone()).expect("engine");
-
-        let strassen = make_stub_session(
-            "env-strassen-unified",
-            0,
-            1,
-            BTreeMap::from([("flux-2".to_owned(), Level::Gpu)]),
-        );
-        let mut llm = make_stub_session(
-            "env-qwen4-ask",
-            0,
-            1,
-            BTreeMap::from([("qwen4-ask".to_owned(), Level::Gpu)]),
-        );
-        llm.executor.hello.runtime_version = "cozy-llama/0.29.0".into();
-
-        let mut custom_wasm = make_stub_session(
-            "env-wasm-custom-kernel",
-            0,
-            1,
-            BTreeMap::from([("acme-custom-kernel".to_owned(), Level::Gpu)]),
-        );
-        custom_wasm.executor.hello.runtime_version = "cozy-wasm-gpu-worker/0.29.0".into();
-
-        let strassen_birth = strassen.executor.birth.clone();
-        let llm_birth = llm.executor.birth.clone();
-        let custom_birth = custom_wasm.executor.birth.clone();
-
-        assert!(matches!(
-            pool.keep_idle(&engine, strassen).expect("cache strassen"),
-            Disposition::Cached
-        ));
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        assert!(matches!(
-            pool.keep_idle(&engine, llm).expect("cache llm"),
-            Disposition::Cached
-        ));
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        // Even though `custom_wasm` is the MOST recently used session, VRAM pressure must reap
-        // the isolated custom-GPU-kernel worker first to free its dedicated ~400 MiB+ context.
-        assert!(matches!(
-            pool.keep_idle(&engine, custom_wasm)
-                .expect("cache custom wasm"),
-            Disposition::Cached
-        ));
-
-        assert!(pool.end_idle_on(0, &[]));
-        assert!(
-            custom_birth.ended().unwrap_or(false),
-            "idle isolated custom-GPU-kernel worker must be reaped first when VRAM is needed"
-        );
-        assert!(!llm_birth.ended().unwrap_or(true));
-        assert!(!strassen_birth.ended().unwrap_or(true));
-
-        pool.stop().expect("stop pool");
     }
 }

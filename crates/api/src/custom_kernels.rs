@@ -57,6 +57,8 @@ impl WasmTrustTier {
 pub enum CustomKernelFormat {
     /// NVIDIA fatbin container (prebuilt CUBINs + optional PTX driver-JIT fallback).
     Fatbin,
+    /// Single-architecture NVIDIA ELF cubin binary.
+    Cubin,
     /// NVIDIA PTX intermediate assembly (driver-JIT compiled).
     Ptx,
     /// Precompiled Apple Silicon Metal library (`.metallib`).
@@ -69,6 +71,7 @@ impl CustomKernelFormat {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Fatbin => "fatbin",
+            Self::Cubin => "cubin",
             Self::Ptx => "ptx",
             Self::Metallib => "metallib",
         }
@@ -77,7 +80,7 @@ impl CustomKernelFormat {
     /// Whether this bundle targets NVIDIA CUDA.
     #[inline]
     pub const fn is_cuda(self) -> bool {
-        matches!(self, Self::Fatbin | Self::Ptx)
+        matches!(self, Self::Fatbin | Self::Cubin | Self::Ptx)
     }
 
     /// Whether this bundle targets Apple Metal.
@@ -254,6 +257,7 @@ mod tests {
     fn custom_kernel_bundle_serde_round_trip() {
         for fmt in [
             CustomKernelFormat::Fatbin,
+            CustomKernelFormat::Cubin,
             CustomKernelFormat::Ptx,
             CustomKernelFormat::Metallib,
         ] {
@@ -330,5 +334,37 @@ mod tests {
             custom_iface.trust_tier(),
             WasmTrustTier::IsolatedCustomGpuKernel
         );
+
+        // Fail-closed checks: malformed or contradictory custom_kernel_bundles MUST fail
+        // `Interface::parse` AND fail closed to `uses_custom_gpu_kernels == true`!
+        let malformed_bundles = serde_json::json!({
+            "format": "cozy.package.interface/1",
+            "application": "pkg:malformed",
+            "custom_kernel_bundles": [{"format": "fatbin", "sha256": 12345}],
+            "entrypoints": []
+        });
+        assert!(crate::interface::uses_custom_gpu_kernels(
+            &malformed_bundles
+        ));
+        assert!(crate::interface::Interface::parse(&malformed_bundles).is_err());
+
+        let contradictory = serde_json::json!({
+            "format": "cozy.package.interface/1",
+            "application": "pkg:contradictory",
+            "uses_custom_gpu_kernels": false,
+            "custom_kernel_bundles": [sample_bundle(CustomKernelFormat::Cubin)],
+            "entrypoints": []
+        });
+        assert!(crate::interface::uses_custom_gpu_kernels(&contradictory));
+        assert!(crate::interface::Interface::parse(&contradictory).is_err());
+
+        let wrong_type_flag = serde_json::json!({
+            "format": "cozy.package.interface/1",
+            "application": "pkg:wrong_flag",
+            "uses_custom_gpu_kernels": "true",
+            "entrypoints": []
+        });
+        assert!(crate::interface::uses_custom_gpu_kernels(&wrong_type_flag));
+        assert!(crate::interface::Interface::parse(&wrong_type_flag).is_err());
     }
 }

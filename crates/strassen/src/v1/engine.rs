@@ -2922,10 +2922,13 @@ impl MetalEngineInner {
             .insert(group, MetalWeightGroup { tensors });
     }
 
-    /// Resolve a [`Tensor`] to its owning unified [`MetalBufferHandle`] and byte offset.
+    /// Resolve a [`Tensor`] to its owning unified [`MetalBufferHandle`] and byte offset,
+    /// validating that `[offset .. offset + storage_span_bytes)` stays strictly within the backing
+    /// buffer (and weight region bounds when backed by `StorageRef::Weight`).
     pub(crate) fn resolve_tensor(&self, tensor: &Tensor) -> Result<(Arc<MetalBufferHandle>, usize)> {
         tensor.validate_live()?;
         let view_off = tensor.view_byte_offset();
+        let span_bytes = tensor.storage_span_bytes()?;
         match tensor.storage() {
             StorageRef::Persistent(handle) => {
                 let buf = handle.metal_buf().ok_or_else(|| {
@@ -2934,6 +2937,16 @@ impl MetalEngineInner {
                             .into(),
                     )
                 })?;
+                let end = view_off
+                    .checked_add(span_bytes)
+                    .ok_or_else(|| Error::Schedule("Metal persistent tensor span overflow".into()))?;
+                if end > buf.allocated_bytes() {
+                    return Err(Error::Schedule(format!(
+                        "Metal persistent tensor id={} span [{view_off}..{end}) exceeds buffer capacity {} B",
+                        handle.id(),
+                        buf.allocated_bytes()
+                    )));
+                }
                 Ok((Arc::clone(buf), view_off))
             }
             StorageRef::Scratch {
@@ -2951,6 +2964,15 @@ impl MetalEngineInner {
                 let off = byte_offset
                     .checked_add(view_off)
                     .ok_or_else(|| Error::Config("Metal scratch offset overflow".into()))?;
+                let end = off
+                    .checked_add(span_bytes)
+                    .ok_or_else(|| Error::Schedule("Metal scratch span overflow".into()))?;
+                if end > buf.allocated_bytes() {
+                    return Err(Error::Schedule(format!(
+                        "Metal scratch tensor span [{off}..{end}) exceeds Metal slab capacity {} B",
+                        buf.allocated_bytes()
+                    )));
+                }
                 Ok((Arc::clone(buf), off))
             }
             StorageRef::Weight(ws) => {
@@ -2964,15 +2986,34 @@ impl MetalEngineInner {
                         ws.group, ws.key
                     ))
                 })?;
-                let (buf, base_off, _) = grp.tensors.get(&ws.key).ok_or_else(|| {
+                let (buf, base_off, weight_bytes) = grp.tensors.get(&ws.key).ok_or_else(|| {
                     Error::Weights(format!(
                         "Metal weight tensor {:?} missing from bound group {:?}",
                         ws.key, ws.group
                     ))
                 })?;
+                let rel_end = view_off
+                    .checked_add(span_bytes)
+                    .ok_or_else(|| Error::Weights("Metal weight tensor span overflow".into()))?;
+                if *weight_bytes > 0 && rel_end > *weight_bytes {
+                    return Err(Error::Weights(format!(
+                        "Metal weight {:?} span [{view_off}..{rel_end}) exceeds weight region size {weight_bytes} B",
+                        ws.key
+                    )));
+                }
                 let off = base_off
                     .checked_add(view_off)
                     .ok_or_else(|| Error::Config("Metal weight offset overflow".into()))?;
+                let end = off
+                    .checked_add(span_bytes)
+                    .ok_or_else(|| Error::Weights("Metal weight buffer end overflow".into()))?;
+                if end > buf.allocated_bytes() {
+                    return Err(Error::Weights(format!(
+                        "Metal weight {:?} buffer span [{off}..{end}) exceeds buffer capacity {} B",
+                        ws.key,
+                        buf.allocated_bytes()
+                    )));
+                }
                 Ok((Arc::clone(buf), off))
             }
             StorageRef::Host(host_vec) => {
@@ -2981,6 +3022,15 @@ impl MetalEngineInner {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 let buf = cache.get_or_insert(host_vec, self.ctx.pool())?;
+                let end = view_off
+                    .checked_add(span_bytes)
+                    .ok_or_else(|| Error::Schedule("Metal host tensor span overflow".into()))?;
+                if end > buf.allocated_bytes() {
+                    return Err(Error::Schedule(format!(
+                        "Metal host tensor span [{view_off}..{end}) exceeds buffer capacity {} B",
+                        buf.allocated_bytes()
+                    )));
+                }
                 Ok((buf, view_off))
             }
         }

@@ -38,6 +38,9 @@ pub const DEFAULT_METALLIB_FILENAME: &str = "strassen_kernels_apple.metallib";
 /// Default Metal shader source filename used as a dev fallback if no `.metallib` is present.
 pub const DEFAULT_METAL_SOURCE_FILENAME: &str = "strassen_kernels.metal";
 
+/// Maximum compute buffer/bytes argument slots supported by Metal (`0..=30`, `#4591`).
+pub const MAX_METAL_COMPUTE_ARGS: usize = 31;
+
 /// Convert a [`varena::metal::MetalError`] into [`crate::Error`].
 pub(crate) fn map_metal_err(err: MetalError) -> Error {
     match err {
@@ -582,6 +585,7 @@ mod objc_metal {
         sel_dispatch_threads: Sel,
         sel_dispatch_threadgroups: Sel,
         sel_max_total_threads_per_tg: Sel,
+        sel_max_threadgroup_memory_length: Sel,
         sel_mps_matrix_desc: Sel,
         sel_mps_matrix_init: Sel,
         sel_mps_matmul_init: Sel,
@@ -725,6 +729,9 @@ mod objc_metal {
                     sel_max_total_threads_per_tg: sel_register(
                         c"maxTotalThreadsPerThreadgroup".as_ptr(),
                     ),
+                    sel_max_threadgroup_memory_length: sel_register(
+                        c"maxThreadgroupMemoryLength".as_ptr(),
+                    ),
                     sel_mps_matrix_desc: sel_register(
                         c"matrixDescriptorWithRows:columns:rowBytes:dataType:".as_ptr(),
                     ),
@@ -808,6 +815,11 @@ mod objc_metal {
             Ok(q)
         }
 
+        pub(crate) fn max_threadgroup_memory_length(&self, device: Id) -> usize {
+            // SAFETY: `device` is a valid `id<MTLDevice>`.
+            unsafe { (self.msg_usize)(device, self.sel_max_threadgroup_memory_length) }
+        }
+
         pub(crate) fn load_library_from_data(&self, device: Id, bytes: &[u8]) -> Result<Id> {
             let (Some(create), Some(release)) = (self.dispatch_data_create, self.dispatch_release)
             else {
@@ -858,6 +870,19 @@ mod objc_metal {
             threadgroup: MTLSize,
             shared_mem_bytes: u32,
         ) -> Result<()> {
+            if args.len() > super::MAX_METAL_COMPUTE_ARGS {
+                return Err(Error::Config(format!(
+                    "Metal custom kernel argument count {} exceeds maximum {} buffer slots (0..={})",
+                    args.len(),
+                    super::MAX_METAL_COMPUTE_ARGS,
+                    super::MAX_METAL_COMPUTE_ARGS - 1,
+                )));
+            }
+            if shared_mem_bytes > 0 && !shared_mem_bytes.is_multiple_of(16) {
+                return Err(Error::Config(format!(
+                    "Metal threadgroup shared_mem_bytes ({shared_mem_bytes}) must be a multiple of 16 bytes"
+                )));
+            }
             let _pool = AutoreleasePool::new(self);
             // SAFETY: `cmd_buf` is an uncommitted `id<MTLCommandBuffer>`, `pso` is a live
             // `id<MTLComputePipelineState>`, and every `CustomMetalArg::Buffer` holds a live
@@ -1448,6 +1473,25 @@ impl MetalContext {
         block: [u32; 3],
         shared_mem_bytes: u32,
     ) -> Result<()> {
+        if args.len() > MAX_METAL_COMPUTE_ARGS {
+            return Err(Error::Config(format!(
+                "Metal custom kernel {kernel_name:?} argument count {} exceeds maximum {MAX_METAL_COMPUTE_ARGS} slots",
+                args.len()
+            )));
+        }
+        if shared_mem_bytes > 0 {
+            if !shared_mem_bytes.is_multiple_of(16) {
+                return Err(Error::Config(format!(
+                    "Metal custom kernel {kernel_name:?} shared_mem_bytes ({shared_mem_bytes}) must be 16-byte aligned"
+                )));
+            }
+            let max_tg_mem = self.rt.max_threadgroup_memory_length(self.device);
+            if max_tg_mem > 0 && (shared_mem_bytes as usize) > max_tg_mem {
+                return Err(Error::Config(format!(
+                    "Metal custom kernel {kernel_name:?} shared_mem_bytes ({shared_mem_bytes}) exceeds device maxThreadgroupMemoryLength ({max_tg_mem})"
+                )));
+            }
+        }
         let grid_size = MTLSize::d3(grid[0] as usize, grid[1] as usize, grid[2] as usize);
         let tg_size = MTLSize::d3(block[0] as usize, block[1] as usize, block[2] as usize);
         let tg_threads = tg_size

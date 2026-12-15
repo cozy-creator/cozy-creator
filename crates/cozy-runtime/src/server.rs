@@ -3001,10 +3001,38 @@ impl ExecutorSession {
         }
         self.refresh_live_target_arch();
         self.application = start.application;
-        if !start.package_interface.as_os_str().is_empty()
-            && let Ok(raw) = fs::read_to_string(&start.package_interface)
-            && let Ok(doc) = serde_json::from_str::<Value>(&raw)
-        {
+        // Always reset `package_interface` on `Start` so stale state from an earlier session
+        // cannot leak across invocations; fail closed on unreadable/invalid interface files.
+        self.package_interface = None;
+        if !start.package_interface.as_os_str().is_empty() {
+            let raw = match fs::read_to_string(&start.package_interface) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    self.started = false;
+                    return refusal(
+                        "start",
+                        "package_interface_invalid",
+                        &format!(
+                            "failed to read Start.package_interface {}: {err}",
+                            start.package_interface.display()
+                        ),
+                    );
+                }
+            };
+            let doc = match serde_json::from_str::<Value>(&raw) {
+                Ok(doc) => doc,
+                Err(err) => {
+                    self.started = false;
+                    return refusal(
+                        "start",
+                        "package_interface_invalid",
+                        &format!(
+                            "failed to parse Start.package_interface {}: {err}",
+                            start.package_interface.display()
+                        ),
+                    );
+                }
+            };
             self.package_interface = Some(doc);
         } else if let Some(builtin) = api::builtins::find_by_application(&self.application) {
             self.package_interface = Some(builtin.interface_value());
@@ -3026,6 +3054,7 @@ impl ExecutorSession {
                 "cozy __cozy_wasm_gpu_worker requires a .wasm module path in Start.wasm_module",
             );
         }
+        let mut described_uses_custom_gpu_kernels = false;
         if let Some(wasm_path) = wasm_path {
             match CompiledWasmPlugin::from_file(
                 &wasm_path,
@@ -3033,11 +3062,37 @@ impl ExecutorSession {
                 self.config.wasm_sandbox.clone(),
             ) {
                 Ok(plugin) => {
-                    if self.package_interface.is_none()
-                        && let Ok(Some(described)) = plugin.describe()
-                        && let Ok(doc) = serde_json::from_str::<Value>(&described)
-                    {
-                        self.package_interface = Some(doc);
+                    // Always inspect `plugin.describe()` even when `Start.package_interface` was
+                    // already provided so a stale or crafted host interface file can never hide
+                    // `uses_custom_gpu_kernels: true`.
+                    match plugin.describe() {
+                        Ok(Some(described)) => match serde_json::from_str::<Value>(&described) {
+                            Ok(doc) => {
+                                if api::interface::uses_custom_gpu_kernels(&doc) {
+                                    described_uses_custom_gpu_kernels = true;
+                                }
+                                if self.package_interface.is_none() {
+                                    self.package_interface = Some(doc);
+                                }
+                            }
+                            Err(err) => {
+                                self.started = false;
+                                return refusal(
+                                    "start",
+                                    "wasm_describe_invalid",
+                                    &format!("plugin describe() returned invalid JSON: {err}"),
+                                );
+                            }
+                        },
+                        Ok(None) => {}
+                        Err(err) => {
+                            self.started = false;
+                            return refusal(
+                                "start",
+                                err.code(),
+                                &format!("plugin describe() failed: {err}"),
+                            );
+                        }
                     }
                     self.wasm_plugin = Some(Arc::new(plugin));
                 }
@@ -3048,10 +3103,11 @@ impl ExecutorSession {
             }
         }
         if !self.config.isolated_custom_gpu_kernel_worker
-            && self
-                .package_interface
-                .as_ref()
-                .is_some_and(api::interface::uses_custom_gpu_kernels)
+            && (described_uses_custom_gpu_kernels
+                || self
+                    .package_interface
+                    .as_ref()
+                    .is_some_and(api::interface::uses_custom_gpu_kernels))
         {
             self.wasm_plugin = None;
             self.started = false;
@@ -3125,6 +3181,45 @@ impl ExecutorSession {
             self.refresh_live_vram_policy();
             self.ensure_external_vram_donor_registered();
             self.sync_prewarm_context();
+        }
+        if !self.config.isolated_custom_gpu_kernel_worker {
+            for binding in &load.models {
+                if !binding.package_interface.is_empty() {
+                    let raw = match fs::read_to_string(&binding.package_interface) {
+                        Ok(raw) => raw,
+                        Err(err) => {
+                            return refusal(
+                                "load",
+                                "package_interface_invalid",
+                                &format!(
+                                    "failed to read Binding.package_interface {}: {err}",
+                                    binding.package_interface
+                                ),
+                            );
+                        }
+                    };
+                    let doc = match serde_json::from_str::<Value>(&raw) {
+                        Ok(doc) => doc,
+                        Err(err) => {
+                            return refusal(
+                                "load",
+                                "package_interface_invalid",
+                                &format!(
+                                    "failed to parse Binding.package_interface {}: {err}",
+                                    binding.package_interface
+                                ),
+                            );
+                        }
+                    };
+                    if api::interface::uses_custom_gpu_kernels(&doc) {
+                        return refusal(
+                            "load",
+                            "custom_gpu_kernel_isolation_required",
+                            "construction declares uses_custom_gpu_kernels=true and must execute inside an isolated cozy __cozy_wasm_gpu_worker child process",
+                        );
+                    }
+                }
+            }
         }
         if self.wasm_plugin.is_some() {
             let reused = !self.wasm_constructions.insert(load.construction);
@@ -22689,10 +22784,54 @@ mod tests {
         let refused = shared.on_start(executor_api::Start {
             devices: "cuda:0".into(),
             application: "acme:custom_kernel_pkg".into(),
-            package_interface: custom_iface,
+            package_interface: custom_iface.clone(),
             ..executor_api::Start::default()
         });
         assert!(!refused.ok);
         assert_eq!(refused.code, "custom_gpu_kernel_isolation_required");
+
+        // 3. Shared non-isolated `cozy-runtime` fails closed on unreadable/invalid
+        //    `Start.package_interface` and refuses custom-GPU-kernel `Binding.package_interface`
+        //    in `on_load`.
+        let bad_iface = shared.on_start(executor_api::Start {
+            devices: "cuda:0".into(),
+            application: "acme:bad_iface".into(),
+            package_interface: dir.path().join("does-not-exist.json"),
+            ..executor_api::Start::default()
+        });
+        assert!(!bad_iface.ok);
+        assert_eq!(bad_iface.code, "package_interface_invalid");
+
+        let ok_start = shared.on_start(executor_api::Start {
+            devices: "cuda:0".into(),
+            application: "acme:pure".into(),
+            ..executor_api::Start::default()
+        });
+        assert!(ok_start.ok);
+        let load_refused = shared.on_load(executor_api::Load {
+            construction: "c-custom".into(),
+            tensorfs: None,
+            actor: String::new(),
+            devices: "cuda:0".into(),
+            sequence_parallel_degree: 1,
+            models: vec![executor_api::Binding {
+                application: "acme:custom_kernel_pkg".into(),
+                package_interface: custom_iface.display().to_string(),
+                model_class: "CustomDit".into(),
+                model_binding_path: "run.models.m".into(),
+                model_parameter_name: "m".into(),
+                components: vec![],
+                store: String::new(),
+                snapshot: String::new(),
+                release: String::new(),
+                package: "acme/custom".into(),
+                model: String::new(),
+                view: None,
+                homes: Default::default(),
+            }],
+            attention_pin: String::new(),
+        });
+        assert!(!load_refused.ok);
+        assert_eq!(load_refused.code, "custom_gpu_kernel_isolation_required");
     }
 }

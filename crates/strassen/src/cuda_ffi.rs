@@ -185,6 +185,7 @@ type FnCuCtxSetCurrent = unsafe extern "system" fn(CuContext) -> CuResult;
 type FnCuCtxGetCurrent = unsafe extern "system" fn(*mut CuContext) -> CuResult;
 type FnCuCtxPushCurrent = unsafe extern "system" fn(CuContext) -> CuResult;
 type FnCuCtxPopCurrent = unsafe extern "system" fn(*mut CuContext) -> CuResult;
+type FnCuCtxSynchronize = unsafe extern "system" fn() -> CuResult;
 type FnCuMemAlloc = unsafe extern "system" fn(*mut CuDevicePtr, usize) -> CuResult;
 type FnCuMemFree = unsafe extern "system" fn(CuDevicePtr) -> CuResult;
 type FnCuMemHostAlloc = unsafe extern "system" fn(*mut *mut c_void, usize, c_uint) -> CuResult;
@@ -296,6 +297,7 @@ pub struct CudaDriver {
     cu_ctx_get_current: Option<FnCuCtxGetCurrent>,
     cu_ctx_push_current: FnCuCtxPushCurrent,
     cu_ctx_pop_current: FnCuCtxPopCurrent,
+    cu_ctx_synchronize: Option<FnCuCtxSynchronize>,
     cu_ctx_get_device: Option<FnCuCtxGetDevice>,
     cu_mem_alloc: FnCuMemAlloc,
     cu_mem_free: FnCuMemFree,
@@ -433,6 +435,7 @@ impl CudaDriver {
             cu_ctx_get_current: opt_sym!(b"cuCtxGetCurrent\0", FnCuCtxGetCurrent),
             cu_ctx_push_current: sym!(b"cuCtxPushCurrent_v2\0", FnCuCtxPushCurrent),
             cu_ctx_pop_current: sym!(b"cuCtxPopCurrent_v2\0", FnCuCtxPopCurrent),
+            cu_ctx_synchronize: opt_sym!(b"cuCtxSynchronize\0", FnCuCtxSynchronize),
             // SAFETY: Optional CUDA Driver API symbol with exact documented signature.
             cu_ctx_get_device: unsafe {
                 lib.get::<FnCuCtxGetDevice>(b"cuCtxGetDevice\0")
@@ -1203,6 +1206,16 @@ impl CudaDriver {
             (self.cu_module_load_data)(&mut module, image.as_ptr().cast())
         })?;
         Ok(module)
+    }
+
+    /// # Safety
+    /// A valid CUDA context must be current on the calling thread.
+    pub unsafe fn ctx_synchronize(&self) -> Result<()> {
+        let Some(sync_fn) = self.cu_ctx_synchronize else {
+            return Ok(());
+        };
+        // SAFETY: Caller guarantees an active CUDA context on the calling thread.
+        check_cu("cuCtxSynchronize", unsafe { sync_fn() })
     }
 
     /// # Safety
@@ -9607,6 +9620,7 @@ pub enum CustomCudaArg {
 pub struct CudaCustomModule {
     driver: Arc<CudaDriver>,
     context: ContextHandle,
+    stream: StreamHandle,
     module: CuModule,
     functions: Mutex<HashMap<String, CuFunction>>,
 }
@@ -9638,13 +9652,16 @@ impl CudaCustomModule {
     pub fn load_data(
         driver: Arc<CudaDriver>,
         context: ContextHandle,
+        stream: StreamHandle,
         image: &[u8],
     ) -> Result<Self> {
-        let _ctx = driver.push_context(context)?;
-        // SAFETY: `context` is pushed current on this thread and `image` has been validated by
-        // `strassen::v1::custom_kernel::detect_and_validate_kernel_module` (with NUL termination
-        // guaranteed for PTX).
-        let module = unsafe { driver.module_load_data_ex(image) }?;
+        let module = {
+            let _ctx = driver.push_context(context)?;
+            // SAFETY: `context` is pushed current on this thread and `image` has been validated by
+            // `strassen::v1::custom_kernel::detect_and_validate_kernel_module` (with NUL
+            // termination guaranteed for PTX).
+            unsafe { driver.module_load_data_ex(image) }?
+        };
         if module.is_null() {
             return Err(Error::Kernel(
                 "cuModuleLoadDataEx succeeded but returned a null CUmodule handle".into(),
@@ -9653,6 +9670,7 @@ impl CudaCustomModule {
         Ok(Self {
             driver,
             context,
+            stream,
             module,
             functions: Mutex::new(HashMap::new()),
         })
@@ -9724,10 +9742,16 @@ impl CudaCustomModule {
 impl Drop for CudaCustomModule {
     fn drop(&mut self) {
         if !self.module.is_null() {
-            let _ctx = self.driver.push_context(self.context);
-            // SAFETY: `self.module` was loaded by `cuModuleLoadDataEx` and is owned exclusively by
-            // `self`; unloading releases all GPU resources associated with this module.
-            let _ = unsafe { self.driver.module_unload(self.module) };
+            if let Ok(_ctx) = self.driver.push_context(self.context) {
+                // Synchronize the active stream and context before unloading so zero kernels from
+                // `self.module` remain in flight (`CudaDriver::module_unload` safety contract).
+                let _ = self.driver.synchronize_stream(self.stream);
+                // SAFETY: `self.context` is pushed current on this thread above.
+                let _ = unsafe { self.driver.ctx_synchronize() };
+                // SAFETY: `self.module` was loaded by `cuModuleLoadDataEx`, is owned exclusively
+                // by `self`, and all kernels on `self.stream`/`self.context` have been quiesced.
+                let _ = unsafe { self.driver.module_unload(self.module) };
+            }
             self.module = std::ptr::null_mut();
         }
     }

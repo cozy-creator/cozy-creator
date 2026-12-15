@@ -28,10 +28,16 @@ use crate::{Error, Result};
 pub const MAX_CUSTOM_KERNEL_MODULE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of kernel arguments accepted by a single launch.
 pub const MAX_CUSTOM_KERNEL_ARGS: usize = 64;
+/// Maximum number of compute buffer/bytes argument slots supported on Apple Metal (`0..=30`).
+pub const MAX_METAL_KERNEL_ARGS: usize = 31;
 /// Maximum byte length of a kernel function entrypoint name.
 pub const MAX_CUSTOM_KERNEL_NAME_BYTES: usize = 256;
 /// Maximum threads per block / threadgroup accepted by [`LaunchConfig`].
 pub const MAX_THREADS_PER_BLOCK: u32 = 1024;
+/// Minimum Apple `.metallib` header size (version + platform + file size + section table header).
+const MIN_METALLIB_HEADER_BYTES: usize = 88;
+/// ELF `e_machine` constant for NVIDIA CUDA (`EM_CUDA`).
+const ELF_MACHINE_CUDA: u16 = 190;
 
 /// NVIDIA `.fatbin` header magic (`0xBA55ED50` little-endian).
 pub const FATBIN_MAGIC: [u8; 4] = 0xBA55_ED50_u32.to_le_bytes();
@@ -198,39 +204,17 @@ pub fn detect_and_validate_kernel_module(bytes: &[u8]) -> Result<CustomKernelFor
 
     let magic: [u8; 4] = [bytes[0], bytes[1], bytes[2], bytes[3]];
     if magic == FATBIN_MAGIC {
-        if bytes.len() < 16 {
-            return Err(Error::Config(format!(
-                "truncated NVIDIA .fatbin header ({} bytes; expected >= 16)",
-                bytes.len()
-            )));
-        }
-        let header_size = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
-        if header_size < 16 || header_size > bytes.len() {
-            return Err(Error::Config(format!(
-                "invalid NVIDIA .fatbin header_size {header_size} for {}-byte payload",
-                bytes.len()
-            )));
-        }
+        validate_fatbin_header(bytes)?;
         return Ok(CustomKernelFormat::Fatbin);
     }
 
     if magic == ELF_CUBIN_MAGIC {
-        if bytes.len() < 16 {
-            return Err(Error::Config(format!(
-                "truncated ELF .cubin header ({} bytes; expected >= 16)",
-                bytes.len()
-            )));
-        }
+        validate_elf_cubin_header(bytes)?;
         return Ok(CustomKernelFormat::Cubin);
     }
 
     if magic == METALLIB_MAGIC {
-        if bytes.len() < 16 {
-            return Err(Error::Config(format!(
-                "truncated Apple .metallib header ({} bytes; expected >= 16)",
-                bytes.len()
-            )));
-        }
+        validate_metallib_header(bytes)?;
         return Ok(CustomKernelFormat::Metallib);
     }
 
@@ -252,6 +236,169 @@ pub fn detect_and_validate_kernel_module(bytes: &[u8]) -> Result<CustomKernelFor
         "unrecognized custom GPU kernel module format: expected NVIDIA .fatbin (0xBA55ED50), ELF .cubin (\\x7fELF), ASCII PTX (.version/.target), or Apple .metallib (MTLB)"
             .into(),
     ))
+}
+
+fn validate_fatbin_header(bytes: &[u8]) -> Result<()> {
+    if bytes.len() < 16 {
+        return Err(Error::Config(format!(
+            "truncated NVIDIA .fatbin header ({} bytes; expected >= 16)",
+            bytes.len()
+        )));
+    }
+    let header_size = u16::from_le_bytes([bytes[6], bytes[7]]) as u64;
+    let fat_size = u64::from_le_bytes([
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ]);
+    let total = header_size
+        .checked_add(fat_size)
+        .ok_or_else(|| Error::Config("NVIDIA .fatbin header_size + fat_size overflow".into()))?;
+    if header_size < 16 || total > bytes.len() as u64 {
+        return Err(Error::Config(format!(
+            "invalid NVIDIA .fatbin header (header_size={header_size}, fat_size={fat_size}) exceeds {}-byte payload",
+            bytes.len()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_elf_cubin_header(bytes: &[u8]) -> Result<()> {
+    if bytes.len() < 52 {
+        return Err(Error::Config(format!(
+            "truncated ELF .cubin header ({} bytes; expected >= 52)",
+            bytes.len()
+        )));
+    }
+    let ei_class = bytes[4];
+    let ei_data = bytes[5];
+    if ei_data != 1 {
+        return Err(Error::Config(format!(
+            "unsupported ELF .cubin endianness ei_data={ei_data} (expected little-endian 1)"
+        )));
+    }
+    let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+    if e_machine != ELF_MACHINE_CUDA {
+        return Err(Error::Config(format!(
+            "ELF binary is not a CUDA .cubin (e_machine={e_machine}, expected EM_CUDA={ELF_MACHINE_CUDA})"
+        )));
+    }
+    let len_u64 = bytes.len() as u64;
+    let (min_ehsize, e_phoff, e_shoff, e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum) =
+        match ei_class {
+            1 => {
+                // ELF32 header (52 bytes)
+                let e_phoff =
+                    u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]) as u64;
+                let e_shoff =
+                    u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]) as u64;
+                let e_ehsize = u16::from_le_bytes([bytes[40], bytes[41]]);
+                let e_phentsize = u16::from_le_bytes([bytes[42], bytes[43]]);
+                let e_phnum = u16::from_le_bytes([bytes[44], bytes[45]]);
+                let e_shentsize = u16::from_le_bytes([bytes[46], bytes[47]]);
+                let e_shnum = u16::from_le_bytes([bytes[48], bytes[49]]);
+                (
+                    52u16,
+                    e_phoff,
+                    e_shoff,
+                    e_ehsize,
+                    e_phentsize,
+                    e_phnum,
+                    e_shentsize,
+                    e_shnum,
+                )
+            }
+            2 => {
+                // ELF64 header (64 bytes)
+                if bytes.len() < 64 {
+                    return Err(Error::Config(format!(
+                        "truncated ELF64 .cubin header ({} bytes; expected >= 64)",
+                        bytes.len()
+                    )));
+                }
+                let e_phoff = u64::from_le_bytes([
+                    bytes[32], bytes[33], bytes[34], bytes[35], bytes[36], bytes[37], bytes[38],
+                    bytes[39],
+                ]);
+                let e_shoff = u64::from_le_bytes([
+                    bytes[40], bytes[41], bytes[42], bytes[43], bytes[44], bytes[45], bytes[46],
+                    bytes[47],
+                ]);
+                let e_ehsize = u16::from_le_bytes([bytes[52], bytes[53]]);
+                let e_phentsize = u16::from_le_bytes([bytes[54], bytes[55]]);
+                let e_phnum = u16::from_le_bytes([bytes[56], bytes[57]]);
+                let e_shentsize = u16::from_le_bytes([bytes[58], bytes[59]]);
+                let e_shnum = u16::from_le_bytes([bytes[60], bytes[61]]);
+                (
+                    64u16,
+                    e_phoff,
+                    e_shoff,
+                    e_ehsize,
+                    e_phentsize,
+                    e_phnum,
+                    e_shentsize,
+                    e_shnum,
+                )
+            }
+            other => {
+                return Err(Error::Config(format!(
+                    "unsupported ELF .cubin class ei_class={other} (expected 1 or 2)"
+                )));
+            }
+        };
+
+    if e_ehsize < min_ehsize || (e_ehsize as u64) > len_u64 {
+        return Err(Error::Config(format!(
+            "invalid ELF .cubin e_ehsize={e_ehsize} for {}-byte payload",
+            bytes.len()
+        )));
+    }
+    if e_phnum > 0 {
+        let ph_bytes = (e_phnum as u64)
+            .checked_mul(e_phentsize as u64)
+            .ok_or_else(|| Error::Config("ELF .cubin program header size overflow".into()))?;
+        let ph_end = e_phoff
+            .checked_add(ph_bytes)
+            .ok_or_else(|| Error::Config("ELF .cubin program header offset overflow".into()))?;
+        if e_phentsize == 0 || e_phoff == 0 || ph_end > len_u64 {
+            return Err(Error::Config(format!(
+                "ELF .cubin program header table [{e_phoff}..{ph_end}) exceeds {}-byte payload",
+                bytes.len()
+            )));
+        }
+    }
+    if e_shnum > 0 {
+        let sh_bytes = (e_shnum as u64)
+            .checked_mul(e_shentsize as u64)
+            .ok_or_else(|| Error::Config("ELF .cubin section header size overflow".into()))?;
+        let sh_end = e_shoff
+            .checked_add(sh_bytes)
+            .ok_or_else(|| Error::Config("ELF .cubin section header offset overflow".into()))?;
+        if e_shentsize == 0 || e_shoff == 0 || sh_end > len_u64 {
+            return Err(Error::Config(format!(
+                "ELF .cubin section header table [{e_shoff}..{sh_end}) exceeds {}-byte payload",
+                bytes.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_metallib_header(bytes: &[u8]) -> Result<()> {
+    if bytes.len() < MIN_METALLIB_HEADER_BYTES {
+        return Err(Error::Config(format!(
+            "truncated Apple .metallib header ({} bytes; expected >= {MIN_METALLIB_HEADER_BYTES})",
+            bytes.len()
+        )));
+    }
+    let file_size = u64::from_le_bytes([
+        bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+    ]);
+    if file_size < MIN_METALLIB_HEADER_BYTES as u64 || file_size > bytes.len() as u64 {
+        return Err(Error::Config(format!(
+            "invalid Apple .metallib file_size={file_size} for {}-byte payload",
+            bytes.len()
+        )));
+    }
+    Ok(())
 }
 
 fn has_ptx_directive(text: &str, directive: &str) -> bool {
@@ -394,13 +541,15 @@ enum CustomKernelBackend {
 
 /// Loaded data-only custom GPU kernel module bound to a single [`Engine`]'s active device context.
 ///
-/// Unloads the underlying `CUmodule` (`cuModuleUnload`) or `MTLLibrary` cleanly on drop.
+/// Field declaration order is load-bearing: `backend` (`CudaCustomModule` / `MetalCustomLibrary`)
+/// is declared BEFORE `engine` so the GPU module is ALWAYS synchronized and unloaded
+/// (`cuModuleUnload` / `MTLLibrary` release) while `engine`'s GPU context is still alive.
 #[derive(Debug)]
 pub struct CustomKernelModule {
+    backend: CustomKernelBackend,
     engine: Arc<Engine>,
     format: CustomKernelFormat,
     module_bytes_len: usize,
-    backend: CustomKernelBackend,
 }
 
 impl CustomKernelModule {
@@ -430,13 +579,14 @@ impl CustomKernelModule {
                 let loaded = crate::cuda_ffi::CudaCustomModule::load_data(
                     cuda.driver_arc(),
                     cuda.context_handle(),
+                    cuda.compute_stream(),
                     image,
                 )?;
                 Ok(Self {
+                    backend: CustomKernelBackend::Cuda(loaded),
                     engine,
                     format,
                     module_bytes_len,
-                    backend: CustomKernelBackend::Cuda(loaded),
                 })
             }
             #[cfg(feature = "metal")]
@@ -449,10 +599,10 @@ impl CustomKernelModule {
                 let loaded =
                     crate::metal_ffi::MetalCustomLibrary::load_data(metal.ctx_arc(), bytes)?;
                 Ok(Self {
+                    backend: CustomKernelBackend::Metal(loaded),
                     engine,
                     format,
                     module_bytes_len,
-                    backend: CustomKernelBackend::Metal(loaded),
                 })
             }
         }
@@ -524,6 +674,18 @@ impl CustomKernelModule {
             }
             #[cfg(feature = "metal")]
             (EngineBackend::Metal(metal), CustomKernelBackend::Metal(library)) => {
+                if args.len() > MAX_METAL_KERNEL_ARGS {
+                    return Err(Error::Config(format!(
+                        "Metal custom kernel argument count {} exceeds maximum {MAX_METAL_KERNEL_ARGS} buffer slots",
+                        args.len()
+                    )));
+                }
+                if config.shared_mem_bytes > 0 && !config.shared_mem_bytes.is_multiple_of(16) {
+                    return Err(Error::Config(format!(
+                        "Metal custom kernel shared_mem_bytes ({}) must be a multiple of 16 bytes",
+                        config.shared_mem_bytes
+                    )));
+                }
                 enum OwnedMetalArg {
                     Buffer(Arc<varena::metal::MetalBufferHandle>, usize),
                     Bytes([u8; 8], usize),
@@ -614,16 +776,23 @@ mod tests {
     }
 
     fn sample_cubin() -> Vec<u8> {
-        let mut buf = vec![0u8; 64];
+        let mut buf = vec![0u8; 128];
         buf[0..4].copy_from_slice(&ELF_CUBIN_MAGIC);
         buf[4] = 2; // ELFCLASS64
         buf[5] = 1; // ELFDATA2LSB
+        buf[18..20].copy_from_slice(&ELF_MACHINE_CUDA.to_le_bytes());
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize = 64
+        // 1 section header of 64 bytes starting at offset 64 (64 + 64 == 128 <= len)
+        buf[40..48].copy_from_slice(&64u64.to_le_bytes()); // e_shoff
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        buf[60..62].copy_from_slice(&1u16.to_le_bytes()); // e_shnum
         buf
     }
 
     fn sample_metallib() -> Vec<u8> {
-        let mut buf = vec![0u8; 32];
+        let mut buf = vec![0u8; 128];
         buf[0..4].copy_from_slice(&METALLIB_MAGIC);
+        buf[16..24].copy_from_slice(&(buf.len() as u64).to_le_bytes());
         buf
     }
 
@@ -666,10 +835,30 @@ mod tests {
         assert!(detect_and_validate_kernel_module(&FATBIN_MAGIC).is_err());
         assert!(detect_and_validate_kernel_module(&ELF_CUBIN_MAGIC).is_err());
         assert!(detect_and_validate_kernel_module(&METALLIB_MAGIC).is_err());
-        // Bogus fatbin header_size > len
+        // Bogus fatbin header_size > len and fat_size overflowing payload bounds
         let mut bad_fatbin = sample_fatbin();
         bad_fatbin[6..8].copy_from_slice(&512u16.to_le_bytes());
         assert!(detect_and_validate_kernel_module(&bad_fatbin).is_err());
+        let mut bad_fat_size = sample_fatbin();
+        bad_fat_size[8..16].copy_from_slice(&9999u64.to_le_bytes());
+        assert!(detect_and_validate_kernel_module(&bad_fat_size).is_err());
+        // Bogus ELF .cubin: wrong e_machine, out-of-bounds section/program tables
+        let mut non_cuda_elf = sample_cubin();
+        non_cuda_elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        assert!(detect_and_validate_kernel_module(&non_cuda_elf).is_err());
+        let mut oob_sh_elf = sample_cubin();
+        oob_sh_elf[60..62].copy_from_slice(&99u16.to_le_bytes()); // e_shnum * 64 > len
+        assert!(detect_and_validate_kernel_module(&oob_sh_elf).is_err());
+        let mut oob_ph_elf = sample_cubin();
+        oob_ph_elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        oob_ph_elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        oob_ph_elf[56..58].copy_from_slice(&10u16.to_le_bytes()); // e_phnum -> OOB
+        assert!(detect_and_validate_kernel_module(&oob_ph_elf).is_err());
+        // Bogus .metallib: truncated or file_size > len
+        let mut bad_metallib = sample_metallib();
+        bad_metallib[16..24].copy_from_slice(&4096u64.to_le_bytes());
+        assert!(detect_and_validate_kernel_module(&bad_metallib).is_err());
+        assert!(detect_and_validate_kernel_module(&sample_metallib()[..32]).is_err());
         // PTX missing `.target`
         assert!(detect_and_validate_kernel_module(b".version 8.5\nret;\n").is_err());
         // PTX with interior NUL byte
@@ -677,6 +866,7 @@ mod tests {
         // Oversized payload > 64 MiB
         let mut huge = vec![0u8; MAX_CUSTOM_KERNEL_MODULE_BYTES + 1];
         huge[0..4].copy_from_slice(&METALLIB_MAGIC);
+        huge[16..24].copy_from_slice(&(huge.len() as u64).to_le_bytes());
         let err = detect_and_validate_kernel_module(&huge).unwrap_err();
         assert!(err.to_string().contains("exceeds"));
     }
