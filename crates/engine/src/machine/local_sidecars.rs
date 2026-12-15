@@ -639,25 +639,35 @@ fn has_shared_lib_prefix(dirs: &[&Path], prefix: &str, ext: &str) -> bool {
     false
 }
 
-/// Normalizes `Software.strassen` from TensorHub `GET /v1/software` into a validated Strassen
-/// release tag (`strassen-v*` or `strassen-rc-*`).
+/// Normalizes `Software.strassen` from TensorHub `GET /v1/software` into a validated semver
+/// Strassen release tag (`strassen-v*` or `strassen-rc-*`).
 ///
-/// Accepts either an already-prefixed tag (`"strassen-v0.1.0"`, `"strassen-rc-0.29.0"`) or a plain
-/// semver version (`"0.1.0"`, `"v0.29.15"` -> `"strassen-v0.1.0"`, `"strassen-v0.29.15"`).
+/// Accepts either an already-prefixed semver tag (`"strassen-v0.1.0"`, `"strassen-rc-0.29.0"`)
+/// or a plain semver version (`"0.1.0"`, `"v0.29.15"` -> `"strassen-v0.1.0"`, `"strassen-v0.29.15"`),
+/// and rejects non-version sentinels (`"none"`, `"latest"`, `"bogus"`, `"strassen-v"`).
 pub(crate) fn normalize_hub_strassen_tag(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if release::strassen_tag_valid(trimmed) {
-        return Some(trimmed.to_owned());
+    if trimmed.starts_with("strassen-v") {
+        if release::strassen_tag_valid(trimmed) && parse_strassen_v_semver(trimmed).is_some() {
+            return Some(trimmed.to_owned());
+        }
+        return None;
     }
-    let bare = trimmed.trim_start_matches('v');
+    if trimmed.starts_with("strassen-rc-") {
+        if release::strassen_tag_valid(trimmed) && parse_strassen_rc_semver(trimmed).is_some() {
+            return Some(trimmed.to_owned());
+        }
+        return None;
+    }
+    let bare = trimmed.strip_prefix('v').unwrap_or(trimmed);
     if bare.is_empty() {
         return None;
     }
     let tag = format!("strassen-v{bare}");
-    if release::strassen_tag_valid(&tag) {
+    if release::strassen_tag_valid(&tag) && parse_strassen_v_semver(&tag).is_some() {
         Some(tag)
     } else {
         None
@@ -2778,6 +2788,11 @@ mod tests {
         );
         assert_eq!(normalize_hub_strassen_tag("../evil"), None);
         assert_eq!(normalize_hub_strassen_tag("   "), None);
+        assert_eq!(normalize_hub_strassen_tag("none"), None);
+        assert_eq!(normalize_hub_strassen_tag("latest"), None);
+        assert_eq!(normalize_hub_strassen_tag("bogus"), None);
+        assert_eq!(normalize_hub_strassen_tag("strassen-v"), None);
+        assert_eq!(normalize_hub_strassen_tag("strassen-rc-bogus"), None);
 
         let tmp = tempfile::tempdir().unwrap();
         let bin_dir = tmp.path().join("bin");

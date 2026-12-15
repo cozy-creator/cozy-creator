@@ -56,7 +56,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
 
 /// `cozy update --sidecars [TAG]`: verifies and atomically installs/refreshes local GPU sidecars.
 async fn update_sidecars(ctx: &Context, wanted: Option<&str>) -> Result<(), Error> {
-    let exe = installed().ok();
+    let exe = crate::calcifer_client::installed(&ctx.home).ok();
     let bar = crate::progress::Transfer::stderr(ctx.term.stderr, "Downloading GPU sidecars");
     let mut moved = |asset: &str, at: u64| {
         bar.phase(&format!("Downloading {asset}"));
@@ -103,6 +103,13 @@ async fn update_sidecars(ctx: &Context, wanted: Option<&str>) -> Result<(), Erro
                 println!("local GPU sidecars are up to date ({tag})");
             } else {
                 println!("local GPU sidecars are up to date");
+            }
+            if !outcome.unavailable_sm_arches.is_empty() {
+                let tag = outcome.release_tag.as_deref().unwrap_or("Strassen release");
+                crate::output::warn(&format!(
+                    "no prebuilt CUDA kernel sidecar published in {tag} for: {}",
+                    outcome.unavailable_sm_arches.join(", ")
+                ));
             }
         }
         api::sidecars::ProvisionStatus::Installed => {

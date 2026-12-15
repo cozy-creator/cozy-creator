@@ -424,21 +424,29 @@ pub fn strassen_tag_valid(tag: &str) -> bool {
 }
 
 /// Normalizes a Strassen version or tag (e.g. `"0.1.0"`, `"v0.29.15"`, `"strassen-v0.1.0"`,
-/// `"strassen-rc-0.29.0"`) into a validated Strassen release tag.
+/// `"strassen-rc-0.29.0"`) into a validated semver Strassen release tag.
+///
+/// Rejects non-version sentinels such as `"none"`, `"latest"`, `"bogus"`, `"strassen-v"`, or
+/// path traversal strings.
 pub fn normalize_hub_strassen_tag(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if strassen_tag_valid(trimmed) {
-        return Some(trimmed.to_owned());
+    if trimmed.starts_with("strassen-v") {
+        return (strassen_tag_valid(trimmed) && parse_strassen_v_semver(trimmed).is_some())
+            .then(|| trimmed.to_owned());
     }
-    let bare = trimmed.trim_start_matches('v');
+    if trimmed.starts_with("strassen-rc-") {
+        return (strassen_tag_valid(trimmed) && parse_strassen_rc_semver(trimmed).is_some())
+            .then(|| trimmed.to_owned());
+    }
+    let bare = trimmed.strip_prefix('v').unwrap_or(trimmed);
     if bare.is_empty() {
         return None;
     }
     let tag = format!("strassen-v{bare}");
-    strassen_tag_valid(&tag).then_some(tag)
+    (strassen_tag_valid(&tag) && parse_strassen_v_semver(&tag).is_some()).then_some(tag)
 }
 
 /// Extracts and validates `Software.strassen` from a TensorHub `GET /v1/software` JSON response.
@@ -896,68 +904,53 @@ pub struct StagedSwap {
     pub executable: bool,
 }
 
-/// Atomically installs `items` into their target paths with backup & full rollback on error.
+/// Atomically installs `items` into their target paths with symlink-safe backup, `sync_dir`,
+/// and full rollback on error.
 pub fn atomic_commit_swaps(items: &[StagedSwap]) -> io::Result<()> {
-    let mut backups: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(items.len());
-    for item in items {
-        if let Some(parent) = item.target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let backup = item
-            .target
-            .with_file_name(format!(".{}-previous", item.name));
-        let had_existing = match fs::symlink_metadata(&item.target) {
-            Ok(_) => {
-                let _ = fs::remove_file(&backup);
-                fs::hard_link(&item.target, &backup)
-                    .or_else(|_| fs::copy(&item.target, &backup).map(drop))?;
-                Some(backup)
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        backups.push((item.target.clone(), had_existing));
-    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SWAP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    let mut committed = 0usize;
-    let result: io::Result<()> = (|| {
+    let mut backups: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(items.len());
+    let backup_result: io::Result<()> = (|| {
         for item in items {
-            if let Some(ref link_target) = item.symlink_target {
-                let temp_link = item
-                    .target
-                    .with_file_name(format!(".{}-staging", item.name));
-                let _ = fs::remove_file(&temp_link);
-                platform::durable::symlink(Path::new(link_target), &temp_link)
-                    .map_err(io::Error::from)?;
-                if let Err(e) = fs::rename(&temp_link, &item.target) {
-                    let _ = fs::remove_file(&temp_link);
-                    return Err(e);
+            let parent = item.target.parent().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("target {} has no parent directory", item.target.display()),
+                )
+            })?;
+            fs::create_dir_all(parent)?;
+            let seq = SWAP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let backup = item.target.with_file_name(format!(
+                ".{}.{}.{seq}.previous",
+                item.name,
+                std::process::id()
+            ));
+            let had_existing = match fs::symlink_metadata(&item.target) {
+                Ok(meta) => {
+                    match fs::remove_file(&backup) {
+                        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                        _ => {}
+                    }
+                    if meta.file_type().is_symlink() {
+                        let link_target = fs::read_link(&item.target)?;
+                        platform::durable::symlink(&link_target, &backup)
+                            .map_err(io::Error::from)?;
+                    } else {
+                        fs::hard_link(&item.target, &backup)
+                            .or_else(|_| fs::copy(&item.target, &backup).map(drop))?;
+                    }
+                    Some(backup)
                 }
-            } else {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    let mode = if item.executable { 0o755 } else { 0o644 };
-                    fs::set_permissions(&item.staged, fs::Permissions::from_mode(mode))?;
-                }
-                platform::durable::replace_program(&item.target, &item.staged)?;
-            }
-            committed += 1;
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            backups.push((item.target.clone(), had_existing));
         }
         Ok(())
     })();
 
-    if let Err(err) = result {
-        for (target, backup) in backups.iter().take(committed).rev() {
-            match backup {
-                Some(prev) => {
-                    let _ = platform::durable::replace_program(target, prev);
-                }
-                None => {
-                    let _ = fs::remove_file(target);
-                }
-            }
-        }
+    if let Err(err) = backup_result {
         for (_, backup) in &backups {
             if let Some(prev) = backup {
                 let _ = fs::remove_file(prev);
@@ -966,10 +959,76 @@ pub fn atomic_commit_swaps(items: &[StagedSwap]) -> io::Result<()> {
         return Err(err);
     }
 
-    for (_, backup) in &backups {
+    for (idx, item) in items.iter().enumerate() {
+        let swapped = (|| -> io::Result<()> {
+            let dir = item.target.parent().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("target {} has no parent directory", item.target.display()),
+                )
+            })?;
+            if let Some(ref link_target) = item.symlink_target {
+                let seq = SWAP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let temp_link =
+                    dir.join(format!(".{}.{}.{seq}.link", item.name, std::process::id()));
+                platform::durable::symlink(Path::new(link_target), &temp_link)
+                    .map_err(io::Error::from)?;
+                if let Err(e) = fs::rename(&temp_link, &item.target) {
+                    let _ = fs::remove_file(&temp_link);
+                    return Err(e);
+                }
+                platform::durable::sync_dir(dir).map_err(io::Error::from)?;
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let mode = if item.executable { 0o755 } else { 0o644 };
+                    fs::set_permissions(&item.staged, fs::Permissions::from_mode(mode))?;
+                }
+                platform::durable::replace_program(&item.target, &item.staged)?;
+                platform::durable::sync_dir(dir).map_err(io::Error::from)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = swapped {
+            for (target, backup) in backups[..=idx].iter().rev() {
+                match backup {
+                    Some(prev) => {
+                        if fs::rename(prev, target).is_ok()
+                            && let Some(dir) = target.parent()
+                        {
+                            let _ = platform::durable::sync_dir(dir);
+                        }
+                    }
+                    None => {
+                        if fs::remove_file(target).is_ok()
+                            && let Some(dir) = target.parent()
+                        {
+                            let _ = platform::durable::sync_dir(dir);
+                        }
+                    }
+                }
+            }
+            for (_, backup) in &backups {
+                if let Some(prev) = backup {
+                    let _ = fs::remove_file(prev);
+                }
+            }
+            return Err(err);
+        }
+    }
+
+    let mut synced_dirs = BTreeSet::new();
+    for (target, backup) in &backups {
         if let Some(prev) = backup {
             let _ = fs::remove_file(prev);
+            if let Some(dir) = target.parent() {
+                synced_dirs.insert(dir.to_path_buf());
+            }
         }
+    }
+    for dir in synced_dirs {
+        let _ = platform::durable::sync_dir(&dir);
     }
     Ok(())
 }
@@ -1099,7 +1158,8 @@ mod provision {
             });
         }
 
-        let allow_rc = opts.dev || crate::prerelease::dev(crate::VERSION);
+        let allow_rc =
+            opts.dev || crate::prerelease::dev(crate::VERSION) || crate::VERSION.contains("-rc");
         let preferred_minor = minor_from_version(crate::VERSION);
 
         let tag = resolve_release_tag(opts, preferred_minor.as_deref(), allow_rc).await?;
@@ -1273,7 +1333,7 @@ mod provision {
                         probe_dirs.push(dir);
                     }
                 }
-                verify_sidecar_abi(&staged_sidecar, &probe_dirs)?;
+                verify_sidecar_abi(&staged_sidecar, &probe_dirs).await?;
                 swaps.push(StagedSwap {
                     name: local_name,
                     staged: staged_sidecar,
@@ -1381,18 +1441,23 @@ mod provision {
                 format!("Cozy couldn't find {url} (HTTP 404)."),
             ));
         }
-        let response = response
+        let mut response = response
             .error_for_status()
             .map_err(|e| unavailable(url, e))?;
-        let bytes = response.bytes().await.map_err(|e| unavailable(url, e))?;
-        if bytes.len() > MAX_TEXT_BYTES {
-            return Err(Error::new(
-                Kind::Unavailable,
-                "sidecars_unavailable",
-                format!("{url} exceeded maximum metadata response size"),
-            ));
+        let mut buf = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| unavailable(url, e))? {
+            if buf.len().saturating_add(chunk.len()) > MAX_TEXT_BYTES {
+                return Err(Error::new(
+                    Kind::Unavailable,
+                    "sidecars_unavailable",
+                    format!(
+                        "{url} exceeded maximum metadata response size ({MAX_TEXT_BYTES} bytes)"
+                    ),
+                ));
+            }
+            buf.extend_from_slice(&chunk);
         }
-        String::from_utf8(bytes.to_vec()).map_err(|e| unavailable(url, e))
+        String::from_utf8(buf).map_err(|e| unavailable(url, e))
     }
 
     fn validate_native_file(name: &str, path: &Path) -> Result<(), Error> {
@@ -1432,14 +1497,43 @@ mod provision {
         Ok(())
     }
 
-    /// Runs `<current_exe> __cozy_runtime --check-sidecar-abi <path>` in a crash-isolated child
-    /// process to verify `cozy_kernels_abi_version()` matches `SIDECAR_ABI_VERSION`.
-    fn verify_sidecar_abi(staged_sidecar: &Path, lib_dirs: &[&Path]) -> Result<(), Error> {
+    /// Runs `<current_exe> __cozy_runtime --check-sidecar-abi <path>` on the blocking pool in a
+    /// crash-isolated, time-bounded child process to verify `cozy_kernels_abi_version()` matches
+    /// `SIDECAR_ABI_VERSION`. Fails closed on missing executable, timeout, or ABI mismatch.
+    async fn verify_sidecar_abi(staged_sidecar: &Path, lib_dirs: &[&Path]) -> Result<(), Error> {
+        let staged = staged_sidecar.to_path_buf();
+        let owned_lib_dirs: Vec<PathBuf> = lib_dirs.iter().map(|p| (*p).to_path_buf()).collect();
+        tokio::task::spawn_blocking(move || verify_sidecar_abi_blocking(&staged, &owned_lib_dirs))
+            .await
+            .map_err(|e| {
+                Error::new(
+                    Kind::Internal,
+                    "sidecar_abi_probe_failed",
+                    format!("Sidecar ABI probe worker failed: {e}"),
+                )
+            })?
+    }
+
+    fn verify_sidecar_abi_blocking(
+        staged_sidecar: &Path,
+        lib_dirs: &[PathBuf],
+    ) -> Result<(), Error> {
         use std::process::{Command, Stdio};
-        let exe = platform::exe::running().or_else(|_| std::env::current_exe());
-        let Ok(exe) = exe else {
-            return Ok(());
-        };
+        const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+        const MAX_PIPE_BYTES: u64 = 64 * 1024;
+
+        let exe = platform::exe::running()
+            .or_else(|_| std::env::current_exe())
+            .map_err(|e| {
+                Error::new(
+                    Kind::Internal,
+                    "sidecar_abi_probe_failed",
+                    format!(
+                        "Cannot locate current cozy executable to verify sidecar ABI for {}: {e}",
+                        staged_sidecar.display()
+                    ),
+                )
+            })?;
         let mut cmd = Command::new(&exe);
         cmd.args([
             std::ffi::OsStr::new("__cozy_runtime"),
@@ -1460,7 +1554,7 @@ mod provision {
             #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
             let var = "LD_LIBRARY_PATH";
 
-            let mut paths: Vec<PathBuf> = lib_dirs.iter().map(|p| (*p).to_path_buf()).collect();
+            let mut paths: Vec<PathBuf> = lib_dirs.to_vec();
             if let Some(existing) = std::env::var_os(var) {
                 paths.extend(std::env::split_paths(&existing));
             }
@@ -1469,20 +1563,76 @@ mod provision {
             }
         }
 
-        let out = cmd.output().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             Error::new(
                 Kind::Internal,
                 "sidecar_abi_probe_failed",
                 format!(
-                    "Cannot run sidecar ABI check for {}: {e}",
+                    "Cannot spawn sidecar ABI check for {}: {e}",
                     staged_sidecar.display()
                 ),
             )
         })?;
-        if out.status.success() {
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let (status, _stdout, stderr) = std::thread::scope(|scope| -> Result<_, Error> {
+            let out_t = scope.spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(ref mut pipe) = stdout_pipe {
+                    let _ = pipe.take(MAX_PIPE_BYTES).read_to_end(&mut buf);
+                }
+                buf
+            });
+            let err_t = scope.spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(ref mut pipe) = stderr_pipe {
+                    let _ = pipe.take(MAX_PIPE_BYTES).read_to_end(&mut buf);
+                }
+                buf
+            });
+            let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(Error::new(
+                            Kind::Internal,
+                            "sidecar_abi_probe_failed",
+                            format!(
+                                "Waiting on sidecar ABI probe for {} failed: {e}",
+                                staged_sidecar.display()
+                            ),
+                        ));
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Error::new(
+                        Kind::Validation,
+                        "sidecar_abi_probe_timeout",
+                        format!(
+                            "Sidecar ABI probe for {} timed out after {}s",
+                            staged_sidecar.display(),
+                            PROBE_TIMEOUT.as_secs()
+                        ),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            Ok((
+                status,
+                out_t.join().unwrap_or_default(),
+                err_t.join().unwrap_or_default(),
+            ))
+        })?;
+        if status.success() {
             return Ok(());
         }
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let stderr = String::from_utf8_lossy(&stderr).trim().to_owned();
         Err(Error::new(
             Kind::Validation,
             "sidecar_abi_mismatch",
@@ -1490,7 +1640,7 @@ mod provision {
                 "Staged CUDA kernel sidecar {} failed ABI verification: {}",
                 staged_sidecar.display(),
                 if stderr.is_empty() {
-                    out.status.to_string()
+                    status.to_string()
                 } else {
                     stderr
                 }
@@ -1688,7 +1838,12 @@ mod tests {
         ];
         assert!(atomic_commit_swaps(&bad_batch).is_err());
         assert_eq!(fs::read(&existing).unwrap(), b"old-varena");
-        assert!(!dest.join(".libvarena.so-previous").exists());
+        assert!(
+            fs::read_dir(&dest)
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().contains(".previous"))
+        );
         assert!(!dest.join("missing.so").exists());
 
         // 2. Clean batch atomically commits all files and cleans up `.previous` backups.
@@ -1714,7 +1869,12 @@ mod tests {
             fs::read(dest.join("libstrassen_kernels_sm89.so")).unwrap(),
             b"new-sm89"
         );
-        assert!(!dest.join(".libvarena.so-previous").exists());
+        assert!(
+            fs::read_dir(&dest)
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().contains(".previous"))
+        );
     }
 
     #[test]
@@ -1745,5 +1905,110 @@ mod tests {
         }
         let full = check_completeness_with(&dirs, "x86_64-unknown-linux-gnu", &sm89, false);
         assert!(full.is_complete());
+    }
+
+    #[test]
+    fn normalize_hub_strassen_tag_rejects_non_version_sentinels() {
+        assert_eq!(
+            normalize_hub_strassen_tag("0.1.0").as_deref(),
+            Some("strassen-v0.1.0")
+        );
+        assert_eq!(
+            normalize_hub_strassen_tag("v0.29.15").as_deref(),
+            Some("strassen-v0.29.15")
+        );
+        assert_eq!(
+            normalize_hub_strassen_tag("strassen-v0.1.0-rc.1").as_deref(),
+            Some("strassen-v0.1.0-rc.1")
+        );
+        assert_eq!(
+            normalize_hub_strassen_tag("strassen-rc-0.29.0").as_deref(),
+            Some("strassen-rc-0.29.0")
+        );
+        for sentinel in [
+            "",
+            "   ",
+            "none",
+            "latest",
+            "bogus",
+            "v",
+            "vv0.1.0",
+            "strassen-v",
+            "strassen-vnone",
+            "strassen-rc-",
+            "strassen-rc-bogus",
+            "../evil",
+        ] {
+            assert_eq!(
+                normalize_hub_strassen_tag(sentinel),
+                None,
+                "sentinel {sentinel:?} must be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_commit_swaps_preserves_and_rolls_back_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let dest = dir.path().join("lib");
+        fs::create_dir_all(&staging).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+
+        let old_target = dest.join("libllama.so.0.1");
+        fs::write(&old_target, b"old-llama").unwrap();
+        let link_path = dest.join("libllama.so");
+        platform::durable::symlink(Path::new("libllama.so.0.1"), &link_path).unwrap();
+
+        // Mid-batch failure after replacing symlink must restore original symlink target verbatim.
+        let bad_batch = vec![
+            StagedSwap {
+                name: "libllama.so".into(),
+                staged: staging.join("libllama.so"),
+                target: link_path.clone(),
+                symlink_target: Some("libllama.so.0.2".into()),
+                executable: false,
+            },
+            StagedSwap {
+                name: "missing.so".into(),
+                staged: staging.join("does-not-exist.so"),
+                target: dest.join("missing.so"),
+                symlink_target: None,
+                executable: false,
+            },
+        ];
+        assert!(atomic_commit_swaps(&bad_batch).is_err());
+        assert!(
+            fs::symlink_metadata(&link_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "restored target must remain a symlink"
+        );
+        assert_eq!(
+            fs::read_link(&link_path).unwrap(),
+            Path::new("libllama.so.0.1")
+        );
+
+        // Clean symlink swap updates target atomically and leaves zero leftover backup files.
+        let good_batch = vec![StagedSwap {
+            name: "libllama.so".into(),
+            staged: staging.join("libllama.so"),
+            target: link_path.clone(),
+            symlink_target: Some("libllama.so.0.2".into()),
+            executable: false,
+        }];
+        atomic_commit_swaps(&good_batch).unwrap();
+        assert_eq!(
+            fs::read_link(&link_path).unwrap(),
+            Path::new("libllama.so.0.2")
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dest)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".previous"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover backups: {leftovers:?}");
     }
 }

@@ -95,6 +95,9 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             }
         },
     };
+    // Only inspect/auto-fix local GPU sidecars automatically when local inference is enabled on
+    // this OS (`on == Some("local")`), unless `--install-gpu` was explicitly requested.
+    let check_local_gpu = args.install_gpu || on.as_deref() == Some("local");
     // A machine is reached through Calcifer: with none answering there is nothing to ask.
     let machine: Option<Machine> = match (up, on) {
         (true, Some(on)) => match ctx.calcifer().await?.get(&route(&on)?).await {
@@ -112,10 +115,10 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     if let Some((m, status)) = machine.as_ref().and_then(|m| Some((m, m.status.as_ref()?))).filter(|(_, status)| status.disk_total_bytes > 0) {
         checks.push(disk(&m.name, status));
     }
-    if args.install_gpu || args.on.as_deref().is_none_or(|name| name == "local") {
-        if let Some(check) = gpu_sidecars_check(ctx, args.install_gpu, args.fix).await {
-            checks.push(check);
-        }
+    if check_local_gpu
+        && let Some(check) = gpu_sidecars_check(ctx, args.install_gpu, args.fix).await
+    {
+        checks.push(check);
     }
     let healthy = checks.iter().all(|c| c.ok);
     let code = if healthy { ExitCode::SUCCESS } else { ExitCode::FAILURE };
@@ -523,21 +526,45 @@ async fn gpu_sidecars_check(ctx: &Context, install_gpu: bool, fix: bool) -> Opti
                         )
                     })
                 }
-                api::sidecars::ProvisionStatus::UpToDate => Some(Check::ok(
-                    "gpu sidecars",
-                    format_gpu_ready(out.backend.as_ref(), out.lib_dir.as_deref()),
-                )),
+                api::sidecars::ProvisionStatus::UpToDate => {
+                    if !out.unavailable_sm_arches.is_empty() {
+                        let tag = out.release_tag.as_deref().unwrap_or("Strassen release");
+                        Some(Check::bad(
+                            "gpu sidecars",
+                            format!(
+                                "no prebuilt CUDA kernel sidecar published in {tag} for [{}]",
+                                out.unavailable_sm_arches.join(", ")
+                            ),
+                        ))
+                    } else {
+                        Some(Check::ok(
+                            "gpu sidecars",
+                            format_gpu_ready(out.backend.as_ref(), out.lib_dir.as_deref()),
+                        ))
+                    }
+                }
                 api::sidecars::ProvisionStatus::Installed => {
                     let tag = out.release_tag.as_deref().unwrap_or("Strassen release");
-                    let fixed = format!(
-                        "installed {} from {tag}",
-                        out.installed_items.join(", ")
-                    );
-                    Some(Check::fixed(
-                        "gpu sidecars",
-                        format_gpu_ready(out.backend.as_ref(), out.lib_dir.as_deref()),
-                        fixed,
-                    ))
+                    if !out.unavailable_sm_arches.is_empty() {
+                        Some(Check::bad(
+                            "gpu sidecars",
+                            format!(
+                                "installed {} from {tag}, but no prebuilt CUDA kernel sidecar was published for [{}]",
+                                out.installed_items.join(", "),
+                                out.unavailable_sm_arches.join(", ")
+                            ),
+                        ))
+                    } else {
+                        let fixed = format!(
+                            "installed {} from {tag}",
+                            out.installed_items.join(", ")
+                        );
+                        Some(Check::fixed(
+                            "gpu sidecars",
+                            format_gpu_ready(out.backend.as_ref(), out.lib_dir.as_deref()),
+                            fixed,
+                        ))
+                    }
                 }
             },
             Err(err) => {

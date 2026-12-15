@@ -66,9 +66,9 @@ pub(crate) struct Config {
     pub warnings: Vec<String>,
     /// Tests only: recorded GPU readings every call reads (`machine.gpu_samples`).
     pub gpu_samples: Option<PathBuf>,
-    /// A dev machine (a top-level `dev = true`): its executors audit their CUDA graphs' replays.
     /// Configured TensorHub origin (for `GET /v1/software` Strassen version lookup on local GPU boot).
     pub hub_url: String,
+    /// A dev machine (a top-level `dev = true`): its executors audit their CUDA graphs' replays.
     pub dev: bool,
     /// Whether this local machine serves zero-knowledge encrypted project vault sync (`machine.vault_enabled`).
     /// Always false on ephemeral rentals.
