@@ -1873,12 +1873,34 @@ impl Pool {
     }
     #[cfg(target_os = "linux")]
     fn end_idle_where(&self, which: impl Fn(&Session) -> bool, askers: &[u32]) -> bool {
-        let warm: std::collections::BTreeSet<String> = self.members.lock().unwrap().values().flatten()
-            .filter_map(|member| member.plan.as_ref().map(|plan| plan.construction.clone())).collect();
-        let key = self.sessions.lock().unwrap().iter()
+        let warm: std::collections::BTreeSet<String> = self
+            .members
+            .lock()
+            .unwrap()
+            .values()
+            .flatten()
+            .filter_map(|member| member.plan.as_ref().map(|plan| plan.construction.clone()))
+            .collect();
+        let key = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
             .filter(|(_, session)| which(session))
-            .filter(|(_, session)| !executor_births(&session.executor.birth, &session.followers).iter().any(|birth| askers.contains(&birth.pid)))
-            .min_by_key(|(_, session)| (session.loaded.keys().any(|key| warm.contains(key)), session.used))
+            .filter(|(_, session)| {
+                !executor_births(&session.executor.birth, &session.followers)
+                    .iter()
+                    .any(|birth| askers.contains(&birth.pid))
+            })
+            .min_by_key(|(_, session)| {
+                let is_warm = session.loaded.keys().any(|key| warm.contains(key));
+                // Prefer retiring isolated non-Strassen executors (e.g., standalone `cozy-llm`
+                // outside the `varena` ledger holding raw `cuMemAlloc_v2` VRAM) before unified
+                // Strassen / node-daemon sessions of the same warm-set priority.
+                let is_strassen =
+                    session.env.starts_with("env-strassen-") || session.executor.is_lane_attached();
+                (is_warm, is_strassen, session.used)
+            })
             .map(|(key, _)| key.clone());
         key.is_some_and(|key| self.end_session(&key))
     }
@@ -1934,6 +1956,180 @@ impl Pool {
         true
     }
 
+    /// Whether idle `candidate` belongs to a different GPU executor process overlapping `lane`
+    /// (excluding sibling lanes attached to the same multi-lane `cozy-runtime` node daemon, which
+    /// coordinate GPU residency in-process via `GpuMemoryAuthority`).
+    fn is_conflicting_idle_executor(
+        candidate: &Session,
+        lane: &std::ops::Range<usize>,
+        incoming_birth: &Birth,
+        incoming_daemon: Option<&Birth>,
+    ) -> bool {
+        if candidate.degree == 0 || !candidate.lane().any(|device| lane.contains(&device)) {
+            return false;
+        }
+        if candidate.executor.birth == *incoming_birth {
+            return false;
+        }
+        if incoming_daemon.is_some_and(|daemon_birth| {
+            candidate.executor.is_lane_attached() && candidate.executor.birth == *daemon_birth
+        }) {
+            return false;
+        }
+        true
+    }
+
+    /// Retire every idle GPU executor in [`Self::sessions`] overlapping `incoming.lane()` that
+    /// belongs to a different OS process / executor family (for example standalone `cozy-llm`
+    /// holding 20–38 GiB of raw `cuMemAlloc_v2` VRAM before `cozy-runtime` runs, or an idle
+    /// `cozy-runtime` lane before standalone `cozy-llm` runs).
+    ///
+    /// Sibling idle lanes owned by the SAME multi-lane `cozy-runtime` node daemon stay alive
+    /// untouched so in-process `GpuLaneScheduler` + `GpuMemoryAuthority` can demote them to
+    /// shared Host RAM without process teardown or CUDA context destruction.
+    fn retire_conflicting_idle_executors(
+        &self,
+        engine: &Engine,
+        id: &str,
+        incoming: &Session,
+        stage_message: &str,
+        note_event: &str,
+        fail_on_error: bool,
+    ) -> io::Result<(usize, bool)> {
+        if incoming.degree == 0 {
+            return Ok((0, false));
+        }
+        let lane = incoming.lane();
+        let incoming_daemon = incoming
+            .executor
+            .is_lane_attached()
+            .then_some(&incoming.executor.birth);
+        let mut retired_count = 0usize;
+        let mut retired_lane_attached = false;
+        loop {
+            let previous = {
+                let mut sessions = self.sessions.lock().unwrap();
+                let key = sessions
+                    .iter()
+                    .find(|(_, session)| {
+                        Self::is_conflicting_idle_executor(
+                            session,
+                            &lane,
+                            &incoming.executor.birth,
+                            incoming_daemon,
+                        )
+                    })
+                    .map(|(key, _)| key.clone());
+                key.and_then(|key| sessions.remove(&key))
+            };
+            let Some(previous) = previous else { break };
+            if !id.is_empty() {
+                say(engine, id, stage_message);
+            }
+            let (plan, start) = (previous.env.clone(), previous.start);
+            let lane_attached = previous.executor.is_lane_attached();
+            let birth = previous.executor.birth.clone();
+            let pid = birth.pid;
+            let ended = previous.executor.terminate();
+            self.retire_lane_session(&plan, start, &birth, lane_attached);
+            self.idle_changed();
+            if let Err(error) = ended {
+                if fail_on_error {
+                    return Err(group_memory_held(format!(
+                        "an idle executor on the group's GPUs could not exit: {error}"
+                    )));
+                }
+                tracing::warn!(
+                    "cross-executor eviction: ending idle executor {plan} (pid {pid}): {error}"
+                );
+            }
+            retired_count += 1;
+            retired_lane_attached |= lane_attached;
+            self.notes.note(serde_json::json!({
+                "event": note_event,
+                "pid": pid,
+                "plan": plan,
+                "incoming": incoming.env,
+                "gpus": lane,
+            }));
+        }
+        Ok((retired_count, retired_lane_attached))
+    }
+
+    /// Proactively retire idle sibling executors from a different OS process / executor family on
+    /// overlapping GPUs before starting or invoking a single-GPU (or already-started) GPU session.
+    ///
+    /// Standalone `cozy-llm` (`qwen4/ask`, `qwen3.6/ask`) allocates 20–38 GiB via raw
+    /// `cuMemAlloc_v2` outside the `varena` ledger, so `cozy-runtime` cannot evict it via ledger
+    /// asks. Retiring conflicting idle cross-executor processes here ensures both
+    /// `cozy-llm -> cozy-runtime` and `cozy-runtime -> cozy-llm` transitions start with clean VRAM.
+    fn prepare_gpu_call(&self, engine: &Engine, id: &str, incoming: &Session) -> io::Result<usize> {
+        let (retired_count, retired_lane_attached) = self.retire_conflicting_idle_executors(
+            engine,
+            id,
+            incoming,
+            "freeing GPUs from an idle executor",
+            "cross_executor_retired_idle",
+            false,
+        )?;
+        // When a non-daemon standalone executor (e.g. `cozy-llm`) just closed an idle
+        // `lane_attached` `cozy-runtime` lane on a dedicated host, give the daemon's async
+        // `ExecutorSession::drop` a short bounded window to release VMM slabs/VAE/sidecar VRAM
+        // back to CUDA before `Load` runs (non-fatal on timeout because the live node daemon
+        // retains its primary CUDA context).
+        if retired_count > 0
+            && retired_lane_attached
+            && !incoming.executor.is_lane_attached()
+            && !incoming.started
+            && self.config.host.mode == HostMode::Dedicated
+        {
+            let lane = incoming.lane();
+            let other: Vec<_> = self
+                .lanes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(run, _)| run.as_str() != id)
+                .map(|(_, lane)| lane.clone())
+                .collect();
+            let check: Vec<_> = lane
+                .filter(|index| !other.iter().any(|lane| lane.contains(index)))
+                .filter_map(|index| {
+                    platform::gpu::Device::open(&self.devices[index].entry)
+                        .ok()
+                        .map(|device| (index, device))
+                })
+                .collect();
+            let deadline = Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let epoch = engine.activity_epoch();
+                let still_busy = check.iter().any(|(_, device)| {
+                    device.read().ok().is_some_and(|reading| {
+                        !reading.display && reading.total.saturating_sub(reading.free) > IDLE_USE
+                    })
+                });
+                if !still_busy {
+                    break;
+                }
+                if !id.is_empty() && engine.get(id)?.cancel_actor.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "canceled while waiting for GPU memory",
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                engine.wait_activity(
+                    epoch,
+                    Some(remaining.min(std::time::Duration::from_millis(50))),
+                );
+            }
+        }
+        Ok(retired_count)
+    }
+
     /// NCCL's collective startup allocates directly in CUDA. A cooperative allocation
     /// can ask an idle tenant to trim, but this allocation cannot. Under the group's
     /// existing call permit, retire idle contexts on its lane before creating any rank.
@@ -1948,37 +2144,14 @@ impl Pool {
             .executor
             .is_lane_attached()
             .then_some(&incoming.executor.birth);
-        loop {
-            let previous = {
-                let mut sessions = self.sessions.lock().unwrap();
-                let key = sessions
-                    .iter()
-                    .find(|(_, session)| {
-                        session.lane().any(|device| lane.contains(&device))
-                            && !incoming_daemon.is_some_and(|daemon_birth| {
-                                session.executor.is_lane_attached()
-                                    && session.executor.birth == *daemon_birth
-                            })
-                    })
-                    .map(|(key, _)| key.clone());
-                key.and_then(|key| sessions.remove(&key))
-            };
-            let Some(previous) = previous else { break };
-            if !id.is_empty() {
-                say(engine, id, "freeing GPUs for the new group");
-            }
-            let (plan, start) = (previous.env.clone(), previous.start);
-            let lane_attached = previous.executor.is_lane_attached();
-            let birth = previous.executor.birth.clone();
-            let pid = birth.pid;
-            let ended = previous.executor.terminate();
-            self.retire_lane_session(&plan, start, &birth, lane_attached);
-            self.idle_changed();
-            if let Err(error) = ended {
-                return Err(group_memory_held(format!("an idle executor on the group's GPUs could not exit: {error}")));
-            }
-            self.notes.note(serde_json::json!({"event": "group_start_retired_idle", "pid": pid, "gpus": lane}));
-        }
+        let _ = self.retire_conflicting_idle_executors(
+            engine,
+            id,
+            incoming,
+            "freeing GPUs for the new group",
+            "group_start_retired_idle",
+            true,
+        )?;
 
         // On a multi-lane node-wide daemon, sibling lanes in the same process keep their CUDA
         // contexts intentionally and demote idle models to Host RAM in-process.
@@ -6306,8 +6479,12 @@ impl Pool {
         let (start, degree) = (session.start, plan.degree);
         // Weightless plans hold their GPUs in one process without forming a group.
         let ranks = if plan.slots.is_empty() { 1 } else { degree.max(1) };
-        if !session.started && ranks > 1 {
-            self.prepare_group_start(engine, id, session)?;
+        if degree > 0 {
+            if !session.started && ranks > 1 {
+                self.prepare_group_start(engine, id, session)?;
+            } else {
+                self.prepare_gpu_call(engine, id, session)?;
+            }
         }
         let construction = plan.construction.clone();
         // Live before what it let go is read: a release after this refuses its construction (tfs-303).
@@ -8733,6 +8910,148 @@ mod gpu_affinity_tests {
 
         pool.stop().expect("stop pool");
     }
+
+    #[test]
+    fn prepare_gpu_call_evicts_idle_cross_executor_on_overlapping_gpu_only() {
+        let (dir, pool) = make_pool("0,1");
+        let engine = Engine::open(&dir.path().join("exec"), pool.store.clone()).expect("engine");
+
+        // GPU 0 holds an idle standalone `cozy-llm` (`qwen4/ask`), GPU 1 holds an idle `cozy-llm`
+        // (`qwen3.6/ask`). Both are non-Strassen isolated executors in `Pool::sessions`.
+        let llm_gpu0 = make_stub_session(
+            "env-qwen4-ask",
+            0,
+            1,
+            BTreeMap::from([("qwen4-ask".to_owned(), Level::Gpu)]),
+        );
+        let llm_gpu0_birth = llm_gpu0.executor.birth.clone();
+        let llm_gpu1 = make_stub_session(
+            "env-qwen36-ask",
+            1,
+            1,
+            BTreeMap::from([("qwen36-ask".to_owned(), Level::Gpu)]),
+        );
+        let llm_gpu1_birth = llm_gpu1.executor.birth.clone();
+
+        assert!(matches!(
+            pool.keep_idle(&engine, llm_gpu0).expect("cache llm gpu0"),
+            Disposition::Cached
+        ));
+        assert!(matches!(
+            pool.keep_idle(&engine, llm_gpu1).expect("cache llm gpu1"),
+            Disposition::Cached
+        ));
+        assert_eq!(pool.sessions.lock().unwrap().len(), 2);
+
+        // 1. Incoming single-GPU `cozy-runtime` (`hunyuan-image-3`) on GPU 0 proactively evicts
+        //    GPU 0's idle `cozy-llm` process while leaving GPU 1's idle `cozy-llm` untouched.
+        let incoming_strassen = make_stub_session(
+            "env-strassen-unified",
+            0,
+            1,
+            BTreeMap::from([("hunyuan-image-3".to_owned(), Level::Gpu)]),
+        );
+        let retired = pool
+            .prepare_gpu_call(&engine, "", &incoming_strassen)
+            .expect("prepare_gpu_call strassen on gpu 0");
+        assert_eq!(retired, 1, "must retire conflicting idle cozy-llm on GPU 0");
+        assert!(
+            llm_gpu0_birth.ended().unwrap_or(false),
+            "evicted standalone cozy-llm on GPU 0 must have exited cleanly"
+        );
+        assert!(
+            !llm_gpu1_birth.ended().unwrap_or(true),
+            "disjoint GPU 1 idle cozy-llm must remain alive"
+        );
+        {
+            let sessions = pool.sessions.lock().unwrap();
+            assert_eq!(sessions.len(), 1);
+            assert!(sessions.contains_key(&session_key("env-qwen36-ask", 1)));
+        }
+
+        // 2. Return `cozy-runtime` idle on GPU 0, then verify reverse transition: incoming
+        //    standalone `cozy-llm` on GPU 0 retires idle `cozy-runtime` on GPU 0 only.
+        let strassen_birth = incoming_strassen.executor.birth.clone();
+        assert!(matches!(
+            pool.keep_idle(&engine, incoming_strassen)
+                .expect("cache strassen gpu0"),
+            Disposition::Cached
+        ));
+        let incoming_llm = make_stub_session(
+            "env-qwen4-ask-2",
+            0,
+            1,
+            BTreeMap::from([("qwen4-ask".to_owned(), Level::Gpu)]),
+        );
+        let retired_reverse = pool
+            .prepare_gpu_call(&engine, "", &incoming_llm)
+            .expect("prepare_gpu_call llm on gpu 0");
+        assert_eq!(retired_reverse, 1);
+        assert!(
+            strassen_birth.ended().unwrap_or(false),
+            "idle cozy-runtime on GPU 0 must exit when standalone cozy-llm takes GPU 0"
+        );
+        assert!(
+            pool.sessions
+                .lock()
+                .unwrap()
+                .contains_key(&session_key("env-qwen36-ask", 1)),
+            "disjoint GPU 1 idle session must still stay cached"
+        );
+
+        drop(incoming_llm);
+        pool.stop().expect("stop pool");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn end_idle_on_evicts_isolated_cozy_llm_before_older_strassen_session() {
+        let (dir, pool) = make_pool("0");
+        let engine = Engine::open(&dir.path().join("exec"), pool.store.clone()).expect("engine");
+
+        let strassen = make_stub_session(
+            "env-strassen-unified",
+            0,
+            1,
+            BTreeMap::from([("flux-2".to_owned(), Level::Gpu)]),
+        );
+        let llm = make_stub_session(
+            "env-qwen4-ask",
+            0,
+            1,
+            BTreeMap::from([("qwen4-ask".to_owned(), Level::Gpu)]),
+        );
+        let strassen_birth = strassen.executor.birth.clone();
+        let llm_birth = llm.executor.birth.clone();
+
+        assert!(matches!(
+            pool.keep_idle(&engine, strassen).expect("cache strassen"),
+            Disposition::Cached
+        ));
+        // Make `llm` strictly MORE recently used than `strassen` so LRU alone would pick `strassen`.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(matches!(
+            pool.keep_idle(&engine, llm).expect("cache llm"),
+            Disposition::Cached
+        ));
+
+        assert!(pool.end_idle_on(0, &[]));
+        assert!(
+            llm_birth.ended().unwrap_or(false),
+            "non-ledger isolated cozy-llm must be evicted before Strassen session"
+        );
+        assert!(
+            !strassen_birth.ended().unwrap_or(true),
+            "Strassen session must remain cached while isolated cozy-llm is evicted first"
+        );
+        {
+            let sessions = pool.sessions.lock().unwrap();
+            assert_eq!(sessions.len(), 1);
+            assert!(sessions.contains_key(&session_key("env-strassen-unified", 0)));
+        }
+
+        pool.stop().expect("stop pool");
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -8991,9 +9310,14 @@ if __name__ == "__main__":
         assert_eq!(gang.launch.mode, "node_daemon");
         assert_eq!(gang.executor.birth.pid, daemon_pid);
 
-        // `prepare_group_start` must NOT kill idle single-GPU lanes of the same NodeDaemon!
+        // `prepare_group_start` and `prepare_gpu_call` must NOT kill idle single-GPU lanes of the same NodeDaemon!
         pool.prepare_group_start(&engine, "gang-req-1", &gang)
             .expect("prepare_group_start keeps same-daemon lanes alive");
+        assert_eq!(
+            pool.prepare_gpu_call(&engine, "gang-req-1", &gang)
+                .expect("prepare_gpu_call keeps same-daemon lanes alive"),
+            0
+        );
         assert_eq!(
             pool.sessions.lock().unwrap().len(),
             2,
