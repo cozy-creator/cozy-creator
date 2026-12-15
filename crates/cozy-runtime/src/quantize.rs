@@ -4,7 +4,9 @@
 //! Reads the package's declarative `recipes` from `Start.package_interface`
 //! (`cozy.package.interface/1`), matches the recipe for the requested `lane` (and optional
 //! `recipe` name) against the source checkpoint's components and tensor keys, runs TensorFS's
-//! pure-Rust quantizer (`int8.convrot`, `fp8.rowwise`, `nvfp4`, `w4a8.convrot`), writes
+//! pure-Rust quantizer (Strassen `int8.convrot`, `fp8.rowwise`, `nvfp4`, `w4a8.convrot` for
+//! DiT/UNet components; native `ggml.q8_0`, `ggml.q4_k`, `ggml.q5_k`, `ggml.q6_k` via
+//! `ggml-ref/1` for `cozy-llama` LLMs, VLMs, text encoders, and prompt expanders), writes
 //! `metadata.provenance`, commits the resulting local tree in the machine's TensorFS store, and
 //! returns the tree digest for `Request::CheckpointItem` publication.
 
@@ -23,7 +25,7 @@ use tensorfs::format::{
     encode,
 };
 use tensorfs::{
-    Checkpoint, Client, Config, ConversionControl, Open, Quantization, QuantizeTensor,
+    Checkpoint, Client, Component, Config, ConversionControl, Open, Quantization, QuantizeTensor,
     WriterOptions,
 };
 
@@ -92,6 +94,143 @@ pub struct QuantizeOutput {
     pub cancelled: bool,
 }
 
+/// Default tensor key globs excluded whenever encoding with any `ggml.*` scheme so vision/audio
+/// encoders & projectors (synthesized separately into `mmproj`) and MoE router/shared-expert
+/// gates (required in F32 by `llama.cpp`) always stay plain BF16/F32.
+const GGML_DEFAULT_EXCLUDES: &[&str] = &[
+    "*visual.*",
+    "*vision_tower.*",
+    "*vision_model.*",
+    "*multi_modal_projector.*",
+    "*mm_projector.*",
+    "*embed_vision.*",
+    "*embed_audio.*",
+    "*mlp.gate.weight",
+    "*shared_expert_gate.weight",
+    "*block_sparse_moe.gate.weight",
+];
+
+/// Additional excludes for 256-element super-block `ggml.*` schemes (`ggml.q4_k`, `ggml.q5_k`,
+/// `ggml.q6_k`), keeping Qwen3.5 linear-attention output projections plain because their V-head
+/// column reorder (`head_dim = 128`) cannot permute half of a 256-element block in place.
+const GGML_BLOCK256_EXTRA_EXCLUDES: &[&str] = &["*linear_attn.out_proj.weight", "*ssm_out.weight"];
+
+/// Standalone `cozy-llama`-only recipe model classes that must always use native `ggml.*`
+/// encodings (`ggml.q8_0` / `ggml.q4_k`), never Strassen `int8.convrot`, `fp8.rowwise`, `nvfp4`,
+/// or `w4a8.convrot`.
+fn is_cozy_llama_model_class(class: &str) -> bool {
+    matches!(
+        class,
+        "VisionLM" | "Captioner" | "Upsampler" | "H3ImagePE" | "H3TextEncoder"
+    )
+}
+
+fn is_cozy_llama_arch_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "Qwen2_5_VLForConditionalGeneration"
+            | "Qwen2_5_VLModel"
+            | "Qwen2_5_VLTextModel"
+            | "qwen2_5_vl"
+            | "qwen2_5_vl_text"
+            | "qwen25vl"
+            | "Qwen3VLForConditionalGeneration"
+            | "Qwen3VLModel"
+            | "Qwen3VLTextModel"
+            | "qwen3_vl"
+            | "qwen3_vl_text"
+            | "qwen3vl"
+            | "Qwen3_5ForConditionalGeneration"
+            | "Qwen3_5ForCausalLM"
+            | "Qwen3_5Model"
+            | "Qwen3_5TextModel"
+            | "OpenJevModel"
+            | "qwen3_5"
+            | "qwen3_5_text"
+            | "qwen35"
+            | "Qwen3_5MoeForConditionalGeneration"
+            | "Qwen3_5MoeForCausalLM"
+            | "Qwen3_5MoeModel"
+            | "Qwen3_5MoeTextModel"
+            | "qwen3_5_moe"
+            | "qwen3_5_moe_text"
+            | "qwen35moe"
+            | "Qwen3ForCausalLM"
+            | "Qwen3Model"
+            | "qwen3"
+            | "Mistral3ForConditionalGeneration"
+            | "Mistral3Model"
+            | "Ministral3ForCausalLM"
+            | "Ministral3Model"
+            | "mistral3"
+            | "ministral3"
+            | "Gemma3ForConditionalGeneration"
+            | "Gemma3ForCausalLM"
+            | "Gemma3TextModel"
+            | "Gemma3Model"
+            | "gemma3"
+            | "gemma3_text"
+            | "Gemma4ForConditionalGeneration"
+            | "Gemma4UnifiedForConditionalGeneration"
+            | "Gemma4ForCausalLM"
+            | "Gemma4TextModel"
+            | "Gemma4Model"
+            | "gemma4"
+            | "gemma4_text"
+            | "LlamaForCausalLM"
+            | "LlamaModel"
+            | "llama"
+    )
+}
+
+/// Whether `comp` is a `cozy-llama`-only LLM/VLM/text-encoder component (as opposed to a native
+/// Strassen DiT, UNet, VAE, CLIP, HiDream-O1, or Hunyuan-Image-3 component).
+fn is_cozy_llama_component(comp: &Component) -> bool {
+    // HiDream-O1 is a pure-Strassen unified diffusion model whose checkpoint component reuses
+    // HuggingFace's `Qwen3VLForConditionalGeneration` class name; detect it via its diffusion keys.
+    if comp.tensors().iter().any(|t| {
+        matches!(
+            t.key.as_str(),
+            "model.x_embedder.proj1.weight"
+                | "model.t_embedder1.mlp.0.weight"
+                | "model.final_layer2.linear.weight"
+        )
+    }) {
+        return false;
+    }
+    let cls = comp.cls();
+    if cls.library == "cozy" && cls.name == "ggml" {
+        return true;
+    }
+    if is_cozy_llama_arch_tag(&cls.name) {
+        return true;
+    }
+    let cfg = comp.config();
+    if cfg
+        .get("architectures")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|arches| {
+            arches
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .any(is_cozy_llama_arch_tag)
+        })
+    {
+        return true;
+    }
+    if cfg
+        .get("model_type")
+        .and_then(JsonValue::as_str)
+        .is_some_and(is_cozy_llama_arch_tag)
+    {
+        return true;
+    }
+    cfg.get("text_config")
+        .and_then(|v| v.get("model_type"))
+        .and_then(JsonValue::as_str)
+        .is_some_and(is_cozy_llama_arch_tag)
+}
+
 #[derive(Clone, Debug)]
 struct SchemeSpec {
     encoding: Encoding,
@@ -100,6 +239,10 @@ struct SchemeSpec {
 }
 
 impl SchemeSpec {
+    fn is_ggml(&self) -> bool {
+        self.encoding.scheme.starts_with("ggml.")
+    }
+
     fn parse(name: &str) -> Result<Self, String> {
         match name {
             "int8.convrot" => Ok(Self {
@@ -126,8 +269,17 @@ impl SchemeSpec {
                 strategy: encode::W4A8_STRATEGY,
                 block: 256,
             }),
+            "ggml.q8_0" | "ggml.q4_k" | "ggml.q5_k" | "ggml.q6_k" | "ggml.q5_0" | "ggml.q5_1" => {
+                let ty = encode::ggml_written(name)
+                    .ok_or_else(|| format!("unsupported ggml quantization encoding {name:?}"))?;
+                Ok(Self {
+                    encoding: ty.encoding(),
+                    strategy: encode::GGML_REF_STRATEGY,
+                    block: ty.block,
+                })
+            }
             other => Err(format!(
-                "unsupported quantization encoding {other:?} in native Strassen quantizer"
+                "unsupported quantization encoding {other:?} in native quantizer"
             )),
         }
     }
@@ -151,6 +303,8 @@ struct RecipeEntry {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 struct RecipeModelSpec {
+    #[serde(default)]
+    class: String,
     #[serde(default)]
     component_use: BTreeMap<String, Vec<String>>,
 }
@@ -179,9 +333,37 @@ struct QuantizationPlan {
     output_precision: String,
 }
 
+fn check_cozy_llama_recipe_policy(
+    entry: &RecipeEntry,
+    default_scheme: &SchemeSpec,
+    overrides: &[(&str, SchemeSpec)],
+) -> Result<(), String> {
+    if !is_cozy_llama_model_class(&entry.model.class) {
+        return Ok(());
+    }
+    if !default_scheme.is_ggml() {
+        return Err(format!(
+            "recipe {:?} targets cozy-llama model class {:?} with non-ggml encoding {:?}; use ggml.q8_0 or ggml.q4_k",
+            entry.name, entry.model.class, default_scheme.encoding.scheme
+        ));
+    }
+    for (_, ov) in overrides {
+        if !ov.is_ggml() {
+            return Err(format!(
+                "recipe {:?} targets cozy-llama model class {:?} with non-ggml override encoding {:?}; use ggml.q8_0 or ggml.q4_k",
+                entry.name, entry.model.class, ov.encoding.scheme
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validate that `package_interface` declares at least one recipe matching `req.lane`
-/// (and `req.recipe` when specified).
-pub fn validate_request(package_interface: Option<&JsonValue>, req: &QuantizeRequest) -> Result<(), String> {
+/// (and `req.recipe` when specified), and reject legacy non-GGML `cozy-llama` recipes early.
+pub fn validate_request(
+    package_interface: Option<&JsonValue>,
+    req: &QuantizeRequest,
+) -> Result<(), String> {
     let recipes = parse_recipes(package_interface)?;
     let matching: Vec<&RecipeEntry> = recipes
         .iter()
@@ -197,6 +379,38 @@ pub fn validate_request(package_interface: Option<&JsonValue>, req: &QuantizeReq
                 format!(" (recipe {:?})", req.recipe)
             }
         ));
+    }
+    let mut last_policy_err: Option<String> = None;
+    let mut any_valid = false;
+    for entry in &matching {
+        let Ok(plan) = serde_json::from_value::<QuantizationPlan>(entry.plan.clone()) else {
+            any_valid = true;
+            continue;
+        };
+        if plan.kind != "quantization" {
+            any_valid = true;
+            continue;
+        }
+        let Ok(default_scheme) = SchemeSpec::parse(&plan.encoding) else {
+            any_valid = true;
+            continue;
+        };
+        let Ok(overrides) = plan
+            .encodings
+            .iter()
+            .map(|ov| Ok((ov.pattern.as_str(), SchemeSpec::parse(&ov.encoding)?)))
+            .collect::<Result<Vec<_>, String>>()
+        else {
+            any_valid = true;
+            continue;
+        };
+        match check_cozy_llama_recipe_policy(entry, &default_scheme, &overrides) {
+            Ok(()) => any_valid = true,
+            Err(err) => last_policy_err = Some(err),
+        }
+    }
+    if !any_valid && let Some(err) = last_policy_err {
+        return Err(err);
     }
     Ok(())
 }
@@ -413,6 +627,7 @@ fn select_for_recipe(
         .iter()
         .map(|ov| Ok((ov.pattern.as_str(), SchemeSpec::parse(&ov.encoding)?)))
         .collect::<Result<Vec<_>, String>>()?;
+    check_cozy_llama_recipe_policy(entry, &default_scheme, &overrides)?;
 
     let component_filter: Option<BTreeSet<&str>> = (!plan.components.is_empty())
         .then(|| plan.components.iter().map(String::as_str).collect());
@@ -426,6 +641,7 @@ fn select_for_recipe(
         {
             continue;
         }
+        let comp_is_cozy_llama = entry.model.class != "HiDreamO1" && is_cozy_llama_component(comp);
         for tensor in comp.tensors() {
             let full_key = format!("{}.{}", comp.name(), tensor.key);
             if plan
@@ -456,6 +672,31 @@ fn select_for_recipe(
                 .iter()
                 .find(|(pat, _)| matches_key(pat, &full_key, &tensor.key))
                 .map_or(&default_scheme, |(_, s)| s);
+            if comp_is_cozy_llama && !scheme.is_ggml() {
+                return Err(format!(
+                    "recipe {:?} would encode cozy-llama component {:?} ({}) tensor {:?} with non-ggml scheme {:?}; use ggml.q8_0 or ggml.q4_k",
+                    entry.name,
+                    comp.name(),
+                    comp.cls().name,
+                    tensor.key,
+                    scheme.encoding.scheme
+                ));
+            }
+            if scheme.is_ggml() {
+                if GGML_DEFAULT_EXCLUDES
+                    .iter()
+                    .any(|g| matches_key(g, &full_key, &tensor.key))
+                {
+                    continue;
+                }
+                if scheme.block >= 256
+                    && GGML_BLOCK256_EXTRA_EXCLUDES
+                        .iter()
+                        .any(|g| matches_key(g, &full_key, &tensor.key))
+                {
+                    continue;
+                }
+            }
             if *rows == 0 || *cols == 0 || cols % scheme.block != 0 {
                 continue;
             }
@@ -1140,8 +1381,8 @@ mod tests {
                 .find(|t| t.key == "model.layers.0.self_attn.q_proj.weight")
                 .unwrap();
             assert!(
-                matches!(&te_q.body, Body::Encoded { encoding, .. } if encoding.scheme == "int8.convrot"),
-                "Klein Qwen3 text_encoder q_proj must be int8.convrot"
+                matches!(&te_q.body, Body::Encoded { encoding, .. } if encoding.scheme == "ggml.q8_0"),
+                "Klein Qwen3 text_encoder q_proj must be native ggml.q8_0 (never int8.convrot)"
             );
 
             let vae = quantized.component("vae").unwrap();
@@ -1162,5 +1403,590 @@ mod tests {
                 Some(source_header_id.as_str())
             );
         }
+    }
+
+    #[test]
+    fn qwen3_q8_0_and_q4_k_recipes_encode_ggml_and_preserve_vision_and_moe_gates() {
+        let tmp = tempdir().expect("tempdir");
+        let store_dir = tmp.path().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = Client::new(Config {
+            cache_dir: store_dir.clone(),
+            ..Config::from_env()
+        })
+        .unwrap();
+
+        let source_ckpt = rt.block_on(async {
+            let mut w = client.writer(WriterOptions::default()).unwrap();
+            {
+                let mut model = w
+                    .component(
+                        "model",
+                        ClassRef::new(
+                            "transformers",
+                            "4.56.1",
+                            "Qwen3_5MoeForConditionalGeneration",
+                        ),
+                        Default::default(),
+                        None,
+                    )
+                    .unwrap();
+                for (key, seed) in [
+                    (
+                        "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+                        1,
+                    ),
+                    (
+                        "model.language_model.layers.0.linear_attn.out_proj.weight",
+                        2,
+                    ),
+                    ("model.language_model.layers.0.self_attn.q_proj.weight", 3),
+                    (
+                        "model.language_model.layers.0.mlp.experts.0.gate_proj.weight",
+                        4,
+                    ),
+                    ("model.language_model.layers.0.mlp.gate.weight", 5),
+                    (
+                        "model.language_model.layers.0.mlp.shared_expert_gate.weight",
+                        6,
+                    ),
+                    ("model.visual.blocks.0.attn.qkv.weight", 7),
+                    ("model.embed_vision.weight", 8),
+                ] {
+                    let bytes = synthetic_bf16_bytes(16, 256, seed);
+                    model
+                        .put(key, Dtype::BF16, &[16, 256], &mut Cursor::new(bytes))
+                        .unwrap();
+                }
+            }
+            w.commit().await.unwrap()
+        });
+        let source_header_id = source_ckpt.id().id();
+        let iface = api::builtins::find("qwen3")
+            .expect("qwen3 builtin")
+            .interface_value();
+
+        // 1. q8_0 lane: language_model linears -> ggml.q8_0; vision + embed_vision + MoE gates stay plain.
+        let mut sink = Vec::new();
+        let q8_req = QuantizeRequest {
+            lane: "q8_0".into(),
+            package: "_/qwen3".into(),
+            release: "0.13.1".into(),
+            recipe: String::new(),
+        };
+        validate_request(Some(&iface), &q8_req).expect("q8_0 recipe must validate");
+        let q8_out = execute(
+            "req-qwen3-q8",
+            &q8_req,
+            Some(&iface),
+            &source_header_id,
+            Some(&store_dir),
+            Some(&store_dir),
+            None,
+            0,
+            Arc::new(AtomicBool::new(false)),
+            &mut sink,
+        )
+        .expect("qwen3 q8_0 quantize must succeed");
+        assert_eq!(q8_out.recipe_name, "q8_0");
+        assert_eq!(q8_out.encoded_keys, 4);
+
+        let q8_ckpt = rt
+            .block_on(client.open(
+                &q8_out.tree_id,
+                &Open {
+                    gpus: Some(vec![]),
+                    local_files_only: true,
+                    lazy: true,
+                    ..Open::default()
+                },
+            ))
+            .unwrap();
+        let q8_model = q8_ckpt.component("model").unwrap();
+        let scheme_of = |comp: &Component, key: &str| -> Option<String> {
+            let t = comp.tensors().iter().find(|t| t.key == key).unwrap();
+            match &t.body {
+                Body::Data(_) => None,
+                Body::Encoded { encoding, .. } => Some(encoding.scheme.clone()),
+            }
+        };
+        assert_eq!(
+            scheme_of(
+                q8_model,
+                "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"
+            )
+            .as_deref(),
+            Some("ggml.q8_0")
+        );
+        assert_eq!(
+            scheme_of(
+                q8_model,
+                "model.language_model.layers.0.linear_attn.out_proj.weight"
+            )
+            .as_deref(),
+            Some("ggml.q8_0")
+        );
+        assert_eq!(
+            scheme_of(
+                q8_model,
+                "model.language_model.layers.0.self_attn.q_proj.weight"
+            )
+            .as_deref(),
+            Some("ggml.q8_0")
+        );
+        assert_eq!(
+            scheme_of(
+                q8_model,
+                "model.language_model.layers.0.mlp.experts.0.gate_proj.weight"
+            )
+            .as_deref(),
+            Some("ggml.q8_0")
+        );
+        assert_eq!(
+            scheme_of(q8_model, "model.language_model.layers.0.mlp.gate.weight"),
+            None,
+            "MoE router gate must stay plain BF16/F32"
+        );
+        assert_eq!(
+            scheme_of(
+                q8_model,
+                "model.language_model.layers.0.mlp.shared_expert_gate.weight"
+            ),
+            None,
+            "MoE shared expert gate must stay plain BF16/F32"
+        );
+        assert_eq!(
+            scheme_of(q8_model, "model.visual.blocks.0.attn.qkv.weight"),
+            None,
+            "vision tower must stay plain BF16/F32"
+        );
+        assert_eq!(
+            scheme_of(q8_model, "model.embed_vision.weight"),
+            None,
+            "embed_vision must stay plain BF16/F32"
+        );
+
+        // 2. q4_k lane: MLP experts -> ggml.q4_k; attention & linear_attn.out_proj -> ggml.q8_0;
+        //    vision, embed_vision, and MoE gates stay plain BF16/F32.
+        let mut sink_q4 = Vec::new();
+        let q4_req = QuantizeRequest {
+            lane: "q4_k".into(),
+            package: "_/qwen3".into(),
+            release: "0.13.1".into(),
+            recipe: String::new(),
+        };
+        validate_request(Some(&iface), &q4_req).expect("q4_k recipe must validate");
+        let q4_out = execute(
+            "req-qwen3-q4",
+            &q4_req,
+            Some(&iface),
+            &source_header_id,
+            Some(&store_dir),
+            Some(&store_dir),
+            None,
+            0,
+            Arc::new(AtomicBool::new(false)),
+            &mut sink_q4,
+        )
+        .expect("qwen3 q4_k quantize must succeed");
+        assert_eq!(q4_out.recipe_name, "q4_k");
+        assert_eq!(q4_out.encoded_keys, 4);
+
+        let q4_ckpt = rt
+            .block_on(client.open(
+                &q4_out.tree_id,
+                &Open {
+                    gpus: Some(vec![]),
+                    local_files_only: true,
+                    lazy: true,
+                    ..Open::default()
+                },
+            ))
+            .unwrap();
+        let q4_model = q4_ckpt.component("model").unwrap();
+        assert_eq!(
+            scheme_of(
+                q4_model,
+                "model.language_model.layers.0.mlp.experts.0.gate_proj.weight"
+            )
+            .as_deref(),
+            Some("ggml.q4_k")
+        );
+        assert_eq!(
+            scheme_of(
+                q4_model,
+                "model.language_model.layers.0.linear_attn.out_proj.weight"
+            )
+            .as_deref(),
+            Some("ggml.q8_0")
+        );
+        assert_eq!(
+            scheme_of(
+                q4_model,
+                "model.language_model.layers.0.self_attn.q_proj.weight"
+            )
+            .as_deref(),
+            Some("ggml.q8_0")
+        );
+        assert_eq!(
+            scheme_of(q4_model, "model.language_model.layers.0.mlp.gate.weight"),
+            None
+        );
+        assert_eq!(
+            scheme_of(
+                q4_model,
+                "model.language_model.layers.0.mlp.shared_expert_gate.weight"
+            ),
+            None
+        );
+        assert_eq!(
+            scheme_of(q4_model, "model.visual.blocks.0.attn.qkv.weight"),
+            None
+        );
+        assert_eq!(scheme_of(q4_model, "model.embed_vision.weight"), None);
+    }
+
+    #[test]
+    fn refuses_non_ggml_recipe_on_cozy_llama_models_and_components() {
+        // 1. Standalone cozy-llama model class with legacy int8.convrot / nvfp4 / w4a8.convrot /
+        //    fp8.rowwise is refused early in `validate_request`.
+        for (lane, enc) in [
+            ("int8", "int8.convrot"),
+            ("fp8", "fp8.rowwise"),
+            ("nvfp4", "nvfp4"),
+            ("w4a8", "w4a8.convrot"),
+        ] {
+            let legacy_iface = json!({
+                "recipes": [{
+                    "name": lane,
+                    "lane": lane,
+                    "model": { "class": "VisionLM", "component_use": { "ask": ["model"] } },
+                    "plan": {
+                        "kind": "quantization",
+                        "components": ["model"],
+                        "encoding": enc,
+                        "include": ["model.model.language_model.layers.*.self_attn.q_proj.weight"],
+                        "output_precision": "preserve"
+                    }
+                }]
+            });
+            let req = QuantizeRequest {
+                lane: lane.into(),
+                package: "_/qwen3".into(),
+                release: "0.13.1".into(),
+                recipe: String::new(),
+            };
+            let err = validate_request(Some(&legacy_iface), &req)
+                .expect_err("legacy non-ggml VisionLM recipe must be refused");
+            assert!(
+                err.contains("ggml.q8_0"),
+                "refusal should mention ggml.q8_0, got: {err}"
+            );
+        }
+
+        // 2. Mixed checkpoint recipe that tries to encode a Qwen3ForCausalLM `text_encoder`
+        //    component with `int8.convrot` instead of `ggml.q8_0` is refused by `pick_recipe`.
+        let tmp = tempdir().expect("tempdir");
+        let store_dir = tmp.path().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = Client::new(Config {
+            cache_dir: store_dir,
+            ..Config::from_env()
+        })
+        .unwrap();
+        let ckpt = rt.block_on(async {
+            let mut w = client.writer(WriterOptions::default()).unwrap();
+            {
+                let mut te = w
+                    .component(
+                        "text_encoder",
+                        ClassRef::new("transformers", "4.56.1", "Qwen3ForCausalLM"),
+                        Default::default(),
+                        None,
+                    )
+                    .unwrap();
+                let bytes = synthetic_bf16_bytes(16, 256, 9);
+                te.put(
+                    "model.layers.0.self_attn.q_proj.weight",
+                    Dtype::BF16,
+                    &[16, 256],
+                    &mut Cursor::new(bytes),
+                )
+                .unwrap();
+            }
+            w.commit().await.unwrap()
+        });
+        let mixed_legacy_iface = json!({
+            "recipes": [{
+                "name": "legacy_int8",
+                "lane": "int8",
+                "model": { "class": "Flux2", "component_use": { "encode": ["text_encoder"] } },
+                "plan": {
+                    "kind": "quantization",
+                    "components": ["text_encoder"],
+                    "encoding": "int8.convrot",
+                    "include": ["text_encoder.model.layers.*_proj.weight"],
+                    "output_precision": "preserve"
+                }
+            }]
+        });
+        let req = QuantizeRequest {
+            lane: "int8".into(),
+            package: "_/flux-2".into(),
+            release: "0.13.2".into(),
+            recipe: String::new(),
+        };
+        let err = pick_recipe(&ckpt, Some(&mixed_legacy_iface), &req)
+            .err()
+            .expect("non-ggml encoding on cozy-llama text_encoder must be refused");
+        assert!(
+            err.contains("cozy-llama component") && err.contains("ggml.q8_0"),
+            "unexpected refusal message: {err}"
+        );
+    }
+
+    #[test]
+    fn hidream_o1_int8_recipe_allows_int8_convrot_on_qwen3vl_class_component() {
+        let tmp = tempdir().expect("tempdir");
+        let store_dir = tmp.path().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = Client::new(Config {
+            cache_dir: store_dir.clone(),
+            ..Config::from_env()
+        })
+        .unwrap();
+
+        // 1. Real HiDream-O1 layout: `Qwen3VLForConditionalGeneration` + diffusion keys
+        //    (`model.x_embedder.proj1.weight`, etc.) must not be treated as a cozy-llama component.
+        let hidream_ckpt = rt.block_on(async {
+            let mut w = client.writer(WriterOptions::default()).unwrap();
+            {
+                let mut model = w
+                    .component(
+                        "model",
+                        ClassRef::new("transformers", "5.17.0", "Qwen3VLForConditionalGeneration"),
+                        Default::default(),
+                        None,
+                    )
+                    .unwrap();
+                for (key, seed) in [
+                    ("model.language_model.layers.0.self_attn.q_proj.weight", 1),
+                    ("model.language_model.layers.0.mlp.gate_proj.weight", 2),
+                    ("model.x_embedder.proj1.weight", 3),
+                ] {
+                    let bytes = synthetic_bf16_bytes(16, 256, seed);
+                    model
+                        .put(key, Dtype::BF16, &[16, 256], &mut Cursor::new(bytes))
+                        .unwrap();
+                }
+            }
+            w.commit().await.unwrap()
+        });
+        assert!(
+            !is_cozy_llama_component(hidream_ckpt.component("model").unwrap()),
+            "HiDream-O1 component carrying diffusion keys must not be classified as cozy-llama"
+        );
+
+        // 2. Minimal synthetic checkpoint without diffusion keys still succeeds via
+        //    `hidream-o1`'s builtin `HiDreamO1` recipe class exemption.
+        let minimal_ckpt = rt.block_on(async {
+            let mut w = client.writer(WriterOptions::default()).unwrap();
+            {
+                let mut model = w
+                    .component(
+                        "model",
+                        ClassRef::new("transformers", "5.17.0", "Qwen3VLForConditionalGeneration"),
+                        Default::default(),
+                        None,
+                    )
+                    .unwrap();
+                let bytes = synthetic_bf16_bytes(16, 256, 4);
+                model
+                    .put(
+                        "model.language_model.layers.0.self_attn.q_proj.weight",
+                        Dtype::BF16,
+                        &[16, 256],
+                        &mut Cursor::new(bytes),
+                    )
+                    .unwrap();
+            }
+            w.commit().await.unwrap()
+        });
+        let iface = api::builtins::find("hidream-o1")
+            .expect("hidream-o1 builtin")
+            .interface_value();
+        let req = QuantizeRequest {
+            lane: "int8".into(),
+            package: "_/hidream-o1".into(),
+            release: "0.13.2".into(),
+            recipe: String::new(),
+        };
+        validate_request(Some(&iface), &req).expect("hidream-o1 int8 must validate");
+        let mut sink = Vec::new();
+        let out = execute(
+            "req-hidream-int8",
+            &req,
+            Some(&iface),
+            &minimal_ckpt.id().id(),
+            Some(&store_dir),
+            Some(&store_dir),
+            None,
+            0,
+            Arc::new(AtomicBool::new(false)),
+            &mut sink,
+        )
+        .expect("hidream-o1 int8.convrot quantize must succeed");
+        assert_eq!(out.recipe_name, "int8");
+        assert_eq!(out.encoded_keys, 1);
+
+        let quantized = rt
+            .block_on(client.open(
+                &out.tree_id,
+                &Open {
+                    gpus: Some(vec![]),
+                    local_files_only: true,
+                    lazy: true,
+                    ..Open::default()
+                },
+            ))
+            .unwrap();
+        let q_proj = quantized
+            .component("model")
+            .unwrap()
+            .tensors()
+            .iter()
+            .find(|t| t.key == "model.language_model.layers.0.self_attn.q_proj.weight")
+            .unwrap();
+        assert!(
+            matches!(&q_proj.body, Body::Encoded { encoding, .. } if encoding.scheme == "int8.convrot"),
+            "HiDream-O1 q_proj must encode as int8.convrot"
+        );
+    }
+
+    #[test]
+    fn ggml_block256_default_q4_k_excludes_linear_attn_out_proj_and_ssm_out() {
+        let tmp = tempdir().expect("tempdir");
+        let store_dir = tmp.path().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = Client::new(Config {
+            cache_dir: store_dir.clone(),
+            ..Config::from_env()
+        })
+        .unwrap();
+
+        let ckpt = rt.block_on(async {
+            let mut w = client.writer(WriterOptions::default()).unwrap();
+            {
+                let mut model = w
+                    .component(
+                        "model",
+                        ClassRef::new("transformers", "4.56.1", "Qwen3_5ForConditionalGeneration"),
+                        Default::default(),
+                        None,
+                    )
+                    .unwrap();
+                for (key, seed) in [
+                    ("model.language_model.layers.0.self_attn.q_proj.weight", 1),
+                    (
+                        "model.language_model.layers.0.linear_attn.out_proj.weight",
+                        2,
+                    ),
+                    ("model.language_model.layers.0.ssm_out.weight", 3),
+                ] {
+                    let bytes = synthetic_bf16_bytes(16, 256, seed);
+                    model
+                        .put(key, Dtype::BF16, &[16, 256], &mut Cursor::new(bytes))
+                        .unwrap();
+                }
+            }
+            w.commit().await.unwrap()
+        });
+
+        let iface = json!({
+            "recipes": [{
+                "name": "pure_q4_k",
+                "lane": "q4_k",
+                "model": { "class": "VisionLM", "component_use": { "ask": ["model"] } },
+                "plan": {
+                    "kind": "quantization",
+                    "components": ["model"],
+                    "encoding": "ggml.q4_k",
+                    "include": ["model.model.language_model.layers.*.weight"],
+                    "output_precision": "preserve"
+                }
+            }]
+        });
+        let req = QuantizeRequest {
+            lane: "q4_k".into(),
+            package: "_/qwen3.5".into(),
+            release: "0.13.1".into(),
+            recipe: String::new(),
+        };
+        let mut sink = Vec::new();
+        let out = execute(
+            "req-q4k-block256",
+            &req,
+            Some(&iface),
+            &ckpt.id().id(),
+            Some(&store_dir),
+            Some(&store_dir),
+            None,
+            0,
+            Arc::new(AtomicBool::new(false)),
+            &mut sink,
+        )
+        .expect("block-256 ggml.q4_k quantize must succeed");
+        assert_eq!(out.encoded_keys, 1);
+
+        let quantized = rt
+            .block_on(client.open(
+                &out.tree_id,
+                &Open {
+                    gpus: Some(vec![]),
+                    local_files_only: true,
+                    lazy: true,
+                    ..Open::default()
+                },
+            ))
+            .unwrap();
+        let model = quantized.component("model").unwrap();
+        let scheme_of = |key: &str| -> Option<String> {
+            let t = model.tensors().iter().find(|t| t.key == key).unwrap();
+            match &t.body {
+                Body::Data(_) => None,
+                Body::Encoded { encoding, .. } => Some(encoding.scheme.clone()),
+            }
+        };
+        assert_eq!(
+            scheme_of("model.language_model.layers.0.self_attn.q_proj.weight").as_deref(),
+            Some("ggml.q4_k")
+        );
+        assert_eq!(
+            scheme_of("model.language_model.layers.0.linear_attn.out_proj.weight"),
+            None,
+            "block-256 ggml.q4_k must keep linear_attn.out_proj.weight plain BF16"
+        );
+        assert_eq!(
+            scheme_of("model.language_model.layers.0.ssm_out.weight"),
+            None,
+            "block-256 ggml.q4_k must keep ssm_out.weight plain BF16"
+        );
     }
 }

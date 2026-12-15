@@ -110,8 +110,9 @@ fn original(kinds: &[String]) -> bool {
 
 /// The checkpoint `model` names, as the model's card lists it (its org's members see every checkpoint):
 /// a checkpoint by id, or a release's lane of original weights (its only lane when it has one). A
-/// 4-bit lane is written only from original weights (owner, 2026-10-22): from a checkpoint holding
-/// none it would stack two rounds of 4-bit error.
+/// 4-bit lane (owner, 2026-10-22) or native GGML lane (`q8_0`, `q6_k`, `q5_k`, `q4_k`, `q4_k_m`)
+/// is written only from original weights: from a checkpoint holding none it would stack two rounds
+/// of quantization error.
 async fn checkpoint(api: &Api, hub: &Origin, model: &ModelRef, lane: &str) -> Result<Source, Refusal> {
     let (model_id, release, id) = match model {
         ModelRef::Hub { model: model_id, release } => (model_id, release.as_deref(), None),
@@ -159,9 +160,13 @@ async fn checkpoint(api: &Api, hub: &Origin, model: &ModelRef, lane: &str) -> Re
             (checkpoint, picked.header.clone(), picked.kinds.clone())
         }
     };
-    if matches!(lane, "nvfp4" | "w4a8" | "svdq-nvfp4") && !original(&kinds) {
+    if matches!(
+        lane,
+        "nvfp4" | "w4a8" | "svdq-nvfp4" | "q4_k" | "q4_k_m" | "q5_k" | "q6_k" | "q8_0"
+    ) && !original(&kinds)
+    {
         let message = format!(
-            "{model_id}@{} holds no original weights ({}): a {lane} lane from them stacks two rounds of 4-bit error",
+            "{model_id}@{} holds no original weights ({}): a {lane} lane from them stacks two rounds of quantization error",
             checkpoint.id(),
             kinds.join(", ")
         );
