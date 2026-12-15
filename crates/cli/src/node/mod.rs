@@ -28,6 +28,8 @@ mod yaml;
 const GET: &str = "Examples
   cozy get                     one line per node
   cozy get shot_1 shot_2       each node's every field, as a file apply takes
+  cozy get shot_1 --prompt-context summary   inspect the saved rewrite input without running a model
+  cozy get shot_1 --prompt-context beats.0.description --full --json   exact messages for a beat
   cozy get shot_1 --takes      every take, not only the approved, the newest and what's going
   cozy get shot_1.12           take 12 of it
   cozy get shot_1.12 --full --json   include its saved fields and output digests
@@ -56,6 +58,12 @@ pub(crate) struct Get {
     /// Every take of each node.
     #[arg(long)]
     takes: bool,
+    /// Read one saved prompt's rewrite context without inference. --full or --json includes exact messages.
+    #[arg(long, value_name = "FIELD", requires = "names", conflicts_with_all = ["takes", "all"])]
+    prompt_context: Option<String>,
+    /// Inspect the Original draft or the current model's Enhanced draft. Defaults to Enhanced when nonblank.
+    #[arg(long, value_name = "SOURCE", requires = "prompt_context", value_parser = ["original", "enhanced"])]
+    prompt_source: Option<String>,
 }
 
 /// What a file of nodes can hold: a kind, a tool's block, a field of it.
@@ -140,6 +148,60 @@ impl Project {
 }
 
 pub(crate) async fn get(ctx: &Context, args: Get) -> Result<ExitCode, Error> {
+    if let Some(field) = args.prompt_context {
+        let [name] = args.names.as_slice() else {
+            return Err(Error::new(
+                Kind::Usage,
+                "prompt_context_node",
+                "--prompt-context needs exactly one node",
+            )
+            .next("cozy get NAME --prompt-context FIELD"));
+        };
+        let project = Project::current(ctx).await?;
+        let path = project.at(&["assets", name, "prompt-context"]);
+        let source = args.prompt_source.as_deref().unwrap_or("active");
+        let context: Value = project
+            .calcifer
+            .get_query(&path, &[("field", field.as_str()), ("source", source)])
+            .await?;
+        if ctx.json {
+            output::json(&context);
+        } else {
+            output::view(
+                ctx,
+                &context,
+                &[
+                    "name",
+                    "rev",
+                    "tool",
+                    "model_key",
+                    "profile_label",
+                    "schema_source",
+                    "source",
+                    "supports_negative",
+                    "request.tool",
+                    "request.field",
+                    "request.prompt",
+                    "request.mode",
+                    "request.aspect_ratio",
+                    "request.supports_negative",
+                    "effective.negative_prompt",
+                    "preserve",
+                    "workflow",
+                    "expert",
+                ],
+            )?;
+            if !ctx.full {
+                let option = args
+                    .prompt_source
+                    .map_or_else(String::new, |source| format!(" --prompt-source {source}"));
+                let next =
+                    format!("cozy get {name} --prompt-context {field}{option} --full --json");
+                output::next(ctx, &[next.as_str()]);
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let project = Project::current(ctx).await?;
     if args.names.is_empty() && !args.all {
         if args.takes {
@@ -1419,5 +1481,56 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("summary: Fast composition")));
         assert!(lines.iter().any(|l| l.contains("prompting.dialect: natural")));
         assert!(lines.iter().any(|l| l.contains("recommended: cfg=5, steps=25")));
+    }
+
+    #[test]
+    fn get_prompt_context_flags_parse_and_enforce_conflicts() {
+        use clap::Parser as _;
+
+        #[derive(clap::Parser, Debug)]
+        struct GetCmd {
+            #[command(flatten)]
+            args: Get,
+        }
+
+        let plain = GetCmd::try_parse_from(["get", "shot_1", "--prompt-context", "summary"]).unwrap();
+        assert_eq!(plain.args.names, vec!["shot_1"]);
+        assert_eq!(plain.args.prompt_context.as_deref(), Some("summary"));
+        assert_eq!(plain.args.prompt_source, None);
+
+        let orig = GetCmd::try_parse_from([
+            "get",
+            "shot_1",
+            "--prompt-context",
+            "instructions",
+            "--prompt-source",
+            "original",
+        ])
+        .unwrap();
+        assert_eq!(orig.args.prompt_source.as_deref(), Some("original"));
+
+        // --prompt-context requires NAME and conflicts with --takes and --all.
+        assert!(GetCmd::try_parse_from(["get", "--prompt-context", "summary"]).is_err());
+        assert!(
+            GetCmd::try_parse_from(["get", "shot_1", "--prompt-context", "summary", "--takes"])
+                .is_err()
+        );
+        assert!(
+            GetCmd::try_parse_from(["get", "shot_1", "--prompt-context", "summary", "--all"])
+                .is_err()
+        );
+        // --prompt-source requires --prompt-context and accepts only original or enhanced.
+        assert!(GetCmd::try_parse_from(["get", "shot_1", "--prompt-source", "original"]).is_err());
+        assert!(
+            GetCmd::try_parse_from([
+                "get",
+                "shot_1",
+                "--prompt-context",
+                "summary",
+                "--prompt-source",
+                "active",
+            ])
+            .is_err()
+        );
     }
 }

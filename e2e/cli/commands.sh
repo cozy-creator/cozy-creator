@@ -9,6 +9,11 @@ entrypoints() {
   step "public commands and explicit project creation"
   ARGV_LOG="$OUT/argv.log" python3 "$here/entrypoints.py" --cozy "$COZY" --out "$OUT/entrypoints" \
     || check "entrypoints: see $OUT/entrypoints/results.json"
+  if [ "${RUNNER_OS:-Linux}" = Linux ]; then
+    step "read saved prompt context without a model"
+    ARGV_LOG="$OUT/argv.log" COZY="$COZY" bash "$here/prompt-context.sh" > "$OUT/prompt-context.log" 2>&1 \
+      || check "prompt-context: $(tail -c 2000 "$OUT/prompt-context.log")"
+  fi
 }
 
 # cl-1179 (Paul, 11-17: "we should also open the webui anyway, because they can select between different projects in it anyway"): `cozy open`
