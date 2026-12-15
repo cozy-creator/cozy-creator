@@ -1153,4 +1153,71 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn force_bf16_components_are_not_quantized_in_builtin_recipes() {
+        let ph3 = find("p-h3-image").expect("p-h3-image builtin");
+        let ph3_doc: serde_json::Value =
+            serde_json::from_str(ph3.interface_json).expect("valid p-h3-image.json");
+        for recipe in ph3_doc["recipes"].as_array().expect("recipes array") {
+            let comps = recipe["plan"]["components"]
+                .as_array()
+                .expect("plan.components");
+            assert!(
+                !comps.iter().any(|c| c == "vae"),
+                "p-h3-image recipe {} must not quantize force_bf16 vae",
+                recipe["name"]
+            );
+            if let Some(include) = recipe["plan"]["include"].as_array() {
+                assert!(
+                    !include
+                        .iter()
+                        .filter_map(|p| p.as_str())
+                        .any(|p| p.starts_with("vae.")),
+                    "p-h3-image recipe {} must not include vae patterns",
+                    recipe["name"]
+                );
+            }
+        }
+        assert_eq!(ph3.interface().recipes.len(), 3);
+
+        let sdxl = find("sdxl").expect("sdxl builtin");
+        let sdxl_doc: serde_json::Value =
+            serde_json::from_str(sdxl.interface_json).expect("valid sdxl.json");
+        for recipe in sdxl_doc["recipes"].as_array().expect("recipes array") {
+            let comps = recipe["plan"]["components"]
+                .as_array()
+                .expect("plan.components");
+            assert!(
+                !comps
+                    .iter()
+                    .any(|c| c == "text_encoder" || c == "text_encoder_2"),
+                "sdxl recipe {} must not quantize force_bf16 CLIP encoders",
+                recipe["name"]
+            );
+            if let Some(include) = recipe["plan"]["include"].as_array() {
+                assert!(
+                    !include.iter().filter_map(|p| p.as_str()).any(|p| {
+                        p.starts_with("text_encoder.") || p.starts_with("text_encoder_2.")
+                    }),
+                    "sdxl recipe {} must not include CLIP patterns",
+                    recipe["name"]
+                );
+            }
+        }
+        assert_eq!(sdxl.interface().recipes.len(), 3);
+
+        let h3 = find("minimax-h3").expect("minimax-h3 builtin");
+        let h3_doc: serde_json::Value =
+            serde_json::from_str(h3.interface_json).expect("valid minimax-h3.json");
+        assert!(
+            !h3_doc["recipes"]
+                .as_array()
+                .expect("recipes array")
+                .iter()
+                .any(|r| r["name"] == "upscaler_int8"),
+            "minimax-h3 must not declare upscaler_int8 recipe for force_bf16 Conv3d upscaler"
+        );
+        assert_eq!(h3.interface().recipes.len(), 6);
+    }
 }
