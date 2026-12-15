@@ -1,7 +1,5 @@
 //! `POST /v1/machines/{name}/update`: a machine's native Engine (`cozy` binary), Strassen runtime
 //! binaries/bundle (`--strassen`), and machine settings (`--gpu-memory-limit`, `--mode`).
-//! Legacy Python Runtime, TensorFS wheel, and PyTorch updates are retired and fail loudly with
-//! `legacy_python_update_retired` (`PR-CUTOVER-1`).
 use std::{path::Path, sync::Arc};
 
 use axum::{
@@ -71,31 +69,38 @@ fn older_minor(machine: &str, own: &str) -> bool {
     }
 }
 
-/// Unconditionally refuses legacy Python wheel (`runtime`/`tensorfs`) and PyTorch (`torch`) machine
-/// updates (`legacy_python_update_retired`).
-pub(crate) fn refuse_legacy_python_update(machine: &str, ask: &MachineUpdate) -> Result<(), Error> {
-    let mut retired = Vec::new();
-    if ask.runtime.is_some() {
-        retired.push("runtime");
+/// Picks the software components to update on a flagless `cozy machine update`
+/// given the Hub's `GET /v1/software` target and the machine's current status.
+///
+/// Strassen is co-updated only alongside a `cozy` update (`cozy_moves`), so an independent
+/// Strassen patch never causes repeated no-op re-updates while `status.node.version` already
+/// matches `target.cozy` (explicit `--strassen <tag>` handles standalone Strassen hot-swaps).
+fn hub_update_components(
+    target: &api::hub::types::Software,
+    status: &MachineStatus,
+    placed_cozy: bool,
+) -> Vec<(&'static str, Component)> {
+    let moves = |running: &str, wanted: &str| {
+        running != wanted && (target.pinned || newer(wanted, running))
+    };
+    let mut asked = Vec::new();
+    let cozy = target.cozy.trim();
+    let cozy_moves = !cozy.is_empty() && moves(&status.node.version, cozy);
+    if cozy_moves && !placed_cozy {
+        asked.push(("engine", Component::Version(cozy.to_owned())));
     }
-    if ask.tensorfs.is_some() {
-        retired.push("tensorfs");
+    let strassen = target.strassen.trim();
+    if cozy_moves && !strassen.is_empty() {
+        let tag = if platform::release::strassen_tag_valid(strassen) {
+            strassen.to_owned()
+        } else {
+            format!("strassen-v{}", strassen.trim_start_matches('v'))
+        };
+        if platform::release::strassen_tag_valid(&tag) {
+            asked.push(("strassen", Component::Version(tag)));
+        }
     }
-    if ask.torch {
-        retired.push("torch");
-    }
-    if retired.is_empty() {
-        return Ok(());
-    }
-    Err(Error::new(
-        Kind::Conflict,
-        "legacy_python_update_retired",
-        format!(
-            "{machine} runs native Strassen only; legacy Python updates ({}) are retired. Update its Cozy binary with `--engine` or its Strassen runtime with `--strassen` instead.",
-            retired.join(", ")
-        ),
-    )
-    .remedy("Use `--engine` or `--strassen` with `cozy machine update`"))
+    asked
 }
 
 impl Machines {
@@ -186,7 +191,6 @@ impl Machines {
             return Ok((Updating { machine, run: Some(run), target: row.target }, false));
         }
         let m = self.show(text).await?;
-        refuse_legacy_python_update(&m.name, &ask)?;
         let mut asked = vec![];
         for (member, component) in [
             ("engine", ask.engine),
@@ -235,10 +239,7 @@ impl Machines {
                         }
                     }
                 };
-                let moves = |running: &str, wanted: &str| running != wanted && (target.pinned || newer(wanted, running));
-                if let Some(cozy) = target.cozy.as_deref().filter(|cozy| moves(&status.node.version, cozy) && placed.is_none()) {
-                    asked.push(("engine", Component::Version(cozy.into())));
-                }
+                asked.extend(hub_update_components(&target, status, placed.is_some()));
             }
         }
         let settings = ask.gpu_memory_limit.is_some() || ask.mode.is_some();
@@ -319,13 +320,8 @@ impl Machines {
             if built == "dev" {
                 named.push(format!("{member} {} (dev)", version.as_deref().unwrap_or(&file)));
             }
-            // A v0.28 rental only recognizes its previous wire key for this first
-            // engine upgrade. Keep both the payload and its staged input in sync.
-            let field = if member == "engine" && self.dev && m.kind == MachineKind::Rental {
-                bootstrap_field(m.status.as_ref().map_or("", |s| s.node.version.as_str()))
-            } else { member };
             inputs.push(v1::InputFile {
-                field: field.into(),
+                field: member.into(),
                 digest: input.digest.to_string(),
                 length: input.length,
                 media_type: match member {
@@ -336,7 +332,7 @@ impl Machines {
                 .into(),
                 order: 0,
             });
-            payload.insert(field.into(), match member {
+            payload.insert(member.into(), match member {
                 "engine" => version.unwrap_or_else(|| "dev".into()),
                 _ => file,
             }.into());
@@ -603,20 +599,12 @@ fn measured(build: DevBuild) -> Result<(String, StagedInput, Option<String>), Er
     Ok((name, StagedInput { path, digest: sha256, length }, version))
 }
 
-// Only the upgrade to a source-capable engine crosses this wire boundary.
-// Old clients, flags and Python updates remain retired.
-const V028_ENGINE: &str = "tensord";
-
-fn bootstrap_field(running: &str) -> &'static str {
-    if running.trim_start_matches('v').starts_with("0.28.") { V028_ENGINE } else { "engine" }
-}
-
 /// What a machine that carried out update `spec` reports: its `cozy` release, Strassen digest, and mode.
 pub(crate) fn wanted(spec: &v1::RunSpec) -> Vec<(&'static str, Value)> {
     let payload: Value = spec.payload.as_ref().and_then(|p| serde_json::from_str(p.0.get()).ok()).unwrap_or_default();
     let mut want = vec![];
-    let dev = spec.inputs.iter().any(|input| input.field == "engine" || input.field == V028_ENGINE);
-    for member in ["engine", V028_ENGINE, "cozy"] {
+    let dev = spec.inputs.iter().any(|input| input.field == "engine");
+    for member in ["engine", "cozy"] {
         match payload[member].as_str() {
             Some("dev") if dev => want.push(("dev", true.into())),
             Some(version) => want.push(("version", version.into())),
@@ -692,16 +680,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dev_bootstrap_preserves_the_upgrade_target_across_the_wire_rename() {
-        assert_eq!(bootstrap_field("0.28.0"), V028_ENGINE);
-        assert_eq!(bootstrap_field("0.29.0-dev+ga7ab8b82"), "engine");
-        assert_eq!(bootstrap_field(""), "engine");
+    fn wanted_reads_engine_and_cozy_versions() {
         let spec = v1::RunSpec {
             kind: v1::RunKind::Update,
-            payload: Some(v1::Json::parse(serde_json::json!({(V028_ENGINE): "0.29.0-dev+ga7ab8b82"}).to_string()).unwrap()),
+            payload: Some(v1::Json::parse(r#"{"engine":"0.2.0"}"#).unwrap()),
             ..Default::default()
         };
-        assert_eq!(wanted(&spec), vec![("version", Value::from("0.29.0-dev+ga7ab8b82"))]);
+        assert_eq!(wanted(&spec), vec![("version", Value::from("0.2.0"))]);
     }
 
     #[test]
@@ -729,33 +714,79 @@ mod tests {
     }
 
     #[test]
-    fn legacy_python_machine_update_refused_unconditionally() {
-        let err = refuse_legacy_python_update(
-            "amagi",
-            &MachineUpdate { runtime: Some(Component::Version("0.49.0".into())), ..Default::default() },
-        )
-        .unwrap_err();
-        assert_eq!(err.code, "legacy_python_update_retired");
-        assert!(err.message.contains("amagi"));
+    fn hub_update_components_checks_cozy_and_strassen_skew() {
+        let mut status = MachineStatus::default();
+        status.node.version = "0.1.0".into();
 
-        let err = refuse_legacy_python_update(
-            "local",
-            &MachineUpdate { tensorfs: Some(Component::Version("0.29.0".into())), ..Default::default() },
-        )
-        .unwrap_err();
-        assert_eq!(err.code, "legacy_python_update_retired");
+        // Up-to-date on cozy -> empty even if strassen has an independent patch (prevents loop;
+        // standalone Strassen hot-swaps use explicit `--strassen <tag>`).
+        let same = api::hub::types::Software {
+            protocol_version: 1,
+            cozy: "0.1.0".into(),
+            strassen: "strassen-v0.1.0".into(),
+            ..Default::default()
+        };
+        assert!(hub_update_components(&same, &status, false).is_empty());
 
-        let err = refuse_legacy_python_update(
-            "local",
-            &MachineUpdate { torch: true, ..Default::default() },
-        )
-        .unwrap_err();
-        assert_eq!(err.code, "legacy_python_update_retired");
+        let strassen_patch_only = api::hub::types::Software {
+            cozy: "0.1.0".into(),
+            strassen: "strassen-v0.1.1".into(),
+            ..Default::default()
+        };
+        assert!(hub_update_components(&strassen_patch_only, &status, false).is_empty());
 
-        assert!(refuse_legacy_python_update(
-            "amagi",
-            &MachineUpdate { engine: Some(Component::Version("0.29.0".into())), ..Default::default() },
-        )
-        .is_ok());
+        // When cozy advances, strassen co-updates (including bare semver normalization and RC tags);
+        // placed cozy skips engine while still co-updating strassen.
+        let both = api::hub::types::Software {
+            cozy: "0.2.0".into(),
+            strassen: "0.2.0".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            hub_update_components(&both, &status, false),
+            vec![
+                ("engine", Component::Version("0.2.0".into())),
+                ("strassen", Component::Version("strassen-v0.2.0".into())),
+            ]
+        );
+        assert_eq!(
+            hub_update_components(&both, &status, true),
+            vec![("strassen", Component::Version("strassen-v0.2.0".into()))]
+        );
+
+        let with_rc_tag = api::hub::types::Software {
+            cozy: "0.2.0".into(),
+            strassen: "strassen-rc-0.2.0".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            hub_update_components(&with_rc_tag, &status, false),
+            vec![
+                ("engine", Component::Version("0.2.0".into())),
+                ("strassen", Component::Version("strassen-rc-0.2.0".into())),
+            ]
+        );
+
+        // Older unpinned target is skipped; pinned target downgrades both.
+        status.node.version = "0.2.0".into();
+        let older_unpinned = api::hub::types::Software {
+            cozy: "0.1.0".into(),
+            strassen: "strassen-v0.1.0".into(),
+            pinned: false,
+            ..Default::default()
+        };
+        assert!(hub_update_components(&older_unpinned, &status, false).is_empty());
+
+        let older_pinned = api::hub::types::Software {
+            pinned: true,
+            ..older_unpinned
+        };
+        assert_eq!(
+            hub_update_components(&older_pinned, &status, false),
+            vec![
+                ("engine", Component::Version("0.1.0".into())),
+                ("strassen", Component::Version("strassen-v0.1.0".into())),
+            ]
+        );
     }
 }

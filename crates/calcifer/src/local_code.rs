@@ -348,7 +348,6 @@ pub(crate) fn installed(run: Run) -> Result<Installed, Error> {
 
 pub(crate) struct Prepared {
     pub package: String,
-    pub from: Option<crate::checkout::From>,
     pub source: v1::LocalSource,
     pub files: Vec<StagedInput>,
     pub interface: Option<Value>,

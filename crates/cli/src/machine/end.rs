@@ -309,13 +309,10 @@ pub(crate) async fn update(
         )
     };
     let ask = MachineUpdate {
-        runtime: None,
-        tensorfs: None,
         engine,
         strassen,
         gpu_memory_limit,
         mode,
-        torch: false,
     };
     let dev = matches!(ask.engine, Some(Component::File(_)));
     let named = ask.engine.is_some();
@@ -385,7 +382,6 @@ fn activate_request(version: &str, status: Option<&MachineStatus>) -> Option<Mac
     }
     Some(MachineUpdate {
         engine: Some(Component::Version(version.into())),
-        torch: false,
         ..Default::default()
     })
 }
@@ -742,7 +738,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn activate_request_always_omits_torch() {
+    fn activate_request_updates_when_behind_and_skips_when_current() {
         for status in [
             MachineStatus {
                 node: calcifer::NodeStatus {
@@ -761,7 +757,7 @@ mod tests {
             },
         ] {
             let req = activate_request("0.29.0", Some(&status)).unwrap();
-            assert!(!req.torch, "machines must never receive torch: true");
+            assert_eq!(req.engine, Some(Component::Version("0.29.0".into())));
         }
 
         let current = MachineStatus {

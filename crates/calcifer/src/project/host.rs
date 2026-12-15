@@ -325,7 +325,7 @@ impl Host {
                 return Err(Error::new(Kind::Unavailable, "renderer_not_described", said));
             };
             let release = prepared.source.manifest.trim_start_matches("sha256:").chars().take(12).collect();
-            let summary = prepared.from.map(|from| from.summary).unwrap_or_default();
+            let summary = String::new();
             return Ok(Package { name: prepared.package, release, local: Some(path), manifest: prepared.source.manifest, moved: None, named, digest: String::new(), summary, builtin_override: None, builtin_card: None, document });
         }
         let first = on.first().cloned().unwrap_or_else(|| On::Machine("local".into()));
@@ -349,7 +349,7 @@ impl Host {
             // Its estimate names it by its manifest (`Package::estimated`): without it, no machine quotes it.
             let manifest = read.source.manifest;
             let release = manifest.trim_start_matches("sha256:").chars().take(12).collect();
-            let summary = read.from.map(|from| from.summary).unwrap_or_default();
+            let summary = String::new();
             let document = read.interface.unwrap_or_default();
             Ok(Package { name: read.package, release, local: Some(path), manifest, moved: None, named, digest: String::new(), summary, builtin_override: None, builtin_card: None, document })
         }).await

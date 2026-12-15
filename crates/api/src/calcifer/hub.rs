@@ -400,7 +400,6 @@ pub struct ModelDetail {
     /// Newest first.
     pub releases: Vec<ModelRelease>,
     /// Newest first; empty to anyone but the model's members.
-    #[serde(alias = "commits")]
     pub checkpoints: Vec<ModelCheckpoint>,
 }
 
@@ -425,7 +424,6 @@ pub struct ModelRelease {
 pub struct ModelLane {
     pub lane: String,
     /// `sha256:<hex>`.
-    #[serde(alias = "commit")]
     pub checkpoint: String,
     pub bytes: i64,
     /// Its header's schemes and dtypes.
@@ -452,7 +450,6 @@ pub struct Provenance {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ModelCheckpoint {
-    #[serde(alias = "commit")]
     pub checkpoint: String,
     pub lane: String,
     pub bytes: i64,
@@ -610,7 +607,6 @@ pub struct ModelReleaseAsk {
     pub hub: Option<String>,
     pub version: String,
     /// `sha256:<hex>`.
-    #[serde(alias = "commits")]
     pub checkpoints: Vec<String>,
 }
 
@@ -647,7 +643,6 @@ pub struct ModelDeleted {
     pub release: Option<String>,
     /// One checkpoint; absent when the whole model went.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(alias = "commit")]
     pub checkpoint: Option<String>,
 }
 
@@ -872,7 +867,6 @@ pub struct ModelUpload {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct RecordedCheckpoint {
-    #[serde(alias = "commit")]
     pub checkpoint: String,
     pub from: String,
     pub lane: String,

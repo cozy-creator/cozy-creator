@@ -46,7 +46,7 @@ pub struct InProcessError {
 
 impl InProcessError {
     pub fn new(error: Error) -> Self {
-        let status = error.kind.http_status();
+        let status = error.http_status();
         Self { status, error }
     }
 

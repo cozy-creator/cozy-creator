@@ -773,7 +773,7 @@ jobs:
           export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
           git -C .tensorhub rev-parse HEAD > "$RUNNER_TEMP/e2e/provenance/hub-source.txt"
           bash .creator/e2e/skew/run.sh --hub-src .tensorhub --cozy-bin "$BINARY" \
-            --runtime "$RUNTIME" --tensorfs "$TENSORFS" --out "$RUNNER_TEMP/e2e" \
+            --out "$RUNNER_TEMP/e2e" \
             --command .creator/e2e/cli/projectvault-isolated.sh 2>&1 | node .creator/e2e/publish/scrub.js
       - name: The installed proof used the exact archive binary
         if: always() && steps.archive.outputs.binary_sha256 != ''
@@ -960,13 +960,11 @@ jobs:
           export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
           privacy_artifacts=()
           [[ '${{ matrix.shard }}' != containment* ]] || privacy_artifacts=(--private-artifacts)
-          # local-code's isolated Hub pins Runtime 0.45.0 / TensorFS 0.24.1: runtime_floor's machine moves there, held by nothing (cl-952).
-          # selfupdate's pins the software of the line before GitHub's Latest, then restarts it on the Latest's (e2e/releases.py,
+          # selfupdate's isolated Hub pins the previous cozy line before GitHub's Latest, then restarts it on Latest (e2e/releases.py,
           # e2e/cli/selfupdate.sh, cl-978).
           software=()
           shard='${{ matrix.shard }}'
-          [[ ${shard%%@*} != local-code ]] || software=(--software 0.45.0,0.24.1)
-          if [[ ${shard%%@*} == selfupdate ]]; then eval "$(python3 -I .creator/e2e/releases.py)"; software=(--software "$PREVIOUS_RUNTIME,$PREVIOUS_TENSORFS"); fi
+          if [[ ${shard%%@*} == selfupdate ]]; then eval "$(python3 -I .creator/e2e/releases.py)"; software=(--software "$PREVIOUS"); fi
           bash .creator/e2e/skew/run.sh --hub-bin "$RUNNER_TEMP/fixture-hub" --candidates "$CANDIDATES" --admin "${privacy_artifacts[@]}" --out "$RUNNER_TEMP/e2e/hub" \
             "${software[@]}" \
             --command .creator/e2e/isolated.sh -- cli \
@@ -1452,11 +1450,8 @@ jobs:
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           until [ -S "$XDG_RUNTIME_DIR/bus" ]; do sleep 1; done
           export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
-          sdk=()
-          [ -z "$RUNTIME" ] || sdk+=(--runtime "$RUNTIME")
-          [ -z "$TENSORFS" ] || sdk+=(--tensorfs "$TENSORFS")
           bash .creator/e2e/skew/run.sh --hub-src .tensorhub --client "$CLIENT" --cozy-min "$MIN" \
-            "${sdk[@]}" --out "$RUNNER_TEMP/e2e"
+            --out "$RUNNER_TEMP/e2e"
       - if: always()
         uses: ./.creator/e2e/publish
         with:

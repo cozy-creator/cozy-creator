@@ -1688,12 +1688,11 @@ ssh_sessions?: number,
 models_bytes: number, };
 
 /**
- * `POST /v1/machines/{name}/update` (with an `Idempotency-Key`): the machine's Runtime, TensorFS
- * and engine (its `cozy` binary) in one update run and one restart. Each is a release, or a file
- * on this computer (a dev build: a wheel, or a `cozy` binary). With none named, each moves to its
- * Hub's target.
+ * `POST /v1/machines/{name}/update` (with an `Idempotency-Key`): the machine's engine (its `cozy`
+ * binary), Strassen runtime, and settings in one update run. Each is a release, or a file on this
+ * computer (a dev build). With none named, each moves to its Hub's target.
  */
-export type MachineUpdate = { runtime?: Component | null, tensorfs?: Component | null, engine?: Component | null,
+export type MachineUpdate = { engine?: Component | null,
 /**
  * Zero-Python Strassen runtime binaries/bundle (`strassen-v*`/`strassen-rc-*` release tag or dev build).
  */
@@ -1705,12 +1704,7 @@ gpu_memory_limit?: number | null,
 /**
  * Shared/Dedicated category, applied after the ordinary drain and restart.
  */
-mode?: MachineMode | null,
-/**
- * The machine's own PyTorch base at the version its Hub names, installed now rather than at its first run
- * (`cozy doctor --fix`, `cozy update`; cl-1030). An update naming nothing asks it too.
- */
-torch?: boolean, };
+mode?: MachineMode | null, };
 
 /**
  * The file people mean by a version, and what is measured of it so far.

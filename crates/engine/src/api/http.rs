@@ -42,7 +42,7 @@ impl From<Error> for Refusal {
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
         let status = self.1.unwrap_or_else(|| {
-            StatusCode::from_u16(self.0.kind.http_status()).unwrap_or(StatusCode::BAD_REQUEST)
+            StatusCode::from_u16(self.0.http_status()).unwrap_or(StatusCode::BAD_REQUEST)
         });
         (status, Json(Envelope { error: self.0 })).into_response()
     }

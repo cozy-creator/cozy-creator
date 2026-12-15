@@ -17,29 +17,24 @@
 # upload), publish, download, delete. A client older than --cozy-min that names its version (`cozy/<version>`, from
 # 0.23.0) must instead be refused at every step with the typed client_too_old naming `cozy update`. Any 5xx fails.
 # --candidates takes e2e/candidates' $CANDIDATES: its --engine file (or version) or its --release's Linux archive is the
-# client, with its --runtime and --tensorfs. --command runs a focused suite instead of the cells: `FILE OUT COZY RUNTIME
-# TENSORFS ARGS...`, signed in, as the Hub's admin with --admin. --software RUNTIME,TENSORFS[,COZY] pins the Hub's software (what
-# `cozy machine update <machine>` naming nothing moves a machine to, and the cozy that updates itself for a package, cl-978). A
-# cell restarts the Hub with other settings by e2e/skew/rehub.sh.
+# client. --command runs a focused suite instead of the cells: `FILE OUT COZY "" "" ARGS...`, signed in, as the Hub's admin
+# with --admin. --software COZY[,STRASSEN] pins the Hub's software (what `cozy machine update <machine>` naming nothing moves
+# a machine to). A cell restarts the Hub with other settings by e2e/skew/rehub.sh.
 set -uo pipefail
 E2E=$(cd "$(dirname "$0")/.." && pwd) HERE=$(cd "$(dirname "$0")/../../release-gate" && pwd)
 START=$PWD
-SRC= HUB_BIN= CLIENT= BIN= CHECKS= COMMAND= OUT= MIN= RT= TF= PUBLICATION_LOG= CLIENT_READY= ADMIN= RELEASE= PRIVATE_ARTIFACTS= SOFTWARE=
+SRC= HUB_BIN= CLIENT= BIN= CHECKS= COMMAND= OUT= MIN= PUBLICATION_LOG= CLIENT_READY= ADMIN= RELEASE= PRIVATE_ARTIFACTS= SOFTWARE=
 COMMAND_ARGS=()
 while [ $# -gt 0 ]; do
   case $1 in
     --hub-src) SRC=$(cd "$2" && pwd) || exit 2;; --hub-bin) HUB_BIN=$(cd "$2" && pwd) || exit 2;;
     --client) CLIENT=${2#v};; --cozy-bin) BIN=$(realpath "$2") || exit 2;; --checks) CHECKS=$(realpath "$2") || exit 2;; --out) OUT=$2;; --cozy-min) MIN=$2;;
-    --runtime) RT=$2; if [ -f "$RT" ]; then RT=$(realpath "$RT"); fi;;
-    --tensorfs) TF=$2; if [ -f "$TF" ]; then TF=$(realpath "$TF"); fi;;
     --candidates)
       read -r -a cand <<< "$2"
       for ((i = 0; i + 1 < ${#cand[@]}; i += 2)); do
         v=${cand[i + 1]}
         case ${cand[i]} in
           --engine) if [ -f "$v" ]; then BIN=$(realpath "$v"); else CLIENT=${v#v}; fi;;
-          --runtime) RT=$v; if [ -f "$RT" ]; then RT=$(realpath "$RT"); fi;;
-          --tensorfs) TF=$v; if [ -f "$TF" ]; then TF=$(realpath "$TF"); fi;;
           --release) RELEASE=$(realpath "$v") || exit 2;;
         esac
       done;;
@@ -99,7 +94,7 @@ HUB=http://127.0.0.1:$HUB_PORT S3=http://127.0.0.1:$S3_PORT S3KEY=skew S3SECRET=
 MINIO=RELEASE.2025-09-07T16-13-09Z  # the archived repository's last release; its source still builds
 # Canonical: the Hub refuses a scratch path that isn't clean, and macOS's $TMPDIR ends in a slash.
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/cozy-hub-fixture.XXXXXX") && WORK=$(cd "$WORK" && pwd -P) || exit 1
-PG_NAME=cozy-skew-pg-$$-$RANDOM PG_BIN='' SEED_CA_MANAGER='' SEED_CA_PREVIOUS=''
+PG_NAME=cozy-skew-pg-$$-$RANDOM PG_BIN=''
 cleanup() {
   local status=$?
   [ ! -s "$WORK/hub.pid" ] || HUBPID=$(cat "$WORK/hub.pid")
@@ -109,14 +104,6 @@ cleanup() {
   if [ "$OS" = Linux ]; then docker rm -f "$PG_NAME" >/dev/null 2>&1 || true
   elif [ -n "$PG_BIN" ]; then "$PG_BIN/pg_ctl" -D "$(native "$WORK/pg")" -m immediate stop >/dev/null 2>&1 || true; fi
   [ ! -f "$WORK/requests.jsonl" ] || cp "$WORK/requests.jsonl" "$OUT/hub-requests.jsonl"
-  case $SEED_CA_MANAGER in
-    systemd)
-      if [ -n "$SEED_CA_PREVIOUS" ]; then systemctl --user set-environment "SSL_CERT_FILE=$SEED_CA_PREVIOUS"
-      else systemctl --user unset-environment SSL_CERT_FILE; fi ;;
-    launchd)
-      if [ -n "$SEED_CA_PREVIOUS" ]; then launchctl setenv SSL_CERT_FILE "$SEED_CA_PREVIOUS"
-      else launchctl unsetenv SSL_CERT_FILE; fi ;;
-  esac
   rm -rf "$WORK"
   lingering
   return "$status"
@@ -150,15 +137,6 @@ lingering() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-
-# The exact selected SDK is available from this fixture's existing ingress for the
-# lifetime of seeding and the cells. Never resolve a rolling RC in this layer.
-if [ -n "$COMMAND" ] && [ -n "${RT:-${E2E_SEED_RUNTIME:-}}" ]; then
-  uv run -q --no-project "$E2E/seed_sdk.py" prepare \
-    --runtime "${RT:-$E2E_SEED_RUNTIME}" --tensorfs "${TF:-${E2E_SEED_TENSORFS:-}}" --directory "$WORK" \
-    > "$OUT/seed-sdk-prepare.log" 2>&1 || die cohort "the selected SDK could not be staged: $(tail -c 500 "$OUT/seed-sdk-prepare.log")"
-  export COZY_TEST_SEED_SDK=$WORK/seed-sdk.json
-fi
 
 # The store, the database, the Hub.
 TOOLS=${SKEW_TOOLS:-$OUT/tools}
@@ -221,6 +199,13 @@ ORIGIN=$(head -1 ingress.addr | tr -d '\r'); [ -n "$ORIGIN" ] || die hub "the in
 # Machines rent from the docker provider, which hands them the ingress's CA. With no Docker Engine there are none to rent.
 provider=(--set rental.hub_ca_path="$(native "$WORK/ca.pem")" --set provider.kind=docker)
 [ "$OS" = Linux ] || provider=(--set provider.kind=runpod)
+software_flags=()
+if [ -n "$SOFTWARE" ]; then
+  sw_cozy=$(cut -d, -f1 <<< "$SOFTWARE")
+  sw_strassen=$(cut -s -d, -f2 <<< "$SOFTWARE")
+  [ -z "$sw_cozy" ] || software_flags+=(--set "software.cozy=$sw_cozy")
+  [ -z "$sw_strassen" ] || software_flags+=(--set "software.strassen=$sw_strassen")
+fi
 hub=("$WORK/tensorhub$EXE" --config "$(native "$CONFIG")"
   --set env.name=development --set server.host=127.0.0.1 --set server.http_port=$HUB_PORT --set server.public_origin=$ORIGIN
   --set auth.issuer=$ORIGIN/v1/auth "${provider[@]}"
@@ -230,8 +215,7 @@ hub=("$WORK/tensorhub$EXE" --config "$(native "$CONFIG")"
   --set storage.backend.access_key_id=$S3KEY --set storage.backend.secret_access_key=$S3SECRET
   --set storage.repo_cas.bucket=repo --set storage.package_source.bucket=source
   --set package_release.scratch_root="$(native "$WORK/release")" ${MIN:+--set clients.cozy_min=$MIN}
-  ${SOFTWARE:+--set software.runtime=$(cut -d, -f1 <<< "$SOFTWARE") --set software.tensorfs=$(cut -d, -f2 <<< "$SOFTWARE")}
-  ${SOFTWARE:+--set software.cozy=$(cut -s -d, -f3 <<< "$SOFTWARE")})
+  "${software_flags[@]}")
 (umask 077; printf '%s\0' "${hub[@]}" > "$WORK/hub-command.argv")
 export COZY_TEST_HUB_COMMAND_FILE=$WORK/hub-command.argv
 # AuthKit requires keys.json inside auth.keys_path (tensorhub v0.44+ / AuthKit v1.65+); keys.go writes
@@ -258,28 +242,6 @@ export COZY_TEST_HUB_CA=$WORK/ca.pem
 export COZY_TEST_HUB_REQUEST_LOG=$WORK/requests.jsonl
 # While this file exists the ingress takes machines' capability redemptions and answers nothing (cl-1189, ingress.go).
 export COZY_TEST_HUB_HOLD=$WORK/hold-grants
-if [ -n "${COZY_TEST_SEED_SDK:-}" ]; then
-  # Keep the normal public roots while adding the already-owned fixture's root.
-  python3 - "$WORK/ca.pem" "$WORK/seed-ca.pem" <<'PY'
-from pathlib import Path
-import ssl, sys
-roots = ''.join(ssl.DER_cert_to_PEM_cert(root) for root in ssl.create_default_context().get_ca_certs(binary_form=True))
-Path(sys.argv[2]).write_text(roots + Path(sys.argv[1]).read_text())
-PY
-  export SSL_CERT_FILE=$(native "$WORK/seed-ca.pem")
-  # Login starts Calcifer through the OS manager, which does not inherit this shell's
-  # environment. Its uv reader and floor fetch must trust the same fixture as the cells.
-  if [ "$OS" = Linux ] && systemctl --user show-environment > /dev/null 2>&1; then
-    SEED_CA_PREVIOUS=$(systemctl --user show-environment | python3 -c 'import shlex,sys; print(next((shlex.split(line)[0].split("=", 1)[1] for line in sys.stdin if line.startswith("SSL_CERT_FILE=")), ""))')
-    systemctl --user set-environment "SSL_CERT_FILE=$SSL_CERT_FILE" || die cohort "could not give Calcifer the fixture CA"
-    SEED_CA_MANAGER=systemd
-  elif [ "$OS" = macOS ]; then
-    SEED_CA_PREVIOUS=$(launchctl getenv SSL_CERT_FILE || true)
-    launchctl setenv SSL_CERT_FILE "$SSL_CERT_FILE" || die cohort "could not give Calcifer the fixture CA"
-    SEED_CA_MANAGER=launchd
-  fi
-  cp "$COZY_TEST_SEED_SDK" "$OUT/seed-sdk.json"
-fi
 
 # The client, as its release installs it; every cozy process reads config.toml's hub_url. Its ingress and store are on
 # loopback too: declared local (`local_origins`), as no URL a run or a Hub answer names ever is.
@@ -350,7 +312,7 @@ fi
 # but its shell variables/traps cannot alter this runner's cleanup ownership.
 if [ -n "$COMMAND" ]; then
   # From where this runner was started: its arguments may be relative to it.
-  (cd "$START" && bash "$COMMAND" "$OUT/command" "$COZY_BIN" "$RT" "$TF" "${COMMAND_ARGS[@]}")
+  (cd "$START" && bash "$COMMAND" "$OUT/command" "$COZY_BIN" "" "" "${COMMAND_ARGS[@]}")
   command_status=$?
   if [ "$command_status" = 0 ]; then expect "fixture command" PASS "the focused suite completed"
   else expect "fixture command" FAIL "the focused suite exited $command_status"; fi
@@ -364,14 +326,6 @@ HB=$OUT/hub HUB_URL=$HUB
 . "$E2E/run.sh"
 if ! older "$CLIENT" 0.24.0; then run_project "$OUT/project" || die project "could not initialize the fixture project"; fi
 . "$HERE/suites/hub/lib.sh"
-if [ -n "$RT$TF" ]; then
-  update=(machine update local)
-  [ -z "$RT" ] || update+=(--runtime "$RT")
-  [ -z "$TF" ] || update+=(--tensorfs "$TF")
-  cozy --json "${update[@]}" -y > candidate-update.json 2>&1 || die candidates "candidate update failed: $(tail -c 300 candidate-update.json)"
-fi
-TWF=$TF
-if [ -n "$TF" ] && [ ! -f "$TF" ] && [[ $TF != *://* ]]; then TWF="tensorfs==$TF"; fi
 log "account and catalog"; hub_account
 [ -n "$WHO" ] || verdict
 require_test_hub "$HUB" || die isolation "the publication account requires the owned fixture Hub"
@@ -382,36 +336,6 @@ log "model upload by the machine, publish, download, delete"; hub_models
 log "package publish, then install on the machine (its first environment: slow on a fresh runner)"; hub_publish
 hub_do package-install ok package install "$WHO/$HUB_PKG" --on local
 if ! older "$CLIENT" 0.24.0; then hub_packages; fi
-# skew_newer (cl-978): a release whose cozy-runtime floor only a newer cozy's line runs (NEXT: the next line's Runtime, on
-# PyPI). A client before cozy's self-update (0.26) is refused, typed, naming `cozy update`, at its run and its install, and so
-# is its machine's move to the Hub's software (`cozy machine update local`, what its machine's refusals name), which it
-# can't run; never a 5xx. A newer client updates itself (e2e/cli/selfupdate.sh).
-skew_newer() {
-  local next dir=$HB/pkg-newer name=ci-next-$R code
-  case $CLIENT in
-    0.24.*) next=0.46.0 ;;
-    *) log "skew newer: no released Runtime needs a cozy newer than $CLIENT yet"; return 0 ;;
-  esac
-  rm -rf "$dir" && cp -r "$HERE/suites/hub/pkg" "$dir" &&
-    sed -i "s/^name = \"ci-hub-pkg\"/name = \"$name\"/; s/\"cozy-runtime>=0.30\"/\"cozy-runtime>=$next\"/" "$dir/pyproject.toml" || return 1
-  (cd "$dir" && hub_do newer-publish ok package publish -y) || return 0
-  for verb in run install software; do
-    case $verb in
-      run) (cd "$RUN_PROJECT" && timeout 1200 "$COZY_BIN" --json run "$WHO/$name/echo" text=newer --on "$M") > "$HB/newer-$verb.out" 2>&1 < /dev/null; code=$? ;;
-      install) timeout 1200 "$COZY_BIN" --json package install "$WHO/$name" --on "$M" > "$HB/newer-$verb.out" 2>&1 < /dev/null; code=$? ;;
-      software) timeout 1200 "$COZY_BIN" --json machine update "$M" -y > "$HB/newer-$verb.out" 2>&1 < /dev/null; code=$? ;;
-    esac
-    log "skew newer $verb (cozy $CLIENT, $name needs cozy-runtime>=$next): exit $code: $(grep -o '"code": *"[^"]*"\|"message": *"[^"]*"\|"next": *\[[^]]*\]' "$HB/newer-$verb.out" | head -6 | tr '\n' ' ')"
-    if hub_5xx "$HB/newer-$verb.out"; then
-      expect "skew newer-$verb" FAIL "cozy $CLIENT: a server failure: $(tail -c 300 "$HB/newer-$verb.out")"
-    elif [ "$code" != 0 ] && grep -q 'cozy update' "$HB/newer-$verb.out" && ! grep -q '"code": *"internal"' "$HB/newer-$verb.out"; then
-      expect "skew newer-$verb" PASS "cozy $CLIENT refused $name (cozy-runtime>=$next), naming cozy update: $(grep -o '"message": *"[^"]*"' "$HB/newer-$verb.out" | head -1)"
-    else
-      expect "skew newer-$verb" FAIL "cozy $CLIENT → exit $code, not a refusal naming cozy update: $(tail -c 400 "$HB/newer-$verb.out")"
-    fi
-  done
-}
-if ! older "$CLIENT" 0.24.0; then skew_newer; fi
 if [ -n "$CHECKS" ]; then
   . "$CHECKS" "${COMMAND_ARGS[@]}"
   checks_status=$?

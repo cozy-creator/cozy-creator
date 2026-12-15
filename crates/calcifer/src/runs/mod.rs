@@ -15,7 +15,7 @@ use axum::{
     response::Response,
 };
 use api::{
-    calcifer::{Kind as RunKind, MachineEstimate, MachineKind, MachineState, Note, NoteLevel, On, RunEstimate, RunQuote, RunRequest, StagedInput, SubmitRun, Submitted, Warning},
+    calcifer::{Kind as RunKind, MachineEstimate, MachineKind, MachineState, Note, NoteLevel, On, RunEstimate, RunQuote, RunRequest, StagedInput, SubmitRun, Submitted},
     code::LocalCode,
     error::{Error, Kind},
     interface::{Callable, Interface, Slot},
@@ -44,7 +44,6 @@ pub(crate) async fn submit(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Refusal> {
     let body = body?;
-    prebuilt(&body)?;
     let ask: RunRequest = parse(&body)?;
     // Every run is kept in its project (cl-1028): here only Calcifer's jobs, which are no one's runs.
     if ask.project.is_none() && ask.warm.is_none() && !crate::hub::jobs::is(&ask.target) {
@@ -68,7 +67,6 @@ pub(crate) async fn submit_project(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Refusal> {
     let bytes = body?;
-    prebuilt(&bytes)?;
     let mut ask: RunRequest = parse(&bytes)?;
     let (id,recorded) = { let store = api.projects.store(&api, &project).await.map_err(Refusal)?; (store.project_id().to_owned(),store.recorded(&key)?) };
     // The same key again answers its recorded run: the row inside this admitted owner.
@@ -97,7 +95,6 @@ pub(crate) async fn quote(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Refusal> {
     let body = body?;
-    prebuilt(&body)?;
     let ask: RunRequest = parse(&body)?;
     let project = ask.project.clone();
     vault::project_reply(&api, project.as_deref(), async {
@@ -127,11 +124,7 @@ pub(crate) async fn priced(api: &Arc<Api>, ask: RunRequest) -> Result<Option<Run
 
 async fn priced_scoped(api: &Arc<Api>, ask: RunRequest) -> Result<Option<RunQuote>, Error> {
     let home = api.machines.hubs.home();
-    // A dev home's checkout's first-party package is local code too (xs-195).
-    let code = match &ask.code {
-        Some(code) => Some(code.clone()),
-        None => crate::checkout::named(&ask.target).map(|(path, _)| crate::local_code::own(api, &path)).transpose()?,
-    };
+    let code = ask.code.clone();
     let bound = match &code {
         // Local `.wasm` files resolve directly without Python `local_code::source`.
         Some(code) if !code.at.ends_with(".wasm") => {
@@ -165,7 +158,6 @@ pub(crate) async fn estimate(
 ) -> Result<Response, Refusal> {
     let Query(copies) = query?;
     let body = body?;
-    prebuilt(&body)?;
     let ask: RunRequest = parse(&body)?;
     vault::project_reply(&api, ask.project.as_deref(), estimate_asked(&api, &key, &ask, copies)).await
 }
@@ -255,24 +247,6 @@ async fn describe_asked(api: &Arc<Api>, asked: Asked) -> Result<Json<api::calcif
     };
     let resolved = crate::private_io::context(scope, target::describe(api, &hub, &asked.target, code.as_ref(), None, &on)).await.map_err(Refusal)?;
     Ok(Json(resolved))
-}
-
-/// A run whose spec an older cozy built (`SubmitRun`, its `spec`), which this Calcifer binds itself:
-/// refused as the client's age, never read as an unbound request missing its fields.
-fn prebuilt(body: &[u8]) -> Result<(), Refusal> {
-    let shape: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
-    if shape.get("spec").is_none() {
-        return Ok(());
-    }
-    let version = ::api::VERSION;
-    Err(Refusal(
-        Error::new(
-            Kind::Usage,
-            "client_outdated",
-            format!("This cozy is older than {version} and sent the run in an old format. Cozy on this computer runs {version}."),
-        )
-        .remedy(format!("Use the installed cozy (~/.cozy/bin/cozy), or update this one to {version}.")),
-    ))
 }
 
 /// Records `ask` under `key` and starts it; the same key again answers the recorded run without
@@ -498,7 +472,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     }
     // Local code installs as it resolves. A package answers for itself first: one named without a
     // function lists its functions on an OS that runs no models here.
-    if ask.code.is_some() || crate::checkout::named(&ask.target).is_some() {
+    if ask.code.is_some() {
         api::calcifer::local_usable(&on.to_string())?;
         // Refused before that install, not after it.
         project_of(api, ask)?;
@@ -566,7 +540,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             let code = Code {
                 package: &local.package,
                 interface,
-                summary: local.from.as_ref().map_or("", |from| from.summary.as_str()),
+                summary: "",
                 release: None,
                 source: spec::Source::Local { source: &local.source, installation: local.installation.as_deref() },
                 builtin_override: None,
@@ -598,11 +572,6 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     // The price its renter agreed to (`POST /v1/run-quotes`), which a `new` run is admitted on: dropped here since cl-716 B, so every
     // `--on new` that would rent was refused `quote_unagreed` (cl-1066).
     submit.agreed = ask.agreed.clone();
-    if let Resolved::Local { local, .. } = &resolved
-        && let Some(from) = &local.from
-    {
-        submit.warnings.push(Warning { code: api::calcifer::FROM_SOURCE.into(), message: from.line() });
-    }
     // Placed by its machines' quotes, the payload bound: a published release among several, and every machine when asked for them.
     let input: Option<serde_json::Value> = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok());
     // Its size and cost as its function's estimate reads the payload (cl-1286): its own variables, else the guess.

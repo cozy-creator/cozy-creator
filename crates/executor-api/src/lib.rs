@@ -1107,8 +1107,6 @@ pub struct Publish {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CheckpointItem {
     pub output: String,
-    /// Runtime 0.48 (TensorFS 0.27) names it `repo_id`: read either, as a machine not yet updated sends it (skew both ways, cl-1326).
-    #[serde(alias = "repo_id")]
     pub model_id: String,
     /// The commit (its tree id).
     pub revision: String,
