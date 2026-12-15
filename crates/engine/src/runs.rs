@@ -650,10 +650,10 @@ impl Runs {
         let mut references = Vec::new();
         let unwritten = |input: &str| refused("input_unwritten", format!("input {input} was not written to this machine"));
         for input in &spec.inputs {
-            let path = match self.objects.path(actor, &input.digest)? {
-                Some((path, length)) if length == input.length => path,
+            match self.objects.path(actor, &input.digest)? {
+                Some((_, length)) if length == input.length => {}
                 _ => return Err(unwritten(&input.input_id)),
-            };
+            }
             references.push(ObjectRef {
                 sha256: input.digest.trim_start_matches("sha256:").into(),
                 length: input.length,
@@ -662,7 +662,11 @@ impl Runs {
                 continue;
             }
             // A tree's files were written too: each its manifest names.
-            let files = crate::trees::parse(&std::fs::read(path)?)
+            let manifest = self
+                .objects
+                .read(actor, &input.digest)?
+                .ok_or_else(|| unwritten(&input.input_id))?;
+            let files = crate::trees::parse(&manifest)
                 .map_err(|e| refused("invalid_request", format!("input tree {}: {e}", input.input_id)))?;
             for (member, object) in files {
                 if self.objects.path(actor, &format!("sha256:{}", object.sha256))?.is_none_or(|(_, held)| held != object.length) {

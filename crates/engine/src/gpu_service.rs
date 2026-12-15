@@ -134,6 +134,14 @@ pub(crate) struct GpuConfig {
     /// so teardown finishes strictly inside Calcifer's `STOP_WITHIN` 15 s deadline).
     #[serde(default)]
     pub exit_wait_s: Option<u64>,
+    /// True in remote/rental zero-trace mode: disables disk `stage-memo`, routes executor logs &
+    /// `TMPDIR`/`TEMP`/`TMP` into `ephemeral_root`, and deletes executor logs immediately on exit.
+    #[serde(default)]
+    pub zero_trace: bool,
+    /// Per-process ephemeral run-data root (`0o700`, `/dev/shm` tmpfs when available) used in
+    /// zero-trace mode for executor roots, `stdout.log`/`stderr.log`, and `tmp/`.
+    #[serde(default)]
+    pub ephemeral_root: Option<PathBuf>,
 }
 impl GpuConfig {
     /// The config, refused when its GPU scope repeats a device.
@@ -1426,7 +1434,7 @@ pub(crate) struct Pool {
     /// Disk stall watcher handle: stopped and joined on pool shutdown/drop.
     disk_watch: Mutex<Option<crate::disk::DiskWatch>>,
     /// Memoized Model methods' results, shared by every run on this machine.
-    memo: Arc<crate::memo::Memo>,
+    memo: Option<Arc<crate::memo::Memo>>,
     private_memos: Mutex<BTreeMap<(String, u64), Arc<crate::memo::Memo>>>,
     /// The calls running on its GPUs, by request: the host rule reads them.
     running: memory::Running,
@@ -1728,7 +1736,11 @@ impl Pool {
         let running = memory::Running::default();
         let host = memory::Host::watch(config.host.mode, gpus, running.clone(), &notes);
         let launcher = crate::child_launcher::ChildLauncher::new()?;
-        let memo = Arc::new(crate::memo::Memo::open(root.join("stage-memo"))?);
+        let memo = if config.zero_trace {
+            None
+        } else {
+            Some(Arc::new(crate::memo::Memo::open(root.join("stage-memo"))?))
+        };
         let pool = Arc::new_cyclic(|pool: &Weak<Self>| {
             let gpus = devices.iter().filter_map(|d| d.memory.clone()).map(memory::Source::Gpu);
             let sources: Vec<memory::Source> = gpus.chain(host.clone().map(memory::Source::Host)).collect();
@@ -2465,8 +2477,8 @@ impl Pool {
             engine.wait_activity(epoch, Some(remaining.min(std::time::Duration::from_millis(100))));
         }
     }
-    pub(crate) fn memo(&self) -> &crate::memo::Memo {
-        &self.memo
+    pub(crate) fn memo(&self) -> Option<&crate::memo::Memo> {
+        self.memo.as_deref()
     }
 
     /// The kernel store; live executors and kernel boots hold their namespace's lock.
@@ -5760,7 +5772,13 @@ impl Pool {
     }
 
     fn endpoint_in(&self, area: Option<&Path>) -> io::Result<(PathBuf, PathBuf, File)> {
-        let base = area.map_or_else(|| self.root.clone(), |area| area.join("executors"));
+        let base = match area {
+            Some(area) => area.join("executors"),
+            None => match &self.config.ephemeral_root {
+                Some(ephemeral) => ephemeral.join("executors"),
+                None => self.root.clone(),
+            },
+        };
         fs::create_dir_all(&base)?;
         let root = base.join(crate::uuid::simple());
         fs::create_dir(&root)?;
@@ -5776,6 +5794,16 @@ impl Pool {
         #[cfg(not(target_os = "linux"))]
         let socket = crate::device_executor::socket_path(&root, "executor")?;
         Ok((root, socket, directory))
+    }
+
+    fn ephemeral_tmp(&self) -> io::Result<Option<PathBuf>> {
+        let Some(ephemeral) = &self.config.ephemeral_root else {
+            return Ok(None);
+        };
+        let tmp = ephemeral.join("tmp");
+        fs::create_dir_all(&tmp)?;
+        platform::durable::set_mode(&tmp, 0o700)?;
+        Ok(Some(tmp))
     }
 
     /// The machine's executor of `held` on the lane from `start`: every project's runs share it, each call in its own
@@ -5794,6 +5822,7 @@ impl Pool {
         // A group's NCCL seal (NVLS off, peer memory only over NVLink).
         seal.group = degree > 1;
         seal.tensorfs_home = Some(self.store.root().to_path_buf());
+        seal.ephemeral_tmp = self.ephemeral_tmp()?;
         let environment = self.config.environment.clone();
         let native = held.record.native_executor.clone().ok_or_else(|| {
             io::Error::new(
@@ -5811,6 +5840,7 @@ impl Pool {
             cgroup_namespace: Some(platform::contain::namespace(
                 self.root.parent().unwrap_or(&self.root),
             )),
+            ephemeral_logs: self.config.zero_trace,
         })
     }
 
@@ -6027,7 +6057,7 @@ impl Pool {
         let mut session = session;
         let actor = engine.get(id).ok().and_then(|record| record.submission).map(|s| s.actor).unwrap_or_default();
         session.user = Some((actor, private.as_ref().map(|scope| scope.project_id.clone())));
-        session.executor.keep_memo(match &private { Some(scope) => self.memo_for_private(scope)?, None => self.memo.clone() });
+        session.executor.keep_memo(match &private { Some(scope) => Some(self.memo_for_private(scope)?), None => self.memo.clone() });
         // A development Runtime build is named by its build, not only its version.
         let hello = &session.executor.hello;
         let build = &held.record.runtime_build;
@@ -6338,6 +6368,7 @@ impl Pool {
             let mut seal = Seal::prepare(&self.root, &self.incarnation, seal_identity, &all_devices)?;
             seal.group = self.devices.len() > 1;
             seal.tensorfs_home = Some(self.store.root().to_path_buf());
+            seal.ephemeral_tmp = self.ephemeral_tmp()?;
             let native = match held {
                 Some(held) => held.record.native_executor.clone().ok_or_else(|| {
                     io::Error::new(
@@ -6360,6 +6391,7 @@ impl Pool {
                 cgroup_namespace: Some(platform::contain::namespace(
                     self.root.parent().unwrap_or(&self.root),
                 )),
+                ephemeral_logs: self.config.zero_trace,
             };
             let control = DeviceExecutor::spawn_owned(config, &self.launcher, |_, _| Ok(()))?;
             cleanup_root.0 = None;
@@ -7081,7 +7113,8 @@ impl Pool {
         session.executor.scratch_call(&scratch);
         let store = engine.private_storage(id)?.map(|_| input_store.root().to_path_buf());
         let inputs = stage_inputs(
-            &input_store,
+            engine,
+            id,
             &spool,
             &record.invocation.inputs,
         )?;
@@ -7682,7 +7715,8 @@ pub(crate) struct Staged {
 }
 
 pub(crate) fn stage_inputs(
-    store: &crate::storage::Store,
+    engine: &Engine,
+    id: &str,
     spool: &Path,
     inputs: &[crate::journal::InputFile],
 ) -> io::Result<Staged> {
@@ -7710,14 +7744,14 @@ pub(crate) fn stage_inputs(
             .collect();
         let local = directory.join(format!("{position:03}-{field}"));
         if input.media_type == api::tree::MEDIA {
-            let manifest = held_bytes(store, &input.digest, input.length)?;
-            materialize_tree(store, &manifest, &local)?;
+            let manifest = held_bytes(engine, id, &input.digest, input.length)?;
+            materialize_tree(engine, id, &manifest, &local)?;
             // A payload names a tree by its field's ref or by its manifest digest.
             staged.trees.insert(input.digest.clone(), (local.clone(), input.digest.clone()));
             staged.trees.insert(input.input_id.clone(), (local, input.digest.clone()));
             continue;
         }
-        copy_held(store, &input.digest, input.length, &local)?;
+        copy_held(engine, id, &input.digest, input.length, &local)?;
         staged.inputs.insert(
             input.input_id.clone(),
             InputFile {
@@ -7734,13 +7768,14 @@ pub(crate) fn stage_inputs(
 
 /// One held object copied read-only to `local`, exactly `length` bytes.
 fn copy_held(
-    store: &crate::storage::Store,
+    engine: &Engine,
+    id: &str,
     digest: &str,
     length: u64,
     local: &Path,
 ) -> io::Result<()> {
     let object = tensorfs::format::ObjectRef { sha256: digest.trim_start_matches("sha256:").into(), length };
-    let mut source = crate::storage::file(store, &object)?;
+    let mut source = engine.open_run_part(Some(id), &object)?;
     let mut copy = platform::durable::Mode::mode(
         fs::OpenOptions::new().write(true).create_new(true),
         0o444,
@@ -7756,16 +7791,15 @@ fn copy_held(
     Ok(())
 }
 
-fn held_bytes(store: &crate::storage::Store, digest: &str, length: u64) -> io::Result<Vec<u8>> {
+fn held_bytes(engine: &Engine, id: &str, digest: &str, length: u64) -> io::Result<Vec<u8>> {
     let object = tensorfs::format::ObjectRef { sha256: digest.trim_start_matches("sha256:").into(), length };
-    let mut bytes = Vec::with_capacity(length as usize);
-    io::Read::read_to_end(&mut crate::storage::file(store, &object)?, &mut bytes)?;
-    Ok(bytes)
+    engine.read_run_object(Some(id), &object)
 }
 
 /// A tree manifest's files under `root`: each a relative path below it, each a held object.
 fn materialize_tree(
-    store: &crate::storage::Store,
+    engine: &Engine,
+    id: &str,
     manifest: &[u8],
     root: &Path,
 ) -> io::Result<()> {
@@ -7779,7 +7813,7 @@ fn materialize_tree(
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        copy_held(store, &format!("sha256:{sha}"), length, &target)?;
+        copy_held(engine, id, &format!("sha256:{sha}"), length, &target)?;
     }
     Ok(())
 }

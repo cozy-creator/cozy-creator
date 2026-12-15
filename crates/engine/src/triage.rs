@@ -122,13 +122,11 @@ fn capped(text: &str, limit: usize) -> &str {
     &text[start..]
 }
 
-/// Write the bundle under `root/triage/` and return the reference the terminal carries; it
-/// names this engine and, once an executor said hello, the Runtime and TensorFS it ran.
-pub(crate) fn write(
-    root: &Path,
+/// Build the canonical triage bundle bytes and their reference without writing to disk.
+pub(crate) fn build(
     facts: &Facts,
     executor: Option<&crate::journal::ExecutorFacts>,
-) -> io::Result<TriageRef> {
+) -> io::Result<(TriageRef, Vec<u8>)> {
     let subject_id = format!("trb-{}", &crate::uuid::simple()[..24]);
     let mut bundle = json!({
         "format": "cozy.machine.triage/1",
@@ -152,10 +150,26 @@ pub(crate) fn write(
         bundle["executor"]["fault"] = json!(capped(facts.fault, MAX_TEXT));
     }
     let bytes = serde_json_canonicalizer::to_vec(&bundle).map_err(io::Error::other)?;
+    let triage_ref = TriageRef {
+        subject_id,
+        sha256: sha256::hex(&sha256::digest(&bytes)),
+        length: bytes.len() as u64,
+    };
+    Ok((triage_ref, bytes))
+}
+
+/// Write the bundle under `root/triage/` and return the reference the terminal carries; it
+/// names this engine and, once an executor said hello, the Runtime and TensorFS it ran.
+pub(crate) fn write(
+    root: &Path,
+    facts: &Facts,
+    executor: Option<&crate::journal::ExecutorFacts>,
+) -> io::Result<TriageRef> {
+    let (triage_ref, bytes) = build(facts, executor)?;
     let directory = root.join("triage");
     fs::create_dir_all(&directory)?;
-    let path = directory.join(format!("{subject_id}.json"));
-    let pending = directory.join(format!(".{subject_id}.pending"));
+    let path = directory.join(format!("{}.json", triage_ref.subject_id));
+    let pending = directory.join(format!(".{}.pending", triage_ref.subject_id));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -165,11 +179,7 @@ pub(crate) fn write(
     file.sync_all()?;
     fs::rename(&pending, &path)?;
     platform::durable::sync_dir(&directory)?;
-    Ok(TriageRef {
-        subject_id,
-        sha256: sha256::hex(&sha256::digest(&bytes)),
-        length: bytes.len() as u64,
-    })
+    Ok(triage_ref)
 }
 
 /// The bundle's bytes, checked against the reference its terminal carries.

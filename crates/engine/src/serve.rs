@@ -205,7 +205,15 @@ fn run_machine(
     }
     // A tool that composes holds a CPU slot while it computes, and every run's output work takes one: one slot for every four cores.
     let cpu_slots = std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 4).max(1));
-    let service = crate::service::Service::open(&engine, &generations, cpu_slots, store.clone())?;
+    let zero_trace = !lifecycle.is_local();
+    let service = crate::service::Service::open_with_zero_trace(
+        &engine,
+        &generations,
+        cpu_slots,
+        store.clone(),
+        zero_trace,
+        true,
+    )?;
     crate::objects::restore(&service.engine)?;
     // A short store admit frees the machine's garbage before the store evicts a model.
     let reclaimer = Arc::downgrade(&service);
@@ -297,7 +305,11 @@ fn run_machine(
     boot.at("pool");
     {
         let devices: Vec<String> = gpus.iter().map(|g| g.device_index.to_string()).collect();
-        let home = engine.join("executor-home");
+        let home = if zero_trace {
+            service.engine.run_data_root().join("executor-home")
+        } else {
+            engine.join("executor-home")
+        };
         std::fs::create_dir_all(&home)?;
         crate::private_io::keep_births_in(engine.join("private-executors"))?;
         let mut executor_env = crate::launch_identity::default_executor_environment(&home);
@@ -317,6 +329,8 @@ fn run_machine(
             "gpu_samples": gpu_samples,
             "dev": dev,
             "broken": broken.as_ref().map(|broken| format!("broken: {}", broken.message)),
+            "zero_trace": zero_trace,
+            "ephemeral_root": zero_trace.then(|| service.engine.run_data_root().to_path_buf()),
         });
         let config = serde_json::from_value::<crate::gpu_service::GpuConfig>(config)
             .map_err(io::Error::other)?
@@ -401,7 +415,8 @@ fn run_machine(
                     crate::machine::speed::serve(hub.clone(), state);
                     crate::machine::lifecycle::release_when_idle(lifecycle, hub, provider, service.engine.clone()).await;
                 });
-                // The Hub accepted the release, or the rental ended itself: this process ends.
+                // The Hub accepted the release, or the rental ended itself: wipe ephemeral run data and exit.
+                service.engine.wipe_ephemeral();
                 crate::machine::supervise::leave(0);
             })?;
     }

@@ -16,7 +16,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
     },
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use api::error::{Envelope, Error};
@@ -74,6 +74,7 @@ fn routes() -> Router<Machine> {
         .route(path::RUNS_BATCH, post(submit).layer(DefaultBodyLimit::max(64 << 20)))
         .route(path::EVENTS, get(events))
         .route(path::CANCEL, post(cancel))
+        .route(path::RUN_ARTIFACTS, delete(delete_run_artifacts))
         .route(path::OUTPUT, get(output))
         .route(path::PREVIEW, get(preview))
         .route(path::LOG, get(log))
@@ -687,6 +688,21 @@ async fn cancel(State(m): State<Machine>, Path(id): Path<String>, headers: Heade
     Ok(json(StatusCode::OK, &m.call(move |runs| runs.cancel(actor, &id)).await?))
 }
 
+/// `DELETE /v1/runs/{id}/artifacts`: immediately unlinks all output/input blobs, results, staging,
+/// scratch, in-memory triage, and journal rows for terminal run `id` owned by the caller.
+async fn delete_run_artifacts(
+    State(m): State<Machine>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Answer {
+    let caller = m.caller(&headers)?;
+    caller.machine()?;
+    run_id(&id)?;
+    let actor = caller.actor;
+    m.call(move |runs| runs.purge_artifacts(actor, &id)).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 /// `GET /v1/runs/{id}/preview`: the run's newest preview, `ETag: "p<n>"`; 204 while it has none.
 /// Each ask keeps its executor making them for a while (cr-282).
 async fn preview(State(m): State<Machine>, Path(id): Path<String>, headers: HeaderMap) -> Answer {
@@ -755,8 +771,8 @@ async fn output(
     Ok(response)
 }
 
-/// An output's bytes on disk: its parts in order, each with its length.
-pub(crate) type Parts = Vec<(std::fs::File, u64)>;
+/// An output's bytes: its parts in order, each with its length.
+pub(crate) type Parts = Vec<(crate::ephemeral::Part, u64)>;
 
 /// `Range: bytes=a-b` (or `a-`, `-n`) of `length` bytes as `[start, end)`; None for the whole.
 fn range(headers: &HeaderMap, length: u64) -> Result<Option<(u64, u64)>, Refusal> {
@@ -1039,7 +1055,7 @@ async fn put_object(
     let (sender, mut receiver) = tokio::sync::mpsc::channel::<Bytes>(8);
     let landing = upload.clone();
     let private = crate::private_io::current();
-    let said = private.is_none();
+    let said = private.is_none() && !m.runs.service.engine.is_zero_trace();
     let writer = tokio::task::spawn_blocking(move || crate::private_io::within(private, || -> Result<Vec<(u64, u64)>, crate::objects::Refused> {
         let mut at = start;
         let mut writer = landing.writer()?;
@@ -1167,7 +1183,9 @@ async fn put_objects(State(m): State<Machine>, headers: HeaderMap, body: Body) -
         .await?;
         held.push(v1::HeldObject { digest: header.digest, ranges });
     }
-    tracing::info!("objects: {} landed in one request, {landed} bytes in {} ms", held.len(), began.elapsed().as_millis());
+    if crate::private_io::current().is_none() && !m.runs.service.engine.is_zero_trace() {
+        tracing::info!("objects: {} landed in one request, {landed} bytes in {} ms", held.len(), began.elapsed().as_millis());
+    }
     Ok(json(StatusCode::OK, &v1::HeldAnswer { held }))
 }
 

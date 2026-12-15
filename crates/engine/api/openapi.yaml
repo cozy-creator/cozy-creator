@@ -367,6 +367,19 @@ paths:
         '200':
           description: Its state
           content: {application/json: {schema: {$ref: '#/components/schemas/RunState'}}}
+  /v1/runs/{id}/artifacts:
+    delete:
+      summary: >-
+        Immediately unlinks all output and input blobs, result/staging/scratch directories, in-memory triage,
+        and journal rows for a terminal run owned by the caller. Idempotent once purged.
+      operationId: deleteRunArtifacts
+      parameters: [{name: id, in: path, description: The run id, required: true, schema: {type: string}}]
+      responses:
+        '204':
+          description: Purged (or already absent)
+        '409':
+          description: The run is not yet terminal
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}
   /v1/runs/{id}/events:
     get:
       summary: >-

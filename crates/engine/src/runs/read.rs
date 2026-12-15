@@ -22,7 +22,7 @@ use tensorfs::sha256;
 
 /// One consistent view of an output's current bytes: its parts in order.
 pub(crate) struct OutputSnapshot {
-    pub parts: Vec<(std::fs::File, u64)>,
+    pub parts: Vec<(crate::ephemeral::Part, u64)>,
     pub length: u64,
     /// The 1-based ordinal of this (output, index)'s products in the run's log.
     pub rev: u64,
@@ -222,6 +222,42 @@ impl Runs {
             calls.canceled(&canceled);
         }
         self.state_of(&canceled)
+    }
+
+    /// Immediately purges all output/input blobs, result/staging/scratch dirs, in-memory triage,
+    /// and journal rows for terminal run `id` owned by `actor`. Idempotent if already purged.
+    pub(crate) fn purge_artifacts(&self, actor: VerifiedActor, id: &str) -> Result<(), Error> {
+        let filter = reader(actor);
+        match self.service.engine.get_public(filter.as_deref(), id) {
+            Ok(record) if !scope_allows(&record) => {
+                return Err(Error::forbidden(
+                    "private_storage_scope",
+                    "the run belongs to another project storage scope",
+                ));
+            }
+            Ok(record) if !record.state.terminal() => {
+                return Err(Error::conflict(
+                    "precondition_failed",
+                    "cannot purge artifacts of an unfinished run",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(problem(error)),
+        }
+        if !self.service.engine.is_zero_trace() {
+            return Ok(());
+        }
+        self.service
+            .engine
+            .purge_run_artifacts(filter.as_deref(), id)
+            .map(|_| ())
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::ResourceBusy => {
+                    Error::conflict("precondition_failed", error.to_string())
+                }
+                _ => problem(error),
+            })
     }
     /// The run's journaled log: its published products, its memoized calls' results and its
     /// settled calls, as events with their journaled sequences.
@@ -586,13 +622,16 @@ impl Runs {
                 .filter_map(|p| p.content.as_ref())
                 .collect()
         };
-        let store = self.service.engine.store_for(&record.id).map_err(problem)?;
         let parts = refs
             .into_iter()
             .map(|r| {
                 let object = ObjectRef { sha256: sha256::hex(&r.digest), length: r.length };
-                let file = crate::storage::file(&store, &object).map_err(gone(problem))?;
-                Ok((file, r.length))
+                let part = self
+                    .service
+                    .engine
+                    .open_run_part(Some(&record.id), &object)
+                    .map_err(gone(problem))?;
+                Ok((part, r.length))
             })
             .collect::<Result<Vec<_>, Error>>()?;
         Ok(OutputSnapshot {
@@ -627,10 +666,13 @@ impl Runs {
             .ok_or_else(|| Error::not_found("output_not_found", "the tree has no such member"))?;
         let (sha, length) = (object.sha256.as_str(), object.length);
         let record = self.record(actor, id)?;
-        let store = self.service.engine.store_for(&record.id).map_err(problem)?;
-        let file = crate::storage::file(&store, object).map_err(gone(storage))?;
+        let part = self
+            .service
+            .engine
+            .open_run_part(Some(&record.id), object)
+            .map_err(gone(storage))?;
         Ok(OutputSnapshot {
-            parts: vec![(file, length)],
+            parts: vec![(part, length)],
             length,
             rev: tree.rev,
             media_type: "application/octet-stream".into(),
@@ -638,7 +680,7 @@ impl Runs {
         })
     }
     /// A complete object this signer wrote, verified against `sha256` (hex) as it was stored.
-    pub(crate) fn object(&self, actor: VerifiedActor, sha256: &str) -> Result<std::fs::File, Error> {
+    pub(crate) fn object(&self, actor: VerifiedActor, sha256: &str) -> Result<crate::ephemeral::Part, Error> {
         // Only an object this signer wrote: another signer's reads as absent.
         let held = self
             .service
@@ -649,8 +691,10 @@ impl Runs {
             return Err(Error::not_found("object_not_found", "this signer wrote no such object"));
         };
         let object = ObjectRef { sha256: sha256.to_string(), length };
-        let store = self.objects.store().map_err(problem)?;
-        crate::storage::file(&store, &object).map_err(gone(storage))
+        self.service
+            .engine
+            .open_run_part(None, &object)
+            .map_err(gone(storage))
     }
     /// `actor`'s installations, each with what it holds now (`StatusFrame.environments`).
     pub(crate) fn environments(&self, actor: VerifiedActor) -> Result<Vec<v1::Environment>, Error> {

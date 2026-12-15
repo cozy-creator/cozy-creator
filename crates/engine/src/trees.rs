@@ -35,6 +35,25 @@ pub(crate) fn parse(bytes: &[u8]) -> io::Result<BTreeMap<String, ObjectRef>> {
 
 /// A run's products use its admitted store even on background execution threads.
 pub(crate) fn put_for(engine: &Engine, run: &str, owner: &str, files: BTreeMap<String, ObjectRef>) -> io::Result<Tree> {
+    if engine.private_storage(run)?.is_none() && engine.is_encrypted_fallback() {
+        let doc = document(&files);
+        let manifest = engine.put_run_object(Some(run), &doc[..], None)?;
+        if let Some(ephemeral) = engine.ephemeral() {
+            for file in files.values() {
+                if !ephemeral.has_sealed(&file.sha256) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("object {} is absent", file.id()),
+                    ));
+                }
+            }
+        }
+        return Ok(Tree {
+            hold: format!("tree-{}", name(owner)),
+            manifest,
+            content: files.values().map(|f| f.length).sum(),
+        });
+    }
     let store = engine.store_for(run)?;
     put_in(&store, owner, files)
 }
@@ -55,8 +74,9 @@ fn put_in(store: &storage::Store, owner: &str, files: BTreeMap<String, ObjectRef
 }
 
 /// A held tree's document and files, when its document is still here.
-pub(crate) fn roots(store: &storage::Store, manifest: &ObjectRef) -> Option<Vec<ObjectRef>> {
-    let files = parse(&store.read(manifest).ok()?).ok()?;
+pub(crate) fn roots_for(engine: &Engine, manifest: &ObjectRef) -> Option<Vec<ObjectRef>> {
+    let bytes = engine.read_run_object(None, manifest).ok()?;
+    let files = parse(&bytes).ok()?;
     let mut roots = vec![manifest.clone()];
     roots.extend(files.into_values().filter(|file| file != manifest));
     Some(roots)

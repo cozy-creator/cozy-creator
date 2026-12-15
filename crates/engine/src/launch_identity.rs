@@ -190,6 +190,9 @@ pub(crate) struct Seal {
     /// The namespace's lock (`reclaim::kernel_hold`), shared: the process launched under
     /// this seal inherits it, so no sweep deletes a kernel while it lives.
     pub kernel_hold: Option<Arc<File>>,
+    /// Ephemeral `tmp` root for zero-trace mode: overrides `TMPDIR`, `TEMP`, and `TMP` for
+    /// child `cozy-runtime` / `cozy-llama` processes.
+    pub ephemeral_tmp: Option<PathBuf>,
     pub generation: String,
 }
 
@@ -259,6 +262,7 @@ impl Seal {
             jit,
             kernels,
             kernel_hold,
+            ephemeral_tmp: None,
             generation: generation.into(),
         })
     }
@@ -297,7 +301,7 @@ impl Seal {
             ("COZY_HOME".into(), path(self.home.clone())),
             // A temporary folder of its own, apart from the compiler caches beside it: what an executor writes outside a call (an
             // import, an atexit) goes with its incarnation; a call's own go to its project's scratch (cl-984, cl-1055).
-            ("TMPDIR".into(), path(self.jit.join("tmp"))),
+            ("TMPDIR".into(), path(self.ephemeral_tmp.clone().unwrap_or_else(|| self.jit.join("tmp")))),
             ("CUDA_CACHE_PATH".into(), path(self.jit.join("cuda"))),
             ("COZY_KERNEL_CACHE".into(), path(self.kernels.clone())),
         ]);
@@ -344,6 +348,11 @@ impl Seal {
         }
         for (name, value) in self.imposed() {
             insert_env(&mut environment, name, value, is_windows);
+        }
+        if let Some(tmp) = &self.ephemeral_tmp {
+            let tmp_str = tmp.to_string_lossy().into_owned();
+            insert_env(&mut environment, "TEMP".into(), tmp_str.clone(), is_windows);
+            insert_env(&mut environment, "TMP".into(), tmp_str, is_windows);
         }
         environment
     }
@@ -424,6 +433,7 @@ mod tests {
             jit: root.join("jit"),
             kernels: root.join("kernels"),
             kernel_hold: None,
+            ephemeral_tmp: None,
             generation: "gen0".into(),
         }
     }
