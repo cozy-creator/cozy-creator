@@ -791,3 +791,47 @@ fn negative_config_and_shape_validation_returns_config_errors() {
     );
     assert!(matches!(err_bad_groups, Err(Error::Config(_))));
 }
+
+#[test]
+fn window_attention_masked_forward_matches_window_native_and_patch_embed_pads_odd_dims() {
+    let engine = Engine::cpu(SmArch::Sm89);
+    let ctx = StepCtx::with_engine(engine.clone(), 8 * 1024 * 1024).unwrap();
+    let wl = WeightLoader::synthetic_on(engine, QuantLane::Bf16, 37);
+
+    // 1. WindowAttention::forward with explicit all-zero shift mask matches forward(None).
+    let wa = WindowAttention::from_loader(&wl.pp("wa_cmp"), 8, 2, 2, true).unwrap();
+    let x_vals: Vec<f32> = (0..(2 * 4 * 8)).map(|i| ((i as f32) * 0.13).sin()).collect();
+    let x_t = ctx.from_host_f32_as_bf16(&x_vals, [2, 4, 8]).unwrap();
+    let out_unmasked = wa.forward(&ctx, &x_t, None).unwrap();
+    let zero_mask = vec![0.0_f32; 2 * 4 * 4];
+    let out_zero_masked = wa.forward(&ctx, &x_t, Some((&zero_mask, 2))).unwrap();
+    let u_vals = ctx.to_host_f32(&out_unmasked).unwrap();
+    let m_vals = ctx.to_host_f32(&out_zero_masked).unwrap();
+    for (i, (&a, &b)) in u_vals.iter().zip(m_vals.iter()).enumerate() {
+        assert!(
+            (a - b).abs() <= 2e-2,
+            "WindowAttention zero-mask parity mismatch at {i}: {a} vs {b}"
+        );
+    }
+
+    // Non-trivial shift mask (-100.0 off-diagonal) yields finite, distinct outputs.
+    let mut diag_mask = vec![-100.0_f32; 2 * 4 * 4];
+    for w in 0..2 {
+        for i in 0..4 {
+            diag_mask[w * 16 + i * 4 + i] = 0.0;
+        }
+    }
+    let out_diag = wa.forward(&ctx, &x_t, Some((&diag_mask, 2))).unwrap();
+    let d_vals = ctx.to_host_f32(&out_diag).unwrap();
+    assert_eq!(d_vals.len(), u_vals.len());
+    assert!(d_vals.iter().all(|v| v.is_finite()));
+
+    // 2. PatchEmbed with odd H/W pads bottom/right cleanly without host readback.
+    let pe = PatchEmbed::from_loader(&wl.pp("pe_odd"), 3, 8, 4, true).unwrap();
+    let img_vals: Vec<f32> = (0..(3 * 5 * 7)).map(|i| ((i as f32) * 0.07).cos()).collect();
+    let img_t = ctx.from_host_f32_as_bf16(&img_vals, [1, 3, 5, 7]).unwrap();
+    let (toks, wh, ww) = pe.forward(&ctx, &img_t).unwrap();
+    assert_eq!((wh, ww), (2, 2));
+    assert_eq!(toks.shape(), &[1, 4, 8]);
+    assert!(ctx.to_host_f32(&toks).unwrap().iter().all(|v| v.is_finite()));
+}

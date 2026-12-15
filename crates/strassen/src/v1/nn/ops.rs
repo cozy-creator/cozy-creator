@@ -2552,6 +2552,10 @@ pub fn broadcast_channel_add_in_place(ctx: &StepCtx, x: &mut Tensor, bias: &Tens
         )));
     }
 
+    if x.numel() == 0 {
+        return Ok(());
+    }
+
     #[cfg(feature = "metal")]
     if ctx.engine().is_metal() {
         if !x.is_contiguous() {
@@ -2577,13 +2581,57 @@ pub fn broadcast_channel_add_in_place(ctx: &StepCtx, x: &mut Tensor, bias: &Tens
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
-        if !x.is_contiguous() || x.dtype() != DType::Bf16 {
-            return Err(Error::Unsupported(
-                "CUDA broadcast_channel_add_in_place requires contiguous BF16 tensors".into(),
-            ));
+        if !x.is_contiguous() || !matches!(x.dtype(), DType::Bf16 | DType::F32) {
+            return Err(Error::Unsupported(format!(
+                "CUDA broadcast_channel_add_in_place requires contiguous BF16 or F32 tensors (got {})",
+                x.dtype()
+            )));
         }
         let bias_c = contiguous(ctx, bias)?;
         let cuda = ctx.engine().cuda_inner()?;
+        if x.dtype() == DType::F32 {
+            let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                Error::Kernel(
+                    "CUDA sidecar missing strassen_conv_vae bundle for F32 broadcast_channel_add_in_place"
+                        .into(),
+                )
+            })?;
+            let hw = h * w;
+            let batch_x_bytes = (hw * channels * 4) as u64;
+            let batch_b_bytes = (channels * 4) as u64;
+            if is_nhwc || channels == 1 {
+                let x_va = cuda.resolve_va(x)?;
+                let bias_va = cuda.resolve_va(&bias_c)?;
+                for bi in 0..batch {
+                    conv_ops.add_bias_f32(
+                        x_va + (bi as u64) * batch_x_bytes,
+                        bias_va + (bi as u64) * batch_b_bytes,
+                        hw,
+                        channels,
+                        cuda.compute_stream(),
+                    )?;
+                }
+                return Ok(());
+            }
+            return ctx.scope(|s| {
+                let x_hwc =
+                    contiguous(s, &x.view([batch, channels, hw])?.permute(&[0, 2, 1])?)?;
+                let x_va = cuda.resolve_va(&x_hwc)?;
+                let bias_va = cuda.resolve_va(&bias_c)?;
+                for bi in 0..batch {
+                    conv_ops.add_bias_f32(
+                        x_va + (bi as u64) * batch_x_bytes,
+                        bias_va + (bi as u64) * batch_b_bytes,
+                        hw,
+                        channels,
+                        cuda.compute_stream(),
+                    )?;
+                }
+                let x_chw = contiguous(s, &x_hwc.permute(&[0, 2, 1])?)?
+                    .view([batch, channels, h, w])?;
+                copy_into(s, &x_chw, x)
+            });
+        }
         if is_nhwc {
             let x_va = cuda.resolve_va(x)?;
             let bias_va = cuda.resolve_va(&bias_c)?;

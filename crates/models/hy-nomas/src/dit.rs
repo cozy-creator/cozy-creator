@@ -1015,19 +1015,20 @@ fn mean_over_seq(
     dim: usize,
     dtype: DType,
 ) -> Result<Tensor> {
-    let vals = ctx.to_host_f32(x)?;
-    let mut pooled = vec![0.0_f32; b * dim];
-    let inv = 1.0_f64 / (seq.max(1) as f64);
-    for bi in 0..b {
-        for c in 0..dim {
-            let mut sum = 0.0_f64;
-            for s in 0..seq {
-                sum += f64::from(vals[(bi * seq + s) * dim + c]);
-            }
-            pooled[bi * dim + c] = (sum * inv) as f32;
-        }
+    if b == 0 || dim == 0 {
+        return ctx.alloc([b, dim], dtype);
     }
-    upload_2d_f32(ctx, &pooled, b, dim, dtype)
+    if seq == 0 {
+        return upload_2d_f32(ctx, &vec![0.0_f32; b * dim], b, dim, dtype);
+    }
+    ctx.scoped_out([b, dim], dtype, |s, dst| {
+        let x_c = nn::contiguous(s, x)?;
+        let x_nchw = nn::contiguous(s, &x_c.view([b, seq, dim])?.permute(&[0, 2, 1])?)?
+            .view([b, dim, seq, 1])?;
+        let pooled = nn::adaptive_avg_pool2d_1x1(s, &x_nchw)?.view([b, dim])?;
+        let out = nn::to_dtype(s, &pooled, dtype)?;
+        nn::copy_into(s, &out, dst)
+    })
 }
 
 fn apply_batch_adaln_ln(

@@ -274,21 +274,38 @@ impl PReLU {
                 self.channels
             )));
         }
-        let x_c = nn::contiguous(ctx, x)?;
-        let xv = ctx.to_host_f32(&x_c)?;
-        let wv = ctx.to_host_f32(self.weight.as_tensor())?;
         let hw = h * w;
-        let mut out = vec![0.0_f32; xv.len()];
-        for bi in 0..b {
-            for (ci, &slope) in wv.iter().enumerate().take(c) {
-                let base = (bi * c + ci) * hw;
-                for i in 0..hw {
-                    let v = xv[base + i];
-                    out[base + i] = if v >= 0.0 { v } else { slope * v };
-                }
-            }
+        if b == 0 || c == 0 || hw == 0 {
+            return Ok(nn::contiguous(ctx, x)?.with_layout(Layout::Nchw));
         }
-        Ok(ctx.from_host_f32(&out, [b, c, h, w])?.with_layout(Layout::Nchw))
+        Ok(ctx
+            .scoped_out([b, c, h, w], x.dtype(), |s, dst| {
+                let x_c = nn::contiguous(s, x)?;
+                // PReLU(x) = max(0, x) + w_c * min(0, x) = ReLU(x) + w_c * (x - ReLU(x)).
+                let mut pos = nn::unary(s, &x_c, nn::UnaryOp::Relu)?;
+                let mut neg = s.alloc_like(&pos)?;
+                nn::copy_into(s, &pos, &mut neg)?;
+                nn::scale_in_place(s, &mut neg, -1.0)?;
+                nn::add_in_place(s, &mut neg, &x_c)?;
+
+                let w_t = nn::to_dtype(s, self.weight.as_tensor(), x_c.dtype())?;
+                let w_4d = w_t.view([c, 1, 1, 1])?;
+                if b == 1 {
+                    let scaled = nn::mul_spatial_gate_nchw(s, &neg.view([c, hw, 1, 1])?, &w_4d)?
+                        .view([1, c, h, w])?;
+                    nn::add_in_place(s, &mut pos, &scaled)?;
+                } else {
+                    for bi in 0..b {
+                        let neg_bi = neg.narrow(0, bi, 1)?.view([c, hw, 1, 1])?;
+                        let scaled_bi =
+                            nn::mul_spatial_gate_nchw(s, &neg_bi, &w_4d)?.view([1, c, h, w])?;
+                        let mut pos_bi = pos.narrow(0, bi, 1)?;
+                        nn::add_in_place(s, &mut pos_bi, &scaled_bi)?;
+                    }
+                }
+                nn::copy_into(s, &pos, dst)
+            })?
+            .with_layout(Layout::Nchw))
     }
 }
 
@@ -316,27 +333,30 @@ impl SeBlock {
 
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
         let [b, c, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
-        let pooled = nn::adaptive_avg_pool2d_1x1(ctx, x)?;
-        let h1 = self.fc1.forward(ctx, &pooled)?;
-        let h1 = nn::unary(ctx, &h1, nn::UnaryOp::Relu)?;
-        let h2 = self.fc2.forward(ctx, &h1)?;
-        let gate = nn::unary(ctx, &h2, nn::UnaryOp::Sigmoid)?;
-
-        let x_c = nn::contiguous(ctx, x)?;
-        let xv = ctx.to_host_f32(&x_c)?;
-        let gv = ctx.to_host_f32(&nn::contiguous(ctx, &gate)?)?;
         let hw = h * w;
-        let mut out = vec![0.0_f32; xv.len()];
-        for bi in 0..b {
-            for ci in 0..c {
-                let s = gv[bi * c + ci];
-                let base = (bi * c + ci) * hw;
-                for i in 0..hw {
-                    out[base + i] = xv[base + i] * s;
-                }
-            }
+        if b == 0 || c == 0 || hw == 0 {
+            return Ok(nn::contiguous(ctx, x)?.with_layout(Layout::Nchw));
         }
-        Ok(ctx.from_host_f32(&out, [b, c, h, w])?.with_layout(Layout::Nchw))
+        Ok(ctx
+            .scoped_out([b, c, h, w], x.dtype(), |s, dst| {
+                let pooled = nn::adaptive_avg_pool2d_1x1(s, x)?;
+                let h1 = self.fc1.forward(s, &pooled)?;
+                let h1 = nn::unary(s, &h1, nn::UnaryOp::Relu)?;
+                let h2 = self.fc2.forward(s, &h1)?;
+                let gate = nn::unary(s, &h2, nn::UnaryOp::Sigmoid)?;
+
+                let x_c = nn::contiguous(s, x)?;
+                let gate_c = nn::contiguous(s, &gate)?;
+                let bc = b * c;
+                let gated = nn::mul_spatial_gate_nchw(
+                    s,
+                    &x_c.view([bc, hw, 1, 1])?,
+                    &gate_c.view([bc, 1, 1, 1])?,
+                )?
+                .view([b, c, h, w])?;
+                nn::copy_into(s, &gated, dst)
+            })?
+            .with_layout(Layout::Nchw))
     }
 }
 
@@ -915,5 +935,66 @@ impl MultiRefIdentity {
                     .then_with(|| b.cmp(&a))
             })
             .unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use strassen::kernels::{QuantLane, SmArch};
+
+    use super::*;
+
+    #[test]
+    fn prelu_and_se_block_match_scalar_reference() {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let ctx = StepCtx::with_engine(engine.clone(), 4 * 1024 * 1024).unwrap();
+        let wl = WeightLoader::synthetic_on(engine, QuantLane::Bf16, 19);
+
+        let (b, c, h, w) = (2usize, 4usize, 3usize, 3usize);
+        let hw = h * w;
+        let x_vals: Vec<f32> = (0..(b * c * hw))
+            .map(|i| ((i as f32) * 0.41).sin() * 2.0)
+            .collect();
+        let x_t = ctx.from_host_f32(&x_vals, [b, c, h, w]).unwrap().with_layout(Layout::Nchw);
+
+        let prelu = PReLU::from_loader(&wl, "prelu_test", c).unwrap();
+        let wv = ctx.to_host_f32(prelu.weight.as_tensor()).unwrap();
+        let out = ctx.to_host_f32(&prelu.forward(&ctx, &x_t).unwrap()).unwrap();
+        for bi in 0..b {
+            for ci in 0..c {
+                let slope = wv[ci];
+                let base = (bi * c + ci) * hw;
+                for i in 0..hw {
+                    let v = x_vals[base + i];
+                    let expected = if v >= 0.0 { v } else { slope * v };
+                    assert!(
+                        (out[base + i] - expected).abs() <= 1e-6,
+                        "PReLU mismatch at ({bi},{ci},{i}): got {} vs {expected}",
+                        out[base + i]
+                    );
+                }
+            }
+        }
+
+        let se = SeBlock::from_loader(&wl, "se_test", c, 2).unwrap();
+        let se_out = ctx.to_host_f32(&se.forward(&ctx, &x_t).unwrap()).unwrap();
+        let pooled = nn::adaptive_avg_pool2d_1x1(&ctx, &x_t).unwrap();
+        let h1 = nn::unary(&ctx, &se.fc1.forward(&ctx, &pooled).unwrap(), nn::UnaryOp::Relu).unwrap();
+        let gate = nn::unary(&ctx, &se.fc2.forward(&ctx, &h1).unwrap(), nn::UnaryOp::Sigmoid).unwrap();
+        let gv = ctx.to_host_f32(&gate).unwrap();
+        for bi in 0..b {
+            for ci in 0..c {
+                let s = gv[bi * c + ci];
+                let base = (bi * c + ci) * hw;
+                for i in 0..hw {
+                    let expected = x_vals[base + i] * s;
+                    assert!(
+                        (se_out[base + i] - expected).abs() <= 1e-6,
+                        "SeBlock mismatch at ({bi},{ci},{i}): got {} vs {expected}",
+                        se_out[base + i]
+                    );
+                }
+            }
+        }
     }
 }

@@ -483,54 +483,52 @@ fn adain_2d_nchw(
             2 * c
         )));
     }
-    let x_c = nn::contiguous(ctx, x)?;
-    let s_c = nn::contiguous(ctx, style_gamma_beta)?;
-    let xv = ctx.to_host_f32(&x_c)?;
-    let sv = ctx.to_host_f32(&s_c)?;
     let hw = h * w;
-    let inv_hw = 1.0 / (hw.max(1) as f64);
-    let eps64 = f64::from(eps);
-
-    let mut out = vec![0.0_f32; xv.len()];
-    for bi in 0..b {
-        let style_row = &sv[bi * 2 * c..(bi + 1) * 2 * c];
-        for ci in 0..c {
-            let base = (bi * c + ci) * hw;
-            let plane = &xv[base..base + hw];
-
-            let mut mean = 0.0_f64;
-            for &v in plane {
-                mean += f64::from(v);
-            }
-            mean *= inv_hw;
-
-            let mut var = 0.0_f64;
-            for &v in plane {
-                let d = f64::from(v) - mean;
-                var += d * d;
-            }
-            let inv_std = 1.0 / (var * inv_hw + eps64).sqrt();
-
-            let gamma = 1.0 + f64::from(style_row[ci]);
-            let beta = f64::from(style_row[c + ci]);
-
-            for i in 0..hw {
-                let normed = (f64::from(plane[i]) - mean) * inv_std;
-                out[base + i] = (gamma * normed + beta) as f32;
-            }
-        }
+    if b == 0 || c == 0 || hw == 0 {
+        return Ok(nn::contiguous(ctx, x)?.with_layout(Layout::Nchw));
     }
-
-    Ok(ctx.from_host_f32(&out, [b, c, h, w])?.with_layout(Layout::Nchw))
+    Ok(ctx
+        .scoped_out([b, c, h, w], x.dtype(), |s, dst| {
+            let x_c = nn::contiguous(s, x)?;
+            let s_c = nn::contiguous(s, style_gamma_beta)?;
+            let bc = b * c;
+            // InstanceNorm2d on NCHW [B, C, H, W] == non-affine LayerNorm over [B * C, H * W].
+            let normed = nn::LayerNorm::no_affine(hw, eps).forward(s, &x_c.view([bc, hw])?)?;
+            let normed_4d = normed.view([bc, hw, 1, 1])?;
+            let gamma_4d = nn::contiguous(s, &s_c.narrow(1, 0, c)?)?.view([bc, 1, 1, 1])?;
+            // (1 + gamma) * normed = normed + gamma * normed.
+            let mut modulated = nn::mul_spatial_gate_nchw(s, &normed_4d, &gamma_4d)?;
+            nn::add_in_place(s, &mut modulated, &normed_4d)?;
+            let mut out_nchw = modulated.view([b, c, h, w])?.with_layout(Layout::Nchw);
+            let beta = nn::contiguous(s, &s_c.narrow(1, c, c)?)?;
+            nn::broadcast_channel_add_in_place(s, &mut out_nchw, &beta)?;
+            nn::copy_into(s, &out_nchw, dst)
+        })?
+        .with_layout(Layout::Nchw))
 }
 
 /// Elementwise exact `tanh(x)` mapping raw decoder logits to RGB `[-1.0, 1.0]`.
 fn tanh_nchw(ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
     let [b, c, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
-    let x_c = nn::contiguous(ctx, x)?;
-    let xv = ctx.to_host_f32(&x_c)?;
-    let out: Vec<f32> = xv.into_iter().map(f32::tanh).collect();
-    Ok(ctx.from_host_f32(&out, [b, c, h, w])?.with_layout(Layout::Nchw))
+    let numel = x.numel();
+    if numel == 0 {
+        return Ok(nn::contiguous(ctx, x)?.with_layout(Layout::Nchw));
+    }
+    Ok(ctx
+        .scoped_out([b, c, h, w], x.dtype(), |s, dst| {
+            // Exact identity: tanh(x) = 2 * sigmoid(2 * x) - 1.
+            let mut two_x = s.alloc_like(x)?;
+            nn::copy_into(s, x, &mut two_x)?;
+            nn::scale_in_place(s, &mut two_x, 2.0)?;
+            let two_sig = nn::unary(s, &two_x, nn::UnaryOp::TwoSigmoid)?;
+            let mut flat = two_sig.view([1, 1, numel, 1])?.with_layout(Layout::Nhwc);
+            let neg_one = s.from_host_f32(&[-1.0_f32], [1, 1])?;
+            let neg_one = nn::to_dtype(s, &neg_one, x.dtype())?;
+            nn::broadcast_channel_add_in_place(s, &mut flat, &neg_one)?;
+            let out = flat.view([b, c, h, w])?.with_layout(Layout::Nchw);
+            nn::copy_into(s, &out, dst)
+        })?
+        .with_layout(Layout::Nchw))
 }
 
 /// AdaIN-modulated residual identity-injection block (`W_id(e) -> (gamma, beta)`):
@@ -876,5 +874,69 @@ impl FaceSwapBackend for AdaInLatentSwapper {
     ) -> Result<RgbImage> {
         let ctx = StepCtx::with_engine(self.engine.clone(), self.scratch_bytes)?;
         self.model.swap_with_ctx(&ctx, target_aligned, source_embedding)
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use strassen::kernels::SmArch;
+
+    use super::*;
+
+    #[test]
+    fn adain_2d_nchw_and_tanh_nchw_match_scalar_reference() {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let ctx = StepCtx::with_engine(engine, 4 * 1024 * 1024).unwrap();
+        let (b, c, h, w) = (2usize, 3usize, 2usize, 3usize);
+        let hw = h * w;
+        let eps = 1e-5_f32;
+
+        let x_vals: Vec<f32> = (0..(b * c * hw))
+            .map(|i| ((i as f32) * 0.37 - 5.0) * 0.5)
+            .collect();
+        let style_vals: Vec<f32> = (0..(b * 2 * c))
+            .map(|i| ((i as f32) * 0.21).sin() * 0.4)
+            .collect();
+
+        let x_t = ctx.from_host_f32(&x_vals, [b, c, h, w]).unwrap().with_layout(Layout::Nchw);
+        let s_t = ctx.from_host_f32(&style_vals, [b, 2 * c]).unwrap();
+
+        let adain_out = ctx.to_host_f32(&adain_2d_nchw(&ctx, &x_t, &s_t, eps).unwrap()).unwrap();
+        for bi in 0..b {
+            let srow = &style_vals[bi * 2 * c..(bi + 1) * 2 * c];
+            for ci in 0..c {
+                let base = (bi * c + ci) * hw;
+                let plane = &x_vals[base..base + hw];
+                let mean = plane.iter().map(|&v| f64::from(v)).sum::<f64>() / (hw as f64);
+                let var = plane
+                    .iter()
+                    .map(|&v| {
+                        let d = f64::from(v) - mean;
+                        d * d
+                    })
+                    .sum::<f64>()
+                    / (hw as f64);
+                let inv_std = 1.0 / (var + f64::from(eps)).sqrt();
+                let gamma = 1.0 + f64::from(srow[ci]);
+                let beta = f64::from(srow[c + ci]);
+                for i in 0..hw {
+                    let expected = (gamma * (f64::from(plane[i]) - mean) * inv_std + beta) as f32;
+                    assert!(
+                        (adain_out[base + i] - expected).abs() <= 1e-5,
+                        "adain mismatch at ({bi},{ci},{i}): got {} vs {expected}",
+                        adain_out[base + i]
+                    );
+                }
+            }
+        }
+
+        let tanh_out = ctx.to_host_f32(&tanh_nchw(&ctx, &x_t).unwrap()).unwrap();
+        for (i, (&got, &x)) in tanh_out.iter().zip(x_vals.iter()).enumerate() {
+            let expected = x.tanh();
+            assert!(
+                (got - expected).abs() <= 1e-6,
+                "tanh_nchw mismatch at {i}: got {got} vs {expected}"
+            );
+        }
     }
 }

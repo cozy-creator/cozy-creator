@@ -332,24 +332,19 @@ impl PatchEmbed {
         let wh_ww = checked_mul_many(&[wh, ww], "PatchEmbed tokens")?;
 
         let tokens = ctx.scoped_out([b, wh_ww, self.embed_dim], x.dtype(), |s, dst| {
-            let x_padded = if pad_r > 0 || pad_b > 0 {
-                let dst_len = checked_mul_many(&[b, c, hp, wp], "PatchEmbed padded buffer")?;
-                let src = s.to_host_f32(x)?;
-                let mut padded = vec![0.0f32; dst_len];
-                for bi in 0..b {
-                    for ci in 0..c {
-                        let s_base = (bi * c + ci) * h * w;
-                        let d_base = (bi * c + ci) * hp * wp;
-                        for y in 0..h {
-                            padded[d_base + y * wp..d_base + y * wp + w]
-                                .copy_from_slice(&src[s_base + y * w..s_base + (y + 1) * w]);
-                        }
-                    }
-                }
-                upload_with_dtype(s, &padded, [b, c, hp, wp], x.dtype())?
-            } else {
-                x.clone()
-            };
+            let mut x_padded = x.clone();
+            if pad_r > 0 {
+                let right_len = checked_mul_many(&[b, c, h, pad_r], "PatchEmbed right pad")?;
+                let right_zeros =
+                    upload_with_dtype(s, &vec![0.0f32; right_len], [b, c, h, pad_r], x.dtype())?;
+                x_padded = nn::cat(s, &[&x_padded, &right_zeros], 3)?.with_layout(x.layout());
+            }
+            if pad_b > 0 {
+                let bot_len = checked_mul_many(&[b, c, pad_b, wp], "PatchEmbed bottom pad")?;
+                let bot_zeros =
+                    upload_with_dtype(s, &vec![0.0f32; bot_len], [b, c, pad_b, wp], x.dtype())?;
+                x_padded = nn::cat(s, &[&x_padded, &bot_zeros], 2)?.with_layout(x.layout());
+            }
 
             let proj_out = self.proj.forward(s, &x_padded)?;
             // GPU/CPU strided transpose: [B, C, Wh, Ww] -> [B, Wh*Ww, C]
@@ -461,9 +456,9 @@ impl WindowAttention {
 
     /// Execute windowed self-attention on `x` of shape `[num_windows * B, M*M, C]`.
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor, mask: Option<(&[f32], usize)>) -> Result<Tensor> {
-        if mask.is_none() {
+        let Some((m, n_w)) = mask else {
             return self.forward_window(ctx, x, self.window_size, self.window_size, 0);
-        }
+        };
         if self.window_size == 0 {
             return Err(Error::Config("WindowAttention window_size must be >= 1".into()));
         }
@@ -481,97 +476,63 @@ impl WindowAttention {
                 self.dim
             )));
         }
-        if let Some((m, n_w)) = mask {
-            if n_w == 0 {
-                return Err(Error::Config(
-                    "WindowAttention shift mask n_w must be >= 1".into(),
-                ));
-            }
-            let required = checked_mul_many(&[n_w, win_n, win_n], "WindowAttention mask len")?;
-            if m.len() < required {
-                return Err(Error::Config(format!(
-                    "WindowAttention shift mask length {} < required {required} (n_w={n_w}, win_n={win_n})",
-                    m.len()
-                )));
-            }
+        if n_w == 0 {
+            return Err(Error::Config(
+                "WindowAttention shift mask n_w must be >= 1".into(),
+            ));
+        }
+        let required = checked_mul_many(&[n_w, win_n, win_n], "WindowAttention mask len")?;
+        if m.len() < required {
+            return Err(Error::Config(format!(
+                "WindowAttention shift mask length {} < required {required} (n_w={n_w}, win_n={win_n})",
+                m.len()
+            )));
         }
 
         let nh = self.num_heads;
         let hd = c / nh;
 
-        let qkv_t = self.qkv.forward(ctx, x)?;
-        let qkv = ctx.to_host_f32(&qkv_t)?;
-        let rpb_table = ctx.to_host_f32(self.relative_position_bias_table.as_tensor())?;
+        ctx.scoped_out([b_win, win_n, c], x.dtype(), |s, dst| {
+            let qkv_t = self.qkv.forward(s, x)?;
+            let qkv_f32 = nn::to_dtype(s, &qkv_t, DType::F32)?;
+            let qkv_5d = qkv_f32.view([b_win, win_n, 3, nh, hd])?;
 
-        // Build [nh, N, N] relative position bias.
-        let rpb_len = checked_mul_many(&[nh, win_n, win_n], "WindowAttention rpb")?;
-        let mut rpb = vec![0.0f32; rpb_len];
-        for i in 0..win_n {
-            for j in 0..win_n {
-                let idx = self.rel_pos_index[i * win_n + j];
+            // Q, K: [b_win, nh, win_n, hd]; V^T: [b_win, nh, hd, win_n].
+            let q = qkv_5d.narrow(2, 0, 1)?.squeeze(2)?.permute(&[0, 2, 1, 3])?;
+            let k = qkv_5d.narrow(2, 1, 1)?.squeeze(2)?.permute(&[0, 2, 1, 3])?;
+            let v_t = qkv_5d.narrow(2, 2, 1)?.squeeze(2)?.permute(&[0, 2, 3, 1])?;
+
+            let mut scores = nn::bmm_nt_f32(s, &q, &k)?;
+            nn::scale_in_place(s, &mut scores, self.scale)?;
+
+            // Gather [win_n * win_n, nh] F32 relative position bias on device -> [nh, win_n, win_n].
+            let rpb_gathered = nn::moe_gather_rows(
+                s,
+                self.relative_position_bias_table.as_tensor(),
+                &self.rel_pos_index,
+            )?;
+            let rpb_nh_nn =
+                nn::contiguous(s, &rpb_gathered.permute(&[1, 0])?)?.view([nh, win_n, win_n])?;
+
+            let mask_t = s.from_host_f32(&m[..required], [n_w, win_n, win_n])?;
+            for bw in 0..b_win {
+                let mut win_scores = scores.narrow(0, bw, 1)?.squeeze(0)?;
+                nn::add_in_place(s, &mut win_scores, &rpb_nh_nn)?;
+                let wm = mask_t.narrow(0, bw % n_w, 1)?.squeeze(0)?;
                 for head in 0..nh {
-                    rpb[(head * win_n + i) * win_n + j] = rpb_table[idx * nh + head];
+                    let mut head_scores = win_scores.narrow(0, head, 1)?.squeeze(0)?;
+                    nn::add_in_place(s, &mut head_scores, &wm)?;
                 }
             }
-        }
 
-        let out_len = checked_mul_many(&[b_win, win_n, c], "WindowAttention output")?;
-        let mut attn_out = vec![0.0f32; out_len];
-        let mut scores = vec![0.0f64; win_n];
-
-        for bw in 0..b_win {
-            let win_mask = mask.map(|(m, n_w)| {
-                let w_idx = bw % n_w;
-                let base = w_idx * win_n * win_n;
-                &m[base..base + win_n * win_n]
-            });
-
-            for head in 0..nh {
-                let h_off = head * hd;
-                let rpb_head = &rpb[head * win_n * win_n..(head + 1) * win_n * win_n];
-
-                for i in 0..win_n {
-                    let q_base = ((bw * win_n + i) * 3) * c + h_off;
-                    let mut max_s = f64::NEG_INFINITY;
-                    for j in 0..win_n {
-                        let k_base = ((bw * win_n + j) * 3 + 1) * c + h_off;
-                        let mut dot = 0.0f64;
-                        for d in 0..hd {
-                            dot += f64::from(qkv[q_base + d]) * f64::from(qkv[k_base + d]);
-                        }
-                        let mut s =
-                            dot * f64::from(self.scale) + f64::from(rpb_head[i * win_n + j]);
-                        if let Some(wm) = win_mask {
-                            s += f64::from(wm[i * win_n + j]);
-                        }
-                        scores[j] = s;
-                        if s > max_s {
-                            max_s = s;
-                        }
-                    }
-
-                    let mut sum_exp = 0.0f64;
-                    for s in &mut scores {
-                        *s = (*s - max_s).exp();
-                        sum_exp += *s;
-                    }
-                    let inv_sum = 1.0 / sum_exp;
-
-                    let out_base = (bw * win_n + i) * c + h_off;
-                    for d in 0..hd {
-                        let mut acc = 0.0f64;
-                        for (j, &prob) in scores.iter().enumerate() {
-                            let v_base = ((bw * win_n + j) * 3 + 2) * c + h_off;
-                            acc += (prob * inv_sum) * f64::from(qkv[v_base + d]);
-                        }
-                        attn_out[out_base + d] = acc as f32;
-                    }
-                }
-            }
-        }
-
-        let attn_t = upload_with_dtype(ctx, &attn_out, [b_win, win_n, c], x.dtype())?;
-        self.proj.forward(ctx, &attn_t)
+            nn::scale_softmax_rows_in_place_f32(s, &mut scores, None)?;
+            let out_4d = nn::bmm_nt_f32(s, &scores, &v_t)?;
+            let out_3d = nn::contiguous(s, &out_4d.permute(&[0, 2, 1, 3])?)?
+                .view([b_win, win_n, c])?;
+            let attn_t = nn::to_dtype(s, &out_3d, x.dtype())?;
+            let out = self.proj.forward(s, &attn_t)?;
+            nn::copy_into(s, &out, dst)
+        })
     }
 }
 

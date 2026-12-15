@@ -15,7 +15,8 @@ use strassen::model::{GenerateOutput, GenerateRequest, Pipeline, RunCallbacks, T
 use strassen::models::ModelFamily;
 use strassen::nn::{
     AdalnTable, AttnSpec, Attention, LayerNorm, Linear, LinearPrologue, RMSNorm, RopeLayout,
-    RopeTable, UlyssesMode, affine_modulate, euler_step_in_place, gate_residual_in_place, silu,
+    RopeTable, UlyssesMode, add_in_place, affine_modulate, copy_into, euler_step_in_place,
+    gate_residual_in_place, mul, scale_in_place, silu, to_dtype,
 };
 use strassen::scheduler::f32_to_bf16_bits;
 use strassen::tensor::LatentStats;
@@ -27,7 +28,7 @@ use strassen_components::schedule::{SinusoidalTimestepConfig, sinusoidal_timeste
 
 use crate::canvas::{
     LTX25_AUDIO_NOISE_STREAM, LTX25_VIDEO_NOISE_STREAM, Ltx25NoiseDraw, TemporalRegionMask,
-    ancestral_euler_step,
+    counter_gaussian_f32,
 };
 use crate::{
     LTX25_ANCESTRAL_SEED_OFFSET, LTX25_FPS, Ltx25Config, Ltx25Error, Ltx25LatentGrid, Ltx25Model,
@@ -39,6 +40,141 @@ use crate::{
 // ============================================================================
 // Declarative v1 Model Weights & 48-Block Dual-Stream Audio+Video Forward Pass
 // ============================================================================
+
+/// Device-resident strict-FP32 state for masked rectified-flow / ancestral Euler updates in
+/// [`Ltx25Pipeline::denoise_masked`], keeping latents resident on GPU across all denoising steps.
+struct MaskedEulerStateDev {
+    sample: Tensor,
+    clean: Tensor,
+    mask_eff: Tensor,
+    active: Tensor,
+    locked_clean: Tensor,
+    has_editable: bool,
+}
+
+impl MaskedEulerStateDev {
+    fn from_host(
+        ctx: &StepCtx,
+        initial: &[f32],
+        clean: &[f32],
+        mask: &[f32],
+        shape: [usize; 2],
+    ) -> strassen::Result<Self> {
+        let mut mask_eff = Vec::with_capacity(mask.len());
+        let mut active = Vec::with_capacity(mask.len());
+        let mut locked_clean = Vec::with_capacity(mask.len());
+        let mut has_editable = false;
+        for (&m, &c) in mask.iter().zip(clean.iter()) {
+            if m > 0.0 {
+                has_editable = true;
+                mask_eff.push(m);
+                active.push(1.0_f32);
+                locked_clean.push(0.0_f32);
+            } else {
+                mask_eff.push(0.0_f32);
+                active.push(0.0_f32);
+                locked_clean.push(c);
+            }
+        }
+        Ok(Self {
+            sample: ctx.from_host_f32(initial, shape)?,
+            clean: ctx.from_host_f32(clean, shape)?,
+            mask_eff: ctx.from_host_f32(&mask_eff, shape)?,
+            active: ctx.from_host_f32(&active, shape)?,
+            locked_clean: ctx.from_host_f32(&locked_clean, shape)?,
+            has_editable,
+        })
+    }
+
+    fn step(
+        &mut self,
+        ctx: &StepCtx,
+        velocity: &Tensor,
+        sigma: f64,
+        next_sigma: f64,
+        eta: f64,
+        draw: Ltx25NoiseDraw,
+    ) -> strassen::Result<()> {
+        if !sigma.is_finite() || sigma <= 0.0 {
+            return Err(strassen::Error::Config(format!(
+                "ancestral_euler_step sigma ({sigma}) must be finite and > 0"
+            )));
+        }
+        if !next_sigma.is_finite() || next_sigma < 0.0 || next_sigma > sigma {
+            return Err(strassen::Error::Config(format!(
+                "ancestral_euler_step next_sigma ({next_sigma}) must be finite and in [0, {sigma}]"
+            )));
+        }
+        if !eta.is_finite() || eta < 0.0 {
+            return Err(strassen::Error::Config(format!(
+                "ancestral_euler_step eta ({eta}) must be finite and >= 0"
+            )));
+        }
+        if !self.has_editable {
+            return Ok(());
+        }
+
+        ctx.scope(|s| {
+            let vel_f32 = to_dtype(s, velocity, DType::F32)?;
+            let s_f32 = sigma as f32;
+
+            // x0 = sample - sigma * velocity
+            let mut x0 = s.alloc_like(&self.sample)?;
+            copy_into(s, &self.sample, &mut x0)?;
+            euler_step_in_place(s, &mut x0, &vel_f32, -s_f32)?;
+
+            // denoised = clean + mask_eff * (x0 - clean)
+            euler_step_in_place(s, &mut x0, &self.clean, -1.0)?;
+            let masked_x0 = mul(s, &self.mask_eff, &x0)?;
+            let mut denoised = s.alloc_like(&self.clean)?;
+            copy_into(s, &self.clean, &mut denoised)?;
+            add_in_place(s, &mut denoised, &masked_x0)?;
+
+            if next_sigma == 0.0 {
+                return copy_into(s, &denoised, &mut self.sample);
+            }
+
+            let down = next_sigma * (1.0 + (next_sigma / sigma - 1.0) * eta);
+            let ratio = (down / sigma) as f32;
+            let one_minus_ratio = (1.0 - down / sigma) as f32;
+
+            // stepped = ratio * sample + one_minus_ratio * denoised
+            let mut stepped = s.alloc_like(&self.sample)?;
+            copy_into(s, &self.sample, &mut stepped)?;
+            scale_in_place(s, &mut stepped, ratio)?;
+            euler_step_in_place(s, &mut stepped, &denoised, one_minus_ratio)?;
+
+            if eta <= 0.0 {
+                let mut out = mul(s, &self.active, &stepped)?;
+                add_in_place(s, &mut out, &self.locked_clean)?;
+                return copy_into(s, &out, &mut self.sample);
+            }
+
+            let kept = 1.0 - next_sigma;
+            let lowered = 1.0 - down;
+            let (scale_kept, renoise) = if lowered.abs() <= 1e-12 {
+                (1.0_f32, 0.0_f32)
+            } else {
+                let ratio_kl = kept / lowered;
+                let var = (next_sigma * next_sigma - down * down * ratio_kl * ratio_kl).max(0.0);
+                (ratio_kl as f32, var.sqrt() as f32)
+            };
+
+            scale_in_place(s, &mut stepped, scale_kept)?;
+            if renoise != 0.0 {
+                let noise_vals = counter_gaussian_f32(self.sample.numel(), draw);
+                let noise_t = s.from_host_f32(&noise_vals, self.sample.dim_vec())?;
+                euler_step_in_place(s, &mut stepped, &noise_t, renoise)?;
+            }
+
+            // sample = clean + mask_eff * (updated - clean)
+            euler_step_in_place(s, &mut stepped, &self.clean, -1.0)?;
+            let masked_upd = mul(s, &self.mask_eff, &stepped)?;
+            copy_into(s, &self.clean, &mut self.sample)?;
+            add_in_place(s, &mut self.sample, &masked_upd)
+        })
+    }
+}
 
 /// LTX-2.5 `LTX2AdaLayerNormSingle` MLP (6 pinned tensors):
 /// `emb = linear_2(silu(linear_1(t_sin)))`, `out = linear(silu(emb))`.
@@ -1120,8 +1256,8 @@ impl Ltx25Pipeline {
     }
 
     /// Execute masked Audio+Video denoising with [`TemporalRegionMask`], per-frame video +
-    /// per-token audio AdaLN modulation, and strict-FP32 [`ancestral_euler_step`] updates
-    /// (`eta = 1.0` Stage 1 canvas / `eta = 0.0` Stage 2 refine).
+    /// per-token audio AdaLN modulation, and strict-FP32 [`crate::canvas::ancestral_euler_step`]
+    /// updates (`eta = 1.0` Stage 1 canvas / `eta = 0.0` Stage 2 refine).
     #[allow(clippy::too_many_arguments)]
     pub fn denoise_masked(
         &mut self,
@@ -1273,10 +1409,14 @@ impl Ltx25Pipeline {
 
         let v_ch_mask = mask.video_channel_mask(v_c);
         let a_ch_mask = mask.audio_channel_mask(a_c);
-        let mut state_v = initial_video_f32.to_vec();
-        let mut state_a = initial_audio_f32.to_vec();
-        TemporalRegionMask::apply_hard_lock_f32(&mut state_v, clean_video_f32, &v_ch_mask)?;
-        TemporalRegionMask::apply_hard_lock_f32(&mut state_a, clean_audio_f32, &a_ch_mask)?;
+        let mut init_v = initial_video_f32.to_vec();
+        let mut init_a = initial_audio_f32.to_vec();
+        TemporalRegionMask::apply_hard_lock_f32(&mut init_v, clean_video_f32, &v_ch_mask)?;
+        TemporalRegionMask::apply_hard_lock_f32(&mut init_a, clean_audio_f32, &a_ch_mask)?;
+        let mut state_v_dev =
+            MaskedEulerStateDev::from_host(&ctx, &init_v, clean_video_f32, &v_ch_mask, [tv, v_c])?;
+        let mut state_a_dev =
+            MaskedEulerStateDev::from_host(&ctx, &init_a, clean_audio_f32, &a_ch_mask, [ta, a_c])?;
 
         for (step_idx, win) in sigmas.windows(2).enumerate() {
             ctx.check_cancelled()?;
@@ -1292,8 +1432,8 @@ impl Ltx25Pipeline {
                 let _pin = self.weights.pinned.acquire_pin(&ctx)?;
 
                 ctx.scope(|s| {
-                    let video_lat_bf16 = s.from_host_f32_as_bf16(&state_v, [tv, v_c])?;
-                    let audio_lat_bf16 = s.from_host_f32_as_bf16(&state_a, [ta, a_c])?;
+                    let video_lat_bf16 = to_dtype(s, &state_v_dev.sample, DType::Bf16)?;
+                    let audio_lat_bf16 = to_dtype(s, &state_a_dev.sample, DType::Bf16)?;
 
                     self.weights
                         .pinned
@@ -1423,8 +1563,10 @@ impl Ltx25Pipeline {
                 },
             )?;
 
-            // 3. Final output heads -> FP32 velocities -> strict-FP32 ancestral Euler step.
-            let (v_vel_f32, a_vel_f32) = {
+            // 3. Final output heads -> strict-FP32 device-resident ancestral Euler step.
+            let anc_seed = seed.wrapping_add(LTX25_ANCESTRAL_SEED_OFFSET);
+            let global_step = (step_offset + step_idx) as u64;
+            {
                 #[cfg(feature = "cuda")]
                 let _pin = self.weights.pinned.acquire_pin(&ctx)?;
                 ctx.scope(|s| {
@@ -1438,7 +1580,14 @@ impl Ltx25Pipeline {
                     let v_norm = LayerNorm::no_affine(vd, cfg.norm_eps)
                         .forward_adaln(s, &video_hidden, &v_sh, &v_sc)?;
                     let v_pred = self.weights.pinned.proj_out.forward(s, &v_norm)?;
-                    let v_vel = s.to_host_f32(&v_pred)?;
+                    state_v_dev.step(
+                        s,
+                        &v_pred,
+                        sigma_now,
+                        sigma_next,
+                        eta,
+                        Ltx25NoiseDraw::new(anc_seed, global_step, LTX25_VIDEO_NOISE_STREAM),
+                    )?;
 
                     let mf_a = self.weights.pinned.audio_scale_shift_table.add_to_temb(
                         s,
@@ -1450,35 +1599,17 @@ impl Ltx25Pipeline {
                     let a_norm = LayerNorm::no_affine(ad, cfg.norm_eps)
                         .forward_adaln(s, &audio_hidden, &a_sh, &a_sc)?;
                     let a_pred = self.weights.pinned.audio_proj_out.forward(s, &a_norm)?;
-                    let a_vel = s.to_host_f32(&a_pred)?;
-                    Ok((v_vel, a_vel))
-                })?
-            };
+                    state_a_dev.step(
+                        s,
+                        &a_pred,
+                        sigma_now,
+                        sigma_next,
+                        eta,
+                        Ltx25NoiseDraw::new(anc_seed, global_step, LTX25_AUDIO_NOISE_STREAM),
+                    )
+                })?;
+            }
 
-            let anc_seed = seed.wrapping_add(LTX25_ANCESTRAL_SEED_OFFSET);
-            let global_step = (step_offset + step_idx) as u64;
-            ancestral_euler_step(
-                &mut state_v,
-                &v_vel_f32,
-                clean_video_f32,
-                &v_ch_mask,
-                sigma_now,
-                sigma_next,
-                eta,
-                Ltx25NoiseDraw::new(anc_seed, global_step, LTX25_VIDEO_NOISE_STREAM),
-            )?;
-            ancestral_euler_step(
-                &mut state_a,
-                &a_vel_f32,
-                clean_audio_f32,
-                &a_ch_mask,
-                sigma_now,
-                sigma_next,
-                eta,
-                Ltx25NoiseDraw::new(anc_seed, global_step, LTX25_AUDIO_NOISE_STREAM),
-            )?;
-
-            self.engine.sync_compute()?;
             if ctx.scratch().cursor() != 0 {
                 return Err(Ltx25Error::Dit(strassen::Error::Schedule(format!(
                     "LTX-2.5 scratch arena leaked {} bytes at end of masked step {step_idx}",
@@ -1489,6 +1620,8 @@ impl Ltx25Pipeline {
             cb.on_progress(step_idx, num_steps, sigma_now);
         }
 
+        let state_v = ctx.to_host_f32(&state_v_dev.sample)?;
+        let state_a = ctx.to_host_f32(&state_a_dev.sample)?;
         Ok((state_v, state_a, per_step_ms, ctx.telemetry()))
     }
 }
@@ -2080,5 +2213,55 @@ mod tests {
             block.attn1.to_v.forward_prepared(&ctx, &prep).unwrap().to_host_f32(&ctx).unwrap(),
             block.attn1.to_v.forward(&ctx, &x).unwrap().to_host_f32(&ctx).unwrap(),
         );
+    }
+
+    #[test]
+    fn masked_euler_state_dev_matches_cpu_ancestral_euler_step() {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let ctx = StepCtx::with_engine(engine, 2 * 1024 * 1024).unwrap();
+        let shape = [4usize, 4usize];
+        let n = shape[0] * shape[1];
+        let init: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.23).sin()).collect();
+        let clean: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.31).cos()).collect();
+        let vel: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.17).sin() * 0.5).collect();
+        let mask = vec![
+            0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.25, 0.75,
+        ];
+        let vel_t = ctx.from_host_f32(&vel, shape).unwrap();
+
+        for (label, sigma, next_sigma, eta) in [
+            ("eta=1.0 ancestral", 0.8_f64, 0.5_f64, 1.0_f64),
+            ("eta=0.0 deterministic", 0.5_f64, 0.2_f64, 0.0_f64),
+            ("terminal next_sigma=0.0", 0.2_f64, 0.0_f64, 0.0_f64),
+        ] {
+            let draw = Ltx25NoiseDraw::new(10_042, 3, LTX25_VIDEO_NOISE_STREAM);
+            let mut cpu_sample = init.clone();
+            crate::canvas::ancestral_euler_step(
+                &mut cpu_sample,
+                &vel,
+                &clean,
+                &mask,
+                sigma,
+                next_sigma,
+                eta,
+                draw,
+            )
+            .unwrap();
+
+            let mut dev = MaskedEulerStateDev::from_host(&ctx, &init, &clean, &mask, shape).unwrap();
+            dev.step(&ctx, &vel_t, sigma, next_sigma, eta, draw).unwrap();
+            let got = ctx.to_host_f32(&dev.sample).unwrap();
+
+            for (i, (&g, &e)) in got.iter().zip(cpu_sample.iter()).enumerate() {
+                if mask[i] <= 0.0 {
+                    assert_eq!(g, clean[i], "{label}: locked element {i} must stay bit-exact");
+                } else {
+                    assert!(
+                        (g - e).abs() <= 1e-5,
+                        "{label}: mismatch at {i}: got {g} vs {e}"
+                    );
+                }
+            }
+        }
     }
 }

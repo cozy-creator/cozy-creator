@@ -458,9 +458,11 @@ impl HyNomasPipeline {
             None => None,
         };
 
-        // 1. Sample deterministic initial Gaussian noise latents in FP32.
+        // 1. Sample deterministic initial Gaussian noise latents in FP32 and keep resident on device.
         let num_lat_elems = c_lat * t_lat * h_lat * w_lat;
-        let mut latents_f32 = sample_gaussian_f32(params.seed, num_lat_elems);
+        let init_latents_f32 = sample_gaussian_f32(params.seed, num_lat_elems);
+        let mut latents_dev = ctx.from_host_f32(&init_latents_f32, lat_shape)?;
+        let mut lat_in_buf = ctx.alloc_persistent(lat_shape, self.compute_dtype)?;
 
         // 2. Distilled FlowMatch Euler denoising loop (`shift = 5.0, CFG = 1.0`, FP32 accumulation).
         let steps = params.steps.max(1);
@@ -479,9 +481,12 @@ impl HyNomasPipeline {
             let dt = (sigma_next - sigma_cur) as f32;
             let t_scalar = (sigma_cur * 1000.0) as f32;
 
-            let lat_in = upload_5d(&ctx, &latents_f32, lat_shape, self.compute_dtype)?;
+            ctx.scope(|s| {
+                let lat_cast = nn::to_dtype(s, &latents_dev, self.compute_dtype)?;
+                nn::copy_into(s, &lat_cast, &mut lat_in_buf)
+            })?;
             let fwd_in = HyNomasForwardInput {
-                latents: &lat_in,
+                latents: &lat_in_buf,
                 text_hidden_states: &txt_tensor,
                 timesteps: &[t_scalar],
                 camera_extrinsics: cam_tensor.as_ref(),
@@ -496,15 +501,18 @@ impl HyNomasPipeline {
                 Some(&mut session.kv_cache),
                 Some(&mut self.graph),
             )?;
-            let v_f32 = ctx.to_host_f32(&v_pred)?;
-            for i in 0..num_lat_elems {
-                latents_f32[i] += dt * v_f32[i];
-            }
+            ctx.scope(|s| {
+                let v_f32 = nn::to_dtype(s, &v_pred, DType::F32)?;
+                nn::euler_step_in_place(s, &mut latents_dev, &v_f32, dt)
+            })?;
 
             if let Some(cb) = callback.as_deref_mut() {
                 cb.on_step(step + 1, steps);
             }
         }
+
+        // Single host readback after all denoising steps complete.
+        let latents_f32 = ctx.to_host_f32(&latents_dev)?;
 
         // 3. Post-segment noised KV cache write (`cache_noise_sigma = 0.206897`, `t = 206.897`).
         if params.update_kv_cache {
@@ -525,8 +533,11 @@ impl HyNomasPipeline {
         // 4. Decode clean latents via default Apache/MIT `DC-AE-V` or opt-in `PixelUMM`.
         drop(_plan_guard);
         ctx.begin_step();
-        let clean_lat_t = upload_persistent_5d(&ctx, &latents_f32, lat_shape, self.compute_dtype)?;
-        let decoded = self.decoder.decode(&mut ctx, &clean_lat_t, self.tile_config)?;
+        ctx.scope(|s| {
+            let clean_cast = nn::to_dtype(s, &latents_dev, self.compute_dtype)?;
+            nn::copy_into(s, &clean_cast, &mut lat_in_buf)
+        })?;
+        let decoded = self.decoder.decode(&mut ctx, &lat_in_buf, self.tile_config)?;
         let decoded_f32 = ctx.to_host_f32(&decoded)?;
         let rgb_frames = video_ncthw_f32_to_rgb8(&decoded_f32, nf, h, w)?;
 

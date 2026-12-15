@@ -32,7 +32,7 @@
 
 use serde::{Deserialize, Serialize};
 use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn::{self, Attention, AttnSpec, Linear, RMSNorm};
+use strassen::v1::nn::{self, Attention, AttnSpec, Linear, RMSNorm, RopeLayout, RopeTable};
 use strassen::v1::tensor::{DType, Tensor};
 use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
 use strassen::{Error, Result};
@@ -458,6 +458,134 @@ pub fn apply_split_fp32_qk_norm_and_mrope_cpu_ref(
     }
 }
 
+/// Device-resident 3-axis SenseNova split-half 3D MRoPE tables (`[T | H | W]`), built once per
+/// `PixelUmmDecoder::forward_window` and reused across all 36 layers with zero host syncs.
+struct PixelUmmMropeTables {
+    rope_t: Option<RopeTable>,
+    rope_h: Option<RopeTable>,
+    rope_w: Option<RopeTable>,
+    sections: (usize, usize, usize),
+}
+
+impl PixelUmmMropeTables {
+    fn from_host_tables(
+        ctx: &StepCtx,
+        seq_len: usize,
+        mrope_cos: &[f32],
+        mrope_sin: &[f32],
+        sections: (usize, usize, usize),
+    ) -> Result<Self> {
+        let (dt, dh, dw) = sections;
+        let head_dim = dt + dh + dw;
+        let build_axis = |off: usize, sec_d: usize| -> Result<Option<RopeTable>> {
+            if sec_d == 0 {
+                return Ok(None);
+            }
+            let half = sec_d / 2;
+            let mut cos_sec = Vec::with_capacity(seq_len * half);
+            let mut sin_sec = Vec::with_capacity(seq_len * half);
+            for s_idx in 0..seq_len {
+                let base = s_idx * head_dim + off;
+                cos_sec.extend_from_slice(&mrope_cos[base..base + half]);
+                sin_sec.extend_from_slice(&mrope_sin[base..base + half]);
+            }
+            let cos_t = ctx.from_host_f32(&cos_sec, [seq_len, half])?;
+            let sin_t = ctx.from_host_f32(&sin_sec, [seq_len, half])?;
+            Ok(Some(RopeTable::from_cos_sin(
+                cos_t,
+                sin_t,
+                sec_d,
+                RopeLayout::SplitHalf,
+            )?))
+        };
+        Ok(Self {
+            rope_t: build_axis(0, dt)?,
+            rope_h: build_axis(dt, dh)?,
+            rope_w: build_axis(dt + dh, dw)?,
+            sections,
+        })
+    }
+}
+
+/// Apply PixelUMM split FP32 RMSNorm (`[:half_d]` with `norm_t_w`, `[half_d:]` with `norm_hw_w`)
+/// natively on device (CUDA & CPU) without host readbacks.
+fn apply_split_fp32_rmsnorm(
+    ctx: &StepCtx,
+    x_4d_f32: &Tensor,
+    norm_t_w: &WeightTensor,
+    norm_hw_w: &WeightTensor,
+    eps: f32,
+) -> Result<Tensor> {
+    let (b, seq_len, heads, head_dim) = (
+        x_4d_f32.dim(0)?,
+        x_4d_f32.dim(1)?,
+        x_4d_f32.dim(2)?,
+        x_4d_f32.dim(3)?,
+    );
+    let half_d = head_dim / 2;
+    let rows = b * seq_len * heads;
+    ctx.scoped_out([b, seq_len, heads, head_dim], DType::F32, |s, dst| {
+        let rms = RMSNorm::no_affine(half_d, eps);
+
+        let x_t = nn::contiguous(s, &x_4d_f32.narrow(3, 0, half_d)?)?;
+        let n_t = rms.forward(s, &x_t)?;
+        let wt_f32 = nn::to_dtype(s, norm_t_w.as_tensor(), DType::F32)?;
+        let scaled_t = nn::mul_spatial_gate_nchw(
+            s,
+            &n_t.view([1, rows, 1, half_d])?,
+            &wt_f32.view([1, 1, 1, half_d])?,
+        )?
+        .view([b, seq_len, heads, half_d])?;
+
+        let x_hw = nn::contiguous(s, &x_4d_f32.narrow(3, half_d, half_d)?)?;
+        let n_hw = rms.forward(s, &x_hw)?;
+        let whw_f32 = nn::to_dtype(s, norm_hw_w.as_tensor(), DType::F32)?;
+        let scaled_hw = nn::mul_spatial_gate_nchw(
+            s,
+            &n_hw.view([1, rows, 1, half_d])?,
+            &whw_f32.view([1, 1, 1, half_d])?,
+        )?
+        .view([b, seq_len, heads, half_d])?;
+
+        let combined = nn::cat(s, &[&scaled_t, &scaled_hw], 3)?;
+        nn::copy_into(s, &combined, dst)
+    })
+}
+
+/// Apply SenseNova per-section split-half 3D MRoPE `(dt, dh, dw)` in FP32 natively on device.
+fn apply_sensenova_mrope_f32(
+    ctx: &StepCtx,
+    q_normed: &Tensor,
+    k_normed: &Tensor,
+    mrope: &PixelUmmMropeTables,
+) -> Result<(Tensor, Tensor)> {
+    let (dt, dh, dw) = mrope.sections;
+    let specs = [
+        (0usize, dt, mrope.rope_t.as_ref()),
+        (dt, dh, mrope.rope_h.as_ref()),
+        (dt + dh, dw, mrope.rope_w.as_ref()),
+    ];
+    let mut q_parts: Vec<Tensor> = Vec::with_capacity(3);
+    let mut k_parts: Vec<Tensor> = Vec::with_capacity(3);
+    for (off, sec_d, rope_opt) in specs {
+        if sec_d == 0 {
+            continue;
+        }
+        let mut qs = nn::contiguous(ctx, &q_normed.narrow(3, off, sec_d)?)?;
+        let mut ks = nn::contiguous(ctx, &k_normed.narrow(3, off, sec_d)?)?;
+        if let Some(rope) = rope_opt {
+            rope.apply_qk_with_suffix_in_place(ctx, &mut qs, Some(&mut ks), 0)?;
+        }
+        q_parts.push(qs);
+        k_parts.push(ks);
+    }
+    let q_refs: Vec<&Tensor> = q_parts.iter().collect();
+    let k_refs: Vec<&Tensor> = k_parts.iter().collect();
+    let q_rot = nn::cat(ctx, &q_refs, 3)?;
+    let k_rot = nn::cat(ctx, &k_refs, 3)?;
+    Ok((q_rot, k_rot))
+}
+
 /// Cosine blend weight for temporal overlap frame `i in 1..=overlap`:
 /// `w(i) = 0.5 - 0.5 * cos(pi * i / (overlap + 1))`.
 #[inline]
@@ -535,8 +663,7 @@ impl PixelUmmLayer {
         &self,
         ctx: &StepCtx,
         x: &mut Tensor,
-        mrope_cos: &[f32],
-        mrope_sin: &[f32],
+        mrope: &PixelUmmMropeTables,
         tile_layout: &PixelUmmTileLayout,
     ) -> Result<()> {
         let (b, seq_len, _d) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
@@ -553,113 +680,77 @@ impl PixelUmmLayer {
                 .forward(s, &h)?
                 .view([b, seq_len, self.num_kv_heads, self.head_dim])?;
 
-            // Split FP32 QK-norm + SenseNova split-half 3D MRoPE -> cast back to model dtype.
-            let mut q_f32 = s.to_host_f32(&q_raw)?;
-            let mut k_f32 = s.to_host_f32(&k_raw)?;
-            let qnt = s.to_host_f32(self.q_norm_t.as_tensor())?;
-            let qnhw = s.to_host_f32(self.q_norm_hw.as_tensor())?;
-            let knt = s.to_host_f32(self.k_norm_t.as_tensor())?;
-            let knhw = s.to_host_f32(self.k_norm_hw.as_tensor())?;
-
-            apply_split_fp32_qk_norm_and_mrope_cpu_ref(
-                &mut q_f32,
-                b,
-                seq_len,
-                self.num_heads,
-                self.head_dim,
-                &qnt,
-                &qnhw,
+            // Split FP32 QK-norm + SenseNova split-half 3D MRoPE on device -> cast to model dtype.
+            let q_4d_f32 = nn::to_dtype(s, &q_raw, DType::F32)?
+                .view([b, seq_len, self.num_heads, self.head_dim])?;
+            let k_4d_f32 = nn::to_dtype(s, &k_raw, DType::F32)?
+                .view([b, seq_len, self.num_kv_heads, self.head_dim])?;
+            let q_normed = apply_split_fp32_rmsnorm(
+                s,
+                &q_4d_f32,
+                &self.q_norm_t,
+                &self.q_norm_hw,
                 self.rms_norm_eps,
-                mrope_cos,
-                mrope_sin,
-                self.rope_sections,
-            );
-            apply_split_fp32_qk_norm_and_mrope_cpu_ref(
-                &mut k_f32,
-                b,
-                seq_len,
-                self.num_kv_heads,
-                self.head_dim,
-                &knt,
-                &knhw,
+            )?;
+            let k_normed = apply_split_fp32_rmsnorm(
+                s,
+                &k_4d_f32,
+                &self.k_norm_t,
+                &self.k_norm_hw,
                 self.rms_norm_eps,
-                mrope_cos,
-                mrope_sin,
-                self.rope_sections,
-            );
+            )?;
+            let (q_rot_f32, k_rot_f32) = apply_sensenova_mrope_f32(s, &q_normed, &k_normed, mrope)?;
+            let q = nn::to_dtype(s, &q_rot_f32, dtype)?;
+            let k = nn::to_dtype(s, &k_rot_f32, dtype)?;
 
             let attn = Attention::gqa(self.num_heads, self.num_kv_heads, self.head_dim)?;
 
-            // Full GQA or exact 3×3 sliding-tile spatial local attention (ZERO row_bias!).
+            // Full GQA or exact 3×3 sliding-tile spatial local attention (ZERO row_bias, ZERO host sync!).
             let attn_out = if !tile_layout.use_local {
-                let q =
-                    upload_4d_f32(s, &q_f32, [b, seq_len, self.num_heads, self.head_dim], dtype)?;
-                let k = upload_4d_f32(
-                    s,
-                    &k_f32,
-                    [b, seq_len, self.num_kv_heads, self.head_dim],
-                    dtype,
-                )?;
                 attn.forward(s, &q, &k, &v_raw, AttnSpec::new().with_layer(self.layer_idx))?
                     .view([b, seq_len, q_dim])?
             } else {
-                let v_f32 = s.to_host_f32(&v_raw)?;
                 let q_tok_stride = self.num_heads * self.head_dim;
                 let kv_tok_stride = self.num_kv_heads * self.head_dim;
-                let mut out_f32 = vec![0.0_f32; b * seq_len * q_tok_stride];
+                let out_3d = s.alloc([b, seq_len, q_tok_stride], dtype)?;
+                let q_3d = q.view([b, seq_len, q_tok_stride])?;
+                let k_3d = k.view([b, seq_len, kv_tok_stride])?;
+                let v_3d = nn::contiguous(s, &v_raw)?.view([b, seq_len, kv_tok_stride])?;
 
-                for (tile_idx, q_indices) in tile_layout.tile_token_indices.iter().enumerate() {
-                    let kv_indices = &tile_layout.neighborhood_token_indices[tile_idx];
-                    let q_len = q_indices.len();
-                    let kv_len = kv_indices.len();
-                    if q_len == 0 || kv_len == 0 {
-                        continue;
+                for bi in 0..b {
+                    let q_2d = q_3d.narrow(0, bi, 1)?.squeeze(0)?;
+                    let k_2d = k_3d.narrow(0, bi, 1)?.squeeze(0)?;
+                    let v_2d = v_3d.narrow(0, bi, 1)?.squeeze(0)?;
+                    let mut out_2d = out_3d.narrow(0, bi, 1)?.squeeze(0)?;
+
+                    for (tile_idx, q_indices) in tile_layout.tile_token_indices.iter().enumerate() {
+                        let kv_indices = &tile_layout.neighborhood_token_indices[tile_idx];
+                        let q_len = q_indices.len();
+                        let kv_len = kv_indices.len();
+                        if q_len == 0 || kv_len == 0 {
+                            continue;
+                        }
+                        s.scope(|ts| {
+                            let qt = nn::moe_gather_rows(ts, &q_2d, q_indices)?
+                                .view([1, q_len, self.num_heads, self.head_dim])?;
+                            let kt = nn::moe_gather_rows(ts, &k_2d, kv_indices)?
+                                .view([1, kv_len, self.num_kv_heads, self.head_dim])?;
+                            let vt = nn::moe_gather_rows(ts, &v_2d, kv_indices)?
+                                .view([1, kv_len, self.num_kv_heads, self.head_dim])?;
+                            let o_sub = attn
+                                .forward(
+                                    ts,
+                                    &qt,
+                                    &kt,
+                                    &vt,
+                                    AttnSpec::new().with_layer(self.layer_idx),
+                                )?
+                                .view([q_len, q_tok_stride])?;
+                            nn::scatter_rows_in_place(ts, &mut out_2d, q_indices, &o_sub)
+                        })?;
                     }
-                    s.scope(|ts| {
-                        let q_sub = gather_tokens_4d(&q_f32, b, seq_len, q_tok_stride, q_indices);
-                        let k_sub =
-                            gather_tokens_4d(&k_f32, b, seq_len, kv_tok_stride, kv_indices);
-                        let v_sub =
-                            gather_tokens_4d(&v_f32, b, seq_len, kv_tok_stride, kv_indices);
-
-                        let qt = upload_4d_f32(
-                            ts,
-                            &q_sub,
-                            [b, q_len, self.num_heads, self.head_dim],
-                            dtype,
-                        )?;
-                        let kt = upload_4d_f32(
-                            ts,
-                            &k_sub,
-                            [b, kv_len, self.num_kv_heads, self.head_dim],
-                            dtype,
-                        )?;
-                        let vt = upload_4d_f32(
-                            ts,
-                            &v_sub,
-                            [b, kv_len, self.num_kv_heads, self.head_dim],
-                            dtype,
-                        )?;
-                        let o_sub = attn.forward(
-                            ts,
-                            &qt,
-                            &kt,
-                            &vt,
-                            AttnSpec::new().with_layer(self.layer_idx),
-                        )?;
-                        let o_vals = ts.to_host_f32(&o_sub)?;
-                        scatter_tokens_4d(
-                            &o_vals,
-                            &mut out_f32,
-                            b,
-                            seq_len,
-                            q_tok_stride,
-                            q_indices,
-                        );
-                        Ok(())
-                    })?;
                 }
-                upload_3d_f32(s, &out_f32, [b, seq_len, q_dim], dtype)?
+                out_3d
             };
 
             let proj = self.o_proj.forward(s, &attn_out)?;
@@ -734,12 +825,15 @@ impl PixelUmmDecoder {
         let d = self.config.hidden_size;
         let grid = (nt, nh, nw);
 
+        let sections = self.config.rope_sections();
         let (mrope_cos, mrope_sin) = compute_sensenova_mrope_tables(
             grid,
-            self.config.rope_sections(),
+            sections,
             self.config.rope_theta_t,
             self.config.rope_theta_hw,
         );
+        let mrope =
+            PixelUmmMropeTables::from_host_tables(ctx, nt * nh * nw, &mrope_cos, &mrope_sin, sections)?;
         let tile_layout =
             PixelUmmTileLayout::build(grid, self.config.local_attention_tile_tokens());
 
@@ -773,7 +867,7 @@ impl PixelUmmDecoder {
         // 2. Stream all 36 Qwen3-8B layers (attention & MLP each run in separate `ctx.scope`s).
         let _plan_guard = ctx.engine().denoise_plan_guard();
         self.layers.for_each(ctx, None, |s, _idx, blk| {
-            blk.forward_in_place(s, &mut tokens, &mrope_cos, &mrope_sin, &tile_layout)
+            blk.forward_in_place(s, &mut tokens, &mrope, &tile_layout)
         })?;
         drop(_plan_guard);
 
@@ -895,7 +989,7 @@ impl PixelUmmDecoder {
             out_h,
             out_w,
         );
-        let mut x_f32 = noise;
+        let mut x_dev = ctx.from_host_f32(&noise, [b, 3, out_t, out_h, out_w])?;
         let steps = self
             .config
             .num_steps
@@ -903,25 +997,21 @@ impl PixelUmmDecoder {
             .min(self.config.denoising_step_list.len().max(1));
 
         for step in 0..steps {
-            let x_t = match dtype {
-                DType::Bf16 => ctx.from_host_f32_as_bf16(&x_f32, [b, 3, out_t, out_h, out_w])?,
-                DType::F32 => ctx.from_host_f32(&x_f32, [b, 3, out_t, out_h, out_w])?,
-                other => {
-                    let t = ctx.from_host_f32(&x_f32, [b, 3, out_t, out_h, out_w])?;
-                    nn::to_dtype(ctx, &t, other)?
-                }
-            };
-            let x0 = self.forward_window(ctx, latents, &x_t)?;
             if step + 1 == steps {
-                return Ok(x0);
+                let x_t = nn::to_dtype(ctx, &x_dev, dtype)?;
+                return self.forward_window(ctx, latents, &x_t);
             }
-            let x0_f32 = ctx.to_host_f32(&x0)?;
             let t_cur = self.config.denoising_step_list[step].max(1e-6);
             let t_next = self.config.denoising_step_list[step + 1];
             let ratio = t_next / t_cur;
-            for i in 0..x_f32.len() {
-                x_f32[i] = x0_f32[i] + ratio * (x_f32[i] - x0_f32[i]);
-            }
+            ctx.scope_mut(|s| {
+                let x_t = nn::to_dtype(s, &x_dev, dtype)?;
+                let x0 = self.forward_window(s, latents, &x_t)?;
+                let x0_f32 = nn::to_dtype(s, &x0, DType::F32)?;
+                // x_next = x0 + ratio * (x - x0) = ratio * x + (1 - ratio) * x0.
+                nn::scale_in_place(s, &mut x_dev, ratio)?;
+                nn::euler_step_in_place(s, &mut x_dev, &x0_f32, 1.0 - ratio)
+            })?;
         }
         unreachable!("steps >= 1 always returns on final iteration")
     }
@@ -988,69 +1078,87 @@ fn next_box_muller(state: &mut u64) -> (f32, f32) {
     ((r * theta.cos()) as f32, (r * theta.sin()) as f32)
 }
 
-fn gather_tokens_4d(
-    src: &[f32],
-    b: usize,
-    seq_len: usize,
-    tok_stride: usize,
-    indices: &[usize],
-) -> Vec<f32> {
-    let mut out = Vec::with_capacity(b * indices.len() * tok_stride);
-    for bi in 0..b {
-        for &idx in indices {
-            let base = (bi * seq_len + idx) * tok_stride;
-            out.extend_from_slice(&src[base..base + tok_stride]);
-        }
-    }
-    out
-}
+#[cfg(test)]
+mod unit_tests {
+    use strassen::engine::Engine;
+    use strassen::kernels::{QuantLane, SmArch};
 
-fn scatter_tokens_4d(
-    src: &[f32],
-    dst: &mut [f32],
-    b: usize,
-    seq_len: usize,
-    tok_stride: usize,
-    indices: &[usize],
-) {
-    let count = indices.len();
-    for bi in 0..b {
-        for (i, &dst_idx) in indices.iter().enumerate() {
-            let sb = (bi * count + i) * tok_stride;
-            let db = (bi * seq_len + dst_idx) * tok_stride;
-            dst[db..db + tok_stride].copy_from_slice(&src[sb..sb + tok_stride]);
-        }
-    }
-}
+    use super::*;
 
-fn upload_4d_f32(
-    ctx: &StepCtx,
-    vals: &[f32],
-    shape: [usize; 4],
-    dtype: DType,
-) -> Result<Tensor> {
-    match dtype {
-        DType::Bf16 => ctx.from_host_f32_as_bf16(vals, shape),
-        DType::F32 => ctx.from_host_f32(vals, shape),
-        other => {
-            let t = ctx.from_host_f32(vals, shape)?;
-            nn::to_dtype(ctx, &t, other)
-        }
-    }
-}
+    #[test]
+    fn device_split_fp32_qk_norm_and_mrope_matches_cpu_ref() {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let ctx = StepCtx::with_engine(engine.clone(), 4 * 1024 * 1024).unwrap();
+        let wl = WeightLoader::synthetic_on(engine, QuantLane::Bf16, 77);
 
-fn upload_3d_f32(
-    ctx: &StepCtx,
-    vals: &[f32],
-    shape: [usize; 3],
-    dtype: DType,
-) -> Result<Tensor> {
-    match dtype {
-        DType::Bf16 => ctx.from_host_f32_as_bf16(vals, shape),
-        DType::F32 => ctx.from_host_f32(vals, shape),
-        other => {
-            let t = ctx.from_host_f32(vals, shape)?;
-            nn::to_dtype(ctx, &t, other)
+        let grid = (2usize, 2usize, 2usize);
+        let seq_len = grid.0 * grid.1 * grid.2;
+        let sections = (16usize, 8usize, 8usize);
+        let head_dim = sections.0 + sections.1 + sections.2;
+        let half_d = head_dim / 2;
+        let (b, nh, nkv) = (1usize, 4usize, 2usize);
+        let eps = 1e-6_f32;
+
+        let qnt = wl.tensor("q_norm_t.weight", [half_d]).unwrap();
+        let qnhw = wl.tensor("q_norm_hw.weight", [half_d]).unwrap();
+        let knt = wl.tensor("k_norm_t.weight", [half_d]).unwrap();
+        let knhw = wl.tensor("k_norm_hw.weight", [half_d]).unwrap();
+
+        let q_vals: Vec<f32> = (0..(b * seq_len * nh * head_dim))
+            .map(|i| ((i as f32) * 0.19).sin())
+            .collect();
+        let k_vals: Vec<f32> = (0..(b * seq_len * nkv * head_dim))
+            .map(|i| ((i as f32) * 0.27).cos())
+            .collect();
+
+        let (mrope_cos, mrope_sin) =
+            compute_sensenova_mrope_tables(grid, sections, 1_000_000.0, 10_000.0);
+        let mrope =
+            PixelUmmMropeTables::from_host_tables(&ctx, seq_len, &mrope_cos, &mrope_sin, sections)
+                .unwrap();
+
+        let q_t = ctx.from_host_f32(&q_vals, [b, seq_len, nh, head_dim]).unwrap();
+        let k_t = ctx.from_host_f32(&k_vals, [b, seq_len, nkv, head_dim]).unwrap();
+        let q_normed = apply_split_fp32_rmsnorm(&ctx, &q_t, &qnt, &qnhw, eps).unwrap();
+        let k_normed = apply_split_fp32_rmsnorm(&ctx, &k_t, &knt, &knhw, eps).unwrap();
+        let (q_rot, k_rot) = apply_sensenova_mrope_f32(&ctx, &q_normed, &k_normed, &mrope).unwrap();
+        let got_q = ctx.to_host_f32(&q_rot).unwrap();
+        let got_k = ctx.to_host_f32(&k_rot).unwrap();
+
+        let mut ref_q = q_vals;
+        let mut ref_k = k_vals;
+        apply_split_fp32_qk_norm_and_mrope_cpu_ref(
+            &mut ref_q,
+            b,
+            seq_len,
+            nh,
+            head_dim,
+            &ctx.to_host_f32(qnt.as_tensor()).unwrap(),
+            &ctx.to_host_f32(qnhw.as_tensor()).unwrap(),
+            eps,
+            &mrope_cos,
+            &mrope_sin,
+            sections,
+        );
+        apply_split_fp32_qk_norm_and_mrope_cpu_ref(
+            &mut ref_k,
+            b,
+            seq_len,
+            nkv,
+            head_dim,
+            &ctx.to_host_f32(knt.as_tensor()).unwrap(),
+            &ctx.to_host_f32(knhw.as_tensor()).unwrap(),
+            eps,
+            &mrope_cos,
+            &mrope_sin,
+            sections,
+        );
+
+        for (i, (&g, &r)) in got_q.iter().zip(ref_q.iter()).enumerate() {
+            assert!((g - r).abs() <= 1e-5, "Q mismatch at {i}: got {g} vs {r}");
+        }
+        for (i, (&g, &r)) in got_k.iter().zip(ref_k.iter()).enumerate() {
+            assert!((g - r).abs() <= 1e-5, "K mismatch at {i}: got {g} vs {r}");
         }
     }
 }
