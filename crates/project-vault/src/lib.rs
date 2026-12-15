@@ -12,6 +12,8 @@
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 
+pub mod sync;
+
 use std::{
     fmt,
     fs::{self, File},

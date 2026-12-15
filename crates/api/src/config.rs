@@ -140,6 +140,13 @@ pub struct MachineConfig {
     /// Tests only: recorded GPU readings (JSON lines of `platform::gpu::Sample`) every call reads in place of its GPUs' own,
     /// so a throttling host's go through the real path (cl-913). The Hub is never told of them.
     pub gpu_samples: Option<PathBuf>,
+    /// Whether this local machine stores zero-knowledge encrypted project vaults synced from
+    /// `VaultPeer` devices (`machine.vault_enabled`). Always disabled on ephemeral rentals.
+    pub vault_enabled: bool,
+    /// Maximum ciphertext bytes stored under `<engine_root>/vaults/` (`machine.vault_quota_bytes`,
+    /// e.g. `100GiB` or bytes). Absent: 100 GiB.
+    #[serde(deserialize_with = "size")]
+    pub vault_quota_bytes: Option<u64>,
 }
 
 /// How a machine shares its computer (`machine.mode`).
@@ -667,5 +674,21 @@ mod tests {
         assert_eq!(err.code, "config_retired");
         assert!(err.message.contains("calcifer.packages"), "unexpected message: {}", err.message);
         assert!(err.remedy.as_deref().is_some_and(|r| r.contains("[calcifer]")));
+    }
+
+    #[test]
+    fn machine_vault_config_parses_enabled_and_quota() {
+        let (default_cfg, _) = Config::parse("", "config.toml").unwrap();
+        assert!(!default_cfg.machine.vault_enabled);
+        assert_eq!(default_cfg.machine.vault_quota_bytes, None);
+
+        let (cfg, warnings) = Config::parse(
+            "[machine]\nvault_enabled = true\nvault_quota_bytes = \"25GiB\"\n",
+            "config.toml",
+        )
+        .unwrap();
+        assert!(warnings.is_empty());
+        assert!(cfg.machine.vault_enabled);
+        assert_eq!(cfg.machine.vault_quota_bytes, Some(25u64 << 30));
     }
 }

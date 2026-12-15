@@ -172,6 +172,13 @@ fn changed(last: &v1::StatusFrame, next: &v1::StatusFrame) -> bool {
 }
 
 pub(super) fn identity_frame(identity: &MachineIdentity) -> v1::StatusFrame {
+    let mut capabilities = vec![
+        v1::node_cap::CARRIED_OBJECTS.into(),
+        v1::node_cap::OBJECTS_BATCH.into(),
+    ];
+    if identity.vault_store.is_some() && identity.lifecycle.is_local() {
+        capabilities.push(v1::node_cap::VAULT_SYNC.into());
+    }
     v1::StatusFrame {
         node: v1::NodeStatus {
             protocol_version: v1::NODE_PROTOCOL_VERSION,
@@ -179,10 +186,7 @@ pub(super) fn identity_frame(identity: &MachineIdentity) -> v1::StatusFrame {
             version: ::api::VERSION.into(),
             commit: api::COMMIT.into(),
             dev: identity.updates.dev(),
-            capabilities: vec![
-                v1::node_cap::CARRIED_OBJECTS.into(),
-                v1::node_cap::OBJECTS_BATCH.into(),
-            ],
+            capabilities,
             executor_backend: crate::native_executor::status_executor_backend().into(),
             executor_sha256: identity.updates.strassen_sha256(),
             ..Default::default()

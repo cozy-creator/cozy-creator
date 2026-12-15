@@ -62,3 +62,4 @@ mod storage;
 mod triage;
 mod trees;
 mod uuid;
+mod vault_store;

@@ -57,11 +57,13 @@ pub(super) struct Machine {
 }
 
 pub(super) fn router(identity: Arc<MachineIdentity>, runs: Arc<Runs>) -> Router {
+    let vaults = super::vault::router(identity.clone());
     routes()
         .route(path::PRIVATE_CLOSE, post(private_close_request))
         .route(path::PROJECT_EXECUTION, get(private_request).post(private_request).put(private_request))
         .route(path::LOCAL_PRIVATE, get(private_request).post(private_request).put(private_request))
         .with_state(Machine { identity, runs })
+        .merge(vaults)
 }
 
 fn routes() -> Router<Machine> {
