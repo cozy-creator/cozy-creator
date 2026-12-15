@@ -281,7 +281,7 @@ pub(crate) async fn request(api: &Arc<Api>, key: &str, ask: RunRequest) -> Resul
     // leased until submission takes them and their history is kept.
     drop(project_access(api, ask.project.as_deref()).await?);
     let mut ask = ask;
-    let auto_note = resolve_auto_run(api, &mut ask).await?;
+    let auto_note = Box::pin(resolve_auto_run(api, &mut ask)).await?;
     let prepared = prepare(api, key, &ask, For::Run).await?;
     let lock = match &ask.code {
         Some(code) => made_lock(api, &ask, code).await,
