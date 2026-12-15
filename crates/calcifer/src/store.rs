@@ -916,10 +916,15 @@ macro_rules! journal_methods {
         let record = serde_json::to_string(placed).expect("a placement serializes");
         self.write(|tx| { tx.execute("INSERT OR IGNORE INTO run_placements(run,placed) VALUES(?1,?2)", params![id.as_str(), record])?; Ok(()) })
     }
-    /// Persists Qwen4 auto-routing provenance (`AutoRouteProvenance`) for run `id`.
+    /// Persists Qwen4 auto-routing provenance (`AutoRouteProvenance`) for run `id`, sealed via
+    /// `seal_run_text` so prompts and rationale are never stored as plaintext in encrypted projects.
     pub(crate) fn record_route(&self, id: &RunId, routed: &::api::calcifer::project::AutoRouteProvenance) -> Result<()> {
         let record = serde_json::to_string(routed).expect("a route provenance serializes");
-        self.write(|tx| { tx.execute("INSERT OR IGNORE INTO run_routes(run,routed) VALUES(?1,?2)", params![id.as_str(), record])?; Ok(()) })
+        self.write(|tx| {
+            let sealed = seal_run_text(tx, id.as_str(), &run_context(id.as_str(), "routed"), &record)?;
+            tx.execute("INSERT OR IGNORE INTO run_routes(run,routed) VALUES(?1,?2)", params![id.as_str(), sealed])?;
+            Ok(())
+        })
     }
     pub(crate) fn plan_after(&self, key: &str, step: &str) -> Result<()> {
         self.write(|tx| { tx.execute("INSERT OR REPLACE INTO after_steps(key_sha256,step) VALUES(?1,?2)", params![key_digest(key),step])?; Ok(()) })
@@ -3623,7 +3628,8 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
     let routed = (conn.query_row("SELECT routed FROM run_routes WHERE run = ?1", [row.id.as_str()], |r| r.get::<_, String>(0)).optional())
         .ok()
         .flatten()
-        .and_then(|routed| serde_json::from_str(&routed).ok());
+        .and_then(|routed| open_text(&run_context(row.id.as_str(), "routed"), &routed).ok())
+        .and_then(|plain| serde_json::from_str(&plain).ok());
     // Past its first attempt, why the one before stopped: a store or project.db not yet given the table has none (cl-1173).
     let retry = (row.attempt > 1).then(|| Retry {
         attempt: row.attempt,
