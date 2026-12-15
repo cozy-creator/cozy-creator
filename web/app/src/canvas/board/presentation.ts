@@ -3,7 +3,9 @@ import { COLLAPSED_BODY_HEIGHT, isPlainTextNode } from "../attach"
 import type { CanvasStore, ElementView } from "../CanvasStore"
 import type { Box } from "../graph"
 import { fieldsOf } from "../controls"
+import { effectivePromptText } from "../enhancedPrompts"
 import { ratioWords } from "../ratios"
+import { enhancedModelKey } from "../rewrite"
 import { faceOf as runFace, faceSettles, short, type Face } from "../RunFace"
 import { percentOf } from "../../panels/format"
 import { settled } from "../../panels/runs/words"
@@ -161,7 +163,8 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   const tools = store.tools.get()
   const shown = shownOf(view)
   const kind = view.entity?.kind ?? shown?.field ?? view.placing?.media ?? asset?.kind ?? "file"
-  const line = asset ? lineAt(valuesOf(view), fieldsOf(asset, tools)) : null
+  const values = valuesOf(view)
+  const line = asset ? lineAt(values, fieldsOf(asset, tools)) : null
   let words = line?.words ?? "", at = line?.at
   // A box of words a tool wrote shows what it wrote, as a picture shows its picture (xs-204).
   if (shown?.field === "text" && asset?.tool) { words = shown.text ?? ""; at = undefined }
@@ -180,7 +183,10 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
     if (run) { words = typeof asked === "string" ? asked : ""; at = control?.field }
     const sent = sentPictures(input)
     if (sent) references.push(...sent.map((sha256) => ({ sha256, kind: "image" })))
-    else if (words) references.push(...store.mentionedPictures(name, mentionsIn(words)).map((picture) => ({ sha256: picture.sha256, kind: "image", shape: picture.shape })))
+    else {
+      const activeWords = run ? words : effectivePromptText(words, values.enhanced, enhancedModelKey(asset.tool, values.models) ?? "")
+      if (activeWords) references.push(...store.mentionedPictures(name, mentionsIn(activeWords)).map((picture) => ({ sha256: picture.sha256, kind: "image", shape: picture.shape })))
+    }
   }
   // Its run writing words: they stand in for what it showed, growing as they come, until its version lands with them (xs-209).
   const writing = asset?.tool && (onItsWay || arriving) ? streamedWords(run) : undefined

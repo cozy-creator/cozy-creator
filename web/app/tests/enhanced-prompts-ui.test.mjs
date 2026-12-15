@@ -81,8 +81,10 @@ const {
   hasAnyEnhanced,
   hasEnhancedNegative,
   initialPromptViewMode,
+  isRewriteShortcut,
   shouldResetToOriginal,
   showEnhancedFallbackCue,
+  showUsingOriginalHint,
   shouldShowEnhancedNegative,
   toolSupportsNegativePrompt,
   withEnhancedEntry,
@@ -366,12 +368,31 @@ test("blank Enhanced triggers fallback cue and effectivePromptText falls back to
   assert.equal(effectivePromptText(original, blankPos, key), original)
 
   // Undo or remote CRDT clear removes `savedEntry` completely -> resets to Original;
-  // manual text clearing keeps `{ prompt: "" }` defined so fallback cue stays visible.
+  // manual text clearing keeps `{ prompt: "" }` defined or editorFocused=true so the user is never yanked out mid-edit.
   assert.equal(shouldResetToOriginal(true, false, "enhanced", undefined), true)
+  assert.equal(shouldResetToOriginal(true, false, "enhanced", undefined, true), false)
+  assert.equal(shouldResetToOriginal(true, false, "enhanced", undefined, false), true)
   assert.equal(shouldResetToOriginal(true, true, "enhanced", undefined), false)
   assert.equal(shouldResetToOriginal(true, false, "enhanced", { prompt: "" }), false)
   assert.equal(shouldResetToOriginal(true, false, "original", undefined), false)
   assert.equal(shouldResetToOriginal(false, false, "enhanced", undefined), false)
+
+  // Subtle "Using original prompt" cue while viewing Original without an active Enhanced positive prompt.
+  assert.equal(showUsingOriginalHint("original", undefined, "portrait of <hero>", false), true)
+  assert.equal(showUsingOriginalHint("original", { prompt: "   ", negative_prompt: "blurry" }, "portrait of <hero>", false), true)
+  assert.equal(showUsingOriginalHint("original", undefined, "   ", false), false)
+  assert.equal(showUsingOriginalHint("original", { prompt: "masterpiece, <hero>" }, "portrait of <hero>", false), false)
+  assert.equal(showUsingOriginalHint("enhanced", undefined, "portrait of <hero>", false), false)
+  assert.equal(showUsingOriginalHint("original", undefined, "portrait of <hero>", true), false)
+
+  // Cmd/Ctrl+Shift+E rewrite shortcut matching.
+  assert.equal(isRewriteShortcut({ key: "E", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true }), true)
+  assert.equal(isRewriteShortcut({ key: "e", metaKey: false, ctrlKey: true, altKey: false, shiftKey: true }), true)
+  assert.equal(isRewriteShortcut({ key: "E", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true, repeat: true }), false)
+  assert.equal(isRewriteShortcut({ key: "e", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false }), false)
+  assert.equal(isRewriteShortcut({ key: "e", metaKey: true, ctrlKey: false, altKey: true, shiftKey: true }), false)
+  assert.equal(isRewriteShortcut({ key: "e", metaKey: false, ctrlKey: false, altKey: false, shiftKey: true }), false)
+  assert.equal(isRewriteShortcut({ key: "z", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true }), false)
 
   // Negative prompt visibility gating.
   assert.equal(shouldShowEnhancedNegative(true, undefined, false), true)
@@ -559,18 +580,29 @@ test("UI components and CSS follow accordion, dark-theme, reduced-motion, and cl
   const barSrc = fs.readFileSync(path.join(srcDir, "canvas/PromptRewriteBar.tsx"), "utf8")
   const editSrc = fs.readFileSync(path.join(srcDir, "canvas/AssetEdit.tsx"), "utf8")
   const cssSrc = fs.readFileSync(path.join(srcDir, "canvas/FocusParameters.css"), "utf8")
+  const presSrc = fs.readFileSync(path.join(srcDir, "canvas/board/presentation.ts"), "utf8")
 
   // Never leak owner decision text into user-facing UI strings.
   assert.equal(/Owner decision/i.test(barSrc), false)
   assert.equal(/Owner decision/i.test(editSrc), false)
+  assert.equal(/Owner decision/i.test(presSrc), false)
+  assert.ok(
+    presSrc.includes("const activeWords = run ? words : effectivePromptText("),
+    "Queued board card resolves active Enhanced mentions while preserving authoritative run input",
+  )
 
-  // Required accordion copy, streaming guards, & keyboard handling.
+  // Required accordion copy, streaming guards, atomic CRDT commits, & keyboard handling.
   assert.ok(barSrc.includes("Enhanced (active)"), "Collapsed Enhanced bar displays active badge")
   assert.ok(barSrc.includes("Empty — Original prompt will run on Generate"), "Fallback cue text matches spec")
+  assert.ok(barSrc.includes("Using original prompt"), "Original view displays subtle Using original prompt cue when unenhanced")
   assert.ok(barSrc.includes("Negative prompt"), "Inline negative prompt label present")
   assert.ok(barSrc.includes("e.stopPropagation()") || barSrc.includes("event.stopPropagation()"), "Compact bar buttons stop propagation")
   assert.ok(barSrc.includes("disabled={streaming}"), "Top Original toggle button disabled while streaming")
   assert.ok(barSrc.includes("shouldResetToOriginal("), "Undo/remote-clear resets viewMode back to Original")
+  assert.ok(barSrc.includes("showUsingOriginalHint("), "Uses pure showUsingOriginalHint helper")
+  assert.ok(barSrc.includes("isRewriteShortcut("), "Wires Cmd/Ctrl+Shift+E rewrite shortcut")
+  assert.ok(barSrc.includes("void store.setField(name, \"enhanced\", nextMap)"), "Commits finalized rewrite atomically via store.setField for clean CRDT Undo/Redo")
+  assert.ok(!barSrc.includes("writeStreamDraft"), "Streams into local preview rather than spamming CRDT drafts mid-stream")
   assert.match(
     barSrc,
     /event\.key === "Enter" && \(event\.metaKey \|\| event\.ctrlKey\) && onUserSubmit[\s\S]*?event\.preventDefault\(\)\s*event\.stopPropagation\(\)\s*onUserSubmit\(\)/,
@@ -585,8 +617,10 @@ test("UI components and CSS follow accordion, dark-theme, reduced-motion, and cl
     ".prompt-negative-wrap",
     ".prompt-negative-input",
     ".prompt-fallback-cue",
+    ".prompt-original-hint",
     ':root[data-theme="dark"] .prompt-accordion-bar',
     ':root[data-theme="dark"] .prompt-active-badge',
+    ':root[data-theme="dark"] .prompt-original-hint',
   ]) {
     assert.ok(cssSrc.includes(selector), `FocusParameters.css defines ${selector}`)
   }
