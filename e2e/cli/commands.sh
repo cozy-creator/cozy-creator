@@ -2199,6 +2199,10 @@ echo "update: back on ${candidate#cozy }, the project's $(jq length <<< "$after"
 # The agent API (cl-956, tracker design/agent-api.md): agent.js drives `cozy get`, `apply`, `diff`, `delete` and `explain` as an agent
 # does, with the page's edits (e2e/page.py) between, and renders shots.py's Shot on local.
 agent_api() {
+if [ "${RUNNER_OS:-Linux}" = Linux ]; then
+  step "external agent workflow on existing takes (xs-246)"
+  COZY="$COZY" bash "$here/external-agent-workflow.sh" "$OUT" || check "external agent workflow failed"
+fi
 ARGV_LOG="$OUT/argv.log" COZY="$COZY" bash "$here/editorial-skill.sh" || check "offline editorial guide"
 [ -n "$LOCAL" ] || return 0
 if [ "${RUNNER_OS:-Linux}" = Linux ]; then
