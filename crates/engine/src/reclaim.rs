@@ -646,7 +646,7 @@ static MEASURED_FREE: Mutex<Option<u64>> = Mutex::new(None);
 const USAGE_MOVED: u64 = 64 << 20;
 /// What is asked of the reclaim thread: a whole measure (or the first sweep), and how many asks for `reclaimable` alone came since
 /// it last measured.
-static ASKED: (Mutex<(bool, u32)>, Condvar) = (Mutex::new((false, 0)), Condvar::new());
+static ASKED: (Mutex<(bool, u32, u64)>, Condvar) = (Mutex::new((false, 0, 0)), Condvar::new());
 /// How long the reclaim thread waits after an ask for `reclaimable` alone, so a busy executor's calls back to back are one measure.
 pub(crate) const SETTLE: Duration = Duration::from_secs(1);
 
@@ -699,17 +699,25 @@ pub(crate) struct Asked {
 }
 
 /// Wakes every thread waiting in [`wait_asked_or_stopped`] without altering pending ask counts
-/// (used on shutdown so per-service stop flags are observed even when multiple services coexist).
+/// (used on shutdown and when artifact lease deadlines change so `reclaim_loop` recomputes its
+/// sleep duration immediately).
 pub(crate) fn wake_all() {
-    let _asked = ASKED.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut asked = ASKED.0.lock().unwrap_or_else(PoisonError::into_inner);
+    asked.2 = asked.2.wrapping_add(1);
+    drop(asked);
     ASKED.1.notify_all();
 }
 
-/// Waits until asked, `stop` becomes `true`, or `most` passes (nothing asked); forever with no `most`.
+/// Waits until asked, woken via [`wake_all`], `stop` becomes `true`, or `most` passes (nothing
+/// asked); forever with no `most`.
 pub(crate) fn wait_asked_or_stopped(most: Option<Duration>, stop: &std::sync::atomic::AtomicBool) -> Asked {
     let asked = ASKED.0.lock().unwrap_or_else(PoisonError::into_inner);
-    let quiet = |asked: &mut (bool, u32)| {
-        !asked.0 && asked.1 == 0 && !stop.load(std::sync::atomic::Ordering::Acquire)
+    let gen_before = asked.2;
+    let quiet = |asked: &mut (bool, u32, u64)| {
+        !asked.0
+            && asked.1 == 0
+            && asked.2 == gen_before
+            && !stop.load(std::sync::atomic::Ordering::Acquire)
     };
     let mut asked = match most {
         Some(most) => ASKED.1.wait_timeout_while(asked, most, quiet).unwrap_or_else(PoisonError::into_inner).0,
@@ -718,7 +726,8 @@ pub(crate) fn wait_asked_or_stopped(most: Option<Duration>, stop: &std::sync::at
     if stop.load(std::sync::atomic::Ordering::Acquire) {
         return Asked::default();
     }
-    let (whole, reclaimable) = std::mem::take(&mut *asked);
+    let whole = std::mem::take(&mut asked.0);
+    let reclaimable = std::mem::take(&mut asked.1);
     Asked { whole, reclaimable }
 }
 
@@ -824,5 +833,40 @@ pub(crate) fn advised(why: &str, path: &Path, missing: u64) -> String {
     match why.contains(RENT) {
         true => why.to_owned(),
         false => format!("{why}{}", advice(path, missing)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    #[test]
+    fn wake_all_breaks_wait_asked_or_stopped_out_of_long_sleep() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let sent_at: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
+        let sent_at_bg = sent_at.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            *sent_at_bg.lock().unwrap() = Some(std::time::Instant::now());
+            wake_all();
+        });
+        let started = std::time::Instant::now();
+        let _ = wait_asked_or_stopped(Some(Duration::from_secs(60)), &stop);
+        let woken_at = std::time::Instant::now();
+        let elapsed = woken_at.saturating_duration_since(started);
+        handle.join().unwrap();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "wake_all must wake wait_asked_or_stopped immediately (took {elapsed:?})"
+        );
+        let sent = *sent_at.lock().unwrap();
+        if let Some(sent) = sent {
+            let wake_latency = woken_at.saturating_duration_since(sent);
+            assert!(
+                wake_latency < Duration::from_millis(250),
+                "wake_all latency too high: {wake_latency:?}"
+            );
+        }
     }
 }

@@ -594,6 +594,17 @@ fn fields_after(ctx: &Context, run: &Run, wrote: Option<&str>) -> output::Record
         };
         record = record.field(&item_name(item), shown);
     }
+    if run.output.iter().all(|item| item.stays) {
+        for item in &run.output {
+            if let Some(artifact) = &item.artifact {
+                let mut shown = artifact.clone();
+                if let Some(lease) = &item.lease_id {
+                    let _ = write!(shown, " (lease {lease})");
+                }
+                record = record.field(&item_name(item), shown);
+            }
+        }
+    }
     if let Some(serde_json::Value::Object(result)) = &run.result {
         for (key, value) in result {
             let named = run.output.iter().any(|item| &item.name == key);

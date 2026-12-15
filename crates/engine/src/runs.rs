@@ -587,6 +587,7 @@ impl Runs {
     /// or why it was refused, alone. An accepted run is answered before its inputs are checked:
     /// they may be gone since.
     pub(crate) fn admit(self: &Arc<Self>, actor: &str, runs: Vec<(String, Spec)>) -> io::Result<Vec<Result<(Execution, bool), Refused>>> {
+        let _ = self.service.engine.purge_expired_artifact_leases();
         // Object sweeps stay out from validation through acceptance.
         let custody = self.objects.guard();
         let mut answers: Vec<Option<Result<(Execution, bool), Refused>>> = vec![];

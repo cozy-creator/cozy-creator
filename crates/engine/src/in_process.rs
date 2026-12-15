@@ -1574,6 +1574,30 @@ impl InProcessMachine {
         Ok(state)
     }
 
+    /// Creates or extends a remote artifact lease (`POST /v1/artifacts/lease`).
+    pub async fn lease_artifact(
+        &self,
+        req: v1::ArtifactLeaseRequest,
+    ) -> Result<v1::ArtifactLease, InProcessError> {
+        self.scoped(async move {
+            let actor = self.actor;
+            let (_, lease) = blocking(&self.runs, move |runs| runs.lease_artifact(actor, &req)).await?;
+            Ok(lease)
+        })
+        .await
+    }
+
+    /// Explicitly releases a remote artifact lease early (`DELETE /v1/artifacts/lease/{id}`).
+    pub async fn release_artifact_lease(&self, id: &str) -> Result<(), InProcessError> {
+        let id = id.to_owned();
+        self.scoped(async move {
+            let actor = self.actor;
+            blocking(&self.runs, move |runs| runs.release_artifact_lease(actor, &id)).await?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Queries held byte ranges for each digest in `digests`, preserving order.
     pub async fn held_many(&self, digests: &[String]) -> Result<Vec<v1::HeldObject>, InProcessError> {
         let digests = digests.to_vec();
@@ -2497,6 +2521,102 @@ mod tests {
         assert!(frame.node.has_capability(api::machine::node_cap::VAULT_SYNC));
         assert!(root.join("var/lib/cozy/engine/vaults/vaults.sqlite3").is_file());
         assert!(!store_dir.join("vaults").exists());
+
+        host.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn boot_local_advertises_remote_artifacts_v1_and_leases_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(&dir.path().join("home"));
+        home.open().unwrap();
+        let root = dir.path().join("machine-root");
+        let store_dir = dir.path().join("tensorfs-store");
+        let mut config = ::api::config::Config::default();
+        config.machine.root = Some(root);
+        config.machine.store = Some(store_dir);
+        config.machine.visible_devices = Some(String::new());
+        let key = SigningKey::from_bytes(&[29_u8; 32]);
+        let actor_public_key = key.verifying_key().to_bytes();
+
+        let host = InProcessMachine::boot_local(LocalBootOptions {
+            home,
+            config,
+            actor_public_key,
+            enable_webrtc: false,
+            enable_remote_listener: false,
+            on_restart: None,
+            on_idle_stop: None,
+        })
+        .await
+        .expect("boot_local");
+
+        let machine = host.machine();
+        let frame = machine.status().await.expect("status");
+        assert!(
+            frame
+                .node
+                .has_capability(v1::node_cap::REMOTE_ARTIFACTS_V1),
+            "engine must advertise REMOTE_ARTIFACTS_V1"
+        );
+
+        let payload = b"in-process-remote-artifact-bytes";
+        let file_path = dir.path().join("sample.bin");
+        std::fs::write(&file_path, payload).unwrap();
+        let hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(payload));
+        let digest = format!("sha256:{hex}");
+        machine
+            .put_objects(vec![(digest.clone(), payload.len() as u64, file_path)])
+            .await
+            .expect("put_objects");
+
+        // Create lease with excessive TTL: must be clamped to ARTIFACT_LEASE_MAX_TTL_SECS.
+        let before = crate::machine::lifecycle::now_ms();
+        let lease = machine
+            .lease_artifact(v1::ArtifactLeaseRequest {
+                artifact: Some(format!("artifact:{digest}")),
+                ttl_secs: Some(v1::ARTIFACT_LEASE_MAX_TTL_SECS * 10),
+                ..Default::default()
+            })
+            .await
+            .expect("create lease");
+        let max_allowed = before + (v1::ARTIFACT_LEASE_MAX_TTL_SECS as i64) * 1000 + 5_000;
+        assert_eq!(lease.artifact, format!("artifact:{digest}"));
+        assert_eq!(lease.digest, digest);
+        assert_eq!(lease.length, payload.len() as u64);
+        assert!(lease.expires_at_ms <= max_allowed);
+
+        // Extend lease by ID.
+        let extended = machine
+            .lease_artifact(v1::ArtifactLeaseRequest {
+                lease_id: Some(lease.id.clone()),
+                ttl_secs: Some(300),
+                ..Default::default()
+            })
+            .await
+            .expect("extend lease");
+        assert_eq!(extended.id, lease.id);
+        assert_eq!(extended.artifact, lease.artifact);
+
+        // Release lease early (and verify idempotent second delete).
+        machine
+            .release_artifact_lease(&lease.id)
+            .await
+            .expect("release lease");
+        machine
+            .release_artifact_lease(&lease.id)
+            .await
+            .expect("idempotent second release");
+
+        // Extending a released lease must fail with not_found.
+        assert!(machine
+            .lease_artifact(v1::ArtifactLeaseRequest {
+                lease_id: Some(lease.id),
+                ttl_secs: Some(60),
+                ..Default::default()
+            })
+            .await
+            .is_err());
 
         host.shutdown();
     }

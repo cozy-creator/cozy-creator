@@ -129,11 +129,15 @@ impl Call<'_> {
         let target = self.target();
         let kind = super::kind(spec);
         let inputs = bound.map_or_else(Vec::new, |b| {
-            let files = b.files.iter().map(|f| StagedInput {
-                path: f.path.clone(),
-                digest: f.digest,
-                length: f.length,
-            });
+            let files = b
+                .files
+                .iter()
+                .filter(|f| f.remote.is_none())
+                .map(|f| StagedInput {
+                    path: f.path.clone(),
+                    digest: f.digest,
+                    length: f.length,
+                });
             files.chain(b.tree_files.iter().cloned()).collect()
         });
         let ignored = bound

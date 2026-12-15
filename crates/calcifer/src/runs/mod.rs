@@ -12,10 +12,10 @@ use axum::{
     body::Bytes,
     extract::{Query, State, rejection::BytesRejection},
     http::StatusCode,
-    response::Response,
+    response::{IntoResponse as _, Response},
 };
 use api::{
-    calcifer::{Kind as RunKind, MachineEstimate, MachineKind, MachineState, Note, NoteLevel, On, RunEstimate, RunQuote, RunRequest, StagedInput, SubmitRun, Submitted},
+    calcifer::{Kind as RunKind, MachineEstimate, MachineKind, MachineState, Note, NoteLevel, On, PrefetchRequest, Prefetched, ReleaseArtifactRequest, RunEstimate, RunQuote, RunRequest, StagedInput, SubmitRun, Submitted},
     code::LocalCode,
     error::{Error, Kind},
     interface::{Callable, Interface, Slot},
@@ -845,7 +845,11 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     let (gpu, needs_gpu) = (code.interface.gpu(callable), code.interface.needs_gpu(callable));
     let named = format!("{package}/{}", callable.name);
     let (interface, release, summary) = (code.interface, code.release, code.summary);
-    let (mut submit, mut notes) = Box::pin(call(api, code, callable, ask, key, &hub)).await?;
+    let (mut submit, mut notes, remote_inputs) = Box::pin(call(api, code, callable, ask, key, &hub)).await?;
+    let preferred_machines: Vec<String> = remote_inputs
+        .iter()
+        .filter_map(|(_, resolved)| resolved.machine.clone())
+        .collect();
     // The price its renter agreed to (`POST /v1/run-quotes`), which a `new` run is admitted on: dropped here since cl-716 B, so every
     // `--on new` that would rent was refused `quote_unagreed` (cl-1066).
     submit.agreed = ask.agreed.clone();
@@ -869,7 +873,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     let one = purpose == For::Run && matches!(on, On::Machine(_));
     match &resolved {
         Resolved::Release { package, card, .. } if set.len() > 1 || estimates || one => {
-            let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, package, &card.release, &callable.name, input.as_ref(), &submit.spec.models, size, gpus, needs_gpu, count, !estimates).await;
+            let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, package, &card.release, &callable.name, input.as_ref(), &submit.spec.models, size, gpus, needs_gpu, count, !estimates, &preferred_machines).await;
             named_gpuless = !ask.on.is_empty() && matches!(&chosen, Err(e) if e.code == "machine_no_gpu");
             // Why a machine quoted nothing is an estimate's answer; a run goes to the one that finishes soonest, and says nothing of the others.
             if estimates {
@@ -928,6 +932,9 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         submit.on = on.clone();
     }
     api::calcifer::local_usable(&submit.on.to_string())?;
+    if purpose == For::Run && !remote_inputs.is_empty() {
+        resolve_remote_inputs_for_target(api, &mut submit, &mut notes, remote_inputs).await?;
+    }
     // What its machines quoted placed it by what says it runs there (cl-1279); local code, which none quotes, and a machine named
     // for it, go where named, warned.
     if (offers.is_empty() || named_gpuless)
@@ -977,7 +984,7 @@ async fn instead_of_renting(api: &Arc<Api>, run: Weighed<'_>) -> Option<(On, Str
         return None;
     }
     let input: Option<serde_json::Value> = run.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok());
-    let (chosen, offers, _) = crate::project::run_on(api, &set, run.hub, run.package, run.release, run.function, input.as_ref(), &run.spec.models, run.size.clone(), run.gpus, run.gpu, 1, false).await;
+    let (chosen, offers, _) = crate::project::run_on(api, &set, run.hub, run.package, run.release, run.function, input.as_ref(), &run.spec.models, run.size.clone(), run.gpus, run.gpu, 1, false, &[]).await;
     let (chosen, _) = chosen.ok()?;
     let offer = offers.first()?.iter().find(|offer| offer.machine == chosen && offer.fits)?.clone();
     let rental = api.machines.new_rental(run.hub, run.spec).await.ok()?;
@@ -1114,7 +1121,7 @@ async fn call(
     ask: &RunRequest,
     key: &str,
     hub: &str,
-) -> Result<(SubmitRun, Vec<Note>), Error> {
+) -> Result<(SubmitRun, Vec<Note>, Vec<(String, crate::artifacts::ResolvedArtifact)>), Error> {
     if let Some(gpus) = ask.gpus {
         api::calcifer::gpu_count(&gpus.to_string()).map_err(|why| Error::new(Kind::Usage, "gpus_invalid", why))?;
     }
@@ -1124,6 +1131,10 @@ async fn call(
     let home = api.machines.hubs.home().root().to_path_buf();
     let mut notes = vec![];
     let project = project_of(api, ask)?;
+    let project_id = match ask.project.as_deref() {
+        Some(named) => Some(api.projects.store(api, named).await?.project_id().to_owned()),
+        None => None,
+    };
     let scope = crate::private_io::current();
     let digests = crate::private_io::cache(scope.as_ref(), home.join("cache").join("digests"), "digests")?;
     let clips = crate::private_io::cache(scope.as_ref(), home.join("cache").join("clips"), "clips")?;
@@ -1139,6 +1150,10 @@ async fn call(
         digests: Some(digests),
         clips: clip::Clips { dir: clips, home: api.machines.hubs.home().clone() },
         project: project.clone().map(|dir| crate::project::Holding::new(api.calcifer.clone(), dir)),
+        artifacts: bind::ArtifactResolver::Calcifer {
+            calcifer: api.calcifer.clone(),
+            project: project_id.clone(),
+        },
     };
     for term in &terms.fidelities {
         api::calcifer::fidelity(term).map_err(|why| Error::new(Kind::Usage, "file_fidelity_invalid", why))?;
@@ -1183,15 +1198,268 @@ async fn call(
     };
     // Even a prepare-only private local-code call needs protected input/journal scope.
     let out = out.or_else(|| project.as_deref().filter(|project| crate::project::vault::encrypted(&crate::project::vault::logical(project))).map(crate::project::landing));
+    let remote_inputs: Vec<(String, crate::artifacts::ResolvedArtifact)> = bound
+        .as_ref()
+        .into_iter()
+        .flat_map(|b| &b.files)
+        .filter_map(|f| f.remote.clone().map(|r| (f.field.clone(), r)))
+        .collect();
     let mut submission = call.submission(code.on, hub, &spec, bound.as_ref(), out);
+    if ask.stays {
+        submission.stays = vec!["*".into()];
+    }
     submission.placed = ask.on.is_empty();
-    if let Some(named) = ask.project.as_deref() {
-        let store = api.projects.store(api, named).await?;
-        submission.project = Some(store.project_id().to_owned());
+    if let Some(id) = project_id {
+        submission.project = Some(id);
         submission.out = project.as_deref().map(crate::project::landing);
     }
     submission.inputs.extend(code.files.iter().cloned());
-    Ok((submission, notes))
+    Ok((submission, notes, remote_inputs))
+}
+
+/// Resolves remote artifact inputs after placement picks `submit.on`:
+/// - Same machine with `node_cap::REMOTE_ARTIFACTS_V1` holding the digest -> adds to `submit.held` (zero round-trip).
+/// - Different machine or older `v0.1` machine lacking `REMOTE_ARTIFACTS_V1` -> transparently downloads + re-uploads.
+async fn resolve_remote_inputs_for_target(
+    api: &Arc<Api>,
+    submit: &mut SubmitRun,
+    notes: &mut Vec<Note>,
+    remote_inputs: Vec<(String, crate::artifacts::ResolvedArtifact)>,
+) -> Result<(), Error> {
+    let project = submit.project.clone();
+    for (field, resolved) in remote_inputs {
+        let source_machine = resolved.machine.as_deref().unwrap_or_default();
+        let mut reused = false;
+        let mut lacked_cap = false;
+        if let On::Machine(target_name) = &submit.on {
+            let link = api
+                .calcifer
+                .scoped_machine_link(target_name, project.as_deref())
+                .await
+                .ok();
+            let mut target_frame = api.machines.frame(target_name);
+            if target_frame.is_none()
+                && let Some(link) = &link
+            {
+                target_frame = link.status().await.ok();
+            }
+            if crate::artifacts::can_reuse_zero_round_trip(source_machine, target_name, target_frame.as_ref()) {
+                if let Some(link) = &link
+                    && let Ok(held_bytes) = link.held(&resolved.digest, resolved.length).await
+                    && held_bytes >= resolved.length
+                {
+                    if let Some(lease_id) = &resolved.lease_id {
+                        let _ = link
+                            .lease_artifact(&v1::ArtifactLeaseRequest {
+                                lease_id: Some(lease_id.clone()),
+                                ..Default::default()
+                            })
+                            .await;
+                    }
+                    if !submit.held.contains(&resolved.digest) {
+                        submit.held.push(resolved.digest);
+                    }
+                    notes.push(Note {
+                        level: NoteLevel::Info,
+                        message: format!(
+                            "{field}: reusing {} directly on {target_name} (zero round-trip)",
+                            api::ids::artifact_handle(&resolved.digest)
+                        ),
+                    });
+                    reused = true;
+                }
+            } else if source_machine.eq_ignore_ascii_case(target_name) {
+                lacked_cap = true;
+            }
+        }
+        if !reused {
+            let local_path = api
+                .calcifer
+                .fetch_remote_artifact(api, &resolved, project.as_deref())
+                .await?;
+            submit.inputs.push(StagedInput {
+                path: local_path,
+                digest: resolved.digest,
+                length: resolved.length,
+            });
+            let message = if lacked_cap {
+                format!(
+                    "{field}: {} lacks {}; falling back to download + re-upload",
+                    submit.on,
+                    v1::node_cap::REMOTE_ARTIFACTS_V1
+                )
+            } else {
+                format!(
+                    "{field}: transferring {} from {source_machine} to {}",
+                    api::ids::artifact_handle(&resolved.digest),
+                    submit.on
+                )
+            };
+            notes.push(Note { level: NoteLevel::Info, message });
+        }
+    }
+    Ok(())
+}
+
+/// `POST /v1/artifacts/release`: explicitly releases remote artifact lease(s) early.
+pub(crate) async fn release_artifact(
+    State(api): State<Arc<Api>>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<axum::response::Response, Refusal> {
+    let body = body?;
+    let ask: ReleaseArtifactRequest = parse(&body)?;
+    let project_name = ask.project.clone();
+    vault::project_reply(&api, project_name.as_deref(), async {
+        let project_id = match ask.project.as_deref() {
+            Some(named) => Some(
+                api.projects
+                    .store(&api, named)
+                    .await
+                    .map_err(Refusal)?
+                    .project_id()
+                    .to_owned(),
+            ),
+            None => None,
+        };
+        let released = api
+            .calcifer
+            .release_artifact_lease(&ask.reference, ask.machine.as_deref(), project_id.as_deref())
+            .await
+            .map_err(Refusal)?;
+        Ok((StatusCode::OK, Json(released)))
+    })
+    .await
+}
+
+/// `PUT /v1/upcoming`: tells a target machine to prefetch upcoming models or functions (`PUT /v1/upcoming`).
+pub(crate) async fn prefetch_upcoming(
+    State(api): State<Arc<Api>>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<axum::response::Response, Refusal> {
+    let body = body?;
+    let ask: PrefetchRequest = parse(&body)?;
+    if ask.models.is_empty() {
+        return Err(Refusal(Error::new(
+            Kind::Usage,
+            "prefetch_empty",
+            "Specify at least one model or target to prefetch.",
+        )));
+    }
+    let machine_name = match ask.on.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => {
+            api::calcifer::local_usable(name).map_err(Refusal)?;
+            name.to_owned()
+        }
+        None => {
+            let list = api.machines.list(false).await.map_err(Refusal)?;
+            list.machines
+                .iter()
+                .find(|m| m.kind != MachineKind::Local && m.state == MachineState::Ready)
+                .or_else(|| list.machines.iter().find(|m| m.state == MachineState::Ready))
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| "local".to_owned())
+        }
+    };
+    if machine_name == "local" {
+        api.machines.local_up().await.map_err(Refusal)?;
+    }
+    let (row, link) = api.machines.linked(&machine_name).map_err(Refusal)?;
+    let hub = hub(&api, &ask.hub);
+    let lane = ask.lane.clone().unwrap_or_default();
+    let target_on = On::Machine(row.name.clone());
+    let mut specs = Vec::with_capacity(ask.models.len());
+    let mut jobs = Vec::with_capacity(ask.models.len());
+    let mut queued = Vec::with_capacity(ask.models.len());
+    for (idx, raw) in ask.models.iter().enumerate() {
+        let item = raw.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let spec = match Box::pin(target::foreseen(&api, &hub, item, None, &target_on)).await {
+            Ok(Resolved::Release { package, function, card, .. }) => {
+                let entrypoint = function
+                    .or_else(|| target::only_function(&card.interface).map(str::to_owned))
+                    .or_else(|| card.interface.callables.first().map(|c| c.name.clone()))
+                    .unwrap_or_default();
+                v1::RunSpec {
+                    kind: v1::RunKind::Warm,
+                    source: Some(v1::Source::Release(v1::Release {
+                        package,
+                        release: card.release.clone(),
+                        digest: card.digest().unwrap_or_default().to_owned(),
+                        card: String::new(),
+                    })),
+                    entrypoint,
+                    lane: lane.clone(),
+                    ..Default::default()
+                }
+            }
+            _ => {
+                let (model, release) = item
+                    .split_once('@')
+                    .map_or((item, ""), |(m, r)| (m.trim(), r.trim()));
+                if !tensorfs::format::model_name(model) {
+                    return Err(Refusal(Error::new(
+                        Kind::Validation,
+                        "model_ref_invalid",
+                        format!("Cannot prefetch {item:?}: specify a target (`org/pkg/fn`) or model (`org/model[@release]`)."),
+                    )));
+                }
+                v1::RunSpec {
+                    kind: v1::RunKind::Warm,
+                    models: vec![v1::ModelChoice {
+                        parameter: "model".into(),
+                        model: model.to_owned(),
+                        release: release.to_owned(),
+                        ..Default::default()
+                    }],
+                    lane: lane.clone(),
+                    ..Default::default()
+                }
+            }
+        };
+        let slug: String = item
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+            .take(48)
+            .collect();
+        specs.push(spec.clone());
+        jobs.push(v1::Predicted {
+            key: format!("prefetch-{idx}-{slug}"),
+            spec,
+            interface: None,
+        });
+        queued.push(item.to_owned());
+    }
+    if jobs.is_empty() {
+        return Err(Refusal(Error::new(
+            Kind::Usage,
+            "prefetch_empty",
+            "Specify at least one non-empty model or target to prefetch.",
+        )));
+    }
+    let hub_access = api
+        .machines
+        .list_access(&hub, &row.name, &specs)
+        .await
+        .ok()
+        .flatten();
+    if let Some(hub_access) = hub_access {
+        for job in &mut jobs {
+            job.spec.hub = Some(hub_access.clone());
+        }
+    }
+    link.upcoming(&v1::Upcoming { jobs })
+        .await
+        .map_err(|e| Refusal(Error::new(Kind::Unavailable, "prefetch_failed", format!("Could not send prefetch list to {}: {e}", row.name))))?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(Prefetched {
+            machine: row.name,
+            queued,
+        }),
+    )
+        .into_response())
 }
 
 /// Whether `hub_release <= builtin_release` using PEP 440 version comparison (falls back to exact match).

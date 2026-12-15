@@ -925,7 +925,7 @@ impl Holding {
             };
             let sniffed = crate::runs::bind::sniff(&path)?;
             let digest = sha256.parse().map_err(|why: &str| Error::new(Kind::Internal, "digest", why))?;
-            files.push(crate::runs::bind::InputFile { order: order_of(&field), shown: sha256.clone(), field, path, digest, length: sniffed.length, media_type: sniffed.media_type });
+            files.push(crate::runs::bind::InputFile { order: order_of(&field), shown: sha256.clone(), field, path, digest, length: sniffed.length, media_type: sniffed.media_type, remote: None });
         }
         files.sort_by(|a, b| a.field.cmp(&b.field));
         Ok((payload.as_object().cloned().unwrap_or_default(), files, bound.warnings, bound.unused))
@@ -4360,7 +4360,7 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
     });
     let scope = crate::private_io::of_path(dir).ok().flatten();
     let source = package.local.clone().filter(|dir| dir.is_dir());
-    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, gpus: 0, gpu, on, scope, source, cost };
+    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, gpus: 0, gpu, on, scope, source, cost, preferred_machines: vec![] };
     Ok((job, package))
 }
 
@@ -6841,6 +6841,7 @@ impl Walk {
             scope: None,
             source: None,
             cost,
+            preferred_machines: vec![],
         };
 
         let now = now_ms();
@@ -8523,6 +8524,7 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
         scope: None,
         source: None,
         cost,
+        preferred_machines: vec![],
     };
     let (offers, said) = Box::pin(placement::offers(api, std::slice::from_ref(&job), true)).await;
     let offers = offers.into_iter().next().unwrap_or_default();
@@ -8550,7 +8552,7 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
 /// copies of it as if sent at once, each quoted what its needs rules say `request` (its bound payload) needs (cl-1103). Also each copy's
 /// offers, and a line for each machine that didn't answer.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, package: &str, release: &str, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], size: v1::JobSize, gpus: u32, gpu: bool, count: u32, update: bool) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>) {
+pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, package: &str, release: &str, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], size: v1::JobSize, gpus: u32, gpu: bool, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>) {
     let host = Host::new(api);
     // Its models, for placement, read as a quote reads them: nothing started, moved or updated on the first of `set` (cl-1115), which
     // may not be where it goes; what its needs rules say `request` needs (cl-1103).
@@ -8564,7 +8566,7 @@ pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, package: &str,
     let named = format!("{package}/{function}@{release}");
     let cost = (read.as_ref().zip(request)).and_then(|(read, request)| Some(Arc::new(::needs::Cost::of(api::interface::entrypoint(read.document(), function)?, request))));
     let jobs: Vec<placement::Job> = (0..count.max(1))
-        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), gpus, gpu, on: set.to_vec(), scope: None, source: None, cost: cost.clone() })
+        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), gpus, gpu, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec() })
         .collect();
     let (offers, said) = placement::offers(api, &jobs, update).await;
     let chosen = pick(api, set, offers.first().map_or(&[][..], Vec::as_slice), None, jobs.first(), hub, read.as_ref(), function, &made).await;
@@ -8990,6 +8992,7 @@ mod audit_tests {
             size: v1::JobSize::default(),
             formula_ms: None,
             ready_at_ms: None,
+            colocation_hits: 0,
         };
 
         let local_tiny = mk_offer("local", 1_000, 2_000); // 1s compute

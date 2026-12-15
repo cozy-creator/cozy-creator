@@ -193,6 +193,15 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
         })
     }
 
+    /// Creates or extends a remote artifact lease (`POST /v1/artifacts/lease`).
+    fn lease_artifact<'a>(
+        &'a self,
+        req: &'a v1::ArtifactLeaseRequest,
+    ) -> BoxFuture<'a, Result<v1::ArtifactLease, MachineError>>;
+
+    /// Explicitly releases a remote artifact lease early (`DELETE /v1/artifacts/lease/{id}`).
+    fn release_artifact_lease<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), MachineError>>;
+
     /// Queries held byte ranges for a single object digest.
     fn held<'a>(&'a self, digest: &'a str) -> BoxFuture<'a, Result<v1::Ranges, MachineError>>;
 
@@ -401,6 +410,17 @@ impl ComputeMachine for RemoteMachine {
         id: &'a str,
     ) -> BoxFuture<'a, Result<v1::WorkflowState, MachineError>> {
         Box::pin(self.machine.cancel_workflow(id))
+    }
+
+    fn lease_artifact<'a>(
+        &'a self,
+        req: &'a v1::ArtifactLeaseRequest,
+    ) -> BoxFuture<'a, Result<v1::ArtifactLease, MachineError>> {
+        Box::pin(self.machine.lease_artifact(req))
+    }
+
+    fn release_artifact_lease<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), MachineError>> {
+        Box::pin(self.machine.release_artifact_lease(id))
     }
 
     fn held<'a>(&'a self, digest: &'a str) -> BoxFuture<'a, Result<v1::Ranges, MachineError>> {
@@ -799,6 +819,23 @@ impl ComputeMachine for InProcessMachine {
         })
     }
 
+    fn lease_artifact<'a>(
+        &'a self,
+        req: &'a v1::ArtifactLeaseRequest,
+    ) -> BoxFuture<'a, Result<v1::ArtifactLease, MachineError>> {
+        let req = req.clone();
+        Box::pin(async move { self.inner.lease_artifact(req).await.map_err(map_in_process_error) })
+    }
+
+    fn release_artifact_lease<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), MachineError>> {
+        Box::pin(async move {
+            self.inner
+                .release_artifact_lease(id)
+                .await
+                .map_err(map_in_process_error)
+        })
+    }
+
     fn held<'a>(&'a self, digest: &'a str) -> BoxFuture<'a, Result<v1::Ranges, MachineError>> {
         Box::pin(async move {
             let held = self
@@ -1054,6 +1091,31 @@ mod tests {
                     ..Default::default()
                 })
             })
+        }
+
+        fn lease_artifact<'a>(
+            &'a self,
+            req: &'a v1::ArtifactLeaseRequest,
+        ) -> BoxFuture<'a, Result<v1::ArtifactLease, MachineError>> {
+            let id = req.lease_id.clone().unwrap_or_else(|| "lease-fake".into());
+            let artifact = req
+                .artifact
+                .clone()
+                .unwrap_or_else(|| format!("artifact:sha256:{}", "0".repeat(64)));
+            let digest = artifact.strip_prefix("artifact:").unwrap_or(&artifact).to_owned();
+            Box::pin(async move {
+                Ok(v1::ArtifactLease {
+                    id,
+                    artifact,
+                    digest,
+                    length: 0,
+                    expires_at_ms: store::now_ms() + 900_000,
+                })
+            })
+        }
+
+        fn release_artifact_lease<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<(), MachineError>> {
+            Box::pin(async { Ok(()) })
         }
 
         fn held<'a>(&'a self, _digest: &'a str) -> BoxFuture<'a, Result<v1::Ranges, MachineError>> {

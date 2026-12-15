@@ -17,7 +17,7 @@ use api::{
     calcifer::{FileTerm, Note, NoteLevel, Sent, StagedInput, path_key, tool::MEDIA},
     contract as describe,
     error::{Error, Kind},
-    ids::Digest,
+    ids::{ArtifactRef, Digest},
     interface::{AssetsSlot, Callable, Constraints, Field, Interface, Struct, Type, Wire},
     target::written_as_path,
 };
@@ -28,6 +28,56 @@ use super::clip::{Clips, Cut};
 
 /// The request field every callable takes beside its interface: how LoRAs apply.
 const LORA_MODE: &str = "lora_mode";
+
+/// Resolver for `artifact:sha256:<hex>` and `run:<id>/<output>` inputs during binding.
+#[derive(Default)]
+pub(crate) enum ArtifactResolver {
+    #[default]
+    None,
+    Calcifer {
+        calcifer: std::sync::Arc<crate::Calcifer>,
+        project: Option<String>,
+    },
+    #[cfg(test)]
+    Mock(Vec<crate::artifacts::ResolvedArtifact>),
+}
+
+impl std::fmt::Debug for ArtifactResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("ArtifactResolver::None"),
+            Self::Calcifer { project, .. } => {
+                f.debug_struct("ArtifactResolver::Calcifer").field("project", project).finish()
+            }
+            #[cfg(test)]
+            Self::Mock(items) => f.debug_tuple("ArtifactResolver::Mock").field(&items.len()).finish(),
+        }
+    }
+}
+
+impl ArtifactResolver {
+    fn resolve(&self, reference: &ArtifactRef) -> Result<Option<crate::artifacts::ResolvedArtifact>, Error> {
+        match self {
+            Self::None => Ok(None),
+            Self::Calcifer { calcifer, project } => {
+                calcifer.resolve_remote_artifact(project.as_deref(), reference)
+            }
+            #[cfg(test)]
+            Self::Mock(items) => Ok(match reference {
+                ArtifactRef::Digest(digest) => items.iter().find(|item| &item.digest == digest).cloned(),
+                ArtifactRef::RunOutput { run, output, index } => items
+                    .iter()
+                    .find(|item| {
+                        item.run_id.as_ref().is_some_and(|r| r.as_str() == run)
+                            && item.output.as_ref().is_some_and(|(o, i)| {
+                                o == output && (*i == *index || (*index == 0 && *i == 1))
+                            })
+                    })
+                    .cloned(),
+            }),
+        }
+    }
+}
 
 /// What a run's request gave (`RunRequest`).
 #[derive(Debug)]
@@ -54,6 +104,8 @@ pub(crate) struct Terms {
     pub clips: Clips,
     /// The run's project, whose files a request may name by hash.
     pub project: Option<crate::project::Holding>,
+    /// Resolver for zero-round-trip remote artifact references (`artifact:sha256:...`, `run:<id>/<output>`).
+    pub artifacts: ArtifactResolver,
 }
 
 impl Terms {
@@ -130,6 +182,8 @@ pub(crate) struct InputFile {
     pub length: u64,
     pub media_type: String,
     pub order: u32,
+    /// Present when this input was resolved from a remote artifact handle (`artifact:sha256:...` or `run:<id>/<output>`).
+    pub remote: Option<crate::artifacts::ResolvedArtifact>,
 }
 
 pub(crate) use api::choices::Choice;
@@ -615,7 +669,7 @@ impl Binder<'_> {
         if !explicit && term.contains('=') || !self.takes_media() {
             return Ok(false);
         }
-        if matches!(self.terms.sent(term), Some(Sent::File(_))) {
+        if matches!(self.terms.sent(term), Some(Sent::File(_))) || ArtifactRef::parse(term).is_some() {
             return Ok(true);
         }
         if explicit {
@@ -721,16 +775,36 @@ impl Binder<'_> {
                 continue;
             };
             let named = path_key(&spec.source).to_owned();
-            let (path, digest) = match (self.terms.file(&named).await?, self.terms.sent(&named)) {
-                (Some(found), _) => found,
-                (None, Some(Sent::Tree(_))) => return Err(invalid("asset_not_a_file", format!("{field}: {named} is a folder, not a file"))),
-                (None, Some(Sent::File(_))) | (None, None) if named.starts_with("sha256:") || self.terms.sent(&named).is_some() => {
-                    return Err(Error::new(Kind::NotFound, "file_not_held", format!("{field}: Cozy doesn't have the file {named}."))
-                        .remedy(format!("Attach the file again (--file {field}=<path>), then try again.")));
-                }
-                (None, _) => return Err(not_sent(&field, &named)),
+            let (path, digest, sniffed, remote) = if let Some(artifact_ref) = ArtifactRef::parse(&named) {
+                let Some(resolved) = self.terms.artifacts.resolve(&artifact_ref)? else {
+                    return Err(Error::new(
+                        Kind::NotFound,
+                        "artifact_not_found",
+                        format!("{field}: Cozy couldn't find remote artifact {named}."),
+                    )
+                    .remedy("Ensure the producing run completed with --stays or pass a valid artifact:sha256:<hex> / run:<id>/<output> handle."));
+                };
+                let sniffed = Sniffed {
+                    length: resolved.length,
+                    media_type: resolved.media_type.clone(),
+                };
+                let path = resolved.local_path.clone().unwrap_or_default();
+                let digest = resolved.digest;
+                let remote = resolved.machine.is_some().then_some(resolved);
+                (path, digest, sniffed, remote)
+            } else {
+                let (path, digest) = match (self.terms.file(&named).await?, self.terms.sent(&named)) {
+                    (Some(found), _) => found,
+                    (None, Some(Sent::Tree(_))) => return Err(invalid("asset_not_a_file", format!("{field}: {named} is a folder, not a file"))),
+                    (None, Some(Sent::File(_))) | (None, None) if named.starts_with("sha256:") || self.terms.sent(&named).is_some() => {
+                        return Err(Error::new(Kind::NotFound, "file_not_held", format!("{field}: Cozy doesn't have the file {named}."))
+                            .remedy(format!("Attach the file again (--file {field}=<path>), then try again.")));
+                    }
+                    (None, _) => return Err(not_sent(&field, &named)),
+                };
+                let sniffed = sniff(&path)?;
+                (path, digest, sniffed, None)
             };
-            let sniffed = sniff(&path)?;
             // A file of a modality the field can't use is left out, said once: never refused (cl-944).
             let held = sniffed.media_type.split('/').next().unwrap_or_default();
             let takes = self.modalities(&parts);
@@ -795,6 +869,7 @@ impl Binder<'_> {
                 length: sniffed.length,
                 media_type: sniffed.media_type,
                 order,
+                remote,
             });
         }
         self.cut_assets(&mut files);
@@ -843,6 +918,7 @@ impl Binder<'_> {
                 length: document.len() as u64,
                 media_type: api::tree::MEDIA.into(),
                 order: 0,
+                remote: None,
             });
         }
         files.sort_by(|a, b| a.field.cmp(&b.field));
@@ -1007,8 +1083,20 @@ impl Binder<'_> {
             }
         }
         for file in files {
-            let held = self.terms.sent_file(file).ok_or_else(|| not_sent("input file", file))?;
-            let media_type = sniff(&held)?.media_type;
+            let media_type = if let Some(artifact_ref) = ArtifactRef::parse(file) {
+                let Some(resolved) = self.terms.artifacts.resolve(&artifact_ref)? else {
+                    return Err(Error::new(
+                        Kind::NotFound,
+                        "artifact_not_found",
+                        format!("Cozy couldn't find remote artifact {file}."),
+                    )
+                    .remedy("Ensure the producing run completed with --stays or pass a valid artifact:sha256:<hex> / run:<id>/<output> handle."));
+                };
+                resolved.media_type
+            } else {
+                let held = self.terms.sent_file(file).ok_or_else(|| not_sent("input file", file))?;
+                sniff(&held)?.media_type
+            };
             let category = media_type.split('/').next().unwrap_or_default();
             // An input of its own kind first. An open one takes its kind's whole set, which reads
             // a GIF as video and a video's sound as audio, as the Runtime does.

@@ -572,6 +572,24 @@ impl Machine {
         json(send(self.request(Method::DELETE, path::WORKFLOW, &[id])).await?).await
     }
 
+    /// Creates or extends a remote artifact lease (`POST /v1/artifacts/lease`).
+    pub(crate) async fn lease_artifact(
+        &self,
+        req: &api::machine::ArtifactLeaseRequest,
+    ) -> Result<api::machine::ArtifactLease, Error> {
+        json(send(self.request(Method::POST, path::ARTIFACTS_LEASE, &[]).json(req)).await?).await
+    }
+
+    /// Explicitly releases a remote artifact lease early (`DELETE /v1/artifacts/lease/{id}`).
+    /// Tolerates `404` for already-released leases or older engines without this route.
+    pub(crate) async fn release_artifact_lease(&self, id: &str) -> Result<(), Error> {
+        match send(self.request(Method::DELETE, path::ARTIFACT_LEASE, &[id])).await {
+            Ok(_) => Ok(()),
+            Err(Error::Refused { status: 404, .. }) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The newest `lines` whole lines (0: all) of a log the machine keeps, of those the ones from `since_ms` on, asked for
     /// as gzip: a machine that knows no gzip answers them plain, and one that knows no `since_ms` answers them all.
     pub(crate) async fn log(&self, name: &str, lines: u64, since_ms: Option<i64>) -> Result<Bytes, Error> {

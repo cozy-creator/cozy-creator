@@ -12,6 +12,7 @@
 mod access;
 mod maintenance_source;
 mod api;
+mod artifacts;
 mod authorized;
 mod coming;
 mod compute_machine;
@@ -138,6 +139,8 @@ pub(crate) struct Calcifer {
     warm: Mutex<HashMap<(Option<String>,String), Vec<v1::WarmItem>>>,
     /// Each machine's runs whose downloads wait behind other runs' (`observe_downloads`), by id, with what each says.
     behind: Mutex<HashMap<String, HashMap<String, String>>>,
+    /// Active remote artifact leases and stays locations (`REMOTE_ARTIFACTS_V1`).
+    artifact_leases: Mutex<artifacts::ArtifactRegistry>,
     /// The machines and their Hubs, which mint what a send carries to its Hub.
     granting: OnceLock<Weak<machines::Machines>>,
     /// The API that opens a closed project again when its journal is asked for.
@@ -505,6 +508,7 @@ impl Calcifer {
             exports: outputs::Exports::default(),
             warm: Mutex::default(),
             behind: Mutex::default(),
+            artifact_leases: Mutex::default(),
             granting: OnceLock::new(),
             api: OnceLock::new(),
             closed: std::sync::atomic::AtomicBool::new(false),
@@ -1487,6 +1491,8 @@ impl Calcifer {
         }
         run.stalled=owned.then(||self.stalled(&run)).flatten();
         if !owned && row.state!=State::Settled {run.waiting=Some("copied from another project's history, so it won't resume here".into());run.progress=None;run.queue_position=None;}
+        let project = (!row.owner.is_empty()).then_some(row.owner.as_str());
+        self.enrich_run_leases(project, &mut run);
         Ok(run)
     }
 
@@ -3288,7 +3294,8 @@ impl Calcifer {
                     self.slow_at_end(id, &outcome);
                     let prior_batch_ms = received.elapsed().as_secs_f64() * 1000.0;
                     let store_began = Instant::now();
-                    let events = self.with_run_store(id.as_str(), |store| store.settle(id.as_str(), &outcome, durable))?;
+                    let mut events = self.with_run_store(id.as_str(), |store| store.settle(id.as_str(), &outcome, durable))?;
+                    self.lease_stays_outputs(id, &mut events).await;
                     let store_ms = store_began.elapsed().as_secs_f64() * 1000.0;
                     self.publish(id, events);
                     // What it took, anonymously, unless this computer turned performance data off (cl-1006).

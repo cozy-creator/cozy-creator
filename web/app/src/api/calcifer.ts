@@ -2288,7 +2288,23 @@ checkpoint?: CheckpointRef | null,
  * Untyped bytes, such as a model's latents, of a run that made something else: its machine keeps them, they aren't
  * brought here unless something needs them, and nothing waits for them. A person isn't told of them.
  */
-stays?: boolean, };
+stays?: boolean,
+/**
+ * Zero-round-trip artifact handle (`artifact:sha256:<hex>`) when the output is retained on its machine.
+ */
+artifact?: string | null,
+/**
+ * Run-scoped output reference (`run:<id>/<output>[/<index>]`) when the output is retained on its machine.
+ */
+run_ref?: string | null,
+/**
+ * Active remote artifact lease ID on the executing machine, if leased.
+ */
+lease_id?: string | null,
+/**
+ * Unix timestamp (ms) when the remote artifact lease expires, if leased.
+ */
+lease_expires_at_ms?: number | null, };
 
 /**
  * A text output's words so far, as its machine streams them (xs-209): `index` 0 for a single output, from 1 a list's item.
@@ -3271,7 +3287,11 @@ recipes?: boolean,
 /**
  * The quote a `new` run's renter agreed to (`POST /v1/run-quotes`).
  */
-agreed?: Agreed | null, };
+agreed?: Agreed | null,
+/**
+ * Keep all outputs of this run on its executing machine without downloading them locally (`--stays`).
+ */
+stays?: boolean, };
 
 /**
  * Where a run is: queued, in progress, or completed, failed or canceled.

@@ -394,6 +394,7 @@ impl Engine {
     }
 
     pub(crate) fn wipe_ephemeral(&self) {
+        let _ = self.journal().clear_artifact_leases();
         if let Some(ephemeral) = &self.ephemeral {
             ephemeral.wipe();
         }
@@ -1814,6 +1815,145 @@ impl Engine {
         Ok(())
     }
 
+    /// Returns the duration until the earliest active artifact lease expires across the global
+    /// journal and all verified live private project scopes, or `None` if no leases exist.
+    pub(crate) fn next_artifact_lease_wait(&self) -> Option<Duration> {
+        let mut earliest: Option<i64> = self
+            .read_journal(|j| j.next_artifact_lease_expiry_ms())
+            .ok()
+            .flatten();
+        for scope in crate::private_io::verified_scopes() {
+            let scoped = crate::private_io::within(Some(scope), || {
+                self.read_journal(|j| j.next_artifact_lease_expiry_ms())
+            })
+            .ok()
+            .flatten();
+            if let Some(exp) = scoped {
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(exp),
+                    None => exp,
+                });
+            }
+        }
+        let exp = earliest?;
+        let now_ms = crate::machine::lifecycle::now_ms();
+        let remaining_ms = exp.saturating_sub(now_ms).max(0) as u64;
+        Some(Duration::from_millis(remaining_ms))
+    }
+
+    /// Expires all stale remote artifact leases and immediately unlinks any blobs in `/dev/shm`
+    /// or encrypted fallback storage that no longer have active leases or live runs.
+    pub(crate) fn purge_expired_artifact_leases(&self) -> io::Result<usize> {
+        self.purge_expired_artifact_leases_at(crate::machine::lifecycle::now_ms())
+    }
+
+    pub(crate) fn purge_expired_artifact_leases_at(&self, now_ms: i64) -> io::Result<usize> {
+        if crate::private_io::current().is_some() {
+            return self.purge_expired_artifact_leases_in_current_scope(now_ms);
+        }
+        let mut total = self.purge_expired_artifact_leases_in_current_scope(now_ms)?;
+        let mut first_err: Option<io::Error> = None;
+        for scope in crate::private_io::verified_scopes() {
+            match crate::private_io::within(Some(scope), || {
+                self.purge_expired_artifact_leases_in_current_scope(now_ms)
+            }) {
+                Ok(n) => total += n,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(total)
+    }
+
+    fn purge_expired_artifact_leases_in_current_scope(&self, now_ms: i64) -> io::Result<usize> {
+        let _custody = self.object_custody.lock().unwrap();
+        let (mut purged, native_candidates) = self.journal().purge_expired_leases(now_ms)?;
+        let count = purged.candidate_objects.len();
+        self.retire_matching_native_outputs(&mut purged, native_candidates)?;
+        if purged.purged {
+            self.reclaim_purged_artifacts(&purged)?;
+            self.notify_activity();
+        }
+        Ok(count)
+    }
+
+    /// Explicitly deletes lease `id` for `actor` and immediately unlinks backing bytes when zero
+    /// active leases and zero unfinished runs remain.
+    pub(crate) fn release_artifact_lease(
+        &self,
+        actor: &str,
+        id: &str,
+    ) -> io::Result<crate::journal::DeleteLeaseOutcome> {
+        let now_ms = crate::machine::lifecycle::now_ms();
+        let _custody = self.object_custody.lock().unwrap();
+        let outcome = self.journal().delete_artifact_lease(id, actor, now_ms)?;
+        if let crate::journal::DeleteLeaseOutcome::Deleted {
+            sha256,
+            mut purged,
+            native_candidates,
+        } = outcome
+        {
+            self.retire_matching_native_outputs(&mut purged, native_candidates)?;
+            if purged.purged {
+                self.reclaim_purged_artifacts(&purged)?;
+                self.notify_activity();
+            }
+            return Ok(crate::journal::DeleteLeaseOutcome::Deleted {
+                sha256,
+                purged,
+                native_candidates: Vec::new(),
+            });
+        }
+        Ok(outcome)
+    }
+
+    /// Drops `native_outputs` rows belonging to the released/expired actor whose tree contains the
+    /// released digest, and queues their manifests for retirement when the digest itself is being
+    /// unlinked globally. Caller MUST hold `self.object_custody` and MUST NOT hold `self.journal`.
+    fn retire_matching_native_outputs(
+        &self,
+        purged: &mut crate::journal::PurgedExecution,
+        native_candidates: Vec<(String, String, tensorfs::format::ObjectRef, String)>,
+    ) -> io::Result<()> {
+        if native_candidates.is_empty() {
+            return Ok(());
+        }
+        let target_digests: HashSet<String> = purged
+            .candidate_objects
+            .iter()
+            .map(|o| o.sha256.clone())
+            .collect();
+        let mut to_delete = Vec::new();
+        let mut extra_manifests = Vec::new();
+        let mut extra_uses = Vec::new();
+        for (actor, owner, manifest, released_sha) in native_candidates {
+            let matches = match crate::trees::roots_for(self, &manifest) {
+                Some(roots) => roots.iter().any(|r| r.sha256 == released_sha),
+                None => false,
+            };
+            if matches {
+                to_delete.push((actor, owner.clone()));
+                if target_digests.contains(&released_sha) {
+                    let raw_owner = crate::private_io::unscoped_key(&owner);
+                    extra_uses.push(crate::trees::name(&raw_owner));
+                    extra_manifests.push(manifest);
+                }
+            }
+        }
+        if !to_delete.is_empty() {
+            self.journal().delete_native_outputs(&to_delete)?;
+            purged.candidate_objects.extend(extra_manifests);
+            purged.owned_uses.extend(extra_uses);
+        }
+        Ok(())
+    }
+
     /// Removes filesystem directories, in-memory state, and unreferenced store blobs after a
     /// journal purge. Caller MUST hold `self.object_custody`.
     fn reclaim_purged_artifacts(&self, purged: &crate::journal::PurgedExecution) -> io::Result<()> {
@@ -1836,16 +1976,22 @@ impl Engine {
         let keep = crate::objects::reroot_live(self)?;
         if !purged.candidate_objects.is_empty() {
             let keep_set: HashSet<&str> = keep.iter().map(|o| o.sha256.as_str()).collect();
-            if let Some(ephemeral) = self.ephemeral.as_ref() {
-                if ephemeral.cipher().is_some() {
-                    for obj in &purged.candidate_objects {
-                        if !keep_set.contains(obj.sha256.as_str()) {
-                            ephemeral.remove_sealed(&obj.sha256);
+            let private = crate::private_io::current();
+            if private.is_none() {
+                if let Some(ephemeral) = self.ephemeral.as_ref() {
+                    if ephemeral.cipher().is_some() {
+                        for obj in &purged.candidate_objects {
+                            if !keep_set.contains(obj.sha256.as_str()) {
+                                ephemeral.remove_sealed(&obj.sha256);
+                            }
                         }
                     }
                 }
             }
-            let store = self.run_store();
+            let store = match private {
+                Some(scope) => crate::private_io::store(&scope)?,
+                None => self.run_store().clone(),
+            };
             let _ = store.retire_objects(&purged.candidate_objects, &purged.owned_uses, &keep);
         }
         Ok(())
@@ -2849,5 +2995,173 @@ mod tests {
         let fresh_engine = Engine::open_with_zero_trace(&fresh_root, store, true, false).unwrap();
         assert!(fresh_engine.is_zero_trace());
         assert!(!fresh_root.join("executions.sqlite3").exists());
+    }
+
+    fn exercise_artifact_lease_lifecycle(encrypted_fallback: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("weights-store");
+        let engine_root = dir.path().join("engine");
+        let store = crate::storage::open(&store_dir).unwrap();
+        let engine = if encrypted_fallback {
+            Engine::open_zero_trace_encrypted_fallback(&engine_root, store).unwrap()
+        } else {
+            Engine::open_with_zero_trace(&engine_root, store, true, false).unwrap()
+        };
+        let objects = Arc::new(crate::objects::Objects::new(engine.clone()));
+        let actor = "actor-lease-a";
+        let other_actor = "actor-lease-b";
+        let payload = b"REMOTE_ARTIFACT_LEASE_PAYLOAD_ZERO_TRACE";
+        let hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(payload));
+        let digest = format!("sha256:{hex}");
+        let object = tensorfs::format::ObjectRef {
+            sha256: hex.clone(),
+            length: payload.len() as u64,
+        };
+        objects.carried(actor, &digest, payload).unwrap();
+        assert!(objects.path(actor, &digest).unwrap().is_some());
+
+        let now_ms = crate::machine::lifecycle::now_ms();
+        let exp1 = now_ms + 60_000;
+        let exp2 = now_ms + 120_000;
+
+        // 1. Create two overlapping leases on the same artifact.
+        engine
+            .with_journal(|j| j.create_artifact_lease("lease-1", actor, &object, exp1, now_ms))
+            .unwrap();
+        engine
+            .with_journal(|j| j.create_artifact_lease("lease-2", actor, &object, exp2, now_ms))
+            .unwrap();
+
+        // 2. Extend lease-1; another actor is forbidden from extending or deleting it.
+        let extended = engine
+            .with_journal(|j| j.extend_artifact_lease("lease-1", actor, exp2 + 30_000, now_ms))
+            .unwrap()
+            .expect("lease-1 must extend");
+        assert_eq!(extended.expires_at_ms, exp2 + 30_000);
+        assert!(engine
+            .with_journal(|j| j.extend_artifact_lease("lease-1", other_actor, exp2 + 60_000, now_ms))
+            .is_err());
+        assert!(matches!(
+            engine.release_artifact_lease(other_actor, "lease-1").unwrap(),
+            crate::journal::DeleteLeaseOutcome::Forbidden
+        ));
+
+        // 3. Releasing lease-1 while lease-2 is active must NOT unlink the artifact.
+        assert!(matches!(
+            engine.release_artifact_lease(actor, "lease-1").unwrap(),
+            crate::journal::DeleteLeaseOutcome::Deleted { .. }
+        ));
+        assert!(
+            objects.path(actor, &digest).unwrap().is_some(),
+            "artifact must stay retained while lease-2 is active"
+        );
+
+        // 4. Releasing lease-2 (zero active leases remain) immediately unlinks the blob from ephemeral storage.
+        assert!(matches!(
+            engine.release_artifact_lease(actor, "lease-2").unwrap(),
+            crate::journal::DeleteLeaseOutcome::Deleted { .. }
+        ));
+        assert!(
+            objects.path(actor, &digest).unwrap().is_none(),
+            "artifact must be unlinked once zero active leases remain"
+        );
+        if encrypted_fallback {
+            assert!(!engine.ephemeral().unwrap().has_sealed(&hex));
+        } else {
+            let obj_path = engine.run_store().path(&object).unwrap();
+            assert!(!obj_path.exists(), "ephemeral /dev/shm blob must be unlinked");
+        }
+
+        // 5. Re-upload, create a short lease, and verify expiry sweep scrubs it immediately.
+        objects.carried(actor, &digest, payload).unwrap();
+        let short_exp = now_ms + 5_000;
+        engine
+            .with_journal(|j| j.create_artifact_lease("lease-exp", actor, &object, short_exp, now_ms))
+            .unwrap();
+        assert_eq!(engine.purge_expired_artifact_leases_at(short_exp - 1).unwrap(), 0);
+        assert!(objects.path(actor, &digest).unwrap().is_some());
+        assert_eq!(engine.purge_expired_artifact_leases_at(short_exp + 1).unwrap(), 1);
+        assert!(objects.path(actor, &digest).unwrap().is_none());
+        if encrypted_fallback {
+            assert!(!engine.ephemeral().unwrap().has_sealed(&hex));
+        } else {
+            let obj_path = engine.run_store().path(&object).unwrap();
+            assert!(!obj_path.exists(), "expired /dev/shm blob must be unlinked");
+        }
+    }
+
+    #[test]
+    fn zero_trace_artifact_lease_lifecycle_tmpfs() {
+        exercise_artifact_lease_lifecycle(false);
+    }
+
+    #[test]
+    fn zero_trace_artifact_lease_lifecycle_encrypted_fallback() {
+        exercise_artifact_lease_lifecycle(true);
+    }
+
+    #[test]
+    fn multi_actor_lease_release_preserves_other_actor_objects_and_updates_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("weights-store");
+        let engine_root = dir.path().join("engine");
+        let store = crate::storage::open(&store_dir).unwrap();
+        let engine = Engine::open_with_zero_trace(&engine_root, store, true, false).unwrap();
+        let objects = Arc::new(crate::objects::Objects::new(engine.clone()));
+
+        let actor_a = "actor-multi-a";
+        let actor_b = "actor-multi-b";
+        let payload = b"SHARED_MULTI_ACTOR_ARTIFACT_PAYLOAD";
+        let hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(payload));
+        let digest = format!("sha256:{hex}");
+        let object = tensorfs::format::ObjectRef {
+            sha256: hex.clone(),
+            length: payload.len() as u64,
+        };
+
+        objects.carried(actor_a, &digest, payload).unwrap();
+        objects.carried(actor_b, &digest, payload).unwrap();
+        assert!(engine.next_artifact_lease_wait().is_none());
+
+        let now_ms = crate::machine::lifecycle::now_ms();
+        engine
+            .with_journal(|j| {
+                j.create_artifact_lease("lease-a", actor_a, &object, now_ms + 30_000, now_ms)
+            })
+            .unwrap();
+        engine
+            .with_journal(|j| {
+                j.create_artifact_lease("lease-b", actor_b, &object, now_ms + 90_000, now_ms)
+            })
+            .unwrap();
+        let wait = engine
+            .next_artifact_lease_wait()
+            .expect("earliest lease wait must be reported");
+        assert!(wait <= Duration::from_secs(31));
+
+        // Actor A releasing its lease drops ONLY actor A's ownership; actor B keeps the object.
+        assert!(matches!(
+            engine.release_artifact_lease(actor_a, "lease-a").unwrap(),
+            crate::journal::DeleteLeaseOutcome::Deleted { .. }
+        ));
+        assert!(objects.path(actor_a, &digest).unwrap().is_none());
+        assert!(
+            objects.path(actor_b, &digest).unwrap().is_some(),
+            "releasing actor A's lease must never remove actor B's object ownership"
+        );
+        let obj_path = engine.run_store().path(&object).unwrap();
+        assert!(
+            obj_path.exists(),
+            "backing blob must stay alive while actor B holds a lease"
+        );
+
+        // Once actor B also releases, the blob is unlinked and no lease wait remains.
+        assert!(matches!(
+            engine.release_artifact_lease(actor_b, "lease-b").unwrap(),
+            crate::journal::DeleteLeaseOutcome::Deleted { .. }
+        ));
+        assert!(objects.path(actor_b, &digest).unwrap().is_none());
+        assert!(!obj_path.exists());
+        assert!(engine.next_artifact_lease_wait().is_none());
     }
 }

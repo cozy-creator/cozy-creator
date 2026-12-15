@@ -175,6 +175,7 @@ pub(super) fn identity_frame(identity: &MachineIdentity) -> v1::StatusFrame {
     let mut capabilities = vec![
         v1::node_cap::CARRIED_OBJECTS.into(),
         v1::node_cap::OBJECTS_BATCH.into(),
+        v1::node_cap::REMOTE_ARTIFACTS_V1.into(),
     ];
     #[cfg(feature = "wasm")]
     capabilities.push(v1::node_cap::WORKFLOWS_V1.into());

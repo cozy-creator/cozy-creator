@@ -433,6 +433,36 @@ paths:
         '409':
           description: The run is not yet terminal
           content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}
+  /v1/artifacts/lease:
+    post:
+      summary: >-
+        Creates or extends a TTL-capped lease on a retained artifact owned by the caller (`REMOTE_ARTIFACTS_V1`).
+      operationId: leaseArtifact
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/ArtifactLeaseRequest'}}}
+      responses:
+        '201':
+          description: Lease created
+          content: {application/json: {schema: {$ref: '#/components/schemas/ArtifactLease'}}}
+        '200':
+          description: Existing lease extended
+          content: {application/json: {schema: {$ref: '#/components/schemas/ArtifactLease'}}}
+        '404':
+          description: Artifact or lease not found
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+  /v1/artifacts/lease/{id}:
+    delete:
+      summary: >-
+        Explicitly releases a remote artifact lease early and unlinks backing ephemeral bytes when zero active leases remain.
+      operationId: deleteArtifactLease
+      parameters: [{name: id, in: path, description: The artifact lease id, required: true, schema: {type: string}}]
+      responses:
+        '204':
+          description: Released (or already absent)
+        '403':
+          description: Lease belongs to another actor
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
   /v1/runs/{id}/events:
     get:
       summary: >-
@@ -797,6 +827,24 @@ paths:
 
 components:
   schemas:
+    ArtifactLease:
+      type: object
+      required: [id, artifact, digest, length, expires_at_ms]
+      properties:
+        id: {type: string}
+        artifact: {type: string}
+        digest: {type: string}
+        length: {type: integer, format: int64, minimum: 0}
+        expires_at_ms: {type: integer, format: int64}
+    ArtifactLeaseRequest:
+      type: object
+      properties:
+        lease_id: {type: [string, 'null']}
+        artifact: {type: [string, 'null']}
+        run_id: {type: [string, 'null']}
+        output: {type: [string, 'null']}
+        index: {type: integer, format: int32, minimum: 0}
+        ttl_secs: {type: [integer, 'null'], format: int64, minimum: 1}
     Adapter:
       type: object
       properties:

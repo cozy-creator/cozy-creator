@@ -232,6 +232,9 @@ pub struct RunRequest {
     /// The quote a `new` run's renter agreed to (`POST /v1/run-quotes`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agreed: Option<Agreed>,
+    /// Keep all outputs of this run on its executing machine without downloading them locally (`--stays`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stays: bool,
 }
 
 impl RunRequest {
@@ -798,6 +801,69 @@ pub struct OutputItem {
     /// brought here unless something needs them, and nothing waits for them. A person isn't told of them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stays: bool,
+    /// Zero-round-trip artifact handle (`artifact:sha256:<hex>`) when the output is retained on its machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
+    /// Run-scoped output reference (`run:<id>/<output>[/<index>]`) when the output is retained on its machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_ref: Option<String>,
+    /// Active remote artifact lease ID on the executing machine, if leased.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<String>,
+    /// Unix timestamp (ms) when the remote artifact lease expires, if leased.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at_ms: Option<i64>,
+}
+
+/// `POST /v1/artifacts/release`: explicitly release a remote artifact lease early.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseArtifactRequest {
+    /// Lease ID (`lease-...`), `artifact:sha256:<hex>`, `run:<id>/<output>`, or `sha256:<hex>`.
+    pub reference: String,
+    /// Optional machine name override when releasing a raw lease ID not tracked locally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// Optional project context for resolving `run:<name>/<output>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+/// One released remote artifact lease.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleasedLease {
+    pub lease_id: String,
+    pub machine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
+}
+
+/// Response to `POST /v1/artifacts/release`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleasedArtifact {
+    pub released: Vec<ReleasedLease>,
+}
+
+/// `PUT /v1/upcoming`: request a machine to prefetch upcoming models or functions.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefetchRequest {
+    /// Targets (`[org/]pkg[/fn][@release]`) or model references (`org/model[@release]`) to prefetch.
+    pub models: Vec<String>,
+    /// Machine to prefetch on (`local` or a machine name). Defaults to an active rental or `local`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    /// Optional TensorHub origin; empty uses Calcifer's default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hub: String,
+    /// Optional precision lane override (bf16, fp8, int8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
+}
+
+/// Response to `PUT /v1/upcoming`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Prefetched {
+    pub machine: String,
+    pub queued: Vec<String>,
 }
 
 impl OutputItem {
