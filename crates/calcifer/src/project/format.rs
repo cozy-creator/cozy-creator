@@ -316,6 +316,31 @@ impl Asset {
     pub(crate) fn active_enhanced_effective(&self) -> Option<&EnhancedPrompt> {
         self.active_enhanced_inlined.as_ref().or_else(|| self.active_enhanced())
     }
+
+    /// What graph resolution and preflight read, including the active prompt's reference roles.
+    pub(super) fn effective_mentions(&self) -> Vec<String> {
+        let active_enh = self.active_enhanced_effective();
+        let override_pos = active_enh.is_some_and(|ep| ep.prompt_non_empty().is_some());
+        let override_neg = active_enh.is_some_and(|ep| ep.negative_non_empty().is_some());
+        let mut effective_mentions = vec![];
+        for (field, value) in &self.inputs {
+            if (override_pos && PRIMARY_PROMPT_FIELDS.contains(&field.as_str()))
+                || (override_neg && field == NEGATIVE_PROMPT_FIELD)
+            {
+                continue;
+            }
+            effective_mentions.extend(mentions_in(value));
+        }
+        if let Some(ep) = active_enh {
+            if let Some(prompt) = ep.prompt_non_empty() {
+                effective_mentions.extend(mentions(prompt).into_iter().map(str::to_owned));
+            }
+            if let Some(neg) = ep.negative_non_empty() {
+                effective_mentions.extend(mentions(neg).into_iter().map(str::to_owned));
+            }
+        }
+        effective_mentions
+    }
 }
 
 /// One thing a text reads.
@@ -673,27 +698,7 @@ impl Doc {
                     said.push(line);
                 }
             }
-            let active_enh = asset.active_enhanced_effective();
-            let override_pos = active_enh.is_some_and(|ep| ep.prompt_non_empty().is_some());
-            let override_neg = active_enh.is_some_and(|ep| ep.negative_non_empty().is_some());
-            let mut effective_mentions = vec![];
-            for (field, value) in &asset.inputs {
-                if (override_pos && PRIMARY_PROMPT_FIELDS.contains(&field.as_str()))
-                    || (override_neg && field == NEGATIVE_PROMPT_FIELD)
-                {
-                    continue;
-                }
-                effective_mentions.extend(mentions_in(value));
-            }
-            if let Some(ep) = active_enh {
-                if let Some(prompt) = ep.prompt_non_empty() {
-                    effective_mentions.extend(mentions(prompt).into_iter().map(str::to_owned));
-                }
-                if let Some(neg) = ep.negative_non_empty() {
-                    effective_mentions.extend(mentions(neg).into_iter().map(str::to_owned));
-                }
-            }
-            for mention in effective_mentions {
+            for mention in asset.effective_mentions() {
                 // A tag of its package, in any case, stays text as written, whatever the project names.
                 if tags.is_some_and(|tags| is_tag(tags, &mention)) {
                     continue;

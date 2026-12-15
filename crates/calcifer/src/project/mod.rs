@@ -39,6 +39,7 @@ pub(crate) mod model;
 mod nodes;
 pub(crate) mod numbers;
 mod remote;
+mod render_plan;
 mod thumbs;
 pub(crate) mod binder;
 pub(crate) use binder::Inline;
@@ -301,6 +302,9 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/vault", get(vault::read).post(vault::write))
         .route("/v1/projects/{id}/vault/operations/{operation}", axum::routing::put(vault_operation::write).delete(vault_operation::acknowledge))
         .route("/v1/projects/{id}/address", get(address))
+        // Retain vault protection without attaching a journal and resuming work (keyed::answered).
+        .route("/v1/projects/{id}/render-plan", get(render_plan::read)
+            .route_layer(axum::middleware::from_fn_with_state(api.clone(), vault::privacy)))
         // A project's folder renamed or trashed (cl-1097): outside the layers, as nothing of it may stay open, and a locked one moves too.
         .route("/v1/projects/{id}/name", put(name))
         .route("/v1/projects/{id}", delete(delete_project))
@@ -4378,6 +4382,11 @@ impl Asking {
     /// What a render of box `name` would send `function` of `package` (`binder::foreseen`): its fields bound, a mention of a box not
     /// rendered yet as its kind, and no pickup (only a gesture makes one). None: it has no such box, or `package` no such function.
     pub(super) fn request(&self, name: &str, package: &Package, function: &str) -> Option<Value> {
+        self.with_call(name, package, function, |call| Value::Object(binder::foreseen(&call)))
+    }
+
+    /// Keep the canvas estimate and the read-only render plan on the same authoring snapshot and binder.
+    fn with_call<T>(&self, name: &str, package: &Package, function: &str, inspect: impl FnOnce(binder::Call<'_>) -> T) -> Option<T> {
         let i = find(&self.doc, name).ok()?;
         let callable = package.callable(function)?;
         let (fields, reserved, title, tool) = (self.doc.inputs_of(i), package.reserved(), package.title(), self.doc.target(i));
@@ -4387,7 +4396,7 @@ impl Asking {
             own: Some(i), lock: &self.lock, stand: &self.stand, gone: &gone, pickup: None, inline: &[], prefer_cleaned: false,
             enhanced: self.doc.active_enhanced(i),
         };
-        Some(Value::Object(binder::foreseen(&call)))
+        Some(inspect(call))
     }
 }
 

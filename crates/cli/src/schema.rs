@@ -76,6 +76,7 @@ const ANNOTATIONS: &[(&str, Annotation)] = &[
     ("inspect", meta(Mutability::ReadOnly, Cost::None, true, false)),
     ("render", meta(Mutability::MutatesProject, Cost::MayIncurCloudSpend, true, false)),
     ("status", meta(Mutability::ReadOnly, Cost::None, true, false)),
+    ("plan", meta(Mutability::ReadOnly, Cost::None, true, false)),
     ("key", meta(Mutability::MutatesProject, Cost::None, true, false)),
     ("vault", meta(Mutability::MutatesProject, Cost::None, true, false)),
     ("vault encrypt", meta(Mutability::MutatesProject, Cost::None, true, false)),
@@ -354,6 +355,7 @@ fn build_command(cmd: &clap::Command, parents: &[String]) -> CommandSchema {
         result_codes: match key.as_str() {
             "diff" => Some(&[(0, "no changes"), (1, "changes"), (2, "would refuse")]),
             "apply" => Some(&[(0, "applied"), (1, "refused")]),
+            "plan" => Some(&[(0, "previewed"), (1, "known blocker")]),
             _ => None,
         },
         args,

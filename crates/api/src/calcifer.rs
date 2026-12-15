@@ -23,6 +23,7 @@ pub mod hub;
 pub mod project;
 pub use crate::machine::{GpuReading, GpuUse, HeldAnswer, HeldObject, HeldRequest, RemoveModel, RemovedModel};
 pub mod report;
+pub mod render_plan;
 pub mod node;
 pub mod tool;
 

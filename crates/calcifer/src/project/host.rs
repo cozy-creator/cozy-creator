@@ -56,7 +56,7 @@ pub(crate) struct Package {
 
 impl Package {
     /// Published `package`'s release as `card` says it, its tool naming `function`.
-    fn of_card(
+    pub(super) fn of_card(
         package: String,
         function: Option<String>,
         card: &::api::hub::cards::Card,
