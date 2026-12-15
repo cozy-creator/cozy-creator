@@ -68,6 +68,11 @@ pub(crate) struct Config {
     pub gpu_samples: Option<PathBuf>,
     /// A dev machine (a top-level `dev = true`): its executors audit their CUDA graphs' replays.
     pub dev: bool,
+    /// Whether this local machine serves zero-knowledge encrypted project vault sync (`machine.vault_enabled`).
+    /// Always false on ephemeral rentals.
+    pub vault_enabled: bool,
+    /// Optional ciphertext storage quota for `<engine_root>/vaults/` (`machine.vault_quota_bytes`).
+    pub vault_quota_bytes: Option<u64>,
 }
 
 /// The one load, which declares the origins this machine fetches at a local address.
@@ -96,6 +101,8 @@ pub(crate) fn for_local(home: &platform::paths::Home, config: &shared::Config) -
         warnings: Vec::new(),
         gpu_samples: machine.gpu_samples.clone(),
         dev: config.dev,
+        vault_enabled: machine.vault_enabled,
+        vault_quota_bytes: machine.vault_quota_bytes,
     })
 }
 
@@ -109,6 +116,9 @@ pub(crate) fn reread(config: &mut Config) -> io::Result<()> {
     config.display_pace = display_pace(config.mode, &loaded.config.machine);
     config.gpu_samples.clone_from(&loaded.config.machine.gpu_samples);
     config.dev = loaded.config.dev;
+    config.vault_enabled =
+        config.grant.lifetime == Lifetime::Local && loaded.config.machine.vault_enabled;
+    config.vault_quota_bytes = loaded.config.machine.vault_quota_bytes;
     Ok(())
 }
 
@@ -155,6 +165,8 @@ fn from_loaded(lifetime: Lifetime, loaded: Loaded, environment: &BTreeMap<String
         warnings,
         gpu_samples: machine.gpu_samples.clone(),
         dev: loaded.config.dev,
+        vault_enabled: !rental && machine.vault_enabled,
+        vault_quota_bytes: machine.vault_quota_bytes,
     })
 }
 

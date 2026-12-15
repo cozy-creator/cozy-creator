@@ -89,6 +89,9 @@ pub(crate) struct MachineIdentity {
     pub home: platform::paths::Home,
     /// In-memory single-use pairing offers (`POST /v1/pair/offer`, `POST /v1/pair/claim`).
     pub pairing: Arc<crate::machine::pair::PairingStore>,
+    /// Persistent zero-knowledge encrypted project vault store (`<engine_root>/vaults/`).
+    /// `Some` only on local machines with `machine.vault_enabled = true`; always `None` on rentals.
+    pub vault_store: Option<Arc<crate::vault_store::VaultStore>>,
 }
 
 pub(crate) async fn serve(

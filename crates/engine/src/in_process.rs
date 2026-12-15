@@ -254,6 +254,8 @@ impl InProcessHost {
                 logs,
                 gpu_samples,
                 dev,
+                vault_enabled,
+                vault_quota_bytes,
                 ..
             } = loaded;
             let layout = grant.layout.clone();
@@ -486,6 +488,14 @@ impl InProcessHost {
             let worker_id = authority.worker_id.clone();
             let boot_id = authority.boot_id.clone();
             let cert_pin: [u8; 32] = Sha256::digest(&cert_der).into();
+            let vault_store = if vault_enabled && lifecycle.is_local() {
+                Some(Arc::new(crate::vault_store::VaultStore::open(
+                    &engine.join("vaults"),
+                    vault_quota_bytes.unwrap_or(crate::vault_store::DEFAULT_QUOTA_BYTES),
+                )?))
+            } else {
+                None
+            };
             let identity = MachineIdentity {
                 authority,
                 cert_pem,
@@ -513,6 +523,7 @@ impl InProcessHost {
                 reach_addresses: Arc::default(),
                 home: grant.home.clone(),
                 pairing: Arc::new(crate::machine::pair::PairingStore::new()),
+                vault_store,
             };
             let measured = crate::machine::receipt::Measured {
                 boot_id: &identity.authority.boot_id,
@@ -1875,6 +1886,7 @@ mod tests {
             reach_addresses: Arc::default(),
             home: Home::under(dir),
             pairing: Arc::new(crate::machine::pair::PairingStore::new()),
+            vault_store: None,
         });
         let runs = Arc::new(Runs {
             service,
@@ -1898,6 +1910,7 @@ mod tests {
         let frame = machine.status().await.unwrap();
         assert_eq!(frame.node.worker_id, "local-test-worker");
         assert_eq!(frame.boot_id, "boot-test-1");
+        assert!(!frame.node.has_capability(api::machine::node_cap::VAULT_SYNC));
 
         // Keepalive renews idle clock and returns a frame.
         let kept = machine.keepalive().await.unwrap();
@@ -2274,6 +2287,42 @@ mod tests {
         let machine_log = std::fs::read_to_string(logs_dir.join("machine.log")).expect("machine.log written");
         assert!(machine_log.contains("in-process machine status line"), "missing machine event in machine.log: {machine_log}");
         assert!(!machine_log.contains("in-process engine daily line"), "non-MACHINE event leaked into machine.log: {machine_log}");
+
+        host.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn boot_local_advertises_vault_sync_capability_only_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(&dir.path().join("home"));
+        home.open().unwrap();
+        let root = dir.path().join("machine-root");
+        let store_dir = dir.path().join("tensorfs-store");
+        let mut config = ::api::config::Config::default();
+        config.machine.root = Some(root.clone());
+        config.machine.store = Some(store_dir.clone());
+        config.machine.visible_devices = Some(String::new());
+        config.machine.vault_enabled = true;
+        config.machine.vault_quota_bytes = Some(16 << 20);
+        let key = SigningKey::from_bytes(&[23_u8; 32]);
+        let actor_public_key = key.verifying_key().to_bytes();
+
+        let host = InProcessMachine::boot_local(LocalBootOptions {
+            home,
+            config,
+            actor_public_key,
+            enable_webrtc: false,
+            enable_remote_listener: false,
+            on_restart: None,
+            on_idle_stop: None,
+        })
+        .await
+        .expect("boot_local with vault_enabled");
+
+        let frame = host.machine().status().await.expect("status");
+        assert!(frame.node.has_capability(api::machine::node_cap::VAULT_SYNC));
+        assert!(root.join("var/lib/cozy/engine/vaults/vaults.sqlite3").is_file());
+        assert!(!store_dir.join("vaults").exists());
 
         host.shutdown();
     }

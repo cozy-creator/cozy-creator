@@ -218,6 +218,18 @@ pub mod path {
     pub const PAIR_OFFER: &str = "/v1/pair/offer";
     /// `POST` unauthenticated over pinned TLS: redeems a single-use pairing token with Ed25519 proof of possession.
     pub const PAIR_CLAIM: &str = "/v1/pair/claim";
+    /// `GET`: list encrypted project vaults held by this machine (`VaultPeer` only).
+    pub const VAULTS: &str = "/v1/vaults";
+    /// `PUT`/`GET`: store or fetch a vault's encrypted portable keybag (`VaultPeer` only).
+    pub const VAULT_KEYBAG: &str = "/v1/vaults/{vault_id}/keybag";
+    /// `POST`/`GET`: append or replay encrypted CRDT log envelopes (`?after={seq}`, `VaultPeer` only).
+    pub const VAULT_LOG: &str = "/v1/vaults/{vault_id}/log";
+    /// `POST`: check which opaque ciphertext blob identifiers this vault holds (`VaultPeer` only).
+    pub const VAULT_BLOBS_HELD: &str = "/v1/vaults/{vault_id}/blobs/held";
+    /// `PUT`/`GET`: upload or download one opaque framed AEAD ciphertext blob (`VaultPeer` only).
+    pub const VAULT_BLOB: &str = "/v1/vaults/{vault_id}/blobs/{blob_id}";
+    /// `DELETE`: purge retired generation ciphertext (envelopes and blobs) for a vault (`VaultPeer` only).
+    pub const VAULT_GENERATION: &str = "/v1/vaults/{vault_id}/generations/{generation}";
 }
 
 /// A preview's step, `<position>/<total>` (`path::PREVIEW`).
@@ -2033,6 +2045,127 @@ impl Disk {
         let needs = biggest.max(self.total_bytes / 10);
         (self.total_bytes > 0 && self.room() < needs).then_some(needs)
     }
+}
+
+// ---- Vault sync -----------------------------------------------------------------------------
+
+/// Optional header naming the keybag generation for a `PUT /v1/vaults/{vault_id}/blobs/{blob_id}` upload.
+pub const VAULT_GENERATION_HEADER: &str = "cozy-vault-generation";
+
+/// Summary of one encrypted project vault held by a peer machine (`GET /v1/vaults`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultSummary {
+    /// Opaque 64-hex-char vault identifier (`sha256("cozy-vault-id/1\0" || project_id)`).
+    pub vault_id: String,
+    /// Highest monotonic keybag generation accepted for this vault (0 if no keybag stored yet).
+    pub generation: u64,
+    /// Highest CRDT log sequence number stored for this vault (0 if empty).
+    pub latest_seq: u64,
+    /// Total ciphertext bytes held for this vault (keybag + log envelopes + blobs).
+    pub bytes: u64,
+    /// Last modification timestamp in Unix milliseconds.
+    pub updated_at_ms: i64,
+}
+
+/// `GET /v1/vaults`: encrypted vaults held by this machine and its ciphertext storage quota.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultList {
+    pub vaults: Vec<VaultSummary>,
+    pub used_bytes: u64,
+    pub quota_bytes: u64,
+}
+
+/// `PUT /v1/vaults/{vault_id}/keybag` response.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultKeybagAck {
+    pub vault_id: String,
+    pub generation: u64,
+    pub bytes: u64,
+}
+
+/// One encrypted CRDT log envelope accepted by `POST /v1/vaults/{vault_id}/log` and replayed by
+/// `GET /v1/vaults/{vault_id}/log`. The machine never decrypts or inspects `ciphertext`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultLogEnvelope {
+    /// Deterministic `hex(sha256(nonce || ciphertext_with_tag))` used for idempotent deduplication.
+    pub envelope_id: String,
+    /// Positive keybag generation that sealed this envelope (`>= 1`).
+    pub generation: u64,
+    /// `"delta"` or `"snapshot"`.
+    pub kind: String,
+    /// 12-byte AES-256-GCM nonce encoded as 24 lowercase hex characters.
+    pub nonce: String,
+    /// Standard base64-encoded AES-256-GCM ciphertext with 16-byte authentication tag.
+    pub ciphertext: String,
+}
+
+/// One sequenced log entry returned by `GET /v1/vaults/{vault_id}/log?after={seq}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultLogEntry {
+    pub seq: u64,
+    #[serde(flatten)]
+    pub envelope: VaultLogEnvelope,
+    pub received_at_ms: i64,
+}
+
+/// `POST /v1/vaults/{vault_id}/log` response.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultLogAppendAnswer {
+    pub seq: u64,
+    pub envelope_id: String,
+    /// `true` if newly appended; `false` if deduplicated on an existing `envelope_id`.
+    pub created: bool,
+}
+
+/// `GET /v1/vaults/{vault_id}/log?after={seq}&limit={n}` response.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultLogBatch {
+    pub entries: Vec<VaultLogEntry>,
+    pub latest_seq: u64,
+    pub has_more: bool,
+}
+
+/// `POST /v1/vaults/{vault_id}/blobs/held` request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultBlobsHeldRequest {
+    pub blob_ids: Vec<String>,
+}
+
+/// `POST /v1/vaults/{vault_id}/blobs/held` response.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultBlobsHeldAnswer {
+    /// Subset of requested `blob_ids` currently held whole by this vault, in request order.
+    pub held: Vec<String>,
+}
+
+/// `PUT /v1/vaults/{vault_id}/blobs/{blob_id}` response.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultBlobPutAnswer {
+    pub blob_id: String,
+    pub generation: u64,
+    pub bytes: u64,
+    pub created: bool,
+}
+
+/// `DELETE /v1/vaults/{vault_id}/generations/{generation}` response.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultGenerationPurgeAnswer {
+    pub vault_id: String,
+    pub generation: u64,
+    pub deleted_envelopes: u64,
+    pub deleted_blobs: u64,
+    pub freed_bytes: u64,
 }
 
 #[cfg(test)]

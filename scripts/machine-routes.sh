@@ -4,7 +4,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 doc=$root/crates/engine/api/openapi.yaml
-routers=("$root/crates/engine/src/api/http.rs" "$root/crates/engine/src/api/server.rs")
+routers=("$root/crates/engine/src/api/http.rs" "$root/crates/engine/src/api/server.rs" "$root/crates/engine/src/api/vault.rs")
 client=$root/crates/calcifer/src/machine_client.rs
 shape() { sed -E 's/\{[^}]*\}/{}/g' | sort -u; }
 fail() { echo "machine-routes: $*" >&2; exit 1; }

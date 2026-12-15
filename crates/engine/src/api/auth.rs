@@ -73,7 +73,6 @@ impl Keys {
     }
     /// Trust tier for `public_key` (unpadded base64url Ed25519 key), reloading home key files
     /// when `peers.json`, `authorized`, or `owner.pem` changed.
-    #[allow(dead_code)]
     pub(crate) fn tier_for(&self, public_key: &str) -> Option<PeerTier> {
         self.fresh();
         let trimmed = public_key.trim();

@@ -138,7 +138,20 @@ fn run_machine(
     mut ready: crate::machine::supervise::Ready,
     listeners: Option<crate::machine::net::Listeners>,
 ) -> io::Result<()> {
-    let config::Config { grant, visible_devices, gpu_memory_limit, mode, display_pace, endpoint, logs, gpu_samples, dev, .. } = config;
+    let config::Config {
+        grant,
+        visible_devices,
+        gpu_memory_limit,
+        mode,
+        display_pace,
+        endpoint,
+        logs,
+        gpu_samples,
+        dev,
+        vault_enabled,
+        vault_quota_bytes,
+        ..
+    } = config;
     // A shared computer's own programs come first: from this thread, before the runtime's, the
     // background priority reaches every thread and process the machine starts (executors too).
     if mode == ::api::config::MachineMode::Shared {
@@ -428,6 +441,14 @@ fn run_machine(
     boot.at("api");
     let reach_addrs = reach_addresses(&api, grant.worker_port, endpoint.as_ref());
     let reach = reach(&api, grant.worker_port, endpoint.as_ref());
+    let vault_store = if !rental && vault_enabled && lifecycle.is_local() {
+        Some(Arc::new(crate::vault_store::VaultStore::open(
+            &engine.join("vaults"),
+            vault_quota_bytes.unwrap_or(crate::vault_store::DEFAULT_QUOTA_BYTES),
+        )?))
+    } else {
+        None
+    };
     let crate::api::Leaf { authority, cert_pem, key_pem, cert_der, readiness, started_at_ms } = identity;
     let identity = crate::api::MachineIdentity {
         authority,
@@ -455,6 +476,7 @@ fn run_machine(
         reach_addresses: Arc::new(std::sync::RwLock::new(reach_addrs.clone())),
         home: grant.home.clone(),
         pairing,
+        vault_store,
     };
     // The boot answer ends before the API takes its listener: one server answers at a time.
     booting.abort();

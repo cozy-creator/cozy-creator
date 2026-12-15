@@ -549,6 +549,198 @@ paths:
           description: A credential this machine does not admit
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
       security: [{}, {cozy_cap: []}]
+  /v1/vaults:
+    get:
+      summary: List encrypted project vaults held by this machine and its ciphertext storage quota (`VaultPeer` only).
+      operationId: list_vaults
+      responses:
+        '200':
+          description: Encrypted vaults held by this machine
+          content: {application/json: {schema: {$ref: '#/components/schemas/VaultList'}}}
+        '403':
+          description: '`vault_tier_required` or `capability_scope`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '404':
+          description: '`vault_sync_disabled`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+  /v1/vaults/{vault_id}/keybag:
+    parameters:
+      - {name: vault_id, in: path, required: true, description: '64 lowercase hex opaque vault id', schema: {type: string}}
+    get:
+      summary: Fetch the stored encrypted portable keybag JSON for a vault (`VaultPeer` only).
+      operationId: get_vault_keybag
+      responses:
+        '200':
+          description: Portable encrypted keybag JSON
+          content: {application/json: {schema: {type: object}}}
+        '403':
+          description: '`vault_tier_required`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '404':
+          description: '`vault_sync_disabled` or `vault_keybag_not_found`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+    put:
+      summary: Store or update a vault's encrypted portable keybag, enforcing monotonic generation (`VaultPeer` only).
+      operationId: put_vault_keybag
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object}}}
+      responses:
+        '200':
+          description: Keybag stored
+          content: {application/json: {schema: {$ref: '#/components/schemas/VaultKeybagAck'}}}
+        '400':
+          description: '`vault_invalid_id`, `vault_keybag_invalid`, or `vault_invalid_generation`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '403':
+          description: '`vault_tier_required`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '404':
+          description: '`vault_sync_disabled`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '409':
+          description: '`vault_generation_downgrade`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '507':
+          description: '`vault_quota_exceeded`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+  /v1/vaults/{vault_id}/log:
+    parameters:
+      - {name: vault_id, in: path, required: true, description: '64 lowercase hex opaque vault id', schema: {type: string}}
+    get:
+      summary: Replay encrypted CRDT log envelopes after a sequence number (`VaultPeer` only).
+      operationId: get_vault_log
+      parameters:
+        - {name: after, in: query, schema: {type: integer, format: int64, minimum: 0, default: 0}}
+        - {name: limit, in: query, schema: {type: integer, format: int32, minimum: 0, default: 256}}
+      responses:
+        '200':
+          description: Ordered batch of encrypted CRDT log envelopes
+          content: {application/json: {schema: {$ref: '#/components/schemas/VaultLogBatch'}}}
+        '403':
+          description: '`vault_tier_required`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '404':
+          description: '`vault_sync_disabled`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+    post:
+      summary: Idempotently append an encrypted CRDT log envelope, deduplicating on `envelope_id` (`VaultPeer` only).
+      operationId: post_vault_log
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/VaultLogEnvelope'}}}
+      responses:
+        '200':
+          description: Envelope already present (idempotent replay)
+          content: {application/json: {schema: {$ref: '#/components/schemas/VaultLogAppendAnswer'}}}
+        '201':
+          description: Envelope appended with new monotonic `seq`
+          content: {application/json: {schema: {$ref: '#/components/schemas/VaultLogAppendAnswer'}}}
+        '400':
+          description: '`vault_invalid_id`, `vault_envelope_invalid`, or `vault_invalid_generation`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '403':
+          description: '`vault_tier_required`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '404':
+          description: '`vault_sync_disabled`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '409':
+          description: '`vault_envelope_conflict`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '507':
+          description: '`vault_quota_exceeded`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+  /v1/vaults/{vault_id}/blobs/held:
+    parameters:
+      - {name: vault_id, in: path, required: true, description: '64 lowercase hex opaque vault id', schema: {type: string}}
+    post:
+      summary: Check which opaque ciphertext blob identifiers this vault currently holds (`VaultPeer` only).
+      operationId: vault_blobs_held
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/VaultBlobsHeldRequest'}}}
+      responses:
+        '200':
+          description: Subset of requested blob identifiers held whole
+          content: {application/json: {schema: {$ref: '#/components/schemas/VaultBlobsHeldAnswer'}}}
+        '400':
+          description: '`vault_invalid_id` or `vault_blob_batch_too_large`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '403':
+          description: '`vault_tier_required`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '404':
+          description: '`vault_sync_disabled`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+  /v1/vaults/{vault_id}/blobs/{blob_id}:
+    parameters:
+      - {name: vault_id, in: path, required: true, description: '64 lowercase hex opaque vault id', schema: {type: string}}
+      - {name: blob_id, in: path, required: true, description: '64 lowercase hex HMAC-SHA256 opaque blob id', schema: {type: string}}
+    get:
+      summary: Download one opaque framed AEAD ciphertext blob (`VaultPeer` only).
+      operationId: get_vault_blob
+      responses:
+        '200':
+          description: Opaque framed AEAD ciphertext bytes
+          content: {application/octet-stream: {schema: {type: string, format: binary}}}
+        '403':
+          description: '`vault_tier_required`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '404':
+          description: '`vault_sync_disabled` or `vault_blob_not_found`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+    put:
+      summary: Upload one opaque framed AEAD ciphertext blob (`VaultPeer` only).
+      operationId: put_vault_blob
+      parameters:
+        - {name: generation, in: query, schema: {type: integer, format: int64, minimum: 1}}
+        - {name: cozy-vault-generation, in: header, schema: {type: integer, format: int64, minimum: 1}}
+      requestBody:
+        required: true
+        content: {application/octet-stream: {schema: {type: string, format: binary}}}
+      responses:
+        '200':
+          description: Blob replaced
+          content: {application/json: {schema: {$ref: '#/components/schemas/VaultBlobPutAnswer'}}}
+        '201':
+          description: Blob stored
+          content: {application/json: {schema: {$ref: '#/components/schemas/VaultBlobPutAnswer'}}}
+        '400':
+          description: '`vault_invalid_id`, `vault_invalid_generation`, or `vault_generation_required`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '403':
+          description: '`vault_tier_required`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '404':
+          description: '`vault_sync_disabled`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '507':
+          description: '`vault_quota_exceeded`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+  /v1/vaults/{vault_id}/generations/{generation}:
+    parameters:
+      - {name: vault_id, in: path, required: true, description: '64 lowercase hex opaque vault id', schema: {type: string}}
+      - {name: generation, in: path, required: true, description: 'Retired positive keybag generation to purge', schema: {type: integer, format: int64, minimum: 1}}
+    delete:
+      summary: Purge retired generation ciphertext (CRDT envelopes and blobs) for a vault (`VaultPeer` only).
+      operationId: delete_vault_generation
+      responses:
+        '200':
+          description: Retired generation ciphertext purged
+          content: {application/json: {schema: {$ref: '#/components/schemas/VaultGenerationPurgeAnswer'}}}
+        '400':
+          description: '`vault_invalid_id` or `vault_invalid_generation`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '403':
+          description: '`vault_tier_required`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '404':
+          description: '`vault_sync_disabled` or `vault_not_found`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '409':
+          description: '`vault_generation_active`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
 
 components:
   schemas:
@@ -1589,6 +1781,79 @@ components:
         endpoint: {type: string}
         expires_unix_ms: {type: integer, format: int64, description: 'When `token` expires; 0: unknown.'}
         token: {type: string}
+    VaultBlobPutAnswer:
+      type: object
+      properties:
+        blob_id: {type: string}
+        bytes: {type: integer, format: int64, minimum: 0}
+        created: {type: boolean}
+        generation: {type: integer, format: int64, minimum: 1}
+    VaultBlobsHeldAnswer:
+      type: object
+      properties:
+        held: {type: array, items: {type: string}}
+    VaultBlobsHeldRequest:
+      type: object
+      properties:
+        blob_ids: {type: array, items: {type: string}}
+    VaultGenerationPurgeAnswer:
+      type: object
+      properties:
+        deleted_blobs: {type: integer, format: int64, minimum: 0}
+        deleted_envelopes: {type: integer, format: int64, minimum: 0}
+        freed_bytes: {type: integer, format: int64, minimum: 0}
+        generation: {type: integer, format: int64, minimum: 1}
+        vault_id: {type: string}
+    VaultKeybagAck:
+      type: object
+      properties:
+        bytes: {type: integer, format: int64, minimum: 0}
+        generation: {type: integer, format: int64, minimum: 1}
+        vault_id: {type: string}
+    VaultList:
+      type: object
+      properties:
+        quota_bytes: {type: integer, format: int64, minimum: 0}
+        used_bytes: {type: integer, format: int64, minimum: 0}
+        vaults: {type: array, items: {$ref: '#/components/schemas/VaultSummary'}}
+    VaultLogAppendAnswer:
+      type: object
+      properties:
+        created: {type: boolean}
+        envelope_id: {type: string}
+        seq: {type: integer, format: int64, minimum: 1}
+    VaultLogBatch:
+      type: object
+      properties:
+        entries: {type: array, items: {$ref: '#/components/schemas/VaultLogEntry'}}
+        has_more: {type: boolean}
+        latest_seq: {type: integer, format: int64, minimum: 0}
+    VaultLogEntry:
+      type: object
+      properties:
+        ciphertext: {type: string}
+        envelope_id: {type: string}
+        generation: {type: integer, format: int64, minimum: 1}
+        kind: {type: string, enum: [delta, snapshot]}
+        nonce: {type: string}
+        received_at_ms: {type: integer, format: int64}
+        seq: {type: integer, format: int64, minimum: 1}
+    VaultLogEnvelope:
+      type: object
+      properties:
+        ciphertext: {type: string}
+        envelope_id: {type: string}
+        generation: {type: integer, format: int64, minimum: 1}
+        kind: {type: string, enum: [delta, snapshot]}
+        nonce: {type: string}
+    VaultSummary:
+      type: object
+      properties:
+        bytes: {type: integer, format: int64, minimum: 0}
+        generation: {type: integer, format: int64, minimum: 0}
+        latest_seq: {type: integer, format: int64, minimum: 0}
+        updated_at_ms: {type: integer, format: int64}
+        vault_id: {type: string}
     WarmItem:
       type: object
       description: >-
