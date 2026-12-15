@@ -15,7 +15,10 @@ use serde_json::Value;
 
 pub use client::{Client, Credential, WorkerSigner, worker_message};
 pub use device::{Bearer, DeviceKey, Enrollment, UserSession};
-pub use types::{ModelExpert, ModelExpertPrompting, ModelExpertRecommended};
+pub use types::{
+    DiscoverModel, DiscoverQuery, DiscoverResponse, ModelExpert, ModelExpertPrompting,
+    ModelExpertRecommended, RoutingQuery, RoutingScore, RoutingScoresResponse,
+};
 
 /// What every Hub call goes over: cozy's one outbound client (`tensorfs::fetch::http`; 5 s to connect) with cozy's own
 /// version as the User-Agent (`cozy/0.26.0-dev+g1a2b3c4d`, not TensorFS's), by which a Hub can refuse a cozy too old for it,

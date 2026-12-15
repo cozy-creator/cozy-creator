@@ -139,6 +139,8 @@ const ANNOTATIONS: &[(&str, Annotation)] = &[
     ("dataset publish", meta(Mutability::MutatesCloud, Cost::None, false, false)),
     ("dataset unpublish", meta(Mutability::MutatesCloud, Cost::None, false, false)),
     ("dataset delete", meta(Mutability::MutatesCloud, Cost::None, false, false)),
+    ("discover", meta(Mutability::ReadOnly, Cost::None, false, false)),
+    ("route", meta(Mutability::ReadOnly, Cost::None, false, false)),
     ("top", meta(Mutability::ReadOnly, Cost::None, false, true)),
     ("schema", meta(Mutability::ReadOnly, Cost::None, false, false)),
     ("update", meta(Mutability::MutatesLocal, Cost::None, false, false)),

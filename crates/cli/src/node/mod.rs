@@ -39,6 +39,7 @@ const GET: &str = "Examples
 
 const EXPLAIN: &str = "Examples
   cozy explain --guide                  list all official model lineage prompt guides (offline)
+  cozy explain --guide --live           sync latest official model lineage guides from TensorHub
   cozy explain --guide sdxl:pony-v6     official prompt guide for one model lineage (offline)
   cozy explain --guide video-editing    offline editing workflow for people and agents
   cozy explain --catalog                unified expert catalog of tools, checkpoints, and LoRAs
@@ -83,6 +84,9 @@ pub(crate) struct Explain {
         conflicts_with_all = ["path", "schema", "catalog", "kind"]
     )]
     pub(crate) guide: Option<String>,
+    /// Sync the latest official lineage guides live from TensorHub (`GET /v1/guides`), falling back offline if unreachable.
+    #[arg(long, requires = "guide")]
+    pub(crate) live: bool,
     /// Print the unified expert catalog of tools, checkpoints, and LoRAs.
     #[arg(long, conflicts_with_all = ["path", "schema"])]
     pub(crate) catalog: bool,
@@ -332,6 +336,9 @@ fn latest(asset: &Asset) -> Option<String> {
 pub(crate) const EDITING_GUIDE: &str = include_str!("../../skills/cozy/SKILL.md");
 
 pub(crate) async fn explain(ctx: &Context, args: Explain) -> Result<ExitCode, Error> {
+    if let Some(guide) = args.guide.as_deref() {
+        return explain_guide_live(ctx, guide).await;
+    }
     if args.catalog {
         return explain_catalog(ctx, args.kind.as_deref()).await;
     }
@@ -876,6 +883,60 @@ fn render_catalog_markdown(catalog: &ToolCatalog, kind: Option<&str>) -> String 
     }
 
     out
+}
+
+async fn explain_guide_live(ctx: &Context, guide: &str) -> Result<ExitCode, Error> {
+    let asked = guide.trim();
+    if asked.eq_ignore_ascii_case("video-editing") {
+        if ctx.json {
+            output::json(&json!({"guide": "video-editing", "markdown": EDITING_GUIDE}));
+        } else {
+            anstream::print!("{EDITING_GUIDE}");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let http = api::hub::http(None)
+        .map_err(|msg| Error::new(Kind::Internal, "hub_http", msg))?;
+    let client = api::hub::Client::connect(ctx.hub(), http, api::hub::Credential::Anonymous);
+    let lineage_arg = (!asked.is_empty()).then_some(asked);
+    let (registry, live) = client.lineage_guides_or_embedded(lineage_arg, None).await;
+    if asked.is_empty() {
+        if ctx.json {
+            output::json(&json!({
+                "schema": registry.schema,
+                "version": registry.version,
+                "source": if live { "tensorhub" } else { "offline-embedded" },
+                "guides": registry.guides,
+                "other_guides": ["video-editing"],
+            }));
+        } else {
+            if !live {
+                output::warn("TensorHub is unreachable; showing embedded offline lineage guides.");
+            }
+            anstream::print!("{}", render_lineage_guide_list_markdown(&registry.guides));
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(found) = registry.guides.first() {
+        if ctx.json {
+            output::json(found);
+        } else {
+            if !live {
+                output::warn("TensorHub is unreachable; showing embedded offline lineage guide.");
+            }
+            anstream::print!("{}", render_lineage_guide_markdown(found));
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let known = guides::all()
+        .iter()
+        .map(|g| g.lineage.as_str())
+        .chain(std::iter::once("video-editing"));
+    let message = match node::near(asked, known) {
+        Some(near) => format!("no guide {asked}: did you mean {near}?"),
+        None => format!("no guide {asked}"),
+    };
+    Err(Error::new(Kind::NotFound, "guide_unknown", message).next("cozy explain --guide"))
 }
 
 fn explain_tool_json_with_expert(

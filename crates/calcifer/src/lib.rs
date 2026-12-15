@@ -46,6 +46,7 @@ mod rc;
 pub(crate) mod private_io;
 mod play;
 mod project;
+mod prompts_route;
 mod rentals;
 mod reports;
 mod responses;

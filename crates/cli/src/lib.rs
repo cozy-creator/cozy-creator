@@ -17,6 +17,7 @@ mod context;
 mod daemon;
 mod dataset;
 mod dev;
+mod discover;
 mod doctor;
 mod inspect;
 mod machine;
@@ -29,6 +30,7 @@ mod plan;
 mod progress;
 mod project;
 mod render;
+mod route;
 mod run;
 mod schema;
 mod send;
@@ -110,6 +112,10 @@ enum Command {
     Package(package::Args),
     /// Browse, push, clone, pull, and publish TensorHub datasets.
     Dataset(dataset::Args),
+    /// Search models, LoRAs, and benchmark routing rankings by keyword, capability, style, or lineage.
+    Discover(discover::Args),
+    /// Route a prompt via Qwen4-35B using TensorHub routing scores, LoRAs, and lineage guides.
+    Route(route::Args),
     /// Live interactive dashboard of machines, GPUs, and runs.
     Top(top::Args),
     /// Print the CLI command, flag, and exit-code manifest as JSON.
@@ -155,6 +161,7 @@ pub fn main() -> ExitCode {
     // login, project, daemon, network, or usable configuration.
     if let Command::Explain(args) = &command
         && let Some(guide) = &args.guide
+        && !args.live
     {
         return write_guide_request(cli.json, guide, &mut anstream::stdout().lock());
     }
@@ -304,6 +311,8 @@ async fn dispatch(ctx: &Context, command: Command) -> Result<ExitCode, Error> {
         Command::Machine(args) => machine::exec(ctx, args).await,
         Command::Package(args) => package::exec(ctx, args).await,
         Command::Dataset(args) => dataset::exec(ctx, args).await,
+        Command::Discover(args) => discover::exec(ctx, args).await,
+        Command::Route(args) => route::exec(ctx, args).await,
         Command::Top(args) => top::exec(ctx, args).await,
         Command::Schema(args) => schema::exec(ctx, args).await,
         Command::Model(args) => model::exec(ctx, args).await,
@@ -485,6 +494,22 @@ mod guide_tests {
                 assert_eq!(write_guide_request(json, asked, &mut writer), ExitCode::SUCCESS);
             }
         }
+
+        // Live sync flag parses on `explain --guide --live`, and `discover` / `route` parse cleanly.
+        let live_cli = Cli::try_parse_from(["cozy", "explain", "--guide", "sdxl:pony-v6", "--live"]).unwrap();
+        let Some(Command::Explain(live_args)) = live_cli.command else {
+            panic!("expected explain command");
+        };
+        assert!(live_args.live);
+        assert_eq!(live_args.guide.as_deref(), Some("sdxl:pony-v6"));
+        assert!(Cli::try_parse_from(["cozy", "explain", "--live"]).is_err());
+
+        assert!(Cli::try_parse_from([
+            "cozy", "discover", "--capability", "t2i", "--style", "anime", "--query", "wushu action", "--kind", "lora", "--lineage", "sdxl:pony-v6", "--json"
+        ]).is_ok());
+        assert!(Cli::try_parse_from([
+            "cozy", "route", "--kind", "image", "--style", "realistic", "cinematic neon samurai"
+        ]).is_ok());
     }
 
     #[test]
