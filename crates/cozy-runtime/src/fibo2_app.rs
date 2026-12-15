@@ -1216,6 +1216,12 @@ mod tests {
                             .unwrap()
                             .extend(rel.constructions);
                     }
+                    Command::Map(map) => {
+                        if map.level == executor_api::Level::Ram {
+                            released.lock().unwrap().push(map.construction);
+                        }
+                        let _ = write_frame(&mut stream, &json!({"reply": "map", "ok": true}));
+                    }
                     Command::PrepareRequest(req) => {
                         let mode = req
                             .payload
@@ -1533,14 +1539,15 @@ mod tests {
         );
         assert_ne!(expanded, params.prompt);
 
-        // Switching from `fibo2-upsampler` to `default` (text_encoder) MUST have released the
-        // old upsampler construction so `cozy-llama` drops its VRAM cleanly!
+        // Switching from `fibo2-upsampler` to `default` (text_encoder) MUST have demoted the
+        // old upsampler construction via `Map(Level::Ram)` so `cozy-llama` drops its VRAM cleanly
+        // while preserving `PinnedGgufHostCache`!
         assert!(
             released
                 .lock()
                 .unwrap()
                 .contains(&"fibo2-upsampler".to_owned()),
-            "expected Command::Release for fibo2-upsampler before loading text_encoder, got {:?}",
+            "expected Map(Level::Ram) / Release for fibo2-upsampler before loading text_encoder, got {:?}",
             released.lock().unwrap()
         );
 
@@ -1667,10 +1674,12 @@ mod tests {
     }
 
     #[test]
-    fn fibo2_edit_preserves_reference_aspect_ratio_and_uses_greedy_upsampler_temperature() {
-        // 1. Greedy deterministic upsampler temperature (`packages/fibo-2/fibo_2/upsampler.py:7,100`).
-        assert_eq!(fibo_2::FIBO2_UPSAMPLER_TEMPERATURE, 0.0);
-        assert_eq!(fibo_2::FIBO2_EDIT_UPSAMPLER_TEMPERATURE, 0.0);
+    fn fibo2_edit_preserves_reference_aspect_ratio_and_matches_upstream_bria_upsampler_temperature() {
+        // 1. Official Bria upsampler temperatures (`briaai/FIBO-VLM-prompt-to-JSON@986ca8c4`,
+        //    `briaai/FIBO-edit-prompt-to-JSON@6d815165`, `packages` `rc/0.29.0` `xs-222`):
+        //    `0.2` for T2I and `0.4` for edits, seeded from the render's seed.
+        assert_eq!(fibo_2::FIBO2_UPSAMPLER_TEMPERATURE, 0.2);
+        assert_eq!(fibo_2::FIBO2_EDIT_UPSAMPLER_TEMPERATURE, 0.4);
 
         // 2. Editing without explicit `aspect_ratio`/`width`/`height` preserves `references[0]`
         //    aspect ratio at requested/default megapixels (1.0 MP) instead of forcing 1024x1024.

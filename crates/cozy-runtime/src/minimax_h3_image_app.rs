@@ -1888,6 +1888,12 @@ mod tests {
                     Command::Release(rel) => {
                         rel_srv.lock().unwrap().extend(rel.constructions);
                     }
+                    Command::Map(map) => {
+                        if map.level == executor_api::Level::Ram {
+                            rel_srv.lock().unwrap().push(map.construction);
+                        }
+                        let _ = write_frame(&mut stream, &json!({"reply": "map", "ok": true}));
+                    }
                     Command::PrepareRequest(req) => {
                         let mode = req
                             .payload

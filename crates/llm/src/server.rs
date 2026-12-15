@@ -772,10 +772,9 @@ struct ResidentWeightSlot {
 /// Bounded LRU cache of GGUF-ready model payloads held in page-locked (`cuMemHostAlloc`) host
 /// RAM across `Map(Level::Ram)` GPU VRAM unloads.
 ///
-/// Keyed by `weights_fingerprint`, capped at `min(35% of host::budget().total, 48 GiB)` on
-/// `> 64 GiB` hosts (`<= 20 GiB` on `<= 64 GiB` hosts, overridable via
-/// `COZY_LLM_PINNED_HOST_BUDGET_MIB`), and strictly gated by the 6 GiB live host-RAM admission
-/// safety floor before every allocation.
+/// Keyed by `weights_fingerprint`, sized dynamically at `35%` of `host::budget().total` with no
+/// arbitrary fixed GiB ceiling (overridable via `COZY_LLM_PINNED_HOST_BUDGET_MIB`), and strictly
+/// gated by [`host_ram_budget_and_admission`]'s live host-RAM reserve before every allocation.
 pub struct PinnedGgufHostCache {
     budget_bytes: usize,
     used_bytes: usize,
@@ -902,8 +901,9 @@ impl PinnedGgufHostCache {
         }
     }
 
-    /// Pure deterministic trim helper: if `admission_bytes` is below the 6 GiB safety floor,
-    /// evicts LRU entries until freed bytes cover the shortfall (or cache is empty).
+    /// Pure deterministic trim helper: if `admission_bytes` is below the admission floor (`0`,
+    /// because [`host_ram_budget_and_admission`] already excludes the OS/cgroup reserve), evicts
+    /// LRU entries until freed bytes cover the shortfall (or cache is empty).
     pub fn trim_to_admission_floor(&mut self, admission_bytes: i64) -> usize {
         if admission_bytes == i64::MAX {
             return 0;
@@ -912,8 +912,8 @@ impl PinnedGgufHostCache {
         if admission_bytes >= floor {
             return 0;
         }
-        let shortfall = usize::try_from(floor.saturating_sub(admission_bytes.max(0)))
-            .unwrap_or(usize::MAX);
+        let shortfall =
+            usize::try_from(floor.saturating_sub(admission_bytes)).unwrap_or(usize::MAX);
         let mut freed = 0usize;
         while freed < shortfall {
             let Some((victim_fp, bytes)) = self.evict_lru_one() else {
@@ -923,7 +923,7 @@ impl PinnedGgufHostCache {
             tracing::info!(
                 weights_fingerprint = %victim_fp,
                 freed_mib = bytes / (1024 * 1024),
-                "trimmed LRU pinned host-RAM LLM weight cache entry to preserve 6 GiB safety floor"
+                "trimmed LRU pinned host-RAM LLM weight cache entry under host-RAM admission deficit"
             );
         }
         freed
@@ -6733,7 +6733,7 @@ mod tests {
         let mut server = ExecutorServer::with_default_allocator(root_dir.path().to_path_buf())
             .with_gguf_cache_config(GgufCacheConfig {
                 enabled: true,
-                max_cache_bytes: 64 * 1024 * 1024,
+                max_cache_bytes: Some(64 * 1024 * 1024),
                 min_free_headroom_bytes: 0,
             });
         let mut sink = Vec::new();
