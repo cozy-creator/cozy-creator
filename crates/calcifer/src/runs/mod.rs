@@ -333,7 +333,7 @@ pub(crate) async fn request(api: &Arc<Api>, key: &str, ask: RunRequest) -> Resul
                 submitted => submitted?,
             };
             if let Some(provenance) = auto_provenance.filter(|_| !submitted.replay) {
-                calcifer.routed(&submitted.run.id, &provenance);
+                calcifer.record_auto_route(&submitted.run.id, &provenance);
                 submitted.run.routed = Some(provenance);
             }
             if let Some(offer) = offer.filter(|_| !submitted.replay) {

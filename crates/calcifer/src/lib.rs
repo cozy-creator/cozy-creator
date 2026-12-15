@@ -2108,7 +2108,7 @@ impl Calcifer {
     }
 
     /// Persists Qwen4 auto-routing provenance on run `id` so `GET /v1/runs/{id}` and `cozy run show` expose it.
-    pub(crate) fn routed(&self, id: &RunId, routed: &::api::calcifer::project::AutoRouteProvenance) {
+    pub(crate) fn record_auto_route(&self, id: &RunId, routed: &::api::calcifer::project::AutoRouteProvenance) {
         if let Err(error) = self.with_run_store(id.as_str(), |store| store.record_route(id, routed)) {
             tracing::warn!("run {id}: auto-routing provenance isn't kept: {error}");
         }
