@@ -1320,3 +1320,75 @@ fn cli_prompt_expander_dump_corpus_and_dry_run_smoke() {
     let md = std::fs::read_to_string(&report_md_path).unwrap();
     assert!(md.contains("Prompt-Expander 3-Arm Benchmark Scorecard"));
 }
+
+#[test]
+fn cli_prompt_expander_large_n_preset_and_shard_smoke() {
+    let bin = env!("CARGO_BIN_EXE_cozy-eval");
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Export Large-N 144-item 3-track corpus JSON
+    let corpus_path = dir.path().join("large_n_corpus.json");
+    let dump = Command::new(bin)
+        .current_dir(dir.path())
+        .args([
+            "prompt-expander",
+            "--corpus-preset",
+            "large-n",
+            "--dump-corpus",
+            corpus_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run cozy-eval prompt-expander --corpus-preset large-n --dump-corpus");
+    assert!(
+        dump.status.success(),
+        "large-n dump failed: {}",
+        String::from_utf8_lossy(&dump.stderr)
+    );
+    let corpus_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&corpus_path).unwrap()).unwrap();
+    let items = corpus_json["items"].as_array().unwrap();
+    assert_eq!(items.len(), 144);
+    assert_eq!(
+        items.iter().filter(|i| i["track"] == "t2i").count(),
+        112
+    );
+    assert_eq!(
+        items.iter().filter(|i| i["track"] == "edit").count(),
+        16
+    );
+    assert_eq!(
+        items.iter().filter(|i| i["track"] == "ref").count(),
+        16
+    );
+
+    // 2. Offline sharded `--dry-run` with `pe-large-n` (flagship DiTs + Pony V6 + Illustrious)
+    let out_dir = dir.path().join("large_n_dry_shard");
+    let dry = Command::new(bin)
+        .current_dir(dir.path())
+        .args([
+            "prompt-expander",
+            "--corpus-preset",
+            "large-n",
+            "--models",
+            "pe-large-n",
+            "--shard",
+            "1/4",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .expect("run cozy-eval prompt-expander --corpus-preset large-n --shard 1/4 --dry-run");
+    assert!(
+        dry.status.success(),
+        "large-n sharded dry-run failed: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(out_dir.join("prompt_expander_report.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["models"].as_array().unwrap().len(), 7);
+    assert_eq!(report["corpus_name"], "cozy-prompt-expander-large-n-v1");
+    assert!(report["by_track"].is_object());
+}

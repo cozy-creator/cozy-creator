@@ -42,13 +42,17 @@ use strassen_media::{
 };
 
 use crate::arena::{
-    ARENA_ELO_ANCHOR, ArenaMatchRecord, ArenaModelRating, ArenaOutcome, PairwiseStats,
-    compute_bradley_terry_elo, resolve_single_outcome, resolve_swapped_outcome,
+    ARENA_ELO_ANCHOR, ArenaMatchRecord, ArenaModelRating, ArenaOutcome,
+    DEFAULT_BOOTSTRAP_RESAMPLES, DEFAULT_BOOTSTRAP_SEED, PairwiseStats, binomial_two_sided_p_value,
+    bootstrap_bradley_terry_elo_ci, bootstrap_pairwise_win_rate_ci, compute_bradley_terry_elo,
+    resolve_single_outcome, resolve_swapped_outcome,
 };
 use crate::manifest::{
-    EvalItem, EvalTrack, ModelModality, ModelSpec, PromptStyle, ReferenceAsset,
-    default_model_catalog, resolve_models,
+    DpgQuestion, EvalItem, EvalTrack, GenEvalConstraint, ModelModality, ModelSpec, PromptStyle,
+    ReferenceAsset, default_model_catalog, resolve_models,
 };
+use crate::metrics::clip::NativeClipScorer;
+use crate::metrics::dinov2::NativeDinov2Scorer;
 use crate::metrics::ssim::{
     CopyPasteConfig, CopyPasteReport, ImageSignalStats, compute_copy_paste_report,
     compute_image_signal_stats,
@@ -58,12 +62,19 @@ use crate::metrics::video::{
     extract_video_data, probe_video_file, render_filmstrip,
 };
 use crate::metrics::vlm_judge::{
-    DEFAULT_VLM_MAX_SIDE, DEFAULT_VLM_MAX_TOKENS, VieScore, VieScoreJudge, VlmImage,
+    DEFAULT_COZY_VLM_BATCH_SIZE, DEFAULT_VLM_MAX_SIDE, DEFAULT_VLM_MAX_TOKENS,
+    MAX_COZY_RUN_BATCH_SIZE, VieScore, VieScoreJudge, VlmBatchItem, VlmBatchMedia, VlmImage,
     VlmJudgeBackend, VlmRequest, VlmRubricPreset, build_pairwise_prompt, parse_cozy_run_texts,
     parse_pairwise_verdict, resize_for_vlm, strip_think_blocks, truncate_chars,
     validate_vlm_machine, validate_vlm_target,
 };
-use crate::protocols::{OcrItemResult, extract_quoted_text, grade_ocr_item};
+use crate::protocols::{
+    AbsenceItemResult, DpgItemResult, GenEvalItemResult, OcrItemResult, build_absence_prompt,
+    build_dpg_vqa_prompt, build_geneval_prompt, build_ocr_prompt, effective_expected_text,
+    evaluate_absence_results, evaluate_dpg_dependency_graph, evaluate_geneval_results,
+    extract_quoted_text, parse_absence_response, parse_dpg_vqa_response, parse_geneval_response,
+    parse_ocr_response, resolve_dpg_questions, score_ocr_targets,
+};
 use crate::runner::{
     build_cozy_command, build_request_payload, ensure_isolated_project, find_exported_image,
     find_exported_video, is_valid_image_file, is_valid_video_file, resolve_cozy_bin,
@@ -198,10 +209,16 @@ pub fn official_pe_for_model(model_name: &str) -> Option<OfficialPeConfig> {
     })
 }
 
-/// Extended model catalog for the Prompt-Expander Benchmark adding the three SDXL Booru-dialect
-/// presets (`sdxl-pony`, `sdxl-illustrious`, `sdxl-noobai`) on top of [`default_model_catalog`].
+/// Extended model catalog for the Prompt-Expander Benchmark adding `flux-2` and the community
+/// SDXL checkpoint presets (`sdxl-pony`, `sdxl-pony-real`, `sdxl-illustrious`,
+/// `sdxl-illustrious-real`, `sdxl-noobai`) on top of [`default_model_catalog`].
 pub fn prompt_expander_model_catalog() -> Vec<ModelSpec> {
     let mut catalog = default_model_catalog();
+
+    let mut flux2_default = ModelSpec::standard("flux-2", "flux-2/generate")
+        .with_model_override("model", "black-forest-labs/flux-2-klein-9b@0.1.0");
+    flux2_default.primary = false;
+    flux2_default.notes = "FLUX.2 Klein 9B (multi-ref & edit capable)".to_owned();
 
     let mut sdxl_pony = ModelSpec::standard("sdxl-pony", "sdxl/generate").with_model_override(
         "model",
@@ -212,13 +229,29 @@ pub fn prompt_expander_model_catalog() -> Vec<ModelSpec> {
     sdxl_pony.primary = false;
     sdxl_pony.notes = "SDXL Pony Diffusion V6 XL (`dialect-pony` Booru tag syntax)".to_owned();
 
+    let mut sdxl_pony_real = ModelSpec::standard("sdxl-pony-real", "sdxl/generate")
+        .with_model_override("model", "cyberdelia/cyberrealistic-pony@0.1.0");
+    sdxl_pony_real.edit_use_img2img = true;
+    sdxl_pony_real.edit_strength = 0.75;
+    sdxl_pony_real.primary = false;
+    sdxl_pony_real.notes =
+        "SDXL CyberRealistic Pony (`dialect-pony` photoreal fine-tune)".to_owned();
+
     let mut sdxl_illustrious = ModelSpec::standard("sdxl-illustrious", "sdxl/generate")
         .with_model_override("model", "wai0731/wai-illustrious-sdxl@0.1.0");
     sdxl_illustrious.edit_use_img2img = true;
     sdxl_illustrious.edit_strength = 0.75;
     sdxl_illustrious.primary = false;
     sdxl_illustrious.notes =
-        "SDXL Illustrious-XL (`dialect-illustrious` Danbooru tag syntax)".to_owned();
+        "SDXL WAI Illustrious-XL (`dialect-illustrious` Danbooru tag syntax)".to_owned();
+
+    let mut sdxl_illustrious_real = ModelSpec::standard("sdxl-illustrious-real", "sdxl/generate")
+        .with_model_override("model", "stable-yogi/realism-illustrious@0.1.0");
+    sdxl_illustrious_real.edit_use_img2img = true;
+    sdxl_illustrious_real.edit_strength = 0.75;
+    sdxl_illustrious_real.primary = false;
+    sdxl_illustrious_real.notes =
+        "SDXL Realism Illustrious (`dialect-illustrious` photoreal fine-tune)".to_owned();
 
     let mut sdxl_noobai = ModelSpec::standard("sdxl-noobai", "sdxl/generate")
         .with_model_override("model", "l-a-x/noobai-xl@0.1.0");
@@ -227,8 +260,11 @@ pub fn prompt_expander_model_catalog() -> Vec<ModelSpec> {
     sdxl_noobai.primary = false;
     sdxl_noobai.notes = "SDXL NoobAI-XL (`dialect-noobai` Danbooru tag syntax)".to_owned();
 
+    catalog.push(flux2_default);
     catalog.push(sdxl_pony);
+    catalog.push(sdxl_pony_real);
     catalog.push(sdxl_illustrious);
+    catalog.push(sdxl_illustrious_real);
     catalog.push(sdxl_noobai);
     catalog
 }
@@ -236,23 +272,30 @@ pub fn prompt_expander_model_catalog() -> Vec<ModelSpec> {
 /// Resolve a `--models` selector for `prompt-expander`.
 ///
 /// Supports preset groups in addition to [`resolve_models`]:
+/// - `"pe-large-n"`: 7 flagship DiTs + community SDXL checkpoints (NEVER vanilla SDXL 1.0):
+///   `fibo-2,ideogram-4-6,qwen-image-2,minimax-h3-image,flux-2,sdxl-pony,sdxl-illustrious`.
 /// - `"pe-core"`: 7 high-signal models spanning 3-arm official PEs + video + SDXL dialect
 ///   (`qwen-image-2,ideogram-4-6,flux-3-klein,minimax-h3-image,fibo-2,minimax-h3,sdxl-pony`).
-/// - `"pe-models"`: all 8 models with official dedicated PEs (`qwen-image-2,ideogram-4-6,
-///   flux-2-klein-4b,flux-3-klein,minimax-h3-image,p-h3-image,fibo-2,hunyuan-image-3`).
-/// - `"all-pe"`: all 8 official-PE models plus key 2-arm targets (`minimax-h3,sdxl,sdxl-pony,
-///   sdxl-illustrious,sdxl-noobai,moss-image,anima,ltx-2.5`).
+/// - `"pe-models"`: all models with official dedicated PEs (`qwen-image-2,ideogram-4-6,
+///   minimax-h3-image,fibo-2,hunyuan-image-3`).
+/// - `"all-pe"`: flagship official-PE models plus key 2-arm targets (`flux-2,flux-3-klein,
+///   minimax-h3,sdxl-pony,sdxl-pony-real,sdxl-illustrious,sdxl-illustrious-real,sdxl-noobai,
+///   moss-image,anima,ltx-2.5`).
 pub fn resolve_prompt_expander_models(
     selector: &str,
     catalog: &[ModelSpec],
 ) -> Result<Vec<ModelSpec>> {
     let trimmed = selector.trim();
-    let expanded = if trimmed.eq_ignore_ascii_case("pe-core") {
+    let expanded = if trimmed.eq_ignore_ascii_case("pe-large-n")
+        || trimmed.eq_ignore_ascii_case("large-n")
+    {
+        "fibo-2,ideogram-4-6,qwen-image-2,minimax-h3-image,flux-2,sdxl-pony,sdxl-illustrious"
+    } else if trimmed.eq_ignore_ascii_case("pe-core") {
         "qwen-image-2,ideogram-4-6,flux-3-klein,minimax-h3-image,fibo-2,minimax-h3,sdxl-pony"
     } else if trimmed.eq_ignore_ascii_case("pe-models") {
-        "qwen-image-2,ideogram-4-6,flux-2-klein-4b,flux-3-klein,minimax-h3-image,p-h3-image,fibo-2,hunyuan-image-3"
+        "qwen-image-2,ideogram-4-6,minimax-h3-image,fibo-2,hunyuan-image-3"
     } else if trimmed.eq_ignore_ascii_case("all-pe") {
-        "qwen-image-2,ideogram-4-6,flux-2-klein-4b,flux-3-klein,minimax-h3-image,p-h3-image,fibo-2,hunyuan-image-3,minimax-h3,sdxl,sdxl-pony,sdxl-illustrious,sdxl-noobai,moss-image,anima,ltx-2.5"
+        "qwen-image-2,ideogram-4-6,flux-2,flux-3-klein,minimax-h3-image,p-h3-image,fibo-2,hunyuan-image-3,minimax-h3,sdxl-pony,sdxl-pony-real,sdxl-illustrious,sdxl-illustrious-real,sdxl-noobai,moss-image,anima,ltx-2.5"
     } else {
         trimmed
     };
@@ -263,12 +306,15 @@ pub fn resolve_prompt_expander_models(
 // 2. Universal Rewriter Profiles (Mirrored from `crates/calcifer/src/rewrite.rs`)
 // ============================================================================
 
-/// Declarative per-model prompt engineering profile mirrored from `crates/calcifer/src/rewrite.rs`.
+/// Declarative per-model prompt engineering profile synced with `crates/calcifer/src/rewrite.rs`
+/// (`#4546`, `#4554`, `#4561`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RewriteProfileSpec {
     pub id: String,
     pub label: String,
     pub edit_mode: bool,
+    #[serde(default)]
+    pub json_output: bool,
     pub rules: String,
     pub temperature: f32,
     pub max_tokens: u32,
@@ -286,7 +332,9 @@ Avoid markdown code fences or commentary.";
 
 const RULES_MINIMAX_H3_IMAGE: &str = "\
 You are an expert image prompt writer for MiniMax-H3-Image following the official t2i-en guide.
-Expand the draft into rich, concrete photographic or artistic prose specifying subject appearance, pose, expression, wardrobe, environment, foreground/background composition, lighting direction and color temperature, materials, texture, lens/depth of field, and mood.
+Expand the draft into rich, concrete photographic or artistic prose specifying subject appearance, pose, expression, wardrobe, lighting direction and color temperature, materials, texture, lens/depth of field, and mood.
+Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, integrate iconic background scenery into a full-bleed rich color ground instead of leaving plain blank margins.
+Do NOT invent unsolicited signage, menus, slogans, or random lettering; keep any incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings.
 If reference `<name>` subjects are present, place them naturally into a brand-new composed scene without copying any studio backdrop. Never add filler buzzwords ('8k', 'trending on artstation'). Output only the prompt text.";
 
 const RULES_MINIMAX_H3_IMAGE_EDIT: &str = "\
@@ -296,54 +344,86 @@ Output only the prompt text.";
 
 const RULES_DIALECT_PONY: &str = "\
 You are an expert prompt writer for Pony Diffusion V6 XL checkpoints.
-Format the prompt strictly in Pony v6 Booru tag syntax:
-1. Always begin with the canonical quality tag prefix: `score_9, score_8_up, score_7_up, score_6_up, score_5_up, score_4_up` followed by an appropriate source tag (`source_anime`, `source_cartoon`, `source_furry`, or photographic style tags matching the draft's intent).
-2. Follow with clean, concise, comma-separated Danbooru-style visual tags ordered by: subject count/identity, appearance & clothing, pose/action/expression, setting/background, lighting/atmosphere, framing/camera angle.
+Format the prompt strictly in Pony V6 Booru tag syntax within ~55-65 CLIP tokens (comfortably inside CLIP's 77-token window):
+1. Always begin with the canonical quality tag prefix: `score_9, score_8_up, score_7_up` (never put `score_6_up`, `score_5_up`, or `score_4_up` in the positive prompt). For stylized/anime Pony checkpoints, add an appropriate source tag (`source_anime`, `source_cartoon`, or `source_pony`) when stylized; for photorealistic Pony checkpoints, omit `source_anime`/`source_cartoon`/`source_pony`.
+2. Follow with clean, concise, comma-separated booru/visual tags ordered by: subject count/identity (`1girl`/`1boy`), appearance & clothing, pose/action/expression, setting/background, lighting/atmosphere, framing/camera angle.
 3. Keep all `<name>` and `<edit:name>` mention tokens verbatim inside the tag list. Do NOT write prose paragraphs or markdown.";
 
 const RULES_DIALECT_ILLUSTRIOUS: &str = "\
 You are an expert prompt writer for Illustrious-XL checkpoints.
-Format the prompt strictly in Illustrious Danbooru tag dialect:
-1. Begin with clean quality tags: `masterpiece, best quality, newest, absurdres, highres`.
-2. Follow with concise, comma-separated Danbooru tags ordered by: subject count & character traits, hair/eyes/outfit, pose/action/expression, environment/background, lighting/color palette, camera angle/composition.
+Format the prompt strictly in Illustrious Danbooru tag dialect within ~55-65 CLIP tokens (comfortably inside CLIP's 77-token window):
+1. Lead with `masterpiece, best quality, newest` (plus `very aesthetic` for anime/illustration). Explicitly AVOID Pony `score_9` / `score_8_up` prefixes.
+2. Follow with concise, structured comma-separated Danbooru tags ordered by: subject count (`1girl`/`1boy`) & character traits, hair/eyes, outfit, pose, expression, lighting/color palette, setting/background, and camera angle/composition.
 3. Keep all `<name>` and `<edit:name>` mention tokens verbatim inside the tag list. Avoid verbose prose sentences or markdown.";
 
 const RULES_DIALECT_NOOBAI: &str = "\
 You are an expert prompt writer for NoobAI-XL (v-pred / eps) checkpoints.
-Format the prompt strictly in NoobAI Danbooru tag dialect:
-1. Begin with clean quality & era tags: `masterpiece, best quality, newest, absurdres, highres`.
-2. Follow with structured, comma-separated Danbooru tags ordered by: subject count & identity, distinctive physical features & outfit, pose/expression/action, setting/background details, lighting/shading/atmosphere, framing/perspective.
+Format the prompt strictly in NoobAI Danbooru tag dialect within ~55-65 CLIP tokens (comfortably inside CLIP's 77-token window):
+1. Lead with `masterpiece, best quality, newest` (plus `very aesthetic` for anime/illustration). Explicitly AVOID Pony `score_9` / `score_8_up` prefixes.
+2. Follow with concise, structured comma-separated Danbooru tags ordered by: subject count (`1girl`/`1boy`) & identity, hair/eyes, outfit, pose, expression, lighting/shading/atmosphere, setting/background, and framing/perspective.
 3. Keep all `<name>` and `<edit:name>` mention tokens verbatim inside the tag list. Avoid verbose prose paragraphs or markdown.";
 
 const RULES_SDXL: &str = "\
-You are an expert prompt writer for photorealistic and artistic SDXL checkpoints.
-Write a crisp, high-signal natural photography or fine-art prompt tuned to CLIP's token window: lead with the primary subject and action, followed by wardrobe/materials, environment, lighting direction and mood, camera lens/aperture/depth of field, and framing.
-Avoid empty keyword spam ('8k', 'masterpiece', 'ultra detailed'). Output only the prompt text.";
+You are an expert prompt writer for photorealistic and fine-art SDXL checkpoints (e.g. CyberRealistic XL, epiCRealism XL, Juggernaut XL, RealVisXL).
+Write a crisp, front-loaded natural photography or fine-art prompt of strictly 40-55 words so it fits comfortably inside CLIP's 75-77-token window: front-load the primary subject, concrete physical traits and action, natural skin/material texture, lighting direction and mood, camera lens/aperture, and clean framing.
+Use zero booru/Danbooru or Pony `score_9` tags, and avoid empty keyword spam ('8k', 'masterpiece', 'ultra detailed').
+Do NOT invent unsolicited signage, menus, slogans, or random lettering; never describe readable signs or menus, keep incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and NEVER invent extra taglines beyond the user's exact quoted strings. Output only the prompt text.";
 
 const RULES_QWEN_IMAGE_2: &str = "\
 You are an expert prompt writer for Qwen-Image 2.1 in Text-to-Image / Subject-Reference generation mode.
 When `<name>` subject references are present, explicitly design a brand-new scene, pose, expression, camera angle, lighting setup, and full environment using `<name>` strictly as subject identity reference (never copying any white/gray studio cutout, pose, or backdrop from the reference image).
-Describe concrete visual details, materials, spatial layout, lighting, color palette, and exact quoted text if typography is requested. Output only the prompt text.";
+Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, integrate iconic background scenery into a full-bleed rich color ground instead of leaving plain blank margins.
+Describe concrete visual details, materials, lighting, color palette, and exact quoted text if typography is requested. Do NOT invent unsolicited signage, menus, slogans, or random lettering; keep any incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings. Output only the prompt text.";
 
 const RULES_QWEN_IMAGE_2_EDIT: &str = "\
 You are an expert image-editing prompt writer for Qwen-Image 2.1 in Edit mode.
 Name the exact, targeted modifications to apply to `<edit:...>` (what is changed, added, removed, or relit) and explicitly instruct preserving all untouched regions, subject identity, framing, pose, and background details of `<edit:...>`.
 Be concrete about lighting match, shadows, reflections, and material texture. Output only the prompt text.";
 
-const RULES_IDEOGRAM_4_6: &str = "\
-You are an expert prompt writer for Ideogram 4.6, specializing in graphic design, typography, posters, illustrations, and photography.
-Describe layout hierarchy, typography style (weight, serif/sans/script, material, color, exact placement), visual elements, color palette, lighting, and texture with precision.
-CRITICAL: Keep EVERY exact quoted text literal (\"...\") verbatim without altering spelling, capitalization, or punctuation. Output only the prompt text.";
+const RULES_IDEOGRAM_4_6: &str = r#"You are an expert prompt composer for Ideogram 4.6 (Text-to-Image), emitting Ideogram 4.6's exact native structured JSON schema directly.
+Output ONLY a single valid compact JSON object with these exact top-level keys in order (no `aspect_ratio`, no `bbox`, no extra keys, no markdown code fences, no commentary):
+{"high_level_description":"...","compositional_deconstruction":{"background":"...","elements":[{"type":"obj","desc":"..."},{"type":"text","text":"...","desc":"..."}]}}
+Schema rules:
+1. `high_level_description`: concise vivid overview of the complete scene, subject, style medium, color palette, lighting, and mood.
+2. `compositional_deconstruction.background`: full-bleed scene shell, ground surface, lighting direction/color temperature, and atmospheric context. Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, integrate iconic background scenery into a full-bleed rich color ground instead of leaving plain blank margins.
+3. `compositional_deconstruction.elements`: distinct subjects, props, figures, and products as `{"type":"obj","desc":"..."}` entries describing concrete materials, pose, framing, and placement in words (never coordinates or bounding boxes).
+4. Typography (`{"type":"text","text":"...","desc":"..."}`): include `"type":"text"` entries ONLY for exact text requested or quoted by the user. Keep EVERY exact user-quoted text literal verbatim inside `"text"` without altering spelling, capitalization, or punctuation, and describe font style, weight, material, color, and exact placement in `"desc"`.
+CRITICAL: ZERO hallucinated extra slogans, dates, labels, menus, or unsolicited signage — omit `"type":"text"` elements entirely if the user requested no text, keep any incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings.
+Strictly preserve the user's explicit time-of-day, weather, and core lighting mood, and keep any `<name>` mention tokens verbatim inside descriptions."#;
+
+const RULES_IDEOGRAM_4_6_EDIT: &str = "\
+You are an expert image-editing prompt writer for Ideogram 4.6.
+Write concise, direct plain-text edit instructions (NOT JSON) specifying the exact targeted changes to apply to `<edit:...>` (what is modified, added, removed, replaced, or relit) and explicitly stating what must remain preserved (untouched subjects, identity, pose, framing, existing typography, background, and lighting continuity unless changed).
+Keep EVERY exact user-quoted text literal verbatim without altering spelling, capitalization, or punctuation, and NEVER invent unsolicited signage or extra taglines. Output only the plain edit prompt text.";
 
 const RULES_MOSS_IMAGE: &str = "\
 You are an expert prompt writer for MOSS-Image.
 Write detailed, concrete descriptive prose that explicitly names every subject and object (never use vague subjectless verbs like 'make it red' or 'change the outfit' — always name the concrete subject/element).
-When text or signage is requested, specify exact quoted text along with clean placement, font style, and surface material cues. Output only the prompt text.";
+When text or signage is requested, specify exact quoted text along with clean placement, font style, and surface material cues; do NOT invent unsolicited signage, menus, slogans, or extra taglines beyond the user's exact quoted strings. Output only the prompt text.";
 
-const RULES_FIBO_2: &str = "\
-You are an expert prompt writer for Fibo-2.
-Produce a structured, concrete visual specification covering: primary subject and action, clothing/materials, spatial composition and framing, environment/background details, lighting direction/quality/color temperature, camera lens and perspective, color palette, and style medium.
-Keep prose direct, concrete, and free of filler buzzwords. Output only the prompt text.";
+const RULES_FIBO_2: &str = r#"You are an expert prompt composer for Bria Fibo 2.0 (Text-to-Image), emitting Fibo 2.0's exact native structured JSON schema directly.
+Output ONLY a single valid compact JSON object with these exact top-level keys in canonical order (no markdown code fences, no commentary, no extra top-level keys):
+{"short_description":"...","objects":[{"description":"...","location":"...","relationship":"...","relative_size":"...","shape_and_color":"...","texture":"...","appearance_details":"..."}],"background_setting":"...","lighting":{"conditions":"...","direction":"...","shadows":"..."},"aesthetics":{"composition":"...","color_scheme":"...","mood_atmosphere":"..."},"photographic_characteristics":{"depth_of_field":"...","focus":"...","camera_angle":"...","lens_focal_length":"..."},"style_medium":"...","text_render":[],"context":"...","artistic_style":"..."}
+Schema rules:
+1. `short_description`: concise full-scene summary faithful to the user's subject, time-of-day, weather, and core lighting mood.
+2. `objects`: 2-4 key visual entries for the primary subjects and focal elements; keep each field a concise 1-sentence description (appearance, pose, clothing, material texture, location, and relationship) so the full JSON completes cleanly without bloating.
+3. `background_setting`: rich full-bleed setting and atmospheric depth. Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, preserve full-bleed poster/scene framing by integrating iconic background scenery into a rich edge-to-edge color ground instead of collapsing posters into isolated stickers or leaving plain blank margins.
+4. `lighting`, `aesthetics`, `photographic_characteristics`: concrete lighting conditions/direction/shadows (preserving user weather and time-of-day faithfully), composition, color scheme, mood, camera angle, lens focal length, depth of field, and focus.
+5. `style_medium`, `context`, `artistic_style`: exact visual medium (photograph, vintage screenprint poster, oil painting, digital illustration), genre context, and artistic treatment.
+6. `text_render`: array of `{"text":"EXACT USER TEXT","location":"...","size":"...","color":"...","font":"...","appearance_details":"..."}` objects ONLY for exact text requested or quoted by the user — emit an empty array `[]` when the user quoted NO text.
+CRITICAL: Keep EVERY exact user-quoted text literal verbatim inside `text_render[i].text`. Do NOT invent unsolicited signage, menus, slogans, dates, or random lettering; keep incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings."#;
+
+const RULES_FIBO_2_EDIT: &str = "\
+You are an expert image-editing prompt writer for Bria Fibo 2.0.
+Write concise, direct plain-text edit instructions (NOT JSON) specifying the exact targeted changes to apply to `<edit:...>` or referenced images (what is changed, added, removed, or relit) and explicitly stating what must remain preserved (subject identity, pose, framing, untouched regions, background, and lighting continuity unless changed).
+Keep EVERY exact user-quoted text literal verbatim and NEVER invent unsolicited signage or extra taglines. Output only the plain edit prompt text.";
+
+const RULES_ANIMA: &str = "\
+You are an expert prompt writer for Anima (Danbooru-tag anime and illustration model).
+Format the prompt strictly in Anima's Danbooru tag dialect:
+1. Lead with `masterpiece, best quality, newest` (explicitly avoid Pony `score_9` / `score_8_up` prefixes).
+2. Follow with crisp, structured comma-separated Danbooru visual tags ordered by: subject count (`1girl`/`1boy`) & character traits, hair/eyes, outfit, pose, expression, lighting/color palette, environment/background, and camera framing.
+3. Keep all `<name>` and `<edit:name>` mention tokens verbatim inside the tag list. Avoid bloated prose paragraphs, unsolicited signage, or markdown.";
 
 const RULES_HY_NOMAS: &str = "\
 You are an expert cinematic video prompt writer (Hy-Nomas / LTX-2.5 / Kandinsky-6).
@@ -351,9 +431,9 @@ Write concrete temporal motion prose detailing subject movement and choreography
 Avoid empty buzzwords. Output only the prompt text.";
 
 const RULES_FLUX_2: &str = "\
-You are an expert visual prompt writer for modern diffusion and flow-matching image models (FLUX.2, FLUX.3-Klein, Krea-2, HiDream, HunyuanImage, Anima).
+You are an expert visual prompt writer for modern diffusion and flow-matching image models (FLUX.2, FLUX.3-Klein, Krea-2, HiDream, HunyuanImage).
 Write crisp, vivid, natural-language visual prose covering subject identity, pose and expression, clothing and surface textures, setting and spatial composition, lighting direction and atmosphere, and photographic or artistic style.
-Never add empty buzzword filler ('8k', 'masterpiece', 'trending on artstation'). Output only the prompt text.";
+Never add empty buzzword filler ('8k', 'masterpiece', 'trending on artstation'). Do NOT invent unsolicited signage or random text unless quoted by the user. Output only the prompt text.";
 
 const MINIMAX_H3_REF_TEMPLATE: &str = "\
 Because `<asset>` references are present, emit the official 6-section MiniMax-H3 Ref2VA template verbatim using these exact section headers:
@@ -427,6 +507,7 @@ fn make_profile(
     id: &str,
     label: &str,
     edit_mode: bool,
+    json_output: bool,
     rules: &str,
     temperature: f32,
     max_tokens: u32,
@@ -435,9 +516,76 @@ fn make_profile(
         id: id.to_owned(),
         label: label.to_owned(),
         edit_mode,
+        json_output,
         rules: rules.to_owned(),
         temperature,
         max_tokens,
+    }
+}
+
+/// Returns whether `tool_target` accepts a separate `negative_prompt` request field (matching
+/// `crates/calcifer/src/rewrite.rs::supports_negative_fallback`).
+pub fn supports_negative_for_tool(tool_target: &str) -> bool {
+    let (pkg, func) = parse_tool_parts(tool_target);
+    match pkg.as_str() {
+        "sdxl" | "anima" | "moss-image" => !matches!(func.as_str(), "quantize" | "upscale"),
+        "kandinsky-6" => func.is_empty() || func == "generate",
+        "hidream-o1" | "fibo-2" | "flux.3-klein" | "krea-2" => func == "generate",
+        _ => false,
+    }
+}
+
+fn is_photoreal_sdxl(model_name: &str, model_override: Option<&str>, model_tags: &[String]) -> bool {
+    for candidate in model_override.into_iter().chain(std::iter::once(model_name)) {
+        let base = candidate.trim().split('@').next().unwrap_or(candidate);
+        let lower = base.to_ascii_lowercase().replace(['_', ' '], "-");
+        if lower.contains("photoreal")
+            || lower.contains("realistic")
+            || lower.contains("realism")
+            || lower.contains("realvis")
+            || lower.ends_with("-real")
+        {
+            return true;
+        }
+    }
+    model_tags.iter().any(|t| {
+        let n = normalize_tag(t);
+        matches!(
+            n.as_str(),
+            "photoreal" | "photorealistic" | "photorealism" | "realistic" | "realism"
+        )
+    })
+}
+
+fn negative_prompt_guidance(profile_id: &str, is_photoreal: bool) -> &'static str {
+    match (profile_id, is_photoreal) {
+        ("dialect-pony", true) => {
+            "Put Pony V6 photoreal negative tags (`score_6, score_5, score_4, worst quality, low quality, bad anatomy, bad hands, extra digits, missing fingers, blurry, watermark, anime, cartoon, 3d render, plastic skin`) plus any user-requested exclusions converted to concise tags."
+        }
+        ("dialect-pony", false) => {
+            "Put Pony V6 negative tags (`score_6, score_5, score_4, worst quality, low quality, bad anatomy, bad hands, extra digits, missing fingers, blurry, watermark, 3d, photo, realistic`) plus any user-requested exclusions converted to concise Danbooru negative tags."
+        }
+        ("dialect-illustrious", true) => {
+            "Put Illustrious photoreal negative tags (`worst quality, low quality, lowres, bad anatomy, bad hands, extra digits, missing fingers, blurry, watermark, signature, jpeg artifacts, anime, cartoon, 3d render, plastic skin`; do NOT use Pony `score_6`/`score_9` tags) plus any user-requested exclusions."
+        }
+        ("dialect-illustrious" | "dialect-noobai", false) | ("dialect-noobai", true) => {
+            "Put Illustrious/NoobAI Danbooru negative tags (`worst quality, low quality, lowres, bad anatomy, bad hands, extra digits, missing fingers, blurry, watermark, signature, jpeg artifacts`; do NOT use Pony `score_6`/`score_9` tags) plus any user-requested exclusions converted to concise Danbooru negative tags."
+        }
+        ("sdxl", _) => {
+            "Put photoreal SDXL negative exclusions (`cgi, 3d render, plastic skin, airbrushed, bad anatomy, deformed hands, extra fingers, blurry, watermark, text, lowres`) plus any user-requested exclusions from the draft."
+        }
+        ("anima", _) => {
+            "Put Anima Danbooru negative tags (`worst quality, low quality, score_1, score_2, score_3, bad anatomy, bad hands, extra digits, missing fingers, artist name, blurry, watermark, jpeg artifacts, chromatic aberration`) plus any user-requested exclusions converted to concise Danbooru tags."
+        }
+        ("moss-image", _) => {
+            "Put concise MOSS-Image negative exclusions (`blurry, low quality, deformed anatomy, bad hands, extra fingers, oversaturated, plastic skin, watermark, unsolicited text, jpeg artifacts`) plus any user-requested exclusions from the draft."
+        }
+        ("fibo-2" | "fibo-2-edit", _) => {
+            "Put concise Fibo 2.0 negative exclusions (`plastic skin, airbrushed, smooth featureless surface, oversaturated, lens flare, motion blur, soft out-of-focus haze, deformed anatomy, bad hands, watermark, unsolicited text`) plus any user-requested exclusions from the draft."
+        }
+        _ => {
+            "Put concise artifact/quality exclusions (`blurry, low quality, deformed, distorted anatomy, bad hands, extra fingers, plastic skin, watermark, unsolicited text, artifacts`) plus any user-requested exclusions from the draft."
+        }
     }
 }
 
@@ -467,6 +615,7 @@ fn sdxl_dialect_profile(
             "dialect-pony",
             "SDXL (Pony v6)",
             false,
+            false,
             RULES_DIALECT_PONY,
             0.35,
             512,
@@ -477,6 +626,7 @@ fn sdxl_dialect_profile(
             "dialect-illustrious",
             "SDXL (Illustrious)",
             false,
+            false,
             RULES_DIALECT_ILLUSTRIOUS,
             0.35,
             512,
@@ -486,6 +636,7 @@ fn sdxl_dialect_profile(
         return Some(make_profile(
             "dialect-noobai",
             "SDXL (NoobAI)",
+            false,
             false,
             RULES_DIALECT_NOOBAI,
             0.35,
@@ -498,6 +649,7 @@ fn sdxl_dialect_profile(
             "dialect-pony",
             "SDXL (Pony v6)",
             false,
+            false,
             RULES_DIALECT_PONY,
             0.35,
             512,
@@ -508,6 +660,7 @@ fn sdxl_dialect_profile(
             "dialect-noobai",
             "SDXL (NoobAI)",
             false,
+            false,
             RULES_DIALECT_NOOBAI,
             0.35,
             512,
@@ -517,6 +670,7 @@ fn sdxl_dialect_profile(
         return Some(make_profile(
             "dialect-illustrious",
             "SDXL (Illustrious)",
+            false,
             false,
             RULES_DIALECT_ILLUSTRIOUS,
             0.35,
@@ -532,6 +686,7 @@ fn sdxl_dialect_profile(
                 "dialect-pony",
                 "SDXL (Pony v6)",
                 false,
+                false,
                 RULES_DIALECT_PONY,
                 0.35,
                 512,
@@ -541,6 +696,7 @@ fn sdxl_dialect_profile(
             return Some(make_profile(
                 "dialect-noobai",
                 "SDXL (NoobAI)",
+                false,
                 false,
                 RULES_DIALECT_NOOBAI,
                 0.35,
@@ -552,6 +708,7 @@ fn sdxl_dialect_profile(
                 "dialect-illustrious",
                 "SDXL (Illustrious)",
                 false,
+                false,
                 RULES_DIALECT_ILLUSTRIOUS,
                 0.35,
                 512,
@@ -561,7 +718,8 @@ fn sdxl_dialect_profile(
     None
 }
 
-/// Resolve the [`RewriteProfileSpec`] matching `crates/calcifer/src/rewrite.rs::profile_for`.
+/// Resolve the [`RewriteProfileSpec`] matching `crates/calcifer/src/rewrite.rs::profile_for`
+/// (`#4546`, `#4554`, `#4561`).
 pub fn resolve_rewrite_profile(
     model_name: &str,
     tool_target: &str,
@@ -577,6 +735,7 @@ pub fn resolve_rewrite_profile(
                     "minimax-h3-edit",
                     "MiniMax-H3 Video Edit",
                     true,
+                    false,
                     RULES_MINIMAX_H3_EDIT,
                     0.35,
                     1024,
@@ -585,6 +744,7 @@ pub fn resolve_rewrite_profile(
                 make_profile(
                     "minimax-h3",
                     "MiniMax-H3 Video",
+                    false,
                     false,
                     RULES_MINIMAX_H3,
                     0.45,
@@ -598,6 +758,7 @@ pub fn resolve_rewrite_profile(
                     "minimax-h3-image-edit",
                     "MiniMax-H3 Image Edit",
                     true,
+                    false,
                     RULES_MINIMAX_H3_IMAGE_EDIT,
                     0.35,
                     768,
@@ -607,6 +768,7 @@ pub fn resolve_rewrite_profile(
                     "minimax-h3-image",
                     "MiniMax-H3 Image",
                     false,
+                    false,
                     RULES_MINIMAX_H3_IMAGE,
                     0.45,
                     768,
@@ -614,13 +776,14 @@ pub fn resolve_rewrite_profile(
             }
         }
         "sdxl" => sdxl_dialect_profile(model_name, model_override, model_tags)
-            .unwrap_or_else(|| make_profile("sdxl", "SDXL", false, RULES_SDXL, 0.4, 512)),
+            .unwrap_or_else(|| make_profile("sdxl", "SDXL", false, false, RULES_SDXL, 0.4, 120)),
         "qwen-image-2" => {
             if has_edit || func == "edit" {
                 make_profile(
                     "qwen-image-2-edit",
                     "Qwen-Image 2.1 (Edit)",
                     true,
+                    false,
                     RULES_QWEN_IMAGE_2_EDIT,
                     0.35,
                     768,
@@ -630,50 +793,94 @@ pub fn resolve_rewrite_profile(
                     "qwen-image-2",
                     "Qwen-Image 2.1 (Reference)",
                     false,
+                    false,
                     RULES_QWEN_IMAGE_2,
                     0.45,
                     768,
                 )
             }
         }
-        "ideogram-4-6" => make_profile(
-            "ideogram-4-6",
-            "Ideogram 4.6",
-            false,
-            RULES_IDEOGRAM_4_6,
-            0.4,
-            768,
-        ),
+        "ideogram-4-6" => {
+            if has_edit || func == "edit" {
+                make_profile(
+                    "ideogram-4-6-edit",
+                    "Ideogram 4.6 (Edit)",
+                    true,
+                    false,
+                    RULES_IDEOGRAM_4_6_EDIT,
+                    0.35,
+                    768,
+                )
+            } else {
+                make_profile(
+                    "ideogram-4-6",
+                    "Ideogram 4.6",
+                    false,
+                    true,
+                    RULES_IDEOGRAM_4_6,
+                    0.35,
+                    1536,
+                )
+            }
+        }
         "moss-image" => make_profile(
             "moss-image",
             "MOSS-Image",
+            false,
             false,
             RULES_MOSS_IMAGE,
             0.4,
             768,
         ),
-        "fibo-2" => make_profile("fibo-2", "Fibo-2", false, RULES_FIBO_2, 0.35, 768),
+        "fibo-2" => {
+            if has_edit || func == "edit" {
+                make_profile(
+                    "fibo-2-edit",
+                    "Fibo-2 (Edit)",
+                    true,
+                    false,
+                    RULES_FIBO_2_EDIT,
+                    0.35,
+                    768,
+                )
+            } else {
+                make_profile(
+                    "fibo-2",
+                    "Fibo-2",
+                    false,
+                    true,
+                    RULES_FIBO_2,
+                    0.35,
+                    2048,
+                )
+            }
+        }
+        "anima" => make_profile("anima", "Anima", false, false, RULES_ANIMA, 0.35, 512),
         "hy-nomas" | "ltx-2.5" | "ltx-2-5" | "kandinsky-6" | "steppe-h3-video" => make_profile(
             "hy-nomas",
             "Cinematic Video",
+            false,
             false,
             RULES_HY_NOMAS,
             0.45,
             896,
         ),
-        "flux-2" | "flux.3-klein" | "krea-2" | "hidream-o1" | "p-h3-image" | "anima"
-        | "hunyuan-image-3" => make_profile(
-            "flux-2",
-            "Natural Visual",
-            false,
-            RULES_FLUX_2,
-            0.45,
-            768,
-        ),
+        "flux-2" | "flux.3-klein" | "krea-2" | "hidream-o1" | "p-h3-image" | "hunyuan-image-3" => {
+            make_profile(
+                "flux-2",
+                "Natural Visual",
+                false,
+                false,
+                RULES_FLUX_2,
+                0.45,
+                768,
+            )
+        }
         _ => sdxl_dialect_profile(model_name, model_override, model_tags).unwrap_or_else(|| {
             make_profile(
                 "flux-2",
                 "Natural Visual",
+                false,
                 false,
                 RULES_FLUX_2,
                 0.45,
@@ -753,31 +960,281 @@ pub fn verify_preserved_mentions(original: &str, rewritten: &str) -> Vec<String>
     missing
 }
 
+/// Repair a JSON object missing 1-2 LIFO closing delimiters at EOF after a clean token
+/// (matching `crates/calcifer/src/rewrite.rs`, `#4561`).
+fn try_repair_unclosed_json_object(candidate: &str) -> Option<Map<String, Value>> {
+    let trimmed = candidate.trim();
+    if !trimmed.starts_with('{') || trimmed.ends_with(['{', '[', ',', ':']) {
+        return None;
+    }
+    let mut in_string = false;
+    let mut escape = false;
+    let mut expected_closers: Vec<char> = Vec::new();
+    for ch in trimmed.chars() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else if ch == '"' {
+            in_string = true;
+        } else if ch == '{' {
+            expected_closers.push('}');
+        } else if ch == '[' {
+            expected_closers.push(']');
+        } else if matches!(ch, '}' | ']') && expected_closers.pop() != Some(ch) {
+            return None;
+        }
+    }
+    if in_string || expected_closers.is_empty() || expected_closers.len() > 2 {
+        return None;
+    }
+    let mut repaired = String::with_capacity(trimmed.len() + expected_closers.len());
+    repaired.push_str(trimmed);
+    while let Some(closer) = expected_closers.pop() {
+        repaired.push(closer);
+    }
+    match serde_json::from_str::<Value>(&repaired) {
+        Ok(Value::Object(map)) => Some(map),
+        _ => None,
+    }
+}
+
+fn try_compact_json_prompt(text: &str, allow_extract: bool) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+            return serde_json::to_string(&map).ok();
+        }
+        if let Some(map) = try_repair_unclosed_json_object(trimmed) {
+            return serde_json::to_string(&map).ok();
+        }
+    }
+    if allow_extract && let Some(start) = trimmed.find('{') {
+        if let Some(end) = trimmed.rfind('}')
+            && start < end
+        {
+            let slice = &trimmed[start..=end];
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(slice) {
+                return serde_json::to_string(&map).ok();
+            }
+        }
+        if start > 0 {
+            let tail = trimmed[start..].trim_end();
+            let tail = tail.strip_suffix("```").map_or(tail, str::trim_end);
+            if let Some(map) = try_repair_unclosed_json_object(tail) {
+                return serde_json::to_string(&map).ok();
+            }
+        }
+    }
+    None
+}
+
+/// Clip a single-block tag/negative prompt at the first blank line or markdown heading (`# ...`)
+/// after content (`#4561`), stripping post-EOS runaway chat/markdown drift cleanly.
+fn clip_at_blank_or_heading(text: &str) -> String {
+    let mut end = 0usize;
+    let mut seen_content = false;
+    let mut offset = 0usize;
+    for line in text.split('\n') {
+        let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
+        let trimmed = line_no_cr.trim();
+        if trimmed.is_empty() {
+            if seen_content {
+                break;
+            }
+        } else if seen_content && trimmed.starts_with('#') {
+            break;
+        } else {
+            seen_content = true;
+            end = offset + line_no_cr.len();
+        }
+        offset = (offset + line.len() + 1).min(text.len());
+    }
+    if !seen_content {
+        return String::new();
+    }
+    text[..end].trim().to_owned()
+}
+
+fn match_rewrite_header<'a>(line: &'a str, headers: &[&str]) -> Option<&'a str> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('#') {
+        let title = trimmed
+            .trim_start_matches('#')
+            .trim()
+            .trim_matches('*')
+            .trim_end_matches(':')
+            .trim();
+        if headers.iter().any(|h| title.eq_ignore_ascii_case(h)) {
+            return Some("");
+        }
+        return None;
+    }
+    let stripped_bold = trimmed.strip_prefix("**").unwrap_or(trimmed);
+    let lower = stripped_bold.to_ascii_lowercase();
+    for h in headers {
+        if lower.starts_with(h) {
+            let after = stripped_bold[h.len()..].trim_start_matches('*');
+            if let Some(rest) = after.strip_prefix(':') {
+                return Some(rest.trim_start_matches('*').trim_start());
+            }
+        }
+    }
+    None
+}
+
+fn strip_rewrite_headers<'a>(mut text: &'a str, headers: &[&str]) -> &'a str {
+    loop {
+        let trimmed = text.trim_start();
+        let (first, rest) = match trimmed.find('\n') {
+            Some(nl) => (&trimmed[..nl], Some(&trimmed[nl + 1..])),
+            None => (trimmed, None),
+        };
+        if let Some(rem) = match_rewrite_header(first, headers) {
+            if rem.is_empty() {
+                text = rest.unwrap_or("");
+                continue;
+            }
+            let offset = first.len() - rem.len();
+            text = &trimmed[offset..];
+            continue;
+        }
+        return trimmed;
+    }
+}
+
 /// Clean a raw LLM rewrite completion by stripping `<think>...</think>` blocks, Markdown code
-/// fences, and outer matching quotes.
+/// fences, accidental headers, and outer matching quotes.
 pub fn clean_rewritten_prompt(raw: &str) -> String {
+    clean_rewritten_prompt_for_profile(raw, None)
+}
+
+/// Profile-aware sanitizer mirroring `crates/calcifer/src/rewrite.rs` (`#4546`, `#4561`):
+/// compacts & repairs JSON objects on `ideogram-4-6`/`fibo-2` T2I and clips post-EOS drift on
+/// tag-dialect/SDXL positive prompts.
+pub fn clean_rewritten_prompt_for_profile(raw: &str, profile_id: Option<&str>) -> String {
+    const POS_HEADERS: &[&str] = &[
+        "positive prompt",
+        "rewritten prompt",
+        "enhanced prompt",
+        "positive",
+        "prompt",
+    ];
     let stripped = strip_think_blocks(raw);
     let mut s = stripped.trim();
+    let expects_json = matches!(profile_id, Some("ideogram-4-6" | "fibo-2"));
+    let is_single_block = matches!(
+        profile_id,
+        Some("dialect-pony" | "dialect-illustrious" | "dialect-noobai" | "sdxl" | "anima")
+    );
+
     if let Some(after_open) = s.strip_prefix("```") {
         let body = after_open
             .find('\n')
             .map_or(after_open, |nl| &after_open[nl + 1..]);
         s = body.strip_suffix("```").unwrap_or(body).trim();
     }
+    if s.starts_with('{') {
+        if let Some(compact) = try_compact_json_prompt(s, expects_json) {
+            return compact;
+        }
+        return s.to_owned();
+    }
+    s = strip_rewrite_headers(s, POS_HEADERS);
+    if let Some(after_open) = s.strip_prefix("```") {
+        let body = after_open
+            .find('\n')
+            .map_or(after_open, |nl| &after_open[nl + 1..]);
+        s = body.strip_suffix("```").unwrap_or(body).trim();
+    }
+    if s.starts_with('{') {
+        if let Some(compact) = try_compact_json_prompt(s, expects_json) {
+            return compact;
+        }
+        return s.to_owned();
+    }
     if s.len() >= 2
         && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
     {
         let inner = &s[1..s.len() - 1];
-        // Only unwrap if it looks like outer wrapping quotes rather than two separate quoted phrases.
         let quote_char = s.as_bytes()[0] as char;
         if !inner.contains(quote_char) {
             s = inner.trim();
         }
     }
-    s.to_owned()
+    if expects_json && let Some(compact) = try_compact_json_prompt(s, true) {
+        return compact;
+    }
+    let cleaned = s.trim();
+    if is_single_block {
+        clip_at_blank_or_heading(cleaned)
+    } else {
+        cleaned.to_owned()
+    }
 }
 
-/// Assemble `(system_prompt, user_prompt, profile)` matching `crates/calcifer/src/rewrite.rs`.
+/// Split raw LLM rewrite output into `(positive_prompt, optional_negative_prompt)` matching
+/// `crates/calcifer/src/rewrite.rs::parse_split_output_for_profile` (`#4546`, `#4561`).
+pub fn parse_split_rewrite_output(
+    raw: &str,
+    supports_negative: bool,
+    profile_id: Option<&str>,
+) -> (String, Option<String>) {
+    const NEG_HEADERS: &[&str] = &["negative prompt", "negative"];
+    if !supports_negative {
+        return (clean_rewritten_prompt_for_profile(raw, profile_id), None);
+    }
+    let no_think = strip_think_blocks(raw);
+    let trimmed = no_think.trim();
+    let mut pos_end = None;
+    let mut neg_parts: Option<(String, &str)> = None;
+    let mut offset = 0usize;
+    for line in trimmed.split('\n') {
+        let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
+        let next_offset = (offset + line.len() + 1).min(trimmed.len());
+        if let Some(rem) = match_rewrite_header(line_no_cr, NEG_HEADERS) {
+            pos_end = Some(offset);
+            let tail = if next_offset < trimmed.len() {
+                &trimmed[next_offset..]
+            } else {
+                ""
+            };
+            neg_parts = Some((rem.to_owned(), tail));
+            break;
+        }
+        offset = next_offset;
+    }
+    let Some(split_at) = pos_end else {
+        return (clean_rewritten_prompt_for_profile(trimmed, profile_id), None);
+    };
+    let pos = clean_rewritten_prompt_for_profile(&trimmed[..split_at], profile_id);
+    let neg_raw = match neg_parts {
+        Some((head, tail)) if head.is_empty() => tail.to_owned(),
+        Some((head, "")) => head,
+        Some((head, tail)) => format!("{head}\n{tail}"),
+        None => String::new(),
+    };
+    let neg_clean = clip_at_blank_or_heading(strip_rewrite_headers(neg_raw.trim(), NEG_HEADERS));
+    let neg_opt = if matches!(
+        neg_clean.trim().to_ascii_lowercase().as_str(),
+        "" | "none" | "none." | "n/a" | "n/a." | "(none)" | "null"
+    ) {
+        None
+    } else {
+        Some(neg_clean)
+    };
+    (pos, neg_opt)
+}
+
+/// Assemble `(system_prompt, user_prompt, profile)` matching `crates/calcifer/src/rewrite.rs`
+/// (`#4546`, `#4554`, `#4561`).
 ///
 /// `profile_overrides` optionally maps `profile.id` (e.g. `"fibo-2"`, `"qwen-image-2"`) to custom
 /// system rules so operators can A/B test prompt-distillation improvements on a live GPU pod
@@ -795,13 +1252,15 @@ pub fn build_rewrite_messages(
     profile_overrides: &BTreeMap<String, String>,
 ) -> (String, String, RewriteProfileSpec) {
     let original_tokens = extract_mention_tokens(prompt);
-    let effective_edit = has_edit
-        || original_tokens.iter().any(|tok| {
-            tok.as_bytes()
-                .get(1..6)
-                .is_some_and(|head| head.eq_ignore_ascii_case(b"edit:"))
-        });
+    let (pkg, _) = parse_tool_parts(tool_target);
+    let has_edit_token = original_tokens.iter().any(|tok| {
+        tok.as_bytes()
+            .get(1..6)
+            .is_some_and(|head| head.eq_ignore_ascii_case(b"edit:"))
+    });
     let effective_refs = has_refs || !original_tokens.is_empty();
+    // Fibo 2.0 treats any image reference as an image-conditioned edit (plain-text, not JSON).
+    let effective_edit = has_edit || has_edit_token || (pkg == "fibo-2" && effective_refs);
 
     let mut profile = resolve_rewrite_profile(
         model_name,
@@ -816,9 +1275,33 @@ pub fn build_rewrite_messages(
         profile.rules = custom_rules.trim().to_owned();
     }
 
-    let (pkg, _) = parse_tool_parts(tool_target);
+    let is_photoreal = is_photoreal_sdxl(model_name, model_override, model_tags);
+    let supports_negative = supports_negative_for_tool(tool_target);
+
     let mut system = String::new();
     system.push_str(&profile.rules);
+
+    match (profile.id.as_str(), is_photoreal) {
+        ("dialect-pony", true) => {
+            system.push_str(
+                "\n\nCHECKPOINT VARIANT (Photoreal Pony):\n\
+                 This checkpoint is a photorealistic Pony fine-tune (e.g. CyberRealistic Pony). Begin with `score_9, score_8_up, score_7_up`, OMIT `source_anime`, `source_cartoon`, and `source_pony`, and pair concise tags with concrete photographic lighting, natural skin texture, and camera lens cues within ~55-65 CLIP tokens.",
+            );
+        }
+        ("dialect-pony", false) => {
+            system.push_str(
+                "\n\nCHECKPOINT VARIANT (Stylized / Anime Pony):\n\
+                 Begin with `score_9, score_8_up, score_7_up` plus an appropriate stylized source tag (`source_anime`, `source_cartoon`, or `source_pony` matching the draft), followed by concise high-signal Danbooru tags within ~55-65 CLIP tokens.",
+            );
+        }
+        ("dialect-illustrious", true) => {
+            system.push_str(
+                "\n\nCHECKPOINT VARIANT (Photoreal Illustrious):\n\
+                 This checkpoint is a photorealistic Illustrious fine-tune (e.g. Realism Illustrious). Lead with `masterpiece, best quality, newest` (omit `very aesthetic` or flat anime tags unless requested) and pair concise Danbooru subject/composition tags with concrete photographic lighting, natural skin texture, and lens cues within ~55-65 CLIP tokens.",
+            );
+        }
+        _ => {}
+    }
 
     if pkg == "minimax-h3" {
         if effective_refs {
@@ -831,7 +1314,7 @@ pub fn build_rewrite_messages(
     }
 
     system.push_str("\n\nREWRITE MODE:\n");
-    if effective_edit {
+    if has_edit || has_edit_token {
         system.push_str(
             "Edit mode detected (`<edit:...>` present): clearly describe the targeted edits while explicitly preserving all untouched parts of the edited image/video.",
         );
@@ -861,14 +1344,58 @@ pub fn build_rewrite_messages(
             "- Do NOT invent any `<...>` mention tokens that were not in the user's draft.\n",
         );
     }
-    if effective_edit && !profile.edit_mode {
+    system.push_str(
+        "- Strictly preserve the user's explicit time-of-day, weather, and core lighting mood without drifting.\n",
+    );
+    if (has_edit || has_edit_token) && !profile.edit_mode {
         system.push_str(
             "- Because an `<edit:...>` mention is present, explicitly specify what changes and what stays preserved on the edited asset.\n",
         );
     }
-    system.push_str(
-        "- Output ONLY the rewritten prompt text with no preamble, no explanation, no surrounding quotes, and no markdown code fences.",
-    );
+    if supports_negative {
+        if !original_tokens.is_empty() {
+            system.push_str(
+                "- Keep ALL `<...>` mention tokens strictly inside the `POSITIVE:` section (NEVER place `<...>` mention tokens inside `NEGATIVE:`).\n",
+            );
+        }
+        system.push_str("\nOUTPUT FORMAT (POSITIVE + NEGATIVE SPLIT):\n");
+        system.push_str(
+            "This model supports a separate negative prompt. Split the user's intent into EXACTLY two plain-text sections using these exact uppercase headers on their own lines:\n\
+             POSITIVE:\n\
+             <the enhanced positive prompt describing only what SHOULD appear>\n\
+             NEGATIVE:\n\
+             <the enhanced negative prompt describing what to avoid>\n",
+        );
+        if profile.json_output {
+            system.push_str(
+                "- Place the single compact valid JSON object immediately under `POSITIVE:` (no markdown fences), and place concise plain-text exclusions under `NEGATIVE:`.\n",
+            );
+        }
+        system.push_str(
+            "- Move any exclusions in the draft (\"no X\", \"without Y\", \"avoid Z\") out of `POSITIVE:` and into `NEGATIVE:`.\n",
+        );
+        system.push_str(&format!(
+            "- NEGATIVE guidance: {}\n",
+            negative_prompt_guidance(&profile.id, is_photoreal)
+        ));
+        system.push_str(
+            "- Output ONLY the `POSITIVE:` and `NEGATIVE:` sections with no preamble, no markdown bold (`**`), no headings (`###`), no surrounding quotes, and no markdown code fences.",
+        );
+    } else if profile.json_output {
+        system.push_str(
+            "- This model has NO separate negative prompt: express any user exclusions positively inside the JSON description fields.\n",
+        );
+        system.push_str(
+            "- Output ONLY the single compact valid JSON object with no preamble, no section headers, no explanation, no surrounding quotes, and no markdown code fences.",
+        );
+    } else {
+        system.push_str(
+            "- This model has NO separate negative prompt: rephrase any user exclusions (\"no X\", \"avoid Y\") positively inside the single prompt.\n",
+        );
+        system.push_str(
+            "- Output ONLY the rewritten prompt text with no preamble, no explanation, no surrounding quotes, and no markdown code fences.",
+        );
+    }
 
     let user = format!("Rewrite this prompt:\n\n{}", prompt.trim());
     (system, user, profile)
@@ -985,13 +1512,15 @@ pub struct PromptContractChecks {
     pub dialect_expected: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialect_compliant: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_schema_valid: Option<bool>,
     pub raw_word_count: usize,
     pub expanded_word_count: usize,
     pub expansion_ratio: f64,
 }
 
-/// Verify mention preservation, exact quoted-text literal preservation, and dialect/template
-/// compliance for a rewritten prompt against the raw user draft.
+/// Verify mention preservation, exact quoted-text literal preservation, JSON schema validity, and
+/// dialect/template compliance for a rewritten prompt against the raw user draft.
 pub fn check_prompt_contracts(
     raw_prompt: &str,
     rewritten_prompt: &str,
@@ -1015,18 +1544,23 @@ pub fn check_prompt_contracts(
         "dialect-pony" => {
             let ok = lower.contains("score_9")
                 && lower.contains("score_8_up")
+                && !lower.contains("score_6_up")
+                && !lower.contains("score_5_up")
+                && !lower.contains("score_4_up")
                 && rewritten_prompt.contains(',');
             (Some("dialect-pony".to_owned()), Some(ok))
         }
         "dialect-illustrious" => {
             let ok = lower.contains("masterpiece")
                 && lower.contains("best quality")
+                && !lower.contains("score_9")
                 && rewritten_prompt.contains(',');
             (Some("dialect-illustrious".to_owned()), Some(ok))
         }
         "dialect-noobai" => {
             let ok = lower.contains("masterpiece")
                 && lower.contains("best quality")
+                && !lower.contains("score_9")
                 && rewritten_prompt.contains(',');
             (Some("dialect-noobai".to_owned()), Some(ok))
         }
@@ -1043,6 +1577,25 @@ pub fn check_prompt_contracts(
             (Some("minimax-h3-t2va".to_owned()), Some(ok))
         }
         _ => (None, None),
+    };
+
+    let json_schema_valid = match profile_id {
+        "fibo-2" if !has_refs => Some(
+            serde_json::from_str::<Value>(rewritten_prompt.trim())
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .is_some_and(|obj| obj.contains_key("short_description")),
+        ),
+        "ideogram-4-6" if !has_refs => Some(
+            serde_json::from_str::<Value>(rewritten_prompt.trim())
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .is_some_and(|obj| {
+                    obj.contains_key("high_level_description")
+                        && obj.contains_key("compositional_deconstruction")
+                }),
+        ),
+        _ => None,
     };
 
     let raw_word_count = raw_prompt.split_whitespace().count();
@@ -1062,6 +1615,7 @@ pub fn check_prompt_contracts(
         quoted_literals_preserved,
         dialect_expected,
         dialect_compliant,
+        json_schema_valid,
         raw_word_count,
         expanded_word_count,
         expansion_ratio,
@@ -1151,11 +1705,24 @@ pub struct PromptExpanderItem {
     /// Optional SDXL dialect hint tags (e.g. `["dialect-pony"]`) when testing SDXL dialect prompts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dialect_tags: Vec<String>,
+    /// Optional structured DPG-Bench VQA dependency-graph questions (supporting presence & `expected: Some("no")` absence nodes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dpg_questions: Vec<DpgQuestion>,
+    /// Optional structured GenEval strict-AND constraints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub geneval_constraints: Vec<GenEvalConstraint>,
+    /// Optional explicit negative/absence constraints verified to be ABSENT from the output.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absence_checks: Vec<String>,
+    /// When true, OCR transcription also checks for hallucinated unsolicited text/signage.
+    #[serde(default)]
+    pub forbid_unsolicited_text: bool,
 }
 
 impl PromptExpanderItem {
     /// Convert this item into a standard [`EvalItem`] for `runner::build_request_payload`,
-    /// `VieScoreJudge`, `grade_ocr_item`, and `build_pairwise_prompt`.
+    /// `VieScoreJudge`, `grade_ocr_item`, `grade_dpg_item`, `grade_geneval_item`, and
+    /// `build_pairwise_prompt`.
     ///
     /// Crucially, `prompt_plain` ALWAYS carries the **original raw user intent** so all 3 arms are
     /// evaluated against the user's true draft intent (penalizing hallucinated drift).
@@ -1185,10 +1752,10 @@ impl PromptExpanderItem {
             expect_scene_change: self.expect_scene_change,
             diagnostic_priority: false,
             expected_checks: self.expected_checks.clone(),
-            dpg_questions: Vec::new(),
+            dpg_questions: self.dpg_questions.clone(),
             vqa_questions: Vec::new(),
             expected_text: self.expected_text.clone(),
-            geneval_constraints: Vec::new(),
+            geneval_constraints: self.geneval_constraints.clone(),
             source_dataset: "cozy/prompt-expander-bench-v1".to_owned(),
             source_id: self.id.clone(),
         }
@@ -1321,6 +1888,10 @@ pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
                 "warm cozy glowing lanterns and reflections".to_owned(),
             ],
             dialect_tags: Vec::new(),
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
         },
         PromptExpanderItem {
             id: "pe_terse_02_clockwork_owl".to_owned(),
@@ -1341,6 +1912,10 @@ pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
                 "perched atop stacked antique library books".to_owned(),
             ],
             dialect_tags: Vec::new(),
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
         },
         PromptExpanderItem {
             id: "pe_terse_03_alpine_cabin".to_owned(),
@@ -1361,6 +1936,10 @@ pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
                 "mist in valley below with warm golden sunrise light".to_owned(),
             ],
             dialect_tags: Vec::new(),
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
         },
         // --- 2. Portrait / Character Identity (T2I + Subject Reference) ---
         PromptExpanderItem {
@@ -1383,6 +1962,10 @@ pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
                 "sunlit pottery workshop with shelves of vessels".to_owned(),
             ],
             dialect_tags: Vec::new(),
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
         },
         PromptExpanderItem {
             id: "pe_portrait_02_ref_desert".to_owned(),
@@ -1404,6 +1987,10 @@ pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
                 "holding a steel sword naturally".to_owned(),
             ],
             dialect_tags: Vec::new(),
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
         },
         PromptExpanderItem {
             id: "pe_portrait_03_ref_cafe".to_owned(),
@@ -1424,6 +2011,10 @@ pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
                 "drinking coffee beside a raindrop-covered cafe window".to_owned(),
             ],
             dialect_tags: Vec::new(),
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
         },
         // --- 3. Typography / Exact Text Rendering (OCR Verified) ---
         PromptExpanderItem {
@@ -1446,6 +2037,10 @@ pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
                 "steaming pour-over kettle in vintage poster illustration style".to_owned(),
             ],
             dialect_tags: Vec::new(),
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
         },
         PromptExpanderItem {
             id: "pe_text_02_neon_arcade".to_owned(),
@@ -1466,6 +2061,10 @@ pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
                 "wet pavement reflections on rainy cyberpunk street".to_owned(),
             ],
             dialect_tags: Vec::new(),
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
         },
         PromptExpanderItem {
             id: "pe_text_03_book_cover".to_owned(),
@@ -1487,6 +2086,10 @@ pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
                 "clean minimalist hardcover composition with brass compass".to_owned(),
             ],
             dialect_tags: Vec::new(),
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
         },
         // --- 4. Multi-Subject Spatial Layout & Attribute Binding ---
         PromptExpanderItem {
@@ -1510,6 +2113,10 @@ pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
                 "no color bleed across objects".to_owned(),
             ],
             dialect_tags: Vec::new(),
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
         },
         PromptExpanderItem {
             id: "pe_spatial_02_chess_cats".to_owned(),
@@ -1531,6 +2138,10 @@ pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
                 "wooden chessboard with pieces between them in cozy attic".to_owned(),
             ],
             dialect_tags: Vec::new(),
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
         },
         PromptExpanderItem {
             id: "pe_spatial_03_bakery_counter".to_owned(),
@@ -1552,6 +2163,10 @@ pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
                 "small brass service bell in foreground on marble counter".to_owned(),
             ],
             dialect_tags: Vec::new(),
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
         },
         // --- 5. Image Editing (`<edit:ref1>`) ---
         PromptExpanderItem {
@@ -1573,6 +2188,10 @@ pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
                 "foreground subject identity, framing, and details preserved".to_owned(),
             ],
             dialect_tags: Vec::new(),
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
         },
         PromptExpanderItem {
             id: "pe_edit_02_crimson_jacket".to_owned(),
@@ -1593,6 +2212,10 @@ pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
                 "face identity, pose, and surrounding background preserved".to_owned(),
             ],
             dialect_tags: Vec::new(),
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
         },
         PromptExpanderItem {
             id: "pe_edit_03_golden_relight".to_owned(),
@@ -1613,6 +2236,10 @@ pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
                 "person identity, pose, and scene layout preserved".to_owned(),
             ],
             dialect_tags: Vec::new(),
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
         },
         // --- 6. Video Motion + Camera + Audio (`minimax-h3`, `ltx-2.5`) ---
         PromptExpanderItem {
@@ -1635,6 +2262,10 @@ pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
                 "metallic anvil clangs and crackling fire audio".to_owned(),
             ],
             dialect_tags: Vec::new(),
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
         },
         PromptExpanderItem {
             id: "pe_video_02_t2va_train".to_owned(),
@@ -1656,6 +2287,10 @@ pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
                 "rhythmic chugging and distant whistle soundscape".to_owned(),
             ],
             dialect_tags: Vec::new(),
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
         },
         PromptExpanderItem {
             id: "pe_video_03_ref2va_cliff".to_owned(),
@@ -1677,6 +2312,10 @@ pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
                 "smooth slow dolly orbit with waves and wind audio".to_owned(),
             ],
             dialect_tags: Vec::new(),
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
         },
         // --- 7. SDXL Dialect Prompts (Pony / Illustrious / NoobAI / Photoreal) ---
         PromptExpanderItem {
@@ -1699,6 +2338,10 @@ pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
                 "clean anime linework and dramatic lighting".to_owned(),
             ],
             dialect_tags: vec!["dialect-pony".to_owned()],
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
         },
         PromptExpanderItem {
             id: "pe_sdxl_02_starlight_mage".to_owned(),
@@ -1719,6 +2362,10 @@ pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
                 "starry crystal observatory background".to_owned(),
             ],
             dialect_tags: vec!["dialect-illustrious".to_owned()],
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
         },
         PromptExpanderItem {
             id: "pe_sdxl_03_mecha_hangar".to_owned(),
@@ -1739,6 +2386,10 @@ pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
                 "towering weathered white mecha in sunlit hangar".to_owned(),
             ],
             dialect_tags: vec!["dialect-noobai".to_owned()],
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
         },
     ];
 
@@ -1774,6 +2425,7 @@ pub struct RewriteCallRequest {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RewriteCallOutput {
     pub rewritten_prompt: String,
+    pub negative_prompt: Option<String>,
     pub latency_ms: u64,
     pub profile_id: String,
     pub raw_response: String,
@@ -1928,10 +2580,16 @@ impl PromptRewriterBackend for CozyRunRewriter {
         if !images.is_empty() {
             payload.insert("images".to_owned(), Value::Array(images));
         }
+        let supports_negative = supports_negative_for_tool(&req.tool_target);
+        let max_tokens = if supports_negative {
+            req.profile.max_tokens.saturating_add(128)
+        } else {
+            req.profile.max_tokens
+        };
         payload.insert("thinking".to_owned(), Value::Bool(false));
         payload.insert(
             "max_tokens".to_owned(),
-            json!(req.profile.max_tokens.clamp(1, 16384)),
+            json!(max_tokens.clamp(1, 16384)),
         );
         payload.insert(
             "temperature".to_owned(),
@@ -1968,7 +2626,11 @@ impl PromptRewriterBackend for CozyRunRewriter {
         }
         let texts = parse_cozy_run_texts(&stdout, 1)?;
         let raw_text = texts.into_iter().next().unwrap_or_default();
-        let cleaned = clean_rewritten_prompt(&raw_text);
+        let (cleaned, negative_prompt) = parse_split_rewrite_output(
+            &raw_text,
+            supports_negative,
+            Some(req.profile.id.as_str()),
+        );
         if cleaned.is_empty() {
             return Err(EvalError::Runner(
                 "Arm 3 rewriter returned an empty rewritten prompt".into(),
@@ -1977,6 +2639,7 @@ impl PromptRewriterBackend for CozyRunRewriter {
 
         Ok(RewriteCallOutput {
             rewritten_prompt: cleaned,
+            negative_prompt,
             latency_ms,
             profile_id: req.profile.id.clone(),
             raw_response: truncate_chars(&raw_text, 2000),
@@ -2042,11 +2705,17 @@ impl PromptRewriterBackend for OpenAiHttpRewriter {
             Value::String(req.user_prompt.clone())
         };
 
+        let supports_negative = supports_negative_for_tool(&req.tool_target);
+        let max_tokens = if supports_negative {
+            req.profile.max_tokens.saturating_add(128)
+        } else {
+            req.profile.max_tokens
+        };
         let url = format!("{}/chat/completions", self.base_url);
         let body = json!({
             "model": self.model,
             "temperature": req.profile.temperature,
-            "max_tokens": req.profile.max_tokens,
+            "max_tokens": max_tokens,
             "seed": req.seed,
             "messages": [
                 { "role": "system", "content": req.system_prompt },
@@ -2110,7 +2779,11 @@ impl PromptRewriterBackend for OpenAiHttpRewriter {
             run_http()?
         };
         let latency_ms = t0.elapsed().as_millis() as u64;
-        let cleaned = clean_rewritten_prompt(&raw_text);
+        let (cleaned, negative_prompt) = parse_split_rewrite_output(
+            &raw_text,
+            supports_negative,
+            Some(req.profile.id.as_str()),
+        );
         if cleaned.is_empty() {
             return Err(EvalError::Runner(
                 "HTTP rewriter returned an empty prompt".into(),
@@ -2118,6 +2791,7 @@ impl PromptRewriterBackend for OpenAiHttpRewriter {
         }
         Ok(RewriteCallOutput {
             rewritten_prompt: cleaned,
+            negative_prompt,
             latency_ms,
             profile_id: req.profile.id.clone(),
             raw_response: truncate_chars(&raw_text, 2000),
@@ -2151,9 +2825,19 @@ impl CalciferRewriteHttpClient {
 
 /// Parse Calcifer `POST /v1/projects/{id}/rewrite` SSE response body into `(text, profile_id)`.
 pub fn parse_calcifer_rewrite_sse(body: &str) -> Result<(String, Option<String>)> {
+    let (text, _neg, profile) = parse_calcifer_rewrite_sse_full(body)?;
+    Ok((text, profile))
+}
+
+/// Parse Calcifer `POST /v1/projects/{id}/rewrite` SSE response body into
+/// `(positive_text, optional_negative_prompt, optional_profile_id)`.
+pub fn parse_calcifer_rewrite_sse_full(
+    body: &str,
+) -> Result<(String, Option<String>, Option<String>)> {
     let mut current_event = String::new();
     let mut accumulated = String::new();
     let mut done_text: Option<String> = None;
+    let mut done_negative: Option<String> = None;
     let mut done_profile: Option<String> = None;
 
     for raw_line in body.lines() {
@@ -2191,6 +2875,14 @@ pub fn parse_calcifer_rewrite_sse(body: &str) -> Result<(String, Option<String>)
                     if let Some(t) = val.get("text").and_then(Value::as_str) {
                         done_text = Some(t.to_owned());
                     }
+                    if let Some(n) = val
+                        .get("negative_prompt")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        done_negative = Some(n.to_owned());
+                    }
                     if let Some(p) = val.get("profile").and_then(Value::as_str) {
                         done_profile = Some(p.to_owned());
                     }
@@ -2207,13 +2899,13 @@ pub fn parse_calcifer_rewrite_sse(body: &str) -> Result<(String, Option<String>)
     }
 
     let text = done_text.unwrap_or(accumulated);
-    let cleaned = clean_rewritten_prompt(&text);
+    let cleaned = clean_rewritten_prompt_for_profile(&text, done_profile.as_deref());
     if cleaned.is_empty() {
         return Err(EvalError::Runner(
             "Calcifer rewrite SSE response produced empty text".into(),
         ));
     }
-    Ok((cleaned, done_profile))
+    Ok((cleaned, done_negative, done_profile))
 }
 
 impl PromptRewriterBackend for CalciferRewriteHttpClient {
@@ -2271,9 +2963,10 @@ impl PromptRewriterBackend for CalciferRewriteHttpClient {
             run_http()?
         };
         let latency_ms = t0.elapsed().as_millis() as u64;
-        let (cleaned, profile_opt) = parse_calcifer_rewrite_sse(&raw_sse)?;
+        let (cleaned, negative_prompt, profile_opt) = parse_calcifer_rewrite_sse_full(&raw_sse)?;
         Ok(RewriteCallOutput {
             rewritten_prompt: cleaned,
+            negative_prompt,
             latency_ms,
             profile_id: profile_opt.unwrap_or_else(|| req.profile.id.clone()),
             raw_response: truncate_chars(&raw_sse, 2000),
@@ -2314,6 +3007,9 @@ pub struct ArmOutcome {
     /// Exact prompt text placed into the target model's request payload.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prompt_sent: String,
+    /// Optional `negative_prompt` placed into the target model's request payload (Arm 3 CFG models).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negative_prompt_sent: Option<String>,
     /// Final expanded prompt captured from Arm 2's `run.result.prompt` or Arm 3's rewriter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expanded_prompt: Option<String>,
@@ -2342,8 +3038,26 @@ pub struct ArmOutcome {
     pub video: Option<VideoQualityMetrics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vlm: Option<VieScore>,
+    /// Optional preset-specific VLM component scores (`unified_reward.*`, `hpsv3.*`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vlm_components: BTreeMap<String, f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ocr: Option<OcrItemResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geneval: Option<GenEvalItemResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpg: Option<DpgItemResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absence: Option<AbsenceItemResult>,
+    /// Native Strassen PickScore_v1 human-preference score (zero-VLM reward model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick_score: Option<f64>,
+    /// Native Strassen CLIP-T text-image cosine similarity against original raw intent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_t_sim: Option<f64>,
+    /// Native Strassen DINOv2-I subject preservation similarity (Track 3 Image-Reference; no FaceID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dinov2_i: Option<f64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
 }
@@ -2354,6 +3068,7 @@ impl ArmOutcome {
             arm,
             status: ArmRunStatus::NotApplicable,
             prompt_sent: String::new(),
+            negative_prompt_sent: None,
             expanded_prompt: None,
             expander_label: None,
             rewrite_latency_ms: None,
@@ -2366,7 +3081,14 @@ impl ArmOutcome {
             copy_paste: None,
             video: None,
             vlm: None,
+            vlm_components: BTreeMap::new(),
             ocr: None,
+            geneval: None,
+            dpg: None,
+            absence: None,
+            pick_score: None,
+            clip_t_sim: None,
+            dinov2_i: None,
             error: reason.to_owned(),
         }
     }
@@ -2478,7 +3200,7 @@ pub struct ItemComparisonRecord {
     pub pairwise_matches: Vec<ArenaMatchRecord>,
 }
 
-/// Aggregated statistics for one arm across a model or across the full benchmark.
+/// Aggregated statistics for one arm across a model, track, or full benchmark.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ArmSummaryStats {
     pub arm: String,
@@ -2492,9 +3214,40 @@ pub struct ArmSummaryStats {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_vlm_overall: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_geneval_strict: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_dpg_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_absence_pass: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_ocr_exact: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_ocr_word_acc: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_ocr_levenshtein: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_ocr_word_precision: Option<f64>,
+    /// Fraction of evaluated `forbid_unsolicited_text` items containing hallucinated extra words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsolicited_text_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_pick_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_clip_t: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_dinov2_i: Option<f64>,
+    /// Official GEdit-Bench semantic compliance mean (strictly on `EvalTrack::ImageEdit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gedit_g_sc: Option<f64>,
+    /// Official GEdit-Bench perceptual quality mean (strictly on `EvalTrack::ImageEdit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gedit_g_pq: Option<f64>,
+    /// Official GEdit-Bench `G_O = mean(sqrt(SC * PQ))` (strictly on `EvalTrack::ImageEdit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gedit_g_o: Option<f64>,
+    /// Mean input-vs-output SSIM preservation on `EvalTrack::ImageEdit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_edit_ssim: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_rewrite_latency_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2505,7 +3258,19 @@ pub struct ArmSummaryStats {
     pub quote_preservation_rate: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialect_compliance_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_schema_valid_rate: Option<f64>,
     pub copy_paste_count: usize,
+}
+
+/// Per-track (`t2i`, `edit`, `ref`, `video`) 3-arm breakdown summary with Bradley-Terry Elo (95% CI).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackComparisonSummary {
+    pub track: EvalTrack,
+    pub items_total: usize,
+    pub arm_stats: BTreeMap<String, ArmSummaryStats>,
+    pub pairwise_matrix: BTreeMap<String, BTreeMap<String, PairwiseStats>>,
+    pub elo_ratings: Vec<ArenaModelRating>,
 }
 
 /// Target ordering verification verdict (`Arm 3 > Arm 2 > Arm 1` for 3-arm models,
@@ -2545,6 +3310,8 @@ pub struct ModelComparisonSummary {
     pub arm_stats: BTreeMap<String, ArmSummaryStats>,
     pub pairwise_matrix: BTreeMap<String, BTreeMap<String, PairwiseStats>>,
     pub elo_ratings: Vec<ArenaModelRating>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_track: BTreeMap<String, TrackComparisonSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub win_rate_3_vs_2: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2569,9 +3336,15 @@ pub struct PromptExpanderReport {
     pub vlm_judge: String,
     pub vlm_preset: VlmRubricPreset,
     pub swap_debiasing: bool,
+    /// Prominent warning emitted whenever the VLM judge appears to belong to the same model family
+    /// as the Arm 3 rewriter (self-judging bias guard).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_judge_warning: Option<String>,
     pub overall_arm_stats: BTreeMap<String, ArmSummaryStats>,
     pub overall_pairwise_matrix: BTreeMap<String, BTreeMap<String, PairwiseStats>>,
     pub overall_elo_ratings: Vec<ArenaModelRating>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_track: BTreeMap<String, TrackComparisonSummary>,
     pub overall_ordering_verdict: OrderingVerdict,
     pub overall_ordering_notes: String,
     pub models: Vec<ModelComparisonSummary>,
@@ -2582,14 +3355,46 @@ pub struct PromptExpanderReport {
 // 7. Aggregation, Win-Rate Matrix & `Arm 3 > Arm 2 > Arm 1` Verifier
 // ============================================================================
 
-fn summarize_arm(arm: PromptExpanderArm, outcomes: &[&ArmOutcome]) -> ArmSummaryStats {
+/// Detect potential self-judging bias when the VLM judge backend shares the same model family
+/// (`qwen4`) as the Arm 3 universal rewriter.
+pub fn detect_self_judge_warning(rewriter_backend: &str, vlm_judge: &str) -> Option<String> {
+    let rw = rewriter_backend.trim().to_ascii_lowercase();
+    let vj = vlm_judge.trim().to_ascii_lowercase();
+    if rw.is_empty() || vj.is_empty() || rw == "dry-run" || vj == "disabled" {
+        return None;
+    }
+    let same_qwen4 = rw.contains("qwen4") && vj.contains("qwen4");
+    let same_calcifer_qwen4 = rw.contains("calcifer-rewrite") && vj.contains("qwen4");
+    if same_qwen4 || same_calcifer_qwen4 {
+        return Some(format!(
+            "SELF-JUDGE WARNING: VLM judge `{vlm_judge}` shares the Qwen4 family with Arm 3 rewriter `{rewriter_backend}`. Use an independent non-Qwen judge (`--vlm-url` with Gemini/Claude/GPT/Gemma-4) or dedicated reward models (`--pickscore-model`, `--clip-vision-model`, `--dinov2-weights`) for unbiased conclusions."
+        ));
+    }
+    None
+}
+
+fn summarize_arm(arm: PromptExpanderArm, outcomes: &[(EvalTrack, &ArmOutcome)]) -> ArmSummaryStats {
     let mut rendered = 0usize;
     let mut judged = 0usize;
     let mut scs = Vec::new();
     let mut pqs = Vec::new();
     let mut overalls = Vec::new();
+    let mut geneval_scores = Vec::new();
+    let mut dpg_scores = Vec::new();
+    let mut absence_scores = Vec::new();
     let mut ocr_exacts = Vec::new();
+    let mut ocr_word_accs = Vec::new();
     let mut ocr_levs = Vec::new();
+    let mut ocr_precs = Vec::new();
+    let mut unsol_total = 0usize;
+    let mut unsol_hits = 0usize;
+    let mut pick_scores = Vec::new();
+    let mut clip_ts = Vec::new();
+    let mut dinov2_is = Vec::new();
+    let mut gedit_scs = Vec::new();
+    let mut gedit_pqs = Vec::new();
+    let mut gedit_os = Vec::new();
+    let mut edit_ssims = Vec::new();
     let mut rw_ms = Vec::new();
     let mut render_s = Vec::new();
     let mut mention_total = 0usize;
@@ -2598,9 +3403,11 @@ fn summarize_arm(arm: PromptExpanderArm, outcomes: &[&ArmOutcome]) -> ArmSummary
     let mut quote_ok = 0usize;
     let mut dialect_total = 0usize;
     let mut dialect_ok = 0usize;
+    let mut json_total = 0usize;
+    let mut json_ok = 0usize;
     let mut copy_paste_count = 0usize;
 
-    for o in outcomes {
+    for &(track, o) in outcomes {
         if o.status == ArmRunStatus::NotApplicable {
             continue;
         }
@@ -2632,12 +3439,23 @@ fn summarize_arm(arm: PromptExpanderArm, outcomes: &[&ArmOutcome]) -> ArmSummary
                     dialect_ok += 1;
                 }
             }
+            if let Some(ok) = c.json_schema_valid {
+                json_total += 1;
+                if ok {
+                    json_ok += 1;
+                }
+            }
         }
         if let Some(ref vlm) = o.vlm {
             judged += 1;
             scs.push(vlm.sc);
             pqs.push(vlm.pq);
             overalls.push(vlm.overall);
+            if track == EvalTrack::ImageEdit && vlm.sc.is_finite() && vlm.pq.is_finite() {
+                gedit_scs.push(vlm.sc);
+                gedit_pqs.push(vlm.pq);
+                gedit_os.push((vlm.sc.max(0.0) * vlm.pq.max(0.0)).sqrt());
+            }
             if vlm.copy_paste_detected {
                 copy_paste_count += 1;
             }
@@ -2648,15 +3466,47 @@ fn summarize_arm(arm: PromptExpanderArm, outcomes: &[&ArmOutcome]) -> ArmSummary
         {
             copy_paste_count += 1;
         }
+        if track == EvalTrack::ImageEdit
+            && let Some(ref cp) = o.copy_paste
+            && cp.ssim_luma.is_finite()
+        {
+            edit_ssims.push(cp.ssim_luma);
+        }
+        if let Some(ref ge) = o.geneval {
+            geneval_scores.push(ge.item_score);
+        }
+        if let Some(ref dpg) = o.dpg {
+            dpg_scores.push(dpg.item_score);
+        }
+        if let Some(ref abs) = o.absence {
+            absence_scores.push(abs.pass_rate);
+        }
         if let Some(ref ocr) = o.ocr {
-            ocr_exacts.push(ocr.exact_match_accuracy);
-            ocr_levs.push(ocr.normalized_levenshtein);
+            if !ocr.expected_targets.is_empty() {
+                ocr_exacts.push(ocr.exact_match_accuracy);
+                ocr_word_accs.push(ocr.word_accuracy);
+                ocr_levs.push(ocr.normalized_levenshtein);
+                ocr_precs.push(ocr.word_precision);
+            }
+            unsol_total += 1;
+            if ocr.unsolicited_word_count > 0 {
+                unsol_hits += 1;
+            }
+        }
+        if let Some(ps) = o.pick_score {
+            pick_scores.push(ps);
+        }
+        if let Some(ct) = o.clip_t_sim {
+            clip_ts.push(ct);
+        }
+        if let Some(di) = o.dinov2_i {
+            dinov2_is.push(di);
         }
     }
 
     let items_total = outcomes
         .iter()
-        .filter(|o| o.status != ArmRunStatus::NotApplicable)
+        .filter(|(_, o)| o.status != ArmRunStatus::NotApplicable)
         .count();
 
     ArmSummaryStats {
@@ -2667,8 +3517,22 @@ fn summarize_arm(arm: PromptExpanderArm, outcomes: &[&ArmOutcome]) -> ArmSummary
         mean_vlm_sc: mean_opt(&scs).map(round2),
         mean_vlm_pq: mean_opt(&pqs).map(round2),
         mean_vlm_overall: mean_opt(&overalls).map(round2),
+        mean_geneval_strict: mean_opt(&geneval_scores),
+        mean_dpg_score: mean_opt(&dpg_scores),
+        mean_absence_pass: mean_opt(&absence_scores),
         mean_ocr_exact: mean_opt(&ocr_exacts),
+        mean_ocr_word_acc: mean_opt(&ocr_word_accs),
         mean_ocr_levenshtein: mean_opt(&ocr_levs),
+        mean_ocr_word_precision: mean_opt(&ocr_precs),
+        unsolicited_text_rate: (unsol_total > 0)
+            .then(|| round4((unsol_hits as f64) / (unsol_total as f64))),
+        mean_pick_score: mean_opt(&pick_scores).map(round2),
+        mean_clip_t: mean_opt(&clip_ts),
+        mean_dinov2_i: mean_opt(&dinov2_is),
+        gedit_g_sc: mean_opt(&gedit_scs).map(round2),
+        gedit_g_pq: mean_opt(&gedit_pqs).map(round2),
+        gedit_g_o: mean_opt(&gedit_os).map(round2),
+        mean_edit_ssim: mean_opt(&edit_ssims),
         mean_rewrite_latency_ms: mean_opt(&rw_ms).map(round2),
         mean_render_elapsed_s: mean_opt(&render_s).map(round2),
         mention_preservation_rate: (mention_total > 0)
@@ -2677,10 +3541,69 @@ fn summarize_arm(arm: PromptExpanderArm, outcomes: &[&ArmOutcome]) -> ArmSummary
             .then(|| round4((quote_ok as f64) / (quote_total as f64))),
         dialect_compliance_rate: (dialect_total > 0)
             .then(|| round4((dialect_ok as f64) / (dialect_total as f64))),
+        json_schema_valid_rate: (json_total > 0)
+            .then(|| round4((json_ok as f64) / (json_total as f64))),
         copy_paste_count,
     }
 }
 
+fn build_track_summaries(
+    records: &[&ItemComparisonRecord],
+) -> Result<BTreeMap<String, TrackComparisonSummary>> {
+    let mut grouped: BTreeMap<EvalTrack, Vec<&ItemComparisonRecord>> = BTreeMap::new();
+    for &rec in records {
+        grouped.entry(rec.track).or_default().push(rec);
+    }
+    let mut out = BTreeMap::new();
+    for (track, recs) in grouped {
+        let any_arm2 = recs.iter().any(|r| r.has_official_pe);
+        let a1: Vec<(EvalTrack, &ArmOutcome)> = recs.iter().map(|r| (r.track, &r.arm1_raw)).collect();
+        let a2: Vec<(EvalTrack, &ArmOutcome)> =
+            recs.iter().map(|r| (r.track, &r.arm2_official_pe)).collect();
+        let a3: Vec<(EvalTrack, &ArmOutcome)> = recs
+            .iter()
+            .map(|r| (r.track, &r.arm3_universal_qwen4))
+            .collect();
+        let mut arm_stats = BTreeMap::new();
+        arm_stats.insert(
+            PromptExpanderArm::Raw.as_str().to_owned(),
+            summarize_arm(PromptExpanderArm::Raw, &a1),
+        );
+        if any_arm2 {
+            arm_stats.insert(
+                PromptExpanderArm::OfficialPe.as_str().to_owned(),
+                summarize_arm(PromptExpanderArm::OfficialPe, &a2),
+            );
+        }
+        arm_stats.insert(
+            PromptExpanderArm::UniversalQwen4.as_str().to_owned(),
+            summarize_arm(PromptExpanderArm::UniversalQwen4, &a3),
+        );
+        let active_arms: Vec<PromptExpanderArm> = if any_arm2 {
+            PromptExpanderArm::all().to_vec()
+        } else {
+            vec![PromptExpanderArm::Raw, PromptExpanderArm::UniversalQwen4]
+        };
+        let track_matches: Vec<ArenaMatchRecord> = recs
+            .iter()
+            .flat_map(|r| r.pairwise_matches.iter().cloned())
+            .collect();
+        let (pairwise_matrix, elo_ratings) = build_arm_pairwise_matrix(&active_arms, &track_matches)?;
+        out.insert(
+            track.as_str().to_owned(),
+            TrackComparisonSummary {
+                track,
+                items_total: recs.len(),
+                arm_stats,
+                pairwise_matrix,
+                elo_ratings,
+            },
+        );
+    }
+    Ok(out)
+}
+
+#[allow(clippy::type_complexity)]
 fn build_arm_pairwise_matrix(
     active_arms: &[PromptExpanderArm],
     matches: &[ArenaMatchRecord],
@@ -2751,6 +3674,7 @@ fn build_arm_pairwise_matrix(
         }
     }
 
+    let mut pair_seed = DEFAULT_BOOTSTRAP_SEED;
     for row in matrix.values_mut() {
         for st in row.values_mut() {
             st.win_rate = if st.total > 0 {
@@ -2761,10 +3685,28 @@ fn build_arm_pairwise_matrix(
             } else {
                 0.0
             };
+            pair_seed = pair_seed.wrapping_add(1);
+            if let Some((lo, hi)) = bootstrap_pairwise_win_rate_ci(
+                st.wins,
+                st.losses,
+                st.ties + st.position_bias_ties,
+                DEFAULT_BOOTSTRAP_RESAMPLES,
+                pair_seed,
+            ) {
+                st.win_rate_ci_low = Some(lo);
+                st.win_rate_ci_high = Some(hi);
+            }
+            st.p_value = binomial_two_sided_p_value(st.wins, st.losses);
         }
     }
 
     let elos = compute_bradley_terry_elo(&arm_keys, matches)?;
+    let elo_cis = bootstrap_bradley_terry_elo_ci(
+        &arm_keys,
+        matches,
+        DEFAULT_BOOTSTRAP_RESAMPLES,
+        DEFAULT_BOOTSTRAP_SEED,
+    )?;
     let mut ratings: Vec<ArenaModelRating> = arm_keys
         .iter()
         .map(|k| {
@@ -2787,10 +3729,15 @@ fn build_arm_pairwise_matrix(
             } else {
                 0.0
             };
+            let (elo_ci_low, elo_ci_high) = elo_cis
+                .get(k)
+                .map_or((None, None), |&(lo, hi)| (Some(lo), Some(hi)));
             ArenaModelRating {
                 rank: 0,
                 model: k.clone(),
                 elo: elos.get(k).copied().unwrap_or(ARENA_ELO_ANCHOR),
+                elo_ci_low,
+                elo_ci_high,
                 wins,
                 losses,
                 ties,
@@ -2930,9 +3877,16 @@ pub fn build_prompt_expander_report(
         let official_pe = official_pe_for_model(model_name);
         let has_official_pe = official_pe.is_some();
 
-        let arm1_list: Vec<&ArmOutcome> = recs.iter().map(|r| &r.arm1_raw).collect();
-        let arm2_list: Vec<&ArmOutcome> = recs.iter().map(|r| &r.arm2_official_pe).collect();
-        let arm3_list: Vec<&ArmOutcome> = recs.iter().map(|r| &r.arm3_universal_qwen4).collect();
+        let arm1_list: Vec<(EvalTrack, &ArmOutcome)> =
+            recs.iter().map(|r| (r.track, &r.arm1_raw)).collect();
+        let arm2_list: Vec<(EvalTrack, &ArmOutcome)> = recs
+            .iter()
+            .map(|r| (r.track, &r.arm2_official_pe))
+            .collect();
+        let arm3_list: Vec<(EvalTrack, &ArmOutcome)> = recs
+            .iter()
+            .map(|r| (r.track, &r.arm3_universal_qwen4))
+            .collect();
 
         let mut arm_stats = BTreeMap::new();
         arm_stats.insert(
@@ -2961,6 +3915,7 @@ pub fn build_prompt_expander_report(
             .collect();
         let (pairwise_matrix, elo_ratings) =
             build_arm_pairwise_matrix(&active_arms, &model_matches)?;
+        let model_by_track = build_track_summaries(recs)?;
 
         let wr_32 = pairwise_win_rate(
             &pairwise_matrix,
@@ -2988,6 +3943,7 @@ pub fn build_prompt_expander_report(
             arm_stats,
             pairwise_matrix,
             elo_ratings,
+            by_track: model_by_track,
             win_rate_3_vs_2: wr_32,
             win_rate_3_vs_1: wr_31,
             win_rate_2_vs_1: wr_21,
@@ -2996,9 +3952,16 @@ pub fn build_prompt_expander_report(
         });
     }
 
-    let all_arm1: Vec<&ArmOutcome> = records.iter().map(|r| &r.arm1_raw).collect();
-    let all_arm2: Vec<&ArmOutcome> = records.iter().map(|r| &r.arm2_official_pe).collect();
-    let all_arm3: Vec<&ArmOutcome> = records.iter().map(|r| &r.arm3_universal_qwen4).collect();
+    let all_arm1: Vec<(EvalTrack, &ArmOutcome)> =
+        records.iter().map(|r| (r.track, &r.arm1_raw)).collect();
+    let all_arm2: Vec<(EvalTrack, &ArmOutcome)> = records
+        .iter()
+        .map(|r| (r.track, &r.arm2_official_pe))
+        .collect();
+    let all_arm3: Vec<(EvalTrack, &ArmOutcome)> = records
+        .iter()
+        .map(|r| (r.track, &r.arm3_universal_qwen4))
+        .collect();
     let any_arm2 = records.iter().any(|r| r.has_official_pe);
 
     let mut overall_arm_stats = BTreeMap::new();
@@ -3028,6 +3991,8 @@ pub fn build_prompt_expander_report(
         .collect();
     let (overall_pairwise_matrix, overall_elo_ratings) =
         build_arm_pairwise_matrix(&overall_arms, &all_matches)?;
+    let all_rec_refs: Vec<&ItemComparisonRecord> = records.iter().collect();
+    let by_track = build_track_summaries(&all_rec_refs)?;
 
     let ov_32 = pairwise_win_rate(
         &overall_pairwise_matrix,
@@ -3050,9 +4015,16 @@ pub fn build_prompt_expander_report(
         // into `overall_arm_stats`, while also enforcing `Arm 3 > Arm 1` across ALL records.
         let pe_records: Vec<&ItemComparisonRecord> =
             records.iter().filter(|r| r.has_official_pe).collect();
-        let pe_arm1: Vec<&ArmOutcome> = pe_records.iter().map(|r| &r.arm1_raw).collect();
-        let pe_arm2: Vec<&ArmOutcome> = pe_records.iter().map(|r| &r.arm2_official_pe).collect();
-        let pe_arm3: Vec<&ArmOutcome> = pe_records.iter().map(|r| &r.arm3_universal_qwen4).collect();
+        let pe_arm1: Vec<(EvalTrack, &ArmOutcome)> =
+            pe_records.iter().map(|r| (r.track, &r.arm1_raw)).collect();
+        let pe_arm2: Vec<(EvalTrack, &ArmOutcome)> = pe_records
+            .iter()
+            .map(|r| (r.track, &r.arm2_official_pe))
+            .collect();
+        let pe_arm3: Vec<(EvalTrack, &ArmOutcome)> = pe_records
+            .iter()
+            .map(|r| (r.track, &r.arm3_universal_qwen4))
+            .collect();
         let mut pe_arm_stats = BTreeMap::new();
         pe_arm_stats.insert(
             PromptExpanderArm::Raw.as_str().to_owned(),
@@ -3111,6 +4083,10 @@ pub fn build_prompt_expander_report(
         evaluate_ordering_verdict(false, &overall_arm_stats, ov_32, ov_31, ov_21)
     };
 
+    let rewriter_str = rewriter_backend.into();
+    let judge_str = vlm_judge.into();
+    let self_judge_warning = detect_self_judge_warning(&rewriter_str, &judge_str);
+
     Ok(PromptExpanderReport {
         schema_version: PROMPT_EXPANDER_SCHEMA_VERSION,
         timestamp_utc: Timestamp::now().to_string(),
@@ -3118,13 +4094,15 @@ pub fn build_prompt_expander_report(
         git_sha: git_sha.into(),
         machine: machine.into(),
         gpu_model: gpu_model.into(),
-        rewriter_backend: rewriter_backend.into(),
-        vlm_judge: vlm_judge.into(),
+        rewriter_backend: rewriter_str,
+        vlm_judge: judge_str,
         vlm_preset,
         swap_debiasing,
+        self_judge_warning,
         overall_arm_stats,
         overall_pairwise_matrix,
         overall_elo_ratings,
+        by_track,
         overall_ordering_verdict,
         overall_ordering_notes,
         models,
@@ -3136,7 +4114,8 @@ pub fn build_prompt_expander_report(
 // 8. End-to-End 3-Arm Benchmark Runner
 // ============================================================================
 
-/// Configuration for [`run_prompt_expander_benchmark`].
+/// Configuration for [`run_prompt_expander_benchmark`] and
+/// [`run_prompt_expander_benchmark_with_scorers`].
 #[derive(Debug, Clone)]
 pub struct PromptExpanderConfig {
     pub cozy_bin: String,
@@ -3151,12 +4130,16 @@ pub struct PromptExpanderConfig {
     pub timeout_secs: u64,
     pub overwrite: bool,
     pub dry_run: bool,
+    /// When `true`, skip all rendering & rewriting and only score existing cached media under
+    /// `results_dir` (ideal for a consolidated scoring pass after sharded multi-pod rendering).
+    pub score_only: bool,
     pub strict_refs: bool,
     pub skip_pairwise: bool,
     pub swap_debiasing: bool,
     pub render_blind_sheets: bool,
     pub vlm_preset: VlmRubricPreset,
     pub vlm_max_side: usize,
+    pub vlm_batch_size: usize,
     pub video_cfg: VideoEvalConfig,
     pub profile_overrides: BTreeMap<String, String>,
     pub git_sha: String,
@@ -3178,12 +4161,14 @@ impl Default for PromptExpanderConfig {
             timeout_secs: 600,
             overwrite: false,
             dry_run: false,
+            score_only: false,
             strict_refs: false,
             skip_pairwise: false,
             swap_debiasing: true,
             render_blind_sheets: false,
             vlm_preset: VlmRubricPreset::VieScore,
             vlm_max_side: DEFAULT_VLM_MAX_SIDE,
+            vlm_batch_size: DEFAULT_COZY_VLM_BATCH_SIZE,
             video_cfg: VideoEvalConfig::default(),
             profile_overrides: BTreeMap::new(),
             git_sha: "unknown".to_owned(),
@@ -3192,13 +4177,27 @@ impl Default for PromptExpanderConfig {
     }
 }
 
+/// Optional native Strassen objective metric scorers for Prompt-Expander benchmarking.
+///
+/// Per owner decision (2026-12-15), FaceID / ArcFace is intentionally omitted from prompt-expander
+/// evaluation; `dinov2` measures general subject preservation on Track 3 (`ref`).
+#[derive(Default)]
+pub struct PromptExpanderScorers<'a> {
+    pub pickscore: Option<&'a NativeClipScorer>,
+    pub clip: Option<&'a NativeClipScorer>,
+    pub dinov2: Option<&'a NativeDinov2Scorer>,
+}
+
 /// Build the target-model request JSON payload for a specific `(model, item, arm)` with exact PE
-/// flag enforcement (`prompt_upsampling` / `magic_prompt`) and MiniMax-H3 soundscape/music routing.
-pub fn build_arm_request_payload(
+/// flag enforcement (`prompt_upsampling` / `magic_prompt`), MiniMax-H3 soundscape/music routing,
+/// and optional `negative_prompt` injection for tools that support it.
+#[allow(clippy::too_many_arguments)]
+pub fn build_arm_request_payload_with_negative(
     spec: &ModelSpec,
     item: &PromptExpanderItem,
     arm: PromptExpanderArm,
     active_prompt: &str,
+    negative_prompt: Option<&str>,
     datasets_dir: &Path,
     seed: u64,
     megapixels_override: Option<f32>,
@@ -3232,6 +4231,11 @@ pub fn build_arm_request_payload(
             };
             obj.insert(pe.flag_name, val);
         }
+        if let Some(neg) = negative_prompt.map(str::trim).filter(|s| !s.is_empty())
+            && supports_negative_for_tool(&spec.target)
+        {
+            obj.insert("negative_prompt".to_owned(), Value::String(neg.to_owned()));
+        }
         if let Some(music) = music_override {
             obj.insert("music".to_owned(), Value::String(music));
         }
@@ -3240,12 +4244,92 @@ pub fn build_arm_request_payload(
     Ok(payload)
 }
 
+/// Build the target-model request JSON payload for a specific `(model, item, arm)` with exact PE
+/// flag enforcement (`prompt_upsampling` / `magic_prompt`) and MiniMax-H3 soundscape/music routing.
+pub fn build_arm_request_payload(
+    spec: &ModelSpec,
+    item: &PromptExpanderItem,
+    arm: PromptExpanderArm,
+    active_prompt: &str,
+    datasets_dir: &Path,
+    seed: u64,
+    megapixels_override: Option<f32>,
+) -> Result<Value> {
+    build_arm_request_payload_with_negative(
+        spec,
+        item,
+        arm,
+        active_prompt,
+        None,
+        datasets_dir,
+        seed,
+        megapixels_override,
+    )
+}
+
+fn reset_cached_scores_for_rescore(outcome: &mut ArmOutcome) {
+    outcome.signal = None;
+    outcome.copy_paste = None;
+    outcome.video = None;
+    outcome.vlm = None;
+    outcome.vlm_components.clear();
+    outcome.ocr = None;
+    outcome.geneval = None;
+    outcome.dpg = None;
+    outcome.absence = None;
+    outcome.pick_score = None;
+    outcome.clip_t_sim = None;
+    outcome.dinov2_i = None;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn empty_arm_outcome(
+    arm: PromptExpanderArm,
+    status: ArmRunStatus,
+    prompt_sent: String,
+    negative_prompt_sent: Option<String>,
+    expanded_prompt: Option<String>,
+    expander_label: Option<String>,
+    rewrite_latency_ms: Option<u64>,
+    contracts: Option<PromptContractChecks>,
+    error: String,
+) -> ArmOutcome {
+    ArmOutcome {
+        arm,
+        status,
+        prompt_sent,
+        negative_prompt_sent,
+        expanded_prompt,
+        expander_label,
+        rewrite_latency_ms,
+        render_elapsed_s: None,
+        output_image: None,
+        output_video: None,
+        output_size: None,
+        contracts,
+        signal: None,
+        copy_paste: None,
+        video: None,
+        vlm: None,
+        vlm_components: BTreeMap::new(),
+        ocr: None,
+        geneval: None,
+        dpg: None,
+        absence: None,
+        pick_score: None,
+        clip_t_sim: None,
+        dinov2_i: None,
+        error,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_render_arm(
     spec: &ModelSpec,
     item: &PromptExpanderItem,
     arm: PromptExpanderArm,
     active_prompt: &str,
+    negative_prompt: Option<&str>,
     expanded_prompt_initial: Option<String>,
     expander_label: Option<String>,
     rewrite_latency_ms: Option<u64>,
@@ -3264,12 +4348,17 @@ fn execute_render_arm(
     let meta_path = out_dir.join(format!("{}.meta.json", item.id));
     let req_path = out_dir.join(format!("{}.request.json", item.id));
 
+    let neg_sent = negative_prompt
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && supports_negative_for_tool(&spec.target))
+        .map(str::to_owned);
+
     let existing_valid = if is_video {
         is_valid_video_file(&out_media)
     } else {
         is_valid_image_file(&out_media)
     };
-    if !cfg.dry_run && !cfg.overwrite && existing_valid {
+    if !cfg.dry_run && (!cfg.overwrite || cfg.score_only) && existing_valid {
         if let Ok(raw_meta) = fs::read_to_string(&meta_path)
             && let Ok(mut cached) = serde_json::from_str::<ArmOutcome>(&raw_meta)
         {
@@ -3277,6 +4366,9 @@ fn execute_render_arm(
             cached.status = ArmRunStatus::SkippedExisting;
             cached.output_image = (!is_video).then(|| out_str.clone());
             cached.output_video = is_video.then_some(out_str);
+            if cfg.score_only {
+                reset_cached_scores_for_rescore(&mut cached);
+            }
             return Ok(cached);
         }
         let out_str = out_media.to_string_lossy().into_owned();
@@ -3290,57 +4382,60 @@ fn execute_render_arm(
                 .ok()
                 .map(|(w, h, _)| [w, h])
         };
-        return Ok(ArmOutcome {
+        let mut out = empty_arm_outcome(
             arm,
-            status: ArmRunStatus::SkippedExisting,
-            prompt_sent: active_prompt.to_owned(),
-            expanded_prompt: expanded_prompt_initial,
+            ArmRunStatus::SkippedExisting,
+            active_prompt.to_owned(),
+            neg_sent,
+            expanded_prompt_initial,
             expander_label,
             rewrite_latency_ms,
-            render_elapsed_s: None,
-            output_image: (!is_video).then(|| out_str.clone()),
-            output_video: is_video.then_some(out_str),
-            output_size: out_size,
             contracts,
-            signal: None,
-            copy_paste: None,
-            video: None,
-            vlm: None,
-            ocr: None,
-            error: String::new(),
-        });
+            String::new(),
+        );
+        out.output_image = (!is_video).then(|| out_str.clone());
+        out.output_video = is_video.then_some(out_str);
+        out.output_size = out_size;
+        return Ok(out);
     }
 
-    let payload = build_arm_request_payload(
+    if cfg.score_only {
+        return Ok(empty_arm_outcome(
+            arm,
+            ArmRunStatus::NoOutput,
+            active_prompt.to_owned(),
+            neg_sent,
+            expanded_prompt_initial,
+            expander_label,
+            rewrite_latency_ms,
+            contracts,
+            format!("score-only: missing cached media at {}", out_media.display()),
+        ));
+    }
+
+    let payload = build_arm_request_payload_with_negative(
         spec,
         item,
         arm,
         active_prompt,
+        neg_sent.as_deref(),
         &cfg.datasets_dir,
         seed,
         cfg.megapixels_override,
     )?;
 
     if cfg.dry_run {
-        return Ok(ArmOutcome {
+        return Ok(empty_arm_outcome(
             arm,
-            status: ArmRunStatus::DryRun,
-            prompt_sent: active_prompt.to_owned(),
-            expanded_prompt: expanded_prompt_initial,
+            ArmRunStatus::DryRun,
+            active_prompt.to_owned(),
+            neg_sent,
+            expanded_prompt_initial,
             expander_label,
             rewrite_latency_ms,
-            render_elapsed_s: None,
-            output_image: None,
-            output_video: None,
-            output_size: None,
             contracts,
-            signal: None,
-            copy_paste: None,
-            video: None,
-            vlm: None,
-            ocr: None,
-            error: String::new(),
-        });
+            String::new(),
+        ));
     }
 
     let resolved_bin = resolve_cozy_bin(&cfg.cozy_bin)?;
@@ -3435,25 +4530,21 @@ fn execute_render_arm(
         contracts
     };
 
-    let outcome = ArmOutcome {
+    let mut outcome = empty_arm_outcome(
         arm,
         status,
-        prompt_sent: active_prompt.to_owned(),
-        expanded_prompt: captured_prompt,
+        active_prompt.to_owned(),
+        neg_sent,
+        captured_prompt,
         expander_label,
         rewrite_latency_ms,
-        render_elapsed_s: Some(elapsed_s),
-        output_image: (status == ArmRunStatus::Ok && !is_video).then(|| out_str.clone()),
-        output_video: (status == ArmRunStatus::Ok && is_video).then_some(out_str),
-        output_size,
-        contracts: arm_contracts,
-        signal: None,
-        copy_paste: None,
-        video: None,
-        vlm: None,
-        ocr: None,
+        arm_contracts,
         error,
-    };
+    );
+    outcome.render_elapsed_s = Some(elapsed_s);
+    outcome.output_image = (status == ArmRunStatus::Ok && !is_video).then(|| out_str.clone());
+    outcome.output_video = (status == ArmRunStatus::Ok && is_video).then_some(out_str);
+    outcome.output_size = output_size;
 
     fs::write(&meta_path, serde_json::to_string_pretty(&outcome)? + "\n")?;
     Ok(outcome)
@@ -3471,12 +4562,24 @@ fn load_arm_rgb(outcome: &ArmOutcome) -> Result<Option<RgbImage>> {
     Ok(Some(RgbImage::new(w as usize, h as usize, data)?))
 }
 
-fn score_arm_local_and_vlm<B: VlmJudgeBackend>(
+fn load_ref_rgb(path_opt: Option<&str>) -> Result<Option<RgbImage>> {
+    let Some(path_str) = path_opt else {
+        return Ok(None);
+    };
+    let p = Path::new(path_str);
+    if !p.is_file() {
+        return Ok(None);
+    }
+    let (w, h, data) = decode_image_file_rgb(p)?;
+    Ok(Some(RgbImage::new(w as usize, h as usize, data)?))
+}
+
+fn score_arm_local(
     item: &PromptExpanderItem,
     eval_item: &EvalItem,
     reference: Option<&RgbImage>,
     outcome: &mut ArmOutcome,
-    judge: Option<&VieScoreJudge<&B>>,
+    scorers: &PromptExpanderScorers<'_>,
     cfg: &PromptExpanderConfig,
 ) -> Result<()> {
     if !outcome.status.has_media() {
@@ -3486,38 +4589,29 @@ fn score_arm_local_and_vlm<B: VlmJudgeBackend>(
     if item.track == EvalTrack::VideoGeneration {
         if let Some(ref vid_str) = outcome.output_video {
             let vid_path = Path::new(vid_str);
-            if vid_path.is_file() {
-                if let Ok(Some((vmetrics, keyframes))) =
+            if vid_path.is_file()
+                && let Ok(Some((vmetrics, keyframes))) =
                     evaluate_video_file(vid_path, &cfg.video_cfg)
-                {
-                    outcome.video = Some(vmetrics);
-                    if let Some(j) = judge {
-                        let score_res = if j.supports_native_video() {
-                            j.judge_video_file(eval_item, vid_path, reference)
-                        } else if !keyframes.is_empty() {
-                            j.judge_video_frames(eval_item, &keyframes, reference)
-                        } else {
-                            continue_without_score()
-                        };
-                        match score_res {
-                            Ok(s) => outcome.vlm = Some(s),
-                            Err(e) => eprintln!(
-                                "warning: VLM video judge failed for `{}/{}`: {e}",
-                                item.id, outcome.arm
-                            ),
-                        }
+            {
+                if let Some(mid) = keyframes.get(keyframes.len() / 2) {
+                    if let Some(ps) = scorers.pickscore {
+                        outcome.pick_score =
+                            ps.pick_score(eval_item.effective_prompt_plain(), mid).ok();
                     }
-                } else if let Some(j) = judge
-                    && j.supports_native_video()
-                {
-                    match j.judge_video_file(eval_item, vid_path, reference) {
-                        Ok(s) => outcome.vlm = Some(s),
-                        Err(e) => eprintln!(
-                            "warning: VLM video judge failed for `{}/{}`: {e}",
-                            item.id, outcome.arm
-                        ),
+                    if let Some(clip) = scorers.clip
+                        && clip.has_text_encoder()
+                    {
+                        outcome.clip_t_sim = clip
+                            .clip_text_similarity(eval_item.effective_prompt_plain(), mid)
+                            .ok();
                     }
                 }
+                if let (Some(ref_img), Some(first), Some(dinov2)) =
+                    (reference, keyframes.first(), scorers.dinov2)
+                {
+                    outcome.dinov2_i = dinov2.dinov2_i(ref_img, first).ok();
+                }
+                outcome.video = Some(vmetrics);
             }
         }
         return Ok(());
@@ -3537,33 +4631,40 @@ fn score_arm_local_and_vlm<B: VlmJudgeBackend>(
             )
             .ok();
         }
-        if let Some(j) = judge {
-            match j.judge_item(eval_item, &img, reference) {
-                Ok(s) => outcome.vlm = Some(s),
-                Err(e) => eprintln!(
-                    "warning: VLM image judge failed for `{}/{}`: {e}",
-                    item.id, outcome.arm
-                ),
-            }
-            if !eval_item.expected_text.is_empty() || item.category == "typography_text" {
-                match grade_ocr_item(*j.backend(), eval_item, &img, true, cfg.vlm_max_side) {
-                    Ok(ocr_opt) => outcome.ocr = ocr_opt,
-                    Err(e) => eprintln!(
-                        "warning: OCR grader failed for `{}/{}`: {e}",
-                        item.id, outcome.arm
-                    ),
-                }
-            }
+        if let Some(ps) = scorers.pickscore {
+            outcome.pick_score = ps
+                .pick_score(eval_item.effective_prompt_plain(), &img)
+                .ok();
+        }
+        if let Some(clip) = scorers.clip
+            && clip.has_text_encoder()
+        {
+            outcome.clip_t_sim = clip
+                .clip_text_similarity(eval_item.effective_prompt_plain(), &img)
+                .ok();
+        }
+        if let (Some(ref_img), Some(dinov2)) = (reference, scorers.dinov2) {
+            outcome.dinov2_i = dinov2.dinov2_i(ref_img, &img).ok();
         }
     }
 
     Ok(())
 }
 
-fn continue_without_score() -> Result<VieScore> {
-    Err(EvalError::Judge(
-        "video has no extracted keyframes and backend does not support native video".into(),
-    ))
+fn arm_ref(rec: &ItemComparisonRecord, arm: PromptExpanderArm) -> &ArmOutcome {
+    match arm {
+        PromptExpanderArm::Raw => &rec.arm1_raw,
+        PromptExpanderArm::OfficialPe => &rec.arm2_official_pe,
+        PromptExpanderArm::UniversalQwen4 => &rec.arm3_universal_qwen4,
+    }
+}
+
+fn arm_mut(rec: &mut ItemComparisonRecord, arm: PromptExpanderArm) -> &mut ArmOutcome {
+    match arm {
+        PromptExpanderArm::Raw => &mut rec.arm1_raw,
+        PromptExpanderArm::OfficialPe => &mut rec.arm2_official_pe,
+        PromptExpanderArm::UniversalQwen4 => &mut rec.arm3_universal_qwen4,
+    }
 }
 
 fn stage_anon_video(src: &Path, dir: &Path, tag: &str) -> Result<PathBuf> {
@@ -3580,119 +4681,548 @@ fn stage_anon_video(src: &Path, dir: &Path, tag: &str) -> Result<PathBuf> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_blind_pair_match<B: VlmJudgeBackend>(
+fn build_pairwise_vlm_request<B: VlmJudgeBackend>(
     backend: &B,
-    eval_item: &EvalItem,
+    prompt: &str,
+    is_video: bool,
     reference: Option<&RgbImage>,
-    arm_a: &ArmOutcome,
-    arm_b: &ArmOutcome,
+    first: &ArmOutcome,
+    second: &ArmOutcome,
+    anon_dir: &Path,
+    tag: &str,
     cfg: &PromptExpanderConfig,
-) -> Result<Option<ArenaMatchRecord>> {
-    if !arm_a.status.has_media() || !arm_b.status.has_media() {
-        return Ok(None);
+) -> Result<Option<VlmRequest>> {
+    let mut images = Vec::new();
+    let mut videos = Vec::new();
+    if let Some(r) = reference {
+        images.push(VlmImage {
+            id: "ref".to_owned(),
+            image: resize_for_vlm(r, cfg.vlm_max_side)?,
+        });
     }
-
-    let is_video = eval_item.track == EvalTrack::VideoGeneration;
-    let prompt = build_pairwise_prompt(eval_item, cfg.vlm_preset, reference.is_some(), is_video);
-
-    let anon_dir = tempfile::Builder::new()
-        .prefix("cozy_eval_pe_pair_")
-        .tempdir()?;
-
-    let build_req = |first: &ArmOutcome, second: &ArmOutcome, pass: &str| -> Result<Option<VlmRequest>> {
-        let mut images = Vec::new();
-        let mut videos = Vec::new();
-        if let Some(r) = reference {
+    for (slot, out) in [("cand_1", first), ("cand_2", second)] {
+        if is_video {
+            let Some(ref vp) = out.output_video else {
+                return Ok(None);
+            };
+            let p = Path::new(vp);
+            if !p.is_file() {
+                return Ok(None);
+            }
+            if backend.supports_native_video() {
+                videos.push(stage_anon_video(p, anon_dir, &format!("{tag}_{slot}"))?);
+            } else {
+                match extract_video_data(p, &cfg.video_cfg)? {
+                    VideoExtractionOutcome::Extracted(data) if !data.keyframes.is_empty() => {
+                        let strip = render_filmstrip(&data.keyframes, 192, 0, 4)?;
+                        images.push(VlmImage {
+                            id: slot.to_owned(),
+                            image: resize_for_vlm(&strip, cfg.vlm_max_side.max(1536))?,
+                        });
+                    }
+                    _ => return Ok(None),
+                }
+            }
+        } else {
+            let Some(img) = load_arm_rgb(out)? else {
+                return Ok(None);
+            };
             images.push(VlmImage {
-                id: "ref".to_owned(),
-                image: resize_for_vlm(r, cfg.vlm_max_side)?,
+                id: slot.to_owned(),
+                image: resize_for_vlm(&img, cfg.vlm_max_side)?,
             });
         }
-        for (slot, out) in [("cand_1", first), ("cand_2", second)] {
-            if is_video {
-                let Some(ref vp) = out.output_video else {
-                    return Ok(None);
-                };
-                let p = Path::new(vp);
-                if !p.is_file() {
-                    return Ok(None);
-                }
-                if backend.supports_native_video() {
-                    videos.push(stage_anon_video(p, anon_dir.path(), &format!("{pass}_{slot}"))?);
-                } else {
-                    match extract_video_data(p, &cfg.video_cfg)? {
-                        VideoExtractionOutcome::Extracted(data) if !data.keyframes.is_empty() => {
-                            let strip = render_filmstrip(&data.keyframes, 192, 0, 4)?;
-                            images.push(VlmImage {
-                                id: slot.to_owned(),
-                                image: resize_for_vlm(&strip, cfg.vlm_max_side.max(1536))?,
-                            });
-                        }
-                        _ => return Ok(None),
-                    }
-                }
-            } else {
-                let Some(img) = load_arm_rgb(out)? else {
-                    return Ok(None);
-                };
-                images.push(VlmImage {
-                    id: slot.to_owned(),
-                    image: resize_for_vlm(&img, cfg.vlm_max_side)?,
-                });
+    }
+    Ok(Some(VlmRequest {
+        prompt: prompt.to_owned(),
+        images,
+        videos,
+        max_tokens: DEFAULT_VLM_MAX_TOKENS,
+        temperature: 0.0,
+        seed: 0,
+    }))
+}
+
+struct RecordEvalMeta<'a> {
+    item: &'a PromptExpanderItem,
+    eval_item_raw: EvalItem,
+}
+
+enum OwnedVlmMedia {
+    Image(RgbImage),
+    VideoFrames(Vec<RgbImage>),
+    VideoFile(PathBuf),
+}
+
+fn run_batched_vlm_scoring<B: VlmJudgeBackend>(
+    backend: &B,
+    records: &mut [ItemComparisonRecord],
+    metas: &[RecordEvalMeta<'_>],
+    cfg: &PromptExpanderConfig,
+) -> Result<()> {
+    let chunk_size = cfg.vlm_batch_size.clamp(1, MAX_COZY_RUN_BATCH_SIZE);
+    let judge = VieScoreJudge::new(backend)
+        .with_preset(cfg.vlm_preset)
+        .with_max_side(cfg.vlm_max_side);
+
+    // Collect all rendered `(rec_idx, arm)` slots once.
+    let mut rendered_slots: Vec<(usize, PromptExpanderArm)> = Vec::new();
+    for (rec_idx, rec) in records.iter().enumerate() {
+        for arm in PromptExpanderArm::all().iter().copied() {
+            if arm == PromptExpanderArm::OfficialPe && !rec.has_official_pe {
+                continue;
+            }
+            if arm_ref(rec, arm).status.has_media() {
+                rendered_slots.push((rec_idx, arm));
             }
         }
-        Ok(Some(VlmRequest {
-            prompt: prompt.clone(),
-            images,
-            videos,
-            max_tokens: DEFAULT_VLM_MAX_TOKENS,
-            temperature: 0.0,
-            seed: 0,
-        }))
-    };
+    }
 
-    let Some(fwd_req) = build_req(arm_a, arm_b, "fwd")? else {
-        return Ok(None);
-    };
-
-    let (fwd_raw, swap_raw) = if cfg.swap_debiasing {
-        let Some(swp_req) = build_req(arm_b, arm_a, "swp")? else {
-            return Ok(None);
-        };
-        let resps = backend.complete_batch(&[fwd_req, swp_req])?;
-        if resps.len() != 2 {
-            return Err(EvalError::Judge(format!(
-                "expected 2 pairwise verdicts, got {}",
-                resps.len()
-            )));
+    // 1. Batched Pointwise VLM Rubric (VIEScore / UnifiedReward / HPSv3 + component scores)
+    for chunk in rendered_slots.chunks(chunk_size) {
+        let mut active: Vec<(usize, PromptExpanderArm, OwnedVlmMedia, Option<RgbImage>)> =
+            Vec::with_capacity(chunk.len());
+        for &(rec_idx, arm) in chunk {
+            let rec = &records[rec_idx];
+            let outcome = arm_ref(rec, arm);
+            let ref_img = load_ref_rgb(rec.reference_image.as_deref())?;
+            if rec.track == EvalTrack::VideoGeneration {
+                if let Some(ref vid_str) = outcome.output_video {
+                    let vp = PathBuf::from(vid_str);
+                    if vp.is_file() {
+                        if judge.supports_native_video() {
+                            active.push((rec_idx, arm, OwnedVlmMedia::VideoFile(vp), ref_img));
+                        } else if let Ok(VideoExtractionOutcome::Extracted(data)) =
+                            extract_video_data(&vp, &cfg.video_cfg)
+                            && !data.keyframes.is_empty()
+                        {
+                            active.push((
+                                rec_idx,
+                                arm,
+                                OwnedVlmMedia::VideoFrames(data.keyframes),
+                                ref_img,
+                            ));
+                        }
+                    }
+                }
+            } else if let Some(img) = load_arm_rgb(outcome)? {
+                active.push((rec_idx, arm, OwnedVlmMedia::Image(img), ref_img));
+            }
         }
-        (resps[0].clone(), Some(resps[1].clone()))
-    } else {
-        (backend.complete(&fwd_req)?, None)
-    };
+        if active.is_empty() {
+            continue;
+        }
+        let batch_items: Vec<VlmBatchItem<'_>> = active
+            .iter()
+            .map(|(rec_idx, _, media, ref_img)| VlmBatchItem {
+                item: &metas[*rec_idx].eval_item_raw,
+                media: match media {
+                    OwnedVlmMedia::Image(img) => VlmBatchMedia::Image(img),
+                    OwnedVlmMedia::VideoFrames(frames) => VlmBatchMedia::VideoFrames(frames),
+                    OwnedVlmMedia::VideoFile(path) => VlmBatchMedia::VideoFile(path),
+                },
+                reference: ref_img.as_ref(),
+            })
+            .collect();
+        match judge.judge_batch_results_with_components(&batch_items) {
+            Ok(results) => {
+                for ((rec_idx, arm, _, _), res) in active.iter().zip(results) {
+                    match res {
+                        Ok((score, comps)) => {
+                            let out = arm_mut(&mut records[*rec_idx], *arm);
+                            out.vlm = Some(score);
+                            out.vlm_components = comps;
+                        }
+                        Err(e) => eprintln!(
+                            "warning: VLM pointwise judge failed for `{}/{}/{}`: {e}",
+                            records[*rec_idx].model, records[*rec_idx].item_id, arm
+                        ),
+                    }
+                }
+            }
+            Err(e) => eprintln!("warning: VLM pointwise batch failed: {e}"),
+        }
+    }
 
-    let fwd_verdict = parse_pairwise_verdict(&fwd_raw)?;
-    let (swapped_choice, swapped_rationale, outcome) = if let Some(s_raw) = swap_raw {
-        let swp_verdict = parse_pairwise_verdict(&s_raw)?;
-        let out = resolve_swapped_outcome(fwd_verdict.winner, swp_verdict.winner);
-        (Some(swp_verdict.winner), swp_verdict.rationale, out)
-    } else {
-        let out = resolve_single_outcome(fwd_verdict.winner);
-        (None, String::new(), out)
-    };
+    // 2. Batched GenEval Strict-AND Constraint Grading
+    let geneval_slots: Vec<(usize, PromptExpanderArm)> = rendered_slots
+        .iter()
+        .copied()
+        .filter(|&(rec_idx, _)| {
+            records[rec_idx].track != EvalTrack::VideoGeneration
+                && !metas[rec_idx].item.geneval_constraints.is_empty()
+        })
+        .collect();
+    for chunk in geneval_slots.chunks(chunk_size) {
+        let mut reqs = Vec::with_capacity(chunk.len());
+        let mut keys = Vec::with_capacity(chunk.len());
+        for &(rec_idx, arm) in chunk {
+            let outcome = arm_ref(&records[rec_idx], arm);
+            let Some(img) = load_arm_rgb(outcome)? else {
+                continue;
+            };
+            let meta = &metas[rec_idx];
+            reqs.push(VlmRequest {
+                prompt: build_geneval_prompt(&meta.eval_item_raw, &meta.item.geneval_constraints),
+                images: vec![VlmImage {
+                    id: "output".to_owned(),
+                    image: resize_for_vlm(&img, cfg.vlm_max_side)?,
+                }],
+                videos: Vec::new(),
+                max_tokens: DEFAULT_VLM_MAX_TOKENS.max(768),
+                temperature: 0.0,
+                seed: 0,
+            });
+            keys.push((rec_idx, arm));
+        }
+        if reqs.is_empty() {
+            continue;
+        }
+        match backend.complete_batch(&reqs) {
+            Ok(resps) => {
+                for ((rec_idx, arm), raw) in keys.into_iter().zip(resps) {
+                    let constraints = &metas[rec_idx].item.geneval_constraints;
+                    match parse_geneval_response(&raw, constraints) {
+                        Ok(verdicts) => {
+                            arm_mut(&mut records[rec_idx], arm).geneval =
+                                Some(evaluate_geneval_results(constraints, &verdicts));
+                        }
+                        Err(e) => eprintln!(
+                            "warning: GenEval parse failed for `{}/{}/{}`: {e}",
+                            records[rec_idx].model, records[rec_idx].item_id, arm
+                        ),
+                    }
+                }
+            }
+            Err(e) => eprintln!("warning: GenEval batch failed: {e}"),
+        }
+    }
 
-    Ok(Some(ArenaMatchRecord {
-        item_id: eval_item.id.clone(),
-        track: eval_item.track,
-        model_a: arm_a.arm.as_str().to_owned(),
-        model_b: arm_b.arm.as_str().to_owned(),
-        forward_choice: fwd_verdict.winner,
-        swapped_choice,
-        outcome,
-        forward_rationale: fwd_verdict.rationale,
-        swapped_rationale,
-        strip_path: None,
-    }))
+    // 3. Batched DPG-Bench Dependency-Graph VQA (presence + negative/absence nodes)
+    let dpg_slots: Vec<(usize, PromptExpanderArm)> = rendered_slots
+        .iter()
+        .copied()
+        .filter(|&(rec_idx, _)| {
+            records[rec_idx].track != EvalTrack::VideoGeneration
+                && !resolve_dpg_questions(&metas[rec_idx].eval_item_raw).is_empty()
+        })
+        .collect();
+    for chunk in dpg_slots.chunks(chunk_size) {
+        let mut reqs = Vec::with_capacity(chunk.len());
+        let mut keys: Vec<(usize, PromptExpanderArm, Vec<DpgQuestion>)> =
+            Vec::with_capacity(chunk.len());
+        for &(rec_idx, arm) in chunk {
+            let outcome = arm_ref(&records[rec_idx], arm);
+            let Some(img) = load_arm_rgb(outcome)? else {
+                continue;
+            };
+            let meta = &metas[rec_idx];
+            let qs = resolve_dpg_questions(&meta.eval_item_raw);
+            if qs.is_empty() {
+                continue;
+            }
+            reqs.push(VlmRequest {
+                prompt: build_dpg_vqa_prompt(&meta.eval_item_raw, &qs),
+                images: vec![VlmImage {
+                    id: "output".to_owned(),
+                    image: resize_for_vlm(&img, cfg.vlm_max_side)?,
+                }],
+                videos: Vec::new(),
+                max_tokens: DEFAULT_VLM_MAX_TOKENS.max(768),
+                temperature: 0.0,
+                seed: 0,
+            });
+            keys.push((rec_idx, arm, qs));
+        }
+        if reqs.is_empty() {
+            continue;
+        }
+        match backend.complete_batch(&reqs) {
+            Ok(resps) => {
+                for ((rec_idx, arm, qs), raw) in keys.into_iter().zip(resps) {
+                    match parse_dpg_vqa_response(&raw, &qs) {
+                        Ok(answers) => {
+                            arm_mut(&mut records[rec_idx], arm).dpg =
+                                Some(evaluate_dpg_dependency_graph(&qs, &answers));
+                        }
+                        Err(e) => eprintln!(
+                            "warning: DPG-Bench parse failed for `{}/{}/{}`: {e}",
+                            records[rec_idx].model, records[rec_idx].item_id, arm
+                        ),
+                    }
+                }
+            }
+            Err(e) => eprintln!("warning: DPG-Bench batch failed: {e}"),
+        }
+    }
+
+    // 4. Batched Explicit Absence / Negative-Constraint Checks
+    let absence_slots: Vec<(usize, PromptExpanderArm)> = rendered_slots
+        .iter()
+        .copied()
+        .filter(|&(rec_idx, _)| {
+            records[rec_idx].track != EvalTrack::VideoGeneration
+                && !metas[rec_idx].item.absence_checks.is_empty()
+        })
+        .collect();
+    for chunk in absence_slots.chunks(chunk_size) {
+        let mut reqs = Vec::with_capacity(chunk.len());
+        let mut keys = Vec::with_capacity(chunk.len());
+        for &(rec_idx, arm) in chunk {
+            let outcome = arm_ref(&records[rec_idx], arm);
+            let Some(img) = load_arm_rgb(outcome)? else {
+                continue;
+            };
+            let meta = &metas[rec_idx];
+            reqs.push(VlmRequest {
+                prompt: build_absence_prompt(&meta.eval_item_raw, &meta.item.absence_checks),
+                images: vec![VlmImage {
+                    id: "output".to_owned(),
+                    image: resize_for_vlm(&img, cfg.vlm_max_side)?,
+                }],
+                videos: Vec::new(),
+                max_tokens: DEFAULT_VLM_MAX_TOKENS.max(768),
+                temperature: 0.0,
+                seed: 0,
+            });
+            keys.push((rec_idx, arm));
+        }
+        if reqs.is_empty() {
+            continue;
+        }
+        match backend.complete_batch(&reqs) {
+            Ok(resps) => {
+                for ((rec_idx, arm), raw) in keys.into_iter().zip(resps) {
+                    let constraints = &metas[rec_idx].item.absence_checks;
+                    match parse_absence_response(&raw, constraints) {
+                        Ok(verdicts) => {
+                            arm_mut(&mut records[rec_idx], arm).absence =
+                                Some(evaluate_absence_results(constraints, &verdicts));
+                        }
+                        Err(e) => eprintln!(
+                            "warning: Absence check parse failed for `{}/{}/{}`: {e}",
+                            records[rec_idx].model, records[rec_idx].item_id, arm
+                        ),
+                    }
+                }
+            }
+            Err(e) => eprintln!("warning: Absence check batch failed: {e}"),
+        }
+    }
+
+    // 5. Batched OCR Exact-Text + Unsolicited-Gibberish Verification
+    let ocr_slots: Vec<(usize, PromptExpanderArm, Vec<String>)> = rendered_slots
+        .iter()
+        .copied()
+        .filter_map(|(rec_idx, arm)| {
+            if records[rec_idx].track == EvalTrack::VideoGeneration {
+                return None;
+            }
+            let meta = &metas[rec_idx];
+            let allow_extract = matches!(
+                meta.item.category.as_str(),
+                "typography_text" | "ocr_typography" | "text_edit"
+            );
+            let targets = effective_expected_text(&meta.eval_item_raw, allow_extract);
+            if !targets.is_empty() || meta.item.forbid_unsolicited_text {
+                Some((rec_idx, arm, targets))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for chunk in ocr_slots.chunks(chunk_size) {
+        let mut reqs = Vec::with_capacity(chunk.len());
+        let mut keys: Vec<(usize, PromptExpanderArm, Vec<String>)> =
+            Vec::with_capacity(chunk.len());
+        for (rec_idx, arm, targets) in chunk {
+            let outcome = arm_ref(&records[*rec_idx], *arm);
+            let Some(img) = load_arm_rgb(outcome)? else {
+                continue;
+            };
+            reqs.push(VlmRequest {
+                prompt: build_ocr_prompt(&metas[*rec_idx].eval_item_raw),
+                images: vec![VlmImage {
+                    id: "output".to_owned(),
+                    image: resize_for_vlm(&img, cfg.vlm_max_side.max(1024))?,
+                }],
+                videos: Vec::new(),
+                max_tokens: DEFAULT_VLM_MAX_TOKENS,
+                temperature: 0.0,
+                seed: 0,
+            });
+            keys.push((*rec_idx, *arm, targets.clone()));
+        }
+        if reqs.is_empty() {
+            continue;
+        }
+        match backend.complete_batch(&reqs) {
+            Ok(resps) => {
+                for ((rec_idx, arm, targets), raw) in keys.into_iter().zip(resps) {
+                    match parse_ocr_response(&raw) {
+                        Ok(extracted) => {
+                            arm_mut(&mut records[rec_idx], arm).ocr =
+                                Some(score_ocr_targets(&targets, &extracted));
+                        }
+                        Err(e) => eprintln!(
+                            "warning: OCR parse failed for `{}/{}/{}`: {e}",
+                            records[rec_idx].model, records[rec_idx].item_id, arm
+                        ),
+                    }
+                }
+            }
+            Err(e) => eprintln!("warning: OCR batch failed: {e}"),
+        }
+    }
+
+    // 6. Batched Position-Swap De-Biased Blind Pairwise Head-to-Head Matches
+    if !cfg.skip_pairwise {
+        let mut pair_jobs: Vec<(usize, PromptExpanderArm, PromptExpanderArm)> = Vec::new();
+        for (rec_idx, rec) in records.iter().enumerate() {
+            let pairs: &[(PromptExpanderArm, PromptExpanderArm)] = if rec.has_official_pe {
+                &[
+                    (PromptExpanderArm::UniversalQwen4, PromptExpanderArm::OfficialPe),
+                    (PromptExpanderArm::UniversalQwen4, PromptExpanderArm::Raw),
+                    (PromptExpanderArm::OfficialPe, PromptExpanderArm::Raw),
+                ]
+            } else {
+                &[(PromptExpanderArm::UniversalQwen4, PromptExpanderArm::Raw)]
+            };
+            for &(a, b) in pairs {
+                if arm_ref(rec, a).status.has_media() && arm_ref(rec, b).status.has_media() {
+                    pair_jobs.push((rec_idx, a, b));
+                }
+            }
+        }
+
+        let pairs_per_chunk = if cfg.swap_debiasing {
+            (chunk_size / 2).max(1)
+        } else {
+            chunk_size
+        };
+        for chunk in pair_jobs.chunks(pairs_per_chunk) {
+            let anon_dir = tempfile::Builder::new()
+                .prefix("cozy_eval_pe_pair_")
+                .tempdir()?;
+            let mut reqs = Vec::with_capacity(chunk.len() * if cfg.swap_debiasing { 2 } else { 1 });
+            let mut active_pairs: Vec<(usize, PromptExpanderArm, PromptExpanderArm)> =
+                Vec::with_capacity(chunk.len());
+
+            for (idx_in_chunk, &(rec_idx, arm_a, arm_b)) in chunk.iter().enumerate() {
+                let rec = &records[rec_idx];
+                let eval_item = &metas[rec_idx].eval_item_raw;
+                let ref_img = load_ref_rgb(rec.reference_image.as_deref())?;
+                let is_video = rec.track == EvalTrack::VideoGeneration;
+                let prompt = build_pairwise_prompt(
+                    eval_item,
+                    cfg.vlm_preset,
+                    ref_img.is_some(),
+                    is_video,
+                );
+                let out_a = arm_ref(rec, arm_a);
+                let out_b = arm_ref(rec, arm_b);
+                let Some(fwd) = build_pairwise_vlm_request(
+                    backend,
+                    &prompt,
+                    is_video,
+                    ref_img.as_ref(),
+                    out_a,
+                    out_b,
+                    anon_dir.path(),
+                    &format!("p{idx_in_chunk}_fwd"),
+                    cfg,
+                )?
+                else {
+                    continue;
+                };
+                if cfg.swap_debiasing {
+                    let Some(swp) = build_pairwise_vlm_request(
+                        backend,
+                        &prompt,
+                        is_video,
+                        ref_img.as_ref(),
+                        out_b,
+                        out_a,
+                        anon_dir.path(),
+                        &format!("p{idx_in_chunk}_swp"),
+                        cfg,
+                    )?
+                    else {
+                        continue;
+                    };
+                    reqs.push(fwd);
+                    reqs.push(swp);
+                } else {
+                    reqs.push(fwd);
+                }
+                active_pairs.push((rec_idx, arm_a, arm_b));
+            }
+            if reqs.is_empty() {
+                continue;
+            }
+            match backend.complete_batch(&reqs) {
+                Ok(resps) => {
+                    let stride = if cfg.swap_debiasing { 2 } else { 1 };
+                    if resps.len() != active_pairs.len() * stride {
+                        eprintln!(
+                            "warning: pairwise VLM batch returned {} responses for {} expected",
+                            resps.len(),
+                            active_pairs.len() * stride
+                        );
+                        continue;
+                    }
+                    for (pair_i, (rec_idx, arm_a, arm_b)) in active_pairs.into_iter().enumerate() {
+                        let fwd_raw = &resps[pair_i * stride];
+                        let fwd_verdict = match parse_pairwise_verdict(fwd_raw) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                eprintln!(
+                                    "warning: pairwise forward parse failed for `{}/{}` ({} vs {}): {e}",
+                                    records[rec_idx].model, records[rec_idx].item_id, arm_a, arm_b
+                                );
+                                continue;
+                            }
+                        };
+                        let (swapped_choice, swapped_rationale, outcome) = if cfg.swap_debiasing {
+                            let swp_raw = &resps[pair_i * stride + 1];
+                            match parse_pairwise_verdict(swp_raw) {
+                                Ok(swp) => {
+                                    let out = resolve_swapped_outcome(fwd_verdict.winner, swp.winner);
+                                    (Some(swp.winner), swp.rationale, out)
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "warning: pairwise swapped parse failed for `{}/{}` ({} vs {}): {e}",
+                                        records[rec_idx].model, records[rec_idx].item_id, arm_a, arm_b
+                                    );
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let out = resolve_single_outcome(fwd_verdict.winner);
+                            (None, String::new(), out)
+                        };
+                        let rec = &mut records[rec_idx];
+                        rec.pairwise_matches.push(ArenaMatchRecord {
+                            item_id: rec.item_id.clone(),
+                            track: rec.track,
+                            model_a: arm_a.as_str().to_owned(),
+                            model_b: arm_b.as_str().to_owned(),
+                            forward_choice: fwd_verdict.winner,
+                            swapped_choice,
+                            outcome,
+                            forward_rationale: fwd_verdict.rationale,
+                            swapped_rationale,
+                            strip_path: None,
+                        });
+                    }
+                }
+                Err(e) => eprintln!("warning: pairwise VLM batch failed: {e}"),
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Render an anonymized blind A / B (/ C) side-by-side PNG contact strip without revealing which
@@ -3754,13 +5284,16 @@ pub fn render_blind_abc_strip(
     Ok(())
 }
 
-/// Execute the full end-to-end 3-Arm Prompt-Expander Benchmark across `models` and `items`.
-pub fn run_prompt_expander_benchmark<R, J>(
+/// Execute the full end-to-end 3-Arm Prompt-Expander Benchmark across `models` and `items` with
+/// optional native Strassen reward/similarity scorers (`PickScore_v1`, `CLIP-T`, `DINOv2-I`) and
+/// batched VLM protocol + pairwise scoring.
+pub fn run_prompt_expander_benchmark_with_scorers<R, J>(
     models: &[ModelSpec],
     items: &[&PromptExpanderItem],
     corpus_name: &str,
     rewriter: Option<&R>,
     vlm_backend: Option<&J>,
+    scorers: &PromptExpanderScorers<'_>,
     cfg: &PromptExpanderConfig,
 ) -> Result<PromptExpanderReport>
 where
@@ -3775,17 +5308,12 @@ where
     for m in models {
         validate_target_label(&m.name)?;
     }
-    if !cfg.dry_run {
+    if !cfg.dry_run && !cfg.score_only {
         ensure_isolated_project(&cfg.project_dir, &cfg.cozy_bin, false)?;
     }
 
-    let judge_wrapper = vlm_backend.map(|b| {
-        VieScoreJudge::new(b)
-            .with_preset(cfg.vlm_preset)
-            .with_max_side(cfg.vlm_max_side)
-    });
-
     let mut records = Vec::new();
+    let mut eval_metas: Vec<RecordEvalMeta<'_>> = Vec::new();
     let sheets_dir = cfg.out_dir.join("blind_sheets");
 
     for spec in models {
@@ -3797,9 +5325,8 @@ where
             if !spec.supports_item(&probe_eval) {
                 continue;
             }
-            // Keep SDXL dialect-specific items targeted at SDXL checkpoints when running mixed
-            // image+SDXL sweeps unless explicitly filtered, while running all non-dialect T2I/Ref/Edit
-            // items across every image model.
+            // Keep legacy `sdxl_dialect` items targeted at SDXL checkpoints when running mixed
+            // sweeps, while running Large-N `aesthetic_sdxl_dialect` items across all image models.
             let is_sdxl_model = spec.name == "sdxl" || spec.name.starts_with("sdxl-");
             if item.category == "sdxl_dialect" && !is_sdxl_model {
                 continue;
@@ -3852,6 +5379,7 @@ where
                 PromptExpanderArm::Raw,
                 &item.draft_prompt,
                 None,
+                None,
                 Some("raw".to_owned()),
                 None,
                 None,
@@ -3866,6 +5394,7 @@ where
                     item,
                     PromptExpanderArm::OfficialPe,
                     &item.draft_prompt,
+                    None,
                     None,
                     Some(pe.checkpoint_label.clone()),
                     None,
@@ -3882,16 +5411,16 @@ where
 
             // --- Arm 3: Universal 4-bit Qwen4-35B + `rewrite.rs` (built-in PE OFF) ---
             let model_override = spec.model_overrides.get("model").cloned();
-            let model_tags = if is_sdxl_model && spec.name == "sdxl" {
-                Vec::new()
-            } else if spec.name == "sdxl-pony" {
-                vec!["dialect-pony".to_owned()]
-            } else if spec.name == "sdxl-illustrious" {
-                vec!["dialect-illustrious".to_owned()]
-            } else if spec.name == "sdxl-noobai" {
-                vec!["dialect-noobai".to_owned()]
-            } else {
-                item.dialect_tags.clone()
+            let model_tags = match spec.name.as_str() {
+                "sdxl" => Vec::new(),
+                "sdxl-pony" => vec!["dialect-pony".to_owned()],
+                "sdxl-pony-real" => vec!["dialect-pony".to_owned(), "photoreal".to_owned()],
+                "sdxl-illustrious" => vec!["dialect-illustrious".to_owned()],
+                "sdxl-illustrious-real" => {
+                    vec!["dialect-illustrious".to_owned(), "photoreal".to_owned()]
+                }
+                "sdxl-noobai" => vec!["dialect-noobai".to_owned()],
+                _ => item.dialect_tags.clone(),
             };
             let has_edit = item.track == EvalTrack::ImageEdit
                 || item.draft_prompt.to_ascii_lowercase().contains("<edit:");
@@ -3909,7 +5438,7 @@ where
             );
 
             // Check if Arm 3 already has a cached rendered output + metadata so we avoid redundant
-            // Qwen4 rewrites on resume.
+            // Qwen4 rewrites on resume or in `--score-only` mode.
             let arm3_out_dir = cfg
                 .results_dir
                 .join(&spec.name)
@@ -3918,7 +5447,7 @@ where
             let arm3_media = arm3_out_dir.join(format!("{}.{}", item.id, spec.output_extension()));
             let arm3_meta = arm3_out_dir.join(format!("{}.meta.json", item.id));
             let arm3_existing = !cfg.dry_run
-                && !cfg.overwrite
+                && (!cfg.overwrite || cfg.score_only)
                 && if spec.modality == ModelModality::Video {
                     is_valid_video_file(&arm3_media)
                 } else {
@@ -3934,7 +5463,24 @@ where
                 cached.status = ArmRunStatus::SkippedExisting;
                 cached.output_image = (!arm3_is_video).then(|| out_str.clone());
                 cached.output_video = arm3_is_video.then_some(out_str);
+                if cfg.score_only {
+                    reset_cached_scores_for_rescore(&mut cached);
+                }
                 cached
+            } else if cfg.score_only {
+                execute_render_arm(
+                    spec,
+                    item,
+                    PromptExpanderArm::UniversalQwen4,
+                    &item.draft_prompt,
+                    None,
+                    None,
+                    Some(format!("rewrite.rs:{}", profile.id)),
+                    None,
+                    None,
+                    seed,
+                    cfg,
+                )?
             } else if cfg.dry_run {
                 let dry_label = format!("rewrite.rs:{}", profile.id);
                 execute_render_arm(
@@ -3942,6 +5488,7 @@ where
                     item,
                     PromptExpanderArm::UniversalQwen4,
                     &format!("[DRY-RUN REWRITE via {}] {}", profile.id, item.draft_prompt),
+                    None,
                     Some(format!("[DRY-RUN profile={}]", profile.id)),
                     Some(dry_label),
                     Some(0),
@@ -3981,6 +5528,7 @@ where
                             item,
                             PromptExpanderArm::UniversalQwen4,
                             &out.rewritten_prompt,
+                            out.negative_prompt.as_deref(),
                             Some(out.rewritten_prompt.clone()),
                             Some(format!("rewrite.rs:{}", out.profile_id)),
                             Some(out.latency_ms),
@@ -3989,25 +5537,17 @@ where
                             cfg,
                         )?
                     }
-                    Err(e) => ArmOutcome {
-                        arm: PromptExpanderArm::UniversalQwen4,
-                        status: ArmRunStatus::RewriteFailed,
-                        prompt_sent: String::new(),
-                        expanded_prompt: None,
-                        expander_label: Some(format!("rewrite.rs:{}", profile.id)),
-                        rewrite_latency_ms: None,
-                        render_elapsed_s: None,
-                        output_image: None,
-                        output_video: None,
-                        output_size: None,
-                        contracts: None,
-                        signal: None,
-                        copy_paste: None,
-                        video: None,
-                        vlm: None,
-                        ocr: None,
-                        error: e.to_string(),
-                    },
+                    Err(e) => empty_arm_outcome(
+                        PromptExpanderArm::UniversalQwen4,
+                        ArmRunStatus::RewriteFailed,
+                        String::new(),
+                        None,
+                        None,
+                        Some(format!("rewrite.rs:{}", profile.id)),
+                        None,
+                        None,
+                        e.to_string(),
+                    ),
                 }
             } else {
                 return Err(EvalError::Config(
@@ -4015,57 +5555,20 @@ where
                 ));
             };
 
-            // --- Automated Pointwise Scoring & OCR (judged against ORIGINAL raw intent!) ---
+            // --- Local Native Strassen Scoring (Signal, SSIM/Copy-Paste, PickScore, CLIP-T, DINOv2-I) ---
             if !cfg.dry_run {
-                score_arm_local_and_vlm(
-                    item,
-                    &eval_item_raw,
-                    ref_rgb.as_ref(),
-                    &mut arm1,
-                    judge_wrapper.as_ref(),
-                    cfg,
-                )?;
+                score_arm_local(item, &eval_item_raw, ref_rgb.as_ref(), &mut arm1, scorers, cfg)?;
                 if has_official_pe {
-                    score_arm_local_and_vlm(
+                    score_arm_local(
                         item,
                         &eval_item_raw,
                         ref_rgb.as_ref(),
                         &mut arm2,
-                        judge_wrapper.as_ref(),
+                        scorers,
                         cfg,
                     )?;
                 }
-                score_arm_local_and_vlm(
-                    item,
-                    &eval_item_raw,
-                    ref_rgb.as_ref(),
-                    &mut arm3,
-                    judge_wrapper.as_ref(),
-                    cfg,
-                )?;
-            }
-
-            // --- Blind Pairwise Head-to-Head Matches (Position-Swap De-Biased) ---
-            let mut pairwise_matches = Vec::new();
-            if !cfg.dry_run
-                && !cfg.skip_pairwise
-                && let Some(vb) = vlm_backend
-            {
-                let pairs: Vec<(&ArmOutcome, &ArmOutcome)> = if has_official_pe {
-                    vec![(&arm3, &arm2), (&arm3, &arm1), (&arm2, &arm1)]
-                } else {
-                    vec![(&arm3, &arm1)]
-                };
-                for (a, b) in pairs {
-                    match run_blind_pair_match(vb, &eval_item_raw, ref_rgb.as_ref(), a, b, cfg) {
-                        Ok(Some(m)) => pairwise_matches.push(m),
-                        Ok(None) => {}
-                        Err(e) => eprintln!(
-                            "warning: pairwise judge failed for `{}/{}` ({} vs {}): {e}",
-                            spec.name, item.id, a.arm, b.arm
-                        ),
-                    }
-                }
+                score_arm_local(item, &eval_item_raw, ref_rgb.as_ref(), &mut arm3, scorers, cfg)?;
             }
 
             // --- Deterministic Blind A/B/C Mapping & Optional Contact Strip ---
@@ -4104,6 +5607,7 @@ where
                 }
             }
 
+            let intent_plain = eval_item_raw.prompt_plain.clone();
             records.push(ItemComparisonRecord {
                 model: spec.name.clone(),
                 target: spec.target.clone(),
@@ -4112,7 +5616,7 @@ where
                 category: item.category.clone(),
                 seed,
                 raw_draft: item.draft_prompt.clone(),
-                intent_plain: eval_item_raw.prompt_plain,
+                intent_plain,
                 reference_image: ref_path_resolved.map(|p| p.to_string_lossy().into_owned()),
                 has_official_pe,
                 arm1_raw: arm1,
@@ -4120,12 +5624,27 @@ where
                 arm3_universal_qwen4: arm3,
                 blind_mapping,
                 blind_strip_path,
-                pairwise_matches,
+                pairwise_matches: Vec::new(),
+            });
+            eval_metas.push(RecordEvalMeta {
+                item,
+                eval_item_raw,
             });
         }
     }
 
-    let rewriter_label = rewriter.map_or("dry-run", |r| r.name());
+    // --- Batched VLM Protocol & Blind Pairwise Scoring (judged against ORIGINAL raw intent!) ---
+    if !cfg.dry_run
+        && let Some(vb) = vlm_backend
+    {
+        run_batched_vlm_scoring(vb, &mut records, &eval_metas, cfg)?;
+    }
+
+    let rewriter_label = if cfg.score_only {
+        "score-only"
+    } else {
+        rewriter.map_or("dry-run", |r| r.name())
+    };
     let judge_label = vlm_backend.map_or("disabled", |b| b.name());
 
     build_prompt_expander_report(
@@ -4138,6 +5657,30 @@ where
         cfg.vlm_preset,
         cfg.swap_debiasing,
         records,
+    )
+}
+
+/// Execute the full end-to-end 3-Arm Prompt-Expander Benchmark across `models` and `items`.
+pub fn run_prompt_expander_benchmark<R, J>(
+    models: &[ModelSpec],
+    items: &[&PromptExpanderItem],
+    corpus_name: &str,
+    rewriter: Option<&R>,
+    vlm_backend: Option<&J>,
+    cfg: &PromptExpanderConfig,
+) -> Result<PromptExpanderReport>
+where
+    R: PromptRewriterBackend + ?Sized,
+    J: VlmJudgeBackend,
+{
+    run_prompt_expander_benchmark_with_scorers(
+        models,
+        items,
+        corpus_name,
+        rewriter,
+        vlm_backend,
+        &PromptExpanderScorers::default(),
+        cfg,
     )
 }
 
@@ -4160,12 +5703,51 @@ fn fmt_opt2(v: Option<f64>) -> String {
     v.map_or_else(|| "—".to_owned(), |x| format!("{x:.2}"))
 }
 
+fn fmt_opt3(v: Option<f64>) -> String {
+    v.map_or_else(|| "—".to_owned(), |x| format!("{x:.3}"))
+}
+
 fn fmt_pct(v: Option<f64>) -> String {
     v.map_or_else(|| "—".to_owned(), |x| format!("{:.1}%", x * 100.0))
 }
 
 fn fmt_ms(v: Option<f64>) -> String {
     v.map_or_else(|| "—".to_owned(), |x| format!("{x:.0} ms"))
+}
+
+fn fmt_elo_ci(r: &ArenaModelRating) -> String {
+    match (r.elo_ci_low, r.elo_ci_high) {
+        (Some(lo), Some(hi)) => format!("**{:.1}** [{lo:.1}, {hi:.1}]", r.elo),
+        _ => format!("**{:.1}**", r.elo),
+    }
+}
+
+fn fmt_elo_ci_plain(r: &ArenaModelRating) -> String {
+    match (r.elo_ci_low, r.elo_ci_high) {
+        (Some(lo), Some(hi)) => format!("{:.1} [{lo:.1}, {hi:.1}]", r.elo),
+        _ => format!("{:.1}", r.elo),
+    }
+}
+
+fn fmt_pairwise_cell(st: &PairwiseStats) -> String {
+    if st.total == 0 {
+        return "—".to_owned();
+    }
+    let ci = match (st.win_rate_ci_low, st.win_rate_ci_high) {
+        (Some(lo), Some(hi)) => format!(" [{:.0}–{:.0}%]", lo * 100.0, hi * 100.0),
+        _ => String::new(),
+    };
+    let p = st
+        .p_value
+        .map(|pv| {
+            if pv < 0.001 {
+                ", p<0.001".to_owned()
+            } else {
+                format!(", p={pv:.3}")
+            }
+        })
+        .unwrap_or_default();
+    format!("{:.1}%{ci} ({}/{}{p})", st.win_rate * 100.0, st.wins, st.total)
 }
 
 fn md_cell(s: &str) -> String {
@@ -4175,12 +5757,21 @@ fn md_cell(s: &str) -> String {
         .to_owned()
 }
 
-/// Render a deterministic Markdown scorecard summarizing all 3 arms, win-rate matrix, and
-/// `Arm 3 > Arm 2 > Arm 1` ordering verdicts.
+/// Render a deterministic Markdown scorecard summarizing all 3 arms, 4 metric families,
+/// per-track (`t2i`, `edit`, `ref`) breakdowns, win-rate matrix with 95% bootstrap CIs and exact
+/// binomial p-values, and `Arm 3 > Arm 2 > Arm 1` ordering verdicts.
 pub fn render_prompt_expander_markdown(report: &PromptExpanderReport) -> String {
     let mut lines = vec![
         "# Prompt-Expander 3-Arm Benchmark Scorecard (`#4457`)".to_owned(),
         String::new(),
+    ];
+
+    if let Some(ref warn) = report.self_judge_warning {
+        lines.push(format!("> [!WARNING]\n> {warn}"));
+        lines.push(String::new());
+    }
+
+    lines.extend([
         format!(
             "- **Overall Verdict (`Arm 3 > Arm 2 > Arm 1`):** `{}` — {}",
             report.overall_ordering_verdict.as_str(),
@@ -4196,28 +5787,53 @@ pub fn render_prompt_expander_markdown(report: &PromptExpanderReport) -> String 
         ),
         format!("- **Timestamp (UTC):** `{}`", report.timestamp_utc),
         String::new(),
-        "## Overall Arm Summary".to_owned(),
+        "## Overall Arm Summary (All 4 Metric Families)".to_owned(),
         String::new(),
-        "| Arm | Rendered | VIEScore O | SC | PQ | OCR Exact | Mentions OK | Quotes OK | Dialect OK | Rewrite Latency | Render (s) | Copy-Paste |".to_owned(),
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned(),
-    ];
+        "| Arm | Rendered | VLM O (SC / PQ) | GenEval | DPG | Absence | OCR Exact / Word | Unsol Text | PickScore | CLIP-T | DINOv2-I | GEdit G_O (SSIM) | Mentions / Quotes / JSON | Latency | Copy-Paste |".to_owned(),
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned(),
+    ]);
 
     for arm in PromptExpanderArm::all() {
         if let Some(st) = report.overall_arm_stats.get(arm.as_str()) {
+            let vlm_str = format!(
+                "**{}** ({} / {})",
+                fmt_opt2(st.mean_vlm_overall),
+                fmt_opt2(st.mean_vlm_sc),
+                fmt_opt2(st.mean_vlm_pq)
+            );
+            let ocr_str = format!(
+                "{} / {}",
+                fmt_pct(st.mean_ocr_exact),
+                fmt_pct(st.mean_ocr_word_acc)
+            );
+            let gedit_str = format!(
+                "{} ({})",
+                fmt_opt2(st.gedit_g_o),
+                fmt_opt3(st.mean_edit_ssim)
+            );
+            let contracts_str = format!(
+                "{} / {} / {}",
+                fmt_pct(st.mention_preservation_rate),
+                fmt_pct(st.quote_preservation_rate),
+                fmt_pct(st.json_schema_valid_rate)
+            );
             lines.push(format!(
-                "| **{}** | {}/{} | **{}** | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                "| **{}** | {}/{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                 arm.short_label(),
                 st.items_rendered,
                 st.items_total,
-                fmt_opt2(st.mean_vlm_overall),
-                fmt_opt2(st.mean_vlm_sc),
-                fmt_opt2(st.mean_vlm_pq),
-                fmt_pct(st.mean_ocr_exact),
-                fmt_pct(st.mention_preservation_rate),
-                fmt_pct(st.quote_preservation_rate),
-                fmt_pct(st.dialect_compliance_rate),
+                vlm_str,
+                fmt_pct(st.mean_geneval_strict),
+                fmt_pct(st.mean_dpg_score),
+                fmt_pct(st.mean_absence_pass),
+                ocr_str,
+                fmt_pct(st.unsolicited_text_rate),
+                fmt_opt2(st.mean_pick_score),
+                fmt_opt3(st.mean_clip_t),
+                fmt_opt3(st.mean_dinov2_i),
+                gedit_str,
+                contracts_str,
                 fmt_ms(st.mean_rewrite_latency_ms),
-                fmt_opt2(st.mean_render_elapsed_s),
                 st.copy_paste_count,
             ));
         }
@@ -4225,16 +5841,16 @@ pub fn render_prompt_expander_markdown(report: &PromptExpanderReport) -> String 
 
     if !report.overall_elo_ratings.is_empty() {
         lines.push(String::new());
-        lines.push("## Overall Pairwise Win-Rate Matrix & Bradley-Terry Elo".to_owned());
+        lines.push("## Overall Pairwise Win-Rate Matrix & Bradley-Terry Elo (95% Bootstrap CI)".to_owned());
         lines.push(String::new());
-        lines.push("| Rank | Arm | Elo | W | L | T | Bias-T | Win Rate |".to_owned());
+        lines.push("| Rank | Arm | Elo [95% CI] | W | L | T | Bias-T | Win Rate |".to_owned());
         lines.push("|---:|---|---:|---:|---:|---:|---:|---:|".to_owned());
         for r in &report.overall_elo_ratings {
             lines.push(format!(
-                "| {} | `{}` | **{:.1}** | {} | {} | {} | {} | {:.1}% |",
+                "| {} | `{}` | {} | {} | {} | {} | {} | {:.1}% |",
                 r.rank,
                 r.model,
-                r.elo,
+                fmt_elo_ci(r),
                 r.wins,
                 r.losses,
                 r.ties,
@@ -4267,7 +5883,7 @@ pub fn render_prompt_expander_markdown(report: &PromptExpanderReport) -> String 
                         .and_then(|r| r.get(*col_k))
                         && st.total > 0
                     {
-                        cells.push(format!("{:.1}% ({}/{})", st.win_rate * 100.0, st.wins, st.total));
+                        cells.push(fmt_pairwise_cell(st));
                     } else {
                         cells.push("—".to_owned());
                     }
@@ -4277,40 +5893,80 @@ pub fn render_prompt_expander_markdown(report: &PromptExpanderReport) -> String 
         }
     }
 
+    if !report.by_track.is_empty() {
+        lines.push(String::new());
+        lines.push("## Per-Track Breakdown (`t2i`, `edit`, `ref`)".to_owned());
+        for (track_key, ts) in &report.by_track {
+            lines.push(String::new());
+            lines.push(format!("### Track `{track_key}` ({} records)", ts.items_total));
+            lines.push(String::new());
+            lines.push("| Arm | Rendered | VLM O | GenEval | DPG | Absence | OCR Exact | PickScore | CLIP-T | DINOv2-I | GEdit G_SC / G_PQ / G_O | Edit SSIM | Mentions OK | Elo [95% CI] |".to_owned());
+            lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+            for arm in PromptExpanderArm::all() {
+                if let Some(st) = ts.arm_stats.get(arm.as_str()) {
+                    let elo_str = ts
+                        .elo_ratings
+                        .iter()
+                        .find(|r| r.model == arm.as_str())
+                        .map(fmt_elo_ci)
+                        .unwrap_or_else(|| "—".to_owned());
+                    let gedit = format!(
+                        "{} / {} / {}",
+                        fmt_opt2(st.gedit_g_sc),
+                        fmt_opt2(st.gedit_g_pq),
+                        fmt_opt2(st.gedit_g_o)
+                    );
+                    lines.push(format!(
+                        "| **{}** | {}/{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                        arm.short_label(),
+                        st.items_rendered,
+                        st.items_total,
+                        fmt_opt2(st.mean_vlm_overall),
+                        fmt_pct(st.mean_geneval_strict),
+                        fmt_pct(st.mean_dpg_score),
+                        fmt_pct(st.mean_absence_pass),
+                        fmt_pct(st.mean_ocr_exact),
+                        fmt_opt2(st.mean_pick_score),
+                        fmt_opt3(st.mean_clip_t),
+                        fmt_opt3(st.mean_dinov2_i),
+                        gedit,
+                        fmt_opt3(st.mean_edit_ssim),
+                        fmt_pct(st.mention_preservation_rate),
+                        elo_str,
+                    ));
+                }
+            }
+        }
+    }
+
     lines.push(String::new());
     lines.push("## Per-Model 3-Arm Scorecard".to_owned());
     lines.push(String::new());
-    lines.push("| Model | Mode | Arm 1 O | Arm 2 O | Arm 3 O | 3v2 WR | 3v1 WR | 2v1 WR | Arm 3 Latency | Verdict |".to_owned());
-    lines.push("|---|---|---:|---:|---:|---:|---:|---:|---:|---|".to_owned());
+    lines.push("| Model | Mode | Arm 1 O | Arm 2 O | Arm 3 O | A3 GenEval | A3 DPG | A3 Absence | A3 OCR | A3 PickScore | A3 DINOv2-I | A3 GEdit G_O | 3v2 WR | 3v1 WR | 2v1 WR | Arm 3 Latency | Verdict |".to_owned());
+    lines.push("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|".to_owned());
     for m in &report.models {
-        let o1 = m
-            .arm_stats
-            .get(PromptExpanderArm::Raw.as_str())
-            .and_then(|s| s.mean_vlm_overall);
-        let o2 = m
-            .arm_stats
-            .get(PromptExpanderArm::OfficialPe.as_str())
-            .and_then(|s| s.mean_vlm_overall);
-        let o3 = m
-            .arm_stats
-            .get(PromptExpanderArm::UniversalQwen4.as_str())
-            .and_then(|s| s.mean_vlm_overall);
-        let lat3 = m
-            .arm_stats
-            .get(PromptExpanderArm::UniversalQwen4.as_str())
-            .and_then(|s| s.mean_rewrite_latency_ms);
+        let s1 = m.arm_stats.get(PromptExpanderArm::Raw.as_str());
+        let s2 = m.arm_stats.get(PromptExpanderArm::OfficialPe.as_str());
+        let s3 = m.arm_stats.get(PromptExpanderArm::UniversalQwen4.as_str());
         let mode = if m.has_official_pe { "3-arm" } else { "2-arm" };
         lines.push(format!(
-            "| `{}` | {} | {} | {} | **{}** | {} | {} | {} | {} | **{}** |",
+            "| `{}` | {} | {} | {} | **{}** | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | **{}** |",
             md_cell(&m.model),
             mode,
-            fmt_opt2(o1),
-            fmt_opt2(o2),
-            fmt_opt2(o3),
+            fmt_opt2(s1.and_then(|s| s.mean_vlm_overall)),
+            fmt_opt2(s2.and_then(|s| s.mean_vlm_overall)),
+            fmt_opt2(s3.and_then(|s| s.mean_vlm_overall)),
+            fmt_pct(s3.and_then(|s| s.mean_geneval_strict)),
+            fmt_pct(s3.and_then(|s| s.mean_dpg_score)),
+            fmt_pct(s3.and_then(|s| s.mean_absence_pass)),
+            fmt_pct(s3.and_then(|s| s.mean_ocr_exact)),
+            fmt_opt2(s3.and_then(|s| s.mean_pick_score)),
+            fmt_opt3(s3.and_then(|s| s.mean_dinov2_i)),
+            fmt_opt2(s3.and_then(|s| s.gedit_g_o)),
             fmt_pct(m.win_rate_3_vs_2),
             fmt_pct(m.win_rate_3_vs_1),
             fmt_pct(m.win_rate_2_vs_1),
-            fmt_ms(lat3),
+            fmt_ms(s3.and_then(|s| s.mean_rewrite_latency_ms)),
             m.ordering_verdict.as_str(),
         ));
     }
@@ -4445,11 +6101,57 @@ fn render_arm_card_html(
             h.push_str("<span class=\"pill pill-bad\">COPY-PASTE</span>");
         }
     }
-    if let Some(ref ocr) = arm.ocr {
+    if let Some(ref ge) = arm.geneval {
+        let cls = if ge.strict_pass { "pill-ok" } else { "pill-bad" };
         h.push_str(&format!(
-            "<span class=\"pill pill-ocr\">OCR {:.0}% (Lev {:.2})</span>",
-            ocr.exact_match_accuracy * 100.0,
-            ocr.normalized_levenshtein
+            "<span class=\"pill {cls}\">GenEval {} ({:.0}%)</span>",
+            if ge.strict_pass { "PASS" } else { "FAIL" },
+            ge.constraint_pass_rate * 100.0
+        ));
+    }
+    if let Some(ref dpg) = arm.dpg {
+        h.push_str(&format!(
+            "<span class=\"pill pill-score\">DPG {:.0}% ({}/{})</span>",
+            dpg.item_score * 100.0,
+            dpg.nodes_passed,
+            dpg.nodes_total
+        ));
+    }
+    if let Some(ref abs) = arm.absence {
+        let cls = if abs.strict_pass { "pill-ok" } else { "pill-bad" };
+        h.push_str(&format!(
+            "<span class=\"pill {cls}\">Absence {}/{}</span>",
+            abs.checks_passed, abs.checks_total
+        ));
+    }
+    if let Some(ref ocr) = arm.ocr {
+        if !ocr.expected_targets.is_empty() {
+            h.push_str(&format!(
+                "<span class=\"pill pill-ocr\">OCR {:.0}% (Lev {:.2})</span>",
+                ocr.exact_match_accuracy * 100.0,
+                ocr.normalized_levenshtein
+            ));
+        }
+        if ocr.unsolicited_word_count > 0 {
+            h.push_str(&format!(
+                "<span class=\"pill pill-bad\">+{} unsol words</span>",
+                ocr.unsolicited_word_count
+            ));
+        }
+    }
+    if let Some(ps) = arm.pick_score {
+        h.push_str(&format!("<span class=\"pill pill-score\">Pick {ps:.2}</span>"));
+    }
+    if let Some(ct) = arm.clip_t_sim {
+        h.push_str(&format!("<span class=\"pill pill-score\">CLIP-T {ct:.3}</span>"));
+    }
+    if let Some(di) = arm.dinov2_i {
+        h.push_str(&format!("<span class=\"pill pill-score\">DINOv2 {di:.3}</span>"));
+    }
+    if let Some(ref cp) = arm.copy_paste {
+        h.push_str(&format!(
+            "<span class=\"pill pill-muted\">SSIM {:.3}</span>",
+            cp.ssim_luma
         ));
     }
     if let Some(ref c) = arm.contracts {
@@ -4484,6 +6186,13 @@ fn render_arm_card_html(
                 if ok { "OK" } else { "FAIL" }
             ));
         }
+        if let Some(ok) = c.json_schema_valid {
+            let cls = if ok { "pill-ok" } else { "pill-bad" };
+            h.push_str(&format!(
+                "<span class=\"pill {cls}\">JSON: {}</span>",
+                if ok { "OK" } else { "INVALID" }
+            ));
+        }
         h.push_str(&format!(
             "<span class=\"pill pill-muted\">{}w ({:.1}x)</span>",
             c.expanded_word_count, c.expansion_ratio
@@ -4509,6 +6218,14 @@ fn render_arm_card_html(
             escape_html(&exp_badge),
             escape_html(shown_prompt)
         ));
+        if let Some(ref neg) = arm.negative_prompt_sent
+            && !neg.is_empty()
+        {
+            h.push_str(&format!(
+                "<div class=\"prompt-label\" style=\"margin-top:6px\">Negative Prompt</div><pre>{}</pre>",
+                escape_html(neg)
+            ));
+        }
         h.push_str("</div>");
     }
 
@@ -4526,18 +6243,20 @@ fn render_arm_card_html(
 }
 
 /// Render a deterministic, self-contained side-by-side HTML visual & prompt comparison report
-/// (zero external assets/CDNs, built-in model/category filters + Blind A/B/C toggle).
+/// (zero external assets/CDNs, built-in model/track/category filters + Blind A/B/C toggle).
 pub fn render_prompt_expander_html(report: &PromptExpanderReport, html_dir: &Path) -> String {
     let mut models_list = Vec::new();
+    let mut tracks_set = BTreeSet::new();
     let mut cats_set = BTreeSet::new();
     for m in &report.models {
         models_list.push(m.model.clone());
     }
     for r in &report.records {
+        tracks_set.insert(r.track.as_str().to_owned());
         cats_set.insert(r.category.clone());
     }
 
-    let mut html = String::with_capacity(32 * 1024);
+    let mut html = String::with_capacity(48 * 1024);
     html.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     html.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
     html.push_str("<title>Cozy Prompt-Expander 3-Arm Benchmark (#4457)</title>\n");
@@ -4553,6 +6272,7 @@ pub fn render_prompt_expander_html(report: &PromptExpanderReport, html_dir: &Pat
 body { margin: 0; padding: 24px; background: var(--bg); color: var(--text); font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
 h1, h2, h3 { margin: 0 0 12px; font-weight: 600; }
 .meta-bar { color: var(--muted); font-size: 13px; margin-bottom: 20px; display: flex; flex-wrap: wrap; gap: 14px; }
+.warn-banner { background: rgba(241,196,15,.14); border: 1px solid rgba(241,196,15,.5); color: #f8e38c; border-radius: 10px; padding: 12px 16px; margin-bottom: 18px; font-size: 13px; }
 .badge { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; letter-spacing: .04em; }
 .badge-pass { background: rgba(46,204,113,.18); color: var(--pass); border: 1px solid rgba(46,204,113,.45); }
 .badge-warn { background: rgba(241,196,15,.18); color: var(--warn); border: 1px solid rgba(241,196,15,.45); }
@@ -4602,6 +6322,12 @@ body.blind-mode .blind-only { display: inline !important; }
         verdict_css_class(report.overall_ordering_verdict),
         escape_html(report.overall_ordering_verdict.as_str())
     ));
+    if let Some(ref warn) = report.self_judge_warning {
+        html.push_str(&format!(
+            "<div class=\"warn-banner\">{}</div>\n",
+            escape_html(warn)
+        ));
+    }
     html.push_str("<div class=\"meta-bar\">");
     html.push_str(&format!(
         "<span><strong>Ordering:</strong> {}</span>",
@@ -4627,64 +6353,126 @@ body.blind-mode .blind-only { display: inline !important; }
     html.push_str("</div>\n");
 
     // Overall summary panel
-    html.push_str("<div class=\"panel reveal-only\"><h2>Overall 3-Arm Summary</h2><table><thead><tr>");
-    html.push_str("<th>Arm</th><th>Rendered</th><th>VIEScore O</th><th>SC</th><th>PQ</th><th>OCR Exact</th><th>Mentions OK</th><th>Quotes OK</th><th>Dialect OK</th><th>Rewrite Latency</th><th>Render (s)</th><th>Copy-Paste</th>");
+    html.push_str("<div class=\"panel reveal-only\"><h2>Overall 3-Arm Summary (All 4 Metric Families)</h2><table><thead><tr>");
+    html.push_str("<th>Arm</th><th>Rendered</th><th>VLM O (SC/PQ)</th><th>GenEval</th><th>DPG</th><th>Absence</th><th>OCR Exact/Word</th><th>Unsol Text</th><th>PickScore</th><th>CLIP-T</th><th>DINOv2-I</th><th>GEdit G_O (SSIM)</th><th>Mentions/Quotes/JSON</th><th>Latency</th><th>Copy-Paste</th>");
     html.push_str("</tr></thead><tbody>");
     for arm in PromptExpanderArm::all() {
         if let Some(st) = report.overall_arm_stats.get(arm.as_str()) {
+            let vlm_s = format!(
+                "{} ({}/{})",
+                fmt_opt2(st.mean_vlm_overall),
+                fmt_opt2(st.mean_vlm_sc),
+                fmt_opt2(st.mean_vlm_pq)
+            );
+            let ocr_s = format!(
+                "{} / {}",
+                fmt_pct(st.mean_ocr_exact),
+                fmt_pct(st.mean_ocr_word_acc)
+            );
+            let gedit_s = format!(
+                "{} ({})",
+                fmt_opt2(st.gedit_g_o),
+                fmt_opt3(st.mean_edit_ssim)
+            );
+            let contracts_s = format!(
+                "{} / {} / {}",
+                fmt_pct(st.mention_preservation_rate),
+                fmt_pct(st.quote_preservation_rate),
+                fmt_pct(st.json_schema_valid_rate)
+            );
             html.push_str(&format!(
-                "<tr><td><strong>{}</strong></td><td>{}/{}</td><td><strong>{}</strong></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                "<tr><td><strong>{}</strong></td><td>{}/{}</td><td><strong>{}</strong></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                 escape_html(arm.short_label()),
                 st.items_rendered,
                 st.items_total,
-                escape_html(&fmt_opt2(st.mean_vlm_overall)),
-                escape_html(&fmt_opt2(st.mean_vlm_sc)),
-                escape_html(&fmt_opt2(st.mean_vlm_pq)),
-                escape_html(&fmt_pct(st.mean_ocr_exact)),
-                escape_html(&fmt_pct(st.mention_preservation_rate)),
-                escape_html(&fmt_pct(st.quote_preservation_rate)),
-                escape_html(&fmt_pct(st.dialect_compliance_rate)),
+                escape_html(&vlm_s),
+                escape_html(&fmt_pct(st.mean_geneval_strict)),
+                escape_html(&fmt_pct(st.mean_dpg_score)),
+                escape_html(&fmt_pct(st.mean_absence_pass)),
+                escape_html(&ocr_s),
+                escape_html(&fmt_pct(st.unsolicited_text_rate)),
+                escape_html(&fmt_opt2(st.mean_pick_score)),
+                escape_html(&fmt_opt3(st.mean_clip_t)),
+                escape_html(&fmt_opt3(st.mean_dinov2_i)),
+                escape_html(&gedit_s),
+                escape_html(&contracts_s),
                 escape_html(&fmt_ms(st.mean_rewrite_latency_ms)),
-                escape_html(&fmt_opt2(st.mean_render_elapsed_s)),
                 st.copy_paste_count,
             ));
         }
     }
     html.push_str("</tbody></table></div>\n");
 
+    // Per-track breakdown panel
+    if !report.by_track.is_empty() {
+        html.push_str("<div class=\"panel reveal-only\"><h2>Per-Track Breakdown (t2i / edit / ref)</h2>");
+        for (track_key, ts) in &report.by_track {
+            html.push_str(&format!(
+                "<h3>Track <code>{}</code> ({} records)</h3><table><thead><tr>",
+                escape_html(track_key),
+                ts.items_total
+            ));
+            html.push_str("<th>Arm</th><th>Rendered</th><th>VLM O</th><th>GenEval</th><th>DPG</th><th>Absence</th><th>OCR Exact</th><th>PickScore</th><th>CLIP-T</th><th>DINOv2-I</th><th>GEdit G_O</th><th>Edit SSIM</th><th>Mentions OK</th><th>Elo [95% CI]</th>");
+            html.push_str("</tr></thead><tbody>");
+            for arm in PromptExpanderArm::all() {
+                if let Some(st) = ts.arm_stats.get(arm.as_str()) {
+                    let elo_s = ts
+                        .elo_ratings
+                        .iter()
+                        .find(|r| r.model == arm.as_str())
+                        .map(fmt_elo_ci_plain)
+                        .unwrap_or_else(|| "—".to_owned());
+                    html.push_str(&format!(
+                        "<tr><td><strong>{}</strong></td><td>{}/{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                        escape_html(arm.short_label()),
+                        st.items_rendered,
+                        st.items_total,
+                        escape_html(&fmt_opt2(st.mean_vlm_overall)),
+                        escape_html(&fmt_pct(st.mean_geneval_strict)),
+                        escape_html(&fmt_pct(st.mean_dpg_score)),
+                        escape_html(&fmt_pct(st.mean_absence_pass)),
+                        escape_html(&fmt_pct(st.mean_ocr_exact)),
+                        escape_html(&fmt_opt2(st.mean_pick_score)),
+                        escape_html(&fmt_opt3(st.mean_clip_t)),
+                        escape_html(&fmt_opt3(st.mean_dinov2_i)),
+                        escape_html(&fmt_opt2(st.gedit_g_o)),
+                        escape_html(&fmt_opt3(st.mean_edit_ssim)),
+                        escape_html(&fmt_pct(st.mention_preservation_rate)),
+                        escape_html(&elo_s),
+                    ));
+                }
+            }
+            html.push_str("</tbody></table>");
+        }
+        html.push_str("</div>\n");
+    }
+
     // Per-model table
     html.push_str("<div class=\"panel reveal-only\"><h2>Per-Model Leaderboard &amp; Win-Rate Matrix</h2><table><thead><tr>");
-    html.push_str("<th>Model</th><th>Mode</th><th>Official PE</th><th>Arm 1 O</th><th>Arm 2 O</th><th>Arm 3 O</th><th>3v2 WR</th><th>3v1 WR</th><th>2v1 WR</th><th>Arm 3 Latency</th><th>Verdict</th>");
+    html.push_str("<th>Model</th><th>Mode</th><th>Official PE</th><th>Arm 1 O</th><th>Arm 2 O</th><th>Arm 3 O</th><th>A3 GenEval</th><th>A3 DPG</th><th>A3 Absence</th><th>A3 OCR</th><th>A3 PickScore</th><th>A3 DINOv2</th><th>3v2 WR</th><th>3v1 WR</th><th>2v1 WR</th><th>Latency</th><th>Verdict</th>");
     html.push_str("</tr></thead><tbody>");
     for m in &report.models {
-        let o1 = m
-            .arm_stats
-            .get(PromptExpanderArm::Raw.as_str())
-            .and_then(|s| s.mean_vlm_overall);
-        let o2 = m
-            .arm_stats
-            .get(PromptExpanderArm::OfficialPe.as_str())
-            .and_then(|s| s.mean_vlm_overall);
-        let o3 = m
-            .arm_stats
-            .get(PromptExpanderArm::UniversalQwen4.as_str())
-            .and_then(|s| s.mean_vlm_overall);
-        let lat3 = m
-            .arm_stats
-            .get(PromptExpanderArm::UniversalQwen4.as_str())
-            .and_then(|s| s.mean_rewrite_latency_ms);
+        let s1 = m.arm_stats.get(PromptExpanderArm::Raw.as_str());
+        let s2 = m.arm_stats.get(PromptExpanderArm::OfficialPe.as_str());
+        let s3 = m.arm_stats.get(PromptExpanderArm::UniversalQwen4.as_str());
         html.push_str(&format!(
-            "<tr><td><strong>{}</strong></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><strong>{}</strong></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><span class=\"badge {}\">{}</span></td></tr>",
+            "<tr><td><strong>{}</strong></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><strong>{}</strong></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><span class=\"badge {}\">{}</span></td></tr>",
             escape_html(&m.model),
             if m.has_official_pe { "3-arm" } else { "2-arm" },
             escape_html(m.official_pe_label.as_deref().unwrap_or("—")),
-            escape_html(&fmt_opt2(o1)),
-            escape_html(&fmt_opt2(o2)),
-            escape_html(&fmt_opt2(o3)),
+            escape_html(&fmt_opt2(s1.and_then(|s| s.mean_vlm_overall))),
+            escape_html(&fmt_opt2(s2.and_then(|s| s.mean_vlm_overall))),
+            escape_html(&fmt_opt2(s3.and_then(|s| s.mean_vlm_overall))),
+            escape_html(&fmt_pct(s3.and_then(|s| s.mean_geneval_strict))),
+            escape_html(&fmt_pct(s3.and_then(|s| s.mean_dpg_score))),
+            escape_html(&fmt_pct(s3.and_then(|s| s.mean_absence_pass))),
+            escape_html(&fmt_pct(s3.and_then(|s| s.mean_ocr_exact))),
+            escape_html(&fmt_opt2(s3.and_then(|s| s.mean_pick_score))),
+            escape_html(&fmt_opt3(s3.and_then(|s| s.mean_dinov2_i))),
             escape_html(&fmt_pct(m.win_rate_3_vs_2)),
             escape_html(&fmt_pct(m.win_rate_3_vs_1)),
             escape_html(&fmt_pct(m.win_rate_2_vs_1)),
-            escape_html(&fmt_ms(lat3)),
+            escape_html(&fmt_ms(s3.and_then(|s| s.mean_rewrite_latency_ms))),
             verdict_css_class(m.ordering_verdict),
             escape_html(m.ordering_verdict.as_str()),
         ));
@@ -4698,6 +6486,14 @@ body.blind-mode .blind-only { display: inline !important; }
         html.push_str(&format!(
             "<option value=\"{0}\">{0}</option>",
             escape_html(m)
+        ));
+    }
+    html.push_str("</select></label>");
+    html.push_str("<label>Track: <select id=\"filter-track\"><option value=\"\">All Tracks</option>");
+    for t in &tracks_set {
+        html.push_str(&format!(
+            "<option value=\"{0}\">{0}</option>",
+            escape_html(t)
         ));
     }
     html.push_str("</select></label>");
@@ -4716,8 +6512,9 @@ body.blind-mode .blind-only { display: inline !important; }
     html.push_str("<div id=\"items-container\">\n");
     for rec in &report.records {
         html.push_str(&format!(
-            "<div class=\"item-card\" data-model=\"{}\" data-category=\"{}\">",
+            "<div class=\"item-card\" data-model=\"{}\" data-track=\"{}\" data-category=\"{}\">",
             escape_html(&rec.model),
+            escape_html(rec.track.as_str()),
             escape_html(&rec.category)
         ));
         html.push_str("<div class=\"item-top\">");
@@ -4745,8 +6542,6 @@ body.blind-mode .blind-only { display: inline !important; }
             ));
         }
 
-        // Order cards according to deterministic blind slot order in CSS/DOM so Blind mode shuffles
-        // cleanly while Reveal mode displays Arm 1 | Arm 2 | Arm 3 cleanly via JS flex/grid order.
         let slot_for = |target_arm: PromptExpanderArm| -> &'static str {
             if rec.blind_mapping.slot_a == target_arm {
                 "A"
@@ -4782,16 +6577,19 @@ body.blind-mode .blind-only { display: inline !important; }
         r#"<script>
 (function() {
   const selModel = document.getElementById('filter-model');
+  const selTrack = document.getElementById('filter-track');
   const selCat = document.getElementById('filter-cat');
   const btnBlind = document.getElementById('toggle-blind');
   const cards = Array.from(document.querySelectorAll('.item-card'));
   function applyFilters() {
     const m = selModel.value;
+    const t = selTrack.value;
     const c = selCat.value;
     for (const card of cards) {
       const okM = !m || card.dataset.model === m;
+      const okT = !t || card.dataset.track === t;
       const okC = !c || card.dataset.category === c;
-      card.style.display = (okM && okC) ? '' : 'none';
+      card.style.display = (okM && okT && okC) ? '' : 'none';
     }
   }
   function applyBlindOrder(blind) {
@@ -4809,6 +6607,7 @@ body.blind-mode .blind-only { display: inline !important; }
     }
   }
   selModel.addEventListener('change', applyFilters);
+  selTrack.addEventListener('change', applyFilters);
   selCat.addEventListener('change', applyFilters);
   btnBlind.addEventListener('click', () => {
     const blind = document.body.classList.toggle('blind-mode');
@@ -4829,6 +6628,9 @@ body.blind-mode .blind-only { display: inline !important; }
 mod tests {
     use super::*;
     use crate::metrics::vlm_judge::PairwiseChoice;
+    use crate::pe_corpus::{
+        apply_item_shard, large_n_prompt_expander_corpus, parse_shard_spec, resolve_corpus_preset,
+    };
 
     struct MockRewriter {
         response: String,
@@ -4842,6 +6644,7 @@ mod tests {
         fn rewrite(&self, req: &RewriteCallRequest) -> Result<RewriteCallOutput> {
             Ok(RewriteCallOutput {
                 rewritten_prompt: self.response.clone(),
+                negative_prompt: None,
                 latency_ms: 420,
                 profile_id: req.profile.id.clone(),
                 raw_response: self.response.clone(),
@@ -4867,6 +6670,155 @@ mod tests {
         ] {
             assert!(cats.contains(required), "missing corpus category `{required}`");
         }
+    }
+
+    #[test]
+    fn large_n_corpus_validates_144_items_across_all_three_first_class_tracks() {
+        let corpus = large_n_prompt_expander_corpus();
+        corpus.validate().expect("large-n corpus must validate");
+        assert_eq!(corpus.items.len(), 144);
+        assert_eq!(resolve_corpus_preset("large-n").unwrap().items.len(), 144);
+        assert_eq!(resolve_corpus_preset("default").unwrap().items.len(), 21);
+
+        let t2i: Vec<_> = corpus
+            .items
+            .iter()
+            .filter(|i| i.track == EvalTrack::TextToImage)
+            .collect();
+        let edit: Vec<_> = corpus
+            .items
+            .iter()
+            .filter(|i| i.track == EvalTrack::ImageEdit)
+            .collect();
+        let refs: Vec<_> = corpus
+            .items
+            .iter()
+            .filter(|i| i.track == EvalTrack::ReferenceIdentity)
+            .collect();
+        assert_eq!(t2i.len(), 112);
+        assert_eq!(edit.len(), 16);
+        assert_eq!(refs.len(), 16);
+
+        // Verify all 6 GenEval constraint categories are represented
+        let ge_cats: BTreeSet<&str> = t2i
+            .iter()
+            .flat_map(|i| i.geneval_constraints.iter().map(|c| c.category_name()))
+            .collect();
+        for cat in [
+            "single_object",
+            "two_object",
+            "counting",
+            "colors",
+            "position",
+            "color_attr",
+        ] {
+            assert!(ge_cats.contains(cat), "missing GenEval category `{cat}`");
+        }
+
+        // Verify explicit absence / negative-constraint items exist across T2I, Edit, and Ref
+        assert!(t2i.iter().filter(|i| !i.absence_checks.is_empty()).count() >= 12);
+        assert!(
+            t2i.iter()
+                .flat_map(|i| i.dpg_questions.iter())
+                .any(|q| q.expected.as_deref() == Some("no"))
+        );
+        assert!(t2i.iter().filter(|i| i.forbid_unsolicited_text).count() >= 12);
+        assert!(t2i.iter().filter(|i| !i.expected_text.is_empty()).count() == 24);
+
+        // Verify all Track 2 edit items carry `<edit:ref1>` and Track 3 ref items carry `<ref1>`
+        for it in &edit {
+            assert!(
+                it.draft_prompt.contains("<edit:ref1>"),
+                "edit item {} missing <edit:ref1>",
+                it.id
+            );
+            assert!(it.reference_path().is_some());
+        }
+        for it in &refs {
+            assert!(
+                it.draft_prompt.contains("<ref1>"),
+                "ref item {} missing <ref1>",
+                it.id
+            );
+            assert!(it.reference_path().is_some());
+            assert!(!it.dpg_questions.is_empty());
+        }
+
+        // Verify deterministic sharding covers all 144 items with zero overlap
+        let all_refs: Vec<&PromptExpanderItem> = corpus.items.iter().collect();
+        let mut combined = Vec::new();
+        for shard_idx in 1..=4 {
+            let (s, t) = parse_shard_spec(&format!("{shard_idx}/4")).unwrap();
+            let slice = apply_item_shard(&all_refs, Some((s, t)));
+            assert_eq!(slice.len(), 36);
+            combined.extend(slice.into_iter().map(|i| i.id.clone()));
+        }
+        assert_eq!(combined.len(), 144);
+        let uniq: BTreeSet<_> = combined.into_iter().collect();
+        assert_eq!(uniq.len(), 144);
+    }
+
+    #[test]
+    fn rewrite_profile_4561_json_repair_negative_split_and_pony_prefix_work() {
+        // 1. Fibo-2 JSON EOF-brace repair
+        let fibo_profile = resolve_rewrite_profile("fibo-2", "fibo-2/generate", None, &[], false);
+        assert!(fibo_profile.json_output);
+        let repaired = clean_rewritten_prompt_for_profile(
+            r#"{"short_description":"red mug on table","objects":[{"description":"mug"}]"#,
+            Some(&fibo_profile.id),
+        );
+        assert!(serde_json::from_str::<Value>(&repaired).is_ok());
+
+        // 2. Pony V6 split POSITIVE / NEGATIVE + positive-prefix contract check
+        let pony_profile = resolve_rewrite_profile(
+            "sdxl-pony",
+            "sdxl/generate",
+            Some("purplesmartai/pony-diffusion-v6-xl@0.1.0"),
+            &["dialect-pony".to_owned()],
+            false,
+        );
+        let (pos, neg) = parse_split_rewrite_output(
+            "POSITIVE:\nscore_9, score_8_up, score_7_up, source_anime, 1girl, cyber samurai\n\nNEGATIVE:\nscore_6, score_5, score_4, worst quality, blurry",
+            true,
+            Some(&pony_profile.id),
+        );
+        assert!(pos.starts_with("score_9, score_8_up, score_7_up"));
+        assert!(neg.as_deref().is_some_and(|n| n.contains("score_6")));
+
+        // Positive leaking score_6_up must fail Pony dialect compliance!
+        let bad_pony = check_prompt_contracts(
+            "cyber samurai",
+            "score_9, score_8_up, score_7_up, score_6_up, 1girl",
+            "dialect-pony",
+            false,
+        );
+        assert_eq!(bad_pony.dialect_compliant, Some(false));
+
+        // 3. Self-judge detector flags Qwen4 judging Qwen4, stays silent for Gemma/Qwen3.6/Gemini
+        assert!(detect_self_judge_warning("cozy-run:qwen4/ask", "cozy-run:qwen4/ask@h100").is_some());
+        assert!(detect_self_judge_warning("calcifer-rewrite:http://127.0.0.1:8881", "cozy-run:qwen4/ask@h100").is_some());
+        assert!(detect_self_judge_warning("cozy-run:qwen4/ask", "openai-http:google/gemma-4-31b-it").is_none());
+        assert!(detect_self_judge_warning("cozy-run:qwen4/ask", "cozy-run:qwen3.6/ask@h100").is_none());
+
+        // 4. `pe-large-n` model preset contains flagship DiTs + Pony V6 & Illustrious (NEVER vanilla sdxl)
+        let catalog = prompt_expander_model_catalog();
+        let large_n_models = resolve_prompt_expander_models("pe-large-n", &catalog).unwrap();
+        let names: Vec<&str> = large_n_models.iter().map(|m| m.name.as_str()).collect();
+        for expected in [
+            "fibo-2",
+            "ideogram-4-6",
+            "qwen-image-2",
+            "minimax-h3-image",
+            "flux-2",
+            "sdxl-pony",
+            "sdxl-illustrious",
+        ] {
+            assert!(names.contains(&expected), "pe-large-n missing {expected}");
+        }
+        assert!(
+            !names.contains(&"sdxl"),
+            "pe-large-n must NEVER include vanilla SDXL 1.0"
+        );
     }
 
     #[test]
@@ -4928,11 +6880,12 @@ mod tests {
             None,
         )
         .unwrap();
-        let p3 = build_arm_request_payload(
+        let p3 = build_arm_request_payload_with_negative(
             fibo,
             item,
             PromptExpanderArm::UniversalQwen4,
             "Expanded concrete Fibo prompt",
+            Some("watermark, blurry text"),
             Path::new("."),
             4201,
             None,
@@ -4941,6 +6894,7 @@ mod tests {
         assert_eq!(p1["prompt_upsampling"], json!(false));
         assert_eq!(p2["prompt_upsampling"], json!(true));
         assert_eq!(p3["prompt_upsampling"], json!(false));
+        assert_eq!(p3["negative_prompt"], json!("watermark, blurry text"));
     }
 
     #[test]
@@ -4995,10 +6949,14 @@ mod tests {
         );
 
         let sse = "event: delta\ndata: {\"delta\":\"hello \"}\n\n\
-                   event: done\ndata: {\"text\":\"<think>ok</think>hello world\",\"profile\":\"qwen-image-2\"}\n\n";
+                   event: done\ndata: {\"text\":\"<think>ok</think>hello world\",\"negative_prompt\":\"blurry, watermark\",\"profile\":\"qwen-image-2\"}\n\n";
         let (txt, prof) = parse_calcifer_rewrite_sse(sse).unwrap();
         assert_eq!(txt, "hello world");
         assert_eq!(prof.as_deref(), Some("qwen-image-2"));
+        let (txt2, neg2, prof2) = parse_calcifer_rewrite_sse_full(sse).unwrap();
+        assert_eq!(txt2, "hello world");
+        assert_eq!(neg2.as_deref(), Some("blurry, watermark"));
+        assert_eq!(prof2.as_deref(), Some("qwen-image-2"));
     }
 
     #[test]
@@ -5007,6 +6965,7 @@ mod tests {
             arm,
             status: ArmRunStatus::Ok,
             prompt_sent: format!("prompt for {arm}"),
+            negative_prompt_sent: None,
             expanded_prompt: Some(format!("expanded <ref1> for {arm}")),
             expander_label: Some(arm.short_label().to_owned()),
             rewrite_latency_ms: lat,
@@ -5026,7 +6985,14 @@ mod tests {
                 rationale: "clean render".to_owned(),
                 raw_response: String::new(),
             }),
+            vlm_components: BTreeMap::new(),
             ocr: None,
+            geneval: None,
+            dpg: None,
+            absence: None,
+            pick_score: Some(21.5),
+            clip_t_sim: Some(0.32),
+            dinov2_i: None,
             error: String::new(),
         };
 
@@ -5089,15 +7055,21 @@ mod tests {
         assert_eq!(report.models[0].win_rate_3_vs_2, Some(1.0));
         assert_eq!(report.models[0].win_rate_3_vs_1, Some(1.0));
         assert_eq!(report.models[0].win_rate_2_vs_1, Some(1.0));
+        assert!(report.self_judge_warning.is_some());
+        assert!(report.by_track.contains_key("t2i"));
+        assert!(report.overall_elo_ratings[0].elo_ci_low.is_some());
 
         let md = render_prompt_expander_markdown(&report);
         assert!(md.contains("CONFIRMED"));
         assert!(md.contains("qwen-image-2"));
+        assert!(md.contains("Per-Track Breakdown"));
+        assert!(md.contains("SELF-JUDGE WARNING"));
 
         let html = render_prompt_expander_html(&report, Path::new("."));
         assert!(html.contains("Enter Blind A/B/C Mode"));
         assert!(html.contains("expanded &lt;ref1&gt; for arm3_universal_qwen4"));
         assert!(html.contains("380 ms"));
+        assert!(html.contains("Per-Track Breakdown"));
     }
 
     #[test]
@@ -5140,6 +7112,7 @@ mod tests {
             arm,
             status: ArmRunStatus::Ok,
             prompt_sent: format!("prompt {arm}"),
+            negative_prompt_sent: None,
             expanded_prompt: None,
             expander_label: None,
             rewrite_latency_ms: (arm == PromptExpanderArm::UniversalQwen4).then_some(350),
@@ -5159,7 +7132,14 @@ mod tests {
                 rationale: "ok".to_owned(),
                 raw_response: String::new(),
             }),
+            vlm_components: BTreeMap::new(),
             ocr: None,
+            geneval: None,
+            dpg: None,
+            absence: None,
+            pick_score: None,
+            clip_t_sim: None,
+            dinov2_i: None,
             error: String::new(),
         };
         let make_win = |item_id: &str, a: PromptExpanderArm, b: PromptExpanderArm| ArenaMatchRecord {
