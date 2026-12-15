@@ -1,5 +1,8 @@
 //! Inspect one frozen project, without opening a canvas or joining a render.
-use std::process::ExitCode;
+use std::{
+    io::{self, Write as _},
+    process::ExitCode,
+};
 
 use api::{
     calcifer::{On, on_set, render_plan::RenderPlan},
@@ -44,14 +47,22 @@ fn name(text: &str) -> Result<String, String> {
 }
 
 fn machine(text: &str) -> Result<String, String> {
-    match on_set(text).map_err(api::error::Error::into_message)?.as_slice() {
+    match on_set(text)
+        .map_err(api::error::Error::into_message)?
+        .as_slice()
+    {
         [On::Machine(name)] if !text.contains(',') => Ok(name.clone()),
         _ => Err("name one existing machine, for example --on local".to_owned()),
     }
 }
 
 pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
-    let endpoint = path(&["v1", "projects", &crate::project::directory()?, "render-plan"]);
+    let endpoint = path(&[
+        "v1",
+        "projects",
+        &crate::project::directory()?,
+        "render-plan",
+    ]);
     let query = [
         ("names", args.names.join(",")),
         ("on", args.on.unwrap_or_default()),
@@ -67,12 +78,46 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         )
         .next("cozy restart"));
     }
-    output::document(ctx, &plan)?;
-    Ok(if plan.targets.iter().any(|target| !target.blockers.is_empty()) {
-        ExitCode::FAILURE
+    match print(ctx.json, &plan, &mut anstream::stdout().lock()) {
+        // The usual JSON refusal uses stdout, which has just failed.
+        Err(error) if ctx.json && error.code == "stdout_write" => Ok(output::refuse(false, &error)),
+        other => other,
+    }
+}
+
+fn print(json: bool, plan: &RenderPlan, out: &mut impl io::Write) -> Result<ExitCode, Error> {
+    let rendered = if json {
+        output::format_json(plan)
     } else {
-        ExitCode::SUCCESS
-    })
+        toon_format::encode_default(plan).map_err(|_| {
+            Error::new(
+                Kind::Internal,
+                "output_encoding",
+                "could not format the command's response",
+            )
+            .next("cozy --help")
+        })?
+    };
+    output::stdout_result(writeln!(out, "{rendered}").and_then(|()| out.flush())).map_err(
+        |error| {
+            Error::internal(
+                "stdout_write",
+                format!("Could not write the render plan: {error}"),
+            )
+        },
+    )?;
+    // A closed reader does not erase known blockers.
+    Ok(
+        if plan
+            .targets
+            .iter()
+            .any(|target| !target.blockers.is_empty())
+        {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        },
+    )
 }
 
 #[cfg(test)]
@@ -109,5 +154,46 @@ mod tests {
         assert!(cli.json && cli.full && args.offline);
         assert_eq!(args.names, ["second", "first"]);
         assert_eq!(args.on.as_deref(), Some("desk"));
+    }
+
+    #[test]
+    fn plan_handles_closed_pipe_and_reports_other_stdout_errors() {
+        use std::collections::BTreeMap;
+
+        use api::calcifer::render_plan::Target;
+
+        use super::*;
+
+        let plan = RenderPlan {
+            kind: "render_plan".into(),
+            rev: "rev-1".into(),
+            snapshot: "snap-1".into(),
+            machine: None,
+            reported: None,
+            targets: vec![Target {
+                name: "shot".into(),
+                tool: "cozy/auto".into(),
+                ..Default::default()
+            }],
+            downloads: BTreeMap::new(),
+            unique_missing_bytes: None,
+            warnings: vec![],
+        };
+        for json in [false, true] {
+            let (reader, mut writer) = io::pipe().unwrap();
+            drop(reader);
+            assert_eq!(print(json, &plan, &mut writer).unwrap(), ExitCode::SUCCESS);
+            // A buffered writer sees the closed reader only on flush.
+            let mut buffered = io::BufWriter::with_capacity(65536, writer);
+            assert_eq!(
+                print(json, &plan, &mut buffered).unwrap(),
+                ExitCode::SUCCESS
+            );
+            let mut full_device = &mut [][..];
+            assert_eq!(
+                print(json, &plan, &mut full_device).unwrap_err().code,
+                "stdout_write"
+            );
+        }
     }
 }

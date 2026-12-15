@@ -1070,6 +1070,15 @@ mod tests {
                     ],
                     ..Default::default()
                 },
+                Boxed {
+                    name: "auto_text".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("text")),
+                        ("tool".into(), json!(api::calcifer::tool::AUTO)),
+                        ("instructions".into(), json!("Some text prompt")),
+                    ],
+                    ..Default::default()
+                },
             ],
         };
         let doc = Doc::of(&folder, &written, &lock).unwrap();
@@ -1086,6 +1095,7 @@ mod tests {
         let auto_i = asking.doc.find("auto_still").unwrap();
         let explicit_i = asking.doc.find("explicit_shot").unwrap();
         let blank_i = asking.doc.find("auto_blank").unwrap();
+        let text_i = asking.doc.find("auto_text").unwrap();
         let selected = BTreeSet::from([auto_i, explicit_i]);
 
         // Compact preview hides Original prompt text while exposing framing settings and mentions.
@@ -1178,6 +1188,26 @@ mod tests {
                 .any(|b| b.contains("write a prompt before rendering with cozy/auto")),
             "{:?}",
             blank_auto.blockers
+        );
+
+        // Text-kind cozy/auto node yields an explicit blocker as well.
+        let text_auto = plan_target(
+            &asking,
+            &folder,
+            &catalog,
+            text_i,
+            &BTreeSet::from([text_i]),
+            None,
+            false,
+        );
+        assert_eq!(text_auto.tool, api::calcifer::tool::AUTO);
+        assert!(
+            text_auto
+                .blockers
+                .iter()
+                .any(|b| b.contains("This text box can't use cozy/auto")),
+            "{:?}",
+            text_auto.blockers
         );
     }
 }
