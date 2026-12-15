@@ -1428,11 +1428,13 @@ pub(crate) fn kind(spec: &v1::RunSpec) -> RunKind {
 mod tests {
     use std::collections::BTreeMap;
 
+    use api::calcifer::RunRequest;
     use api::choices::{Adapter, Choice};
     use api::interface::Slot;
 
     use super::{
-        apply_builtin_default_overrides, builtin_override_for, merge_builtin_callable_fields,
+        apply_auto_plan_to_request, apply_builtin_default_overrides, builtin_override_for,
+        extract_auto_prompt, is_auto_run_request, merge_builtin_callable_fields,
         merge_builtin_interface_fields,
     };
 
