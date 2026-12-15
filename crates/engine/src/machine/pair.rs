@@ -69,14 +69,6 @@ impl StoreState {
         }
         self.active = kept;
     }
-
-    fn record_failed_attempt_all(&mut self) {
-        for offer in &mut self.active {
-            offer.failed_attempts = offer.failed_attempts.saturating_add(1);
-        }
-        self.active
-            .retain(|offer| offer.failed_attempts < MAX_FAILED_ATTEMPTS);
-    }
 }
 
 /// Why a `POST /v1/pair/claim` request was refused.
@@ -233,16 +225,9 @@ impl PairingStore {
         keys: &Keys,
         now: Instant,
     ) -> Result<PeerTier, ClaimError> {
-        let secret_bytes = {
-            match decode_secret(&req.secret) {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.prune(now);
-                    state.record_failed_attempt_all();
-                    return Err(ClaimError::Invalid);
-                }
-            }
+        let secret_bytes = match decode_secret(&req.secret) {
+            Ok(bytes) => bytes,
+            Err(_) => return Err(ClaimError::Invalid),
         };
 
         let (offer_tier, verifying_key) = {
@@ -269,7 +254,6 @@ impl PairingStore {
                     if was_expired {
                         return Err(ClaimError::Expired);
                     }
-                    state.record_failed_attempt_all();
                     return Err(ClaimError::Invalid);
                 }
             };
@@ -320,9 +304,9 @@ impl PairingStore {
                 None => entries.push(new_entry),
             }
             write_peer_entries(home, &entries).map_err(ClaimError::Io)?;
+            keys.reload();
         }
 
-        keys.reload();
         Ok(offer_tier)
     }
 }
@@ -526,14 +510,14 @@ mod tests {
     }
 
     #[test]
-    fn wrong_fingerprint_wrong_secret_and_five_failed_attempts_invalidate_offer() {
+    fn unknown_secrets_do_not_dos_active_offers_and_five_bad_sigs_invalidate_only_matched_offer() {
         let (_dir, home, keys) = test_home_and_keys();
         let store = PairingStore::new();
         let fp = Digest::of(b"cert-real");
         let wrong_fp = Digest::of(b"cert-mitm");
         let now = Instant::now();
 
-        let offer = store
+        let offer_a = store
             .create_offer_at(
                 &PairOfferRequest {
                     tier: PeerTier::Compute,
@@ -546,23 +530,55 @@ mod tests {
                 now,
             )
             .unwrap();
-        let parsed = PairingToken::decode(&offer.token).unwrap();
-        let secret_bytes = parsed.secret_bytes().unwrap();
+        let offer_b = store
+            .create_offer_at(
+                &PairOfferRequest {
+                    tier: PeerTier::VaultPeer,
+                    ttl_secs: Some(300),
+                    machine_name: None,
+                },
+                "local",
+                &fp,
+                vec!["192.168.1.30:8443".into()],
+                now,
+            )
+            .unwrap();
+        let parsed_a = PairingToken::decode(&offer_a.token).unwrap();
+        let secret_a = parsed_a.secret_bytes().unwrap();
+        let parsed_b = PairingToken::decode(&offer_b.token).unwrap();
+        let secret_b = parsed_b.secret_bytes().unwrap();
 
         let peer_key = SigningKey::from_bytes(&[13u8; 32]);
         let peer_pub = encode_public_key(&peer_key.verifying_key());
 
-        // 4 failed attempts with wrong fingerprint signature must fail, leaving 1 attempt remaining.
-        let bad_fp_claim = PairClaimRequest {
-            secret: parsed.secret.clone(),
+        // Sending >= 5 malformed or unknown secrets must NOT invalidate active offers.
+        let malformed_claim = PairClaimRequest {
+            secret: "not-valid-secret!!!".into(),
             public_key: peer_pub.clone(),
-            device_name: "attacker".into(),
-            signature: sign_claim(&peer_key, "local", &wrong_fp, &secret_bytes),
+            device_name: "dos-probe".into(),
+            signature: "bad".into(),
         };
-        for _ in 0..4 {
+        let unknown_secret_claim = PairClaimRequest {
+            secret: encode_secret(&[0xFFu8; 32]),
+            public_key: peer_pub.clone(),
+            device_name: "dos-probe".into(),
+            signature: sign_claim(&peer_key, "local", &fp, &[0xFFu8; 32]),
+        };
+        for _ in 0..6 {
             assert!(matches!(
                 store.claim_at(
-                    &bad_fp_claim,
+                    &malformed_claim,
+                    "local",
+                    &fp,
+                    &home,
+                    &keys,
+                    now + Duration::from_secs(1)
+                ),
+                Err(ClaimError::Invalid)
+            ));
+            assert!(matches!(
+                store.claim_at(
+                    &unknown_secret_claim,
                     "local",
                     &fp,
                     &home,
@@ -572,36 +588,39 @@ mod tests {
                 Err(ClaimError::Invalid)
             ));
         }
+        assert!(store.has_active());
 
-        // 5th failed attempt (wrong secret) invalidates the active offer completely.
-        let bad_secret_claim = PairClaimRequest {
-            secret: encode_secret(&[0xFFu8; 32]),
+        // 5 bad-signature attempts matching offer A's secret invalidate offer A only.
+        let bad_fp_claim = PairClaimRequest {
+            secret: parsed_a.secret.clone(),
             public_key: peer_pub.clone(),
             device_name: "attacker".into(),
-            signature: sign_claim(&peer_key, "local", &fp, &[0xFFu8; 32]),
+            signature: sign_claim(&peer_key, "local", &wrong_fp, &secret_a),
         };
-        assert!(matches!(
-            store.claim_at(
-                &bad_secret_claim,
-                "local",
-                &fp,
-                &home,
-                &keys,
-                now + Duration::from_secs(2)
-            ),
-            Err(ClaimError::Invalid)
-        ));
+        for _ in 0..MAX_FAILED_ATTEMPTS {
+            assert!(matches!(
+                store.claim_at(
+                    &bad_fp_claim,
+                    "local",
+                    &fp,
+                    &home,
+                    &keys,
+                    now + Duration::from_secs(2)
+                ),
+                Err(ClaimError::Invalid)
+            ));
+        }
 
-        // Even a valid claim now fails because the offer was invalidated after 5 failures.
-        let valid_claim = PairClaimRequest {
-            secret: parsed.secret,
+        // Even a valid claim for offer A now fails because offer A was invalidated after 5 bad sigs.
+        let valid_claim_a = PairClaimRequest {
+            secret: parsed_a.secret,
             public_key: peer_pub.clone(),
-            device_name: "legit".into(),
-            signature: sign_claim(&peer_key, "local", &fp, &secret_bytes),
+            device_name: "legit-a".into(),
+            signature: sign_claim(&peer_key, "local", &fp, &secret_a),
         };
         assert!(matches!(
             store.claim_at(
-                &valid_claim,
+                &valid_claim_a,
                 "local",
                 &fp,
                 &home,
@@ -611,6 +630,26 @@ mod tests {
             Err(ClaimError::Invalid)
         ));
         assert_eq!(keys.tier_for(&peer_pub), None);
+
+        // Offer B was unaffected by either the unknown-secret probes or offer A's bad signatures.
+        let valid_claim_b = PairClaimRequest {
+            secret: parsed_b.secret,
+            public_key: peer_pub.clone(),
+            device_name: "legit-b".into(),
+            signature: sign_claim(&peer_key, "local", &fp, &secret_b),
+        };
+        let tier = store
+            .claim_at(
+                &valid_claim_b,
+                "local",
+                &fp,
+                &home,
+                &keys,
+                now + Duration::from_secs(4),
+            )
+            .unwrap();
+        assert_eq!(tier, PeerTier::VaultPeer);
+        assert_eq!(keys.tier_for(&peer_pub), Some(PeerTier::VaultPeer));
     }
 
     #[test]
