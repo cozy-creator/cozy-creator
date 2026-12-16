@@ -4935,10 +4935,45 @@ p.warn.slow {
     transform: translateY(3px);
   }
 }
+/* Floating escape pill shown only when every box on the board sits outside the viewport. */
+.back-to-content {
+  position: absolute;
+  left: 50%;
+  bottom: calc(16px * var(--ui));
+  transform: translateX(-50%);
+  z-index: 30;
+  height: var(--zoom-h);
+  padding: 0 calc(14px * var(--ui));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--float);
+  box-shadow: 0 4px 16px var(--shadow);
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--body);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: left 210ms cubic-bezier(0.22, 1, 0.36, 1), background-color 120ms ease;
+}
+.back-to-content:hover {
+  background-image: linear-gradient(var(--tint2), var(--tint2));
+}
+.back-to-content:focus-visible {
+  outline: 2px solid var(--ember);
+  outline-offset: 2px;
+}
+
 /* Clear of an open drawer, where there's room beside it. */
 @media (min-width: 760px) {
   .shell:not([data-drawer="none"]) .zoom {
     right: calc(var(--drawn) + 16px);
+  }
+  .shell:not([data-drawer="none"]) .back-to-content {
+    left: calc(50% - var(--drawn) / 2);
   }
 }
 

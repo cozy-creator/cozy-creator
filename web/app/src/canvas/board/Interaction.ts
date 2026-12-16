@@ -7,7 +7,7 @@ import type { CanvasStore, ElementNode } from "../CanvasStore"
 import type { Box } from "../graph"
 import { aspectOf, bodyBox, bodyWidth, NARROWEST, watched, WIDEST } from "../shown"
 import type { Board } from "./Board"
-import type { Camera } from "./Camera"
+import { type Camera, WORLD_MAX, WORLD_MIN } from "./Camera"
 import type { StageProps } from "./Stage"
 
 export type Part = "body" | "title" | "delete" | "cancel" | "corner" | "untool" | "dot" | "waits" | "collapse" | "detach"
@@ -184,10 +184,23 @@ export function createInteraction(o: InteractionOptions): Interaction {
       case "card": {
         if (!press.drags || touches.size > 1) return
         const to = camera.screenToWorld(at), dx = to.x - press.from.x, dy = to.y - press.from.y
+        if (!Number.isFinite(dx) || !Number.isFinite(dy)) return
         if (!press.begun && moved(at, press.at) < DRAG) return
+        const all = [...press.nodes, ...press.followers]
+        let minDx = Number.NEGATIVE_INFINITY, maxDx = Number.POSITIVE_INFINITY, minDy = Number.NEGATIVE_INFINITY, maxDy = Number.POSITIVE_INFINITY
+        for (const node of all) {
+          const w = node.bounds.w > 0 ? node.bounds.w : node.data.width
+          const h = node.bounds.h > 0 ? node.bounds.h : node.data.width
+          minDx = Math.max(minDx, WORLD_MIN - node.position.x, WORLD_MIN - node.bounds.x)
+          maxDx = Math.min(maxDx, WORLD_MAX - w - node.position.x, WORLD_MAX - w - node.bounds.x)
+          minDy = Math.max(minDy, WORLD_MIN - node.position.y, WORLD_MIN - node.bounds.y)
+          maxDy = Math.min(maxDy, WORLD_MAX - h - node.position.y, WORLD_MAX - h - node.bounds.y)
+        }
+        const cdx = minDx <= maxDx ? Math.min(maxDx, Math.max(minDx, dx)) : dx
+        const cdy = minDy <= maxDy ? Math.min(maxDy, Math.max(minDy, dy)) : dy
         const props = o.props()
         if (!press.begun) { press.begun = true; props.onDragStart(e, press.nodes[0], press.nodes) }
-        board.upsertNodes([...press.nodes, ...press.followers].map((node) => ({ ...node, position: { x: node.position.x + dx, y: node.position.y + dy }, bounds: { ...node.bounds, x: node.bounds.x + dx, y: node.bounds.y + dy } })))
+        board.upsertNodes(all.map((node) => ({ ...node, position: { x: node.position.x + cdx, y: node.position.y + cdy }, bounds: { ...node.bounds, x: node.bounds.x + cdx, y: node.bounds.y + cdy } })))
         const now = press.nodes.map((node) => board.getNode(node.id)).filter((node): node is ElementNode => Boolean(node))
         props.onDrag(e, now[0], now)
         o.invalidate()
@@ -199,10 +212,11 @@ export function createInteraction(o: InteractionOptions): Interaction {
   /** Canvas-mode corner resize always scales proportionally (fixed aspect ratio), updating only card width on the canvas. */
   const pull = (held: Extract<Press, { kind: "resize" }>, at: Point) => {
     const view = store.get(held.name)
-    if (!view) return
+    if (!view || !(held.zoom > 0) || !Number.isFinite(held.zoom)) return
     const dx = (at.x - held.at.x) / held.zoom, dy = (at.y - held.at.y) / held.zoom
     const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value))
     const w = clamp(held.w * Math.max(1 + dx / bodyWidth(view, held.w), 1 + dy / held.h), NARROWEST, WIDEST)
+    if (!Number.isFinite(w)) return
     held.pulled = w
     store.setWidth(held.name, w, false)
     scene.setResize(held.name)
