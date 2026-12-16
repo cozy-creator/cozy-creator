@@ -3912,12 +3912,14 @@ impl SharedLlmClientCache {
             drop(client);
             if is_shared && self.in_flight.load(Ordering::Acquire) == 0 {
                 terminate_shared_daemon_pid(pid, endpoint_opt.as_deref());
-                self.loaded_vram_bytes.store(0, Ordering::Release);
-                self.record_memory_snapshot(None);
                 let mut sg = self.shared_daemon.lock().unwrap_or_else(|e| e.into_inner());
                 if sg.as_ref().is_some_and(|(_, p)| *p == pid) {
                     *sg = None;
                 }
+            }
+            if !is_shared || self.in_flight.load(Ordering::Acquire) == 0 {
+                self.loaded_vram_bytes.store(0, Ordering::Release);
+                self.record_memory_snapshot(None);
             }
             let final_nvml = varena::nvml_process_used_bytes(device, pid);
             let free_final = varena::device_free_bytes(device);
@@ -4062,6 +4064,12 @@ impl SharedLlmClientCache {
         let taken = guard.take();
         Self::record_shared_daemon(&self.shared_daemon, taken.as_ref());
         self.child_pid.store(0, Ordering::Release);
+        let took_private_child = taken.as_ref().is_some_and(|c| !c.is_shared_daemon());
+        drop(guard);
+        if took_private_child {
+            self.loaded_vram_bytes.store(0, Ordering::Release);
+            self.record_memory_snapshot(None);
+        }
         taken
     }
 

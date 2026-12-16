@@ -1324,6 +1324,9 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
                 *sg = None;
             }
         }
+        if !is_shared || self.in_flight.load(Ordering::Acquire) == 0 {
+            self.record_rpc_snapshot(None);
+        }
         let after_nvml = if pid != 0 {
             varena::nvml_process_used_bytes(self.device, pid)
         } else {
@@ -3667,49 +3670,49 @@ impl ExecutorSession {
                 Err(e) => return refusal("load", "weight_validation_failed", &e.to_string()),
             };
 
-            let mut default_geom = default_denoise_geometry_for_family(model.family());
-            let mut act_bytes = arch.estimate_activation_bytes(&default_geom);
-            let budget = match VmmBudget::new(
-                self.vram_budget_bytes,
-                weights.pinned.aligned_bytes,
-                act_bytes,
-            ) {
-                Ok(b) => b,
-                Err(_) if default_geom != DenoiseGeometry::image_1024() => {
-                    // Ultra-tight explicit VRAM cap (e.g. 4–6 GiB): fall back to 1 MP load-time
-                    // verification while runtime `request_geometry_peak_delta_bytes` still budgets
-                    // larger invoke resolutions.
-                    default_geom = DenoiseGeometry::image_1024();
-                    act_bytes = arch.estimate_activation_bytes(&default_geom);
-                    match VmmBudget::new(
-                        self.vram_budget_bytes,
-                        weights.pinned.aligned_bytes,
-                        act_bytes,
-                    ) {
-                        Ok(b) => b,
-                        Err(e) => return refusal("load", "insufficient_vram_budget", &e.to_string()),
+            let plan_for_geom = |geom: &DenoiseGeometry| -> std::result::Result<
+                (BlockStreamSchedule, ScheduleVerification, u64),
+                (&'static str, String),
+            > {
+                let act_bytes = arch.estimate_activation_bytes(geom);
+                let budget = VmmBudget::new(
+                    self.vram_budget_bytes,
+                    weights.pinned.aligned_bytes,
+                    act_bytes,
+                )
+                .map_err(|e| ("insufficient_vram_budget", e.to_string()))?;
+                let specs: Vec<_> = weights
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, b)| {
+                        let mut spec = arch.block_graph_spec(idx, geom, b.dominant_lane);
+                        spec.region_bytes = b.aligned_bytes;
+                        spec
+                    })
+                    .collect();
+                let schedule = build_block_stream_schedule(&specs, &budget)
+                    .map_err(|e| ("schedule_failed", e.to_string()))?;
+                let verification = verify_schedule(&schedule, &specs, &budget)
+                    .map_err(|e| ("schedule_verification_failed", e.to_string()))?;
+                Ok((schedule, verification, act_bytes))
+            };
+            let default_geom = default_denoise_geometry_for_family(model.family());
+            let (schedule, verification, act_bytes) = match plan_for_geom(&default_geom) {
+                Ok(planned) => planned,
+                Err((code, detail)) => {
+                    // Ultra-tight explicit VRAM cap (e.g. 4–6 GiB where 4 MP / 2 MP activations
+                    // leave insufficient stream window for even one block): fall back to 1 MP
+                    // load-time verification for >1 MP image models while runtime
+                    // `request_geometry_peak_delta_bytes` still budgets larger invoke resolutions.
+                    if let Some(fallback_geom) = fallback_1mp_image_geometry(&default_geom) {
+                        match plan_for_geom(&fallback_geom) {
+                            Ok(planned) => planned,
+                            Err((fb_code, fb_detail)) => return refusal("load", fb_code, &fb_detail),
+                        }
+                    } else {
+                        return refusal("load", code, &detail);
                     }
-                }
-                Err(e) => return refusal("load", "insufficient_vram_budget", &e.to_string()),
-            };
-            let specs: Vec<_> = weights
-                .blocks
-                .iter()
-                .enumerate()
-                .map(|(idx, b)| {
-                    let mut spec = arch.block_graph_spec(idx, &default_geom, b.dominant_lane);
-                    spec.region_bytes = b.aligned_bytes;
-                    spec
-                })
-                .collect();
-            let schedule = match build_block_stream_schedule(&specs, &budget) {
-                Ok(s) => s,
-                Err(e) => return refusal("load", "schedule_failed", &e.to_string()),
-            };
-            let verification = match verify_schedule(&schedule, &specs, &budget) {
-                Ok(v) => v,
-                Err(e) => {
-                    return refusal("load", "schedule_verification_failed", &e.to_string());
                 }
             };
             let total_bytes = weights.total_stored_bytes;
@@ -6730,7 +6733,7 @@ impl ExecutorSession {
             .constructions
             .get_mut(&map.construction)
             .expect("construction presence checked above");
-        match map.level {
+        let evicted_dev = match map.level {
             Level::Ram => {
                 // Owner decision (2026-12-10 & 2026-12-12): demote this construction's GPU scratch
                 // AND targeted VMM weight pages (`Engine::reclaim_own_vmm_weights`) immediately
@@ -6741,18 +6744,29 @@ impl ExecutorSession {
                 // device-wide `reclaim_idle` only when no sibling construction (in this lane or
                 // any sibling daemon lane) remains at `Level::Gpu` or active on this GPU.
                 let outcome = loaded.demote_warm_runner_to_ram(!any_other_gpu);
+                let supports_host_ram = family_supports_host_ram_demotion(loaded.family());
                 loaded.warm_level = match outcome {
                     WarmDemoteOutcome::EvictedToCold(_) => None,
-                    WarmDemoteOutcome::DemotedToHostRam(_) | WarmDemoteOutcome::Empty => {
-                        Some(Level::Ram)
+                    WarmDemoteOutcome::DemotedToHostRam(_) => Some(Level::Ram),
+                    WarmDemoteOutcome::Empty => {
+                        if supports_host_ram && loaded.warm_level.is_some() {
+                            Some(Level::Ram)
+                        } else {
+                            None
+                        }
                     }
                 };
+                match outcome {
+                    WarmDemoteOutcome::EvictedToCold(dev) => Some(dev),
+                    WarmDemoteOutcome::DemotedToHostRam(_) | WarmDemoteOutcome::Empty => None,
+                }
             }
             Level::Gpu => {
                 loaded.warm_runner.promote_to_gpu();
                 loaded.warm_level = Some(Level::Gpu);
+                None
             }
-        }
+        };
         if map.level == Level::Ram {
             self.enforce_host_ram_budget();
         }
@@ -6768,7 +6782,7 @@ impl ExecutorSession {
                 .collect();
             #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
             let engine_devs: Vec<i32> = Vec::new();
-            let cached_key_dev = c.warm_runner.cached_key().map(|k| k.device);
+            let cached_key_dev = c.warm_runner.cached_key().map(|k| k.device).or(evicted_dev);
             let target_devs =
                 construction_target_devices(&engine_devs, cached_key_dev, &session_devs);
             // Derive tier from actual post-`enforce_host_ram_budget()` runner state so a
@@ -9238,12 +9252,26 @@ fn estimate_reference_tokens(width: u32, height: u32, ref_image_count: u32) -> u
 ///
 /// Non-VMM utility runners (`BiRefNet`, `UpscaleDat2`, `FaceIdentity`) construct CUDA engines with
 /// `with_vmm_streaming(false)` and must drop to `Cold` on demotion to genuinely free GPU weights.
-#[cfg_attr(any(feature = "cuda", feature = "metal"), allow(dead_code))]
 fn family_supports_host_ram_demotion(family: ModelFamily) -> bool {
     !matches!(
         family,
         ModelFamily::BiRefNet | ModelFamily::UpscaleDat2 | ModelFamily::FaceIdentity
     )
+}
+
+/// For high-resolution image defaults (`frames <= 1` and `width * height > 1024 * 1024`, e.g. 4 MP
+/// or 2 MP), return the corresponding 1 MP (`1024x1024`) fallback geometry preserving `text_tokens`
+/// so ultra-tight VRAM budgets can still verify a 1 MP streaming schedule. Never fires for video
+/// geometries (`frames > 1`) or `<= 1 MP` defaults (e.g. `RelayVsr` 512x512, `Fibo2` 1024x1024).
+fn fallback_1mp_image_geometry(geom: &DenoiseGeometry) -> Option<DenoiseGeometry> {
+    if geom.frames > 1 {
+        return None;
+    }
+    let pixels = u64::from(geom.width).saturating_mul(u64::from(geom.height));
+    if pixels <= 1024 * 1024 {
+        return None;
+    }
+    Some(DenoiseGeometry::image(1024, 1024).with_text_tokens(geom.text_tokens))
 }
 
 /// Canonical default `DenoiseGeometry` matching each model family's default output resolution in
@@ -23223,5 +23251,242 @@ mod tests {
             assert_eq!(rec.weight_vram_bytes, 0);
             assert_eq!(rec.host_ram_bytes, 0);
         }
+    }
+
+    #[test]
+    fn on_load_1mp_fallback_handles_schedule_window_shortfall_and_skips_video_and_sub_1mp() {
+        // 1. `fallback_1mp_image_geometry` fires ONLY for >1 MP single-frame image defaults,
+        //    preserving `text_tokens`, and returns `None` for video or <=1 MP defaults.
+        let ph3_fb = fallback_1mp_image_geometry(&default_denoise_geometry_for_family(
+            ModelFamily::PH3Image,
+        ))
+        .expect("4 MP PH3Image must offer 1 MP fallback");
+        assert_eq!((ph3_fb.width, ph3_fb.height, ph3_fb.text_tokens), (1024, 1024, 128));
+        assert!(fallback_1mp_image_geometry(&default_denoise_geometry_for_family(
+            ModelFamily::MossImage
+        ))
+        .is_some());
+        assert!(fallback_1mp_image_geometry(&default_denoise_geometry_for_family(
+            ModelFamily::Fibo2
+        ))
+        .is_none());
+        assert!(fallback_1mp_image_geometry(&default_denoise_geometry_for_family(
+            ModelFamily::RelayVsr
+        ))
+        .is_none());
+        for video_fam in [
+            ModelFamily::MinimaxH3,
+            ModelFamily::Ltx25,
+            ModelFamily::HyNomas,
+            ModelFamily::Kandinsky6,
+        ] {
+            assert!(
+                fallback_1mp_image_geometry(&default_denoise_geometry_for_family(video_fam))
+                    .is_none(),
+                "video family {video_fam:?} must never fall back to 1 MP image geometry"
+            );
+        }
+
+        // 2. When `pinned + act_4mp < budget < pinned + act_4mp + max_block_bytes`,
+        //    `VmmBudget::new` succeeds at 4 MP but `build_block_stream_schedule` fails; `on_load`
+        //    must retry the full budget+schedule+verify pipeline at 1 MP and succeed!
+        let flux_model = Flux2Model::dev();
+        let weights = CheckpointResolver::synthetic_bf16(&flux_model).unwrap();
+        let geom_4mp = default_denoise_geometry_for_family(ModelFamily::Flux2);
+        let geom_1mp = fallback_1mp_image_geometry(&geom_4mp).unwrap();
+        let act_4mp = flux_model.estimate_activation_bytes(&geom_4mp);
+        let act_1mp = flux_model.estimate_activation_bytes(&geom_1mp);
+        let max_block = weights.blocks.iter().map(|b| b.aligned_bytes).max().unwrap();
+        let tight_budget = weights.pinned.aligned_bytes + act_4mp + (max_block / 2);
+        assert!(VmmBudget::new(tight_budget, weights.pinned.aligned_bytes, act_4mp).is_ok());
+        assert!(tight_budget < weights.pinned.aligned_bytes + act_4mp + max_block);
+        assert!(tight_budget > weights.pinned.aligned_bytes + act_1mp + max_block);
+
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("flux2-tight-fallback.cozytensors");
+        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+        let mut session = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        });
+        assert!(
+            session
+                .handle_command(Command::Start(Start {
+                    devices: "cuda:0".into(),
+                    application: "flux-2".into(),
+                    gpu_memory_limit: Some(tight_budget),
+                    ..Default::default()
+                }))
+                .unwrap()
+                .ok
+        );
+        let load_reply = session
+            .handle_command(sample_load_command(&header_path))
+            .unwrap();
+        assert!(
+            load_reply.ok,
+            "on_load must fall back to 1 MP when 4 MP stream_window < max_block: {:?}",
+            load_reply.detail
+        );
+        let loaded = session.constructions.get("c1").unwrap();
+        assert_eq!(
+            loaded.dit_plan.as_ref().unwrap().default_activation_bytes,
+            act_1mp
+        );
+    }
+
+    #[test]
+    fn llm_donor_record_rpc_snapshot_none_clears_warm_resident_tes() {
+        let cache = SharedLlmClientCache::new();
+        let te = WarmLoadedTeEntry {
+            snapshot: PathBuf::from("sha256:deadbeef"),
+            component: Some("text_encoder".into()),
+            weights_fingerprint: Some("fp-te-a".into()),
+        };
+        let snap = LlmMemorySnapshot {
+            loaded_constructions: 1,
+            resident_weight_bytes: 4 * 1024 * 1024 * 1024,
+            ..Default::default()
+        };
+        cache.record_warm_resident_te(Some(te), 8, Some(&snap));
+        cache.record_memory_snapshot(Some(snap));
+        assert!(cache.has_loaded_text_encoder(
+            Path::new("sha256:deadbeef"),
+            "text_encoder",
+            Some("fp-te-a")
+        ));
+
+        let donor = make_llm_vram_donor(&cache, 0);
+        donor.record_rpc_snapshot(None);
+        assert!(cache.last_memory_snapshot().is_none());
+        assert!(
+            !cache.has_loaded_text_encoder(
+                Path::new("sha256:deadbeef"),
+                "text_encoder",
+                Some("fp-te-a")
+            ),
+            "donor teardown/crash reset (None) must clear warm_resident_tes"
+        );
+    }
+
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
+    #[test]
+    fn on_map_ram_on_non_vmm_multi_gpu_evicts_exact_device_and_stays_cold_when_idempotent() {
+        use crate::warm_cache::WarmRunnerKey;
+
+        let dir = tempfile::tempdir().unwrap();
+        let biref_manifest = birefnet::BiRefNetConfig::tiny_test()
+            .canonical_manifest()
+            .unwrap();
+        let biref_path = dir.path().join("birefnet-multigpu.cozytensors");
+        fs::write(
+            &biref_path,
+            build_header_cbor_for_manifest("model", "BiRefNet", &biref_manifest),
+        )
+        .unwrap();
+
+        let mut session = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        });
+        assert!(
+            session
+                .handle_command(Command::Start(Start {
+                    devices: "cuda:0,cuda:1".into(),
+                    application: "bi-ref-net".into(),
+                    gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
+                    ..Default::default()
+                }))
+                .unwrap()
+                .ok
+        );
+        assert!(
+            session
+                .handle_command(Command::Load(Box::new(Load {
+                    construction: "biref-gpu1".into(),
+                    tensorfs: None,
+                    actor: String::new(),
+                    devices: "cuda:0,cuda:1".into(),
+                    sequence_parallel_degree: 1,
+                    models: vec![Binding {
+                        model_class: "BiRefNet".into(),
+                        snapshot: biref_path.to_string_lossy().into_owned(),
+                        ..Default::default()
+                    }],
+                    attention_pin: String::new(),
+                })))
+                .unwrap()
+                .ok
+        );
+
+        let gpu0 = session
+            .vram_authority()
+            .get_or_create_device(0, 24 * 1024 * 1024 * 1024);
+        let gpu1 = session
+            .vram_authority()
+            .get_or_create_device(1, 24 * 1024 * 1024 * 1024);
+        let key_gpu1 = WarmRunnerKey::new(
+            ModelFamily::BiRefNet,
+            1,
+            24 * 1024 * 1024 * 1024,
+            "biref-sha",
+            "",
+            strassen::adapter::QuantPolicy::force_bf16(),
+        );
+        session
+            .constructions
+            .get("biref-gpu1")
+            .unwrap()
+            .warm_runner
+            .insert(key_gpu1, ());
+        gpu1.set_model_residency(
+            "biref-gpu1",
+            ModelResidencyTier::Gpu,
+            512 * 1024 * 1024,
+            768 * 1024 * 1024,
+            512 * 1024 * 1024,
+            1,
+        );
+
+        // First Map(Level::Ram): must evict GPU 1's non-VMM runner to Cold on GPU 1 specifically
+        // (not just session_devs[0] == GPU 0)!
+        let reply1 = session
+            .handle_command(Command::Map(Map {
+                construction: "biref-gpu1".into(),
+                level: Level::Ram,
+                ..Default::default()
+            }))
+            .unwrap();
+        assert!(reply1.ok);
+        assert_eq!(reply1.fields.get("residency"), Some(&json!("cold")));
+        assert_eq!(
+            session.constructions["biref-gpu1"].warm_level,
+            None,
+            "evicted non-VMM runner must clear warm_level to None"
+        );
+        let rec1 = gpu1
+            .model("biref-gpu1")
+            .expect("GPU 1 record must be updated via evicted_dev");
+        assert_eq!(rec1.residency, ModelResidencyTier::Cold);
+        assert_eq!(rec1.weight_vram_bytes, 0);
+        assert_eq!(rec1.host_ram_bytes, 0);
+        assert!(gpu0.model("biref-gpu1").is_none());
+
+        // Second idempotent Map(Level::Ram) on already-Cold non-VMM construction must NOT
+        // resurrect `warm_level = Some(Level::Ram)` or `ModelResidencyTier::HostRam`.
+        let reply2 = session
+            .handle_command(Command::Map(Map {
+                construction: "biref-gpu1".into(),
+                level: Level::Ram,
+                ..Default::default()
+            }))
+            .unwrap();
+        assert!(reply2.ok);
+        assert_eq!(reply2.fields.get("residency"), Some(&json!("cold")));
+        assert_eq!(session.constructions["biref-gpu1"].warm_level, None);
+        assert_eq!(
+            gpu1.model("biref-gpu1").map(|r| r.residency),
+            Some(ModelResidencyTier::Cold)
+        );
     }
 }
