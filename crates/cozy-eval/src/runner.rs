@@ -176,7 +176,7 @@ pub struct RunLog {
 
 /// Resolve a path to an absolute, canonical-ancestor-normalized path even when the leaf directory
 /// does not exist yet (prevents bypassing protected-path checks via relative paths or symlinks).
-fn resolve_canonical_with_missing_tail(path: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_canonical_with_missing_tail(path: &Path) -> Result<PathBuf> {
     let abs = std::path::absolute(path)?;
     if let Ok(canon) = abs.canonicalize() {
         return Ok(canon);
@@ -366,13 +366,24 @@ pub fn build_request_payload(
         }
         ReferenceStyle::Pictures => {
             if let Some(ref_rel) = item.reference_path() {
-                // `hunyuan-image-3` declares `prompt` as plain `Type::Str` and uses `pictures`
-                // without `<edit:...>` or `"role": "edit"` parsing; keep `<ref1>` intact.
+                // `hidream-o1` and `hunyuan-image-3` declare `prompt` as plain `Type::Str` and use
+                // `pictures` without `<edit:...>` or `"role": "edit"` parsing; keep `<ref1>` intact
+                // and normalize any `<edit:ref1>` token back to `<ref1>`.
                 let abs_str = resolve_media_path(ref_rel, datasets_dir);
                 payload.insert(
                     "pictures".to_owned(),
                     json!([{ "name": "ref1", "image": abs_str }]),
                 );
+                if spec.prompt_style == PromptStyle::Field && !spec.prompt_field.is_empty() {
+                    let bound_prompt = if item.prompt.contains("<edit:ref1>") {
+                        item.prompt.replace("<edit:ref1>", "<ref1>")
+                    } else if item.prompt.contains("<ref1>") {
+                        item.prompt.clone()
+                    } else {
+                        format!("<ref1> {}", item.prompt)
+                    };
+                    payload.insert(spec.prompt_field.clone(), Value::String(bound_prompt));
+                }
             }
         }
         ReferenceStyle::FirstFrame => {
@@ -391,20 +402,8 @@ pub fn build_request_payload(
             if let Some(ref_rel) = item.reference_path() {
                 let abs_str = resolve_media_path(ref_rel, datasets_dir);
                 let is_edit_track = item.track == EvalTrack::ImageEdit;
-                let target_no_scope = spec
-                    .target
-                    .strip_prefix("_/")
-                    .or_else(|| spec.target.strip_prefix("local/"))
-                    .unwrap_or(spec.target.as_str());
-                let tool_pkg = target_no_scope.split('/').next().unwrap_or(target_no_scope);
-                // Only models whose prompt field is `Type::Prompt` and whose runtime parses
-                // `<edit:name>` / `"role": "edit"` should receive `<edit:ref1>` + `"role": "edit"`.
-                // `hidream-o1` (and `hunyuan-image-3` above) declare `prompt` as plain `Type::Str`.
-                let emit_edit_role = is_edit_track
-                    && !tool_pkg.eq_ignore_ascii_case("hidream-o1")
-                    && !tool_pkg.eq_ignore_ascii_case("hunyuan-image-3");
                 if spec.prompt_style == PromptStyle::Field && !spec.prompt_field.is_empty() {
-                    if emit_edit_role {
+                    if is_edit_track {
                         let bound_prompt = if item.prompt.contains("<edit:ref1>") {
                             item.prompt.clone()
                         } else if item.prompt.contains("<ref1>") {
@@ -418,7 +417,7 @@ pub fn build_request_payload(
                         payload.insert(spec.prompt_field.clone(), Value::String(bound_prompt));
                     }
                 }
-                let ref_entry = if emit_edit_role {
+                let ref_entry = if is_edit_track {
                     json!([{ "name": "ref1", "image": abs_str, "role": "edit" }])
                 } else {
                     json!([{ "name": "ref1", "image": abs_str }])

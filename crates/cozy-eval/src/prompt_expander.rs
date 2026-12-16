@@ -1,4 +1,4 @@
-//! End-to-end **3-Arm Prompt-Expander Benchmark** (`#4457`, Owner decision 2026-12-13).
+//! End-to-end **3-Arm Prompt-Expander Benchmark** (`#4457`, `#4611`).
 //!
 //! Empirically evaluates and compares three prompt-handling arms on the exact same model, seed,
 //! and curated short-draft corpus:
@@ -9,12 +9,14 @@
 //!   prompt expander enabled (`prompt_upsampling: true` / `magic_prompt: true`), capturing both
 //!   the official PE's expanded prompt text (`run.completed -> run.result.prompt`) and rendered
 //!   output. Models without a dedicated official PE cleanly record `NotApplicable` (2-arm mode).
-//! - **Arm 3 (`arm3_universal_qwen4`):** Same draft rewritten first by Calcifer's universal
-//!   rewriter (`4-bit q4_k_m openuncensored/qwen4-35b-a3b-uncensored@0.2.0` + model/workflow
-//!   profiles mirrored from `crates/calcifer/src/rewrite.rs`), recording rewrite latency (ms) and
-//!   contract checks (100% `<name>` / `<edit:name>` preservation, verbatim quoted-text fidelity,
-//!   and SDXL/MiniMax dialect compliance), then rendered on the target model with the exact same
-//!   seed and built-in PE explicitly disabled.
+//! - **Arm 3 (`arm3_universal_qwen4`):** Same draft routed through **Calcifer's REAL
+//!   `POST /v1/projects/{id}/rewrite` SSE endpoint** (`vlm_routes.rs` + `rewrite.rs`, including
+//!   real staged project image assets via `collect_rewrite_context` + `load_vlm_images`), recording
+//!   rewrite latency (ms) and contract checks (`<name>` / `<edit:name>` preservation, verbatim
+//!   quoted-text fidelity, JSON schema, and SDXL/MiniMax dialect compliance), then bound & rendered
+//!   through **Calcifer's REAL project-box path** (`POST /v1/projects/{id}/assets` with
+//!   `enhanced[model_key]`, `binder.rs`, and `POST /v1/projects/{id}/runs`) with built-in PE
+//!   explicitly disabled.
 //!
 //! Automated judging always evaluates every arm against the **original raw user intent** (never
 //! the expanded prompt) using VIEScore / UnifiedReward / HPSv3, OCR exact-text verification,
@@ -29,16 +31,30 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
+use api::calcifer::{
+    Holder as CalciferHolder, On as CalciferOn, PROCESS_HEADER as CALCIFER_PROCESS_HEADER,
+    project::{
+        Address as CalciferProjectAddress, Asked as CalciferRunsAsked,
+        AssetMade as CalciferAssetMade, AssetVersions as CalciferAssetVersions,
+        Import as CalciferProjectImport, NewAsset as CalciferNewAsset, Open as CalciferProjectOpen,
+        Opened as CalciferProjectOpened, Runs as CalciferRunsRequest, Standing as CalciferStanding,
+        State as CalciferProjectState,
+    },
+};
 use jiff::Timestamp;
+use platform::{
+    lock::{Kind as LockKind, LockFile},
+    paths::Home as CozyHome,
+    process::{Birth as ProcessBirth, State as ProcessState},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
+use sha2::{Digest as _, Sha256};
 use strassen_media::{
-    RgbImage, RoundingMode, decode_image_file_rgb, encode_png_rgb, resize_lanczos3_rgb8,
-    write_image_rgb,
+    RgbImage, RoundingMode, decode_image_file_rgb, resize_lanczos3_rgb8, write_image_rgb,
 };
 
 use crate::arena::{
@@ -49,7 +65,7 @@ use crate::arena::{
 };
 use crate::manifest::{
     DpgQuestion, EvalItem, EvalTrack, GenEvalConstraint, ModelModality, ModelSpec, PromptStyle,
-    ReferenceAsset, default_model_catalog, resolve_models,
+    ReferenceAsset, ReferenceStyle, default_model_catalog, resolve_models,
 };
 use crate::metrics::clip::NativeClipScorer;
 use crate::metrics::dinov2::NativeDinov2Scorer;
@@ -64,9 +80,8 @@ use crate::metrics::video::{
 use crate::metrics::vlm_judge::{
     DEFAULT_COZY_VLM_BATCH_SIZE, DEFAULT_VLM_MAX_SIDE, DEFAULT_VLM_MAX_TOKENS,
     MAX_COZY_RUN_BATCH_SIZE, VieScore, VieScoreJudge, VlmBatchItem, VlmBatchMedia, VlmImage,
-    VlmJudgeBackend, VlmRequest, VlmRubricPreset, build_pairwise_prompt, parse_cozy_run_texts,
-    parse_pairwise_verdict, resize_for_vlm, strip_think_blocks, truncate_chars,
-    validate_vlm_machine, validate_vlm_target,
+    VlmJudgeBackend, VlmRequest, VlmRubricPreset, build_pairwise_prompt, parse_pairwise_verdict,
+    resize_for_vlm, strip_think_blocks, truncate_chars,
 };
 use crate::protocols::{
     AbsenceItemResult, DpgItemResult, GenEvalItemResult, OcrItemResult, build_absence_prompt,
@@ -85,12 +100,7 @@ use crate::{EvalError, Result};
 /// Schema version for `PromptExpanderReport` and `PromptExpanderCorpus` JSON files.
 pub const PROMPT_EXPANDER_SCHEMA_VERSION: u32 = 1;
 
-/// Default Cozy tool entrypoint for Arm 3 universal prompt rewriting.
-pub const DEFAULT_REWRITER_TARGET: &str = "qwen4/ask";
-
-/// Default 4-bit `q4_k_m` TensorHub checkpoint for Arm 3 universal prompt rewriting
-/// (`#4457`, Owner decision 2026-12-13).
-pub const DEFAULT_REWRITER_MODEL: &str = "openuncensored/qwen4-35b-a3b-uncensored@0.2.0";
+static CALCIFER_IDEMPOTENCY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
@@ -303,152 +313,8 @@ pub fn resolve_prompt_expander_models(
 }
 
 // ============================================================================
-// 2. Universal Rewriter Profiles (Mirrored from `crates/calcifer/src/rewrite.rs`)
+// 2. Authoritative Tool & Lineage Metadata (`api::builtins` + `api::guides`)
 // ============================================================================
-
-/// Declarative per-model prompt engineering profile synced with `crates/calcifer/src/rewrite.rs`
-/// (`#4546`, `#4554`, `#4561`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RewriteProfileSpec {
-    pub id: String,
-    pub label: String,
-    pub edit_mode: bool,
-    #[serde(default)]
-    pub json_output: bool,
-    pub rules: String,
-    pub temperature: f32,
-    pub max_tokens: u32,
-}
-
-const RULES_MINIMAX_H3: &str = "\
-You are an expert video prompt writer for MiniMax-H3 following the official VIDEO_PROMPT_WRITING_GUIDE.
-Write vivid, physically grounded cinema prose describing concrete subject actions, expressions, lighting, materials, environment, camera framing, camera movement (motion type + amplitude + speed, e.g. 'slow medium dolly in', 'gentle pan right'), pacing, and synchronized audio/soundscape cues.
-Never invent vague cinematic filler ('masterpiece', '8k', 'award-winning'). Avoid markdown code fences or commentary.";
-
-const RULES_MINIMAX_H3_EDIT: &str = "\
-You are an expert video editing prompt writer for MiniMax-H3 following the official VIDEO_PROMPT_WRITING_GUIDE_ref_en.md.
-Clearly specify what changes on the edited subject/plate and what remains preserved (camera framing, timing, untouched subjects, background continuity). Use explicit timestamped continuity cues (`At MM:SS.mmm, ...`) when describing sequential edits over a clip, with concrete camera motion type + amplitude + speed, lighting integration, and synchronized audio/soundscape cues.
-Avoid markdown code fences or commentary.";
-
-const RULES_MINIMAX_H3_IMAGE: &str = "\
-You are an expert image prompt writer for MiniMax-H3-Image following the official t2i-en guide.
-Expand the draft into rich, concrete photographic or artistic prose specifying subject appearance, pose, expression, wardrobe, lighting direction and color temperature, materials, texture, lens/depth of field, and mood.
-Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, integrate iconic background scenery into a full-bleed rich color ground instead of leaving plain blank margins.
-Do NOT invent unsolicited signage, menus, slogans, or random lettering; keep any incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings.
-If reference `<name>` subjects are present, place them naturally into a brand-new composed scene without copying any studio backdrop. Never add filler buzzwords ('8k', 'trending on artstation'). Output only the prompt text.";
-
-const RULES_MINIMAX_H3_IMAGE_EDIT: &str = "\
-You are an expert image editing prompt writer for MiniMax-H3-Image following the official edit-en guide.
-Explicitly state the exact changes to make on the `<edit:...>` target image AND explicitly state what must remain fully preserved (untouched subjects, pose, framing, camera angle, background elements, lighting consistency unless changed). Describe materials, lighting integration, and shadows naturally so the edit blends seamlessly.
-Output only the prompt text.";
-
-const RULES_DIALECT_PONY: &str = "\
-You are an expert prompt writer for Pony Diffusion V6 XL checkpoints.
-Format the prompt strictly in Pony V6 Booru tag syntax within ~55-65 CLIP tokens (comfortably inside CLIP's 77-token window):
-1. Always begin with the canonical quality tag prefix: `score_9, score_8_up, score_7_up` (never put `score_6_up`, `score_5_up`, or `score_4_up` in the positive prompt). For stylized/anime Pony checkpoints, add an appropriate source tag (`source_anime`, `source_cartoon`, or `source_pony`) when stylized; for photorealistic Pony checkpoints, omit `source_anime`/`source_cartoon`/`source_pony`.
-2. Follow with clean, concise, comma-separated booru/visual tags ordered by: subject count/identity (`1girl`/`1boy`), appearance & clothing, pose/action/expression, setting/background, lighting/atmosphere, framing/camera angle.
-3. Keep all `<name>` and `<edit:name>` mention tokens verbatim inside the tag list. Do NOT write prose paragraphs or markdown.";
-
-const RULES_DIALECT_ILLUSTRIOUS: &str = "\
-You are an expert prompt writer for Illustrious-XL checkpoints.
-Format the prompt strictly in Illustrious Danbooru tag dialect within ~55-65 CLIP tokens (comfortably inside CLIP's 77-token window):
-1. Lead with `masterpiece, best quality, newest` (plus `very aesthetic` for anime/illustration). Explicitly AVOID Pony `score_9` / `score_8_up` prefixes.
-2. Follow with concise, structured comma-separated Danbooru tags ordered by: subject count (`1girl`/`1boy`) & character traits, hair/eyes, outfit, pose, expression, lighting/color palette, setting/background, and camera angle/composition.
-3. Keep all `<name>` and `<edit:name>` mention tokens verbatim inside the tag list. Avoid verbose prose sentences or markdown.";
-
-const RULES_DIALECT_NOOBAI: &str = "\
-You are an expert prompt writer for NoobAI-XL (v-pred / eps) checkpoints.
-Format the prompt strictly in NoobAI Danbooru tag dialect within ~55-65 CLIP tokens (comfortably inside CLIP's 77-token window):
-1. Lead with `masterpiece, best quality, newest` (plus `very aesthetic` for anime/illustration). Explicitly AVOID Pony `score_9` / `score_8_up` prefixes.
-2. Follow with concise, structured comma-separated Danbooru tags ordered by: subject count (`1girl`/`1boy`) & identity, hair/eyes, outfit, pose, expression, lighting/shading/atmosphere, setting/background, and framing/perspective.
-3. Keep all `<name>` and `<edit:name>` mention tokens verbatim inside the tag list. Avoid verbose prose paragraphs or markdown.";
-
-const RULES_SDXL: &str = "\
-You are an expert prompt writer for photorealistic and fine-art SDXL checkpoints (e.g. CyberRealistic XL, epiCRealism XL, Juggernaut XL, RealVisXL).
-Write a crisp, front-loaded natural photography or fine-art prompt of strictly 40-55 words so it fits comfortably inside CLIP's 75-77-token window: front-load the primary subject, concrete physical traits and action, natural skin/material texture, lighting direction and mood, camera lens/aperture, and clean framing.
-Use zero booru/Danbooru or Pony `score_9` tags, and avoid empty keyword spam ('8k', 'masterpiece', 'ultra detailed').
-Do NOT invent unsolicited signage, menus, slogans, or random lettering; never describe readable signs or menus, keep incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and NEVER invent extra taglines beyond the user's exact quoted strings. Output only the prompt text.";
-
-const RULES_QWEN_IMAGE_2: &str = "\
-You are an expert prompt writer for Qwen-Image 2.1 in Text-to-Image / Subject-Reference generation mode.
-When `<name>` subject references are present, explicitly design a brand-new scene, pose, expression, camera angle, lighting setup, and full environment using `<name>` strictly as subject identity reference (never copying any white/gray studio cutout, pose, or backdrop from the reference image).
-Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, integrate iconic background scenery into a full-bleed rich color ground instead of leaving plain blank margins.
-Describe concrete visual details, materials, lighting, color palette, and exact quoted text if typography is requested. Do NOT invent unsolicited signage, menus, slogans, or random lettering; keep any incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings. Output only the prompt text.";
-
-const RULES_QWEN_IMAGE_2_EDIT: &str = "\
-You are an expert image-editing prompt writer for Qwen-Image 2.1 in Edit mode.
-Name the exact, targeted modifications to apply to `<edit:...>` (what is changed, added, removed, or relit) and explicitly instruct preserving all untouched regions, subject identity, framing, pose, and background details of `<edit:...>`.
-Be concrete about lighting match, shadows, reflections, and material texture. Output only the prompt text.";
-
-const RULES_IDEOGRAM_4_6: &str = r#"You are an expert prompt composer for Ideogram 4.6 (Text-to-Image), emitting Ideogram 4.6's exact native structured JSON schema directly.
-Output ONLY a single valid compact JSON object with these exact top-level keys in order (no `aspect_ratio`, no `bbox`, no extra keys, no markdown code fences, no commentary):
-{"high_level_description":"...","compositional_deconstruction":{"background":"...","elements":[{"type":"obj","desc":"..."},{"type":"text","text":"...","desc":"..."}]}}
-Schema rules:
-1. `high_level_description`: concise vivid overview of the complete scene, subject, style medium, color palette, lighting, and mood.
-2. `compositional_deconstruction.background`: full-bleed scene shell, ground surface, lighting direction/color temperature, and atmospheric context. Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, integrate iconic background scenery into a full-bleed rich color ground instead of leaving plain blank margins.
-3. `compositional_deconstruction.elements`: distinct subjects, props, figures, and products as `{"type":"obj","desc":"..."}` entries describing concrete materials, pose, framing, and placement in words (never coordinates or bounding boxes).
-4. Typography (`{"type":"text","text":"...","desc":"..."}`): include `"type":"text"` entries ONLY for exact text requested or quoted by the user. Keep EVERY exact user-quoted text literal verbatim inside `"text"` without altering spelling, capitalization, or punctuation, and describe font style, weight, material, color, and exact placement in `"desc"`.
-CRITICAL: ZERO hallucinated extra slogans, dates, labels, menus, or unsolicited signage — omit `"type":"text"` elements entirely if the user requested no text, keep any incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings.
-Strictly preserve the user's explicit time-of-day, weather, and core lighting mood, and keep any `<name>` mention tokens verbatim inside descriptions."#;
-
-const RULES_IDEOGRAM_4_6_EDIT: &str = "\
-You are an expert image-editing prompt writer for Ideogram 4.6.
-Write concise, direct plain-text edit instructions (NOT JSON) specifying the exact targeted changes to apply to `<edit:...>` (what is modified, added, removed, replaced, or relit) and explicitly stating what must remain preserved (untouched subjects, identity, pose, framing, existing typography, background, and lighting continuity unless changed).
-Keep EVERY exact user-quoted text literal verbatim without altering spelling, capitalization, or punctuation, and NEVER invent unsolicited signage or extra taglines. Output only the plain edit prompt text.";
-
-const RULES_MOSS_IMAGE: &str = "\
-You are an expert prompt writer for MOSS-Image.
-Write detailed, concrete descriptive prose that explicitly names every subject and object (never use vague subjectless verbs like 'make it red' or 'change the outfit' — always name the concrete subject/element).
-When text or signage is requested, specify exact quoted text along with clean placement, font style, and surface material cues; do NOT invent unsolicited signage, menus, slogans, or extra taglines beyond the user's exact quoted strings. Output only the prompt text.";
-
-const RULES_FIBO_2: &str = r#"You are an expert prompt composer for Bria Fibo 2.0 (Text-to-Image), emitting Fibo 2.0's exact native structured JSON schema directly.
-Output ONLY a single valid compact JSON object with these exact top-level keys in canonical order (no markdown code fences, no commentary, no extra top-level keys):
-{"short_description":"...","objects":[{"description":"...","location":"...","relationship":"...","relative_size":"...","shape_and_color":"...","texture":"...","appearance_details":"..."}],"background_setting":"...","lighting":{"conditions":"...","direction":"...","shadows":"..."},"aesthetics":{"composition":"...","color_scheme":"...","mood_atmosphere":"..."},"photographic_characteristics":{"depth_of_field":"...","focus":"...","camera_angle":"...","lens_focal_length":"..."},"style_medium":"...","text_render":[],"context":"...","artistic_style":"..."}
-Schema rules:
-1. `short_description`: concise full-scene summary faithful to the user's subject, time-of-day, weather, and core lighting mood.
-2. `objects`: 2-4 key visual entries for the primary subjects and focal elements; keep each field a concise 1-sentence description (appearance, pose, clothing, material texture, location, and relationship) so the full JSON completes cleanly without bloating.
-3. `background_setting`: rich full-bleed setting and atmospheric depth. Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, preserve full-bleed poster/scene framing by integrating iconic background scenery into a rich edge-to-edge color ground instead of collapsing posters into isolated stickers or leaving plain blank margins.
-4. `lighting`, `aesthetics`, `photographic_characteristics`: concrete lighting conditions/direction/shadows (preserving user weather and time-of-day faithfully), composition, color scheme, mood, camera angle, lens focal length, depth of field, and focus.
-5. `style_medium`, `context`, `artistic_style`: exact visual medium (photograph, vintage screenprint poster, oil painting, digital illustration), genre context, and artistic treatment.
-6. `text_render`: array of `{"text":"EXACT USER TEXT","location":"...","size":"...","color":"...","font":"...","appearance_details":"..."}` objects ONLY for exact text requested or quoted by the user — emit an empty array `[]` when the user quoted NO text.
-CRITICAL: Keep EVERY exact user-quoted text literal verbatim inside `text_render[i].text`. Do NOT invent unsolicited signage, menus, slogans, dates, or random lettering; keep incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings."#;
-
-const RULES_FIBO_2_EDIT: &str = "\
-You are an expert image-editing prompt writer for Bria Fibo 2.0.
-Write concise, direct plain-text edit instructions (NOT JSON) specifying the exact targeted changes to apply to `<edit:...>` or referenced images (what is changed, added, removed, or relit) and explicitly stating what must remain preserved (subject identity, pose, framing, untouched regions, background, and lighting continuity unless changed).
-Keep EVERY exact user-quoted text literal verbatim and NEVER invent unsolicited signage or extra taglines. Output only the plain edit prompt text.";
-
-const RULES_ANIMA: &str = "\
-You are an expert prompt writer for Anima (Danbooru-tag anime and illustration model).
-Format the prompt strictly in Anima's Danbooru tag dialect:
-1. Lead with `masterpiece, best quality, newest` (explicitly avoid Pony `score_9` / `score_8_up` prefixes).
-2. Follow with crisp, structured comma-separated Danbooru visual tags ordered by: subject count (`1girl`/`1boy`) & character traits, hair/eyes, outfit, pose, expression, lighting/color palette, environment/background, and camera framing.
-3. Keep all `<name>` and `<edit:name>` mention tokens verbatim inside the tag list. Avoid bloated prose paragraphs, unsolicited signage, or markdown.";
-
-const RULES_HY_NOMAS: &str = "\
-You are an expert cinematic video prompt writer (Hy-Nomas / LTX-2.5 / Kandinsky-6).
-Write concrete temporal motion prose detailing subject movement and choreography, camera trajectory (dolly, tracking, crane, handheld, pan, speed, framing), lighting evolution, material/atmospheric motion (wind, rain, reflections, particles), and synchronized ambient soundscape / audio cues.
-Avoid empty buzzwords. Output only the prompt text.";
-
-const RULES_FLUX_2: &str = "\
-You are an expert visual prompt writer for modern diffusion and flow-matching image models (FLUX.2, FLUX.3-Klein, Krea-2, HiDream, HunyuanImage).
-Write crisp, vivid, natural-language visual prose covering subject identity, pose and expression, clothing and surface textures, setting and spatial composition, lighting direction and atmosphere, and photographic or artistic style.
-Never add empty buzzword filler ('8k', 'masterpiece', 'trending on artstation'). Do NOT invent unsolicited signage or random text unless quoted by the user. Output only the prompt text.";
-
-const MINIMAX_H3_REF_TEMPLATE: &str = "\
-Because `<asset>` references are present, emit the official 6-section MiniMax-H3 Ref2VA template verbatim using these exact section headers:
-1. `subject_definitions:` — map each `<asset>` token to its role and concise visual appearance (using provided descriptions/images).
-2. `summary:` — one concise overview line prefixed with `[reference generation]` (or `[video editing]` when editing a plate/`<edit:...>`).
-3. `retention_analysis:` — for each `<asset>`, state `<asset>: fully_preserved - ...`, `partially_preserved - ...`, or `attribute_transfer - ...` so MiniMax-H3 extracts subject identity into motion instead of freezing or copying the reference frame.
-4. `detailed_description:` — beat-by-beat shots starting with `[Shot 1] ...`, `[Shot 2] At 00:05.000, ...` with concrete action, camera motion type + amplitude + speed, lighting, and pacing.
-5. `overall_soundscape:` — grounded diegetic ambient & foley sound cues.
-6. `non_diegetic_music:` — musical score/mood cues, or `N/A` if silent/diegetic only.";
-
-const MINIMAX_H3_T2VA_TEMPLATE: &str = "\
-Because no `<asset>` references are present (pure T2VA), emit the official MiniMax-H3 T2VA format:
-- Shot-by-shot visual prose starting with `[Shot 1] ...` (and `[Shot 2] At 00:05.000, ...` if multi-shot) detailing concrete action, camera motion type + amplitude + speed, lighting, and pacing.
-- `overall_soundscape:` — grounded diegetic ambient & foley sound cues.
-- `non_diegetic_music:` — musical score/mood cues, or `N/A` if silent/diegetic only.";
 
 fn parse_tool_parts(tool: &str) -> (String, String) {
     let trimmed = tool.trim();
@@ -471,422 +337,88 @@ fn parse_tool_parts(tool: &str) -> (String, String) {
     }
 }
 
-fn normalize_tag(tag: &str) -> String {
-    tag.trim().to_ascii_lowercase().replace([':', '_', ' '], "-")
-}
-
-fn contains_pony_token(raw: &str) -> bool {
-    for segment in raw.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if segment.is_empty() {
-            continue;
-        }
-        let lower = segment.to_ascii_lowercase();
-        if lower == "pony" || lower == "ponyxl" {
-            return true;
-        }
-        let bytes = segment.as_bytes();
-        let mut idx = 0;
-        while let Some(rel) = lower[idx..].find("pony") {
-            let start = idx + rel;
-            let end = start + 4;
-            let boundary_before = start == 0
-                || (bytes[start].is_ascii_uppercase() && bytes[start - 1].is_ascii_lowercase());
-            let boundary_after = end == bytes.len()
-                || bytes[end].is_ascii_uppercase()
-                || bytes[end].is_ascii_digit();
-            if boundary_before && boundary_after {
-                return true;
-            }
-            idx = start + 1;
-        }
-    }
-    false
-}
-
-fn make_profile(
-    id: &str,
-    label: &str,
-    edit_mode: bool,
-    json_output: bool,
-    rules: &str,
-    temperature: f32,
-    max_tokens: u32,
-) -> RewriteProfileSpec {
-    RewriteProfileSpec {
-        id: id.to_owned(),
-        label: label.to_owned(),
-        edit_mode,
-        json_output,
-        rules: rules.to_owned(),
-        temperature,
-        max_tokens,
-    }
-}
-
-/// Returns whether `tool_target` accepts a separate `negative_prompt` request field (matching
-/// `crates/calcifer/src/rewrite.rs::supports_negative_fallback`).
+/// Returns whether `tool_target` accepts a separate `negative_prompt` request field by
+/// inspecting Cozy's authoritative embedded package interface (`crates/api/builtins/*.json`).
 pub fn supports_negative_for_tool(tool_target: &str) -> bool {
     let (pkg, func) = parse_tool_parts(tool_target);
-    match pkg.as_str() {
-        "sdxl" | "anima" | "moss-image" => !matches!(func.as_str(), "quantize" | "upscale"),
-        "kandinsky-6" => func.is_empty() || func == "generate",
-        "hidream-o1" | "fibo-2" | "flux.3-klein" | "krea-2" => func == "generate",
-        _ => false,
-    }
-}
-
-fn is_photoreal_sdxl(model_name: &str, model_override: Option<&str>, model_tags: &[String]) -> bool {
-    for candidate in model_override.into_iter().chain(std::iter::once(model_name)) {
-        let base = candidate.trim().split('@').next().unwrap_or(candidate);
-        let lower = base.to_ascii_lowercase().replace(['_', ' '], "-");
-        if lower.contains("photoreal")
-            || lower.contains("realistic")
-            || lower.contains("realism")
-            || lower.contains("realvis")
-            || lower.ends_with("-real")
-        {
-            return true;
-        }
-    }
-    model_tags.iter().any(|t| {
-        let n = normalize_tag(t);
-        matches!(
-            n.as_str(),
-            "photoreal" | "photorealistic" | "photorealism" | "realistic" | "realism"
-        )
-    })
-}
-
-fn negative_prompt_guidance(profile_id: &str, is_photoreal: bool) -> &'static str {
-    match (profile_id, is_photoreal) {
-        ("dialect-pony", true) => {
-            "Put Pony V6 photoreal negative tags (`score_6, score_5, score_4, worst quality, low quality, bad anatomy, bad hands, extra digits, missing fingers, blurry, watermark, anime, cartoon, 3d render, plastic skin`) plus any user-requested exclusions converted to concise tags."
-        }
-        ("dialect-pony", false) => {
-            "Put Pony V6 negative tags (`score_6, score_5, score_4, worst quality, low quality, bad anatomy, bad hands, extra digits, missing fingers, blurry, watermark, 3d, photo, realistic`) plus any user-requested exclusions converted to concise Danbooru negative tags."
-        }
-        ("dialect-illustrious", true) => {
-            "Put Illustrious photoreal negative tags (`worst quality, low quality, lowres, bad anatomy, bad hands, extra digits, missing fingers, blurry, watermark, signature, jpeg artifacts, anime, cartoon, 3d render, plastic skin`; do NOT use Pony `score_6`/`score_9` tags) plus any user-requested exclusions."
-        }
-        ("dialect-illustrious" | "dialect-noobai", false) | ("dialect-noobai", true) => {
-            "Put Illustrious/NoobAI Danbooru negative tags (`worst quality, low quality, lowres, bad anatomy, bad hands, extra digits, missing fingers, blurry, watermark, signature, jpeg artifacts`; do NOT use Pony `score_6`/`score_9` tags) plus any user-requested exclusions converted to concise Danbooru negative tags."
-        }
-        ("sdxl", _) => {
-            "Put photoreal SDXL negative exclusions (`cgi, 3d render, plastic skin, airbrushed, bad anatomy, deformed hands, extra fingers, blurry, watermark, text, lowres`) plus any user-requested exclusions from the draft."
-        }
-        ("anima", _) => {
-            "Put Anima Danbooru negative tags (`worst quality, low quality, score_1, score_2, score_3, bad anatomy, bad hands, extra digits, missing fingers, artist name, blurry, watermark, jpeg artifacts, chromatic aberration`) plus any user-requested exclusions converted to concise Danbooru tags."
-        }
-        ("moss-image", _) => {
-            "Put concise MOSS-Image negative exclusions (`blurry, low quality, deformed anatomy, bad hands, extra fingers, oversaturated, plastic skin, watermark, unsolicited text, jpeg artifacts`) plus any user-requested exclusions from the draft."
-        }
-        ("fibo-2" | "fibo-2-edit", _) => {
-            "Put concise Fibo 2.0 negative exclusions (`plastic skin, airbrushed, smooth featureless surface, oversaturated, lens flare, motion blur, soft out-of-focus haze, deformed anatomy, bad hands, watermark, unsolicited text`) plus any user-requested exclusions from the draft."
-        }
-        _ => {
-            "Put concise artifact/quality exclusions (`blurry, low quality, deformed, distorted anatomy, bad hands, extra fingers, plastic skin, watermark, unsolicited text, artifacts`) plus any user-requested exclusions from the draft."
-        }
-    }
-}
-
-fn sdxl_dialect_profile(
-    model_name: &str,
-    model_override: Option<&str>,
-    model_tags: &[String],
-) -> Option<RewriteProfileSpec> {
-    let has_explicit = |needle: &str| {
-        let exact = format!("dialect-{needle}");
-        model_tags.iter().any(|t| normalize_tag(t) == exact)
+    let Some(builtin) = api::builtins::find(&pkg) else {
+        return false;
     };
-    let has_general = |needle: &str| {
-        let suffix = format!("-{needle}");
-        model_tags.iter().any(|t| {
-            let n = normalize_tag(t);
-            n == needle
-                || n.ends_with(&suffix)
-                || (needle == "pony" && matches!(n.as_str(), "pony-xl" | "ponyxl"))
-                || (needle == "illustrious" && matches!(n.as_str(), "illustriousxl" | "illustrious-xl"))
-                || (needle == "noobai" && matches!(n.as_str(), "noob-ai" | "noobai-xl" | "noob-ai-xl"))
-        })
+    let iface = builtin.interface();
+    let callable = if func.is_empty() {
+        iface
+            .callables
+            .iter()
+            .find(|c| c.tool.is_some())
+            .or_else(|| iface.callables.first())
+    } else {
+        iface.callables.iter().find(|c| c.name == func)
     };
-
-    if has_explicit("pony") {
-        return Some(make_profile(
-            "dialect-pony",
-            "SDXL (Pony v6)",
-            false,
-            false,
-            RULES_DIALECT_PONY,
-            0.35,
-            512,
-        ));
-    }
-    if has_explicit("illustrious") {
-        return Some(make_profile(
-            "dialect-illustrious",
-            "SDXL (Illustrious)",
-            false,
-            false,
-            RULES_DIALECT_ILLUSTRIOUS,
-            0.35,
-            512,
-        ));
-    }
-    if has_explicit("noobai") {
-        return Some(make_profile(
-            "dialect-noobai",
-            "SDXL (NoobAI)",
-            false,
-            false,
-            RULES_DIALECT_NOOBAI,
-            0.35,
-            512,
-        ));
-    }
-
-    if has_general("pony") {
-        return Some(make_profile(
-            "dialect-pony",
-            "SDXL (Pony v6)",
-            false,
-            false,
-            RULES_DIALECT_PONY,
-            0.35,
-            512,
-        ));
-    }
-    if has_general("noobai") {
-        return Some(make_profile(
-            "dialect-noobai",
-            "SDXL (NoobAI)",
-            false,
-            false,
-            RULES_DIALECT_NOOBAI,
-            0.35,
-            512,
-        ));
-    }
-    if has_general("illustrious") {
-        return Some(make_profile(
-            "dialect-illustrious",
-            "SDXL (Illustrious)",
-            false,
-            false,
-            RULES_DIALECT_ILLUSTRIOUS,
-            0.35,
-            512,
-        ));
-    }
-
-    for candidate in model_override.into_iter().chain(std::iter::once(model_name)) {
-        let base = candidate.trim().split('@').next().unwrap_or(candidate);
-        let lower = base.to_ascii_lowercase().replace(['_', ' '], "-");
-        if contains_pony_token(base) {
-            return Some(make_profile(
-                "dialect-pony",
-                "SDXL (Pony v6)",
-                false,
-                false,
-                RULES_DIALECT_PONY,
-                0.35,
-                512,
-            ));
-        }
-        if lower.contains("noobai") || lower.contains("noob-ai") {
-            return Some(make_profile(
-                "dialect-noobai",
-                "SDXL (NoobAI)",
-                false,
-                false,
-                RULES_DIALECT_NOOBAI,
-                0.35,
-                512,
-            ));
-        }
-        if lower.contains("illustrious") || lower.contains("nova-anime-xl") {
-            return Some(make_profile(
-                "dialect-illustrious",
-                "SDXL (Illustrious)",
-                false,
-                false,
-                RULES_DIALECT_ILLUSTRIOUS,
-                0.35,
-                512,
-            ));
-        }
-    }
-    None
+    callable.is_some_and(|c| c.field("negative_prompt").is_some())
 }
 
-/// Resolve the [`RewriteProfileSpec`] matching `crates/calcifer/src/rewrite.rs::profile_for`
-/// (`#4546`, `#4554`, `#4561`).
-pub fn resolve_rewrite_profile(
-    model_name: &str,
+/// Derive the expected Calcifer rewrite profile ID for offline `--dry-run` labels and offline
+/// contract checks from Cozy's authoritative `api::guides::infer_lineage` metadata without
+/// duplicating `crates/calcifer/src/rewrite.rs` prompting rules.
+pub fn infer_dry_run_profile_id(
     tool_target: &str,
     model_override: Option<&str>,
     model_tags: &[String],
     has_edit: bool,
-) -> RewriteProfileSpec {
+) -> String {
     let (pkg, func) = parse_tool_parts(tool_target);
-    match pkg.as_str() {
-        "minimax-h3" => {
-            if has_edit || matches!(func.as_str(), "edit" | "retake") {
-                make_profile(
-                    "minimax-h3-edit",
-                    "MiniMax-H3 Video Edit",
-                    true,
-                    false,
-                    RULES_MINIMAX_H3_EDIT,
-                    0.35,
-                    1024,
-                )
+    let edit = has_edit || matches!(func.as_str(), "edit" | "retake");
+    match api::guides::infer_lineage(Some(&pkg), model_override, model_tags) {
+        Some("sdxl:pony-v6") => "dialect-pony".to_owned(),
+        Some("sdxl:illustrious") => "dialect-illustrious".to_owned(),
+        Some("sdxl:noobai") => "dialect-noobai".to_owned(),
+        Some("sdxl:photoreal" | "sdxl:base") => "sdxl".to_owned(),
+        Some("minimax-h3") => {
+            if edit {
+                "minimax-h3-edit".to_owned()
             } else {
-                make_profile(
-                    "minimax-h3",
-                    "MiniMax-H3 Video",
-                    false,
-                    false,
-                    RULES_MINIMAX_H3,
-                    0.45,
-                    1024,
-                )
+                "minimax-h3".to_owned()
             }
         }
-        "minimax-h3-image" => {
-            if has_edit || func == "edit" {
-                make_profile(
-                    "minimax-h3-image-edit",
-                    "MiniMax-H3 Image Edit",
-                    true,
-                    false,
-                    RULES_MINIMAX_H3_IMAGE_EDIT,
-                    0.35,
-                    768,
-                )
+        Some("minimax-h3-image") => {
+            if edit {
+                "minimax-h3-image-edit".to_owned()
             } else {
-                make_profile(
-                    "minimax-h3-image",
-                    "MiniMax-H3 Image",
-                    false,
-                    false,
-                    RULES_MINIMAX_H3_IMAGE,
-                    0.45,
-                    768,
-                )
+                "minimax-h3-image".to_owned()
             }
         }
-        "sdxl" => sdxl_dialect_profile(model_name, model_override, model_tags)
-            .unwrap_or_else(|| make_profile("sdxl", "SDXL", false, false, RULES_SDXL, 0.4, 120)),
-        "qwen-image-2" => {
-            if has_edit || func == "edit" {
-                make_profile(
-                    "qwen-image-2-edit",
-                    "Qwen-Image 2.1 (Edit)",
-                    true,
-                    false,
-                    RULES_QWEN_IMAGE_2_EDIT,
-                    0.35,
-                    768,
-                )
+        Some("qwen-image-2") => {
+            if edit {
+                "qwen-image-2-edit".to_owned()
             } else {
-                make_profile(
-                    "qwen-image-2",
-                    "Qwen-Image 2.1 (Reference)",
-                    false,
-                    false,
-                    RULES_QWEN_IMAGE_2,
-                    0.45,
-                    768,
-                )
+                "qwen-image-2".to_owned()
             }
         }
-        "ideogram-4-6" => {
-            if has_edit || func == "edit" {
-                make_profile(
-                    "ideogram-4-6-edit",
-                    "Ideogram 4.6 (Edit)",
-                    true,
-                    false,
-                    RULES_IDEOGRAM_4_6_EDIT,
-                    0.35,
-                    768,
-                )
+        Some("ideogram-4-6") => {
+            if edit {
+                "ideogram-4-6-edit".to_owned()
             } else {
-                make_profile(
-                    "ideogram-4-6",
-                    "Ideogram 4.6",
-                    false,
-                    true,
-                    RULES_IDEOGRAM_4_6,
-                    0.35,
-                    1536,
-                )
+                "ideogram-4-6".to_owned()
             }
         }
-        "moss-image" => make_profile(
-            "moss-image",
-            "MOSS-Image",
-            false,
-            false,
-            RULES_MOSS_IMAGE,
-            0.4,
-            768,
-        ),
-        "fibo-2" => {
-            if has_edit || func == "edit" {
-                make_profile(
-                    "fibo-2-edit",
-                    "Fibo-2 (Edit)",
-                    true,
-                    false,
-                    RULES_FIBO_2_EDIT,
-                    0.35,
-                    768,
-                )
+        Some("fibo-2") => {
+            if edit {
+                "fibo-2-edit".to_owned()
             } else {
-                make_profile(
-                    "fibo-2",
-                    "Fibo-2",
-                    false,
-                    true,
-                    RULES_FIBO_2,
-                    0.35,
-                    2048,
-                )
+                "fibo-2".to_owned()
             }
         }
-        "anima" => make_profile("anima", "Anima", false, false, RULES_ANIMA, 0.35, 512),
-        "hy-nomas" | "ltx-2.5" | "ltx-2-5" | "kandinsky-6" | "steppe-h3-video" => make_profile(
-            "hy-nomas",
-            "Cinematic Video",
-            false,
-            false,
-            RULES_HY_NOMAS,
-            0.45,
-            896,
-        ),
-        "flux-2" | "flux.3-klein" | "krea-2" | "hidream-o1" | "p-h3-image" | "hunyuan-image-3" => {
-            make_profile(
-                "flux-2",
-                "Natural Visual",
-                false,
-                false,
-                RULES_FLUX_2,
-                0.45,
-                768,
-            )
+        Some("moss-image") => "moss-image".to_owned(),
+        Some("anima") => "anima".to_owned(),
+        Some("ltx-2.5") => "hy-nomas".to_owned(),
+        _ if matches!(
+            pkg.as_str(),
+            "hy-nomas" | "ltx-2.5" | "ltx-2-5" | "kandinsky-6" | "steppe-h3-video"
+        ) =>
+        {
+            "hy-nomas".to_owned()
         }
-        _ => sdxl_dialect_profile(model_name, model_override, model_tags).unwrap_or_else(|| {
-            make_profile(
-                "flux-2",
-                "Natural Visual",
-                false,
-                false,
-                RULES_FLUX_2,
-                0.45,
-                768,
-            )
-        }),
+        _ => "flux-2".to_owned(),
     }
 }
 
@@ -1233,174 +765,6 @@ pub fn parse_split_rewrite_output(
     (pos, neg_opt)
 }
 
-/// Assemble `(system_prompt, user_prompt, profile)` matching `crates/calcifer/src/rewrite.rs`
-/// (`#4546`, `#4554`, `#4561`).
-///
-/// `profile_overrides` optionally maps `profile.id` (e.g. `"fibo-2"`, `"qwen-image-2"`) to custom
-/// system rules so operators can A/B test prompt-distillation improvements on a live GPU pod
-/// without recompiling.
-#[allow(clippy::too_many_arguments)]
-pub fn build_rewrite_messages(
-    model_name: &str,
-    tool_target: &str,
-    model_override: Option<&str>,
-    model_tags: &[String],
-    prompt: &str,
-    aspect_ratio: Option<&str>,
-    has_edit: bool,
-    has_refs: bool,
-    profile_overrides: &BTreeMap<String, String>,
-) -> (String, String, RewriteProfileSpec) {
-    let original_tokens = extract_mention_tokens(prompt);
-    let (pkg, _) = parse_tool_parts(tool_target);
-    let has_edit_token = original_tokens.iter().any(|tok| {
-        tok.as_bytes()
-            .get(1..6)
-            .is_some_and(|head| head.eq_ignore_ascii_case(b"edit:"))
-    });
-    let effective_refs = has_refs || !original_tokens.is_empty();
-    // Fibo 2.0 treats any image reference as an image-conditioned edit (plain-text, not JSON).
-    let effective_edit = has_edit || has_edit_token || (pkg == "fibo-2" && effective_refs);
-
-    let mut profile = resolve_rewrite_profile(
-        model_name,
-        tool_target,
-        model_override,
-        model_tags,
-        effective_edit,
-    );
-    if let Some(custom_rules) = profile_overrides.get(&profile.id)
-        && !custom_rules.trim().is_empty()
-    {
-        profile.rules = custom_rules.trim().to_owned();
-    }
-
-    let is_photoreal = is_photoreal_sdxl(model_name, model_override, model_tags);
-    let supports_negative = supports_negative_for_tool(tool_target);
-
-    let mut system = String::new();
-    system.push_str(&profile.rules);
-
-    match (profile.id.as_str(), is_photoreal) {
-        ("dialect-pony", true) => {
-            system.push_str(
-                "\n\nCHECKPOINT VARIANT (Photoreal Pony):\n\
-                 This checkpoint is a photorealistic Pony fine-tune (e.g. CyberRealistic Pony). Begin with `score_9, score_8_up, score_7_up`, OMIT `source_anime`, `source_cartoon`, and `source_pony`, and pair concise tags with concrete photographic lighting, natural skin texture, and camera lens cues within ~55-65 CLIP tokens.",
-            );
-        }
-        ("dialect-pony", false) => {
-            system.push_str(
-                "\n\nCHECKPOINT VARIANT (Stylized / Anime Pony):\n\
-                 Begin with `score_9, score_8_up, score_7_up` plus an appropriate stylized source tag (`source_anime`, `source_cartoon`, or `source_pony` matching the draft), followed by concise high-signal Danbooru tags within ~55-65 CLIP tokens.",
-            );
-        }
-        ("dialect-illustrious", true) => {
-            system.push_str(
-                "\n\nCHECKPOINT VARIANT (Photoreal Illustrious):\n\
-                 This checkpoint is a photorealistic Illustrious fine-tune (e.g. Realism Illustrious). Lead with `masterpiece, best quality, newest` (omit `very aesthetic` or flat anime tags unless requested) and pair concise Danbooru subject/composition tags with concrete photographic lighting, natural skin texture, and lens cues within ~55-65 CLIP tokens.",
-            );
-        }
-        _ => {}
-    }
-
-    if pkg == "minimax-h3" {
-        if effective_refs {
-            system.push_str("\n\n");
-            system.push_str(MINIMAX_H3_REF_TEMPLATE);
-        } else if !profile.edit_mode {
-            system.push_str("\n\n");
-            system.push_str(MINIMAX_H3_T2VA_TEMPLATE);
-        }
-    }
-
-    system.push_str("\n\nREWRITE MODE:\n");
-    if has_edit || has_edit_token {
-        system.push_str(
-            "Edit mode detected (`<edit:...>` present): clearly describe the targeted edits while explicitly preserving all untouched parts of the edited image/video.",
-        );
-    } else {
-        system.push_str(
-            "Expand the user's draft into a rich, concrete, production-ready prompt while staying 100% faithful to their creative intent.",
-        );
-    }
-
-    if let Some(ratio) = aspect_ratio.map(str::trim).filter(|s| !s.is_empty()) {
-        system.push_str(&format!(
-            "\nASPECT RATIO: {ratio} (compose framing naturally for this aspect ratio)."
-        ));
-    }
-
-    system.push_str("\n\nHARD RULES:\n");
-    if !original_tokens.is_empty() {
-        system.push_str(&format!(
-            "- You MUST preserve EVERY one of these mention tokens verbatim (exact spelling, brackets, and any `edit:` or slot prefix): {}.\n",
-            original_tokens.join(", ")
-        ));
-        system.push_str(
-            "- Do NOT rename, remove, split, or invent any new `<...>` mention tokens.\n",
-        );
-    } else {
-        system.push_str(
-            "- Do NOT invent any `<...>` mention tokens that were not in the user's draft.\n",
-        );
-    }
-    system.push_str(
-        "- Strictly preserve the user's explicit time-of-day, weather, and core lighting mood without drifting.\n",
-    );
-    if (has_edit || has_edit_token) && !profile.edit_mode {
-        system.push_str(
-            "- Because an `<edit:...>` mention is present, explicitly specify what changes and what stays preserved on the edited asset.\n",
-        );
-    }
-    if supports_negative {
-        if !original_tokens.is_empty() {
-            system.push_str(
-                "- Keep ALL `<...>` mention tokens strictly inside the `POSITIVE:` section (NEVER place `<...>` mention tokens inside `NEGATIVE:`).\n",
-            );
-        }
-        system.push_str("\nOUTPUT FORMAT (POSITIVE + NEGATIVE SPLIT):\n");
-        system.push_str(
-            "This model supports a separate negative prompt. Split the user's intent into EXACTLY two plain-text sections using these exact uppercase headers on their own lines:\n\
-             POSITIVE:\n\
-             <the enhanced positive prompt describing only what SHOULD appear>\n\
-             NEGATIVE:\n\
-             <the enhanced negative prompt describing what to avoid>\n",
-        );
-        if profile.json_output {
-            system.push_str(
-                "- Place the single compact valid JSON object immediately under `POSITIVE:` (no markdown fences), and place concise plain-text exclusions under `NEGATIVE:`.\n",
-            );
-        }
-        system.push_str(
-            "- Move any exclusions in the draft (\"no X\", \"without Y\", \"avoid Z\") out of `POSITIVE:` and into `NEGATIVE:`.\n",
-        );
-        system.push_str(&format!(
-            "- NEGATIVE guidance: {}\n",
-            negative_prompt_guidance(&profile.id, is_photoreal)
-        ));
-        system.push_str(
-            "- Output ONLY the `POSITIVE:` and `NEGATIVE:` sections with no preamble, no markdown bold (`**`), no headings (`###`), no surrounding quotes, and no markdown code fences.",
-        );
-    } else if profile.json_output {
-        system.push_str(
-            "- This model has NO separate negative prompt: express any user exclusions positively inside the JSON description fields.\n",
-        );
-        system.push_str(
-            "- Output ONLY the single compact valid JSON object with no preamble, no section headers, no explanation, no surrounding quotes, and no markdown code fences.",
-        );
-    } else {
-        system.push_str(
-            "- This model has NO separate negative prompt: rephrase any user exclusions (\"no X\", \"avoid Y\") positively inside the single prompt.\n",
-        );
-        system.push_str(
-            "- Output ONLY the rewritten prompt text with no preamble, no explanation, no surrounding quotes, and no markdown code fences.",
-        );
-    }
-
-    let user = format!("Rewrite this prompt:\n\n{}", prompt.trim());
-    (system, user, profile)
-}
-
 /// Split a rewritten MiniMax-H3 prompt into `(visual_description, soundscape, music)` so the
 /// `beats`, `soundscape`, and `music` fields of `minimax-h3/generate` are populated cleanly.
 pub fn parse_minimax_h3_rewritten_prompt(rewritten: &str) -> (String, Option<String>, Option<String>) {
@@ -1502,7 +866,11 @@ pub struct PromptContractChecks {
     pub mention_tokens_expected: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mention_tokens_missing: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mention_tokens_leaked: Vec<String>,
     pub mentions_preserved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binder_ref_bound: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quoted_literals_expected: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1519,7 +887,17 @@ pub struct PromptContractChecks {
     pub expansion_ratio: f64,
 }
 
-/// Verify mention preservation, exact quoted-text literal preservation, JSON schema validity, and
+/// Whether `profile_id` preserves Cozy `<name>` / `<edit:name>` angle-bracket mentions verbatim in
+/// rewritten prompts (matching `crates/calcifer/src/rewrite.rs::profile_preserves_angle_mentions`:
+/// only `minimax-h3` and `minimax-h3-edit`; all other profiles strip angle brackets and rely on
+/// `binder.rs` to carry Original's references forward).
+pub fn profile_preserves_angle_mentions(profile_id: &str) -> bool {
+    matches!(profile_id, "minimax-h3" | "minimax-h3-edit")
+}
+
+/// Verify mention preservation (for `minimax-h3` / `minimax-h3-edit` angle-bracket profiles) or
+/// absence of leaked raw `<...>` tokens (for `#4612` non-angle profiles whose bindings are checked
+/// via `binder.rs`), exact quoted-text literal preservation, JSON schema validity, and
 /// dialect/template compliance for a rewritten prompt against the raw user draft.
 pub fn check_prompt_contracts(
     raw_prompt: &str,
@@ -1528,8 +906,20 @@ pub fn check_prompt_contracts(
     has_refs: bool,
 ) -> PromptContractChecks {
     let mention_tokens_expected = extract_mention_tokens(raw_prompt);
-    let mention_tokens_missing = verify_preserved_mentions(raw_prompt, rewritten_prompt);
-    let mentions_preserved = mention_tokens_missing.is_empty();
+    let (mention_tokens_missing, mention_tokens_leaked, mentions_preserved) =
+        if profile_preserves_angle_mentions(profile_id) {
+            let missing = verify_preserved_mentions(raw_prompt, rewritten_prompt);
+            let ok = missing.is_empty();
+            (missing, Vec::new(), ok)
+        } else {
+            let leaked = if mention_tokens_expected.is_empty() {
+                Vec::new()
+            } else {
+                extract_mention_tokens(rewritten_prompt)
+            };
+            let ok = leaked.is_empty();
+            (Vec::new(), leaked, ok)
+        };
 
     let quoted_literals_expected = extract_quoted_text(raw_prompt);
     let quoted_literals_missing: Vec<String> = quoted_literals_expected
@@ -1609,7 +999,9 @@ pub fn check_prompt_contracts(
     PromptContractChecks {
         mention_tokens_expected,
         mention_tokens_missing,
+        mention_tokens_leaked,
         mentions_preserved,
+        binder_ref_bound: None,
         quoted_literals_expected,
         quoted_literals_missing,
         quoted_literals_preserved,
@@ -2402,7 +1794,7 @@ pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
 }
 
 // ============================================================================
-// 5. Pluggable Arm 3 Prompt Rewriter Backends
+// 5. Real Calcifer HTTP Rewriter + Project-Box Render Client
 // ============================================================================
 
 /// Input payload handed to a [`PromptRewriterBackend`] for Arm 3 prompt rewriting.
@@ -2412,10 +1804,8 @@ pub struct RewriteCallRequest {
     pub model_name: String,
     pub model_override: Option<String>,
     pub model_tags: Vec<String>,
+    pub prompt_field: String,
     pub raw_prompt: String,
-    pub system_prompt: String,
-    pub user_prompt: String,
-    pub profile: RewriteProfileSpec,
     pub aspect_ratio: Option<String>,
     pub reference_image: Option<PathBuf>,
     pub seed: u64,
@@ -2428,11 +1818,13 @@ pub struct RewriteCallOutput {
     pub negative_prompt: Option<String>,
     pub latency_ms: u64,
     pub profile_id: String,
+    pub model_key: String,
+    pub warnings: Vec<String>,
     pub raw_response: String,
 }
 
-/// Pluggable backend for Arm 3 universal prompt rewriting (`qwen4/ask`, OpenAI HTTP, or Calcifer
-/// `/v1/projects/{id}/rewrite` SSE).
+/// Pluggable backend for Arm 3 universal prompt rewriting (Calcifer
+/// `POST /v1/projects/{id}/rewrite` SSE in live runs, or mock rewriters in offline unit tests).
 pub trait PromptRewriterBackend: Send + Sync {
     /// Human-readable backend identifier recorded in the benchmark report.
     fn name(&self) -> &str;
@@ -2461,372 +1853,476 @@ impl<R: PromptRewriterBackend + ?Sized> PromptRewriterBackend for Box<R> {
     }
 }
 
-/// Native Cozy CLI rewriter invoking `cozy run qwen4/ask` on a warm GPU machine with
-/// `4-bit q4_k_m openuncensored/qwen4-35b-a3b-uncensored@0.2.0`.
-#[derive(Debug, Clone)]
-pub struct CozyRunRewriter {
-    pub cozy_bin: PathBuf,
-    pub machine: String,
-    pub target: String,
-    pub model_ref: String,
-    pub lane: Option<String>,
-    pub project_dir: PathBuf,
-    pub timeout_secs: u64,
-    label: String,
+/// Full structured `done` payload parsed from Calcifer's `POST /v1/projects/{id}/rewrite` SSE stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalciferRewriteSseDone {
+    pub rewritten_prompt: String,
+    pub negative_prompt: Option<String>,
+    pub profile_id: Option<String>,
+    pub profile_label: Option<String>,
+    pub model_key: Option<String>,
+    pub supports_negative: Option<bool>,
+    pub warnings: Vec<String>,
 }
 
-impl CozyRunRewriter {
-    /// Construct a `CozyRunRewriter` targeting `qwen4/ask` with `openuncensored/qwen4-35b-a3b-uncensored@0.2.0`.
-    pub fn new(
-        cozy_bin: impl Into<PathBuf>,
-        machine: impl Into<String>,
-        target: impl Into<String>,
-        model_ref: impl Into<String>,
-        lane: Option<String>,
-        project_dir: impl Into<PathBuf>,
-    ) -> Self {
-        let cozy_bin = cozy_bin.into();
-        let machine = machine.into();
-        let target_raw = target.into();
-        let target = if target_raw.trim().is_empty() {
-            DEFAULT_REWRITER_TARGET.to_owned()
+fn next_idempotency_key(tag: &str) -> String {
+    let seq = CALCIFER_IDEMPOTENCY_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("cozy-eval-{}-{}-{seq}", tag, std::process::id())
+}
+
+fn run_calcifer_async<T, Fut>(fut: Fut) -> Result<T>
+where
+    T: Send + 'static,
+    Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+{
+    let run_on_thread = move || -> Result<T> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| EvalError::Runner(format!("tokio runtime init failed: {e}")))?;
+        rt.block_on(fut)
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(run_on_thread)
+            .join()
+            .map_err(|_| EvalError::Runner("Calcifer HTTP thread panicked".into()))?
+    } else {
+        run_on_thread()
+    }
+}
+
+/// Percent-encode an arbitrary UTF-8 path segment using RFC 3986 unreserved bytes
+/// (`A-Za-z0-9-._~`) so local filesystem paths can be queried safely on `/v1/projects/{id}/address`.
+pub fn percent_encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() * 3);
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
         } else {
-            target_raw.trim().to_owned()
-        };
-        let model_raw = model_ref.into();
-        let model_ref = if model_raw.trim().is_empty() {
-            DEFAULT_REWRITER_MODEL.to_owned()
-        } else {
-            model_raw.trim().to_owned()
-        };
-        let lane = lane.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-        let lane_suffix = lane
-            .as_deref()
-            .map(|l| format!(":{l}"))
-            .unwrap_or_default();
-        let label = format!("cozy-run:{target}({model_ref}{lane_suffix})@{machine}");
-        Self {
-            cozy_bin,
-            machine,
-            target,
-            model_ref,
-            lane,
-            project_dir: project_dir.into(),
-            timeout_secs: 180,
-            label,
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
         }
     }
+    out
+}
 
-    /// Build the exact `cozy run` argv for one Arm 3 rewrite invocation.
-    pub fn build_command(&self, resolved_bin: &str, request_path: &Path) -> Vec<String> {
-        let mut cmd = vec![
-            resolved_bin.to_owned(),
-            "run".to_owned(),
-            self.target.clone(),
-            "--input".to_owned(),
-            request_path.to_string_lossy().into_owned(),
-            "--json".to_owned(),
-            "-y".to_owned(),
-        ];
-        if !self.machine.trim().is_empty() {
-            cmd.push("--on".to_owned());
-            cmd.push(self.machine.trim().to_owned());
+/// Compute Calcifer's deterministic `enhanced[model_key]` key matching
+/// `crates/calcifer/src/rewrite.rs::model_key`:
+/// strips `@release` and leading `_/`/`local/` from `tool_target`, then appends `@<slug>` when
+/// `model_override` is present.
+pub fn calcifer_model_key(tool_target: &str, model_override: Option<&str>) -> String {
+    let trimmed = tool_target.trim();
+    let without_release = trimmed.split('@').next().unwrap_or(trimmed).trim();
+    let plain_tool = without_release
+        .strip_prefix("_/")
+        .or_else(|| without_release.strip_prefix("local/"))
+        .unwrap_or(without_release)
+        .trim();
+    if plain_tool.is_empty() {
+        return String::new();
+    }
+    if let Some(raw_model) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let slug = raw_model.split('@').next().unwrap_or(raw_model).trim();
+        if !slug.is_empty() {
+            return format!("{plain_tool}@{slug}");
         }
-        if !self.model_ref.trim().is_empty() {
-            cmd.push("--model".to_owned());
-            cmd.push(format!("model={}", self.model_ref.trim()));
+    }
+    plain_tool.to_owned()
+}
+
+/// Build the exact JSON body expected by Calcifer's `POST /v1/projects/{id}/rewrite` handler
+/// (`crates/calcifer/src/project/vlm_routes.rs::RewriteHttpRequest`).
+pub fn build_calcifer_rewrite_request_body(req: &RewriteCallRequest) -> Value {
+    json!({
+        "tool": req.tool_target,
+        "model": req.model_override,
+        "model_tags": req.model_tags,
+        "field": req.prompt_field,
+        "prompt": req.raw_prompt,
+        "mode": "auto",
+        "aspect_ratio": req.aspect_ratio,
+        "include_images": true,
+    })
+}
+
+/// Return the primary box prompt field name for `spec` (`"summary"` for Beats, otherwise
+/// `spec.prompt_field` or `"prompt"`).
+pub fn resolve_prompt_field_for_box(spec: &ModelSpec) -> &str {
+    match spec.prompt_style {
+        PromptStyle::Beats => "summary",
+        PromptStyle::Field | PromptStyle::None => {
+            if spec.prompt_field.trim().is_empty() {
+                "prompt"
+            } else {
+                spec.prompt_field.trim()
+            }
         }
-        if let Some(ref l) = self.lane
-            && !l.trim().is_empty()
+    }
+}
+
+/// Normalize `item.draft_prompt` for `spec` so Calcifer's project context and `binder.rs` handle
+/// both `<edit:ref1>` tools (`Type::Prompt`) and `pictures`-based tools (`hidream-o1`,
+/// `hunyuan-image-3`, `Type::Str`) without role drift or missing mentions.
+pub fn normalize_raw_prompt_for_model(spec: &ModelSpec, item: &PromptExpanderItem) -> String {
+    let Some(_) = item.reference_path() else {
+        return item.draft_prompt.clone();
+    };
+    match spec.reference_style {
+        ReferenceStyle::Pictures => {
+            if item.draft_prompt.contains("<edit:ref1>") {
+                item.draft_prompt.replace("<edit:ref1>", "<ref1>")
+            } else if item.draft_prompt.contains("<ref1>") {
+                item.draft_prompt.clone()
+            } else {
+                format!("<ref1> {}", item.draft_prompt)
+            }
+        }
+        ReferenceStyle::InlineReferences if item.track == EvalTrack::ImageEdit => {
+            if item.draft_prompt.contains("<edit:ref1>") {
+                item.draft_prompt.clone()
+            } else if item.draft_prompt.contains("<ref1>") {
+                item.draft_prompt.replace("<ref1>", "<edit:ref1>")
+            } else {
+                format!("<edit:ref1> {}", item.draft_prompt)
+            }
+        }
+        ReferenceStyle::InlineReferences | ReferenceStyle::FirstFrame => {
+            if (spec.reference_style == ReferenceStyle::InlineReferences
+                || spec.prompt_style == PromptStyle::Beats)
+                && !item.draft_prompt.contains("<ref1>")
+                && !item.draft_prompt.contains("<edit:ref1>")
+            {
+                format!("<ref1> {}", item.draft_prompt)
+            } else {
+                item.draft_prompt.clone()
+            }
+        }
+        ReferenceStyle::VideoInput => item.draft_prompt.clone(),
+    }
+}
+
+fn parse_lora_field_value(raw: &str) -> (Option<String>, Value) {
+    let trimmed = raw.trim();
+    let (slot, spec) = match trimmed.split_once('=') {
+        Some((s, rest)) if !s.trim().is_empty() => (Some(s.trim().to_owned()), rest.trim()),
+        _ => (None, trimmed),
+    };
+    let (reference, strength) = match spec.rsplit_once(',') {
+        Some((r, scale)) if scale.trim().parse::<f64>().is_ok() => (
+            r.trim(),
+            scale.trim().parse::<f64>().ok(),
+        ),
+        _ => match spec.rsplit_once(':') {
+            Some((r, scale))
+                if !r.is_empty() && scale.trim().parse::<f64>().is_ok_and(f64::is_finite) =>
+            {
+                (r.trim(), scale.trim().parse::<f64>().ok())
+            }
+            _ => (spec, None),
+        },
+    };
+    let mut obj = Map::new();
+    obj.insert("ref".to_owned(), Value::String(reference.to_owned()));
+    if let Some(scale) = strength {
+        obj.insert("strength".to_owned(), json!(scale));
+    }
+    (slot, Value::Object(obj))
+}
+
+/// Construct `NewAsset::fields` for an Arm 3 Calcifer project box (`pe_arm3`) so Calcifer's real
+/// `binder.rs` resolves the Original draft prompt + `enhanced[model_key]` (with `<ref1>` /
+/// `<edit:ref1>` bound to project asset `ref1`), `negative_prompt`, disabled official PE flag,
+/// model overrides, `pictures` / `first_frame` slots, and MiniMax-H3 structured `beats` fields.
+#[allow(clippy::too_many_arguments)]
+pub fn build_calcifer_arm3_box_fields(
+    spec: &ModelSpec,
+    item: &PromptExpanderItem,
+    raw_prompt_for_box: &str,
+    rewritten_prompt: &str,
+    negative_prompt: Option<&str>,
+    model_key: &str,
+    seed: u64,
+    megapixels_override: Option<f32>,
+) -> Result<Map<String, Value>> {
+    let mut fields = Map::new();
+    let effective_duration = item.duration_s.or(spec.default_duration_s).unwrap_or(5);
+
+    match spec.prompt_style {
+        PromptStyle::Field => {
+            let prompt_field = resolve_prompt_field_for_box(spec);
+            fields.insert(
+                prompt_field.to_owned(),
+                Value::String(raw_prompt_for_box.to_owned()),
+            );
+        }
+        PromptStyle::Beats => {
+            fields.insert(
+                "summary".to_owned(),
+                Value::String(raw_prompt_for_box.to_owned()),
+            );
+            let (_visual, soundscape, music) = parse_minimax_h3_rewritten_prompt(rewritten_prompt);
+            let beat_dur = effective_duration.clamp(1, 15);
+            // Keep `beats[0].description` empty because `enhanced[model_key].prompt` overrides
+            // `summary` (the primary prompt field in `binder.rs`) with the full rewritten script,
+            // preventing `minimax_h3_app.rs` from duplicating `[Shot 1]` or 6-section headers.
+            fields.insert(
+                "beats".to_owned(),
+                json!([{
+                    "duration": beat_dur,
+                    "description": "",
+                }]),
+            );
+            if let Some(sc) = soundscape {
+                fields.insert("soundscape".to_owned(), Value::String(sc));
+            }
+            if let Some(m) = music {
+                fields.insert("music".to_owned(), Value::String(m));
+            }
+        }
+        PromptStyle::None => {}
+    }
+
+    if !rewritten_prompt.trim().is_empty() && spec.prompt_style != PromptStyle::None {
+        let resolved_key = if model_key.trim().is_empty() {
+            calcifer_model_key(
+                &spec.target,
+                spec.model_overrides.get("model").map(String::as_str),
+            )
+        } else {
+            model_key.trim().to_owned()
+        };
+        let mut enh_entry = Map::new();
+        enh_entry.insert("prompt".to_owned(), Value::String(rewritten_prompt.to_owned()));
+        if let Some(neg) = negative_prompt
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && supports_negative_for_tool(&spec.target))
         {
-            cmd.push("--lane".to_owned());
-            cmd.push(l.trim().to_owned());
+            enh_entry.insert("negative_prompt".to_owned(), Value::String(neg.to_owned()));
         }
-        cmd
+        let mut enh_map = Map::new();
+        enh_map.insert(resolved_key, Value::Object(enh_entry));
+        fields.insert("enhanced".to_owned(), Value::Object(enh_map));
     }
+
+    fields.insert("seed".to_owned(), json!(seed));
+    if spec.supports_duration_s {
+        fields.insert("duration_s".to_owned(), json!(effective_duration));
+    }
+    if spec.supports_aspect_ratio
+        && let Some(ar) = item.aspect_ratio.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        fields.insert("aspect_ratio".to_owned(), Value::String(ar.to_owned()));
+    }
+    if let Some(mut mp) = megapixels_override
+        && spec.supports_megapixels
+    {
+        if let Some(min_mp) = spec.megapixels_min {
+            mp = mp.max(min_mp);
+        }
+        if let Some(max_mp) = spec.megapixels_max {
+            mp = mp.min(max_mp);
+        }
+        if spec.name.starts_with("qwen-image-2") {
+            let discrete = [1.0_f32, 2.0, 4.0];
+            mp = discrete
+                .into_iter()
+                .min_by(|a, b| (a - mp).abs().total_cmp(&(b - mp).abs()))
+                .unwrap_or(1.0);
+        }
+        fields.insert("megapixels".to_owned(), json!(mp));
+    }
+
+    for (k, v) in &spec.extra_inputs {
+        fields.insert(k.clone(), v.clone());
+    }
+    if let Some(track_map) = spec.track_overrides.get(&item.track) {
+        for (k, v) in track_map {
+            fields.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(pe) = official_pe_for_model(&spec.name) {
+        fields.insert(pe.flag_name, pe.disabled_value);
+    }
+
+    if !spec.model_overrides.is_empty() {
+        let mut models_obj = Map::new();
+        for (slot, reference) in &spec.model_overrides {
+            models_obj.insert(slot.clone(), json!({ "ref": reference }));
+        }
+        fields.insert("models".to_owned(), Value::Object(models_obj));
+    }
+
+    if !spec.lora_overrides.is_empty() {
+        let mut root_loras = Vec::new();
+        for raw_lora in &spec.lora_overrides {
+            if raw_lora.trim().is_empty() {
+                continue;
+            }
+            let (slot, entry) = parse_lora_field_value(raw_lora);
+            if let Some(slot_name) = slot {
+                let models_entry = fields
+                    .entry("models".to_owned())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Value::Object(models_map) = models_entry {
+                    let slot_val = models_map
+                        .entry(slot_name)
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Value::Object(slot_obj) = slot_val {
+                        let arr = slot_obj
+                            .entry("lora".to_owned())
+                            .or_insert_with(|| Value::Array(Vec::new()));
+                        if let Value::Array(list) = arr {
+                            list.push(entry);
+                        }
+                    }
+                }
+            } else {
+                root_loras.push(entry);
+            }
+        }
+        if !root_loras.is_empty() {
+            fields.insert("lora".to_owned(), Value::Array(root_loras));
+        }
+    }
+
+    if item.reference_path().is_some() {
+        match spec.reference_style {
+            ReferenceStyle::Pictures => {
+                fields.insert(
+                    "pictures".to_owned(),
+                    json!([{ "name": "ref1", "image": "<ref1>" }]),
+                );
+            }
+            ReferenceStyle::FirstFrame => {
+                fields.insert("first_frame".to_owned(), json!("<ref1>"));
+            }
+            ReferenceStyle::InlineReferences => {
+                if item.track == EvalTrack::ImageEdit && spec.edit_use_img2img {
+                    fields.insert("image".to_owned(), json!("<ref1>"));
+                    fields.insert("strength".to_owned(), json!(spec.edit_strength));
+                }
+            }
+            ReferenceStyle::VideoInput => {
+                return Err(EvalError::Config(format!(
+                    "model `{}` requires an input video (`input_video`), which item `{}` does not provide",
+                    spec.name, item.id
+                )));
+            }
+        }
+    }
+
+    Ok(fields)
 }
 
-impl PromptRewriterBackend for CozyRunRewriter {
-    fn name(&self) -> &str {
-        &self.label
-    }
-
-    fn rewrite(&self, req: &RewriteCallRequest) -> Result<RewriteCallOutput> {
-        validate_vlm_target(&self.target)?;
-        if !self.machine.trim().is_empty() {
-            validate_vlm_machine(&self.machine)?;
+/// Probe an ordered list of Calcifer lock paths (`calcifer.lock` + `.holder` sidecars) and return
+/// the first live [`CalciferHolder`] whose kernel `flock` is actively held and whose process is
+/// still alive.
+pub fn find_live_calcifer_holder_in_paths(paths: &[PathBuf]) -> Option<CalciferHolder> {
+    let alive = |pid: u32| {
+        ProcessBirth::of(pid)
+            .and_then(|birth| birth.state())
+            .is_ok_and(|s| s != ProcessState::Gone)
+    };
+    for path in paths {
+        if !path.exists() {
+            continue;
         }
-        let cozy_bin_str = self.cozy_bin.to_string_lossy();
-        ensure_isolated_project(&self.project_dir, &cozy_bin_str, false)?;
-        let resolved_bin = resolve_cozy_bin(&cozy_bin_str)?;
-
-        let tmp = tempfile::Builder::new()
-            .prefix("cozy_eval_pe_rewrite_")
-            .tempdir()?;
-
-        let mut images = Vec::new();
-        if let Some(ref img_path) = req.reference_image
-            && img_path.is_file()
+        let lock = LockFile::new(path);
+        let free = matches!(lock.try_lock(LockKind::Shared), Ok(Some(_)));
+        if free {
+            continue;
+        }
+        let Ok(Some(raw)) = lock.holder() else {
+            continue;
+        };
+        if let Ok(holder) = serde_json::from_slice::<CalciferHolder>(&raw)
+            && alive(holder.pid)
         {
-            let abs = img_path
-                .canonicalize()
-                .unwrap_or_else(|_| img_path.clone());
-            images.push(Value::String(abs.to_string_lossy().into_owned()));
+            return Some(holder);
         }
+    }
+    None
+}
 
-        let mut payload = Map::new();
-        payload.insert("prompt".to_owned(), Value::String(req.user_prompt.clone()));
-        payload.insert("system".to_owned(), Value::String(req.system_prompt.clone()));
-        if !images.is_empty() {
-            payload.insert("images".to_owned(), Value::Array(images));
+/// Discover a running local Calcifer instance from `<runtime_dir>/calcifer.lock` or legacy
+/// `<home>/calcifer/calcifer.lock`.
+pub fn discover_calcifer_holder() -> Option<CalciferHolder> {
+    let home = CozyHome::from_env()?;
+    let primary = home.calcifer_lock();
+    let legacy = home.legacy_calcifer_lock();
+    let mut paths = vec![primary.clone()];
+    if legacy != primary {
+        paths.push(legacy);
+    }
+    find_live_calcifer_holder_in_paths(&paths)
+}
+
+fn collect_live_calcifer_holders() -> Vec<CalciferHolder> {
+    let Some(home) = CozyHome::from_env() else {
+        return Vec::new();
+    };
+    let primary = home.calcifer_lock();
+    let legacy = home.legacy_calcifer_lock();
+    let mut out = Vec::new();
+    for path in std::iter::once(primary.clone()).chain((legacy != primary).then_some(legacy)) {
+        if let Some(h) = find_live_calcifer_holder_in_paths(&[path]) {
+            out.push(h);
         }
-        let supports_negative = supports_negative_for_tool(&req.tool_target);
-        let max_tokens = if supports_negative {
-            req.profile.max_tokens.saturating_add(128)
+    }
+    out
+}
+
+fn normalized_loopback_authority(raw_url: &str) -> Option<(String, u16)> {
+    let trimmed = raw_url.trim().trim_end_matches('/');
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split('/').next()?.trim();
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, after_bracket) = rest.split_once(']')?;
+        let port = after_bracket.strip_prefix(':')?.parse::<u16>().ok()?;
+        let norm_host = if host == "::1" {
+            "localhost"
         } else {
-            req.profile.max_tokens
+            host
         };
-        payload.insert("thinking".to_owned(), Value::Bool(false));
-        payload.insert(
-            "max_tokens".to_owned(),
-            json!(max_tokens.clamp(1, 16384)),
-        );
-        payload.insert(
-            "temperature".to_owned(),
-            json!(f64::from(req.profile.temperature.clamp(0.0, 2.0))),
-        );
-        payload.insert("seed".to_owned(), json!(req.seed));
-
-        let req_path = tmp.path().join("rewrite_request.json");
-        fs::write(&req_path, serde_json::to_string_pretty(&payload)? + "\n")?;
-        let abs_req = req_path.canonicalize().unwrap_or(req_path);
-        let argv = self.build_command(&resolved_bin, &abs_req);
-
-        let t0 = Instant::now();
-        let (exit_code, stdout, stderr, timed_out) = run_command_with_timeout(
-            &argv,
-            &self.project_dir,
-            Duration::from_secs(self.timeout_secs.max(1)),
-        )?;
-        let latency_ms = t0.elapsed().as_millis() as u64;
-
-        if timed_out {
-            return Err(EvalError::Runner(format!(
-                "Arm 3 rewriter `{}` timed out after {}s",
-                self.target, self.timeout_secs
-            )));
-        }
-        if exit_code != Some(0) {
-            return Err(EvalError::Runner(format!(
-                "Arm 3 rewriter `{}` exited with {:?}; stderr: {}",
-                self.target,
-                exit_code,
-                truncate_chars(stderr.trim(), 300)
-            )));
-        }
-        let texts = parse_cozy_run_texts(&stdout, 1)?;
-        let raw_text = texts.into_iter().next().unwrap_or_default();
-        let (cleaned, negative_prompt) = parse_split_rewrite_output(
-            &raw_text,
-            supports_negative,
-            Some(req.profile.id.as_str()),
-        );
-        if cleaned.is_empty() {
-            return Err(EvalError::Runner(
-                "Arm 3 rewriter returned an empty rewritten prompt".into(),
-            ));
-        }
-
-        Ok(RewriteCallOutput {
-            rewritten_prompt: cleaned,
-            negative_prompt,
-            latency_ms,
-            profile_id: req.profile.id.clone(),
-            raw_response: truncate_chars(&raw_text, 2000),
-        })
+        return Some((norm_host.to_ascii_lowercase(), port));
     }
+    let (host, port_str) = authority.rsplit_once(':')?;
+    let port = port_str.parse::<u16>().ok()?;
+    let norm_host = if matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost") {
+        "localhost".to_owned()
+    } else {
+        host.to_ascii_lowercase()
+    };
+    Some((norm_host, port))
 }
 
-/// OpenAI-compatible HTTP rewriter (`POST <base_url>/chat/completions`, e.g. local `cozy-llama`
-/// HTTP server or vLLM hosting `openuncensored/qwen4-35b-a3b-uncensored`).
-#[derive(Debug, Clone)]
-pub struct OpenAiHttpRewriter {
-    pub base_url: String,
-    pub model: String,
-    pub api_key: Option<String>,
-    pub timeout_secs: u64,
-    label: String,
-}
-
-impl OpenAiHttpRewriter {
-    pub fn new(
-        base_url: impl Into<String>,
-        model: impl Into<String>,
-        api_key: Option<String>,
-    ) -> Self {
-        let base_url = base_url.into().trim_end_matches('/').to_owned();
-        let model = model.into();
-        let label = format!("http-rewriter:{model}@{base_url}");
-        Self {
-            base_url,
-            model,
-            api_key,
-            timeout_secs: 120,
-            label,
-        }
+/// Resolve the bearer token for a Calcifer HTTP base URL: prefers an explicit token, then falls
+/// back to a live lockfile [`CalciferHolder`] matching `url`'s loopback address/port (and when only
+/// one live Calcifer holder exists on the machine for a loopback URL without port differences,
+/// matches exact `host:port`).
+pub fn resolve_token_for_calcifer_url(
+    url: &str,
+    explicit_token: Option<&str>,
+    holders: &[CalciferHolder],
+) -> Option<String> {
+    if let Some(tok) = explicit_token.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(tok.to_owned());
     }
-}
-
-impl PromptRewriterBackend for OpenAiHttpRewriter {
-    fn name(&self) -> &str {
-        &self.label
-    }
-
-    fn rewrite(&self, req: &RewriteCallRequest) -> Result<RewriteCallOutput> {
-        let user_content = if let Some(ref img_path) = req.reference_image
-            && img_path.is_file()
-        {
-            let (w, h, data) = decode_image_file_rgb(img_path)?;
-            let rgb = RgbImage::new(w as usize, h as usize, data)?;
-            let resized = resize_for_vlm(&rgb, DEFAULT_VLM_MAX_SIDE)?;
-            let png = encode_png_rgb(&resized.data, resized.width as u32, resized.height as u32)?;
-            let b64 = base64::engine::general_purpose::STANDARD.encode(png);
-            json!([
-                {
-                    "type": "image_url",
-                    "image_url": { "url": format!("data:image/png;base64,{b64}") }
-                },
-                {
-                    "type": "text",
-                    "text": req.user_prompt
-                }
-            ])
-        } else {
-            Value::String(req.user_prompt.clone())
-        };
-
-        let supports_negative = supports_negative_for_tool(&req.tool_target);
-        let max_tokens = if supports_negative {
-            req.profile.max_tokens.saturating_add(128)
-        } else {
-            req.profile.max_tokens
-        };
-        let url = format!("{}/chat/completions", self.base_url);
-        let body = json!({
-            "model": self.model,
-            "temperature": req.profile.temperature,
-            "max_tokens": max_tokens,
-            "seed": req.seed,
-            "messages": [
-                { "role": "system", "content": req.system_prompt },
-                { "role": "user", "content": user_content }
-            ]
-        });
-
-        let timeout = Duration::from_secs(self.timeout_secs.max(1));
-        let api_key = self.api_key.clone();
-        let t0 = Instant::now();
-        let run_http = move || -> Result<String> {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| EvalError::Runner(format!("tokio runtime init failed: {e}")))?;
-            rt.block_on(async move {
-                let client = reqwest::Client::builder()
-                    .timeout(timeout)
-                    .build()
-                    .map_err(|e| EvalError::Runner(format!("http client init failed: {e}")))?;
-                let mut builder = client.post(&url).json(&body);
-                if let Some(key) = api_key
-                    && !key.is_empty()
-                {
-                    builder = builder.bearer_auth(key);
-                }
-                let resp = builder.send().await.map_err(|e| {
-                    EvalError::Runner(format!("HTTP rewriter request to {url} failed: {e}"))
-                })?;
-                let status = resp.status();
-                let text = resp.text().await.map_err(|e| {
-                    EvalError::Runner(format!("failed to read HTTP rewriter response: {e}"))
-                })?;
-                if !status.is_success() {
-                    return Err(EvalError::Runner(format!(
-                        "HTTP rewriter returned {status}: {}",
-                        truncate_chars(&text, 300)
-                    )));
-                }
-                let parsed: Value = serde_json::from_str(&text).map_err(|e| {
-                    EvalError::Runner(format!("invalid JSON from HTTP rewriter: {e}"))
-                })?;
-                parsed
-                    .pointer("/choices/0/message/content")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .ok_or_else(|| {
-                        EvalError::Runner(format!(
-                            "HTTP rewriter response missing /choices/0/message/content: {}",
-                            truncate_chars(&text, 240)
-                        ))
-                    })
-            })
-        };
-
-        let raw_text = if tokio::runtime::Handle::try_current().is_ok() {
-            std::thread::spawn(run_http)
-                .join()
-                .map_err(|_| EvalError::Runner("HTTP rewriter thread panicked".into()))??
-        } else {
-            run_http()?
-        };
-        let latency_ms = t0.elapsed().as_millis() as u64;
-        let (cleaned, negative_prompt) = parse_split_rewrite_output(
-            &raw_text,
-            supports_negative,
-            Some(req.profile.id.as_str()),
-        );
-        if cleaned.is_empty() {
-            return Err(EvalError::Runner(
-                "HTTP rewriter returned an empty prompt".into(),
-            ));
-        }
-        Ok(RewriteCallOutput {
-            rewritten_prompt: cleaned,
-            negative_prompt,
-            latency_ms,
-            profile_id: req.profile.id.clone(),
-            raw_response: truncate_chars(&raw_text, 2000),
-        })
-    }
-}
-
-/// Live Calcifer SSE rewriter calling `POST <calcifer_url>/v1/projects/<project_id>/rewrite`
-/// directly so benchmarks can exercise Calcifer's exact in-process `rewrite.rs` handler.
-#[derive(Debug, Clone)]
-pub struct CalciferRewriteHttpClient {
-    pub calcifer_url: String,
-    pub project_id: String,
-    pub timeout_secs: u64,
-    label: String,
-}
-
-impl CalciferRewriteHttpClient {
-    pub fn new(calcifer_url: impl Into<String>, project_id: impl Into<String>) -> Self {
-        let calcifer_url = calcifer_url.into().trim_end_matches('/').to_owned();
-        let project_id = project_id.into().trim().to_owned();
-        let label = format!("calcifer-rewrite:{calcifer_url}/v1/projects/{project_id}/rewrite");
-        Self {
-            calcifer_url,
-            project_id,
-            timeout_secs: 120,
-            label,
-        }
-    }
+    let target = normalized_loopback_authority(url)?;
+    holders.iter().find_map(|h| {
+        let holder_url = format!("http://{}", h.address);
+        (normalized_loopback_authority(&holder_url).as_ref() == Some(&target))
+            .then(|| h.token.clone())
+    })
 }
 
 /// Parse Calcifer `POST /v1/projects/{id}/rewrite` SSE response body into `(text, profile_id)`.
 pub fn parse_calcifer_rewrite_sse(body: &str) -> Result<(String, Option<String>)> {
-    let (text, _neg, profile) = parse_calcifer_rewrite_sse_full(body)?;
-    Ok((text, profile))
+    let parsed = parse_calcifer_rewrite_sse_detailed(body)?;
+    Ok((parsed.rewritten_prompt, parsed.profile_id))
 }
 
 /// Parse Calcifer `POST /v1/projects/{id}/rewrite` SSE response body into
@@ -2834,16 +2330,35 @@ pub fn parse_calcifer_rewrite_sse(body: &str) -> Result<(String, Option<String>)
 pub fn parse_calcifer_rewrite_sse_full(
     body: &str,
 ) -> Result<(String, Option<String>, Option<String>)> {
+    let parsed = parse_calcifer_rewrite_sse_detailed(body)?;
+    Ok((
+        parsed.rewritten_prompt,
+        parsed.negative_prompt,
+        parsed.profile_id,
+    ))
+}
+
+/// Parse Calcifer `POST /v1/projects/{id}/rewrite` SSE response body into the full
+/// [`CalciferRewriteSseDone`] struct (`prompt` / `text`, `negative_prompt`, `profile`,
+/// `profile_label`, `model_key`, `supports_negative`, and `warnings`).
+pub fn parse_calcifer_rewrite_sse_detailed(body: &str) -> Result<CalciferRewriteSseDone> {
     let mut current_event = String::new();
     let mut accumulated = String::new();
     let mut done_text: Option<String> = None;
     let mut done_negative: Option<String> = None;
     let mut done_profile: Option<String> = None;
+    let mut done_profile_label: Option<String> = None;
+    let mut done_model_key: Option<String> = None;
+    let mut done_supports_negative: Option<bool> = None;
+    let mut done_warnings: Vec<String> = Vec::new();
 
     for raw_line in body.lines() {
         let line = raw_line.trim_end_matches('\r');
         if line.is_empty() {
             current_event.clear();
+            continue;
+        }
+        if line.starts_with(':') {
             continue;
         }
         if let Some(ev) = line.strip_prefix("event:") {
@@ -2858,38 +2373,94 @@ pub fn parse_calcifer_rewrite_sse_full(
             let Ok(val) = serde_json::from_str::<Value>(data) else {
                 continue;
             };
+            let record_done = |val: &Value,
+                               done_text: &mut Option<String>,
+                               done_negative: &mut Option<String>,
+                               done_profile: &mut Option<String>,
+                               done_profile_label: &mut Option<String>,
+                               done_model_key: &mut Option<String>,
+                               done_supports_negative: &mut Option<bool>,
+                               done_warnings: &mut Vec<String>| {
+                if let Some(t) = val
+                    .get("prompt")
+                    .or_else(|| val.get("text"))
+                    .and_then(Value::as_str)
+                {
+                    *done_text = Some(t.to_owned());
+                }
+                if let Some(n) = val
+                    .get("negative_prompt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    *done_negative = Some(n.to_owned());
+                }
+                if let Some(p) = val.get("profile").and_then(Value::as_str) {
+                    *done_profile = Some(p.to_owned());
+                }
+                if let Some(pl) = val.get("profile_label").and_then(Value::as_str) {
+                    *done_profile_label = Some(pl.to_owned());
+                }
+                if let Some(mk) = val
+                    .get("model_key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    *done_model_key = Some(mk.to_owned());
+                }
+                if let Some(sn) = val.get("supports_negative").and_then(Value::as_bool) {
+                    *done_supports_negative = Some(sn);
+                }
+                if let Some(ws) = val.get("warnings").and_then(Value::as_array) {
+                    done_warnings.extend(
+                        ws.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                    );
+                }
+            };
             match current_event.as_str() {
                 "error" => {
+                    let code = val.get("code").and_then(Value::as_str).unwrap_or("error");
                     let msg = val
                         .get("message")
                         .and_then(Value::as_str)
                         .unwrap_or("calcifer rewrite error");
-                    return Err(EvalError::Runner(format!("Calcifer rewrite error: {msg}")));
+                    return Err(EvalError::Runner(format!(
+                        "Calcifer rewrite error ({code}): {msg}"
+                    )));
                 }
                 "delta" => {
                     if let Some(d) = val.get("delta").and_then(Value::as_str) {
                         accumulated.push_str(d);
                     }
                 }
-                "done" => {
-                    if let Some(t) = val.get("text").and_then(Value::as_str) {
-                        done_text = Some(t.to_owned());
-                    }
-                    if let Some(n) = val
-                        .get("negative_prompt")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        done_negative = Some(n.to_owned());
-                    }
-                    if let Some(p) = val.get("profile").and_then(Value::as_str) {
-                        done_profile = Some(p.to_owned());
-                    }
-                }
+                "done" => record_done(
+                    &val,
+                    &mut done_text,
+                    &mut done_negative,
+                    &mut done_profile,
+                    &mut done_profile_label,
+                    &mut done_model_key,
+                    &mut done_supports_negative,
+                    &mut done_warnings,
+                ),
                 _ => {
-                    if let Some(t) = val.get("text").and_then(Value::as_str) {
-                        done_text = Some(t.to_owned());
+                    if val.get("prompt").is_some() || val.get("text").is_some() {
+                        record_done(
+                            &val,
+                            &mut done_text,
+                            &mut done_negative,
+                            &mut done_profile,
+                            &mut done_profile_label,
+                            &mut done_model_key,
+                            &mut done_supports_negative,
+                            &mut done_warnings,
+                        );
                     } else if let Some(d) = val.get("delta").and_then(Value::as_str) {
                         accumulated.push_str(d);
                     }
@@ -2898,14 +2469,999 @@ pub fn parse_calcifer_rewrite_sse_full(
         }
     }
 
-    let text = done_text.unwrap_or(accumulated);
-    let cleaned = clean_rewritten_prompt_for_profile(&text, done_profile.as_deref());
+    let cleaned = match done_text {
+        // Trust Calcifer's finalized `done.prompt` verbatim (preserving canonical JSON key order
+        // for Ideogram / Fibo-2 instead of re-parsing through BTreeMap-backed `serde_json::Map`).
+        Some(prompt_text) => prompt_text.trim().to_owned(),
+        None => clean_rewritten_prompt_for_profile(&accumulated, done_profile.as_deref()),
+    };
     if cleaned.is_empty() {
         return Err(EvalError::Runner(
             "Calcifer rewrite SSE response produced empty text".into(),
         ));
     }
-    Ok((cleaned, done_negative, done_profile))
+    Ok(CalciferRewriteSseDone {
+        rewritten_prompt: cleaned,
+        negative_prompt: done_negative,
+        profile_id: done_profile,
+        profile_label: done_profile_label,
+        model_key: done_model_key,
+        supports_negative: done_supports_negative,
+        warnings: done_warnings,
+    })
+}
+
+/// Verify that Calcifer's bound `call` payload (`GET /v1/projects/{id}/assets/{name}?call=true`)
+/// actually resolved the corpus item's reference/edit image into the submitted `RunSpec`
+/// (`binder.rs` carrying Original's `<ref1>` / `<edit:ref1>` forward even when `enhanced[model_key]`
+/// omits angle brackets under `#4612`, plus `pictures` / `first_frame` / img2img `image` slots).
+pub fn verify_calcifer_bound_call(
+    spec: &ModelSpec,
+    item: &PromptExpanderItem,
+    call_val: &Value,
+) -> std::result::Result<(), String> {
+    if item.reference_path().is_none() {
+        return Ok(());
+    }
+    let has_sha256_str = |v: &Value| v.as_str().is_some_and(|s| s.starts_with("sha256:"));
+    let has_bound_prompt_ref = |prompt_val: Option<&Value>, require_edit_role: bool| {
+        prompt_val
+            .and_then(|v| v.get("references"))
+            .and_then(Value::as_array)
+            .is_some_and(|refs| {
+                refs.iter().any(|r| {
+                    r.get("file").is_some_and(has_sha256_str)
+                        && r.get("type").and_then(Value::as_str) == Some("image")
+                        && (!require_edit_role
+                            || r.get("role").and_then(Value::as_str) == Some("edit"))
+                })
+            })
+    };
+
+    match spec.reference_style {
+        ReferenceStyle::Pictures => {
+            let ok = call_val
+                .get("pictures")
+                .and_then(Value::as_array)
+                .is_some_and(|pics| {
+                    pics.iter()
+                        .any(|p| p.get("image").is_some_and(has_sha256_str))
+                });
+            if !ok {
+                return Err(format!(
+                    "expected `pictures[0].image` bound to `sha256:...` for `{}`",
+                    spec.target
+                ));
+            }
+        }
+        ReferenceStyle::FirstFrame => {
+            let ff_ok = call_val.get("first_frame").is_some_and(|v| {
+                has_sha256_str(v) || v.get("file").is_some_and(has_sha256_str)
+            });
+            if !ff_ok {
+                return Err(format!(
+                    "expected `first_frame` bound to `sha256:...` for `{}`",
+                    spec.target
+                ));
+            }
+            if spec.prompt_style == PromptStyle::Beats
+                && !has_bound_prompt_ref(
+                    call_val.get("summary"),
+                    item.track == EvalTrack::ImageEdit,
+                )
+            {
+                return Err(format!(
+                    "expected `summary.references` bound to `sha256:...` for `{}`",
+                    spec.target
+                ));
+            }
+        }
+        ReferenceStyle::InlineReferences => {
+            if item.track == EvalTrack::ImageEdit && spec.edit_use_img2img {
+                let img_ok = call_val.get("image").is_some_and(|v| {
+                    has_sha256_str(v) || v.get("file").is_some_and(has_sha256_str)
+                });
+                if !img_ok {
+                    return Err(format!(
+                        "expected img2img `image` slot bound to `sha256:...` for `{}`",
+                        spec.target
+                    ));
+                }
+            } else {
+                let prompt_field = resolve_prompt_field_for_box(spec);
+                let require_edit = item.track == EvalTrack::ImageEdit;
+                if !has_bound_prompt_ref(call_val.get(prompt_field), require_edit) {
+                    return Err(format!(
+                        "expected `{prompt_field}.references` with `type: \"image\"`{} and `sha256:...` file for `{}`",
+                        if require_edit {
+                            ", `role: \"edit\"`"
+                        } else {
+                            ""
+                        },
+                        spec.target
+                    ));
+                }
+            }
+        }
+        ReferenceStyle::VideoInput => {}
+    }
+
+    Ok(())
+}
+
+/// Live Calcifer HTTP client driving BOTH `POST /v1/projects/{id}/rewrite` SSE prompt rewriting
+/// and real Calcifer project asset/box binding (`binder.rs`) + execution (`POST /v1/projects/{id}/runs`).
+#[derive(Debug, Clone)]
+pub struct CalciferRewriteHttpClient {
+    pub calcifer_url: String,
+    pub project_id: String,
+    pub bearer_token: Option<String>,
+    pub timeout_secs: u64,
+    label: String,
+}
+
+impl CalciferRewriteHttpClient {
+    /// Construct a Calcifer HTTP client for a known base URL and project ID.
+    pub fn new(calcifer_url: impl Into<String>, project_id: impl Into<String>) -> Self {
+        let calcifer_url = calcifer_url.into().trim_end_matches('/').to_owned();
+        let project_id = project_id.into().trim().to_owned();
+        let label = format!("calcifer-rewrite:{calcifer_url}/v1/projects/{project_id}/rewrite");
+        Self {
+            calcifer_url,
+            project_id,
+            bearer_token: None,
+            timeout_secs: 180,
+            label,
+        }
+    }
+
+    /// Attach a Calcifer loopback bearer token from `calcifer.lock.holder` or `--calcifer-token`.
+    pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
+        let tok = token.into().trim().to_owned();
+        self.bearer_token = (!tok.is_empty()).then_some(tok);
+        self
+    }
+
+    /// Override per-request HTTP/render timeout in seconds.
+    pub fn with_timeout_secs(mut self, timeout_secs: u64) -> Self {
+        self.timeout_secs = timeout_secs.max(1);
+        self
+    }
+
+    /// Connect to a live Calcifer daemon (`calcifer_url` or auto-discovered from `calcifer.lock.holder`),
+    /// verify `/v1/status` health, validate `project_dir`, and resolve or create the project ID on
+    /// Calcifer (using `calcifer_project` when specified or `GET /v1/projects/{path}/address` +
+    /// `POST /v1/projects`). Fails loudly when Calcifer is unreachable or unauthenticated.
+    pub fn connect(
+        calcifer_url: Option<&str>,
+        calcifer_project: Option<&str>,
+        calcifer_token: Option<&str>,
+        project_dir: &Path,
+        cozy_bin: &str,
+        timeout_secs: u64,
+    ) -> Result<Self> {
+        ensure_isolated_project(project_dir, cozy_bin, true)?;
+        let canonical_dir = crate::runner::resolve_canonical_with_missing_tail(project_dir)?;
+
+        let holders = collect_live_calcifer_holders();
+        let (base_url, token) = match calcifer_url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(explicit_url) => {
+                let clean = explicit_url.trim_end_matches('/').to_owned();
+                let tok = resolve_token_for_calcifer_url(&clean, calcifer_token, &holders)
+                    .or_else(|| {
+                        std::env::var("COZY_CALCIFER_TOKEN")
+                            .ok()
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                    });
+                (clean, tok)
+            }
+            None => {
+                let Some(holder) = holders.into_iter().next() else {
+                    return Err(EvalError::Config(
+                        "live `cozy-eval prompt-expander` requires a running Calcifer daemon (`calcifer.lock` not found or stale). Start Calcifer (e.g. `cozy open` or `cozy daemon`) or pass `--calcifer-url http://127.0.0.1:<port>` with `--calcifer-token`.".into(),
+                    ));
+                };
+                let url = format!("http://{}", holder.address);
+                let tok = calcifer_token
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or(holder.token);
+                (url, Some(tok))
+            }
+        };
+
+        let explicit_proj = calcifer_project
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let timeout = Duration::from_secs(timeout_secs.clamp(5, 180));
+        let base_clone = base_url.clone();
+        let token_clone = token.clone();
+        let dir_clone = canonical_dir.clone();
+
+        let project_id = run_calcifer_async(async move {
+            let http = build_calcifer_http_client(timeout)?;
+            let status_url = format!("{base_clone}/v1/status");
+            let status_resp = apply_calcifer_headers(
+                http.get(&status_url),
+                token_clone.as_deref(),
+                None,
+            )
+            .send()
+            .await
+            .map_err(|e| {
+                EvalError::Config(format!(
+                    "cannot reach Calcifer at {status_url}: {e} (is Calcifer running? Pass `--calcifer-url` / `--calcifer-token` if needed)"
+                ))
+            })?;
+            let status_code = status_resp.status();
+            let status_body = status_resp.text().await.unwrap_or_default();
+            if !status_code.is_success() {
+                return Err(EvalError::Config(format!(
+                    "Calcifer health probe GET {status_url} returned {status_code}: {}",
+                    extract_calcifer_error_message(&status_body)
+                )));
+            }
+
+            if let Some(proj_id) = explicit_proj {
+                let encoded = percent_encode_path_segment(&proj_id);
+                let addr_url = format!("{base_clone}/v1/projects/{encoded}/address");
+                let addr_resp = apply_calcifer_headers(
+                    http.get(&addr_url),
+                    token_clone.as_deref(),
+                    None,
+                )
+                .send()
+                .await
+                .map_err(|e| {
+                    EvalError::Config(format!("Calcifer GET {addr_url} failed: {e}"))
+                })?;
+                let code = addr_resp.status();
+                let body = addr_resp.text().await.unwrap_or_default();
+                if !code.is_success() {
+                    return Err(EvalError::Config(format!(
+                        "Calcifer project `{proj_id}` lookup GET {addr_url} returned {code}: {}",
+                        extract_calcifer_error_message(&body)
+                    )));
+                }
+                let addr: CalciferProjectAddress = serde_json::from_str(&body).map_err(|e| {
+                    EvalError::Runner(format!("invalid Calcifer Address JSON from {addr_url}: {e}"))
+                })?;
+                if let Some(ref gone) = addr.gone {
+                    return Err(EvalError::Config(format!(
+                        "Calcifer project `{proj_id}` folder is missing on disk ({gone})"
+                    )));
+                }
+                return Ok(addr.id);
+            }
+
+            let encoded_path =
+                percent_encode_path_segment(&dir_clone.to_string_lossy());
+            let addr_url = format!("{base_clone}/v1/projects/{encoded_path}/address");
+            let addr_resp =
+                apply_calcifer_headers(http.get(&addr_url), token_clone.as_deref(), None)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        EvalError::Runner(format!("Calcifer GET {addr_url} failed: {e}"))
+                    })?;
+            let addr_status = addr_resp.status();
+            let addr_body = addr_resp.text().await.unwrap_or_default();
+            if addr_status.is_success() {
+                let addr: CalciferProjectAddress =
+                    serde_json::from_str(&addr_body).map_err(|e| {
+                        EvalError::Runner(format!(
+                            "invalid Calcifer Address JSON from {addr_url}: {e}"
+                        ))
+                    })?;
+                if addr.gone.is_none() {
+                    return Ok(addr.id);
+                }
+            } else if addr_status != reqwest::StatusCode::NOT_FOUND {
+                return Err(EvalError::Config(format!(
+                    "Calcifer GET {addr_url} returned {addr_status}: {}",
+                    extract_calcifer_error_message(&addr_body)
+                )));
+            }
+
+            let open_url = format!("{base_clone}/v1/projects");
+            let open_body = CalciferProjectOpen {
+                path: dir_clone,
+                starter: false,
+                unencrypted: true,
+                passphrase: None,
+            };
+            let key = next_idempotency_key("open-project");
+            let open_resp = apply_calcifer_headers(
+                http.post(&open_url).json(&open_body),
+                token_clone.as_deref(),
+                Some(&key),
+            )
+            .send()
+            .await
+            .map_err(|e| {
+                EvalError::Runner(format!("Calcifer POST {open_url} failed: {e}"))
+            })?;
+            let open_status = open_resp.status();
+            let open_text = open_resp.text().await.unwrap_or_default();
+            if !open_status.is_success() {
+                return Err(EvalError::Runner(format!(
+                    "Calcifer POST {open_url} returned {open_status}: {}",
+                    extract_calcifer_error_message(&open_text)
+                )));
+            }
+            let opened: CalciferProjectOpened = serde_json::from_str(&open_text).map_err(|e| {
+                EvalError::Runner(format!(
+                    "invalid Calcifer Opened JSON from {open_url}: {e}"
+                ))
+            })?;
+            Ok(opened.id)
+        })?;
+
+        let mut client = Self::new(base_url, project_id).with_timeout_secs(timeout_secs);
+        if let Some(tok) = token {
+            client = client.with_bearer_token(tok);
+        }
+        Ok(client)
+    }
+
+    /// Stage a local reference or edit image file into this Calcifer project as the asset named
+    /// `"ref1"` (`PUT /v1/project-files/sha256:{hex}?project={id}`, `DELETE` any prior `ref1`, then
+    /// `POST /v1/projects/{id}/imports`), returning `"sha256:<hex>"` so `collect_rewrite_context`
+    /// + `load_vlm_images` and `binder.rs` bind the exact item image.
+    pub fn stage_reference_asset_ref1(
+        &self,
+        path: &Path,
+        cached_sha256: Option<&str>,
+    ) -> Result<String> {
+        let bytes = fs::read(path).map_err(|e| {
+            EvalError::Manifest(format!(
+                "failed to read reference image {}: {e}",
+                path.display()
+            ))
+        })?;
+        let hex = hex::encode(Sha256::digest(&bytes));
+        let sha256 = format!("sha256:{hex}");
+        if cached_sha256 == Some(sha256.as_str()) {
+            return Ok(sha256);
+        }
+
+        let base_url = self.calcifer_url.clone();
+        let proj = percent_encode_path_segment(&self.project_id);
+        let proj_raw = self.project_id.clone();
+        let token = self.bearer_token.clone();
+        let timeout = Duration::from_secs(self.timeout_secs.max(30));
+        let sha_ret = sha256.clone();
+
+        run_calcifer_async(async move {
+            let http = build_calcifer_http_client(timeout)?;
+
+            let get_ref_url = format!("{base_url}/v1/projects/{proj}/assets/ref1");
+            if let Ok(resp) =
+                apply_calcifer_headers(http.get(&get_ref_url), token.as_deref(), None)
+                    .send()
+                    .await
+            {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if status.is_success()
+                    && let Ok(av) = serde_json::from_str::<CalciferAssetVersions>(&body)
+                    && av.asset.sha256.as_deref() == Some(sha256.as_str())
+                    && !av.asset.absent
+                {
+                    return Ok(sha256);
+                }
+            }
+
+            let put_url = format!("{base_url}/v1/project-files/{sha256}");
+            let put_len = bytes.len() as u64;
+            let put_resp = apply_calcifer_headers(
+                http.put(&put_url)
+                    .query(&[("project", proj_raw.as_str())])
+                    .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                    .header(reqwest::header::CONTENT_LENGTH, put_len)
+                    .body(bytes),
+                token.as_deref(),
+                None,
+            )
+            .send()
+            .await
+            .map_err(|e| {
+                EvalError::Runner(format!("Calcifer PUT {put_url} failed: {e}"))
+            })?;
+            let put_status = put_resp.status();
+            let put_body = put_resp.text().await.unwrap_or_default();
+            if !put_status.is_success() {
+                return Err(EvalError::Runner(format!(
+                    "Calcifer upload PUT {put_url} returned {put_status}: {}",
+                    extract_calcifer_error_message(&put_body)
+                )));
+            }
+
+            let del_url = format!("{base_url}/v1/projects/{proj}/assets/ref1");
+            let del_key = next_idempotency_key("del-ref1");
+            let del_resp =
+                apply_calcifer_headers(http.delete(&del_url), token.as_deref(), Some(&del_key))
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        EvalError::Runner(format!("Calcifer DELETE {del_url} failed: {e}"))
+                    })?;
+            let del_status = del_resp.status();
+            let del_body = del_resp.text().await.unwrap_or_default();
+            if !del_status.is_success() && del_status != reqwest::StatusCode::NOT_FOUND {
+                return Err(EvalError::Runner(format!(
+                    "Calcifer DELETE {del_url} returned {del_status}: {}",
+                    extract_calcifer_error_message(&del_body)
+                )));
+            }
+
+            let import_url = format!("{base_url}/v1/projects/{proj}/imports");
+            let import_key = next_idempotency_key("import-ref1");
+            let import_req = CalciferProjectImport {
+                source: sha256,
+                name: Some("ref1".to_owned()),
+                at: None,
+                description: None,
+                exact: true,
+                moves: BTreeMap::new(),
+                placed: BTreeMap::new(),
+            };
+            let import_resp = apply_calcifer_headers(
+                http.post(&import_url).json(&import_req),
+                token.as_deref(),
+                Some(&import_key),
+            )
+            .send()
+            .await
+            .map_err(|e| {
+                EvalError::Runner(format!("Calcifer POST {import_url} failed: {e}"))
+            })?;
+            let import_status = import_resp.status();
+            let import_body = import_resp.text().await.unwrap_or_default();
+            if !import_status.is_success() {
+                return Err(EvalError::Runner(format!(
+                    "Calcifer import POST {import_url} returned {import_status}: {}",
+                    extract_calcifer_error_message(&import_body)
+                )));
+            }
+
+            Ok(sha_ret)
+        })
+    }
+
+    /// Create an Arm 3 project box (`pe_arm3`) with the draft prompt + `enhanced[model_key]`,
+    /// verify real binder resolution via `GET /v1/projects/{id}/assets/{name}?call=true`, run it
+    /// via `POST /v1/projects/{id}/runs`, poll for completion, download the rendered artifact via
+    /// `GET /v1/projects/{id}/files/{filename}`, write normalized media to `out_media`, and
+    /// persist `<item_id>.meta.json`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_arm3_box(
+        &self,
+        spec: &ModelSpec,
+        item: &PromptExpanderItem,
+        raw_prompt_for_box: &str,
+        rewritten_prompt: &str,
+        negative_prompt: Option<&str>,
+        model_key: &str,
+        expander_label: Option<String>,
+        rewrite_latency_ms: Option<u64>,
+        mut contracts: Option<PromptContractChecks>,
+        seed: u64,
+        cfg: &PromptExpanderConfig,
+    ) -> Result<ArmOutcome> {
+        let is_video = spec.modality == ModelModality::Video;
+        let ext = spec.output_extension();
+        let out_dir = cfg
+            .results_dir
+            .join(&spec.name)
+            .join(PromptExpanderArm::UniversalQwen4.as_str())
+            .join(item.track.as_str());
+        let out_media = out_dir.join(format!("{}.{ext}", item.id));
+        let meta_path = out_dir.join(format!("{}.meta.json", item.id));
+        let req_path = out_dir.join(format!("{}.request.json", item.id));
+
+        let neg_sent = negative_prompt
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && supports_negative_for_tool(&spec.target))
+            .map(str::to_owned);
+
+        let fields = build_calcifer_arm3_box_fields(
+            spec,
+            item,
+            raw_prompt_for_box,
+            rewritten_prompt,
+            neg_sent.as_deref(),
+            model_key,
+            seed,
+            cfg.megapixels_override,
+        )?;
+        let new_asset = CalciferNewAsset {
+            tool: spec.target.clone(),
+            at: None,
+            name: Some("pe_arm3".to_owned()),
+            fields,
+            exact: false,
+            kind: Some(if is_video { "video" } else { "image" }.to_owned()),
+            reads: None,
+            moves: BTreeMap::new(),
+            placed: BTreeMap::new(),
+        };
+
+        fs::create_dir_all(&out_dir)?;
+        fs::write(&req_path, serde_json::to_string_pretty(&new_asset)? + "\n")?;
+
+        let base_url = self.calcifer_url.clone();
+        let proj = percent_encode_path_segment(&self.project_id);
+        let token = self.bearer_token.clone();
+        let on: Vec<CalciferOn> = cfg
+            .machine
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|m| CalciferOn::from(m.to_owned()))
+            .into_iter()
+            .collect();
+        let timeout_secs = cfg.timeout_secs.max(1);
+        let spec_owned = spec.clone();
+        let item_owned = item.clone();
+        let t0 = Instant::now();
+
+        enum BoxPollOutcome {
+            Done { filename: String, bytes: Vec<u8> },
+            Failed { status: ArmRunStatus, error: String },
+        }
+
+        let (poll_res, binder_ref_bound) = run_calcifer_async(async move {
+            let http = build_calcifer_http_client(Duration::from_secs(timeout_secs.clamp(30, 180)))?;
+            let mut binder_ref_bound: Option<bool> = None;
+
+            let del_url = format!("{base_url}/v1/projects/{proj}/assets/pe_arm3");
+            let del_key = next_idempotency_key("del-arm3");
+            let del_resp =
+                apply_calcifer_headers(http.delete(&del_url), token.as_deref(), Some(&del_key))
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        EvalError::Runner(format!("Calcifer DELETE {del_url} failed: {e}"))
+                    })?;
+            let del_status = del_resp.status();
+            let del_body = del_resp.text().await.unwrap_or_default();
+            if !del_status.is_success() && del_status != reqwest::StatusCode::NOT_FOUND {
+                return Ok((
+                    BoxPollOutcome::Failed {
+                        status: ArmRunStatus::RenderFailed,
+                        error: format!(
+                            "Calcifer DELETE {del_url} returned {del_status}: {}",
+                            extract_calcifer_error_message(&del_body)
+                        ),
+                    },
+                    binder_ref_bound,
+                ));
+            }
+
+            let assets_url = format!("{base_url}/v1/projects/{proj}/assets");
+            let make_key = next_idempotency_key("make-arm3");
+            let make_resp = apply_calcifer_headers(
+                http.post(&assets_url).json(&new_asset),
+                token.as_deref(),
+                Some(&make_key),
+            )
+            .send()
+            .await
+            .map_err(|e| {
+                EvalError::Runner(format!("Calcifer POST {assets_url} failed: {e}"))
+            })?;
+            let make_status = make_resp.status();
+            let make_body = make_resp.text().await.unwrap_or_default();
+            if !make_status.is_success() {
+                return Ok((
+                    BoxPollOutcome::Failed {
+                        status: ArmRunStatus::RenderFailed,
+                        error: format!(
+                            "Calcifer POST {assets_url} returned {make_status}: {}",
+                            extract_calcifer_error_message(&make_body)
+                        ),
+                    },
+                    binder_ref_bound,
+                ));
+            }
+            let made: CalciferAssetMade = serde_json::from_str(&make_body).map_err(|e| {
+                EvalError::Runner(format!("invalid Calcifer AssetMade JSON: {e}"))
+            })?;
+            let box_name = made.name;
+            let encoded_box = percent_encode_path_segment(&box_name);
+
+            // Preflight real binder resolution (`binder.rs`) before kicking off GPU render.
+            let bind_url = format!("{base_url}/v1/projects/{proj}/assets/{encoded_box}?call=true");
+            let bind_resp =
+                apply_calcifer_headers(http.get(&bind_url), token.as_deref(), None)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        EvalError::Runner(format!("Calcifer GET {bind_url} failed: {e}"))
+                    })?;
+            let bind_status = bind_resp.status();
+            let bind_body = bind_resp.text().await.unwrap_or_default();
+            if !bind_status.is_success() {
+                return Ok((
+                    BoxPollOutcome::Failed {
+                        status: ArmRunStatus::RenderFailed,
+                        error: format!(
+                            "Calcifer binder check GET {bind_url} returned {bind_status}: {}",
+                            extract_calcifer_error_message(&bind_body)
+                        ),
+                    },
+                    binder_ref_bound,
+                ));
+            }
+            let bind_av: CalciferAssetVersions = serde_json::from_str(&bind_body).map_err(|e| {
+                EvalError::Runner(format!("invalid Calcifer AssetVersions JSON: {e}"))
+            })?;
+            let Some(ref bound_call) = bind_av.call else {
+                let warn_msg = if bind_av.call_warnings.is_empty() {
+                    "Calcifer binder returned no bound call payload".to_owned()
+                } else {
+                    bind_av.call_warnings.join("; ")
+                };
+                if item_owned.reference_path().is_some() {
+                    binder_ref_bound = Some(false);
+                }
+                return Ok((
+                    BoxPollOutcome::Failed {
+                        status: ArmRunStatus::RenderFailed,
+                        error: format!("Calcifer box `{box_name}` binder check failed: {warn_msg}"),
+                    },
+                    binder_ref_bound,
+                ));
+            };
+            if let Err(reason) = verify_calcifer_bound_call(&spec_owned, &item_owned, bound_call) {
+                binder_ref_bound = Some(false);
+                return Ok((
+                    BoxPollOutcome::Failed {
+                        status: ArmRunStatus::RenderFailed,
+                        error: format!(
+                            "Calcifer box `{box_name}` binder preflight failed: {reason}"
+                        ),
+                    },
+                    binder_ref_bound,
+                ));
+            }
+            if item_owned.reference_path().is_some() {
+                binder_ref_bound = Some(true);
+            }
+
+            let runs_url = format!("{base_url}/v1/projects/{proj}/runs");
+            let run_key = next_idempotency_key("run-arm3");
+            let run_req = CalciferRunsRequest {
+                names: vec![box_name.clone()],
+                n: 1,
+                on,
+                hub: String::new(),
+                approve: false,
+                pickup: None,
+                takes: Vec::new(),
+                agreed: None,
+            };
+            let run_resp = apply_calcifer_headers(
+                http.post(&runs_url).json(&run_req),
+                token.as_deref(),
+                Some(&run_key),
+            )
+            .send()
+            .await
+            .map_err(|e| EvalError::Runner(format!("Calcifer POST {runs_url} failed: {e}")))?;
+            let run_status = run_resp.status();
+            let run_body = run_resp.text().await.unwrap_or_default();
+            if !run_status.is_success() {
+                return Ok((
+                    BoxPollOutcome::Failed {
+                        status: ArmRunStatus::RenderFailed,
+                        error: format!(
+                            "Calcifer POST {runs_url} returned {run_status}: {}",
+                            extract_calcifer_error_message(&run_body)
+                        ),
+                    },
+                    binder_ref_bound,
+                ));
+            }
+            let asked: CalciferRunsAsked = serde_json::from_str(&run_body).map_err(|e| {
+                EvalError::Runner(format!("invalid Calcifer Asked JSON from {runs_url}: {e}"))
+            })?;
+            if let Some(ref board_err) = asked.board.ended.as_ref().and_then(|end| end.error.as_ref())
+            {
+                return Ok((
+                    BoxPollOutcome::Failed {
+                        status: ArmRunStatus::RenderFailed,
+                        error: format!("Calcifer render error ({}): {}", board_err.code, board_err.message),
+                    },
+                    binder_ref_bound,
+                ));
+            }
+
+            let poll_url = format!("{base_url}/v1/projects/{proj}/assets/{encoded_box}");
+            let state_url = format!("{base_url}/v1/projects/{proj}");
+            let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+            let mut idle_misses = 0u32;
+
+            loop {
+                let asset_resp =
+                    apply_calcifer_headers(http.get(&poll_url), token.as_deref(), None)
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            EvalError::Runner(format!("Calcifer GET {poll_url} failed: {e}"))
+                        })?;
+                let asset_status = asset_resp.status();
+                let asset_body = asset_resp.text().await.unwrap_or_default();
+                if !asset_status.is_success() {
+                    return Ok((
+                        BoxPollOutcome::Failed {
+                            status: ArmRunStatus::RenderFailed,
+                            error: format!(
+                                "Calcifer GET {poll_url} returned {asset_status}: {}",
+                                extract_calcifer_error_message(&asset_body)
+                            ),
+                        },
+                        binder_ref_bound,
+                    ));
+                }
+                let av: CalciferAssetVersions =
+                    serde_json::from_str(&asset_body).map_err(|e| {
+                        EvalError::Runner(format!("invalid Calcifer AssetVersions JSON: {e}"))
+                    })?;
+
+                if av.asset.versions > 0
+                    && !av.asset.absent
+                    && let Some(ref rel_path) = av.asset.path
+                {
+                    let filename = rel_path
+                        .strip_prefix("files/")
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            Path::new(rel_path)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                        })
+                        .ok_or_else(|| {
+                            EvalError::Runner(format!(
+                                "Calcifer asset `{box_name}` missing file name in `{rel_path}`"
+                            ))
+                        })?;
+                    let encoded_file = percent_encode_path_segment(&filename);
+                    let file_url = format!("{base_url}/v1/projects/{proj}/files/{encoded_file}");
+                    let dl_resp =
+                        apply_calcifer_headers(http.get(&file_url), token.as_deref(), None)
+                            .send()
+                            .await
+                            .map_err(|e| {
+                                EvalError::Runner(format!("Calcifer GET {file_url} failed: {e}"))
+                            })?;
+                    let dl_status = dl_resp.status();
+                    if !dl_status.is_success() {
+                        let err_txt = dl_resp.text().await.unwrap_or_default();
+                        return Ok((
+                            BoxPollOutcome::Failed {
+                                status: ArmRunStatus::RenderFailed,
+                                error: format!(
+                                    "Calcifer file download GET {file_url} returned {dl_status}: {}",
+                                    extract_calcifer_error_message(&err_txt)
+                                ),
+                            },
+                            binder_ref_bound,
+                        ));
+                    }
+                    let dl_bytes = dl_resp
+                        .bytes()
+                        .await
+                        .map_err(|e| {
+                            EvalError::Runner(format!("failed reading {file_url}: {e}"))
+                        })?
+                        .to_vec();
+                    return Ok((
+                        BoxPollOutcome::Done {
+                            filename,
+                            bytes: dl_bytes,
+                        },
+                        binder_ref_bound,
+                    ));
+                }
+
+                let still_running = av.asset.standing == CalciferStanding::Making
+                    || !av.asset.making.is_empty()
+                    || !av.asset.takes.is_empty();
+                if let Some(ref err) = av.asset.failure
+                    && !still_running
+                {
+                    return Ok((
+                        BoxPollOutcome::Failed {
+                            status: ArmRunStatus::RenderFailed,
+                            error: format!("Calcifer render failed ({}): {}", err.code, err.message),
+                        },
+                        binder_ref_bound,
+                    ));
+                }
+                if !still_running && av.asset.versions == 0 {
+                    idle_misses = idle_misses.saturating_add(1);
+                    if idle_misses >= 4
+                        && let Ok(st_resp) =
+                            apply_calcifer_headers(http.get(&state_url), token.as_deref(), None)
+                                .send()
+                                .await
+                        && st_resp.status().is_success()
+                        && let Ok(st_txt) = st_resp.text().await
+                        && let Ok(st) = serde_json::from_str::<CalciferProjectState>(&st_txt)
+                        && !st.busy
+                        && st.queue.is_empty()
+                    {
+                        if let Some(unsent) = st.unsent.first() {
+                            return Ok((
+                                BoxPollOutcome::Failed {
+                                    status: ArmRunStatus::RenderFailed,
+                                    error: format!(
+                                        "Calcifer could not send render ({}): {}",
+                                        unsent.code, unsent.message
+                                    ),
+                                },
+                                binder_ref_bound,
+                            ));
+                        }
+                        if !asked.said.is_empty() {
+                            let msgs: Vec<&str> =
+                                asked.said.iter().map(|s| s.message.as_str()).collect();
+                            return Ok((
+                                BoxPollOutcome::Failed {
+                                    status: ArmRunStatus::RenderFailed,
+                                    error: format!("Calcifer render skipped: {}", msgs.join("; ")),
+                                },
+                                binder_ref_bound,
+                            ));
+                        }
+                        return Ok((
+                            BoxPollOutcome::Failed {
+                                status: ArmRunStatus::NoOutput,
+                                error: format!(
+                                    "Calcifer box `{box_name}` became idle with 0 versions ({})",
+                                    av.asset.status
+                                ),
+                            },
+                            binder_ref_bound,
+                        ));
+                    }
+                } else {
+                    idle_misses = 0;
+                }
+
+                if Instant::now() >= deadline {
+                    let cancel_url = format!("{base_url}/v1/projects/{proj}/cancel");
+                    let cancel_key = next_idempotency_key("cancel-arm3");
+                    let _ = apply_calcifer_headers(
+                        http.post(&cancel_url).json(&json!({ "names": [box_name] })),
+                        token.as_deref(),
+                        Some(&cancel_key),
+                    )
+                    .send()
+                    .await;
+                    return Ok((
+                        BoxPollOutcome::Failed {
+                            status: ArmRunStatus::Timeout,
+                            error: format!("Calcifer box render timed out after {timeout_secs}s"),
+                        },
+                        binder_ref_bound,
+                    ));
+                }
+
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        })?;
+
+        if let Some(ref mut c) = contracts
+            && let Some(bound) = binder_ref_bound
+        {
+            c.binder_ref_bound = Some(bound);
+            if !bound {
+                c.mentions_preserved = false;
+            }
+        }
+
+        let elapsed_s = round2(t0.elapsed().as_secs_f64());
+        let mut status = ArmRunStatus::Ok;
+        let mut output_size = None;
+        let mut error = String::new();
+
+        match poll_res {
+            BoxPollOutcome::Done { filename, bytes } => {
+                if is_video {
+                    fs::write(&out_media, &bytes)?;
+                    if !is_valid_video_file(&out_media) {
+                        status = ArmRunStatus::NoOutput;
+                        error = "downloaded Calcifer video failed container header check"
+                            .to_owned();
+                    } else {
+                        output_size = probe_video_file(&out_media, 10)
+                            .ok()
+                            .flatten()
+                            .map(|p| [p.width, p.height]);
+                    }
+                } else {
+                    let dl_ext = Path::new(&filename)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric()))
+                        .unwrap_or("png");
+                    let tmp_dir = tempfile::Builder::new()
+                        .prefix("cozy_eval_arm3_img_")
+                        .tempdir()?;
+                    let tmp_file = tmp_dir.path().join(format!("downloaded.{dl_ext}"));
+                    fs::write(&tmp_file, &bytes)?;
+                    let (w, h, rgb) = decode_image_file_rgb(&tmp_file)?;
+                    write_image_rgb(&out_media, &rgb, w, h)?;
+                    output_size = Some([w, h]);
+                }
+            }
+            BoxPollOutcome::Failed {
+                status: fail_st,
+                error: err_msg,
+            } => {
+                status = fail_st;
+                error = err_msg;
+            }
+        }
+
+        let out_str = out_media.to_string_lossy().into_owned();
+        let mut outcome = empty_arm_outcome(
+            PromptExpanderArm::UniversalQwen4,
+            status,
+            rewritten_prompt.to_owned(),
+            neg_sent,
+            Some(rewritten_prompt.to_owned()),
+            expander_label,
+            rewrite_latency_ms,
+            contracts,
+            error,
+        );
+        outcome.render_elapsed_s = Some(elapsed_s);
+        outcome.output_image = (status == ArmRunStatus::Ok && !is_video).then(|| out_str.clone());
+        outcome.output_video = (status == ArmRunStatus::Ok && is_video).then_some(out_str);
+        outcome.output_size = output_size;
+
+        fs::write(&meta_path, serde_json::to_string_pretty(&outcome)? + "\n")?;
+        Ok(outcome)
+    }
+}
+
+fn build_calcifer_http_client(timeout: Duration) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| EvalError::Runner(format!("Calcifer HTTP client init failed: {e}")))
+}
+
+fn apply_calcifer_headers(
+    mut builder: reqwest::RequestBuilder,
+    bearer_token: Option<&str>,
+    idempotency_key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    builder = builder.header(CALCIFER_PROCESS_HEADER, std::process::id().to_string());
+    if let Some(tok) = bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
+        builder = builder.bearer_auth(tok);
+    }
+    if let Some(key) = idempotency_key {
+        builder = builder.header("idempotency-key", key);
+    }
+    builder
+}
+
+fn extract_calcifer_error_message(body: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<Value>(body)
+        && let Some(msg) = val.get("message").and_then(Value::as_str)
+    {
+        return msg.to_owned();
+    }
+    truncate_chars(body.trim(), 300)
 }
 
 impl PromptRewriterBackend for CalciferRewriteHttpClient {
@@ -2914,61 +3470,66 @@ impl PromptRewriterBackend for CalciferRewriteHttpClient {
     }
 
     fn rewrite(&self, req: &RewriteCallRequest) -> Result<RewriteCallOutput> {
-        let url = format!(
-            "{}/v1/projects/{}/rewrite",
-            self.calcifer_url, self.project_id
-        );
-        let body = json!({
-            "tool": req.tool_target,
-            "model": req.model_override,
-            "model_tags": req.model_tags,
-            "prompt": req.raw_prompt,
-            "mode": "auto",
-            "aspect_ratio": req.aspect_ratio,
-        });
+        let proj = percent_encode_path_segment(&self.project_id);
+        let url = format!("{}/v1/projects/{proj}/rewrite", self.calcifer_url);
+        let body = build_calcifer_rewrite_request_body(req);
         let timeout = Duration::from_secs(self.timeout_secs.max(1));
+        let token = self.bearer_token.clone();
         let t0 = Instant::now();
-        let run_http = move || -> Result<String> {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| EvalError::Runner(format!("tokio runtime init failed: {e}")))?;
-            rt.block_on(async move {
-                let client = reqwest::Client::builder()
-                    .timeout(timeout)
-                    .build()
-                    .map_err(|e| EvalError::Runner(format!("http client init failed: {e}")))?;
-                let resp = client.post(&url).json(&body).send().await.map_err(|e| {
-                    EvalError::Runner(format!("Calcifer rewrite POST {url} failed: {e}"))
-                })?;
-                let status = resp.status();
-                let text = resp.text().await.map_err(|e| {
-                    EvalError::Runner(format!("failed to read Calcifer rewrite body: {e}"))
-                })?;
-                if !status.is_success() {
-                    return Err(EvalError::Runner(format!(
-                        "Calcifer rewrite returned {status}: {}",
-                        truncate_chars(&text, 300)
-                    )));
-                }
-                Ok(text)
-            })
-        };
 
-        let raw_sse = if tokio::runtime::Handle::try_current().is_ok() {
-            std::thread::spawn(run_http)
-                .join()
-                .map_err(|_| EvalError::Runner("Calcifer rewrite thread panicked".into()))??
-        } else {
-            run_http()?
-        };
+        let raw_sse = run_calcifer_async(async move {
+            let client = build_calcifer_http_client(timeout)?;
+            let resp = apply_calcifer_headers(
+                client
+                    .post(&url)
+                    .header(reqwest::header::ACCEPT, "text/event-stream")
+                    .json(&body),
+                token.as_deref(),
+                None,
+            )
+            .send()
+            .await
+            .map_err(|e| {
+                EvalError::Runner(format!("Calcifer rewrite POST {url} failed: {e}"))
+            })?;
+            let status = resp.status();
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(EvalError::Runner(format!(
+                    "Calcifer rewrite returned {status}: {}",
+                    extract_calcifer_error_message(&text)
+                )));
+            }
+
+            // Stream SSE chunks cleanly until Calcifer closes the response after `event: done` or `event: error`.
+            let mut resp = resp;
+            let mut raw = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                EvalError::Runner(format!("failed streaming Calcifer rewrite SSE body: {e}"))
+            })? {
+                raw.extend_from_slice(&chunk);
+            }
+            Ok(String::from_utf8_lossy(&raw).into_owned())
+        })?;
+
         let latency_ms = t0.elapsed().as_millis() as u64;
-        let (cleaned, negative_prompt, profile_opt) = parse_calcifer_rewrite_sse_full(&raw_sse)?;
+        let done = parse_calcifer_rewrite_sse_detailed(&raw_sse)?;
+        let fallback_key = calcifer_model_key(&req.tool_target, req.model_override.as_deref());
+        let resolved_profile = done.profile_id.unwrap_or_else(|| {
+            infer_dry_run_profile_id(
+                &req.tool_target,
+                req.model_override.as_deref(),
+                &req.model_tags,
+                req.raw_prompt.to_ascii_lowercase().contains("<edit:"),
+            )
+        });
         Ok(RewriteCallOutput {
-            rewritten_prompt: cleaned,
-            negative_prompt,
+            rewritten_prompt: done.rewritten_prompt,
+            negative_prompt: done.negative_prompt,
             latency_ms,
-            profile_id: profile_opt.unwrap_or_else(|| req.profile.id.clone()),
+            profile_id: resolved_profile,
+            model_key: done.model_key.unwrap_or(fallback_key),
+            warnings: done.warnings,
             raw_response: truncate_chars(&raw_sse, 2000),
         })
     }
@@ -4141,7 +4702,7 @@ pub struct PromptExpanderConfig {
     pub vlm_max_side: usize,
     pub vlm_batch_size: usize,
     pub video_cfg: VideoEvalConfig,
-    pub profile_overrides: BTreeMap<String, String>,
+    pub calcifer_client: Option<CalciferRewriteHttpClient>,
     pub git_sha: String,
     pub gpu_model: String,
 }
@@ -4150,7 +4711,7 @@ impl Default for PromptExpanderConfig {
     fn default() -> Self {
         Self {
             cozy_bin: "cozy".to_owned(),
-            project_dir: std::env::temp_dir().join("cozy_eval_pe_proj"),
+            project_dir: std::env::temp_dir().join(format!("cozy_eval_pe_p{}", std::process::id())),
             datasets_dir: PathBuf::from("."),
             results_dir: PathBuf::from("eval_prompt_expander_results"),
             out_dir: PathBuf::from("eval_prompt_expander_report"),
@@ -4170,7 +4731,7 @@ impl Default for PromptExpanderConfig {
             vlm_max_side: DEFAULT_VLM_MAX_SIDE,
             vlm_batch_size: DEFAULT_COZY_VLM_BATCH_SIZE,
             video_cfg: VideoEvalConfig::default(),
-            profile_overrides: BTreeMap::new(),
+            calcifer_client: None,
             git_sha: "unknown".to_owned(),
             gpu_model: "unknown".to_owned(),
         }
@@ -5309,12 +5870,18 @@ where
         validate_target_label(&m.name)?;
     }
     if !cfg.dry_run && !cfg.score_only {
+        if cfg.calcifer_client.is_none() {
+            return Err(EvalError::Config(
+                "Arm 3 live mode requires Calcifer (`cfg.calcifer_client`); pass `--calcifer-url` or run a local Calcifer daemon (`calcifer.lock`) rather than bypassing Calcifer.".into(),
+            ));
+        }
         ensure_isolated_project(&cfg.project_dir, &cfg.cozy_bin, false)?;
     }
 
     let mut records = Vec::new();
     let mut eval_metas: Vec<RecordEvalMeta<'_>> = Vec::new();
     let sheets_dir = cfg.out_dir.join("blind_sheets");
+    let mut last_staged_ref_sha: Option<String> = None;
 
     for spec in models {
         let official_pe = official_pe_for_model(&spec.name);
@@ -5409,7 +5976,7 @@ where
                 )
             };
 
-            // --- Arm 3: Universal 4-bit Qwen4-35B + `rewrite.rs` (built-in PE OFF) ---
+            // --- Arm 3: Calcifer `POST /v1/projects/{id}/rewrite` + real project-box binder & run ---
             let model_override = spec.model_overrides.get("model").cloned();
             let model_tags = match spec.name.as_str() {
                 "sdxl" => Vec::new(),
@@ -5425,20 +5992,16 @@ where
             let has_edit = item.track == EvalTrack::ImageEdit
                 || item.draft_prompt.to_ascii_lowercase().contains("<edit:");
             let has_refs = item.reference_path().is_some();
-            let (sys_prompt, usr_prompt, profile) = build_rewrite_messages(
-                &spec.name,
+            let raw_prompt_for_calcifer = normalize_raw_prompt_for_model(spec, item);
+            let dry_profile_id = infer_dry_run_profile_id(
                 &spec.target,
                 model_override.as_deref(),
                 &model_tags,
-                &item.draft_prompt,
-                item.aspect_ratio.as_deref(),
                 has_edit,
-                has_refs,
-                &cfg.profile_overrides,
             );
 
             // Check if Arm 3 already has a cached rendered output + metadata so we avoid redundant
-            // Qwen4 rewrites on resume or in `--score-only` mode.
+            // Calcifer rewrites and renders on resume or in `--score-only` mode.
             let arm3_out_dir = cfg
                 .results_dir
                 .join(&spec.name)
@@ -5472,86 +6035,136 @@ where
                     spec,
                     item,
                     PromptExpanderArm::UniversalQwen4,
-                    &item.draft_prompt,
+                    &raw_prompt_for_calcifer,
                     None,
                     None,
-                    Some(format!("rewrite.rs:{}", profile.id)),
+                    Some(format!("calcifer:{dry_profile_id}")),
                     None,
                     None,
                     seed,
                     cfg,
                 )?
             } else if cfg.dry_run {
-                let dry_label = format!("rewrite.rs:{}", profile.id);
+                let dry_label = format!("calcifer:{dry_profile_id}");
                 execute_render_arm(
                     spec,
                     item,
                     PromptExpanderArm::UniversalQwen4,
-                    &format!("[DRY-RUN REWRITE via {}] {}", profile.id, item.draft_prompt),
+                    &format!("[DRY-RUN REWRITE via {dry_profile_id}] {raw_prompt_for_calcifer}"),
                     None,
-                    Some(format!("[DRY-RUN profile={}]", profile.id)),
+                    Some(format!("[DRY-RUN profile={dry_profile_id}]")),
                     Some(dry_label),
                     Some(0),
                     Some(check_prompt_contracts(
-                        &item.draft_prompt,
-                        &item.draft_prompt,
-                        &profile.id,
+                        &raw_prompt_for_calcifer,
+                        &raw_prompt_for_calcifer,
+                        &dry_profile_id,
                         has_refs,
                     )),
                     seed,
                     cfg,
                 )?
-            } else if let Some(rw) = rewriter {
-                let rw_req = RewriteCallRequest {
-                    tool_target: spec.target.clone(),
-                    model_name: spec.name.clone(),
-                    model_override,
-                    model_tags,
-                    raw_prompt: item.draft_prompt.clone(),
-                    system_prompt: sys_prompt,
-                    user_prompt: usr_prompt,
-                    profile: profile.clone(),
-                    aspect_ratio: item.aspect_ratio.clone(),
-                    reference_image: ref_path_resolved.clone(),
-                    seed,
-                };
-                match rw.rewrite(&rw_req) {
-                    Ok(out) => {
-                        let contracts = check_prompt_contracts(
-                            &item.draft_prompt,
-                            &out.rewritten_prompt,
-                            &out.profile_id,
-                            has_refs,
-                        );
-                        execute_render_arm(
-                            spec,
-                            item,
-                            PromptExpanderArm::UniversalQwen4,
-                            &out.rewritten_prompt,
-                            out.negative_prompt.as_deref(),
-                            Some(out.rewritten_prompt.clone()),
-                            Some(format!("rewrite.rs:{}", out.profile_id)),
-                            Some(out.latency_ms),
-                            Some(contracts),
-                            seed,
-                            cfg,
-                        )?
+            } else if let Some(ref calcifer) = cfg.calcifer_client {
+                let staged_ok: Result<()> = if let Some(ref rp) = ref_path_resolved
+                    && rp.is_file()
+                {
+                    let prev_sha = last_staged_ref_sha.take();
+                    match calcifer.stage_reference_asset_ref1(rp, prev_sha.as_deref()) {
+                        Ok(sha) => {
+                            last_staged_ref_sha = Some(sha);
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
                     }
-                    Err(e) => empty_arm_outcome(
+                } else {
+                    Ok(())
+                };
+
+                if let Err(e) = staged_ok {
+                    empty_arm_outcome(
                         PromptExpanderArm::UniversalQwen4,
                         ArmRunStatus::RewriteFailed,
                         String::new(),
                         None,
                         None,
-                        Some(format!("rewrite.rs:{}", profile.id)),
+                        Some(format!("calcifer:{dry_profile_id}")),
                         None,
                         None,
-                        e.to_string(),
-                    ),
+                        format!("failed staging project reference asset ref1: {e}"),
+                    )
+                } else {
+                    let rw_req = RewriteCallRequest {
+                        tool_target: spec.target.clone(),
+                        model_name: spec.name.clone(),
+                        model_override: model_override.clone(),
+                        model_tags,
+                        prompt_field: resolve_prompt_field_for_box(spec).to_owned(),
+                        raw_prompt: raw_prompt_for_calcifer.clone(),
+                        aspect_ratio: item.aspect_ratio.clone(),
+                        reference_image: ref_path_resolved.clone(),
+                        seed,
+                    };
+                    let rw_result = match rewriter {
+                        Some(rw) => rw.rewrite(&rw_req),
+                        None => calcifer.rewrite(&rw_req),
+                    };
+                    match rw_result {
+                        Ok(out) => {
+                            let contracts = check_prompt_contracts(
+                                &raw_prompt_for_calcifer,
+                                &out.rewritten_prompt,
+                                &out.profile_id,
+                                has_refs,
+                            );
+                            let model_key = if out.model_key.trim().is_empty() {
+                                calcifer_model_key(&spec.target, model_override.as_deref())
+                            } else {
+                                out.model_key.clone()
+                            };
+                            let expander_label = Some(format!("calcifer:{}", out.profile_id));
+                            match calcifer.render_arm3_box(
+                                spec,
+                                item,
+                                &raw_prompt_for_calcifer,
+                                &out.rewritten_prompt,
+                                out.negative_prompt.as_deref(),
+                                &model_key,
+                                expander_label.clone(),
+                                Some(out.latency_ms),
+                                Some(contracts.clone()),
+                                seed,
+                                cfg,
+                            ) {
+                                Ok(outcome) => outcome,
+                                Err(e) => empty_arm_outcome(
+                                    PromptExpanderArm::UniversalQwen4,
+                                    ArmRunStatus::RenderFailed,
+                                    out.rewritten_prompt.clone(),
+                                    out.negative_prompt,
+                                    Some(out.rewritten_prompt),
+                                    expander_label,
+                                    Some(out.latency_ms),
+                                    Some(contracts),
+                                    format!("Calcifer box render failed: {e}"),
+                                ),
+                            }
+                        }
+                        Err(e) => empty_arm_outcome(
+                            PromptExpanderArm::UniversalQwen4,
+                            ArmRunStatus::RewriteFailed,
+                            String::new(),
+                            None,
+                            None,
+                            Some(format!("calcifer:{dry_profile_id}")),
+                            None,
+                            None,
+                            e.to_string(),
+                        ),
+                    }
                 }
             } else {
                 return Err(EvalError::Config(
-                    "Arm 3 requires a rewriter backend (--machine / --rewriter-machine, --rewriter-url, or --calcifer-url)".into(),
+                    "Arm 3 requires Calcifer (`--calcifer-url` or running Calcifer daemon in `calcifer.lock`)".into(),
                 ));
             };
 
@@ -5642,8 +6255,14 @@ where
 
     let rewriter_label = if cfg.score_only {
         "score-only"
+    } else if cfg.dry_run {
+        "dry-run"
+    } else if let Some(rw) = rewriter {
+        rw.name()
+    } else if let Some(ref cal) = cfg.calcifer_client {
+        cal.name()
     } else {
-        rewriter.map_or("dry-run", |r| r.name())
+        "dry-run"
     };
     let judge_label = vlm_backend.map_or("disabled", |b| b.name());
 
@@ -6157,7 +6776,11 @@ fn render_arm_card_html(
     if let Some(ref c) = arm.contracts {
         if !c.mention_tokens_expected.is_empty() {
             let cls = if c.mentions_preserved { "pill-ok" } else { "pill-bad" };
-            let txt = if c.mentions_preserved {
+            let txt = if !c.mention_tokens_leaked.is_empty() {
+                "Leaked &lt;tag&gt;!"
+            } else if c.binder_ref_bound == Some(false) {
+                "Binder Ref Dropped!"
+            } else if c.mentions_preserved {
                 "Mentions 100%"
             } else {
                 "Mention Dropped!"
@@ -6642,11 +7265,19 @@ mod tests {
         }
 
         fn rewrite(&self, req: &RewriteCallRequest) -> Result<RewriteCallOutput> {
+            let profile_id = infer_dry_run_profile_id(
+                &req.tool_target,
+                req.model_override.as_deref(),
+                &req.model_tags,
+                req.raw_prompt.to_ascii_lowercase().contains("<edit:"),
+            );
             Ok(RewriteCallOutput {
                 rewritten_prompt: self.response.clone(),
                 negative_prompt: None,
                 latency_ms: 420,
-                profile_id: req.profile.id.clone(),
+                profile_id,
+                model_key: calcifer_model_key(&req.tool_target, req.model_override.as_deref()),
+                warnings: Vec::new(),
                 raw_response: self.response.clone(),
             })
         }
@@ -6759,28 +7390,41 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_profile_4561_json_repair_negative_split_and_pony_prefix_work() {
-        // 1. Fibo-2 JSON EOF-brace repair
-        let fibo_profile = resolve_rewrite_profile("fibo-2", "fibo-2/generate", None, &[], false);
-        assert!(fibo_profile.json_output);
+    fn lineage_inference_json_repair_negative_split_and_pony_prefix_work() {
+        // 1. Authoritative `api::guides::infer_lineage` + EOF-brace repair on Fibo-2
+        let fibo_profile = infer_dry_run_profile_id("fibo-2/generate", None, &[], false);
+        assert_eq!(fibo_profile, "fibo-2");
+        assert_eq!(
+            infer_dry_run_profile_id("fibo-2/generate", None, &[], true),
+            "fibo-2-edit"
+        );
         let repaired = clean_rewritten_prompt_for_profile(
             r#"{"short_description":"red mug on table","objects":[{"description":"mug"}]"#,
-            Some(&fibo_profile.id),
+            Some(&fibo_profile),
         );
         assert!(serde_json::from_str::<Value>(&repaired).is_ok());
 
-        // 2. Pony V6 split POSITIVE / NEGATIVE + positive-prefix contract check
-        let pony_profile = resolve_rewrite_profile(
-            "sdxl-pony",
+        // 2. Authoritative `supports_negative_for_tool` against `api::builtins`
+        assert!(supports_negative_for_tool("fibo-2/generate"));
+        assert!(!supports_negative_for_tool("fibo-2/image"));
+        assert!(supports_negative_for_tool("hidream-o1/generate"));
+        assert!(!supports_negative_for_tool("hidream-o1/generate_turbo"));
+        assert!(supports_negative_for_tool("sdxl/generate"));
+        assert!(!supports_negative_for_tool("qwen-image-2/generate"));
+        assert!(!supports_negative_for_tool("flux-2/generate"));
+
+        // 3. Pony V6 split POSITIVE / NEGATIVE + positive-prefix contract check
+        let pony_profile = infer_dry_run_profile_id(
             "sdxl/generate",
             Some("purplesmartai/pony-diffusion-v6-xl@0.1.0"),
             &["dialect-pony".to_owned()],
             false,
         );
+        assert_eq!(pony_profile, "dialect-pony");
         let (pos, neg) = parse_split_rewrite_output(
             "POSITIVE:\nscore_9, score_8_up, score_7_up, source_anime, 1girl, cyber samurai\n\nNEGATIVE:\nscore_6, score_5, score_4, worst quality, blurry",
             true,
-            Some(&pony_profile.id),
+            Some(&pony_profile),
         );
         assert!(pos.starts_with("score_9, score_8_up, score_7_up"));
         assert!(neg.as_deref().is_some_and(|n| n.contains("score_6")));
@@ -6794,13 +7438,12 @@ mod tests {
         );
         assert_eq!(bad_pony.dialect_compliant, Some(false));
 
-        // 3. Self-judge detector flags Qwen4 judging Qwen4, stays silent for Gemma/Qwen3.6/Gemini
-        assert!(detect_self_judge_warning("cozy-run:qwen4/ask", "cozy-run:qwen4/ask@h100").is_some());
+        // 4. Self-judge detector flags Qwen4 judging Qwen4, stays silent for Gemma/Qwen3.6/Gemini
         assert!(detect_self_judge_warning("calcifer-rewrite:http://127.0.0.1:8881", "cozy-run:qwen4/ask@h100").is_some());
-        assert!(detect_self_judge_warning("cozy-run:qwen4/ask", "openai-http:google/gemma-4-31b-it").is_none());
-        assert!(detect_self_judge_warning("cozy-run:qwen4/ask", "cozy-run:qwen3.6/ask@h100").is_none());
+        assert!(detect_self_judge_warning("calcifer-rewrite:http://127.0.0.1:8881", "openai-http:google/gemma-4-31b-it").is_none());
+        assert!(detect_self_judge_warning("calcifer-rewrite:http://127.0.0.1:8881", "cozy-run:qwen3.6/ask@h100").is_none());
 
-        // 4. `pe-large-n` model preset contains flagship DiTs + Pony V6 & Illustrious (NEVER vanilla sdxl)
+        // 5. `pe-large-n` model preset contains flagship DiTs + Pony V6 & Illustrious (NEVER vanilla sdxl)
         let catalog = prompt_expander_model_catalog();
         let large_n_models = resolve_prompt_expander_models("pe-large-n", &catalog).unwrap();
         let names: Vec<&str> = large_n_models.iter().map(|m| m.name.as_str()).collect();
@@ -6899,21 +7542,45 @@ mod tests {
 
     #[test]
     fn contract_checks_verify_mentions_quotes_and_dialects() {
-        let raw = "change the jacket on <edit:ref1> with text \"PIXEL PALACE\"";
-        let good = "Keep face of <EDIT:ref1> preserved, replace jacket, neon \"PIXEL PALACE\" sign";
-        let c_ok = check_prompt_contracts(raw, good, "qwen-image-2-edit", true);
-        assert!(c_ok.mentions_preserved);
-        assert!(c_ok.quoted_literals_preserved);
+        // 1. Angle-bracket profiles (`minimax-h3`, `minimax-h3-edit`) enforce verbatim `<...>` tokens.
+        assert!(profile_preserves_angle_mentions("minimax-h3"));
+        assert!(profile_preserves_angle_mentions("minimax-h3-edit"));
+        assert!(!profile_preserves_angle_mentions("qwen-image-2-edit"));
+        assert!(!profile_preserves_angle_mentions("ideogram-4-6"));
 
-        let bad = "Keep face of <ref1> preserved, replace jacket, neon \"PIXAL PALACE\" sign";
-        let c_bad = check_prompt_contracts(raw, bad, "qwen-image-2-edit", true);
-        assert!(!c_bad.mentions_preserved);
-        assert_eq!(c_bad.mention_tokens_missing, vec!["<edit:ref1>".to_owned()]);
-        assert!(!c_bad.quoted_literals_preserved);
+        let raw = "change the jacket on <edit:ref1> with text \"PIXEL PALACE\"";
+        let h3_good = "[Shot 1] Keep face of <EDIT:ref1> preserved, replace jacket, neon \"PIXEL PALACE\" sign\noverall_soundscape: Street breeze";
+        let h3_ok = check_prompt_contracts(raw, h3_good, "minimax-h3-edit", true);
+        assert!(h3_ok.mentions_preserved);
+        assert!(h3_ok.mention_tokens_missing.is_empty());
+        assert!(h3_ok.mention_tokens_leaked.is_empty());
+        assert!(h3_ok.quoted_literals_preserved);
+
+        let h3_bad = "[Shot 1] Keep face of <ref1> preserved, replace jacket, neon \"PIXAL PALACE\" sign";
+        let h3_fail = check_prompt_contracts(raw, h3_bad, "minimax-h3-edit", true);
+        assert!(!h3_fail.mentions_preserved);
+        assert_eq!(h3_fail.mention_tokens_missing, vec!["<edit:ref1>".to_owned()]);
+        assert!(!h3_fail.quoted_literals_preserved);
         assert_eq!(
-            c_bad.quoted_literals_missing,
+            h3_fail.quoted_literals_missing,
             vec!["PIXEL PALACE".to_owned()]
         );
+
+        // 2. `#4612` non-angle profiles (`qwen-image-2-edit`, `minimax-h3-image-edit`, `fibo-2-edit`,
+        // `ideogram-4-6-edit`, `sdxl*`, etc.) strip `<...>` brackets cleanly and rely on `binder.rs`
+        // to carry Original's references forward, while flagging any leaked raw `<...>` tokens.
+        let qwen_good = "Keep the subject's face and framing in Image 1 preserved, replace jacket with crimson wool, neon \"PIXEL PALACE\" sign";
+        let qwen_ok = check_prompt_contracts(raw, qwen_good, "qwen-image-2-edit", true);
+        assert!(qwen_ok.mentions_preserved);
+        assert!(qwen_ok.mention_tokens_missing.is_empty());
+        assert!(qwen_ok.mention_tokens_leaked.is_empty());
+        assert!(qwen_ok.quoted_literals_preserved);
+
+        let qwen_leaked = "Keep <ref1> preserved while altering jacket";
+        let qwen_bad = check_prompt_contracts(raw, qwen_leaked, "qwen-image-2-edit", true);
+        assert!(!qwen_bad.mentions_preserved);
+        assert!(qwen_bad.mention_tokens_missing.is_empty());
+        assert_eq!(qwen_bad.mention_tokens_leaked, vec!["<ref1>".to_owned()]);
 
         let pony_ok = check_prompt_contracts(
             "cyber samurai",
@@ -6948,15 +7615,687 @@ mod tests {
             Some("A richly expanded cinematic scene.")
         );
 
-        let sse = "event: delta\ndata: {\"delta\":\"hello \"}\n\n\
-                   event: done\ndata: {\"text\":\"<think>ok</think>hello world\",\"negative_prompt\":\"blurry, watermark\",\"profile\":\"qwen-image-2\"}\n\n";
+        let sse = ": keepalive\r\n\
+                   event: delta\r\ndata: {\"delta\":\"hello \"}\r\n\r\n\
+                   event: done\r\ndata: {\"text\":\"<think>ok</think>hello world\",\"prompt\":\"hello <edit:ref1> world\",\"negative_prompt\":\"blurry, watermark\",\"profile\":\"qwen-image-2-edit\",\"profile_label\":\"Qwen-Image 2.1 (Edit)\",\"model_key\":\"qwen-image-2/generate\",\"supports_negative\":false,\"warnings\":[\"check\"]}\r\n\r\n";
         let (txt, prof) = parse_calcifer_rewrite_sse(sse).unwrap();
-        assert_eq!(txt, "hello world");
-        assert_eq!(prof.as_deref(), Some("qwen-image-2"));
+        assert_eq!(txt, "hello <edit:ref1> world");
+        assert_eq!(prof.as_deref(), Some("qwen-image-2-edit"));
+
+        let detailed = parse_calcifer_rewrite_sse_detailed(sse).unwrap();
+        assert_eq!(detailed.rewritten_prompt, "hello <edit:ref1> world");
+        assert_eq!(detailed.negative_prompt.as_deref(), Some("blurry, watermark"));
+        assert_eq!(detailed.model_key.as_deref(), Some("qwen-image-2/generate"));
+        assert_eq!(detailed.profile_label.as_deref(), Some("Qwen-Image 2.1 (Edit)"));
+        assert_eq!(detailed.supports_negative, Some(false));
+        assert_eq!(detailed.warnings, vec!["check".to_owned()]);
+
+        let err_sse = "event: error\ndata: {\"code\":\"vlm_down\",\"message\":\"backend offline\"}\n\n";
+        assert!(parse_calcifer_rewrite_sse_detailed(err_sse).is_err());
+
         let (txt2, neg2, prof2) = parse_calcifer_rewrite_sse_full(sse).unwrap();
-        assert_eq!(txt2, "hello world");
+        assert_eq!(txt2, "hello <edit:ref1> world");
         assert_eq!(neg2.as_deref(), Some("blurry, watermark"));
-        assert_eq!(prof2.as_deref(), Some("qwen-image-2"));
+        assert_eq!(prof2.as_deref(), Some("qwen-image-2-edit"));
+
+        // Preserve canonical key order of `done.prompt` for Ideogram/Fibo-2 JSON instead of
+        // re-parsing through BTreeMap-backed `serde_json::Map`.
+        let ordered_json = r#"{"short_description":"mug","objects":[],"background_setting":"cafe"}"#;
+        let ordered_sse = format!(
+            "event: done\ndata: {{\"prompt\":{},\"profile\":\"fibo-2\"}}\n\n",
+            serde_json::to_string(ordered_json).unwrap()
+        );
+        let parsed_ordered = parse_calcifer_rewrite_sse_detailed(&ordered_sse).unwrap();
+        assert_eq!(parsed_ordered.rewritten_prompt, ordered_json);
+    }
+
+    #[test]
+    fn calcifer_rewrite_request_box_fields_and_lock_helpers_work() {
+        // 1. `POST /v1/projects/{id}/rewrite` request body includes `field` and `include_images: true`
+        let req = RewriteCallRequest {
+            tool_target: "qwen-image-2/generate".to_owned(),
+            model_name: "qwen-image-2".to_owned(),
+            model_override: None,
+            model_tags: vec!["tag-a".to_owned()],
+            prompt_field: "prompt".to_owned(),
+            raw_prompt: "change coat on <edit:ref1> to crimson".to_owned(),
+            aspect_ratio: Some("3:4".to_owned()),
+            reference_image: Some(PathBuf::from("ref.png")),
+            seed: 4214,
+        };
+        let rw_body = build_calcifer_rewrite_request_body(&req);
+        assert_eq!(rw_body["tool"], json!("qwen-image-2/generate"));
+        assert_eq!(rw_body["field"], json!("prompt"));
+        assert_eq!(rw_body["mode"], json!("auto"));
+        assert_eq!(rw_body["include_images"], json!(true));
+        assert_eq!(rw_body["aspect_ratio"], json!("3:4"));
+
+        // 2. `calcifer_model_key` matches `crates/calcifer/src/rewrite.rs::model_key`
+        assert_eq!(
+            calcifer_model_key("_/qwen-image-2/generate@0.17.0", None),
+            "qwen-image-2/generate"
+        );
+        assert_eq!(
+            calcifer_model_key(
+                "sdxl/generate",
+                Some("purplesmartai/pony-diffusion-v6-xl@0.1.0"),
+            ),
+            "sdxl/generate@purplesmartai/pony-diffusion-v6-xl"
+        );
+
+        // 3. `build_calcifer_arm3_box_fields` populates Original prompt + `enhanced[model_key]` +
+        // real binder slots (never host file paths) + disabled official PE flags.
+        let catalog = prompt_expander_model_catalog();
+        let corpus = default_prompt_expander_corpus();
+        let edit_item = corpus
+            .items
+            .iter()
+            .find(|i| i.id == "pe_edit_01_sunset_beach")
+            .unwrap();
+        let qwen = catalog.iter().find(|m| m.name == "qwen-image-2").unwrap();
+        let qwen_fields = build_calcifer_arm3_box_fields(
+            qwen,
+            edit_item,
+            &edit_item.draft_prompt,
+            "Replace the background of <edit:ref1> with a sunset ocean beach.",
+            None,
+            "qwen-image-2/generate",
+            4213,
+            Some(2.0),
+        )
+        .unwrap();
+        assert_eq!(qwen_fields["prompt"], json!(edit_item.draft_prompt));
+        assert_eq!(
+            qwen_fields["enhanced"]["qwen-image-2/generate"]["prompt"],
+            json!("Replace the background of <edit:ref1> with a sunset ocean beach.")
+        );
+        assert_eq!(qwen_fields["prompt_upsampling"], json!(false));
+        assert_eq!(qwen_fields["megapixels"], json!(2.0));
+
+        // 4. `sdxl-pony` checkpoint override puts `models: {model: {ref}}` + `negative_prompt` inside `enhanced`
+        let pony = catalog.iter().find(|m| m.name == "sdxl-pony").unwrap();
+        let t2i_item = &corpus.items[0];
+        let pony_key = calcifer_model_key(
+            &pony.target,
+            pony.model_overrides.get("model").map(String::as_str),
+        );
+        let pony_fields = build_calcifer_arm3_box_fields(
+            pony,
+            t2i_item,
+            &t2i_item.draft_prompt,
+            "score_9, score_8_up, score_7_up, cozy ramen alley",
+            Some("score_6, score_5, blurry"),
+            &pony_key,
+            4201,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            pony_fields["models"]["model"]["ref"],
+            json!("purplesmartai/pony-diffusion-v6-xl@0.1.0")
+        );
+        assert_eq!(
+            pony_fields["enhanced"][&pony_key]["negative_prompt"],
+            json!("score_6, score_5, blurry")
+        );
+
+        // 5. `hidream-o1` normalizes `<edit:ref1>` -> `<ref1>` and binds `<ref1>` via `pictures`
+        let hidream = catalog.iter().find(|m| m.name == "hidream-o1").unwrap();
+        let hidream_raw = normalize_raw_prompt_for_model(hidream, edit_item);
+        assert!(hidream_raw.contains("<ref1>"));
+        assert!(!hidream_raw.contains("<edit:ref1>"));
+        let hidream_fields = build_calcifer_arm3_box_fields(
+            hidream,
+            edit_item,
+            &hidream_raw,
+            "Expanded <ref1> beach scene",
+            Some("blurry"),
+            "hidream-o1/generate",
+            4213,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hidream_fields["pictures"],
+            json!([{ "name": "ref1", "image": "<ref1>" }])
+        );
+
+        // 6. `minimax-h3` splits visual / soundscape / music + sets `first_frame: "<ref1>"`
+        let h3 = catalog.iter().find(|m| m.name == "minimax-h3").unwrap();
+        let ref_video_item = corpus
+            .items
+            .iter()
+            .find(|i| i.id == "pe_video_03_ref2va_cliff")
+            .unwrap();
+        let h3_fields = build_calcifer_arm3_box_fields(
+            h3,
+            ref_video_item,
+            &ref_video_item.draft_prompt,
+            "[Shot 1] <ref1> walks along cliff.\noverall_soundscape: Ocean waves\nnon_diegetic_music: Strings",
+            None,
+            "minimax-h3/generate",
+            4218,
+            None,
+        )
+        .unwrap();
+        assert_eq!(h3_fields["summary"], json!(ref_video_item.draft_prompt));
+        assert_eq!(
+            h3_fields["enhanced"]["minimax-h3/generate"]["prompt"],
+            json!("[Shot 1] <ref1> walks along cliff.\noverall_soundscape: Ocean waves\nnon_diegetic_music: Strings")
+        );
+        assert_eq!(h3_fields["beats"][0]["description"], json!(""));
+        assert_eq!(h3_fields["beats"][0]["duration"], json!(5));
+        assert_eq!(h3_fields["soundscape"], json!("Ocean waves"));
+        assert_eq!(h3_fields["music"], json!("Strings"));
+        assert_eq!(h3_fields["first_frame"], json!("<ref1>"));
+
+        // 7. Lockfile discovery & URL percent-encoding / bearer-token resolution
+        let holders = vec![CalciferHolder {
+            address: "127.0.0.1:8881".parse().unwrap(),
+            token: "secret-tok".to_owned(),
+            pid: 99999,
+            version: "0.29.0".to_owned(),
+            started_at_ms: 0,
+        }];
+        assert_eq!(
+            resolve_token_for_calcifer_url("http://localhost:8881/", None, &holders).as_deref(),
+            Some("secret-tok")
+        );
+        assert_eq!(
+            resolve_token_for_calcifer_url("http://127.0.0.1:8881", Some("override"), &holders)
+                .as_deref(),
+            Some("override")
+        );
+        assert!(resolve_token_for_calcifer_url("http://127.0.0.1:9999", None, &holders).is_none());
+        assert_eq!(
+            percent_encode_path_segment("/tmp/my proj"),
+            "%2Ftmp%2Fmy%20proj"
+        );
+        let tmp_lock = tempfile::tempdir().unwrap();
+        assert!(find_live_calcifer_holder_in_paths(&[tmp_lock.path().join("missing.lock")]).is_none());
+    }
+
+    #[test]
+    fn calcifer_http_client_stages_rewrites_verifies_binder_and_recovers_from_errors() {
+        use std::io::{Read as _, Write as _};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering as AtomicOrdering},
+        };
+
+        struct MockHttpReq {
+            method: String,
+            target: String,
+            headers: BTreeMap<String, String>,
+            body: Vec<u8>,
+        }
+        type MockHandler =
+            Arc<dyn Fn(&MockHttpReq) -> (u16, &'static str, Vec<u8>) + Send + Sync>;
+
+        struct LoopbackMockServer {
+            url: String,
+            addr: std::net::SocketAddr,
+            stop: Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl LoopbackMockServer {
+            fn start(handler: MockHandler) -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_bg = Arc::clone(&stop);
+
+                let handle = std::thread::spawn(move || {
+                    while let Ok((mut stream, _)) = listener.accept() {
+                        if stop_bg.load(AtomicOrdering::Acquire) {
+                            break;
+                        }
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut hdr_end = None;
+                        while hdr_end.is_none() {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    if let Some(pos) =
+                                        buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        hdr_end = Some(pos + 4);
+                                    }
+                                }
+                            }
+                        }
+                        let Some(end) = hdr_end else {
+                            continue;
+                        };
+                        let hdr_text = String::from_utf8_lossy(&buf[..end]).into_owned();
+                        let mut lines = hdr_text.split("\r\n");
+                        let req_line = lines.next().unwrap_or_default();
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or_default().to_owned();
+                        let target = parts.next().unwrap_or_default().to_owned();
+                        let mut headers = BTreeMap::new();
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':') {
+                                headers.insert(
+                                    k.trim().to_ascii_lowercase(),
+                                    v.trim().to_owned(),
+                                );
+                            }
+                        }
+                        let content_len = headers
+                            .get("content-length")
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        while buf.len() < end + content_len {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let body = buf[end..buf.len().min(end + content_len)].to_vec();
+                        let req = MockHttpReq {
+                            method,
+                            target,
+                            headers,
+                            body,
+                        };
+                        let (status, ctype, resp_body) = handler(&req);
+                        let reason = match status {
+                            200 => "OK",
+                            201 => "Created",
+                            404 => "Not Found",
+                            _ => "Internal Server Error",
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&resp_body);
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(Shutdown::Both);
+                    }
+                });
+
+                Self {
+                    url: format!("http://{addr}"),
+                    addr,
+                    stop,
+                    handle: Some(handle),
+                }
+            }
+        }
+
+        impl Drop for LoopbackMockServer {
+            fn drop(&mut self) {
+                self.stop.store(true, AtomicOrdering::Release);
+                let _ = TcpStream::connect(self.addr);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ref_png = dir.path().join("ref.png");
+        let pixels: Vec<u8> = (0..(32 * 32 * 3)).map(|i| ((i * 37) % 251) as u8).collect();
+        write_image_rgb(&ref_png, &pixels, 32, 32).unwrap();
+        let ref_bytes = fs::read(&ref_png).unwrap();
+        assert!(ref_bytes.len() >= 64);
+        let ref_sha = format!("sha256:{}", hex::encode(Sha256::digest(&ref_bytes)));
+
+        let catalog = prompt_expander_model_catalog();
+        let qwen = catalog.iter().find(|m| m.name == "qwen-image-2").unwrap();
+        let corpus = default_prompt_expander_corpus();
+        let edit_item = corpus
+            .items
+            .iter()
+            .find(|i| i.id == "pe_edit_01_sunset_beach")
+            .unwrap();
+
+        // 1. Happy path: stage ref1 -> /rewrite (Image 1 without `<edit:ref1>` under `#4612`) ->
+        //    POST /assets (Original `<edit:ref1>` + `enhanced`) -> GET ?call=true binder preflight ->
+        //    POST /runs -> GET /assets/pe_arm3 -> GET /files/rendered.png.
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let calls_srv = Arc::clone(&calls);
+        let ref_sha_srv = ref_sha.clone();
+        let ref_bytes_srv = ref_bytes.clone();
+        let inject_bad_binder = Arc::new(AtomicBool::new(false));
+        let bad_binder_srv = Arc::clone(&inject_bad_binder);
+        let fail_first_import = Arc::new(AtomicBool::new(false));
+        let fail_import_srv = Arc::clone(&fail_first_import);
+
+        let srv = LoopbackMockServer::start(Arc::new(move |req: &MockHttpReq| {
+            assert_eq!(
+                req.headers.get("authorization").map(String::as_str),
+                Some("Bearer test-tok")
+            );
+            assert!(req.headers.contains_key(CALCIFER_PROCESS_HEADER));
+            calls_srv
+                .lock()
+                .unwrap()
+                .push(format!("{} {}", req.method, req.target));
+
+            match (req.method.as_str(), req.target.as_str()) {
+                ("GET", "/v1/projects/proj_1/assets/ref1") => (
+                    404,
+                    "application/json",
+                    br#"{"code":"asset_unknown","message":"not staged"}"#.to_vec(),
+                ),
+                ("PUT", p)
+                    if p == format!("/v1/project-files/{ref_sha_srv}?project=proj_1").as_str() =>
+                {
+                    assert_eq!(req.body, ref_bytes_srv);
+                    (
+                        201,
+                        "application/json",
+                        format!(
+                            "{{\"digest\":\"{ref_sha_srv}\",\"length\":{},\"media_type\":\"image/png\"}}",
+                            ref_bytes_srv.len()
+                        )
+                        .into_bytes(),
+                    )
+                }
+                ("DELETE", "/v1/projects/proj_1/assets/ref1") => (
+                    404,
+                    "application/json",
+                    br#"{"code":"asset_unknown","message":"not found"}"#.to_vec(),
+                ),
+                ("POST", "/v1/projects/proj_1/imports") => {
+                    if fail_import_srv.swap(false, AtomicOrdering::AcqRel) {
+                        return (
+                            500,
+                            "application/json",
+                            br#"{"code":"import_failed","message":"injected import failure"}"#
+                                .to_vec(),
+                        );
+                    }
+                    let body: Value = serde_json::from_slice(&req.body).unwrap();
+                    assert_eq!(body["source"], json!(ref_sha_srv));
+                    assert_eq!(body["name"], json!("ref1"));
+                    assert_eq!(body["exact"], json!(true));
+                    (
+                        201,
+                        "application/json",
+                        format!(
+                            "{{\"name\":\"ref1\",\"sha256\":\"{ref_sha_srv}\",\"field\":\"image\",\"path\":\"files/ref1.png\"}}"
+                        )
+                        .into_bytes(),
+                    )
+                }
+                ("POST", "/v1/projects/proj_1/rewrite") => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap();
+                    assert_eq!(body["tool"], json!("qwen-image-2/generate"));
+                    assert_eq!(body["field"], json!("prompt"));
+                    assert_eq!(body["include_images"], json!(true));
+                    let sse = "event: delta\ndata: {\"delta\":\"Keep subject in Image 1 \"}\n\n\
+                               event: done\ndata: {\"prompt\":\"Keep subject in Image 1 intact and replace the backdrop with a glowing sunset beach.\",\"profile\":\"qwen-image-2-edit\",\"profile_label\":\"Qwen-Image 2.1 (Edit)\",\"model_key\":\"qwen-image-2/generate\",\"supports_negative\":false,\"warnings\":[]}\n\n";
+                    (200, "text/event-stream", sse.as_bytes().to_vec())
+                }
+                ("DELETE", "/v1/projects/proj_1/assets/pe_arm3") => (
+                    404,
+                    "application/json",
+                    br#"{"code":"asset_unknown","message":"absent"}"#.to_vec(),
+                ),
+                ("POST", "/v1/projects/proj_1/assets") => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap();
+                    assert_eq!(body["name"], json!("pe_arm3"));
+                    assert!(
+                        body["fields"]["prompt"]
+                            .as_str()
+                            .unwrap()
+                            .contains("<edit:ref1>")
+                    );
+                    assert_eq!(
+                        body["fields"]["enhanced"]["qwen-image-2/generate"]["prompt"],
+                        json!("Keep subject in Image 1 intact and replace the backdrop with a glowing sunset beach.")
+                    );
+                    (
+                        201,
+                        "application/json",
+                        br#"{"name":"pe_arm3","etag":"etag-1"}"#.to_vec(),
+                    )
+                }
+                ("GET", "/v1/projects/proj_1/assets/pe_arm3?call=true") => {
+                    let role = if bad_binder_srv.load(AtomicOrdering::Acquire) {
+                        "reference"
+                    } else {
+                        "edit"
+                    };
+                    let av = json!({
+                        "asset": {
+                            "name": "pe_arm3",
+                            "standing": "missing",
+                            "kind": "image",
+                            "noun": "version",
+                            "versions": 0,
+                            "status": "no version yet"
+                        },
+                        "versions": [],
+                        "call": {
+                            "prompt": {
+                                "text": "Keep subject in Image 1 intact and replace the backdrop with a glowing sunset beach.",
+                                "references": [{
+                                    "key": "ref1",
+                                    "type": "image",
+                                    "file": ref_sha_srv,
+                                    "role": role
+                                }]
+                            },
+                            "prompt_upsampling": false
+                        }
+                    });
+                    (200, "application/json", av.to_string().into_bytes())
+                }
+                ("POST", "/v1/projects/proj_1/runs") => {
+                    let asked = json!({
+                        "id": "proj_1",
+                        "path": "/tmp/proj_1",
+                        "board": { "seq": 1, "began_at_ms": 0 }
+                    });
+                    (200, "application/json", asked.to_string().into_bytes())
+                }
+                ("GET", "/v1/projects/proj_1/assets/pe_arm3") => {
+                    let av = json!({
+                        "asset": {
+                            "name": "pe_arm3",
+                            "standing": "current",
+                            "kind": "image",
+                            "noun": "version",
+                            "versions": 1,
+                            "path": "files/rendered.png",
+                            "status": "version 1"
+                        },
+                        "versions": []
+                    });
+                    (200, "application/json", av.to_string().into_bytes())
+                }
+                ("GET", "/v1/projects/proj_1/files/rendered.png") => {
+                    (200, "image/png", ref_bytes_srv.clone())
+                }
+                _ => (
+                    500,
+                    "application/json",
+                    format!(
+                        "{{\"code\":\"unexpected\",\"message\":\"{} {}\"}}",
+                        req.method, req.target
+                    )
+                    .into_bytes(),
+                ),
+            }
+        }));
+
+        let client = CalciferRewriteHttpClient::new(&srv.url, "proj_1").with_bearer_token("test-tok");
+        let staged_sha = client.stage_reference_asset_ref1(&ref_png, None).unwrap();
+        assert_eq!(staged_sha, ref_sha);
+        // Cached SHA hit makes no extra HTTP requests.
+        let calls_before_hit = calls.lock().unwrap().len();
+        assert_eq!(
+            client
+                .stage_reference_asset_ref1(&ref_png, Some(&staged_sha))
+                .unwrap(),
+            ref_sha
+        );
+        assert_eq!(calls.lock().unwrap().len(), calls_before_hit);
+
+        let rw_out = client
+            .rewrite(&RewriteCallRequest {
+                tool_target: qwen.target.clone(),
+                model_name: qwen.name.clone(),
+                model_override: None,
+                model_tags: Vec::new(),
+                prompt_field: resolve_prompt_field_for_box(qwen).to_owned(),
+                raw_prompt: edit_item.draft_prompt.clone(),
+                aspect_ratio: edit_item.aspect_ratio.clone(),
+                reference_image: Some(ref_png.clone()),
+                seed: edit_item.seed,
+            })
+            .unwrap();
+        assert!(rw_out.rewritten_prompt.contains("Image 1"));
+        let contracts = check_prompt_contracts(
+            &edit_item.draft_prompt,
+            &rw_out.rewritten_prompt,
+            &rw_out.profile_id,
+            true,
+        );
+        assert!(contracts.mentions_preserved);
+
+        let results_dir = dir.path().join("results");
+        let proj_dir = dir.path().join("proj");
+        fs::create_dir_all(&proj_dir).unwrap();
+        fs::write(proj_dir.join("project.db"), b"").unwrap();
+        let cfg = PromptExpanderConfig {
+            project_dir: proj_dir.clone(),
+            datasets_dir: dir.path().to_path_buf(),
+            results_dir: results_dir.clone(),
+            out_dir: dir.path().join("out"),
+            calcifer_client: Some(client.clone()),
+            skip_pairwise: true,
+            ..PromptExpanderConfig::default()
+        };
+
+        let ok_outcome = client
+            .render_arm3_box(
+                qwen,
+                edit_item,
+                &edit_item.draft_prompt,
+                &rw_out.rewritten_prompt,
+                None,
+                &rw_out.model_key,
+                Some(format!("calcifer:{}", rw_out.profile_id)),
+                Some(rw_out.latency_ms),
+                Some(contracts.clone()),
+                edit_item.seed,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(ok_outcome.status, ArmRunStatus::Ok);
+        assert_eq!(ok_outcome.output_size, Some([32, 32]));
+        let ok_contracts = ok_outcome.contracts.as_ref().unwrap();
+        assert_eq!(ok_contracts.binder_ref_bound, Some(true));
+        assert!(ok_contracts.mentions_preserved);
+
+        // 2. Negative preflight: if `?call=true` drops `role: "edit"` on ImageEdit, abort BEFORE `POST /runs`.
+        inject_bad_binder.store(true, AtomicOrdering::Release);
+        let calls_before_bad = calls.lock().unwrap().len();
+        let bad_outcome = client
+            .render_arm3_box(
+                qwen,
+                edit_item,
+                &edit_item.draft_prompt,
+                &rw_out.rewritten_prompt,
+                None,
+                &rw_out.model_key,
+                Some(format!("calcifer:{}", rw_out.profile_id)),
+                Some(rw_out.latency_ms),
+                Some(contracts),
+                edit_item.seed,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(bad_outcome.status, ArmRunStatus::RenderFailed);
+        assert!(bad_outcome.error.contains("binder preflight failed"));
+        assert_eq!(
+            bad_outcome.contracts.as_ref().unwrap().binder_ref_bound,
+            Some(false)
+        );
+        assert!(!bad_outcome.contracts.as_ref().unwrap().mentions_preserved);
+        assert!(
+            !calls.lock().unwrap()[calls_before_bad..]
+                .iter()
+                .any(|c| c == "POST /v1/projects/proj_1/runs")
+        );
+        inject_bad_binder.store(false, AtomicOrdering::Release);
+
+        // 3. Benchmark loop resilience (P0 #2): failed `POST /imports` on item 1 must record
+        // `RewriteFailed` (never abort via `?`), leave `last_staged_ref_sha == None`, and allow
+        // item 2 to re-stage and complete cleanly.
+        let mut item1 = edit_item.clone();
+        item1.id = "pe_resilience_1".to_owned();
+        item1.reference = Some(ReferenceAsset {
+            path: Some("ref.png".to_owned()),
+            url: None,
+            sha256: None,
+            width: None,
+            height: None,
+        });
+        let mut item2 = edit_item.clone();
+        item2.id = "pe_resilience_2".to_owned();
+        item2.reference = Some(ReferenceAsset {
+            path: Some("ref.png".to_owned()),
+            url: None,
+            sha256: None,
+            width: None,
+            height: None,
+        });
+
+        for id in [&item1.id, &item2.id] {
+            for arm in [PromptExpanderArm::Raw, PromptExpanderArm::OfficialPe] {
+                let p = results_dir
+                    .join(&qwen.name)
+                    .join(arm.as_str())
+                    .join(item1.track.as_str())
+                    .join(format!("{id}.png"));
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(&p, &ref_bytes).unwrap();
+            }
+        }
+        let arm3_cached = results_dir
+            .join(&qwen.name)
+            .join(PromptExpanderArm::UniversalQwen4.as_str())
+            .join(item1.track.as_str());
+        if arm3_cached.exists() {
+            fs::remove_dir_all(&arm3_cached).unwrap();
+        }
+        fail_first_import.store(true, AtomicOrdering::Release);
+        let loop_cfg = PromptExpanderConfig {
+            overwrite: false,
+            ..cfg
+        };
+        let report = run_prompt_expander_benchmark_with_scorers::<
+            CalciferRewriteHttpClient,
+            crate::metrics::vlm_judge::CozyLlamaJudge,
+        >(
+            std::slice::from_ref(qwen),
+            &[&item1, &item2],
+            "loopback-resilience-test",
+            None,
+            None,
+            &PromptExpanderScorers::default(),
+            &loop_cfg,
+        )
+        .unwrap();
+        assert_eq!(report.records.len(), 2);
+        assert_eq!(
+            report.records[0].arm3_universal_qwen4.status,
+            ArmRunStatus::RewriteFailed
+        );
+        assert_eq!(report.records[1].arm3_universal_qwen4.status, ArmRunStatus::Ok);
     }
 
     #[test]
