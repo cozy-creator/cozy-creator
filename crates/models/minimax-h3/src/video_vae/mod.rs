@@ -19,10 +19,11 @@ pub mod tiling;
 use strassen::weights::{WeightLoader, WeightManifest};
 
 pub use decoder::{
-    H3_VAE_INT8_MIN_TILE_TOKENS, H3DecoderMode, H3ViTDecoder, H3ViTDecoderBlock,
-    H3ViTDecoderConfig, H3ViTDecoderPinned, PH3_IMAGE_FRAME_POSITION, PostQuantConv,
-    Rgb8FrameChunk, is_consumer_int8_vae_arch, resolve_h3_vae_block_quant_policy,
-    resolve_h3_vae_quant_policy,
+    H3_VAE_DECODER_GRAPH_SLOT_NAMESPACE, H3_VAE_INT8_MIN_TILE_TOKENS, H3DecoderMode, H3ViTDecoder,
+    H3ViTDecoderBlock, H3ViTDecoderConfig, H3ViTDecoderPinned, PH3_IMAGE_FRAME_POSITION,
+    PostQuantConv, Rgb8FrameChunk, estimate_h3_video_decode_working_set_bytes,
+    is_consumer_int8_vae_arch, resolve_h3_vae_block_quant_policy, resolve_h3_vae_quant_policy,
+    select_h3_video_decode_tiling,
 };
 pub use encoder::{
     H3CausalConv3d, H3DownBlock3d, H3Downsample3d, H3ResnetBlock3d, H3VaeEncoder,
@@ -30,13 +31,14 @@ pub use encoder::{
 };
 pub use tiling::{
     CLIP_LENGTH, CONDITION_POSTERIOR_SEED, DEFAULT_LATENT_CHANNELS, FRAME_OVERLAP,
-    FRAME_PRE_PADDING, H3_VIDEO_LATENTS_MEAN, H3_VIDEO_LATENTS_STD, LatentStats, MIN_OVERLAP,
-    PIXEL_MEAN, PIXEL_STD, SPATIAL_RATIO, TEMPORAL_RATIO, TEMPORAL_WINDOW_TOKENS, TILE_SIZE,
-    TOKEN_DROP, TOKEN_OVERLAP, TOKENS_CHUNK_SIZE, TemporalDecodePlan, TemporalEncodePlan,
-    TemporalWindow, TileGridPlan, TilePlan, blend_tensors, denormalize_ncthw_to_rgb8_frames,
-    f16_bits_to_f32, f32_to_f16_bits, linear_blend_weights, normalize_rgb8_frames_to_ncthw,
-    posterior_mode_tensor, round_trip_f16_f32, round_trip_f16_slice, round_trip_f16_tensor,
-    sample_posterior_f32, sample_posterior_tensor, split_tiles, split_tiles_with, stitch_tiles,
+    FRAME_PRE_PADDING, H3_VAE_LARGE_TILE_SIZE, H3_VIDEO_LATENTS_MEAN, H3_VIDEO_LATENTS_STD,
+    H3SpatialDecodePlan, LatentStats, MIN_OVERLAP, PIXEL_MEAN, PIXEL_STD, SPATIAL_RATIO,
+    TEMPORAL_RATIO, TEMPORAL_WINDOW_TOKENS, TILE_SIZE, TOKEN_DROP, TOKEN_OVERLAP,
+    TOKENS_CHUNK_SIZE, TemporalDecodePlan, TemporalEncodePlan, TemporalWindow, TileGridPlan,
+    TilePlan, blend_tensors, denormalize_ncthw_to_rgb8_frames, f16_bits_to_f32, f32_to_f16_bits,
+    linear_blend_weights, normalize_rgb8_frames_to_ncthw, posterior_mode_tensor,
+    round_trip_f16_f32, round_trip_f16_slice, round_trip_f16_tensor, sample_posterior_f32,
+    sample_posterior_tensor, split_tiles, split_tiles_with, stitch_tiles,
 };
 
 use crate::Result;
@@ -1183,5 +1185,198 @@ mod tests {
                 QuantPolicy::force_bf16()
             );
         }
+    }
+
+    #[test]
+    fn decoder_norm1_norm2_use_bf16_weights_while_layer_scales_stay_fp32() {
+        let cfg = tiny_decoder_config(H3DecoderMode::Video3d);
+        let loader = WeightLoader::synthetic(QuantLane::Bf16, 4242);
+        let dec = H3ViTDecoder::load(cfg, &loader).unwrap();
+        for idx in 0..dec.blocks.len() {
+            let blk = dec.blocks.get(idx).unwrap();
+            assert_eq!(
+                blk.norm1.weight.as_ref().unwrap().dtype,
+                DType::Bf16,
+                "norm1 must load in Bf16 to hit rms_norm_fp32_preserve_dtype zero-cast CUDA path"
+            );
+            assert_eq!(
+                blk.norm2.weight.as_ref().unwrap().dtype,
+                DType::Bf16,
+                "norm2 must load in Bf16 to hit rms_norm_fp32_preserve_dtype zero-cast CUDA path"
+            );
+            assert_eq!(blk.scale1.scale.dtype, DType::F32);
+            assert_eq!(blk.scale2.scale.dtype, DType::F32);
+        }
+
+        // Direct F32 activation path with Bf16 `norm1`/`norm2` weights stays finite and in F32.
+        let mut dec_f32 = dec;
+        let mut ctx_f32 = StepCtx::new(64 * 1024 * 1024);
+        let mut rng_f32 = tiling::DeterministicNormalRng::new(131);
+        let lat_f32_vals = rng_f32.next_gaussian_vec(4 * 2 * 4 * 4);
+        let z_f32 = ctx_f32.from_host_f32(&lat_f32_vals, [1, 4, 2, 4, 4]).unwrap();
+        let out_f32 = dec_f32
+            .decode_clip_with_plan(&mut ctx_f32, &z_f32, H3SpatialDecodePlan::Untiled)
+            .unwrap();
+        assert_eq!(out_f32.dtype(), DType::F32);
+        assert!(
+            ctx_f32
+                .to_host_f32(&out_f32)
+                .unwrap()
+                .iter()
+                .all(|v| v.is_finite())
+        );
+        assert!(dec_f32.cached_graph_geometry_hash().is_none());
+    }
+
+    #[test]
+    fn decoder_adaptive_tiling_plan_and_graph_state_lifecycle() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let prod_cfg = H3ViTDecoderConfig::video_3d();
+
+        // 1. 768×1344 on 80 GB H100 (e.g. 50 GiB free or 20 GiB free) selects Untiled;
+        //    24 GB consumer GPU with ~3 GiB free safely picks canonical 256×256 tiles.
+        let untiled_768p = estimate_h3_video_decode_working_set_bytes(
+            &prod_cfg,
+            768,
+            1344,
+            H3SpatialDecodePlan::Untiled,
+            50 * GIB,
+        );
+        let tiled256_768p = estimate_h3_video_decode_working_set_bytes(
+            &prod_cfg,
+            768,
+            1344,
+            H3SpatialDecodePlan::canonical(),
+            3 * GIB,
+        );
+        assert!(untiled_768p < 20 * GIB, "768p untiled estimate too large: {untiled_768p}");
+        assert!(tiled256_768p < 3 * GIB, "768p 256px tiled estimate too large: {tiled256_768p}");
+        assert_eq!(
+            select_h3_video_decode_tiling(&prod_cfg, 768, 1344, 50 * GIB),
+            H3SpatialDecodePlan::Untiled
+        );
+        assert_eq!(
+            select_h3_video_decode_tiling(&prod_cfg, 768, 1344, 2 * GIB),
+            H3SpatialDecodePlan::canonical()
+        );
+        assert_eq!(
+            select_h3_video_decode_tiling(&prod_cfg, 768, 1344, 0),
+            H3SpatialDecodePlan::canonical()
+        );
+
+        // 2. Intermediate free VRAM at high resolution (1536×2560): prefers 512×512 over 256×256
+        //    when untiled exceeds free VRAM.
+        let untiled_1536p = estimate_h3_video_decode_working_set_bytes(
+            &prod_cfg,
+            1536,
+            2560,
+            H3SpatialDecodePlan::Untiled,
+            16 * GIB,
+        );
+        let probe_free = untiled_1536p - 1;
+        let large_1536p = estimate_h3_video_decode_working_set_bytes(
+            &prod_cfg,
+            1536,
+            2560,
+            H3SpatialDecodePlan::Tiled {
+                tile_size: H3_VAE_LARGE_TILE_SIZE,
+                min_overlap: MIN_OVERLAP,
+            },
+            probe_free,
+        );
+        assert!(
+            large_1536p <= probe_free,
+            "512px tiling ({large_1536p}) should fit under untiled peak ({probe_free}) at 1536p"
+        );
+        assert_eq!(
+            select_h3_video_decode_tiling(&prod_cfg, 1536, 2560, probe_free),
+            H3SpatialDecodePlan::Tiled {
+                tile_size: H3_VAE_LARGE_TILE_SIZE,
+                min_overlap: MIN_OVERLAP,
+            }
+        );
+
+        // 3. StepGraph geometry state reuses across internal `decode_tiles_batch` calls,
+        //    invalidates on spatial change / arena change / clear, and releases cleanly on exit
+        //    from standalone `decode_clip_with_plan`, `decode_image_rgb8`, and streaming decode.
+        let cfg = tiny_decoder_config(H3DecoderMode::Video3d);
+        let loader = WeightLoader::synthetic(QuantLane::Bf16, 777);
+        let mut dec = H3ViTDecoder::load(cfg, &loader).unwrap();
+        let mut ctx_a = StepCtx::new(64 * 1024 * 1024);
+        let mut rng = tiling::DeterministicNormalRng::new(91);
+        let lat_a_vals = rng.next_gaussian_vec(4 * 5 * 6 * 6);
+        let z_a = ctx_a.from_host_f32(&lat_a_vals, [1, 4, 5, 6, 6]).unwrap();
+
+        let _ = dec.decode_tiles_batch(&mut ctx_a, &z_a).unwrap();
+        let gh_a = dec
+            .cached_graph_geometry_hash()
+            .expect("decode_tiles_batch populates decoder graph state");
+
+        // Second call with identical ctx + shape reuses the same geometry hash cleanly.
+        let _ = dec.decode_tiles_batch(&mut ctx_a, &z_a).unwrap();
+        assert_eq!(dec.cached_graph_geometry_hash(), Some(gh_a));
+
+        // Different StepCtx (new arena_id) MUST produce a distinct geometry hash.
+        let mut ctx_b = StepCtx::new(64 * 1024 * 1024);
+        let z_b = ctx_b.from_host_f32(&lat_a_vals, [1, 4, 5, 6, 6]).unwrap();
+        let _ = dec.decode_tiles_batch(&mut ctx_b, &z_b).unwrap();
+        let gh_b = dec.cached_graph_geometry_hash().unwrap();
+        assert_ne!(gh_a, gh_b, "arena_id change must invalidate cached graph geometry");
+
+        // Different spatial dims MUST invalidate geometry hash.
+        let lat_c_vals = rng.next_gaussian_vec(4 * 5 * 8 * 8);
+        let z_c = ctx_b.from_host_f32(&lat_c_vals, [1, 4, 5, 8, 8]).unwrap();
+        let _ = dec.decode_tiles_batch(&mut ctx_b, &z_c).unwrap();
+        let gh_c = dec.cached_graph_geometry_hash().unwrap();
+        assert_ne!(gh_b, gh_c, "spatial dimension change must invalidate cached graph geometry");
+
+        // `clear_graph_state`, `decode_clip_with_plan`, `decode_video_streaming_with_plan`, and
+        // `decode_image_rgb8` MUST all clear `graph_state` on exit.
+        dec.clear_graph_state();
+        assert!(dec.cached_graph_geometry_hash().is_none());
+
+        for plan in [
+            H3SpatialDecodePlan::Untiled,
+            H3SpatialDecodePlan::Tiled {
+                tile_size: 8,
+                min_overlap: 2,
+            },
+        ] {
+            let _ = dec.decode_clip_with_plan(&mut ctx_b, &z_c, plan).unwrap();
+            assert!(
+                dec.cached_graph_geometry_hash().is_none(),
+                "decode_clip_with_plan({plan:?}) must clear graph_state on return"
+            );
+        }
+
+        let mut chunks_untiled = 0usize;
+        let frames_u = dec
+            .decode_video_streaming_with_plan(
+                &mut ctx_b,
+                &z_c,
+                H3SpatialDecodePlan::Untiled,
+                |_, _| {
+                    chunks_untiled += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(chunks_untiled > 0 && frames_u > 0);
+        assert!(
+            dec.cached_graph_geometry_hash().is_none(),
+            "decode_video_streaming_with_plan must release graph_state on return"
+        );
+
+        let img_cfg = tiny_decoder_config(H3DecoderMode::Image2d);
+        let img_loader = WeightLoader::synthetic(QuantLane::Bf16, 778);
+        let mut img_dec = H3ViTDecoder::load(img_cfg, &img_loader).unwrap();
+        let mut img_ctx = StepCtx::new(64 * 1024 * 1024);
+        let img_lat_vals = rng.next_gaussian_vec(4 * 6 * 6);
+        let img_z = img_ctx.from_host_f32(&img_lat_vals, [1, 4, 6, 6]).unwrap();
+        let _ = img_dec.decode_image_rgb8(&mut img_ctx, &img_z, false).unwrap();
+        assert!(
+            img_dec.cached_graph_geometry_hash().is_none(),
+            "decode_image_rgb8 must release graph_state on return"
+        );
     }
 }

@@ -241,15 +241,16 @@ pub const RETIRED_ATTENTION_BACKENDS: &[&str] = &[
 ];
 
 /// Minimum sequence length at which automatic `sm_90` (Hopper H100) H3 Sol sparse attention
-/// engages under `Fast`/`Aggressive`.
+/// engages under `Fast`/`Aggressive` (`usize::MAX` = automatic Sol disabled on `sm_90`).
 ///
-/// Empirically on H100 (`sm_90`, 132 SMs), dense Hopper WGMMA FA3 via cuDNN 9 runs 5s 768p
-/// (`~33k` tokens) at `5.96 s/step` — `1.68x` faster than Ampere-WMMA `strassen_attn_sol_bf16`
-/// (`10.01 s/step`). Guarding automatic `sm_90` Sol behind `65_536` tokens preserves lossless
-/// `5.96 s/step` FA3 on 5s videos while engaging Sol on 10–15s 768p (`~66k–99k` tokens) and 2K
-/// Regenerate (`~74k+` tokens). Explicit `attention_backend` Sol pins clear `min_sol_seq_len`
-/// to `0` so callers can force Sol at any sequence length.
-pub const H3_SM90_MIN_SOL_SEQ_LEN: usize = 65_536;
+/// Empirically on `1× H100 SXM` (`sm_90`, 132 SMs), dense Hopper WGMMA FA3 via cuDNN 9 beats
+/// Ampere-WMMA `strassen_attn_sol_bf16` at both 5s (`~33k` tokens: `5.96 s/step` vs
+/// `10.01 s/step`) AND 15s (`~99k` tokens: `37.0 s/step` FA3 vs `70.2 s/step` Sol, `1.9x` faster).
+/// Automatic `Fast`/`Aggressive` on `sm_90` therefore stays on exact Hopper FA3
+/// (`AttentionBackend::Auto`) across all sequence lengths while explicit `attention_backend` Sol
+/// pins (`Sol` / `SolInt8` / `SolFp8`) clear `min_sol_seq_len` to `0` so callers can still opt
+/// into Sol manually.
+pub const H3_SM90_MIN_SOL_SEQ_LEN: usize = usize::MAX;
 
 /// Key RMSNorm gain crest-factor threshold (`max(|w|) >= 3.0 * rms(w)`).
 ///
@@ -460,8 +461,9 @@ pub struct AttentionPolicy {
     #[serde(default = "default_sol_block_size")]
     pub sol_block_size: usize,
     /// Minimum sequence length required before automatic Sol sparse attention engages (`0` = no
-    /// floor). Set to [`H3_SM90_MIN_SOL_SEQ_LEN`] on `sm_90` under `Fast`/`Aggressive` so H100 5s
-    /// videos stay on faster Hopper WGMMA FA3; cleared to `0` by explicit Sol backend pins.
+    /// floor). Set to [`H3_SM90_MIN_SOL_SEQ_LEN`] (`usize::MAX`) on `sm_90` under `Fast`/
+    /// `Aggressive` so H100 stays on faster Hopper WGMMA FA3; cleared to `0` by explicit Sol
+    /// backend pins.
     #[serde(default)]
     pub min_sol_seq_len: usize,
     /// Safety guard for `Sage3`: MUST stay `false` on `sm_120`/`sm_121` (`cr-280` Xid 13 prevention).
@@ -568,7 +570,8 @@ impl AttentionPolicy {
     /// - `Exact` / `Quality`: 100% lossless 16-bit dense attention.
     /// - `Fast` (default for `minimax-h3`, Owner decision 2026-12-11): Sol `4+4`
     ///   (`dense_first_steps = 4, tau = 1.0`, blocks `0, 1` always dense/exact; `sm_90` guarded
-    ///   with `min_sol_seq_len = H3_SM90_MIN_SOL_SEQ_LEN` so H100 5s keeps WGMMA FA3).
+    ///   with `min_sol_seq_len = H3_SM90_MIN_SOL_SEQ_LEN` so H100 stays on WGMMA FA3 unless
+    ///   explicitly Sol-pinned).
     /// - `Aggressive`: Sol `2+6` (`dense_first_steps = 2, tau = 1.0`, blocks `0, 1` always dense/exact).
     pub fn for_h3_turbo(profile: InferenceProfile, arch: SmArch) -> Self {
         let min_sol = if arch == SmArch::Sm90 {
@@ -608,7 +611,8 @@ impl AttentionPolicy {
     /// - `Exact` / `Quality`: 100% lossless 16-bit dense attention.
     /// - `Fast` (default for `minimax-h3`, Owner decision 2026-12-11): Sol `10+20`
     ///   (`dense_first_steps = 10, tau = 1.0`, blocks `0, 1` always dense/exact; `sm_90` guarded
-    ///   with `min_sol_seq_len = H3_SM90_MIN_SOL_SEQ_LEN`).
+    ///   with `min_sol_seq_len = H3_SM90_MIN_SOL_SEQ_LEN` so H100 stays on WGMMA FA3 unless
+    ///   explicitly Sol-pinned).
     /// - `Aggressive`: Sol `6+24` (`dense_first_steps = 6, tau = 1.0`, blocks `0, 1` always dense/exact).
     pub fn for_h3_regular(profile: InferenceProfile, arch: SmArch) -> Self {
         let min_sol = if arch == SmArch::Sm90 {
@@ -648,7 +652,8 @@ impl AttentionPolicy {
     /// - `Exact` / `Quality`: 100% lossless 16-bit dense attention.
     /// - `Fast` (default for `minimax-h3`, Owner decision 2026-12-11): Sol `1+rest`
     ///   (`dense_first_steps = 1, tau = 1.0`, blocks `0, 1` always dense/exact; `sm_90` guarded
-    ///   with `min_sol_seq_len = H3_SM90_MIN_SOL_SEQ_LEN`).
+    ///   with `min_sol_seq_len = H3_SM90_MIN_SOL_SEQ_LEN` so H100 stays on WGMMA FA3 unless
+    ///   explicitly Sol-pinned).
     /// - `Aggressive`: Sol `0+all` (`dense_first_steps = 0, tau = 1.75`, blocks `0, 1` always dense/exact).
     pub fn for_h3_regenerate(profile: InferenceProfile, arch: SmArch) -> Self {
         let min_sol = if arch == SmArch::Sm90 {
@@ -790,7 +795,7 @@ impl AttentionPolicy {
         if !self.backend.is_sparse() || is_exact_layer {
             return false;
         }
-        if live_tokens < self.min_sol_seq_len {
+        if self.min_sol_seq_len == usize::MAX || live_tokens < self.min_sol_seq_len {
             return false;
         }
         if self.should_use_dense(layer_idx, step_idx, total_steps) {
@@ -3510,32 +3515,50 @@ mod tests {
         assert!(!reg_fast_4090.is_sparse_call(5, 9, 30, 10000, 1000, false));
         assert!(reg_fast_4090.is_sparse_call(5, 10, 30, 10000, 1000, false));
 
-        // On Sm90 (H100), automatic Sol guards `< H3_SM90_MIN_SOL_SEQ_LEN` (65_536) so 5s videos
-        // (~33k tokens) stay on faster Hopper WGMMA FA3 while 10-15s videos (>= 65_536) engage Sol.
+        // On Sm90 (H100), live 1× H100 SXM benchmarking proved Hopper WGMMA FA3 dense beats
+        // Ampere-WMMA Sol at 15s (`~99k` tokens: 37.0 s/step FA3 vs 70.2 s/step Sol). Automatic
+        // `Fast`/`Aggressive` therefore stay on Hopper FA3 (`AttentionBackend::Auto`) across all
+        // sequence lengths (`H3_SM90_MIN_SOL_SEQ_LEN = usize::MAX`), while explicit Sol backend
+        // pins clear `min_sol_seq_len` to `0` so callers can still force Sol manually.
         let reg_fast_h100 = AttentionPolicy::for_h3_regular(InferenceProfile::Fast, SmArch::Sm90);
         assert_eq!(reg_fast_h100.dense_first_steps, 10);
         assert_eq!(reg_fast_h100.min_sol_seq_len, H3_SM90_MIN_SOL_SEQ_LEN);
-        assert!(!reg_fast_h100.is_sparse_call(5, 10, 30, H3_SM90_MIN_SOL_SEQ_LEN - 1, 1000, false));
-        assert_eq!(
-            reg_fast_h100
-                .effective_backend(SmArch::Sm90, 5, 10, 30, 33_000, 1000, false)
-                .unwrap(),
-            AttentionBackend::Auto
-        );
-        assert!(!reg_fast_h100.is_sparse_call(5, 9, 30, H3_SM90_MIN_SOL_SEQ_LEN, 1000, false));
-        assert!(reg_fast_h100.is_sparse_call(5, 10, 30, H3_SM90_MIN_SOL_SEQ_LEN, 1000, false));
-        assert_eq!(
-            reg_fast_h100
-                .effective_backend(SmArch::Sm90, 5, 10, 30, H3_SM90_MIN_SOL_SEQ_LEN, 1000, false)
-                .unwrap(),
-            AttentionBackend::SolInt8
-        );
-        // Explicit Sol backend pin clears `min_sol_seq_len` so H100 callers can force Sol at 5s.
+        for seq_len in [33_000usize, 70_000, 99_000, usize::MAX] {
+            assert!(!reg_fast_h100.is_sparse_call(5, 10, 30, seq_len, 1000, false));
+            assert_eq!(
+                reg_fast_h100
+                    .effective_backend(SmArch::Sm90, 5, 10, 30, seq_len, 1000, false)
+                    .unwrap(),
+                AttentionBackend::Auto
+            );
+        }
+        for profile in [InferenceProfile::Fast, InferenceProfile::Aggressive] {
+            let turbo_h100 = AttentionPolicy::for_h3_turbo(profile, SmArch::Sm90);
+            assert_eq!(turbo_h100.min_sol_seq_len, H3_SM90_MIN_SOL_SEQ_LEN);
+            for seq_len in [33_000usize, 70_000, 99_000, usize::MAX] {
+                assert!(!turbo_h100.is_sparse_call(5, 4, 8, seq_len, 1000, false));
+                assert_eq!(
+                    turbo_h100
+                        .effective_backend(SmArch::Sm90, 5, 4, 8, seq_len, 1000, false)
+                        .unwrap(),
+                    AttentionBackend::Auto
+                );
+            }
+        }
+        // Explicit Sol backend pin clears `min_sol_seq_len` so H100 callers can force Sol manually.
         let h100_pinned_sol = reg_fast_h100
             .with_validated_backend(AttentionBackend::SolInt8, SmArch::Sm90)
             .unwrap();
         assert_eq!(h100_pinned_sol.min_sol_seq_len, 0);
+        assert!(!h100_pinned_sol.is_sparse_call(5, 9, 30, 33_000, 1000, false));
         assert!(h100_pinned_sol.is_sparse_call(5, 10, 30, 33_000, 1000, false));
+        assert!(h100_pinned_sol.is_sparse_call(5, 10, 30, 99_000, 1000, false));
+        assert_eq!(
+            h100_pinned_sol
+                .effective_backend(SmArch::Sm90, 5, 10, 30, 99_000, 1000, false)
+                .unwrap(),
+            AttentionBackend::SolInt8
+        );
 
         // Legacy AttentionPolicy JSON omitting `min_sol_seq_len` deserializes cleanly to 0.
         let legacy_json = r#"{"profile":"fast","backend":"sol_int8","exact_backend":"auto","dense_first_steps":4,"dense_last_steps":0,"outlier_layers":[0,1],"protected_prefix":0,"tau":1.0,"int8_pv":false,"sol_block_size":64,"sage3_per_block_mean":false}"#;

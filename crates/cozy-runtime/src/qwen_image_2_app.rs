@@ -19,9 +19,9 @@ use std::time::Instant;
 use qwen_image_2::runner::{Qwen2DenoiseOptions, QwenImage2Pipeline};
 use qwen_image_2::{
     FunAccPddOverlay, PixelFormat, QWEN2_DEFAULT_STEPS, QWEN2_FUN_ACC_SIGMAS, QWEN2_PDD_HEADS_KEY,
-    QWEN2_SIZE_MULTIPLE, QWEN2_VAE_SCALE_FACTOR, Qwen2AdapterStack, QwenImage2SchedulerConfig,
-    SourceImage, build_qwen2_schedule, load_composed_view_adapters,
-    load_qwen2_lora_from_checkpoint,
+    QWEN2_SIZE_MULTIPLE, QWEN2_VAE_SCALE_FACTOR, Qwen2AdapterStack, QwenImage2Error,
+    QwenImage2SchedulerConfig, RowStripConfig, SourceImage, build_qwen2_schedule,
+    load_composed_view_adapters, load_qwen2_lora_from_checkpoint,
 };
 use serde_json::Value;
 use strassen::adapter::{AttentionBackend, InferenceProfile, QuantPolicy, parse_lora_key};
@@ -43,8 +43,9 @@ use crate::llm_client::{
     resolve_qwen_image_2_expander_caption, resolve_qwen_image_2_hidden_states_cached,
 };
 use crate::media_io::{
-    ImageFormat, ImageInputSource, IpcStepCallbacks, encode_rgb_with_format,
-    encode_rgba_with_format, maybe_preserve_edit_rgb8_masked, parse_reference_role_field,
+    ImageFormat, ImageInputSource, IpcStepCallbacks, decode_with_vram_guard_and_retry,
+    encode_rgb_with_format, encode_rgba_with_format, maybe_preserve_edit_rgb8_masked,
+    parse_reference_role_field, query_engine_free_vram, reclaim_vram_for_vae_decode,
     record_edit_reference_index,
 };
 use crate::sdxl_app::deterministic_gaussian_f32;
@@ -64,6 +65,25 @@ use strassen::weights::WeightLoader;
 
 /// Maximum number of reference images supported by Qwen-Image 2.1
 /// (`packages/qwen-image-2/qwen_image_2/__init__.py:56`).
+/// Estimate the untiled GPU working set (bytes) required by [`qwen_image_2::QwenImage21Vae`]
+/// for a `(width, height)` canvas (~4 GiB at 4 MP `2048×2048`, scaling cleanly up to 6 GiB).
+fn estimate_qwen2_vae_decode_bytes(width: u32, height: u32) -> u64 {
+    let pixels = u64::from(width.max(1)).saturating_mul(u64::from(height.max(1)));
+    pixels
+        .saturating_mul(768)
+        .saturating_add(768 * 1024 * 1024)
+        .clamp(1024 * 1024 * 1024, 6 * 1024 * 1024 * 1024)
+}
+
+fn map_qwen2_vae_decode_err(err: QwenImage2Error) -> Error {
+    match err {
+        QwenImage2Error::Executor(Error::OutOfMemory(msg)) => {
+            Error::OutOfMemory(format!("Qwen-Image 2.1 VAE decode: {msg}"))
+        }
+        other => Error::Kernel(format!("Qwen-Image 2.1 VAE decode: {other}")),
+    }
+}
+
 pub const QWEN2_MAX_REFERENCES: usize = 10;
 
 /// Fit an aspect ratio `(aspect_w, aspect_h)` to `target_megapixels` (in `1024²` binary MiP units)
@@ -1342,29 +1362,39 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
         } else {
             None
         };
-        let (mut decoded, kept) = if outpaint_mask.is_some() {
-            pipeline
-                .decode_with_keep_unchanged(
-                    &denoised_latents,
-                    params.width,
-                    params.height,
-                    None,
-                    None,
-                    None,
-                )
-                .map_err(|e| Error::Kernel(format!("Qwen-Image 2.1 VAE decode: {e}")))?
+        let keep_arg = if outpaint_mask.is_some() {
+            None
         } else {
-            pipeline
-                .decode_with_keep_unchanged(
-                    &denoised_latents,
-                    params.width,
-                    params.height,
-                    keep_src,
-                    None,
-                    None,
-                )
-                .map_err(|e| Error::Kernel(format!("Qwen-Image 2.1 VAE decode: {e}")))?
+            keep_src
         };
+        let engine_for_decode = Arc::clone(pipeline.engine());
+        let needed_decode_bytes = estimate_qwen2_vae_decode_bytes(params.width, params.height);
+        let (mut decoded, kept) = decode_with_vram_guard_and_retry(
+            "qwen-image-2",
+            needed_decode_bytes,
+            || query_engine_free_vram(&engine_for_decode),
+            |force_llm| {
+                reclaim_vram_for_vae_decode(
+                    &engine_for_decode,
+                    needed_decode_bytes,
+                    llm_cache,
+                    force_llm,
+                );
+            },
+            |is_retry| {
+                let strip_cfg = is_retry.then(RowStripConfig::default);
+                pipeline
+                    .decode_with_keep_unchanged(
+                        &denoised_latents,
+                        params.width,
+                        params.height,
+                        keep_arg,
+                        None,
+                        strip_cfg.as_ref(),
+                    )
+                    .map_err(map_qwen2_vae_decode_err)
+            },
+        )?;
         if let Some(mask) = outpaint_mask.as_deref()
             && keep_src.is_some()
         {
@@ -3074,5 +3104,38 @@ mod tests {
             .unwrap(),
             (1024, 1024)
         );
+    }
+
+    #[test]
+    fn qwen2_vae_decode_vram_guard_and_row_strip_oom_retry() {
+        let gib = 1024u64 * 1024 * 1024;
+        let est_1mp = estimate_qwen2_vae_decode_bytes(1024, 1024);
+        let est_4mp = estimate_qwen2_vae_decode_bytes(2048, 2048);
+        assert!(est_1mp >= gib && est_1mp < 2 * gib);
+        assert!(est_4mp >= 3 * gib + 512 * 1024 * 1024 && est_4mp <= 5 * gib);
+
+        let mut reclaims = Vec::new();
+        let mut retry_strip_configs = Vec::new();
+        let out = decode_with_vram_guard_and_retry(
+            "qwen-image-2",
+            est_4mp,
+            || Some(est_4mp / 2),
+            |force| reclaims.push(force),
+            |is_retry| {
+                let strip = is_retry.then(RowStripConfig::default);
+                retry_strip_configs.push(strip.is_some());
+                if !is_retry {
+                    Err(map_qwen2_vae_decode_err(QwenImage2Error::Executor(
+                        Error::OutOfMemory("cuMemAlloc_v2 failed: out of memory".into()),
+                    )))
+                } else {
+                    Ok("decoded-row-strip")
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(out, "decoded-row-strip");
+        assert_eq!(reclaims, vec![false, true]);
+        assert_eq!(retry_strip_configs, vec![false, true]);
     }
 }

@@ -10,11 +10,14 @@
 //! Strictly `#![forbid(unsafe_code)]`, using only `strassen::v1::*` primitives.
 
 use std::collections::VecDeque;
+use std::sync::{Arc, Weak};
 
 use serde::{Deserialize, Serialize};
-use strassen::adapter::{InferenceProfile, QuantPolicy};
-use strassen::{QuantLane, SmArch};
+use strassen::adapter::{AttentionPolicy, InferenceProfile, QuantPolicy, QuantPreference};
 use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::graph::{GraphStats, StepGraph, geometry_hash};
+use strassen::{QuantLane, SmArch};
 use strassen::nn::{
     AdalnTable, AttnSpec, Attention, Conv2d, Conv2dConfig, Conv3d, Conv3dConfig, LayerNorm,
     LayerScale, Linear, RMSNorm, RopeLayout, RopeTable, UlyssesMode, cat, copy_into, to_dtype,
@@ -25,12 +28,16 @@ use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader};
 use tensorfs::format::Component;
 
 use crate::video_vae::tiling::{
-    CLIP_LENGTH, DEFAULT_LATENT_CHANNELS, H3_VIDEO_LATENTS_MEAN, H3_VIDEO_LATENTS_STD, LatentStats,
-    MIN_OVERLAP, SPATIAL_RATIO, TEMPORAL_RATIO, TILE_SIZE, TOKEN_DROP, TemporalDecodePlan,
-    TileGridPlan, blend_tensors, denormalize_ncthw_to_rgb8_frames, stitch_tiles,
-    upload_tensor_matching_dtype,
+    CLIP_LENGTH, DEFAULT_LATENT_CHANNELS, H3_VAE_LARGE_TILE_SIZE, H3_VIDEO_LATENTS_MEAN,
+    H3_VIDEO_LATENTS_STD, H3SpatialDecodePlan, LatentStats, MIN_OVERLAP, SPATIAL_RATIO,
+    TEMPORAL_RATIO, TILE_SIZE, TOKEN_DROP, TemporalDecodePlan, TileGridPlan, blend_tensors,
+    denormalize_ncthw_to_rgb8_frames, stitch_tiles, upload_tensor_matching_dtype,
 };
 use crate::{MinimaxH3Error, Result};
+
+/// Distinct engine-level `StepGraph` slot namespace reserved for [`H3ViTDecoder`] (`"HV"`),
+/// preventing CUDA graph slot collisions with co-resident DiT (`0`) or Steppe (`0x5354`) graphs.
+pub const H3_VAE_DECODER_GRAPH_SLOT_NAMESPACE: u16 = 0x4856;
 
 /// Fixed rotary temporal coordinate used by `p-h3-image` (`PH3ImageViTDecoder`):
 /// `2.0 * (0.5 / 7.0) - 1.0 = -6.0 / 7.0`.
@@ -447,6 +454,21 @@ impl H3ViTDecoderConfig {
         self.out_channels * self.patch_size_t * self.patch_size_s * self.patch_size_s
     }
 
+    /// Latent frames processed per temporal decode window (`tokens_chunk_size + token_overlap`,
+    /// which is `7` for canonical `Video3d` and `1` for image modes).
+    #[inline]
+    pub const fn temporal_window_latents(&self) -> usize {
+        if self.patch_size_t == 0 {
+            return 1;
+        }
+        let chunk = self.clip_length.div_ceil(self.patch_size_t);
+        if chunk == 0 {
+            return 1;
+        }
+        let overlap = (chunk - (self.token_drop % chunk)) % chunk;
+        chunk + overlap
+    }
+
     /// Validate structural invariants before loading weights or running inference.
     pub fn validate(&self) -> Result<()> {
         if self.latent_channels == 0
@@ -529,9 +551,10 @@ pub struct H3ViTDecoderPinned {
 }
 
 /// One `MiniMaxH3VideoTransformerBlock` (16 tensors):
-/// FP32 affine `norm1` -> Q/K/V/O attention with bias, FP32 affine-less QK-RMSNorm, partial
-/// SplitHalf RoPE with unrotated suffix -> FP32 `scale1` -> residual -> FP32 affine `norm2` ->
-/// value-first SwiGLU with bias -> FP32 `scale2` -> residual.
+/// BF16 affine `norm1` (FP32 internal RMS accumulation via `rms_norm_fp32_preserve_dtype` zero-cast
+/// CUDA kernel) -> Q/K/V/O attention with bias, affine-less QK-RMSNorm, partial SplitHalf RoPE with
+/// unrotated suffix -> FP32 `scale1` -> residual -> BF16 affine `norm2` -> value-first SwiGLU with
+/// bias -> FP32 `scale2` -> residual.
 #[derive(Debug, Clone)]
 pub struct H3ViTDecoderBlock {
     pub norm1: RMSNorm,
@@ -557,7 +580,11 @@ impl H3ViTDecoderBlock {
         let ffn_dim = cfg.ffn_dim();
         let eps = cfg.norm_eps;
 
-        let norm1 = loader.rms_norm_dtype("norm1", dim, eps, DType::F32)?;
+        // Load `norm1` and `norm2` in the decoder execution dtype (BF16) so
+        // `rms_norm_fp32_preserve_dtype` hits the zero-cast CUDA `strassen_rms_norm_bf16` kernel
+        // (which accumulates sum-of-squares, `rsqrtf`, and `* weight` in FP32 directly), avoiding
+        // 4 Bf16<->F32 casts per block across all 36 decoder blocks.
+        let norm1 = loader.rms_norm("norm1", dim, eps)?;
         // Enforce the h3a-096 consumer INT8 VAE gate at load time too: `Image2d`, `PH3Image3d`,
         // and datacenter arches (`Sm90`/`Sm100`/`Sm103`) ALWAYS load 16-bit lossless weights even
         // if a caller supplies a permissive `WeightLoader`.
@@ -577,7 +604,7 @@ impl H3ViTDecoderBlock {
         let to_out = load_linear(&attn_l.pp("to_out"), "0", dim, dim)?;
         let scale1 = loader.layer_scale_dtype("scale1", dim, DType::F32)?;
 
-        let norm2 = loader.rms_norm_dtype("norm2", dim, eps, DType::F32)?;
+        let norm2 = loader.rms_norm("norm2", dim, eps)?;
         let ff_l = loader.pp("ff.net");
         let ff_proj = load_linear(&ff_l.pp("0"), "proj", dim, 2 * ffn_dim)?;
         let ff_down = load_linear(&ff_l, "2", ffn_dim, dim)?;
@@ -614,7 +641,8 @@ impl H3ViTDecoderBlock {
         let heads = self.attn.heads;
         let head_dim = self.attn.head_dim;
 
-        // 1. Pre-norm attention with FP32 affine RMSNorm + FP32 affine-less QK-RMSNorm + partial RoPE.
+        // 1. Pre-norm attention with BF16 affine RMSNorm (FP32 internal RMS accumulation) +
+        //    affine-less QK-RMSNorm + partial RoPE.
         let mut h = hidden.contiguous(ctx)?;
         let attn_out = ctx.scoped_out([batch, seq_len, dim], act_dtype, |s, out| {
             let n1 = rms_norm_fp32_preserve_dtype(s, &self.norm1, &h, act_dtype)?;
@@ -667,12 +695,238 @@ pub struct Rgb8FrameChunk {
     pub data: Vec<u8>,
 }
 
+/// Estimate the peak GPU working set (bytes) required by [`H3ViTDecoder`] to decode one video of
+/// pixel dimensions `(pix_h, pix_w)` under `plan` with `free_vram_bytes` available for tile
+/// batching (`0` = conservative 4-tile batch).
+///
+/// Accounts for persistent `[tiles, seq_len, dim]` tokens, active block scratch (`4*dim + 3*ffn_dim`
+/// BF16 across `eff_tile_batch`), temporal `clip_length`-frame output/crossfade buffers, 2x peak
+/// allocator headroom, and a `512 MiB` cuDNN/FA3/CUDA-graph cushion.
+pub fn estimate_h3_video_decode_working_set_bytes(
+    cfg: &H3ViTDecoderConfig,
+    pix_h: usize,
+    pix_w: usize,
+    plan: H3SpatialDecodePlan,
+    free_vram_bytes: u64,
+) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    let ratio = cfg.patch_size_s.max(1);
+    let safe_h = pix_h.max(ratio);
+    let safe_w = pix_w.max(ratio);
+    let (num_tiles, max_tile_h_px, max_tile_w_px) = match plan {
+        H3SpatialDecodePlan::Untiled => (1usize, safe_h, safe_w),
+        H3SpatialDecodePlan::Tiled {
+            tile_size,
+            min_overlap,
+        } => match TileGridPlan::build(safe_h, safe_w, tile_size, min_overlap, ratio) {
+            Ok(grid) => (
+                grid.num_tiles().max(1),
+                grid.y.lengths.iter().copied().max().unwrap_or(safe_h),
+                grid.x.lengths.iter().copied().max().unwrap_or(safe_w),
+            ),
+            Err(_) => (1usize, safe_h, safe_w),
+        },
+    };
+    let tile_lat_h = max_tile_h_px.div_ceil(ratio).max(1) as u64;
+    let tile_lat_w = max_tile_w_px.div_ceil(ratio).max(1) as u64;
+    let tile_frames = cfg.temporal_window_latents().max(1) as u64;
+    let seq_len = tile_frames
+        .saturating_mul(tile_lat_h)
+        .saturating_mul(tile_lat_w)
+        .saturating_add(cfg.num_suffix_tokens() as u64);
+
+    let dim = cfg.dim() as u64;
+    let ffn_dim = cfg.ffn_dim() as u64;
+    let raw_batch = if free_vram_bytes >= 20 * GIB {
+        cfg.tile_batch_size.max(12)
+    } else if free_vram_bytes >= 10 * GIB {
+        cfg.tile_batch_size.max(8)
+    } else {
+        cfg.tile_batch_size
+    }
+    .max(1);
+    let eff_batch = raw_batch.min(num_tiles) as u64;
+
+    let hidden_buf_bytes = (num_tiles as u64)
+        .saturating_mul(seq_len)
+        .saturating_mul(dim)
+        .saturating_mul(2);
+    let block_scratch_bytes = eff_batch
+        .saturating_mul(seq_len)
+        .saturating_mul(dim.saturating_mul(4).saturating_add(ffn_dim.saturating_mul(3)))
+        .saturating_mul(2);
+    let clip_frames = cfg.clip_length.max(cfg.patch_size_t).max(1) as u64;
+    let clip_buf_bytes = clip_frames
+        .saturating_mul(safe_h as u64)
+        .saturating_mul(safe_w as u64)
+        .saturating_mul(cfg.out_channels.max(3) as u64)
+        .saturating_mul(6);
+
+    hidden_buf_bytes
+        .saturating_add(block_scratch_bytes)
+        .saturating_add(clip_buf_bytes)
+        .saturating_mul(2)
+        .saturating_add(512 * MIB)
+}
+
+/// Select the fastest spatial decode plan for `(pix_h, pix_w)` that fits within `free_vram_bytes`:
+/// 1. [`H3SpatialDecodePlan::Untiled`] when the frame is already at most `cfg.tile_size` OR full
+///    untiled decode fits comfortably inside `free_vram_bytes` (zero stitching, near-half ViT tokens).
+/// 2. Large `512 × 512` tiles when the frame exceeds `512 px` and `512 × 512` tiles fit cleanly.
+/// 3. Canonical `cfg.tile_size × cfg.tile_size` (`256 × 256`, `64` px overlap) whenever VRAM is
+///    tight or unknown (`free_vram_bytes == 0`).
+pub fn select_h3_video_decode_tiling(
+    cfg: &H3ViTDecoderConfig,
+    pix_h: usize,
+    pix_w: usize,
+    free_vram_bytes: u64,
+) -> H3SpatialDecodePlan {
+    let canonical = H3SpatialDecodePlan::Tiled {
+        tile_size: cfg.tile_size,
+        min_overlap: cfg.min_overlap,
+    };
+    if pix_h <= cfg.tile_size && pix_w <= cfg.tile_size {
+        return H3SpatialDecodePlan::Untiled;
+    }
+    if free_vram_bytes == 0 {
+        return canonical;
+    }
+    let untiled_need = estimate_h3_video_decode_working_set_bytes(
+        cfg,
+        pix_h,
+        pix_w,
+        H3SpatialDecodePlan::Untiled,
+        free_vram_bytes,
+    );
+    if untiled_need <= free_vram_bytes {
+        return H3SpatialDecodePlan::Untiled;
+    }
+    if H3_VAE_LARGE_TILE_SIZE > cfg.tile_size
+        && cfg.min_overlap < H3_VAE_LARGE_TILE_SIZE
+        && (pix_h > H3_VAE_LARGE_TILE_SIZE || pix_w > H3_VAE_LARGE_TILE_SIZE)
+    {
+        let large = H3SpatialDecodePlan::Tiled {
+            tile_size: H3_VAE_LARGE_TILE_SIZE,
+            min_overlap: cfg.min_overlap,
+        };
+        let large_need = estimate_h3_video_decode_working_set_bytes(
+            cfg,
+            pix_h,
+            pix_w,
+            large,
+            free_vram_bytes,
+        );
+        if large_need <= free_vram_bytes {
+            return large;
+        }
+    }
+    canonical
+}
+
+/// Fixed-VA persistent buffers and captured [`StepGraph`] cached across equal-geometry temporal
+/// windows inside [`H3ViTDecoder`].
+#[derive(Debug)]
+struct H3VaeDecoderGraphState {
+    engine: Weak<Engine>,
+    arena_id: u64,
+    cursor_start: usize,
+    tiles: usize,
+    frames: usize,
+    height: usize,
+    width: usize,
+    tile_batch_size: usize,
+    act_dtype: DType,
+    quant_policy: QuantPolicy,
+    attn_policy: AttentionPolicy,
+    mode: H3DecoderMode,
+    geometry_hash: u64,
+    hidden_buf: Tensor,
+    rope: RopeTable,
+    graph: StepGraph,
+}
+
+impl Drop for H3VaeDecoderGraphState {
+    fn drop(&mut self) {
+        if let Some(eng) = self.engine.upgrade()
+            && eng.is_cuda()
+        {
+            let _ = eng.sync_compute();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn h3_vae_decoder_geometry_hash(
+    arena_id: u64,
+    cursor_start: usize,
+    tiles: usize,
+    frames: usize,
+    height: usize,
+    width: usize,
+    tile_batch_size: usize,
+    seq_len: usize,
+    mode: H3DecoderMode,
+    act_dtype: DType,
+    quant_policy: &QuantPolicy,
+    attn_policy: &AttentionPolicy,
+) -> u64 {
+    let mode_tag = match mode {
+        H3DecoderMode::Video3d => 1usize,
+        H3DecoderMode::Image2d => 2,
+        H3DecoderMode::PH3Image3d => 3,
+    };
+    let dtype_tag = match act_dtype {
+        DType::Bf16 => 1usize,
+        DType::F32 => 2,
+        DType::Fp16 => 3,
+        _ => 9,
+    };
+    let quant_tag = match quant_policy.preference {
+        QuantPreference::Auto => 1usize,
+        QuantPreference::ForceBf16 => 2,
+        QuantPreference::ForceFp16 => 3,
+        QuantPreference::ForceInt8 => 4,
+        _ => 99,
+    };
+    geometry_hash(&[
+        arena_id as usize,
+        cursor_start,
+        tiles,
+        frames,
+        height,
+        width,
+        tile_batch_size,
+        seq_len,
+        mode_tag,
+        dtype_tag,
+        quant_tag,
+        quant_policy.layer_overrides.len(),
+        attn_policy.profile as usize,
+        attn_policy.backend as usize,
+    ])
+}
+
+/// RAII cleanup ensuring [`H3ViTDecoder`] graph state and large persistent buffers are released
+/// cleanly when clip/image/streaming decode entrypoints return (`Ok` or `Err`).
+struct DecoderGraphCleanup<'a> {
+    decoder: &'a mut H3ViTDecoder,
+}
+
+impl Drop for DecoderGraphCleanup<'_> {
+    fn drop(&mut self) {
+        self.decoder.clear_graph_state();
+    }
+}
+
 /// Parameterized 4-for-1 MiniMax-H3 ViT Decoder (`post_quant_conv` + `decoder.*`).
 #[derive(Debug)]
 pub struct H3ViTDecoder {
     pub config: H3ViTDecoderConfig,
     pub pinned: PinnedModule<H3ViTDecoderPinned>,
     pub blocks: StreamedBlocks<H3ViTDecoderBlock>,
+    graph_state: Option<H3VaeDecoderGraphState>,
 }
 
 impl H3ViTDecoder {
@@ -688,6 +942,24 @@ impl H3ViTDecoder {
         self.blocks.get(0).is_some_and(|b| {
             b.to_q.weight.lane == QuantLane::Int8ConvRot || b.to_q.weight.dtype == DType::I8
         })
+    }
+
+    /// Release any cached `StepGraph` and fixed-VA `hidden_buf`/`rope` state cleanly (syncing CUDA
+    /// compute first if active).
+    pub fn clear_graph_state(&mut self) {
+        drop(self.graph_state.take());
+    }
+
+    /// Snapshot of cached `StepGraph` statistics, if graph state is currently active.
+    #[inline]
+    pub fn cached_graph_stats(&self) -> Option<GraphStats> {
+        self.graph_state.as_ref().map(|st| st.graph.stats())
+    }
+
+    /// Active cached `StepGraph` geometry hash, if any.
+    #[inline]
+    pub fn cached_graph_geometry_hash(&self) -> Option<u64> {
+        self.graph_state.as_ref().map(|st| st.geometry_hash)
     }
 
     /// Declare and load all `post_quant_conv` + `decoder.*` weights on `loader`.
@@ -743,6 +1015,7 @@ impl H3ViTDecoder {
             config,
             pinned,
             blocks,
+            graph_state: None,
         })
     }
 
@@ -897,9 +1170,102 @@ impl H3ViTDecoder {
         let num_suffix = self.config.num_suffix_tokens();
         let seq_len = num_patches + num_suffix;
 
+        // Determine tile batching and policies before acquiring fixed-VA persistent graph state
+        // so any dimension, arena, scratch cursor, or policy shift invalidates cleanly up front.
+        let budget = ctx.engine().vram_budget_bytes();
+        let free_vram = ctx
+            .engine()
+            .mem_info()
+            .map(|(used, total)| {
+                let live_free = total.saturating_sub(used);
+                if budget > 0 {
+                    live_free.min(budget)
+                } else {
+                    live_free
+                }
+            })
+            .unwrap_or(budget);
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let raw_tile_batch_size = if free_vram >= 20 * GIB {
+            self.config.tile_batch_size.max(12)
+        } else if free_vram >= 10 * GIB {
+            self.config.tile_batch_size.max(8)
+        } else {
+            self.config.tile_batch_size
+        };
+        let eff_tile_batch_size = raw_tile_batch_size.max(1).min(tiles.max(1));
+        let block_quant_policy = resolve_h3_vae_block_quant_policy(
+            self.config.mode,
+            seq_len,
+            ctx.attn_policy().profile,
+            ctx.engine().arch(),
+            self.has_int8_block_weights(),
+        );
+        let cur_attn_policy = ctx.attn_policy().clone();
+        let arena_id = ctx.scratch().arena_id();
+        let cursor_before = ctx.scratch().cursor();
+        let graph_enabled = ctx.engine().is_cuda();
+        let geom_hash = h3_vae_decoder_geometry_hash(
+            arena_id,
+            cursor_before,
+            tiles,
+            frames,
+            height,
+            width,
+            eff_tile_batch_size,
+            seq_len,
+            self.config.mode,
+            act_dtype,
+            &block_quant_policy,
+            &cur_attn_policy,
+        );
+
+        let existing_matches = self.graph_state.as_ref().is_some_and(|st| {
+            st.arena_id == arena_id
+                && st.cursor_start == cursor_before
+                && st.tiles == tiles
+                && st.frames == frames
+                && st.height == height
+                && st.width == width
+                && st.tile_batch_size == eff_tile_batch_size
+                && st.act_dtype == act_dtype
+                && st.quant_policy == block_quant_policy
+                && st.attn_policy == cur_attn_policy
+                && st.mode == self.config.mode
+                && st.geometry_hash == geom_hash
+                && st.graph.is_enabled() == graph_enabled
+        });
+        let mut state = if existing_matches {
+            self.graph_state.take().expect("checked is_some above")
+        } else {
+            self.clear_graph_state();
+            let hidden_buf = ctx.alloc_persistent([tiles, seq_len, dim], act_dtype)?;
+            let rope = self.build_rope_table(ctx, frames, height, width)?;
+            H3VaeDecoderGraphState {
+                engine: Arc::downgrade(ctx.engine()),
+                arena_id,
+                cursor_start: cursor_before,
+                tiles,
+                frames,
+                height,
+                width,
+                tile_batch_size: eff_tile_batch_size,
+                act_dtype,
+                quant_policy: block_quant_policy.clone(),
+                attn_policy: cur_attn_policy,
+                mode: self.config.mode,
+                geometry_hash: geom_hash,
+                hidden_buf,
+                rope,
+                graph: StepGraph::with_slot_namespace(
+                    graph_enabled,
+                    H3_VAE_DECODER_GRAPH_SLOT_NAMESPACE,
+                ),
+            }
+        };
+
         // 1. `post_quant_conv` -> patchify `[tiles, num_patches, C]` -> `proj_in` -> append
-        //    `num_register_tokens` learned registers + 1 zero `cls_token`.
-        let mut hidden_buf = ctx.alloc_persistent([tiles, seq_len, dim], act_dtype)?;
+        //    `num_register_tokens` learned registers + 1 zero `cls_token` into fixed-VA `hidden_buf`.
         self.pinned.with_pinned(ctx, |p| {
             ctx.scope(|s| {
                 let x = p
@@ -935,74 +1301,50 @@ impl H3ViTDecoder {
                     cat(s, &rep, 0)?
                 };
                 let full_hidden = cat(s, &[&patch_hidden, &suffix_tiled], 1)?;
-                copy_into(s, &full_hidden, &mut hidden_buf)
+                copy_into(s, &full_hidden, &mut state.hidden_buf)
             })
         })?;
 
-        // 2. Build shared partial SplitHalf RoPE table once for all tiles in this batch.
-        let rope = self.build_rope_table(ctx, frames, height, width)?;
-
-        // 3. Block-by-block tile batching: every tile completes block `i` in slices of
-        //    `tile_batch_size` scaled by live free VRAM (so co-resident warm models / `cozy-llama`
-        //    never trigger OOM while standalone large-VRAM runs batch up to 12 tiles at once).
-        let budget = ctx.engine().vram_budget_bytes();
-        let free_vram = ctx
-            .engine()
-            .mem_info()
-            .map(|(used, total)| {
-                let live_free = total.saturating_sub(used);
-                if budget > 0 {
-                    live_free.min(budget)
-                } else {
-                    live_free
-                }
-            })
-            .unwrap_or(budget);
-        const GIB: u64 = 1024 * 1024 * 1024;
-        let tile_batch_size = if free_vram >= 20 * GIB {
-            self.config.tile_batch_size.max(12)
-        } else if free_vram >= 10 * GIB {
-            self.config.tile_batch_size.max(8)
-        } else {
-            self.config.tile_batch_size
-        };
-        let block_quant_policy = resolve_h3_vae_block_quant_policy(
-            self.config.mode,
-            seq_len,
-            ctx.attn_policy().profile,
-            ctx.engine().arch(),
-            self.has_int8_block_weights(),
-        );
+        // 2 & 3. Execute all transformer blocks with `StepGraph` capture/replay across constant-shape
+        //        temporal windows (Window 0 warmup -> Window 1 capture -> Windows 2+ replay).
         let prev_quant_policy = ctx.replace_quant_policy(block_quant_policy);
         let _plan_guard = ctx.engine().denoise_plan_guard();
-        let blocks_res = self.blocks.for_each(ctx, None, |c, layer_idx, block| {
-            let mut start = 0usize;
-            while start < tiles {
-                let len = (tiles - start).min(tile_batch_size);
-                c.scope(|s| {
-                    let sub = hidden_buf.narrow(0, start, len)?.contiguous(s)?;
-                    let out_sub = block
-                        .forward(s, &sub, &rope, num_suffix, layer_idx)
-                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                    let mut dst_sub = hidden_buf.narrow(0, start, len)?;
-                    copy_into(s, &out_sub, &mut dst_sub)
-                })?;
-                start += len;
-            }
-            Ok(())
-        });
+        let hidden_ref = &mut state.hidden_buf;
+        let rope_ref = &state.rope;
+        let blocks_res = self.blocks.for_each_with_geometry(
+            ctx,
+            state.geometry_hash,
+            Some(&mut state.graph),
+            |c, layer_idx, block| {
+                let mut start = 0usize;
+                while start < tiles {
+                    let len = (tiles - start).min(eff_tile_batch_size);
+                    c.scope(|s| {
+                        let sub = hidden_ref.narrow(0, start, len)?.contiguous(s)?;
+                        let out_sub = block
+                            .forward(s, &sub, rope_ref, num_suffix, layer_idx)
+                            .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                        let mut dst_sub = hidden_ref.narrow(0, start, len)?;
+                        copy_into(s, &out_sub, &mut dst_sub)
+                    })?;
+                    start += len;
+                }
+                Ok(())
+            },
+        );
         drop(_plan_guard);
         ctx.replace_quant_policy(prev_quant_policy);
         blocks_res?;
 
         // 4. `norm_out` -> `proj_out` -> drop trailing `num_suffix` tokens -> unpatchify.
         let patch_tokens = self.pinned.with_pinned(ctx, |p| {
-            let normed = layer_norm_fp32_preserve_dtype(ctx, &p.norm_out, &hidden_buf, act_dtype)?;
+            let normed =
+                layer_norm_fp32_preserve_dtype(ctx, &p.norm_out, &state.hidden_buf, act_dtype)?;
             let projected = p.proj_out.forward(ctx, &normed)?;
             projected.narrow(1, 0, num_patches)?.contiguous(ctx)
         })?;
 
-        unpatchify(
+        let out = unpatchify(
             ctx,
             &patch_tokens,
             tiles,
@@ -1013,20 +1355,36 @@ impl H3ViTDecoder {
             self.config.patch_size_t,
             self.config.patch_size_s,
             self.config.mode == H3DecoderMode::Image2d,
-        )
+        )?;
+        self.graph_state = Some(state);
+        Ok(out)
     }
 
-    /// Decode one clip (`[B, C, T, H, W]` for 3D modes, `[B, C, H, W]` for `Image2d`) with
-    /// optional spatial tiling (`256×256` tiles, `64` px min overlap, linear ramp stitch).
-    pub fn decode_clip(
+    /// Decode one clip (`[B, C, T, H, W]` for 3D modes, `[B, C, H, W]` for `Image2d`) according
+    /// to an explicit [`H3SpatialDecodePlan`], releasing any cached `StepGraph` state on exit.
+    pub fn decode_clip_with_plan(
         &mut self,
         ctx: &mut StepCtx,
         z: &Tensor,
-        use_tiling: bool,
+        plan: H3SpatialDecodePlan,
     ) -> Result<Tensor> {
-        if !use_tiling {
-            return self.decode_tiles_batch(ctx, z);
-        }
+        let guard = DecoderGraphCleanup { decoder: self };
+        guard.decoder.decode_clip_with_plan_inner(ctx, z, plan)
+    }
+
+    fn decode_clip_with_plan_inner(
+        &mut self,
+        ctx: &mut StepCtx,
+        z: &Tensor,
+        plan: H3SpatialDecodePlan,
+    ) -> Result<Tensor> {
+        let (tile_size, min_overlap) = match plan {
+            H3SpatialDecodePlan::Untiled => return self.decode_tiles_batch(ctx, z),
+            H3SpatialDecodePlan::Tiled {
+                tile_size,
+                min_overlap,
+            } => (tile_size, min_overlap),
+        };
         let batch = z.dim(0)?;
         let lat_h = z.dim(-2)?;
         let lat_w = z.dim(-1)?;
@@ -1034,8 +1392,7 @@ impl H3ViTDecoder {
         let pix_h = lat_h * ratio;
         let pix_w = lat_w * ratio;
 
-        let grid =
-            TileGridPlan::build(pix_h, pix_w, self.config.tile_size, self.config.min_overlap, ratio)?;
+        let grid = TileGridPlan::build(pix_h, pix_w, tile_size, min_overlap, ratio)?;
         if grid.num_tiles() == 1 {
             return self.decode_tiles_batch(ctx, z);
         }
@@ -1081,17 +1438,34 @@ impl H3ViTDecoder {
         stitch_tiles(ctx, &rows, &grid.y.overlaps, &grid.x.overlaps)
     }
 
-    /// Streaming temporal video decode (`Video3d` mode): decodes denormalized latents
-    /// `[B, C, T_lat, H, W]` in `7`-latent windows stepping by `5`, cross-fading `5`-frame
-    /// overlaps between `17`-frame chunks and holding trailing `pad_frames` so every chunk
-    /// passed to `on_chunk` is final and ready for downstream encoding.
-    ///
-    /// Returns the total number of pixel frames emitted.
-    pub fn decode_video_streaming(
+    /// Decode one clip (`[B, C, T, H, W]` for 3D modes, `[B, C, H, W]` for `Image2d`) with
+    /// optional canonical spatial tiling (`256×256` tiles, `64` px min overlap, linear ramp stitch).
+    pub fn decode_clip(
         &mut self,
         ctx: &mut StepCtx,
         z: &Tensor,
         use_tiling: bool,
+    ) -> Result<Tensor> {
+        let plan = if use_tiling {
+            H3SpatialDecodePlan::Tiled {
+                tile_size: self.config.tile_size,
+                min_overlap: self.config.min_overlap,
+            }
+        } else {
+            H3SpatialDecodePlan::Untiled
+        };
+        self.decode_clip_with_plan(ctx, z, plan)
+    }
+
+    /// Streaming temporal video decode (`Video3d` mode) using an explicit [`H3SpatialDecodePlan`].
+    ///
+    /// Caches fixed-VA `StepGraph` capture/replay across constant-shape temporal windows and
+    /// clears persistent graph state on return (both `Ok` and `Err`).
+    pub fn decode_video_streaming_with_plan(
+        &mut self,
+        ctx: &mut StepCtx,
+        z: &Tensor,
+        spatial_plan: H3SpatialDecodePlan,
         mut on_chunk: impl FnMut(&StepCtx, Tensor) -> Result<()>,
     ) -> Result<usize> {
         if self.config.mode != H3DecoderMode::Video3d {
@@ -1106,12 +1480,13 @@ impl H3ViTDecoder {
                 z.shape()
             )));
         }
+        let guard = DecoderGraphCleanup { decoder: self };
         let num_latents = z.dim(2)?;
         let plan = TemporalDecodePlan::with_params(
             num_latents,
-            self.config.clip_length,
-            self.config.patch_size_t,
-            self.config.token_drop,
+            guard.decoder.config.clip_length,
+            guard.decoder.config.patch_size_t,
+            guard.decoder.config.token_drop,
         )?;
 
         let z_padded = if plan.pad_tokens > 0 {
@@ -1139,7 +1514,9 @@ impl H3ViTDecoder {
                 let z_win = z_padded
                     .narrow(2, win.latent_start, win.latent_len())?
                     .contiguous(ctx)?;
-                let clip = self.decode_clip(ctx, &z_win, use_tiling)?;
+                let clip = guard
+                    .decoder
+                    .decode_clip_with_plan_inner(ctx, &z_win, spatial_plan)?;
                 let clip_t = clip.dim(2)?;
                 for j in 0..num_sub {
                     let frame_start = j * plan.chunk_num_frames;
@@ -1219,6 +1596,30 @@ impl H3ViTDecoder {
         Ok(emitted_frames)
     }
 
+    /// Streaming temporal video decode (`Video3d` mode): decodes denormalized latents
+    /// `[B, C, T_lat, H, W]` in `7`-latent windows stepping by `5`, cross-fading `5`-frame
+    /// overlaps between `17`-frame chunks and holding trailing `pad_frames` so every chunk
+    /// passed to `on_chunk` is final and ready for downstream encoding.
+    ///
+    /// Returns the total number of pixel frames emitted.
+    pub fn decode_video_streaming(
+        &mut self,
+        ctx: &mut StepCtx,
+        z: &Tensor,
+        use_tiling: bool,
+        on_chunk: impl FnMut(&StepCtx, Tensor) -> Result<()>,
+    ) -> Result<usize> {
+        let plan = if use_tiling {
+            H3SpatialDecodePlan::Tiled {
+                tile_size: self.config.tile_size,
+                min_overlap: self.config.min_overlap,
+            }
+        } else {
+            H3SpatialDecodePlan::Untiled
+        };
+        self.decode_video_streaming_with_plan(ctx, z, plan, on_chunk)
+    }
+
     /// Decode denormalized video latents `[B, C, T_lat, H, W]` into a single concatenated
     /// ImageNet-normalized pixel tensor `[B, 3, T_out, H * 16, W * 16]`.
     pub fn decode_video(
@@ -1245,14 +1646,13 @@ impl H3ViTDecoder {
     }
 
     /// End-to-end streaming video decode from **normalized** `[1, 24, T_lat, H, W]` latents
-    /// directly to interleaved `RGB8` [`Rgb8FrameChunk`] buffers ready for H.264/MP4 encoding.
-    ///
-    /// Converts and emits each temporal chunk immediately as it finishes decoding (`O(chunk)` RAM).
-    pub fn decode_video_streaming_rgb8(
+    /// directly to interleaved `RGB8` [`Rgb8FrameChunk`] buffers using an explicit
+    /// [`H3SpatialDecodePlan`].
+    pub fn decode_video_streaming_rgb8_with_plan(
         &mut self,
         ctx: &mut StepCtx,
         z_normalized: &Tensor,
-        use_tiling: bool,
+        spatial_plan: H3SpatialDecodePlan,
         mut on_frames: impl FnMut(Rgb8FrameChunk) -> Result<()>,
     ) -> Result<usize> {
         if z_normalized.dim(0)? != 1 {
@@ -1264,7 +1664,7 @@ impl H3ViTDecoder {
         let stats = self.config.latent_stats()?;
         let z_denorm = stats.denormalize_tensor(ctx, z_normalized)?;
         let z_cast = to_dtype(ctx, &z_denorm, self.weight_dtype())?;
-        self.decode_video_streaming(ctx, &z_cast, use_tiling, |c, chunk| {
+        self.decode_video_streaming_with_plan(ctx, &z_cast, spatial_plan, |c, chunk| {
             let t = chunk.dim(2)?;
             let h = chunk.dim(3)?;
             let w = chunk.dim(4)?;
@@ -1279,6 +1679,28 @@ impl H3ViTDecoder {
         })
     }
 
+    /// End-to-end streaming video decode from **normalized** `[1, 24, T_lat, H, W]` latents
+    /// directly to interleaved `RGB8` [`Rgb8FrameChunk`] buffers ready for H.264/MP4 encoding.
+    ///
+    /// Converts and emits each temporal chunk immediately as it finishes decoding (`O(chunk)` RAM).
+    pub fn decode_video_streaming_rgb8(
+        &mut self,
+        ctx: &mut StepCtx,
+        z_normalized: &Tensor,
+        use_tiling: bool,
+        on_frames: impl FnMut(Rgb8FrameChunk) -> Result<()>,
+    ) -> Result<usize> {
+        let plan = if use_tiling {
+            H3SpatialDecodePlan::Tiled {
+                tile_size: self.config.tile_size,
+                min_overlap: self.config.min_overlap,
+            }
+        } else {
+            H3SpatialDecodePlan::Untiled
+        };
+        self.decode_video_streaming_rgb8_with_plan(ctx, z_normalized, plan, on_frames)
+    }
+
     /// End-to-end image decode from **normalized** latents (`[1, 24, H, W]` for `Image2d` or
     /// `[1, 24, 1, H, W]` for `PH3Image3d`) to an interleaved `RGB8` [`Rgb8FrameChunk`].
     pub fn decode_image_rgb8(
@@ -1287,16 +1709,17 @@ impl H3ViTDecoder {
         z_normalized: &Tensor,
         use_tiling: bool,
     ) -> Result<Rgb8FrameChunk> {
+        let guard = DecoderGraphCleanup { decoder: self };
         if z_normalized.dim(0)? != 1 {
             return Err(MinimaxH3Error::Geometry(format!(
                 "decode_image_rgb8 expects batch == 1 (got {})",
                 z_normalized.dim(0)?
             )));
         }
-        let stats = self.config.latent_stats()?;
+        let stats = guard.decoder.config.latent_stats()?;
         let z_denorm = stats.denormalize_tensor(ctx, z_normalized)?;
-        let z_cast = to_dtype(ctx, &z_denorm, self.weight_dtype())?;
-        let decoded = self.decode_clip(ctx, &z_cast, use_tiling)?;
+        let z_cast = to_dtype(ctx, &z_denorm, guard.decoder.weight_dtype())?;
+        let decoded = guard.decoder.decode_clip(ctx, &z_cast, use_tiling)?;
         let (h, w) = (decoded.dim(-2)?, decoded.dim(-1)?);
         let vals = ctx.to_host_f32(&decoded.contiguous(ctx)?)?;
         let rgb8 = denormalize_ncthw_to_rgb8_frames(&vals, 1, h, w)?;
@@ -1317,26 +1740,37 @@ fn persist_tensor(ctx: &StepCtx, src: &Tensor) -> Result<Tensor> {
     Ok(dst)
 }
 
-/// Apply FP32 `RMSNorm` cleanly using native `strassen::v1::nn::to_dtype` (zero host
-/// round-trips on CUDA; skips redundant BF16->F32->BF16 casts on CUDA when weights match
-/// `act_dtype` or are affine-less such as QK-RMSNorm, since the CUDA BF16 kernel already
-/// accumulates RMS in FP32).
+/// Apply `RMSNorm` cleanly with FP32 internal accumulation and `act_dtype` preservation:
+/// - On CUDA, executes in the weight's dtype (`Bf16` for `norm1`/`norm2`, or `act_dtype` for
+///   affine-less QK-RMSNorm) since both CUDA RMSNorm kernels accumulate in FP32 — avoiding casts on
+///   the BF16 fast path while casting `F32` activations through `Bf16` when weights are `Bf16` so
+///   `strassen_rms_norm_f32` is never handed `Bf16` weights.
+/// - On CPU/Metal, promotes non-F32 activations through `DType::F32`.
 fn rms_norm_fp32_preserve_dtype(
     ctx: &StepCtx,
     norm: &RMSNorm,
     x: &Tensor,
     act_dtype: DType,
 ) -> strassen::Result<Tensor> {
-    if act_dtype == DType::F32
-        || (ctx.engine().is_cuda()
-            && act_dtype == DType::Bf16
-            && norm.weight.as_ref().is_none_or(|w| w.dtype == act_dtype))
-    {
+    let target = if ctx.engine().is_cuda() {
+        norm.weight.as_ref().map_or(act_dtype, |w| w.dtype)
+    } else {
+        DType::F32
+    };
+    if x.dtype() == target && act_dtype == target {
         return norm.forward(ctx, x);
     }
-    let x_f32 = to_dtype(ctx, x, DType::F32)?;
-    let y_f32 = norm.forward(ctx, &x_f32)?;
-    to_dtype(ctx, &y_f32, act_dtype)
+    let x_cast = if x.dtype() == target {
+        x.clone()
+    } else {
+        to_dtype(ctx, x, target)?
+    };
+    let y = norm.forward(ctx, &x_cast)?;
+    if act_dtype == target {
+        Ok(y)
+    } else {
+        to_dtype(ctx, &y, act_dtype)
+    }
 }
 
 /// Apply `LayerNorm` cleanly with FP32 precision preservation.

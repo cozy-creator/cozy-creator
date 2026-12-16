@@ -506,6 +506,18 @@ pub enum AdmissionAction {
     },
 }
 
+/// Reclaim tier-order and sidecar preservation policy for [`GpuMemoryAuthority::plan_admission_with_policy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AdmissionPolicy {
+    /// Demote idle GPU-resident sibling models (Tier 3) BEFORE reclaiming idle `cozy-llama` TE
+    /// VRAM (Tier 2). Enabled for cold model switches so stale sibling DiTs (e.g. 71 GiB MOSS)
+    /// yield before evicting reusable TEs or causing downstream VAE OOMs.
+    pub demote_siblings_before_llm: bool,
+    /// Skip Tier 2 `cozy-llama` eviction and exclude idle LLM VRAM from `projected_free_bytes`
+    /// when a matching TE is intentionally kept resident for immediate prompt encoding.
+    pub preserve_llm_sidecar: bool,
+}
+
 /// Deterministic admission and reclamation plan produced for a target GPU.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmissionPlan {
@@ -973,22 +985,24 @@ impl GpuDeviceContext {
         protected_models: &BTreeSet<String>,
         host_ram_budget_bytes: u64,
     ) -> std::result::Result<AdmissionPlan, InsufficientVram> {
-        self.plan_admission_with_peer_host_ram(
+        self.plan_admission_with_policy_and_peer_host_ram(
             needed_bytes,
             observed_free_bytes,
             protected_models,
             host_ram_budget_bytes,
             0,
+            AdmissionPolicy::default(),
         )
     }
 
-    fn plan_admission_with_peer_host_ram(
+    fn plan_admission_with_policy_and_peer_host_ram(
         &self,
         needed_bytes: u64,
         observed_free_bytes: Option<u64>,
         protected_models: &BTreeSet<String>,
         host_ram_budget_bytes: u64,
         peer_host_ram_bytes: u64,
+        policy: AdmissionPolicy,
     ) -> std::result::Result<AdmissionPlan, InsufficientVram> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.prune_dead_pools();
@@ -1064,19 +1078,30 @@ impl GpuDeviceContext {
             reclaimable_bytes = reclaimable_bytes.saturating_add(bytes);
         }
 
-        // Tier 2: Idle `cozy-llama` sidecar VRAM (respecting active in-flight checkouts).
-        if projected_free < needed_bytes && !st.llm.in_flight && st.llm.vram_bytes > 0 {
-            let llm_bytes = st.llm.vram_bytes;
-            actions.push(AdmissionAction::ReclaimIdleLlmSidecar {
-                gpu_id: self.gpu_id,
-                estimated_bytes: llm_bytes,
-            });
-            projected_free = projected_free.saturating_add(llm_bytes);
-            reclaimable_bytes = reclaimable_bytes.saturating_add(llm_bytes);
-        }
+        let push_llm_reclaim = |actions: &mut Vec<AdmissionAction>,
+                                projected_free: &mut u64,
+                                reclaimable_bytes: &mut u64| {
+            if !policy.preserve_llm_sidecar
+                && *projected_free < needed_bytes
+                && !st.llm.in_flight
+                && st.llm.vram_bytes > 0
+            {
+                let llm_bytes = st.llm.vram_bytes;
+                actions.push(AdmissionAction::ReclaimIdleLlmSidecar {
+                    gpu_id: self.gpu_id,
+                    estimated_bytes: llm_bytes,
+                });
+                *projected_free = projected_free.saturating_add(llm_bytes);
+                *reclaimable_bytes = reclaimable_bytes.saturating_add(llm_bytes);
+            }
+        };
 
-        // Tier 3: LRU idle sibling GPU model weights (oldest `last_used_seq` first).
-        if projected_free < needed_bytes {
+        let push_sibling_demotions = |actions: &mut Vec<AdmissionAction>,
+                                      projected_free: &mut u64,
+                                      reclaimable_bytes: &mut u64| {
+            if *projected_free >= needed_bytes {
+                return;
+            }
             let mut candidates: Vec<&ModelVramRecord> = st
                 .models
                 .values()
@@ -1100,7 +1125,7 @@ impl GpuDeviceContext {
             );
 
             for m in candidates {
-                if projected_free >= needed_bytes {
+                if *projected_free >= needed_bytes {
                     break;
                 }
                 let vram_bytes = m.weight_vram_bytes;
@@ -1126,9 +1151,21 @@ impl GpuDeviceContext {
                         estimated_vram_bytes: vram_bytes,
                     });
                 }
-                projected_free = projected_free.saturating_add(vram_bytes);
-                reclaimable_bytes = reclaimable_bytes.saturating_add(vram_bytes);
+                *projected_free = projected_free.saturating_add(vram_bytes);
+                *reclaimable_bytes = reclaimable_bytes.saturating_add(vram_bytes);
             }
+        };
+
+        // On cold model switches (or when keeping a matching `cozy-llama` TE resident), demote idle
+        // sibling DiT models (Tier 3) BEFORE reclaiming idle LLM TEs (Tier 2) so stale sibling
+        // weights (e.g. 71 GiB MOSS) never stay pinned on GPU while evicting reusable TEs or causing
+        // downstream VAE OOMs.
+        if policy.demote_siblings_before_llm || policy.preserve_llm_sidecar {
+            push_sibling_demotions(&mut actions, &mut projected_free, &mut reclaimable_bytes);
+            push_llm_reclaim(&mut actions, &mut projected_free, &mut reclaimable_bytes);
+        } else {
+            push_llm_reclaim(&mut actions, &mut projected_free, &mut reclaimable_bytes);
+            push_sibling_demotions(&mut actions, &mut projected_free, &mut reclaimable_bytes);
         }
 
         // Tier 4: Fail loudly with a typed, actionable `InsufficientVram` report if still short.
@@ -1437,6 +1474,26 @@ impl GpuMemoryAuthority {
         observed_free_bytes: Option<u64>,
         protected_models: &BTreeSet<String>,
     ) -> std::result::Result<AdmissionPlan, InsufficientVram> {
+        self.plan_admission_with_policy(
+            gpu_id,
+            needed_bytes,
+            observed_free_bytes,
+            protected_models,
+            AdmissionPolicy::default(),
+        )
+    }
+
+    /// Policy-controlled admission planner allowing callers (e.g. cold model switches in
+    /// `server.rs`) to demote stale idle DiT siblings (Tier 3) before reclaiming reusable LLM TEs
+    /// (Tier 2), and to exclude preserved matching TEs from projected reclaim credit.
+    pub fn plan_admission_with_policy(
+        &self,
+        gpu_id: i32,
+        needed_bytes: u64,
+        observed_free_bytes: Option<u64>,
+        protected_models: &BTreeSet<String>,
+        policy: AdmissionPolicy,
+    ) -> std::result::Result<AdmissionPlan, InsufficientVram> {
         let ctx = self.get_or_create_device(gpu_id, 0);
         let host_budget = self.host_ram_budget_bytes();
         // Aggregate demoted `HostRam` bytes across every OTHER physical GPU on the machine so
@@ -1447,12 +1504,13 @@ impl GpuMemoryAuthority {
             .filter(|peer| peer.gpu_id() != gpu_id)
             .map(|peer| peer.demoted_host_ram_bytes())
             .fold(0u64, u64::saturating_add);
-        ctx.plan_admission_with_peer_host_ram(
+        ctx.plan_admission_with_policy_and_peer_host_ram(
             needed_bytes,
             observed_free_bytes,
             protected_models,
             host_budget,
             peer_host_ram_bytes,
+            policy,
         )
     }
 
@@ -1928,5 +1986,71 @@ mod tests {
         let updated = authority.get_or_create_device(0, 24 * GIB);
         assert_eq!(updated.total_vram_bytes(), 24 * GIB);
         assert_eq!(updated.snapshot().usable_capacity_bytes, 23 * GIB);
+    }
+
+    #[test]
+    fn cold_model_switch_demotes_idle_moss_sibling_before_evicting_reusable_llm_te() {
+        let authority = GpuMemoryAuthority::with_host_ram_budget_bytes(128 * GIB);
+        let gpu0 = authority.get_or_create_device(0, 80 * GIB); // 79 GiB usable H100
+
+        // Resident MOSS DiT (45 GiB) + idle LLM TE (16 GiB) + idle Qwen3.5/previous warm (10 GiB)
+        // leaving 8 GiB free (`71 GiB` occupied).
+        gpu0.upsert_model(gpu_model("moss-image", 55 * GIB, 60 * GIB, 10));
+        gpu0.update_llm_residency(LlmSidecarResidency {
+            vram_bytes: 16 * GIB,
+            host_ram_bytes: 16 * GIB,
+            active_allocations: 4,
+            loaded_constructions: 1,
+            in_flight: false,
+            source: LlmMemorySource::RpcSnapshot,
+        });
+
+        // Cold switch to Qwen-Image 2.1 (needs 50 GiB):
+        // With `demote_siblings_before_llm: true` and `preserve_llm_sidecar: false`, stale
+        // `moss-image` MUST be demoted BEFORE evicting reusable `cozy-llama` TE (and MOSS + 8 GiB
+        // = 63 GiB >= 50 GiB stops without touching `cozy-llama`!).
+        let plan_cold = authority
+            .plan_admission_with_policy(
+                0,
+                50 * GIB,
+                Some(8 * GIB),
+                &BTreeSet::new(),
+                AdmissionPolicy {
+                    demote_siblings_before_llm: true,
+                    preserve_llm_sidecar: false,
+                },
+            )
+            .expect("cold switch demotes idle moss-image before touching cozy-llama");
+        assert_eq!(
+            plan_cold.actions,
+            vec![
+                AdmissionAction::TrimCudnnAndGraphMemPool { gpu_id: 0 },
+                AdmissionAction::DemoteModelToHostRam {
+                    gpu_id: 0,
+                    model: "moss-image".into(),
+                    estimated_vram_bytes: 55 * GIB,
+                    host_ram_bytes: 55 * GIB,
+                },
+            ]
+        );
+
+        // When `preserve_llm_sidecar: true`, matching TE MUST NOT be credited in `projected_free`
+        // (even if 55 GiB needed > 55 + 8? No, suppose MOSS was 30 GiB + 8 GiB free = 38 GiB, and
+        // incoming needed 50 GiB -> cannot credit preserved 16 GiB LLM, so returns InsufficientVram
+        // instead of silently keeping 30 GiB MOSS pinned and hitting VAE OOM!).
+        gpu0.upsert_model(gpu_model("moss-image", 30 * GIB, 34 * GIB, 10));
+        let err_preserved = authority
+            .plan_admission_with_policy(
+                0,
+                50 * GIB,
+                Some(8 * GIB),
+                &BTreeSet::new(),
+                AdmissionPolicy {
+                    demote_siblings_before_llm: true,
+                    preserve_llm_sidecar: true,
+                },
+            )
+            .expect_err("must not count preserved LLM VRAM as reclaimable headroom");
+        assert_eq!(err_preserved.reclaimable_bytes, 30 * GIB);
     }
 }

@@ -1080,6 +1080,7 @@ pub(crate) struct WarmPH3ImageRunner {
 #[cfg(feature = "cuda")]
 impl WarmPH3ImageRunner {
     pub(crate) fn release_gpu_ephemera(&mut self) {
+        self.vae_bridge.clear_graph_state();
         self.pipeline.clear_cached_ctx();
         self.pipeline.engine().release_ephemeral_buffers();
         self.pipeline.engine().reclaim_own_vmm_weights();
