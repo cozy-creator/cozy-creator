@@ -84,11 +84,13 @@ impl Resolution {
     }
 }
 
-/// Optional letterbox aspect ratio canvas (`16:9`).
+/// Optional letterbox/pillarbox aspect ratio canvas (`None` preserves source aspect ratio).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AspectRatio {
     #[serde(rename = "16:9")]
     Ratio16x9,
+    /// Explicit target aspect ratio `(width_parts, height_parts)` (e.g. `9:16`, `1:1`, `4:3`).
+    Custom(u32, u32),
 }
 
 /// Options controlling streaming RelayVSR upscaling.
@@ -158,7 +160,8 @@ pub struct UpscaleResult {
 }
 
 /// Compute `(fitted, canvas)` output dimensions `(width, height)` for a source frame fitted into
-/// `resolution`'s 16:9 canvas (matching `relayvsr::__init__::output_sizes`).
+/// `resolution` (preserving aspect ratio when `aspect_ratio` is `None`, or letterboxing/pillarboxing
+/// onto the requested target ratio canvas without stretching).
 pub fn output_sizes(
     width: usize,
     height: usize,
@@ -170,16 +173,55 @@ pub fn output_sizes(
             "output_sizes requires positive dimensions, got ({width}, {height})"
         )));
     }
-    let canvas = resolution.canvas_size();
-    let scale = (canvas.0 as f64 / width as f64).min(canvas.1 as f64 / height as f64);
-    let fit_w = (2 * ((width as f64 * scale / 2.0).round() as usize)).max(2);
-    let fit_h = (2 * ((height as f64 * scale / 2.0).round() as usize)).max(2);
-    let fitted = (fit_w, fit_h);
-    let enc_canvas = match aspect_ratio {
-        None => fitted,
-        Some(AspectRatio::Ratio16x9) => canvas,
-    };
-    Ok((fitted, enc_canvas))
+    let base_canvas = resolution.canvas_size();
+    match aspect_ratio {
+        None => {
+            let (box_w, box_h) = if width >= height {
+                base_canvas
+            } else {
+                (base_canvas.1, base_canvas.0)
+            };
+            let scale = (box_w as f64 / width as f64).min(box_h as f64 / height as f64);
+            let fit_w = (2 * ((width as f64 * scale / 2.0).round() as usize)).max(2);
+            let fit_h = (2 * ((height as f64 * scale / 2.0).round() as usize)).max(2);
+            let fitted = (fit_w, fit_h);
+            Ok((fitted, fitted))
+        }
+        Some(AspectRatio::Ratio16x9) => {
+            let scale =
+                (base_canvas.0 as f64 / width as f64).min(base_canvas.1 as f64 / height as f64);
+            let fit_w = (2 * ((width as f64 * scale / 2.0).round() as usize))
+                .max(2)
+                .min(base_canvas.0);
+            let fit_h = (2 * ((height as f64 * scale / 2.0).round() as usize))
+                .max(2)
+                .min(base_canvas.1);
+            Ok(((fit_w, fit_h), base_canvas))
+        }
+        Some(AspectRatio::Custom(aw, ah)) => {
+            if aw == 0 || ah == 0 {
+                return Err(Error::Config(format!(
+                    "output_sizes requires positive aspect ratio parts, got {aw}:{ah}"
+                )));
+            }
+            let (box_w, box_h) = if aw >= ah {
+                base_canvas
+            } else {
+                (base_canvas.1, base_canvas.0)
+            };
+            let c_scale = (box_w as f64 / f64::from(aw)).min(box_h as f64 / f64::from(ah));
+            let cw = (2 * ((f64::from(aw) * c_scale / 2.0).round() as usize)).max(2);
+            let ch = (2 * ((f64::from(ah) * c_scale / 2.0).round() as usize)).max(2);
+            let scale = (cw as f64 / width as f64).min(ch as f64 / height as f64);
+            let fit_w = (2 * ((width as f64 * scale / 2.0).round() as usize))
+                .max(2)
+                .min(cw);
+            let fit_h = (2 * ((height as f64 * scale / 2.0).round() as usize))
+                .max(2)
+                .min(ch);
+            Ok(((fit_w, fit_h), (cw, ch)))
+        }
+    }
 }
 
 /// 256-entry LUT mapping RGB8 `[0..=255]` -> `f32` normalized in `[-1.0, 1.0]` (`x / 127.5 - 1.0`).
@@ -1099,7 +1141,7 @@ impl RelayVsrPipeline {
         }
 
         let (fitted, canvas) = output_sizes(src_w, src_h, options.resolution, options.aspect_ratio)?;
-        if fitted.0 <= src_w && canvas == fitted {
+        if fitted.0 <= src_w && fitted.1 <= src_h && canvas == fitted {
             return Ok(UpscaleResult {
                 frames: frames.to_vec(),
                 warnings: vec![format!(

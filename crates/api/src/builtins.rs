@@ -1242,4 +1242,178 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn runtime_wiring_audit_builtins_expose_loras_masks_regions_camera_and_relayvsr_ratios() {
+        // 1. FLUX.2 enables `transformer` LoRAs on all generation/edit/upscale entrypoints.
+        let flux2 = find("flux-2").expect("flux-2 builtin");
+        let flux2_iface = flux2.interface();
+        assert!(flux2_iface.unavailable.is_empty());
+        for ep_name in ["generate", "generate_turbo", "image", "upscale"] {
+            let c = flux2_iface
+                .callables
+                .iter()
+                .find(|c| c.name == ep_name)
+                .unwrap_or_else(|| panic!("flux-2 missing {ep_name}"));
+            let slot = c
+                .models
+                .iter()
+                .find(|s| s.class == "Flux2")
+                .unwrap_or_else(|| panic!("flux-2/{ep_name} missing Flux2 slot"));
+            assert_eq!(
+                slot.loras.as_deref(),
+                Some(&["transformer".to_owned()][..]),
+                "flux-2/{ep_name} must declare transformer LoRA support"
+            );
+        }
+
+        // 2. Hy-Nomas exposes `camera_extrinsics` and `camera_wasd` alongside `transformer` LoRAs.
+        let nomas = find("hy-nomas").expect("hy-nomas builtin");
+        let nomas_iface = nomas.interface();
+        assert!(nomas_iface.unavailable.is_empty());
+        let nomas_gen = nomas_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "generate")
+            .expect("hy-nomas/generate");
+        assert!(nomas_gen.field("camera_extrinsics").is_some());
+        assert!(nomas_gen.field("camera_wasd").is_some());
+        assert_eq!(
+            nomas_gen.models[0].loras.as_deref(),
+            Some(&["transformer".to_owned()][..])
+        );
+
+        // 3. FLUX.3 Klein exposes `boxes`, `regions`, and `prompt_drafting` on generate/turbo/image.
+        let klein = find("flux.3-klein").expect("flux.3-klein builtin");
+        let klein_iface = klein.interface();
+        assert!(klein_iface.unavailable.is_empty());
+        for ep_name in ["generate", "generate_turbo", "image"] {
+            let c = klein_iface
+                .callables
+                .iter()
+                .find(|c| c.name == ep_name)
+                .unwrap_or_else(|| panic!("flux.3-klein missing {ep_name}"));
+            assert!(c.field("boxes").is_some(), "flux.3-klein/{ep_name} missing boxes");
+            assert!(c.field("regions").is_some(), "flux.3-klein/{ep_name} missing regions");
+            assert!(
+                c.field("prompt_drafting").is_some(),
+                "flux.3-klein/{ep_name} missing prompt_drafting"
+            );
+        }
+
+        // 4. Fibo 2, Ideogram 4.6, Anima, Krea 2 expose optional `mask`.
+        for (pkg, eps) in [
+            ("fibo-2", &["generate", "generate_turbo", "image"][..]),
+            ("ideogram-4-6", &["generate", "image"][..]),
+            ("anima", &["generate", "image"][..]),
+            ("krea-2", &["generate", "generate_turbo", "image"][..]),
+        ] {
+            let b = find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}"));
+            let iface = b.interface();
+            assert!(iface.unavailable.is_empty(), "{pkg} has unavailable callables");
+            for ep_name in eps {
+                let c = iface
+                    .callables
+                    .iter()
+                    .find(|c| c.name == *ep_name)
+                    .unwrap_or_else(|| panic!("{pkg} missing {ep_name}"));
+                let mask = c
+                    .field("mask")
+                    .unwrap_or_else(|| panic!("{pkg}/{ep_name} missing mask field"));
+                assert_eq!(mask.wire, crate::interface::Wire::Optional);
+                assert_eq!(mask.default, Some(serde_json::Value::Null));
+            }
+        }
+
+        // 5. Ideogram 4.6 `image` supports up to 16 MP; MOSS-Image `image` exposes `regions` + 4 MP;
+        //    Krea 2 `image` exposes `control` with active CEL `needs`.
+        let ideo_doc = find("ideogram-4-6").unwrap().interface_value();
+        let ideo_img = ideo_doc["entrypoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "image")
+            .unwrap();
+        let ideo_mp = ideo_img["request"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "megapixels")
+            .unwrap();
+        assert_eq!(
+            ideo_mp["type"],
+            serde_json::json!({ "literal": [1, 2, 4, 8, 16] })
+        );
+
+        let moss_doc = find("moss-image").unwrap().interface_value();
+        let moss_img = moss_doc["entrypoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "image")
+            .unwrap();
+        let moss_mp = moss_img["request"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "megapixels")
+            .unwrap();
+        assert_eq!(moss_mp["type"], serde_json::json!({ "literal": [1, 2, 4] }));
+        assert!(
+            moss_img["request"]["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["name"] == "regions")
+        );
+
+        let krea_doc = find("krea-2").unwrap().interface_value();
+        let krea_img = krea_doc["entrypoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "image")
+            .unwrap();
+        for fname in ["image", "denoise", "control", "mask"] {
+            assert!(
+                krea_img["request"]["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f["name"] == fname),
+                "krea-2/image missing {fname}"
+            );
+        }
+        for kind in ["depth", "pose", "lineart", "inpaint"] {
+            let slot = krea_img["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["path"] == format!("image.models.{kind}"))
+                .unwrap();
+            assert_ne!(
+                slot["needs"].as_str(),
+                Some("false"),
+                "krea-2/image {kind} slot must have active CEL needs"
+            );
+        }
+
+        // 6. RelayVSR relaxes `aspect_ratio` from `allowed: ["16:9"]` to range 0.25..=4.
+        let rvsr_doc = find("relayvsr").unwrap().interface_value();
+        let rvsr_up = rvsr_doc["entrypoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "upscale")
+            .unwrap();
+        let ar = rvsr_up["request"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "aspect_ratio")
+            .unwrap();
+        assert!(ar["extra"]["ratios"].get("allowed").is_none());
+        assert_eq!(ar["extra"]["ratios"]["min"], serde_json::json!(0.25));
+        assert_eq!(ar["extra"]["ratios"]["max"], serde_json::json!(4));
+    }
 }

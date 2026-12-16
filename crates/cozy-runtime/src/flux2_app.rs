@@ -19,6 +19,7 @@ use sdxl::vae::VaeConfig;
 use sdxl::vae::{VaeDecoder, VaeTileConfig, check_finite_rgb, flux2_unpatchify_bn_f32};
 use strassen::adapter::{LoraSet, QuantPolicy, parse_lora_key};
 use strassen::ctx::StepCtx;
+use strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
 use crate::dispatch::ModelFamily;
 use strassen::{Error, Result};
 use serde_json::Value;
@@ -427,6 +428,17 @@ pub(crate) fn extract_flux2_lora_slots<'a>(
     let is_klein = variant_name.contains("klein");
     let primary_sha = &primary_checkpoint.id().sha256;
     let mut out = Vec::new();
+    if primary_checkpoint
+        .header()
+        .component("transformer")
+        .is_some_and(|tf| tf.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET))
+    {
+        out.push(Flux2LoraSlot {
+            slot_name: "__composed_view__".to_owned(),
+            checkpoint: Arc::clone(primary_checkpoint),
+            sha256: primary_sha.clone(),
+        });
+    }
     for (slot_name, ck) in slots {
         if Arc::ptr_eq(ck, primary_checkpoint)
             || &ck.id().sha256 == primary_sha
@@ -435,9 +447,10 @@ pub(crate) fn extract_flux2_lora_slots<'a>(
             continue;
         }
         let has_lora_tensors = ["transformer", "model"].into_iter().any(|comp_name| {
-            ck.header()
-                .component(comp_name)
-                .is_some_and(|c| c.tensors.iter().any(|t| parse_lora_key(&t.key).is_some()))
+            ck.header().component(comp_name).is_some_and(|c| {
+                (comp_name == "transformer" && c.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET))
+                    || c.tensors.iter().any(|t| parse_lora_key(&t.key).is_some())
+            })
         });
         if !has_lora_tensors {
             continue;
@@ -565,13 +578,29 @@ impl WarmFlux2Runner {
     }
 }
 
-/// Load all active TensorFS PEFT FLUX.2 LoRA slots into a runtime [`LoraSet`].
+/// Load all active TensorFS PEFT FLUX.2 LoRA slots (both Cozy composed `model_adapters.json`
+/// views and standalone PEFT LoRA checkpoints) into a runtime [`LoraSet`].
 pub(crate) fn load_flux2_lora_set(loras: &[Flux2LoraSlot]) -> Result<Option<Arc<LoraSet>>> {
     if loras.is_empty() {
         return Ok(None);
     }
     let mut set = LoraSet::empty();
     for slot in loras {
+        let is_composed = slot
+            .checkpoint
+            .header()
+            .component("transformer")
+            .is_some_and(|c| c.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET));
+        if is_composed {
+            let composed = crate::lora_slots::load_transformer_lora_set(
+                "FLUX.2",
+                &[(slot.slot_name.clone(), Arc::clone(&slot.checkpoint), 1.0)],
+            )?;
+            for adapter in composed.adapters() {
+                set.push(adapter.clone());
+            }
+            continue;
+        }
         let mut adapter = flux_2::load_flux2_turbo_lora_from_checkpoint(&slot.checkpoint, 1.0)
             .map_err(|e| {
                 Error::Weights(format!(
@@ -585,7 +614,11 @@ pub(crate) fn load_flux2_lora_set(loras: &[Flux2LoraSlot]) -> Result<Option<Arc<
         adapter.name = format!("{}:{}", slot.slot_name, slot.sha256);
         set.push(adapter);
     }
-    Ok(Some(Arc::new(set)))
+    if set.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(Arc::new(set)))
+    }
 }
 
 /// Extract optional `hidden_states_path` override from a FLUX.2 request payload.
@@ -2130,6 +2163,100 @@ mod tests {
         assert_eq!(mask.len(), 64 * 32);
         assert!(mask.contains(&0), "source interior must be preserved (mask == 0)");
         assert!(mask.contains(&255), "outpainted wings must be marked editable (mask == 255)");
+    }
+
+    #[test]
+    fn flux2_extracts_and_loads_composed_adapter_view_on_primary_checkpoint() {
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype as TfDtype, Header, Location, Metadata,
+            Tensor as TfTensor,
+        };
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let d = 8usize;
+        let r = 2usize;
+        let mut chunk = Vec::new();
+        let mut push_f32 = |vals: &[f32]| -> (u64, u64) {
+            let rem = chunk.len() % 4096;
+            if rem != 0 {
+                chunk.resize(chunk.len() + (4096 - rem), 0);
+            }
+            let off = chunk.len() as u64;
+            for &v in vals {
+                chunk.extend_from_slice(&v.to_le_bytes());
+            }
+            (off, (vals.len() * 4) as u64)
+        };
+        let (base_off, base_len) = push_f32(&vec![0.1f32; d * d]);
+        let (a_off, a_len) = push_f32(&vec![0.25f32; r * d]);
+        let (b_off, b_len) = push_f32(&vec![0.5f32; d * r]);
+        let obj = store.put_bytes(&chunk).unwrap();
+        let graph_json = serde_json::json!({
+            "adapters": [{"ref": "user/flux2-style@0.1.0", "scale": 0.75, "component": "transformer"}],
+            "layers": [{
+                "component": "transformer",
+                "target": "transformer_blocks.0.attn.to_q",
+                "adapter": "adapter_0",
+                "rank": r,
+                "alpha": 4.0,
+                "strength": 0.75
+            }]
+        });
+        let graph_obj = store
+            .put_bytes(&serde_json::to_vec(&graph_json).unwrap())
+            .unwrap();
+        let mut assets = BTreeMap::new();
+        assets.insert(COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(), graph_obj);
+
+        let loc = |offset, length| Body::Data(Location { chunk: 0, offset, length });
+        let comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("flux2", "1", "Flux2Transformer2DModel"),
+            config: Config::default(),
+            tensors: vec![
+                TfTensor {
+                    key: "transformer_blocks.0.attn.to_q.base_layer.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![d as u64, d as u64],
+                    body: loc(base_off, base_len),
+                },
+                TfTensor {
+                    key: "transformer_blocks.0.attn.to_q.lora_A.adapter_0.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![r as u64, d as u64],
+                    body: loc(a_off, a_len),
+                },
+                TfTensor {
+                    key: "transformer_blocks.0.attn.to_q.lora_B.adapter_0.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![d as u64, r as u64],
+                    body: loc(b_off, b_len),
+                },
+            ],
+            assets,
+            ..Default::default()
+        };
+        let hdr = Header::new(vec![obj], None, vec![comp], Metadata::new()).unwrap();
+        let r_ref = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        let composed_ck = Arc::new(store.checkpoint_by_digest(&r_ref.sha256).unwrap());
+
+        let extracted = extract_flux2_lora_slots(
+            "flux-2-klein-9b",
+            true,
+            &composed_ck,
+            [("image.models.model", &composed_ck)],
+        );
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].slot_name, "__composed_view__");
+
+        let loaded = load_flux2_lora_set(&extracted)
+            .unwrap()
+            .expect("composed view must produce a non-empty LoraSet");
+        assert_eq!(loaded.len(), 1);
+        assert!((loaded.adapters()[0].strength - 0.75).abs() < 1e-6);
     }
 
     fn encode_base64_for_test(input: &[u8]) -> String {

@@ -56,7 +56,7 @@ use crate::minimax_h3_app::resize_rgb8;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
 use crate::warm_cache::WarmRunnerKey;
 #[cfg(feature = "cuda")]
-use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
+use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey, WarmRunner};
 
 #[cfg(feature = "cuda")]
 use minimax_h3::looks_like_ph3_text_connector_component;
@@ -124,8 +124,12 @@ pub fn rewrite_picture_mentions(prompt: &str, reference_keys: &[String]) -> Stri
         out.push_str(&rest[..open]);
         let after_open = &rest[open + 1..];
         if let Some(close) = after_open.find('>') {
-            let candidate = &after_open[..close];
-            if let Some(replacement) = replacements.get(candidate) {
+            let candidate = after_open[..close].trim();
+            let lookup = candidate
+                .get(..5)
+                .filter(|head| head.eq_ignore_ascii_case("edit:"))
+                .map_or(candidate, |_| candidate[5..].trim());
+            if let Some(replacement) = replacements.get(lookup) {
                 out.push_str(replacement);
                 rest = &after_open[close + 1..];
                 continue;
@@ -1104,6 +1108,7 @@ pub(crate) struct WarmPH3ImageRunner {
     connector: TextConnector,
     pipeline: MinimaxH3Pipeline,
     vae_bridge: PH3ImageVaeBridge,
+    active_adapters: Vec<WarmAdapterKey>,
 }
 
 #[cfg(feature = "cuda")]
@@ -1129,6 +1134,7 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
     primary_checkpoint: Arc<Checkpoint>,
     text_connector_checkpoint: Option<Arc<Checkpoint>>,
     vae_checkpoint: Option<Arc<Checkpoint>>,
+    lora_slots: &[(String, Arc<Checkpoint>, f32)],
     warm_cache: &ConstructionWarmCache,
     device: i32,
     vram_budget_bytes: u64,
@@ -1187,6 +1193,7 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
     };
 
     let quant_policy = QuantPolicy::auto();
+    let requested_adapters = crate::lora_slots::transformer_adapter_keys(lora_slots);
     let warm_key = build_p_h3_image_warm_key(
         device,
         vram_budget_bytes,
@@ -1203,7 +1210,23 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
         let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
     }
     let mut warm = match cached {
-        Some(WarmRunner::PH3Image(runner)) => *runner,
+        Some(WarmRunner::PH3Image(mut runner)) => {
+            if runner.active_adapters != requested_adapters {
+                let t_swap = Instant::now();
+                let lora_set =
+                    crate::lora_slots::load_transformer_lora_set("p-h3-image", lora_slots)?;
+                runner
+                    .pipeline
+                    .set_loras((!lora_set.is_empty()).then_some(lora_set));
+                runner.active_adapters = requested_adapters.clone();
+                tracing::info!(
+                    lora_slots = lora_slots.len(),
+                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                    "p-h3-image hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+                );
+            }
+            *runner
+        }
         _ => {
             let connector = TextConnector::from_checkpoint(&conn_ck, &conn_name).map_err(|e| {
                 Error::Weights(format!("p-h3-image TextConnector load failed: {e}"))
@@ -1232,7 +1255,11 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let weights = MinimaxH3Weights::load(&dit_cfg, &dit_loader)?;
+            let lora_set = crate::lora_slots::load_transformer_lora_set("p-h3-image", lora_slots)?;
             let mut pipeline = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, true);
+            if !lora_set.is_empty() {
+                pipeline.set_loras(Some(lora_set));
+            }
             let adaln_tables = crate::minimax_h3_app::load_base_adaln_tables_from_checkpoint(
                 &primary_checkpoint,
                 "transformer",
@@ -1271,6 +1298,7 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
                 connector,
                 pipeline,
                 vae_bridge,
+                active_adapters: requested_adapters,
             }
         }
     };
@@ -2197,6 +2225,105 @@ mod tests {
                 &BTreeMap::new(),
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn ph3_image_transformer_lora_slots_extract_key_and_load_cleanly() {
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype as TfDtype, Header, Location, Metadata,
+            Tensor as TfTensor,
+        };
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let d = 8usize;
+        let r = 2usize;
+        let mut chunk = Vec::new();
+        let mut push_f32 = |vals: &[f32]| -> (u64, u64) {
+            let rem = chunk.len() % 4096;
+            if rem != 0 {
+                chunk.resize(chunk.len() + (4096 - rem), 0);
+            }
+            let off = chunk.len() as u64;
+            for &v in vals {
+                chunk.extend_from_slice(&v.to_le_bytes());
+            }
+            (off, (vals.len() * 4) as u64)
+        };
+        let (base_off, base_len) = push_f32(&vec![0.1f32; d * d]);
+        let (a_off, a_len) = push_f32(&vec![0.25f32; r * d]);
+        let (b_off, b_len) = push_f32(&vec![0.5f32; d * r]);
+        let obj = store.put_bytes(&chunk).unwrap();
+        let loc = |offset, length| Body::Data(Location { chunk: 0, offset, length });
+
+        let make_ck = |comp: Component| {
+            let hdr = Header::new(vec![obj.clone()], None, vec![comp], Metadata::new()).unwrap();
+            let r_ref = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint_by_digest(&r_ref.sha256).unwrap())
+        };
+
+        let base_ck = make_ck(Component {
+            name: "transformer".into(),
+            class: ClassRef::new("h3", "1", "MinimaxH3Transformer"),
+            config: Config::default(),
+            tensors: vec![TfTensor {
+                key: "transformer_blocks.0.attn.to_q.weight".into(),
+                dtype: TfDtype::F32,
+                shape: vec![d as u64, d as u64],
+                body: loc(base_off, base_len),
+            }],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        });
+        let lora_ck = make_ck(Component {
+            name: "transformer".into(),
+            class: ClassRef::new("h3.lora", "1", "PH3StyleLora"),
+            config: Config::default(),
+            tensors: vec![
+                TfTensor {
+                    key: "transformer_blocks.0.attn.to_q.lora_A.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![r as u64, d as u64],
+                    body: loc(a_off, a_len),
+                },
+                TfTensor {
+                    key: "transformer_blocks.0.attn.to_q.lora_B.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![d as u64, r as u64],
+                    body: loc(b_off, b_len),
+                },
+            ],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        });
+
+        let slots = crate::lora_slots::extract_transformer_lora_slots(
+            &base_ck,
+            [("generate.models.style_lora", &lora_ck)],
+        );
+        assert_eq!(slots.len(), 1);
+        let keys = crate::lora_slots::transformer_adapter_keys(&slots);
+        assert_eq!(keys.len(), 1);
+        assert_ne!(keys, crate::lora_slots::transformer_adapter_keys(&[]));
+
+        let lora_set = crate::lora_slots::load_transformer_lora_set("p-h3-image", &slots).unwrap();
+        assert_eq!(lora_set.len(), 1);
+        assert!(!lora_set.is_empty());
+    }
+
+    #[test]
+    fn ph3_image_rewrite_picture_mentions_strips_edit_prefix_case_insensitively() {
+        let keys = vec!["ash5".to_owned(), "jacket".to_owned()];
+        assert_eq!(
+            rewrite_picture_mentions("Put <jacket> onto <edit:ash5> in the studio", &keys),
+            "Put <Picture 2> onto <Picture 1> in the studio"
+        );
+        assert_eq!(
+            rewrite_picture_mentions("Relight <EDIT:ash5> softly", &keys),
+            "Relight <Picture 1> softly"
         );
     }
 }

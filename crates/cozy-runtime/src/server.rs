@@ -10611,11 +10611,23 @@ fn run_hy_nomas_gpu_dispatch<W: Write + Send>(
         .or_else(|| {
             has_pixelumm(&loaded.primary_checkpoint).then(|| Arc::clone(&loaded.primary_checkpoint))
         });
+    let lora_slots = crate::lora_slots::extract_transformer_lora_slots(
+        &loaded.primary_checkpoint,
+        loaded
+            .slots
+            .iter()
+            .filter(|(k, _)| {
+                !is_slot_unbound(invoke, k)
+                    && !matches!(slot_leaf_name(k), "full" | "model")
+            })
+            .map(|(k, s)| (k.as_str(), &s.checkpoint)),
+    );
     crate::hy_nomas_app::run_hy_nomas_real_gpu_pipeline(
         &invoke.request_id,
         Arc::clone(&loaded.primary_checkpoint),
         loaded.vae_checkpoint.clone(),
         decoder_ckpt,
+        &lora_slots,
         &loaded.warm_runner,
         device_ordinal,
         vram_budget_bytes,
@@ -11738,6 +11750,17 @@ fn run_gpu_pipeline<W: Write + Send>(
                     &owned_req
                 }
             };
+            let lora_slots = crate::lora_slots::extract_transformer_lora_slots(
+                &loaded.primary_checkpoint,
+                loaded
+                    .slots
+                    .iter()
+                    .filter(|(k, _)| {
+                        !is_slot_unbound(invoke, k)
+                            && !matches!(slot_leaf_name(k), "full" | "model")
+                    })
+                    .map(|(k, s)| (k.as_str(), &s.checkpoint)),
+            );
             let (images, cancelled, peak_vram_bytes) =
                 crate::p_h3_image_app::run_p_h3_image_real_gpu_pipeline(
                     &invoke.request_id,
@@ -11745,6 +11768,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     Arc::clone(&loaded.primary_checkpoint),
                     loaded.text_connector_checkpoint.clone(),
                     loaded.vae_checkpoint.clone(),
+                    &lora_slots,
                     &loaded.warm_runner,
                     device_ordinal,
                     vram_budget_bytes,

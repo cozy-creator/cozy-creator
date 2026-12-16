@@ -1294,42 +1294,84 @@ fn load_preprocessor_config(ck: &Checkpoint, component: &Component) -> Option<se
     {
         return Some(obj.clone());
     }
-    for candidate in ["preprocessor_config.json", "processor_config.json"] {
-        if component.assets.contains_key(candidate) {
-            match ck.asset(&component.name, candidate) {
-                Ok(bytes) => {
-                    if let Ok(Json::Object(mut map)) = serde_json::from_slice::<Json>(&bytes) {
-                        if let Some(Json::Object(nested)) = map.remove("image_processor") {
-                            for (k, v) in nested {
-                                map.entry(k).or_insert(v);
-                            }
+    let suffix_matches = |key: &str, filename: &str| {
+        key == filename
+            || key
+                .strip_suffix(filename)
+                .is_some_and(|prefix| prefix.ends_with('/'))
+    };
+    let try_read = |comp_name: &str, candidate: &str| -> Option<serde_json::Map<String, Json>> {
+        match ck.asset(comp_name, candidate) {
+            Ok(bytes) => {
+                if let Ok(Json::Object(mut map)) = serde_json::from_slice::<Json>(&bytes) {
+                    if let Some(Json::Object(nested)) = map.remove("image_processor") {
+                        for (k, v) in nested {
+                            map.entry(k).or_insert(v);
                         }
-                        if let Some(Json::Object(nested)) = map.remove("media_proc_cfg") {
-                            for (k, v) in nested {
-                                map.entry(k).or_insert(v);
-                            }
-                        }
-                        return Some(map);
                     }
+                    if let Some(Json::Object(nested)) = map.remove("media_proc_cfg") {
+                        for (k, v) in nested {
+                            map.entry(k).or_insert(v);
+                        }
+                    }
+                    return Some(map);
                 }
-                Err(tensorfs::store::Error::Absent(sha)) => {
-                    let ck_id = &ck.id().sha256;
-                    let ck_short = &ck_id[..ck_id.len().min(12)];
-                    tracing::warn!(
-                        component = %component.name,
-                        asset = candidate,
-                        checkpoint = ck_short,
-                        object_sha = %sha,
-                        "optional vision preprocessor asset is not downloaded locally; falling back to defaults"
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        component = %component.name,
-                        asset = candidate,
-                        error = %err,
-                        "failed to read optional vision preprocessor asset; falling back to defaults"
-                    );
+            }
+            Err(tensorfs::store::Error::Absent(sha)) => {
+                let ck_id = &ck.id().sha256;
+                let ck_short = &ck_id[..ck_id.len().min(12)];
+                tracing::warn!(
+                    component = %comp_name,
+                    asset = candidate,
+                    checkpoint = ck_short,
+                    object_sha = %sha,
+                    "optional vision preprocessor asset is not downloaded locally; falling back to defaults"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    component = %comp_name,
+                    asset = candidate,
+                    error = %err,
+                    "failed to read optional vision preprocessor asset; falling back to defaults"
+                );
+            }
+        }
+        None
+    };
+
+    for filename in ["preprocessor_config.json", "processor_config.json"] {
+        // 1. Prefer exact root key on the target component, then subdirectory suffix (e.g.
+        //    `processor/preprocessor_config.json`).
+        if component.assets.contains_key(filename)
+            && let Some(map) = try_read(&component.name, filename)
+        {
+            return Some(map);
+        }
+        for key in component.assets.keys() {
+            if key != filename
+                && suffix_matches(key.as_str(), filename)
+                && let Some(map) = try_read(&component.name, key.as_str())
+            {
+                return Some(map);
+            }
+        }
+        // 2. Fallback to sibling components in the same checkpoint (e.g. a dedicated `processor` component).
+        for sibling in ck.header().components() {
+            if sibling.name == component.name {
+                continue;
+            }
+            if sibling.assets.contains_key(filename)
+                && let Some(map) = try_read(&sibling.name, filename)
+            {
+                return Some(map);
+            }
+            for key in sibling.assets.keys() {
+                if key != filename
+                    && suffix_matches(key.as_str(), filename)
+                    && let Some(map) = try_read(&sibling.name, key.as_str())
+                {
+                    return Some(map);
                 }
             }
         }
@@ -4706,6 +4748,41 @@ mod tests {
         assert_eq!(
             cached_bytes, seq_bytes,
             "ensure_cached_mmproj_with_lora must match sequential synthesis byte-for-byte"
+        );
+    }
+
+    #[test]
+    fn load_preprocessor_config_matches_processor_subdirectory_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let preproc_json = serde_json::json!({
+            "min_pixels": 65536,
+            "max_pixels": 16777216,
+            "image_mean": [0.5, 0.5, 0.5],
+            "image_std": [0.5, 0.5, 0.5]
+        });
+        let preproc_ref = store
+            .put_bytes(&serde_json::to_vec(&preproc_json).unwrap())
+            .unwrap();
+        let mut assets = BTreeMap::new();
+        assets.insert("processor/preprocessor_config.json".to_owned(), preproc_ref);
+        let comp = Component {
+            name: "text_encoder".into(),
+            class: ClassRef::new("qwen3_vl", "1", "Qwen3VLForConditionalGeneration"),
+            config: Config::new(),
+            tensors: Vec::new(),
+            assets,
+            ..Default::default()
+        };
+        let hdr = Header::new(Vec::new(), None, vec![comp], BTreeMap::new()).unwrap();
+        let ck_ref = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&ck_ref).unwrap();
+        let loaded = load_preprocessor_config(&ck, ck.component("text_encoder").unwrap())
+            .expect("must load processor/preprocessor_config.json");
+        assert_eq!(loaded.get("min_pixels").and_then(Json::as_u64), Some(65536));
+        assert_eq!(
+            loaded.get("max_pixels").and_then(Json::as_u64),
+            Some(16777216)
         );
     }
 }
