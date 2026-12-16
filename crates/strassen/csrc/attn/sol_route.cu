@@ -83,7 +83,7 @@ __global__ void __launch_bounds__(kThreads) sol_route_128_kernel(
             dot0 = q0[0] * kv[0] + q0[1] * kv[1] + q0[2] * kv[2] + q0[3] * kv[3];
             dot0 = warp_reduce_sum(dot0) * scale_log2;
             if (lane == 0) {
-                if (kCached) {
+                if constexpr (kCached) {
                     s_scores0[j] = dot0;
                 }
                 w_sum0 += dot0;
@@ -93,7 +93,7 @@ __global__ void __launch_bounds__(kThreads) sol_route_128_kernel(
             dot1 = q1[0] * kv[0] + q1[1] * kv[1] + q1[2] * kv[2] + q1[3] * kv[3];
             dot1 = warp_reduce_sum(dot1) * scale_log2;
             if (lane == 0) {
-                if (kCached) {
+                if constexpr (kCached) {
                     s_scores1[j] = dot1;
                 }
                 w_sum1 += dot1;
@@ -122,7 +122,7 @@ __global__ void __launch_bounds__(kThreads) sol_route_128_kernel(
     // ------------------------------------------------------------------------
     float w_sq0 = 0.0f;
     float w_sq1 = 0.0f;
-    if (kCached) {
+    if constexpr (kCached) {
         for (int j = tid; j < num_k_blk; j += kThreads) {
             if (qi0_active) {
                 const float diff0 = s_scores0[j] - mu0;
@@ -201,7 +201,7 @@ __global__ void __launch_bounds__(kThreads) sol_route_128_kernel(
     const int w_end = min(num_k_words, w_begin + words_per_warp);
 
     // When kCached is true, num_k_blk <= 4096 => num_k_words <= 128 => words_per_warp <= 16.
-    uint32_t local_masks[16];
+    uint32_t local_masks[kCached ? 16 : 1];
     int warp_exact_cnt = 0;
 
     for (int w = w_begin; w < w_end; ++w) {
@@ -213,7 +213,7 @@ __global__ void __launch_bounds__(kThreads) sol_route_128_kernel(
                 const bool near0 = (abs(qi0 - j) <= 1);
                 if (q0_sink || k_sink || near0) {
                     is_exact = true;
-                } else if (kCached) {
+                } else if constexpr (kCached) {
                     is_exact = (s_scores0[j] > thresh0);
                 }
             }
@@ -221,14 +221,14 @@ __global__ void __launch_bounds__(kThreads) sol_route_128_kernel(
                 const bool near1 = (abs(qi1 - j) <= 1);
                 if (q1_sink || k_sink || near1) {
                     is_exact = true;
-                } else if (kCached) {
+                } else if constexpr (kCached) {
                     is_exact = (s_scores1[j] > thresh1);
                 }
             }
         }
 
         // Streaming fallback for >262k tokens: evaluate K_c dot product per lane cleanly.
-        if (!kCached) {
+        if constexpr (!kCached) {
             const int j_base = w * 32;
             const int j_lim = min(num_k_blk, j_base + 32);
             uint32_t computed_mask = __ballot_sync(0xffffffffu, is_exact);
@@ -293,7 +293,12 @@ __global__ void __launch_bounds__(kThreads) sol_route_128_kernel(
 
     const uint32_t lane_prefix_mask = (1u << lane) - 1u;
     for (int w = w_begin; w < w_end; ++w) {
-        const uint32_t word_mask = kCached ? local_masks[w - w_begin] : mask_row[w];
+        uint32_t word_mask;
+        if constexpr (kCached) {
+            word_mask = local_masks[w - w_begin];
+        } else {
+            word_mask = mask_row[w];
+        }
         if (word_mask != 0u) {
             if ((word_mask >> lane) & 1u) {
                 const int lane_off = __popc(word_mask & lane_prefix_mask);

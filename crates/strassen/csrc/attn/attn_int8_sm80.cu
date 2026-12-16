@@ -1285,10 +1285,8 @@ STRASSEN_EXPORT int strassen_attn_sol_bf16(
     const float* prev_k_mean,
     float* next_k_mean,
     cudaStream_t stream) {
-    // Always execute the native full-rate INT8 QK + INT8 PV fast path.
-    // When sink_q_tokens == 0 and sink_k_tokens > 0 (protected prefix computed by caller's
-    // exact dense prefix pass), skip prefix query rows [0..sink_k_tokens) natively.
-    const int q_start_row = (sink_q_tokens == 0 && sink_k_tokens > 0) ? sink_k_tokens : 0;
+    // Always execute the native full-rate INT8 QK + INT8 PV fast path over all rows [0..seq_q).
+    // Explicit prefix-row skipping (`q_start_row`) is exposed via `strassen_attn_fwd(StrassenAttnDesc*)`.
     const auto* qp = static_cast<const __nv_bfloat16*>(q);
     const auto* kp = static_cast<const __nv_bfloat16*>(k);
     const auto* vp = static_cast<const __nv_bfloat16*>(v);
@@ -1298,13 +1296,13 @@ STRASSEN_EXPORT int strassen_attn_sol_bf16(
                                 qp, kp, vp, op, lse_out, workspace, workspace_bytes,
                                 batch, heads, seq_q, seq_k, head_dim,
                                 q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride,
-                                scale, tau, q_start_row, sink_q_tokens, sink_k_tokens,
+                                scale, tau, 0, sink_q_tokens, sink_k_tokens,
                                 prev_k_mean, next_k_mean, stream)
                           : strassen_attn::launch_int8_sol_impl<true, false>(
                                 qp, kp, vp, op, nullptr, workspace, workspace_bytes,
                                 batch, heads, seq_q, seq_k, head_dim,
                                 q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride,
-                                scale, tau, q_start_row, sink_q_tokens, sink_k_tokens,
+                                scale, tau, 0, sink_q_tokens, sink_k_tokens,
                                 prev_k_mean, next_k_mean, stream);
     return static_cast<int>(err);
 }

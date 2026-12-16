@@ -2454,6 +2454,16 @@ impl MinimaxH3ImagePipeline {
                 )));
             }
 
+            let policy = ctx.attn_policy();
+            let is_sparse = self.engine.has_sol_attn()
+                && policy.is_sparse_call(2, step_idx, H3_IMAGE_STEPS, seq, 0, false);
+            let sparse_regime = usize::from(is_sparse);
+            let dense_step = if policy.backend.is_sparse() {
+                usize::from(!is_sparse)
+            } else {
+                usize::from(policy.should_use_dense(2, step_idx, H3_IMAGE_STEPS))
+            };
+
             let mut geom_dims = vec![
                 arena_id,
                 seq,
@@ -2467,6 +2477,8 @@ impl MinimaxH3ImagePipeline {
                 ref_t_slot.unwrap_or(usize::MAX),
                 target_t_slot,
                 usize::from(is_pruned),
+                sparse_regime,
+                dense_step,
                 text_runs.len(),
             ];
             for (r, tag) in &text_runs {
