@@ -19228,7 +19228,9 @@ mod tests {
             );
         }
 
-        // Map c-flux2 to Ram while keeping c-sdxl at Gpu, then Release c-flux2 cleanly.
+        // In `cpu_smoke_mode: true`, `Invoke` leaves `warm_level == None`; calling `Map(Level::Ram)`
+        // on a cold construction must keep `warm_level == None` rather than falsely marking a
+        // never-loaded construction as warm in host RAM (`#4630`).
         assert!(
             session
                 .handle_command(Command::Map(Map {
@@ -19239,17 +19241,36 @@ mod tests {
                 .unwrap()
                 .ok
         );
+        assert_eq!(session.constructions["c-flux2"].warm_level, None);
+
+        // Warm both constructions to Gpu, then demote c-flux2 to Ram while keeping c-sdxl at Gpu,
+        // and Release c-flux2 cleanly.
+        for name in ["c-flux2", "c-sdxl"] {
+            assert!(
+                session
+                    .handle_command(Command::Map(Map {
+                        construction: name.into(),
+                        level: Level::Gpu,
+                        ..Default::default()
+                    }))
+                    .unwrap()
+                    .ok
+            );
+        }
         assert!(
             session
                 .handle_command(Command::Map(Map {
-                    construction: "c-sdxl".into(),
-                    level: Level::Gpu,
+                    construction: "c-flux2".into(),
+                    level: Level::Ram,
                     ..Default::default()
                 }))
                 .unwrap()
                 .ok
         );
-        assert_eq!(session.constructions["c-flux2"].warm_level, Some(Level::Ram));
+        assert_eq!(
+            session.constructions["c-flux2"].warm_level,
+            Some(Level::Ram)
+        );
         assert_eq!(session.constructions["c-sdxl"].warm_level, Some(Level::Gpu));
 
         assert!(
