@@ -28,7 +28,8 @@ A session written for one issue's proof is deleted by the PR that closes the iss
 | `multi-gpu` | LTX-2.5 text to video and a retake over two GPUs, completed with valid output (`ltx-u2-*`, se-177; the retake waits on var-040); H3 over two GPUs: a group's first and warm calls, and a fine-tune fetched during the call; a run on GPU 1 alone records its own card (`h3-second`, cr-326). Its times are benchmark ledger rows, no pass or fail (Paul 11-19: two GPUs are judged by their benchmarks, not a test). A GPU the machine says was slowed (heat or its host's power limit: `ledger.py throttled`) marks its rows `host_throttled`, never a base | one card per family, ×2 |
 | `consumer` | SDXL's fp8 lane on its float route, on a card below sm89 (`sdxl-fp8-float`, cr-338) | rtx-3060 |
 | `edit`, `upscale` | chained Qwen Image 2 edits keep the photo (se-153); each picture upscaler beats Lanczos on small JPEGs (se-147) | rtx-4090 |
-| `packages` | what a release changes, from the `--packages` checkout's source, plus what `--only` names | rtx-4090, rtx-5090 |
+| `packages` | built-in first-party package cells (`products.sh`) on the unified Rust `cozy` + Strassen candidate, plus `--only` | rtx-4090, rtx-5090 |
+| `quality` | objective image/edit/video quality & signal-integrity regression gate (`cozy-eval score` / PickScore / CLIP / DINOv2 / SSIM + `quality.py`) | rtx-4090 |
 | `rentals` | a rental idles out through updates and closes when its provider stops it (cl-1203, th-404) | cpu |
 | `kernels` | every kernel the Runtime ships, on each family it claims, against a slow reference (`suites/kernels/README.md`) | one card per family |
 | `inputs` | each package's largest inputs, the LM-heavy ones again at an 8 GiB cap (cr-279); the suite the `*-ab.sh` hooks ride on | rtx-5060-ti, rtx-5090 |
@@ -51,27 +52,23 @@ A suite is `suites/<name>/`: `cells.sh` (sourced in gate.sh: `cell`, `pkg`, `pro
 
 ## A gate
 
-1. Resolves its candidate set at $0 (`resolve.py`; `-f rent=false` or `gate.sh --preflight` stops there) and describes the
-   suites' packages on the candidate Runtime (`interfaces.sh`).
-2. Rents one fresh machine of the SKU and puts the candidate on it: `--runtime`, `--tensorfs`, `--engine`, `--packages`
-   (a checkout run from source), `--models` (held private releases).
+1. Validates unified Rust candidates (`cozy` engine tag/binary + optional `strassen` sidecar bundle/tag via `wheels.sh` & `tag_built`) at $0 (`-f rent=false` or `gate.sh --preflight`).
+2. Rents one fresh machine of the SKU and updates it with `--engine` (`cozy`) and `--strassen` (`strassen-v*` / `strassen-rc-*` / `strassen-rc-dev` / bundle), plus optional `--models` (held private releases).
 3. Runs each cell once, with new prompts and seeds, its weights downloaded first. A slow run goes on; a hung one stops
    (`--stall`, 15 min with nothing moving); a host too slow to finish before `--cap` is replaced, at most 5.
 4. Ends the rental and checks that it is gone.
-5. `analyze.py` (unified via `perf_judge.py` with `bench.py` and `ledger.py`): a cell passes when it completed, served the
-   last PASS's kernels, produced a sane output and kept its time and VRAM within the rolling median's 3σ band (SM-clock
-   normalized on `steady_ms`; slow or throttled hosts report inconclusive WARN instead of a false code-regression FAIL).
+5. `analyze.py` (unified via `perf_judge.py`, `quality.py`, `bench.py`, and `ledger.py`):
+   - **Latency & completion gate (`perf_judge.py`):** fails loudly if any model that passed in the baseline OOMs/errors, or if warm median latency regresses >10% (`MAX_WARM_REGRESSION_PCT`, plus 3σ rolling-median bar calibrated by SM clock), printing per-stage diffs.
+   - **Quality gate (`quality.py` / `suites/quality`):** fails loudly on corrupt/blank/flat outputs or objective PickScore / CLIP / DINOv2 / SSIM / `cozy-eval` drops below tolerance.
    Any GPU fault in the machine's log fails the gate.
 6. Appends a row per package run to the benchmark ledger (`ledger.py`: the tracker's `benchmarks/<sku>/<YYYY-MM>.jsonl`;
    `ledger.py compare <rows>` judges against the rolling median using the same `perf_judge.py` model). `--skip-unchanged`
    skips a cell whose last PASS asked the same of the same software.
 
-Baselines are assets of the `release-gate-baselines` release (`gate-<SKU>-<suites>.json`); a PASS with `--publish`
-replaces them, and a SKU with none needs `--establish` once.
+Baselines are assets of the `release-gate-baselines` release (`gate-<SKU>-<suites>.json`), structured after `release-gate/templates/v0.1.0-baseline.json`; a PASS with `--publish` replaces them, and a SKU with none needs `--establish` once.
 
-- **By hand:** `release-gate/gate.sh rtx-4090 --suite escaped --runtime <url#sha256=…> --publish`, in the default `~/.cozy`.
-- **From Actions:** `gh workflow run release-gate.yml -R cozy-creator/cozy-creator --ref rc/<x> -f hub=prod -f suites=<one>
-  -f skus=<sku> -f disk=<GB> -f packages_ref=<packages commit>`, from `master`, `rc/*` or `release/*`. One suite a
+- **By hand:** `release-gate/gate.sh rtx-4090 --suite quality,escaped --engine rc-0.29.0 --strassen strassen-rc-dev --publish`, in the default `~/.cozy`.
+- **From Actions:** `gh workflow run release-gate.yml -R cozy-creator/cozy-creator --ref rc/<x> -f hub=prod -f suites=<one> -f cozy=rc-<x> -f strassen=strassen-rc-dev -f skus=<sku> -f disk=<GB>`, from `master`, `rc/*` or `release/*`. One suite a
   dispatch. `hub=prod` signs in with the CI device key (environment `release-gate`). A PASS becomes the baseline only
   with `publish=true` (off by default), and only a whole suite's: with `only` or `cells` the dispatch is refused before
   anything rents. The gate's log and artifact are scrubbed (`e2e/publish/scrub.js`), and the artifact holds text only: a
@@ -81,9 +78,8 @@ replaces them, and a SKU with none needs `--establish` once.
   `verify.sh --release` also needs each `escaped.tsv` row passed, or accepted by name for that release in
   `escaped-accepted.tsv` (printed `ACCEPTED`; never one that ran and failed), or, with `--unchanged FILE`, stands on an earlier
   gate's pass when `git diff` between the two sets touches none of its `escaped-paths.tsv` paths (printed `UNCHANGED`, never as
-  passed; both sets' commits must be in the checkouts here). `promote.sh <run id>` then hands it to
-  users: PyPI, cozy Latest and Homebrew, the held models (a package release refuses a private default, th-412), the packages,
-  the worker images last.
+  passed; both sets' commits must be in `cozy-creator`). `promote.sh <run id>` then hands it to
+  users: `cozy` Latest and Homebrew (`cozy-promote.yaml`), the held models, and worker images.
 
 ## Sessions
 
@@ -96,7 +92,7 @@ Without `rent=true` it stops after the $0 pre-flight.
 rental as it boots, in a dev home on the session's RC cozy (`cozy=<dev-build run>`): the rental moves to the RC before it takes the code,
 which runs on the RC's Runtime; held by hand on the release pair, the code is refused `runtime_held` before any install. Both sends
 name the rental (the account's rentals are one pool, cl-1224).
-- **Memory work:** `ab` (cells from `packages_refs` checkouts or wheels on one pod, cold and warm, capped or with the card
+- **Memory work:** `ab` (cells comparing candidate builds or Strassen bundles on one pod, cold and warm, capped or with the card
   held), `h3-layout-caps` (se-170: one H3 Upscale request uncapped and at 6 GiB, on two pods, keeps one window
   layout).
 - **Models:** `model-ingest` puts a first-party model or an author's mirror on the Hub from a pod.

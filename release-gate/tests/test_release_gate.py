@@ -1,0 +1,905 @@
+"""Unit tests for the modernized Rust cozy + Strassen release gate tooling."""
+from __future__ import annotations
+
+import gzip
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from collections.abc import Callable
+from pathlib import Path
+from typing import cast
+
+import yaml
+from PIL import Image, ImageDraw
+
+ROOT = Path(__file__).resolve().parents[2]
+RG = ROOT / 'release-gate'
+if str(RG) not in sys.path:
+    sys.path.insert(0, str(RG))
+
+import ledger  # noqa: E402
+import perf_judge  # noqa: E402
+import quality  # noqa: E402
+from runs import GateHistory  # noqa: E402
+
+_HAS_NUMPY = importlib.util.find_spec('numpy') is not None
+
+TEMPLATE_PATH = RG / 'templates' / 'v0.1.0-baseline.json'
+
+
+def _load_quality_suite_check() -> Callable[[GateHistory], tuple[list[str], list[str]]]:
+    path = RG / 'suites' / 'quality' / 'check.py'
+    spec = importlib.util.spec_from_file_location('quality_suite_check_test', path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return cast(Callable[[GateHistory], tuple[list[str], list[str]]], getattr(mod, 'check'))
+
+
+def _make_textured_image(path: Path, *, shift: int = 0) -> None:
+    """Create a synthetic textured RGB image that passes flat/blank detection and produces deterministic SSIM."""
+    im = Image.new('RGB', (128, 128), (30, 40, 60))
+    draw = ImageDraw.Draw(im)
+    for idx in range(0, 128, 16):
+        color = ((idx * 3 + shift) % 256, (255 - idx + shift) % 256, (100 + idx * 2) % 256)
+        draw.rectangle([idx, 8, min(127, idx + 12), 118], fill=color, outline=(250, 240, 220))
+    draw.ellipse([24 + shift, 24, 96 + shift, 96], fill=(220, 120, 40), outline=(255, 255, 255))
+    im.save(path)
+
+
+def _metric_stats(mean: float) -> dict[str, float | int]:
+    return {
+        'count': 1,
+        'mean': mean,
+        'median': mean,
+        'p10': mean,
+        'p90': mean,
+        'min': mean,
+        'max': mean,
+    }
+
+
+def _rust_eval_report(
+    *,
+    verdict: str = 'PASS',
+    reasons: list[str] | None = None,
+    eval_lane: str = 'quality-benchmark',
+    pick_score: float = 0.23,
+    clip_t_sim: float = 0.35,
+    clip_i_sim: float = 0.80,
+    dinov2_i: float = 0.84,
+    ssim_luma: float | None = None,
+    item_status: str = 'ok',
+    is_degenerate: bool = False,
+    verbatim_copy_suspected: bool = False,
+    failure_flags: list[str] | None = None,
+) -> dict[str, object]:
+    """Build a fixture matching the exact `crates/cozy-eval/src/{report.rs,validity.rs}` EvalReport JSON schema."""
+    track = 'edit' if eval_lane == 'paired-parity' else 't2i'
+    track_agg: dict[str, object] = {
+        'track': track,
+        'total': 1,
+        'ok': 1 if item_status == 'ok' else 0,
+        'passed': 1 if verdict == 'PASS' else 0,
+        'pass_rate': 1.0 if verdict == 'PASS' else 0.0,
+        'vlm_sc': None,
+        'vlm_pq': None,
+        'vlm_overall': None,
+        'face_id': None,
+        'subject_sim': None,
+        'image_text_sim': _metric_stats(clip_t_sim),
+        'clip_i_sim': _metric_stats(clip_i_sim),
+        'clip_t_sim': _metric_stats(clip_t_sim),
+        'pick_score': _metric_stats(pick_score),
+        'dinov2_i': _metric_stats(dinov2_i),
+        'ssim_luma': _metric_stats(ssim_luma) if ssim_luma is not None else None,
+        'psnr_db': _metric_stats(38.5) if eval_lane == 'paired-parity' else None,
+        'elapsed_s': _metric_stats(4.2),
+        'flag_counts': {},
+    }
+    item: dict[str, object] = {
+        'model': 'sdxl',
+        'track': track,
+        'item_id': 't2i_01_counting_boxes' if track == 't2i' else 'edit_01_bg_beach_sunset',
+        'category': 'counting',
+        'is_human': False,
+        'expect_scene_change': False,
+        'status': item_status,
+        'elapsed_s': 4.2,
+        'signal': {
+            'luma_mean': 0.45,
+            'luma_std': 0.0001 if is_degenerate else 0.18,
+            'laplacian_var': 0.0 if is_degenerate else 0.025,
+            'mean_saturation': 0.0 if is_degenerate else 0.31,
+            'luma_entropy_bits': 0.0 if is_degenerate else 5.1,
+            'is_degenerate': is_degenerate,
+        },
+        'copy_paste': (
+            {
+                'ssim_luma': ssim_luma if ssim_luma is not None else 0.95,
+                'ssim_rgb': 0.94,
+                'ms_ssim': 0.94,
+                'norm_l1': 0.02,
+                'mse': 0.001,
+                'psnr_db': 38.5,
+                'frac_changed': 0.01,
+                'edge_diff': 0.02,
+                'hist_sim': 0.98,
+                'verbatim_copy_suspected': verbatim_copy_suspected,
+            }
+            if (ssim_luma is not None or verbatim_copy_suspected)
+            else None
+        ),
+        'failure_flags': failure_flags or [],
+    }
+    return {
+        'protocol': {
+            'schema_version': 1,
+            'suite_name': 'quality',
+            'eval_lane': eval_lane,
+            'changes': [],
+            'git_sha': '0123456',
+            'runtime_version': '0.1.0',
+            'machine': 'rtx-4090-test',
+            'gpu_model': 'rtx-4090',
+            'execution_lane': 'int8',
+            'seed': 42,
+            'timestamp_utc': '2026-12-15T00:00:00Z',
+            'same_pod': True,
+        },
+        'protocol_digest': 'sha256:' + ('0' * 64),
+        'models': ['sdxl'],
+        'tracks': [track],
+        'aggregates': {
+            'sdxl': {
+                'model': 'sdxl',
+                'total': 1,
+                'ok': 1 if item_status == 'ok' else 0,
+                'passed': 1 if verdict == 'PASS' else 0,
+                'pass_rate': 1.0 if verdict == 'PASS' else 0.0,
+                'vlm_sc': None,
+                'vlm_pq': None,
+                'vlm_overall': None,
+                'face_id': None,
+                'subject_sim': None,
+                'image_text_sim': _metric_stats(clip_t_sim),
+                'clip_i_sim': _metric_stats(clip_i_sim),
+                'clip_t_sim': _metric_stats(clip_t_sim),
+                'pick_score': _metric_stats(pick_score),
+                'dinov2_i': _metric_stats(dinov2_i),
+                'elapsed_s': _metric_stats(4.2),
+                'diversity': None,
+                'flag_counts': {},
+                'tracks': {track: track_agg},
+            }
+        },
+        'gate': {
+            'verdict': verdict,
+            'reasons': reasons or [],
+        },
+        'items': [item],
+    }
+
+
+class PerfJudgeRegressionTests(unittest.TestCase):
+    def test_baseline_gate_passes_within_tolerance(self) -> None:
+        template = cast(dict[str, object], json.loads(TEMPLATE_PATH.read_text()))
+        candidate_cells: dict[str, dict[str, object]] = {
+            'quality-sdxl': {
+                'status': 'completed',
+                'steady_ms': 152,  # +4.8% vs 145 ms (< 10%)
+                'execution_ms': 4450,  # +6.0% vs 4200 ms (< 10%)
+                'sm_mhz': 2520,
+                'stages': {'encode_prompt': 115.0, 'denoise': 3120.0, 'vae_decode': 420.0},
+            },
+            'quality-klein': {
+                'status': 'completed',
+                'steady_ms': 430,  # +4.9%
+                'execution_ms': 10200,  # +4.1%
+                'sm_mhz': 2520,
+                'stages': {'upsampling prompt': 1000.0, 'encode': 390.0, 'denoise': 7150.0, 'vae_decode': 760.0},
+            },
+            'quality-qwen2': {
+                'status': 'completed',
+                'steady_ms': 610,  # +3.4%
+                'execution_ms': 6650,  # +3.9%
+                'sm_mhz': 2520,
+                'stages': {'encode': 430.0, 'denoise': 4680.0, 'vae_decode': 635.0},
+            },
+            'h3': {
+                'status': 'completed',
+                'steady_ms': 29900,  # +4.9%
+                'execution_ms': 345000,  # +4.5%
+                'sm_mhz': 2520,
+                'stages': {'condition_text': 4300.0, 'denoise': 308000.0, 'decode_video': 18500.0, 'decode_audio': 1420.0},
+            },
+        }
+        report = perf_judge.evaluate_baseline_gate(candidate_cells, template)
+        self.assertTrue(report.passed, report.failures)
+        self.assertEqual(len(report.failures), 0)
+
+    def test_baseline_gate_fails_loudly_on_gt_10_pct_regression_with_stage_diff(self) -> None:
+        template = cast(dict[str, object], json.loads(TEMPLATE_PATH.read_text()))
+        candidate_cells: dict[str, dict[str, object]] = {
+            'quality-sdxl': {
+                'status': 'completed',
+                'steady_ms': 190,  # +31.0% vs 145 ms (> 10%)
+                'execution_ms': 5350,  # +27.4% vs 4200 ms (> 10%)
+                'sm_mhz': 2520,
+                'stages': {'encode_prompt': 112.0, 'denoise': 4050.0, 'vae_decode': 420.0},
+            },
+            'quality-klein': {'status': 'completed', 'steady_ms': 410, 'execution_ms': 9800, 'sm_mhz': 2520},
+            'quality-qwen2': {'status': 'completed', 'steady_ms': 590, 'execution_ms': 6400, 'sm_mhz': 2520},
+            'h3': {'status': 'completed', 'steady_ms': 28500, 'execution_ms': 330000, 'sm_mhz': 2520},
+        }
+        report = perf_judge.evaluate_baseline_gate(candidate_cells, template)
+        self.assertFalse(report.passed)
+        joined = '\n'.join(report.failures)
+        self.assertIn('quality-sdxl', joined)
+        self.assertIn('denoise 2950->4050ms (+1100ms, +37.3%)', joined)
+        self.assertIn('+10%', joined)
+
+    def test_baseline_gate_fails_loudly_on_oom_or_missing_passing_cell(self) -> None:
+        baseline: dict[str, object] = {
+            'sku': 'rtx-4090',
+            'cells': {
+                'sdxl': {'good': [{'target': 'sdxl/generate', 'gemm': [], 'attention': [], 'steady_ms': 140, 'status': 'completed'}]},
+                'klein': {'good': [{'target': 'flux.3-klein/generate_turbo', 'gemm': [], 'attention': [], 'steady_ms': 400, 'status': 'completed'}]},
+            },
+        }
+        candidate: dict[str, dict[str, object]] = {
+            'sdxl': {'status': 'failed', 'reason': 'device_out_of_memory: OOM during denoise'},
+        }
+        report = perf_judge.evaluate_baseline_gate(candidate, baseline)
+        self.assertFalse(report.passed)
+        joined = '\n'.join(report.failures)
+        self.assertIn('sdxl', joined)
+        self.assertIn('device_out_of_memory', joined)
+        self.assertIn('klein: missing in candidate', joined)
+
+    def test_empty_baseline_and_missing_metrics_and_passed_false_fail_loudly(self) -> None:
+        self.assertIsNotNone(perf_judge.is_oom_or_error({'passed': False}))
+
+        empty_report = perf_judge.evaluate_baseline_gate({'sdxl': {'status': 'completed', 'steady_ms': 100}}, {})
+        self.assertFalse(empty_report.passed)
+        self.assertTrue(any('no cells mapping' in f for f in empty_report.failures))
+
+        zero_passing_base: dict[str, object] = {
+            'cells': {
+                'sdxl': {'good': [{'status': 'failed', 'reason': 'prior failure'}]},
+            },
+        }
+        zero_report = perf_judge.evaluate_baseline_gate({'sdxl': {'status': 'completed', 'steady_ms': 100}}, zero_passing_base)
+        self.assertFalse(zero_report.passed)
+        self.assertTrue(any('zero passing cells' in f for f in zero_report.failures))
+
+        timed_base: dict[str, object] = {
+            'cells': {
+                'sdxl': {'good': [{'status': 'completed', 'steady_ms': 145, 'execution_ms': 4200}]},
+            },
+        }
+        missing_metrics_report = perf_judge.evaluate_baseline_gate({'sdxl': {'status': 'completed'}}, timed_base)
+        self.assertFalse(missing_metrics_report.passed)
+        self.assertTrue(any('timing metrics missing' in f for f in missing_metrics_report.failures), missing_metrics_report.failures)
+
+
+class QualityRegressionTests(unittest.TestCase):
+    def test_signal_integrity_and_metric_regression(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            good_a = p / 'good_a.png'
+            good_b = p / 'good_b.png'
+            blank = p / 'blank.png'
+            shifted = p / 'shifted.png'
+            _make_textured_image(good_a, shift=0)
+            _make_textured_image(good_b, shift=0)
+            Image.new('RGB', (128, 128), (0, 0, 0)).save(blank)
+            _make_textured_image(shifted, shift=22)
+
+            self.assertEqual(quality.image_signal_issues(quality.rgb(str(good_a))), [])
+            blank_issues = quality.image_signal_issues(quality.rgb(str(blank)))
+            self.assertTrue(blank_issues, 'blank image must fail signal integrity')
+            self.assertGreater(quality.compute_ssim(quality.rgb(str(good_a)), quality.rgb(str(good_b))), 0.99)
+            self.assertLess(quality.compute_ssim(quality.rgb(str(good_a)), quality.rgb(str(shifted))), 0.85)
+
+        fails, notes = quality.evaluate_quality_metrics(
+            {'pickscore': 0.225, 'clip_t': 0.34, 'dinov2_i': 0.84, 'ssim': 0.93},
+            {'pickscore': 0.23, 'clip_t': 0.35, 'dinov2_i': 0.85, 'ssim': 0.94},
+            name='clean',
+        )
+        self.assertEqual(fails, [], notes)
+
+        drop_fails, _ = quality.evaluate_quality_metrics(
+            {'pickscore': 0.18, 'clip_t': 0.25, 'dinov2_i': 0.72, 'ssim': 0.70},
+            {'pickscore': 0.23, 'clip_t': 0.35, 'dinov2_i': 0.85, 'ssim': 0.94},
+            name='regressed',
+        )
+        self.assertEqual(len(drop_fails), 4)
+        joined = '\n'.join(drop_fails)
+        self.assertIn('PickScore', joined)
+        self.assertIn('CLIP-T', joined)
+        self.assertIn('DINOv2-I', joined)
+        self.assertIn('SSIM', joined)
+
+    def test_quality_suite_and_real_cozy_eval_schema(self) -> None:
+        suite_check = _load_quality_suite_check()
+        with tempfile.TemporaryDirectory() as tmp:
+            gate_dir = Path(tmp) / 'gate'
+            files_dir = gate_dir / 'project' / 'files'
+            eval_dir = gate_dir / 'cozy-eval'
+            files_dir.mkdir(parents=True)
+            eval_dir.mkdir(parents=True)
+
+            img_path = files_dir / ('a' * 64 + '.png')
+            _make_textured_image(img_path)
+            (gate_dir / 'label').write_text('cozy0.29.0-strassen-test')
+            (gate_dir / 'cells.tsv').write_text('quality-sdxl\tsdxl/generate\t1\n')
+            (gate_dir / 'quality-sdxl.json').write_text(
+                json.dumps(
+                    {
+                        'number': 1,
+                        'status': 'completed',
+                        'target': 'sdxl/generate',
+                        'output': [{'sha256': 'sha256:' + ('a' * 64)}],
+                    }
+                )
+            )
+            good_scores = _rust_eval_report(
+                verdict='PASS',
+                eval_lane='quality-benchmark',
+                pick_score=0.23,
+                clip_t_sim=0.35,
+                clip_i_sim=0.80,
+                dinov2_i=0.84,
+                ssim_luma=0.35,  # scene-change input similarity must NOT trigger paired-parity SSIM fail
+            )
+            (eval_dir / 'scores.json').write_text(json.dumps(good_scores))
+
+            baseline = json.loads(TEMPLATE_PATH.read_text())
+            q_fails, _ = quality.check({'out': str(gate_dir), 'baseline': baseline})
+            self.assertEqual(q_fails, [], q_fails)
+            s_fails, _ = suite_check({'out': str(gate_dir), 'baseline': baseline})
+            self.assertEqual(s_fails, [], s_fails)
+
+            # Paired-parity lane enforces tracks.<track>.ssim_luma.mean against ssim_min / baseline.
+            parity_drop_scores = _rust_eval_report(
+                verdict='PASS',
+                eval_lane='paired-parity',
+                pick_score=0.23,
+                clip_t_sim=0.35,
+                clip_i_sim=0.80,
+                dinov2_i=0.84,
+                ssim_luma=0.72,
+            )
+            (eval_dir / 'scores.json').write_text(json.dumps(parity_drop_scores))
+            parity_fails, _ = quality.evaluate_cozy_eval_report(
+                str(eval_dir / 'scores.json'),
+                cast(dict[str, object], baseline['quality_eval']),
+                tolerances=baseline['tolerances'],
+            )
+            self.assertTrue(any('SSIM' in f for f in parity_fails), parity_fails)
+
+            # INDETERMINATE and DEGENERATE verdicts fail loudly regardless of casing.
+            for verdict in ('INDETERMINATE', 'indeterminate', 'DEGENERATE', 'FAIL', 'fail'):
+                v_report = _rust_eval_report(verdict=verdict, reasons=[f'verdict={verdict}'])
+                (eval_dir / 'scores.json').write_text(json.dumps(v_report))
+                vf, _ = quality.evaluate_cozy_eval_report(str(eval_dir / 'scores.json'))
+                self.assertTrue(any(verdict.upper() in f for f in vf), f'{verdict}: {vf}')
+
+            # Corrupt output + nested ItemEvalScore flags + metric drops all fail loudly.
+            Image.new('RGB', (128, 128), (128, 128, 128)).save(img_path)
+            bad_scores = _rust_eval_report(
+                verdict='FAIL',
+                reasons=['pickscore dropped below floor'],
+                pick_score=0.14,
+                clip_t_sim=0.22,
+                clip_i_sim=0.60,
+                dinov2_i=0.65,
+                item_status='missing',
+                is_degenerate=True,
+                verbatim_copy_suspected=True,
+                failure_flags=['degenerate_output', 'verbatim_copy'],
+            )
+            (eval_dir / 'scores.json').write_text(json.dumps(bad_scores))
+            bad_q_fails, _ = quality.check({'out': str(gate_dir), 'baseline': baseline})
+            joined_q = '\n'.join(bad_q_fails)
+            self.assertIn('flat/blank', joined_q)
+            self.assertIn('cozy-eval gate verdict=FAIL', joined_q)
+            self.assertIn('signal.is_degenerate=true', joined_q)
+            self.assertIn('verbatim copy suspected', joined_q)
+            self.assertIn('failure_flags=', joined_q)
+            bad_s_fails, _ = suite_check({'out': str(gate_dir), 'baseline': baseline})
+            self.assertTrue(len(bad_s_fails) >= 5, bad_s_fails)
+
+    def test_corrupt_media_and_empty_quality_suite_fail_loudly(self) -> None:
+        suite_check = _load_quality_suite_check()
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # 1. seen == 0 fails loudly in suites/quality/check.py
+            empty_gate = t / 'empty_gate'
+            empty_gate.mkdir()
+            (empty_gate / 'cells.tsv').write_text('sdxl\tsdxl/generate\t1\n')
+            empty_fails, _ = suite_check({'out': str(empty_gate), 'baseline': {}})
+            self.assertTrue(any('zero quality-*' in f for f in empty_fails), empty_fails)
+
+            # 2. Corrupt/truncated PNG + corrupt .mp4 record crisp FAILs instead of crashing or skipping.
+            bad_gate = t / 'bad_media'
+            files_dir = bad_gate / 'project' / 'files'
+            files_dir.mkdir(parents=True)
+            bad_png = files_dir / ('b' * 64 + '.png')
+            bad_png.write_bytes(b'\x89PNG\r\n\x1a\ntruncated')
+            bad_mp4 = files_dir / ('c' * 64 + '.mp4')
+            bad_mp4.write_bytes(b'not-an-mp4')
+            (bad_gate / 'cells.tsv').write_text(
+                'quality-img\tsdxl/generate\t1\n'
+                'quality-vid\tminimax-h3/generate\t2\n'
+            )
+            (bad_gate / 'prompts.tsv').write_text('quality-img\ta sharp photo\nquality-vid\ta boat\n')
+            (bad_gate / 'quality-img.json').write_text(
+                json.dumps({'number': 1, 'status': 'completed', 'target': 'sdxl/generate', 'output': [{'sha256': 'sha256:' + ('b' * 64)}]})
+            )
+            (bad_gate / 'quality-vid.json').write_text(
+                json.dumps({'number': 2, 'status': 'completed', 'target': 'minimax-h3/generate', 'output': [{'sha256': 'sha256:' + ('c' * 64)}]})
+            )
+            q_fails, _ = quality.check({'out': str(bad_gate), 'baseline': {}})
+            self.assertTrue(any('quality-img' in f and 'corrupt/unreadable image' in f for f in q_fails), q_fails)
+            self.assertTrue(any('quality-vid' in f and 'corrupt/unreadable video' in f for f in q_fails), q_fails)
+
+            s_fails, _ = suite_check({'out': str(bad_gate), 'baseline': {}})
+            self.assertTrue(any('quality-img' in f and 'corrupt/unreadable image' in f for f in s_fails), s_fails)
+            self.assertTrue(any('quality-vid' in f and 'corrupt/unreadable video' in f for f in s_fails), s_fails)
+
+
+class PlumbingAndLintTests(unittest.TestCase):
+    def test_baselines_dir_has_no_template_collision(self) -> None:
+        self.assertTrue(TEMPLATE_PATH.is_file(), f'missing template {TEMPLATE_PATH}')
+        # Ensure release-gate/baselines/*.json has no template JSON lacking `groups` for bench.py / gate.sh.
+        for json_file in (RG / 'baselines').glob('*.json'):
+            data = json.loads(json_file.read_text())
+            self.assertIn('groups', data, f'{json_file} collides with bench.py groups schema')
+
+    @unittest.skipUnless(_HAS_NUMPY, 'bench.py requires numpy')
+    def test_bench_newest_baseline_and_clock_zero_safe(self) -> None:
+        import bench
+
+        best = bench.newest_baseline(None)
+        if best is not None:
+            self.assertNotEqual(Path(best).resolve(), TEMPLATE_PATH.resolve())
+
+        # Guard ZeroDivisionError in bench.judge when clock_mhz is 0.
+        base_cell: bench.Cell = {
+            'cold': None, 'warm': {'steady_ms': 100.0, 'clock_mhz': 0.0}, 'spread': {}, 'n': 1, 'runs': [],
+            'output': None, 'failed': [], 'faults': [], 'kernels': None, 'transport': None, 'throttles': [],
+            'stages': {}, 'series': [], 'builds': [], 'senders': [], 'cold_downloaded': False,
+        }
+        cand_cell: bench.Cell = {
+            'cold': None, 'warm': {'steady_ms': 102.0, 'clock_mhz': 2500.0}, 'spread': {}, 'n': 1, 'runs': [],
+            'output': None, 'failed': [], 'faults': [], 'kernels': None, 'transport': None, 'throttles': [],
+            'stages': {}, 'series': [], 'builds': [], 'senders': [], 'cold_downloaded': False,
+        }
+        cdef: bench.CellDef = {
+            'name': 'sdxl-8g', 'group': 'rtx-4090x1', 'cap': '', 'warm': '1', 'seed': '1',
+            'target': 'sdxl/generate', 'args': '', 'before': '-', 'beats': '', 'like': '', 'route': '',
+            'comfyui': '', 'guards': '',
+        }
+        cand_gate: bench.Gate = {
+            'dir': '/tmp/gate',
+            'group': 'rtx-4090x1',
+            'pod': 'pod-b',
+            'label': 'cand',
+            'host': None,
+            'reference': {},
+            'cells': {'sdxl-8g': cand_cell},
+            'comfyui': {},
+            'invalid': None,
+            'only': [],
+        }
+        verdicts = bench.judge(
+            [cdef],
+            cand_gate,
+            {'pod': 'pod-a', 'label': 'base', 'reference': {}, 'cells': {'sdxl-8g': base_cell}, 'comfyui': {}},
+            None, [], [], None, {},
+        )
+        self.assertEqual(len(verdicts), 1)
+        self.assertEqual(verdicts[0].verdict, 'PASS')
+
+    def test_ledger_builtin_skip_and_compare_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            gate_dir = t / 'gate'
+            gate_dir.mkdir()
+            (gate_dir / 'candidate.json').write_text(
+                json.dumps({'cozy_sha256': 'a' * 64, 'strassen_sha256': 'b' * 64, 'models': []})
+            )
+            (gate_dir / 'reported.json').write_text(json.dumps({'cozy': '0.29.0', 'executor_sha256': 'b' * 64}))
+            rows_path = t / 'recorded.jsonl'
+            row = {
+                'id': 'gate:100:sdxl:1',
+                'at': '2026-12-15T00:00:00Z',
+                'source': {'kind': 'gate', 'run': '100', 'cell': 'sdxl', 'record': 1},
+                'workload': {'ask': 'ask-1'},
+                'versions': {
+                    'machine': {'cozy': '0.29.0', 'executor_sha256': 'b' * 64},
+                    'cozy_sha256': 'a' * 64,
+                    'strassen_sha256': 'b' * 64,
+                    'package': 'builtin:sdxl',
+                },
+                'outcome': {'verdict': 'PASS'},
+                'flaws': [],
+            }
+            rows_path.write_text(json.dumps(row) + '\n')
+            self.assertTrue(ledger.skip(str(gate_dir), str(rows_path), 'sdxl', 'sdxl/generate', 'ask-1', None))
+
+            # Changing strassen_sha256 must prevent skipping.
+            (gate_dir / 'candidate.json').write_text(
+                json.dumps({'cozy_sha256': 'a' * 64, 'strassen_sha256': 'c' * 64, 'models': []})
+            )
+            self.assertFalse(ledger.skip(str(gate_dir), str(rows_path), 'sdxl', 'sdxl/generate', 'ask-1', None))
+
+    def test_verify_sh_cozy_promote_contract_and_refusals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_cozy = b'#!/bin/sh\necho cozy 0.29.0\n'
+            cozy_sha = hashlib.sha256(fake_cozy).hexdigest()
+            g1 = t / 'gate-rtx-4090-quality'
+            g2 = t / 'gate-rtx-5090-quality'
+            for label, g in (('cozy0.29.0-rtx4090', g1), ('cozy0.29.0-rtx5090', g2)):
+                g.mkdir()
+                (g / 'verdict.txt').write_text('VERDICT PASS (3 cells)\n')
+                (g / 'candidate.json').write_text(
+                    json.dumps(
+                        {
+                            'label': label,
+                            'cozy': '0.29.0',
+                            'cozy_sha256': cozy_sha,
+                            'strassen': 'strassen-v0.29.15',
+                            'strassen_sha256': 'b' * 64,
+                            'models': [],
+                        },
+                        sort_keys=True,
+                    )
+                )
+
+            res = subprocess.run([str(RG / 'verify.sh'), str(g1), str(g2)], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            parsed = json.loads(res.stdout)
+            self.assertEqual(parsed['cozy_sha256'], cozy_sha)
+            self.assertNotIn('label', parsed)
+
+            # Retired --checkouts flag fails loudly.
+            chk_res = subprocess.run([str(RG / 'verify.sh'), '--checkouts', str(t), str(g1)], capture_output=True, text=True, check=False)
+            self.assertEqual(chk_res.returncode, 2)
+            self.assertIn('retired', chk_res.stderr.lower())
+
+            # Mismatched cozy_sha256 across SKU gates must fail loudly.
+            bad_cand = json.loads((g2 / 'candidate.json').read_text())
+            bad_cand['cozy_sha256'] = 'c' * 64
+            (g2 / 'candidate.json').write_text(json.dumps(bad_cand))
+            bad_res = subprocess.run([str(RG / 'verify.sh'), str(g1), str(g2)], capture_output=True, text=True, check=False)
+            self.assertNotEqual(bad_res.returncode, 0)
+
+    def test_verify_sh_strassen_rc_dev_never_falls_back_to_cozy_commit(self) -> None:
+        # Directly exercise verify.sh --release `at()` when candidate strassen='strassen-rc-dev':
+        # must fail closed (missing immutable strassen ref) rather than silently borrowing cozy_commit.
+        verify_src = (RG / 'verify.sh').read_text()
+        at_body = verify_src.split('  at() {\n', 1)[1].split('\n  }\n', 1)[0]
+        cmd = (
+            'at() {\n' + at_body + '\n}\n'
+            + 'first=\'{"cozy":"0.29.0","cozy_commit":"9d786bfa","strassen":"strassen-rc-dev"}\'\n'
+            + 'res=$(at st "$first")\n'
+            + '[ -z "$res" ] || { echo "unexpected fallback: $res" >&2; exit 9; }\n'
+            + 'cr=$(at cr "$first")\n'
+            + '[ "$cr" = "9d786bfa" ] || { echo "expected cozy_commit, got: $cr" >&2; exit 8; }\n'
+            + 'tag=$(at st \'{"strassen":"strassen-v0.29.15"}\')\n'
+            + '[ "$tag" = "strassen-v0.29.15" ] || { echo "expected strassen tag, got: $tag" >&2; exit 7; }\n'
+        )
+        res = subprocess.run(['bash', '-c', 'set -euo pipefail\n' + cmd], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_wheels_sh_bare_semver_artifact_filtering_and_tag_built(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            mock_bin = t / 'bin'
+            mock_bin.mkdir()
+            work_dir = t / 'work'
+            work_dir.mkdir()
+
+            # Build mock release archive (`cozy-x86_64-unknown-linux-gnu.tar.gz`) and mock strassen-publish archive
+            # containing symlinks, libllama.so.0, and libstrassen_kernels_sm89.so.
+            cozy_tgz = t / 'cozy-x86_64-unknown-linux-gnu.tar.gz'
+            with tarfile.open(cozy_tgz, 'w:gz') as tf:
+                info = tarfile.TarInfo('cozy-x86_64-unknown-linux-gnu/cozy')
+                payload = b'#!/bin/sh\necho cozy 0.29.0\n'
+                info.size = len(payload)
+                info.mode = 0o755
+                tf.addfile(info, io.BytesIO(payload))
+
+            ss_tgz = t / 'strassen-runtime-x86_64-unknown-linux-gnu.tar.gz'
+            with tarfile.open(ss_tgz, 'w:gz') as tf:
+                for fname, data in (
+                    ('strassen-runtime-x86_64-unknown-linux-gnu/cozy-runtime', b'rt'),
+                    ('strassen-runtime-x86_64-unknown-linux-gnu/cozy-llama', b'llama'),
+                    ('strassen-runtime-x86_64-unknown-linux-gnu/libvarena.so', b'var'),
+                    ('strassen-runtime-x86_64-unknown-linux-gnu/libllama.so.0', b'forbidden-llama'),
+                    ('strassen-runtime-x86_64-unknown-linux-gnu/libstrassen_kernels_sm89.so', b'forbidden-sidecar'),
+                ):
+                    ti = tarfile.TarInfo(fname)
+                    ti.size = len(data)
+                    ti.mode = 0o755
+                    tf.addfile(ti, io.BytesIO(data))
+                sym = tarfile.TarInfo('strassen-runtime-x86_64-unknown-linux-gnu/cozy-llm')
+                sym.type = tarfile.SYMTYPE
+                sym.linkname = 'cozy-llama'
+                tf.addfile(sym)
+
+            cozy_sha = hashlib.sha256(cozy_tgz.read_bytes()).hexdigest()
+            cozy_sha_file = t / 'cozy-x86_64-unknown-linux-gnu.tar.gz.sha256'
+            cozy_sha_file.write_text(f'{cozy_sha}  cozy-x86_64-unknown-linux-gnu.tar.gz\n')
+
+            mock_gh = mock_bin / 'gh'
+            mock_gh.write_text(
+                f"""#!/bin/bash
+set -eu
+if [ "$1" = release ] && [ "$2" = download ]; then
+  tag=$3; shift 3; dir=. pat=""
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -D) dir=$2; shift 2 ;;
+      -p) pat=$2; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  if [ "$tag" = v0.29.0 ]; then
+    if [[ $pat == *.sha256 ]]; then
+      cp "{cozy_sha_file}" "$dir/cozy-x86_64-unknown-linux-gnu.tar.gz.sha256"
+    else
+      cp "{cozy_tgz}" "$dir/cozy-x86_64-unknown-linux-gnu.tar.gz"
+    fi
+    exit 0
+  fi
+  exit 1
+elif [ "$1" = run ] && [ "$2" = download ]; then
+  dir=.
+  while [ $# -gt 0 ]; do
+    case $1 in -D) dir=$2; shift 2 ;; *) shift ;; esac
+  done
+  cp "{ss_tgz}" "$dir/strassen-runtime-x86_64-unknown-linux-gnu.tar.gz"
+  exit 0
+fi
+exit 1
+"""
+            )
+            mock_gh.chmod(mock_gh.stat().st_mode | stat.S_IEXEC)
+            env = dict(os.environ, PATH=f'{mock_bin}:{os.environ["PATH"]}', GITHUB_ACTIONS='true')
+
+            # 1. Bare semver `0.29.0` resolves via `gh release download v0.29.0`, NOT `gh run download 0.29.0`.
+            semi = subprocess.run(
+                [str(RG / 'wheels.sh'), '0.29.0', 'artifact:999/strassen-runtime'],
+                cwd=str(work_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(semi.returncode, 0, semi.stderr)
+            out_lines = semi.stdout.splitlines()
+            self.assertEqual(out_lines[0], '--engine')
+            self.assertTrue(Path(out_lines[1]).is_file())
+            self.assertEqual(out_lines[2], '--strassen')
+            packed = Path(out_lines[3])
+            self.assertTrue(packed.is_file())
+            with gzip.open(packed, 'rb') as gz, tarfile.open(fileobj=gz, mode='r:') as tf:
+                members = tf.getmembers()
+                names = {m.name for m in members}
+                self.assertEqual(names, {'cozy-runtime', 'cozy-llama', 'cozy-llm', 'libvarena.so'})
+                self.assertTrue(all(m.isreg() and not m.issym() for m in members))
+
+            # 2. Invalid cozy candidate fails loudly (exit 2).
+            bad = subprocess.run([str(RG / 'wheels.sh'), 'bogus-ref', ''], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(bad.returncode, 2)
+
+            # 3. machines.sh `tag_built` fails loudly when GitHub release is missing.
+            tb = subprocess.run(
+                ['bash', '-c', f'source "{RG / "machines.sh"}" && tag_built strassen strassen-v99.0.0'],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(tb.returncode, 0)
+
+    def test_varena_ab_tag_no_unbound_arg_collapse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            out_dir = t / 'out'
+            out_dir.mkdir()
+            b_eng = t / 'cozy-base'
+            c_eng = t / 'cozy-cand'
+            for label, p in (('0.29.0', b_eng), ('0.29.1', c_eng)):
+                p.write_text(f'#!/bin/sh\necho cozy {label}\n')
+                p.chmod(p.stat().st_mode | stat.S_IEXEC)
+
+            # Source varena-ab.sh under `set -uo pipefail` with tag strassen (empty AB_BASE_ES/AB_CAND_ES)
+            # and verify REAL ab_arm -> ab_on executes all 5 args cleanly without $5 unbound collapse.
+            state_file = t / 'machine-state.json'
+            state_file.write_text(
+                json.dumps(
+                    {
+                        'status': {
+                            'version': '0.0.0',
+                            'executor_backend': 'strassen',
+                            'executor_sha256': '',
+                            'started_at_ms': 1,
+                            'gpus': [{'memory_limit_bytes': 0}],
+                        }
+                    }
+                )
+            )
+            harness = t / 'test_varena.sh'
+            harness.write_text(
+                f"""#!/bin/bash
+set -uo pipefail
+HERE="{RG}"
+OUT="{out_dir}"
+CLI=mock-cli
+M=mock-pod
+R=100
+expect() {{ echo "EXPECT:$*"; }}
+log() {{ echo "LOG:$*"; }}
+pkg() {{ echo "$1/$2"; }}
+cell() {{ echo "CELL:$1:$2"; }}
+pod_derived() {{ echo "derived 0 memo 0 peaks 0 kernels 0 jit 0 cached_gib 0"; }}
+pod_derived_zero() {{ return 0; }}
+sleep() {{ :; }}
+AB_BASE_ENGINE="{b_eng}"
+AB_ENGINE="{c_eng}"
+AB_BASE_STRASSEN=strassen-v0.29.14
+AB_STRASSEN=strassen-v0.29.15
+AB_SKIP=" ab-h3-off ab-qwen4mp-off ab-sdxl-off ab-klein-off ab-ideogram-off ab-h3-8 ab-qwen4mp-8 ab-sdxl-8 ab-klein-8 ab-h3-6 ab-qwen4mp-6 ab-sdxl-6 ab-klein-6 "
+mock-cli() {{
+  local eng="" lim="0"
+  [ "${{1:-}}" = "--json" ] && shift
+  if [ "${{1:-}}" = machine ] && [ "${{2:-}}" = update ]; then
+    shift 3
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --engine) eng=$2; shift 2 ;;
+        --gpu-memory-limit)
+          if [ "$2" = off ]; then lim=0; else lim=$(( ${{2%GiB}} << 30 )); fi
+          shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    local ver="0.29.0"
+    [ "$eng" = "{c_eng}" ] && ver="0.29.1"
+    python3 - "{state_file}" "$ver" "$lim" <<'PY'
+import json, sys
+path, ver, lim = sys.argv[1], sys.argv[2], int(sys.argv[3])
+cur = json.loads(open(path).read())
+cur['status']['version'] = ver
+cur['status']['started_at_ms'] = int(cur['status']['started_at_ms']) + 1
+cur['status']['gpus'][0]['memory_limit_bytes'] = lim
+open(path, 'w').write(json.dumps(cur))
+PY
+    echo '{{"ok":true}}'
+    return 0
+  fi
+  if [ "${{1:-}}" = machine ] && [ "${{2:-}}" = show ]; then
+    cat "{state_file}"
+    return 0
+  fi
+  return 0
+}}
+. "{RG / 'varena-ab.sh'}"
+ab_arm base 6 sdxl ab-sdxl-6 -released
+"""
+            )
+            res = subprocess.run(['bash', str(harness)], capture_output=True, text=True, check=False, cwd=str(out_dir))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn('CELL:ab-sdxl-6-0-released:sdxl/generate', res.stdout)
+            self.assertIn('CELL:ab-peers-sdxl-0:sdxl/generate', res.stdout)
+            self.assertNotIn('unbound variable', res.stderr)
+            self.assertNotIn('EXPECT:varena-ab FAIL', res.stdout)
+            self.assertNotIn('did not go on', res.stdout)
+
+    def test_retired_python_flags_and_wheels_fail_loudly(self) -> None:
+        for flag in ('--runtime', '--runtime-wheel', '--tensorfs', '--tensorfs-wheel', '--packages'):
+            res = subprocess.run(
+                [str(RG / 'gate.sh'), 'rtx-4090', '--suite', 'quality', flag, 'legacy.whl'],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 2, f'{flag}: {res.stderr}')
+            self.assertIn('retired', res.stderr.lower())
+
+        for arg_pair in (('cozy_runtime-0.50.0.whl', ''), ('released', 'tensorfs-0.28.0.whl')):
+            res = subprocess.run([str(RG / 'wheels.sh'), *arg_pair], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 2)
+            self.assertIn('retired', res.stderr.lower())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_bin = t / 'cozy'
+            fake_bin.write_text('#!/bin/sh\necho cozy 0.29.0\n')
+            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+
+            fake_strassen_dir = t / 'strassen'
+            fake_strassen_dir.mkdir()
+            (fake_strassen_dir / 'cozy-runtime').write_text('#!/bin/sh\nexit 0\n')
+
+            res = subprocess.run([str(RG / 'wheels.sh'), str(fake_bin), 'strassen-v0.29.15'], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.splitlines(), ['--engine', str(fake_bin), '--strassen', 'strassen-v0.29.15'])
+
+            # gate.sh --preflight succeeds offline at $0 on local Rust cozy + Strassen artifact dir without invoking cargo.
+            clean_env = {k: v for k, v in os.environ.items() if k not in ('CI', 'GITHUB_ACTIONS')}
+            gate_out = t / 'preflight-gate'
+            pre = subprocess.run(
+                [str(RG / 'gate.sh'), 'rtx-4090', '--suite', 'quality', '--out', str(gate_out), '--preflight', '--engine', str(fake_bin), '--strassen', str(fake_strassen_dir)],
+                capture_output=True,
+                text=True,
+                env=clean_env,
+                check=False,
+            )
+            self.assertEqual(pre.returncode, 0, pre.stdout + pre.stderr)
+            self.assertIn('VERDICT PASS', pre.stdout)
+            self.assertTrue((gate_out / 'candidate' / 'strassen-bundle.tar.gz').is_file())
+
+        def_res = subprocess.run([str(RG / 'defaults.sh'), '--packages'], capture_output=True, text=True, check=False)
+        self.assertEqual(def_res.returncode, 2)
+        self.assertIn('retired', def_res.stderr.lower())
+
+        pro_res = subprocess.run([str(RG / 'promote.sh'), '--phases', 'pypi', '123'], capture_output=True, text=True, check=False)
+        self.assertEqual(pro_res.returncode, 2)
+        self.assertIn('retired', pro_res.stderr.lower())
+
+    def test_workflows_and_errexit_lint_valid(self) -> None:
+        lint = subprocess.run([str(RG / 'errexit-lint.sh')], cwd=str(ROOT), capture_output=True, text=True, check=False)
+        self.assertEqual(lint.returncode, 0, lint.stdout + lint.stderr)
+
+        rg_wf = cast(dict[object, object], yaml.safe_load((ROOT / '.github' / 'workflows' / 'release-gate.yml').read_text()))
+        on_section = cast(dict[str, object], rg_wf[True] if True in rg_wf else rg_wf['on'])
+        inputs = cast(dict[str, object], cast(dict[str, object], on_section['workflow_dispatch'])['inputs'])
+        self.assertIn('cozy', inputs)
+        self.assertIn('strassen', inputs)
+        for legacy_key in ('runtime_wheel', 'tensorfs_wheel', 'packages_ref'):
+            self.assertNotIn(legacy_key, inputs)
+
+        nightly_txt = (ROOT / '.github' / 'workflows' / 'rc-nightly.yaml').read_text()
+        self.assertNotIn('cozy-creator/cozy-runtime', nightly_txt)
+        self.assertNotIn('cozy-creator/packages', nightly_txt)
+        nightly_wf = cast(dict[object, object], yaml.safe_load(nightly_txt))
+        self.assertIn('jobs', nightly_wf)
+        nightly_on = cast(dict[str, object], nightly_wf[True] if True in nightly_wf else nightly_wf['on'])
+        nightly_inputs = cast(dict[str, dict[str, object]], cast(dict[str, object], nightly_on['workflow_dispatch'])['inputs'])
+        self.assertEqual(nightly_inputs['gpu_suites']['default'], 'quality')
+
+        promote_txt = (ROOT / '.github' / 'workflows' / 'cozy-promote.yaml').read_text()
+        self.assertIn('release-gate/verify.sh "$GATE"', promote_txt)
+        self.assertIn('.cozy_sha256', promote_txt)
+
+        # Ensure zero removed built-in targets or legacy unbound variables remain in active suite scripts/TSVs.
+        active_files = list((RG / 'suites').glob('*/cells.sh')) + [
+            RG / 'suites' / 'bench' / 'cells.tsv',
+            RG / 'suites' / 'varena' / 'differential' / 'cell.sh',
+            RG / 'escaped.tsv',
+            RG / 'escaped-paths.tsv',
+        ]
+        for path in active_files:
+            content = path.read_text()
+            self.assertNotIn('qwen-image/', content, str(path))
+            self.assertNotIn('ideogram-4/', content, str(path))
+            self.assertNotIn('seedvr2/', content, str(path))
+
+
+if __name__ == '__main__':
+    unittest.main()

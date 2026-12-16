@@ -44,9 +44,8 @@ cand() {
     *) echo "$1" ;;
   esac
 }
-RT=$(cand "$RT") && TF=$(cand "$TF") || { expect publish-candidates FAIL "a candidate wheel didn't fetch or match its sha256"; verdict; }
-[ -z "$RT$TF" ] || cozy --json machine update local ${RT:+--runtime "$RT"} ${TF:+--tensorfs "$TF"} -y > machine-update.json 2>&1 \
-  || { expect publish-candidates FAIL "the machine refused the candidates: $(tail -c 300 machine-update.json)"; verdict; }
+RT=$(cand "$RT") && TF=$(cand "$TF") || { expect publish-candidates FAIL "a candidate didn't fetch or match its sha256"; verdict; }
+[ -z "$RT$TF" ] || { echo "error: suite publish's legacy --runtime/--tensorfs wheel updates are retired; built-in packages ship inside unified Rust cozy/strassen" >&2; exit 2; }
 
 . "$HERE/e2e/run.sh"
 run_project "$OUT/project" || { expect publish-candidates FAIL "no project"; verdict; }

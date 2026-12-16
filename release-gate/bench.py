@@ -658,7 +658,12 @@ def judge(defs: list[CellDef], cand: Gate, base: Group | None, version: str | No
         host_warned = False
         if b and b['n'] and c['n']:
             bw = b['warm']
-            scaled = not d['cap'] and 'clock_mhz' in w and 'clock_mhz' in bw and not same_pod
+            scaled = (
+                not d['cap']
+                and not same_pod
+                and (w.get('clock_mhz') or 0) > 0
+                and (bw.get('clock_mhz') or 0) > 0
+            )
             clock = w['clock_mhz'] / bw['clock_mhz'] if scaled else 1.0
             pod_sd = 0.0 if same_pod else POD_SD if scaled else POD_SD_UNSCALED
             if not scaled and not same_pod:
@@ -675,10 +680,13 @@ def judge(defs: list[CellDef], cand: Gate, base: Group | None, version: str | No
                     cand_mhz=w.get('clock_mhz'), base_mhz=bw.get('clock_mhz'),
                     gpu_part=gpu, same_pod=same_pod, capped=bool(d['cap']),
                 )
-                limit = threshold(b, c, k, pod_sd)
+                limit = min(threshold(b, c, k, pod_sd), perf_judge.MAX_WARM_REGRESSION_PCT) if host_throttled is False and not d['cap'] else threshold(b, c, k, pod_sd)
                 v.ratios[k] = (raw, cal, limit)
                 if cal > 1 + limit and (k != 'total_ms' or w[k] - bw[k] > TOTAL_FLOOR_MS):
+                    stage_diff = perf_judge.format_stage_diff(b.get('stages') or {}, c.get('stages') or {})
                     msg = f"{k[:-3]} {w[k] / 1000:.2f} s, {cal:.2f}x its baseline's {bw[k] / 1000:.2f} s (raw {raw:.2f}x; at most {1 + limit:.2f}x)"
+                    if stage_diff and k == 'total_ms':
+                        msg += f" [{stage_diff}]"
                     if host_throttled:
                         v.notes.append(f"WARN (inconclusive, host_throttled): {msg}")
                         host_warned = True

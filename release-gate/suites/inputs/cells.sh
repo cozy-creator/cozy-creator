@@ -52,19 +52,21 @@ loads() {
   expect "$1-loads" "$([ "${ms:-0}" -lt 240000 ] && echo PASS || echo FAIL)" "run $(cat "$c.number"): its longest model load $((${ms:-0} / 1000)) s"
 }
 PH3_46479="<p1> make her hair light brunette pastel pink, she holds a small pistol in her right hand. Get rid of the orange blob at the bottom left"
-INPUTS_RELEASED=$(awk '$1 == "runtime" {print $2}' machine-fresh.txt)
-if [ -n "$RWF" ] && [ -n "$INPUTS_RELEASED" ] && [ "$INPUTS_RELEASED" != "$rt" ] && { [ -z "$ONLY" ] || [[ $ONLY == *,ph3-46479,* ]]; }; then
+INPUTS_BASE_STRASSEN=${INPUTS_BASE_STRASSEN:-}
+INPUTS_FRESH_SHA=$(jq -r '.status.executor_sha256 // empty' machine-fresh.json 2>/dev/null || true)
+[ -n "$INPUTS_FRESH_SHA" ] || INPUTS_FRESH_SHA=$("$CLI" --json machine show "$M" 2>/dev/null | jq -r '.status.executor_sha256 // empty' || true)
+if [ -n "$SSF" ] && [ -n "$INPUTS_BASE_STRASSEN" ] && [ "$INPUTS_FRESH_SHA" != "${es:-}" ] && { [ -z "$ONLY" ] || [[ $ONLY == *,ph3-46479,* ]]; }; then
   pictures p 1 2
-  if "$CLI" machine update "$M" --runtime "$INPUTS_RELEASED" -y > inputs-released.log 2>&1; then
+  if "$CLI" machine update "$M" --strassen "$INPUTS_BASE_STRASSEN" -y > inputs-released.log 2>&1; then
     run_cell "$OUT" ph3-46479-released "$(pkg p-h3-image generate)" --on "$M" references:="$PICS" seed:=$((R + 900)) \
       instructions="$PH3_46479" > /dev/null 2>&1 || true
-    log "inputs: ph3-46479 on Runtime $INPUTS_RELEASED: run $(cat ph3-46479-released.number 2>/dev/null) \
+    log "inputs: ph3-46479 on base Strassen $INPUTS_BASE_STRASSEN: run $(cat ph3-46479-released.number 2>/dev/null) \
 $(run_get "$OUT" ph3-46479-released '.status + " " + (.reason.code // "") + " " + (.reason.message // "")' | head -c 300)"
   else
-    log "inputs: Runtime $INPUTS_RELEASED did not go on: $(tail -c 300 inputs-released.log)"
+    log "inputs: base Strassen $INPUTS_BASE_STRASSEN did not go on: $(tail -c 300 inputs-released.log)"
   fi
-  "$CLI" machine update "$M" --runtime "$RWF" -y > inputs-candidate.log 2>&1 ||
-    { expect inputs-candidate FAIL "the candidate did not go back on: $(tail -c 300 inputs-candidate.log)"; return 0; }
+  "$CLI" machine update "$M" --strassen "$SSF" -y > inputs-candidate.log 2>&1 ||
+    { expect inputs-candidate FAIL "the candidate Strassen bundle did not go back on: $(tail -c 300 inputs-candidate.log)"; return 0; }
 fi
 run_inputs() {  # run_inputs <suffix> <seed offset>: every cell, named with <suffix>, its seed past the other passes
   local x=$1 o=$2
@@ -96,15 +98,15 @@ run_inputs() {  # run_inputs <suffix> <seed offset>: every cell, named with <suf
   cell "flux2-max$x" "$(pkg flux-2 generate_turbo)" references:="$PICS" prompt="$MENTIONS$(words $LONG "$MENTIONS")" \
     megapixels:=4 prompt_upsampling:=true seed:=$((R + 907 + o))
   fits "flux2-max$x"
-  # The longest prompt: its edit reads what its text rope holds and warns (se-119; 0.9.0 failed, run 46545).
-  cell "qwen-image-max$x" "$(pkg qwen-image generate)" references:="$PICS" prompt="$MENTIONS$(words $LONG "$MENTIONS")" \
+  # The longest prompt on Qwen-Image-2 Turbo at 2 MP (replaced retired qwen-image; se-119).
+  cell "qwen-image-max$x" "$(pkg qwen-image-2 generate_turbo)" references:="$PICS" prompt="$MENTIONS$(words $LONG "$MENTIONS")" \
     megapixels:=2 seed:=$((R + 908 + o))
   fits "qwen-image-max$x"
   pictures f 4 1
   cell "fibo-max$x" "$(pkg fibo-2 generate)" references:="$PICS" prompt="$MENTIONS$(words $LONG "$MENTIONS")" \
     megapixels:=1 prompt_upsampling:=true seed:=$((R + 909 + o))
   fits "fibo-max$x"
-  cell "ideogram-max$x" "$(pkg ideogram-4 generate)" prompt="$(words $LONG)" prompt_upsampling:=true seed:=$((R + 910 + o))
+  cell "ideogram-max$x" "$(pkg ideogram-4-6 generate)" prompt="$(words $LONG)" magic_prompt:=true seed:=$((R + 910 + o))
   fits "ideogram-max$x"
   pictures d 16 2
   # The describer's images bind by kind, as positional files.

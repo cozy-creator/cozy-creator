@@ -1,15 +1,15 @@
 #!/bin/bash
-# Release regression gate (tracker design ci-v2 §3): before every publish of cozy, the Runtime, TensorFS or a
-# first-party package. Any FAIL blocks the publish. Runs by hand through the default ~/.cozy, and from
-# .github/workflows/release-gate.yaml on a runner signed in with `cozy login --key`.
-#   gate.sh <SKU> --suite name,... [--gpus N] [--out DIR] [--establish] [--publish] [--runtime F|URL] [--tensorfs F|URL]
-#           [--engine BIN|URL] [--packages DIR] [--models org/name@version,...] [--only cell,cell] [--before FILE]...
+# Release regression gate (tracker design ci-v2 §3): before every publish of cozy or Strassen runtime.
+# Any FAIL blocks promotion. Runs by hand through the default ~/.cozy, and from .github/workflows/release-gate.yml on
+# a runner signed in with `cozy login --key`.
+#   gate.sh <SKU> --suite name,... [--gpus N] [--out DIR] [--establish] [--publish] [--engine BIN|TAG|URL]
+#           [--strassen TAG|PATH|URL] [--models org/name@version,...] [--only cell,cell] [--before FILE]...
 #           [--cells FILE]... [--first pkg,...] [--cli BIN] [--disk GB] [--on MACHINE] [--stall MIN]
 #           [--cap MIN] [--group NAME] [--corpus RUN] [--hub prod|isolated] [--skip-unchanged] [--preflight]
-# --preflight: the $0 checks alone (the candidates fetch, and the set resolves on the machine it would rent: resolve.py); nothing is
-# built or rented.
+# Retired Python-era flags (--runtime, --runtime-wheel, --tensorfs, --tensorfs-wheel, --packages) fail loudly (exit 2).
+# --preflight: the $0 checks alone (candidates fetch/verify without renting pods or invoking cargo).
 # --skip-unchanged: a cell whose last PASS on <SKU> in the benchmark ledger asked the same (ledger.py ask: its arguments, files
-# by content) of the same cozy, Runtime, TensorFS, attention table, held models and package code is not run; the log and the
+# by content) of the same cozy, Strassen executor, attention table, and held models is not run; the log and the
 # verdict name the row it stands on (ledger.py skip; tracker design/benchmark-ledger.md §4). It pins the scenario, seeds and
 # reference picture a gate otherwise draws. The kernels and execution suites always run.
 # --hub: in CI, the Hub this gate rents on (e2e/test-hub.sh require_ci_rental_hub): prod, tensorhub.com, or a verified isolated one.
@@ -22,16 +22,15 @@
 # --suite runs those suites (suites/<name>/: README.md says what each proves and costs); there is no default, the
 # release agent chooses. A suite's cells.sh runs once the candidate is on, and its check.py in analyze.py; the baseline
 # is gate-<SKU>-<suites>.json.
-# A candidate is a release by number (0.43.1: the machine fetches it, as on a pod booted from an older worker image), or a
-# URL https://…#sha256=<hex>: fetched here, held by its digest, and sent as a file
-# (`cozy machine update --runtime/--tensorfs/--engine <path>`).
+# A candidate is a release tag (`v0.29.0`, `strassen-v0.29.15`), a rolling RC release/run (`rc-0.29.0`, `strassen-rc-dev`),
+# a local binary/bundle, or a URL https://…#sha256=<hex>: fetched here, held by its digest, and sent via
+# `cozy machine update --engine <path> --strassen <tag|path>`.
 # One FRESH rental. The candidate goes on with $CLI's `machine update`, never the candidate binary's: a cozy of another
 # version talking to a shared Calcifer restarts it on a route it lacks. The update fails unless the
 # machine then runs it; the set the machine reports is the gate's label. Then each cell runs ONCE (e2e/run.sh)
-# with a scenario prompt from scenarios.tsv and fresh seeds. A cell runs the root (first-party) package users get, or
-# from source the --packages checkout's dir of it, with the Triton sets its release would ship (that checkout's
-# scripts/triton.sh, built while the rental boots): nothing untested is published (Paul 11-13). --models names the held
-# private model releases the set uses, which the promotion makes public (candidate.json). A cell another suite ran, or one known-failing.json parks on the SKU (its "cells"), does not run.
+# with a scenario prompt from scenarios.tsv and fresh seeds. --models names the held private model releases the set uses,
+# which promotion makes public (candidate.json). A cell another suite ran, or one known-failing.json parks on the SKU
+# (its "cells"), does not run.
 # candidate.json records the set the verdict is for (release-gate/verify.sh reads it before a promotion).
 # analyze.py holds each cell against the SKU's baseline, gate-<SKU>.json on the `release-gate-baselines`
 # release; a SKU with none needs --establish. --publish uploads a PASS as the SKU's new baseline.
@@ -45,8 +44,8 @@ fi
 HERE=$2 BEGAN=$3 HOST=$4 BEGUN_IN=$PWD; shift 4; ARGS=("$@")
 . "$HERE/machines.sh"
 REPO=cozy-creator/cozy-creator TAG=release-gate-baselines
-SKU=$1; shift; CAND=() ONLY= EXTRA=() BEFORE=() CLI=cozy DISK=400 OUT= PKGS= ESTABLISH= PUBLISH= MODELS= SUITES= K= CLIP= GPUS= FIRST= ON= STALL=15 STALL_STAGE=30 SEEDS= SCENARIO=
-BIN= RW= TW= TD= CAP=300 HOSTS=5 GROUP= CORPUS= HUB_TARGET=isolated SKIP_UNCHANGED= PREFLIGHT=
+SKU=$1; shift; CAND=() ONLY= EXTRA=() BEFORE=() CLI=cozy DISK=400 OUT= ESTABLISH= PUBLISH= MODELS= SUITES= K= CLIP= GPUS= FIRST= ON= STALL=15 STALL_STAGE=30 SEEDS= SCENARIO=
+BIN= SS= SSF= TD= TDF= CAP=300 HOSTS=5 GROUP= CORPUS= HUB_TARGET=isolated SKIP_UNCHANGED= PREFLIGHT=
 while [ $# -gt 0 ]; do
   case $1 in
     --establish) ESTABLISH=1; shift; continue;;
@@ -68,11 +67,12 @@ while [ $# -gt 0 ]; do
     --stall) STALL=$2;;
     --cap) CAP=$2;;
     --hub) HUB_TARGET=$2;;
-    --packages) PKGS=$(cd "$2" && pwd);;
     --models) MODELS=$2;;
-    --runtime|--runtime-wheel) RW=$2;;
-    --tensorfs|--tensorfs-wheel) TW=$2;;
     --engine) TD=$2;;
+    --strassen) SS=$2;;
+    --runtime|--runtime-wheel|--tensorfs|--tensorfs-wheel|--packages)
+      echo "error: $1 is retired (Python runtime/tensorfs/packages wheels removed); use unified Rust --engine and --strassen instead" >&2
+      exit 2;;
     --seeds) SEEDS=$2;;
     --scenario) SCENARIO=$2;;
     *) echo "unknown argument $1" >&2; exit 2;;
@@ -88,92 +88,71 @@ OUT=${OUT:-$PWD/gate-$SKU-$(date -u +%Y%m%dT%H%MZ)}
 B=$OUT/baseline
 mkdir -p "$B"; cd "$OUT"; : > cells.tsv
 log() { echo "$(date -u +%H:%M:%SZ) $*" | tee -a gate.log; }
-# The chosen suites' own packages: described on the machine's Runtime once it reports one (`gate-packages`, below).
-mapfile -t GATE_PKGS < <(for s in ${SUITES//,/ }; do find "$HERE/suites/$s" -name pyproject.toml -not -path '*/.venv/*' -printf '%h\n'; done | sort -u)
-# fetch <file|URL#sha256=hex>: the candidate as a file here, its digest checked.
+# fetch <kind> <file|dir|tag|URL#sha256=hex>: resolve a candidate into a local file/bundle or validated tag.
 fetch() {
-  local f
-  case $1 in
+  local kind=$1 val=$2 f out
+  local -a resolved
+  case $val in
     '') return 0;;
-    *://*#sha256=*) mkdir -p "$OUT/candidate"; n=$(basename "${1%%#*}")
-      f=$OUT/candidate/$(printf '%b' "${n//%/\\x}")  # the file's own name: a URL's %2B is a local version's +
-      [ -f "$f" ] || curl -fsSL --retry 5 --retry-all-errors "${1%%#*}" -o "$f" || { log "cannot fetch ${1%%#*}"; return 1; }
-      [ "$(sha256sum "$f" | cut -d' ' -f1)" = "${1##*#sha256=}" ] || { log "$f does not hash to ${1##*#sha256=}"; return 1; };;
-    *://*) log "$1 names no #sha256="; return 1;;
-    *) f=$1; [ -f "$f" ] || [[ $f =~ ^[0-9]+\.[0-9]+\.[0-9]+([+.-][0-9A-Za-z.+-]*)?$ ]] || { log "no file or release $f"; return 1; };;
+    *.whl) log "retired Python wheel '$val' is not accepted for $kind"; return 1;;
+    *://*#sha256=*) mkdir -p "$OUT/candidate"; n=$(basename "${val%%#*}")
+      f=$OUT/candidate/$(printf '%b' "${n//%/\\x}")
+      [ -f "$f" ] || curl -fsSL --retry 5 --retry-all-errors "${val%%#*}" -o "$f" || { log "cannot fetch ${val%%#*}"; return 1; }
+      [ "$(sha256sum "$f" | cut -d' ' -f1)" = "${val##*#sha256=}" ] || { log "$f does not hash to ${val##*#sha256=}"; return 1; };;
+    *://*) log "$val names no #sha256="; return 1;;
+    *)
+      if [ -f "$val" ] || { [ "$kind" = strassen ] && [ -d "$val" ]; }; then
+        f=$(realpath "$val")
+      elif [ "$kind" = cozy ] && { [ "$val" = released ] || [[ $val =~ ^(v|rc-|dev-build:|rc-dev:|artifact:) ]] || [[ $val =~ ^[0-9]+$ ]] || [[ $val =~ ^[0-9]+\.[0-9]+\.[0-9]+([+.-][0-9A-Za-z.+-]*)?$ ]]; }; then
+        out=$("$HERE/wheels.sh" "$val" "") || { log "cannot resolve cozy candidate $val"; return 1; }
+        [ -z "$out" ] && f='' || { mapfile -t resolved <<< "$out"; f=${resolved[1]:-}; }
+      elif [ "$kind" = strassen ] && { [ "$val" = strassen-rc-dev ] || [[ $val =~ ^(strassen-rc-dev:|artifact:) ]] || [[ $val =~ ^[0-9]+$ ]]; }; then
+        out=$("$HERE/wheels.sh" "" "$val") || { log "cannot resolve strassen candidate $val"; return 1; }
+        [ -z "$out" ] && f='' || { mapfile -t resolved <<< "$out"; f=${resolved[1]:-}; }
+      elif [ "$kind" = strassen ] && [[ $val =~ ^strassen-(v|rc-)[A-Za-z0-9._-]+$ ]]; then
+        f=$val
+      else
+        log "no file, dir, or valid $kind release '$val'"; return 1
+      fi
+      ;;
   esac
   echo "$f"
 }
-RWF=$(fetch "$RW") && TWF=$(fetch "$TW") && TDF=$(fetch "$TD") || exit 1
-# A Runtime or TensorFS asked by version is the build of its own tag (tag_built, machines.sh): refused here, before a rental.
-for c in "cozy_runtime:$RWF" "tensorfs:$TWF"; do
-  v=${c#*:}; [ -n "$v" ] && [ ! -f "$v" ] || continue
-  why=$(tag_built "${c%%:*}" "$v") || { log "$why"; exit 1; }
-done
-# The candidate set resolves before any rental, and before anything is built here (resolve.py; 44195951427 rented a 4090 for
-# 10 min to learn that its Runtime refused its TensorFS; 44238862903 ran an RC Runtime on the Hub's TensorFS, xs-216): the
-# Runtime takes the TensorFS the machine will run, a candidate's or its Hub's target, and every package of the checkout and
-# the suites the Runtime. An RC Runtime build given with no TensorFS takes the RC's TensorFS build beside it: the RC is its
-# URL's (`…/rc-<x.y.z>/…`), else this checkout's (`<x.y.z>-dev`). A conflict ends the gate here, at $0. --on: the machine as
-# it is, so only what was given is held together.
-RESOLVE=("${GATE_PKGS[@]}")
-[ -z "$PKGS" ] || for d in "$PKGS"/*/; do grep -qs cozy.application "$d/pyproject.toml" && RESOLVE+=("${d%/}"); done
-RC=$(sed -n 's|.*/releases/download/rc-\([0-9][0-9.]*\)/.*|\1|p' <<< "$RW")
-[ -n "$RC" ] || RC=$(sed -n 's/^version = "\([0-9.]*\)-dev"$/\1/p' "$HERE/../Cargo.toml" | head -1)
-HUB_URL=https://tensorhub.com
-[ "$HUB_TARGET" = prod ] || HUB_URL=${COZY_HUB_URL:-}
-[ -z "$ON" ] || HUB_URL=
-if ! said=$(uv run -q --no-project --with packaging python -I "$HERE/resolve.py" --hub "$HUB_URL" --rc "$RC" "${RWF:-}" "${TWF:-}" "${RESOLVE[@]}" 2>&1); then
-  log "the candidate set does not resolve: $(paste -sd';' <<< "$said")"
-  printf 'FAIL candidate set: %s\nVERDICT FAIL (candidate set does not resolve)\n' "$(paste -sd';' <<< "$said")" | tee verdict.txt
-  exit 1
+TDF=$(fetch cozy "$TD") && SSF=$(fetch strassen "$SS") || exit 1
+if [ -n "$TDF" ] && [ -f "$TDF" ]; then
+  chmod +x "$TDF"
+  BIN=$("$TDF" --version 2>/dev/null | awk '{print $2}')
+  [ -n "$BIN" ] || { log "$TDF is not an executable cozy binary"; exit 1; }
+elif [ -n "$TDF" ]; then
+  BIN=$TDF
+  why=$(tag_built cozy "$TDF") || { log "$why"; exit 1; }
 fi
-if [[ $said == tensorfs=* ]]; then
-  # Named from here on: a gate started again on another host takes the same build (`again`).
-  TW=${said#tensorfs=}; TWF=$(fetch "$TW") || exit 1; ARGS+=(--tensorfs "$TW")
-  log "TensorFS $(basename "$TWF" | cut -d- -f2): rc-$RC's build, beside the RC Runtime $(basename "$RWF" | cut -d- -f2)"
+WANT_SS_SHA= SS_NAME=
+if [ -n "$SSF" ]; then
+  if [ -d "$SSF" ]; then
+    # Pack directory deterministically via wheels.sh into candidate/strassen-bundle.tar.gz so digest matches executor_sha256.
+    bundle="$OUT/candidate/strassen-bundle.tar.gz"
+    "$HERE/wheels.sh" --pack-strassen "$SSF" "$bundle" || { log "cannot pack Strassen directory $SSF"; exit 1; }
+    SSF=$bundle
+  fi
+  if [ -f "$SSF" ]; then
+    WANT_SS_SHA=$(sha256sum "$SSF" | cut -d' ' -f1)
+    SS_NAME=${SS:-$(basename "$SSF")}
+  else
+    why=$(tag_built strassen "$SSF") || { log "$why"; exit 1; }
+    SS_NAME=$SSF
+  fi
 fi
-# --preflight (release-gate.yml's rent=false): the $0 checks alone.
+# --preflight (release-gate.yml's rent=false): $0 validation alone (zero cargo build, zero pod rental).
 if [ -n "$PREFLIGHT" ]; then
-  log "pre-flight: the candidate set resolves${RWF:+, Runtime $(basename "$RWF" | cut -d- -f2)}${TWF:+, TensorFS $(basename "$TWF" | cut -d- -f2)}; nothing rented"
-  echo "VERDICT PASS (pre-flight: the candidate set resolves; nothing rented)" | tee verdict.txt
+  log "pre-flight: cozy=${TDF:-released}${BIN:+ ($BIN)}, strassen=${SSF:-pod-default}${WANT_SS_SHA:+ (${WANT_SS_SHA:0:12})}; nothing rented"
+  echo "VERDICT PASS (pre-flight: Rust cozy + strassen candidates verified; nothing rented)" | tee verdict.txt
   exit 0
-fi
-# Local code, a --packages checkout's or the suites' own, warms through this helper (e2e/warm.py --stage-code).
-if [ -n "$PKGS" ] || [ ${#GATE_PKGS[@]} -gt 0 ]; then
-  # With the checkout's toolchain (rust-toolchain.toml, as e2e.yaml builds): cargo runs here, outside the checkout, where
-  # rustup would take this computer's default (1.91 failed the workspace's 1.99).
-  toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$HERE/../rust-toolchain.toml")
-  { rustup toolchain install "$toolchain" --profile minimal &&
-    cargo "+$toolchain" build --quiet --locked --manifest-path "$HERE/../Cargo.toml" -p api --example stage-code; } > stage-code-build.log 2>&1 \
-    || { log "could not build local-source staging helper: $(tail -c 500 stage-code-build.log)"; exit 1; }
-  # Built in cargo's own target directory for the checkout, never in this gate's output: there its 0.9 GB went up with
-  # every artifact (889 MB of gate 44384060967's 911).
-  RUN_CODE_STAGE=$(cargo "+$toolchain" metadata --no-deps --format-version 1 --manifest-path "$HERE/../Cargo.toml" 2>> stage-code-build.log |
-    jq -r .target_directory)/debug/examples/stage-code
-  [ -x "$RUN_CODE_STAGE" ] || { log "no staging helper at $RUN_CODE_STAGE: $(tail -c 300 stage-code-build.log)"; exit 1; }
-fi
-# The --packages checkout's packages that declare Triton sets: built into it while the rental boots (`pkg` waits for one).
-if [ -n "$PKGS" ] && [ -x "$PKGS/scripts/triton.sh" ]; then
-  for d in "$PKGS"/*/; do
-    d=${d%/}
-    [ -f "$d/pyproject.toml" ] && grep -rqs --include='*.py' 'TritonKernels(' "$d" || continue
-    # Building or built already (a gate started again on another host): left to it.
-    st=$(cat "kernels-${d##*/}.status" 2>/dev/null) || st=
-    if [ -f "kernels-${d##*/}.log" ] && { [ -z "$st" ] || [ "$st" = 0 ]; }; then continue; fi
-    rm -f "kernels-${d##*/}.status"
-    ( "$PKGS/scripts/triton.sh" "$d" > "kernels-${d##*/}.log" 2>&1; echo $? > "kernels-${d##*/}.status" ) &
-  done
 fi
 # expect <check> PASS|FAIL|SKIP <what happened>: a CLI-behaviour check (cells/*.sh); analyze.py fails the gate on a FAIL.
 expect() { printf '%s\t%s\t%s\n' "$1" "$2" "$(tr '\n\t\r' '   ' <<< "$3" | cut -c1-400)" >> expect.tsv; log "$1: $2 $3"; }
-if [ -f "$TDF" ]; then
-  chmod +x "$TDF"; BIN=$("$TDF" --version | awk '{print $2}')
-  [ -n "$BIN" ] || { log "$TD is not a cozy binary"; exit 1; }
-elif [ -n "$TDF" ]; then
-  BIN=$TDF  # a release by number: the machine fetches it (cozy machine update --engine 0.22.1)
-fi
-[ -z "$RWF" ] || CAND+=(--runtime "$RWF"); [ -z "$TWF" ] || CAND+=(--tensorfs "$TWF"); [ -z "$TDF" ] || CAND+=(--engine "$TDF")
+[ -z "$TDF" ] || CAND+=(--engine "$TDF")
+[ -z "$SSF" ] || CAND+=(--strassen "$SSF")
 BK=$SKU${SUITES:+-${SUITES//,/-}}  # the baseline's name
 echo "$BK" > "$OUT/baseline-key"  # release-gate.yml's baseline job publishes under it
 gh release download "$TAG" -R "$REPO" -D "$B" -p "gate-$BK.json" -p "ref-$SKU.*" -p "ref-$SKU-clip.mp4" 2>/dev/null
@@ -306,9 +285,8 @@ ahead() {
         [ -n "$s$w" ] && echo "$s $w" || echo "no run: $(tail -c 200 "ahead-$k.err" | tr '\n' ' ')")"
     return 0
   fi
-  # Local code warms through the staging helper, built only for --packages; without it (suite bench's calibrate) the
-  # cell's first run installs it, as the run of any untimed cell would.
-  [[ $target != .* && $target != /* ]] || [ -n "${RUN_CODE_STAGE:-}" ] || return 0
+  # Built-in packages live inside cozy/strassen (`<pkg>/<fn>`); local fixture targets warm when invoked.
+  [[ $target != .* && $target != /* ]] || return 0
   run_warm_cell "$OUT" "$name-weights" "$target" downloaded --on "$M" "${want[@]}" ||
     expect "$name-weights" FAIL "run $(cat "$name-weights.number") $(run_get "$OUT" "$name-weights" .status): $(run_get "$OUT" "$name-weights" '.reason.message')"
   run_warm_cell "$OUT" "$name-weights-off" "$target" off --on "$M" > "$name-weights-off.log" 2>&1 || log "$name: API warming off: $(tail -c 300 "$name-weights-off.log")"
@@ -328,7 +306,7 @@ warm_ahead() {
     [ "$p" != hunyuan-image-3 ] && declare -F "$f" > /dev/null || continue
     while read -r pk fn; do
       t=$(pkg "$pk" "$fn")
-      [[ $t != .* && $t != /* ]] || [ -n "${RUN_CODE_STAGE:-}" ] || continue
+      [[ $t != .* && $t != /* ]] || continue
       k=$(printf '%s' "$t " | sha1sum | cut -c1-16)
       [ ! -e "ahead/$k.queued" ] || continue
       : > "ahead/$k.queued"; queue+=("$k" "$t")
@@ -394,7 +372,7 @@ cell() {
   for s in "$@"; do case $s in caption=*) caption=${s#caption=} captioned=1 ;; *) inputs+=("$s") ;; esac; done
   asked=$(python3 -I "$HERE/ledger.py" ask ${STOP:+--stop "$STOP"} --harness "${HARNESS:-}" "$target" "${inputs[@]}")
   if [ -n "$SKIP_UNCHANGED" ] && [ -z "${REPLAY:-}" ] && [[ " kernels execution " != *" ${SUITE:-} "* ]]; then
-    said=$(python3 -I "$HERE/ledger.py" skip "$OUT" ledger-recorded.jsonl "$name" "$target" "$asked" ${PKGS:+--packages "$PKGS"}) && s=1 || s=
+    said=$(python3 -I "$HERE/ledger.py" skip "$OUT" ledger-recorded.jsonl "$name" "$target" "$asked") && s=1 || s=
     log "$said"
     if [ -n "$s" ]; then
       SKIPPED[$name]=${CELL_GROUP:-${SUITE:-}}$'\x1f'$(printf '%q ' STOP="${STOP:-}" TWIN="${TWIN:-}" HARNESS="${HARNESS:-}" \
@@ -429,30 +407,15 @@ cell() {
   printf '%s\t%s\n' "$name" "$asked" >> asks.tsv
   log "$name run $n $(run_get "$OUT" "$name" .status)$(jq -r 'select(.error) | ": " + .error.message' "$name.ndjson" 2>/dev/null | head -1)"
 }
-# pkg <package> <fn>: the root package's function users get, or the --packages checkout's dir of it, once its Triton sets
-# are built (a build that failed is the cell's FAIL `kernels-<package>`, and the run compiles them as a source run did).
+# pkg <package> <fn>: the unified built-in target `<package>/<fn>`.
 pkg() {
-  local d=
-  [ -z "$PKGS" ] || d=$PKGS/$1/pyproject.toml
-  if [ -n "$d" ] && grep -qs cozy.application "$d"; then
-    d=$(dirname "$d")
-    if [ -f "kernels-${d##*/}.log" ]; then
-      while [ ! -s "kernels-${d##*/}.status" ]; do sleep 2; done
-      if [ "$(cat "kernels-${d##*/}.status")" != 0 ] && ! grep -q "^kernels-${d##*/}"$'\t' expect.tsv 2>/dev/null; then
-        expect "kernels-${d##*/}" FAIL "its Triton sets did not build: $(tail -c 300 "kernels-${d##*/}.log")" >&2
-      fi
-    fi
-    # One that takes another package of the checkout from the Hub (`{ index = "tensorhub" }`) takes it from the checkout by path:
-    # cozy stages a package's first-party siblings itself (cl-1211, `api::code::siblings`).
-    ln -sfn "$d" "$OUT/${d##*/}"
-    echo "./${d##*/}/$2"
-  else echo "$1/$2"; fi
+  echo "$1/$2"
 }
 output() { run_output "$OUT" "$1" "$2"; }
 # box <name> <file> <description>: the file as a described box of the gate's project (run_box), its mention; nothing without a file.
 box() { local b; [ -f "$2" ] && b=$(run_box "$@" 2>> box.err) && printf '%s\tsha256:%s\n' "$b" "$(sha256sum < "$2" | cut -d' ' -f1)" >> boxes.tsv && echo "<$b>"; }
 . "$HERE/products.sh"
-log "gate on $SKU (suites ${SUITES//,/ }): scenario $NAME, seeds from $R, candidate: ${CAND[*]:-released}${PKGS:+ packages $PKGS}${MODELS:+ models $MODELS}, cli: $CLI"
+log "gate on $SKU (suites ${SUITES//,/ }): scenario $NAME, seeds from $R, candidate: ${CAND[*]:-released}${MODELS:+ models $MODELS}, cli: $CLI"
 [ "$HOST" = 1 ] || log "host $HOST of $HOSTS: $(cat slow-*/host-slow | paste -sd';')"
 [ -z "$ON" ] || { M=$ON; BEFORE=(); }
 # acquisition <rental>: the Hub's acquisition attempt while the rental boots, every 5 s into acquisition.jsonl (cl-684).
@@ -660,6 +623,7 @@ hold() {
   done
 }
 hold & KEEP=$!
+"$CLI" --json machine show "$M" > machine-fresh.json 2>/dev/null || true
 "$CLI" machine show "$M" > machine-fresh.txt 2>&1
 # The engine every later update names: the candidate's file, else the pod's own. A dev build is named by its file on the RC's
 # release, held to its SHA256SUMS digest: its version alone is refused once the RC moves past it (rc_build_absent).
@@ -669,17 +633,17 @@ if [ -z "$td" ]; then
   if [[ $td == *-dev+g* ]]; then
     tda=cozy-$td-linux-x86_64 tdu=https://github.com/$REPO/releases/download/rc-${td%%-dev*}
     tds=$(curl -fsSL --retry 3 "$tdu/SHA256SUMS" 2>/dev/null | awk -v a="$tda" '$2 == a {print $1}')
-    tdf=; [ -z "$tds" ] || tdf=$(fetch "$tdu/${tda//+/%2B}#sha256=$tds") || tdf=
+    tdf=; [ -z "$tds" ] || tdf=$(fetch cozy "$tdu/${tda//+/%2B}#sha256=$tds") || tdf=
     if [ -n "$tdf" ]; then td=$tdf; else log "the pod's cozy $td: no file of it on rc-${td%%-dev*}, named by version"; fi
   fi
 fi
 echo "$td" > gate-engine
-# reported: $M's cozy, Runtime and TensorFS into $v $rt $tfs once it reports them (a fresh pod does once up); empty
-# when it ends first, or Calcifer answers a typed error.
+# reported: $M's cozy version, commit, executor_backend, and executor_sha256 into $v $cm $eb $es once reported;
+# empty when it ends first, or Calcifer answers a typed error.
 reported() {
   local show st
   while show=$("$CLI" --json machine show "$M" 2>/dev/null); do
-    IFS='|' read -r v rt tfs st <<< "$(jq -r '[(.status // {} | .version, .runtime, .tensorfs), .state] | map(. // "") | join("|")' <<< "$show")"
+    IFS='|' read -r v cm eb es st <<< "$(jq -r '[(.status // {} | .version, .commit, .executor_backend, .executor_sha256), .state] | map(. // "") | join("|")' <<< "$show")"
     [ -z "$v" ] && [ "$st" != ending ] && [ "$st" != ended ] || return 0; sleep 5
   done
 }
@@ -703,41 +667,30 @@ if [ ${#CAND[@]} -gt 0 ]; then
     [ "$code" != 0 ] && grep -q '"file_not_held"' update.json && [ "$try" -lt 3 ] || break
     log "candidate on $M: file_not_held, sending again in 30 s"; sleep 30
   done
-  log "candidate on $M: exit $code $(jq -c 'select(.machine and .engine)' update.json 2>/dev/null)"
+  log "candidate on $M: exit $code $(jq -c '{machine, engine, executor, executor_sha256}' update.json 2>/dev/null)"
   [ "$code" = 0 ] || notinstalled "cozy machine update exit $code: $(jq -r 'select(.error) | "\(.error.code): \(.error.message)"' update.json 2>/dev/null) $(tail -c 300 update.log | tr '\n' ' ')"
 fi
 "$CLI" machine show "$M" > machine.txt 2>&1
 reported
-[ -n "$v" ] && [ -n "$rt" ] && [ -n "$tfs" ] || notinstalled "$M reports no cozy, Runtime and TensorFS (cozy ${v:-?}, Runtime ${rt:-?}, TensorFS ${tfs:-?})"
-expect candidate-installed PASS "$M runs cozy $v, Runtime $rt, TensorFS $tfs"
-# The chosen suites' own packages, described as this machine describes them, on the Runtime it runs: one the package
-# contract refuses fails here by name, whatever its cells do (22 of 25 were refused from 0.43.1 to 0.45.0, unseen: xs-174).
-# Judged by its package lines (`ok   <suite>/<package>:`, `FAIL <suite>/<package>:`), each package's own verdict.
-if [ ${#GATE_PKGS[@]} -gt 0 ]; then
-  "$HERE/interfaces.sh" --runtime "${RWF:-$rt}" ${TWF:+--tensorfs "$TWF"} ${PKGS:+--packages "$PKGS"} --out interfaces "${GATE_PKGS[@]}" > gate-packages.txt 2>&1
-  gate_refused=$(grep -E '^FAIL [^ :]+/[^ :]+:' gate-packages.txt | cut -c1-160 | paste -sd';')
-  gate_read=$(grep -cE '^ok   [^ :]+/[^ :]+:' gate-packages.txt)
-  if [ -z "$gate_refused" ] && [ "$gate_read" = "${#GATE_PKGS[@]}" ]; then
-    expect gate-packages PASS "$gate_read of ${#GATE_PKGS[@]} described on Runtime $rt"
-  else
-    expect gate-packages FAIL "${gate_refused:-$gate_read of ${#GATE_PKGS[@]} described: $(tail -n 2 gate-packages.txt | paste -sd' ')}"
-  fi
+[ -n "$v" ] || notinstalled "$M reports no cozy version"
+if [ -n "$SSF" ]; then
+  [ "$eb" = strassen ] || notinstalled "$M reports executor_backend='${eb:-none}', expected strassen"
+  [ -z "$WANT_SS_SHA" ] || [ "$es" = "$WANT_SS_SHA" ] || notinstalled "$M reports executor_sha256='${es:-none}', expected '$WANT_SS_SHA'"
 fi
-# The candidate's attention table: served.py holds every unpinned cell's kernels to it (xs-171).
-[ -z "$RWF" ] || unzip -p "$RWF" cozy_runtime/internal/attention_table.json > attention-table.json 2>/dev/null || rm -f attention-table.json
-# The set the verdict is for (verify.sh, promote.sh): each candidate's version, as the machine reports it, and digest.
-# Components with no candidate are not named: a --before FILE may move them on its SKU only.
-LABEL=cozy$v-rt$rt-tfs$tfs${PKGS:+-packages$(git -C "$PKGS" rev-parse --short HEAD)}${MODELS:+-models$(cksum <<< "$MODELS" | cut -d' ' -f1)}
+expect candidate-installed PASS "$M runs cozy $v${cm:+ ($cm)}, executor ${eb:-strassen}${es:+ (${es:0:12})}"
+# The set the verdict is for (verify.sh, cozy-promote.yaml): each candidate's version/tag and digest.
+LABEL=cozy$v${eb:+-$eb}${es:+-${es:0:8}}${MODELS:+-models$(cksum <<< "$MODELS" | cut -d' ' -f1)}
 echo "$LABEL" > label; log "gate $LABEL"
-digest() { [ ! -f "$1" ] || sha256sum "$1" | cut -d' ' -f1; }  # a release by number has no file here
-jq -n --arg label "$LABEL" --arg cozy "${TDF:+$v}" --arg runtime "${RWF:+$rt}" --arg tensorfs "${TWF:+$tfs}" --arg cozy_sha256 "$(digest "$TDF")" \
-  --arg runtime_wheel "$(basename "${RWF:-}")" --arg runtime_sha256 "$(digest "$RWF")" --arg tensorfs_wheel "$(basename "${TWF:-}")" \
-  --arg tensorfs_sha256 "$(digest "$TWF")" --arg models "${MODELS//,/ }" --arg packages_ref "${PKGS:+$(git -C "$PKGS" rev-parse HEAD)}" \
+digest() { [ ! -f "$1" ] || sha256sum "$1" | cut -d' ' -f1; }  # a release by tag/number has no file here
+SS_SHA=${WANT_SS_SHA:-${es:-}}
+jq -n --arg label "$LABEL" --arg cozy "${TDF:+$v}" --arg cozy_sha256 "$(digest "$TDF")" --arg cozy_commit "${cm:-}" \
+  --arg strassen "${SSF:+$SS_NAME}" --arg strassen_sha256 "$SS_SHA" --arg executor_backend "${eb:-}" --arg executor_sha256 "${es:-}" \
+  --arg models "${MODELS//,/ }" \
   -S '$ARGS.named | .models |= (split(" ") | map(select(. != "")) | sort)' > candidate.json
 printf '%s\n' ${SUITES//,/ } > suites
 printf '%s\n' ${ONLY//,/ } > only  # what --only chose, for a suite's check.py (empty: everything)
 # What --skip-unchanged versions a cell by (ledger.py built): the software the machine reported, and this SKU's recorded rows.
-jq -n --arg cozy "$v" --arg runtime "$rt" --arg tensorfs "$tfs" '$ARGS.named' > reported.json
+jq -n --arg cozy "$v" --arg commit "$cm" --arg executor_backend "$eb" --arg executor_sha256 "$es" --arg strassen "${SS_NAME:-$eb}" '$ARGS.named' > reported.json
 if [ -n "$SKIP_UNCHANGED" ] && ! timeout 600 python3 -I "$HERE/ledger.py" query --sku "$SKU" > ledger-recorded.jsonl 2> ledger-recorded.err; then
   log "skip-unchanged: no ledger to read, every cell runs: $(tail -c 300 ledger-recorded.err)"; : > ledger-recorded.jsonl
 fi
@@ -766,17 +719,9 @@ verdict=${PIPESTATUS[0]}
 # The benchmark ledger (ledger.py): a row per package run into ledger.jsonl, each with its cell's verdict (what
 # --skip-unchanged stands on), appended to the tracker's benchmarks/ where this machine can push (CI: the
 # TRACKER_LEDGER_KEY deploy key). A suite that caps VRAM itself leaves its rows' cap unsaid: the records do not carry it.
-# Each --packages package a cell ran, described on the machine's Runtime (interfaces.sh: no GPU, seconds a package), so a row's
-# shape takes the function's own defaults for what its request left out (ledger.py defaults).
-if [ -n "$PKGS" ]; then
-  ran=$(jq -r 'objects | .target // empty' ./*.json 2> /dev/null | sed -n 's#^local/\([^/@]*\)/.*#\1#p' | sort -u)
-  dirs=(); for p in $ran; do [ -f "$PKGS/$p/pyproject.toml" ] && [ ! -f "interfaces/$p.json" ] && dirs+=("$PKGS/$p"); done
-  [ ${#dirs[@]} = 0 ] || "$HERE/interfaces.sh" --runtime "${RWF:-$rt}" ${TWF:+--tensorfs "$TWF"} --packages "$PKGS" --out interfaces "${dirs[@]}" \
-    > interfaces.log 2>&1 || log "ledger: not every package described for its defaults: $(grep -E '^FAIL' interfaces.log | head -3 | paste -sd';')"
-fi
 ledger_cap=off
 for s in ${SUITES//,/ }; do ! grep -qs -- --gpu-memory-limit "$HERE/suites/$s/cells.sh" || ledger_cap=; done
-{ python3 -I "$HERE/ledger.py" rows "$OUT" --sku "$SKU" --source "$([ "$SUITES" = bench ] && echo bench || echo gate)" ${PKGS:+--packages "$PKGS"} \
+{ python3 -I "$HERE/ledger.py" rows "$OUT" --sku "$SKU" --source "$([ "$SUITES" = bench ] && echo bench || echo gate)" \
     ${ledger_cap:+--cap "$ledger_cap"} > ledger.jsonl && timeout 600 python3 -I "$HERE/ledger.py" append ledger.jsonl; } > ledger.log 2>&1 ||
   log "ledger: rows kept in ledger.jsonl for ledger.py backfill: $(tail -c 300 ledger.log)"
 [ "$verdict" = 0 ] || exit 1

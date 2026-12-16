@@ -5,19 +5,19 @@
 # an entry no cell launched. On a card with two GPUs each runs again as GPU 1, what a group's follower is. Paul 11-04:
 # "prior to a release, all of our kernels should be exercised at least once".
 KD=$HERE/suites/kernels
-# Every launch against its kernel, read from the source here: the Runtime the machine runs, and --packages.
-kernels_whl=$RWF
-if [ -z "$kernels_whl" ]; then
-  kernels_whl=$OUT/kernels-runtime.whl
-  curl -fsSL --retry 5 -o "$kernels_whl" \
-    "https://github.com/cozy-creator/cozy-runtime/releases/download/v$rt/cozy_runtime-$rt-cp312-abi3-manylinux_2_28_x86_64.whl" || kernels_whl=
-fi
-rm -rf "$OUT/kernels-runtime"
-if [ -n "$kernels_whl" ] && unzip -q "$kernels_whl" 'cozy_runtime/*' -d "$OUT/kernels-runtime"; then
-  python3 -I "$KD/static_check.py" "$OUT/kernels-runtime" ${PKGS:+"$PKGS"} > static-check.txt 2>&1 \
-    && expect kernels-static PASS "$(tail -n 1 static-check.txt)" || expect kernels-static FAIL "$(tail -n 3 static-check.txt)"
+# Every launch against its kernel when a legacy Runtime source tree is supplied; unified Rust Strassen builds are verified natively.
+kernels_whl=${RWF:-}
+kernels_pkgs=${PKGS:-}
+if [ -n "$kernels_whl" ] && [ -f "$kernels_whl" ]; then
+  rm -rf "$OUT/kernels-runtime"
+  if unzip -q "$kernels_whl" 'cozy_runtime/*' -d "$OUT/kernels-runtime"; then
+    python3 -I "$KD/static_check.py" "$OUT/kernels-runtime" ${kernels_pkgs:+"$kernels_pkgs"} > static-check.txt 2>&1 \
+      && expect kernels-static PASS "$(tail -n 1 static-check.txt)" || expect kernels-static FAIL "$(tail -n 3 static-check.txt)"
+  else
+    expect kernels-static FAIL "cannot unpack cozy_runtime wheel $kernels_whl"
+  fi
 else
-  expect kernels-static FAIL "no source of Runtime $rt to read"
+  expect kernels-static SKIP "unified Rust Strassen runtime (${es:-${SS_NAME:-strassen}}) uses native CUDA kernels; no Python cozy_runtime wheel"
 fi
 cell kernels-inventory "$KD/drive/inventory" --gpus=1
 kernels_list=$(run_get "$OUT" kernels-inventory .result.detail | jq -r '.names[]' 2>/dev/null)

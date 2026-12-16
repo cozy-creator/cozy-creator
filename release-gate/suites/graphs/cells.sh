@@ -48,8 +48,10 @@ gcap() {
 gcap off
 # gcopy <package>: the checkout's package with its memoization out, at ./graphs/<package>.
 gcopy() {
+  local pdir=${PKGS:-}
+  [ -n "$pdir" ] && [ -d "$pdir/$1" ] || return 1
   rm -rf "${G:?}/$1"; mkdir -p "$G/$1"
-  tar -C "$PKGS/$1" --exclude=.venv --exclude=__pycache__ -cf - . | tar -C "$G/$1" -xf - &&
+  tar -C "$pdir/$1" --exclude=.venv --exclude=__pycache__ -cf - . | tar -C "$G/$1" -xf - &&
     { grep -rlE --include='*.py' 'memoize=' "$G/$1" || true; } |
     xargs -r sed -i -E -e '/^ *memoize=(True|Memoize\(requires=\["seed"\]\)),$/d' -e 's/, *memoize=True//; s/memoize=True, *//'
 }
@@ -224,7 +226,7 @@ if gwant graphs-operands; then
   # The machine's executor environment: an earlier cell's, else the SDXL copy's install makes one.
   gop_py() { timeout 60 "$CLI" machine ssh "$M" -- "ls -t /var/lib/cozy/engine/generations/*/env/bin/python 2> /dev/null | head -1" < /dev/null 2> /dev/null | tail -n 1; }
   gopy=$(gop_py)
-  if [[ $gopy != /var/lib/cozy/* ]] && [ -n "$PKGS" ] && gcopy sdxl; then
+  if [[ $gopy != /var/lib/cozy/* ]] && [ -n "${PKGS:-}" ] && gcopy sdxl; then
     "$CLI" package install ./graphs/sdxl --on "$M" > graphs-operands-install.log 2>&1; gopy=$(gop_py)
   fi
   # gop_said <case> <jq>: that case's report, read by the filter.

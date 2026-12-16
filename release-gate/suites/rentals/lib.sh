@@ -5,11 +5,11 @@
 RT=${RT:-$OUT/rentals}; mkdir -p "$RT"
 # The stop cell's throwaway SSH key: never under $OUT, whose files are uploaded (a public repo's artifacts are public).
 KEY=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/rentals-ssh.XXXXXX")/pod-ssh
-# show <machine> <field>: `cozy machine show --json`'s state, idle deadline (unix ms), reason, offline or runtime.
+# show <machine> <field>: `cozy machine show --json`'s state, idle deadline (unix ms), reason, offline or strassen/executor_sha256.
 show() {
   "$CLI" --json machine show "$1" 2>/dev/null | jq -r --arg f "$2" '
     if $f == "deadline" then (.status.idle_deadline_ms // 0)
-    elif $f == "runtime" then (.status.runtime // "")
+    elif $f == "strassen" or $f == "executor_sha256" then (.status.executor_sha256 // "")
     elif $f == "version" then (.status.version // "")
     elif $f == "offline" then (.offline // "")
     else (.[$f] // "") end'

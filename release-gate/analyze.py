@@ -15,7 +15,17 @@ accept = '--accept' in sys.argv
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import lm, quality, served, swap  # noqa: E402
-from perf_judge import BAR, HOST_FLOOR_MS, ROLLING_WINDOW, SLOW_HOST, judge_metric, throttled_reason  # noqa: E402
+from perf_judge import (  # noqa: E402
+    BAR,
+    HOST_FLOOR_MS,
+    MAX_WARM_REGRESSION_PCT,
+    ROLLING_WINDOW,
+    SLOW_HOST,
+    extract_stages,
+    format_stage_diff,
+    judge_metric,
+    throttled_reason,
+)
 from runs import JSON, STEP_EXTRA_MS, STEP_RATIO, Baseline, Cell, Gate, Good, KnownFailing, Observation, Run, RunRecord, slow_steps  # noqa: E402
 import bench  # noqa: E402  (release-gate/bench.py: suite bench's judging)
 
@@ -44,8 +54,9 @@ SUITE_CHECKS: dict[str, Check] = {
     'attention': _load_suite_check('attention'),
     'escaped': _load_suite_check('escaped'),
     'progress': _load_suite_check('progress'),
+    'quality': _load_suite_check('quality'),
     'bench': bench.check,
-}  # runtime, packages: quality, lm and swap; hub: its expect rows
+}  # runtime, packages, quality: quality, lm and swap; hub: its expect rows
 CHECKS: list[Check] = [quality.check, lm.check, swap.check, served.check, _load_suite_check('contract')] + [SUITE_CHECKS[s] for s in SUITES if s in SUITE_CHECKS]
 # Unified regression judging (perf_judge.py): rolling median over the last ROLLING_WINDOW clean runs on the same SKU,
 # SM-clock normalization on steady_ms when clocks are available, and max(bar, 3 * sqrt(sd_base^2 + sd_cand^2 + pod_sd^2)).
@@ -218,7 +229,7 @@ for name, target, number in cells:
     c = summary[name] = {'blocking': blocking, 'run': run.number, 'target': canonical(target), 'gemm': gemm, 'attention': attn, 'graphs': run.graphs,
                          'execution_ms': None if stopped else run.execution_ms, 'step1_ms': round(s[0]) if s else None, 'step1_read_ms': round(reads), 'to_step1_ms': run.to_step1_ms,
                          'vram_mb': vram and vram['added'], 'host': {leg: legs[leg] for leg in HOST_LEGS if leg in legs},
-                         'steady_ms': round(sum(s[1:]) / len(s[1:])) if len(s) > 1 else None, 'sm_mhz': sm_mhz, 'files': list(run.outputs)}
+                         'steady_ms': round(sum(s[1:]) / len(s[1:])) if len(s) > 1 else None, 'sm_mhz': sm_mhz, 'stages': run.stages, 'files': list(run.outputs)}
     for i, ms, ref, what in slow_steps(canonical(target), s):
         if i == 1:
             continue  # step 1 is judged as load + step 1 against the known-good (to_step1_ms)
@@ -231,7 +242,14 @@ def image(name: str) -> Image.Image | None:
     p = [f for f in c['files'] if f.endswith(('.png', '.webp', '.jpg'))]
     if not p:
         fails.append(f'{name}: no image output'); return None
-    im = Image.open(p[0]); a = np.asarray(im.convert('RGB')).astype(float)
+    try:
+        with Image.open(p[0]) as opened:
+            opened.load()
+            im = opened.copy()
+        a = np.asarray(im.convert('RGB')).astype(float)
+    except (OSError, ValueError, RuntimeError) as exc:
+        fails.append(f'{name}: corrupt/unreadable image {os.path.basename(p[0])}: {exc}')
+        return None
     if a.std() < 10: fails.append(f'{name}: flat image (std {a.std():.1f})')
     return im
 
@@ -267,9 +285,15 @@ for n, min_h, min_frames in (('h3', 700, 300), ('seedvr2', 1000, 20)):
     if vids:
         p = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-count_packets', '-show_entries',
                             'stream=height,nb_read_packets', '-of', 'csv=p=0', vids[-1]], capture_output=True, text=True)
-        h, fr = (int(x) for x in p.stdout.strip().split(',')[:2])
-        notes.append(f'{n}: {h}p, {fr} frames')
-        if h < min_h or fr < min_frames: fails.append(f'{n}: video {h}p, {fr} frames')
+        try:
+            if p.returncode != 0:
+                raise ValueError(p.stderr.strip() or f'exit {p.returncode}')
+            h, fr = (int(x) for x in p.stdout.strip().split(',')[:2])
+        except ValueError as exc:
+            fails.append(f'{n}: corrupt/unreadable video {os.path.basename(vids[-1])}: {exc}')
+        else:
+            notes.append(f'{n}: {h}p, {fr} frames')
+            if h < min_h or fr < min_frames: fails.append(f'{n}: video {h}p, {fr} frames')
 a, b = summary.get('sdxl'), summary.get('sdxl-p2')
 if a and b:
     if not b['gemm'] and not b['attention']:
@@ -395,6 +419,9 @@ for name, c in summary.items():
         + ('; ' if slow and name in cell_throttled else '')
         + (f'host_throttled: {cell_throttled[name]}' if name in cell_throttled else '')
     )
+    base_stages = extract_stages(cast(Mapping[str, object], last))
+    cand_stages = c.get('stages') or {}
+    stage_diff = format_stage_diff(base_stages, cand_stages)
     for k, bar in METRIC_BAR.items():
         metric_vals = [float(cast(int, g[k])) for g in recent if g.get(k) is not None]
         if c.get(k) is None:
@@ -412,12 +439,20 @@ for name, c in summary.items():
             floor=float(FLOOR[k]),
             pod_sd_override=0.0 if k == 'vram_mb' else None,
         )
+        hard_regressed = (
+            k in ('steady_ms', 'execution_ms')
+            and j.calibrated > 1.0 + MAX_WARM_REGRESSION_PCT
+            and (metric_val - j.base_median) > float(FLOOR[k])
+        )
         unit, div = ('GiB', 1024) if k == 'vram_mb' else ('s', 1000)
-        limit_val = max(j.base_median * (1.0 + j.limit), j.base_median + FLOOR[k])
+        eff_limit = min(j.limit, MAX_WARM_REGRESSION_PCT) if hard_regressed else j.limit
+        limit_val = max(j.base_median * (1.0 + eff_limit), j.base_median + FLOOR[k])
         scale_note = f', clock-cal {j.calibrated:.2f}x' if j.scaled else ''
         line = (f'{name} {k.rsplit("_", 1)[0]}: {metric_val / div:.1f} {unit} vs median {j.base_median / div:.1f} {unit} '
-                f'(n={j.n_base}, raw {j.raw:.2f}x{scale_note}, limit {limit_val / div:.1f} {unit} / +{j.limit:.0%})')
-        if j.regressed:
+                f'(n={j.n_base}, raw {j.raw:.2f}x{scale_note}, limit {limit_val / div:.1f} {unit} / +{eff_limit:.0%})')
+        if (j.regressed or hard_regressed) and stage_diff and k in ('steady_ms', 'execution_ms'):
+            line += f' [{stage_diff}]'
+        if j.regressed or hard_regressed:
             if k != 'vram_mb' and host_warn:
                 warn_line = f'WARN (inconclusive, {host_warn}): {line}'
                 notes.append(warn_line)
@@ -483,7 +518,9 @@ if not fails or accept:
         entry: Good = {'run': c['run'], 'target': c['target'], 'gemm': c['gemm'], 'attention': c['attention'], 'graphs': c['graphs'],
                        'execution_ms': c['execution_ms'], 'step1_ms': c['step1_ms'], 'to_step1_ms': c['to_step1_ms'],
                        'steady_ms': c['steady_ms'], 'vram_mb': c['vram_mb'], 'sm_mhz': c.get('sm_mhz'),
-                       'blocking': c['blocking'], 'host': c['host']}
+                       'status': 'completed', 'blocking': c['blocking'], 'host': c['host']}
+        if stages := c.get('stages'):
+            entry['stages'] = stages
         entry.update({'label': label, 'at': time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime())})
         base['cells'].setdefault(name, {'good': []})['good'].append(entry)
         recorded_any = True

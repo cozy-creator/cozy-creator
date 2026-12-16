@@ -1,12 +1,11 @@
 name: release-gate
 # CI v2 release gate (tracker design ci-v2 §3): every selected first-party model runs for real on fresh rentals and is
-# held against the SKU's last PASS (release-gate/gate.sh, analyze.py). Release testing is manual (Paul 10-24): only the
-# release agent dispatches it, with the suites it chose for the candidate set, and its passing run id is what a
-# promotion requires (release-gate/promote.sh). No workflow calls it. Packages run from source at `packages_ref`: nothing
-# untested is published (Paul 11-13); suite `publish` puts them through the Hub-publish path on a throwaway Hub.
-#   gh workflow run release-gate.yml -R cozy-creator/cozy-creator -f hub=prod -f suites=runtime,packages,publish -f cozy=v0.12.0 -f runtime_wheel=https://…#sha256=… -f packages_ref=<packages commit>
+# held against the SKU's last PASS (release-gate/gate.sh, analyze.py, quality.py, perf_judge.py). Release testing is manual:
+# the release agent dispatches it on unified Rust cozy + strassen candidates, and its passing run id is what cozy-promote.yaml
+# and release-gate/verify.sh require. No workflow calls it automatically except optional workflow_dispatch smoke in rc-nightly.yaml.
+#   gh workflow run release-gate.yml -R cozy-creator/cozy-creator -f hub=prod -f suites=quality,escaped -f cozy=rc-0.29.0 -f strassen=strassen-rc-dev
 # Every dispatch names its Hub (`hub`): `prod`, where real pods rent (Paul, 11-11: two Hubs, production and the laptop's), signed in
-# with the CI device key (environment release-gate, which only master, rc/*, tensorfs-v* and release/* may use), or `isolated`,
+# with the CI device key (environment release-gate, which only master, rc/*, strassen-v* and release/* may use), or `isolated`,
 # a verified test Hub (vars.COZY_TEST_HUB_URL). Synthetic publication always runs on its own disposable Hub (hub-fixture).
 on:
   workflow_dispatch:
@@ -21,25 +20,17 @@ on:
         options: [prod, isolated]
         required: true
       cozy:
-        description: "cozy on the runner and the machine: released (the Hub's target), a release tag (v0.12.0) or a dev-build run id"
+        description: "cozy on the runner and the machine: released (Hub target), v*/rc-* release tag, dev-build/rc-dev run ID, artifact:<run>/<name>, or URL#sha256"
         type: string
         default: released
+      strassen:
+        description: "Strassen sidecar candidate: signed tag (strassen-v*/strassen-rc-*), strassen-rc-dev (release or run ID), artifact:<run>/<name>, or URL#sha256 (empty: pod default)"
+        type: string
+        default: ''
       hub_ref:
         description: "TensorHub source for isolated publication tests when the hub suite is selected"
         type: string
         default: master
-      runtime_wheel:
-        description: "Candidate Runtime wheel: https://…/<wheel>#sha256=<hex>, artifact:[<run id>/]<name> of this run or another of this repo's, or a cozy-runtime dev-build run id (empty: the Hub's target)"
-        type: string
-        default: ''
-      tensorfs_wheel:
-        description: "Candidate TensorFS wheel, as runtime_wheel"
-        type: string
-        default: ''
-      packages_ref:
-        description: "A cozy-creator/packages commit whose packages run from source, with their Triton sets, in place of the published ones"
-        type: string
-        default: ''
       models:
         description: "Held private model releases the set uses, org/name@version,…: the promotion makes them public"
         type: string
@@ -100,7 +91,7 @@ on:
         description: "Caller's id, shown in the run name"
         type: string
         default: ''
-run-name: release-gate ${{ inputs.hub }} ${{ inputs.cozy }} ${{ inputs.runtime_wheel }} ${{ inputs.tensorfs_wheel }} ${{ inputs.packages_ref }} ${{ inputs.nonce }}${{ !inputs.rent && ' pre-flight' || '' }}
+run-name: release-gate ${{ inputs.hub }} cozy=${{ inputs.cozy }} strassen=${{ inputs.strassen || 'default' }} ${{ inputs.nonce }}${{ !inputs.rent && ' pre-flight' || '' }}
 
 # Only the baseline job writes (contents: write).
 jobs:
@@ -111,7 +102,6 @@ jobs:
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
       hub_fixture: ${{ steps.select.outputs.hub_fixture }}
-      publish: ${{ steps.select.outputs.publish }}
       capability: ${{ steps.select.outputs.capability }}
     steps:
       - uses: actions/checkout@v5
@@ -129,7 +119,8 @@ jobs:
           CELLS: ${{ inputs.cells }}
           ONLY: ${{ inputs.only }}
           BASELINE: ${{ inputs.publish }}
-          PACKAGES_REF: ${{ inputs.packages_ref }}
+          COZY: ${{ inputs.cozy }}
+          STRASSEN: ${{ inputs.strassen }}
         run: |
           # A baseline is a whole suite's result or nothing, refused here before anything rents. On 11-18 two proof runs
           # with `only` and the then default publish replaced rtx-3070-varena's and rtx-5090-runtime's baselines with 7 cells each
@@ -186,19 +177,19 @@ jobs:
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           if jq -e 'any(.[]; (.suite | split(",") | index("hub")) != null)' <<< "$matrix" > /dev/null; then echo "hub_fixture=true" >> "$GITHUB_OUTPUT"; else echo "hub_fixture=false" >> "$GITHUB_OUTPUT"; fi
           if [[ ,$SUITES, == *,publish,* ]]; then
-            [ -n "$PACKAGES_REF" ] || { echo "::error::suite publish publishes packages_ref's candidates: give packages_ref"; exit 1; }
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-          else echo "publish=false" >> "$GITHUB_OUTPUT"; fi
+            echo "::error::suite publish tested the retired external cozy-creator/packages repo; built-in packages now ship natively inside cozy/strassen"; exit 1
+          fi
+          if [[ "$COZY" == *.whl ]] || [[ "$STRASSEN" == *.whl ]]; then
+            echo "::error::legacy Python wheel inputs are retired; pass Rust cozy and strassen tags/bundles"; exit 1
+          fi
           if [[ ,$SUITES, == *,capability,* ]]; then echo "capability=true" >> "$GITHUB_OUTPUT"; else echo "capability=false" >> "$GITHUB_OUTPUT"; fi
           echo "gates: $(jq -r 'map(.sku + " (" + .suite + ")") | join(", ")' <<< "$matrix")"
 
   # Publication tests have their own database, object store and development account.
   # This job receives no production device key and creates no production repositories.
-  # Suite publish (xs-194): packages_ref's candidates published to a throwaway Hub as the promotion publishes them, then
-  # installed and one function run from it (release-gate/suites/publish/run.sh).
   hub-fixture:
     needs: select
-    if: inputs.rent && (needs.select.outputs.hub_fixture == 'true' || needs.select.outputs.publish == 'true' || needs.select.outputs.capability == 'true')
+    if: inputs.rent && (needs.select.outputs.hub_fixture == 'true' || needs.select.outputs.capability == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -222,16 +213,6 @@ jobs:
           go-version-file: tensorhub/go.mod
           cache-dependency-path: tensorhub/go.sum
       - uses: astral-sh/setup-uv@v7
-      - if: needs.select.outputs.publish == 'true'
-        uses: actions/checkout@v5
-        with:
-          repository: cozy-creator/packages
-          ref: ${{ inputs.packages_ref }}
-          path: packages
-      - if: needs.select.outputs.publish == 'true'
-        uses: arduino/setup-task@v2
-        with:
-          repo-token: ${{ github.token }}
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/skew-tools
@@ -241,21 +222,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           COZY: ${{ inputs.cozy }}
-          RUNTIME_WHEEL: ${{ inputs.runtime_wheel }}
-          TENSORFS_WHEEL: ${{ inputs.tensorfs_wheel }}
         run: |
           set -euo pipefail
-          if [ "$COZY" = released ]; then
+          if [ -z "$COZY" ] || [ "$COZY" = released ]; then
             curl -LsSf https://tensorhub.com/install.sh | sh
             src=$HOME/.local/bin/cozy; [ -x "$src" ] || src=$HOME/.cozy/bin/cozy
-            cp "$src" "$RUNNER_TEMP/cozy-candidate"
-          elif [[ "$COZY" == v* ]]; then
-            curl -LsSf "https://github.com/cozy-creator/cozy-creator/releases/download/$COZY/cozy-installer.sh" | sh
-            src=$HOME/.local/bin/cozy; [ -x "$src" ] || src=$HOME/.cozy/bin/cozy
-            cp "$src" "$RUNNER_TEMP/cozy-candidate"
+            install -m 0755 "$src" "$RUNNER_TEMP/cozy-candidate"
           else
-            gh run download "$COZY" -R cozy-creator/cozy-creator -p 'cozy-*' -D dev
-            install -m 0755 dev/cozy-*/cozy-linux-x86_64 "$RUNNER_TEMP/cozy-candidate"
+            resolved=$(creator/release-gate/wheels.sh "$COZY" "")
+            mapfile -t pair <<< "$resolved"
+            cand_bin=${pair[1]:-}
+            [ -n "$cand_bin" ] && [ -f "$cand_bin" ] || { echo "::error::failed to resolve cozy binary from '$COZY'"; exit 1; }
+            install -m 0755 "$cand_bin" "$RUNNER_TEMP/cozy-candidate"
           fi
       - name: Isolated Hub publication checks
         if: needs.select.outputs.hub_fixture == 'true'
@@ -268,19 +246,6 @@ jobs:
           until [ -S "$XDG_RUNTIME_DIR/bus" ]; do sleep 1; done
           export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
           bash creator/e2e/skew/run.sh --hub-src tensorhub --cozy-bin "$RUNNER_TEMP/cozy-candidate" --out "$RUNNER_TEMP/hub-fixture"
-      - name: Candidate packages through a throwaway Hub
-        if: ${{ !cancelled() && steps.prep.outcome == 'success' && needs.select.outputs.publish == 'true' }}
-        env:
-          SKEW_TOOLS: ${{ runner.temp }}/skew-tools
-          ONLY: ${{ inputs.only }}
-        run: |
-          set -euo pipefail
-          sudo loginctl enable-linger "$(id -un)"
-          export XDG_RUNTIME_DIR=/run/user/$(id -u)
-          until [ -S "$XDG_RUNTIME_DIR/bus" ]; do sleep 1; done
-          export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
-          bash creator/e2e/skew/run.sh --hub-src tensorhub --cozy-bin "$RUNNER_TEMP/cozy-candidate" --admin --out "$RUNNER_TEMP/publish" \
-            --command creator/release-gate/suites/publish/run.sh -- "$GITHUB_WORKSPACE/packages" "$ONLY"
       # Suite capability: a project's run on this computer's machine past its run capability's token (release-gate/suites/capability).
       - name: A long project run under its capability
         if: ${{ !cancelled() && steps.prep.outcome == 'success' && needs.select.outputs.capability == 'true' }}
@@ -306,12 +271,6 @@ jobs:
           name: capability
           path: ${{ runner.temp }}/capability
           retention-days: 14
-      - if: always() && needs.select.outputs.publish == 'true'
-        uses: ./creator/e2e/publish
-        with:
-          name: publish
-          path: ${{ runner.temp }}/publish
-          retention-days: 14
 
   # Suite checkpoints (xs-183): every published checkpoint's headers against what its tool reads. No rental, signed out.
   checkpoints:
@@ -321,7 +280,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
-      actions: read  # a dev-build cozy
+      actions: read  # a dev-build/rc-dev cozy
     env:
       GH_TOKEN: ${{ github.token }}
       COZY_HUB_URL: ${{ inputs.hub == 'isolated' && vars.COZY_TEST_HUB_URL || '' }}
@@ -335,15 +294,18 @@ jobs:
           COZY: ${{ inputs.cozy }}
         run: |
           set -euo pipefail
-          if [ "$COZY" = released ]; then
+          if [ -z "$COZY" ] || [ "$COZY" = released ]; then
             curl -LsSf https://tensorhub.com/install.sh | sh
-          elif [[ "$COZY" == v* ]]; then
-            curl -LsSf "https://github.com/cozy-creator/cozy-creator/releases/download/$COZY/cozy-installer.sh" | sh
+            cli=$HOME/.local/bin/cozy; [ -x "$cli" ] || cli=$HOME/.cozy/bin/cozy
           else
-            gh run download "$COZY" -R cozy-creator/cozy-creator -p 'cozy-*' -D dev
-            mkdir -p "$HOME/.local/bin" && install -m 0755 dev/cozy-*/cozy-linux-x86_64 "$HOME/.local/bin/cozy"
+            resolved=$(creator/release-gate/wheels.sh "$COZY" "")
+            mapfile -t pair <<< "$resolved"
+            cand_bin=${pair[1]:-}
+            [ -n "$cand_bin" ] && [ -f "$cand_bin" ] || { echo "::error::failed to resolve cozy binary from '$COZY'"; exit 1; }
+            mkdir -p "$HOME/.local/bin"
+            install -m 0755 "$cand_bin" "$HOME/.local/bin/cozy"
+            cli=$HOME/.local/bin/cozy
           fi
-          cli=$HOME/.local/bin/cozy; [ -x "$cli" ] || cli=$HOME/.cozy/bin/cozy
           mkdir -p "$RUNNER_TEMP/checkpoints"
           python3 -I creator/release-gate/suites/checkpoints/walk.py --cli "$cli" --out "$RUNNER_TEMP/checkpoints" \
             | tee "$RUNNER_TEMP/checkpoints/walk.log"
@@ -355,9 +317,8 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-  # rent=false: the gate's $0 checks alone, once for the dispatch (gate.sh --preflight): the candidates fetch, and the set
-  # resolves on the machine it would rent (resolve.py: the Runtime takes the TensorFS it would run there, an RC Runtime the
-  # RC's TensorFS beside it, and each package the Runtime; xs-216). No environment and no sign-in: any branch can ask.
+  # rent=false: the gate's $0 checks alone, once for the dispatch (gate.sh --preflight): Rust cozy + strassen candidates
+  # fetch and validate signatures/digests cleanly without renting or invoking cargo. No environment and no sign-in: any branch can ask.
   preflight:
     needs: select
     if: ${{ !inputs.rent }}
@@ -365,7 +326,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
-      actions: read  # a wheel artifact of another run
+      actions: read  # a dev-build or strassen-rc-dev artifact
     defaults:
       run:
         shell: bash
@@ -380,24 +341,16 @@ jobs:
           repository: cozy-creator/cozy-creator
           ref: ${{ github.repository == 'cozy-creator/cozy-creator' && github.sha || 'master' }}
           path: creator
-      - if: ${{ inputs.packages_ref != '' }}
-        uses: actions/checkout@v5
-        with:
-          repository: cozy-creator/packages
-          ref: ${{ inputs.packages_ref }}
-          path: packages
       - uses: astral-sh/setup-uv@v7
       - name: Pre-flight (${{ inputs.suites }})
         env:
           SUITES: ${{ inputs.suites }}
-          RUNTIME_WHEEL: ${{ inputs.runtime_wheel }}
-          TENSORFS_WHEEL: ${{ inputs.tensorfs_wheel }}
-          PACKAGES: ${{ inputs.packages_ref != '' && 'packages' || '' }}
+          COZY: ${{ inputs.cozy }}
+          STRASSEN: ${{ inputs.strassen }}
         run: |
           args=()
-          wheels=$(creator/release-gate/wheels.sh "$RUNTIME_WHEEL" "$TENSORFS_WHEEL")
-          [ -z "$wheels" ] || { mapfile -t wheels <<< "$wheels"; args+=("${wheels[@]}"); }
-          [ -z "$PACKAGES" ] || args+=(--packages "$PACKAGES")
+          resolved=$(creator/release-gate/wheels.sh "$COZY" "$STRASSEN")
+          [ -z "$resolved" ] || { mapfile -t lines <<< "$resolved"; args+=("${lines[@]}"); }
           creator/release-gate/gate.sh preflight --suite "$SUITES" --hub "$HUB" --out "$PWD/gate" --preflight "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
 
   gate:
@@ -412,7 +365,7 @@ jobs:
     environment: release-gate
     permissions:
       contents: read
-      actions: read  # a dev-build cozy, a wheel artifact of this run
+      actions: read  # a dev-build cozy or strassen-rc-dev artifact
       statuses: write  # gate.sh's heartbeat
     # A publishing gate waits for the SKU and suite's other publishing gate (their baseline). Every other gate rents its
     # own pod and runs on its own, so a newer dispatch never cancels another's queued gate.
@@ -443,12 +396,6 @@ jobs:
           . creator/e2e/test-hub.sh
           require_ci_rental_hub "$HUB" || exit 2
           echo "### Hub: $HUB (${COZY_HUB_URL:-https://tensorhub.com})" >> "$GITHUB_STEP_SUMMARY"
-      - if: ${{ inputs.packages_ref != '' }}
-        uses: actions/checkout@v5
-        with:
-          repository: cozy-creator/packages
-          ref: ${{ inputs.packages_ref }}
-          path: packages
       - uses: astral-sh/setup-uv@v7
       # e2e/hubcheck, which the hub suite sends its contract calls through.
       - uses: actions/setup-go@v5
@@ -460,25 +407,24 @@ jobs:
       - id: candidate
         env:
           COZY: ${{ inputs.cozy }}
-          RUNTIME_WHEEL: ${{ inputs.runtime_wheel }}
-          TENSORFS_WHEEL: ${{ inputs.tensorfs_wheel }}
+          STRASSEN: ${{ inputs.strassen }}
         run: |
           bin=$HOME/.local/bin; mkdir -p "$bin"; echo "$bin" >> "$GITHUB_PATH"; echo "$HOME/.cozy/bin" >> "$GITHUB_PATH"
           args=()
-          if [ "$COZY" = released ]; then
+          resolved=$(creator/release-gate/wheels.sh "$COZY" "$STRASSEN")
+          [ -z "$resolved" ] || { mapfile -t lines <<< "$resolved"; args+=("${lines[@]}"); }
+          if [ "$COZY" = released ] || [ -z "$COZY" ]; then
             curl -LsSf https://tensorhub.com/install.sh | sh
-          elif [[ $COZY == v* ]]; then
-            # A release tag, a prerelease candidate's too: its binary is this runner's cozy and the pod's Engine.
-            curl -LsSf "https://github.com/cozy-creator/cozy-creator/releases/download/$COZY/cozy-installer.sh" | sh
-            args+=(--engine "$bin/cozy")
           else
-            gh run download "$COZY" -R cozy-creator/cozy-creator -p 'cozy-*' -D dev
-            install -m 0755 dev/cozy-*/cozy-linux-x86_64 "$bin/cozy"; args+=(--engine "$bin/cozy")
+            # Install resolved candidate CLI onto runner PATH so CLI and pod match unless Pod uses released target.
+            for ((i = 0; i < ${#args[@]}; i += 2)); do
+              if [ "${args[i]}" = --engine ] && [ -f "${args[i+1]}" ]; then
+                install -m 0755 "${args[i+1]}" "$bin/cozy"
+                break
+              fi
+            done
           fi
-          # The candidate wheels, each a URL#sha256, an artifact or a cozy-runtime dev-build run (release-gate/wheels.sh).
-          wheels=$(creator/release-gate/wheels.sh "$RUNTIME_WHEEL" "$TENSORFS_WHEEL")
-          [ -z "$wheels" ] || { mapfile -t wheels <<< "$wheels"; args+=("${wheels[@]}"); }
-          "$bin/cozy" --version
+          cozy --version
           echo "args=${args[*]}" >> "$GITHUB_OUTPUT"
       - name: Prepare local service session
         env:
@@ -538,7 +484,6 @@ jobs:
           UPSCALE_ORIGINALS: ${{ github.workspace }}/benchmarks-upscale/upscale/originals
           EDIT_ORIGINALS: ${{ github.workspace }}/benchmarks-edit/edit/originals
           ESTABLISH: ${{ inputs.establish }}
-          PACKAGES: ${{ inputs.packages_ref != '' && 'packages' || '' }}
           MODELS: ${{ inputs.models }}
           DISK: ${{ matrix.disk }}
           GPUS: ${{ matrix.gpus }}
@@ -553,7 +498,6 @@ jobs:
           [ -z "$GROUP" ] || args+=(--group "$GROUP")
           [ -z "$CORPUS" ] || args+=(--corpus "$CORPUS")
           [ -z "$MODELS" ] || args+=(--models "$MODELS")
-          [ -z "$PACKAGES" ] || args+=(--packages "$PACKAGES")
           [ "$ESTABLISH" != true ] || args+=(--establish)
           [ "$DISK" = 0 ] || args+=(--disk "$DISK")
           [ "$GPUS" = 0 ] || args+=(--gpus "$GPUS")

@@ -161,7 +161,7 @@ def versions(rec: dict[str, JSON], package: str, built: dict[str, JSON]) -> dict
     does not name), the package's code, each model's release, manifest and lane, the attention table and the kernels picked."""
     v: dict[str, JSON] = {}
     for m in measurements(rec):
-        for k in ('engine', 'runtime', 'tensorfs'):
+        for k in ('engine', 'strassen', 'runtime', 'tensorfs'):
             v.setdefault(k, obj(m.get('software')).get(k))
     target = text(rec.get('target')) or ''
     v['package'] = target.split('@', 1)[1] if '@' in target else package
@@ -240,11 +240,10 @@ def tree(packages: str | None, commit: str | None, package: str) -> str:
 
 
 def built(d: str) -> dict[str, JSON]:
-    """A gate's versions known before its first cell: the candidate's digests (a dev build's version string does not name its
-    build), its attention table, the cozy, Runtime and TensorFS the machine reported and the held model releases. Its rows
-    carry them, and `skip` holds a cell to them."""
+    """A gate's versions known before its first cell: the candidate digests (`cozy`, `strassen`/`executor`), attention table,
+    the software reported by the machine and the held model releases. Legacy `runtime`/`tensorfs` keys are read if present."""
     cand = obj(load(os.path.join(d, 'candidate.json')))
-    b: dict[str, JSON] = {f'{k}_sha256': cand.get(f'{k}_sha256') for k in ('cozy', 'runtime', 'tensorfs')}
+    b: dict[str, JSON] = {f'{k}_sha256': cand.get(f'{k}_sha256') for k in ('cozy', 'strassen', 'executor', 'runtime', 'tensorfs')}
     if os.path.exists(os.path.join(d, 'attention-table.json')):
         b['attention_table'] = 'sha256:' + hashlib.sha256(open(os.path.join(d, 'attention-table.json'), 'rb').read()).hexdigest()[:32]
     b['machine'] = obj(load(os.path.join(d, 'reported.json'))) or None
@@ -327,12 +326,14 @@ def rows(d: str, source: str, run: str | None, packages: str | None, cap: str | 
                  for m in measurements(rec) for v in arr(obj(obj(m.get('memory')).get('stats')).get('varena'))]
         machine = by_name.get(text(rec.get('machine'))) or (machines[0] if machines else {})
         at = num(rec.get('created_at_ms'))
+        pkg_ref = commits.get(name) or text(cand.get('packages_ref'))
+        pkg_ver = tree(packages, pkg_ref, pkgdir(target) or str(w['package'])) if (pkgdir(target) or packages or pkg_ref) else f'builtin:{w["package"]}'
         yield {
             'v': 1, 'id': f'{source}:{run}:{name}:{rec.get("number")}',
             'at': datetime.datetime.fromtimestamp(at / 1000, datetime.UTC).strftime('%Y-%m-%dT%H:%M:%SZ') if at else None,
             'source': {'kind': source, 'run': run, 'cell': name, 'record': rec.get('number')},
             'sku': sku or text(obj(machine.get('rental')).get('sku')) or re.sub(r'^(nvidia )?(geforce )?', '', str(rec.get('gpu') or '').lower()).replace(' ', '-'),
-            'workload': w, 'versions': versions(rec, tree(packages, commits.get(name) or text(cand.get('packages_ref')), pkgdir(target) or str(w['package'])), gate),
+            'workload': w, 'versions': versions(rec, pkg_ver, gate),
             'state': st, 'phases': ph,
             'memory': {'peak_vram_gib': round(max(peaks or [0]) / 2**30, 2), 'peak_allocated_gib': round(max(procs or [0]) / 2**30, 2),
                        'out_of_books_bytes': int(max(books or [0]))},
@@ -555,8 +556,8 @@ def compare(path: str, repo: str, against: list[str]) -> None:
         mine = obj(c.get('versions'))
         base = [r for r in recorded_by[sku] if key(r) == key(c) and r.get('id') != c.get('id')
                 and all(str(obj(r.get('versions')).get(k)) == v for k, v in (a.split('=', 1) for a in against))
-                and {k: obj(r.get('versions')).get(k) for k in ('engine', 'runtime', 'tensorfs', 'package')}
-                != {k: mine.get(k) for k in ('engine', 'runtime', 'tensorfs', 'package')}]
+                and {k: obj(r.get('versions')).get(k) for k in ('engine', 'strassen', 'strassen_sha256', 'executor_sha256', 'runtime', 'tensorfs', 'package')}
+                != {k: mine.get(k) for k in ('engine', 'strassen', 'strassen_sha256', 'executor_sha256', 'runtime', 'tensorfs', 'package')}]
         w = obj(c.get('workload'))
         name = f"{sku} {w.get('package')}/{w.get('function')} {obj(c.get('source')).get('cell')} {st.get('temperature')}"
         if 'host_throttled' in arr(c.get('flaws')):
@@ -639,7 +640,7 @@ def seconds(d: str, repo: str, sku: str, cells: list[str], establish: bool) -> s
 
 # Skipping (design §4): a gate cell whose request and versions match a row of its last PASS on the SKU.
 PATHS = re.compile(r'(?<![\w.:/])\.{0,2}/[^\s"\',;\]}]+')
-SKIP_KEY = ('machine', 'cozy_sha256', 'runtime_sha256', 'tensorfs_sha256', 'attention_table', 'held', 'package')
+SKIP_KEY = ('machine', 'cozy_sha256', 'strassen_sha256', 'executor_sha256', 'runtime_sha256', 'tensorfs_sha256', 'attention_table', 'held', 'package')
 
 
 def digest(path: str) -> str:
@@ -669,15 +670,25 @@ def skip(d: str, path: str, name: str, target: str, asked: str, packages: str | 
     """SKIP and the row it stands on, or why the cell runs: the newest PASS row of this cell (its own SKU's rows, `path`)
     that asked the same and ran the same versions as this gate (`built`) and the same package code."""
     want = built(d)
-    pkg = pkgdir(target)
-    # Its committed code: a tracked file changed by hand is not (a lock a run writes, untracked, is no change).
-    dirty = subprocess.run(['git', '-C', packages, 'status', '--porcelain', '--untracked-files=no', '--', pkg],
-                           capture_output=True, text=True).stdout if pkg and packages else ''
-    want['package'] = tree(packages, 'HEAD', pkg) if pkg and packages and not dirty else None
-    if not str(want['package']).startswith('tree:'):
-        print(f'{name}: runs: its code is not a committed package of the --packages checkout')
-        return False
-    passed = sorted((r for r in (json.loads(l) for l in open(path) if l.strip()) if obj(r.get('source')).get('cell') == name
+    if target.startswith(('./', 'local/', '/')):
+        pkg = pkgdir(target)
+        # Its committed code: a tracked file changed by hand is not (a lock a run writes, untracked, is no change).
+        dirty = subprocess.run(['git', '-C', packages, 'status', '--porcelain', '--untracked-files=no', '--', pkg],
+                               capture_output=True, text=True).stdout if pkg and packages else ''
+        want['package'] = tree(packages, 'HEAD', pkg) if pkg and packages and not dirty else None
+        if not str(want['package']).startswith('tree:'):
+            print(f'{name}: runs: its code is not a committed package of the --packages checkout')
+            return False
+    else:
+        if not any(want.get(k) for k in ('cozy_sha256', 'strassen_sha256', 'executor_sha256')):
+            print(f'{name}: runs: built-in target has no cozy/strassen/executor sha256 to pin')
+            return False
+        parts = [p for p in target.split('@', 1)[0].split('/') if p not in ('local', '_', '.')]
+        pkg_name = parts[-2] if len(parts) >= 2 else target.split('@', 1)[0]
+        want['package'] = f'builtin:{pkg_name}'
+    with open(path) as rows_file:
+        rows = [json.loads(l) for l in rows_file if l.strip()]
+    passed = sorted((r for r in rows if obj(r.get('source')).get('cell') == name
                      and obj(r.get('outcome')).get('verdict') == 'PASS' and fit(r)), key=lambda r: str(r.get('at')))
     same = [r for r in passed if obj(r.get('workload')).get('ask') == asked]
     if not same:

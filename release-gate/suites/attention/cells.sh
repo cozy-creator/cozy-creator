@@ -3,10 +3,14 @@
 # `cozy_runtime.bench`); drive/ only calls it. collect.py turns the gate directories into the Runtime's
 # measurements/attention.json.
 KD=$HERE/suites/attention/drive
-# The candidate's table against the Runtime source it was built from (table.sh, which a cut also runs before renting).
-attention_table=$("$HERE/suites/attention/table.sh" "${RWF:-}" "$rt" 2>&1) \
-  && expect attention-table PASS "$(tail -n 1 <<< "$attention_table")" \
-  || expect attention-table FAIL "$(grep -h '^FAIL' <<< "$attention_table" | head -3) $(tail -n 1 <<< "$attention_table")"
+# The candidate's table against its legacy Runtime source when supplied; unified Rust Strassen manages dispatch natively.
+if [ -n "${RWF:-}" ] && [ -n "${rt:-}" ]; then
+  attention_table=$("$HERE/suites/attention/table.sh" "${RWF:-}" "${rt:-}" 2>&1) \
+    && expect attention-table PASS "$(tail -n 1 <<< "$attention_table")" \
+    || expect attention-table FAIL "$(grep -h '^FAIL' <<< "$attention_table" | head -3) $(tail -n 1 <<< "$attention_table")"
+else
+  expect attention-table SKIP "unified Rust Strassen executor (${es:-${SS_NAME:-strassen}}) uses native attention dispatch"
+fi
 # A --corpus (the release-gate run whose attention-corpus gate captured it) goes to this pod first: the quality cells and
 # the sparse speed points read its Q/K/V, which are the model's, not the card's, so one capture serves every class.
 attention_corpus=
