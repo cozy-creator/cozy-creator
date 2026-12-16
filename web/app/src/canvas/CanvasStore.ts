@@ -30,6 +30,7 @@ import type {
   VersionPrefix,
 } from "../api/calcifer"
 import type { Entity, Project } from "../types"
+import { bodyDiagnostics } from "../ui/CopyError"
 import { formatRenderFailure } from "../ui/errorCopy"
 import { dismiss, say } from "../ui/notes"
 import { VideoPlayback } from "./timeline/Player"
@@ -71,6 +72,7 @@ import {
   faceOf,
   heightFor,
   hexOf,
+  latestSucceededVersion,
   madeHere,
   makes,
   NARROWEST,
@@ -350,6 +352,20 @@ const WORST = ["making", "failed", "missing", "current"] as const
 const worst = (standings: (Standing | "failed" | undefined)[]) =>
   WORST.find((standing) => standings.includes(standing)) ?? "current"
 
+function failedTakeKeys(version: VersionPrefix): string[] {
+  const keys: string[] = []
+  if (version.run != null) keys.push(`run:${version.run}`)
+  if (version.id) keys.push(`id:${version.id}`)
+  keys.push(`v:${version.number}`)
+  return keys
+}
+
+function assetFailureKey(failure: ErrorBody): string {
+  const meta = bodyDiagnostics(failure.metadata)
+  if (meta.run !== undefined) return `run:${meta.run}`
+  return `asset:${failure.code}:${failure.message}`
+}
+
 /**
  * Single `NodeId`-keyed project card store backed by pure `NodeOverlay`, `PoseOverlay`, and `RenderOverlay` FSMs.
  */
@@ -399,7 +415,7 @@ export class CanvasStore {
   private pauses = new Map<NodeId, ReturnType<typeof setTimeout>>()
   private gliding = new Map<NodeId, ReturnType<typeof setTimeout>>()
   private shapes = new Map<NodeId, string>()
-  private told = new Map<NodeId, string>()
+  private notifiedFailedTakes = new Map<NodeId, Set<string>>()
   private unsettled = new Map<NodeId, "placed" | "grown">()
   private estimating = new Map<NodeId, number>()
   private typedFrom = new Map<NodeId, Map<string, { value: unknown; heads: string[]; sent?: unknown }>>()
@@ -700,7 +716,7 @@ export class CanvasStore {
     this.owners.clear()
     this.landings.clear()
     this.unsettled.clear()
-    this.told.clear()
+    this.notifiedFailedTakes.clear()
     this.estimating.clear()
     this.estimates.set(new Map())
     this.typedFrom.clear()
@@ -913,7 +929,7 @@ export class CanvasStore {
         (of.asset.making?.length ||
           of.ui.queued ||
           isRenderAsked(of) ||
-          (!of.asset.prefixes?.length && !of.asset.sha256))
+          (!of.asset.prefixes?.some((version) => !version.failure) && !of.asset.sha256))
       ) {
         return read.name
       }
@@ -1551,7 +1567,8 @@ export class CanvasStore {
       chose(this, cur.localName, prevAsset?.chosen, asset.chosen, mine)
     }
 
-    const latest = asset.prefixes?.at(-1)
+    const latest = latestSucceededVersion(asset)
+    const prevLatest = latestSucceededVersion(prevAsset)
     const latestRun =
       latest?.run != null
         ? (this.runs.get(latest.run) ?? (cur.run?.number === latest.run ? cur.run : undefined))
@@ -1566,14 +1583,42 @@ export class CanvasStore {
       latestRun,
     })
 
-    if (
-      asset.failure &&
-      this.hasRead &&
-      (renderRes.answeredAsk || asset.failure.message !== prevAsset?.failure?.message) &&
-      this.told.get(id) !== asset.failure.message
-    ) {
-      this.told.set(id, asset.failure.message)
-      this.failed(cur.localName, asset.failure)
+    if (!this.hasRead) {
+      this.seedNotifiedFailures(id, asset)
+    } else {
+      let seen = this.notifiedFailedTakes.get(id)
+      let notifiedPrefixFailure = false
+      const failedPrefixes = (asset.prefixes ?? []).filter(
+        (version): version is VersionPrefix & { failure: ErrorBody } => Boolean(version.failure),
+      )
+      for (const version of failedPrefixes) {
+        const keys = failedTakeKeys(version)
+        const alreadyNotified = seen ? keys.some((key) => seen!.has(key)) : false
+        if (!seen) this.notifiedFailedTakes.set(id, (seen = new Set()))
+        for (const key of keys) seen.add(key)
+        if (!alreadyNotified) {
+          seen.add(assetFailureKey(version.failure))
+          notifiedPrefixFailure = true
+          this.failed(id, cur.localName, version.failure, version.number)
+        }
+      }
+      if (asset.failure) {
+        const key = assetFailureKey(asset.failure)
+        const alreadyNotified = seen?.has(key) ?? false
+        const matchedJustNotified =
+          notifiedPrefixFailure &&
+          failedPrefixes.some((version) => version.failure.message === asset.failure!.message)
+        if (!seen) this.notifiedFailedTakes.set(id, (seen = new Set()))
+        seen.add(key)
+        if (!alreadyNotified && !matchedJustNotified) {
+          const matchingVersion = [...failedPrefixes]
+            .reverse()
+            .find((version) => version.failure.message === asset.failure!.message)?.number
+          this.failed(id, cur.localName, asset.failure, matchingVersion)
+        }
+      } else {
+        this.clearAssetLevelFailures(id)
+      }
     }
 
     let nextOverlay = cur.overlay
@@ -1613,7 +1658,7 @@ export class CanvasStore {
     if (
       assetChanged &&
       newest &&
-      !prevAsset?.prefixes?.length &&
+      !prevLatest &&
       cur.ui.here &&
       nextHereWords &&
       !draftsOf(cur) &&
@@ -1650,8 +1695,8 @@ export class CanvasStore {
     this.followIfShapingChanged(id, prev, nextRecord)
     this.reshape(nextRecord.localName)
 
-    // Landing notification for newly produced take.
-    if (assetChanged && this.hasRead && latest && newest !== prevAsset?.prefixes?.at(-1)?.number) {
+    // Landing notification for newly produced successful take (failed takes notify via `this.failed`).
+    if (assetChanged && this.hasRead && latest && newest !== prevLatest?.number) {
       const wasMaking = Boolean(
         (latest.id && takingOf(prev).some((t) => t.id === latest.id)) ||
           (latest.run != null && prevAsset?.making?.includes(latest.run)),
@@ -1844,6 +1889,7 @@ export class CanvasStore {
         },
       }
       this.commitRecord(record)
+      this.seedNotifiedFailures(id, item.asset)
       if (this.initialSelection.delete(item.name)) this.selectedIds.add(id)
       for (const num of making) this.owners.set(num, id)
       nodes.push(this.buildBoardNode(record, row, this.selectedIds.has(id)))
@@ -2148,7 +2194,8 @@ export class CanvasStore {
       },
     }))
     this.view(rec.localName, number === asset.version ? undefined : number)
-    if (asset.kind === "image" || !asset.tool || asset.timeline) return
+    const picked = asset.prefixes?.find((held) => held.number === number)
+    if (picked?.failure || asset.kind === "image" || !asset.tool || asset.timeline) return
     const { field } = this.selfOf(asset)
     const words = this.valueOf(rec.localName, field)
     if (typeof words !== "string") return
@@ -2363,7 +2410,7 @@ export class CanvasStore {
     const aimed = this.aims.get(id) === take
     if (aimed) this.aims.delete(id)
     if (aimed && (asset.kind === "image" || asset.kind === "video")) this.watchTake(key, take, asset.kind === "video")
-    this.told.delete(id)
+    this.clearAssetLevelFailures(id)
     this.updateRecord(id, (cur) => ({
       ...cur,
       render: startRenderOverlay(cur.render, { takeId: take }),
@@ -2406,10 +2453,50 @@ export class CanvasStore {
     return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on)
   }
 
-  private failed(name: string, failure: ErrorBody) {
+  private seedNotifiedFailures(id: NodeId, asset?: Asset) {
+    if (!asset) return
+    let seen = this.notifiedFailedTakes.get(id)
+    for (const version of asset.prefixes ?? []) {
+      if (!version.failure) continue
+      if (!seen) this.notifiedFailedTakes.set(id, (seen = new Set()))
+      for (const key of failedTakeKeys(version)) seen.add(key)
+    }
+    if (asset.failure) {
+      if (!seen) this.notifiedFailedTakes.set(id, (seen = new Set()))
+      seen.add(assetFailureKey(asset.failure))
+    }
+  }
+
+  private clearAssetLevelFailures(id: NodeId) {
+    const seen = this.notifiedFailedTakes.get(id)
+    if (!seen) return
+    for (const key of [...seen]) {
+      if (key.startsWith("asset:")) seen.delete(key)
+    }
+  }
+
+  private failed(id: NodeId, name: string, failure: ErrorBody, versionNumber?: number) {
     const formatted = formatRenderFailure(name, failure)
+    const jump = () => {
+      const rec = this.getById(id)
+      if (!rec) return
+      this.ports.openHere(rec.localName)
+      if (versionNumber !== undefined && rec.asset?.prefixes?.some((held) => held.number === versionNumber)) {
+        this.pickTake(rec.localName, versionNumber)
+      }
+    }
+    const retryTarget = () => {
+      const rec = this.getById(id)
+      if (rec) this.retry(rec.localName)
+    }
+    const action =
+      versionNumber !== undefined
+        ? { label: `View v${versionNumber}`, run: jump }
+        : formatted.retryable
+          ? { label: "Retry", run: retryTarget }
+          : { label: "View", run: jump }
     say(formatted.headline, undefined, {
-      action: formatted.retryable ? { label: "Retry", run: () => this.retry(name) } : undefined,
+      action,
       remedy: formatted.remedy,
       technical: formatted.technical,
       copy: formatted.copy,
@@ -2433,7 +2520,7 @@ export class CanvasStore {
     const rec = this.get(name)
     if (!rec?.asset?.timeline || !this.projectId) return
     const id = rec.id
-    this.told.delete(id)
+    this.clearAssetLevelFailures(id)
     this.updateRecord(id, (cur) => ({ ...cur, render: startRenderOverlay(cur.render, {}) }))
     const settle = (ackSeq?: MutationSeq) =>
       this.updateRecord(id, (cur) => ({ ...cur, render: ackRenderOverlay(cur.render, { ackSeq }) }))
@@ -2560,7 +2647,9 @@ export class CanvasStore {
     const asset = rec?.asset
     if (!rec || !asset?.prefixes?.some((held) => held.number === number)) return
     const key = rec.localName
-    if (!asset.tool && asset.kind !== "text" && asset.prefixes.length === 1 && !asset.making?.length) {
+    const targetVersion = asset.prefixes.find((held) => held.number === number)
+    const succeededCount = asset.prefixes.filter((held) => !held.failure).length
+    if (!asset.tool && asset.kind !== "text" && !targetVersion?.failure && succeededCount === 1 && !asset.making?.length) {
       const open = this.inPlace?.name === key
       this.remove([key])
       if (open) this.ports.leaveHere()
@@ -2585,13 +2674,19 @@ export class CanvasStore {
     const left = asset?.prefixes?.filter((held) => held.number !== number)
     if (!rec || !asset || !left) return
     const approved = asset.approved === number
+    const nextStanding = [...left].reverse().find((held) => !held.failure)?.number
     const gone: Partial<Asset> = {
       prefixes: left,
       versions: left.length,
-      version: asset.version === number ? left.at(-1)?.number : asset.version,
+      version: asset.version === number ? nextStanding : asset.version,
       ...(approved ? { approved: undefined, pinned: false } : {}),
     }
-    this.patchUiById(rec.id, { viewed: rec.ui.viewed === number ? undefined : rec.ui.viewed })
+    const wasViewed = rec.ui.viewed === number
+    const backToDraft = wasViewed && !nextStanding && !asset.sha256 && Boolean(asset.tool) && !asset.timeline
+    this.patchUiById(rec.id, {
+      viewed: wasViewed ? undefined : rec.ui.viewed,
+      ...(backToDraft ? { hereWords: true } : {}),
+    })
     this.over(
       key,
       gone,
@@ -2922,6 +3017,7 @@ export class CanvasStore {
   toggleApproved(name: string, number: number) {
     this.looked(name)
     const asset = this.get(name)?.asset
+    if (asset?.prefixes?.find((held) => held.number === number)?.failure) return
     if (asset?.pinned && asset.approved === number) {
       this.unpin(name)
       this.view(name, number)
@@ -3194,7 +3290,7 @@ export class CanvasStore {
     this.estimating.delete(id)
     this.typedFrom.delete(id)
     this.aims.delete(id)
-    this.told.delete(id)
+    this.notifiedFailedTakes.delete(id)
     this.shapes.delete(id)
     this.selectedIds.delete(id)
     this.pulling?.shown.delete(id)

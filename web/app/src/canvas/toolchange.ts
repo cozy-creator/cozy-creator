@@ -59,7 +59,7 @@ export function migratePromptField(fields: Fields, from: Tool | undefined, to: T
 const nounOf = (kind: string) => (kind === "video" ? "take" : "version")
 
 /** Whether the container already holds a file or a version. A box of words is its words, whatever versions a tool wrote on it (xs-204). */
-export const holdsPictures = (asset: Asset) => asset.kind !== "text" && Boolean(asset.prefixes?.length || asset.sha256)
+export const holdsPictures = (asset: Asset) => asset.kind !== "text" && Boolean(asset.prefixes?.some((version) => !version.failure) || asset.sha256)
 
 function rowBack(asset: Asset): Partial<Asset> {
   const { tool, kind, noun, standing, fields, prefixes, versions, version, approved, status, timeline } = asset
@@ -121,8 +121,9 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
   }
   // On pictures: its prompt starts from the version shown, and what's approved stays as it was (Paul, 11-06). A lone file is its version 1.
   if (!asset.tool) {
-    const first = asset.prefixes?.length ? undefined : 1
-    const number = first ?? looked ?? asset.version ?? asset.prefixes?.at(-1)?.number
+    const succeeded = (asset.prefixes ?? []).filter((version) => !version.failure)
+    const first = succeeded.length ? undefined : 1
+    const number = first ?? looked ?? asset.version ?? succeeded.at(-1)?.number
     const main = first && asset.sha256 && asset.path && asset.field ? { output: asset.field, path: asset.path, sha256: asset.sha256, field: asset.field, width: asset.width, height: asset.height, duration_ms: asset.duration_ms, alpha: asset.alpha } : undefined
     const numbered: Partial<Asset> = main ? { prefixes: [{ number: 1, prefix: main.sha256.slice(0, 12), main }], versions: 1, version: 1, ...(asset.pinned ? { approved: 1 } : {}) } : {}
     const target = readsFrom(tool, asset.kind)

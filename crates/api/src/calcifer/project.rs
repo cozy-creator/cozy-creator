@@ -651,6 +651,9 @@ pub struct VersionPrefix {
     /// An Edit's: the clips that made this version, which an edit can carry on from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeline: Option<TimelineNow>,
+    /// Why this attempt failed, when its run ended with an error rather than a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Error>,
 }
 
 /// The file people mean by a version, and what is measured of it so far.
@@ -1145,6 +1148,9 @@ pub struct Version {
     /// Auto-routing provenance when this version was generated via `cozy/auto`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routed: Option<AutoRouteProvenance>,
+    /// Why this attempt failed, when its run ended with an error rather than a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Error>,
 }
 
 /// `POST /v1/projects/{id}/runs`: `n` new versions of each of `names`, with new seeds, a pinned one's to look at, and nothing else: each

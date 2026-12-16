@@ -1,9 +1,11 @@
+import type { ErrorBody } from "../api/calcifer"
 import type { Taking } from "./shown"
 
 export interface TakeVersionLike {
   number: number
   id?: string
   run?: number | null
+  failure?: ErrorBody | null
 }
 
 export type OrderedTake<V extends TakeVersionLike = TakeVersionLike> =

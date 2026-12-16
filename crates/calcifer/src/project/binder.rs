@@ -606,7 +606,7 @@ impl<'a> Binder<'a> {
             None => match self.call.stand[j].files.as_ref().filter(|files| !files.is_empty()) {
                 Some(files) => (files.clone(), self.call.stand[j].version()),
                 None => {
-                    let newest = self.call.lock.asset(&asset.name).and_then(|held| held.versions.last())?;
+                    let newest = self.call.lock.asset(&asset.name).and_then(folder::Asset::latest_succeeded)?;
                     (newest.files.clone(), Some(newest.number))
                 }
             },
@@ -1397,7 +1397,7 @@ impl<'a> Binder<'a> {
             Some(number) => (doc.version_files(j, number, lock)?, Some(number)),
             None => match stand[j].files.as_ref().filter(|files| !files.is_empty()) {
                 Some(files) => (files.clone(), stand[j].version()),
-                None => match lock.asset(&asset.name).and_then(|held| held.versions.last()) {
+                None => match lock.asset(&asset.name).and_then(folder::Asset::latest_succeeded) {
                     Some(newest) => (newest.files.clone(), Some(newest.number)),
                     None => return Some(None),
                 },

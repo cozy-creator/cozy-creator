@@ -47,7 +47,7 @@ function Viewing({ name, close }: { name: string; close: () => void }) {
   }, [client, store, picture])
   const prefixes = view?.asset?.prefixes
   useEffect(() => {
-    const versions = [...(prefixes ?? [])].reverse()
+    const versions = [...(prefixes ?? [])].filter((version) => !version.failure && Boolean(version.main)).reverse()
     const key = (event: KeyboardEvent) => {
       if (event.key === "Escape") close()
       else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {

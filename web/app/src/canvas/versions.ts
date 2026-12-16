@@ -18,9 +18,9 @@ export const NO_BARE_SELF = "<self> on its own would change with every render. W
 
 export const isSelf = (mention: string) => nameKey(stripRolePrefix(mention)) === SELF
 
-/** The versions a box has: a file with none yet would be its first. */
+/** The succeeded versions a box has: a file with none yet would be its first. Failed attempts are excluded. */
 export function numbersOf(asset: Asset | undefined): number[] {
-  const held = (asset?.prefixes ?? []).map((version) => version.number)
+  const held = (asset?.prefixes ?? []).filter((version) => !version.failure).map((version) => version.number)
   return held.length || !asset?.sha256 ? held : [1]
 }
 

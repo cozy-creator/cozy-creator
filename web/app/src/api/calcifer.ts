@@ -3916,7 +3916,11 @@ fields?: { [key in string]: JsonValue } | null,
 /**
  * Auto-routing provenance when this version was generated via `cozy/auto`.
  */
-routed?: AutoRouteProvenance | null, };
+routed?: AutoRouteProvenance | null,
+/**
+ * Why this attempt failed, when its run ended with an error rather than a file.
+ */
+failure?: ErrorBody | null, };
 
 /**
  * `DELETE /v1/projects/{id}/assets/{name}/versions/{number}` and `POST …/versions`: a version discarded, or joined.
@@ -3986,7 +3990,11 @@ without?: Array<string>,
 /**
  * An Edit's: the clips that made this version, which an edit can carry on from.
  */
-timeline?: TimelineNow | null, };
+timeline?: TimelineNow | null,
+/**
+ * Why this attempt failed, when its run ended with an error rather than a file.
+ */
+failure?: ErrorBody | null, };
 
 /**
  * A video's verified segment plan and the completed prefix, in absolute shot frames.

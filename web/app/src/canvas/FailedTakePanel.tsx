@@ -1,0 +1,150 @@
+import { useState } from "react"
+import type { Asset, ErrorBody, VersionPrefix } from "../api/calcifer"
+import { bodyDiagnostics } from "../ui/CopyError"
+import { formatRenderFailure } from "../ui/errorCopy"
+import { Icon } from "../ui/Icon"
+import { say } from "../ui/notes"
+import { useCanvasStore } from "./context"
+import { took } from "./text"
+
+export type FailedVersionPrefix = VersionPrefix & { failure: ErrorBody }
+
+/** Concise one-line summary for a failed take tile in the right-hand Takes rail. */
+export function shortFailureSummary(name: string, failure: ErrorBody): string {
+  const formatted = formatRenderFailure(name, failure)
+  const stripped = formatted.headline
+    .replace(new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s+didn't render\\s*(?:—|:)?\\s*`, "i"), "")
+    .replace(/\.$/, "")
+    .trim()
+  if (stripped) return stripped.charAt(0).toUpperCase() + stripped.slice(1)
+  return failure.code || "Render failed"
+}
+
+/** Focused viewer panel rendered when the user selects a failed take in the right-hand Takes rail. */
+export function FailedTakePanel({
+  name,
+  asset,
+  version,
+  onEditDraft,
+}: {
+  name: string
+  asset: Asset
+  version: FailedVersionPrefix
+  onEditDraft?: () => void
+}) {
+  const store = useCanvasStore()
+  const [detailsOpen, setDetailsOpen] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const failure = version.failure
+  const formatted = formatRenderFailure(name, failure)
+  const meta = bodyDiagnostics(failure.metadata)
+  const runLabel = version.run != null ? store.runName(version.run) : meta.run !== undefined ? String(meta.run) : undefined
+  const showCause = Boolean(failure.cause && failure.cause !== failure.code)
+  const hasExtraDetails = Boolean(
+    formatted.technical ||
+      failure.code ||
+      showCause ||
+      meta.machine ||
+      meta.detail ||
+      failure.message,
+  )
+
+  const copyError = () => {
+    void navigator.clipboard?.writeText(formatted.copy).then(
+      () => {
+        setCopied(true)
+        setTimeout(() => setCopied(false), 1600)
+      },
+      () => say("Couldn't copy error details"),
+    )
+  }
+
+  return (
+    <div
+      className="failed-take-panel canvas-control"
+      role="region"
+      aria-label={`Failed ${asset.noun} ${version.number}`}
+      data-failed-take={version.number}
+      data-run={version.run ?? undefined}
+    >
+      <div className="failed-take-card">
+        <header className="failed-take-header">
+          <span className="failed-take-icon" aria-hidden="true">
+            <Icon name="warning" />
+          </span>
+          <div className="failed-take-badges">
+            <span className="failed-take-badge version">v{version.number}</span>
+            {runLabel && <span className="failed-take-badge run">Run {runLabel}</span>}
+            <span className="failed-take-badge status">Failed</span>
+            {version.execution_ms ? <span className="failed-take-badge meta">{took(version.execution_ms)}</span> : null}
+          </div>
+        </header>
+
+        <h2 className="failed-take-headline">{formatted.headline}</h2>
+        {formatted.remedy && <p className="failed-take-remedy">{formatted.remedy}</p>}
+
+        {(failure.code || showCause || meta.machine) && (
+          <dl className="failed-take-facts">
+            {failure.code && (
+              <div className="failed-take-fact">
+                <dt>Code</dt>
+                <dd>{failure.code}</dd>
+              </div>
+            )}
+            {showCause && (
+              <div className="failed-take-fact">
+                <dt>Cause</dt>
+                <dd>{failure.cause}</dd>
+              </div>
+            )}
+            {meta.machine && (
+              <div className="failed-take-fact">
+                <dt>Machine</dt>
+                <dd>{meta.machine}</dd>
+              </div>
+            )}
+          </dl>
+        )}
+
+        <div className="failed-take-actions">
+          {asset.tool && (
+            <button type="button" className="tb primary" onClick={() => store.retry(name)}>
+              Retry
+            </button>
+          )}
+          {onEditDraft && (
+            <button type="button" className="tb" onClick={onEditDraft}>
+              Edit prompt
+            </button>
+          )}
+          <button
+            type="button"
+            className="tb failed-take-discard"
+            onClick={() => store.discardTake(name, version.number)}
+          >
+            <Icon name="trash" />
+            Discard
+          </button>
+          <button type="button" className="tb" onClick={copyError} aria-label="Copy full error">
+            <Icon name={copied ? "check" : "copy"} />
+            {copied ? "Copied" : "Copy error"}
+          </button>
+        </div>
+
+        {hasExtraDetails && (
+          <div className="failed-take-details">
+            <button
+              type="button"
+              className="failed-take-details-toggle"
+              aria-expanded={detailsOpen}
+              onClick={() => setDetailsOpen((was) => !was)}
+            >
+              <span>{detailsOpen ? "Hide raw error details" : "Show raw error details"}</span>
+            </button>
+            {detailsOpen && <pre className="failed-take-raw">{formatted.copy}</pre>}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}

@@ -68,11 +68,11 @@ pub(super) fn view(boxed: &Boxed, lock: &Lock, folder: &Folder) -> View {
         chosen.or_else(|| versions.iter().rev().find(|version| version.main() == Some(pin))).map(|version| version.number)
     });
     // As the reader says it (`Doc::declare`): what its tool makes here, its kind, its approved file, its newest take, what its tool made.
-    let newest = versions.last().and_then(|version| format::KINDS.iter().copied().find(|kind| version.files.contains_key(*kind)));
+    let newest = lock.asset(&boxed.name).and_then(folder::Asset::latest_succeeded).and_then(|version| format::KINDS.iter().copied().find(|kind| version.files.contains_key(*kind)));
     let of_file = pin.as_ref().and_then(|sha256| lock.files.get(sha256)).and_then(folder::File::media);
     let makes = plain.as_ref().and_then(|plain| lock.makes.get(plain)).and_then(|kind| format::KINDS.iter().copied().find(|known| known == kind));
     let kinded = format::node_kind(held.get(NODE_KIND)).ok().flatten();
-    let words = tool.is_none() && pin.is_none() && versions.is_empty() && kinded.is_none_or(|kind| kind == TEXT);
+    let words = tool.is_none() && pin.is_none() && !lock.asset(&boxed.name).is_some_and(folder::Asset::has_succeeded) && kinded.is_none_or(|kind| kind == TEXT);
     let media = plain.as_deref().and_then(format::kind_made_here).or(kinded).or(of_file).or(newest).or(makes)
         .or(words.then_some(TEXT)).unwrap_or("image");
     let mut fields: Map<String, Value> = held.iter().filter(|(field, _)| !OWN.contains(&field.as_str())).map(|(field, value)| (field.clone(), value.clone())).collect();
@@ -141,6 +141,16 @@ impl Take<'_> {
         if let Some(seams) = version.seams.as_deref().filter(|seams| !seams.is_empty()) { take.insert("seams".to_owned(), json!(seams)); }
         if !version.warnings.is_empty() { take.insert("warnings".to_owned(), json!(version.warnings)); }
 
+        if let Some(failure) = &version.failure {
+            take.insert("error".to_owned(), json!(failure));
+            if full {
+                take.insert("fields".to_owned(), json!(version.fields));
+                if version.execution_ms > 0 { take.insert("execution_ms".to_owned(), json!(version.execution_ms)); }
+                if let Some(pickup) = &version.pickup { take.insert("pickup".to_owned(), json!(pickup)); }
+            }
+            return Value::Object(take);
+        }
+
         let file = version.main().and_then(|sha| lock.files.get(sha));
         take.insert("availability".to_owned(), json!(availability(file)));
         if let Some(hash) = version.main() { take.insert("sha256".to_owned(), json!(hash)); }
@@ -178,7 +188,7 @@ pub(super) fn takes<'a>(name: &str, lock: &'a Lock, dir: &FsPath, going: &'a [Ta
                 .and_then(|file| folder::safe_file_path(dir, &file.path))
                 .map(|path| path.to_string_lossy().into_owned());
             Take {
-                number: Some(version.number), state: "done", file, id: &version.id,
+                number: Some(version.number), state: if version.is_failed() { "failed" } else { "done" }, file, id: &version.id,
                 run: version.run, landed: Some((version, lock)),
             }
         })
@@ -208,10 +218,11 @@ pub(super) enum Shown {
 /// What `takes` the file shows, and how many of the rest it counts in its comment.
 fn shown<'a>(takes: &'a [Take<'a>], approved: Option<u32>, which: Shown) -> (Vec<&'a Take<'a>>, usize) {
     let newest = takes.iter().filter_map(|take| take.number).max();
+    let newest_done = takes.iter().filter(|take| take.state == "done").filter_map(|take| take.number).max();
     let kept = |take: &&Take| match which {
         Shown::All => true,
         Shown::One(number) => take.number == Some(number),
-        Shown::Some => matches!(take.state, "running" | "queued") || take.number.is_some_and(|number| Some(number) == approved || Some(number) == newest),
+        Shown::Some => matches!(take.state, "running" | "queued") || take.number.is_some_and(|number| Some(number) == approved || Some(number) == newest || Some(number) == newest_done),
     };
     let shown: Vec<&Take> = takes.iter().filter(kept).collect();
     let older = match which {

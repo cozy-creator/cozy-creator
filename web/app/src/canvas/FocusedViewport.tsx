@@ -11,7 +11,7 @@ import { isRenderAsked } from "./state"
 import { caretToEnd } from "./MentionText"
 import { NameField } from "./NameField"
 import { shouldCloseFocusOnBackdropClick } from "./focusedRename"
-import { makingRun, shownOf, watched } from "./shown"
+import { makingRun, shownOf, viewedFailedVersion, watched } from "./shown"
 import { RunDone, RunFace, useArriving } from "./RunFace"
 import { StateDot, viewState } from "./StateDot"
 import { noHash } from "./text"
@@ -20,7 +20,7 @@ import { pressBeganOutside } from "../ui/press"
 import "./FocusedViewport.css"
 
 /** What's on a focused item rather than its background: full screen, all of it (cl-1080). */
-const OWN = ".focus-viewer[data-full], .media, .tl, .tl-player, .tl-transport, .focus-heading, .focus-warnings, .run-face, .focus-references, .here-side, .here-under, .image-controls, .focus-image-zoom, .focus-actions, .focus-crop-bar, .crop-overlay, .crop-toolbar, .segments, button, input, textarea, select, [contenteditable]"
+const OWN = ".focus-viewer[data-full], .media, .failed-take-panel, .tl, .tl-player, .tl-transport, .focus-heading, .focus-warnings, .run-face, .focus-references, .here-side, .here-under, .image-controls, .focus-image-zoom, .focus-actions, .focus-crop-bar, .crop-overlay, .crop-toolbar, .segments, button, input, textarea, select, [contenteditable]"
 const own = (element: Element) => Boolean(element.closest(OWN))
 
 /** A workspace for one item. The Wander camera stays behind it, unchanged. */
@@ -103,7 +103,8 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
     if (going !== undefined) setSpoke({ name, run: going })
   }, [going, name])
   if (!view?.asset && !view?.entity) return null
-  const version = shownOf(view)?.number
+  const failedTake = viewedFailedVersion(view)
+  const version = shownOf(view)?.number ?? failedTake?.number
   // An Edit is never written as a take: what it shows is its cut, its versions joined from it (cl-957).
   const writing = Boolean(view.ui.hereWords) && !watched(view) && !view.asset?.timeline
   // A render on its way says how between its name and its picture, large, and covers none of it (Paul, 11-12).
@@ -147,7 +148,25 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
             </button>
           )}
           {/* Which take it is, a picture's or a video's: being written, "New take", unmistakably; none with no takes (cl-925). */}
-          {(view.asset?.kind === "image" || view.asset?.kind === "video") && (version !== undefined || Boolean(view.asset.prefixes?.length) || Boolean(view.asset.sha256) || Boolean(view.asset.making?.length)) && <span className={`focus-version-label ${writing ? "writing" : ""}`} aria-label="Take">{writing ? "New take" : version === undefined ? "Rendering" : `v${version}`}</span>}
+          {(view.asset?.kind === "image" || view.asset?.kind === "video") && (() => {
+            const hasSucceeded = Boolean(view.asset.prefixes?.some((held) => !held.failure))
+            const labelText = writing
+              ? hasSucceeded || Boolean(view.asset.sha256) || onItsWay
+                ? "New take"
+                : null
+              : failedTake
+                ? `v${failedTake.number} · Failed`
+                : version !== undefined
+                  ? `v${version}`
+                  : onItsWay
+                    ? "Rendering"
+                    : null
+            return labelText ? (
+              <span className={`focus-version-label ${writing ? "writing" : failedTake ? "failed" : ""}`} aria-label="Take">
+                {labelText}
+              </span>
+            ) : null
+          })()}
           {warnings.length > 0 && (
             <button type="button" className="iconb warned focus-warning-pill" aria-label="Warnings" aria-expanded={Boolean(view.ui.warned)} title={noHash(warnings.join("\n"))} onClick={() => store.patchUi(name, { warned: !view.ui.warned })}>
               <Icon name="warning" />
@@ -155,10 +174,10 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
             </button>
           )}
         </div>
-        {!writing && version !== undefined && view.asset && !view.asset.timeline && <CompareButton asset={view.asset} number={version} />}
+        {!writing && !failedTake && version !== undefined && view.asset && !view.asset.timeline && <CompareButton asset={view.asset} number={version} />}
         <button type="button" className="iconb" aria-label="Close focus" title="Close focus" onClick={onClose}><Icon name="close" /></button>
       </header>
-      {view.asset?.rendering == null && !view.asset?.timeline && (onItsWay || arriving !== undefined ? <RunFace view={view} name={name} number={onItsWay ? makingRun(view) : arriving} full above /> : spoke?.name === name && view.asset?.prefixes?.some((held) => held.run === spoke.run) && <RunDone view={view} number={spoke.run} />)}
+      {view.asset?.rendering == null && !view.asset?.timeline && (onItsWay || arriving !== undefined ? <RunFace view={view} name={name} number={onItsWay ? makingRun(view) : arriving} full above /> : spoke?.name === name && view.asset?.prefixes?.some((held) => held.run === spoke.run && !held.failure) && <RunDone view={view} number={spoke.run} />)}
       <AnimatePresence initial={false}>
         {view.ui.warned && warnings.length > 0 && (
           <motion.div

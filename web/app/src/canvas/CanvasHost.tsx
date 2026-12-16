@@ -31,7 +31,7 @@ import type { Box } from "./graph"
 import { Placer } from "./place"
 import { leadsTo } from "./RunFace"
 import { Dots, Sheet } from "./Sheet"
-import { aspectOf, bandOf, bodyBox, HEAD, madeHere, shownOf } from "./shown"
+import { aspectOf, bandOf, bodyBox, HEAD, madeHere, shownOf, viewedFailedVersion } from "./shown"
 import { isControl, pressBeganOutside } from "../ui/press"
 import { ToolPanel } from "./ToolPanel"
 import { Viewer } from "./Viewer"
@@ -481,7 +481,7 @@ function Canvas({
       const owner = { name }
       store.inPlace = owner
       store.view(name)
-      const words = !view.asset.prefixes?.length && !view.asset.sha256
+      const words = !view.asset.prefixes?.some((version) => !version.failure) && !view.asset.sha256
       if (words) store.focusing = name
       store.patchUi(name, { here: true, hereWords: words || undefined })
       if (store.writeOnOpen === name) store.writeNext(name, true)
@@ -924,10 +924,12 @@ function Canvas({
       // Enter on a focused control presses it (Rename, Render, a menu's item): it never steps or edits a take (cl-1053).
       if (event.key === "Enter" && event.target instanceof Element && event.target.closest("button, a[href], [role=button], [role=menuitem], [role=option], [role=tab]")) return false
       const row = asset.kind === "image" ? [...(asset.prefixes ?? [])] : [...(asset.prefixes ?? [])].reverse()
-      const at = row.findIndex((version) => version.number === shownOf(view)?.number)
+      const currentNumber = shownOf(view)?.number ?? viewedFailedVersion(view)?.number
+      const at = row.findIndex((version) => version.number === currentNumber)
       if (at < 0) return false
       event.preventDefault()
       if (event.key === "Enter") {
+        if (row[at].failure) return true
         if (asset.kind === "image") store.beginImageEdit(name)
         else store.toggleApproved(name, row[at].number)
         return true

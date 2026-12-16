@@ -126,7 +126,7 @@ pub(super) async fn inspect(
             .next(format!("cozy get {name} --takes"))
         };
         let boxed = written.get(&name).ok_or_else(missing)?;
-        let versions = &lock.asset(&name).ok_or_else(missing)?.versions;
+        let held = lock.asset(&name).ok_or_else(missing)?;
         let view = nodes::view(boxed, &lock, folder);
         if number.is_none()
             && view.approved.is_none()
@@ -135,8 +135,8 @@ pub(super) async fn inspect(
             return Err(missing());
         }
         let version = match number.or(view.approved) {
-            Some(n) => versions.iter().find(|v| v.number == n),
-            None => versions.last(),
+            Some(n) => held.version(n).filter(|v| !v.is_failed()),
+            None => held.latest_succeeded(),
         }
         .ok_or_else(missing)?;
         let pin = format!("{name}.{}", version.number);

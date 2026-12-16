@@ -170,7 +170,7 @@ class Bridge {
     const tokens: string[] = []
     for (const asset of state.assets) {
       if (!held.names.has(asset.name)) continue
-      const latest = asset.prefixes?.at(-1)
+      const latest = [...(asset.prefixes ?? [])].reverse().find((version) => !version.failure)
       const newestAbsent = latest ? Boolean(latest.main?.absent) : Boolean(asset.absent)
       if (!newestAbsent) continue
       const token = latest ? `${asset.name}\0v${latest.number}:${latest.main?.sha256 ?? ""}` : `${asset.name}\0${asset.sha256 ?? ""}`

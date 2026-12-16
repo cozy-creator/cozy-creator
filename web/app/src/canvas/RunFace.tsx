@@ -329,7 +329,7 @@ export function RunDone({ view, number }: { view: NodeRecord; number: number }) 
   const later = number !== view.run?.number
   const { data } = useQuery({ ...runQuery(client, project ?? "", number), enabled: Boolean(project && later) })
   const run = later ? data : view.run
-  const made = view.asset?.prefixes?.find((version) => version.run === number)
+  const made = view.asset?.prefixes?.find((version) => version.run === number && !version.failure)
   const ms = run?.settled_at_ms ? run.settled_at_ms - run.created_at_ms : made?.execution_ms
   return (
     <div className="prog run-face above done" data-phase="done" data-run={number}>
