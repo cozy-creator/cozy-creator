@@ -1413,10 +1413,15 @@ impl Device {
     /// `Looping` ranking applies immediately from the very first pass.
     pub(crate) fn set_active_phase_kind(&self, kind: declarative::PhaseKind) -> Result<()> {
         let mut state = self.lock()?;
-        if let Some(phase) = &mut state.plan_phase {
-            let loops = matches!(kind, declarative::PhaseKind::Looping);
+        let loops = matches!(kind, declarative::PhaseKind::Looping);
+        let name = if let Some(phase) = &mut state.plan_phase {
             phase.looped = Some(loops);
-            state.passes.insert(phase.name.clone(), loops);
+            Some(phase.name.clone())
+        } else {
+            None
+        };
+        if let Some(name) = name {
+            state.passes.insert(name, loops);
         }
         Ok(())
     }
