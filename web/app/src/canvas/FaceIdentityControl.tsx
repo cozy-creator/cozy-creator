@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
 import { autoToolForKind, isAutoTool } from "./autoRoute"
-import type { ElementView } from "./CanvasStore"
+import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { fieldsOf } from "./controls"
 import {
@@ -29,7 +29,7 @@ import "./FocusParameters.css"
 
 /** Focus model-bar `Face: Off / Refine / Lock` control with inline reference face image picker.
  *  Available on supported image and video generation cards when composing in Focus. */
-export function FaceIdentityControl({ name, view }: { name: string; view: ElementView }) {
+export function FaceIdentityControl({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   useSignal(store.names)

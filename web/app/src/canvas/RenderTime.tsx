@@ -3,7 +3,7 @@ import { useEffect, useRef } from "react"
 import { Icon } from "../ui/Icon"
 import { POPOVER_TRANSITION } from "../ui/motion"
 import { useSignal } from "../ui/signal"
-import type { ElementView } from "./CanvasStore"
+import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "./RenderOnNew"
 
@@ -24,7 +24,7 @@ export function about(ms: number): string {
  *  (cl-1004). Asked of Calcifer while it shows, and again once what's typed settles, a take lands or the machines change. Before
  *  them, "Ready on kamitsure" once the machine a render of it would go to has its tool and models (cl-1104): Calcifer's guess, which
  *  goes when the guess does. */
-export function RenderTime({ name, view }: { name: string; view: ElementView }) {
+export function RenderTime({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
   const estimates = useSignal(store.estimates)
   const machines = useSignal(store.machineSet)
@@ -41,7 +41,7 @@ export function RenderTime({ name, view }: { name: string; view: ElementView }) 
     const later = setTimeout(() => void store.estimate(name), SETTLE_MS)
     return () => clearTimeout(later)
   }, [store, name, asked, machines])
-  const estimate = estimates.get(store.resolveName(name))
+  const estimate = estimates.get(name)
   const prepared = store.preparing(name)
   const ready = prepared?.guess && prepared.ready ? (prepared.machine === "local" ? "this computer" : prepared.machine) : undefined
   const runMs = estimate?.run_ms != null && estimate.run_ms >= SHOWN_MS ? estimate.run_ms : undefined
@@ -64,10 +64,10 @@ export function RenderTime({ name, view }: { name: string; view: ElementView }) 
       {faster && (
         <button
           type="button"
-          className={`slow-here canvas-control ${view.slowOpen ? "on" : ""}`}
+          className={`slow-here canvas-control ${view.ui.slowOpen ? "on" : ""}`}
           data-box={name}
-          aria-expanded={Boolean(view.slowOpen)}
-          onClick={() => store.patch(store.resolveName(name), { slowOpen: !view.slowOpen || undefined })}
+          aria-expanded={Boolean(view.ui.slowOpen)}
+          onClick={() => store.patchUi(name, { slowOpen: !view.ui.slowOpen || undefined })}
         >
           <Icon name="warning" />
           Slow here
@@ -79,13 +79,13 @@ export function RenderTime({ name, view }: { name: string; view: ElementView }) 
 
 /** Slow here, opened under the box's fields: how long it takes where it would go against a rented GPU, then Render on a new one of that GPU,
  *  its price asked for this render and agreed in place (cl-1004, cl-1066). Closes on its ✕, Escape, or a click whose press began outside it. */
-export function SlowNotice({ name, view }: { name: string; view: ElementView }) {
+export function SlowNotice({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
   const estimates = useSignal(store.estimates)
-  const faster = estimates.get(store.resolveName(name))?.faster
+  const faster = estimates.get(name)?.faster
   const own = useRef<HTMLDivElement>(null)
-  const open = Boolean(view.slowOpen && faster)
-  const close = () => store.patch(store.resolveName(name), { slowOpen: undefined })
+  const open = Boolean(view.ui.slowOpen && faster)
+  const close = () => store.patchUi(name, { slowOpen: undefined })
   useClosesInPlace(open, (element) => Boolean(own.current?.contains(element) || element.closest(".slow-here")?.getAttribute("data-box") === name), close)
   return (
     <AnimatePresence>

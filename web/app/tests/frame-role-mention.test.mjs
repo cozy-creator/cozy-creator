@@ -7,6 +7,7 @@ const text = await loadTs("canvas/text.ts")
 const versions = await loadTs("canvas/versions.ts")
 const fieldOptions = await loadTs("canvas/fieldOptions.ts")
 const { CanvasStore } = await loadTs("canvas/CanvasStore.ts")
+const { Board } = await loadTs("canvas/board/Board.ts")
 
 const minimaxGenerateFields = [
   { field: "summary", type: "prompt", label: "Summary", takes: ["audio", "image", "video"] },
@@ -114,8 +115,10 @@ test("fieldOptions.ts treats slot mentions accurately for strength and reference
   assert.equal(fieldOptions.isFieldRelevant(refStrengthField, sdxlFields, { instructions: "<first-frame:photo> <hero> pan" }), true)
 })
 
-test("CanvasStore interface-driven slot autocomplete filters by tool's declared slots and media kinds", () => {
-  const store = new CanvasStore()
+test("CanvasStore interface-driven slot autocomplete filters by tool's declared slots and media kinds", async () => {
+  const { nextProjectOrder } = await loadTs("api/projectOrder.ts")
+  const store = new CanvasStore(undefined, undefined, "proj-slots")
+  store.attach(new Board())
   const tools = new Map([
     [
       "minimax-h3/generate",
@@ -162,16 +165,14 @@ test("CanvasStore interface-driven slot autocomplete filters by tool's declared 
   ])
   store.tools.set(tools)
 
+  const assets = new Map()
+  const cards = {}
   const addView = (name, asset) => {
-    store.views.set(name, {
-      id: `${name}-id`,
-      name,
-      asset,
-      x: 0,
-      y: 0,
-      w: 240,
-      h: 240,
-    })
+    assets.set(name, { standing: "current", status: "", ...asset })
+    cards[name] = { x: 0, y: 0, w: 240 }
+    store.applyCanvas({ ...cards }, 1, 1)
+    const began = nextProjectOrder()
+    store.applyState({ id: "proj-slots", path: "/tmp/p", busy: false, began, wholeBegan: began, assets: [...assets.values()] })
   }
   addView("opening", { name: "opening", kind: "image", noun: "version", versions: 2, version: 2, prefixes: [{ number: 1, prefix: "aaa", main: { field: "image", sha256: "a".repeat(64) } }, { number: 2, prefix: "bbb", main: { field: "image", sha256: "b".repeat(64) } }] })
   addView("ending", { name: "ending", kind: "image", noun: "version", versions: 1, version: 1, prefixes: [{ number: 1, prefix: "ccc", main: { field: "image", sha256: "c".repeat(64) } }] })
@@ -248,4 +249,5 @@ test("CanvasStore interface-driven slot autocomplete filters by tool's declared 
   const auto = store.autoOf(store.get("vertical_shot"))
   assert.equal(auto.from, "first frame")
   assert.ok(Math.abs(auto.ratio - 9 / 16) < 0.01)
+  store.retire()
 })

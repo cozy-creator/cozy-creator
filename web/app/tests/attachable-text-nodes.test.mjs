@@ -225,7 +225,7 @@ test("dragging a floating text note near a host snaps/attaches, moves with host,
 
   store.dragStopped([draggedNote])
   assert.equal(store.snapPreview.get(), null)
-  assert.equal(store.get("note_1")?.attachedTo, "shot_1")
+  assert.equal(store.get("note_1")?.ui.attachedTo, "shot_1")
   assert.equal(store.position("note_1")?.x, 400 + ATTACH_GAP)
   assert.equal(store.position("note_1")?.y, 100)
 
@@ -277,7 +277,7 @@ test("dragging attached note away detaches cleanly; tiny nudge stays latched; co
 
   // Collapse note_a: height shrinks to HEAD + COLLAPSED_BODY_HEIGHT, and note_b slides up to match!
   store.toggleCollapsed("note_a")
-  assert.equal(store.get("note_a")?.collapsed, true)
+  assert.equal(store.get("note_a")?.ui.collapsed, true)
   assert.equal(heightFor(store.get("note_a"), 240), HEAD + COLLAPSED_BODY_HEIGHT)
   assert.equal(store.position("note_b")?.y, 100 + HEAD + COLLAPSED_BODY_HEIGHT + ATTACH_STACK_GAP)
 
@@ -286,21 +286,21 @@ test("dragging attached note away detaches cleanly; tiny nudge stays latched; co
   store.dragStarted([nodeA])
   board.updateNode(nodeA.id, { position: { x: 430, y: 105 } })
   store.dragStopped([board.getNode(nodeA.id)])
-  assert.equal(store.get("note_a")?.attachedTo, "shot_1")
+  assert.equal(store.get("note_a")?.ui.attachedTo, "shot_1")
   assert.equal(store.position("note_a")?.x, 400 + ATTACH_GAP)
 
   // Pull note_a far away (>= DETACH_DISTANCE): cleanly detaches and note_b moves up to top slot!
   store.dragStarted([board.byName("note_a")])
   board.updateNode(nodeA.id, { position: { x: 800, y: 120 } })
   store.dragStopped([board.getNode(nodeA.id)])
-  assert.equal(store.get("note_a")?.attachedTo, undefined)
+  assert.equal(store.get("note_a")?.ui.attachedTo, undefined)
   assert.equal(store.position("note_a")?.attached_to, undefined)
   assert.equal(store.position("note_b")?.y, 100)
 
   // Explicit Detach button on note_b nudges right and detaches
   const beforeX = store.position("note_b").x
   store.detachNote("note_b")
-  assert.equal(store.get("note_b")?.attachedTo, undefined)
+  assert.equal(store.get("note_b")?.ui.attachedTo, undefined)
   assert.equal(store.position("note_b")?.x, beforeX + DETACH_NUDGE_X)
 
   await tick(5)
@@ -328,13 +328,13 @@ test("deleting host detaches note in place (never deletes note) and undo restore
   // Host is gone, note is STILL PRESENT and cleanly detached in place!
   assert.equal(store.get("shot_1"), undefined)
   assert.ok(store.get("note_1"))
-  assert.equal(store.get("note_1")?.attachedTo, undefined)
+  assert.equal(store.get("note_1")?.ui.attachedTo, undefined)
   assert.equal(store.position("note_1")?.x, 416)
 
   // Undo restores both shot_1 and note_1's attachment!
   store.undo()
   assert.ok(store.get("shot_1"))
-  assert.equal(store.get("note_1")?.attachedTo, "shot_1")
+  assert.equal(store.get("note_1")?.ui.attachedTo, "shot_1")
   store.retire()
 })
 
@@ -355,7 +355,7 @@ test("renaming host updates attachment cleanly with zero #4473 stale-name reuse 
   store.openName("shot_1")
   store.acceptName("shot_1", "hero_shot")
   // Immediately retargeted optimistically
-  assert.equal(store.get("note_1")?.attachedTo, "hero_shot")
+  assert.equal(store.get("note_1")?.ui.attachedTo, "hero_shot")
   assert.equal(store.position("note_1")?.attached_to, "hero_shot")
   assert.deepEqual(store.attachedTo("hero_shot"), ["note_1"])
 
@@ -384,8 +384,8 @@ test("renaming host updates attachment cleanly with zero #4473 stale-name reuse 
     wholeBegan: afterReuse,
   })
   assert.ok(store.get("shot_1"), "reused shot_1 should exist as its own node")
-  assert.equal(store.get("shot_1")?.name, "shot_1")
-  assert.equal(store.get("note_1")?.attachedTo, "hero_shot")
+  assert.equal(store.get("shot_1")?.localName, "shot_1")
+  assert.equal(store.get("note_1")?.ui.attachedTo, "hero_shot")
   assert.deepEqual(store.attachedTo("shot_1"), [])
   assert.deepEqual(store.attachedTo("hero_shot"), ["note_1"])
   store.retire()
@@ -411,7 +411,7 @@ test("note attached to host whose canvas row hasn't flushed yet snaps cleanly on
   await outbox.wait()
   const hostPose = store.poseOf("shot_1")
   assert.ok(hostPose, "host shot_1 should be placed")
-  assert.equal(store.get("note_1")?.attachedTo, "shot_1")
+  assert.equal(store.get("note_1")?.ui.attachedTo, "shot_1")
   assert.equal(store.position("note_1")?.x, Math.round(hostPose.x + hostPose.w + ATTACH_GAP))
   assert.equal(store.position("note_1")?.y, Math.round(hostPose.y))
   store.retire()
@@ -438,7 +438,7 @@ test("prevent 2-hop chains: a text note that already hosts attached children can
 
   // Direct attachNote must refuse because note_host hosts note_child
   store.attachNote("note_host", "shot_1")
-  assert.equal(store.get("note_host")?.attachedTo, undefined)
+  assert.equal(store.get("note_host")?.ui.attachedTo, undefined)
 
   // Dragging note_host near shot_1's right edge must show no snap preview and must not latch on drop
   const hostNoteNode = board.byName("note_host")
@@ -447,14 +447,14 @@ test("prevent 2-hop chains: a text note that already hosts attached children can
   store.updateDragSnap([board.getNode(hostNoteNode.id)], false)
   assert.equal(store.snapPreview.get(), null)
   store.dragStopped([board.getNode(hostNoteNode.id)])
-  assert.equal(store.get("note_host")?.attachedTo, undefined)
-  assert.equal(store.get("note_child")?.attachedTo, "note_host")
+  assert.equal(store.get("note_host")?.ui.attachedTo, undefined)
+  assert.equal(store.get("note_child")?.ui.attachedTo, "note_host")
 
   // Once note_child is detached, note_host CAN cleanly attach to shot_1
   store.detachNote("note_child")
-  assert.equal(store.get("note_child")?.attachedTo, undefined)
+  assert.equal(store.get("note_child")?.ui.attachedTo, undefined)
   store.attachNote("note_host", "shot_1")
-  assert.equal(store.get("note_host")?.attachedTo, "shot_1")
+  assert.equal(store.get("note_host")?.ui.attachedTo, "shot_1")
   assert.equal(store.position("note_host")?.x, 400 + ATTACH_GAP)
   store.retire()
 })
@@ -483,7 +483,7 @@ test("multi-select drag of an attached note without its host snaps back on tiny 
   board.updateNode(nodeA.id, { position: { x: 416 + 15, y: 100 + 10 } })
   board.updateNode(otherNode.id, { position: { x: 900 + 15, y: 100 + 10 } })
   store.dragStopped([board.getNode(nodeA.id), board.getNode(otherNode.id)])
-  assert.equal(store.get("note_a")?.attachedTo, "shot_1")
+  assert.equal(store.get("note_a")?.ui.attachedTo, "shot_1")
   assert.equal(store.position("note_a")?.x, 400 + ATTACH_GAP)
   assert.equal(store.position("other")?.x, 915)
 
@@ -492,7 +492,7 @@ test("multi-select drag of an attached note without its host snaps back on tiny 
   board.updateNode(nodeA.id, { position: { x: 800, y: 600 } })
   board.updateNode(otherNode.id, { position: { x: 1200, y: 600 } })
   store.dragStopped([board.getNode(nodeA.id), board.getNode(otherNode.id)])
-  assert.equal(store.get("note_a")?.attachedTo, undefined)
+  assert.equal(store.get("note_a")?.ui.attachedTo, undefined)
   assert.equal(store.position("note_a")?.attached_to, undefined)
   assert.equal(store.position("note_a")?.x, 800)
   assert.equal(store.position("note_b")?.y, 100)

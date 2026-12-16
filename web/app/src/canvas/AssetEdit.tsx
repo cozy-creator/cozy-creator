@@ -10,7 +10,7 @@ import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
 import { isAutoTool } from "./autoRoute"
 import { progressOfBeats } from "./beatProgress"
-import type { CanvasStore, ElementView } from "./CanvasStore"
+import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { carriedAt, carriedFile, LET_GO } from "./carry"
 import { ClipRange } from "./ClipRange"
 import { useCanvasStore, useElement } from "./context"
@@ -74,7 +74,7 @@ interface Drawn {
   name: string
   field: ToolField
   bound: Bound
-  view: ElementView
+  view: NodeRecord
   /** Where it is in the box, as `data-field` says: `beats.0.description`. */
   place: string
   /** What a reader hears it called. */
@@ -466,7 +466,7 @@ function SlotField({ name, field, bound, view, label, place, siblings }: Drawn &
   }
   const refusal = (mention: string) => whyNotIn(store, (field.accept as Media | null) ?? undefined, mention, name, field.label)
   const take = (mentions: string[]) => {
-    const fresh = mentions.filter((one) => store.resolveName(baseOf(one)) !== store.resolveName(name))
+    const fresh = mentions.filter((one) => baseOf(one) !== name)
     const why = fresh.map(refusal).find(Boolean)
     if (why) return void say(why)
     if (fresh.length) write(field.multiple ? [...held, ...fresh] : fresh.slice(-1))
@@ -677,7 +677,7 @@ function spanOf(store: CanvasStore, name: string, field: ToolField, mention: str
 }
 
 /** One row of a list, or a block: each member drawn by these same rules. */
-function Members({ name, group, bound, view, place, label, focus = false }: { name: string; group: ToolField; bound: Bound; view: ElementView; place: string; label: string; focus?: boolean }) {
+function Members({ name, group, bound, view, place, label, focus = false }: { name: string; group: ToolField; bound: Bound; view: NodeRecord; place: string; label: string; focus?: boolean }) {
   const members = (group.members ?? []).filter((member) => !member.hidden)
   const row = isRow(bound.value) ? bound.value : {}
   const firstText = members.find((member) => member.type === "prompt" || member.type === "words")?.field
@@ -712,7 +712,7 @@ function ListGroup({ name, field, bound, view, place, focus }: Drawn) {
   const focused = useSignal(store.focusedName)
   const rows = fullRows(field, rowsIn(bound.value))
   const sections = useContext(Sections)
-  const accordion = Boolean(sections) || (view.asset?.kind === "video" && view.hereWords && timedList(field))
+  const accordion = Boolean(sections) || (view.asset?.kind === "video" && view.ui.hereWords && timedList(field))
   const run = accordion && focused === name ? watched(view)?.run : undefined
   const live = view.run?.number === run ? view.run : undefined
   const settled = (status: string | undefined) => status === "completed" || status === "failed" || status === "canceled"
@@ -725,7 +725,7 @@ function ListGroup({ name, field, bound, view, place, focus }: Drawn) {
   })
   const progress = run === undefined ? null : progressOfBeats(field, rows, full)
   const timing = field.members?.find((member) => member.total)
-  const cut = accordion && view.continuing ? view.continuing.beats_from ?? view.continuing.out_frame / (view.continuingFps ?? 24) : 0
+  const cut = accordion && view.ui.continuing ? view.ui.continuing.beats_from ?? view.ui.continuing.out_frame / (view.ui.continuingFps ?? 24) : 0
   let elapsed = 0
   const kept = rows.map((value) => {
     const duration = timing ? Number(value[timing.field] ?? timing.default) : NaN
@@ -739,7 +739,7 @@ function ListGroup({ name, field, bound, view, place, focus }: Drawn) {
   const panelId = useId()
   // A new continuation opens its first unfinished Beat; editing rows keeps the chosen accordion open.
   // biome-ignore lint/correctness/useExhaustiveDependencies: only a changed continuation resets which Beat is open
-  useEffect(() => { if (!sections || view.continuing) setExpanded(keptCount < rows.length ? keptCount : null) }, [view.continuing])
+  useEffect(() => { if (!sections || view.ui.continuing) setExpanded(keptCount < rows.length ? keptCount : null) }, [view.ui.continuing])
   const called = field.label.replace(/s$/, "")
   const least = field.min_items ?? 0
   const list = useRef<HTMLDivElement>(null)
@@ -898,7 +898,7 @@ export function FieldControl(props: Drawn & { siblings?: Row }) {
 }
 
 /** A field of the box itself: on its face under its label, beside its name under More, or in the frame. */
-export function ControlRow({ name, field, view, focus, named, framed }: { name: string; field: ToolField; view: ElementView; focus: boolean; named: boolean; framed?: boolean }) {
+export function ControlRow({ name, field, view, focus, named, framed }: { name: string; field: ToolField; view: NodeRecord; focus: boolean; named: boolean; framed?: boolean }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   const peers = (view.asset?.tool && tools.get(view.asset.tool)?.fields) || []
@@ -910,7 +910,7 @@ export function ControlRow({ name, field, view, focus, named, framed }: { name: 
 }
 
 /** A text asset: only its words, which whatever mentions it reads. It has nothing to render, no takes and nothing to approve. */
-export function TextAsset({ name, view }: { name: string; view: ElementView }) {
+export function TextAsset({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
   return (
     <div className="in-frame">
@@ -930,7 +930,7 @@ export function TextAsset({ name, view }: { name: string; view: ElementView }) {
 }
 
 /** Render. How far it's got is on the picture. On an approved box it makes one more to look at, and what's approved stays. */
-export function RenderButton({ name, view }: { name: string; view: ElementView }) {
+export function RenderButton({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
   // An Edit's film is only a moment's work here, and has no run to cancel.
   if (view.asset?.rendering !== undefined) return null
@@ -957,9 +957,9 @@ const Sections = createContext<{ row: number | null; setRow: Dispatch<SetStateAc
 
 /** What the frame holds while a take is written, as an image's prompt is held over it (cl-938, Paul 11-12): its main text (else its first
  *  slot), and the list of prompts that adds up to it (H3's beats). */
-export function framedOf(view: ElementView, fields: ToolField[]): ToolField[] {
+export function framedOf(view: NodeRecord, fields: ToolField[]): ToolField[] {
   // A picture or a video with no tool asks nothing: its words are a tool's to ask for (Paul, 11-12, cl-933).
-  if (!view.hereWords || (!view.asset?.tool && view.asset?.kind !== "text")) return []
+  if (!view.ui.hereWords || (!view.asset?.tool && view.asset?.kind !== "text")) return []
   const rows = fields.find((field) => timedList(field) && field.members?.some((member) => member.type === "prompt"))
   const first = mainText(fields) ?? (rows ? undefined : fields.find((field) => field.type === "slot" && !field.hidden))
   return [...(first ? [first] : []), ...(rows ? [rows] : [])]
@@ -968,7 +968,7 @@ export function framedOf(view: ElementView, fields: ToolField[]): ToolField[] {
 /** The frame being written in, the same for a picture and a video: one prompt fills it; two or more are sections, each opened by its head, one
  *  at a time, with + for another row. Non-edit references render in the dedicated left column; the darkened background canvas is reserved
  *  exclusively for Edit mode (`<edit:target>`). */
-export function InFrame({ name, view }: { name: string; view: ElementView }) {
+export function InFrame({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   const fields = view.asset ? framedOf(view, fieldsOf(view.asset, tools)) : []
@@ -1033,7 +1033,7 @@ function HeldLine({ field, value }: { field: string; value: unknown }) {
 
 /** What a box asks and holds in Focus, under its frame (what it's written in is in the frame, InFrame), the same for a picture and a video
  *  (cl-938): every field at once, nothing under More or Advanced (cl-934). What's only a thing to set is grouped, named. */
-export function AssetEdit({ name, view, editing, children }: { name: string; view: ElementView; editing: boolean; children?: ReactNode }) {
+export function AssetEdit({ name, view, editing, children }: { name: string; view: NodeRecord; editing: boolean; children?: ReactNode }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   if (!view.asset) return null

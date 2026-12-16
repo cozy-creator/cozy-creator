@@ -1,6 +1,14 @@
 import type { Machine, Operation, Run, Tool, ToolField } from "../../api/calcifer"
 import { COLLAPSED_BODY_HEIGHT, isPlainTextNode } from "../attach"
-import type { CanvasStore, ElementView } from "../CanvasStore"
+import {
+  glimpseOf,
+  isRenderAsked,
+  isRenderCanceling,
+  placingOf,
+  type CanvasStore,
+  type GlimpseFrame,
+  type NodeRecord,
+} from "../CanvasStore"
 import type { Box } from "../graph"
 import { fieldsOf } from "../controls"
 import { effectivePromptText } from "../enhancedPrompts"
@@ -31,7 +39,7 @@ export interface SceneNode {
   name: string
   /** The displayed body's world box, its HEAD included. */
   box: Box
-  view: ElementView
+  view: NodeRecord
   selected: boolean
   /** Transient presentation flags; box remains the canonical target used by the store. */
   gliding?: boolean
@@ -49,7 +57,7 @@ export interface ScenePicture {
   alpha?: boolean
   shape?: number
   /** A landed image glimpse is read directly from the run's output endpoint. */
-  glimpse?: NonNullable<ElementView["glimpse"]>
+  glimpse?: GlimpseFrame
 }
 
 export interface EntitySlot {
@@ -102,20 +110,20 @@ export interface Presentation {
 export function pictureBox(node: SceneNode): Box {
   const { box, view } = node
   if (view.entity) return { ...box }
-  if (view.collapsed && view.asset?.kind === "text") return { x: box.x, y: box.y + HEAD, w: box.w, h: COLLAPSED_BODY_HEIGHT }
+  if (view.ui.collapsed && view.asset?.kind === "text") return { x: box.x, y: box.y + HEAD, w: box.w, h: COLLAPSED_BODY_HEIGHT }
   return { x: box.x, y: box.y + HEAD, w: box.w, h: Math.max(1, box.w / aspectOf(view)) }
 }
 
-function pictureOf(view: ElementView, arriving = false): ScenePicture | undefined {
+function pictureOf(view: NodeRecord, arriving = false): ScenePicture | undefined {
   const shown = shownOf(view)
-  const own = view.preview && (!view.preview.sha256 || !shown || hexOf(shown.sha256) === view.preview.sha256)
-  if (own && view.preview) return { url: view.preview.url, kind: view.placing?.media ?? shown?.field ?? view.asset?.kind ?? "image" }
+  const own = view.ui.preview && (!view.ui.preview.sha256 || !shown || hexOf(shown.sha256) === view.ui.preview.sha256)
+  if (own && view.ui.preview) return { url: view.ui.preview.url, kind: placingOf(view)?.media ?? shown?.field ?? view.asset?.kind ?? "image" }
   // A file kept on another computer has no thumbnail here: it says where it is instead (as the RC's canvas did; asking 404s).
   if (shown && !shown.absent && ["image", "video", "audio"].includes(shown.field)) {
     return { sha256: shown.sha256, path: shown.path, kind: shown.field, alpha: shown.alpha ?? undefined, shape: shown.display_aspect ?? undefined }
   }
-  const glimpse = view.glimpse
-  if (glimpse?.media === "image" && view.viewed === undefined && (!shown || (shown.absent && arriving && shown.run !== undefined && glimpse.number === shown.run))) {
+  const glimpse = glimpseOf(view)
+  if (glimpse?.media === "image" && view.ui.viewed === undefined && (!shown || (shown.absent && arriving && shown.run !== undefined && glimpse.number === shown.run))) {
     return { kind: "image", glimpse }
   }
   const first = view.asset?.timeline?.tracks[0]?.clips.find((clip) => clip.sha256 && !clip.missing)
@@ -128,9 +136,9 @@ export function compactAutoFrom(autoFrom: string): string {
   return stripRolePrefix(autoFrom.replace(/^<|>$/g, ""))
 }
 
-function shapeOf(view: ElementView, tools: Map<string, Tool>): string {
+function shapeOf(view: NodeRecord, tools: Map<string, Tool>): string {
   const asset = view.asset
-  if (!asset || view.shape) return view.shape ? ratioWords(view.shape) : ""
+  if (!asset || view.ui.shape) return view.ui.shape ? ratioWords(view.ui.shape) : ""
   const field = fieldsOf(asset, tools).find((held) => held.type === "shape")
   const value = field ? valueIn(view, field.field) : undefined
   if (typeof value === "string" && ratioOf(value)) return ratioWords(value)
@@ -140,7 +148,7 @@ function shapeOf(view: ElementView, tools: Map<string, Tool>): string {
   const measured = displayAspect(shown)
   if (measured) return ratioWords(measured)
   if (!field) return ""
-  if (field.auto) return view.auto ? `Auto · ${ratioWords(view.auto)}${view.autoFrom ? ` · ${compactAutoFrom(view.autoFrom)}` : ""}` : "Auto"
+  if (field.auto) return view.ui.auto ? `Auto · ${ratioWords(view.ui.auto)}${view.ui.autoFrom ? ` · ${compactAutoFrom(view.ui.autoFrom)}` : ""}` : "Auto"
   return ratioWords(typeof field.default === "string" && ratioOf(field.default) ? field.default : String(field.ratios?.[0] ?? "1:1"))
 }
 
@@ -162,7 +170,8 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   const asset = view.asset
   const tools = store.tools.get()
   const shown = shownOf(view)
-  const kind = view.entity?.kind ?? shown?.field ?? view.placing?.media ?? asset?.kind ?? "file"
+  const placing = placingOf(view)
+  const kind = view.entity?.kind ?? shown?.field ?? placing?.media ?? asset?.kind ?? "file"
   const values = valuesOf(view)
   const line = asset ? lineAt(values, fieldsOf(asset, tools)) : null
   let words = line?.words ?? "", at = line?.at
@@ -172,7 +181,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   const run = node.runContext?.run ?? view.run
   const arriving = Boolean(shown?.absent && run?.status === "completed" && run.output.some((item) => !item.stays && !item.checkpoint && !item.url))
   const output = pictureOf(view, arriving)
-  const onItsWay = asset?.standing === "making" || Boolean(view.queued) || view.asked !== undefined
+  const onItsWay = asset?.standing === "making" || Boolean(view.ui.queued) || isRenderAsked(view)
   const references: ScenePicture[] = []
   if (onItsWay && asset && makes(view) && !asset.timeline && ["image", "video"].includes(asset.kind) && asset.rendering == null) {
     const control = fieldsOf(asset, tools).find((field) => field.type === "prompt")
@@ -193,12 +202,12 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   const writing = asset?.tool && (onItsWay || arriving) ? streamedWords(run) : undefined
   if (writing) { words = writing; at = undefined }
   let progress: Presentation["progress"]
-  if (asset && !view.placing && (onItsWay || arriving) && asset.rendering == null) {
+  if (asset && !placing && (onItsWay || arriving) && asset.rendering == null) {
     const waits = asset.standing === "making" || !onItsWay ? null : store.waitsFor(name)
     const face = runFace({
       view, ...node.runContext, run,
       waits: waits && !node.runContext?.on ? waits : undefined,
-      ahead: store.aheadOf(name), preparing: store.preparing(name), canceling: Boolean(view.canceling),
+      ahead: store.aheadOf(name), preparing: store.preparing(name), canceling: isRenderCanceling(view),
       boxOf: (number) => store.boxOfRun(number),
       project: store.projectId,
     })
@@ -217,29 +226,29 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   }
   const pickup = asset?.prefixes?.find((version) => version.number === shown?.number)?.pickup
   const continued = pickup && store.mentionOf(pickup.take.replace(/^<|>$/g, ""), name)
-  const from = continued && continued.name !== store.resolveName(name) ? `from ${continued.name}` : ""
+  const from = continued && continued.name !== name ? `from ${continued.name}` : ""
   let note = ""
   if (shown?.absent && !arriving) note = shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"
-  else if (view.placing && !output) note = ({ waiting: "Waiting", reading: "Reading the file", sending: "Uploading the file", adding: "Adding the file" })[view.placing.stage]
+  else if (placing && !output) note = ({ waiting: "Waiting", reading: "Reading the file", sending: "Uploading the file", adding: "Adding the file" })[placing.stage]
   else if (!output && !words) note = asset?.timeline ? "Drag videos and images here" : kind === "audio" ? "Audio" : kind === "file" ? "A file" : makes(view) ? kind === "video" ? "Video" : kind === "image" ? "Image" : "" : ""
   const unused = (asset?.unused ?? []).filter((one) => one.at === at).map((one) => one.mention)
   const struck = mentionsIn(words).filter((mention) => asset?.missing?.includes(mention) || unused.includes(mention) || store.mentionOf(mention, name)?.gone)
   return {
     struck,
-    title: view.placing ? store.shownName(store.resolveName(name)) : view.name,
+    title: placing ? store.shownName(name) : view.localName,
     version: asset?.kind !== "text" && shown?.number !== undefined ? `v${shown.number}` : !asset && isPicture(view) ? "v1" : undefined,
-    state: view.entity ? view.linked === "failed" ? "failed" : view.linked === "making" ? "running" : null : viewState(view),
+    state: view.entity ? view.ui.linked === "failed" ? "failed" : view.ui.linked === "making" ? "running" : null : viewState(view),
     unseen: asset?.unseen?.length ?? 0, kind, picture: output, references, words, note,
     unused,
-    error: view.refused,
+    error: view.ui.refused,
     tool: asset?.tool ? tool ? toolName(tool) : asset.tool : "",
     toolFields: tool?.fields,
     shape: shapeOf(view, tools), from, progress,
     duration: shown?.duration_ms ? clock(shown.duration_ms) : "",
     orbit: shown?.field === "video" && !shown.absent && orbitOf(shown) !== null,
     plainNote: isPlainTextNode(asset),
-    attachedTo: view.attachedTo,
-    collapsed: Boolean(view.collapsed && asset?.kind === "text"),
+    attachedTo: view.ui.attachedTo,
+    collapsed: Boolean(view.ui.collapsed && asset?.kind === "text"),
     entity: view.entity ? {
       kind: view.entity.kind, description: view.entity.description ?? "", slots: slotsOf(store, view.entity.links),
       rows: (view.entity.subs ?? []).map((sub) => ({ name: sub.name, description: sub.description ?? "", slots: slotsOf(store, sub.links) })),

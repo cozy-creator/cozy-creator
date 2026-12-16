@@ -5,7 +5,8 @@ import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
 import { AssetDescription } from "./AssetDescription"
 import { AssetEdit, InFrame, RenderButton, TextAsset } from "./AssetEdit"
-import type { CanvasStore, CarriedFile, ElementView } from "./CanvasStore"
+import type { CanvasStore, CarriedFile } from "./CanvasStore"
+import { isRenderAsked, landedOf, type NodeRecord, placingOf } from "./state"
 import { carryOnMove } from "./carry"
 import { useCanvasStore, useElement } from "./context"
 import { fieldsOf, mainText, shapeNear } from "./controls"
@@ -36,8 +37,8 @@ import { TakeProgress } from "./TakeProgress"
 /** How wide a picture is asked for while the canvas is drawn in on it. */
 const HERE_THUMB = 960
 
-function kindOf(view: ElementView): string {
-  if (view.placing || view.landed) return "file"
+function kindOf(view: NodeRecord): string {
+  if (placingOf(view) || landedOf(view)) return "file"
   const asset = view.asset
   if (!asset) return ""
   if (madeHere(asset.tool)) return asset.kind === "video" ? "edit" : "frame"
@@ -51,20 +52,20 @@ export function buttonsOnly(event: MouseEvent) {
   if ((event.target as Element).closest("button, input, textarea, select, .mention-text")) event.stopPropagation()
 }
 
-type Version = NonNullable<NonNullable<ElementView["asset"]>["prefixes"]>[number]
+type Version = NonNullable<NonNullable<NodeRecord["asset"]>["prefixes"]>[number]
 
 /** A take carried out: it lands as a box of its own, or as `<name.N>` in words. It's picked up from its tile or the big one, and an Edit's from its row, as its big tile is its clips. */
-function taken(store: ReturnType<typeof useCanvasStore>, name: string, asset: NonNullable<ElementView["asset"]>, version: Version & { main: NonNullable<Version["main"]> }): CarriedFile {
+function taken(store: ReturnType<typeof useCanvasStore>, name: string, asset: NonNullable<NodeRecord["asset"]>, version: Version & { main: NonNullable<Version["main"]> }): CarriedFile {
   const description = store.valueOf(name, "description")
   return { sha256: version.main.sha256, field: version.main.field, name: `${asset.name}_${version.number}`, description: typeof description === "string" ? description : undefined, from: asset.name, number: version.number, ...(asset.kind === "image" ? { copy: true } : {}) }
 }
 
 /** The take shown, as words mention it: `<Kyogre_3.2>`, its one name. A click copies it; dragged onto a box or into a prompt it's a mention,
  *  as a box dragged is. */
-function TakeName({ view }: { view: ElementView }) {
+function TakeName({ view }: { view: NodeRecord }) {
   const number = shownOf(view)?.number
   if (!view.asset || number === undefined) return null
-  const name = `${view.name}.${number}`
+  const name = `${view.localName}.${number}`
   return (
     <div className="take-name">
       <button
@@ -97,17 +98,17 @@ function canDraftNewTake(asset: Asset | undefined): boolean {
 }
 
 /** Its next take, offered once it has any, made, on its way or failed: its pinned 'New' tile is always at the top of the takes rail. */
-function nextTake(store: CanvasStore, view: ElementView, name: string, tools: Map<string, Tool>) {
+function nextTake(store: CanvasStore, view: NodeRecord, name: string, tools: Map<string, Tool>) {
   const asset = view.asset!
   const making = asset.making ?? []
-  const waiting = !making.length && (view.queued || view.asked !== undefined)
+  const waiting = !making.length && (view.ui.queued || isRenderAsked(view))
   const writes = paints(view, tools)
   const pinned = canDraftNewTake(asset)
   const any = Boolean(asset.prefixes?.length) || Boolean(asset.sha256) || takingOf(view).length > 0 || making.length > 0 || Boolean(waiting) || Boolean(asset.failure)
   const adds = pinned && any
   const write = () => {
     const watching = Boolean(watched(view))
-    const alreadyOnDraft = Boolean(view.hereWords) && !watching
+    const alreadyOnDraft = Boolean(view.ui.hereWords) && !watching
     // Already on the New draft tile, return the caret to the prompt editor.
     if (alreadyOnDraft) {
       const prompt = document.querySelector<HTMLElement>(`.card.here[data-asset="${CSS.escape(name)}"] .in-frame .mention-text`)
@@ -118,26 +119,26 @@ function nextTake(store: CanvasStore, view: ElementView, name: string, tools: Ma
       }
     }
     if (writes) return store.writeNext(name)
-    store.focusFit?.()
+    store.ports.focusFit?.()
     store.focusing = name
-    store.patch(name, {
+    store.clearWatch(name)
+    store.patchUi(name, {
       hereWords: true,
-      watch: undefined,
       ...(alreadyOnDraft ? {} : { continuing: undefined, continuingFps: undefined }),
     })
   }
   const label = writes ? "Its next take" : asset.kind === "video" ? "New video" : asset.kind === "audio" ? "New audio" : "New draft"
   const title = writes ? "New image" : asset.kind === "video" ? "New video" : asset.kind === "audio" ? "New audio" : "New draft"
-  return { adds, pinned, write, label, title, tool: tools.get(asset.tool ?? "")?.label, on: Boolean(view.hereWords), word: pinned }
+  return { adds, pinned, write, label, title, tool: tools.get(asset.tool ?? "")?.label, on: Boolean(view.ui.hereWords), word: pinned }
 }
 
 /** In Focus, on the title row above the frame's right edge, the same for every tool (Paul, 11-12): Crop / Edit Frame, New, then
  *  Render, never hidden while a take renders, so another can be queued. */
-function FocusActions({ view, name, canCrop, cropping, editMode, onToggleCrop }: { view: ElementView; name: string; canCrop?: boolean; cropping?: boolean; editMode?: boolean; onToggleCrop?: () => void }) {
+function FocusActions({ view, name, canCrop, cropping, editMode, onToggleCrop }: { view: NodeRecord; name: string; canCrop?: boolean; cropping?: boolean; editMode?: boolean; onToggleCrop?: () => void }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   const hasTool = Boolean(view.asset?.tool)
-  const attachedTo = view.attachedTo
+  const attachedTo = view.ui.attachedTo
   if (!hasTool && !canCrop && !attachedTo) return null
   const next = hasTool ? nextTake(store, view, name, tools) : null
   return (
@@ -180,22 +181,22 @@ function FocusActions({ view, name, canCrop, cropping, editMode, onToggleCrop }:
 }
 
 /** Whether Focus renders the right-hand takes rail for this box. */
-function hasTakesRail(store: CanvasStore, view: ElementView, name: string, tools: Map<string, Tool>): boolean {
+function hasTakesRail(store: CanvasStore, view: NodeRecord, name: string, tools: Map<string, Tool>): boolean {
   const asset = view.asset
-  if (!view.here || !asset) return false
+  if (!view.ui.here || !asset) return false
   if (asset.kind === "text" && !asset.tool) return false
   const versions = asset.prefixes ?? []
   const pending = takingOf(view)
   const making = (asset.making ?? []).filter((run) => !pending.some((take) => take.run === run))
-  const waiting = !pending.length && !making.length && (view.queued || view.asked !== undefined)
+  const waiting = !pending.length && !making.length && (view.ui.queued || isRenderAsked(view))
   const next = nextTake(store, view, name, tools)
-  return Boolean(next.pinned || versions.length || view.joining || pending.length || making.length || waiting)
+  return Boolean(next.pinned || versions.length || view.ui.joining || pending.length || making.length || waiting)
 }
 
 /** Each take or version beside the box in Focus, with a pinned 'New' draft tile at the top followed by takes strictly newest-queued first:
  *  a click previews it; a double tap approves an image. A drag up or down scrolls the column; a drag any other way carries a take out.
  *  An Edit's clips are what a take holds, so they stay with it unless it's approved. */
-function Takes({ view, name, width }: { view: ElementView; name: string; width: number }) {
+function Takes({ view, name, width }: { view: NodeRecord; name: string; width: number }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   const asset = view.asset!
@@ -219,7 +220,7 @@ function Takes({ view, name, width }: { view: ElementView; name: string; width: 
       return from && version?.main ? { load: { take: taken(store, name, asset, { ...version, main: version.main }) }, from } : null
     },
   })
-  const onWords = view.hereWords && !(asset.timeline && !asset.pinned)
+  const onWords = view.ui.hereWords && !(asset.timeline && !asset.pinned)
   const watch = watched(view)
   // Rendered from its words, what's being made is what's looked at.
   const shown = onWords || watch ? null : shownOf(view)
@@ -227,7 +228,7 @@ function Takes({ view, name, width }: { view: ElementView; name: string; width: 
   // (what a box reads, before Calcifer lists it), merged with completed versions in strict newest-queued order.
   const pending = takingOf(view)
   const making = (asset.making ?? []).filter((run) => !pending.some((take) => take.run === run))
-  const waiting = !pending.length && !making.length && (view.queued || view.asked !== undefined)
+  const waiting = !pending.length && !making.length && (view.ui.queued || isRenderAsked(view))
   const items = orderTakes({ waiting, pending, making, versions: asset.prefixes ?? [] })
   // A picture's tile is its shape at a height of 100; one on its way is the shape its frame is (cl-1072), else its newest's.
   const tileOf = (ratio: number) => ({ height: 100, width: Math.min(220, 100 * ratio), aspectRatio: "auto" })
@@ -242,7 +243,7 @@ function Takes({ view, name, width }: { view: ElementView; name: string; width: 
   const comingTile = coming ? tileOf(coming) : undefined
   const draftTileStyle = comingTile ? { ...comingTile, minWidth: 140 } : undefined
   const next = nextTake(store, view, name, tools)
-  if (!next.pinned && !items.length && !view.joining) return null
+  if (!next.pinned && !items.length && !view.ui.joining) return null
   const fields = asset.tool ? fieldsOf(asset, tools) : []
   const primaryField = mainText(fields)
   const rawMainPrompt = primaryField && typeof values[primaryField.field] === "string" ? (values[primaryField.field] as string) : ""
@@ -261,7 +262,8 @@ function Takes({ view, name, width }: { view: ElementView; name: string; width: 
   const isDraftSelected = Boolean(onWords) && !watch
   const pick = (number: number) => {
     store.pickTake(name, number)
-    if (onWords || watch) store.patch(name, { hereWords: undefined, watch: undefined })
+    if (onWords) store.patchUi(name, { hereWords: undefined })
+    if (watch) store.clearWatch(name)
   }
   return (
     <div ref={list} className={`here-side ${asset.kind === "image" ? "image-history" : ""} canvas-control`}>
@@ -345,7 +347,7 @@ function Takes({ view, name, width }: { view: ElementView; name: string; width: 
             {asset.kind === "image" && <span className="variant-number" aria-hidden="true">v{version.number}</span>}
             <button
               type="button"
-              className={`take ${shown?.number === version.number ? "on" : ""} ${asset.pinned && version.number === asset.approved ? "approved" : ""} ${view.slid === version.number ? "fresh" : ""}`}
+              className={`take ${shown?.number === version.number ? "on" : ""} ${asset.pinned && version.number === asset.approved ? "approved" : ""} ${view.ui.slid === version.number ? "fresh" : ""}`}
               aria-label={`${asset.noun} ${version.number}`}
               aria-pressed={shown?.number === version.number}
               aria-current={asset.pinned && version.number === asset.approved ? "true" : undefined}
@@ -373,7 +375,7 @@ function Takes({ view, name, width }: { view: ElementView; name: string; width: 
           </span>
         )
       })}
-      {Array.from({ length: view.joining ?? 0 }, (_, i) => (
+      {Array.from({ length: view.ui.joining ?? 0 }, (_, i) => (
         <span key={i} className="take making">
           …
         </span>
@@ -384,7 +386,7 @@ function Takes({ view, name, width }: { view: ElementView; name: string; width: 
 }
 
 /** The rows of a group that adds up, each as wide as it lasts, or a cut's pieces. Read only: a row goes to the box's words, a piece plays from there. */
-function Bar({ view, name }: { view: ElementView; name: string }) {
+function Bar({ view, name }: { view: NodeRecord; name: string }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   const group = view.asset && fieldsOf(view.asset, tools).find((field) => field.type === "group" && field.members?.some((member) => member.total))
@@ -395,7 +397,7 @@ function Bar({ view, name }: { view: ElementView; name: string }) {
     return (
       <div className="beats">
         {rows.map((row, i) => (
-          <button key={i} type="button" className="canvas-control" style={{ flexGrow: lasts(row) }} onClick={() => store.patch(name, { hereWords: true })}>
+          <button key={i} type="button" className="canvas-control" style={{ flexGrow: lasts(row) }} onClick={() => store.patchUi(name, { hereWords: true })}>
             {lasts(row)}
             {total.unit ?? ""}
           </button>
@@ -437,16 +439,16 @@ function Act({ label, onClick, opens, box }: { label: string; onClick: () => voi
 
 /** Waiting for a machine, Render on a new rental opened under it: the product chosen, its price for this render, agreed in place (cl-1066).
  *  Closes on its ✕, Escape, or a click whose press began outside it and its opener. */
-function WaitsNotice({ name, view }: { name: string; view: ElementView }) {
+function WaitsNotice({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
   const own = useRef<HTMLDivElement>(null)
-  const open = Boolean(view.waiting && view.newOpen)
-  const close = () => store.patch(store.resolveName(name), { newOpen: undefined })
+  const open = Boolean(view.ui.waiting && view.ui.newOpen)
+  const close = () => store.patchUi(name, { newOpen: undefined })
   useClosesInPlace(open, (element) => Boolean(own.current?.contains(element) || element.closest(".act[data-box]")?.getAttribute("data-box") === name), close)
   if (!open) return null
   return (
     <div ref={own} className="status new-notice canvas-control" role="group" aria-label="Render on a new rental">
-      <RenderOnNew name={name} waiting={view.waiting} onDone={close} />
+      <RenderOnNew name={name} waiting={view.ui.waiting} onDone={close} />
       <CloseInPlace onClose={close} />
     </div>
   )
@@ -457,18 +459,18 @@ function usdPerHour(micros: number): string {
 }
 
 /** What it says under its media: how far an import or a run is, and what's wrong and what to do about it. Never a hash. */
-function Status({ view, name }: { view: ElementView; name: string }) {
+function Status({ view, name }: { view: NodeRecord; name: string }) {
   const store = useCanvasStore()
   const will = store.nameWillBe(name)
   if (will) return <div className="status">Will be {will}</div>
   const asset = view.asset
   if (!asset) return null
-  if (view.waiting) {
+  if (view.ui.waiting) {
     return (
       <>
         <div className="status mak">
-          Waits for a machine <Act label="Machines" onClick={store.askMachine} />{" "}
-          <Act label="Render on a new rental" opens={Boolean(view.newOpen)} box={name} onClick={() => store.patch(store.resolveName(name), { newOpen: !view.newOpen || undefined })} />
+          Waits for a machine <Act label="Machines" onClick={store.ports.askMachine} />{" "}
+          <Act label="Render on a new rental" opens={Boolean(view.ui.newOpen)} box={name} onClick={() => store.patchUi(name, { newOpen: !view.ui.newOpen || undefined })} />
         </div>
         <WaitsNotice name={name} view={view} />
       </>
@@ -487,28 +489,28 @@ function Status({ view, name }: { view: ElementView; name: string }) {
     )
   }
   // Its models fit on none of its machines' disks (cl-1175): how much room it lacks, and where to get a machine with room.
-  if (view.noRoom) {
+  if (view.ui.noRoom) {
     return (
       <div className="status mak">
-        {view.noRoom.line} <Act label="Machines" onClick={store.askMachine} />
+        {view.ui.noRoom.line} <Act label="Machines" onClick={store.ports.askMachine} />
       </div>
     )
   }
   // Its machines have no GPU, and nothing measured says it runs without one (cl-1279): why, and where to rent one.
-  if (view.noGpu) {
+  if (view.ui.noGpu) {
     return (
       <div className="status mak">
-        {view.noGpu.line} <Act label="Machines" onClick={store.askMachine} />
+        {view.ui.noGpu.line} <Act label="Machines" onClick={store.ports.askMachine} />
       </div>
     )
   }
-  if (view.queued || view.asked !== undefined) return null
+  if (view.ui.queued || isRenderAsked(view)) return null
   // A failure is its toast; unavailable media is labelled by the media view.
   return null
 }
 
 /** The corner changes output shape smoothly around Focus's center within its tool's bounds, committing once on release. */
-function Corner({ name, view, width }: { name: string; view: ElementView; width: number }) {
+function Corner({ name, view, width }: { name: string; view: NodeRecord; width: number }) {
   const store = useCanvasStore()
   const focusResize = useFocusResize()
   const focusResizeRef = useRef(focusResize)
@@ -524,7 +526,7 @@ function Corner({ name, view, width }: { name: string; view: ElementView; width:
   const held = control ? store.valueOf(name, control.field) : undefined
   const override = validRatio(held) ? held : null
   const hasOverride = held !== undefined && held !== null && held !== ""
-  const badge = Boolean(control && view.hereWords && (view.asset?.kind === "image" || view.asset?.kind === "video"))
+  const badge = Boolean(control && view.ui.hereWords && (view.asset?.kind === "image" || view.asset?.kind === "video"))
   type ActiveDrag = {
     pointerId: number
     target: HTMLDivElement
@@ -651,13 +653,13 @@ function Corner({ name, view, width }: { name: string; view: ElementView; width:
   const resetShape = () => {
     if (!control) return
     cancelDrag()
-    store.patch(name, { shape: undefined })
+    store.patchUi(name, { shape: undefined })
     if (dynamic) store.unshape(name, control.field)
     else void store.setField(name, control.field, defaultShape)
   }
   return (
     <>
-      {badge && <span className="ratio-rest" data-output-aspect={label} title={said ? `Output aspect ratio: ${label}` : dynamic && view.autoFrom ? `Output aspect ratio: ${autoWords(view)}` : "Output aspect ratio"}>
+      {badge && <span className="ratio-rest" data-output-aspect={label} title={said ? `Output aspect ratio: ${label}` : dynamic && view.ui.autoFrom ? `Output aspect ratio: ${autoWords(view)}` : "Output aspect ratio"}>
         {label}
         {hasOverride && <button type="button" className="ratio-clear canvas-control" aria-label={dynamic ? "Auto aspect ratio" : `Reset aspect ratio to ${defaultShape}`} title={dynamic ? "Back to Auto" : `Reset to ${defaultShape}`} onPointerDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); resetShape() }}><Icon name="close" /></button>}
       </span>}
@@ -719,8 +721,8 @@ function Corner({ name, view, width }: { name: string; view: ElementView; width:
 }
 
 /** Auto, as what it makes: `Auto · 9:16 from first frame` (se-128). */
-const autoWords = (view: ElementView) => (view.auto ? `Auto · ${ratioWords(view.auto)}${view.autoFrom ? ` from ${view.autoFrom}` : ""}` : "Auto")
-const compactAutoWords = (view: ElementView) => (view.auto ? `Auto · ${ratioWords(view.auto)}${view.autoFrom ? ` · ${compactAutoFrom(view.autoFrom)}` : ""}` : "Auto")
+const autoWords = (view: NodeRecord) => (view.ui.auto ? `Auto · ${ratioWords(view.ui.auto)}${view.ui.autoFrom ? ` from ${view.ui.autoFrom}` : ""}` : "Auto")
+const compactAutoWords = (view: NodeRecord) => (view.ui.auto ? `Auto · ${ratioWords(view.ui.auto)}${view.ui.autoFrom ? ` · ${compactAutoFrom(view.ui.autoFrom)}` : ""}` : "Auto")
 
 /** What a shape field makes with none set, past Auto: its default, else its first ratio, else 1:1. */
 function shapeFallback(field: ToolField): string {
@@ -729,11 +731,11 @@ function shapeFallback(field: ToolField): string {
 }
 
 /** The shape a box makes, by its corner: the one set, else Auto. Open, the one set has an × that takes it back to Auto. Being pulled, the middle says it. */
-function ShapeLine({ name, view }: { name: string; view: ElementView }) {
+function ShapeLine({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   const field = view.asset && fieldsOf(view.asset, tools).find((held) => held.type === "shape")
-  if (!field || view.shape) return null
+  if (!field || view.ui.shape) return null
   const held = store.valueOf(name, field.field)
   const fallback = shapeFallback(field)
   if (typeof held !== "string" || !ratioOf(held)) {
@@ -743,7 +745,7 @@ function ShapeLine({ name, view }: { name: string; view: ElementView }) {
   return (
     <span className="ratio-rest">
       {ratioWords(held)}
-      {view.here && (
+      {view.ui.here && (
         <button type="button" className="ratio-clear canvas-control" aria-label={field.auto ? "Auto shape" : `Reset aspect ratio to ${fallback}`} title={field.auto ? "Use automatic aspect ratio" : `Reset to ${fallback}`} onClick={() => field.auto ? store.unshape(name, field.field) : void store.setField(name, field.field, fallback)}>
           <Icon name="close" />
         </button>
@@ -828,7 +830,7 @@ function EditTargetBackdrop({
 const CardBody = memo(function CardBody({ name, width }: { name: string; width: number }) {
   const store = useCanvasStore()
   const view = useElement(name)
-  const here = Boolean(view?.here)
+  const here = Boolean(view?.ui.here)
   const drawn = useSignal(store.drawn)
   const tools = useSignal(store.tools)
   useSignal(store.names)
@@ -842,17 +844,18 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
   const showing = shownNow?.number
   const shownSha = shownNow?.sha256
   const unseen = view?.asset?.unseen
+  const placing = view ? placingOf(view) : undefined
   const editTargetImg =
-    here && view && !view.placing && !view.asset?.timeline && view.asset?.kind === "image" && Boolean(view.hereWords)
+    here && view && !placing && !view.asset?.timeline && view.asset?.kind === "image" && Boolean(view.ui.hereWords)
       ? store.editTargetImage(name)
       : null
   const canCropOwn = Boolean(
     here &&
     view &&
-    !view.placing &&
+    !placing &&
     !view.asset?.timeline &&
     view.asset?.kind === "image" &&
-    !view.hereWords &&
+    !view.ui.hereWords &&
     shownNow &&
     !shownNow.absent &&
     shownNow.field === "image" &&
@@ -892,10 +895,11 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
       rewriteStore.abortNode(store.projectId, store.idOf(name) ?? name)
     }
     void store.setFields(name, nextFields)
-    if (!view.hereWords && asset?.tool) {
-      store.patch(name, { hereWords: true, continuing: undefined, continuingFps: undefined, watch: undefined })
+    if (!view.ui.hereWords && asset?.tool) {
+      store.clearWatch(name)
+      store.patchUi(name, { hereWords: true, continuing: undefined, continuingFps: undefined })
       store.focusing = name
-      store.focusFit?.()
+      store.ports.focusFit?.()
     }
     say(
       isOutpaintRect(frame)
@@ -908,13 +912,13 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
   }
   const toggleCrop = () => {
     if (!canCrop) return
-    if (!cropping) store.focusFit?.()
+    if (!cropping) store.ports.focusFit?.()
     setCropping((was) => !was)
   }
   const framingEditTarget = Boolean(cropping && editTargetImg)
   const frameAspect = framingEditTarget && editTargetImg
     ? editTargetImg.width / editTargetImg.height
-    : here && view.hereWords && editTargetImg && savedEditFrame && !isIdentityCrop(savedEditFrame)
+    : here && view.ui.hereWords && editTargetImg && savedEditFrame && !isIdentityCrop(savedEditFrame)
       ? framePixelAspect(savedEditFrame, editTargetImg.width, editTargetImg.height)
       : aspectOf(view)
   const framePixels =
@@ -925,11 +929,11 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
         : undefined
   const face = faceOf(view)
   const canFlip = asset?.kind !== "image" && makes(view)
-  const editing = here && (asset?.kind === "image" || (asset?.kind === "video" && !asset.timeline) ? Boolean(view.hereWords) : asset?.timeline ? face === "edit" : Boolean(asset?.tool) || Boolean(view.hereWords))
-  const looking = here && asset?.kind !== "image" && !view.hereWords && paints(view, tools)
+  const editing = here && (asset?.kind === "image" || (asset?.kind === "video" && !asset.timeline) ? Boolean(view.ui.hereWords) : asset?.timeline ? face === "edit" : Boolean(asset?.tool) || Boolean(view.ui.hereWords))
+  const looking = here && asset?.kind !== "image" && !view.ui.hereWords && paints(view, tools)
   // An Edit is a video editor: its cut playing in the frame, its timeline under it, its versions beside it (cl-957).
   const cut = Boolean(asset?.timeline)
-  const hasDescription = here && Boolean(asset) && !view.placing && showAssetDescription(asset, store.valueOf(name, "description"))
+  const hasDescription = here && Boolean(asset) && !placing && showAssetDescription(asset, store.valueOf(name, "description"))
   // Under it: its fields and Render, its description (on image assets with media), or what it says (Status).
   const under = here && Boolean(asset) && !cut && (hasDescription || ((asset?.kind !== "image" || editing) && !(asset?.kind === "video" && !asset.timeline && !editing)))
   // Any other video plays on the same transport and track, its segments on it (cl-965).
@@ -938,9 +942,9 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
   const fielded = here && Boolean(asset?.tool) && (asset?.kind !== "image" || editing) && !(asset?.kind === "video" && !asset.timeline && !editing) && !looking
   // An approved box says nothing but what's asked of it: what's wrong with its words is on its controls.
   // Looking at a take, nothing of its tool: its warnings and state are the next take's too.
-  const warned = view.warnings?.length && !(asset?.pinned && canFlip && face === "media") && !looking
+  const warned = view.ui.warnings?.length && !(asset?.pinned && canFlip && face === "media") && !looking
   const hasTakes = hasTakesRail(store, view, name, tools)
-  const focusRefs = here && asset && !view.placing && !cut ? collectFocusReferences(store, name, view, tools) : []
+  const focusRefs = here && asset && !placing && !cut ? collectFocusReferences(store, name, view, tools) : []
   const hasRefs = focusRefs.length > 0
   const savedFrameDims =
     savedEditFrame && !isIdentityCrop(savedEditFrame)
@@ -950,19 +954,19 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
           ? computeFramePixels(savedEditFrame, shown.width, shown.height)
           : null
       : null
-  const footerRoom = cut ? 0 : fielded ? ((asset?.kind === "image" || asset?.kind === "video") && !asset.timeline ? 320 : 220) : hasDescription || view.slowOpen ? 160 : 0
+  const footerRoom = cut ? 0 : fielded ? ((asset?.kind === "image" || asset?.kind === "video") && !asset.timeline ? 320 : 220) : hasDescription || view.ui.slowOpen ? 160 : 0
   const style: CSSProperties & Record<`--${string}`, string | number> = { width: "100%", "--focus-footer-room": `${footerRoom}px` }
   return (
     <div
-      className={`card focus-card ${hasRefs ? "has-refs" : ""} ${!hasTakes ? "has-no-takes" : ""} ${view.here && !view.hereWords && view.asset?.pinned && !shownOf(view)?.absent && shownOf(view)?.number === view.asset.approved ? "showing-approved" : ""} ${here ? "here" : ""} ${view.hot ? "hot" : ""} ${cut ? "edits" : ""} ${plays ? "plays" : ""}`}
-      data-asset={view.name}
+      className={`card focus-card ${hasRefs ? "has-refs" : ""} ${!hasTakes ? "has-no-takes" : ""} ${view.ui.here && !view.ui.hereWords && view.asset?.pinned && !shownOf(view)?.absent && shownOf(view)?.number === view.asset.approved ? "showing-approved" : ""} ${here ? "here" : ""} ${view.ui.hot ? "hot" : ""} ${cut ? "edits" : ""} ${plays ? "plays" : ""}`}
+      data-asset={view.localName}
       data-kind={kindOf(view)}
-      data-attached={view.attachedTo ? "true" : undefined}
+      data-attached={view.ui.attachedTo ? "true" : undefined}
       style={style}
       onClick={buttonsOnly}
     >
       <FocusReferences refs={focusRefs} />
-      {!view.placing && !cut && <FocusActions view={view} name={name} canCrop={canCrop} cropping={cropping} editMode={Boolean(editTargetImg)} onToggleCrop={toggleCrop} />}
+      {!placing && !cut && <FocusActions view={view} name={name} canCrop={canCrop} cropping={cropping} editMode={Boolean(editTargetImg)} onToggleCrop={toggleCrop} />}
       {cut ? <VideoEditor name={name} settings={here && asset?.tool && <AssetEdit name={name} view={view} editing />} /> : <FocusFrame aspect={frameAspect} pixels={framePixels} fitted={asset?.kind !== "text"} full={plays} cropping={cropping} under={plays ? <VideoTransport name={name} view={view} /> : undefined}>
         {framingEditTarget && editTargetImg ? (
           <>
@@ -993,13 +997,13 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
         ) : (
           <>
             <Media view={view} name={name} cardWidth={here ? HERE_THUMB : bodyWidth(view, width)} restWidth={width}>
-              {here && view.hereWords && editTargetImg && (
+              {here && view.ui.hereWords && editTargetImg && (
                 <EditTargetBackdrop target={editTargetImg} savedFrame={savedEditFrame} />
               )}
               {here && (asset?.kind === "text" && !asset.tool ? <TextAsset name={name} view={view} /> : <InFrame name={name} view={view} />)}
-              {here && editing && view.continuing && <LeadIn name={name} view={view} />}
-              {drawn && asset && !view.placing && view.hereWords && <Corner name={name} view={view} width={width} />}
-              {here && view.hereWords && !cropping && savedEditFrame && !isIdentityCrop(savedEditFrame) && (
+              {here && editing && view.ui.continuing && <LeadIn name={name} view={view} />}
+              {drawn && asset && !placing && view.ui.hereWords && <Corner name={name} view={view} width={width} />}
+              {here && view.ui.hereWords && !cropping && savedEditFrame && !isIdentityCrop(savedEditFrame) && (
                 <div className="focus-edit-frame-pill canvas-control" data-edit-frame-active="true">
                   <span>
                     {isOutpaintRect(savedEditFrame) ? "Outpaint frame" : "Crop frame"}
@@ -1034,12 +1038,12 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
         )}
       </FocusFrame>}
       {plays && <Segments name={name} view={view} />}
-      {here && asset?.tool && !view.placing && <ToolLine name={name} view={view} width={width} />}
-      {here && asset && asset.kind !== "image" && !view.hereWords && !view.placing && !looking && <ShapeLine name={name} view={view} />}
-      {view.refused && <div className="refused-line">{view.refused}</div>}
+      {here && asset?.tool && !placing && <ToolLine name={name} view={view} width={width} />}
+      {here && asset && asset.kind !== "image" && !view.ui.hereWords && !placing && !looking && <ShapeLine name={name} view={view} />}
+      {view.ui.refused && <div className="refused-line">{view.ui.refused}</div>}
       {here && asset && (asset.kind !== "text" || asset.tool) && (!asset.timeline || cut) && <Takes view={view} name={name} width={width} />}
       {/* Slow here, opened from Render's row where nothing else is under the box (cl-1004). */}
-      {here && asset && !under && view.slowOpen && (
+      {here && asset && !under && view.ui.slowOpen && (
         <div className="here-under canvas-control">
           <div className="here-all">
             <SlowNotice name={name} view={view} />
@@ -1058,10 +1062,10 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
               {/* With no tool, a picture or a video asks nothing and has nothing to render (Paul, 11-12). */}
               {!looking && (asset.kind !== "image" || editing) && Boolean(asset.tool) && <AssetEdit name={name} view={view} editing={editing} />}
               {hasDescription && <AssetDescription name={name} view={view} />}
-              {asset.kind !== "image" && !view.hereWords && <TakeName view={view} />}
-              {view.warned && warned ? (
+              {asset.kind !== "image" && !view.ui.hereWords && <TakeName view={view} />}
+              {view.ui.warned && warned ? (
                 <div className="warned-lines">
-                  {view.warnings!.map((warning) => (
+                  {view.ui.warnings!.map((warning) => (
                     <p key={warning}>{noHash(warning)}</p>
                   ))}
                 </div>

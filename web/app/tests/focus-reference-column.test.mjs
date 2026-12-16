@@ -3,11 +3,15 @@ import test from "node:test"
 import { loadTs } from "./_ts_loader.mjs"
 
 const { CanvasStore } = await loadTs("canvas/CanvasStore.ts")
+const { Board } = await loadTs("canvas/board/Board.ts")
 const { rewriteStore } = await loadTs("canvas/rewriteStore.ts")
 const { collectFocusReferences, ensureEditTargetInPrompt, buildApplyEditFramePatch } = await loadTs("canvas/referenceColumn.ts")
+const { watchTakeOf } = await loadTs("canvas/state/index.ts")
+const { nextProjectOrder } = await loadTs("api/projectOrder.ts")
 
 function buildTestStore() {
-  const store = new CanvasStore()
+  const store = new CanvasStore(undefined, undefined, "proj-test")
+  store.attach(new Board())
   const imageTool = {
     id: "qwen-image-2/image",
     package: "_/qwen-image-2",
@@ -54,8 +58,15 @@ function buildTestStore() {
   ])
   store.tools.set(tools)
 
-  const add = (name, asset) => {
-    store.views.set(name, { id: `${name}-id`, name, asset, x: 0, y: 0, w: 300, h: 300 })
+  const assets = new Map()
+  const cards = {}
+  const add = (name, asset, ui) => {
+    assets.set(name, { standing: "current", status: "", ...asset })
+    cards[name] = { x: 0, y: 0, w: 300 }
+    store.applyCanvas({ ...cards }, 1, 1)
+    const began = nextProjectOrder()
+    store.applyState({ id: "proj-test", path: "/tmp/p", busy: false, began, wholeBegan: began, assets: [...assets.values()] })
+    if (ui) store.patchUi(name, ui)
   }
   add("scene", {
     name: "scene",
@@ -107,33 +118,23 @@ function buildTestStore() {
     versions: 0,
     fields: { node_kind: "text", text: "Warm golden hour lighting, shallow depth of field" },
   })
-  return { store, tools }
+  return { store, tools, add }
 }
 
 test("collectFocusReferences separates non-edit references from <edit:target> cleanly", () => {
-  const { store, tools } = buildTestStore()
+  const { store, tools, add } = buildTestStore()
 
   // 1. T2I with multiple references -> all appear in left column in mention order.
-  store.views.set("draft_refs", {
-    id: "draft_refs-id",
+  add("draft_refs", {
     name: "draft_refs",
-    here: true,
-    hereWords: true,
-    x: 0,
-    y: 0,
-    w: 300,
-    h: 300,
-    asset: {
-      name: "draft_refs",
-      kind: "image",
-      noun: "version",
-      tool: "qwen-image-2/image",
-      versions: 0,
-      fields: {
-        instructions: "<char1> holding <prop2> with <style_note> and <char1>",
-      },
+    kind: "image",
+    noun: "version",
+    tool: "qwen-image-2/image",
+    versions: 0,
+    fields: {
+      instructions: "<char1> holding <prop2> with <style_note> and <char1>",
     },
-  })
+  }, { here: true, hereWords: true })
   const refs1 = collectFocusReferences(store, "draft_refs", store.get("draft_refs"), tools)
   assert.deepEqual(
     refs1.map((r) => ({ targetName: r.targetName, kind: r.kind, role: r.role, sha256: r.sha256 })),
@@ -146,47 +147,27 @@ test("collectFocusReferences separates non-edit references from <edit:target> cl
   assert.equal(refs1[2].snippet, "Warm golden hour lighting, shallow depth of field")
 
   // 2. Edit mode ONLY (`<edit:scene>`) -> 0 non-edit references (left column hidden!).
-  store.views.set("edit_only", {
-    id: "edit_only-id",
+  add("edit_only", {
     name: "edit_only",
-    here: true,
-    hereWords: true,
-    x: 0,
-    y: 0,
-    w: 300,
-    h: 300,
-    asset: {
-      name: "edit_only",
-      kind: "image",
-      noun: "version",
-      tool: "qwen-image-2/image",
-      versions: 0,
-      fields: { instructions: "<edit:scene> add rainbow in sky" },
-    },
-  })
+    kind: "image",
+    noun: "version",
+    tool: "qwen-image-2/image",
+    versions: 0,
+    fields: { instructions: "<edit:scene> add rainbow in sky" },
+  }, { here: true, hereWords: true })
   assert.equal(collectFocusReferences(store, "edit_only", store.get("edit_only"), tools).length, 0)
   assert.equal(store.editTargetImage("edit_only")?.targetName, "scene")
 
   // 3. Combined Edit + Reference (`<edit:scene>` + `<char1>` + `<ref:prop2>`):
   // `<edit:scene>` owns background canvas and is NOT in left column; `<char1>` & `<ref:prop2>` ARE in left column!
-  store.views.set("edit_and_refs", {
-    id: "edit_and_refs-id",
+  add("edit_and_refs", {
     name: "edit_and_refs",
-    here: true,
-    hereWords: true,
-    x: 0,
-    y: 0,
-    w: 300,
-    h: 300,
-    asset: {
-      name: "edit_and_refs",
-      kind: "image",
-      noun: "version",
-      tool: "qwen-image-2/image",
-      versions: 0,
-      fields: { instructions: "<edit:scene> place <char1.1> beside <ref:prop2>" },
-    },
-  })
+    kind: "image",
+    noun: "version",
+    tool: "qwen-image-2/image",
+    versions: 0,
+    fields: { instructions: "<edit:scene> place <char1.1> beside <ref:prop2>" },
+  }, { here: true, hereWords: true })
   const combinedRefs = collectFocusReferences(store, "edit_and_refs", store.get("edit_and_refs"), tools)
   assert.deepEqual(
     combinedRefs.map((r) => ({ targetName: r.targetName, version: r.version, roleLabel: r.roleLabel, sha256: r.sha256 })),
@@ -198,50 +179,30 @@ test("collectFocusReferences separates non-edit references from <edit:target> cl
   assert.equal(store.editTargetImage("edit_and_refs")?.targetName, "scene")
 
   // 4. Separate `<scene>` alongside `<edit:scene>` DOES appear in left column without duplicating `<edit:scene>`.
-  store.views.set("edit_plus_sep", {
-    id: "edit_plus_sep-id",
+  add("edit_plus_sep", {
     name: "edit_plus_sep",
-    here: true,
-    hereWords: true,
-    x: 0,
-    y: 0,
-    w: 300,
-    h: 300,
-    asset: {
-      name: "edit_plus_sep",
-      kind: "image",
-      noun: "version",
-      tool: "qwen-image-2/image",
-      versions: 0,
-      fields: { instructions: "<edit:scene> blend with <scene>" },
-    },
-  })
+    kind: "image",
+    noun: "version",
+    tool: "qwen-image-2/image",
+    versions: 0,
+    fields: { instructions: "<edit:scene> blend with <scene>" },
+  }, { here: true, hereWords: true })
   const sepRefs = collectFocusReferences(store, "edit_plus_sep", store.get("edit_plus_sep"), tools)
   assert.equal(sepRefs.length, 1)
   assert.equal(sepRefs[0].targetName, "scene")
 
   // 5. Video slots, audio, video clips, and active Enhanced prompt mentions.
-  store.views.set("shot_refs", {
-    id: "shot_refs-id",
+  add("shot_refs", {
     name: "shot_refs",
-    here: true,
-    hereWords: true,
-    x: 0,
-    y: 0,
-    w: 300,
-    h: 300,
-    asset: {
-      name: "shot_refs",
-      kind: "video",
-      noun: "take",
-      tool: "minimax-h3/generate",
-      versions: 0,
-      fields: {
-        first_frame: "<char1>",
-        summary: "<clip1:0-24> <voice>",
-      },
+    kind: "video",
+    noun: "take",
+    tool: "minimax-h3/generate",
+    versions: 0,
+    fields: {
+      first_frame: "<char1>",
+      summary: "<clip1:0-24> <voice>",
     },
-  })
+  }, { here: true, hereWords: true })
   const shotRefs = collectFocusReferences(store, "shot_refs", store.get("shot_refs"), tools)
   assert.deepEqual(
     shotRefs.map((r) => ({ targetName: r.targetName, kind: r.kind, roleLabel: r.roleLabel })),
@@ -251,38 +212,29 @@ test("collectFocusReferences separates non-edit references from <edit:target> cl
       { targetName: "char1", kind: "image", roleLabel: "First frame" },
     ],
   )
+  store.retire()
 })
 
 test("collectFocusReferences & editTargetOf preserve #4612 Original refs and <edit:target> across model-native Enhanced rewrites", () => {
-  const { store, tools } = buildTestStore()
+  const { store, tools, add } = buildTestStore()
 
   // Enhanced uses zero `<...>` angle brackets (qwen-image-2 positional prose), while Original carries
   // `<edit:scene>`, `<char1>`, `<prop2>`, and a `<style_note>` text box.
-  store.views.set("edit_rewritten", {
-    id: "edit_rewritten-id",
+  add("edit_rewritten", {
     name: "edit_rewritten",
-    here: true,
-    hereWords: true,
-    x: 0,
-    y: 0,
-    w: 300,
-    h: 300,
-    asset: {
-      name: "edit_rewritten",
-      kind: "image",
-      noun: "version",
-      tool: "qwen-image-2/image",
-      versions: 0,
-      fields: {
-        instructions: "<edit:scene> add <char1> holding <prop2> in <style_note>",
-        enhanced: {
-          "qwen-image-2/image": {
-            prompt: "Edit image 1 to add the character from image 2 holding the prop from image 3",
-          },
+    kind: "image",
+    noun: "version",
+    tool: "qwen-image-2/image",
+    versions: 0,
+    fields: {
+      instructions: "<edit:scene> add <char1> holding <prop2> in <style_note>",
+      enhanced: {
+        "qwen-image-2/image": {
+          prompt: "Edit image 1 to add the character from image 2 holding the prop from image 3",
         },
       },
     },
-  })
+  }, { here: true, hereWords: true })
 
   // Darkened `<edit:scene>` backdrop & Edit Frame remain active.
   assert.equal(store.editTargetOf("edit_rewritten"), "edit:scene")
@@ -299,37 +251,28 @@ test("collectFocusReferences & editTargetOf preserve #4612 Original refs and <ed
   )
 
   // Partial bracket preservation in Enhanced: keeps Enhanced mentions first and deduplicates carried Original refs.
-  store.views.set("edit_partial", {
-    id: "edit_partial-id",
+  add("edit_partial", {
     name: "edit_partial",
-    here: true,
-    hereWords: true,
-    x: 0,
-    y: 0,
-    w: 300,
-    h: 300,
-    asset: {
-      name: "edit_partial",
-      kind: "image",
-      noun: "version",
-      tool: "minimax-h3/generate",
-      versions: 0,
-      fields: {
-        summary: "<edit:scene> <char1> holding <prop2> in <style_note>",
-        enhanced: {
-          "minimax-h3/generate": {
-            prompt: "Camera dollies in on <prop2> carried by <Char1>",
-          },
+    kind: "image",
+    noun: "version",
+    tool: "minimax-h3/generate",
+    versions: 0,
+    fields: {
+      summary: "<edit:scene> <char1> holding <prop2> in <style_note>",
+      enhanced: {
+        "minimax-h3/generate": {
+          prompt: "Camera dollies in on <prop2> carried by <Char1>",
         },
       },
     },
-  })
+  }, { here: true, hereWords: true })
   assert.equal(store.editTargetOf("edit_partial"), "edit:scene")
   const partialRefs = collectFocusReferences(store, "edit_partial", store.get("edit_partial"), tools)
   assert.deepEqual(
     partialRefs.map((r) => r.targetName),
     ["prop2", "char1"],
   )
+  store.retire()
 })
 
 test("ensureEditTargetInPrompt & buildApplyEditFramePatch auto-insert <edit:self.N> when outpainting on an existing take", () => {
@@ -517,6 +460,7 @@ test("ensureEditTargetInPrompt & buildApplyEditFramePatch auto-insert <edit:self
     currentValues: {},
   })
   assert.equal(patchUpscale.image, "<self.1>")
+  store.retire()
 })
 
 test("CanvasStore.writeNext(name, true) aborts active rewrites while keeping #4614 watch: undefined semantics", async () => {
@@ -537,46 +481,54 @@ test("CanvasStore.writeNext(name, true) aborts active rewrites while keeping #46
     owing: () => () => {},
     wait: () => Promise.resolve(),
   }
-  const { tools } = buildTestStore()
+  const { store: helperStore, tools } = buildTestStore()
+  helperStore.retire()
   const store = new CanvasStore(client, outbox, "proj-rw", [])
+  store.attach(new Board())
   store.tools.set(tools)
-  store.views.set("hero", {
-    id: "hero-id",
-    name: "hero",
-    here: true,
-    watch: 1,
-    x: 0,
-    y: 0,
-    w: 300,
-    h: 300,
-    asset: {
-      name: "hero",
-      kind: "image",
-      noun: "version",
-      tool: "qwen-image-2/image",
-      versions: 1,
-      version: 1,
-      prefixes: [{ number: 1, prefix: "aaa", main: { field: "image", sha256: "a".repeat(64), width: 1024, height: 1024 } }],
-      fields: { instructions: "golden temple" },
-    },
+  store.applyCanvas({ hero: { x: 0, y: 0, w: 300 } }, 1, 1)
+  const began = nextProjectOrder()
+  store.applyState({
+    id: "proj-rw",
+    path: "/tmp/p",
+    busy: false,
+    began,
+    wholeBegan: began,
+    assets: [
+      {
+        name: "hero",
+        standing: "current",
+        status: "",
+        kind: "image",
+        noun: "version",
+        tool: "qwen-image-2/image",
+        versions: 1,
+        version: 1,
+        takes: [{ id: "take-1", run: 1 }],
+        prefixes: [{ number: 1, prefix: "aaa", main: { field: "image", sha256: "a".repeat(64), width: 1024, height: 1024 } }],
+        fields: { instructions: "golden temple" },
+      },
+    ],
   })
-  store.ids.set("hero", "hero-id")
+  store.patchUi("hero", { here: true })
+  store.watchTake("hero", "take-1")
+  const heroId = store.idOf("hero")
 
   let aborted = 0
   const origAbort = rewriteStore.abortNode.bind(rewriteStore)
   rewriteStore.abortNode = (pid, nid) => {
-    if (pid === "proj-rw" && nid === "hero-id") aborted++
+    if (pid === "proj-rw" && nid === heroId) aborted++
     return origAbort(pid, nid)
   }
   try {
     store.writeNext("hero", false)
     assert.equal(aborted, 0, "Non-lead writeNext (New tile) preserves active rewrite")
-    assert.equal(store.get("hero")?.watch, undefined, "writeNext clears watch per #4614")
+    assert.equal(watchTakeOf(store.get("hero")), undefined, "writeNext clears watch per #4614")
 
     store.writeNext("hero", true)
     assert.equal(aborted, 1, "Lead writeNext(name, true) aborts active rewrite on node")
-    assert.equal(store.get("hero")?.hereWords, true)
-    assert.equal(store.get("hero")?.watch, undefined)
+    assert.equal(store.get("hero")?.ui.hereWords, true)
+    assert.equal(watchTakeOf(store.get("hero")), undefined)
     await new Promise((r) => setTimeout(r, 30))
   } finally {
     rewriteStore.abortNode = origAbort

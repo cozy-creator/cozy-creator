@@ -1,4 +1,4 @@
-import type { ElementView } from "./CanvasStore"
+import type { NodeRecord } from "./CanvasStore"
 import { AnimatePresence } from "framer-motion"
 import { type CSSProperties, useEffect, useRef, useState } from "react"
 import { Icon } from "../ui/Icon"
@@ -167,7 +167,7 @@ function ModelsButton({ name, open, onToggle }: { name: string; open: boolean; o
 
 /** Beneath every node with a tool, the same for every tool and kind (Paul, 11-12: "We should make this a standard type of interface"): its
  *  tool, Models & LoRAs beside it, and the models and LoRAs set listed under them. Nothing of models or LoRAs is inside the card. */
-export function ToolLine({ name, view, width }: { name: string; view: ElementView; width: number }) {
+export function ToolLine({ name, view, width }: { name: string; view: NodeRecord; width: number }) {
   const [picking, setPicking] = useState(false)
   const auto = isAutoTool(view.asset?.tool)
   useEffect(() => {

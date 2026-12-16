@@ -13,6 +13,7 @@ if (typeof globalThis.localStorage === "undefined") {
 
 const { RewriteStore, rewriteStore } = await loadTs("canvas/rewriteStore.ts")
 const { CanvasStore } = await loadTs("canvas/CanvasStore.ts")
+const { watchTakeOf } = await loadTs("canvas/state/index.ts")
 const { Board } = await loadTs("canvas/board/Board.ts")
 const { nextProjectOrder } = await loadTs("api/projectOrder.ts")
 const { resolveTargetName } = await loadTs("canvas/PromptRewriteBar.tsx")
@@ -354,18 +355,19 @@ test("CanvasStore writeNext clears watch, pickTake clears hereWords on all tools
     began: b0,
     wholeBegan: b0,
   })
-  store.machines(["gpu-1"])
+  store.bindPorts({ machines: () => ["gpu-1"] })
 
   // writeNext must clear `watch` so returning to the New tile deselects any running take.
-  store.patch("vid", { here: true, hereWords: true, watch: "t-making" })
+  store.watchTake("vid", "t-making", true)
+  store.patchUi("vid", { here: true, hereWords: true })
   store.writeNext("vid")
-  assert.equal(store.get("vid")?.hereWords, true)
-  assert.equal(store.get("vid")?.watch, undefined)
+  assert.equal(store.get("vid")?.ui.hereWords, true)
+  assert.equal(watchTakeOf(store.get("vid")), undefined)
 
   // pickTake must clear `hereWords` for text/audio tools as well as image/video.
-  store.patch("txt", { here: true, hereWords: true })
+  store.patchUi("txt", { here: true, hereWords: true })
   store.pickTake("txt", 1)
-  assert.equal(store.get("txt")?.hereWords, undefined)
+  assert.equal(store.get("txt")?.ui.hereWords, undefined)
 
   // Submitting via store.run() resets active rewrite on that node in singleton rewriteStore.
   const nodeId = store.idOf("vid")

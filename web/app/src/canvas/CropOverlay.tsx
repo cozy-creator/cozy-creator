@@ -246,13 +246,13 @@ export function CropOverlay({
     setSaving(true)
 
     try {
-      const resolvedBefore = store.resolveName(name)
-      const servedName = store.servedName(resolvedBefore)
+      const nodeId = store.idOf(name)
+      const servedName = store.servedName(name)
       const res = await client.cropAsset(projectId, servedName, body, controller.signal)
       if (!mountedRef.current || controller.signal.aborted) return
-      const resolvedAfter = store.resolveName(name)
-      store.pickTake(resolvedAfter, res.version)
-      store.readAgain([store.servedName(resolvedAfter)])
+      const currentName = (nodeId && store.nameOfId(nodeId)) || name
+      store.pickTake(currentName, res.version)
+      store.ports.readAgain([store.servedName(currentName)])
       if (hasSavedFrame) onClearFrame?.()
       onClose()
     } catch (caught) {

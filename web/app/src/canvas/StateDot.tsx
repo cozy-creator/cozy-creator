@@ -1,5 +1,5 @@
 import type { Asset } from "../api/calcifer"
-import type { ElementView } from "./CanvasStore"
+import { isRenderAsked, placingOf, type NodeRecord } from "./CanvasStore"
 import { faceOf } from "./shown"
 
 /** What a node is doing, as its dot says it (Paul, 11-12): grey queued, blue running, green made and not looked at, red failed. */
@@ -19,13 +19,13 @@ export function nodeState(asset: Asset | undefined, { waiting = false, failureSh
 
 /** A box's state on this page: asked and not answered, in its project's line, or on its machine and not started is waiting; an approved
  *  box looked at shows nothing wrong. */
-export function viewState(view: ElementView): NodeState | null {
+export function viewState(view: NodeRecord): NodeState | null {
   const asset = view.asset
-  if (view.placing) return null
+  if (placingOf(view)) return null
   const run = view.run
   // One rendered here (an Edit's cut) has no machine to wait for.
   const notStarted = asset?.standing === "making" && asset.rendering == null && (!run?.machine || run.queue_position != null || run.machine_state === "queued")
-  const waiting = Boolean(view.queued) || view.asked !== undefined || notStarted
+  const waiting = Boolean(view.ui.queued) || isRenderAsked(view) || notStarted
   return nodeState(asset, { waiting, failureShown: !(asset?.pinned && faceOf(view) === "media") })
 }
 

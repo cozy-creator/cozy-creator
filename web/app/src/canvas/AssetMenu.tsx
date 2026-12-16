@@ -47,7 +47,7 @@ function BoxMenu({ name, x, y, number }: { name: string; x: number; y: number; n
       {download}
       {asset && asset.kind === "text" && (
         <>
-          {view?.attachedTo && (
+          {view?.ui.attachedTo && (
             <button
               type="button"
               role="menuitem"
@@ -56,7 +56,7 @@ function BoxMenu({ name, x, y, number }: { name: string; x: number; y: number; n
                 close()
               }}
             >
-              Detach from {view.attachedTo}
+              Detach from {view.ui.attachedTo}
             </button>
           )}
           <button
@@ -67,7 +67,7 @@ function BoxMenu({ name, x, y, number }: { name: string; x: number; y: number; n
               close()
             }}
           >
-            {view?.collapsed ? "Expand" : "Collapse"}
+            {view?.ui.collapsed ? "Expand" : "Collapse"}
           </button>
         </>
       )}
@@ -88,7 +88,7 @@ function BoxMenu({ name, x, y, number }: { name: string; x: number; y: number; n
           type="button"
           role="menuitem"
           onClick={() => {
-            store.duplicate([name])
+            store.ports.duplicate([name])
             close()
           }}
         >

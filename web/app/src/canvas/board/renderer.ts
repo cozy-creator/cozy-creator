@@ -123,6 +123,7 @@ early.then(warm, () => {})
  *  of a project runs the renderer's paths for a box, a name and a small label for the first time, and rasterizes the labels' glyphs. */
 function warm(chosen: Chosen) {
   const self = early
+  if (!self) return
   const idle = window.requestIdleCallback ?? ((run: () => void) => setTimeout(run, 1))
   idle(() => {
     if (early !== self) return

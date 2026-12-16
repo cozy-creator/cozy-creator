@@ -4,12 +4,12 @@ import { getEnhancedEntry, hasAnyEnhanced } from "./enhancedPrompts"
 import { isFieldRelevant, sortChoiceOptions } from "./fieldOptions"
 import { enhancedModelKey } from "./rewrite"
 
+import { placingOf, sentFieldsOf, type NodeOverlay, type NodeUiState } from "./state"
+
 export type FocusPromotionView = {
-  here?: boolean
-  hereWords?: boolean
-  placing?: unknown
+  ui: Pick<NodeUiState, "here" | "hereWords">
+  overlay: NodeOverlay
   asset?: { tool?: string | null; fields?: Record<string, unknown> }
-  sent?: Record<string, unknown>
 }
 
 export type DiscreteMegapixelsSpec = {
@@ -65,7 +65,7 @@ export function megapixelsFieldOf(fields: readonly ToolField[]): ToolField | nul
 /** Whether `field` is promoted into the Focus model bar for the given view state.
  *  Shared by `MegapixelsBarControl` and `AssetEdit` so `megapixels` never duplicates or vanishes. */
 export function shouldPromoteMegapixels(view: FocusPromotionView, field: ToolField): boolean {
-  return Boolean(view.here && view.hereWords && !view.placing && isPromotedMegapixelsField(field))
+  return Boolean(view.ui.here && view.ui.hereWords && !placingOf(view as never) && isPromotedMegapixelsField(field))
 }
 
 function escapeRegExp(text: string): string {
@@ -186,8 +186,9 @@ export function partitionAssetEditFields(
   modelKey?: string,
 ) {
   const activeModelKey = modelKey ?? enhancedModelKey(view.asset?.tool, values.models) ?? ""
+  const sent = sentFieldsOf(view as never)
   const persistedNegative =
-    view.sent && "negative_prompt" in view.sent ? view.sent.negative_prompt : view.asset?.fields?.negative_prompt
+    sent && "negative_prompt" in sent ? sent.negative_prompt : view.asset?.fields?.negative_prompt
   const rest = fields.filter(
     (field) =>
       !inFrame.includes(field) &&

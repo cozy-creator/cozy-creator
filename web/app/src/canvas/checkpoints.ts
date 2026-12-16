@@ -2,7 +2,7 @@ import type { FoundModel, Tool } from "../api/calcifer"
 import { say } from "../ui/notes"
 import { signal } from "../ui/signal"
 import { isNsfw } from "../ui/Tags"
-import type { CanvasStore, ElementView } from "./CanvasStore"
+import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { madeHere } from "./shown"
 import { chooseModel, fitsSlot, slotsOf as pickerSlots, withTriggers } from "./ModelPicker"
 import { added } from "./triggers"
@@ -12,7 +12,7 @@ export interface Carried {
   /** On open canvas: true, it's for whatever let it go (a box of its own); words, why it can't go there. Neither, it isn't dropped for nothing. */
   canvas?: true | string
   /** Why this box can't take it, in plain words, or null when it can. */
-  whyNot(name: string, view: ElementView | undefined, tools: Map<string, Tool>): string | null
+  whyNot(name: string, view: NodeRecord | undefined, tools: Map<string, Tool>): string | null
   put(store: CanvasStore, name: string): void
 }
 
@@ -79,7 +79,7 @@ export const takenOff = (addOn: AddOn, lora: unknown, models: unknown) => change
 export const wordOf = (ref: string) => (ref.split("://").pop() ?? ref).split("@")[0].split("/").filter(Boolean).pop()?.replace(/\.safetensors$/, "") ?? ref
 
 /** Why `found` can't go on this box, in plain words, or null when it can. Only its header and the box's tool say, so this names no model. */
-export function whyNot(found: FoundModel, name: string, view: ElementView | undefined, tools: Map<string, Tool>): string | null {
+export function whyNot(found: FoundModel, name: string, view: NodeRecord | undefined, tools: Map<string, Tool>): string | null {
   const word = wordOf(found.model)
   const made = view?.asset?.tool
   if (!made || madeHere(made)) return `No model makes ${name}, so ${word} can't go on it`
@@ -97,9 +97,9 @@ export function whyNot(found: FoundModel, name: string, view: ElementView | unde
 export function boxAt(store: CanvasStore, x: number, y: number): string | null {
   for (const element of document.elementsFromPoint(x, y)) {
     const card = element.closest<HTMLElement>(".card[data-asset]") ?? element.closest(".canvas-node")?.querySelector<HTMLElement>(".card[data-asset]")
-    if (card) return store.resolveName(card.dataset.asset ?? "")
+    if (card) return card.dataset.asset ?? ""
   }
-  return store.canvasAt(x, y)
+  return store.ports.canvasAt(x, y)
 }
 
 /** Carried over a point: what would take it says so. */

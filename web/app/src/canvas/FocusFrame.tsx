@@ -270,14 +270,7 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
   useLayoutEffect(() => {
     const by = (direction: number) => { if (zoomable) zoom(direction > 0 ? 1.25 : 0.8, true) }
     const to = (scale: number) => { if (zoomable) zoom(scale) }
-    store.focusZoomBy = by
-    store.focusZoomTo = to
-    store.focusFit = reset
-    return () => {
-      if (store.focusZoomBy === by) store.focusZoomBy = undefined
-      if (store.focusZoomTo === to) store.focusZoomTo = undefined
-      if (store.focusFit === reset) store.focusFit = undefined
-    }
+    return store.bindPorts({ focusZoomBy: by, focusZoomTo: to, focusFit: reset })
   }, [zoomable, store, zoom, reset])
   useLayoutEffect(() => {
     if (!zoomable || !element.current) return

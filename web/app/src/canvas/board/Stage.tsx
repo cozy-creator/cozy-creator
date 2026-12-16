@@ -9,7 +9,7 @@ import { machinesQuery, runFullQuery } from "../../api/queries"
 import { installingOf, ownActivity, waitsOnOf } from "../../panels/machines/activity"
 import { useSignal, tabShown } from "../../ui/signal"
 import { theme } from "../../ui/theme"
-import type { CanvasStore, ElementNode, ElementView } from "../CanvasStore"
+import { glimpseOf, isRenderAsked, placingOf, type CanvasStore, type ElementNode, type NodeRecord } from "../CanvasStore"
 import { carried } from "../checkpoints"
 import { NameField } from "../NameField"
 import { HEAD, watched } from "../shown"
@@ -27,7 +27,7 @@ import { Scene } from "./Scene"
 import { forgetMeasurements, onFontsLoaded } from "./text"
 
 /** What a box's dots say on hover: its run's state, then what's new and not looked at. */
-const dotsSaid = (view: ElementView) => {
+const dotsSaid = (view: NodeRecord) => {
   const state = viewState(view), count = view.asset?.unseen?.length ?? 0
   return [state && state !== "unseen" ? SAID[state] : "", count ? unseenSaid(count, view.asset?.noun ?? "version") : ""].filter(Boolean).join(". ")
 }
@@ -186,7 +186,7 @@ export function Stage(props: StageProps) {
     const contextFresh = (view: NonNullable<ReturnType<CanvasStore["get"]>>): RunContext | undefined => {
       const machines = queries.getQueryData(machinesQuery(client).queryKey)?.machines ?? []
       let run = view.run
-      const rendering = view.asset?.standing === "making" || view.queued || view.asked !== undefined || Boolean(view.glimpse)
+      const rendering = view.asset?.standing === "making" || view.ui.queued || isRenderAsked(view) || Boolean(glimpseOf(view))
       if (run && store.projectId && rendering) {
         const query = runFullQuery(client, store.projectId, run.number, 0)
         const full = queries.getQueryData(query.queryKey)
@@ -246,7 +246,7 @@ export function Stage(props: StageProps) {
         try {
           const hidden = new Set<string>()
           const focus = store.focusedName.get()
-          if (focus && !store.focusEntering.get()) hidden.add(store.resolveName(focus))
+          if (focus && !store.focusEntering.get()) hidden.add(focus)
           const result = scene.update({ moving: board.camera.isMoving, camera: board.camera.getViewport(), width, height, dpr: devicePixelRatio || 1, settled: !board.camera.isMoving, slow, theme: theme.get() === "dark" ? "dark" : "paper", now: performance.now(), hidden, offering: element.closest(".stage")?.hasAttribute("data-offering") ?? false })
           updatedScene = true
           animating = result.animating
@@ -324,9 +324,9 @@ export function Stage(props: StageProps) {
             // A truncated name reads whole on hover (zoom-never-moves-nodes), its dots/note controls what they mean: the browser's own tooltip.
             const view = hit && (hit.part === "title" || hit.part === "dot" || hit.part === "collapse" || hit.part === "detach") ? store.get(hit.name) : undefined
             const said = view && (
-              hit?.part === "title" ? view.name
-                : hit?.part === "collapse" ? (view.collapsed ? "Expand note" : "Collapse note")
-                  : hit?.part === "detach" ? (view.attachedTo ? `Detach from ${view.attachedTo}` : "Detach note")
+              hit?.part === "title" ? view.localName
+                : hit?.part === "collapse" ? (view.ui.collapsed ? "Expand note" : "Collapse note")
+                  : hit?.part === "detach" ? (view.ui.attachedTo ? `Detach from ${view.ui.attachedTo}` : "Detach note")
                     : dotsSaid(view)
             )
             if (said) element.title = said
@@ -381,12 +381,12 @@ export function Stage(props: StageProps) {
     const publishOverlays = () => {
       const next: typeof overlays = []
       // The box open in Focus has its fields there; the canvas draws none over it.
-      const focus = store.focusedName.get(), focused = focus ? store.resolveName(focus) : null
+      const focus = store.focusedName.get(), focused = focus
       for (const node of board.getNodes()) {
         const view = store.get(node.data.name)
-        if (!view || view.draft === undefined || node.data.name === focused) continue
+        if (!view || view.ui.draftName === undefined || node.data.name === focused) continue
         const body = pictureBox({ id: node.id, name: node.data.name, box: node.bounds, view, selected: Boolean(node.selected) })
-        next.push({ id: node.id, name: node.data.name, draft: view.draft, box: { x: node.bounds.x, y: node.bounds.y, w: node.bounds.w, under: body.y + body.h - node.bounds.y } })
+        next.push({ id: node.id, name: node.data.name, draft: view.ui.draftName, box: { x: node.bounds.x, y: node.bounds.y, w: node.bounds.w, under: body.y + body.h - node.bounds.y } })
       }
       setOverlays((previous) => (sameOverlays(previous, next) ? previous : next))
     }
@@ -409,8 +409,8 @@ export function Stage(props: StageProps) {
       const list: CardSummary[] = nodes.map((node) => {
         const view = store.get(node.data.name)
         const state = view ? viewState(view) : null
-        const going = Boolean(view?.asset && !view.placing && (view.asset.standing === "making" || view.queued || view.asked !== undefined))
-        return { id: node.id, name: node.data.name, label: `${view?.name ?? node.data.name}${state ? `, ${state}` : ""}`, selected: Boolean(node.selected), cancel: going }
+        const going = Boolean(view?.asset && !placingOf(view) && (view.asset.standing === "making" || view.ui.queued || isRenderAsked(view)))
+        return { id: node.id, name: node.data.name, label: `${view?.localName ?? node.data.name}${state ? `, ${state}` : ""}`, selected: Boolean(node.selected), cancel: going }
       })
       if (!sameCards(prevCards, list)) {
         prevCards = list
@@ -439,7 +439,7 @@ export function Stage(props: StageProps) {
         latest.current.onSelectionChange({ nodes })
         // The selected box, said by name to a screen reader as the arrows walk the boxes.
         const first = nodes[0]
-        setSaid(first ? store.get(first.data.name)?.name ?? first.data.name : "")
+        setSaid(first ? store.get(first.data.name)?.localName ?? first.data.name : "")
       }
     }
     stops.push(
@@ -467,21 +467,23 @@ export function Stage(props: StageProps) {
     publishDom()
     placeWorld()
     // What lies at a client point for a drop: the topmost box whose body is there, past any box being carried.
-    store.canvasAt = (x, y) => {
-      if (!visible()) return null
-      const top = document.elementFromPoint(x, y)
-      if (!top || !element.contains(top)) return null
-      const point = board.camera.screenToWorld({ x, y })
-      const under = board.query({ x: point.x, y: point.y, w: 0, h: 0 }).reverse()
-      const found = under.sort((a, b) => Number(Boolean(b.selected)) - Number(Boolean(a.selected))).find((node) => {
-        const view = store.get(node.data.name)
-        if (!view || store.isDragging(node.data.name)) return false
-        const body = pictureBox({ id: node.id, name: node.data.name, box: node.bounds, view, selected: Boolean(node.selected) })
-        return point.x >= body.x && point.x <= body.x + body.w && point.y >= node.bounds.y && point.y <= body.y + body.h
-      })
-      return found?.data.name ?? null
-    }
-    stops.push(() => { store.canvasAt = () => null })
+    const unbindCanvasAt = store.bindPorts({
+      canvasAt: (x, y) => {
+        if (!visible()) return null
+        const top = document.elementFromPoint(x, y)
+        if (!top || !element.contains(top)) return null
+        const point = board.camera.screenToWorld({ x, y })
+        const under = board.query({ x: point.x, y: point.y, w: 0, h: 0 }).reverse()
+        const found = under.sort((a, b) => Number(Boolean(b.selected)) - Number(Boolean(a.selected))).find((node) => {
+          const view = store.get(node.data.name)
+          if (!view || store.isDragging(node.data.name)) return false
+          const body = pictureBox({ id: node.id, name: node.data.name, box: node.bounds, view, selected: Boolean(node.selected) })
+          return point.x >= body.x && point.x <= body.x + body.w && point.y >= node.bounds.y && point.y <= body.y + body.h
+        })
+        return found?.data.name ?? null
+      },
+    })
+    stops.push(unbindCanvasAt)
     Object.defineProperty(element, "canvasInspection", {
       configurable: true,
       value: inspection({ board, store, scene: () => scene, interaction: () => interaction, media, frames: () => frames, open: () => open, ticking: () => running, renderer: () => renderer, graphics: () => chosen ? { backend: chosen.backend, why: chosen.why, gpu: chosen.gpu, state: "ready" as const } : { backend: "none" as const, state: refused ? "failed" as const : "starting" as const, refused }, retired: () => stopped }),
@@ -516,7 +518,7 @@ export function Stage(props: StageProps) {
     <div ref={world} className="canvas-world">
       {overlays.map(({ id, name, draft, box }) => <div key={name} className="canvas-over" data-id={id} style={{ left: box.x, top: box.y, width: box.w }}>
         {draft !== undefined && <div className="canvas-name card"><div className="head" style={{ height: HEAD }}>
-          <NameField name={name} draft={draft} onCancel={() => { if (store.get(name)?.placing) store.cancel(store.resolveName(name)); else store.patch(name, { draft: undefined }) }} />
+          <NameField name={name} draft={draft} onCancel={() => { if (placingOf(store.get(name))) store.cancel(name); else store.patchUi(name, { draftName: undefined }) }} />
         </div></div>}
       </div>)}
     </div>

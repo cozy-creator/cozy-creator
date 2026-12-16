@@ -6,7 +6,7 @@ import { incompleteFraction, percentOf } from "../panels/format"
 import { boxWaitWords, useWaitsOn, waits } from "../panels/machines/activity"
 import { called } from "../panels/machines/words"
 import { bytesKind, countsOf, phaseOf } from "../panels/runs/words"
-import type { ElementView } from "./CanvasStore"
+import { glimpseOf, type GlimpseFrame, type NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { useHeldMedia } from "./Media"
 import "./Takes.css"
@@ -46,7 +46,7 @@ export function takeNow(run: Run | undefined, on: Operation | undefined, machine
 
 /** A take on its way, on its tile: what it's doing and how far through that, over the machine it's on (Paul, 11-16). Its own run, each
  *  tile (cl-945): the box follows only the one its frame is on. None yet: queued. */
-export function TakeProgress({ view, run }: { view: ElementView; run?: number }) {
+export function TakeProgress({ view, run }: { view: NodeRecord; run?: number }) {
   const { client } = useConnection()
   const project = useCanvasStore().projectId
   const framed = run !== undefined && view.run?.number === run
@@ -60,7 +60,8 @@ export function TakeProgress({ view, run }: { view: ElementView; run?: number })
   const queued = stopped || now.phase === "Queued" || now.phase === boxWaitWords("download") || now.phase === boxWaitWords("install")
   const where = machine ? called(machine) : (mine?.machine ?? undefined)
   // What it has made so far plays on its tile, silent (cl-907): a pick of the tile plays it with its sound.
-  const glimpse = run !== undefined && view.glimpse?.media === "video" && view.glimpse.number === run ? view.glimpse : undefined
+  const heldGlimpse = glimpseOf(view)
+  const glimpse = run !== undefined && heldGlimpse?.media === "video" && heldGlimpse.number === run ? heldGlimpse : undefined
   return (
     <>
       {glimpse && <TileGlimpse glimpse={glimpse} />}
@@ -79,7 +80,7 @@ export function TakeProgress({ view, run }: { view: ElementView; run?: number })
   )
 }
 
-function TileGlimpse({ glimpse }: { glimpse: NonNullable<ElementView["glimpse"]> }) {
+function TileGlimpse({ glimpse }: { glimpse: GlimpseFrame }) {
   const { client } = useConnection()
   const store = useCanvasStore()
   // Looping on its tile, asked of Calcifer in pieces, holding no connection (cl-1220); let go, its element is emptied first (cl-1314).

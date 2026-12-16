@@ -74,8 +74,8 @@ function builtinFieldsOf(manifestFile, entrypointName) {
   return out
 }
 
-const focusComposing = { here: true, hereWords: true, placing: false }
-const focusViewing = { here: true, hereWords: false, placing: false }
+const focusComposing = { ui: { here: true, hereWords: true }, overlay: { kind: "idle" } }
+const focusViewing = { ui: { here: true, hereWords: false }, overlay: { kind: "idle" } }
 
 test("discrete MP models resolve in natural numeric order with active default", () => {
   const cases = [
@@ -285,6 +285,6 @@ test("bottom parameters card omits promoted megapixels, never duplicates it, and
   }
 
   // When NOT promoted (e.g. non-Focus or viewing mode), partitionAssetEditFields does not hide megapixels unexpectedly
-  const nonFocusBottom = partitionAssetEditFields({ here: false, hereWords: false }, ideogramDeclared, ideogramInFrame, {}, true)
+  const nonFocusBottom = partitionAssetEditFields({ ui: { here: false, hereWords: false }, overlay: { kind: "idle" } }, ideogramDeclared, ideogramInFrame, {}, true)
   assert.deepEqual(nonFocusBottom.parameters.map((f) => f.field), ["megapixels"])
 })

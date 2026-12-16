@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { useSignal } from "../ui/signal"
-import type { ElementView } from "./CanvasStore"
+import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { atDefault, fieldsOf } from "./controls"
 import {
@@ -204,7 +204,7 @@ function ContinuousMegapixelsBar({ name, toolId, spec }: { name: string; toolId:
 }
 
 /** First-class `megapixels` control promoted into the Focus model bar beside `Overrides`. */
-export function MegapixelsBarControl({ name, view }: { name: string; view: ElementView }) {
+export function MegapixelsBarControl({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   if (!view.asset?.tool) return null

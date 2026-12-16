@@ -75,7 +75,7 @@ test("CanvasStore focused rename commits, updates route and focus state, cancels
   const store = new CanvasStore(client, outbox.scoped(() => "proj-1", "proj-1"), "proj-1")
   store.attach(new Board())
   const routeUpdates = []
-  store.hereRenamed = (name) => routeUpdates.push(name)
+  store.bindPorts({ hereRenamed: (name) => routeUpdates.push(name) })
 
   // Seed two assets and focus `hero`.
   store.applyState({
@@ -95,17 +95,17 @@ test("CanvasStore focused rename commits, updates route and focus state, cancels
 
   // Escape cancel leaves name untouched and issues zero API calls.
   store.openName("hero")
-  assert.equal(store.get("hero")?.draft, "hero")
+  assert.equal(store.get("hero")?.ui.draftName, "hero")
   store.draft("hero", "abandoned_name")
-  store.patch("hero", { draft: undefined })
-  assert.equal(store.get("hero")?.draft, undefined)
+  store.patchUi("hero", { draftName: undefined })
+  assert.equal(store.get("hero")?.ui.draftName, undefined)
   assert.equal(store.focusedName.get(), "hero")
   assert.equal(renamesSent.length, 0)
 
   // Empty / punctuation-only commit reverts cleanly with zero API calls.
   store.openName("hero")
   store.acceptName("hero", "   ...  ")
-  assert.equal(store.get("hero")?.draft, undefined)
+  assert.equal(store.get("hero")?.ui.draftName, undefined)
   assert.equal(store.focusedName.get(), "hero")
   assert.equal(renamesSent.length, 0)
 

@@ -256,9 +256,20 @@ test("deduplicates pending and making by landed version.run during transient SSE
 
 test("end-to-end takingOf(view) + orderTakes preserves strict queue order across full lifecycle", () => {
   const makeView = ({ takes = [], taking = [], making = [], prefixes = [] }) => ({
-    name: "hero",
-    here: true,
-    taking,
+    id: "id-hero",
+    localName: "hero",
+    overlay: { kind: "idle" },
+    pose: { kind: "synced", box: { x: 0, y: 0, w: 300 } },
+    render: taking.length
+      ? {
+          kind: "queued",
+          askSeq: 1,
+          takes: taking.map((t) => ({ id: t.id, ackSeq: 1 })),
+          canceling: false,
+          suppressedTakes: new Set(),
+        }
+      : { kind: "quiet", suppressedTakes: new Set() },
+    ui: { here: true },
     asset: {
       name: "hero",
       kind: "image",

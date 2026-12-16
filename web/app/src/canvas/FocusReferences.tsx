@@ -79,7 +79,7 @@ const FocusReferenceRow = memo(function FocusReferenceRow({ item }: { item: Focu
           title={titleParts.join(" — ")}
           onClick={(event) => {
             event.stopPropagation()
-            store.openHere(item.targetName)
+            store.ports.openHere(item.targetName)
           }}
         >
           {content}

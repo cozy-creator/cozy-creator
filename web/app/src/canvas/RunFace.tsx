@@ -10,7 +10,7 @@ import { anchorOf, boxWaitWords, useInstalling, useWaitsOn } from "../panels/mac
 import { ordinal, percentOf } from "../panels/format"
 import { attemptWords, byteProgress, bytesKind, phaseOf, rateWords, settled, size, stageParts, waitFor, waitReason, waitWords } from "../panels/runs/words"
 import { useSignal } from "../ui/signal"
-import type { ElementView } from "./CanvasStore"
+import { isRenderAsked, isRenderCanceling, type NodeRecord } from "./CanvasStore"
 import { useCanvasStore, useElement } from "./context"
 import { shownOf, watched } from "./shown"
 
@@ -58,7 +58,7 @@ const leftOf = (run: Run) => (run.status === "completed" ? run.arriving?.eta_s :
 
 /** The run whose take is shown before its file is here, while that file comes: its box says so (Paul, 11-12: no take looks done before
  *  it's here). None for a file a machine keeps. */
-export function useArriving(view: ElementView | undefined): number | undefined {
+export function useArriving(view: NodeRecord | undefined): number | undefined {
   const { client } = useConnection()
   const store = useCanvasStore()
   const shown = view ? shownOf(view) : null
@@ -74,7 +74,7 @@ function owed(run: Run): number | undefined {
 }
 
 export interface Seen {
-  view: ElementView
+  view: NodeRecord
   run?: Run
   machine?: Machine
   /** What its run waits on there: its package's install or its weights. */
@@ -122,7 +122,7 @@ export function faceOf(seen: Seen, now = Date.now()): Face {
   const said = faceNow(seen)
   const retry = seen.run?.retry
   const face = retry && !ENDS.includes(said.phase) ? { ...said, machine: `${said.machine} · ${attemptWords(retry)}` } : said
-  const slot = steadyKey(seen.slot ?? seen.view.name, seen.project)
+  const slot = steadyKey(seen.slot ?? seen.view.localName, seen.project)
   const run = seen.run?.number
   // Its words and where, not its count: a count moving is the same phase going on.
   const key = `${face.phase}\0${face.state}\0${face.machine}`
@@ -170,12 +170,12 @@ function faceNow(seen: Seen): Face {
   if (waits && !on) return prepared(`Waiting for <${waits}>`, preparing)
   if (!run) {
     // None of its machines has room on its disk for its models (cl-1175): it waits, nothing of them downloaded.
-    if (view.noRoom) return face("queued", "Needs", "Waiting for disk space", `${view.noRoom.short} more`)
+    if (view.ui.noRoom) return face("queued", "Needs", "Waiting for disk space", `${view.ui.noRoom.short} more`)
     // Its machines have no GPU, and nothing measured says it runs without one (cl-1279): it waits for a machine that can run it.
-    if (view.noGpu) return face("queued", "Needs", "Waiting for a machine", "a GPU")
+    if (view.ui.noGpu) return face("queued", "Needs", "Waiting for a machine", "a GPU")
     if (installing && installingOn) return waitingOn("install", installingOn, installing.id, "Choosing a machine")
-    if (view.queued && (preparing?.stage || preparing?.ready)) return prepared(`Queued, ${ordinal((ahead?.length ?? 0) + 1)} in line`, preparing)
-    if (view.queued) return face("queued", "Queued,", "Choosing a machine", `${ordinal((ahead?.length ?? 0) + 1)} in line`)
+    if (view.ui.queued && (preparing?.stage || preparing?.ready)) return prepared(`Queued, ${ordinal((ahead?.length ?? 0) + 1)} in line`, preparing)
+    if (view.ui.queued) return face("queued", "Queued,", "Choosing a machine", `${ordinal((ahead?.length ?? 0) + 1)} in line`)
     return face("queued", "Queued", "Choosing a machine")
   }
   const waiting = waitReason(run.waiting, seen.boxOf)
@@ -240,7 +240,7 @@ function prepared(state: string, row?: Ahead): Face {
 
 /** A render on its way, two plain lines (Paul, 11-12): its machine and time, then what it's doing with how far and how fast; Cancel
  *  beside them. On the canvas at its box's text size; in Focus, between its name and its picture, the same two lines. */
-export function RunFace({ view, name, number, above = false }: { view: ElementView; name: string; number?: number; full?: boolean; above?: boolean }) {
+export function RunFace({ view, name, number, above = false }: { view: NodeRecord; name: string; number?: number; full?: boolean; above?: boolean }) {
   const { client } = useConnection()
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
@@ -255,7 +255,7 @@ export function RunFace({ view, name, number, above = false }: { view: ElementVi
   const { data: machines } = useQuery(machinesQuery(client))
   const machine = run?.machine ? machines?.machines.find((held) => held.name === run.machine) : undefined
   // Waiting for what it reads, it says that, and nothing of a machine's work for another box.
-  const onItsWay = making || Boolean(view.queued) || view.asked !== undefined
+  const onItsWay = making || Boolean(view.ui.queued) || isRenderAsked(view)
   const waits = making || !onItsWay ? null : store.waitsFor(name)
   const installsOf = asset?.tool ? tools.get(asset.tool) : undefined
   const installing = useInstalling(run || waits ? undefined : installsOf && (installsOf.installs ?? installsOf.package), store.projectId)
@@ -264,7 +264,7 @@ export function RunFace({ view, name, number, above = false }: { view: ElementVi
   // Its clock ticks while it has an estimate or live elapsed time across any active phase.
   const now = useNow(run !== undefined && (leftOf(run) !== undefined || !settled(run) || run.status === "completed"))
   const slot = later ? `${name}\0${number}` : name
-  const face = faceOf({ view, run, machine, on, installing: installing?.operation, installingOn: installing?.machine, waits: waits && !on ? waits : undefined, ahead: store.aheadOf(name), preparing: store.preparing(name), canceling: Boolean(view.canceling), boxOf: (n) => store.boxOfRun(n), slot, project: store.projectId })
+  const face = faceOf({ view, run, machine, on, installing: installing?.operation, installingOn: installing?.machine, waits: waits && !on ? waits : undefined, ahead: store.aheadOf(name), preparing: store.preparing(name), canceling: isRenderCanceling(view), boxOf: (n) => store.boxOfRun(n), slot, project: store.projectId })
   // A phase held back is drawn once it has lasted, though nothing else changes by then.
   const settles = faceSettles(slot, store.projectId)
   const [, wake] = useState(0)
@@ -323,7 +323,7 @@ export function RunFace({ view, name, number, above = false }: { view: ElementVi
 
 /** In Focus, once its take has landed, its render's row stays and says so (Paul, 11-12): where it ran, then the take and how long the job
  *  took. The same two lines in the same place, so nothing under them moves. */
-export function RunDone({ view, number }: { view: ElementView; number: number }) {
+export function RunDone({ view, number }: { view: NodeRecord; number: number }) {
   const { client } = useConnection()
   const project = useCanvasStore().projectId
   const later = number !== view.run?.number
@@ -347,7 +347,7 @@ export function RunDone({ view, number }: { view: ElementView; number: number })
 
 /** At rest, how far the whole job is, as a thin meter along the top of its box (cl-928; Paul, 11-12: at the top): line 1's numbers, drawn
  *  only once there's an estimate. Focus has the lines alone. */
-export function RunMeter({ view, number }: { view: ElementView; number?: number }) {
+export function RunMeter({ view, number }: { view: NodeRecord; number?: number }) {
   const { client } = useConnection()
   const store = useCanvasStore()
   const later = number !== undefined && number !== view.run?.number
@@ -356,7 +356,7 @@ export function RunMeter({ view, number }: { view: ElementView; number?: number 
   const now = useNow(run !== undefined && leftOf(run) !== undefined)
   const since = run ? (now - run.created_at_ms) / 1000 : undefined
   const whole = useWhole(run, since, run ? leftOf(run) : undefined)
-  if (view.canceling || run?.cancel_requested || run?.status === "canceled" || run?.status === "failed") return null
+  if (isRenderCanceling(view) || run?.cancel_requested || run?.status === "canceled" || run?.status === "failed") return null
   if (whole === undefined) {
     if (!run || settled(run)) return null
     return (

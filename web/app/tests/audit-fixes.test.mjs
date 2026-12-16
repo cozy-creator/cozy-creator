@@ -255,7 +255,15 @@ test("P1-7: angleOf and normalizeAngleMention handle ° and deg consistently", a
 // P1-8: RunFace steady map is project-scoped and cleared on vault lock
 test("P1-8: RunFace steady state is project-scoped and cleared by clearSteady", async () => {
   const { faceOf, faceSettles, clearSteady } = await loadTs("canvas/RunFace.tsx")
-  const view = { name: "hero", asset: { name: "hero", standing: "making", kind: "image", noun: "version", versions: 0, status: "" } }
+  const view = {
+    id: "id-hero",
+    localName: "hero",
+    overlay: { kind: "idle" },
+    pose: { kind: "synced", box: { x: 0, y: 0, w: 300 } },
+    render: { kind: "quiet" },
+    ui: {},
+    asset: { name: "hero", standing: "making", kind: "image", noun: "version", versions: 0, status: "" },
+  }
   const run = { number: 7, status: "in_progress", machine: "pod-1", progress: { stage: "denoising", completed: 1, total: 10, at_ms: 1000 } }
 
   // Project A enters steady cache with a pending settle.
