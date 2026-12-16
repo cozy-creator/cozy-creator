@@ -3246,9 +3246,40 @@ pub(crate) fn extract_checkpoint_digest(path: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Metadata for one text encoder known to be resident inside `cozy-llama` (tracks multi-TE LRU
+/// `--max-loaded 8` residency so switching back to an earlier still-resident TE does not falsely
+/// fail `has_loaded_text_encoder` and wipe all warm TEs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WarmLoadedTeEntry {
+    pub(crate) snapshot: PathBuf,
+    pub(crate) component: Option<String>,
+    pub(crate) weights_fingerprint: Option<String>,
+}
+
+impl WarmLoadedTeEntry {
+    fn matches(
+        &self,
+        snapshot: &Path,
+        component: &str,
+        weights_fingerprint: Option<&str>,
+    ) -> bool {
+        if let Some(fp) = weights_fingerprint
+            && !fp.is_empty()
+            && self.weights_fingerprint.as_deref() == Some(fp)
+        {
+            return true;
+        }
+        let norm_comp = (!component.is_empty()).then_some(component);
+        self.snapshot.as_path() == snapshot && self.component.as_deref() == norm_comp
+    }
+}
+
 #[derive(Clone)]
 pub struct SharedLlmClientCache {
     pub(crate) slot: Arc<Mutex<Option<CozyLlamaClient>>>,
+    /// LRU-ordered (oldest at index 0, MRU at back) text encoders known to be resident in the
+    /// backing `cozy-llama` daemon (bounded by `multi_te_max_loaded` / `loaded_constructions`).
+    pub(crate) warm_resident_tes: Arc<Mutex<Vec<WarmLoadedTeEntry>>>,
     /// Number of active in-flight text-encoding RPCs or background prewarms (>0 blocks donor reclaim).
     pub(crate) in_flight: Arc<AtomicU32>,
     /// Condvar notified whenever `in_flight` transitions back to `0` (used by
@@ -3314,6 +3345,7 @@ impl SharedLlmClientCache {
     pub fn new() -> Self {
         Self {
             slot: Arc::new(Mutex::new(None)),
+            warm_resident_tes: Arc::new(Mutex::new(Vec::new())),
             in_flight: Arc::new(AtomicU32::new(0)),
             idle_condvar: Arc::new((Mutex::new(()), Condvar::new())),
             child_pid: Arc::new(AtomicU32::new(0)),
@@ -3536,32 +3568,102 @@ impl SharedLlmClientCache {
             .unwrap_or(false)
     }
 
-    /// Return `true` when the cached `cozy-llama` client currently holds a GPU-loaded text encoder
-    /// matching `(snapshot, component)` or `weights_fingerprint` (without blocking if contended).
+    /// Return the live OS PID of the managed child OR recorded detached shared `cozy-llama` daemon
+    /// (`0` when neither is known).
+    #[cfg_attr(
+        not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+        allow(dead_code)
+    )]
+    pub(crate) fn active_or_shared_pid(&self) -> u32 {
+        let active = self.child_pid.load(Ordering::Acquire);
+        if active != 0 {
+            return active;
+        }
+        self.shared_daemon
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |(_, pid)| *pid)
+    }
+
+    /// Update the LRU list of text encoders known to be GPU-resident inside `cozy-llama`.
+    pub(crate) fn record_warm_resident_te(
+        &self,
+        entry: Option<WarmLoadedTeEntry>,
+        max_loaded: usize,
+        snapshot: Option<&LlmMemorySnapshot>,
+    ) {
+        let mut tes = self
+            .warm_resident_tes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if snapshot.is_some_and(|s| s.loaded_constructions == 0) {
+            tes.clear();
+            return;
+        }
+        if let Some(entry) = entry {
+            if max_loaded <= 1 {
+                tes.clear();
+                tes.push(entry);
+            } else {
+                let comp = entry.component.as_deref().unwrap_or("");
+                let fp = entry.weights_fingerprint.as_deref();
+                tes.retain(|existing| !existing.matches(&entry.snapshot, comp, fp));
+                tes.push(entry);
+                let cap = match snapshot.map(|s| s.loaded_constructions).filter(|&n| n > 0) {
+                    Some(n) => max_loaded.min(n as usize),
+                    None => max_loaded,
+                };
+                if tes.len() > cap {
+                    let overflow = tes.len() - cap;
+                    tes.drain(0..overflow);
+                }
+            }
+        } else if max_loaded <= 1 {
+            tes.clear();
+        }
+    }
+
+    /// Return `true` when the cached `cozy-llama` client (or multi-TE LRU `--max-loaded 8`
+    /// residency table) currently holds a GPU-loaded text encoder matching `(snapshot, component)`
+    /// or `weights_fingerprint` (without blocking if contended).
     pub(crate) fn has_loaded_text_encoder(
         &self,
         snapshot: &Path,
         component: &str,
         weights_fingerprint: Option<&str>,
     ) -> bool {
-        let Ok(guard) = self.slot.try_lock() else {
-            return false;
-        };
-        let Some(client) = guard.as_ref() else {
-            return false;
-        };
-        if !client.loaded {
-            return false;
-        }
-        if let Some(fp) = weights_fingerprint
-            && !fp.is_empty()
-            && client.loaded_weights_fingerprint.as_deref() == Some(fp)
+        if let Ok(guard) = self.slot.try_lock()
+            && let Some(client) = guard.as_ref()
+            && client.loaded
         {
-            return true;
+            if let Some(fp) = weights_fingerprint
+                && !fp.is_empty()
+                && client.loaded_weights_fingerprint.as_deref() == Some(fp)
+            {
+                return true;
+            }
+            let norm_comp = (!component.is_empty()).then_some(component);
+            if client.loaded_snapshot.as_deref() == Some(snapshot)
+                && client.loaded_component.as_deref() == norm_comp
+            {
+                return true;
+            }
         }
-        let norm_comp = (!component.is_empty()).then_some(component);
-        client.loaded_snapshot.as_deref() == Some(snapshot)
-            && client.loaded_component.as_deref() == norm_comp
+        if self
+            .last_memory_snapshot
+            .try_lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.loaded_constructions))
+            == Some(0)
+        {
+            return false;
+        }
+        let Ok(tes) = self.warm_resident_tes.try_lock() else {
+            return false;
+        };
+        tes.iter()
+            .any(|e| e.matches(snapshot, component, weights_fingerprint))
     }
 
     /// Disarm post-text-encode headroom context when the active invoke completes.
@@ -3613,6 +3715,21 @@ impl SharedLlmClientCache {
             if rss > 0 {
                 self.live_host_ram_bytes.store(rss, Ordering::Release);
             }
+            let mut tes = self
+                .warm_resident_tes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if snap.loaded_constructions == 0 {
+                tes.clear();
+            } else if tes.len() > snap.loaded_constructions as usize {
+                let overflow = tes.len() - snap.loaded_constructions as usize;
+                tes.drain(0..overflow);
+            }
+        } else {
+            self.warm_resident_tes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         }
         *self
             .last_memory_snapshot
@@ -3795,12 +3912,14 @@ impl SharedLlmClientCache {
             drop(client);
             if is_shared && self.in_flight.load(Ordering::Acquire) == 0 {
                 terminate_shared_daemon_pid(pid, endpoint_opt.as_deref());
-                self.loaded_vram_bytes.store(0, Ordering::Release);
-                self.record_memory_snapshot(None);
                 let mut sg = self.shared_daemon.lock().unwrap_or_else(|e| e.into_inner());
                 if sg.as_ref().is_some_and(|(_, p)| *p == pid) {
                     *sg = None;
                 }
+            }
+            if !is_shared || self.in_flight.load(Ordering::Acquire) == 0 {
+                self.loaded_vram_bytes.store(0, Ordering::Release);
+                self.record_memory_snapshot(None);
             }
             let final_nvml = varena::nvml_process_used_bytes(device, pid);
             let free_final = varena::device_free_bytes(device);
@@ -3945,6 +4064,12 @@ impl SharedLlmClientCache {
         let taken = guard.take();
         Self::record_shared_daemon(&self.shared_daemon, taken.as_ref());
         self.child_pid.store(0, Ordering::Release);
+        let took_private_child = taken.as_ref().is_some_and(|c| !c.is_shared_daemon());
+        drop(guard);
+        if took_private_child {
+            self.loaded_vram_bytes.store(0, Ordering::Release);
+            self.record_memory_snapshot(None);
+        }
         taken
     }
 
@@ -4028,6 +4153,11 @@ impl SharedLlmClientCache {
         f: impl FnOnce(&mut Option<CozyLlamaClient>) -> T,
     ) -> T {
         let mut guard = self.checkout();
+        guard.multi_te_max_loaded = if config.is_multi_te_lru() {
+            config.shared_daemon_max_loaded.unwrap_or(1).max(1) as usize
+        } else {
+            1
+        };
         self.ensure_vram_for_llm_load(guard.as_mut().as_ref(), config);
         f(guard.as_mut())
     }
@@ -4218,7 +4348,7 @@ impl SharedLlmClientCache {
             .or_else(|| self.last_memory_snapshot());
         let llm_pid = cached_client
             .and_then(CozyLlamaClient::daemon_pid)
-            .unwrap_or_else(|| self.child_pid.load(Ordering::Acquire));
+            .unwrap_or_else(|| self.active_or_shared_pid());
         let llm_nvml = (llm_pid != 0)
             .then(|| varena::nvml_process_used_bytes(dev, llm_pid))
             .flatten();
@@ -4372,6 +4502,7 @@ impl SharedLlmClientCache {
         LlmClientCheckout {
             cache: self.clone(),
             client,
+            multi_te_max_loaded: 1,
         }
     }
 
@@ -4461,6 +4592,7 @@ impl SharedLlmClientCache {
 pub(crate) struct LlmClientCheckout {
     cache: SharedLlmClientCache,
     client: Option<CozyLlamaClient>,
+    multi_te_max_loaded: usize,
 }
 
 impl LlmClientCheckout {
@@ -4484,6 +4616,25 @@ impl Drop for LlmClientCheckout {
             .as_ref()
             .and_then(CozyLlamaClient::last_memory_snapshot)
             .cloned();
+        let loaded_entry = client.as_ref().and_then(|c| {
+            if !c.loaded {
+                return None;
+            }
+            let snapshot = c.loaded_snapshot.clone()?;
+            Some(WarmLoadedTeEntry {
+                snapshot,
+                component: c.loaded_component.clone(),
+                weights_fingerprint: c.loaded_weights_fingerprint.clone(),
+            })
+        });
+        let max_loaded = if client
+            .as_ref()
+            .is_some_and(CozyLlamaClient::is_shared_daemon)
+        {
+            self.multi_te_max_loaded.max(1)
+        } else {
+            1
+        };
         let mut guard = self.cache.slot.lock().unwrap_or_else(|e| e.into_inner());
         let displaced = std::mem::replace(&mut *guard, client);
         self.cache.child_pid.store(pid, Ordering::Release);
@@ -4492,8 +4643,10 @@ impl Drop for LlmClientCheckout {
         drop(guard);
         drop(displaced);
         if snap.is_some() {
-            self.cache.record_memory_snapshot(snap);
+            self.cache.record_memory_snapshot(snap.clone());
         }
+        self.cache
+            .record_warm_resident_te(loaded_entry, max_loaded, snap.as_ref());
         if prev_in_flight == 1 {
             let (lock, cv) = &*self.cache.idle_condvar;
             let _notify_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -4515,7 +4668,7 @@ impl Drop for LlmClientCheckout {
                 let total_vram = self.cache.vram_budget_bytes.load(Ordering::Acquire);
                 let live_free = varena::device_free_bytes(dev);
                 let incoming_live_vmm = self.cache.incoming_live_vmm_bytes(dev);
-                let te_pid = self.cache.child_pid.load(Ordering::Acquire);
+                let te_pid = self.cache.active_or_shared_pid();
                 let te_nvml = (te_pid != 0)
                     .then(|| varena::nvml_process_used_bytes(dev, te_pid))
                     .flatten();
@@ -12821,5 +12974,107 @@ pub(crate) mod tests {
             elapsed < Duration::from_secs(3),
             "probe must time out promptly via SHARED_DAEMON_PROBE_TIMEOUT, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn multi_te_lru_retains_all_warm_tes_in_has_loaded_text_encoder_and_honors_eviction() {
+        let cache = SharedLlmClientCache::new();
+        let te_a = WarmLoadedTeEntry {
+            snapshot: PathBuf::from("sha256:aaaa"),
+            component: Some("text_encoder".into()),
+            weights_fingerprint: Some("fp-qwen3-vl-4b".into()),
+        };
+        let te_b = WarmLoadedTeEntry {
+            snapshot: PathBuf::from("sha256:bbbb"),
+            component: Some("text_encoder".into()),
+            weights_fingerprint: Some("fp-mistral-24b".into()),
+        };
+        let te_c = WarmLoadedTeEntry {
+            snapshot: PathBuf::from("sha256:cccc"),
+            component: Some("text_encoder".into()),
+            weights_fingerprint: Some("fp-qwen35-9b".into()),
+        };
+
+        // Under `--max-loaded 8`, loading TE-A then TE-B keeps BOTH recognizable so switching back
+        // to TE-A preserves `cozy-llama` instead of wiping every warm TE.
+        let snap_1 = LlmMemorySnapshot {
+            loaded_constructions: 1,
+            resident_weight_bytes: 4 * 1024 * 1024 * 1024,
+            ..Default::default()
+        };
+        cache.record_warm_resident_te(Some(te_a.clone()), 8, Some(&snap_1));
+        cache.record_memory_snapshot(Some(snap_1));
+
+        let snap_2 = LlmMemorySnapshot {
+            loaded_constructions: 2,
+            resident_weight_bytes: 18 * 1024 * 1024 * 1024,
+            ..Default::default()
+        };
+        cache.record_warm_resident_te(Some(te_b.clone()), 8, Some(&snap_2));
+        cache.record_memory_snapshot(Some(snap_2));
+
+        assert!(cache.has_loaded_text_encoder(
+            Path::new("sha256:aaaa"),
+            "text_encoder",
+            Some("fp-qwen3-vl-4b")
+        ));
+        assert!(cache.has_loaded_text_encoder(
+            Path::new("sha256:bbbb"),
+            "text_encoder",
+            Some("fp-mistral-24b")
+        ));
+        assert!(!cache.has_loaded_text_encoder(
+            Path::new("sha256:cccc"),
+            "text_encoder",
+            Some("fp-qwen35-9b")
+        ));
+
+        // When `cozy-llama` evicts LRU TE-A under its VRAM budget (`loaded_constructions == 2`
+        // after loading TE-C), TE-A is trimmed from the front while TE-B and TE-C remain matched.
+        let snap_2_evicted = LlmMemorySnapshot {
+            loaded_constructions: 2,
+            resident_weight_bytes: 20 * 1024 * 1024 * 1024,
+            ..Default::default()
+        };
+        cache.record_warm_resident_te(Some(te_c), 8, Some(&snap_2_evicted));
+        cache.record_memory_snapshot(Some(snap_2_evicted));
+        assert!(!cache.has_loaded_text_encoder(
+            Path::new("sha256:aaaa"),
+            "text_encoder",
+            Some("fp-qwen3-vl-4b")
+        ));
+        assert!(cache.has_loaded_text_encoder(
+            Path::new("sha256:bbbb"),
+            "text_encoder",
+            Some("fp-mistral-24b")
+        ));
+        assert!(cache.has_loaded_text_encoder(
+            Path::new("sha256:cccc"),
+            "text_encoder",
+            Some("fp-qwen35-9b")
+        ));
+
+        // Reporting `loaded_constructions == 0` clears all warm TE matches.
+        cache.record_memory_snapshot(Some(LlmMemorySnapshot {
+            loaded_constructions: 0,
+            ..Default::default()
+        }));
+        assert!(!cache.has_loaded_text_encoder(
+            Path::new("sha256:bbbb"),
+            "text_encoder",
+            Some("fp-mistral-24b")
+        ));
+        assert!(!cache.has_loaded_text_encoder(
+            Path::new("sha256:cccc"),
+            "text_encoder",
+            Some("fp-qwen35-9b")
+        ));
+
+        // `active_or_shared_pid()` falls back to `shared_daemon` when `child_pid == 0`.
+        assert_eq!(cache.active_or_shared_pid(), 0);
+        *cache.shared_daemon.lock().unwrap() = Some((PathBuf::from("/tmp/shared.ipc"), 77_777));
+        assert_eq!(cache.active_or_shared_pid(), 77_777);
+        cache.child_pid.store(88_888, Ordering::Release);
+        assert_eq!(cache.active_or_shared_pid(), 88_888);
     }
 }

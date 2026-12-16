@@ -995,14 +995,18 @@ pub(crate) struct WarmIdeogram46Runner {
 #[cfg(feature = "cuda")]
 impl WarmIdeogram46Runner {
     pub(crate) fn release_gpu_ephemera(&mut self) {
-        self.pipeline.release_vae_ephemera();
         self.pipeline.clear_graph_cache();
+        self.pipeline.detach_shared_vae();
         self.engine.release_ephemeral_buffers();
         self.engine.reclaim_own_vmm_weights();
     }
 
     pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
-        vec![Arc::clone(&self.engine)]
+        let mut out = vec![Arc::clone(&self.engine)];
+        if let Some(vae_engine) = self.pipeline.vae_engine() {
+            out.push(Arc::clone(vae_engine));
+        }
+        out
     }
 }
 
@@ -1061,6 +1065,34 @@ pub(crate) fn run_ideogram46_real_gpu_pipeline<W: Write + Send>(
         quant_policy.clone(),
     );
 
+    let get_or_load_shared_vae = || -> Result<SharedFlux2VaeEntry> {
+        let (shared_vae, vae_hit) = shared_flux2_vae.get_or_try_insert_with(
+            vae_key.clone(),
+            || -> Result<SharedFlux2VaeEntry> {
+                let vae_engine = Engine::cuda(
+                    EngineConfig::new()
+                        .with_device(device)
+                        .with_sidecar_path(sidecar_path)
+                        .with_vmm_streaming(false),
+                )?;
+                let vae =
+                    Flux2Vae::from_checkpoint(Arc::clone(&vae_engine), Arc::clone(&vae_source))?;
+                Ok(SharedFlux2VaeEntry {
+                    vae: Arc::new(vae),
+                    engine: vae_engine,
+                })
+            },
+        )?;
+        if vae_hit {
+            tracing::info!(
+                vae_weights_fp = %vae_key.weights_fingerprint,
+                vae_config_fp = %vae_key.config_fingerprint,
+                "Ideogram 4.6 reused shared Flux2Vae by weight+config fingerprint (0s reload)"
+            );
+        }
+        Ok(shared_vae)
+    };
+
     let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
     if let Some(ev_dev) = evicted_device {
         let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
@@ -1069,6 +1101,12 @@ pub(crate) fn run_ideogram46_real_gpu_pipeline<W: Write + Send>(
     let t_start = Instant::now();
     match cached {
         Some(WarmRunner::Ideogram46(mut runner)) => {
+            if !runner.pipeline.has_vae() {
+                let shared_vae = get_or_load_shared_vae()?;
+                runner
+                    .pipeline
+                    .set_shared_vae(shared_vae.vae, shared_vae.engine);
+            }
             if runner.active_adapters != requested_adapters {
                 let lora_set = load_ideogram46_lora_set(lora_slots)?;
                 runner.pipeline.set_loras(lora_set);
@@ -1155,30 +1193,7 @@ pub(crate) fn run_ideogram46_real_gpu_pipeline<W: Write + Send>(
             let transformer = Ideogram46Transformer::load(&dit_cfg, &dit_loader)?;
 
             let bn_stats = read_flux2_vae_bn_stats(&vae_source)?;
-            let (shared_vae, vae_hit) = shared_flux2_vae.get_or_try_insert_with(
-                vae_key.clone(),
-                || -> Result<SharedFlux2VaeEntry> {
-                    let vae_engine = Engine::cuda(
-                        EngineConfig::new()
-                            .with_device(device)
-                            .with_sidecar_path(sidecar_path)
-                            .with_vmm_streaming(false),
-                    )?;
-                    let vae =
-                        Flux2Vae::from_checkpoint(Arc::clone(&vae_engine), Arc::clone(&vae_source))?;
-                    Ok(SharedFlux2VaeEntry {
-                        vae: Arc::new(vae),
-                        engine: vae_engine,
-                    })
-                },
-            )?;
-            if vae_hit {
-                tracing::info!(
-                    vae_weights_fp = %vae_key.weights_fingerprint,
-                    vae_config_fp = %vae_key.config_fingerprint,
-                    "Ideogram 4.6 reused shared Flux2Vae by weight+config fingerprint (0s reload)"
-                );
-            }
+            let shared_vae = get_or_load_shared_vae()?;
 
             let mut pipeline = Ideogram46Pipeline::new(Arc::clone(&engine), transformer)
                 .with_shared_vae(shared_vae.vae, shared_vae.engine, bn_stats);

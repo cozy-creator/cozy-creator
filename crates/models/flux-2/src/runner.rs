@@ -442,14 +442,20 @@ pub mod gpu {
 
     /// Live GPU FLUX.2 runner built cleanly on `strassen::v1` (reuses resident weights and
     /// captured `StepGraph` graphs across warm invocations).
+    ///
+    /// Field declaration order is safety-critical: `graph` MUST drop BEFORE `state` so
+    /// `cuGraphExecDestroy` runs before freeing persistent buffer VAs baked into the graph;
+    /// both drop before `ctx`, `transformer`, and `engine`.
     pub struct Flux2GpuRunner {
-        engine: Arc<Engine>,
+        graph: StepGraph,
+        state: Option<Flux2StepState>,
         ctx: StepCtx,
         transformer: Flux2Transformer,
-        state: Flux2StepState,
-        graph: StepGraph,
+        engine: Arc<Engine>,
         width: u32,
         height: u32,
+        img_tokens: usize,
+        txt_tokens: usize,
         ref_grids: Vec<(u32, u32)>,
         attn_backend: AttnBackend,
         weight_lane: QuantLane,
@@ -616,13 +622,15 @@ pub mod gpu {
 
             let use_graphs = config.use_graphs && engine.is_cuda();
             Ok(Self {
-                engine,
+                graph: StepGraph::new(use_graphs),
+                state: Some(state),
                 ctx,
                 transformer,
-                state,
-                graph: StepGraph::new(use_graphs),
+                engine,
                 width,
                 height,
+                img_tokens,
+                txt_tokens,
                 ref_grids: Vec::new(),
                 attn_backend: config.attn_backend,
                 weight_lane,
@@ -636,13 +644,28 @@ pub mod gpu {
             })
         }
 
+        /// Destroy any captured CUDA `StepGraph` and release all persistent non-VMM `DeviceBuf`
+        /// allocations in `Flux2StepState` (e.g. on `Map(Level::Ram)` / host-RAM demotion).
+        /// Subsequent `ensure_geometry` / `set_inputs_*` / `run_*` calls lazily reallocate step
+        /// state and recapture graphs without reloading base DiT weights.
+        pub fn clear_step_state(&mut self) {
+            let _ = self.engine.sync_compute();
+            self.graph = StepGraph::new(self.use_graphs);
+            self.state = None;
+        }
+
+        /// Whether persistent `Flux2StepState` device buffers are currently allocated.
+        pub fn has_step_state(&self) -> bool {
+            self.state.is_some()
+        }
+
         /// Return `(width, height, img_tokens, txt_tokens, in_channels, joint_attention_dim)`.
         pub fn dims(&self) -> (u32, u32, usize, usize, u64, u64) {
             (
                 self.width,
                 self.height,
-                self.state.img_tokens,
-                self.state.txt_tokens,
+                self.state.as_ref().map_or(self.img_tokens, |s| s.img_tokens),
+                self.state.as_ref().map_or(self.txt_tokens, |s| s.txt_tokens),
                 self.transformer.config.in_channels,
                 self.transformer.config.joint_attention_dim,
             )
@@ -695,18 +718,20 @@ pub mod gpu {
             let rows = height / FLUX2_PATCH_PX;
             let cols = width / FLUX2_PATCH_PX;
             let img_tokens = (rows as usize) * (cols as usize);
-            if self.width == width
+            if self.state.is_some()
+                && self.width == width
                 && self.height == height
-                && self.state.img_tokens == img_tokens
-                && self.state.txt_tokens == txt_tokens
+                && self.img_tokens == img_tokens
+                && self.txt_tokens == txt_tokens
                 && self.ref_grids.as_slice() == ref_grids
             {
                 return Ok(false);
             }
 
             let _ = self.engine.sync_compute();
-            // Tear down captured CUDA graphs BEFORE replacing `self.state` device allocations.
+            // Tear down captured CUDA graphs and previous step buffers BEFORE allocating replacements.
             self.graph = StepGraph::new(self.use_graphs);
+            self.state = None;
 
             let new_ref_tokens: usize = ref_grids
                 .iter()
@@ -726,16 +751,18 @@ pub mod gpu {
                 self.transformer.config.attention_head_dim as usize,
                 RopeLayout::Interleaved,
             )?;
-            self.state = Flux2StepState::allocate_with_references(
+            self.state = Some(Flux2StepState::allocate_with_references(
                 &self.ctx,
                 &self.transformer.config,
                 img_tokens,
                 new_ref_tokens,
                 txt_tokens,
                 rope,
-            )?;
+            )?);
             self.width = width;
             self.height = height;
+            self.img_tokens = img_tokens;
+            self.txt_tokens = txt_tokens;
             self.ref_grids = ref_grids.to_vec();
             Ok(true)
         }
@@ -768,14 +795,18 @@ pub mod gpu {
                 )));
             }
 
-            let _ = self.ensure_geometry(self.width, self.height, self.state.txt_tokens, ref_grids)?;
+            let _ = self.ensure_geometry(self.width, self.height, self.txt_tokens, ref_grids)?;
 
+            let state = self
+                .state
+                .as_mut()
+                .ok_or_else(|| Error::Config("FLUX.2 step state not allocated".into()))?;
             self.ctx
-                .upload_bf16_into(&mut self.state.latent_x, latent_bf16)?;
+                .upload_bf16_into(&mut state.latent_x, latent_bf16)?;
             self.ctx
-                .upload_bf16_into(&mut self.state.text_embeds, text_embeds_bf16)?;
+                .upload_bf16_into(&mut state.text_embeds, text_embeds_bf16)?;
             if new_ref_tokens > 0 {
-                let ref_dst = self.state.ref_latents.as_mut().ok_or_else(|| {
+                let ref_dst = state.ref_latents.as_mut().ok_or_else(|| {
                     Error::Config("FLUX.2 step state missing ref_latents allocation".into())
                 })?;
                 self.ctx.upload_bf16_into(ref_dst, ref_tokens_bf16)?;
@@ -804,11 +835,15 @@ pub mod gpu {
             cancel_flag: Option<&AtomicBool>,
             mut on_step: impl FnMut(usize, usize, f64) -> Result<bool>,
         ) -> Result<Flux2DenoiseOutput> {
+            if self.state.is_none() {
+                let ref_grids = self.ref_grids.clone();
+                let _ = self.ensure_geometry(self.width, self.height, self.txt_tokens, &ref_grids)?;
+            }
             let use_turbo_sigmas = config.turbo && self.transformer.config.guidance_embeds;
             let mut timesteps = self.loaded_sigmas.clone().unwrap_or_else(|| {
                 build_schedule(
                     FlowScheduleKind::Flux2Empirical {
-                        image_tokens: self.state.img_tokens,
+                        image_tokens: self.img_tokens,
                         turbo: use_turbo_sigmas,
                     },
                     config.steps.max(1),
@@ -842,6 +877,10 @@ pub mod gpu {
             let mut cancelled = false;
             let denoise_t0 = Instant::now();
             let _plan_guard = self.engine.denoise_plan_guard();
+            let state = self
+                .state
+                .as_mut()
+                .ok_or_else(|| Error::Config("FLUX.2 step state not allocated".into()))?;
 
             for (step_idx, win) in timesteps.windows(2).enumerate() {
                 if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
@@ -852,7 +891,7 @@ pub mod gpu {
                 let step_t0 = Instant::now();
                 self.transformer.denoise_step(
                     &mut self.ctx,
-                    &mut self.state,
+                    state,
                     Some(&mut self.graph),
                     win[0] as f32,
                     guidance,
@@ -886,7 +925,7 @@ pub mod gpu {
                 step0_ms
             };
 
-            let raw_latent = self.ctx.to_host_bytes(&self.state.latent_x)?;
+            let raw_latent = self.ctx.to_host_bytes(&state.latent_x)?;
             let (latent_f32, latent_stats) = summarize_bf16_latent(&raw_latent);
             let dumped_latent_path = if let Some(ref dump_path) = config.dump_latent {
                 let mut f = File::create(dump_path)?;
@@ -898,7 +937,7 @@ pub mod gpu {
                     "variant": Flux2Model::new(self.transformer.config.clone()).variant_name(),
                     "width": self.width,
                     "height": self.height,
-                    "img_tokens": self.state.img_tokens,
+                    "img_tokens": self.img_tokens,
                     "out_channels": self.transformer.config.out_channels,
                     "dtype": "f32",
                     "stats": &latent_stats,
@@ -927,8 +966,8 @@ pub mod gpu {
                 use_graphs: self.use_graphs,
                 width: self.width,
                 height: self.height,
-                img_tokens: self.state.img_tokens,
-                txt_tokens: self.state.txt_tokens,
+                img_tokens: self.img_tokens,
+                txt_tokens: self.txt_tokens,
                 steps: step_ms.len(),
                 double_blocks: self.transformer.config.num_layers,
                 single_blocks: self.transformer.config.num_single_layers,

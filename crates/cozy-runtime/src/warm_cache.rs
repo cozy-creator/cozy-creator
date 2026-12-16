@@ -31,6 +31,32 @@ fn next_warm_use_seq() -> u64 {
     NEXT_WARM_USE_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Outcome of [`WarmRunnerCache::demote_to_ram_or_evict`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmDemoteOutcome {
+    /// Slot was empty (nothing resident to demote or evict).
+    Empty,
+    /// Runner supports host-RAM demotion (VMM-backed): GPU ephemera & VMM weight pages were
+    /// released and residency transitioned to [`WarmResidency::HostRam`] on `device`.
+    DemotedToHostRam(i32),
+    /// Runner holds non-VMM GPU weights that cannot be demoted to host RAM: the runner was
+    /// dropped outside the lock to genuinely free 100% of its GPU allocations on `device`.
+    EvictedToCold(i32),
+}
+
+impl WarmDemoteOutcome {
+    pub fn device(self) -> Option<i32> {
+        match self {
+            Self::Empty => None,
+            Self::DemotedToHostRam(dev) | Self::EvictedToCold(dev) => Some(dev),
+        }
+    }
+
+    pub fn is_changed(self) -> bool {
+        !matches!(self, Self::Empty)
+    }
+}
+
 /// Residency tier of a cached warm runner inside [`WarmRunnerCache`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WarmResidency {
@@ -561,6 +587,36 @@ impl<T> WarmRunnerCache<T> {
         Some(entry.key.device)
     }
 
+    /// Demote a host-RAM-capable runner (`can_demote(&val) == true`) to [`WarmResidency::HostRam`]
+    /// after calling `on_demote(&mut val)`, OR evict and drop a non-VMM runner
+    /// (`can_demote(&val) == false`) completely outside the mutex lock so non-VMM GPU weights are
+    /// never stranded as un-evictable `HostRam` zombies.
+    pub fn demote_to_ram_or_evict(
+        &self,
+        can_demote: impl FnOnce(&T) -> bool,
+        on_demote: impl FnOnce(&mut T),
+    ) -> WarmDemoteOutcome {
+        let evicted = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = guard.as_mut() else {
+                return WarmDemoteOutcome::Empty;
+            };
+            if can_demote(&entry.value) {
+                on_demote(&mut entry.value);
+                entry.residency = WarmResidency::HostRam;
+                entry.last_used_seq = next_warm_use_seq();
+                return WarmDemoteOutcome::DemotedToHostRam(entry.key.device);
+            }
+            guard.take()
+        };
+        let device = evicted.as_ref().map(|entry| entry.key.device);
+        drop(evicted);
+        match device {
+            Some(dev) => WarmDemoteOutcome::EvictedToCold(dev),
+            None => WarmDemoteOutcome::Empty,
+        }
+    }
+
     /// Promote a host-RAM resident runner back to [`WarmResidency::Gpu`] without rebuilding it.
     pub fn promote_to_gpu(&self) -> Option<i32> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -728,6 +784,29 @@ impl WarmRunner {
             Self::HiDreamO1(r) => r.release_gpu_ephemera(),
             #[cfg(feature = "cuda")]
             Self::HunyuanImage3(r) => r.release_gpu_ephemera(),
+        }
+    }
+
+    /// Returns `true` when this warm runner's primary weights are VMM-backed and can be cleanly
+    /// unmapped to host RAM (`Map(Level::Ram)`) leaving 0 resident GPU weight bytes.
+    ///
+    /// Non-VMM utility runners (`BiRefNet`, `FaceIdentity`, `UpscaleDat2`) or any runner with zero
+    /// VMM engines return `false` so demotion drops the runner instead of stranding un-evictable
+    /// non-VMM GPU allocations under `WarmResidency::HostRam`.
+    pub(crate) fn supports_host_ram_demotion(&self) -> bool {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::BiRefNet(_) | Self::FaceIdentity(_) | Self::UpscaleDat2(_) => false,
+            _ => {
+                #[cfg(feature = "cuda")]
+                {
+                    self.engines().iter().any(|e| e.use_vmm_streaming())
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    false
+                }
+            }
         }
     }
 
@@ -1712,5 +1791,64 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 1, "not dropped yet while caller holds taken Vec");
         drop(taken);
         assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn demote_to_ram_or_evict_drops_non_vmm_runners_and_keeps_vmm_runners_in_host_ram() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let cache = WarmRunnerCache::new();
+        let key = base_key();
+
+        // 1. VMM-capable runner transitions to HostRam without dropping.
+        cache.insert(
+            key.clone(),
+            DropTracker {
+                id: 1,
+                drops: Arc::clone(&drops),
+            },
+        );
+        let mut hook_called = false;
+        let outcome = cache.demote_to_ram_or_evict(
+            |_| true,
+            |_| {
+                hook_called = true;
+            },
+        );
+        assert_eq!(outcome, WarmDemoteOutcome::DemotedToHostRam(0));
+        assert!(hook_called);
+        assert_eq!(cache.residency(), Some(WarmResidency::HostRam));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // 2. Non-VMM runner is evicted and dropped (outside lock), leaving slot empty (Cold).
+        cache.insert(
+            key,
+            DropTracker {
+                id: 2,
+                drops: Arc::clone(&drops),
+            },
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 1, "insert replaced entry 1");
+        let mut non_vmm_hook_called = false;
+        let non_vmm_outcome = cache.demote_to_ram_or_evict(
+            |_| false,
+            |_| {
+                non_vmm_hook_called = true;
+            },
+        );
+        assert_eq!(non_vmm_outcome, WarmDemoteOutcome::EvictedToCold(0));
+        assert!(!non_vmm_hook_called);
+        assert_eq!(cache.residency(), None);
+        assert!(!cache.is_occupied());
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            2,
+            "non-VMM runner must be dropped on demote instead of becoming a HostRam zombie"
+        );
+
+        // 3. Empty cache returns Empty.
+        assert_eq!(
+            cache.demote_to_ram_or_evict(|_| true, |_| {}),
+            WarmDemoteOutcome::Empty
+        );
     }
 }

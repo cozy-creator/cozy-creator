@@ -529,14 +529,23 @@ pub(crate) struct WarmFlux2Runner {
 #[cfg(any(feature = "cuda", feature = "metal"))]
 impl WarmFlux2Runner {
     pub(crate) fn release_gpu_ephemera(&mut self) {
+        // Destroy captured StepGraph + non-VMM persistent Flux2StepState DeviceBufs before
+        // releasing ephemeral scratch and VMM weight pages.
+        self.runner.clear_step_state();
         self.runner.engine().release_ephemeral_buffers();
         self.runner.engine().reclaim_own_vmm_weights();
+        // Drop non-VMM `vae_decoder`/`vae_engine` and detach strong `shared_vae` Arc ref so
+        // `Map(Level::Ram)` / `DemoteModelToHostRam` genuinely frees 100% of GPU VRAM (~677 MiB+);
+        // the next invoke lazily re-attaches from `SharedFlux2VaeCache` or reloads the VAE.
         if let Some(vae_engine) = &self.vae_engine {
             vae_engine.release_ephemeral_buffers();
-            vae_engine.reclaim_own_vmm_weights();
+            let _ = vae_engine.reclaim_own_vmm_weights();
         }
-        if let Some(shared) = &self.shared_vae {
+        self.vae_decoder = None;
+        self.vae_engine = None;
+        if let Some(shared) = self.shared_vae.take() {
             shared.engine.release_ephemeral_buffers();
+            drop(shared);
         }
     }
 
@@ -548,6 +557,9 @@ impl WarmFlux2Runner {
         let mut out = vec![Arc::clone(self.runner.engine())];
         if let Some(vae_engine) = &self.vae_engine {
             out.push(Arc::clone(vae_engine));
+        }
+        if let Some(shared) = &self.shared_vae {
+            out.push(Arc::clone(&shared.engine));
         }
         out
     }

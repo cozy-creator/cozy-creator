@@ -932,12 +932,17 @@ pub(crate) fn build_fibo2_warm_key(
     )
 }
 
-/// Release ephemeral GPU scratch buffers and demote resident VMM weight pages to host RAM for a
-/// warm Fibo-2 runner (used by Tier-2 idle sibling eviction and `Map(Level::Ram)`), while
-/// preserving the pipeline's captured `StepGraph` cache across stable-VA VMM demotions (no
-/// `clear_graph_cache()`).
+/// Release cached `StepGraph` + persistent non-VMM `DeviceBuf` staging states (`warm_states`),
+/// detach the strong shared `Flux2Vae` reference, release ephemeral GPU scratch buffers, and
+/// demote resident VMM weight pages to host RAM for a warm Fibo-2 runner (used by Tier-2/3 idle
+/// sibling eviction and `Map(Level::Ram)`).
 #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
-pub(crate) fn release_fibo2_gpu_ephemera(engine: &strassen::engine::Engine) -> usize {
+pub(crate) fn release_fibo2_gpu_ephemera(
+    pipeline: &mut Fibo2Pipeline,
+    engine: &strassen::engine::Engine,
+) -> usize {
+    pipeline.clear_graph_cache();
+    pipeline.detach_shared_vae();
     engine.release_ephemeral_buffers();
     engine.reclaim_own_vmm_weights()
 }
@@ -956,12 +961,15 @@ pub(crate) struct WarmFibo2Runner {
 #[cfg(feature = "cuda")]
 impl WarmFibo2Runner {
     pub(crate) fn release_gpu_ephemera(&mut self) {
-        self.pipeline.release_vae_ephemera();
-        let _ = release_fibo2_gpu_ephemera(&self.engine);
+        let _ = release_fibo2_gpu_ephemera(&mut self.pipeline, &self.engine);
     }
 
     pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
-        vec![Arc::clone(&self.engine)]
+        let mut out = vec![Arc::clone(&self.engine)];
+        if let Some(vae_engine) = self.pipeline.vae_engine() {
+            out.push(Arc::clone(vae_engine));
+        }
+        out
     }
 }
 
@@ -1021,12 +1029,46 @@ pub(crate) fn run_fibo2_real_gpu_pipeline<W: Write + Send>(
         quant_policy.clone(),
     );
 
+    let get_or_load_shared_vae = || -> Result<SharedFlux2VaeEntry> {
+        let (shared_vae, vae_hit) = shared_flux2_vae.get_or_try_insert_with(
+            vae_key.clone(),
+            || -> Result<SharedFlux2VaeEntry> {
+                let vae_engine = Engine::cuda(
+                    EngineConfig::new()
+                        .with_device(device)
+                        .with_sidecar_path(sidecar_path)
+                        .with_vmm_streaming(false),
+                )?;
+                let vae =
+                    Flux2Vae::from_checkpoint(Arc::clone(&vae_engine), Arc::clone(&vae_source))?;
+                Ok(SharedFlux2VaeEntry {
+                    vae: Arc::new(vae),
+                    engine: vae_engine,
+                })
+            },
+        )?;
+        if vae_hit {
+            tracing::info!(
+                vae_weights_fp = %vae_key.weights_fingerprint,
+                vae_config_fp = %vae_key.config_fingerprint,
+                "Fibo 2.0 reused shared Flux2Vae by weight+config fingerprint (0s reload)"
+            );
+        }
+        Ok(shared_vae)
+    };
+
     let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
     if let Some(ev_dev) = evicted_device {
         let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
     }
     let mut warm = match cached {
         Some(WarmRunner::Fibo2(mut runner)) => {
+            if !runner.pipeline.has_vae() {
+                let shared_vae = get_or_load_shared_vae()?;
+                runner
+                    .pipeline
+                    .set_shared_vae(shared_vae.vae, shared_vae.engine);
+            }
             if runner.active_adapters != requested_adapters {
                 let t_swap = Instant::now();
                 let lora_set = load_fibo2_lora_set(lora_slots)?;
@@ -1064,30 +1106,7 @@ pub(crate) fn run_fibo2_real_gpu_pipeline<W: Write + Send>(
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let transformer = BriaFibo2Transformer2DModel::load(&dit_cfg, &dit_loader)?;
 
-            let (shared_vae, vae_hit) = shared_flux2_vae.get_or_try_insert_with(
-                vae_key.clone(),
-                || -> Result<SharedFlux2VaeEntry> {
-                    let vae_engine = Engine::cuda(
-                        EngineConfig::new()
-                            .with_device(device)
-                            .with_sidecar_path(sidecar_path)
-                            .with_vmm_streaming(false),
-                    )?;
-                    let vae =
-                        Flux2Vae::from_checkpoint(Arc::clone(&vae_engine), Arc::clone(&vae_source))?;
-                    Ok(SharedFlux2VaeEntry {
-                        vae: Arc::new(vae),
-                        engine: vae_engine,
-                    })
-                },
-            )?;
-            if vae_hit {
-                tracing::info!(
-                    vae_weights_fp = %vae_key.weights_fingerprint,
-                    vae_config_fp = %vae_key.config_fingerprint,
-                    "Fibo 2.0 reused shared Flux2Vae by weight+config fingerprint (0s reload)"
-                );
-            }
+            let shared_vae = get_or_load_shared_vae()?;
 
             let mut pipeline = Fibo2Pipeline::new(Arc::clone(&engine), transformer)
                 .with_shared_vae(shared_vae.vae, shared_vae.engine);
@@ -1633,7 +1652,7 @@ mod tests {
     }
 
     #[test]
-    fn fibo2_tier1_release_gpu_ephemera_clears_scratch_without_evicting_graph_cache() {
+    fn fibo2_release_gpu_ephemera_clears_graph_cache_detaches_vae_and_releases_scratch() {
         let engine = Engine::cpu(SmArch::Sm90);
         let dit_cfg = Fibo2Config {
             variant: Fibo2Variant::Custom,
@@ -1662,16 +1681,27 @@ mod tests {
         };
         let dit_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 7);
         let transformer = BriaFibo2Transformer2DModel::load(&dit_cfg, &dit_loader).unwrap();
-        let pipe = Fibo2Pipeline::new(Arc::clone(&engine), transformer);
+        let vae_engine = Engine::cpu(SmArch::Sm90);
+        let shared_vae = Arc::new(Flux2Vae::new(VaeConfig::flux2(), None, None, None, None).unwrap());
+        let mut pipe = Fibo2Pipeline::new(Arc::clone(&engine), transformer)
+            .with_shared_vae(Arc::clone(&shared_vae), Arc::clone(&vae_engine));
+        assert!(pipe.has_vae());
+        assert!(pipe.vae_engine().is_some());
+        assert_eq!(Arc::strong_count(&shared_vae), 2);
+        assert_eq!(Arc::strong_count(&vae_engine), 2);
 
-        // Demoting a warm Fibo-2 runner on Tier-2 sibling eviction / Map(Level::Ram) releases
-        // engine scratch buffers and reclaims VMM weight pages while keeping the pipeline's
-        // stable-VA StepGraph cache intact (no `clear_graph_cache()`).
-        let before_graphs = pipe.cached_graph_count();
-        let reclaimed = release_fibo2_gpu_ephemera(&engine);
+        // Demoting a warm Fibo-2 runner on Tier-2/3 sibling eviction / Map(Level::Ram) MUST clear
+        // `Fibo2WarmGraphState` (which holds non-VMM `cuMemAlloc` `DeviceBuf` tensors), detach the
+        // strong `Arc<Flux2Vae>`/`Arc<Engine>` so `SharedFlux2VaePool::trim()` can actually free
+        // VRAM, release engine scratch buffers, and reclaim VMM weight pages.
+        let reclaimed = release_fibo2_gpu_ephemera(&mut pipe, &engine);
         assert_eq!(reclaimed, 0, "CPU engine has 0 VMM weight bytes to reclaim");
         assert_eq!(engine.ephemeral_vram_bytes(), 0);
-        assert_eq!(pipe.cached_graph_count(), before_graphs);
+        assert_eq!(pipe.cached_graph_count(), 0);
+        assert!(!pipe.has_vae());
+        assert!(pipe.vae_engine().is_none());
+        assert_eq!(Arc::strong_count(&shared_vae), 1);
+        assert_eq!(Arc::strong_count(&vae_engine), 1);
     }
 
     #[test]

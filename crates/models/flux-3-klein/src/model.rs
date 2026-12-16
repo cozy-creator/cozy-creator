@@ -1491,9 +1491,36 @@ impl Flux3KleinPipeline {
     /// Attach a shared resident [`Flux2Vae`] backed by its own `vae_engine` (reused across
     /// `flux-2`, `fibo-2`, and `flux-3-klein` via weight-tensor-hash keying).
     pub fn with_shared_vae(mut self, vae: Arc<Flux2Vae>, vae_engine: Arc<Engine>) -> Self {
+        self.set_shared_vae(vae, vae_engine);
+        self
+    }
+
+    /// Re-attach or replace the shared resident [`Flux2Vae`] and its owning `vae_engine` on a
+    /// warm [`Flux3KleinPipeline`] (e.g. after re-promoting from `HostRam`).
+    pub fn set_shared_vae(&mut self, vae: Arc<Flux2Vae>, vae_engine: Arc<Engine>) {
         self.vae = Some(vae);
         self.vae_engine = Some(vae_engine);
-        self
+    }
+
+    /// Detach strong `Arc<Flux2Vae>` and `Arc<Engine>` references so demoting this pipeline to
+    /// host RAM never pins the shared non-VMM `Flux2Vae` in VRAM after
+    /// `SharedFlux2VaePool::trim()` or `clear_device()`.
+    pub fn detach_shared_vae(&mut self) {
+        if let Some(vae_engine) = &self.vae_engine {
+            vae_engine.release_ephemeral_buffers();
+        }
+        self.vae = None;
+        self.vae_engine = None;
+    }
+
+    /// Whether a VAE is currently attached to this pipeline.
+    pub fn has_vae(&self) -> bool {
+        self.vae.is_some()
+    }
+
+    /// Underlying `vae_engine` when a shared VAE is attached.
+    pub fn vae_engine(&self) -> Option<&Arc<Engine>> {
+        self.vae_engine.as_ref()
     }
 
     /// Configure spatial tiling for [`Flux2Vae::decode_tokens_to_rgb8`].
