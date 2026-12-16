@@ -21,7 +21,7 @@
 //!   warning and lets the machine continue booting.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fmt,
     fs::{self, File},
     io::{self, Write as _},
@@ -70,14 +70,10 @@ const MAX_TEXT_BYTES: usize = 4 << 20;
 /// Maximum size of a single archive or sidecar download (2 GiB safety cap).
 const MAX_DOWNLOAD_BYTES: u64 = 2 << 30;
 
-/// Detected local GPU execution backend driving sidecar selection.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum GpuBackend {
-    /// NVIDIA CUDA host with zero or more normalized SM architecture tags (e.g. `["sm89"]`).
-    Cuda(Vec<String>),
-    /// Apple Silicon Metal host (uses bundled universal `strassen_kernels_apple.metallib`).
-    Metal,
-}
+pub(crate) use ::api::sidecars::GpuBackend;
+use ::api::sidecars::{classify_gpu_capabilities, sidecar_asset_and_local_name};
+#[cfg(test)]
+use ::api::sidecars::parse_sm_arch;
 
 /// Release channel chosen for local GPU sidecar provisioning.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -331,86 +327,9 @@ impl Transport for HttpTransport {
     }
 }
 
-/// Normalizes a probed CUDA compute capability string into a canonical `sm{arch}` tag.
-///
-/// Examples:
-/// - `"8.9"` -> `Some("sm89")` (RTX 4070 / 4090 / L40S)
-/// - `"12.0"` -> `Some("sm120")` (RTX 5090 / 5080)
-/// - `"9.0a"` -> `Some("sm90")` (H100 / H200)
-/// - `"10.0a"` -> `Some("sm100")` (B200)
-/// - `"8.6"` -> `Some("sm86")` (RTX 3090 / A40)
-/// - `"apple9"`, `""`, `"cpu"` -> `None`
-pub(crate) fn parse_sm_arch(compute_cap: &str) -> Option<String> {
-    let trimmed = compute_cap.trim().to_ascii_lowercase();
-    if trimmed.is_empty() || trimmed.starts_with("apple") {
-        return None;
-    }
-    if let Some((maj_raw, min_raw)) = trimmed.split_once('.') {
-        if maj_raw.is_empty() || !maj_raw.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let digit_len = min_raw
-            .bytes()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
-        if digit_len == 0 {
-            return None;
-        }
-        let suffix = &min_raw[digit_len..];
-        if suffix.len() > 1 || (!suffix.is_empty() && !suffix.bytes().all(|b| b.is_ascii_alphabetic()))
-        {
-            return None;
-        }
-        let major: u32 = maj_raw.parse().ok()?;
-        let minor: u32 = min_raw[..digit_len].parse().ok()?;
-        if major == 0 || minor > 9 {
-            return None;
-        }
-        let code = major.checked_mul(10)?.checked_add(minor)?;
-        if !(50..=999).contains(&code) {
-            return None;
-        }
-        return Some(format!("sm{code}"));
-    }
-
-    let rest = trimmed
-        .strip_prefix("sm_")
-        .or_else(|| trimmed.strip_prefix("sm"))
-        .unwrap_or(&trimmed);
-    let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if !(2..=3).contains(&digit_len) {
-        return None;
-    }
-    let suffix = &rest[digit_len..];
-    if suffix.len() > 1 || (!suffix.is_empty() && !suffix.bytes().all(|b| b.is_ascii_alphabetic())) {
-        return None;
-    }
-    let code: u32 = rest[..digit_len].parse().ok()?;
-    if !(50..=999).contains(&code) {
-        return None;
-    }
-    Some(format!("sm{code}"))
-}
-
-/// Detects the local GPU backend and normalized CUDA SM architectures from already-probed GPUs.
-///
-/// Returns `None` on CPU-only hosts (`gpus.is_empty()`), ensuring zero sidecar work or downloads.
+/// Use the same published targets as manual provisioning.
 pub(crate) fn detect_gpu_backend(gpus: &[Gpu], target_os: &str) -> Option<GpuBackend> {
-    if gpus.is_empty() {
-        return None;
-    }
-    if target_os == "macos"
-        || gpus
-            .iter()
-            .any(|g| g.compute_cap.trim().to_ascii_lowercase().starts_with("apple"))
-    {
-        return Some(GpuBackend::Metal);
-    }
-    let arches: BTreeSet<String> = gpus
-        .iter()
-        .filter_map(|g| parse_sm_arch(&g.compute_cap))
-        .collect();
-    Some(GpuBackend::Cuda(arches.into_iter().collect()))
+    classify_gpu_capabilities(gpus.iter().map(|g| g.compute_cap.as_str()), target_os).0
 }
 
 /// Selects the Strassen release channel for this `cozy` build version and `dev` setting.
@@ -438,34 +357,6 @@ pub(crate) fn runtime_archive_asset(target: &str) -> Option<&'static str> {
         "aarch64-unknown-linux-gnu" => Some("strassen-runtime-aarch64-unknown-linux-gnu.tar.gz"),
         "x86_64-pc-windows-msvc" => Some("strassen-runtime-x86_64-pc-windows-msvc.zip"),
         "aarch64-apple-darwin" => Some("strassen-runtime-aarch64-apple-darwin.tar.gz"),
-        _ => None,
-    }
-}
-
-/// Maps `(target, sm_arch)` to `(remote_release_asset_name, local_installed_filename)`.
-///
-/// Matches `.github/workflows/strassen-publish.yaml` exactly:
-/// - Linux x86_64: `libstrassen_kernels_sm89-linux-x86_64.so` -> `libstrassen_kernels_sm89.so`
-/// - Linux aarch64: `libstrassen_kernels_sm89-linux-aarch64.so` -> `libstrassen_kernels_sm89.so`
-/// - Windows x86_64: `strassen_kernels_sm89-windows-x86_64.dll` -> `strassen_kernels_sm89.dll`
-pub(crate) fn sidecar_asset_and_local_name(target: &str, sm_arch: &str) -> Option<(String, String)> {
-    let digits = sm_arch.strip_prefix("sm")?;
-    if !(2..=3).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    match target {
-        "x86_64-unknown-linux-gnu" => Some((
-            format!("libstrassen_kernels_{sm_arch}-linux-x86_64.so"),
-            format!("libstrassen_kernels_{sm_arch}.so"),
-        )),
-        "aarch64-unknown-linux-gnu" => Some((
-            format!("libstrassen_kernels_{sm_arch}-linux-aarch64.so"),
-            format!("libstrassen_kernels_{sm_arch}.so"),
-        )),
-        "x86_64-pc-windows-msvc" => Some((
-            format!("strassen_kernels_{sm_arch}-windows-x86_64.dll"),
-            format!("strassen_kernels_{sm_arch}.dll"),
-        )),
         _ => None,
     }
 }

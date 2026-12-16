@@ -37,9 +37,9 @@ on:
         default: true
         type: boolean
       sm_arches:
-        description: "Comma-separated Linux CUDA SM architectures to build"
+        description: "Comma-separated Linux CUDA SM architectures to build (empty builds all published targets)"
         required: false
-        default: '80,86,89,90,100,103,120,121'
+        default: ''
         type: string
       reuse_sidecars_from:
         description: "Optional immutable versioned strassen-v* release tag to reuse verified CUDA sidecars from (e.g. strassen-v0.29.4)"
@@ -69,6 +69,7 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       sm_arches: ${{ steps.resolve.outputs.sm_arches }}
       sm_arches_slug: ${{ steps.resolve.outputs.sm_arches_slug }}
+      windows_sms: ${{ steps.resolve.outputs.windows_sms }}
       reuse_sidecars_from: ${{ steps.resolve.outputs.reuse_sidecars_from }}
     env:
       GH_TOKEN: ${{ github.token }}
@@ -137,10 +138,13 @@ jobs:
           ws_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           sha8="${GITHUB_SHA:0:8}"
           version="${tag:-${ws_version}+g${sha8}}"
-          arches="${INPUT_SM_ARCHES:-80,86,89,90,100,103,120,121}"
-          for sm in ${arches//,/ }; do
-            case "$sm" in
-              80|86|89|90|100|103|120|121) ;;
+          supported=$(<crates/strassen/linux-sm.txt)
+          arches="${INPUT_SM_ARCHES:-$supported}"
+          echo "windows_sms=$(<crates/strassen/windows-sm.txt)" >> "$GITHUB_OUTPUT"
+          IFS=',' read -r -a requested <<< "$arches"
+          for sm in "${requested[@]}"; do
+            case ",$supported," in
+              *",$sm,"*) ;;
               *) echo "::error::unsupported SM architecture '$sm'"; exit 1 ;;
             esac
           done
@@ -162,6 +166,7 @@ jobs:
           REUSE_TAG: ${{ steps.resolve.outputs.reuse_sidecars_from }}
           ALLOW_CSRC_DRIFT: ${{ inputs.allow_csrc_drift }}
           SM_ARCHES: ${{ steps.resolve.outputs.sm_arches }}
+          WINDOWS_SMS: ${{ steps.resolve.outputs.windows_sms }}
         run: |
           set -euo pipefail
           assets_json="$(gh release view "$REUSE_TAG" -R "$GITHUB_REPOSITORY" --json assets)" || {
@@ -174,10 +179,10 @@ jobs:
             strassen-sidecars-x86_64-unknown-linux-gnu.tar.gz
             strassen-sidecars-aarch64-unknown-linux-gnu.tar.gz
             strassen-sidecars-x86_64-pc-windows-msvc.zip
-            strassen_kernels_sm86-windows-x86_64.dll
-            strassen_kernels_sm89-windows-x86_64.dll
-            strassen_kernels_sm120-windows-x86_64.dll
           )
+          for sm in ${WINDOWS_SMS//,/ }; do
+            expected_assets+=("strassen_kernels_sm${sm}-windows-x86_64.dll")
+          done
           for sm in ${SM_ARCHES//,/ }; do
             expected_assets+=(
               "libstrassen_kernels_sm${sm}-linux-x86_64.so"
@@ -596,7 +601,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain inside manylinux container
-        if: ${{ matrix.container }}
+        if: ${{ matrix.container.image != '' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1435,7 +1440,7 @@ jobs:
           $CudaBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           $NvvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Build per-SM Windows CUDA sidecars (sm86, sm89, sm120)
+      - name: Build per-SM Windows CUDA sidecars
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -1465,7 +1470,7 @@ jobs:
           # due to MSVC C2719).
           $CozyRuntimeDir = Join-Path $PWD "third_party\cozy-runtime"
           $CutlassDir = Join-Path $PWD "third_party\cutlass"
-          foreach ($Sm in @("86", "89", "120")) {
+          foreach ($Sm in ((Get-Content -Raw crates/strassen/windows-sm.txt).Trim() -split ',')) {
             $OutDll = Join-Path $BundleDir "strassen_kernels_sm$Sm.dll"
             & .\crates\strassen\scripts\build_sidecar.ps1 `
               -Arch "sm$Sm" `
@@ -1550,6 +1555,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       REUSE_TAG: ${{ needs.plan.outputs.reuse_sidecars_from }}
       SM_ARCHES: ${{ needs.plan.outputs.sm_arches }}
+      WINDOWS_SMS: ${{ needs.plan.outputs.windows_sms }}
     steps:
       - name: Download and verify reused CUDA sidecars
         shell: bash
@@ -1559,10 +1565,10 @@ jobs:
             strassen-sidecars-x86_64-unknown-linux-gnu.tar.gz
             strassen-sidecars-aarch64-unknown-linux-gnu.tar.gz
             strassen-sidecars-x86_64-pc-windows-msvc.zip
-            strassen_kernels_sm86-windows-x86_64.dll
-            strassen_kernels_sm89-windows-x86_64.dll
-            strassen_kernels_sm120-windows-x86_64.dll
           )
+          for sm in ${WINDOWS_SMS//,/ }; do
+            expected_sidecars+=("strassen_kernels_sm${sm}-windows-x86_64.dll")
+          done
           for sm in ${SM_ARCHES//,/ }; do
             expected_sidecars+=(
               "libstrassen_kernels_sm${sm}-linux-x86_64.so"

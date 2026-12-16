@@ -5,6 +5,21 @@
 use std::{path::Path, process::Command};
 
 fn main() {
+    // Keep GPU detection available to CPU-only clients. The release workflow
+    // reads these same lists when building and checking sidecar archives.
+    let mut targets = String::new();
+    for os in ["linux", "windows"] {
+        let path = format!("../strassen/{os}-sm.txt");
+        println!("cargo:rerun-if-changed={path}");
+        let source = std::fs::read_to_string(path).expect("Strassen release SM list");
+        let tags: Vec<_> = source.trim().split(',')
+            .map(|code| format!("sm{}", code.parse::<u16>().expect("SM number")))
+            .collect();
+        targets.push_str(&format!("const {}_SMS: &[&str] = &{tags:?};\n", os.to_uppercase()));
+    }
+    let out = std::env::var_os("OUT_DIR").expect("Cargo output directory");
+    std::fs::write(Path::new(&out).join("sidecars.rs"), targets).expect("write sidecar lists");
+
     // Any owner: a container build reads a checkout mounted from another user.
     let git = |args: &[&str]| {
         let out = Command::new("git")

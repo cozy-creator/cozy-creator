@@ -3,7 +3,7 @@
 //!
 //! Used by `cozy doctor`, `cozy doctor --install-gpu`, and `cozy update --sidecars` to inspect
 //! and provision native GPU sidecars without requiring the CUDA Toolkit:
-//! - Matching per-SM CUDA kernel sidecar (`libstrassen_kernels_sm{80,86,89,90,100,120}.so` / `.dll`),
+//! - Matching per-SM CUDA kernel sidecar (`libstrassen_kernels_sm{arch}.so` / `.dll`),
 //! - Windows CUDA redistrib DLLs,
 //! - `cozy-llama` + `libllama` / `libggml-*` / `libmtmd`, or macOS `strassen_kernels_apple.metallib`.
 //!
@@ -34,8 +34,18 @@ pub const ENV_STRASSEN_RELEASE_TAG: &str = "COZY_STRASSEN_RELEASE_TAG";
 /// Filename of the universal Apple Silicon Metal shader library bundled in macOS Strassen releases.
 pub const STRASSEN_APPLE_METALLIB: &str = "strassen_kernels_apple.metallib";
 
-/// CUDA SM architectures for which prebuilt `libstrassen_kernels_sm*.so` sidecars are published.
-pub const SUPPORTED_CUDA_SM_ARCHES: &[&str] = &["sm80", "sm86", "sm89", "sm90", "sm100", "sm120"];
+include!(concat!(env!("OUT_DIR"), "/sidecars.rs"));
+
+/// All architectures with published CUDA sidecars across supported platforms.
+pub const SUPPORTED_CUDA_SM_ARCHES: &[&str] = LINUX_SMS;
+
+fn published_sms(os: &str) -> &'static [&'static str] {
+    match os {
+        "linux" => LINUX_SMS,
+        "windows" => WINDOWS_SMS,
+        _ => &[],
+    }
+}
 
 /// One locally detected GPU (from `nvidia-smi` or Apple Silicon host probe).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,7 +205,7 @@ pub fn parse_sm_arch(compute_cap: &str) -> Option<String> {
     Some(format!("sm{code}"))
 }
 
-/// Whether `sm` is in the supported published Strassen CUDA SM matrix (`sm80`–`sm120`).
+/// Whether `sm` is in the supported published Strassen CUDA SM matrix across all platforms.
 pub fn is_supported_cuda_sm(sm: &str) -> bool {
     SUPPORTED_CUDA_SM_ARCHES.contains(&sm)
 }
@@ -235,24 +245,22 @@ pub fn detect_gpu_backend_from_gpus(
     gpus: &[DetectedGpu],
     target_os: &str,
 ) -> (Option<GpuBackend>, Vec<String>) {
-    if gpus.is_empty() {
-        return (None, Vec::new());
-    }
-    if target_os == "macos"
-        || gpus.iter().any(|g| {
-            g.compute_cap
-                .trim()
-                .to_ascii_lowercase()
-                .starts_with("apple")
-        })
-    {
-        return (Some(GpuBackend::Metal), Vec::new());
-    }
+    classify_gpu_capabilities(gpus.iter().map(|g| g.compute_cap.as_str()), target_os)
+}
+
+/// Classify the same capability strings regardless of whether the engine or the CLI probed them.
+pub fn classify_gpu_capabilities<'a>(
+    capabilities: impl IntoIterator<Item = &'a str>,
+    target_os: &str,
+) -> (Option<GpuBackend>, Vec<String>) {
     let mut supported = BTreeSet::new();
     let mut unsupported = BTreeSet::new();
-    for gpu in gpus {
-        if let Some(sm) = parse_sm_arch(&gpu.compute_cap) {
-            if is_supported_cuda_sm(&sm) {
+    for cap in capabilities {
+        if target_os == "macos" || cap.trim().to_ascii_lowercase().starts_with("apple") {
+            return (Some(GpuBackend::Metal), Vec::new());
+        }
+        if let Some(sm) = parse_sm_arch(cap) {
+            if published_sms(target_os).contains(&sm.as_str()) {
                 supported.insert(sm);
             } else {
                 unsupported.insert(sm);
@@ -308,7 +316,7 @@ pub fn detect_local_gpus() -> LocalGpuProbe {
                     Some(format!(
                         "detected GPU architecture(s) [{}] are not in the supported Strassen CUDA set [{}]",
                         unsupported_sm_arches.join(", "),
-                        SUPPORTED_CUDA_SM_ARCHES.join(", ")
+                        published_sms(std::env::consts::OS).join(", ")
                     ))
                 } else {
                     None
@@ -1111,10 +1119,10 @@ mod provision {
                     format!(
                         "Detected NVIDIA GPU architecture(s) [{}] are not supported by prebuilt Strassen CUDA sidecars (supported: {}).",
                         probe.unsupported_sm_arches.join(", "),
-                        SUPPORTED_CUDA_SM_ARCHES.join(", ")
+                        published_sms(std::env::consts::OS).join(", ")
                     ),
                 )
-                .remedy("Use an Ampere/Ada/Hopper/Blackwell GPU (SM 8.0+) locally, or rent a cloud GPU with `cozy machine rent`.")
+                .remedy("Choose a GPU with a published sidecar for this platform, or use a remote machine.")
                 .next("cozy machine rent"));
             }
             return Ok(ProvisionOutcome {
@@ -1684,6 +1692,39 @@ pub use provision::{ProvisionOptions, ProvisionOutcome, ProvisionStatus, provisi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn published_cuda_targets_are_installable_on_their_platforms() {
+        for (cap, tag) in [
+            ("8.0", "sm80"), ("8.6", "sm86"), ("8.9", "sm89"), ("9.0", "sm90"),
+            ("10.0", "sm100"), ("10.3a", "sm103"), ("12.0", "sm120"), ("12.1", "sm121"),
+        ] {
+            let gpu = parse_nvidia_smi_output(&format!("{cap}, device"));
+            let supported = (Some(GpuBackend::Cuda(vec![tag.to_owned()])), vec![]);
+            assert_eq!(detect_gpu_backend_from_gpus(&gpu, "linux"), supported, "{cap}");
+            for arch in ["x86_64", "aarch64"] {
+                let target = format!("{arch}-unknown-linux-gnu");
+                let (asset, local) = sidecar_asset_and_local_name(&target, tag).unwrap();
+                assert_eq!(asset, format!("libstrassen_kernels_{tag}-linux-{arch}.so"));
+                assert_eq!(local, format!("libstrassen_kernels_{tag}.so"));
+            }
+            let windows = detect_gpu_backend_from_gpus(&gpu, "windows");
+            if matches!(tag, "sm86" | "sm89" | "sm120") {
+                assert_eq!(windows, supported);
+            } else {
+                assert_eq!(windows, (None, vec![tag.to_owned()]));
+            }
+        }
+        let mixed = parse_nvidia_smi_output("10.3, first\n12.1, second\n10.3, duplicate\n8.9, third");
+        assert_eq!(
+            detect_gpu_backend_from_gpus(&mixed, "linux"),
+            (Some(GpuBackend::Cuda(vec!["sm103".into(), "sm121".into(), "sm89".into()])), vec![])
+        );
+        assert_eq!(
+            detect_gpu_backend_from_gpus(&mixed, "windows"),
+            (Some(GpuBackend::Cuda(vec!["sm89".into()])), vec!["sm103".into(), "sm121".into()])
+        );
+    }
 
     #[test]
     fn parse_sm_arch_maps_nvidia_compute_capabilities_and_rejects_non_cuda() {
