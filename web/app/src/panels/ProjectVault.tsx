@@ -1,10 +1,11 @@
-import { queryOptions, useQuery, useQueryClient } from "@tanstack/react-query"
+import { type QueryClient, queryOptions, useQuery, useQueryClient } from "@tanstack/react-query"
 import { type FormEvent, useEffect, useRef, useState } from "react"
 import QRCode from "react-qr-code"
-import { ApiError, type Client, type VaultAsk, type VaultProgress } from "../api/client"
+import { ApiError, type Client, type VaultAsk, type VaultProgress, type VaultStatus } from "../api/client"
 import { useConnection } from "../app/Connection"
+import { rewriteStore } from "../canvas/rewriteStore"
 import { CopyButton } from "../ui/Copyable"
-import { useSignal } from "../ui/signal"
+import { signal, useSignal } from "../ui/signal"
 import { useReloadHold } from "../app/reload"
 import { Failure, useAsk } from "./common"
 import { bytes } from "./format"
@@ -21,6 +22,54 @@ export const vaultQuery = (client: Client, id: string) => queryOptions({
     return lost ? Math.min(30_000, 1000 * 2 ** state.fetchFailureCount) : false
   },
 })
+
+/** Projects currently running a vault lock request, shared across Shell's menu and ProjectVault to prevent duplicate concurrent locks across project switches and views. */
+export const lockingProjects = signal<ReadonlySet<string>>(new Set())
+
+export function isProjectLocking(id: string | null | undefined): boolean {
+  return Boolean(id && lockingProjects.get().has(id))
+}
+
+export function beginProjectLock(id: string): boolean {
+  const current = lockingProjects.get()
+  if (current.has(id)) return false
+  const next = new Set(current)
+  next.add(id)
+  lockingProjects.set(next)
+  return true
+}
+
+export function endProjectLock(id: string): void {
+  const current = lockingProjects.get()
+  if (!current.has(id)) return
+  const next = new Set(current)
+  next.delete(id)
+  lockingProjects.set(next)
+}
+
+/** Whether the open project is an unlocked local encrypted vault that can be locked from the shell menu. */
+export function canLockVault(vault: VaultStatus | undefined, options: { id: string | null; readable: boolean; remote: boolean }): boolean {
+  return Boolean(options.id && options.readable && !options.remote && vault?.encrypted && vault.state === "unlocked")
+}
+
+/** Applies a completed lock response: unconditionally retires plaintext state for `id`, then updates/invalidates the vault & project queries. */
+export async function applyVaultLock(
+  queries: Pick<QueryClient, "invalidateQueries" | "setQueryData">,
+  bridge: { projectEpoch(id: string): number },
+  retireProject: (id: string) => void,
+  id: string,
+  epoch: number,
+  vault: VaultStatus,
+): Promise<void> {
+  const epochChanged = bridge.projectEpoch(id) !== epoch
+  retireProject(id)
+  if (epochChanged) {
+    await queries.invalidateQueries({ queryKey: vaultKey(id) })
+  } else {
+    queries.setQueryData(vaultKey(id), vault)
+  }
+  await queries.invalidateQueries({ queryKey: ["projects"] })
+}
 
 type Pending = { action: string; event: VaultProgress | null }
 
@@ -101,10 +150,12 @@ export function Recovery({ secret, onDone, disabled = false }: { secret: string;
 
 /** A project's encryption: on and off, lock and unlock, its passphrase and recovery secret (in Project settings, cl-1097). */
 export function VaultBody({ id }: { id: string }) {
-  const { client, outbox, bridge } = useConnection()
+  const { client, outbox, bridge, retireProject } = useConnection()
   const queries = useQueryClient()
   const { data: status, error, refetch } = useQuery(vaultQuery(client, id))
   const pending = useSignal(outbox.owed)
+  const lockingSet = useSignal(lockingProjects)
+  const lockingHere = lockingSet.has(id)
   const ask = useAsk()
   const [operation, setOperation] = useState<Pending | null>(null)
   const [skipped, setSkipped] = useState<string[]>([])
@@ -139,6 +190,10 @@ export function VaultBody({ id }: { id: string }) {
   }, [status?.encrypted, status?.state, error])
 
   const change = (action: string, fields: Partial<VaultAsk> = {}) => ask.run(async () => {
+    if (action === "lock") {
+      if (!beginProjectLock(id)) return undefined
+      rewriteStore.abortProject(id)
+    }
     if (action === "encrypt") setSourceRemoved(false)
     setPassphrase(""); setConfirmation(""); setRecovery("")
     setSkipped([])
@@ -150,6 +205,11 @@ export function VaultBody({ id }: { id: string }) {
       const answer = await client.vaultChange(id, { action, ...fields }, (event) => {
         if (mounted.current) setOperation({ action, event })
       }, stop.signal)
+      if (action === "lock") {
+        await applyVaultLock(queries, bridge, retireProject, id, epoch, answer.vault)
+        if (mounted.current) setEnded(answer.ended ?? [])
+        return answer.vault
+      }
       if (!mounted.current) { delete answer.recovery_secret; return answer.vault }
       setEnded(answer.ended ?? [])
       if (action === "decrypt") {
@@ -186,6 +246,7 @@ export function VaultBody({ id }: { id: string }) {
       await queries.invalidateQueries({ queryKey: ["projects"] })
       return answer.vault
     } finally {
+      if (action === "lock") endProjectLock(id)
       if (request.current === stop) request.current = null
       stop.abort()
       if (mounted.current) setOperation(null)
@@ -248,7 +309,7 @@ export function VaultBody({ id }: { id: string }) {
       ) : status.state === "locking" ? (
         <>
           {status.holding !== "runs" && (
-            <button className="tb" type="button" disabled={ask.busy} onClick={() => void change("lock")}>Try locking again</button>
+            <button className="tb" type="button" disabled={ask.busy || lockingHere} onClick={() => void change("lock")}>Try locking again</button>
           )}
           {unlockForm}
         </>
@@ -258,7 +319,7 @@ export function VaultBody({ id }: { id: string }) {
         <>
           {status.view && <p>The unlocked files are in <code>{status.view}</code></p>}
           {pending.count > 0 && <p className="muted">Wait for your edits and uploads to finish saving, then lock it.</p>}
-          <button className="tb" type="button" disabled={ask.busy || pending.count > 0} onClick={() => void change("lock")}>Lock project</button>
+          <button className="tb" type="button" disabled={ask.busy || lockingHere || pending.count > 0} onClick={() => void change("lock")}>Lock project</button>
           <details className="sect"><summary>Change passphrase</summary><form className="stack" onSubmit={(event) => submit(event, "passphrase")}>{passwordControls}<button className="tb" type="submit" disabled={ask.busy || !passphrase || passphrase !== confirmation}>Save passphrase</button></form></details>
           <details className="sect"><summary>Replace recovery secret</summary><p>The old recovery secret may still unlock copies of this project's keys made before you replace it.</p><button className="tb" type="button" disabled={ask.busy} onClick={() => void change("recovery")}>Make a new recovery secret</button></details>
           <details className="sect"><summary>Decrypt project</summary><p>This turns the project back into ordinary, unencrypted files. The project keeps all its files and history. First close any files or terminals that use the unlocked folder.</p><button className="tb" type="button" disabled={ask.busy || pending.count > 0} onClick={() => void change("decrypt")}>Decrypt project</button></details>

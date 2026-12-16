@@ -9,7 +9,7 @@ const going = (list?: RunList) => (list?.runs.length ?? 0) + (list?.older ?? 0)
 
 /** Runs in the top bar, with how many are going: read once, then kept by `run.updated`. Not counted while the open project isn't read
  *  (locked): they're its own. */
-export function RunsLink({ to, counted = true }: { to: string; counted?: boolean }) {
+export function RunsLink({ to, counted = true, role, onClick }: { to: string; counted?: boolean; role?: string; onClick?: () => void }) {
   const { client } = useConnection()
   const project = useProjectId()
   // Runs are a project's (cl-1028): with none open, none are counted.
@@ -17,7 +17,7 @@ export function RunsLink({ to, counted = true }: { to: string; counted?: boolean
   const queued = useQuery({ ...runsQuery(client, project ?? "", { status: "queued" }, 100), enabled: Boolean(project) && counted })
   const count = going(running.data) + going(queued.data)
   return (
-    <Link className="tb" to={to}>
+    <Link className="tb" to={to} role={role} onClick={onClick}>
       Runs
       {counted && count > 0 && <span className="count">{count}</span>}
     </Link>

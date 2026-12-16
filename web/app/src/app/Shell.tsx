@@ -5,7 +5,7 @@ import { flushSync } from "react-dom"
 import { Link, useLocation, useMatches, useNavigate, useOutlet } from "react-router-dom"
 import { TRIES } from "../api/client"
 import { DrawerFrame } from "../panels/Drawer"
-import { ProjectLocked, vaultQuery } from "../panels/ProjectVault"
+import { applyVaultLock, beginProjectLock, canLockVault, endProjectLock, isProjectLocking, lockingProjects, ProjectLocked, vaultKey, vaultQuery } from "../panels/ProjectVault"
 import { protectProjectView, privateProject } from "./view"
 import { say } from "../ui/notes"
 import { appearanceQuery, projectQuery, projectsQuery, projectViewQuery } from "../api/queries"
@@ -294,7 +294,7 @@ function ownTitle(path: string): string | null {
   return drawer === "new" ? "New run" : drawer === "assets" ? "Assets" : null
 }
 
-function MainMenuNav({ onClose, children }: { onClose: () => void; children: ReactNode }) {
+function MainMenuNav({ children }: { children: ReactNode }) {
   const isPresent = useIsPresent()
   return (
     <motion.nav
@@ -305,7 +305,6 @@ function MainMenuNav({ onClose, children }: { onClose: () => void; children: Rea
       exit={{ opacity: 0, y: -4, scale: 0.97 }}
       transition={POPOVER_TRANSITION}
       style={{ transformOrigin: "top right", pointerEvents: isPresent ? undefined : "none" }}
-      onClick={onClose}
     >
       {children}
     </motion.nav>
@@ -313,28 +312,51 @@ function MainMenuNav({ onClose, children }: { onClose: () => void; children: Rea
 }
 
 /** All but the canvas, a click away. */
-function MainMenu({ id, readable }: { id: string | null; readable: boolean }) {
+function MainMenu({ id, readable, canLock, locking, onLock }: { id: string | null; readable: boolean; canLock: boolean; locking: boolean; onLock: () => void }) {
   const { client } = useConnection()
   const to = useTo()
   const [open, setOpen] = useState(false)
   const held = useRef<HTMLDivElement>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
   const shut = useCallback(() => setOpen(false), [])
   useEffect(() => {
     if (!open) return
+    const items = () => [...(held.current?.querySelectorAll<HTMLElement>("[role=menuitem]:not(:disabled)") ?? [])]
     const away = (event: Event) => {
       if (!held.current?.contains(event.target as globalThis.Node)) shut()
     }
     const key = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return
+      if (event.key === "Escape") {
+        event.preventDefault()
+        event.stopPropagation()
+        shut()
+        trigger.current?.focus({ preventScroll: true })
+        return
+      }
+      if (event.key === "Tab") {
+        shut()
+        return
+      }
+      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return
+      const rows = items()
+      if (!rows.length) return
+      const active = document.activeElement as HTMLElement | null
+      if (active && active !== document.body && !held.current?.contains(active)) return
       event.preventDefault()
       event.stopPropagation()
-      shut()
+      const at = active ? rows.indexOf(active) : -1
+      let next = 0
+      if (event.key === "Home") next = 0
+      else if (event.key === "End") next = rows.length - 1
+      else if (event.key === "ArrowDown") next = at < 0 ? 0 : (at + 1) % rows.length
+      else next = at < 0 ? rows.length - 1 : (at - 1 + rows.length) % rows.length
+      rows[next].focus({ preventScroll: true })
     }
     window.addEventListener("pointerdown", away)
-    window.addEventListener("keydown", key)
+    window.addEventListener("keydown", key, true)
     return () => {
       window.removeEventListener("pointerdown", away)
-      window.removeEventListener("keydown", key)
+      window.removeEventListener("keydown", key, true)
     }
   }, [open, shut])
   return (
@@ -346,34 +368,42 @@ function MainMenu({ id, readable }: { id: string | null; readable: boolean }) {
         if (event.key === "Enter" || event.key === " ") event.stopPropagation()
       }}
     >
-      <button type="button" className="tb main-menu-trigger" aria-label="Menu" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen((now) => !now)}>
+      <button ref={trigger} type="button" className="tb main-menu-trigger" aria-label="Menu" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen((now) => !now)}>
         <Icon name="menu" />
       </button>
       <AnimatePresence>
         {open && (
-          <MainMenuNav key="main-menu-nav" onClose={shut}>
-            <RunsLink to={to("runs")} counted={readable} />
-            <Link className="tb" to={to("machines")}>
+          <MainMenuNav key="main-menu-nav">
+            <RunsLink to={to("runs")} counted={readable} role="menuitem" onClick={shut} />
+            <Link className="tb" role="menuitem" to={to("machines")} onClick={shut}>
               Machines
             </Link>
-            <Link className="tb" to={to("packages")}>
+            <Link className="tb" role="menuitem" to={to("packages")} onClick={shut}>
               Installations
             </Link>
             {id && (
-              <Link className="tb" to={to("assets")}>
+              <Link className="tb" role="menuitem" to={to("assets")} onClick={shut}>
                 Assets
               </Link>
             )}
-            {id && <Link className="tb" to={to("project-settings")}>Project settings</Link>}
+            {id && <Link className="tb" role="menuitem" to={to("project-settings")} onClick={shut}>Project settings</Link>}
             {/* Last, Account then Settings (Paul, 11-16). */}
             {!client.transport.channel && (
-              <Link className="tb" to={to("account")}>
+              <Link className="tb" role="menuitem" to={to("account")} onClick={shut}>
                 Account
               </Link>
             )}
-            <Link className="tb" to={to("settings")}>
+            <Link className="tb" role="menuitem" to={to("settings")} onClick={shut}>
               Settings
             </Link>
+            {canLock && (
+              <>
+                <hr />
+                <button type="button" role="menuitem" className="tb danger" disabled={locking} onClick={() => { shut(); onLock() }}>
+                  {locking ? "Locking…" : "Lock project"}
+                </button>
+              </>
+            )}
           </MainMenuNav>
         )}
       </AnimatePresence>
@@ -462,6 +492,30 @@ export function Shell() {
   const waiting = (!readable && (checking || !checked) && !vault.isError) || viewing
   const between = plainNext && waiting && last && last.id !== id && last.key !== hostKey && !privateProject(last.id) ? last : null
   const queries = useQueryClient()
+  const lockingSet = useSignal(lockingProjects)
+  const locking = Boolean(id && lockingSet.has(id))
+  useReloadHold(lockingSet.size > 0)
+  const canLock = canLockVault(vault.data, { id, readable, remote: Boolean(client.transport.channel) })
+  const lockProject = useCallback(async () => {
+    if (!id || isProjectLocking(id)) return
+    if (outbox.owed.get().count > 0) {
+      say("Wait for your edits and uploads to finish saving, then lock it.")
+      return
+    }
+    const targetId = id
+    if (!beginProjectLock(targetId)) return
+    rewriteStore.abortProject(targetId)
+    const epoch = bridge.projectEpoch(targetId)
+    try {
+      const answer = await client.vaultChange(targetId, { action: "lock" })
+      await applyVaultLock(queries, bridge, retireProject, targetId, epoch, answer.vault)
+    } catch (error) {
+      say("Couldn't lock project", error)
+      void queries.invalidateQueries({ queryKey: vaultKey(targetId) })
+    } finally {
+      endProjectLock(targetId)
+    }
+  }, [id, outbox, bridge, client, queries, retireProject])
 
   useLayoutEffect(() => {
     if (!id || !vault.data) { if (id) setVerified(null); return }
@@ -619,7 +673,7 @@ export function Shell() {
           <Connectivity />
         </ProjectTabs>
         <MachineTabs to={to} projectId={id} readable={readable} locked={revoked} />
-        <MainMenu id={id} readable={readable} />
+        <MainMenu id={id} readable={readable} canLock={canLock} locking={locking} onLock={() => void lockProject()} />
       </header>
       {host && (
         // A first drop waiting on its project holds the canvas still: its box keeps its name field for when the project is made.
