@@ -357,7 +357,7 @@ test("Focus crop overlay wiring preserves Focus invariants and CSS brace balance
   assert.ok(iconTsx.includes("crop:"), "Icon.tsx defines crop stroke icon")
 
   // FocusActions allows Crop for raw imported images (no tool) and generated takes alike.
-  assert.ok(cardTsx.includes("if (!hasTool && !canCrop) return null"), "FocusActions renders for raw images when canCrop")
+  assert.ok(cardTsx.includes("if (!hasTool && !canCrop && !attachedTo) return null"), "FocusActions renders for raw images when canCrop")
   assert.ok(cardTsx.includes('className={`tb focus-crop ${cropping ? "on" : ""}`}'), "FocusActions renders Crop toggle button")
   assert.ok(cardTsx.includes("cropping={cropping}"), "Card passes cropping flag to FocusFrame")
   assert.ok(cardTsx.includes("{cropping && canCrop && shown?.width && shown?.height && ("), "CropOverlay only mounts while cropping")
@@ -560,4 +560,118 @@ test("Dual-Box viewport transform, crop scrims, and outpaint strips partition Bo
   assert.equal(computeCropScrims(allSides).length, 0)
   const allStripArea = computeOutpaintStrips(allSides).reduce((sum, r) => sum + r.w * r.h, 0)
   approx(allStripArea, 3.0, 1e-9, "all-sides outpaint strip area == 3.0")
+})
+
+test("Edit-mode Box 1 move inside larger Box 2, symmetric 1:1->16:9 / 9:16 / 2x expand, and center snap", async () => {
+  const {
+    IDENTITY_CROP,
+    anchoredMoveViewport,
+    computeDualBoxViewport,
+    expandEditFrameScale,
+    fitEditFrameToAspect,
+    framePixelAspect,
+    isEditFrameCentered,
+    moveSourceInEditFrame,
+    outpaintMarginPixels,
+    snapSourceMoveInEditFrame,
+    toStageRect,
+  } = await loadTs("canvas/cropMath.ts")
+
+  // 1. Symmetric aspect-ratio expansion: 1:1 (1024x1024) -> 16:9 expands evenly left & right.
+  const sqToWide = fitEditFrameToAspect(IDENTITY_CROP, 16 / 9, 1024, 1024, "outpaint")
+  approx(framePixelAspect(sqToWide, 1024, 1024), 16 / 9, 1e-6, "1:1 -> 16:9 aspect")
+  approx(sqToWide.y, 0, 1e-6, "1:1 -> 16:9 preserves full height")
+  approx(sqToWide.h, 1, 1e-6, "1:1 -> 16:9 h == 1")
+  approx(sqToWide.x, -(16 / 9 - 1) / 2, 1e-6, "1:1 -> 16:9 symmetric left margin")
+  approx(sqToWide.x + sqToWide.w, 1 + (16 / 9 - 1) / 2, 1e-6, "1:1 -> 16:9 symmetric right margin")
+  assert.deepEqual(isEditFrameCentered(sqToWide), { centerX: true, centerY: true })
+
+  // 2. Symmetric aspect-ratio expansion: 1:1 -> 9:16 expands evenly top & bottom.
+  const sqToTall = fitEditFrameToAspect(IDENTITY_CROP, 9 / 16, 1024, 1024, "outpaint")
+  approx(framePixelAspect(sqToTall, 1024, 1024), 9 / 16, 1e-6, "1:1 -> 9:16 aspect")
+  approx(sqToTall.x, 0, 1e-6, "1:1 -> 9:16 preserves full width")
+  approx(sqToTall.w, 1, 1e-6, "1:1 -> 9:16 w == 1")
+  approx(sqToTall.y, -(16 / 9 - 1) / 2, 1e-6, "1:1 -> 9:16 symmetric top margin")
+  approx(sqToTall.y + sqToTall.h, 1 + (16 / 9 - 1) / 2, 1e-6, "1:1 -> 9:16 symmetric bottom margin")
+  assert.deepEqual(isEditFrameCentered(sqToTall), { centerX: true, centerY: true })
+
+  // Switching from an off-center crop to outpaint never clips Box 1 edges.
+  const offCenterCrop = { x: 0.05, y: 0.05, w: 0.4, h: 0.4 }
+  const expandedFromCrop = fitEditFrameToAspect(offCenterCrop, 16 / 9, 1024, 1024, "outpaint")
+  assert.ok(expandedFromCrop.x <= 0 && expandedFromCrop.x + expandedFromCrop.w >= 1, "Box 1 horizontally contained")
+  assert.ok(expandedFromCrop.y <= 0 && expandedFromCrop.y + expandedFromCrop.h >= 1, "Box 1 vertically contained")
+
+  // 3. One-click Expand (1.5x / 2x): turning 1:1 into 2x 1:1 centered symmetrically on all 4 sides.
+  const expand15 = expandEditFrameScale(IDENTITY_CROP, 1.5, 1, 1024, 1024)
+  assert.deepEqual(expand15, { x: -0.25, y: -0.25, w: 1.5, h: 1.5 })
+  const expand2x = expandEditFrameScale(IDENTITY_CROP, 2, 1, 1024, 1024)
+  assert.deepEqual(expand2x, { x: -0.5, y: -0.5, w: 2, h: 2 })
+  assert.deepEqual(outpaintMarginPixels(expand2x, 1024, 1024), {
+    offsetX: 512,
+    offsetY: 512,
+    left: 512,
+    top: 512,
+    right: 512,
+    bottom: 512,
+    centered: true,
+  })
+
+  // Expanding 16:9 by 2x keeps exact 16:9 aspect centered on Box 1.
+  const wide2x = expandEditFrameScale(sqToWide, 2, 16 / 9, 1024, 1024)
+  approx(framePixelAspect(wide2x, 1024, 1024), 16 / 9, 1e-6, "2x 16:9 aspect")
+  approx(wide2x.w, (16 / 9) * 2, 1e-6, "2x 16:9 width")
+  approx(wide2x.h, 2, 1e-6, "2x 16:9 height")
+  assert.deepEqual(isEditFrameCentered(wide2x), { centerX: true, centerY: true })
+
+  // 4. Moving Box 1 freely inside larger Box 2 shifts edit_frame.{x, y} in the opposite direction.
+  // Dragging Box 1 RIGHT (+0.5) inside 2x Box 2 places Box 1 on the right half -> edit_frame.x = -1.0.
+  const movedRight = moveSourceInEditFrame(expand2x, 0.5, 0)
+  approx(movedRight.x, -1.0, 1e-9, "Box 1 moved right -> edit_frame.x = -1.0")
+  approx(movedRight.y, -0.5, 1e-9, "y unchanged")
+  approx(movedRight.w, 2.0, 1e-9, "w unchanged")
+  approx(movedRight.h, 2.0, 1e-9, "h unchanged")
+  assert.deepEqual(outpaintMarginPixels(movedRight, 1024, 1024), {
+    offsetX: 1024,
+    offsetY: 512,
+    left: 1024,
+    top: 512,
+    right: 0,
+    bottom: 512,
+    centered: false,
+  })
+
+  // Dragging Box 1 LEFT (-0.5) and UP (-0.5) places Box 1 in top-left -> edit_frame = { x: 0, y: 0, w: 2, h: 2 }.
+  const movedTopLeft = moveSourceInEditFrame(expand2x, -0.5, -0.5)
+  approx(movedTopLeft.x, 0, 1e-9, "Box 1 at top-left -> x = 0")
+  approx(movedTopLeft.y, 0, 1e-9, "Box 1 at top-left -> y = 0")
+
+  // Extreme drag still preserves strictly positive overlap with Box 1.
+  const extreme = moveSourceInEditFrame(expand2x, 50, -50, 0.01, 4)
+  const ox = Math.min(extreme.x + extreme.w, 1) - Math.max(extreme.x, 0)
+  const oy = Math.min(extreme.y + extreme.h, 1) - Math.max(extreme.y, 0)
+  assert.ok(ox > 0.01 && oy > 0.01, "moveSourceInEditFrame retains positive Box 1 overlap")
+
+  // 5. Center-snap and flush-edge snap work accurately.
+  const nearCenter = snapSourceMoveInEditFrame({ x: -0.492, y: -0.506, w: 2, h: 2 }, 0.02, 0.02)
+  assert.equal(nearCenter.centerX, true)
+  assert.equal(nearCenter.centerY, true)
+  approx(nearCenter.rect.x, -0.5, 1e-9, "snapped x to dead-center")
+  approx(nearCenter.rect.y, -0.5, 1e-9, "snapped y to dead-center")
+
+  const nearLeftEdge = snapSourceMoveInEditFrame({ x: 0.008, y: -0.992, w: 2, h: 2 }, 0.02, 0.02)
+  assert.equal(nearLeftEdge.edgeX, true)
+  assert.equal(nearLeftEdge.edgeY, true)
+  approx(nearLeftEdge.rect.x, 0, 1e-9, "snapped x flush to left edge")
+  approx(nearLeftEdge.rect.y, -1, 1e-9, "snapped y flush to bottom edge")
+
+  // 6. anchoredMoveViewport keeps Box 2 stationary on screen while Box 1 moves under pointer.
+  const vpStart = computeDualBoxViewport(expand2x, 0.08)
+  const vpNext = anchoredMoveViewport(vpStart, expand2x, movedRight)
+  const box2Before = toStageRect(expand2x, vpStart)
+  const box2After = toStageRect(movedRight, vpNext)
+  const box1Before = toStageRect(IDENTITY_CROP, vpStart)
+  const box1After = toStageRect(IDENTITY_CROP, vpNext)
+  approx(box2After.x, box2Before.x, 1e-9, "Box 2 stays pinned in X during move-source drag")
+  approx(box2After.y, box2Before.y, 1e-9, "Box 2 stays pinned in Y during move-source drag")
+  approx(box1After.x - box1Before.x, 0.5 * vpStart.scale, 1e-9, "Box 1 visually shifts right by +0.5 * scale")
 })

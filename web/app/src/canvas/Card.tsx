@@ -23,8 +23,10 @@ import { chipWords, noHash, piecesOf, rowsIn, took } from "./text"
 import { VideoEditor } from "./timeline/VideoEditor"
 import { ToolLine } from "./ToolLine"
 import { FocusFrame, type FocusResizeStage, useFocusResize } from "./FocusFrame"
+import { FocusReferences } from "./FocusReferences"
 import { CropOverlay } from "./CropOverlay"
-import { type CropRect, framePixelAspect, isIdentityCrop, isOutpaintRect, parseEditFrame } from "./cropMath"
+import { computeCropScrims, computeOutpaintStrips, type CropRect, framePixelAspect, framePixels as computeFramePixels, isIdentityCrop, isOutpaintRect, parseEditFrame } from "./cropMath"
+import { buildApplyEditFramePatch, collectFocusReferences } from "./referenceColumn"
 import { computeCenterFitResize, ratioBoundsOf } from "./focusResizeMath"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "./RenderOnNew"
 import { SlowNotice } from "./RenderTime"
@@ -129,9 +131,9 @@ function nextTake(store: CanvasStore, view: ElementView, name: string, tools: Ma
   return { adds, pinned, write, label, title, tool: tools.get(asset.tool ?? "")?.label, on: Boolean(view.hereWords), word: pinned }
 }
 
-/** In Focus, on the title row above the frame's right edge, the same for every tool (Paul, 11-12): Crop (when viewing an image), New, then
+/** In Focus, on the title row above the frame's right edge, the same for every tool (Paul, 11-12): Crop / Edit Frame, New, then
  *  Render, never hidden while a take renders, so another can be queued. */
-function FocusActions({ view, name, canCrop, cropping, onToggleCrop }: { view: ElementView; name: string; canCrop?: boolean; cropping?: boolean; onToggleCrop?: () => void }) {
+function FocusActions({ view, name, canCrop, cropping, editMode, onToggleCrop }: { view: ElementView; name: string; canCrop?: boolean; cropping?: boolean; editMode?: boolean; onToggleCrop?: () => void }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   const hasTool = Boolean(view.asset?.tool)
@@ -157,13 +159,13 @@ function FocusActions({ view, name, canCrop, cropping, onToggleCrop }: { view: E
         <button
           type="button"
           className={`tb focus-crop ${cropping ? "on" : ""}`}
-          aria-label={cropping ? "Exit crop mode" : hasTool ? "Crop or outpaint image" : "Crop image"}
+          aria-label={cropping ? (editMode ? "Exit edit frame" : "Exit crop mode") : editMode ? "Edit frame: crop or outpaint" : hasTool ? "Crop or outpaint image" : "Crop image"}
           aria-pressed={Boolean(cropping)}
-          title={cropping ? "Exit crop mode (Esc)" : hasTool ? "Crop or outpaint frame" : "Crop image"}
+          title={cropping ? "Exit frame editor (Esc)" : editMode ? "Crop, outpaint, or reposition original image" : hasTool ? "Crop or outpaint frame" : "Crop image"}
           onClick={onToggleCrop}
         >
           <Icon name="crop" />
-          Crop
+          {editMode ? "Edit Frame" : "Crop"}
         </button>
       )}
       {next?.adds && (
@@ -750,13 +752,86 @@ function ShapeLine({ name, view }: { name: string; view: ElementView }) {
   )
 }
 
-/** The box in Focus: its frame, its takes beside it, and under it its fields and Render, or what it says. */
+/** Darkened background canvas shown exclusively in Edit mode (`<edit:target>`), with live Dual-Box preview when an `edit_frame` is saved. */
+function EditTargetBackdrop({
+  target,
+  savedFrame,
+}: {
+  target: { targetName: string; sha256: string; width: number; height: number }
+  savedFrame: CropRect | null
+}) {
+  const framed = Boolean(savedFrame && !isIdentityCrop(savedFrame))
+  if (!framed || !savedFrame) {
+    return (
+      <div className="edit-target-backdrop" data-edit-backdrop={target.targetName} aria-hidden="true">
+        <div className="edit-target-source">
+          <Thumb sha256={target.sha256} cardWidth={HERE_THUMB} />
+        </div>
+      </div>
+    )
+  }
+
+  const pct = (value: number) => `${value * 100}%`
+  const box1InBox2 = {
+    x: -savedFrame.x / savedFrame.w,
+    y: -savedFrame.y / savedFrame.h,
+    w: 1 / savedFrame.w,
+    h: 1 / savedFrame.h,
+  }
+  const outpaintStrips = computeOutpaintStrips(savedFrame).map((strip) => ({
+    x: (strip.x - savedFrame.x) / savedFrame.w,
+    y: (strip.y - savedFrame.y) / savedFrame.h,
+    w: strip.w / savedFrame.w,
+    h: strip.h / savedFrame.h,
+  }))
+  const cropScrims = computeCropScrims(savedFrame).map((scrim) => ({
+    x: (scrim.x - savedFrame.x) / savedFrame.w,
+    y: (scrim.y - savedFrame.y) / savedFrame.h,
+    w: scrim.w / savedFrame.w,
+    h: scrim.h / savedFrame.h,
+  }))
+
+  return (
+    <div
+      className="edit-target-backdrop is-framed"
+      data-edit-backdrop={target.targetName}
+      data-edit-framed="true"
+      aria-hidden="true"
+    >
+      <div className="edit-target-stage">
+        {outpaintStrips.map((strip, index) => (
+          <div
+            key={`outpaint-${index}`}
+            className="edit-target-outpaint-strip"
+            style={{ left: pct(strip.x), top: pct(strip.y), width: pct(strip.w), height: pct(strip.h) }}
+          />
+        ))}
+        <div
+          className="edit-target-source is-framed"
+          style={{ left: pct(box1InBox2.x), top: pct(box1InBox2.y), width: pct(box1InBox2.w), height: pct(box1InBox2.h) }}
+        >
+          <Thumb sha256={target.sha256} cardWidth={HERE_THUMB} />
+        </div>
+        {cropScrims.map((scrim, index) => (
+          <div
+            key={`scrim-${index}`}
+            className="edit-target-crop-scrim"
+            style={{ left: pct(scrim.x), top: pct(scrim.y), width: pct(scrim.w), height: pct(scrim.h) }}
+          />
+        ))}
+      </div>
+    </div>
+  )
+}
+
+/** The box in Focus: its frame, its references beside it (left), its takes beside it (right), and under it its fields and Render, or what it says. */
 const CardBody = memo(function CardBody({ name, width }: { name: string; width: number }) {
   const store = useCanvasStore()
   const view = useElement(name)
   const here = Boolean(view?.here)
   const drawn = useSignal(store.drawn)
   const tools = useSignal(store.tools)
+  useSignal(store.names)
   const [cropping, setCropping] = useState(false)
   // Its first text has taken the keys.
   useEffect(() => {
@@ -801,17 +876,26 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
   const canCrop = canCropNow
   const canOutpaint = Boolean(asset?.tool)
   const savedEditFrame = parseEditFrame(store.valueOf(name, "edit_frame"))
-  const applyEditFrame = (frame: CropRect, srcW: number, srcH: number) => {
-    const nextFields: Record<string, unknown> = {
-      edit_frame: { x: frame.x, y: frame.y, w: frame.w, h: frame.h },
-    }
-    const shapeField = asset ? fieldsOf(asset, tools).find((held) => held.type === "shape") : undefined
-    if (shapeField) {
-      nextFields[shapeField.field] = shapeNear(shapeField, framePixelAspect(frame, srcW, srcH))
+  const applyEditFrame = (frame: CropRect, srcW: number, srcH: number, targetVersion?: number) => {
+    const nextFields = buildApplyEditFramePatch({
+      name,
+      view,
+      tools,
+      frame,
+      srcW,
+      srcH,
+      targetVersion,
+      currentValues: valuesOf(view),
+    })
+    const primary = asset ? mainText(fieldsOf(asset, tools)) : undefined
+    if ("enhanced" in nextFields || (primary && primary.field in nextFields)) {
+      rewriteStore.abortNode(store.projectId, store.idOf(name) ?? name)
     }
     void store.setFields(name, nextFields)
     if (!view.hereWords && asset?.tool) {
-      store.writeNext(name, true)
+      store.patch(name, { hereWords: true, continuing: undefined, continuingFps: undefined, watch: undefined })
+      store.focusing = name
+      store.focusFit?.()
     }
     say(
       isOutpaintRect(frame)
@@ -828,7 +912,11 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
     setCropping((was) => !was)
   }
   const framingEditTarget = Boolean(cropping && editTargetImg)
-  const frameAspect = framingEditTarget && editTargetImg ? editTargetImg.width / editTargetImg.height : aspectOf(view)
+  const frameAspect = framingEditTarget && editTargetImg
+    ? editTargetImg.width / editTargetImg.height
+    : here && view.hereWords && editTargetImg && savedEditFrame && !isIdentityCrop(savedEditFrame)
+      ? framePixelAspect(savedEditFrame, editTargetImg.width, editTargetImg.height)
+      : aspectOf(view)
   const framePixels =
     framingEditTarget && editTargetImg
       ? { width: editTargetImg.width, height: editTargetImg.height }
@@ -852,18 +940,29 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
   // Looking at a take, nothing of its tool: its warnings and state are the next take's too.
   const warned = view.warnings?.length && !(asset?.pinned && canFlip && face === "media") && !looking
   const hasTakes = hasTakesRail(store, view, name, tools)
+  const focusRefs = here && asset && !view.placing && !cut ? collectFocusReferences(store, name, view, tools) : []
+  const hasRefs = focusRefs.length > 0
+  const savedFrameDims =
+    savedEditFrame && !isIdentityCrop(savedEditFrame)
+      ? editTargetImg
+        ? computeFramePixels(savedEditFrame, editTargetImg.width, editTargetImg.height)
+        : shown?.width && shown?.height
+          ? computeFramePixels(savedEditFrame, shown.width, shown.height)
+          : null
+      : null
   const footerRoom = cut ? 0 : fielded ? ((asset?.kind === "image" || asset?.kind === "video") && !asset.timeline ? 320 : 220) : hasDescription || view.slowOpen ? 160 : 0
   const style: CSSProperties & Record<`--${string}`, string | number> = { width: "100%", "--focus-footer-room": `${footerRoom}px` }
   return (
     <div
-      className={`card focus-card ${!hasTakes ? "has-no-takes" : ""} ${view.here && !view.hereWords && view.asset?.pinned && !shownOf(view)?.absent && shownOf(view)?.number === view.asset.approved ? "showing-approved" : ""} ${here ? "here" : ""} ${view.hot ? "hot" : ""} ${cut ? "edits" : ""} ${plays ? "plays" : ""}`}
+      className={`card focus-card ${hasRefs ? "has-refs" : ""} ${!hasTakes ? "has-no-takes" : ""} ${view.here && !view.hereWords && view.asset?.pinned && !shownOf(view)?.absent && shownOf(view)?.number === view.asset.approved ? "showing-approved" : ""} ${here ? "here" : ""} ${view.hot ? "hot" : ""} ${cut ? "edits" : ""} ${plays ? "plays" : ""}`}
       data-asset={view.name}
       data-kind={kindOf(view)}
       data-attached={view.attachedTo ? "true" : undefined}
       style={style}
       onClick={buttonsOnly}
     >
-      {!view.placing && !cut && <FocusActions view={view} name={name} canCrop={canCrop} cropping={cropping} onToggleCrop={toggleCrop} />}
+      <FocusReferences refs={focusRefs} />
+      {!view.placing && !cut && <FocusActions view={view} name={name} canCrop={canCrop} cropping={cropping} editMode={Boolean(editTargetImg)} onToggleCrop={toggleCrop} />}
       {cut ? <VideoEditor name={name} settings={here && asset?.tool && <AssetEdit name={name} view={view} editing />} /> : <FocusFrame aspect={frameAspect} pixels={framePixels} fitted={asset?.kind !== "text"} full={plays} cropping={cropping} under={plays ? <VideoTransport name={name} view={view} /> : undefined}>
         {framingEditTarget && editTargetImg ? (
           <>
@@ -876,9 +975,17 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
               srcW={editTargetImg.width}
               srcH={editTargetImg.height}
               canOutpaint={canOutpaint}
+              defaultOutpaint
               canInstantCrop={editTargetImg.targetName === name}
               initialRect={savedEditFrame}
-              onApplyFrame={(frame) => applyEditFrame(frame, editTargetImg.width, editTargetImg.height)}
+              onApplyFrame={(frame) =>
+                applyEditFrame(
+                  frame,
+                  editTargetImg.width,
+                  editTargetImg.height,
+                  editTargetImg.targetName === name ? editTargetImg.version : undefined,
+                )
+              }
               onClearFrame={clearEditFrame}
               onClose={() => setCropping(false)}
             />
@@ -886,12 +993,18 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
         ) : (
           <>
             <Media view={view} name={name} cardWidth={here ? HERE_THUMB : bodyWidth(view, width)} restWidth={width}>
+              {here && view.hereWords && editTargetImg && (
+                <EditTargetBackdrop target={editTargetImg} savedFrame={savedEditFrame} />
+              )}
               {here && (asset?.kind === "text" && !asset.tool ? <TextAsset name={name} view={view} /> : <InFrame name={name} view={view} />)}
               {here && editing && view.continuing && <LeadIn name={name} view={view} />}
               {drawn && asset && !view.placing && view.hereWords && <Corner name={name} view={view} width={width} />}
               {here && view.hereWords && !cropping && savedEditFrame && !isIdentityCrop(savedEditFrame) && (
                 <div className="focus-edit-frame-pill canvas-control" data-edit-frame-active="true">
-                  <span>{isOutpaintRect(savedEditFrame) ? "Outpaint frame" : "Crop frame"}</span>
+                  <span>
+                    {isOutpaintRect(savedEditFrame) ? "Outpaint frame" : "Crop frame"}
+                    {savedFrameDims ? ` · ${savedFrameDims.pxW}×${savedFrameDims.pxH}` : ""}
+                  </span>
                   {canCrop && (
                     <button type="button" onClick={toggleCrop}>
                       Adjust
@@ -912,7 +1025,7 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
                 canOutpaint={canOutpaint}
                 canInstantCrop
                 initialRect={savedEditFrame}
-                onApplyFrame={(frame) => applyEditFrame(frame, shown.width!, shown.height!)}
+                onApplyFrame={(frame) => applyEditFrame(frame, shown.width!, shown.height!, shown.number)}
                 onClearFrame={clearEditFrame}
                 onClose={() => setCropping(false)}
               />

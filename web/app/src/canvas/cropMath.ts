@@ -487,6 +487,183 @@ export function moveEditFrame(
 }
 
 /**
+ * Moves Box 1 (the original image `[0, 1]^2`) by normalized `(dx, dy)` inside the larger output
+ * canvas Box 2 (`startRect`). In Box 1-normalized `edit_frame` coordinates this shifts Box 2 by
+ * `(-dx, -dy)` while preserving exact canvas size and positive overlap with Box 1.
+ */
+export function moveSourceInEditFrame(
+  startRect: CropRect,
+  dx: number,
+  dy: number,
+  minFrac: number | MinCropFraction = 0,
+  maxSpan = MAX_OUTPAINT_SPAN,
+): CropRect {
+  const stepX = Number.isFinite(dx) ? dx : 0
+  const stepY = Number.isFinite(dy) ? dy : 0
+  return moveEditFrame(startRect, -stepX, -stepY, minFrac, maxSpan)
+}
+
+export interface SnappedSourceMove {
+  rect: CropRect
+  centerX: boolean
+  centerY: boolean
+  edgeX: boolean
+  edgeY: boolean
+}
+
+/**
+ * Snaps a source-reposition drag cleanly to Box 2's horizontal/vertical centerlines and flush
+ * inner edges (when Box 2 covers Box 1 on that axis) within the given normalized snap radii.
+ */
+export function snapSourceMoveInEditFrame(
+  rect: CropRect,
+  snapRadiusX: number,
+  snapRadiusY: number,
+): SnappedSourceMove {
+  const rx = Number.isFinite(snapRadiusX) && snapRadiusX > 0 ? snapRadiusX : 0
+  const ry = Number.isFinite(snapRadiusY) && snapRadiusY > 0 ? snapRadiusY : 0
+
+  let x = rect.x
+  let centerX = false
+  let edgeX = false
+  const centeredX = 0.5 - rect.w / 2
+  if (Math.abs(x - centeredX) <= rx) {
+    x = centeredX
+    centerX = true
+  } else if (rect.w >= 1 - OUTPAINT_EPS) {
+    const flushLeft = 0
+    const flushRight = 1 - rect.w
+    if (Math.abs(x - flushLeft) <= rx) {
+      x = flushLeft
+      edgeX = true
+    } else if (Math.abs(x - flushRight) <= rx) {
+      x = flushRight
+      edgeX = true
+    }
+  }
+
+  let y = rect.y
+  let centerY = false
+  let edgeY = false
+  const centeredY = 0.5 - rect.h / 2
+  if (Math.abs(y - centeredY) <= ry) {
+    y = centeredY
+    centerY = true
+  } else if (rect.h >= 1 - OUTPAINT_EPS) {
+    const flushTop = 0
+    const flushBottom = 1 - rect.h
+    if (Math.abs(y - flushTop) <= ry) {
+      y = flushTop
+      edgeY = true
+    } else if (Math.abs(y - flushBottom) <= ry) {
+      y = flushBottom
+      edgeY = true
+    }
+  }
+
+  return {
+    rect: { x, y, w: rect.w, h: rect.h },
+    centerX,
+    centerY,
+    edgeX,
+    edgeY,
+  }
+}
+
+/** Reports whether Box 1 (`[0, 1]^2`) is centered horizontally and/or vertically inside Box 2. */
+export function isEditFrameCentered(rect: CropRect, eps = 1e-3): { centerX: boolean; centerY: boolean } {
+  const cx = rect.x + rect.w / 2
+  const cy = rect.y + rect.h / 2
+  return {
+    centerX: Math.abs(cx - 0.5) <= eps,
+    centerY: Math.abs(cy - 0.5) <= eps,
+  }
+}
+
+/** Computes exact pixel offset of Box 1 inside Box 2 and outpaint margins around Box 1. */
+export function outpaintMarginPixels(
+  rect: CropRect,
+  srcW: number,
+  srcH: number,
+): { offsetX: number; offsetY: number; left: number; top: number; right: number; bottom: number; centered: boolean } {
+  const w = Number.isFinite(srcW) ? Math.max(0, Math.round(srcW)) : 0
+  const h = Number.isFinite(srcH) ? Math.max(0, Math.round(srcH)) : 0
+  const offsetX = Math.round(-rect.x * w)
+  const offsetY = Math.round(-rect.y * h)
+  const { centerX, centerY } = isEditFrameCentered(rect, 2e-3)
+  return {
+    offsetX,
+    offsetY,
+    left: Math.max(0, offsetX),
+    top: Math.max(0, offsetY),
+    right: Math.max(0, Math.round((rect.x + rect.w - 1) * w)),
+    bottom: Math.max(0, Math.round((rect.y + rect.h - 1) * h)),
+    centered: centerX && centerY,
+  }
+}
+
+/**
+ * Expands Box 2 symmetrically around Box 1's center (`(0.5, 0.5)`) by `scale` (e.g. `1.5×`, `2×`)
+ * relative to the minimal contain frame for `targetAspect` (or Box 1's aspect when `null`).
+ */
+export function expandEditFrameScale(
+  rect: CropRect,
+  scale: number,
+  targetAspect: number | null,
+  srcW: number,
+  srcH: number,
+  minPixels = MIN_CROP_PIXELS,
+  maxSpan = MAX_OUTPAINT_SPAN,
+): CropRect {
+  const mins = minCropFraction(srcW, srcH, minPixels)
+  const span = Number.isFinite(maxSpan) && maxSpan >= 1 ? maxSpan : MAX_OUTPAINT_SPAN
+  const factor = Number.isFinite(scale) && scale > 0 ? scale : 1
+  const resolvedAspect =
+    targetAspect !== null && targetAspect > 0 && Number.isFinite(targetAspect)
+      ? targetAspect
+      : isOutpaintRect(rect)
+        ? framePixelAspect(rect, srcW, srcH)
+        : null
+  const base =
+    resolvedAspect !== null
+      ? fitEditFrameToAspect(IDENTITY_CROP, resolvedAspect, srcW, srcH, "outpaint", minPixels, span)
+      : { ...IDENTITY_CROP }
+  let nextW = base.w * factor
+  let nextH = base.h * factor
+  const cap = Math.min(span / nextW, span / nextH)
+  if (cap < 1) {
+    nextW *= cap
+    nextH *= cap
+  }
+  return clampEditFrame(
+    {
+      x: 0.5 - nextW / 2,
+      y: 0.5 - nextH / 2,
+      w: nextW,
+      h: nextH,
+    },
+    mins,
+    span,
+  )
+}
+
+/**
+ * Computes a stage viewport that keeps Box 2 visually pinned at its `pointerDown` stage position
+ * while Box 1 moves smoothly beneath/inside it during a `"move-source"` drag.
+ */
+export function anchoredMoveViewport(
+  startViewport: DualBoxViewport,
+  startRect: CropRect,
+  nextRect: CropRect,
+): DualBoxViewport {
+  return {
+    ...startViewport,
+    tx: startViewport.tx + (startRect.x - nextRect.x) * startViewport.scale,
+    ty: startViewport.ty + (startRect.y - nextRect.y) * startViewport.scale,
+  }
+}
+
+/**
  * Fits Box 2 to `targetAspect` in either `"crop"` mode (staying inside `[0, 1]^2`) or `"outpaint"`
  * mode (expanding outward around the current center so the full Box 1 `[0, 1]^2` is contained
  * without cropping off original image pixels).
@@ -528,8 +705,16 @@ export function fitEditFrameToAspect(
     nextW *= maxScale
     nextH *= maxScale
   }
-  const cx = isIdentityCrop(safe) ? 0.5 : clamp(safe.x + safe.w / 2, 0.5 - nextW / 2, 0.5 + nextW / 2)
-  const cy = isIdentityCrop(safe) ? 0.5 : clamp(safe.y + safe.h / 2, 0.5 - nextH / 2, 0.5 + nextH / 2)
+  const cx = !isOutpaintRect(safe)
+    ? 0.5
+    : nextW >= 1
+      ? clamp(safe.x + safe.w / 2, 1 - nextW / 2, nextW / 2)
+      : 0.5
+  const cy = !isOutpaintRect(safe)
+    ? 0.5
+    : nextH >= 1
+      ? clamp(safe.y + safe.h / 2, 1 - nextH / 2, nextH / 2)
+      : 0.5
   return clampEditFrame(
     {
       x: cx - nextW / 2,

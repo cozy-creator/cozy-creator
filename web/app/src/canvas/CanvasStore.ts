@@ -59,6 +59,8 @@ import { clipOf, wire } from "./timeline/model"
 import { PageHistory, type Target } from "./history"
 import { addOnsOn, comingOff, goingOn, holdsPictures, migratePromptField, readsBox, readsFrom, startsFrom, type ToolStep, wontGoOn } from "./toolchange"
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
+import { collectPrimaryPromptMentions } from "./referenceColumn"
+import { enhancedModelKey } from "./rewrite"
 import { endTrimmed, mergeValue, same, spliceOf, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
 import { rewriteStore } from "./rewriteStore"
@@ -760,8 +762,9 @@ export class CanvasStore {
     const words = typeof said === "string" ? said : ""
     const number = shownOf(view)?.number
     const hasSelf = /<(?:edit:)?self\.\d+>/i.test(words)
+    const upgradeToEdit = lead && !slot && this.editTargetOf(name) == null
     const freshSelf = slot || this.editTargetOf(name) != null ? `<${SELF}.${number}>` : `<edit:${SELF}.${number}>`
-    const replaced = words.replace(/<((?:edit:)?)self\.\d+>/gi, (_, prefix: string) => `<${prefix ? "edit:" : ""}${SELF}.${number}>`)
+    const replaced = words.replace(/<((?:edit:)?)self\.\d+>/gi, (_, prefix: string) => `<${prefix || upgradeToEdit ? "edit:" : ""}${SELF}.${number}>`)
     const next = slot
       ? !words.trim() || /^\s*<self\.\d+>\s*$/i.test(words) || lead
         ? `<${SELF}.${number}>`
@@ -775,14 +778,30 @@ export class CanvasStore {
             : lead
               ? `${freshSelf} ${words}`
               : words
+    if (lead) rewriteStore.abortNode(this.projectId, this.idOf(name) ?? name)
     if (number !== undefined && next !== words) this.setDraft(name, field, next)
     this.focusing = name
     this.patch(name, { hereWords: true, watch: undefined })
   }
 
-  /** What a box's fields mention, in order. */
+  /** What a box's active fields mention, in order (carrying forward non-text Original mentions across model-native Enhanced rewrites). */
   private mentionsOf(view: ElementView): string[] {
-    return view.asset?.tool ? fieldsOf(view.asset, this.tools.get()).flatMap((field) => textsIn(valueIn(view, field.field))).flatMap(mentionsIn) : []
+    if (!view.asset?.tool) return []
+    const fields = fieldsOf(view.asset, this.tools.get())
+    const primary = mainText(fields)
+    const modelKey = enhancedModelKey(view.asset.tool, valueIn(view, "models")) ?? ""
+    const enhancedRaw = valueIn(view, "enhanced")
+    const resolver = {
+      mentionOf: (mention: string) => this.mentionOf(mention, view.name),
+      kindOf: (mention: string) => this.kindOf(mention, view.name),
+    }
+    return fields.flatMap((field) => {
+      const value = valueIn(view, field.field)
+      if (primary && field.field === primary.field) {
+        return collectPrimaryPromptMentions(typeof value === "string" ? value : "", enhancedRaw, modelKey, resolver)
+      }
+      return textsIn(value).flatMap(mentionsIn)
+    })
   }
 
   /** First `<edit:...>` mention already present in `name`'s fields, or null. */

@@ -99,24 +99,11 @@
 .frame-sections .grip:active {
   cursor: grabbing;
 }
-/* Behind it, faded, every picture it uses, as large as they can be (.spread, cl-949); a new set fades in. */
-.backdrop {
-  position: absolute;
-  inset: 0;
-  opacity: .22;
-  pointer-events: none;
-  animation: backdrop-in 240ms ease both;
-}
-@keyframes backdrop-in {
-  from { opacity: 0; }
-  to { opacity: .22; }
-}
-/* Its take, faded, while the next is written; with pictures mentioned, only they. */
+/* Darkened background canvas is reserved exclusively for Edit mode (`<edit:target>` via EditTargetBackdrop);
+   non-edit composing hides `.media-pixels` so reference images never appear in the card background. */
 .media.writing .media-pixels {
-  opacity: .22;
-}
-.media.writing:has(.backdrop img) .media-pixels {
   opacity: 0;
+  pointer-events: none;
 }
 /* In Focus the fields under the frame are large, list groups headed. */
 .focus-card .edit-face.focused .edit-shown {
@@ -1523,7 +1510,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .frame-sections .beat, .backdrop { transition: none; animation: none; }
+  .frame-sections .beat, .edit-target-backdrop { transition: none; animation: none; }
   .beat-panel, .beat-toggle > .icon, .beat-progress > span { transition: none; }
   .prompt-rewrite-btn, .desc-auto, .desc-done, .asset-description .desc-line { transition: none; }
   .prompt-accordion-bar, .prompt-negative-input { transition: none; }
