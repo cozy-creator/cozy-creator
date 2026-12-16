@@ -896,6 +896,67 @@ pub fn apply_image_face_identity_post_pass(
     )
 }
 
+/// Uniform RGBA8 wrapper around [`apply_image_face_identity_post_pass`] that preserves exact
+/// 8-bit alpha (`0..=255`) with zero overhead when face identity is off or no references exist.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_image_face_identity_post_pass_rgba8(
+    mode: FaceIdentityMode,
+    generated_rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    references: &[(u32, u32, Vec<u8>)],
+    bindings: &FaceIdentityBindings,
+    engine: Option<Arc<Engine>>,
+    model_label: &str,
+) -> Result<Vec<u8>> {
+    if !mode.is_enabled() || references.is_empty() {
+        return Ok(generated_rgba);
+    }
+    crate::media_io::apply_rgb_postprocess_to_rgba8(generated_rgba, |rgb| {
+        apply_image_face_identity_post_pass(
+            mode,
+            rgb,
+            width,
+            height,
+            references,
+            bindings,
+            engine,
+            model_label,
+        )
+    })
+}
+
+/// Uniform RGBA8 wrapper around [`apply_image_face_identity_post_pass_rgb_images`] that preserves
+/// exact 8-bit alpha (`0..=255`) with zero overhead when face identity is off or no references
+/// exist.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_image_face_identity_post_pass_rgba8_rgb_images(
+    mode: FaceIdentityMode,
+    generated_rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    references: &[RgbImage],
+    bindings: &FaceIdentityBindings,
+    engine: Option<Arc<Engine>>,
+    model_label: &str,
+) -> Result<Vec<u8>> {
+    if !mode.is_enabled() || references.is_empty() {
+        return Ok(generated_rgba);
+    }
+    crate::media_io::apply_rgb_postprocess_to_rgba8(generated_rgba, |rgb| {
+        apply_image_face_identity_post_pass_rgb_images(
+            mode,
+            rgb,
+            width,
+            height,
+            references,
+            bindings,
+            engine,
+            model_label,
+        )
+    })
+}
+
 /// Apply the universal `face_identity` (`"off" | "refine" | "lock"`) post-pass using already
 /// decoded [`RgbImage`] references.
 ///

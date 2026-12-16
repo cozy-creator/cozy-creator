@@ -43,14 +43,14 @@ use crate::edit_frame::{
     EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
 };
 use crate::face_identity_app::{
-    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass_rgb_images,
+    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass_rgba8_rgb_images,
 };
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache,
     resolve_ideogram46_magic_prompt_caption,
 };
 use crate::media_io::{
-    ImageFormat, ImageInputSource, encode_rgb_with_format, maybe_preserve_edit_rgb8,
+    ImageFormat, ImageInputSource, encode_rgba_with_format, maybe_preserve_edit_rgba8,
     parse_reference_role_field, record_edit_reference_index,
 };
 use crate::sdxl_app::deterministic_gaussian_f32;
@@ -963,21 +963,21 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send>(
         let out_h = out.image.height;
         let apply_face_pass = extras.face_identity.is_enabled() && !ref_images.is_empty();
         let encoded = if use_shared_edit_preserve || apply_face_pass {
-            let mut rgb = if use_shared_edit_preserve {
-                maybe_preserve_edit_rgb8(
+            let mut rgba = if use_shared_edit_preserve {
+                maybe_preserve_edit_rgba8(
                     raw_edit_source.as_ref(),
-                    out.image.rgb8,
+                    out.image.rgba8,
                     out_w,
                     out_h,
                     "ideogram-4-6",
                 )?
             } else {
-                out.image.rgb8
+                out.image.rgba8
             };
             if apply_face_pass {
-                rgb = apply_image_face_identity_post_pass_rgb_images(
+                rgba = apply_image_face_identity_post_pass_rgba8_rgb_images(
                     extras.face_identity,
-                    rgb,
+                    rgba,
                     out_w,
                     out_h,
                     &ref_images,
@@ -986,11 +986,11 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send>(
                     "ideogram-4-6",
                 )?;
             }
-            encode_rgb_with_format(&rgb, out_w, out_h, extras.output_format)?
+            encode_rgba_with_format(&rgba, out_w, out_h, extras.output_format)?
         } else {
             match extras.output_format {
                 ImageFormat::Png => out.png_bytes,
-                other => encode_rgb_with_format(&out.image.rgb8, out_w, out_h, other)?,
+                other => encode_rgba_with_format(&out.image.rgba8, out_w, out_h, other)?,
             }
         };
         images.push(GeneratedImage {

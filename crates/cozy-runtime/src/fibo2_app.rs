@@ -47,15 +47,15 @@ use crate::edit_frame::{
     EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
 };
 use crate::face_identity_app::{
-    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass_rgb_images,
+    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass_rgba8_rgb_images,
 };
 use crate::llm_client::{
     SharedLlmClientCache, LlmClientConfig, LlmRgbImage, resolve_fibo2_bundles_cached,
     resolve_fibo2_upsampler_caption,
 };
 use crate::media_io::{
-    ImageFormat, ImageInputSource, ReferenceRole, encode_rgb_with_format,
-    maybe_preserve_edit_rgb8_masked, parse_reference_role_field, record_edit_reference_index,
+    ImageFormat, ImageInputSource, ReferenceRole, encode_rgba_with_format,
+    maybe_preserve_edit_rgba8_masked, parse_reference_role_field, record_edit_reference_index,
 };
 use crate::sdxl_app::deterministic_gaussian_f32;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
@@ -72,8 +72,135 @@ use strassen::engine::{Engine, EngineConfig};
 #[cfg(feature = "cuda")]
 use strassen::weights::WeightLoader;
 
+/// Verbatim upstream `briaai/RMBG-3.0` matting instruction (`Bria-AI/RMBG-3.0/dev/remove_bg.py`).
+///
+/// RMBG-3.0 was fine-tuned exclusively on this exact instruction; altering it yields a color image
+/// instead of a soft grayscale alpha matte.
+pub const RMBG3_INSTRUCTION: &str = "Generate a detailed grayscale alpha matte. Map the opaque foreground to white and the background to black. Produce soft, anti-aliased grayscale gradients at the edges of the subject to represent fine details and transparency.";
+
+/// Verbatim upstream `briaai/RMBG-3.0` distilled step count (`RMBG3_STEPS = 4`).
+pub const RMBG3_STEPS: usize = 4;
+
+/// Verbatim upstream `briaai/RMBG-3.0` guidance scale (`RMBG3_GUIDANCE = 1.0`, no CFG).
+pub const RMBG3_GUIDANCE: f32 = 1.0;
+
+/// Build the exact JSON edit prompt required by `briaai/RMBG-3.0`.
+pub fn rmbg3_prompt_json() -> String {
+    serde_json::json!({ "edit_instruction": RMBG3_INSTRUCTION }).to_string()
+}
+
+/// Returns `true` when `construction_app` / `entrypoint` invokes `briaai/RMBG-3.0` soft alpha
+/// matting on the shared Fibo 2.0 + FLUX.2 VAE stack.
+pub fn is_rmbg3_request(construction_app: &str, entrypoint: &str) -> bool {
+    construction_app.eq_ignore_ascii_case("rmbg_3:app")
+        || entrypoint.eq_ignore_ascii_case("remove_background")
+}
+
+/// Output rendering mode for `briaai/RMBG-3.0` (`rmbg-3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Rmbg3OutputMode {
+    /// Transparent RGBA cutout (`A = predicted 8-bit soft alpha matte`).
+    #[default]
+    RgbaCutout,
+    /// Opaque RGB composited onto pure white `[255, 255, 255]` (`A = 255`).
+    WhiteBackground,
+    /// Grayscale 8-bit alpha matte (`[a, a, a, 255]`).
+    AlphaMask,
+}
+
+impl Rmbg3OutputMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RgbaCutout => "rgba",
+            Self::WhiteBackground => "white",
+            Self::AlphaMask => "mask",
+        }
+    }
+
+    pub fn parse(raw: Option<&str>) -> std::result::Result<Self, String> {
+        match raw.map(str::trim) {
+            None | Some("") | Some("rgba") | Some("cutout") | Some("transparent") => {
+                Ok(Self::RgbaCutout)
+            }
+            Some("white") | Some("white_background") => Ok(Self::WhiteBackground),
+            Some("mask") | Some("matte") | Some("alpha") => Ok(Self::AlphaMask),
+            Some(other) => Err(format!(
+                "unsupported rmbg-3 `output_mode` {other:?} (expected `rgba`, `white`, or `mask`)"
+            )),
+        }
+    }
+}
+
+/// Apply `briaai/RMBG-3.0`'s generated matte (`matte_rgba` at `matte_w x matte_h`) back onto the
+/// original input image (`orig_rgb`), matching upstream `Bria-AI/RMBG-3.0/dev/remove_bg.py`:
+/// 1. Convert predicted matte to Rec.601 grayscale `"L"` (`(299*R + 587*G + 114*B + 500) / 1000`).
+/// 2. Resize matte back to `(orig_rgb.width, orig_rgb.height)` with Lanczos-3.
+/// 3. Emit uniform RGBA8 according to `mode` (`RgbaCutout`, `WhiteBackground`, or `AlphaMask`).
+pub fn apply_rmbg3_matte_to_rgba8(
+    orig_rgb: &RgbImage,
+    matte_rgba: &[u8],
+    matte_w: u32,
+    matte_h: u32,
+    mode: Rmbg3OutputMode,
+) -> Result<Vec<u8>> {
+    orig_rgb
+        .validate()
+        .map_err(|e| Error::Media(format!("rmbg-3 original image invalid: {e}")))?;
+    let matte_pixels = (matte_w as usize)
+        .checked_mul(matte_h as usize)
+        .ok_or_else(|| Error::Media("rmbg-3 matte dimension overflow".into()))?;
+    if matte_pixels == 0 || matte_rgba.len() != matte_pixels * 4 {
+        return Err(Error::Media(format!(
+            "rmbg-3 matte buffer length {} != expected {} for {matte_w}x{matte_h}x4",
+            matte_rgba.len(),
+            matte_pixels * 4
+        )));
+    }
+    let mut luma = Vec::with_capacity(matte_pixels);
+    for px in matte_rgba.as_chunks::<4>().0 {
+        let y = (299u32 * u32::from(px[0]) + 587u32 * u32::from(px[1]) + 114u32 * u32::from(px[2])
+            + 500)
+            / 1000;
+        luma.push(y.min(255) as u8);
+    }
+    let alpha = strassen_media::resize::resize_lanczos3_plane_u8(
+        &luma,
+        matte_w as usize,
+        matte_h as usize,
+        orig_rgb.width,
+        orig_rgb.height,
+        strassen_media::resize::RoundingMode::TiesToEven,
+    )
+    .map_err(|e| Error::Media(format!("rmbg-3 matte Lanczos-3 resize failed: {e}")))?;
+
+    let mut out = Vec::with_capacity(orig_rgb.width * orig_rgb.height * 4);
+    match mode {
+        Rmbg3OutputMode::RgbaCutout => {
+            for (px, a) in orig_rgb.data.as_chunks::<3>().0.iter().zip(alpha) {
+                out.extend_from_slice(&[px[0], px[1], px[2], a]);
+            }
+        }
+        Rmbg3OutputMode::WhiteBackground => {
+            for (px, a) in orig_rgb.data.as_chunks::<3>().0.iter().zip(alpha) {
+                let af = u16::from(a);
+                let inv = 255 - af;
+                let r = ((u16::from(px[0]) * af + 255 * inv + 127) / 255) as u8;
+                let g = ((u16::from(px[1]) * af + 255 * inv + 127) / 255) as u8;
+                let b = ((u16::from(px[2]) * af + 255 * inv + 127) / 255) as u8;
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        Rmbg3OutputMode::AlphaMask => {
+            for a in alpha {
+                out.extend_from_slice(&[a, a, a, 255]);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Fibo 2.0 request extensions parsed alongside [`GenerationParams`] for `generate`,
-/// `generate_turbo`, and the `image` canvas box.
+/// `generate_turbo`, the `image` canvas box, and `briaai/RMBG-3.0` (`rmbg-3`).
 #[derive(Debug, Clone)]
 pub struct Fibo2RequestExtras {
     /// Ordered edit reference images (up to 4, matching `packages/fibo-2`).
@@ -103,6 +230,9 @@ pub struct Fibo2RequestExtras {
     pub edit_frame: Option<EditFrame>,
     /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
     pub face_identity: FaceIdentityMode,
+    /// When `Some`, runs `briaai/RMBG-3.0` generative 4-step soft alpha matting and composites
+    /// the Lanczos-resized matte back onto the original input image.
+    pub rmbg3_mode: Option<Rmbg3OutputMode>,
 }
 
 impl Default for Fibo2RequestExtras {
@@ -122,6 +252,7 @@ impl Default for Fibo2RequestExtras {
             explicit_dimensions: true,
             edit_frame: None,
             face_identity: FaceIdentityMode::Off,
+            rmbg3_mode: None,
         }
     }
 }
@@ -148,6 +279,78 @@ impl Fibo2RequestExtras {
         entrypoint: &str,
         inputs_map: &BTreeMap<String, PathBuf>,
     ) -> std::result::Result<Self, String> {
+        Self::from_payload_with_app(payload, "", entrypoint, inputs_map)
+    }
+
+    /// Parse Fibo 2.0 (or `rmbg_3:app` / `remove_background`) extensions from a `PrepareRequest` /
+    /// `Invoke` payload.
+    pub fn from_payload_with_app(
+        payload: &Value,
+        construction_app: &str,
+        entrypoint: &str,
+        inputs_map: &BTreeMap<String, PathBuf>,
+    ) -> std::result::Result<Self, String> {
+        if is_rmbg3_request(construction_app, entrypoint) {
+            let obj = payload
+                .as_object()
+                .ok_or_else(|| "rmbg-3 request payload must be a JSON object".to_owned())?;
+            let img_val = obj
+                .get("image")
+                .or_else(|| obj.get("picture"))
+                .or_else(|| obj.get("input"))
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| {
+                    "rmbg-3 requires an input image (`image`, `picture`, or `input`)".to_owned()
+                })?;
+            let image = ImageInputSource::from_json(img_val, inputs_map, "image")?;
+            let rmbg_mode_val = obj
+                .get("output_mode")
+                .filter(|v| !v.is_null())
+                .or_else(|| obj.get("mode").filter(|v| !v.is_null()));
+            let rmbg_mode_raw = match rmbg_mode_val {
+                None => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => {
+                    return Err(
+                        "rmbg-3 `output_mode` must be a string (`rgba`, `white`, or `mask`)"
+                            .to_owned(),
+                    );
+                }
+            };
+            let rmbg_mode = Rmbg3OutputMode::parse(rmbg_mode_raw)?;
+            let output_format = match obj.get("output_format").filter(|v| !v.is_null()) {
+                None => ImageFormat::Webp,
+                Some(Value::String(s)) => ImageFormat::parse(s)?,
+                Some(_) => {
+                    return Err(
+                        "rmbg-3 `output_format` must be a string (`webp` or `png`)".to_owned(),
+                    );
+                }
+            };
+            let hidden_states_path = obj
+                .get("hidden_states_path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            return Ok(Self {
+                images: vec![image],
+                reference_keys: Vec::new(),
+                has_edit_target: false,
+                mask: None,
+                prompt_upsampling: false,
+                render_text_images: false,
+                is_canvas_box: false,
+                output_format,
+                hidden_states_path,
+                negative_hidden_states_path: None,
+                megapixels: Some(1.0),
+                explicit_dimensions: false,
+                edit_frame: None,
+                face_identity: FaceIdentityMode::Off,
+                rmbg3_mode: Some(rmbg_mode),
+            });
+        }
+
         let ep_lower = entrypoint.to_ascii_lowercase();
         let is_canvas_box = ep_lower == "image";
         let Some(obj) = payload.as_object() else {
@@ -304,6 +507,7 @@ impl Fibo2RequestExtras {
             explicit_dimensions,
             edit_frame,
             face_identity,
+            rmbg3_mode: None,
         })
     }
 
@@ -540,6 +744,14 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
             RgbImage::new(w as usize, h as usize, rgb)
                 .map_err(|e| Error::Media(format!("edit image: {e}")))?,
         );
+    }
+    let rmbg3_orig = extras
+        .rmbg3_mode
+        .and_then(|_| edit_images.first().cloned());
+    if extras.rmbg3_mode.is_some() && rmbg3_orig.is_none() {
+        return Err(Error::Config(
+            "rmbg-3 requires an input image for soft alpha matting".into(),
+        ));
     }
     let (effective_w, effective_h) = if !edit_images.is_empty() && !extras.explicit_dimensions {
         let (fw, fh) = extras.edit_frame.map_or(
@@ -843,24 +1055,39 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
 
         let out_w = out.image.width;
         let out_h = out.image.height;
+        if let (Some(rmbg_mode), Some(orig)) = (extras.rmbg3_mode, rmbg3_orig.as_ref()) {
+            let final_rgba =
+                apply_rmbg3_matte_to_rgba8(orig, &out.image.rgba8, out_w, out_h, rmbg_mode)?;
+            let orig_w = orig.width as u32;
+            let orig_h = orig.height as u32;
+            let encoded =
+                encode_rgba_with_format(&final_rgba, orig_w, orig_h, extras.output_format)?;
+            images.push(GeneratedImage {
+                png_bytes: encoded,
+                width: orig_w,
+                height: orig_h,
+                seed: img_seed,
+            });
+            continue;
+        }
         let apply_face_pass = extras.face_identity.is_enabled() && !edit_images.is_empty();
         let encoded = if raw_edit_source.is_some() || apply_face_pass {
-            let mut rgb = if raw_edit_source.is_some() {
-                maybe_preserve_edit_rgb8_masked(
+            let mut rgba = if raw_edit_source.is_some() {
+                maybe_preserve_edit_rgba8_masked(
                     raw_edit_source.as_ref(),
                     outpaint_mask.as_deref(),
-                    out.image.rgb8,
+                    out.image.rgba8,
                     out_w,
                     out_h,
                     "fibo-2",
                 )?
             } else {
-                out.image.rgb8
+                out.image.rgba8
             };
             if apply_face_pass {
-                rgb = apply_image_face_identity_post_pass_rgb_images(
+                rgba = apply_image_face_identity_post_pass_rgba8_rgb_images(
                     extras.face_identity,
-                    rgb,
+                    rgba,
                     out_w,
                     out_h,
                     &edit_images,
@@ -869,11 +1096,11 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
                     "fibo-2",
                 )?;
             }
-            encode_rgb_with_format(&rgb, out_w, out_h, extras.output_format)?
+            encode_rgba_with_format(&rgba, out_w, out_h, extras.output_format)?
         } else {
             match extras.output_format {
                 ImageFormat::Png => out.png_bytes,
-                other => encode_rgb_with_format(&out.image.rgb8, out_w, out_h, other)?,
+                other => encode_rgba_with_format(&out.image.rgba8, out_w, out_h, other)?,
             }
         };
         images.push(GeneratedImage {
@@ -1808,5 +2035,119 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn rmbg3_request_parsing_prompt_and_soft_alpha_matting_modes() {
+        assert!(is_rmbg3_request("rmbg_3:app", "remove_background"));
+        assert!(is_rmbg3_request("fibo_2:app", "remove_background"));
+        assert!(!is_rmbg3_request("fibo_2:app", "image"));
+
+        let prompt_val: Value = serde_json::from_str(&rmbg3_prompt_json()).unwrap();
+        assert_eq!(prompt_val["edit_instruction"], RMBG3_INSTRUCTION);
+        assert_eq!(RMBG3_STEPS, 4);
+        assert_eq!(RMBG3_GUIDANCE, 1.0);
+
+        let rgb = [40u8, 120, 220].repeat(6 * 4);
+        let img_json = serde_json::json!({
+            "width": 6,
+            "height": 4,
+            "rgb_base64": crate::llm_client::encode_base64(&rgb),
+        });
+        let req = Fibo2RequestExtras::from_payload_with_app(
+            &serde_json::json!({
+                "image": img_json,
+                "output_mode": "rgba",
+                "output_format": "png",
+            }),
+            "rmbg_3:app",
+            "remove_background",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(req.rmbg3_mode, Some(Rmbg3OutputMode::RgbaCutout));
+        assert!(!req.prompt_upsampling);
+        assert!(!req.render_text_images);
+        assert_eq!(req.images.len(), 1);
+        assert_eq!(req.output_format, ImageFormat::Png);
+
+        // Missing image refused loudly.
+        assert!(
+            Fibo2RequestExtras::from_payload_with_app(
+                &serde_json::json!({}),
+                "rmbg_3:app",
+                "remove_background",
+                &BTreeMap::new(),
+            )
+            .is_err()
+        );
+        // Non-string output_mode / output_format refused loudly instead of silently defaulting.
+        assert!(
+            Fibo2RequestExtras::from_payload_with_app(
+                &serde_json::json!({ "image": img_json, "output_mode": 123 }),
+                "rmbg_3:app",
+                "remove_background",
+                &BTreeMap::new(),
+            )
+            .is_err()
+        );
+        assert!(
+            Fibo2RequestExtras::from_payload_with_app(
+                &serde_json::json!({ "image": img_json, "output_format": true }),
+                "rmbg_3:app",
+                "remove_background",
+                &BTreeMap::new(),
+            )
+            .is_err()
+        );
+
+        // Soft alpha matte (4x4) resized back to 6x4 original via Lanczos-3 preserves original
+        // RGB + soft grayscale alpha for RGBA cutout, compact white background, and alpha mask.
+        let orig = RgbImage::new(6, 4, rgb).unwrap();
+        let mut matte_rgba = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                let v = if x < 2 { 255u8 } else if y < 2 { 128u8 } else { 0u8 };
+                matte_rgba.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+
+        let cutout = apply_rmbg3_matte_to_rgba8(
+            &orig,
+            &matte_rgba,
+            4,
+            4,
+            Rmbg3OutputMode::RgbaCutout,
+        )
+        .unwrap();
+        assert_eq!(cutout.len(), 6 * 4 * 4);
+        assert_eq!(&cutout[0..3], &[40, 120, 220]);
+        assert!(cutout[3] >= 240, "left foreground must be near-opaque, got {}", cutout[3]);
+        let br = (3 * 6 + 5) * 4;
+        assert!(cutout[br + 3] <= 16, "bottom-right background must be near-transparent, got {}", cutout[br + 3]);
+        let png_rgba = encode_rgba_with_format(&cutout, 6, 4, ImageFormat::Png).unwrap();
+        assert_eq!(png_rgba[25], 6); // RGBA PNG with soft alpha!
+
+        let white = apply_rmbg3_matte_to_rgba8(
+            &orig,
+            &matte_rgba,
+            4,
+            4,
+            Rmbg3OutputMode::WhiteBackground,
+        )
+        .unwrap();
+        assert!(white.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        let png_white = encode_rgba_with_format(&white, 6, 4, ImageFormat::Png).unwrap();
+        assert_eq!(png_white[25], 2); // Compact opaque RGB PNG!
+
+        let mask = apply_rmbg3_matte_to_rgba8(
+            &orig,
+            &matte_rgba,
+            4,
+            4,
+            Rmbg3OutputMode::AlphaMask,
+        )
+        .unwrap();
+        assert!(mask.as_chunks::<4>().0.iter().all(|px| px[0] == px[1] && px[1] == px[2] && px[3] == 255));
     }
 }

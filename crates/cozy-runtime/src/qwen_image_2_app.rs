@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use qwen_image_2::runner::{Qwen2DenoiseOptions, QwenImage2Pipeline};
 use qwen_image_2::{
-    FunAccPddOverlay, PixelFormat, QWEN2_DEFAULT_STEPS, QWEN2_FUN_ACC_SIGMAS, QWEN2_PDD_HEADS_KEY,
+    FunAccPddOverlay, QWEN2_DEFAULT_STEPS, QWEN2_FUN_ACC_SIGMAS, QWEN2_PDD_HEADS_KEY,
     QWEN2_SIZE_MULTIPLE, QWEN2_VAE_SCALE_FACTOR, Qwen2AdapterStack, QwenImage2Error,
     QwenImage2SchedulerConfig, RowStripConfig, SourceImage, build_qwen2_schedule,
     load_composed_view_adapters, load_qwen2_lora_from_checkpoint,
@@ -36,7 +36,7 @@ use crate::edit_frame::{
     EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
 };
 use crate::face_identity_app::{
-    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass,
+    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass_rgba8,
 };
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia, LlmRgbImage,
@@ -44,9 +44,8 @@ use crate::llm_client::{
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, decode_with_vram_guard_and_retry,
-    encode_rgb_with_format, encode_rgba_with_format, maybe_preserve_edit_rgb8_masked,
-    parse_reference_role_field, query_engine_free_vram, reclaim_vram_for_vae_decode,
-    record_edit_reference_index,
+    encode_rgba_with_format, maybe_preserve_edit_rgba8_masked, parse_reference_role_field,
+    query_engine_free_vram, reclaim_vram_for_vae_decode, record_edit_reference_index,
 };
 use crate::sdxl_app::deterministic_gaussian_f32;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
@@ -175,6 +174,8 @@ pub struct QwenImage2RequestExtras {
     pub face_identity: FaceIdentityMode,
     /// Opt-in official Qwen-Image 2.1 Prompt Enhancer (`expander_t2i` / `expander_i2i`, default `false`).
     pub prompt_upsampling: bool,
+    /// Opt-in official Qwen-Image 2.1 native RGBA transparency prompt wrapper (default `false`).
+    pub transparent: bool,
 }
 
 impl Default for QwenImage2RequestExtras {
@@ -198,6 +199,7 @@ impl Default for QwenImage2RequestExtras {
             edit_frame: None,
             face_identity: FaceIdentityMode::Off,
             prompt_upsampling: false,
+            transparent: false,
         }
     }
 }
@@ -291,6 +293,48 @@ fn prompt_explicitly_requests_in_place_edit(prompt: &str) -> bool {
     .any(|phrase| lower.contains(phrase))
 }
 
+/// Official Qwen-Image 2.1 transparency prompt prefix (`Qwen/Qwen-Image-2.1/README.md`).
+pub const QWEN2_TRANSPARENT_PROMPT_PREFIX: &str = "This is an RGBA image with transparency. ";
+
+/// Official Qwen-Image 2.1 transparency prompt suffix (`Qwen/Qwen-Image-2.1/README.md`).
+pub const QWEN2_TRANSPARENT_PROMPT_SUFFIX: &str =
+    " The image has alpha channel and the background is transparent.";
+
+/// Wrap `prompt` with Qwen-Image 2.1's official upstream transparency wrapper strictly when
+/// `transparent == true` (never sniffing prompt text).
+pub fn wrap_qwen_image_2_transparent_prompt(prompt: &str, transparent: bool) -> String {
+    if !transparent {
+        return prompt.to_owned();
+    }
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return format!(
+            "{}{}",
+            QWEN2_TRANSPARENT_PROMPT_PREFIX.trim_end(),
+            QWEN2_TRANSPARENT_PROMPT_SUFFIX
+        );
+    }
+    let has_prefix = trimmed.starts_with(QWEN2_TRANSPARENT_PROMPT_PREFIX);
+    let has_suffix = trimmed.ends_with(QWEN2_TRANSPARENT_PROMPT_SUFFIX.trim_start());
+    if has_prefix && has_suffix {
+        return trimmed.to_owned();
+    }
+    let body = if has_prefix {
+        trimmed.to_owned()
+    } else {
+        format!("{QWEN2_TRANSPARENT_PROMPT_PREFIX}{trimmed}")
+    };
+    if has_suffix {
+        return body;
+    }
+    let ends_punct = body.ends_with('.') || body.ends_with('!') || body.ends_with('?');
+    if ends_punct {
+        format!("{body}{QWEN2_TRANSPARENT_PROMPT_SUFFIX}")
+    } else {
+        format!("{body}.{QWEN2_TRANSPARENT_PROMPT_SUFFIX}")
+    }
+}
+
 /// Build the effective Qwen3-VL conditioning prompt from the user's raw prompt and parsed
 /// [`QwenImage2RequestExtras`]:
 /// 1. Rewrites `<key>` mentions to 1-based `<imageN>` tags.
@@ -299,6 +343,7 @@ fn prompt_explicitly_requests_in_place_edit(prompt: &str) -> bool {
 /// 3. On pure `<name>` reference runs (`!upscale && !has_edit_target && !reference_images.is_empty()`),
 ///    prepends [`QWEN2_REFERENCE_ONLY_PREFIX`] unless the prompt explicitly asks to preserve the
 ///    original background.
+/// 4. When `extras.transparent == true`, wraps with Qwen-Image 2.1's official transparency wrapper.
 pub fn format_qwen_image_2_effective_prompt(
     prompt: &str,
     extras: &QwenImage2RequestExtras,
@@ -336,9 +381,9 @@ pub fn format_qwen_image_2_effective_prompt(
         && !text.trim().is_empty()
         && !prompt_explicitly_requests_in_place_edit(&text)
     {
-        return format!("{QWEN2_REFERENCE_ONLY_PREFIX}{text}");
+        text = format!("{QWEN2_REFERENCE_ONLY_PREFIX}{text}");
     }
-    text
+    wrap_qwen_image_2_transparent_prompt(&text, extras.transparent)
 }
 
 impl QwenImage2RequestExtras {
@@ -567,6 +612,12 @@ impl QwenImage2RequestExtras {
                     .to_owned(),
             );
         }
+        let transparent = match obj.get("transparent").filter(|v| !v.is_null()) {
+            None => false,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| "`transparent` must be a boolean".to_owned())?,
+        };
         let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
 
         Ok(Self {
@@ -588,6 +639,7 @@ impl QwenImage2RequestExtras {
             edit_frame,
             face_identity,
             prompt_upsampling,
+            transparent,
         })
     }
 
@@ -1246,7 +1298,7 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
     //    prompt mentions, append cached `reference_descriptions`, and apply role-aware Reference
     //    framing on plain `<name>` runs before extracting real Qwen3-VL conditioning.
     let effective_prompt = match rewritten_prompt.as_ref() {
-        Some(expanded) => expanded.clone(),
+        Some(expanded) => wrap_qwen_image_2_transparent_prompt(expanded, extras.transparent),
         None => format_qwen_image_2_effective_prompt(&params.prompt, extras),
     };
     let text_hs = prepare_qwen_image_2_conditioning_cached(
@@ -1376,7 +1428,7 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
         };
         let engine_for_decode = Arc::clone(pipeline.engine());
         let needed_decode_bytes = estimate_qwen2_vae_decode_bytes(params.width, params.height);
-        let (mut decoded, kept) = decode_with_vram_guard_and_retry(
+        let (decoded, kept) = decode_with_vram_guard_and_retry(
             "qwen-image-2",
             needed_decode_bytes,
             || query_engine_free_vram(&engine_for_decode),
@@ -1402,52 +1454,26 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
                     .map_err(map_qwen2_vae_decode_err)
             },
         )?;
+        let out_w = decoded.width;
+        let out_h = decoded.height;
+        let mut rgba = decoded.into_rgba8();
         if let Some(mask) = outpaint_mask.as_deref()
             && keep_src.is_some()
         {
-            match decoded.format {
-                PixelFormat::Rgb8 => {
-                    decoded.data = maybe_preserve_edit_rgb8_masked(
-                        keep_src,
-                        Some(mask),
-                        decoded.data,
-                        decoded.width,
-                        decoded.height,
-                        "qwen-image-2",
-                    )?;
-                }
-                PixelFormat::Rgba8 => {
-                    let mut rgb = Vec::with_capacity((decoded.data.len() / 4) * 3);
-                    for px in decoded.data.as_chunks::<4>().0 {
-                        rgb.extend_from_slice(&px[..3]);
-                    }
-                    let preserved = maybe_preserve_edit_rgb8_masked(
-                        keep_src,
-                        Some(mask),
-                        rgb,
-                        decoded.width,
-                        decoded.height,
-                        "qwen-image-2",
-                    )?;
-                    for (dst, src_px) in decoded
-                        .data
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(preserved.as_chunks::<3>().0)
-                    {
-                        dst[0] = src_px[0];
-                        dst[1] = src_px[1];
-                        dst[2] = src_px[2];
-                    }
-                }
-            }
+            rgba = maybe_preserve_edit_rgba8_masked(
+                keep_src,
+                Some(mask),
+                rgba,
+                out_w,
+                out_h,
+                "qwen-image-2",
+            )?;
         }
         if let Some(kept) = kept {
             tracing::info!(
                 model = "qwen-image-2",
-                width = decoded.width,
-                height = decoded.height,
+                width = out_w,
+                height = out_h,
                 kept_fraction = kept.fraction,
                 scale = kept.scale,
                 shift_x = kept.shift.0,
@@ -1458,63 +1484,19 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
         }
 
         if extras.face_identity.is_enabled() && !ref_rgb_for_llm.is_empty() {
-            match decoded.format {
-                PixelFormat::Rgb8 => {
-                    decoded.data = apply_image_face_identity_post_pass(
-                        extras.face_identity,
-                        decoded.data,
-                        decoded.width,
-                        decoded.height,
-                        &ref_rgb_for_llm,
-                        face_identity_bindings,
-                        Some(Arc::clone(pipeline.engine())),
-                        "qwen-image-2",
-                    )?;
-                }
-                PixelFormat::Rgba8 => {
-                    let mut rgb = Vec::with_capacity((decoded.data.len() / 4) * 3);
-                    for px in decoded.data.as_chunks::<4>().0 {
-                        rgb.extend_from_slice(&px[..3]);
-                    }
-                    let refined = apply_image_face_identity_post_pass(
-                        extras.face_identity,
-                        rgb,
-                        decoded.width,
-                        decoded.height,
-                        &ref_rgb_for_llm,
-                        face_identity_bindings,
-                        Some(Arc::clone(pipeline.engine())),
-                        "qwen-image-2",
-                    )?;
-                    for (dst, src_px) in decoded
-                        .data
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(refined.as_chunks::<3>().0)
-                    {
-                        dst[0] = src_px[0];
-                        dst[1] = src_px[1];
-                        dst[2] = src_px[2];
-                    }
-                }
-            }
+            rgba = apply_image_face_identity_post_pass_rgba8(
+                extras.face_identity,
+                rgba,
+                out_w,
+                out_h,
+                &ref_rgb_for_llm,
+                face_identity_bindings,
+                Some(Arc::clone(pipeline.engine())),
+                "qwen-image-2",
+            )?;
         }
 
-        let encoded_bytes = match decoded.format {
-            PixelFormat::Rgb8 => encode_rgb_with_format(
-                &decoded.data,
-                decoded.width,
-                decoded.height,
-                extras.output_format,
-            )?,
-            PixelFormat::Rgba8 => encode_rgba_with_format(
-                &decoded.data,
-                decoded.width,
-                decoded.height,
-                extras.output_format,
-            )?,
-        };
+        let encoded_bytes = encode_rgba_with_format(&rgba, out_w, out_h, extras.output_format)?;
         let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
         if cancel_flag.load(Ordering::Acquire) {
             return Ok((Vec::new(), rewritten_prompt, true, peak_vram_bytes));
@@ -1530,8 +1512,8 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
         )?;
         images.push(GeneratedImage {
             png_bytes: encoded_bytes,
-            width: decoded.width,
-            height: decoded.height,
+            width: out_w,
+            height: out_h,
             seed: img_seed,
         });
     }
@@ -3153,6 +3135,52 @@ mod tests {
         assert_eq!(
             normalize_qwen2_attention_mask(Some(&[1, 1, 0, 1])),
             Some(vec![true, true, false, true])
+        );
+    }
+
+    #[test]
+    fn qwen2_transparent_flag_applies_official_wrapper_without_prompt_sniffing() {
+        let empty = BTreeMap::new();
+        let off = QwenImage2RequestExtras::from_payload(&serde_json::json!({}), &empty).unwrap();
+        assert!(!off.transparent);
+        // Even if prompt mentions "transparent", flag=false does NOT sniff or rewrite it.
+        assert_eq!(
+            format_qwen_image_2_effective_prompt("A transparent glass vase", &off),
+            "A transparent glass vase"
+        );
+
+        let on = QwenImage2RequestExtras::from_payload(
+            &serde_json::json!({ "transparent": true }),
+            &empty,
+        )
+        .unwrap();
+        assert!(on.transparent);
+        assert_eq!(
+            format_qwen_image_2_effective_prompt("A cute cartoon dragon sticker", &on),
+            "This is an RGBA image with transparency. A cute cartoon dragon sticker. The image has alpha channel and the background is transparent."
+        );
+        // Does not double-dot when prompt already ends with punctuation.
+        let wrapped = format_qwen_image_2_effective_prompt("A cute cartoon dragon sticker.", &on);
+        assert_eq!(
+            wrapped,
+            "This is an RGBA image with transparency. A cute cartoon dragon sticker. The image has alpha channel and the background is transparent."
+        );
+        // Idempotent when already wrapped (e.g. `transparent: true` + `prompt_upsampling: true`).
+        assert_eq!(wrap_qwen_image_2_transparent_prompt(&wrapped, true), wrapped);
+        assert_eq!(
+            wrap_qwen_image_2_transparent_prompt(
+                &wrap_qwen_image_2_transparent_prompt("", true),
+                true
+            ),
+            "This is an RGBA image with transparency. The image has alpha channel and the background is transparent."
+        );
+        // Non-boolean rejected loudly.
+        assert!(
+            QwenImage2RequestExtras::from_payload(
+                &serde_json::json!({ "transparent": "yes" }),
+                &empty,
+            )
+            .is_err()
         );
     }
 }

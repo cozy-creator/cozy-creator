@@ -15,7 +15,10 @@ use strassen::graph::StepGraph;
 use strassen::tensor::{DType, Layout, Tensor};
 use strassen::{Error, Result};
 use strassen_components::fixture::DeterministicNormalRng;
-use strassen_media::image::{RgbImage, check_finite_rgb};
+use strassen_media::image::{
+    RgbaImage, check_finite_rgb, f32_chw_to_rgba_u8, rgb8_to_rgba8, rgba8_to_nchw_neg1_1,
+    rgba8_to_rgb8,
+};
 use strassen_media::mask::{
     DEFAULT_INPAINT_BOX_BLUR_PASSES, InpaintFeatherConfig, MaskBlurKernel,
     composite_inpaint_rgb_u8, downsample_mask_area_f32, feather_inpaint_mask_f32,
@@ -164,8 +167,9 @@ impl Default for AnimaGenerateParams {
 /// Output of [`AnimaPipeline::generate`].
 #[derive(Debug, Clone)]
 pub struct AnimaOutput {
-    /// Decoded `RGB8` image when VAE is loaded, else `None`.
-    pub image: Option<RgbImage>,
+    /// Decoded uniform `RGBA8` image when VAE is loaded (`A = 255` for 3-channel VAEs, native
+    /// `0..=255` alpha for 4-channel `Anima-RGBA` VAEs), else `None`.
+    pub image: Option<RgbaImage>,
     /// Final denoised strict-FP32 latents `[1 * C * H_lat * W_lat]`.
     pub latents_f32: Vec<f32>,
     pub width: u32,
@@ -683,33 +687,34 @@ impl AnimaPipeline {
             .map_err(|e| Error::Kernel(format!("Anima VAE decode failed: {e}")))?;
             check_finite_rgb(&decoded_f32)
                 .map_err(|e| Error::Kernel(format!("Anima VAE decode non-finite pixels: {e}")))?;
-            let hw = (params.width as usize) * (params.height as usize);
-            let mut rgb = vec![0u8; hw * 3];
-            for idx in 0..hw {
-                let r = ((decoded_f32[idx] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-                let g =
-                    ((decoded_f32[hw + idx] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-                let b = ((decoded_f32[2 * hw + idx] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round()
-                    as u8;
-                let out_i = idx * 3;
-                rgb[out_i] = r;
-                rgb[out_i + 1] = g;
-                rgb[out_i + 2] = b;
-            }
+            let out_c = vae.config.out_channels;
+            let (mut rgba, _stats) =
+                f32_chw_to_rgba_u8(&decoded_f32, out_c, params.width, params.height)
+                    .map_err(|e| Error::Kernel(format!("Anima VAE pixel conversion failed: {e}")))?;
             if let Some((ref kept_rgb, ref feathered_mask)) = inpaint_pixel_mask {
-                rgb = composite_inpaint_rgb_u8(
-                    &rgb,
+                let rgb = composite_inpaint_rgb_u8(
+                    &rgba8_to_rgb8(&rgba),
                     kept_rgb,
                     feathered_mask,
                     params.width as usize,
                     params.height as usize,
                 )
                 .map_err(|e| Error::Config(format!("inpaint pixel composite failed: {e}")))?;
+                for (dst, src) in rgba
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(rgb.as_chunks::<3>().0)
+                {
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                }
             }
-            Some(RgbImage {
+            Some(RgbaImage {
                 width: params.width as usize,
                 height: params.height as usize,
-                data: rgb,
+                data: rgba,
             })
         } else {
             None
@@ -752,14 +757,11 @@ impl AnimaPipeline {
                 h
             )));
         }
-        let mut nchw = vec![0.0f32; 3 * hw];
-        for idx in 0..hw {
-            let base = idx * 3;
-            nchw[idx] = (f32::from(start.rgb[base]) / 127.5) - 1.0;
-            nchw[hw + idx] = (f32::from(start.rgb[base + 1]) / 127.5) - 1.0;
-            nchw[2 * hw + idx] = (f32::from(start.rgb[base + 2]) / 127.5) - 1.0;
-        }
-        let pixels_f32 = ctx.from_host_f32(&nchw, [1, 3, h, w])?;
+        let in_c = vae.config.in_channels;
+        let rgba = rgb8_to_rgba8(&start.rgb);
+        let nchw = rgba8_to_nchw_neg1_1(&rgba, in_c, start.width, start.height)
+            .map_err(|e| Error::Config(format!("Anima start image conversion failed: {e}")))?;
+        let pixels_f32 = ctx.from_host_f32(&nchw, [1, in_c, h, w])?;
         let pixels_vae =
             nn::to_dtype(ctx, &pixels_f32, vae.weight_dtype())?.with_layout(Layout::Nchw);
         let z = vae
@@ -878,7 +880,7 @@ mod tests {
     use strassen::{QuantLane, SmArch};
     use strassen::internal::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture};
     use strassen::weights::WeightLoader;
-    use strassen_media::image::encode_webp_rgb;
+    use strassen_media::image::encode_webp_rgba;
 
     use super::*;
     use crate::config::{
@@ -1178,7 +1180,7 @@ mod tests {
         let img = t2i.image.as_ref().unwrap();
         assert_eq!((img.width, img.height), (side as usize, side as usize));
         assert!(t2i.latents_f32.iter().all(|v| v.is_finite()));
-        let webp = encode_webp_rgb(&img.data, side, side).unwrap();
+        let webp = encode_webp_rgba(&img.data, side, side).unwrap();
         assert_eq!(&webp[..4], b"RIFF");
         assert_eq!(&webp[8..12], b"WEBP");
 
@@ -1250,8 +1252,8 @@ mod tests {
             )
             .unwrap();
         let inp_img = inp.image.unwrap();
-        let last_px = ((side * side - 1) * 3) as usize;
-        assert_eq!(&inp_img.data[last_px..last_px + 3], &[42, 42, 42]);
+        let last_px = ((side * side - 1) * 4) as usize;
+        assert_eq!(&inp_img.data[last_px..last_px + 4], &[42, 42, 42, 255]);
 
         // 4. Caller LoRAs shift both transformer AND text_conditioner outputs cleanly.
         use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
@@ -1531,7 +1533,7 @@ mod tests {
             .unwrap();
         let got_img = out.image.expect("VAE loaded");
 
-        let decode_to_rgb8 = |lat_slice: &[f32]| -> Vec<u8> {
+        let decode_to_rgba8 = |lat_slice: &[f32]| -> Vec<u8> {
             let vae_ref = pipe.vae.as_ref().unwrap();
             let ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).unwrap();
             let z_f32 = ctx
@@ -1544,17 +1546,9 @@ mod tests {
                 .decode_nchw_row_strips(&ctx, &z_vae, &RowStripConfig::default())
                 .unwrap();
             let decoded_f32 = ctx.to_host_f32(&decoded_nchw).unwrap();
-            let hw = (side as usize) * (side as usize);
-            let mut rgb = vec![0u8; hw * 3];
-            for idx in 0..hw {
-                rgb[idx * 3] =
-                    ((decoded_f32[idx] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-                rgb[idx * 3 + 1] =
-                    ((decoded_f32[hw + idx] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-                rgb[idx * 3 + 2] =
-                    ((decoded_f32[2 * hw + idx] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-            }
-            rgb
+            f32_chw_to_rgba_u8(&decoded_f32, vae_ref.config.out_channels, side, side)
+                .unwrap()
+                .0
         };
 
         // 1. `generate` output MUST match explicit denormalized decode byte-for-byte
@@ -1568,18 +1562,18 @@ mod tests {
             &latents_std,
         )
         .unwrap();
-        let expected_denorm_rgb = decode_to_rgb8(&denorm);
+        let expected_denorm_rgba = decode_to_rgba8(&denorm);
         assert_eq!(
-            got_img.data, expected_denorm_rgb,
+            got_img.data, expected_denorm_rgba,
             "AnimaPipeline::generate must denormalize latents before VAE decode"
         );
 
         // 2. Undenormalized decode MUST diverge cleanly from denormalized decode.
-        let raw_undenorm_rgb = decode_to_rgb8(&out.latents_f32);
+        let raw_undenorm_rgba = decode_to_rgba8(&out.latents_f32);
         let max_px_diff = got_img
             .data
             .iter()
-            .zip(raw_undenorm_rgb.iter())
+            .zip(raw_undenorm_rgba.iter())
             .map(|(&a, &b)| a.abs_diff(b))
             .max()
             .unwrap_or(0);

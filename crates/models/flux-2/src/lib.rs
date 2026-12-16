@@ -28,7 +28,7 @@ use strassen_components::vae::autoencoder_kl::VaeTileConfig;
 pub use strassen_components::vae::autoencoder_kl::{
     DecodedFlux2Image, EncodedReferences, Flux2Vae,
 };
-use strassen_media::image::encode_png_rgb;
+use strassen_media::image::encode_png_rgba_auto;
 use tensorfs::format::Component;
 use tensorfs::store::Checkpoint;
 
@@ -1533,15 +1533,15 @@ impl Flux2Pipeline {
             )
         })?;
         let shape = img.shape();
-        if shape.len() != 3 || shape[2] != 3 || img.dtype() != DType::U8 {
+        if shape.len() != 3 || shape[2] != 4 || img.dtype() != DType::U8 {
             return Err(strassen::Error::Config(format!(
-                "expected [H, W, 3] U8 decoded image, got shape={shape:?} dtype={}",
+                "expected [H, W, 4] U8 decoded RGBA image, got shape={shape:?} dtype={}",
                 img.dtype()
             )));
         }
         let ctx = StepCtx::with_engine(Arc::clone(&self.engine), 64 * 1024)?;
-        let rgb = ctx.to_host_bytes(img)?;
-        let png = encode_png_rgb(&rgb, shape[1] as u32, shape[0] as u32)
+        let rgba = ctx.to_host_bytes(img)?;
+        let png = encode_png_rgba_auto(&rgba, shape[1] as u32, shape[0] as u32)
             .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
         Ok((output, png))
     }
@@ -1952,10 +1952,10 @@ impl Pipeline for Flux2Pipeline {
         {
             ctx.begin_step();
             let decoded =
-                vae.decode_tokens_to_rgb8(&ctx, &lat_out, rows, cols, self.tile_config)?;
+                vae.decode_tokens_to_rgba8(&ctx, &lat_out, rows, cols, self.tile_config)?;
             let img_tensor = Tensor::from_host_bytes(
-                decoded.rgb8,
-                [decoded.height as usize, decoded.width as usize, 3],
+                decoded.rgba8,
+                [decoded.height as usize, decoded.width as usize, 4],
                 DType::U8,
             )?;
             out = out.with_image(img_tensor);
@@ -3277,7 +3277,7 @@ mod tests {
         let (out, png) = pipe.generate_png(&edit_req, &mut cb).unwrap();
         assert_eq!(out.latents.as_ref().unwrap().shape(), &[4, 8]);
         assert_eq!(out.images.len(), 1);
-        assert_eq!(out.images[0].shape(), &[8, 8, 3]);
+        assert_eq!(out.images[0].shape(), &[8, 8, 4]);
         assert_eq!(out.images[0].dtype(), DType::U8);
         assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]), "valid PNG header");
         assert!(png.len() > 32);
@@ -3297,7 +3297,7 @@ mod tests {
             );
         let (up_out, up_png) = pipe.generate_png(&upscale_req, &mut cb).unwrap();
         assert_eq!(up_out.images.len(), 1);
-        assert_eq!(up_out.images[0].shape(), &[8, 8, 3]);
+        assert_eq!(up_out.images[0].shape(), &[8, 8, 4]);
         assert!(up_png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
 
         // Verify Upscale Reference 0 equals explicitly passing the Lanczos-resized 8x8 canvas

@@ -59,9 +59,11 @@ pub use aspect::{
 pub use image::{
     ImageOutputFormat, PixelIntegrityStats, RgbImage, RgbaImage, WEBP_VP8L_MAX_DIMENSION,
     WebpHeader, check_finite_rgb, decode_webp_lossless_header, decode_webp_lossless_rgba,
-    encode_image_rgb, encode_png_rgb, encode_png_rgba, encode_ppm_rgb, encode_webp_rgb,
-    encode_webp_rgba, f32_chw_to_rgb_u8, nchw_f32_to_rgb8, plane_extrema_u8, rgb8_to_nchw_f32,
-    rgb8_to_nchw_imagenet, rgb8_to_nchw_neg1_1, try_decode_ppm_p6, write_image_rgb,
+    encode_image_rgb, encode_image_rgba, encode_png_rgb, encode_png_rgba, encode_png_rgba_auto,
+    encode_ppm_rgb, encode_webp_rgb, encode_webp_rgba, f32_chw_to_rgb_u8, f32_chw_to_rgba_u8,
+    nchw_f32_to_rgb8, plane_extrema_u8, rgb8_to_nchw_f32, rgb8_to_nchw_imagenet,
+    rgb8_to_nchw_neg1_1, rgb8_to_rgba8, rgba8_has_transparency, rgba8_to_nchw_neg1_1,
+    rgba8_to_rgb8, try_decode_ppm_p6, write_image_rgb,
 };
 #[cfg(feature = "ffmpeg")]
 pub use image::{

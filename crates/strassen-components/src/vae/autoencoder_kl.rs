@@ -21,7 +21,10 @@ use strassen::nn::{self, AttnSpec, Attention, Conv2d, Conv2dConfig, GroupNorm, L
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::tensor::{DType, Layout, Tensor};
 use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
-use strassen_media::image::{PixelIntegrityStats, encode_png_rgb, f32_chw_to_rgb_u8};
+use strassen_media::image::{
+    PixelIntegrityStats, encode_png_rgba_auto, f32_chw_to_rgba_u8, rgb8_to_rgba8,
+    rgba8_has_transparency, rgba8_to_nchw_neg1_1, rgba8_to_rgb8,
+};
 use strassen_media::resize::{RoundingMode, center_crop_rgb_u8, resize_lanczos3_rgb8};
 
 use crate::fixture::{convert_bytes_to_bf16, convert_bytes_to_f32};
@@ -302,7 +305,9 @@ impl VaeConfig {
         }
 
         if let Some(json) = config_json {
-            if let Some(v) = json.get("in_channels").and_then(serde_json::Value::as_u64) {
+            if enc_in_c.is_none()
+                && let Some(v) = json.get("in_channels").and_then(serde_json::Value::as_u64)
+            {
                 cfg.in_channels = v;
             }
             if let Some(z) = json
@@ -311,7 +316,9 @@ impl VaeConfig {
             {
                 cfg.latent_channels = z;
             }
-            if let Some(v) = json.get("out_channels").and_then(serde_json::Value::as_u64) {
+            if dec_out_c.is_none()
+                && let Some(v) = json.get("out_channels").and_then(serde_json::Value::as_u64)
+            {
                 cfg.out_channels = v;
             }
             if let Some(arr) = json
@@ -2237,20 +2244,37 @@ pub struct EncodedReferences {
     pub per_ref_grids: Vec<(u32, u32)>,
 }
 
-/// Decoded FLUX.2-family RGB8 image after [`check_finite_rgb`] integrity verification.
+/// Decoded FLUX.2-family uniform RGBA8 image after [`check_finite_rgb`] integrity verification.
+///
+/// Always 4 bytes per pixel (`[R, G, B, A]`):
+/// - 4-channel `AlphaVAE` checkpoints (`out_channels == 4`) preserve true `0..=255` alpha.
+/// - 3-channel RGB VAEs (`out_channels == 3`) emit opaque `A = 255`.
 #[derive(Debug, Clone)]
 pub struct DecodedFlux2Image {
-    pub rgb8: Vec<u8>,
+    pub rgba8: Vec<u8>,
     pub width: u32,
     pub height: u32,
     pub stats: PixelIntegrityStats,
 }
 
 impl DecodedFlux2Image {
-    /// Encode interleaved 8-bit RGB pixels into a standard PNG byte stream.
+    /// Encode interleaved 8-bit RGBA pixels into a PNG byte stream (compact RGB `color_type = 2`
+    /// when all pixels have `a == 255`, full 8-bit RGBA `color_type = 6` whenever any pixel has
+    /// `a < 255`).
     pub fn to_png_bytes(&self) -> Result<Vec<u8>> {
-        encode_png_rgb(&self.rgb8, self.width, self.height)
+        encode_png_rgba_auto(&self.rgba8, self.width, self.height)
             .map_err(|e| Error::Kernel(e.to_string()))
+    }
+
+    /// Returns `true` when any decoded pixel carries non-opaque alpha (`a < 255`).
+    #[inline]
+    pub fn has_transparency(&self) -> bool {
+        rgba8_has_transparency(&self.rgba8)
+    }
+
+    /// Strip the alpha channel into packed RGB8 (`width * height * 3`).
+    pub fn to_rgb8(&self) -> Vec<u8> {
+        rgba8_to_rgb8(&self.rgba8)
     }
 }
 
@@ -2427,10 +2451,10 @@ impl Flux2Vae {
         self.decoder.is_some()
     }
 
-    fn encode_rgb8_to_tokens_inner(
+    fn encode_rgba8_to_tokens_inner(
         &self,
         ctx: &StepCtx,
-        rgb8: &[u8],
+        rgba8: &[u8],
         width: u32,
         height: u32,
         tile: Option<VaeTileConfig>,
@@ -2445,34 +2469,25 @@ impl Flux2Vae {
             || !height.is_multiple_of(patch_px)
         {
             return Err(Error::Config(format!(
-                "Flux2Vae::encode_rgb8_to_tokens expects non-zero multiples of {patch_px}, got {width}x{height}"
+                "Flux2Vae::encode_rgba8_to_tokens expects non-zero multiples of {patch_px}, got {width}x{height}"
             )));
         }
-        let hw = (width as usize) * (height as usize);
-        if rgb8.len() != hw * 3 {
+        let in_c = self.config.in_channels as usize;
+        if in_c != 3 && in_c != 4 {
             return Err(Error::Config(format!(
-                "RGB8 buffer length {} != expected {} for {width}x{height}x3",
-                rgb8.len(),
-                hw * 3
+                "Flux2Vae encoder supports in_channels 3 or 4, got {in_c}"
             )));
         }
-
-        // Interleaved RGB8 [H, W, 3] -> planar NCHW f32 in [-1.0, 1.0].
-        let mut chw = vec![0.0_f32; 3 * hw];
-        for p in 0..hw {
-            chw[p] = f32::from(rgb8[p * 3]) / 127.5 - 1.0;
-            chw[hw + p] = f32::from(rgb8[p * 3 + 1]) / 127.5 - 1.0;
-            chw[2 * hw + p] = f32::from(rgb8[p * 3 + 2]) / 127.5 - 1.0;
-        }
+        let chw = rgba8_to_nchw_neg1_1(rgba8, in_c, width, height).map_err(map_media_err)?;
 
         let mean_f32 = ctx.scope(|s| {
-            let rgb_t = s
-                .from_host_f32_as_bf16(&chw, [1, 3, height as usize, width as usize])?
+            let img_t = s
+                .from_host_f32_as_bf16(&chw, [1, in_c, height as usize, width as usize])?
                 .with_layout(Layout::Nchw);
             if let Some(tile_cfg) = tile {
-                encoder.encode_tiled_to_host_f32(s, &rgb_t, false, tile_cfg)
+                encoder.encode_tiled_to_host_f32(s, &img_t, false, tile_cfg)
             } else {
-                let lat_t = encoder.encode_nchw(s, &rgb_t, false)?;
+                let lat_t = encoder.encode_nchw(s, &img_t, false)?;
                 s.to_host_f32(&lat_t)
             }
         })?;
@@ -2495,9 +2510,36 @@ impl Flux2Vae {
         Ok((tokens_bf16, rows, cols))
     }
 
-    /// Encode one interleaved RGB8 image (`[height, width, 3]`) through `AutoencoderKLFlux2`
-    /// posterior mode + 2×2 patchify + BatchNorm normalization into packed BF16 tokens
-    /// (`[rows * cols, z_channels * 4]`). Returns `(tokens_bf16, rows, cols)`.
+    /// Encode one uniform interleaved RGBA8 image (`[height, width, 4]`) through
+    /// `AutoencoderKLFlux2` (inspecting `config.in_channels`: 4-ch `AlphaVAE` feeds all 4
+    /// channels, 3-ch RGB composites cleanly to 3 channels) -> posterior mode + 2×2 patchify +
+    /// BatchNorm normalization into packed BF16 tokens (`[rows * cols, z_channels * 4]`).
+    pub fn encode_rgba8_to_tokens(
+        &self,
+        ctx: &StepCtx,
+        rgba8: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(Vec<u8>, u32, u32)> {
+        self.encode_rgba8_to_tokens_inner(ctx, rgba8, width, height, None)
+    }
+
+    /// Spatial overlap-tiled variant of [`Self::encode_rgba8_to_tokens`] using
+    /// [`VaeEncoder::encode_tiled_to_host_f32`] so 2–4 MP images encode within bounded GPU scratch
+    /// memory (automatically taking the untiled fast path when the image fits inside one tile).
+    pub fn encode_rgba8_to_tokens_tiled(
+        &self,
+        ctx: &StepCtx,
+        rgba8: &[u8],
+        width: u32,
+        height: u32,
+        tile: VaeTileConfig,
+    ) -> Result<(Vec<u8>, u32, u32)> {
+        self.encode_rgba8_to_tokens_inner(ctx, rgba8, width, height, Some(tile))
+    }
+
+    /// Encode one interleaved RGB8 image (`[height, width, 3]`) by lifting to opaque RGBA8
+    /// (`A = 255`) and delegating to [`Self::encode_rgba8_to_tokens`].
     pub fn encode_rgb8_to_tokens(
         &self,
         ctx: &StepCtx,
@@ -2505,12 +2547,20 @@ impl Flux2Vae {
         width: u32,
         height: u32,
     ) -> Result<(Vec<u8>, u32, u32)> {
-        self.encode_rgb8_to_tokens_inner(ctx, rgb8, width, height, None)
+        let hw = (width as usize) * (height as usize);
+        if rgb8.len() != hw * 3 {
+            return Err(Error::Config(format!(
+                "RGB8 buffer length {} != expected {} for {width}x{height}x3",
+                rgb8.len(),
+                hw * 3
+            )));
+        }
+        let rgba8 = rgb8_to_rgba8(rgb8);
+        self.encode_rgba8_to_tokens_inner(ctx, &rgba8, width, height, None)
     }
 
     /// Spatial overlap-tiled variant of [`Self::encode_rgb8_to_tokens`] using
-    /// [`VaeEncoder::encode_tiled_to_host_f32`] so 2–4 MP images encode within bounded GPU scratch
-    /// memory (automatically taking the untiled fast path when the image fits inside one tile).
+    /// [`VaeEncoder::encode_tiled_to_host_f32`] (lifting RGB8 to opaque RGBA8 with `A = 255`).
     pub fn encode_rgb8_to_tokens_tiled(
         &self,
         ctx: &StepCtx,
@@ -2519,7 +2569,16 @@ impl Flux2Vae {
         height: u32,
         tile: VaeTileConfig,
     ) -> Result<(Vec<u8>, u32, u32)> {
-        self.encode_rgb8_to_tokens_inner(ctx, rgb8, width, height, Some(tile))
+        let hw = (width as usize) * (height as usize);
+        if rgb8.len() != hw * 3 {
+            return Err(Error::Config(format!(
+                "RGB8 buffer length {} != expected {} for {width}x{height}x3",
+                rgb8.len(),
+                hw * 3
+            )));
+        }
+        let rgba8 = rgb8_to_rgba8(rgb8);
+        self.encode_rgba8_to_tokens_inner(ctx, &rgba8, width, height, Some(tile))
     }
 
     /// Encode up to 10 RGB8 reference images into one concatenated BF16 token sequence with 4D
@@ -2562,8 +2621,10 @@ impl Flux2Vae {
     }
 
     /// Decode packed BF16 tokens `[rows * cols, z_channels * 4]` via [`flux2_unpatchify_bn_f32`],
-    /// [`VaeDecoder::decode_tiled`], and [`check_finite_rgb`] into verified interleaved RGB8 pixels.
-    pub fn decode_tokens_to_rgb8(
+    /// [`VaeDecoder::decode_tiled_to_host_f32`], and [`check_finite_rgb`] into uniform interleaved
+    /// RGBA8 pixels (inspecting `config.out_channels`: 4-ch `AlphaVAE` preserves true `0..=255`
+    /// alpha, 3-ch RGB emits opaque `A = 255`).
+    pub fn decode_tokens_to_rgba8(
         &self,
         ctx: &StepCtx,
         tokens_bf16: &[u8],
@@ -2574,12 +2635,18 @@ impl Flux2Vae {
         let decoder = self.decoder.as_ref().ok_or_else(|| {
             Error::Unsupported("Flux2Vae was loaded without a decoder".into())
         })?;
+        let out_c = self.config.out_channels as usize;
+        if out_c != 3 && out_c != 4 {
+            return Err(Error::Config(format!(
+                "Flux2Vae decoder supports out_channels 3 or 4, got {out_c}"
+            )));
+        }
         let z_c = self.config.latent_channels as usize;
         let packed_c = self.config.packed_latent_channels() as usize;
         let expected_bytes = (rows as usize) * (cols as usize) * packed_c * 2;
         if rows == 0 || cols == 0 || tokens_bf16.len() != expected_bytes {
             return Err(Error::Config(format!(
-                "Flux2Vae::decode_tokens_to_rgb8: got {} B, expected {expected_bytes} B for ({rows}x{cols}x{packed_c})",
+                "Flux2Vae::decode_tokens_to_rgba8: got {} B, expected {expected_bytes} B for ({rows}x{cols}x{packed_c})",
                 tokens_bf16.len()
             )));
         }
@@ -2602,24 +2669,40 @@ impl Flux2Vae {
 
         let h_lat = (rows as usize) * self.config.patch_size;
         let w_lat = (cols as usize) * self.config.patch_size;
-        let rgb_f32 = ctx.scope(|s| {
-            let z_t = s
-                .from_host_f32_as_bf16(&unpatched, [1, z_c, h_lat, w_lat])?
-                .with_layout(Layout::Nchw);
-            decoder.decode_tiled_to_host_f32(s, &z_t, false, tile)
-        })?;
+        let decoded_f32 = decoder.decode_host_f32_adaptive(
+            ctx,
+            &unpatched,
+            [1, z_c, h_lat, w_lat],
+            DType::Bf16,
+            false,
+            Some(tile),
+        )?;
 
         let scale = self.config.decoder_spatial_scale_factor();
         let height = (h_lat as u32) * scale;
         let width = (w_lat as u32) * scale;
-        let (rgb8, stats) = f32_chw_to_rgb_u8(&rgb_f32, width, height)
+        let (rgba8, stats) = f32_chw_to_rgba_u8(&decoded_f32, out_c, width, height)
             .map_err(|e| Error::Kernel(e.to_string()))?;
         Ok(DecodedFlux2Image {
-            rgb8,
+            rgba8,
             width,
             height,
             stats,
         })
+    }
+
+    /// Backwards-compatible alias for [`Self::decode_tokens_to_rgba8`] returning uniform RGBA8
+    /// [`DecodedFlux2Image`].
+    #[inline]
+    pub fn decode_tokens_to_rgb8(
+        &self,
+        ctx: &StepCtx,
+        tokens_bf16: &[u8],
+        rows: u32,
+        cols: u32,
+        tile: VaeTileConfig,
+    ) -> Result<DecodedFlux2Image> {
+        self.decode_tokens_to_rgba8(ctx, tokens_bf16, rows, cols, tile)
     }
 }
 
@@ -2632,7 +2715,9 @@ pub mod gpu {
     use std::time::Instant;
 
     use serde::{Deserialize, Serialize};
-    use strassen_media::image::{PixelIntegrityStats, f32_chw_to_rgb_u8};
+    use strassen_media::image::{
+        PixelIntegrityStats, f32_chw_to_rgba_u8, rgba8_to_nchw_neg1_1, rgba8_to_rgb8,
+    };
     use tensorfs::store::Checkpoint;
 
     use strassen::adapter::QuantPolicy;
@@ -2805,10 +2890,11 @@ pub mod gpu {
             Ok((nchw_f32, z_ch, h_lat, w_lat, apply_scale))
         }
 
-        /// Decode a host `f32` latent into RGB u8 pixels (`[H, W, 3]`) + telemetry using
+        /// Decode a host `f32` latent into uniform RGBA8 u8 pixels (`[H, W, 4]`) + telemetry using
         /// `varena::run_adaptive` (starting at `Full` untiled speed and stepping down tile size
-        /// reactively on OOM).
-        pub fn decode_host_f32(
+        /// reactively on OOM; preserving true alpha when `out_channels == 4`, or emitting
+        /// `A = 255` when `out_channels == 3`).
+        pub fn decode_host_f32_rgba(
             &self,
             latent_f32: &[f32],
             width: u32,
@@ -2816,12 +2902,13 @@ pub mod gpu {
         ) -> Result<(Vec<u8>, VaeDecodeReport)> {
             let t0 = Instant::now();
             let cfg = &self.model.config;
+            let out_c = cfg.out_channels as usize;
             let (nchw_f32, z_ch, h_lat, w_lat, apply_scale) =
                 self.prepare_latent_nchw(latent_f32, width, height)?;
 
             let ctx = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
             ctx.begin_step();
-            let rgb_f32 = self
+            let decoded_f32 = self
                 .decoder
                 .decode_host_f32_adaptive(
                     &ctx,
@@ -2833,11 +2920,11 @@ pub mod gpu {
                 )
                 .map_err(|e| Error::Kernel(e.to_string()))?;
             let peak_vram_bytes = self.engine.mem_info().map_or(0, |(used, _)| used);
-            let (rgb_u8, pixel_stats) =
-                f32_chw_to_rgb_u8(&rgb_f32, width, height).map_err(map_media_err)?;
+            let (rgba_u8, pixel_stats) =
+                f32_chw_to_rgba_u8(&decoded_f32, out_c, width, height).map_err(map_media_err)?;
 
             Ok((
-                rgb_u8,
+                rgba_u8,
                 VaeDecodeReport {
                     variant: cfg.variant,
                     width,
@@ -2852,10 +2939,72 @@ pub mod gpu {
             ))
         }
 
+        /// Decode a host `f32` latent into RGB u8 pixels (`[H, W, 3]`) + telemetry using
+        /// `varena::run_adaptive`.
+        pub fn decode_host_f32(
+            &self,
+            latent_f32: &[f32],
+            width: u32,
+            height: u32,
+        ) -> Result<(Vec<u8>, VaeDecodeReport)> {
+            let (rgba_u8, report) = self.decode_host_f32_rgba(latent_f32, width, height)?;
+            Ok((rgba8_to_rgb8(&rgba_u8), report))
+        }
+
         /// Configured VRAM budget of the underlying [`Engine`] (for [`VaeTileConfig::for_vram`]).
         #[inline]
         pub fn vram_budget_bytes(&self) -> u64 {
             self.engine.vram_budget_bytes()
+        }
+
+        /// Decode a host `f32` latent into uniform RGBA8 u8 pixels (`[H, W, 4]`) + telemetry using
+        /// spatial overlap-tiled decoding with reactive `varena::run_adaptive` OOM step-down and
+        /// the [`check_finite_rgb`] integrity gate (preserving true alpha for 4-channel `AlphaVAE`
+        /// checkpoints and emitting `A = 255` for 3-channel VAEs).
+        pub fn decode_host_f32_tiled_rgba(
+            &self,
+            latent_f32: &[f32],
+            width: u32,
+            height: u32,
+            tile: VaeTileConfig,
+        ) -> Result<(Vec<u8>, VaeDecodeReport)> {
+            let t0 = Instant::now();
+            let cfg = &self.model.config;
+            let out_c = cfg.out_channels as usize;
+            let (nchw_f32, z_ch, h_lat, w_lat, apply_scale) =
+                self.prepare_latent_nchw(latent_f32, width, height)?;
+
+            let ctx = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
+            ctx.begin_step();
+            let decoded_f32 = self
+                .decoder
+                .decode_host_f32_adaptive(
+                    &ctx,
+                    &nchw_f32,
+                    [1, z_ch, h_lat, w_lat],
+                    DType::Bf16,
+                    apply_scale,
+                    Some(tile),
+                )
+                .map_err(|e| Error::Kernel(e.to_string()))?;
+            let peak_vram_bytes = self.engine.mem_info().map_or(0, |(used, _)| used);
+            let (rgba_u8, pixel_stats) =
+                f32_chw_to_rgba_u8(&decoded_f32, out_c, width, height).map_err(map_media_err)?;
+
+            Ok((
+                rgba_u8,
+                VaeDecodeReport {
+                    variant: cfg.variant,
+                    width,
+                    height,
+                    vae_load_ms: self.load_ms,
+                    vae_decode_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    disk_bytes_read: self.disk_bytes_read,
+                    h2d_bytes_moved: self.h2d_bytes_moved,
+                    peak_vram_bytes,
+                    pixel_stats,
+                },
+            ))
         }
 
         /// Decode a host `f32` latent into RGB u8 pixels (`[H, W, 3]`) + telemetry using spatial
@@ -2868,42 +3017,9 @@ pub mod gpu {
             height: u32,
             tile: VaeTileConfig,
         ) -> Result<(Vec<u8>, VaeDecodeReport)> {
-            let t0 = Instant::now();
-            let cfg = &self.model.config;
-            let (nchw_f32, z_ch, h_lat, w_lat, apply_scale) =
-                self.prepare_latent_nchw(latent_f32, width, height)?;
-
-            let ctx = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
-            ctx.begin_step();
-            let rgb_f32 = self
-                .decoder
-                .decode_host_f32_adaptive(
-                    &ctx,
-                    &nchw_f32,
-                    [1, z_ch, h_lat, w_lat],
-                    DType::Bf16,
-                    apply_scale,
-                    Some(tile),
-                )
-                .map_err(|e| Error::Kernel(e.to_string()))?;
-            let peak_vram_bytes = self.engine.mem_info().map_or(0, |(used, _)| used);
-            let (rgb_u8, pixel_stats) =
-                f32_chw_to_rgb_u8(&rgb_f32, width, height).map_err(map_media_err)?;
-
-            Ok((
-                rgb_u8,
-                VaeDecodeReport {
-                    variant: cfg.variant,
-                    width,
-                    height,
-                    vae_load_ms: self.load_ms,
-                    vae_decode_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    disk_bytes_read: self.disk_bytes_read,
-                    h2d_bytes_moved: self.h2d_bytes_moved,
-                    peak_vram_bytes,
-                    pixel_stats,
-                },
-            ))
+            let (rgba_u8, report) =
+                self.decode_host_f32_tiled_rgba(latent_f32, width, height, tile)?;
+            Ok((rgba8_to_rgb8(&rgba_u8), report))
         }
     }
 
@@ -3070,6 +3186,19 @@ pub mod gpu {
             } else {
                 Ok(mean_f32)
             }
+        }
+
+        /// Encode a uniform interleaved RGBA8 image (`[H, W, 4]`) dynamically using
+        /// `config.in_channels` (`4` for `AlphaVAE`, `3` for standard RGB VAEs).
+        pub fn encode_rgba8(
+            &self,
+            rgba8: &[u8],
+            width: u32,
+            height: u32,
+        ) -> Result<Vec<f32>> {
+            let in_c = self.model.config.in_channels as usize;
+            let chw = rgba8_to_nchw_neg1_1(rgba8, in_c, width, height).map_err(map_media_err)?;
+            self.encode_host_f32(&chw, width, height)
         }
     }
 }
@@ -3865,5 +3994,114 @@ mod tests {
         let floor = VaeTileLevel::initial_for_extent(32, 32, None);
         assert_eq!(floor, VaeTileLevel::Tile32);
         assert_eq!(floor.step_down(32, 32), None);
+    }
+
+    #[test]
+    fn alphavae_four_channel_manifest_encode_and_decode_preserve_alpha_uniformly() {
+        // 1. VaeConfig::from_manifest infers in_channels=4 / out_channels=4 from weight shapes
+        //    even if config.json still has stale 3-channel metadata.
+        let mut keys = load_family_vae_keys("flux-2");
+        keys.insert("encoder.conv_in.weight".into(), vec![128, 4, 3, 3]);
+        keys.insert("decoder.conv_out.weight".into(), vec![4, 128, 3, 3]);
+        keys.insert("decoder.conv_out.bias".into(), vec![4]);
+        let stale_json = serde_json::json!({ "in_channels": 3, "out_channels": 3 });
+        let inferred = VaeConfig::from_manifest(
+            Some("AutoencoderKLFlux2"),
+            Some(&stale_json),
+            keys.iter().map(|(k, s)| (k.as_str(), s.as_slice())),
+        )
+        .unwrap();
+        assert_eq!(inferred.in_channels, 4);
+        assert_eq!(inferred.out_channels, 4);
+
+        // 2. Real tiny 4-channel Flux2Vae CPU encode + decode preserves true 0..=255 alpha!
+        let engine = Engine::cpu(SmArch::Sm120);
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).unwrap();
+        let mini_alpha = VaeConfig {
+            variant: VaeVariant::Flux2,
+            in_channels: 4,
+            latent_channels: 4,
+            out_channels: 4,
+            block_out_channels: vec![8, 8],
+            decoder_block_out_channels: None,
+            layers_per_block: 1,
+            norm_num_groups: 4,
+            norm_eps: 1e-6,
+            scaling_factor: 1.0,
+            shift_factor: 0.0,
+            has_quant_conv: true,
+            has_post_quant_conv: true,
+            has_batch_norm: true,
+            batch_norm_eps: 1e-4,
+            patch_size: 2,
+        };
+        let mut dec_weights = BTreeMap::new();
+        // Zero conv_out weights and set explicit bias [1.0, -1.0, 0.0, -1.0] -> RGBA (255, 0, 128, 0).
+        dec_weights.insert("decoder.conv_out.weight".to_owned(), vec![0u8; 4 * 8 * 3 * 3 * 2]);
+        let bias_bytes: Vec<u8> = [1.0_f32, -1.0, 0.0, -1.0]
+            .into_iter()
+            .flat_map(|v| f32_to_bf16_bits(v).to_le_bytes())
+            .collect();
+        dec_weights.insert("decoder.conv_out.bias".to_owned(), bias_bytes);
+
+        let enc = VaeEncoder::load(
+            mini_alpha.clone(),
+            &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 201),
+        )
+        .unwrap();
+        let dec = VaeDecoder::load(
+            mini_alpha.clone(),
+            &WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), dec_weights, 202),
+        )
+        .unwrap();
+        let vae = Flux2Vae::new(
+            mini_alpha,
+            Some(enc),
+            Some(dec),
+            Some(vec![0.0_f32; 16]),
+            Some(vec![1.0_f32; 16]),
+        )
+        .unwrap();
+
+        let rgba_in = [200u8, 100, 50, 64].repeat(8 * 8);
+        let (tokens, rows, cols) = vae.encode_rgba8_to_tokens(&ctx, &rgba_in, 8, 8).unwrap();
+        assert_eq!((rows, cols), (2, 2));
+        let decoded = vae
+            .decode_tokens_to_rgba8(&ctx, &tokens, rows, cols, VaeTileConfig::new(4, 0).unwrap())
+            .unwrap();
+        assert_eq!((decoded.width, decoded.height), (8, 8));
+        assert_eq!(decoded.rgba8.len(), 8 * 8 * 4);
+        assert!(decoded.has_transparency());
+        assert_eq!(&decoded.rgba8[0..4], &[255, 0, 128, 0]);
+        let png = decoded.to_png_bytes().unwrap();
+        assert_eq!(png[25], 6); // 4-ch AlphaVAE emits RGBA PNG!
+
+        // 3. 3-channel Flux2Vae emits uniform RGBA8 with opaque A=255 and compact RGB PNG!
+        let mini_rgb = VaeConfig {
+            in_channels: 3,
+            out_channels: 3,
+            ..vae.config.clone()
+        };
+        let dec3 = VaeDecoder::load(
+            mini_rgb.clone(),
+            &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 203),
+        )
+        .unwrap();
+        let vae3 = Flux2Vae::new(
+            mini_rgb,
+            None,
+            Some(dec3),
+            Some(vec![0.0_f32; 16]),
+            Some(vec![1.0_f32; 16]),
+        )
+        .unwrap();
+        let dec_opaque = vae3
+            .decode_tokens_to_rgba8(&ctx, &tokens, rows, cols, VaeTileConfig::new(4, 0).unwrap())
+            .unwrap();
+        assert_eq!(dec_opaque.rgba8.len(), 8 * 8 * 4);
+        assert!(!dec_opaque.has_transparency());
+        assert!(dec_opaque.rgba8.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        let png_compact = dec_opaque.to_png_bytes().unwrap();
+        assert_eq!(png_compact[25], 2); // opaque RGBA8 encodes compact RGB PNG!
     }
 }

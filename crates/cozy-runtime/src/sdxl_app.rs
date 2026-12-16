@@ -51,8 +51,8 @@ use sdxl::ip_adapter::{
     PerceiverResampler, PerceiverResamplerConfig,
 };
 #[cfg(test)]
-use sdxl::png::encode_png_rgb;
-use sdxl::png::f32_chw_to_rgb_u8;
+use sdxl::png::{encode_png_rgb, f32_chw_to_rgb_u8};
+use strassen_media::image::{f32_chw_to_rgba_u8, rgb8_to_rgba8, rgba8_to_nchw_neg1_1};
 use sdxl::scheduler::{
     DpmSolverMultistepScheduler, PredictionType, SDXL_DPMPP_DEFAULT_STEPS,
     sdxl_pack_add_embedding_input_bf16, sdxl_time_ids,
@@ -89,11 +89,11 @@ use crate::edit_frame::EditFrame;
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::edit_frame::{PreparedEditFrame, prepare_edit_frame, resolve_effective_edit_frame};
 use crate::face_identity_app::{
-    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass,
+    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass_rgba8,
 };
 use crate::media_io::{
-    ImageFormat, ImageInputSource, encode_rgb_with_format, maybe_preserve_edit_rgb8,
-    parse_reference_role_field, record_edit_reference_index,
+    ImageFormat, ImageInputSource, apply_rgb_postprocess_to_rgba8, encode_rgba_with_format,
+    maybe_preserve_edit_rgba8, parse_reference_role_field, record_edit_reference_index,
 };
 use crate::minimax_h3_app::MediaSource;
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -1389,10 +1389,13 @@ pub fn prepare_sdxl_img2img_latent(
     strength: f64,
 ) -> Result<(Vec<f32>, usize)> {
     let resized = center_crop_and_resize_rgb8(init_rgb, init_w, init_h, target_w, target_h)?;
-    let nchw = rgb8_to_nchw_neg1_1(&resized, target_w, target_h)?;
-    let rgb_tensor =
-        upload_nchw_for_vae(ctx, &nchw, [1, 3, target_h as usize, target_w as usize])?;
-    let clean_t = vae_encoder.encode_nchw(ctx, &rgb_tensor, true)?;
+    let in_c = vae_encoder.config.in_channels as usize;
+    let rgba = rgb8_to_rgba8(&resized);
+    let nchw = rgba8_to_nchw_neg1_1(&rgba, in_c, target_w, target_h)
+        .map_err(|e| Error::Config(e.to_string()))?;
+    let img_tensor =
+        upload_nchw_for_vae(ctx, &nchw, [1, in_c, target_h as usize, target_w as usize])?;
+    let clean_t = vae_encoder.encode_nchw(ctx, &img_tensor, true)?;
     let clean_f32 = ctx.to_host_f32(&clean_t)?;
     validate_and_log_encoded_latent(&clean_f32, target_w, target_h)?;
     let start_step = sched.img2img_start_step(strength);
@@ -1481,7 +1484,7 @@ fn decode_sdxl_latent_tiled_to_png_with_inpaint(
     } else {
         strassen::tensor::DType::F32
     };
-    let rgb_chw_f32 = vae_decoder.decode_host_f32_adaptive(
+    let decoded_chw_f32 = vae_decoder.decode_host_f32_adaptive(
         ctx,
         latent_f32,
         [1, 4, h_lat, w_lat],
@@ -1489,24 +1492,27 @@ fn decode_sdxl_latent_tiled_to_png_with_inpaint(
         true,
         Some(tile),
     )?;
-    let (mut rgb_u8, _stats) = f32_chw_to_rgb_u8(&rgb_chw_f32, width, height)
+    let out_c = vae_decoder.config.out_channels as usize;
+    let (mut rgba_u8, _stats) = f32_chw_to_rgba_u8(&decoded_chw_f32, out_c, width, height)
         .map_err(|e| Error::Kernel(e.to_string()))?;
     if let Some((orig_rgb, pixel_mask)) = inpaint_composite {
-        rgb_u8 = composite_inpaint_rgb_u8(
-            &rgb_u8,
-            orig_rgb,
-            pixel_mask,
-            width as usize,
-            height as usize,
-        )
-        .map_err(|e| Error::Config(e.to_string()))?;
+        rgba_u8 = apply_rgb_postprocess_to_rgba8(rgba_u8, |rgb| {
+            composite_inpaint_rgb_u8(
+                &rgb,
+                orig_rgb,
+                pixel_mask,
+                width as usize,
+                height as usize,
+            )
+            .map_err(|e| Error::Config(e.to_string()))
+        })?;
     } else if edit_source.is_some() {
-        rgb_u8 = maybe_preserve_edit_rgb8(edit_source, rgb_u8, width, height, "sdxl")?;
+        rgba_u8 = maybe_preserve_edit_rgba8(edit_source, rgba_u8, width, height, "sdxl")?;
     }
     if let Some((mode, refs, bindings)) = face_identity {
-        rgb_u8 = apply_image_face_identity_post_pass(
+        rgba_u8 = apply_image_face_identity_post_pass_rgba8(
             mode,
-            rgb_u8,
+            rgba_u8,
             width,
             height,
             refs,
@@ -1515,7 +1521,7 @@ fn decode_sdxl_latent_tiled_to_png_with_inpaint(
             "sdxl",
         )?;
     }
-    encode_rgb_with_format(&rgb_u8, width, height, output_format)
+    encode_rgba_with_format(&rgba_u8, width, height, output_format)
 }
 
 /// Decode `[1, 4, H/8, W/8]` SDXL latents via [`VaeDecoder::decode_tiled`], run [`check_finite_rgb`],
@@ -2775,13 +2781,16 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                 let enc_ctx = StepCtx::with_engine(Arc::clone(&warm.engine), 64 * 1024 * 1024)?;
                 let resized =
                     center_crop_and_resize_rgb8(rgb, w, h, params.width, params.height)?;
-                let nchw = rgb8_to_nchw_neg1_1(&resized, params.width, params.height)?;
-                let rgb_t = upload_nchw_for_vae(
+                let in_c = vae_enc.config.in_channels as usize;
+                let rgba = rgb8_to_rgba8(&resized);
+                let nchw = rgba8_to_nchw_neg1_1(&rgba, in_c, params.width, params.height)
+                    .map_err(|e| Error::Config(e.to_string()))?;
+                let img_t = upload_nchw_for_vae(
                     &enc_ctx,
                     &nchw,
-                    [1, 3, params.height as usize, params.width as usize],
+                    [1, in_c, params.height as usize, params.width as usize],
                 )?;
-                let clean = vae_enc.encode_nchw(&enc_ctx, &rgb_t, true)?;
+                let clean = vae_enc.encode_nchw(&enc_ctx, &img_t, true)?;
                 let enc_hw = (params.width, params.height);
                 if warm.vae_encoder_primed_hw != Some(enc_hw) {
                     warm.vae_encoder_primed_hw = Some(enc_hw);
@@ -3127,13 +3136,16 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
             let encode_one = |rgb: &[u8], w: u32, h: u32| -> Result<Vec<f32>> {
                 let resized =
                     center_crop_and_resize_rgb8(rgb, w, h, params.width, params.height)?;
-                let nchw = rgb8_to_nchw_neg1_1(&resized, params.width, params.height)?;
-                let rgb_t = upload_nchw_for_vae(
+                let in_c = vae_enc.config.in_channels as usize;
+                let rgba = rgb8_to_rgba8(&resized);
+                let nchw = rgba8_to_nchw_neg1_1(&rgba, in_c, params.width, params.height)
+                    .map_err(|e| Error::Config(e.to_string()))?;
+                let img_t = upload_nchw_for_vae(
                     &enc_ctx,
                     &nchw,
-                    [1, 3, params.height as usize, params.width as usize],
+                    [1, in_c, params.height as usize, params.width as usize],
                 )?;
-                let clean = vae_enc.encode_nchw(&enc_ctx, &rgb_t, true)?;
+                let clean = vae_enc.encode_nchw(&enc_ctx, &img_t, true)?;
                 let clean_f32 = enc_ctx.to_host_f32(&clean)?;
                 validate_and_log_encoded_latent(&clean_f32, params.width, params.height)?;
                 Ok(clean_f32)

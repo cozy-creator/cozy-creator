@@ -16,7 +16,7 @@ use strassen_components::rope::persist_rope;
 use strassen_components::vae::autoencoder_kl::{
     DecodedFlux2Image, Flux2Vae, VaeTileConfig, flux2_patchify_bn_f32, flux2_unpatchify_bn_f32,
 };
-use strassen_media::image::{RgbImage, encode_png_rgb};
+use strassen_media::image::{RgbImage, encode_png_rgba_auto};
 
 use crate::config::{
     IDEOGRAM46_DEFAULT_ALPHA, IDEOGRAM46_DEFAULT_MU, IDEOGRAM46_DEFAULT_STD,
@@ -956,7 +956,7 @@ impl Ideogram46Pipeline {
         if denoise_out.cancelled {
             return Ok(Ideogram46GenerateOutput {
                 image: DecodedFlux2Image {
-                    rgb8: Vec::new(),
+                    rgba8: Vec::new(),
                     width: 0,
                     height: 0,
                     stats: strassen_media::image::PixelIntegrityStats {
@@ -990,13 +990,23 @@ impl Ideogram46Pipeline {
             let out_rgb = RgbImage {
                 width: decoded.width as usize,
                 height: decoded.height as usize,
-                data: decoded.rgb8,
+                data: decoded.to_rgb8(),
             };
             let snapped = diff_snapback(&out_rgb, ref0, snapback_mask, None, params.snapback_params)?;
-            decoded.rgb8 = snapped.data;
+            for (dst, src) in decoded
+                .rgba8
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(snapped.data.as_chunks::<3>().0)
+            {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+            }
         }
 
-        let png_bytes = encode_png_rgb(&decoded.rgb8, decoded.width, decoded.height)
+        let png_bytes = encode_png_rgba_auto(&decoded.rgba8, decoded.width, decoded.height)
             .map_err(|e| Error::Kernel(e.to_string()))?;
         Ok(Ideogram46GenerateOutput {
             image: decoded,

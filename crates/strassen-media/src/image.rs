@@ -113,6 +113,56 @@ impl RgbaImage {
             alpha,
         )
     }
+
+    /// Lift an opaque [`RgbImage`] into a packed [`RgbaImage`] with `alpha = 255`.
+    pub fn from_rgb_opaque(rgb: &RgbImage) -> Self {
+        Self {
+            width: rgb.width,
+            height: rgb.height,
+            data: rgb8_to_rgba8(&rgb.data),
+        }
+    }
+
+    /// Returns `true` when any pixel carries non-opaque alpha (`a < 255`).
+    #[inline]
+    pub fn has_transparency(&self) -> bool {
+        rgba8_has_transparency(&self.data)
+    }
+
+    /// Drop the alpha channel and return an [`RgbImage`].
+    pub fn to_rgb_drop_alpha(&self) -> RgbImage {
+        RgbImage {
+            width: self.width,
+            height: self.height,
+            data: rgba8_to_rgb8(&self.data),
+        }
+    }
+}
+
+/// Convert packed RGB8 (`[H, W, 3]`) into packed RGBA8 (`[H, W, 4]`) with `A = 255`.
+pub fn rgb8_to_rgba8(rgb: &[u8]) -> Vec<u8> {
+    let pixels = rgb.len() / 3;
+    let mut rgba = Vec::with_capacity(pixels * 4);
+    for px in rgb.as_chunks::<3>().0 {
+        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+    }
+    rgba
+}
+
+/// Strip the alpha channel from packed RGBA8 (`[H, W, 4]`) into packed RGB8 (`[H, W, 3]`).
+pub fn rgba8_to_rgb8(rgba: &[u8]) -> Vec<u8> {
+    let pixels = rgba.len() / 4;
+    let mut rgb = Vec::with_capacity(pixels * 3);
+    for px in rgba.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&px[..3]);
+    }
+    rgb
+}
+
+/// Returns `true` when any pixel in packed RGBA8 (`[H, W, 4]`) has `alpha < 255`.
+#[inline]
+pub fn rgba8_has_transparency(rgba: &[u8]) -> bool {
+    rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 255)
 }
 
 // ============================================================================
@@ -236,6 +286,165 @@ fn quantize_vae_pixel(v: f32) -> u8 {
     }
     let unit = (v * 0.5 + 0.5).clamp(0.0, 1.0);
     (unit * 255.0).round() as u8
+}
+
+/// Convert decoded VAE `[C, H, W]` (`C == 3` or `C == 4`) f32 pixels in `[-1, 1]` to uniform
+/// interleaved RGBA8 `[H, W, 4]` u8 while computing float-domain integrity stats BEFORE
+/// clamping/quantization:
+/// - `channels == 4` (e.g. `AlphaVAE` / `trmz/flux2-klein-alpha` / 4-ch VAE): preserves native
+///   `(R, G, B, A)` quantized linearly from `[-1, 1] -> [0, 255]`.
+/// - `channels == 3`: emits `(R, G, B, 255)` (opaque alpha).
+pub fn f32_chw_to_rgba_u8(
+    pixels_chw: &[f32],
+    channels: usize,
+    width: u32,
+    height: u32,
+) -> Result<(Vec<u8>, PixelIntegrityStats)> {
+    if channels != 3 && channels != 4 {
+        return Err(MediaError::Geometry(format!(
+            "f32_chw_to_rgba_u8 expects 3 or 4 channels, got {channels}"
+        )));
+    }
+    let hw = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| MediaError::Geometry("image pixel count overflow".into()))?;
+    let expected = hw
+        .checked_mul(channels)
+        .ok_or_else(|| MediaError::Geometry("image element count overflow".into()))?;
+    if pixels_chw.len() != expected {
+        return Err(MediaError::Geometry(format!(
+            "expected {expected} CHW floats for {width}x{height}x{channels} image, got {}",
+            pixels_chw.len()
+        )));
+    }
+
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    let mut sum = 0.0_f64;
+    let mut sum_sq = 0.0_f64;
+    let mut non_finite = 0usize;
+    for &v in pixels_chw {
+        if v.is_finite() {
+            if v < min_v {
+                min_v = v;
+            }
+            if v > max_v {
+                max_v = v;
+            }
+            let vf = f64::from(v);
+            sum += vf;
+            sum_sq += vf * vf;
+        } else {
+            non_finite += 1;
+        }
+    }
+    let finite = expected.saturating_sub(non_finite);
+    let mean = if finite > 0 {
+        sum / (finite as f64)
+    } else {
+        0.0
+    };
+    let var = if finite > 0 {
+        (sum_sq / (finite as f64) - mean * mean).max(0.0)
+    } else {
+        0.0
+    };
+    let stats = PixelIntegrityStats {
+        width,
+        height,
+        elements: expected,
+        non_finite,
+        min: if finite > 0 { min_v } else { 0.0 },
+        max: if finite > 0 { max_v } else { 0.0 },
+        mean,
+        std: var.sqrt(),
+    };
+
+    let rgba_bytes = hw
+        .checked_mul(4)
+        .ok_or_else(|| MediaError::Geometry("image RGBA byte count overflow".into()))?;
+    let mut rgba = vec![0u8; rgba_bytes];
+    let r_plane = &pixels_chw[0..hw];
+    let g_plane = &pixels_chw[hw..2 * hw];
+    let b_plane = &pixels_chw[2 * hw..3 * hw];
+    if channels == 4 {
+        let a_plane = &pixels_chw[3 * hw..4 * hw];
+        for p in 0..hw {
+            let base = p * 4;
+            rgba[base] = quantize_vae_pixel(r_plane[p]);
+            rgba[base + 1] = quantize_vae_pixel(g_plane[p]);
+            rgba[base + 2] = quantize_vae_pixel(b_plane[p]);
+            rgba[base + 3] = quantize_vae_pixel(a_plane[p]);
+        }
+    } else {
+        for p in 0..hw {
+            let base = p * 4;
+            rgba[base] = quantize_vae_pixel(r_plane[p]);
+            rgba[base + 1] = quantize_vae_pixel(g_plane[p]);
+            rgba[base + 2] = quantize_vae_pixel(b_plane[p]);
+            rgba[base + 3] = 255;
+        }
+    }
+    Ok((rgba, stats))
+}
+
+/// Convert interleaved RGBA8 `[H, W, 4]` pixels into `[-1, 1]` NCHW FP32 `[1, out_channels, H, W]`:
+/// - `out_channels == 4`: maps `(R, G, B, A)` directly to `[-1, 1]` for 4-channel `AlphaVAE` encoders.
+/// - `out_channels == 3`: composites semi-transparent pixels cleanly over white (identical to raw
+///   RGB when `alpha == 255`) and maps `(R, G, B)` to `[-1, 1]`.
+pub fn rgba8_to_nchw_neg1_1(
+    rgba: &[u8],
+    out_channels: usize,
+    width: u32,
+    height: u32,
+) -> Result<Vec<f32>> {
+    if out_channels != 3 && out_channels != 4 {
+        return Err(MediaError::Geometry(format!(
+            "rgba8_to_nchw_neg1_1 expects 3 or 4 output channels, got {out_channels}"
+        )));
+    }
+    let hw = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| MediaError::Geometry("rgba8_to_nchw_neg1_1 pixel count overflow".into()))?;
+    let expected_in = hw
+        .checked_mul(4)
+        .ok_or_else(|| MediaError::Geometry("rgba8_to_nchw_neg1_1 byte count overflow".into()))?;
+    if rgba.len() != expected_in {
+        return Err(MediaError::Geometry(format!(
+            "rgba8_to_nchw_neg1_1 expected {expected_in} bytes for {width}x{height}x4, got {}",
+            rgba.len()
+        )));
+    }
+    let mut nchw = vec![0.0_f32; hw * out_channels];
+    if out_channels == 4 {
+        let (r_plane, rest) = nchw.split_at_mut(hw);
+        let (g_plane, rest) = rest.split_at_mut(hw);
+        let (b_plane, a_plane) = rest.split_at_mut(hw);
+        for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
+            r_plane[i] = f32::from(px[0]) / 127.5 - 1.0;
+            g_plane[i] = f32::from(px[1]) / 127.5 - 1.0;
+            b_plane[i] = f32::from(px[2]) / 127.5 - 1.0;
+            a_plane[i] = f32::from(px[3]) / 127.5 - 1.0;
+        }
+    } else {
+        let (r_plane, rest) = nchw.split_at_mut(hw);
+        let (g_plane, b_plane) = rest.split_at_mut(hw);
+        for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
+            let a = px[3];
+            let (r, g, b) = if a == 255 {
+                (px[0], px[1], px[2])
+            } else {
+                let af = u16::from(a);
+                let inv = 255 - af;
+                let blend = |c: u8| -> u8 { ((u16::from(c) * af + 255 * inv + 127) / 255) as u8 };
+                (blend(px[0]), blend(px[1]), blend(px[2]))
+            };
+            r_plane[i] = f32::from(r) / 127.5 - 1.0;
+            g_plane[i] = f32::from(g) / 127.5 - 1.0;
+            b_plane[i] = f32::from(b) / 127.5 - 1.0;
+        }
+    }
+    Ok(nchw)
 }
 
 /// Convert interleaved RGB8 `[H, W, 3]` pixels into `[-1, 1]` NCHW FP32 `[1, 3, H, W]`.
@@ -473,6 +682,28 @@ pub fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>> 
     encode_png_with_color_type(rgba, width, height, 4, 6)
 }
 
+/// Encode interleaved 8-bit RGBA pixels (`width * height * 4` bytes) into a compact PNG byte stream:
+/// - Writes full 8-bit RGBA (`color_type = 6`) whenever any pixel has `alpha < 255`.
+/// - Writes compact 8-bit RGB (`color_type = 2`) when every pixel is opaque (`alpha == 255`).
+pub fn encode_png_rgba_auto(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| MediaError::Codec("PNG RGBA total byte count overflow".into()))?;
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return Err(MediaError::Codec(format!(
+            "invalid PNG buffer (4 ch): {width}x{height} expects {expected} bytes, got {}",
+            rgba.len()
+        )));
+    }
+    if rgba8_has_transparency(rgba) {
+        encode_png_rgba(rgba, width, height)
+    } else {
+        let rgb = rgba8_to_rgb8(rgba);
+        encode_png_rgb(&rgb, width, height)
+    }
+}
+
 /// Encode interleaved 8-bit RGB pixels into binary PPM (`P6`).
 pub fn encode_ppm_rgb(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     let expected = (width as usize)
@@ -546,6 +777,33 @@ pub fn encode_image_rgb(
         ImageOutputFormat::Png => encode_png_rgb(rgb, width, height),
         ImageOutputFormat::Webp => encode_webp_rgb(rgb, width, height),
         ImageOutputFormat::Ppm => encode_ppm_rgb(rgb, width, height),
+    }
+}
+
+/// Encode interleaved 8-bit RGBA pixels (`width * height * 4` bytes) in `format`:
+/// compact RGB/opaque when all pixels have `alpha == 255`, full 8-bit alpha otherwise.
+pub fn encode_image_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    format: ImageOutputFormat,
+) -> Result<Vec<u8>> {
+    match format {
+        ImageOutputFormat::Png => encode_png_rgba_auto(rgba, width, height),
+        ImageOutputFormat::Webp => encode_webp_rgba(rgba, width, height),
+        ImageOutputFormat::Ppm => {
+            let expected = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|p| p.checked_mul(4))
+                .ok_or_else(|| MediaError::Codec("PPM RGBA total byte count overflow".into()))?;
+            if width == 0 || height == 0 || rgba.len() != expected {
+                return Err(MediaError::Codec(format!(
+                    "invalid PPM RGBA buffer: {width}x{height} expects {expected} bytes, got {}",
+                    rgba.len()
+                )));
+            }
+            encode_ppm_rgb(&rgba8_to_rgb8(rgba), width, height)
+        }
     }
 }
 
@@ -2330,5 +2588,54 @@ mod tests {
         let (wa, ha, pxa) = try_decode_pam_p7(&pam_rgba, 4).expect("valid RGBA PAM");
         assert_eq!((wa, ha), (1, 2));
         assert_eq!(pxa, vec![10, 20, 30, 255, 40, 50, 60, 128]);
+    }
+
+    #[test]
+    fn uniform_rgba_vae_conversions_and_auto_png_compactness() {
+        // 3-channel CHW [-1, 1] -> RGBA8 with opaque alpha=255.
+        let chw3 = vec![
+            -1.0_f32, 1.0, // R
+            0.0, 0.0, // G
+            1.0, -1.0, // B
+        ];
+        let (rgba_from_3, stats3) = f32_chw_to_rgba_u8(&chw3, 3, 2, 1).unwrap();
+        assert_eq!(stats3.elements, 6);
+        assert_eq!(rgba_from_3, vec![0, 128, 255, 255, 255, 128, 0, 255]);
+        assert!(!rgba8_has_transparency(&rgba_from_3));
+        let png_compact = encode_png_rgba_auto(&rgba_from_3, 2, 1).unwrap();
+        assert_eq!(png_compact[25], 2); // compact RGB PNG for opaque RGBA8
+
+        // 4-channel CHW [-1, 1] (AlphaVAE) -> RGBA8 preserving exact 0..=255 alpha.
+        let chw4 = vec![
+            1.0_f32, -1.0, // R
+            -1.0, 1.0, // G
+            0.0, 0.0, // B
+            -1.0, 0.0, // A -> 0, 128
+        ];
+        let (rgba_from_4, stats4) = f32_chw_to_rgba_u8(&chw4, 4, 2, 1).unwrap();
+        assert_eq!(stats4.elements, 8);
+        assert_eq!(rgba_from_4, vec![255, 0, 128, 0, 0, 255, 128, 128]);
+        assert!(rgba8_has_transparency(&rgba_from_4));
+        let png_alpha = encode_png_rgba_auto(&rgba_from_4, 2, 1).unwrap();
+        assert_eq!(png_alpha[25], 6); // full 8-bit RGBA PNG
+
+        // Encode RGBA8 -> 4-ch NCHW preserves alpha; -> 3-ch NCHW composites cleanly over white.
+        let nchw4 = rgba8_to_nchw_neg1_1(&rgba_from_4, 4, 2, 1).unwrap();
+        assert_eq!(nchw4.len(), 8);
+        assert!((nchw4[6] - (-1.0)).abs() < 1e-5); // alpha=0 -> -1.0
+        assert!((nchw4[7] - (128.0 / 127.5 - 1.0)).abs() < 1e-5);
+
+        let nchw3 = rgba8_to_nchw_neg1_1(&rgba_from_4, 3, 2, 1).unwrap();
+        assert_eq!(nchw3.len(), 6);
+        // Pixel 0 has alpha=0 -> composited over white -> (255, 255, 255) -> +1.0.
+        assert!((nchw3[0] - 1.0).abs() < 1e-5);
+        assert!((nchw3[2] - 1.0).abs() < 1e-5);
+        assert!((nchw3[4] - 1.0).abs() < 1e-5);
+
+        // PPM encoding from RGBA8 rejects trailing/wrong-length buffers before stripping alpha.
+        let mut bad_rgba = rgba_from_3.clone();
+        bad_rgba.push(0);
+        assert!(encode_image_rgba(&bad_rgba, 2, 1, ImageOutputFormat::Ppm).is_err());
+        assert!(encode_image_rgba(&rgba_from_3, 2, 1, ImageOutputFormat::Ppm).is_ok());
     }
 }

@@ -16,8 +16,8 @@ use strassen_components::hires::{
 };
 use strassen_components::rope::{persist_rope, persist_tensor};
 use strassen_components::vae::autoencoder_kl::{DecodedFlux2Image, Flux2Vae, VaeTileConfig};
-use strassen_media::image::{RgbImage, encode_png_rgb};
-use strassen_media::resize::{RoundingMode, resize_lanczos3_rgb8};
+use strassen_media::image::{RgbImage, encode_png_rgba_auto};
+use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8, resize_lanczos3_rgb8};
 
 use crate::caption::BriaFibo2ImageProcessor;
 use crate::config::{
@@ -1197,6 +1197,31 @@ impl Fibo2Pipeline {
         )
     }
 
+    /// Encode an interleaved RGBA8 image through `Flux2Vae` with spatial tiling (`self.tile_config`)
+    /// into FP32 packed latent tokens `[rows * cols * patch_c]`.
+    pub fn encode_rgba8_to_tokens_tiled_f32(
+        &self,
+        rgba8: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(Vec<f32>, usize, usize)> {
+        let vae = self.vae.as_ref().ok_or_else(|| {
+            Error::Unsupported(
+                "Fibo2Pipeline::encode_rgba8_to_tokens_tiled_f32 requires a loaded Flux2Vae".into(),
+            )
+        })?;
+        let vae_engine = self.vae_engine.as_ref().unwrap_or(&self.engine);
+        let mut guard = self.vae_ctx.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(StepCtx::with_engine(Arc::clone(vae_engine), 64 * 1024 * 1024)?);
+        }
+        let ctx = guard.as_ref().expect("Fibo2 vae_ctx initialized");
+        ctx.begin_step();
+        let (tokens_bf16, rows, cols) =
+            vae.encode_rgba8_to_tokens_tiled(ctx, rgba8, width, height, self.tile_config)?;
+        Ok((bf16_bytes_to_f32(&tokens_bf16), rows as usize, cols as usize))
+    }
+
     /// Encode an interleaved RGB8 image through `Flux2Vae` with spatial tiling (`self.tile_config`)
     /// into FP32 packed latent tokens `[rows * cols * patch_c]`.
     pub fn encode_rgb8_to_tokens_tiled_f32(
@@ -1223,7 +1248,7 @@ impl Fibo2Pipeline {
     }
 
     /// Decode FP32 packed latent tokens `[rows * cols, 128]` via `Flux2Vae` (BN denorm +
-    /// `check_finite_rgb`) and encode RGB8 PNG bytes via `strassen-media::image`.
+    /// `check_finite_rgb`) into uniform RGBA8 and encode PNG bytes via `strassen-media::image`.
     pub fn decode_latents_to_png(
         &self,
         latents_f32: &[f32],
@@ -1231,7 +1256,7 @@ impl Fibo2Pipeline {
         cols: usize,
     ) -> Result<(DecodedFlux2Image, Vec<u8>)> {
         let decoded = self.decode_latents_to_rgb8(latents_f32, rows, cols)?;
-        let png = encode_png_rgb(&decoded.rgb8, decoded.width, decoded.height)
+        let png = encode_png_rgba_auto(&decoded.rgba8, decoded.width, decoded.height)
             .map_err(|e| Error::Kernel(format!("encode PNG failed: {e}")))?;
         Ok((decoded, png))
     }
@@ -1253,7 +1278,7 @@ impl Fibo2Pipeline {
         if denoise.cancelled {
             return Ok(Fibo2GenerateOutput {
                 image: DecodedFlux2Image {
-                    rgb8: Vec::new(),
+                    rgba8: Vec::new(),
                     width: params.width,
                     height: params.height,
                     stats: strassen_media::image::PixelIntegrityStats {
@@ -1344,7 +1369,7 @@ impl Fibo2Pipeline {
 
         let make_cancelled = |steps_executed: usize| Fibo2GenerateOutput {
             image: DecodedFlux2Image {
-                rgb8: Vec::new(),
+                rgba8: Vec::new(),
                 width: params.width,
                 height: params.height,
                 stats: strassen_media::image::PixelIntegrityStats {
@@ -1384,23 +1409,49 @@ impl Fibo2Pipeline {
             return Ok(make_cancelled(pass1.steps_executed));
         }
 
-        // Pixel-space transition: 1 MP VAE decode -> Lanczos-3 RGB8 upscale -> tiled VAE encode.
+        // Pixel-space transition: 1 MP VAE decode -> Lanczos-3 RGBA8 upscale -> tiled VAE encode.
         on_progress("upscaling", 0, 0);
-        let pass1_rgb = self.decode_latents_to_rgb8(&pass1.latents_f32, pass1.rows, pass1.cols)?;
+        let pass1_img = self.decode_latents_to_rgb8(&pass1.latents_f32, pass1.rows, pass1.cols)?;
         if is_cancelled() {
             return Ok(make_cancelled(pass1.steps_executed));
         }
+        let pass1_rgb = pass1_img.to_rgb8();
         let upscaled_rgb8 = resize_lanczos3_rgb8(
-            &pass1_rgb.rgb8,
-            pass1_rgb.width as usize,
-            pass1_rgb.height as usize,
+            &pass1_rgb,
+            pass1_img.width as usize,
+            pass1_img.height as usize,
             params.width as usize,
             params.height as usize,
             RoundingMode::TiesToEven,
         )
         .map_err(|e| Error::Media(format!("Fibo2 hires Lanczos-3 upscale failed: {e}")))?;
+        let upscaled_rgba8 = if pass1_img.has_transparency() {
+            let alpha_src: Vec<u8> = pass1_img
+                .rgba8
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|px| px[3])
+                .collect();
+            let alpha_up = resize_lanczos3_plane_u8(
+                &alpha_src,
+                pass1_img.width as usize,
+                pass1_img.height as usize,
+                params.width as usize,
+                params.height as usize,
+                RoundingMode::TiesToEven,
+            )
+            .map_err(|e| Error::Media(format!("Fibo2 hires alpha Lanczos-3 upscale failed: {e}")))?;
+            let mut out = Vec::with_capacity(alpha_up.len() * 4);
+            for (rgb_px, a) in upscaled_rgb8.as_chunks::<3>().0.iter().zip(alpha_up) {
+                out.extend_from_slice(&[rgb_px[0], rgb_px[1], rgb_px[2], a]);
+            }
+            out
+        } else {
+            strassen_media::image::rgb8_to_rgba8(&upscaled_rgb8)
+        };
         let (x_0_hi, enc_rows, enc_cols) =
-            self.encode_rgb8_to_tokens_tiled_f32(&upscaled_rgb8, params.width, params.height)?;
+            self.encode_rgba8_to_tokens_tiled_f32(&upscaled_rgba8, params.width, params.height)?;
         if enc_rows != target_rows || enc_cols != target_cols {
             return Err(Error::Config(format!(
                 "Fibo2 hires encoded token grid ({enc_rows}x{enc_cols}) != target ({target_rows}x{target_cols})"

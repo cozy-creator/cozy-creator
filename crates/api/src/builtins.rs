@@ -304,6 +304,16 @@ pub const BUILTINS: &[BuiltinPackage] = &[
         interface_json: include_str!("../builtins/relayvsr.json"),
     },
     BuiltinPackage {
+        package: "_/rmbg-3",
+        aliases: &["_/rmbg3", "_/rmbg-3.0", "_/fibo-edit-rmbg"],
+        release: "0.1.0",
+        application: "rmbg_3:app",
+        summary: "Bria RMBG 3.0 generative soft alpha matting on Fibo 2.0 + FLUX.2 VAE",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("fibo-2"),
+        interface_json: include_str!("../builtins/rmbg-3.json"),
+    },
+    BuiltinPackage {
         package: "_/sdxl",
         aliases: &["_/stable-diffusion-xl"],
         release: "0.16.0",
@@ -442,7 +452,7 @@ mod tests {
 
     #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 26);
+        assert_eq!(BUILTINS.len(), 27);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -1479,5 +1489,51 @@ mod tests {
         // Ensure full `Interface` parser accepts the updated builtin cleanly.
         let iface = builtin.interface();
         assert!(iface.callables.iter().any(|c| c.name == "generate"));
+    }
+
+    #[test]
+    fn rgba_transparency_and_matting_builtins_expose_expected_fields() {
+        // 1. birefnet exposes optional `output_mode` ("rgba"|"white"|"mask") + `output_format`.
+        let biref = find("birefnet").expect("birefnet builtin");
+        let biref_iface = biref.interface();
+        let rb = biref_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "remove_background")
+            .expect("birefnet/remove_background");
+        assert!(rb.field("output_mode").is_some());
+        assert!(rb.field("output_format").is_some());
+
+        // 2. qwen-image-2 exposes optional `transparent: bool` on generate / generate_turbo / image.
+        let qwen = find("qwen-image-2").expect("qwen-image-2 builtin");
+        let qwen_iface = qwen.interface();
+        for ep_name in ["generate", "generate_turbo", "image"] {
+            let ep = qwen_iface
+                .callables
+                .iter()
+                .find(|c| c.name == ep_name)
+                .unwrap_or_else(|| panic!("qwen-image-2 missing {ep_name}"));
+            let field = ep
+                .field("transparent")
+                .unwrap_or_else(|| panic!("qwen-image-2/{ep_name} missing transparent field"));
+            assert_eq!(field.default, Some(serde_json::Value::Bool(false)));
+        }
+
+        // 3. rmbg-3 builtin resolves by name/aliases/app and shares Fibo-2 family.
+        let rmbg3 = find("rmbg-3").expect("rmbg-3 builtin");
+        assert_eq!(rmbg3.package, "_/rmbg-3");
+        assert_eq!(rmbg3.application, "rmbg_3:app");
+        assert_eq!(rmbg3.model_family, Some("fibo-2"));
+        for alias in ["rmbg3", "rmbg-3.0", "fibo-edit-rmbg"] {
+            assert_eq!(find(alias).map(|b| b.package), Some("_/rmbg-3"));
+        }
+        assert_eq!(
+            find_by_application("rmbg_3:app").map(|b| b.package),
+            Some("_/rmbg-3")
+        );
+        let rmbg3_tool = tool_of("rmbg-3/remove_background").expect("rmbg-3 tool");
+        assert!(rmbg3_tool.fields.iter().any(|f| f.field == "image"));
+        assert!(rmbg3_tool.fields.iter().any(|f| f.field == "output_mode"));
+        assert!(rmbg3_tool.fields.iter().any(|f| f.field == "output_format"));
     }
 }

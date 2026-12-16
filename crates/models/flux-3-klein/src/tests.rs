@@ -1029,7 +1029,7 @@ fn pipeline_euler_distilled_and_base_cfg_and_shared_autoencoder_kl_flux2() {
         .push(ReferenceMedia::image(ReferenceRole::Subject, rgb_ref, 4, 4));
     let (out_png, png_bytes) = pipe_vae.generate_png(&req_png, &mut noop).unwrap();
     assert_eq!(out_png.images.len(), 1);
-    assert_eq!(out_png.images[0].shape(), &[4, 4, 3]);
+    assert_eq!(out_png.images[0].shape(), &[4, 4, 4]);
     assert_eq!(out_png.images[0].dtype(), DType::U8);
     assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 

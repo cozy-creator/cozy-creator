@@ -35,15 +35,15 @@ use strassen::{Error, Result};
 use tensorfs::store::Checkpoint;
 
 use crate::face_identity_app::{
-    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass,
+    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass_rgba8,
 };
 use crate::llm_client::{
     CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery,
     SharedLlmClientCache, resolve_hidden_states_cached, resolve_hidden_states_with_client,
 };
 use crate::media_io::{
-    ImageFormat, ImageInputSource, IpcStepCallbacks, encode_rgb_with_format,
-    maybe_preserve_edit_rgb8, parse_reference_role_field, record_edit_reference_index,
+    ImageFormat, ImageInputSource, IpcStepCallbacks, encode_rgba_with_format,
+    maybe_preserve_edit_rgba8, parse_reference_role_field, record_edit_reference_index,
 };
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey, canonical_f32_bits};
@@ -823,25 +823,25 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
             )
         })?;
         let shape = img.shape();
-        if shape.len() != 3 || shape[2] != 3 || img.dtype() != DType::U8 {
+        if shape.len() != 3 || shape[2] != 4 || img.dtype() != DType::U8 {
             return Err(Error::Config(format!(
-                "MOSS-Image decoded tensor expected [H, W, 3] U8, got shape={shape:?} dtype={}",
+                "MOSS-Image decoded tensor expected [H, W, 4] U8, got shape={shape:?} dtype={}",
                 img.dtype()
             )));
         }
-        let rgb = io_ctx.to_host_bytes(img)?;
+        let rgba = io_ctx.to_host_bytes(img)?;
         let out_h = shape[0] as u32;
         let out_w = shape[1] as u32;
-        let rgb = maybe_preserve_edit_rgb8(
+        let rgba = maybe_preserve_edit_rgba8(
             raw_edit_source.as_ref(),
-            rgb,
+            rgba,
             out_w,
             out_h,
             "moss-image",
         )?;
-        let rgb = apply_image_face_identity_post_pass(
+        let rgba = apply_image_face_identity_post_pass_rgba8(
             extras.face_identity,
-            rgb,
+            rgba,
             out_w,
             out_h,
             &face_ref_images,
@@ -849,7 +849,7 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
             Some(Arc::clone(&engine)),
             "moss-image",
         )?;
-        let encoded = encode_rgb_with_format(&rgb, out_w, out_h, extras.output_format)?;
+        let encoded = encode_rgba_with_format(&rgba, out_w, out_h, extras.output_format)?;
         let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
         send_progress_frame(
             writer,
