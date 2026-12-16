@@ -1695,37 +1695,26 @@ pub fn resolve_prompt_field_for_box(spec: &ModelSpec) -> &str {
 
 /// Normalize `item.draft_prompt` for `spec` so Calcifer's project context and `binder.rs` handle
 /// both `<edit:ref1>` tools (`Type::Prompt`) and `pictures`-based tools (`hidream-o1`,
-/// `hunyuan-image-3`, `Type::Str`) without role drift or missing mentions.
+/// `hunyuan-image-3`, `Type::Str`), binding all reference images (`ref1`, `ref2`, `ref3`, ...)
+/// without role drift or missing mentions.
 pub fn normalize_raw_prompt_for_model(spec: &ModelSpec, item: &PromptExpanderItem) -> String {
-    let Some(_) = item.reference_path() else {
+    let ref_count = item.all_reference_paths().len();
+    if ref_count == 0 {
         return item.draft_prompt.clone();
-    };
+    }
     match spec.reference_style {
         ReferenceStyle::Pictures => {
-            if item.draft_prompt.contains("<edit:ref1>") {
-                item.draft_prompt.replace("<edit:ref1>", "<ref1>")
-            } else if item.draft_prompt.contains("<ref1>") {
-                item.draft_prompt.clone()
-            } else {
-                format!("<ref1> {}", item.draft_prompt)
-            }
+            crate::runner::bind_reference_tags(&item.draft_prompt, ref_count, false, true)
         }
         ReferenceStyle::InlineReferences if item.track == EvalTrack::ImageEdit => {
-            if item.draft_prompt.contains("<edit:ref1>") {
-                item.draft_prompt.clone()
-            } else if item.draft_prompt.contains("<ref1>") {
-                item.draft_prompt.replace("<ref1>", "<edit:ref1>")
-            } else {
-                format!("<edit:ref1> {}", item.draft_prompt)
-            }
+            crate::runner::bind_reference_tags(&item.draft_prompt, ref_count, true, false)
         }
-        ReferenceStyle::InlineReferences | ReferenceStyle::FirstFrame => {
-            if (spec.reference_style == ReferenceStyle::InlineReferences
-                || spec.prompt_style == PromptStyle::Beats)
-                && !item.draft_prompt.contains("<ref1>")
-                && !item.draft_prompt.contains("<edit:ref1>")
-            {
-                format!("<ref1> {}", item.draft_prompt)
+        ReferenceStyle::InlineReferences => {
+            crate::runner::bind_reference_tags(&item.draft_prompt, ref_count, false, false)
+        }
+        ReferenceStyle::FirstFrame => {
+            if spec.prompt_style == PromptStyle::Beats {
+                crate::runner::bind_reference_tags(&item.draft_prompt, ref_count, false, false)
             } else {
                 item.draft_prompt.clone()
             }
@@ -5650,31 +5639,38 @@ where
             }
 
             let seed = cfg.seed_override.unwrap_or(item.seed);
-            let ref_path_resolved = item.reference_path().map(|rel| {
-                let p = Path::new(rel);
-                if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    cfg.datasets_dir.join(p)
-                }
-            });
+            let all_refs_resolved: Vec<(String, PathBuf)> = item
+                .all_reference_paths()
+                .into_iter()
+                .enumerate()
+                .map(|(idx, rel)| {
+                    let p = Path::new(rel);
+                    let full = if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        cfg.datasets_dir.join(p)
+                    };
+                    (format!("ref{}", idx + 1), full)
+                })
+                .collect();
+            let ref_path_resolved = all_refs_resolved.first().map(|(_, p)| p.clone());
 
-            if let Some(ref rp) = ref_path_resolved
-                && !rp.is_file()
-                && !cfg.dry_run
+            if !cfg.dry_run
+                && let Some((slot_name, missing_path)) =
+                    all_refs_resolved.iter().find(|(_, rp)| !rp.is_file())
             {
                 if cfg.strict_refs {
                     return Err(EvalError::Manifest(format!(
-                        "missing reference image for item `{}` at {} (pass --datasets-dir or --dataset)",
+                        "missing reference image `{slot_name}` for item `{}` at {} (pass --datasets-dir or --dataset)",
                         item.id,
-                        rp.display()
+                        missing_path.display()
                     )));
                 }
                 eprintln!(
-                    "warning: skipping `{}` on `{}` — reference image missing at {}",
+                    "warning: skipping `{}` on `{}` — reference image `{slot_name}` missing at {}",
                     item.id,
                     spec.name,
-                    rp.display()
+                    missing_path.display()
                 );
                 continue;
             }
@@ -5741,7 +5737,7 @@ where
             };
             let has_edit = item.track == EvalTrack::ImageEdit
                 || item.draft_prompt.to_ascii_lowercase().contains("<edit:");
-            let has_refs = item.reference_path().is_some();
+            let has_refs = !all_refs_resolved.is_empty();
             let raw_prompt_for_calcifer = normalize_raw_prompt_for_model(spec, item);
             let dry_profile_id = infer_dry_run_profile_id(
                 &spec.target,
@@ -5816,20 +5812,6 @@ where
                 )?
             } else if let Some(ref calcifer) = cfg.calcifer_client {
                 let mut staged_ok: Result<()> = Ok(());
-                let all_refs_resolved: Vec<(String, PathBuf)> = item
-                    .all_reference_paths()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, rel)| {
-                        let p = Path::new(rel);
-                        let full = if p.is_absolute() {
-                            p.to_path_buf()
-                        } else {
-                            cfg.datasets_dir.join(p)
-                        };
-                        (format!("ref{}", idx + 1), full)
-                    })
-                    .collect();
                 for (slot_name, rp) in &all_refs_resolved {
                     if !rp.is_file() {
                         continue;

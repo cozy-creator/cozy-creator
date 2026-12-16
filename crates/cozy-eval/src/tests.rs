@@ -2234,7 +2234,9 @@ async fn hub_prompt_expander_corpus_resolution_fallback_verification_and_missing
 #[test]
 fn multi_image_extra_references_bind_ref2_and_ref3_in_payloads_and_calcifer_boxes() {
     use crate::prompt_expander::{
-        PromptExpanderCorpus, build_calcifer_arm3_box_fields,
+        PromptExpanderConfig, PromptExpanderCorpus, PromptExpanderScorers,
+        build_calcifer_arm3_box_fields, normalize_raw_prompt_for_model,
+        run_prompt_expander_benchmark_with_scorers,
     };
 
     let dir = tempfile::tempdir().unwrap();
@@ -2278,6 +2280,10 @@ fn multi_image_extra_references_bind_ref2_and_ref3_in_payloads_and_calcifer_boxe
     assert_eq!(refs[0]["name"], json!("ref1"));
     assert_eq!(refs[1]["name"], json!("ref2"));
     assert_eq!(refs[2]["name"], json!("ref3"));
+    assert_eq!(
+        qwen_payload["prompt"],
+        json!("Combine <ref1> with <ref2> inside <ref3>")
+    );
 
     let hidream = catalog.iter().find(|m| m.name == "hidream-o1").unwrap();
     let hidream_payload =
@@ -2288,13 +2294,51 @@ fn multi_image_extra_references_bind_ref2_and_ref3_in_payloads_and_calcifer_boxe
     assert_eq!(pics[1]["name"], json!("ref2"));
     assert_eq!(pics[2]["name"], json!("ref3"));
 
-    suite.items = vec![multi];
+    // Tagless 3-image OmniContext prompt (`"They go shopping together."`) must prepend
+    // `<ref1> <ref2> <ref3>` in both runner payloads and Calcifer Arm 3 normalization.
+    let mut tagless = multi.clone();
+    tagless.prompt = "They go shopping together.".to_owned();
+    let qwen_tagless = build_request_payload(qwen, &tagless, dir.path(), 42, Some(1.0)).unwrap();
+    assert_eq!(
+        qwen_tagless["prompt"],
+        json!("<ref1> <ref2> <ref3> They go shopping together.")
+    );
+    let hidream_tagless =
+        build_request_payload(hidream, &tagless, dir.path(), 42, Some(1.0)).unwrap();
+    assert_eq!(
+        hidream_tagless["prompt"],
+        json!("<ref1> <ref2> <ref3> They go shopping together.")
+    );
+
+    // Tagless 2-image ImageEdit prompt prepends `<edit:ref1> <ref2>` on InlineReferences models.
+    let mut tagless_edit = tagless.clone();
+    tagless_edit.track = EvalTrack::ImageEdit;
+    tagless_edit.extra_references.truncate(1);
+    tagless_edit.prompt = "Put the hat on the person.".to_owned();
+    let qwen_edit_tagless =
+        build_request_payload(qwen, &tagless_edit, dir.path(), 42, Some(1.0)).unwrap();
+    assert_eq!(
+        qwen_edit_tagless["prompt"],
+        json!("<edit:ref1> <ref2> Put the hat on the person.")
+    );
+    assert_eq!(qwen_edit_tagless["references"][0]["role"], json!("edit"));
+    assert!(qwen_edit_tagless["references"][1].get("role").is_none());
+
+    suite.items = vec![tagless];
     let pe_corpus = PromptExpanderCorpus::from_benchmark_suite(&suite);
     let pe_item = &pe_corpus.items[0];
+    assert_eq!(
+        normalize_raw_prompt_for_model(qwen, pe_item),
+        "<ref1> <ref2> <ref3> They go shopping together."
+    );
+    assert_eq!(
+        normalize_raw_prompt_for_model(hidream, pe_item),
+        "<ref1> <ref2> <ref3> They go shopping together."
+    );
     let box_fields = build_calcifer_arm3_box_fields(
         hidream,
         pe_item,
-        &pe_item.draft_prompt,
+        &normalize_raw_prompt_for_model(hidream, pe_item),
         "Expanded prompt with <ref1>, <ref2>, and <ref3>",
         None,
         "hidream-o1/generate",
@@ -2309,6 +2353,38 @@ fn multi_image_extra_references_bind_ref2_and_ref3_in_payloads_and_calcifer_boxe
             { "name": "ref2", "image": "<ref2>" },
             { "name": "ref3", "image": "<ref3>" }
         ])
+    );
+
+    // `--strict-refs` must fail loudly when `ref1` exists but `ref2` (`extra_references[0]`) is missing.
+    let r1_disk = dir.path().join("images/r1.png");
+    std::fs::create_dir_all(r1_disk.parent().unwrap()).unwrap();
+    let img = gradient_image(16, 16, 0);
+    write_image_rgb(&r1_disk, &img.data, 16, 16).unwrap();
+    let strict_cfg = PromptExpanderConfig {
+        datasets_dir: dir.path().to_path_buf(),
+        results_dir: dir.path().join("res"),
+        out_dir: dir.path().join("out"),
+        score_only: true,
+        strict_refs: true,
+        skip_pairwise: true,
+        ..PromptExpanderConfig::default()
+    };
+    let strict_err = run_prompt_expander_benchmark_with_scorers::<
+        crate::prompt_expander::CalciferRewriteHttpClient,
+        CozyLlamaJudge,
+    >(
+        std::slice::from_ref(qwen),
+        &[pe_item],
+        &pe_corpus.corpus_name,
+        None,
+        None,
+        &PromptExpanderScorers::default(),
+        &strict_cfg,
+    )
+    .unwrap_err();
+    assert!(
+        strict_err.to_string().contains("ref2"),
+        "expected strict-refs refusal naming missing ref2, got: {strict_err}"
     );
 }
 
