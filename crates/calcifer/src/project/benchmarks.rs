@@ -15,7 +15,7 @@ use api::{
 };
 use serde_json::Value;
 
-use crate::{api::{Api, Refusal}, store::RunFilter};
+use crate::{api::{Api, Refusal}, store::{RunFilter, RunJournal}};
 
 /// The newest runs of a project read for them.
 const READ: u64 = 2000;

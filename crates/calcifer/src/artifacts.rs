@@ -17,7 +17,7 @@ use crate::{
     link::{Link, LinkError},
     lock,
     machine_client::OutputAt,
-    store::{OutputRow, RunRow, Sent as SentId, now_ms},
+    store::{OutputRow, RunJournal, RunRow, Sent as SentId, now_ms},
 };
 
 /// Active remote artifact lease created on a `REMOTE_ARTIFACTS_V1`-capable machine.

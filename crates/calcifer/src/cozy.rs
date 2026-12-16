@@ -17,7 +17,7 @@ use api::{
 };
 use platform::paths::Home;
 
-use crate::{Here, api::Api};
+use crate::{Here, api::Api, store::RunJournal};
 
 /// The longest a restart onto an installed update waits for its run to read settled, as its followers read it.
 const SETTLE: Duration = Duration::from_secs(10);

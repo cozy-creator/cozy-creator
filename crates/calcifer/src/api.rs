@@ -42,7 +42,7 @@ use crate::{
     loopback::Peer,
     Calcifer,
     machines::{self, Machines},
-    store::{RunFilter, RunRow, State as RunState, StoreError},
+    store::{RunFilter, RunJournal, RunRow, State as RunState, StoreError},
 };
 
 // The request fields this request carried that this Calcifer does not read (`parse`), answered as

@@ -89,7 +89,7 @@ use futures_util::{Stream, StreamExt as _};
 use tracing::warn;
 
 use link::{Link, LinkError};
-use store::{Acceptance, Batch, MachineRow, NewRun, RunRow, State, Store, StoreError};
+use store::{Acceptance, Batch, MachineRow, NewRun, RunJournal, RunRow, State, Store, StoreError};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {

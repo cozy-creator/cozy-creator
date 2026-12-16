@@ -40,12 +40,11 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
     let provider = rent.provider.clone();
     let image = rent
         .image
-        .clone()
-        .or_else(|| std::env::var("COZY_RENTAL_IMAGE").ok())
-        .and_then(|value| {
-            let trimmed = value.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        });
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(api::config::rental_image);
     let Some(sku) = rent.sku else {
         return catalog(ctx, hub).await;
     };

@@ -17,6 +17,19 @@ pub(crate) const DEFAULT_HUB_URL: &str = "https://tensorhub.com";
 pub const DEFAULT_CALCIFER_PORT: u16 = 8818;
 /// Environment variable overriding Cozy's home directory (`~/.cozy`).
 pub const HOME_ENV: &str = "COZY_HOME";
+/// Environment variable providing a default worker container image override for rentals when
+/// `--image` / `NewMachine::Rent::image` is omitted.
+pub const ENV_RENTAL_IMAGE: &str = "COZY_RENTAL_IMAGE";
+/// Environment variable configuring an explicit OpenAI-compatible VLM base URL.
+pub const ENV_VLM_BASE_URL: &str = "COZY_VLM_BASE_URL";
+/// Environment variable configuring an API key for `COZY_VLM_BASE_URL`.
+pub const ENV_VLM_API_KEY: &str = "COZY_VLM_API_KEY";
+/// Environment variable overriding the default VLM model/checkpoint name.
+pub const ENV_VLM_MODEL: &str = "COZY_VLM_MODEL";
+/// Environment variable configuring a standalone llama.cpp OpenAI-compatible base URL.
+pub const ENV_LLAMA_URL: &str = "COZY_LLAMA_URL";
+/// Environment variable configuring an API key for `COZY_LLAMA_URL`.
+pub const ENV_LLAMA_API_KEY: &str = "COZY_LLAMA_API_KEY";
 
 /// Every environment variable the load reads, with its key: credentials for model sources, by the
 /// names their own tools use; the Hub (dev and CI point one command elsewhere with it) and the
@@ -559,6 +572,44 @@ impl Config {
 pub fn environment() -> &'static BTreeMap<String, String> {
     static ENVIRONMENT: OnceLock<BTreeMap<String, String>> = OnceLock::new();
     ENVIRONMENT.get_or_init(|| std::env::vars().collect())
+}
+
+/// Reads environment variable `name` live, returning `Some(trimmed)` only when set and non-empty.
+pub fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+/// Optional worker container image override from [`ENV_RENTAL_IMAGE`].
+pub fn rental_image() -> Option<String> {
+    env_non_empty(ENV_RENTAL_IMAGE)
+}
+
+/// Optional explicit OpenAI-compatible VLM base URL from [`ENV_VLM_BASE_URL`].
+pub fn vlm_base_url() -> Option<String> {
+    env_non_empty(ENV_VLM_BASE_URL)
+}
+
+/// Optional API key for [`ENV_VLM_BASE_URL`] from [`ENV_VLM_API_KEY`].
+pub fn vlm_api_key() -> Option<String> {
+    env_non_empty(ENV_VLM_API_KEY)
+}
+
+/// Optional VLM model/checkpoint override from [`ENV_VLM_MODEL`].
+pub fn vlm_model() -> Option<String> {
+    env_non_empty(ENV_VLM_MODEL)
+}
+
+/// Optional standalone llama.cpp base URL from [`ENV_LLAMA_URL`].
+pub fn llama_url() -> Option<String> {
+    env_non_empty(ENV_LLAMA_URL)
+}
+
+/// Optional API key for [`ENV_LLAMA_URL`] from [`ENV_LLAMA_API_KEY`].
+pub fn llama_api_key() -> Option<String> {
+    env_non_empty(ENV_LLAMA_API_KEY)
 }
 
 fn invalid(file: &str, key: &str, detail: &str) -> Error {

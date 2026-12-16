@@ -48,7 +48,7 @@ use crate::{
     link::LANES,
     machine_client,
     lock,
-    store::{Measured, OutputRow, RunRow, State as RunState, StoreError},
+    store::{Measured, OutputRow, RunJournal, RunRow, State as RunState, StoreError},
 };
 
 /// Bytes are read in ranges of `clamp(length / (RANGES_PER_LANE * LANES), 1 MiB, RANGE)`, at

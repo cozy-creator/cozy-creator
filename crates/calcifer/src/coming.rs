@@ -15,7 +15,7 @@ use crate::{
     machines::Machines,
     placement::Picture,
     rentals::OnItsWay,
-    store::RunFilter,
+    store::{RunFilter, RunJournal},
 };
 
 /// How many of the runs already sent to it are counted.

@@ -25,6 +25,7 @@ use tracing::warn;
 
 use super::{RunOwner, folder, host::Host, media_type, tools};
 use crate::{
+    store::RunJournal,
     api::{Api, Refusal},
     tools::Media,
 };

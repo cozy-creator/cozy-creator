@@ -36,7 +36,7 @@ use tokio::{
     time::Instant,
 };
 
-use crate::api::Api;
+use crate::{api::Api, store::RunJournal};
 
 /// Default model name sent to OpenAI-compatible VLM endpoints (`COZY_VLM_BASE_URL` / `COZY_LLAMA_URL`).
 pub(crate) const DEFAULT_VLM_MODEL: &str = "openuncensored/qwen4-35b-a3b-uncensored";
@@ -220,11 +220,11 @@ impl VlmBackend {
 
     /// Resolves an OpenAI-compatible backend from environment variables alone.
     pub(crate) fn resolve_from_env() -> Option<Self> {
-        let vlm_base = env_non_empty("COZY_VLM_BASE_URL");
-        let vlm_key = env_non_empty("COZY_VLM_API_KEY");
-        let vlm_model = env_non_empty("COZY_VLM_MODEL");
-        let llama_url = env_non_empty("COZY_LLAMA_URL");
-        let llama_key = env_non_empty("COZY_LLAMA_API_KEY");
+        let vlm_base = ::api::config::vlm_base_url();
+        let vlm_key = ::api::config::vlm_api_key();
+        let vlm_model = ::api::config::vlm_model();
+        let llama_url = ::api::config::llama_url();
+        let llama_key = ::api::config::llama_api_key();
         Self::resolve_from_vars(
             vlm_base.as_deref(),
             vlm_key.as_deref(),
@@ -314,7 +314,7 @@ impl VlmBackend {
         let project_encrypted = crate::project::named(api, project_id)
             .ok()
             .is_some_and(|root| crate::project::vault::encrypted(&root));
-        let explicit_model = env_non_empty("COZY_VLM_MODEL");
+        let explicit_model = ::api::config::vlm_model();
         let model_overridden = explicit_model.is_some();
         let checkpoint = explicit_model.unwrap_or_else(|| default_qwen4_checkpoint().to_owned());
         let machine = select_vlm_machine(
@@ -678,13 +678,6 @@ pub(crate) fn select_vlm_machine<'a>(
             )
         })
         .map(|c| c.name.as_str())
-}
-
-fn env_non_empty(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
 }
 
 /// Resolves the OpenAI Chat Completions URL from a configured base URL.

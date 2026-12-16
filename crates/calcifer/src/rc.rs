@@ -21,7 +21,7 @@ use api::{
 use sha2::{Digest as _, Sha256};
 use tracing::{info, warn};
 
-use crate::machines::Machines;
+use crate::{machines::Machines, store::RunJournal};
 
 /// How long a read of the RC's prereleases stands.
 const FRESH: Duration = Duration::from_secs(60);

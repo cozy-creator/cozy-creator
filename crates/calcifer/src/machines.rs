@@ -59,7 +59,7 @@ use crate::{
     link::{self, Link, LinkError},
     project::Unplaced,
     rentals::{Hubs, Shape, Word, hub_refusal},
-    store::{AskKind, Endpoint, MachineRow, Store},
+    store::{AskKind, Endpoint, MachineRow, RunJournal, Store},
     took::Took,
 };
 

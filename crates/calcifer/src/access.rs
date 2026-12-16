@@ -27,7 +27,7 @@ use serde_json::json;
 use crate::{
     machines::{Machines, lock},
     rentals::{Hubs, hub_refusal, reason},
-    store::RunRow,
+    store::{RunJournal, RunRow},
 };
 
 /// A capability's life: AuthKit's most. The Hub ends it sooner at each redemption, once its rental

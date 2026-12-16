@@ -19,7 +19,7 @@ use crate::{
     api::{Api, IdempotencyKey, Refusal, parse},
     machines::{Machines, internal},
     rentals::hub_refusal,
-    store::RunRow,
+    store::{RunJournal, RunRow},
 };
 
 /// The release this cozy is, or a dev build was built from (`0.25.0`, the RC's `0.26.0-dev`): what a release can fetch.

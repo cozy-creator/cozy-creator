@@ -285,3 +285,80 @@ async fn bind_resolves_artifact_digest_and_run_output_handles_without_local_file
     .unwrap_err();
     assert_eq!(err.code, "artifact_not_found");
 }
+
+#[test]
+fn sdxl_validate_refuses_array_and_object_edit_roles_while_allowing_references() {
+    let sdxl_builtin = api::builtins::find("sdxl").expect("sdxl builtin");
+    let sdxl_interface = sdxl_builtin.interface();
+    let sdxl_callable = sdxl_interface
+        .callables
+        .iter()
+        .find(|c| c.name == "image")
+        .expect("sdxl/image callable");
+    let file_digest = format!("sha256:{}", "a".repeat(64));
+
+    // 1. Array-form `references` with `role: "edit"` inside prompt object is refused.
+    let mut array_edit_doc: Map<String, Value> = serde_json::from_value(json!({
+        "instructions": {
+            "text": "Change <hero>'s jacket to crimson",
+            "references": [
+                {"key": "hero", "type": "image", "file": file_digest, "role": "edit"}
+            ]
+        }
+    }))
+    .unwrap();
+    let err_arr = validate("_/sdxl/image", None, sdxl_callable, &mut array_edit_doc).unwrap_err();
+    assert_eq!(err_arr.kind, Kind::Validation);
+    assert_eq!(err_arr.code, "edit_unsupported");
+
+    // 2. Object-form `references` with `role: "edit"` inside prompt object is refused.
+    let mut obj_edit_doc: Map<String, Value> = serde_json::from_value(json!({
+        "instructions": {
+            "text": "Change <hero>'s jacket to crimson",
+            "references": {
+                "hero": {"type": "image", "file": file_digest, "role": "edit"}
+            }
+        }
+    }))
+    .unwrap();
+    let err_obj = validate("sdxl/image", None, sdxl_callable, &mut obj_edit_doc).unwrap_err();
+    assert_eq!(err_obj.kind, Kind::Validation);
+    assert_eq!(err_obj.code, "edit_unsupported");
+
+    // 3. Top-level object-form `references` with `role: "edit"` is also refused.
+    let mut top_obj_edit_doc: Map<String, Value> = serde_json::from_value(json!({
+        "instructions": "Change jacket to crimson",
+        "references": {
+            "hero": {"type": "image", "file": file_digest, "role": "edit"}
+        }
+    }))
+    .unwrap();
+    let err_top = validate("_/sdxl/image", None, sdxl_callable, &mut top_obj_edit_doc).unwrap_err();
+    assert_eq!(err_top.kind, Kind::Validation);
+    assert_eq!(err_top.code, "edit_unsupported");
+
+    // 4. Plain `role: "reference"` (both array-form and object-form) continues to pass.
+    let mut array_ref_doc: Map<String, Value> = serde_json::from_value(json!({
+        "instructions": {
+            "text": "Portrait styled like <hero>",
+            "references": [
+                {"key": "hero", "type": "image", "file": file_digest, "role": "reference"}
+            ]
+        }
+    }))
+    .unwrap();
+    validate("_/sdxl/image", None, sdxl_callable, &mut array_ref_doc)
+        .expect("array-form role=reference must pass on SDXL");
+
+    let mut obj_ref_doc: Map<String, Value> = serde_json::from_value(json!({
+        "instructions": {
+            "text": "Portrait styled like <hero>",
+            "references": {
+                "hero": {"type": "image", "file": file_digest, "role": "reference"}
+            }
+        }
+    }))
+    .unwrap();
+    validate("_/sdxl/image", None, sdxl_callable, &mut obj_ref_doc)
+        .expect("object-form role=reference must pass on SDXL");
+}

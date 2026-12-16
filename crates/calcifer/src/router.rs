@@ -281,6 +281,9 @@ fn is_post_processor(tool: &CatalogTool, constraints: PromptConstraints) -> bool
 }
 
 fn is_edit_capable(tool: &CatalogTool, kind: &str) -> bool {
+    if !tool::supports_instruction_edit(&tool.package) {
+        return false;
+    }
     let func = tool.function.trim().to_ascii_lowercase();
     if matches!(func.as_str(), "edit" | "inpaint" | "retake") {
         return true;
@@ -321,7 +324,6 @@ fn is_edit_capable(tool: &CatalogTool, kind: &str) -> bool {
                         | "krea-2"
                         | "moss-image"
                         | "p-h3-image"
-                        | "sdxl"
                         | "anima"
                 )
         }
@@ -1741,7 +1743,7 @@ pub(crate) async fn route_with_backend_and_hub(
     )
 }
 
-/// High-level entry point used by both `POST /v1/projects/{id}/route` and `project/mod.rs::send()`:
+/// High-level entry point used by `project/mod.rs::send()`:
 /// refreshes the TensorHub expert catalog cache (bounded TTL with offline fallback), fetches
 /// benchmark routing scores + keyword-matched LoRAs, builds the installed [`ToolCatalog`], and
 /// runs Qwen4-35B routing via `backend`.
@@ -1956,6 +1958,7 @@ mod tests {
             }],
         );
         assert!(!edit_candidates.iter().any(|t| t.id == "acme/pure-t2i/image"));
+        assert!(!edit_candidates.iter().any(|t| t.id == "sdxl/image"));
         assert!(edit_candidates.iter().any(|t| t.id == "qwen-image-2/image"));
 
         // Video with `<first-frame:img>` restricts to video I2V tools.

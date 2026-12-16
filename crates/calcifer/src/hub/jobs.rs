@@ -17,6 +17,7 @@ use serde::de::DeserializeOwned;
 
 use super::{after::After, author, origin, packages, quantize, weights};
 use crate::{
+    store::RunJournal,
     Here,
     api::{Api, Refusal},
 };
