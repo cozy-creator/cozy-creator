@@ -1,24 +1,23 @@
-# What each escaped.tsv row's cell exercises, coarse on purpose: a doubtful path counts as changed. `verify.sh --release
-# --unchanged FILE` takes a required row that these gates did not run as UNCHANGED only when `git diff --name-only` between the
-# set of its last passing gate and the candidate set touches none of its paths but by versions alone (version-only.py; a
-# requirement on TensorFS or the Runtime counts as one when the row's tf: or rt: paths judge it) (Paul 11-18: a case is tested
-# only when it is new or its code changed). Every escaped.tsv row has a line; a row with none can only pass.
-# `@name<TAB>patterns` defines a macro; `<row><TAB>patterns`: space-separated `<repo>:<pathspec glob>`, `!` first takes one out.
-# Repos, each at the set's own commit: cr cozy-creator at cozy's (Engine, Calcifer), tf cozy-creator at TensorFS's (varena
-# too), rt cozy-runtime at the Runtime's, pk packages at the set's packages_ref, rg cozy-creator at the gate run's own commit
-# (the harness that ran the cell).
+# What each escaped.tsv row's cell exercises in unified cozy-creator, coarse on purpose: a doubtful path counts as changed.
+# `verify.sh --release --unchanged FILE` takes a required row that these gates did not run as UNCHANGED only when
+# `git diff --name-only` between the set of its last passing gate and the candidate set touches none of its paths
+# except by versions alone (version-only.py).
+# Repo keys inside cozy-creator:
+#   cr  cozy-creator at cozy's commit (Engine, Calcifer, CLI, API, Platform)
+#   st  cozy-creator at Strassen's commit/tag (crates/strassen, crates/cozy-runtime, crates/models, crates/llm, crates/varena*)
+#   rg  cozy-creator at the gate run's own harness commit
 @harness	rg:release-gate/* !rg:release-gate/README.md !rg:release-gate/verify.sh !rg:release-gate/version-only.py !rg:release-gate/promote.sh !rg:release-gate/defaults.sh !rg:release-gate/escaped*.tsv rg:release-gate/suites/contract/** rg:e2e/run.sh rg:e2e/test-hub.sh
-@run	rt:src/** rt:kernels/** rt:pyproject.toml rt:uv.lock tf:crates/tensorfs/** tf:crates/varena*/** tf:Cargo.lock cr:crates/engine/** cr:crates/calcifer/** cr:crates/cli/** cr:crates/executor-api/** cr:crates/api/** cr:crates/platform/** cr:crates/needs/** cr:Cargo.lock @harness
+@run	st:crates/cozy-runtime/** st:crates/strassen/** st:crates/strassen-*/** st:crates/models/** st:crates/llm/** st:crates/tensorfs/** st:crates/varena*/** cr:crates/engine/** cr:crates/calcifer/** cr:crates/cli/** cr:crates/executor-api/** cr:crates/api/** cr:crates/platform/** cr:crates/needs/** cr:Cargo.lock @harness
 @machine	cr:crates/engine/** cr:crates/calcifer/** cr:crates/cli/** cr:crates/api/** cr:crates/platform/** cr:Cargo.lock @harness
-prompt-lm-capture	@run pk:p-h3-image/** pk:sdxl/** pk:flux.3-klein/** rg:release-gate/suites/execution/**
-h3-u2-short-sparse	@run pk:minimax-h3/** rg:release-gate/suites/multi-gpu/** rg:release-gate/suites/execution/multi-gpu/**
-h3-u2-short-exchange	@run pk:minimax-h3/** rg:release-gate/suites/multi-gpu/** rg:release-gate/suites/execution/multi-gpu/**
-h3-u2-finetune-video	@run pk:minimax-h3/** rg:release-gate/suites/multi-gpu/** rg:release-gate/suites/execution/multi-gpu/**
-upscale-qwen-dists	@run pk:qwen-image-2/** rg:release-gate/suites/upscale/**
-upscale-seedvr2-dists	@run pk:seedvr2/** rg:release-gate/suites/upscale/**
+prompt-lm-capture	@run st:crates/models/p-h3-image/** st:crates/models/sdxl/** st:crates/models/flux* cr:crates/api/builtins/p-h3-image.json cr:crates/api/builtins/sdxl.json cr:crates/api/builtins/flux.3-klein.json rg:release-gate/suites/execution/**
+h3-u2-short-sparse	@run st:crates/models/minimax-h3/** cr:crates/api/builtins/minimax-h3.json rg:release-gate/suites/multi-gpu/** rg:release-gate/suites/execution/multi-gpu/**
+h3-u2-short-exchange	@run st:crates/models/minimax-h3/** cr:crates/api/builtins/minimax-h3.json rg:release-gate/suites/multi-gpu/** rg:release-gate/suites/execution/multi-gpu/**
+h3-u2-finetune-video	@run st:crates/models/minimax-h3/** cr:crates/api/builtins/minimax-h3.json rg:release-gate/suites/multi-gpu/** rg:release-gate/suites/execution/multi-gpu/**
+upscale-qwen-dists	@run st:crates/models/qwen-image-2/** cr:crates/api/builtins/qwen-image-2.json rg:release-gate/suites/upscale/**
+upscale-gan-dists	@run st:crates/models/upscale-dat2/** cr:crates/api/builtins/upscale-models.json rg:release-gate/suites/upscale/**
 rental-idle-through-updates	@machine rg:release-gate/suites/rentals/**
 rental-stop-closes	@machine rg:release-gate/suites/rentals/**
-edit-chain-hold	@run pk:qwen-image-2/** rg:release-gate/suites/edit/**
-edit-chain-crisp	@run pk:qwen-image-2/** rg:release-gate/suites/edit/**
-ltx-u2-t2v-video	@run pk:ltx-2.5/** rg:release-gate/suites/multi-gpu/** rg:release-gate/suites/execution/multi-gpu/**
+edit-chain-hold	@run st:crates/models/qwen-image-2/** cr:crates/api/builtins/qwen-image-2.json rg:release-gate/suites/edit/**
+edit-chain-crisp	@run st:crates/models/qwen-image-2/** cr:crates/api/builtins/qwen-image-2.json rg:release-gate/suites/edit/**
+ltx-u2-t2v-video	@run st:crates/models/ltx-2.5/** cr:crates/api/builtins/ltx-2.5.json rg:release-gate/suites/multi-gpu/** rg:release-gate/suites/execution/multi-gpu/**
 graphs-dynamic-cache	@run rg:release-gate/suites/graphs/**

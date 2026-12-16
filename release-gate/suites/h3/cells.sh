@@ -32,10 +32,10 @@ ABS='if . < 0 then -. else . end'
 # beats <seconds> <text> [<seconds> <text>]...: a shot's `beats:=` (gate.sh's one_beat makes one from prompt= and duration_s:=).
 beats() { echo "beats:=$(jq -cn '[$ARGS.positional | _nwise(2) | {duration: (.[0] | tonumber), description: .[1]}]' --args "$@")"; }
 
-# Regenerate-2K and SeedVR2: one 5 s shot, upscaled whole at each size.
-SHOT=$(pkg minimax-h3 generate) UP=$(pkg minimax-h3 upscale) SVR=$(pkg seedvr2 upscale)
+# Regenerate-2K and RelayVSR: one 5 s shot, upscaled whole at each size.
+SHOT=$(pkg minimax-h3 generate) UP=$(pkg minimax-h3 upscale) SVR=$(pkg relayvsr upscale)
 P="$SCENE, a painted shop sign reads OPEN, slow push-in, street sounds"
-SAVED=$ONLY; [[ $ONLY == *",regen-"* || $ONLY == *",seedvr2-2160p,"* ]] && ONLY="$ONLY,regen-768p,"
+SAVED=$ONLY; [[ $ONLY == *",regen-"* || $ONLY == *",relayvsr-2160p,"* ]] && ONLY="$ONLY,regen-768p,"
 cell regen-768p "$SHOT" prompt="$P" seed:=$((R + 70)) duration_s:=5
 ONLY=$SAVED
 REGEN_BOX=$(box regen_768p "$(video_of regen-768p)" "$P")
@@ -45,14 +45,14 @@ for r in 1080 1440 2160; do
   judge "regen-${r}p-frames" "regen-${r}p" ".structure_psnr >= 18 and .structure_ssim >= 0.5 and .flicker <= 2 and .lag_ms != null and (.lag_ms | $ABS) <= 10 and .corr >= 0.95" \
     regen "$(video_of regen-768p)"
 done
-cell seedvr2-2160p "$SVR" --file video="$(video_of regen-768p)" resolution=2160p seed:=$((R + 71))
-av seedvr2-2160p 2160
-# After the shot and Regenerate-2K, SeedVR2's lane is the one it gets on an empty card: the idle models leave for its
+cell relayvsr-2160p "$SVR" --file video="$(video_of regen-768p)" resolution=2160p seed:=$((R + 71))
+av relayvsr-2160p 2160
+# After the shot and Regenerate-2K, RelayVSR's lane is the one it gets on an empty card: the idle models leave for its
 # call, so it never resolves for the free bytes beside them (pawoo 22998, Engine 0.14.3: "no lane ... fits 0.3 GiB
 # free ... streaming the rest" on a 24 GB card it then had to itself; holds from #2319's Engine).
-if [ -f seedvr2-2160p.number ]; then
-  w=$(grep -o 'no lane of [^"]*' "$OUT/seedvr2-2160p.ndjson" 2>/dev/null | head -1)
-  expect seedvr2-lane "$([ -z "$w" ] && echo PASS || echo FAIL)" "${w:-resolved for the card, nothing streamed}"
+if [ -f relayvsr-2160p.number ]; then
+  w=$(grep -o 'no lane of [^"]*' "$OUT/relayvsr-2160p.ndjson" 2>/dev/null | head -1)
+  expect relayvsr-lane "$([ -z "$w" ] && echo PASS || echo FAIL)" "${w:-resolved for the card, nothing streamed}"
 fi
 if [[ $ONLY == *",regen-2160p-15s,"* ]]; then
   P15="$SCENE at night, rain on the windows, a neon sign reads CAFE, rain and footsteps"

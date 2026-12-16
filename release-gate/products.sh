@@ -1,9 +1,8 @@
-# The first-party packages' cells, sourced by suites runtime and packages: one function per package, its default call
-# with a scenario prompt and its own seed. A cell that takes another's output (SeedVR2 H3's clip, BiRefNet Klein's image,
-# Qwen-Image's edits its render) falls back to the gate's reference when that one did not run. The describer reads the
-# checked-in ref/seed.jpg, so both arms of a comparison caption the same picture.
-PRODUCTS=(minimax-h3 seedvr2 sdxl flux.3-klein qwen-image-2 anima birefnet qwen3 fibo-2 hidream-o1 moss-image qwen-image
-  flux-2 ideogram-4 krea-2 p-h3-image minimax-h3-image ltx-2.5 relayvsr orbit pan2 hunyuan-image-3)
+# The first-party built-in packages' cells, sourced by suites escaped and packages: one function per package, its default
+# call with a scenario prompt and its own seed. Executed directly by the unified Rust `cozy` + Strassen runtime (no external
+# `packages` checkout required). A cell that takes another's output falls back to the gate's reference when that one did not run.
+PRODUCTS=(minimax-h3 sdxl flux.3-klein qwen-image-2 anima birefnet qwen3 fibo-2 hidream-o1 moss-image
+  flux-2 ideogram-4-6 krea-2 p-h3-image minimax-h3-image ltx-2.5 relayvsr orbit hunyuan-image-3)
 # --first runs these packages before the rest, in its order: a clean standalone number before models stack.
 [ -z "$FIRST" ] || mapfile -t PRODUCTS < <(tr , '\n' <<< "$FIRST"; printf '%s\n' "${PRODUCTS[@]}" | grep -vxF -f <(tr , '\n' <<< "$FIRST"))
 product() {
@@ -192,11 +191,12 @@ product_flux_2() {
   cell flux2 "$(pkg flux-2 generate_turbo)" prompt="$SCENE, a chalkboard by the door reads \"OPEN 9-5\", photo" seed:=$((R + 24))
   refs flux2-refs flux-2 generate_turbo $((R + 25))
 }
-# Ideogram 4 draws lettering: the card's words are the check (a grey safety card is a warning, not a pass).
-product_ideogram_4() {
-  cell ideogram "$(pkg ideogram-4 generate)" prompt="$OBJECT on a shop counter beside a hand-lettered card that reads \"FRESH TODAY\", photo" \
+# Ideogram 4.6 draws lettering: the card's words are the check (a grey safety card is a warning, not a pass).
+product_ideogram_4_6() {
+  cell ideogram "$(pkg ideogram-4-6 generate)" prompt="$OBJECT on a shop counter beside a hand-lettered card that reads \"FRESH TODAY\", photo" \
     seed:=$((R + 26))
 }
+product_ideogram_4() { product_ideogram_4_6 "$@"; }
 product_krea_2() { cell krea "$(pkg krea-2 generate)" prompt="$CHAR under a neon sign that reads \"NIGHT MARKET\", photo" seed:=$((R + 27)); }
 # xs-208: the first-party packages the 0.26.0 gate logged as "has no product cells", each by its default call (Qwen3.6's is
 # product_qwen3's writer).

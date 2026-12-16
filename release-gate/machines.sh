@@ -101,31 +101,48 @@ pod_dev() {
     grep -x 'dev = true'
 }
 
-# tag_built <cozy_runtime|tensorfs> <version>: a candidate asked by version is the build of its own tag (coordinator 11-17,
-# xs-208). A machine accepts a GitHub prerelease only when its SHA256SUMS is signed by its publish workflow at master or the
-# version's tag (cozy-creator platform::release); one built on release/* is refused `unattested` on the pod (session
-# 43770496433), after a rental. Read here at $0: nothing printed when the release's signer is master or the tag, or it has no
-# GitHub release (cozy says what's wrong with it); else why, and a status of 1.
+# tag_built <cozy|strassen> <version|tag>: a candidate asked by version/tag is verified signed by its publish workflow
+# (crates/platform/src/release.rs). Read here at $0: nothing printed when valid (or when no release exists on GitHub yet);
+# else why, and status 1. Retired Python tags (cozy_runtime, tensorfs) are explicitly refused.
 tag_built() {
-  local repo tag workflow dir signer
+  local repo=cozy-creator/cozy-creator tag workflow bundle signer
   case $1 in
-    cozy_runtime) repo=cozy-creator/cozy-runtime tag=v$2 workflow=runtime-publish.yaml ;;
-    tensorfs) echo "tag_built: tensorfs Python wheel publishing is retired (tensorfs-publish.yaml removed)"; return 1 ;;
-    *) echo "tag_built: no publish workflow for $1"; return 1 ;;
+    cozy)
+      tag=v${2#v} workflow=cozy-publish.yaml bundle="cozy-x86_64-unknown-linux-gnu.tar.gz.sigstore.jsonl" ;;
+    strassen)
+      tag=$2
+      if [ "$tag" = strassen-rc-dev ]; then
+        workflow=strassen-rc-dev.yaml bundle="strassen-rc-dev-manifest.json.sigstore.jsonl"
+      else
+        [[ $tag =~ ^strassen-(v|rc-)[A-Za-z0-9._-]+$ ]] || { echo "tag_built: '$tag' is not a valid strassen release tag (expected strassen-v* or strassen-rc-*)"; return 1; }
+        workflow=strassen-publish.yaml bundle="STRASSEN-SHA256SUMS.sigstore.jsonl"
+      fi ;;
+    cozy_runtime | tensorfs)
+      echo "tag_built: legacy Python $1 publishing is retired; pass cozy or strassen instead"
+      return 1 ;;
+    *)
+      echo "tag_built: no publish workflow for $1"
+      return 1 ;;
   esac
+  local dir
   dir=$(mktemp -d) || return 1
-  gh release download "$tag" -R "$repo" -p SHA256SUMS.sigstore.jsonl -D "$dir" > /dev/null 2>&1 || { rm -rf "$dir"; return 0; }
+  if ! gh release download "$tag" -R "$repo" -p "$bundle" -D "$dir" > /dev/null 2>&1; then
+    rm -rf "$dir"
+    echo "tag_built: $1 release '$tag' ($bundle) not found on $repo"
+    return 1
+  fi
   signer=$(python3 -I -c '
 import base64, json, sys
 material = json.loads(open(sys.argv[1]).readline()).get("verificationMaterial", {})
 raw = (material.get("certificate") or {}).get("rawBytes") or (material.get("x509CertificateChain") or {}).get("certificates", [{}])[0].get("rawBytes")
-sys.stdout.buffer.write(base64.b64decode(raw))' "$dir/SHA256SUMS.sigstore.jsonl" 2> /dev/null \
+sys.stdout.buffer.write(base64.b64decode(raw))' "$dir/$bundle" 2> /dev/null \
     | openssl x509 -inform der -noout -text 2> /dev/null | grep -aoE "$workflow@refs/[A-Za-z0-9._/-]+" | head -1)
   rm -rf "$dir"
   case ${signer#*@} in
     refs/heads/master | "refs/tags/$tag") return 0 ;;
+    refs/heads/rc/*) [ "$1" = strassen ] && return 0 ;;
   esac
-  echo "$1 $2's prerelease is signed by ${signer:-no $workflow certificate}, not master or refs/tags/$tag: build it from the tag (gh workflow run $workflow -R $repo --ref $tag), or pass the wheel as a URL#sha256"
+  echo "$1 $tag is signed by ${signer:-no $workflow certificate}, not master or refs/tags/$tag${1:+ (or refs/heads/rc/* for strassen)}: pass an attested release tag or local bundle"
   return 1
 }
 

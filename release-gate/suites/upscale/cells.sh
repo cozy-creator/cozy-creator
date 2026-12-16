@@ -33,8 +33,7 @@
 #   score the same from the Hub, 44555685735): the bar 50%, the design's phase-1 bar.
 UPSCALERS=(
   "qwen qwen-image-2/upscale konqi-friends,hokusai-wave,kiki 0.30 ledger seed:=42"
-  "seedvr2 seedvr2/upscale_image kiki,hokusai-wave,revoy-shichimi 0.50 - seed:=42"
-  "seedvr2-color seedvr2/upscale_image konqi-graphics,konqi-utility,konqi-plasma 0.83 - seed:=42"
+  "gan-1080p upscale-models/upscale_image kiki,hokusai-wave,revoy-shichimi 0.50 - resolution=1080p"
   "gan upscale-models/upscale_image konqi-friends,hokusai-wave,kiki 0.50 -"
 )
 UPSCALE=$HERE/suites/upscale/fixtures UPSCALE_PY=${RUNNER_TEMP:-/tmp}/upscale-iqa

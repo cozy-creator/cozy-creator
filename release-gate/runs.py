@@ -459,6 +459,19 @@ class Run:
         return sum(((m.get('attribution') or {}).get('stages') or {}).get(name, {}).get('total_ms') or 0 for m in self.measurements)
 
     @property
+    def stages(self) -> dict[str, float]:
+        """Attribution stage durations in ms summed across the run and its calls."""
+        out: dict[str, float] = {}
+        for m in self.measurements:
+            for k, st in ((m.get('attribution') or {}).get('stages') or {}).items():
+                if k.startswith('host · '):
+                    continue
+                total = st.get('total_ms')
+                if isinstance(total, (int, float)) and not isinstance(total, bool):
+                    out[k] = round(out.get(k, 0.0) + float(total), 2)
+        return out
+
+    @property
     def legs(self) -> dict[str, float]:
         """Its executors' start legs (`execution.executor` and `construction` `legs_ms`), the largest of each, in ms: a host's CPU
         shows in fork, cuda_init and package_import (euclase 11-10: 2-4x a normal 4090 host's)."""
@@ -545,6 +558,7 @@ class Cell(TypedDict):
     host: dict[str, int]
     steady_ms: int | None
     sm_mhz: NotRequired[int | None]
+    stages: NotRequired[dict[str, float]]
     files: list[str]
 
 
@@ -562,8 +576,10 @@ class Good(TypedDict, total=False):
     vram_mb: int | None
     sm_mhz: int | None
     throttled: bool
+    status: str
     blocking: dict[str, int]
     host: dict[str, int]
+    stages: dict[str, float]
     label: str
     at: str
 
@@ -573,10 +589,37 @@ class CellHistory(TypedDict, total=False):
 
 
 class QualityRef(TypedDict, total=False):
-    """A video cell's adherence on one prompt and seed (`key`), held for the next gate."""
+    """A cell's quality reference metrics (`key`/adherence/CLIP/PickScore/DINOv2/SSIM) held for the next gate."""
     key: str
     adherence: float
+    pickscore: float
+    clip_t: float
+    clip_i: float
+    dinov2_i: float
+    ssim: float
+    ref_file: str
     label: str
+
+
+class QualityEvalRef(TypedDict, total=False):
+    """Aggregate `cozy-eval` reference metrics held in the SKU baseline."""
+    pickscore_mean: float
+    clip_t_mean: float
+    clip_i_mean: float
+    dinov2_i_mean: float
+    ssim_mean: float
+    label: str
+
+
+class QualityTolerances(TypedDict, total=False):
+    max_warm_regression_pct: float
+    rolling_bar_pct: float
+    vram_regression_pct: float
+    pickscore_drop_max: float
+    clip_drop_max: float
+    dinov2_drop_max: float
+    ssim_min: float
+    ssim_drop_max: float
 
 
 class QualityPass(TypedDict):
@@ -588,9 +631,14 @@ class QualityPass(TypedDict):
 
 class Baseline(TypedDict, total=False):
     """The SKU's baseline file (gate-<SKU>.json): each cell's passes and each check's history."""
+    schema_version: int
+    template: bool
     sku: str
+    software: dict[str, str]
+    tolerances: QualityTolerances
     cells: dict[str, CellHistory]
     quality_ref: dict[str, QualityRef]
+    quality_eval: QualityEvalRef
     quality: list[QualityPass]
 
 

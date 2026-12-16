@@ -1,0 +1,174 @@
+{
+  "schema_version": 2,
+  "template": true,
+  "sku": "rtx-4090",
+  "software": {
+    "cozy": "0.29.0",
+    "strassen": "strassen-v0.29.15",
+    "executor_backend": "strassen",
+    "executor_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "tolerances": {
+    "max_warm_regression_pct": 0.10,
+    "rolling_bar_pct": 0.05,
+    "vram_regression_pct": 0.10,
+    "pickscore_drop_max": 0.02,
+    "clip_drop_max": 0.03,
+    "dinov2_drop_max": 0.04,
+    "ssim_min": 0.85,
+    "ssim_drop_max": 0.05
+  },
+  "cells": {
+    "quality-sdxl": {
+      "good": [
+        {
+          "run": 1,
+          "target": "sdxl/generate",
+          "gemm": [["int8", "cozy-int8"]],
+          "attention": ["sdpa"],
+          "graphs": "native",
+          "status": "completed",
+          "execution_ms": 4200,
+          "to_step1_ms": 950,
+          "step1_ms": 220,
+          "steady_ms": 145,
+          "vram_mb": 4600,
+          "sm_mhz": 2520,
+          "stages": {
+            "encode_prompt": 110.0,
+            "denoise": 2950.0,
+            "vae_decode": 410.0
+          },
+          "blocking": {},
+          "host": {"cuda_init": 850},
+          "label": "template-v0.1.0",
+          "at": "2026-12-15T00:00Z"
+        }
+      ]
+    },
+    "quality-klein": {
+      "good": [
+        {
+          "run": 2,
+          "target": "flux.3-klein/generate_turbo",
+          "gemm": [["int8", "cozy-int8"]],
+          "attention": ["sage"],
+          "graphs": "native",
+          "status": "completed",
+          "execution_ms": 9800,
+          "to_step1_ms": 2100,
+          "step1_ms": 520,
+          "steady_ms": 410,
+          "vram_mb": 11200,
+          "sm_mhz": 2520,
+          "stages": {
+            "upsampling prompt": 980.0,
+            "encode": 380.0,
+            "denoise": 6900.0,
+            "vae_decode": 740.0
+          },
+          "blocking": {},
+          "host": {"cuda_init": 850},
+          "label": "template-v0.1.0",
+          "at": "2026-12-15T00:00Z"
+        }
+      ]
+    },
+    "quality-qwen2": {
+      "good": [
+        {
+          "run": 3,
+          "target": "qwen-image-2/generate_turbo",
+          "gemm": [["int8", "cozy-int8"]],
+          "attention": ["sage"],
+          "graphs": "native",
+          "status": "completed",
+          "execution_ms": 6400,
+          "to_step1_ms": 1800,
+          "step1_ms": 650,
+          "steady_ms": 590,
+          "vram_mb": 13400,
+          "sm_mhz": 2520,
+          "stages": {
+            "encode": 420.0,
+            "denoise": 4500.0,
+            "vae_decode": 620.0
+          },
+          "blocking": {},
+          "host": {"cuda_init": 850},
+          "label": "template-v0.1.0",
+          "at": "2026-12-15T00:00Z"
+        }
+      ]
+    },
+    "h3": {
+      "good": [
+        {
+          "run": 4,
+          "target": "minimax-h3/generate",
+          "gemm": [["int8", "cozy-int8"]],
+          "attention": ["sol-attn"],
+          "graphs": "native",
+          "status": "completed",
+          "execution_ms": 330000,
+          "to_step1_ms": 58000,
+          "step1_ms": 45000,
+          "steady_ms": 28500,
+          "vram_mb": 16800,
+          "sm_mhz": 2520,
+          "stages": {
+            "condition_text": 4200.0,
+            "denoise": 295000.0,
+            "decode_video": 18000.0,
+            "decode_audio": 1400.0
+          },
+          "blocking": {},
+          "host": {"cuda_init": 860},
+          "label": "template-v0.1.0",
+          "at": "2026-12-15T00:00Z"
+        }
+      ]
+    }
+  },
+  "quality_ref": {
+    "quality-sdxl": {
+      "adherence": 0.34,
+      "clip_t": 0.34,
+      "pickscore": 0.22,
+      "ssim": 0.95,
+      "label": "template-v0.1.0"
+    },
+    "quality-klein": {
+      "adherence": 0.35,
+      "clip_t": 0.35,
+      "pickscore": 0.23,
+      "dinov2_i": 0.82,
+      "ssim": 0.94,
+      "label": "template-v0.1.0"
+    },
+    "quality-qwen2": {
+      "adherence": 0.36,
+      "clip_t": 0.36,
+      "pickscore": 0.24,
+      "dinov2_i": 0.85,
+      "ssim": 0.94,
+      "label": "template-v0.1.0"
+    }
+  },
+  "quality_eval": {
+    "pickscore_mean": 0.23,
+    "clip_t_mean": 0.35,
+    "clip_i_mean": 0.80,
+    "dinov2_i_mean": 0.83,
+    "ssim_mean": 0.94,
+    "label": "template-v0.1.0"
+  },
+  "quality": [
+    {
+      "sharpness": 0.78,
+      "adherence": 0.35,
+      "cells": {},
+      "label": "template-v0.1.0"
+    }
+  ]
+}

@@ -20,8 +20,9 @@ import statistics
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-# Owner's regression bar: 5% over baseline unless measured noise + pod variance is wider.
+# Owner's statistical regression bar (5%) and fail-loud warm latency ceiling (10%) over baseline.
 BAR = 0.05
+MAX_WARM_REGRESSION_PCT = 0.10
 # Single-run relative SD floor on one pod (0.8%), cross-pod SD after SM-clock scaling (1.4%),
 # and cross-pod SD unscaled (3.2%). Calibrated in release-gate/bench.py.
 SD_FLOOR = 0.008
@@ -61,6 +62,38 @@ class RatioJudgment:
     scaled: bool
     regressed: bool
     improved: bool
+
+
+@dataclass(frozen=True)
+class StageDiff:
+    """Per-stage latency delta between baseline and candidate in milliseconds."""
+
+    stage: str
+    baseline_ms: float
+    candidate_ms: float
+    delta_ms: float
+    pct: float | None
+
+
+@dataclass(frozen=True)
+class CellGateOutcome:
+    """Fail-loud latency and completion gate verdict for one cell against its baseline."""
+
+    cell: str
+    passed: bool
+    reasons: tuple[str, ...]
+    stage_diffs: tuple[StageDiff, ...]
+    formatted_diff: str
+
+
+@dataclass(frozen=True)
+class BaselineGateReport:
+    """Structured verdict comparing candidate cells against a committed per-SKU baseline."""
+
+    passed: bool
+    failures: tuple[str, ...]
+    cell_outcomes: tuple[CellGateOutcome, ...]
+    summary: str
 
 
 def _as_float(v: object) -> float | None:
@@ -229,3 +262,257 @@ def throttled_reason(driver_rows: Sequence[Mapping[str, object]]) -> str:
                 f"({d.get('sm_mhz_mean')} of {d.get('sm_mhz_limit')} MHz, {d.get('temperature_max_c')} C)"
             )
     return '; '.join(said[g] for g in sorted(said))
+
+
+def extract_stages(entry: Mapping[str, object]) -> dict[str, float]:
+    """Extract numeric `{stage_name: ms}` from a cell summary or baseline history entry."""
+    stages = entry.get('stages')
+    if isinstance(stages, Mapping):
+        return {
+            str(k): v
+            for k, raw in stages.items()
+            if (v := _as_float(raw)) is not None
+        }
+    good = entry.get('good')
+    if isinstance(good, Sequence) and not isinstance(good, (str, bytes)):
+        for item in reversed(good):
+            if isinstance(item, Mapping) and not item.get('throttled'):
+                found = extract_stages(item)
+                if found:
+                    return found
+    return {}
+
+
+def compute_stage_diffs(
+    base_stages: Mapping[str, float],
+    cand_stages: Mapping[str, float],
+) -> list[StageDiff]:
+    """Compute per-stage deltas sorted by absolute latency impact descending."""
+    diffs: list[StageDiff] = []
+    for stage in sorted(set(base_stages) | set(cand_stages)):
+        b = _as_float(base_stages.get(stage)) or 0.0
+        c = _as_float(cand_stages.get(stage)) or 0.0
+        delta = c - b
+        pct = (delta / b) if b > 0 else None
+        diffs.append(StageDiff(stage=stage, baseline_ms=b, candidate_ms=c, delta_ms=delta, pct=pct))
+    diffs.sort(key=lambda d: (-abs(d.delta_ms), d.stage))
+    return diffs
+
+
+def format_stage_diff(
+    base_stages: Mapping[str, float],
+    cand_stages: Mapping[str, float],
+    *,
+    max_stages: int = 6,
+) -> str:
+    """Format a concise per-stage latency diff summary."""
+    diffs = compute_stage_diffs(base_stages, cand_stages)
+    if not diffs:
+        return ''
+    parts: list[str] = []
+    for d in diffs[:max_stages]:
+        pct_s = f', {d.pct:+.1%}' if d.pct is not None else ''
+        parts.append(f'{d.stage} {d.baseline_ms:.0f}->{d.candidate_ms:.0f}ms ({d.delta_ms:+.0f}ms{pct_s})')
+    if len(diffs) > max_stages:
+        parts.append(f'+{len(diffs) - max_stages} more stages')
+    return 'stages: ' + ', '.join(parts)
+
+
+def is_oom_or_error(entry: Mapping[str, object]) -> str | None:
+    """Return a clear failure message if a cell errored, OOMed, or failed to complete."""
+    failed = entry.get('failed')
+    if isinstance(failed, Sequence) and not isinstance(failed, (str, bytes)) and len(failed) > 0:
+        return '; '.join(str(x) for x in failed[:3])
+    status = entry.get('status')
+    reason = str(entry.get('reason') or entry.get('error') or '')
+    oom_tokens = ('oom', 'out of memory', 'device_out_of_memory', 'memory_exhausted', 'does_not_fit')
+    if reason and any(tok in reason.lower() for tok in oom_tokens):
+        return f'OOM/capacity failure: {reason}'
+    if isinstance(status, str) and status and status.lower() not in ('completed', 'passed', 'ok'):
+        return f'status={status}' + (f' ({reason})' if reason else '')
+    if entry.get('passed') is False:
+        return reason or 'passed=false'
+    return None
+
+
+def _metric_series(entry: Mapping[str, object], key: str) -> list[float]:
+    good = entry.get('good')
+    if isinstance(good, Sequence) and not isinstance(good, (str, bytes)):
+        vals = [
+            v
+            for row in good
+            if isinstance(row, Mapping) and not row.get('throttled') and (v := _as_float(row.get(key))) is not None
+        ]
+        if vals:
+            return vals
+    warm = entry.get('warm')
+    if isinstance(warm, Mapping) and (v := _as_float(warm.get(key))) is not None:
+        return [v]
+    if (v := _as_float(entry.get(key))) is not None:
+        return [v]
+    return []
+
+
+def _metric_value(entry: Mapping[str, object], key: str) -> float | None:
+    warm = entry.get('warm')
+    if isinstance(warm, Mapping) and (v := _as_float(warm.get(key))) is not None:
+        return v
+    return _as_float(entry.get(key))
+
+
+def _baseline_passed(entry: Mapping[str, object], metric_keys: Sequence[str]) -> bool:
+    if is_oom_or_error(entry) is not None:
+        return False
+    status = entry.get('status')
+    if isinstance(status, str) and status.lower() in ('completed', 'passed', 'ok'):
+        return True
+    return any(_metric_series(entry, k) for k in metric_keys)
+
+
+def _baseline_clock_mhz(entry: Mapping[str, object]) -> float | None:
+    good = entry.get('good')
+    if isinstance(good, Sequence) and not isinstance(good, (str, bytes)):
+        clocks = [
+            v
+            for row in good[-ROLLING_WINDOW:]
+            if isinstance(row, Mapping) and not row.get('throttled')
+            and (v := _as_float(row.get('sm_mhz') or row.get('clock_mhz'))) is not None and v > 0
+        ]
+        if clocks:
+            return float(statistics.median(clocks))
+    warm = entry.get('warm')
+    if isinstance(warm, Mapping) and (v := _as_float(warm.get('clock_mhz') or warm.get('sm_mhz'))) is not None and v > 0:
+        return v
+    if (v := _as_float(entry.get('sm_mhz') or entry.get('clock_mhz'))) is not None and v > 0:
+        return v
+    return None
+
+
+def evaluate_baseline_gate(
+    candidate_cells: Mapping[str, Mapping[str, object]],
+    baseline: Mapping[str, object],
+    *,
+    max_warm_regression_pct: float | None = None,
+    metric_keys: Sequence[str] = ('steady_ms', 'warm_ms', 'execution_ms', 'total_ms'),
+    floor_ms: float = 0.0,
+) -> BaselineGateReport:
+    """Fail-loud latency & completion gate against a committed per-SKU baseline.
+
+    Fails loudly when:
+    1. Any cell that passed in the baseline is missing, OOMs, or errors in the candidate.
+    2. Warm median latency regresses more than `max_warm_regression_pct` (default 10%) vs baseline,
+       including clear per-stage diff output when stage timings are recorded.
+    """
+    tolerances = baseline.get('tolerances')
+    bar = max_warm_regression_pct
+    if bar is None and isinstance(tolerances, Mapping):
+        bar = _as_float(tolerances.get('max_warm_regression_pct'))
+    limit_pct = MAX_WARM_REGRESSION_PCT if bar is None else bar
+
+    base_cells_obj = baseline.get('cells')
+    if not isinstance(base_cells_obj, Mapping) or not base_cells_obj:
+        msg = 'baseline has no cells mapping to judge'
+        return BaselineGateReport(passed=False, failures=(msg,), cell_outcomes=(), summary=f'baseline gate FAILED: {msg}')
+
+    same_pod = False
+    outcomes: list[CellGateOutcome] = []
+    failures: list[str] = []
+    passing_baseline_cells = 0
+
+    for cell_name, raw_base in sorted(base_cells_obj.items()):
+        if not isinstance(raw_base, Mapping) or not _baseline_passed(raw_base, metric_keys):
+            continue
+        passing_baseline_cells += 1
+        base_stages = extract_stages(raw_base)
+        cand = candidate_cells.get(cell_name)
+        if cand is None:
+            reason = f'{cell_name}: missing in candidate (passed in baseline)'
+            diff_text = format_stage_diff(base_stages, {})
+            outcomes.append(CellGateOutcome(cell=cell_name, passed=False, reasons=(reason,), stage_diffs=(), formatted_diff=diff_text))
+            failures.append(reason)
+            continue
+
+        cand_stages = extract_stages(cand)
+        stage_diffs = tuple(compute_stage_diffs(base_stages, cand_stages))
+        diff_text = format_stage_diff(base_stages, cand_stages)
+        cell_reasons: list[str] = []
+
+        cand_err = is_oom_or_error(cand)
+        if cand_err is not None:
+            msg = f'{cell_name}: failed in candidate where baseline passed ({cand_err})'
+            if diff_text:
+                msg += f' [{diff_text}]'
+            cell_reasons.append(msg)
+
+        cand_mhz = _as_float(cand.get('sm_mhz') or cand.get('clock_mhz'))
+        if cand_mhz is None and isinstance(cand.get('warm'), Mapping):
+            warm_map = cand['warm']
+            if isinstance(warm_map, Mapping):
+                cand_mhz = _as_float(warm_map.get('clock_mhz') or warm_map.get('sm_mhz'))
+        base_mhz = _baseline_clock_mhz(raw_base)
+        capped = bool(cand.get('capped'))
+
+        base_timing_keys: list[str] = []
+        matched_timing = 0
+        for key in metric_keys:
+            base_vals = _metric_series(raw_base, key)
+            if base_vals:
+                base_timing_keys.append(key)
+            cand_val = _metric_value(cand, key)
+            if not base_vals or cand_val is None:
+                continue
+            matched_timing += 1
+            rb = rolling_baseline(base_vals)
+            if rb.median <= 0:
+                continue
+            raw, cal, scaled = clock_scale_ratio(
+                cand_val,
+                rb.median,
+                cand_mhz=cand_mhz if key in ('steady_ms', 'warm_ms') else None,
+                base_mhz=base_mhz if key in ('steady_ms', 'warm_ms') else None,
+                same_pod=same_pod,
+                capped=capped,
+            )
+            if cal > 1.0 + limit_pct and (cand_val - rb.median) > floor_ms:
+                cal_note = f' (clock-cal {cal - 1:+.1%}, raw {raw - 1:+.1%})' if scaled else f' ({cal - 1:+.1%})'
+                msg = (
+                    f'{cell_name}: {key} regressed {rb.median:.0f}->{cand_val:.0f}ms{cal_note}, '
+                    f'over +{limit_pct:.0%} ceiling'
+                )
+                if diff_text:
+                    msg += f' [{diff_text}]'
+                cell_reasons.append(msg)
+
+        if cand_err is None and base_timing_keys and matched_timing == 0:
+            cell_reasons.append(
+                f'{cell_name}: candidate reported status={cand.get("status", "completed")!r} '
+                f'with all timing metrics missing (baseline has {", ".join(base_timing_keys)})'
+            )
+
+        passed = not cell_reasons
+        outcomes.append(
+            CellGateOutcome(
+                cell=cell_name,
+                passed=passed,
+                reasons=tuple(cell_reasons),
+                stage_diffs=stage_diffs,
+                formatted_diff=diff_text,
+            )
+        )
+        failures.extend(cell_reasons)
+
+    if passing_baseline_cells == 0:
+        msg = 'baseline has zero passing cells to judge'
+        failures.append(msg)
+
+    summary = (
+        f'baseline gate: {sum(1 for o in outcomes if o.passed)}/{len(outcomes)} cells passed'
+        if not failures
+        else f'baseline gate FAILED: {len(failures)} regression(s) over +{limit_pct:.0%}/completion bar'
+    )
+    return BaselineGateReport(
+        passed=not failures,
+        failures=tuple(failures),
+        cell_outcomes=tuple(outcomes),
+        summary=summary,
+    )
