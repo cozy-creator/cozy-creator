@@ -3,8 +3,8 @@
 //! The data filesystem belongs to the mount provider. This crate stores only a random
 //! printable filesystem secret, independently wrapped by a human passphrase (Argon2id, every
 //! lane the machine has) and by a high-entropy recovery secret (HKDF-SHA256), each with
-//! AES-256-GCM. Format 2 keybags (both slots Argon2id, one lane) still open. Copying the encrypted
-//! project and its keybag is enough for offline recovery; no account service is involved.
+//! AES-256-GCM. Copying the encrypted project and its keybag is enough for offline recovery;
+//! no account service is involved.
 //!
 //! Keybags deliberately have no plaintext secret fields. Unlocked values redact Debug,
 //! cannot be serialized, and zeroize on drop. Callers must pass filesystem secrets through
@@ -54,12 +54,11 @@ impl fmt::Debug for SecretString {
 
 /// Filename kept beside an encrypted project's backing directory, not inside its mount.
 pub const KEYBAG_FILE: &str = "project.vault.keys.json";
-/// Portable keybag format version: 3 writes the recovery slot with HKDF and the passphrase slot
-/// with the machine's lanes (cl-995); 2's keybags still open.
-pub const FORMAT_VERSION: u32 = 3;
-const LEGACY_FORMAT: u32 = 2;
-/// The secret payload inside each envelope, unchanged since format 2.
-const PAYLOAD_VERSION: u32 = 2;
+/// Portable keybag format version: writes the passphrase slot with Argon2id (using the
+/// machine's lanes) and the recovery slot with HKDF-SHA256.
+pub const FORMAT_VERSION: u32 = 1;
+/// The secret payload version inside each envelope.
+const PAYLOAD_VERSION: u32 = 1;
 /// The named cipher/encoding suite for the small key envelopes, not the filesystem data.
 pub const ENVELOPE_SUITE: &str = "argon2id-v19-aes256gcm-v1";
 /// Maximum size of a portable keybag accepted from disk.
@@ -67,12 +66,10 @@ pub const MAX_KEYBAG_BYTES: u64 = 64 * 1024;
 // Fixed, validated before KDF work. A received keybag cannot request arbitrary resources.
 const KDF_MEMORY_KIB: u32 = 256 * 1024;
 const KDF_ITERATIONS: u32 = 3;
-/// Format 2's one lane; a passphrase slot now takes the machine's lanes, at most this many.
-const KDF_LEGACY_LANES: u32 = 1;
 const KDF_MAX_LANES: u32 = 8;
 const KDF_ARGON2: &str = "argon2id";
 const KDF_HKDF: &str = "hkdf-sha256";
-const RECOVERY_INFO: &[u8] = b"cozy-project-vault-recovery-v3";
+const RECOVERY_INFO: &[u8] = b"cozy-project-vault-recovery-v1";
 const MAX_SECRET_PAYLOAD: usize = 2048;
 const RECOVERY_PREFIX: &str = "cozy1";
 
@@ -362,8 +359,20 @@ impl Keybag {
         let document: serde_json::Value =
             serde_json::from_slice(bytes).map_err(|_| Error::Format("invalid keybag JSON"))?;
         let version = document.get("format_version").and_then(serde_json::Value::as_u64);
-        if version != Some(u64::from(FORMAT_VERSION)) && version != Some(u64::from(LEGACY_FORMAT)) {
+        if version != Some(u64::from(FORMAT_VERSION)) {
             return Err(Error::Unsupported);
+        }
+        // Reject abandoned pre-v0.1 format_version: 1 keybags that omitted per-envelope `kdf`.
+        for slot in ["passphrase_envelope", "recovery_envelope"] {
+            if document.get(slot).is_some_and(|env| {
+                env.is_object()
+                    && env
+                        .get("kdf")
+                        .and_then(serde_json::Value::as_str)
+                        .is_none_or(str::is_empty)
+            }) {
+                return Err(Error::Unsupported);
+            }
         }
         let keybag: Self =
             serde_json::from_value(document).map_err(|_| Error::Format("invalid keybag JSON"))?;
@@ -500,12 +509,7 @@ impl Keybag {
     }
 
     fn validate(&self) -> Result<()> {
-        let legacy = self.format_version == LEGACY_FORMAT;
-        if !(legacy || self.format_version == FORMAT_VERSION) || self.envelope_suite != ENVELOPE_SUITE {
-            return Err(Error::Unsupported);
-        }
-        // Format 2 holds only its own envelopes; 3 also any one not yet rewrapped.
-        if legacy && !(self.passphrase_envelope.kdf.is_empty() && self.recovery_envelope.kdf.is_empty()) {
+        if self.format_version != FORMAT_VERSION || self.envelope_suite != ENVELOPE_SUITE {
             return Err(Error::Unsupported);
         }
         validate_project_id(&self.project_id)?;
@@ -551,7 +555,7 @@ fn check_passphrase(value: &SecretString) -> Result<()> {
 
 fn key_fingerprint(secret: &[u8]) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"cozy-project-vault-key-v2\0");
+    hash.update(b"cozy-project-vault-key-v1\0");
     hash.update(secret);
     hex::encode(hash.finalize())
 }
@@ -571,9 +575,7 @@ fn encode_secret(secret: &ProjectSecret) -> Result<Zeroizing<Vec<u8>>> {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
-    /// How its key is derived: `argon2id` (passphrase), `hkdf-sha256` (recovery), or empty for
-    /// format 2's Argon2id with one lane.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    /// How its key is derived: `argon2id` (passphrase) or `hkdf-sha256` (recovery).
     kdf: String,
     memory_kib: u32,
     iterations: u32,
@@ -589,7 +591,7 @@ impl Envelope {
             kdf: String::new(),
             memory_kib: KDF_MEMORY_KIB,
             iterations: KDF_ITERATIONS,
-            lanes: KDF_LEGACY_LANES,
+            lanes: 1,
             salt: String::new(),
             nonce: String::new(),
             ciphertext: String::new(),
@@ -603,12 +605,10 @@ impl Envelope {
             _ => Self { kdf: KDF_ARGON2.to_owned(), lanes: machine_lanes(), ..Self::empty() },
         }
     }
-    /// Its parameters are format 2's, or what a new one of `kind` takes. Fixed before any KDF
-    /// work: a received keybag cannot request arbitrary resources.
+    /// Fixed before any KDF work: a received keybag cannot request arbitrary resources.
     fn validate(&self, kind: &str) -> Result<()> {
         let argon2 = self.memory_kib == KDF_MEMORY_KIB && self.iterations == KDF_ITERATIONS;
         let known = match self.kdf.as_str() {
-            "" => argon2 && self.lanes == KDF_LEGACY_LANES,
             KDF_ARGON2 => kind == KDF_ARGON2 && argon2 && (1..=KDF_MAX_LANES).contains(&self.lanes),
             KDF_HKDF => kind == KDF_HKDF && self.memory_kib == 0 && self.iterations == 0 && self.lanes == 0,
             _ => false,
@@ -639,14 +639,22 @@ impl Envelope {
 
 impl Keybag {
     /// What each envelope's ciphertext is bound to: its keybag's identity, its slot and how its
-    /// key is derived (format 2's tuple for its own envelopes).
+    /// key is derived.
     fn aad(&self, slot: &str, envelope: &Envelope) -> Result<Vec<u8>> {
         let (project, generation, key_id) = (&self.project_id, self.generation, &self.key_id);
         let (memory, iterations, lanes) = (envelope.memory_kib, envelope.iterations, envelope.lanes);
-        match envelope.kdf.as_str() {
-            "" => serde_json::to_vec(&(LEGACY_FORMAT, ENVELOPE_SUITE, project, generation, key_id, slot, memory, iterations, lanes)),
-            kdf => serde_json::to_vec(&(FORMAT_VERSION, ENVELOPE_SUITE, project, generation, key_id, slot, kdf, memory, iterations, lanes)),
-        }
+        serde_json::to_vec(&(
+            FORMAT_VERSION,
+            ENVELOPE_SUITE,
+            project,
+            generation,
+            key_id,
+            slot,
+            envelope.kdf.as_str(),
+            memory,
+            iterations,
+            lanes,
+        ))
         .map_err(|_| Error::Encrypt)
     }
     fn wrap(&self, slot: &str, payload: &[u8], passphrase: SecretString) -> Result<Envelope> {
@@ -1009,5 +1017,39 @@ mod restore_tests {
             future,
         );
         assert!(backwards.expired(), "backwards wall-clock jump must expire immediately");
+    }
+
+    #[test]
+    fn v1_keybag_roundtrip_and_rejects_legacy_formats() {
+        let created = Keybag::create("proj-v1", SecretString::from("test-passphrase".to_owned())).unwrap();
+        assert_eq!(created.keybag.info().format_version, 1);
+        let bytes = created.keybag.to_bytes().unwrap();
+        let reloaded = Keybag::from_bytes(&bytes).unwrap();
+        let by_pass = reloaded
+            .unlock(Credential::Passphrase(SecretString::from("test-passphrase".to_owned())))
+            .unwrap();
+        let by_rec = reloaded
+            .unlock(Credential::Recovery(SecretString::from(created.recovery_secret.expose().to_owned())))
+            .unwrap();
+        assert_eq!(by_pass.project_id(), "proj-v1");
+        assert_eq!(by_rec.project_id(), "proj-v1");
+
+        // Legacy format_version 2 and 3 fail cleanly as Unsupported.
+        for legacy_ver in [2u64, 3u64] {
+            let mut doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            doc["format_version"] = serde_json::json!(legacy_ver);
+            assert!(matches!(
+                Keybag::from_bytes(&serde_json::to_vec(&doc).unwrap()),
+                Err(Error::Unsupported)
+            ));
+        }
+
+        // Abandoned pre-v0.1 format_version: 1 keybag lacking `kdf` fails cleanly as Unsupported.
+        let mut legacy_v1: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        legacy_v1["passphrase_envelope"].as_object_mut().unwrap().remove("kdf");
+        assert!(matches!(
+            Keybag::from_bytes(&serde_json::to_vec(&legacy_v1).unwrap()),
+            Err(Error::Unsupported)
+        ));
     }
 }

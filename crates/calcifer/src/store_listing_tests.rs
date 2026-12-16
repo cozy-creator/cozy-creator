@@ -98,24 +98,23 @@ fn empty_specs_and_unreadable_rows_keep_exact_older_counts() {
 }
 
 #[test]
-fn locked_targets_and_legacy_specs_keep_scope_and_prefix_privacy() {
+fn locked_targets_keep_scope_and_prefix_privacy() {
     let (dir, store) = database();
     let public = dir.path().join("public/.runs");
     let private_root = dir.path().join("private");
     let private = private_root.join(".runs");
     insert(&store, 1, "public/old", b"{}", &public);
-    insert(&store, 2, "public/legacy", b"", &public);
+    insert(&store, 2, "public/empty", b"", &public);
     insert(&store, 3, "public/broken", b"{", &public);
     insert(&store, 4, "public/project-adapter-hidden", b"{}", &public);
     let target = String::from_utf8(locked(5, "target", &private_root)).unwrap();
     insert(&store, 5, &target, &locked(5, "spec", &private_root), &private);
-    insert(&store, 6, "secret/legacy", &locked(6, "spec", &private_root), &private);
     let (rows, older, unreadable) = store.runs(&RunFilter { limit: 2, ..Default::default() }).unwrap();
-    assert!(rows.is_empty());
+    assert_eq!(rows.len(), 0);
     assert_eq!(older, 2);
     assert_eq!(unreadable.len(), 2);
-    assert!(unreadable[0].starts_with("run 6:"));
-    assert!(unreadable[1].starts_with("run 5:"));
+    assert!(unreadable[0].starts_with("run 5:"));
+    assert!(unreadable[1].starts_with("run 3:"));
     let (rows, older, unreadable) = store.runs(&RunFilter { target: Some("secret/".into()), limit: 10, ..Default::default() }).unwrap();
     assert!(rows.is_empty() && unreadable.is_empty());
     assert_eq!(older, 0);

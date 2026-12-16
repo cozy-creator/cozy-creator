@@ -17,13 +17,13 @@ pub(crate) const TABLES: &str = "
         code TEXT NOT NULL DEFAULT '',
         used_at_ms INTEGER NOT NULL DEFAULT 0
     ) STRICT;
+    CREATE UNIQUE INDEX IF NOT EXISTS projects_code ON projects (code) WHERE code <> '';
     CREATE TABLE IF NOT EXISTS project_keys (
         key TEXT PRIMARY KEY,
         id TEXT NOT NULL,
         current INTEGER NOT NULL DEFAULT 0
     ) STRICT;
     CREATE UNIQUE INDEX IF NOT EXISTS project_keys_current ON project_keys (id) WHERE current = 1;
-    DROP TABLE IF EXISTS project_handles;
     CREATE TABLE IF NOT EXISTS projects_gone (
         id TEXT PRIMARY KEY,
         code TEXT NOT NULL,
@@ -36,8 +36,6 @@ pub(crate) const TABLES: &str = "
         ended INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (machine, view)
     ) STRICT;
-    DROP TABLE IF EXISTS sessions;
-    DROP TABLE IF EXISTS session_codes;
     CREATE TABLE IF NOT EXISTS purge_due (
         project TEXT PRIMARY KEY,
         at_ms INTEGER NOT NULL
@@ -55,8 +53,6 @@ pub(crate) const TABLES: &str = "
         ord INTEGER PRIMARY KEY,
         tool TEXT NOT NULL UNIQUE
     ) STRICT;
-    DROP TABLE IF EXISTS headers;
-    DROP TABLE IF EXISTS vault_operations;
     CREATE TABLE IF NOT EXISTS appearance (
         one INTEGER PRIMARY KEY CHECK (one = 1),
         value TEXT NOT NULL
@@ -123,25 +119,6 @@ fn key_kept(conn: &Connection, id: &str, key: &str, current: bool) -> rusqlite::
     Ok(())
 }
 
-/// A store from before cl-819 names no project: its column, added.
-pub(crate) fn project_names(_conn: &Connection) -> rusqlite::Result<()> { Ok(()) }
-
-/// When each project was last used, which the index lists by (Paul, 11-16: most recently used first): a column older indexes gain.
-pub(crate) fn project_used(conn: &Connection) -> rusqlite::Result<()> {
-    if conn.prepare("SELECT used_at_ms FROM projects LIMIT 0").is_err() {
-        conn.execute_batch("ALTER TABLE projects ADD COLUMN used_at_ms INTEGER NOT NULL DEFAULT 0")?;
-    }
-    Ok(())
-}
-
-/// Older indexes gain public codes without replacing their project identities or rows.
-pub(crate) fn project_codes(conn: &Connection) -> rusqlite::Result<()> {
-    if conn.prepare("SELECT code FROM projects LIMIT 0").is_err() {
-        conn.execute_batch("ALTER TABLE projects ADD COLUMN code TEXT NOT NULL DEFAULT ''")?;
-    }
-    conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS projects_code ON projects (code) WHERE code <> ''")
-}
-
 fn project_code(conn: &Connection, id: &str, preferred: Option<&str>, mut generate: impl FnMut() -> String) -> Result<String> {
     let existing = conn.query_row("SELECT code FROM projects WHERE id = ?1 AND code <> ''", [id], |row| row.get::<_, String>(0)).optional()?;
     if let Some(code) = preferred {
@@ -176,7 +153,6 @@ mod project_code_tests {
     fn collision_retries_and_kept_codes_are_checked() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(TABLES).unwrap();
-        project_codes(&conn).unwrap();
         conn.execute("INSERT INTO projects (id, path, used_at_ms, code) VALUES ('old', '/old', 1, 'ABCD12345')", []).unwrap();
         let mut candidates = ["ABCD12345", "EFGH12345"].into_iter();
         assert_eq!(project_code(&conn, "new", None, || candidates.next().unwrap().into()).unwrap(), "EFGH12345");
@@ -184,28 +160,6 @@ mod project_code_tests {
         assert!(project_code(&conn, "old", Some("EFGH12345"), || unreachable!()).is_err());
         assert_eq!(project_code(&conn, "old", None, || unreachable!()).unwrap(), "ABCD12345");
         assert!(project_code(&conn, "new", None, || "ABCD12345".into()).is_err());
-    }
-
-    #[test]
-    fn legacy_index_gains_code_column_and_unique_reservation() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("state.db");
-        let store = Store::open(&path).unwrap();
-        store.write(|tx| {
-            tx.execute_batch("DROP INDEX projects_code; ALTER TABLE projects DROP COLUMN code;")?;
-            tx.execute("INSERT INTO projects (id, name, path, used_at_ms) VALUES ('old', 'Old', '/old', 42)", [])?;
-            Ok(())
-        }).unwrap();
-        drop(store);
-        let store = Store::open(&path).unwrap();
-        assert_eq!(store.known_project("old").unwrap().unwrap().code, "");
-        let code = store.project_opened("old", "Old", Path::new("/old"), None, None).unwrap();
-        assert_eq!(store.known_project("old").unwrap().unwrap().used_at_ms, 42);
-        assert_eq!(store.project_opened("old", "Renamed", Path::new("/moved"), None, None).unwrap(), code);
-        assert!(store.project_opened("new", "New", Path::new("/new"), None, Some(&code)).is_err());
-        assert!(store.known_project("new").unwrap().is_none());
-        drop(store);
-        assert_eq!(Store::open(&path).unwrap().known_project("old").unwrap().unwrap().code, code);
     }
 }
 

@@ -547,37 +547,19 @@ const STRASSEN_RUNTIME_OVERRIDE: &str = "strassen-runtime-override";
 const MANUAL_ENGINE_OVERRIDE: &str = "manual-engine-override";
 
 /// Resolves the explicit manual `--strassen` `cozy-runtime` override path persisted on disk, if
-/// any (`#4429` Phase 3).
+/// any.
 ///
 /// - When `strassen-runtime-override` is non-empty and executable, returns that path.
-/// - When `strassen-runtime-override` is present and empty, returns `None` (a `--strassen` swap
-///   replaced only shared libraries like `libvarena.so`, leaving unified `cozy __cozy_runtime`
-///   active).
-/// - When `strassen-runtime-override` is absent, falls back to the legacy `strassen-sha256` marker
-///   so pods hot-swapped before Phase 3 keep honoring their manual `--strassen` runtime override.
+/// - When `strassen-runtime-override` is absent or empty, returns `None` (unified
+///   `cozy __cozy_runtime` remains active).
 fn read_manual_runtime_override(paths: &Paths) -> Option<PathBuf> {
-    match read_marker(paths, STRASSEN_RUNTIME_OVERRIDE).ok().flatten() {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let path = PathBuf::from(trimmed);
-            crate::native_executor::is_executable_file(&path).then_some(path)
-        }
-        None => {
-            if !paths.update(STRASSEN_SHA256).is_file() {
-                return None;
-            }
-            let target = paths
-                .strassen_target(
-                    crate::native_executor::RUNTIME_BIN_NAME,
-                    platform::release::StrassenFileKind::Executable,
-                )
-                .ok()?;
-            crate::native_executor::is_executable_file(&target).then_some(target)
-        }
+    let raw = read_marker(paths, STRASSEN_RUNTIME_OVERRIDE).ok().flatten()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
     }
+    let path = PathBuf::from(trimmed);
+    crate::native_executor::is_executable_file(&path).then_some(path)
 }
 
 fn runtime_override_value_for(
@@ -2429,10 +2411,9 @@ mod tests {
         assert_eq!(runtime_override_value_for(&paths, &lib_items).unwrap(), None);
         assert_eq!(read_manual_runtime_override(&paths), Some(stale_rt.clone()));
 
-        // 5. Legacy pre-Phase-3 pod with only `strassen-sha256` (no `strassen-runtime-override`)
-        //    still honors the installed `cozy-runtime` override.
+        // 5. Removing `strassen-runtime-override` clears the override even when `strassen-sha256` exists.
         remove_marker(&paths, STRASSEN_RUNTIME_OVERRIDE).unwrap();
-        assert_eq!(read_manual_runtime_override(&paths), Some(stale_rt));
+        assert_eq!(read_manual_runtime_override(&paths), None);
     }
 
     #[test]

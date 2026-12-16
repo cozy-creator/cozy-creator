@@ -15,7 +15,6 @@ use serde_json::{Map, Value, json};
 
 use super::{
     db::{CardRow, OpRow, Stored},
-    folder::{Asset, File, Lock, RunFile, Version},
     graph::name_key,
     written::{Boxed, Written},
 };
@@ -44,9 +43,6 @@ enum Group {
     Value(Arc<Value>),
     Records(Arc<Records>),
 }
-
-/// What a project from before kept here and project.db's rows now keep alone: its files, versions, runs and what tools make.
-const OUTSIDE: [&str; 5] = ["assets", "files", "runs", "reserved", "makes"];
 
 fn record_namespace(key: &str) -> bool {
     matches!(key, "boxes" | "assets" | "files" | "canvas" | "history" | "runs")
@@ -442,46 +438,6 @@ impl Document {
         Ok(rows)
     }
 
-    /// What a project from before kept here of its files, versions and runs: project.db's rows take it once (`db::migrate`).
-    pub(super) fn legacy_lock(&self) -> Result<Lock, Error> {
-        let mut lock = Lock::default();
-        for (id, record) in record_entries(&self.projection, "assets").filter(|(_, record)| present(record)) {
-            let mut held: Asset = decode(&record["record"])?;
-            held.id.clone_from(id);
-            for (version_id, version) in entries(record, "versions").filter(|(_, record)| present(record)) {
-                let mut value: Version = decode(&version["record"])?;
-                value.id.clone_from(version_id);
-                match version["discarded"].as_bool().unwrap_or(false) {
-                    true => held.discarded.push(value),
-                    false => held.versions.push(value),
-                }
-            }
-            held.versions.sort_by(|a, b| (&a.number, &a.id).cmp(&(&b.number, &b.id)));
-            held.discarded.sort_by(|a, b| (&a.number, &a.id).cmp(&(&b.number, &b.id)));
-            let key = text(record, "key");
-            if lock.assets.insert(key, held).is_some() {
-                return Err(invalid(
-                    "concurrent assets have the same local name; resolve the name conflict before execution",
-                ));
-            }
-        }
-        lock.files = record_entries(&self.projection, "files")
-            .map(|(hash, value)| decode::<File>(value).map(|file| (hash.clone(), File { row: true, ..file })))
-            .collect::<Result<_, _>>()?;
-        let empty = json!({});
-        lock.reserved = decode(root_value(&self.projection, "reserved").unwrap_or(&empty))?;
-        lock.makes = decode(root_value(&self.projection, "makes").unwrap_or(&empty))?;
-        let mut runs = Vec::new();
-        for (id, record) in record_entries(&self.projection, "runs").filter(|(_, record)| present(record)) {
-            let mut run: RunFile = decode(&record["record"])?;
-            run.id.clone_from(id);
-            runs.push((record["order"].as_u64().unwrap_or_default(), run));
-        }
-        runs.sort_by(|(a, first), (b, second)| (a, &first.id).cmp(&(b, &second.id)));
-        lock.runs = runs.into_iter().map(|(_, run)| run).collect();
-        Ok(lock)
-    }
-
     /// The heads `rev` (`api::calcifer::node::rev_of`) stands for: these, or those right after one change of its history.
     pub(super) fn heads_of(&self, rev: &str) -> Option<Vec<String>> {
         let now = self.heads();
@@ -544,9 +500,6 @@ fn encoded<T: Serialize>(value: &T) -> Value {
 }
 fn object<'a>(value: &'a Value, key: &str) -> Option<&'a Map<String, Value>> {
     value.get(key).and_then(Value::as_object)
-}
-fn entries<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = (&'a String, &'a Value)> {
-    object(value, key).into_iter().flatten()
 }
 fn text(value: &Value, key: &str) -> String {
     value.get(key).and_then(Value::as_str).unwrap_or_default().to_owned()
@@ -756,11 +709,6 @@ fn changed_projection(before: &Stored, after: &Stored, ops: &[OpRow], previous: 
                 boxes.insert(held.id.clone(), Arc::new(json!({"present":true,"name":held.name,"order":index,"fields":map_of(&held.fields),"field_order":keys_of(&held.fields)})));
             }
         }
-    }
-    // Files, versions and runs are rows of project.db, never node state (cl-904, Paul 11-12): what a project from before held of
-    // them here goes.
-    for key in OUTSIDE {
-        next.remove(key);
     }
     let identities = |stored: &Stored| -> BTreeMap<String, String> {
         stored.written.boxes.iter().map(|held| (name_key(&held.name), held.id.clone()))

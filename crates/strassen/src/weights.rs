@@ -1739,7 +1739,7 @@ pub fn compute_region_content_sha256(
     }
 
     let mut hasher = tensorfs::sha256::Sha256::new();
-    hasher.update(b"cozy.strassen.region.v2\0");
+    hasher.update(b"cozy.strassen.region.v1\0");
     hasher.update(&(alloc_len as u64).to_le_bytes());
     for tensor in &layout.tensors {
         hasher.update(&(tensor.logical_dtype.len() as u32).to_le_bytes());

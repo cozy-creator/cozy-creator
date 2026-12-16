@@ -361,7 +361,7 @@ pub(crate) struct Publisher {
 const FRESH: Duration = Duration::from_secs(10 * 60);
 
 /// The rule held answers and the preparations made of them were resolved under: one moved makes them again.
-const RESOLVE: &str = "resolve-v7";
+const RESOLVE: &str = "resolve-v1";
 
 /// What a capability's reads resolved to (`Publisher::resolve`), by it and the name and hardware asked, and when: kept `ASKED_FOR`.
 static ASKED: std::sync::LazyLock<Mutex<HashMap<String, Arc<Mutex<Option<(Instant, Answer)>>>>>> = std::sync::LazyLock::new(Mutex::default);
@@ -1966,7 +1966,7 @@ fn make_source(
         .map_err(|e| refused("model_source_failed", e))?;
     let tables = tensorfs::import::tables_digest();
     let families = tensorfs::family::families_digest();
-    let identity = serde_json_canonicalizer::to_vec(&json!(["cozy.machine-source-model/3", listed.pinned, converter, tables, families, trained_on]))
+    let identity = serde_json_canonicalizer::to_vec(&json!(["cozy.machine-source-model/1", listed.pinned, converter, tables, families, trained_on]))
         .map_err(|e| io_failure(io::Error::other(e)))?;
     let name = format!("source-{}", &sha256::hex_digest(&identity)[..40]);
     let made = |header: ObjectRef| {
@@ -3306,9 +3306,8 @@ fn installation_supports_multi_gpu_group(
 }
 
 /// Installation alias for a native Rust executor (`cozy-runtime` / `cozy-llm`) at `(origin, package, release)`.
-/// Versioned as `native-v5:` so pre-fix cached native installations (`native:`..=`native-v4:`,
-/// including pre-fix `_/orbit` generations lacking cross-package `minimax-h3` base checkpoint
-/// bindings) are invalidated for both pinned and unpinned requests.
+/// Versioned as `native-v1:` so stale cached native installations are invalidated for both pinned
+/// and unpinned requests.
 fn native_release_alias_for(
     origin: &str,
     package: &str,
@@ -3322,12 +3321,12 @@ fn native_release_alias_for(
     };
     let key = match native.wasm_module() {
         Some((_, sha)) => format!(
-            "{origin}\0{package}\0{release}\0native-v5:{}:{}{mode_suffix}:wasm:{sha}",
+            "{origin}\0{package}\0{release}\0native-v1:{}:{}{mode_suffix}:wasm:{sha}",
             native.kind_str(),
             native.binary().display()
         ),
         None => format!(
-            "{origin}\0{package}\0{release}\0native-v5:{}:{}{mode_suffix}",
+            "{origin}\0{package}\0{release}\0native-v1:{}:{}{mode_suffix}",
             native.kind_str(),
             native.binary().display()
         ),
@@ -3337,8 +3336,7 @@ fn native_release_alias_for(
 
 /// Pick the newest cached installation for an unpinned request (`request.release.is_empty()`),
 /// filtering out installations whose executor differs OR whose native alias does not match the
-/// current `native-v5:` schema (invalidating stale pre-fix `native:`..=`native-v4:`
-/// installations).
+/// current `native-v1:` schema.
 fn select_unpinned_installation<'a>(
     held: &'a [Installation],
     package: &str,
@@ -3366,7 +3364,7 @@ mod tests {
     use crate::native_executor::NativeExecutor;
 
     #[test]
-    fn unpinned_native_lookup_ignores_stale_v1_v2_v3_aliases_and_matches_native_v4() {
+    fn unpinned_native_lookup_ignores_stale_aliases_and_matches_native_v1() {
         let dir = tempfile::tempdir().unwrap();
         let fake_bin = dir.path().join("cozy-runtime");
         fs::write(&fake_bin, b"#!/bin/sh\n").unwrap();
@@ -3463,7 +3461,7 @@ mod tests {
             Some(&native),
             &catalog,
         )
-        .expect("current native-v5: installation must match unpinned lookup");
+        .expect("current native-v1: installation must match unpinned lookup");
         assert_eq!(picked.alias, current_alias);
         assert_eq!(picked.generation, gen_v4);
     }

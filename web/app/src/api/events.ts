@@ -28,7 +28,7 @@ type Shared =
 const SILENT_MS = 45_000
 // Vault-aware coordination ABI: older pages cannot invalidate cached Reader grants on lock.
 // Keep tab liveness, media/log locks and ordinary storage shared across page generations.
-const COORDINATION = "cozy-events-presence-v2"
+const COORDINATION = "cozy-events-presence-v1"
 
 /** Server-sent events off a `fetch` body, so one parser serves every transport. */
 export async function readEvents(body: ReadableStream<Uint8Array<ArrayBuffer>>, onData: (data: string) => void, onBytes?: () => void) {

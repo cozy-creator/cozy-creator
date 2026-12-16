@@ -1092,15 +1092,12 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
                 } else {
                     None
                 };
-                let free_after = varena::device_free_bytes(self.device);
                 drop(probed);
                 let mut terminated = false;
                 if (!unload_ok
                     || !soft_unload_verified_freed_with_rpc(
                         after_rpc.as_ref(),
                         after_nvml,
-                        free_before,
-                        free_after,
                     ))
                     && pid != 0
                     && self.in_flight.load(Ordering::Acquire) == 0
@@ -1149,14 +1146,11 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
                 self.record_rpc_snapshot(after_rpc.clone());
             }
             let mut after_nvml = varena::nvml_process_used_bytes(self.device, pid);
-            let free_after = varena::device_free_bytes(self.device);
             let mut terminated = false;
             if (!unload_ok
                 || !soft_unload_verified_freed_with_rpc(
                     after_rpc.as_ref(),
                     after_nvml,
-                    free_before,
-                    free_after,
                 ))
                 && self.in_flight.load(Ordering::Acquire) == 0
             {
@@ -1266,8 +1260,6 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
             if soft_unload_verified_freed_with_rpc(
                 after_rpc.as_ref(),
                 after_nvml,
-                free_before,
-                free_after,
             ) {
                 let after_bytes = after_rpc
                     .as_ref()
@@ -2843,7 +2835,13 @@ impl ExecutorSession {
         match cmd {
             Command::Hello => Ok(Some(self.on_hello())),
             Command::Start(start) => Ok(Some(self.on_start(start))),
-            Command::Load(load) => Ok(Some(self.on_load(*load))),
+            Command::Load(load) => {
+                let mut frame = self.on_load(*load);
+                if frame.ok {
+                    frame.resident_models = Some(self.snapshot_resident_models());
+                }
+                Ok(Some(frame))
+            }
             Command::PrepareRequest(prep) => {
                 let req_id = prep.request_id.clone();
                 let mut frame = self.on_prepare(prep);

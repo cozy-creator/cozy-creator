@@ -53,7 +53,7 @@ fn unsupported_native_format_preserves_existing_backup_and_stage() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join(DB);
     let conn = Connection::open(&path).unwrap();
-    conn.execute_batch("CREATE TABLE crdt_document(id INTEGER PRIMARY KEY,format INTEGER,snapshot BLOB,heads TEXT); INSERT INTO crdt_document VALUES(1,999,X'00','[]'); PRAGMA user_version=2;").unwrap();
+    conn.execute_batch("CREATE TABLE crdt_document(id INTEGER PRIMARY KEY,format INTEGER,snapshot BLOB,heads TEXT); INSERT INTO crdt_document VALUES(1,999,X'00','[]'); PRAGMA user_version=1;").unwrap();
     drop(conn);
     let backup = temp.path().join("project.db.v1");
     let stage = temp.path().join("project.db.new");
@@ -72,7 +72,7 @@ fn unsupported_committed_wal_version_does_not_change_database_or_wal() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join(DB);
     let writer = current(&path);
-    writer.pragma_update(None, "user_version", 1).unwrap();
+    writer.pragma_update(None, "user_version", 2).unwrap();
     let wal = temp.path().join("project.db-wal");
     let before = (std::fs::read(&path).unwrap(), std::fs::read(&wal).unwrap());
     assert_eq!(open(&path).err().unwrap().code, "project_db_version");

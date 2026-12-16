@@ -130,17 +130,14 @@ stands, and is answered in `kept` as it is. This is checked in the transaction, 
 
 ## Current-format opening
 
-Schema 7 databases with the current native Automerge storage format are opened; 2 to 5 are migrated to 6 in one transaction, then 6 to
-7 in another, the project as it was before either changes it kept beside it once as `project.db.pre-schema7` (never read). 6 → 7
-(cl-1075) numbers its runs 1..n in the order made when they aren't, moves each number the project keeps of them with them (`versions`,
-`lock_runs`, `run_files`, `walk`, `lock_assets`), drops `request_keys`, and checks it before it commits; one that doesn't hold is
-rolled back and read as the 6 it is, and Calcifer says why once (`runs_not_renumbered`). 5 → 6 adds `project_keys`, and nothing else. 3 → 4 is additive: `boxes.id` and the `meta` keys
-`rows_at` and `conflicts`; no row 3 has is changed. 4 → 5 adds the project's run journal (`runs`, `outputs`, `run_logs`, …). A 4
-that already holds a journal is an unreleased candidate's, refused as it is.
-`db::open` opens an existing file only. Read-only SQLite inspection validates schema and native
-storage format before any writable connection setup, pragmas or DDL. Schema 1, unversioned/empty
-existing databases and unsupported versions are refused; no migration, recovery backup, stage,
-relational load or SQL identity fallback runs. Normal SQLite read-only WAL coordination may
+Only schema 1 databases with the current native Automerge storage format and required schema 1
+tables and columns (`meta`, `boxes.id`, `fields`, `canvas.attached_to`, `canvas.collapsed`,
+`lock_runs`, `runs`, `project_keys`, `crdt_document`, `crdt_changes`) are opened.
+`db::open` opens an existing file only. Read-only SQLite inspection validates `user_version = 1`,
+required schema tables/columns, and the canonical native storage format before any writable
+connection setup, pragmas or DDL. Stale pre-0.1 databases, unversioned/empty existing databases,
+and unsupported versions are refused with `project_db_version`; no migration, recovery backup,
+stage, relational load or SQL identity fallback runs. Normal SQLite read-only WAL coordination may
 create necessary sidecar metadata; committed current WAL contents remain readable. Refusal
 preserves the primary data/schema/history and any existing backup/stage files.
 

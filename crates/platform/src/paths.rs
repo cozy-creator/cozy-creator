@@ -244,11 +244,6 @@ impl Home {
         self.runtime_dir().join("vault-mounts")
     }
 
-    /// Legacy `<home>/calcifer/vault-mounts` path checked at startup to adopt live pre-upgrade mounts.
-    pub fn legacy_vault_mounts(&self) -> PathBuf {
-        self.calcifer().join("vault-mounts")
-    }
-
     /// Engine's state, identity and logs when this computer is a machine.
     pub fn machine(&self) -> PathBuf {
         self.root.join("machine")

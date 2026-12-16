@@ -947,8 +947,7 @@ pub struct Frame {
     #[serde(skip_serializing_if = "Value::is_null")]
     pub adjustments: Value,
     /// `load`/`map`/`invoke`: authoritative post-command residency snapshot across this
-    /// executor's GPUs. `Some(entries)` reconciles Engine's `Session::loaded` and `Pool::levels`;
-    /// `None` preserves legacy behavior for older executors (`#4474`).
+    /// executor's GPUs. Present on `load`/`map`/`invoke` replies; `None` on other frame kinds.
     #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub resident_models: Option<Vec<ResidentModel>>,
 }

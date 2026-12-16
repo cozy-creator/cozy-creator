@@ -108,8 +108,9 @@ impl fmt::Display for PeerTier {
 
 /// Shared node status fields flattened onto both [`crate::machine::StatusFrame`] and
 /// [`crate::calcifer::MachineStatus`].
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(default)]
 pub struct NodeStatus {
     /// Shared status protocol version ([`NODE_PROTOCOL_VERSION`]); 0 from older nodes.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
@@ -177,71 +178,6 @@ impl NodeStatus {
     /// Whether this node advertises capability `cap` (`node_cap::*`).
     pub fn has_capability(&self, cap: &str) -> bool {
         self.capabilities.iter().any(|c| c == cap)
-    }
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct NodeStatusWire {
-    protocol_version: u32,
-    worker_id: String,
-    version: String,
-    commit: String,
-    dev: bool,
-    capabilities: Vec<String>,
-    executor_backend: String,
-    executor_sha256: String,
-    strassen_sha256: String,
-    engine_sha256: String,
-    platform: String,
-    os_release: String,
-    memory_bytes: u64,
-    phase: NodePhase,
-    started_at_ms: Option<i64>,
-    started_at_unix_ms: Option<i64>,
-    mode: String,
-    driver_floor: String,
-    gpu_problems: Vec<String>,
-    stuck: Vec<crate::machine::StuckProcess>,
-    resident: Vec<crate::machine::Resident>,
-    heat: Vec<crate::machine::GpuHeat>,
-    ssh_sessions: u32,
-    models_bytes: u64,
-}
-
-impl<'de> Deserialize<'de> for NodeStatus {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = NodeStatusWire::deserialize(deserializer)?;
-        let executor_sha256 = if !wire.executor_sha256.is_empty() {
-            wire.executor_sha256
-        } else {
-            wire.strassen_sha256
-        };
-        let started_at_ms = wire.started_at_ms.or(wire.started_at_unix_ms).unwrap_or(0);
-        Ok(Self {
-            protocol_version: wire.protocol_version,
-            worker_id: wire.worker_id,
-            version: wire.version,
-            commit: wire.commit,
-            dev: wire.dev,
-            capabilities: wire.capabilities,
-            executor_backend: wire.executor_backend,
-            executor_sha256,
-            engine_sha256: wire.engine_sha256,
-            platform: wire.platform,
-            os_release: wire.os_release,
-            memory_bytes: wire.memory_bytes,
-            phase: wire.phase,
-            started_at_ms,
-            mode: wire.mode,
-            driver_floor: wire.driver_floor,
-            gpu_problems: wire.gpu_problems,
-            stuck: wire.stuck,
-            resident: wire.resident,
-            heat: wire.heat,
-            ssh_sessions: wire.ssh_sessions,
-            models_bytes: wire.models_bytes,
-        })
     }
 }
 
@@ -343,64 +279,29 @@ mod tests {
     }
 
     #[test]
-    fn legacy_field_aliases_deserialize_cleanly() {
-        let legacy = serde_json::json!({
-            "worker_id": "w-legacy",
-            "version": "0.28.0",
-            "phase": "ready",
-            "strassen_sha256": "c".repeat(64),
-            "started_at_unix_ms": 1_712_345_678_000i64,
-            "runtime": "0.48.0",
-            "tensorfs": "0.28.0",
-            "torch": "2.15.0+cu132",
-            "carried_objects": true,
-            "objects_batch": true,
-            "remote_build": true,
-            "runtime_kernels": "legacy"
-        });
-
-        let frame: StatusFrame = serde_json::from_value(legacy.clone()).unwrap();
-        assert_eq!(frame.node.worker_id, "w-legacy");
-        assert_eq!(frame.node.phase, NodePhase::Ready);
-        assert_eq!(frame.node.executor_sha256, "c".repeat(64));
-        assert_eq!(frame.node.started_at_ms, 1_712_345_678_000);
-        assert_eq!(frame.node.protocol_version, 0);
-
-        let status: MachineStatus = serde_json::from_value(legacy).unwrap();
-        assert_eq!(status.node.executor_sha256, "c".repeat(64));
-        assert_eq!(status.node.started_at_ms, 1_712_345_678_000);
-    }
-
-    #[test]
-    fn simultaneous_canonical_and_legacy_fields_deserialize_without_duplicate_error() {
-        // Live 0.29.0-dev pods with remote_build emit both `executor_sha256` and `strassen_sha256`.
-        let both = serde_json::json!({
+    fn canonical_node_status_fields_ignore_retired_legacy_aliases() {
+        let canonical = serde_json::json!({
             "worker_id": "w-dev-pod",
-            "version": "0.29.0-dev",
+            "version": "0.1.0",
             "phase": "ready",
             "executor_sha256": "e".repeat(64),
             "strassen_sha256": "d".repeat(64),
             "started_at_ms": 1_720_000_000_000i64,
             "started_at_unix_ms": 1_710_000_000_000i64
         });
-
-        let frame: StatusFrame = serde_json::from_value(both.clone()).unwrap();
+        let frame: StatusFrame = serde_json::from_value(canonical).unwrap();
         assert_eq!(frame.node.executor_sha256, "e".repeat(64));
         assert_eq!(frame.node.started_at_ms, 1_720_000_000_000);
 
-        let status: MachineStatus = serde_json::from_value(both).unwrap();
-        assert_eq!(status.node.executor_sha256, "e".repeat(64));
-        assert_eq!(status.node.started_at_ms, 1_720_000_000_000);
-
-        // Empty canonical `executor_sha256` falls back to non-empty `strassen_sha256`.
-        let fallback = serde_json::json!({
-            "worker_id": "w-dev-pod",
+        let retired_only = serde_json::json!({
+            "worker_id": "w-legacy",
             "phase": "ready",
-            "executor_sha256": "",
-            "strassen_sha256": "f".repeat(64)
+            "strassen_sha256": "f".repeat(64),
+            "started_at_unix_ms": 1_712_345_678_000i64
         });
-        let frame_fallback: StatusFrame = serde_json::from_value(fallback).unwrap();
-        assert_eq!(frame_fallback.node.executor_sha256, "f".repeat(64));
+        let frame_retired: StatusFrame = serde_json::from_value(retired_only).unwrap();
+        assert!(frame_retired.node.executor_sha256.is_empty());
+        assert_eq!(frame_retired.node.started_at_ms, 0);
     }
 
     #[test]

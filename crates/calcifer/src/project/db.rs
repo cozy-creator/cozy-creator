@@ -28,13 +28,9 @@ mod tests;
 pub(crate) const DB: &str = "project.db";
 /// Its write-ahead log, where a commit lands first.
 pub(crate) const WAL: &str = "project.db-wal";
-/// This schema's `user_version`: 4's (cl-904's rows, each box's stable id on its row so the rows alone say what the document does,
-/// cl-885), with the project's run journal beside them (5), the keys its runs are named by (6, cl-987), and its runs numbered from 1
-/// (7, cl-1075). A database of another isn't read; an older one from 2 is migrated (`migrate`). A new schema is this number and its
-/// step in `migrate`.
-pub(super) const VERSION: i64 = 7;
-/// 6 has 7's tables: one whose runs couldn't be numbered from 1 (`migrate` says why) stays 6 and is read as it is.
-const UNNUMBERED: i64 = 6;
+/// This schema's `user_version`. A database at any other version or missing required v1 tables
+/// is refused before any writable pragma.
+pub(super) const VERSION: i64 = 1;
 /// What the keys a project held wait for, once (cl-1075): the next open names it by a key no other folder's name proposes.
 pub(super) const KEY_REVIEW: &str = "key_review";
 /// The keys its runs were named by, `KEY-N` (cl-987), in the order it took them: the last is its key now. It travels with the folder.
@@ -275,194 +271,21 @@ pub(crate) fn locked_elsewhere(conn: &Connection) -> bool {
 /// Open an existing current-format project. Read-only validation precedes every writable pragma.
 pub(crate) fn open(path: &Path) -> Result<Connection, Error> {
     let checked = connect(path, true)?;
-    require_readable(&checked, path)?;
+    require_current(&checked, path)?;
     drop(checked);
-    migrate(path)?;
     let mut conn = connect(path, false)?;
     require_current(&conn, path)?;
     configure(&mut conn, path)?;
     Ok(conn)
 }
 
-/// The released schema, 2, a 3 of either half, or 4: one whose CRDT format is current, what `migrate` takes.
-fn require_readable(conn: &Connection, path: &Path) -> Result<(), Error> {
-    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(|error| sql(path, error))?;
-    if !(2..=VERSION).contains(&version) { return require_current(conn, path); }
-    let format: i64 = conn.query_row("SELECT format FROM crdt_document WHERE id = 1", [], |row| row.get(0)).map_err(|error| sql(path, error))?;
-    if format != crdt::FORMAT { return Err(err(path, "unsupported CRDT format")); }
-    Ok(())
-}
-
 fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)", [name], |row| row.get(0))
 }
 
-fn has_canvas_column(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
-    conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('canvas') WHERE name = ?1)", [name], |row| row.get(0))
-}
-
-fn has_canvas_attach_columns(conn: &Connection) -> rusqlite::Result<bool> {
-    Ok(has_canvas_column(conn, "attached_to")? && has_canvas_column(conn, "collapsed")?)
-}
-
-fn ensure_canvas_columns(conn: &mut Connection, path: &Path) -> Result<(), Error> {
-    let e = |error| sql(path, error);
-    if !has_table(conn, "canvas").map_err(e)? || has_canvas_attach_columns(conn).map_err(e)? {
-        return Ok(());
-    }
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(e)?;
-    // Another connection may have added either column while this waited.
-    if has_table(&tx, "canvas").map_err(e)? {
-        if !has_canvas_column(&tx, "attached_to").map_err(e)? {
-            tx.execute_batch("ALTER TABLE canvas ADD COLUMN attached_to TEXT;").map_err(e)?;
-        }
-        if !has_canvas_column(&tx, "collapsed").map_err(e)? {
-            tx.execute_batch("ALTER TABLE canvas ADD COLUMN collapsed INTEGER NOT NULL DEFAULT 0;").map_err(e)?;
-        }
-    }
-    tx.commit().map_err(e)
-}
-
-/// Schema 2 kept a project's files, versions and runs in its Automerge document as well as in rows. Schema 3 keeps them in rows
-/// alone (cl-904, Paul 11-12: the CRDT is for node state, never files): the document's are written to the rows once, which then
-/// stand, and the document's next change leaves them out. Schema 4 reads a project from its rows (cl-885): it adds each box's id to its
-/// row, and `rows_at` and `conflicts` to `meta`, and changes no row 3 has. Schema 5 adds the project's run journal beside them. A 3
-/// with the journal and no rows, from a candidate of 5, takes the rows too. Schema 6 adds `project_keys` (cl-987), and nothing else: a
-/// 5 takes it in place. Schema 7 numbers its runs from 1 (`number`). One transaction from any older schema to 6, then one to 7; the
-/// project as it was before either changes it is kept beside it once, `project.db.pre-schema7`, never read.
-fn migrate(path: &Path) -> Result<(), Error> {
-    structure(path)?;
-    number(path)
-}
-
-/// `project.db.pre-schema7`, made from `conn` once.
-fn keep_copy(path: &Path, conn: &Connection) -> Result<(), Error> {
-    let kept = path.with_file_name(format!("{DB}.pre-schema{VERSION}"));
-    if kept.exists() { return Ok(()); }
-    let part = path.with_file_name(format!("{DB}.pre-schema{VERSION}.part"));
-    conn.backup(rusqlite::MAIN_DB, &part, rusqlite::backup::NO_PROGRESS).map_err(|error| sql(path, error))?;
-    std::fs::rename(&part, &kept).map_err(|error| err(path, error))
-}
-
-fn user_version(conn: &Connection) -> rusqlite::Result<i64> {
-    conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-}
-
-/// Any schema from 2 to 6's tables.
-fn structure(path: &Path) -> Result<(), Error> {
-    let e = |error| sql(path, error);
-    let older = |version: i64| (2..UNNUMBERED).contains(&version);
-    let checked = connect(path, true)?;
-    if !older(user_version(&checked).map_err(e)?) {
-        return Ok(());
-    }
-    if user_version(&checked).map_err(e)? == 5 {
-        drop(checked);
-        let mut conn = connect(path, false)?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(e)?;
-        if user_version(&tx).map_err(e)? == 5 {
-            tx.execute_batch(KEYS).map_err(e)?;
-            tx.pragma_update(None, "user_version", UNNUMBERED).map_err(e)?;
-        }
-        return tx.commit().map_err(e);
-    }
-    // A 4 with the journal is a candidate's of 5, never released: refused as it is rather than read as #3198's 4.
-    if user_version(&checked).map_err(e)? == 4 && has_table(&checked, "runs").map_err(e)? {
-        return Err(Error::new(Kind::Validation, "project_db_version", format!("{} uses an unreleased format (schema 4 with a run journal), and Cozy only opens schema {VERSION}.", path.display()))
-            .remedy("Keep this database safe, and make a new project in a separate empty folder."));
-    }
-    keep_copy(path, &checked)?;
-    drop(checked);
-    let mut conn = connect(path, false)?;
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(e)?;
-    // Another process may have migrated it while this waited.
-    let from = user_version(&tx).map_err(e)?;
-    if !older(from) || (from == 4 && has_table(&tx, "runs").map_err(e)?) {
-        return Ok(());
-    }
-    let doc = read_document(&tx, path)?;
-    if !has_table(&tx, "lock_runs").map_err(e)? {
-        let lock = doc.legacy_lock()?;
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS lock_runs (ord INTEGER PRIMARY KEY, record TEXT NOT NULL) STRICT;
-            DELETE FROM lock_assets; DELETE FROM versions; DELETE FROM lock_files; DELETE FROM run_files; DELETE FROM lock_runs; DELETE FROM facts;").map_err(e)?;
-        lock_written(&tx, &Lock::default(), &lock).map_err(e)?;
-    }
-    rows_of(&tx, path, doc)?;
-    if !has_table(&tx, "runs").map_err(e)? {
-        tx.execute_batch(super::journal::SCHEMA).map_err(e)?;
-    } else if !tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('runs') WHERE name = 'attempt')", [], |row| row.get::<_, bool>(0)).map_err(e)? {
-        tx.execute_batch("ALTER TABLE runs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1").map_err(e)?;
-    }
-    tx.execute_batch(KEYS).map_err(e)?;
-    tx.pragma_update(None, "user_version", UNNUMBERED).map_err(e)?;
-    tx.commit().map_err(e)
-}
-
-/// 6 to 7 (cl-1075): its runs numbered 1..n in the order made, each number it keeps of them moved with them (`numbers::renumber`),
-/// and its key looked at again as it opens (`KEY_REVIEW`). What `renumber` refuses rolls all of it back: the project opens as it was,
-/// on 6, and Calcifer says why, once.
-fn number(path: &Path) -> Result<(), Error> {
-    let e = |error| sql(path, error);
-    let checked = connect(path, true)?;
-    if user_version(&checked).map_err(e)? != UNNUMBERED {
-        return Ok(());
-    }
-    if !super::numbers::numbered(&checked).map_err(e)? {
-        keep_copy(path, &checked)?;
-    }
-    drop(checked);
-    let mut conn = connect(path, false)?;
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(e)?;
-    if user_version(&tx).map_err(e)? != UNNUMBERED {
-        return Ok(());
-    }
-    match super::numbers::renumber(&tx) {
-        Ok(_) => {
-            tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, '1')", [KEY_REVIEW]).map_err(e)?;
-            tx.pragma_update(None, "user_version", VERSION).map_err(e)?;
-            tx.commit().map_err(e)
-        }
-        Err(why) => {
-            drop(tx);
-            unnumbered(path, &why);
-            Ok(())
-        }
-    }
-}
-
-/// The projects whose runs kept their numbers, each said once.
-static UNNUMBERED_SAID: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>> = std::sync::LazyLock::new(Default::default);
-
-fn unnumbered(path: &Path, why: &str) {
-    if UNNUMBERED_SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_owned()) {
-        tracing::warn!(target: "cozy.service_health", code = "runs_not_renumbered", why, "a project's runs keep their numbers: they didn't hold once moved, so it opens as it was");
-    }
-}
-
-/// What a read takes, added beside the rows a project already has: each box's id on its row, and its identity and alternatives in
-/// `meta` where they're missing. No row there is changed. The rows stand (`rows_at`) when they're what the document says; else a read
-/// takes the document and the next write writes them whole.
-fn rows_of(tx: &Transaction, at: &Path, doc: crdt::Document) -> Result<(), Error> {
-    let e = |error| sql(at, error);
-    let has_id: i64 = tx.query_row("SELECT COUNT(*) FROM pragma_table_info('boxes') WHERE name = 'id'", [], |row| row.get(0)).map_err(e)?;
-    if has_id == 0 {
-        tx.execute_batch("ALTER TABLE boxes ADD COLUMN id TEXT NOT NULL DEFAULT ''").map_err(e)?;
-    }
-    let identity = doc.identity();
-    let mut projected = from_document(doc)?;
-    Arc::make_mut(&mut projected.written).in_stored_order();
-    // A row holds the box the document selects for its name, its last of that name.
-    for held in projected.written.boxes.iter() {
-        tx.execute("UPDATE boxes SET id = ?1 WHERE key = ?2 AND name = ?3", params![held.id, name_key(&held.name), held.name]).map_err(e)?;
-    }
-    for (key, value) in identity.into_iter().flat_map(|(id, name)| [("id", id), ("name", name)]).chain([(CONFLICTS, json(&*projected.conflicts))]) {
-        tx.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?1, ?2)", params![key, value]).map_err(e)?;
-    }
-    let (rows, digest) = read_rows(tx, at)?;
-    if rows_differ(&rows, &projected).is_empty() {
-        rows_written(tx, at, &projected.written, digest)?;
-    }
-    Ok(())
+fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let sql = format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1)");
+    conn.query_row(&sql, [column], |row| row.get(0))
 }
 
 /// The identity a read takes, beside the document's.
@@ -522,15 +345,46 @@ fn read_lock(conn: &Connection, at: &Path) -> Result<Lock, Error> {
 
 fn require_current(conn: &Connection, path: &Path) -> Result<(), Error> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(|error| sql(path, error))?;
-    if !(UNNUMBERED..=VERSION).contains(&version) {
-        return Err(Error::new(Kind::Validation, "project_db_version", format!("{} uses schema {version}, which this Cozy can't open (it opens up to schema {VERSION}).", path.display()))
+    if version != VERSION {
+        return Err(Error::new(Kind::Validation, "project_db_version", format!("{} uses schema {version}, and Cozy only opens schema {VERSION}.", path.display()))
             .remedy("Keep this database safe, and make a new project in a separate empty folder."));
     }
-    let format: i64 = conn.query_row("SELECT format FROM crdt_document WHERE id = 1", [], |row| row.get(0)).map_err(|error| sql(path, error))?;
-    if format != crdt::FORMAT {
-        return Err(Error::new(Kind::Validation, "project_db_version", format!("{} uses format {format}, and Cozy only opens format {}.", path.display(), crdt::FORMAT)));
+    let required_tables = ["meta", "boxes", "fields", "canvas", "lock_runs", "runs", "project_keys", "crdt_document", "crdt_changes"];
+    let mut valid_schema = true;
+    for table in required_tables {
+        if !has_table(conn, table).map_err(|error| sql(path, error))? {
+            valid_schema = false;
+            break;
+        }
     }
-    Ok(())
+    if valid_schema {
+        valid_schema = has_column(conn, "boxes", "id").map_err(|error| sql(path, error))?
+            && has_column(conn, "canvas", "attached_to").map_err(|error| sql(path, error))?
+            && has_column(conn, "canvas", "collapsed").map_err(|error| sql(path, error))?
+            && has_column(conn, "crdt_document", "format").map_err(|error| sql(path, error))?;
+    }
+    if !valid_schema {
+        return Err(Error::new(Kind::Validation, "project_db_version", format!("{} is missing required schema {VERSION} tables or columns.", path.display()))
+            .remedy("Keep this database safe, and make a new project in a separate empty folder."));
+    }
+    let format: Option<i64> = conn
+        .query_row("SELECT format FROM crdt_document WHERE id = 1", [], |row| row.get(0))
+        .optional()
+        .map_err(|error| sql(path, error))?;
+    match format {
+        Some(format) if format == crdt::FORMAT => Ok(()),
+        Some(format) => Err(Error::new(
+            Kind::Validation,
+            "project_db_version",
+            format!("{} uses format {format}, and Cozy only opens format {}.", path.display(), crdt::FORMAT),
+        )),
+        None => Err(Error::new(
+            Kind::Validation,
+            "project_db_version",
+            format!("{} is missing its canonical schema {VERSION} document row.", path.display()),
+        )
+        .remedy("Keep this database safe, and make a new project in a separate empty folder.")),
+    }
 }
 
 fn configure(conn: &mut Connection, path: &Path) -> Result<(), Error> {
@@ -541,24 +395,20 @@ fn configure(conn: &mut Connection, path: &Path) -> Result<(), Error> {
     conn.execute_batch(super::journal::PLACEMENTS).map_err(e)?;
     conn.execute_batch(super::journal::RETRIES).map_err(e)?;
     conn.execute_batch(super::journal::ROUTES).map_err(e)?;
-    ensure_canvas_columns(conn, path)?;
     conn.pragma_update(None, "foreign_keys", "ON").map_err(e)?;
     conn.pragma_update(None, "temp_store", "MEMORY").map_err(e)?;
-    crate::store::register_owner(conn,path.parent().map(Path::to_owned)).map_err(e)?;
+    crate::store::register_owner(conn, path.parent().map(Path::to_owned)).map_err(e)?;
     // Checkpoints run beside writes, never in a commit.
     conn.pragma_update(None, "wal_autocheckpoint", 0).map_err(e)
 }
 
-/// Its identity, as its rows keep it beside its document; one from before schema 4 is the document's.
+/// Its identity, as its rows keep it beside its document.
 pub(crate) fn identity(conn: &Connection) -> Option<(String, String)> {
-    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0)).ok()?;
-    if !(2..UNNUMBERED).contains(&version) {
-        require_current(conn, Path::new(DB)).ok()?;
-        // Never a project with no native document: its row stands beside what it keeps.
-        document_at(conn, Path::new(DB)).ok()?;
-        if let Some(kept) = meta(conn, "id").zip(meta(conn, "name")) {
-            return Some(kept);
-        }
+    require_current(conn, Path::new(DB)).ok()?;
+    // Never a project with no native document: its row stands beside what it keeps.
+    document_at(conn, Path::new(DB)).ok()?;
+    if let Some(kept) = meta(conn, "id").zip(meta(conn, "name")) {
+        return Some(kept);
     }
     let (bytes, heads): (Vec<u8>, String) = conn.query_row("SELECT snapshot, heads FROM crdt_document WHERE id = 1", [], |row| Ok((row.get(0)?, row.get(1)?))).ok()?;
     crdt::identity_bytes(&bytes, &heads)
@@ -891,12 +741,7 @@ fn read_rows(conn: &Connection, at: &Path) -> Result<(Stored, Digest), Error> {
         Sql::Real(x) => Ok(*x),
         other => Err(err(at, format!("a canvas row has {other:?} where a number belongs"))),
     };
-    let canvas_query = if has_canvas_attach_columns(conn).map_err(e)? {
-        "SELECT key, name, x, y, w, seq, by, attached_to, collapsed FROM canvas"
-    } else {
-        "SELECT key, name, x, y, w, seq, by FROM canvas"
-    };
-    for row in read(CANVAS, canvas_query)? {
+    for row in read(CANVAS, "SELECT key, name, x, y, w, seq, by, attached_to, collapsed FROM canvas")? {
         let w = match &row[4] { Sql::Null => None, w => Some(number(w)?) };
         let seq = match row[5] { Sql::Integer(seq) => seq as u64, _ => 0 };
         let attached_to = match row.get(7) {

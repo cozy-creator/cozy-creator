@@ -686,7 +686,7 @@ pub(crate) enum DeleteLeaseOutcome {
 
 /// The record layout this machine writes. A newer journal still opens: unknown fields are
 /// ignored and rows it cannot read are skipped, never a refusal of the whole journal.
-pub(crate) const JOURNAL_FORMAT: u32 = 4;
+pub(crate) const JOURNAL_FORMAT: u32 = 1;
 const FILE: &str = "executions.sqlite3";
 /// The journal's WAL, emptied once a retirement deletes a project's rows (cl-984).
 static WAL: platform::durable::wal::Wal = platform::durable::wal::Wal::new("the machine journal");
@@ -837,15 +837,12 @@ fn init_schema(connection: &Connection) -> io::Result<String> {
             CREATE TABLE IF NOT EXISTS run_native_outputs(execution INTEGER NOT NULL REFERENCES executions(id),actor TEXT NOT NULL,owner TEXT NOT NULL,PRIMARY KEY(execution,actor,owner));
             CREATE TABLE IF NOT EXISTS triage(execution INTEGER PRIMARY KEY REFERENCES executions(id),record TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS resolutions(actor TEXT NOT NULL,key TEXT NOT NULL,package TEXT NOT NULL,preparation TEXT NOT NULL,PRIMARY KEY(actor,key));
-            DROP TABLE IF EXISTS names;
             CREATE TABLE IF NOT EXISTS held_names(name TEXT PRIMARY KEY,named TEXT NOT NULL,read_ms INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS objects(actor TEXT NOT NULL,sha256 TEXT NOT NULL,length INTEGER NOT NULL,PRIMARY KEY(actor,sha256));
             CREATE TABLE IF NOT EXISTS object_uses(sha256 TEXT PRIMARY KEY,length INTEGER NOT NULL,used_ms INTEGER NOT NULL);
-            DROP TABLE IF EXISTS private_object_uses;
             CREATE TABLE IF NOT EXISTS run_objects(execution INTEGER NOT NULL REFERENCES executions(id),sha256 TEXT NOT NULL,length INTEGER NOT NULL,PRIMARY KEY(execution,sha256));
             CREATE INDEX IF NOT EXISTS run_objects_digest ON run_objects(sha256);
             CREATE TABLE IF NOT EXISTS run_specs(execution INTEGER PRIMARY KEY REFERENCES executions(id),spec BLOB NOT NULL);
-            DROP TABLE IF EXISTS run_times;
             CREATE TABLE IF NOT EXISTS root_times(execution INTEGER PRIMARY KEY REFERENCES executions(id),function TEXT NOT NULL,width INTEGER NOT NULL,size TEXT NOT NULL,ms INTEGER NOT NULL,load_ms INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS root_times_function ON root_times(function,execution);
             CREATE TABLE IF NOT EXISTS cold_times(execution INTEGER PRIMARY KEY REFERENCES executions(id));
@@ -4007,7 +4004,7 @@ mod synchronous_guard_tests {
     }
 
     #[test]
-    fn bind_preparation_upgrades_legacy_executor_binary_without_binding_conflict() {
+    fn bind_preparation_allows_strassen_binary_swap_and_refuses_legacy_none_upgrade() {
         use crate::gpu_service::{Plan, PlanSlot};
         use executor_api::Binding;
         use std::collections::BTreeMap;
@@ -4052,38 +4049,21 @@ mod synchronous_guard_tests {
             degree: 1,
         };
 
-        // 1. Pre-#4307 legacy row in `preparations`: `executor_binary: None`, per-app `executor`.
-        let legacy_plan = make_plan("env-legacy-birefnet", None, "remove_background");
-        let legacy_prep = Preparation {
-            actor: "actor-1".into(),
-            id: legacy_plan.id.clone(),
-            installation: "birefnet".into(),
-            document: serde_json::to_vec(&legacy_plan).unwrap(),
-        };
-        journal.bind_preparation(legacy_prep).unwrap();
-
-        // 2. Post-#4307 in-place upgrade: unified Strassen `executor` + `executor_binary: Some(...)`.
-        let upgraded_plan = make_plan(
+        // 1. Bind an initial unified Strassen preparation (`executor_binary: Some(...)`).
+        let initial_plan = make_plan(
             "env-strassen-unified-1",
             Some("/usr/local/bin/cozy-runtime"),
             "remove_background",
         );
-        let upgraded_prep = Preparation {
+        let initial_prep = Preparation {
             actor: "actor-1".into(),
-            id: upgraded_plan.id.clone(),
+            id: initial_plan.id.clone(),
             installation: "birefnet".into(),
-            document: serde_json::to_vec(&upgraded_plan).unwrap(),
+            document: serde_json::to_vec(&initial_plan).unwrap(),
         };
-        let bound = journal
-            .bind_preparation(upgraded_prep)
-            .expect("legacy executor_binary: None -> Some(...) must not trigger BindingConflict");
-        let restored = Plan::of(&bound).unwrap();
-        assert_eq!(
-            restored.executor_binary.as_deref(),
-            Some("/usr/local/bin/cozy-runtime")
-        );
+        journal.bind_preparation(initial_prep).unwrap();
 
-        // 3. Subsequent `cozy machine update --strassen` binary swap also succeeds cleanly.
+        // 2. Subsequent `cozy machine update --strassen` binary swap succeeds cleanly.
         let swapped_plan = make_plan(
             "env-strassen-unified-2",
             Some("/opt/cozy/bin/cozy-runtime"),
@@ -4103,6 +4083,19 @@ mod synchronous_guard_tests {
             restored_swapped.executor_binary.as_deref(),
             Some("/opt/cozy/bin/cozy-runtime")
         );
+
+        // 3. Switching between `executor_binary: Some(...)` and `None` fails with BindingConflict.
+        let none_plan = make_plan("env-birefnet", None, "remove_background");
+        let none_prep = Preparation {
+            actor: "actor-1".into(),
+            id: none_plan.id.clone(),
+            installation: "birefnet".into(),
+            document: serde_json::to_vec(&none_plan).unwrap(),
+        };
+        let none_err = journal
+            .bind_preparation(none_prep)
+            .expect_err("executor_binary Some <-> None mismatch must fail with BindingConflict");
+        assert_eq!(none_err.kind(), io::ErrorKind::AlreadyExists);
 
         // 4. Genuine authored semantics divergence under the same `id` STILL fails with BindingConflict!
         let conflicting_plan = make_plan(
